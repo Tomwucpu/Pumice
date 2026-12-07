@@ -3,8 +3,12 @@ use std::ops::Range;
 use gpui::{prelude::*, *};
 use pumice_core::{Document, Selection};
 
-use crate::editor::{
-    Backspace, Copy, Cut, Delete, End, Home, Left, Paste, Right, SelectAll, SelectLeft, SelectRight,
+use crate::{
+    editor::{
+        Backspace, Copy, Cut, Delete, End, Home, Left, Paste, Right, SelectAll, SelectLeft,
+        SelectRight,
+    },
+    theme::{MONO_FONT, Theme, UI_FONT, metrics},
 };
 
 pub struct Field {
@@ -13,22 +17,67 @@ pub struct Field {
     focus: FocusHandle,
     marked: Option<Range<usize>>,
     layout: Option<(Bounds<Pixels>, ShapedLine)>,
+    theme: Theme,
+    mono: bool,
+    placeholder: Option<SharedString>,
+    plain: bool,
+    large: bool,
 }
 
 impl Field {
-    pub fn new(text: &str, cx: &mut Context<Self>) -> Self {
+    pub fn new(text: &str, theme: Theme, cx: &mut Context<Self>) -> Self {
+        Self::build(text, false, theme, cx)
+    }
+
+    pub fn new_mono(text: &str, theme: Theme, cx: &mut Context<Self>) -> Self {
+        Self::build(text, true, theme, cx)
+    }
+
+    fn build(text: &str, mono: bool, theme: Theme, cx: &mut Context<Self>) -> Self {
         Self {
             text: Document::new(text),
             selection: Selection::caret(text.len()),
             focus: cx.focus_handle(),
             marked: None,
             layout: None,
+            theme,
+            mono,
+            placeholder: None,
+            plain: false,
+            large: false,
         }
+    }
+
+    /// 空输入时显示的浅色提示文字。
+    pub fn placeholder(mut self, text: impl Into<SharedString>) -> Self {
+        self.placeholder = Some(text.into());
+        self
+    }
+
+    /// 无边框形态：用于查找条与命令面板的内嵌输入。
+    pub fn plain(mut self) -> Self {
+        self.plain = true;
+        self
+    }
+
+    /// 放大字号与高度：用于命令面板。
+    pub fn large(mut self) -> Self {
+        self.large = true;
+        self
+    }
+
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.selection = Selection {
+            anchor: 0,
+            head: self.text.len(),
+        };
+        cx.notify();
     }
 
     pub fn focus(&self) -> &FocusHandle {
         &self.focus
     }
+
     pub fn text(&self) -> String {
         self.text.snapshot().to_string()
     }
@@ -38,6 +87,21 @@ impl Field {
         self.selection = Selection::caret(text.len());
         self.marked = None;
         cx.notify();
+    }
+
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        if self.theme.dark != theme.dark {
+            self.theme = theme;
+            cx.notify();
+        }
+    }
+
+    fn font_size(&self) -> Pixels {
+        if self.mono { px(12.5) } else { px(13.5) }
+    }
+
+    fn font_family(&self) -> &'static str {
+        if self.mono { MONO_FONT } else { UI_FONT }
     }
 
     fn modify(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
@@ -89,25 +153,63 @@ impl Field {
 }
 
 impl Render for Field {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
         let input = entity.clone();
         let focus = self.focus.clone();
         let selection = self.selection;
         let text: SharedString = self.text().into();
+        let empty = text.is_empty();
+        let placeholder = self.placeholder.clone().unwrap_or_default();
         let mark = self.marked.clone();
+        let theme = self.theme;
+        let font_size = if self.large {
+            px(14.)
+        } else {
+            self.font_size()
+        };
+        let height = if self.large {
+            px(46.)
+        } else {
+            px(metrics::FIELD_H)
+        };
+        let plain = self.plain;
+        let family = self.font_family();
+        let focused = self.focus.is_focused(window);
+        let line_color = if focused {
+            theme.accent
+        } else {
+            theme.border_strong
+        };
         div()
             .id("field")
             .key_context("Editor")
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
-            .h(px(32.))
+            .h(height)
             .w_full()
             .overflow_hidden()
-            .border_1()
-            .border_color(rgb(0x9eb9c7))
-            .rounded_sm()
-            .px_2()
+            .text_color(theme.text)
+            .text_size(font_size)
+            .font_family(family)
+            .when(plain, |el| {
+                el.px(px(8.)).bg(transparent_black()).rounded(px(0.))
+            })
+            .when(!plain, |el| {
+                el.border_1()
+                    .border_color(line_color)
+                    .rounded(px(6.))
+                    .px(px(10.))
+                    .bg(theme.panel_bg)
+            })
+            .when(focused && !plain, |el| {
+                el.shadow(vec![BoxShadow {
+                    color: theme.accent_soft.into(),
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(6.),
+                    spread_radius: px(3.),
+                }])
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -156,13 +258,31 @@ impl Render for Field {
                     move |bounds, window, _| {
                         let run = TextRun {
                             len: text.len(),
-                            font: font("Segoe UI"),
-                            color: rgb(0x202b32).into(),
+                            font: font(family),
+                            color: theme.text.into(),
                             background_color: None,
                             underline: None,
                             strikethrough: None,
                         };
-                        let line = window.text_system().shape_line(text, px(15.), &[run], None);
+                        let line = window
+                            .text_system()
+                            .shape_line(text, font_size, &[run], None);
+                        let hint = (empty && !placeholder.is_empty()).then(|| {
+                            let run = TextRun {
+                                len: placeholder.len(),
+                                font: font(family),
+                                color: theme.text_3.into(),
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            };
+                            window.text_system().shape_line(
+                                placeholder.clone(),
+                                font_size,
+                                &[run],
+                                None,
+                            )
+                        });
                         let scroll = if focus.is_focused(window) {
                             (line.x_for_index(selection.head) + px(4.) - bounds.size.width)
                                 .max(px(0.))
@@ -173,9 +293,9 @@ impl Render for Field {
                             point(bounds.origin.x - scroll, bounds.origin.y),
                             bounds.size,
                         );
-                        (line, shifted, focus)
+                        (line, shifted, focus, hint)
                     },
-                    move |bounds, (line, shifted, focus), window, cx| {
+                    move |bounds, (line, shifted, focus, hint), window, cx| {
                         window.handle_input(&focus, ElementInputHandler::new(bounds, input), cx);
                         if focus.is_focused(window) {
                             let range = selection.range();
@@ -186,10 +306,17 @@ impl Render for Field {
                                     point(left, bounds.top() + px(4.)),
                                     size((right - left).max(px(1.)), px(24.)),
                                 ),
-                                rgb(if range.is_empty() { 0x1b6480 } else { 0xc7e5f1 }),
+                                if range.is_empty() {
+                                    theme.accent
+                                } else {
+                                    theme.sel
+                                },
                             ));
                         }
                         let _ = line.paint(shifted.origin, px(30.), window, cx);
+                        if let Some(hint) = hint {
+                            let _ = hint.paint(shifted.origin, px(30.), window, cx);
+                        }
                         if let Some(mark) = mark {
                             let left = shifted.left() + line.x_for_index(mark.start);
                             let right = shifted.left() + line.x_for_index(mark.end);
@@ -198,7 +325,7 @@ impl Render for Field {
                                     point(left, bounds.bottom() - px(5.)),
                                     size(right - left, px(1.)),
                                 ),
-                                rgb(0x1b6480),
+                                theme.accent,
                             ));
                         }
                         entity.update(cx, |this, _| this.layout = Some((shifted, line)));

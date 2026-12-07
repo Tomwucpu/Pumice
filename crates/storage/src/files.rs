@@ -10,11 +10,22 @@ use sha2::{Digest, Sha256};
 
 use crate::{ImageSettings, PendingPicture};
 
+/// 界面外观偏好。`System` 跟随窗口外观，其余为用户显式选择。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
     pub images: ImageSettings,
     pub recent: Vec<PathBuf>,
+    pub appearance: Appearance,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

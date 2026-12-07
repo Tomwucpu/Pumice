@@ -50,6 +50,13 @@ pub struct Task {
     pub checked: bool,
 }
 
+/// 围栏代码块：范围覆盖整块（含上下围栏），语言取自信息串第一个词。
+#[derive(Clone, Debug)]
+pub struct CodeBlock {
+    pub range: Span,
+    pub language: Option<String>,
+}
+
 #[derive(Default)]
 pub struct Markdown {
     pub markers: Vec<Mark>,
@@ -58,9 +65,24 @@ pub struct Markdown {
     pub pictures: Vec<Picture>,
     pub tasks: Vec<Task>,
     pub tables: Vec<Span>,
+    /// 代码块、引用块与列表项的整段范围，渲染层用它补块级留白与卡片。
+    pub code_blocks: Vec<CodeBlock>,
+    pub quotes: Vec<Span>,
+    pub items: Vec<Span>,
     // 任意行内区间的上界索引支持从视口第一行开始查找。
     marker_ends: Vec<usize>,
     style_ends: Vec<usize>,
+}
+
+/// 统计包含 `offset` 的嵌套区间层数。区间按起点有序，最多回溯几层即可。
+fn nesting(spans: &[Span], offset: usize) -> usize {
+    let index = spans.partition_point(|span| span.start <= offset);
+    spans[..index]
+        .iter()
+        .rev()
+        .take(16)
+        .filter(|span| offset < span.end)
+        .count()
 }
 
 fn add_marks(analysis: &mut Markdown, owner: &Span, tokens: impl IntoIterator<Item = Span>) {
@@ -202,6 +224,19 @@ impl Markdown {
                     Some(Style::Code)
                 }
                 Event::Start(Tag::CodeBlock(kind)) => {
+                    let language = match &kind {
+                        CodeBlockKind::Fenced(info) => info
+                            .split_whitespace()
+                            .next()
+                            .map(|word| word.trim_start_matches('{').trim_end_matches('}'))
+                            .filter(|word| !word.is_empty())
+                            .map(str::to_owned),
+                        CodeBlockKind::Indented => None,
+                    };
+                    result.code_blocks.push(CodeBlock {
+                        range: range.clone(),
+                        language,
+                    });
                     if matches!(kind, CodeBlockKind::Fenced(_)) {
                         let mut lines = source.split_inclusive('\n');
                         if let Some(first) = lines.next() {
@@ -229,6 +264,7 @@ impl Markdown {
                     Some(Style::Code)
                 }
                 Event::Start(Tag::BlockQuote(_)) => {
+                    result.quotes.push(range.clone());
                     let mut start = range.start;
                     for line in source.split_inclusive('\n') {
                         let trimmed = line.trim_start_matches(' ');
@@ -243,6 +279,7 @@ impl Markdown {
                     Some(Style::Quote)
                 }
                 Event::Start(Tag::Item) => {
+                    result.items.push(range.clone());
                     let prefix = prefix_marker(source, "-+*.");
                     // 行内投影将无序列表标记显示为圆点，有序列表保留编号。
                     if prefix == 1 && source.starts_with(['-', '+', '*']) {
@@ -322,6 +359,24 @@ impl Markdown {
         result.marker_ends = prefix_ends(result.markers.iter().map(|mark| mark.token.end));
         result.style_ends = prefix_ends(result.styles.iter().map(|item| item.range.end));
         result
+    }
+
+    /// 命中包含 `offset` 的围栏代码块。代码块不会嵌套，按起点二分即可。
+    pub fn code_block_at(&self, offset: usize) -> Option<&CodeBlock> {
+        let index = self
+            .code_blocks
+            .partition_point(|block| block.range.start <= offset);
+        let block = self.code_blocks.get(index.checked_sub(1)?)?;
+        (offset < block.range.end).then_some(block)
+    }
+
+    /// 引用块与列表项的嵌套层数，渲染层据此给出缩进。
+    pub fn quote_depth(&self, offset: usize) -> usize {
+        nesting(&self.quotes, offset)
+    }
+
+    pub fn item_depth(&self, offset: usize) -> usize {
+        nesting(&self.items, offset)
     }
 
     pub fn markers_in(&self, range: Span) -> impl Iterator<Item = &Mark> {

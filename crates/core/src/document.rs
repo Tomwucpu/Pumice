@@ -3,6 +3,14 @@ use std::ops::Range;
 use ropey::Rope;
 use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
 
+/// Unicode 定义的行终止符，`ropey` 的行切片会把它们带在末尾。
+fn is_line_ending(ch: char) -> bool {
+    matches!(
+        ch,
+        '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}' | '\u{000b}' | '\u{000c}'
+    )
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Selection {
     pub anchor: usize,
@@ -92,20 +100,21 @@ impl Document {
         self.text.line_to_byte(line)
     }
 
+    /// 行末字节位置（不含行尾换行符），供排版层按行切片。
     pub fn line_end(&self, line: usize) -> usize {
         let slice = self.text.line(line);
-        let ending = slice
-            .chars()
-            .reversed()
-            .take_while(|ch| {
-                matches!(
-                    ch,
-                    '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}' | '\u{000b}' | '\u{000c}'
-                )
-            })
-            .map(char::len_utf8)
-            .sum::<usize>();
-        self.line_start(line) + slice.len_bytes() - ending
+        let mut chars = slice.len_chars();
+        let mut bytes = slice.len_bytes();
+        while chars > 0 {
+            let ch = slice.char(chars - 1);
+            if is_line_ending(ch) {
+                chars -= 1;
+                bytes -= ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        self.line_start(line) + bytes
     }
 
     pub fn floor_boundary(&self, offset: usize) -> usize {

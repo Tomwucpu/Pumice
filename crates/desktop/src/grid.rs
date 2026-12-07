@@ -4,8 +4,9 @@ use gpui::{prelude::*, *};
 use pumice_core::{Markdown, Selection, Table};
 
 use crate::{
-    editor::{BackTab, Copy, Delete, Enter, Escape, Paste, Tab},
+    editor::{BackTab, Copy, Delete, Enter, Paste, Tab},
     field::Field,
+    theme::Theme,
     workspace::{Workspace, command},
 };
 
@@ -21,6 +22,19 @@ pub struct GridState {
     focus: Option<FocusHandle>,
 }
 
+impl GridState {
+    /// 表格是否处于选中状态，供 Esc 分层关闭使用。
+    pub fn is_active(&self) -> bool {
+        self.selected.is_some()
+    }
+
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Workspace>) {
+        if let Some(field) = &self.edit {
+            field.update(cx, |field, cx| field.set_theme(theme, cx));
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct GridSelection {
     start: usize,
@@ -34,15 +48,26 @@ struct GridDrag {
     table: usize,
     index: usize,
     column: bool,
+    theme: Theme,
 }
 
 impl Render for GridDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().px_2().py_1().bg(rgb(0xdceaf0)).child(if self.column {
-            "移动列"
-        } else {
-            "移动行"
-        })
+        let theme = self.theme;
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(theme.window_bg)
+            .border_1()
+            .border_color(theme.border)
+            .text_size(px(12.))
+            .text_color(theme.text_2)
+            .child(if self.column {
+                "移动列"
+            } else {
+                "移动行"
+            })
     }
 }
 
@@ -53,7 +78,7 @@ impl Workspace {
         span: Range<usize>,
         reveal: Option<&Range<usize>>,
         width: Pixels,
-        entity: &Entity<Self>,
+        theme: &Theme,
         syntax: &Markdown,
     ) -> Div {
         let pictures = &syntax.pictures[syntax
@@ -68,62 +93,47 @@ impl Workspace {
             }
             if let Some(path) = self.picture(&picture.target) {
                 line = line.child(
-                    img(path)
-                        .max_w(width)
-                        .w(width.min(px(460.)))
-                        .h(px(220.))
-                        .object_fit(ObjectFit::Contain)
-                        .with_fallback({
-                            let alt = picture.alt.clone();
-                            move || {
-                                div()
-                                    .p_2()
-                                    .child(format!("无法显示图片 {alt}"))
-                                    .into_any_element()
-                            }
-                        }),
+                    div().w(width).py(px(6.)).child(
+                        img(path)
+                            .max_w(width)
+                            .w(width.min(px(640.)))
+                            .h(px(260.))
+                            .rounded(px(8.))
+                            .object_fit(ObjectFit::Contain)
+                            .with_fallback({
+                                let alt = picture.alt.clone();
+                                let theme = *theme;
+                                move || {
+                                    div()
+                                        .p(px(12.))
+                                        .rounded(px(8.))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .bg(theme.panel_bg)
+                                        .text_size(px(12.5))
+                                        .text_color(theme.text_3)
+                                        .child(format!("无法显示图片 {alt}"))
+                                        .into_any_element()
+                                }
+                            }),
+                    ),
                 );
             } else {
                 line = line.child(
-                    div()
-                        .w(width)
-                        .text_sm()
-                        .text_color(rgb(0x556772))
-                        .child(format!("图片 {}", picture.alt)),
+                    div().w(width).py(px(6.)).child(
+                        div()
+                            .px(px(12.))
+                            .py(px(10.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.panel_bg)
+                            .text_size(px(12.5))
+                            .text_color(theme.text_3)
+                            .child(format!("图片 {}", picture.alt)),
+                    ),
                 );
             }
-        }
-        let tasks = &syntax.tasks[syntax
-            .tasks
-            .partition_point(|item| item.range.start < span.start)..];
-        for task in tasks.iter().take_while(|item| item.range.start < span.end) {
-            let range = task.range.clone();
-            let checked = task.checked;
-            let entity = entity.clone();
-            line = line.child(
-                div().w(width).child(
-                    div()
-                        .id(("task", range.start))
-                        .w(px(96.))
-                        .cursor_pointer()
-                        .p_1()
-                        .child(if checked {
-                            "☑ 已完成"
-                        } else {
-                            "☐ 未完成"
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, _, cx| {
-                            entity.update(cx, |this, cx| {
-                                this.replace(
-                                    range.clone(),
-                                    if checked { "[ ]" } else { "[x]" },
-                                    cx,
-                                );
-                            })
-                        }),
-                ),
-            );
         }
         line
     }
@@ -180,12 +190,16 @@ impl Workspace {
         entity: &Entity<Self>,
     ) -> AnyElement {
         let start = range.start;
+        let theme = self.theme;
         let mut grid = div()
             .id(("table", start))
             .w(width)
-            .my_2()
+            .my(px(8.))
             .border_1()
-            .border_color(rgb(0xd8e3e8))
+            .border_color(theme.border)
+            .rounded(px(8.))
+            .text_size(px(14.))
+            .text_color(theme.text_2)
             .overflow_x_scroll()
             .cursor(CursorStyle::Arrow)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
@@ -201,12 +215,6 @@ impl Workspace {
                     let owner = owner.clone();
                     move |_: &Enter, window, cx| {
                         owner.update(cx, |this, cx| this.grid_enter(window, cx))
-                    }
-                })
-                .on_action({
-                    let owner = owner.clone();
-                    move |_: &Escape, window, cx| {
-                        owner.update(cx, |this, cx| this.grid_escape(window, cx))
                     }
                 })
                 .on_action({
@@ -279,9 +287,11 @@ impl Workspace {
                 .w_auto()
                 .min_w_full()
                 .border_b_1()
-                .border_color(rgb(0xd8e3e8))
+                .border_color(theme.border)
                 .when(row_index == 0, |row| {
-                    row.bg(rgb(0xebf2f5)).font_weight(FontWeight::SEMIBOLD)
+                    row.bg(theme.head_bg)
+                        .text_color(theme.text)
+                        .font_weight(FontWeight::SEMIBOLD)
                 });
             if selected.is_some() {
                 let handle = if row_index == 0 {
@@ -317,10 +327,12 @@ impl Workspace {
                     .flex_shrink_0()
                     .min_h(px(31.))
                     .border_l_1()
-                    .border_color(rgb(0xd8e3e8))
-                    .px_2()
-                    .py_1()
-                    .when(selected_cell, |el| el.bg(rgb(0xcce6ef)));
+                    .border_color(theme.border)
+                    .px(px(13.))
+                    .py(px(8.))
+                    .when(selected_cell, |el| {
+                        el.bg(theme.selected).text_color(theme.text)
+                    });
                 let owner = entity.clone();
                 element = element
                     .on_mouse_down(MouseButton::Left, {
@@ -404,14 +416,15 @@ impl Workspace {
         div()
             .id((if column { "col-drag" } else { "row-drag" }, index))
             .cursor(CursorStyle::OpenHand)
-            .px_1()
-            .text_color(rgb(0x496a7e))
+            .px(px(4.))
+            .text_color(self.theme.text_3)
             .child("⋮⋮")
             .on_drag(
                 GridDrag {
                     table: start,
                     index,
                     column,
+                    theme: self.theme,
                 },
                 |drag, _, _, cx| cx.new(|_| *drag),
             )
@@ -453,26 +466,37 @@ impl Workspace {
         if self.editor.source {
             return None;
         }
+        let theme = self.theme;
         Some(
             div()
                 .flex()
                 .items_center()
-                .gap_1()
-                .px_2()
-                .py_1()
-                .bg(rgb(0xebf2f5))
-                .text_sm()
-                .child(command("grid-add-row", "＋行", cx, |this, window, cx| {
-                    this.grid_change(window, cx, |table, selection| {
-                        table.rows.insert(
-                            selection.head.0 + 1,
-                            vec![String::new(); table.alignment.len()],
-                        );
-                        selection.head.0 += 1;
-                        selection.anchor = selection.head;
-                    })
-                }))
+                .gap(px(2.))
+                .px(px(10.))
+                .py(px(4.))
+                .bg(theme.head_bg)
+                .border_b_1()
+                .border_color(theme.border)
+                .text_size(px(12.))
+                .text_color(theme.text_2)
                 .child(command(
+                    theme,
+                    "grid-add-row",
+                    "＋行",
+                    cx,
+                    |this, window, cx| {
+                        this.grid_change(window, cx, |table, selection| {
+                            table.rows.insert(
+                                selection.head.0 + 1,
+                                vec![String::new(); table.alignment.len()],
+                            );
+                            selection.head.0 += 1;
+                            selection.anchor = selection.head;
+                        })
+                    },
+                ))
+                .child(command(
+                    theme,
                     "grid-remove-row",
                     "−行",
                     cx,
@@ -487,6 +511,7 @@ impl Workspace {
                     },
                 ))
                 .child(command(
+                    theme,
                     "grid-add-column",
                     "＋列",
                     cx,
@@ -503,6 +528,7 @@ impl Workspace {
                     },
                 ))
                 .child(command(
+                    theme,
                     "grid-remove-column",
                     "−列",
                     cx,
@@ -519,7 +545,13 @@ impl Workspace {
                         })
                     },
                 ))
-                .child(command("grid-exit", "退出表格", cx, Self::grid_escape))
+                .child(command(
+                    theme,
+                    "grid-exit",
+                    "退出表格",
+                    cx,
+                    Self::grid_escape,
+                ))
                 .into_any_element(),
         )
     }
@@ -587,7 +619,8 @@ impl Workspace {
         else {
             return;
         };
-        let field = cx.new(|cx| Field::new(value, cx));
+        let theme = self.theme;
+        let field = cx.new(|cx| Field::new(value, theme, cx));
         field.read(cx).focus().focus(window);
         self.grid.edit = Some(field);
         cx.notify();

@@ -1,0 +1,183 @@
+use gpui::{Hsla, Pixels, Rgba, px, rgb, rgba};
+
+/// 界面字体。Windows 11 自带 Segoe UI Variable，缺失时 DirectWrite 会回退到 Segoe UI。
+pub const UI_FONT: &str = "Segoe UI Variable Text";
+pub const MONO_FONT: &str = "Cascadia Code";
+
+/// 尺寸常量，与原型 CSS 中的固定值一一对应。
+pub mod metrics {
+    pub const TITLEBAR_H: f32 = 40.;
+    pub const SIDEBAR_W: f32 = 268.;
+    pub const STATUSBAR_H: f32 = 32.;
+    pub const TABS_H: f32 = 32.;
+    pub const TOC_ROW_H: f32 = 27.;
+    pub const TREE_ROW_H: f32 = 26.;
+    pub const DOC_MAX_W: f32 = 716.;
+    pub const DOC_PAD_X: f32 = 36.;
+    pub const DOC_PAD_TOP: f32 = 58.;
+    pub const BODY_SIZE: f32 = 16.;
+    pub const BODY_LINE: f32 = 28.;
+    pub const FIND_H: f32 = 38.;
+    pub const FIELD_H: f32 = 32.;
+}
+
+/// 语义化配色令牌。
+///
+/// 数值取自 `docs/design/prototype.html` 的 `:root` 与
+/// `html[data-theme="dark"]`，两套主题共用同一组字段，
+/// 渲染层不再出现散落的 `rgb(0x…)`。
+#[derive(Clone, Copy, Debug)]
+pub struct Theme {
+    pub dark: bool,
+
+    pub window_bg: Rgba,
+    pub panel_bg: Rgba,
+    pub border: Rgba,
+    pub border_strong: Rgba,
+
+    pub text: Rgba,
+    pub text_2: Rgba,
+    pub text_3: Rgba,
+
+    pub accent: Rgba,
+    pub accent_soft: Rgba,
+
+    pub code_bg: Rgba,
+    pub head_bg: Rgba,
+    pub seg_bg: Rgba,
+    pub seg_thumb: Rgba,
+
+    /// 文本选区底色。
+    pub sel: Rgba,
+    /// 列表选中行底色。
+    pub selected: Rgba,
+    pub hover: Rgba,
+    pub active: Rgba,
+
+    pub tip_bg: Rgba,
+    pub tip_fg: Rgba,
+
+    /// 分隔线与 h2 下边线。
+    pub rule: Rgba,
+
+    pub find: Rgba,
+    pub find_current: Rgba,
+
+    pub danger: Rgba,
+    pub shadow: Rgba,
+}
+
+pub fn light() -> Theme {
+    Theme {
+        dark: false,
+
+        window_bg: rgb(0xffffff),
+        panel_bg: rgb(0xf8f9fc),
+        border: rgb(0xe3e6ed),
+        border_strong: rgb(0xcdd3df),
+
+        text: rgb(0x1b1f28),
+        text_2: rgb(0x5a6272),
+        text_3: rgb(0x89909f),
+
+        accent: rgb(0x31508c),
+        accent_soft: rgba(0x31508c17),
+
+        code_bg: rgb(0xf5f7fb),
+        head_bg: rgb(0xedf0f8),
+        seg_bg: rgb(0xecf0f7),
+        seg_thumb: rgb(0xffffff),
+
+        sel: rgb(0xc7d6f0),
+        selected: rgb(0xdae3f5),
+        hover: rgba(0x1822380c),
+        active: rgba(0x18223813),
+
+        tip_bg: rgb(0x262c38),
+        tip_fg: rgb(0xf2f4f9),
+
+        rule: rgb(0xe2e6ee),
+
+        find: rgba(0xffd04a57),
+        find_current: rgba(0xffc13099),
+
+        danger: rgb(0xc42b1c),
+        shadow: rgba(0x1018284d),
+    }
+}
+
+pub fn dark() -> Theme {
+    Theme {
+        dark: true,
+
+        window_bg: rgb(0x181b20),
+        panel_bg: rgb(0x1f2229),
+        border: rgb(0x31363f),
+        border_strong: rgb(0x49515f),
+
+        text: rgb(0xe1e4ea),
+        text_2: rgb(0x9ea5b3),
+        text_3: rgb(0x6c7484),
+
+        accent: rgb(0x7fa8e0),
+        accent_soft: rgba(0x7fa8e021),
+
+        code_bg: rgb(0x212630),
+        head_bg: rgb(0x282e39),
+        seg_bg: rgb(0x171a21),
+        seg_thumb: rgb(0x2e3644),
+
+        sel: rgb(0x2d4162),
+        selected: rgb(0x28344d),
+        hover: rgba(0xffffff0e),
+        active: rgba(0xffffff17),
+
+        tip_bg: rgb(0xeef1f7),
+        tip_fg: rgb(0x181b20),
+
+        rule: rgb(0x2f3542),
+
+        find: rgba(0xffcd502b),
+        find_current: rgba(0xffc84652),
+
+        danger: rgb(0xc42b1c),
+        shadow: rgba(0x00000094),
+    }
+}
+
+/// 线性混合两个颜色，用于悬停过渡的文字色。
+pub fn mix(from: Rgba, to: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0., 1.);
+    Rgba {
+        r: from.r + (to.r - from.r) * t,
+        g: from.g + (to.g - from.g) * t,
+        b: from.b + (to.b - from.b) * t,
+        a: from.a + (to.a - from.a) * t,
+    }
+}
+
+/// 按比例压低颜色的不透明度，用于叠色背景。
+pub fn fade(color: Rgba, alpha: f32) -> Hsla {
+    let color: Hsla = color.into();
+    color.opacity(alpha)
+}
+
+impl Theme {
+    pub fn font(&self) -> &'static str {
+        UI_FONT
+    }
+
+    pub fn mono(&self) -> &'static str {
+        MONO_FONT
+    }
+
+    /// 标题字号与行高：对应原型 h1 31/1.32、h2 21/1.4、h3 17/1.55。
+    pub fn heading(&self, level: u8) -> (Pixels, Pixels) {
+        match level {
+            1 => (px(31.), px(41.)),
+            2 => (px(21.), px(30.)),
+            3 => (px(17.), px(26.)),
+            _ => (px(19.), px(28.)),
+        }
+    }
+}
