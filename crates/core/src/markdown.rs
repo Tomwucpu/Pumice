@@ -1,0 +1,370 @@
+use std::ops::Range;
+
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+
+pub type Span = Range<usize>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Style {
+    Heading(u8),
+    Strong,
+    Emphasis,
+    Code,
+    Strike,
+    Link,
+    Quote,
+    Bullet,
+    Task(bool),
+    Rule,
+}
+
+#[derive(Debug)]
+pub struct Mark {
+    pub owner: Span,
+    pub token: Span,
+}
+
+#[derive(Debug)]
+pub struct Styled {
+    pub range: Span,
+    pub style: Style,
+}
+
+#[derive(Clone, Debug)]
+pub struct Heading {
+    pub range: Span,
+    pub level: u8,
+    pub title: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Picture {
+    pub range: Span,
+    pub target: String,
+    pub alt: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Task {
+    pub range: Span,
+    pub checked: bool,
+}
+
+#[derive(Default)]
+pub struct Markdown {
+    pub markers: Vec<Mark>,
+    pub styles: Vec<Styled>,
+    pub headings: Vec<Heading>,
+    pub pictures: Vec<Picture>,
+    pub tasks: Vec<Task>,
+    pub tables: Vec<Span>,
+    // 任意行内区间的上界索引支持从视口第一行开始查找。
+    marker_ends: Vec<usize>,
+    style_ends: Vec<usize>,
+}
+
+fn add_marks(analysis: &mut Markdown, owner: &Span, tokens: impl IntoIterator<Item = Span>) {
+    analysis.markers.extend(
+        tokens
+            .into_iter()
+            .filter(|token| !token.is_empty())
+            .map(|token| Mark {
+                owner: owner.clone(),
+                token,
+            }),
+    );
+}
+
+fn paired(text: &str, range: &Span, count: usize, allowed: &[u8]) -> Option<[Span; 2]> {
+    let slice = text.get(range.clone())?.as_bytes();
+    let ch = *slice.first()?;
+    if !allowed.contains(&ch) || slice.len() <= count * 2 {
+        return None;
+    }
+    (slice[..count]
+        .iter()
+        .chain(&slice[slice.len() - count..])
+        .all(|b| *b == ch))
+    .then(|| {
+        [
+            range.start..range.start + count,
+            range.end - count..range.end,
+        ]
+    })
+}
+
+fn prefix_marker(text: &str, allowed: &str) -> usize {
+    let mut chars = text.char_indices();
+    match chars.next() {
+        Some((_, ch)) if allowed.contains(ch) => ch.len_utf8(),
+        Some((_, ch)) if ch.is_ascii_digit() && allowed.contains('.') => {
+            let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+            if matches!(text.as_bytes().get(digits), Some(b'.' | b')')) {
+                digits + 1
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+impl Markdown {
+    pub fn parse(text: &str) -> Self {
+        let mut result = Self::default();
+        let options =
+            Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
+        let mut heading: Option<Heading> = None;
+        let mut picture: Option<Picture> = None;
+        for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+            // 语义事件范围可能覆盖整个元素。只有通过原文校验的定界符才可隐藏。
+            let Some(source) = text.get(range.clone()) else {
+                continue;
+            };
+            let style = match event {
+                Event::Start(Tag::Heading { level, .. }) => {
+                    let level = level as u8;
+                    heading = Some(Heading {
+                        range: range.clone(),
+                        level,
+                        title: String::new(),
+                    });
+                    let trimmed = source.trim_start_matches(' ');
+                    let offset = range.start + source.len() - trimmed.len();
+                    let leading = trimmed.bytes().take_while(|b| *b == b'#').count();
+                    if leading == level as usize {
+                        let end = offset
+                            + leading
+                            + trimmed[leading..]
+                                .bytes()
+                                .take_while(|b| matches!(b, b' ' | b'\t'))
+                                .count();
+                        let tail = source.trim_end_matches([' ', '\t', '\r', '\n']);
+                        let hashes = tail.bytes().rev().take_while(|b| *b == b'#').count();
+                        let closing = tail.len() - hashes;
+                        add_marks(&mut result, &range, [offset..end]);
+                        if hashes > 0
+                            && closing > end - range.start
+                            && tail.as_bytes()[closing - 1].is_ascii_whitespace()
+                        {
+                            add_marks(
+                                &mut result,
+                                &range,
+                                [range.start + closing - 1..range.start + tail.len()],
+                            );
+                        }
+                    } else if let Some(i) = source.trim_end_matches(['\r', '\n']).rfind('\n') {
+                        add_marks(
+                            &mut result,
+                            &range,
+                            [range.start + i + 1
+                                ..range.start + source.trim_end_matches(['\r', '\n']).len()],
+                        );
+                    }
+                    Some(Style::Heading(level))
+                }
+                Event::End(TagEnd::Heading(_)) => {
+                    if let Some(value) = heading.take() {
+                        result.headings.push(value);
+                    }
+                    None
+                }
+                Event::Start(Tag::Emphasis) => {
+                    if let Some(tokens) = paired(text, &range, 1, b"*_") {
+                        add_marks(&mut result, &range, tokens);
+                    }
+                    Some(Style::Emphasis)
+                }
+                Event::Start(Tag::Strong) => {
+                    if let Some(tokens) = paired(text, &range, 2, b"*_") {
+                        add_marks(&mut result, &range, tokens);
+                    }
+                    Some(Style::Strong)
+                }
+                Event::Start(Tag::Strikethrough) => {
+                    let count = source.bytes().take_while(|b| *b == b'~').count();
+                    if let Some(tokens) = paired(text, &range, count, b"~") {
+                        add_marks(&mut result, &range, tokens);
+                    }
+                    Some(Style::Strike)
+                }
+                Event::Code(code) => {
+                    let count = source.bytes().take_while(|b| *b == b'\x60').count();
+                    if let Some(tokens) = paired(text, &range, count, b"\x60") {
+                        add_marks(&mut result, &range, tokens);
+                    }
+                    if let Some(heading) = &mut heading {
+                        heading.title.push_str(&code);
+                    }
+                    if let Some(picture) = &mut picture {
+                        picture.alt.push_str(&code);
+                    }
+                    Some(Style::Code)
+                }
+                Event::Start(Tag::CodeBlock(kind)) => {
+                    if matches!(kind, CodeBlockKind::Fenced(_)) {
+                        let mut lines = source.split_inclusive('\n');
+                        if let Some(first) = lines.next() {
+                            let opening = first.trim();
+                            let marker = opening.as_bytes().first().copied();
+                            let length =
+                                opening.bytes().take_while(|ch| Some(*ch) == marker).count();
+                            let token = range.start
+                                ..range.start + first.trim_end_matches(['\r', '\n']).len();
+                            add_marks(&mut result, &token.clone(), [token]);
+                            if let Some(last) = lines.last() {
+                                let offset = range.end - last.len();
+                                let closing = last.trim();
+                                if length >= 3
+                                    && closing.len() >= length
+                                    && closing.bytes().all(|ch| Some(ch) == marker)
+                                {
+                                    let token =
+                                        offset..offset + last.trim_end_matches(['\r', '\n']).len();
+                                    add_marks(&mut result, &token.clone(), [token]);
+                                }
+                            }
+                        }
+                    }
+                    Some(Style::Code)
+                }
+                Event::Start(Tag::BlockQuote(_)) => {
+                    let mut start = range.start;
+                    for line in source.split_inclusive('\n') {
+                        let trimmed = line.trim_start_matches(' ');
+                        let offset = start + line.len() - trimmed.len();
+                        if trimmed.starts_with('>') {
+                            let end =
+                                offset + 1 + usize::from(trimmed.as_bytes().get(1) == Some(&b' '));
+                            add_marks(&mut result, &(start..start + line.len()), [offset..end]);
+                        }
+                        start += line.len();
+                    }
+                    Some(Style::Quote)
+                }
+                Event::Start(Tag::Item) => {
+                    let prefix = prefix_marker(source, "-+*.");
+                    // 行内投影将无序列表标记显示为圆点，有序列表保留编号。
+                    if prefix == 1 && source.starts_with(['-', '+', '*']) {
+                        result.styles.push(Styled {
+                            range: range.start..range.start + 1,
+                            style: Style::Bullet,
+                        });
+                    }
+                    None
+                }
+                Event::Start(Tag::Link { .. }) => {
+                    if source.starts_with('[') {
+                        if let Some(label_end) = link_label_end(source) {
+                            add_marks(
+                                &mut result,
+                                &range,
+                                [
+                                    range.start..range.start + 1,
+                                    range.start + label_end..range.end,
+                                ],
+                            );
+                        }
+                    }
+                    Some(Style::Link)
+                }
+                Event::Start(Tag::Image { dest_url, .. }) => {
+                    picture = Some(Picture {
+                        range,
+                        target: dest_url.into_string(),
+                        alt: String::new(),
+                    });
+                    continue;
+                }
+                Event::End(TagEnd::Image) => {
+                    if let Some(value) = picture.take() {
+                        add_marks(&mut result, &value.range, [value.range.clone()]);
+                        result.pictures.push(value);
+                    }
+                    None
+                }
+                Event::Text(value) => {
+                    if let Some(heading) = &mut heading {
+                        heading.title.push_str(&value);
+                    }
+                    if let Some(picture) = &mut picture {
+                        picture.alt.push_str(&value);
+                    }
+                    None
+                }
+                Event::TaskListMarker(checked) => {
+                    result.tasks.push(Task {
+                        range: range.clone(),
+                        checked,
+                    });
+                    Some(Style::Task(checked))
+                }
+                Event::Start(Tag::Table(_)) => {
+                    result.tables.push(range);
+                    continue;
+                }
+                Event::Rule => {
+                    let token =
+                        range.start..range.start + source.trim_end_matches(['\r', '\n']).len();
+                    add_marks(&mut result, &range, [token]);
+                    Some(Style::Rule)
+                }
+                _ => None,
+            };
+            if let Some(style) = style {
+                result.styles.push(Styled { range, style });
+            }
+        }
+        result.pictures.sort_by_key(|item| item.range.start);
+        result.tasks.sort_by_key(|task| task.range.start);
+        result.markers.sort_by_key(|mark| mark.token.start);
+        result.styles.sort_by_key(|item| item.range.start);
+        result.marker_ends = prefix_ends(result.markers.iter().map(|mark| mark.token.end));
+        result.style_ends = prefix_ends(result.styles.iter().map(|item| item.range.end));
+        result
+    }
+
+    pub fn markers_in(&self, range: Span) -> impl Iterator<Item = &Mark> {
+        self.markers[self.marker_ends.partition_point(|end| *end <= range.start)..]
+            .iter()
+            .take_while(move |mark| mark.token.start < range.end)
+    }
+
+    pub fn styles_in(&self, range: Span) -> impl Iterator<Item = &Styled> {
+        self.styles[self.style_ends.partition_point(|end| *end <= range.start)..]
+            .iter()
+            .take_while(move |item| item.range.start < range.end)
+    }
+}
+
+fn prefix_ends(values: impl Iterator<Item = usize>) -> Vec<usize> {
+    values
+        .scan(0, |maximum, end| {
+            *maximum = (*maximum).max(end);
+            Some(*maximum)
+        })
+        .collect()
+}
+
+fn link_label_end(source: &str) -> Option<usize> {
+    let mut depth = 0;
+    let mut escaped = false;
+    for (index, ch) in source.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}

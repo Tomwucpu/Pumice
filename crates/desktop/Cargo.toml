@@ -1,0 +1,12 @@
+[package]
+name = "pumice"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = "1"
+gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
+rfd = { version = "0.17", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"] }
+pumice-core = { path = "../core" }
+pumice-storage = { path = "../storage" }

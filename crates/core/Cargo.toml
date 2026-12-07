@@ -1,0 +1,9 @@
+[package]
+name = "pumice-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ropey = "1.6"
+pulldown-cmark = { version = "0.13", default-features = false }
+unicode-segmentation = "1.13"

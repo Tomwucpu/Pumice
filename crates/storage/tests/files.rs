@@ -1,0 +1,72 @@
+use std::fs;
+
+use pumice_storage::*;
+
+#[test]
+fn stale_save_preserves_external_changes_and_bom_round_trips() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("文档.md");
+    let first = write_document(&path, "甲\r\n乙", true, None).unwrap();
+    assert_eq!(read_document(&path).unwrap().source, "甲\r\n乙");
+    assert!(read_document(&path).unwrap().bom);
+    fs::write(&path, b"external").unwrap();
+    assert!(write_document(&path, "editor", true, Some(first)).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"external");
+}
+
+#[test]
+fn pending_image_survives_first_save_and_moves_on_save_as() {
+    let temp = tempfile::tempdir().unwrap();
+    let staged_path = temp.path().join("staged.png");
+    let bytes = b"image bytes";
+    fs::write(&staged_path, bytes).unwrap();
+    let hash: String = digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let pending = PendingPicture {
+        name: format!("pumice-{hash}.png"),
+        staged_path,
+        directory: "./${filename}.assets".to_owned(),
+    };
+    let source = format!("![图](<{}>) ![手写](image.png)\n", pending.target());
+    let path = temp.path().join("中文 (笔记).md");
+    let settings = ImageSettings::default();
+    let prepared = prepare_pictures(&source, None, &path, &[pending.clone()], &settings).unwrap();
+    assert!(prepared.ends_with(" ![手写](image.png)\n"));
+    let target = &pumice_core::Markdown::parse(&prepared).pictures[0].target;
+    let resolved = picture_path(Some(&path), &[], target).unwrap();
+    assert_eq!(
+        resolved,
+        temp.path().join("中文 (笔记).assets").join(&pending.name)
+    );
+    assert_eq!(fs::read(resolved).unwrap(), bytes);
+    let new = temp.path().join("新文档.md");
+    let migrated = prepare_pictures(&prepared, Some(&path), &new, &[], &settings).unwrap();
+    assert!(migrated.ends_with(" ![手写](image.png)\n"));
+    let target = &pumice_core::Markdown::parse(&migrated).pictures[0].target;
+    assert_eq!(
+        picture_path(Some(&new), &[], target).unwrap(),
+        temp.path().join("新文档.assets").join(pending.name)
+    );
+}
+
+#[test]
+fn typora_directory_overrides_reference_only_if_enabled() {
+    let source = "---\ntypora-copy-images-to: '../图片/${filename}'\n---\n".to_owned();
+    let mut settings = ImageSettings {
+        mode: ImageMode::Reference,
+        ..ImageSettings::default()
+    };
+    assert_eq!(settings.directory_for(&source, false), (None, None));
+    assert!(settings.directory_for(&source, true).0.is_some());
+    settings.allow_typora = true;
+    assert_eq!(
+        settings.directory_for(&source, false).0,
+        Some("../图片/${filename}".to_owned())
+    );
+    let (fallback, warning) =
+        settings.directory_for("---\ntypora-copy-images-to: upload\n---\n", false);
+    assert!(fallback.is_none());
+    assert!(warning.is_some());
+}
