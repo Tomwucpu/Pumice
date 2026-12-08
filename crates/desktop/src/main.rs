@@ -2,6 +2,7 @@
 
 mod anim;
 mod assets;
+mod code_block;
 mod editor;
 mod field;
 mod grid;

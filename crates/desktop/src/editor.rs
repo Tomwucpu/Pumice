@@ -7,7 +7,10 @@ use std::{
 };
 
 use gpui::{prelude::*, *};
-use pumice_core::{Document, Markdown, Selection, Style as MarkdownStyle};
+use pumice_core::{
+    CodeBlock, Document, HighlightToken, Markdown, Selection, Style as MarkdownStyle, TokenKind,
+    highlight_line,
+};
 
 use crate::{
     anim, icons, outline,
@@ -37,6 +40,7 @@ actions!(
         Backspace,
         Delete,
         Enter,
+        ExitCodeBlock,
         Tab,
         BackTab,
         SelectAll,
@@ -77,6 +81,7 @@ pub fn bindings(cx: &mut App) {
         KeyBinding::new("backspace", Backspace, Some("Editor")),
         KeyBinding::new("delete", Delete, Some("Editor")),
         KeyBinding::new("enter", Enter, Some("Editor")),
+        KeyBinding::new("ctrl-enter", ExitCodeBlock, Some("Editor")),
         KeyBinding::new("tab", Tab, Some("Editor")),
         KeyBinding::new("shift-tab", BackTab, Some("Editor")),
         KeyBinding::new("ctrl-a", SelectAll, Some("Editor")),
@@ -306,7 +311,22 @@ impl Workspace {
     }
 
     pub fn replace(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
-        self.replace_with(range, text, None, true, cx);
+        self.replace_with_selection(
+            range.clone(),
+            text,
+            Selection::caret(range.start + text.len()),
+            cx,
+        );
+    }
+
+    pub fn replace_with_selection(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        selection: Selection,
+        cx: &mut Context<Self>,
+    ) {
+        self.replace_with(range, text, None, Some(selection), true, cx);
     }
 
     pub(crate) fn replace_table(
@@ -317,7 +337,7 @@ impl Workspace {
     ) {
         let mut scroll = self.editor.list.logical_scroll_top();
         let next_range = range.start..range.start + text.len();
-        self.replace_with(range, text, Some(next_range), false, cx);
+        self.replace_with(range, text, Some(next_range), None, false, cx);
         let max_row = self.editor.rows.count(&self.editor.doc).saturating_sub(1);
         if scroll.item_ix > max_row {
             scroll.item_ix = max_row;
@@ -331,6 +351,7 @@ impl Workspace {
         range: Range<usize>,
         text: &str,
         updated_table: Option<Range<usize>>,
+        selection_override: Option<Selection>,
         reveal_after: bool,
         cx: &mut Context<Self>,
     ) {
@@ -339,7 +360,7 @@ impl Workspace {
         self.outline_state.clear_selection();
         self.editor.caret_on = true;
         let before = self.editor.selection;
-        let after = Selection::caret(range.start + text.len());
+        let after = selection_override.unwrap_or_else(|| Selection::caret(range.start + text.len()));
         let first = self.editor.doc.line_at(range.start);
         let last = self.editor.doc.line_at(range.end);
         let same_line = first == last && !text.contains(['\r', '\n']);
@@ -372,7 +393,48 @@ impl Workspace {
     }
 
     pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.replace(self.editor.selection.range(), text, cx);
+        let range = self.editor.selection.range();
+        // 零行空代码块（` ```\n``` `）中在闭围栏行首输入时，补换行以防字符粘连 ` ``` `。
+        if !self.editor.source
+            && range.is_empty()
+            && !text.ends_with('\n')
+            && !text.ends_with('\r')
+            && let Some(block) = self
+                .editor
+                .analysis()
+                .and_then(|syntax| syntax.code_block_at(range.start))
+            && block.fenced
+            && block.content.is_empty()
+            && block
+                .close_line
+                .as_ref()
+                .is_some_and(|close| range.start == close.start)
+        {
+            let nl = self.newline();
+            let inserted = format!("{text}{nl}");
+            self.replace_with_selection(
+                range.clone(),
+                &inserted,
+                Selection::caret(range.start + text.len()),
+                cx,
+            );
+            return;
+        }
+        self.replace(range, text, cx);
+    }
+
+    pub fn insert_code_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.grid_leave(window, cx);
+        self.clear_composition(cx);
+        let range = self.editor.selection.range();
+        let nl = self.newline();
+        let line = self.editor.doc.line_at(range.start);
+        let at_line_start = range.start == self.editor.doc.line_start(line);
+        let prefix = if at_line_start { "" } else { nl };
+        let snippet = format!("{prefix}```{nl}{nl}```{nl}");
+        let caret = range.start + prefix.len() + 3 + nl.len();
+        self.replace_with_selection(range, &snippet, Selection::caret(caret), cx);
+        self.editor.focus.focus(window);
     }
 
     /// 行内方框勾选：与表格和任务徽标共用同一条可撤销的文本替换路径。
@@ -389,6 +451,305 @@ impl Workspace {
         cx.notify();
     }
 
+    fn normalize_live_caret(&mut self) {
+        if self.editor.source {
+            return;
+        }
+        let Some(syntax) = self.editor.analysis() else {
+            return;
+        };
+        let doc = &self.editor.doc;
+        let head = self.editor.selection.head;
+        let Some(block) = syntax.code_block_at(head) else {
+            return;
+        };
+        if !block.fenced {
+            return;
+        }
+        let line = doc.line_at(head);
+        if !is_hidden_fence_line(doc, block, line) {
+            return;
+        }
+        let open_line = doc.line_at(block.open_line.start);
+        let next = if line == open_line {
+            if !block.content.is_empty() {
+                block.content.start
+            } else {
+                block.close_line.as_ref().map_or(head, |c| c.start)
+            }
+        } else {
+            let (_, last) = code_block_body_lines(doc, block);
+            doc.line_end(last)
+        };
+        if self.editor.selection.range().is_empty() {
+            self.editor.selection = Selection::caret(next);
+        } else {
+            self.editor.selection.head = next;
+        }
+    }
+
+    fn handle_enter(&mut self, cx: &mut Context<Self>) {
+        self.clear_composition(cx);
+        let nl = self.newline();
+        if self.editor.source {
+            self.insert(nl, cx);
+            return;
+        }
+        let selection = self.editor.selection;
+        let range = selection.range();
+        let head = selection.head;
+        if range.is_empty()
+            && let Some(syntax) = self.editor.analysis()
+        {
+            if let Some(block) = syntax.code_block_at(head)
+                && block.fenced
+            {
+                let doc = &self.editor.doc;
+                let line = doc.line_at(head);
+                let line_start = doc.line_start(line);
+                if block.content.is_empty()
+                    && block.close_line.as_ref().is_some_and(|c| head == c.start)
+                {
+                    self.replace_with_selection(head..head, nl, Selection::caret(head), cx);
+                    return;
+                }
+                let prefix = doc.slice(line_start..head);
+                let indent: String = prefix
+                    .chars()
+                    .take_while(|ch| *ch == ' ' || *ch == '\t')
+                    .collect();
+                self.insert(&format!("{nl}{indent}"), cx);
+                return;
+            }
+            if syntax.code_block_at(head).is_none() {
+                let doc = &self.editor.doc;
+                let line = doc.line_at(head);
+                let line_start = doc.line_start(line);
+                let line_end = doc.line_end(line);
+                if head == line_end {
+                    let raw_line = doc.slice(line_start..line_end);
+                    let trimmed = raw_line.trim_start_matches(' ');
+                    let lead = raw_line.len() - trimmed.len();
+                    if lead <= 3
+                        && let Some(fence_ch) = trimmed.as_bytes().first().copied()
+                        && matches!(fence_ch, b'`' | b'~')
+                    {
+                        let fence_len = trimmed
+                            .bytes()
+                            .take_while(|ch| *ch == fence_ch)
+                            .count();
+                        let info = &trimmed[fence_len..];
+                        if fence_len >= 3 && (fence_ch == b'~' || !info.contains('`')) {
+                            let indent = &raw_line[..lead];
+                            let fence = &trimmed[..fence_len];
+                            let snippet = format!("{nl}{indent}{nl}{indent}{fence}");
+                            let caret = head + nl.len() + lead;
+                            let language = info
+                                .split_whitespace()
+                                .next()
+                                .map(|w| w.trim_start_matches('{').trim_end_matches('}'))
+                                .filter(|w| !w.is_empty())
+                                .map(str::to_owned);
+                            let open_end = head;
+                            let info_start = line_start + lead + fence_len;
+                            let content_start = head + nl.len();
+                            let close_start = content_start + lead + nl.len();
+                            let close_end = close_start + lead + fence_len;
+                            self.replace_with_selection(
+                                head..head,
+                                &snippet,
+                                Selection::caret(caret),
+                                cx,
+                            );
+                            if self.editor.parsed_generation == self.editor.generation {
+                                self.editor
+                                    .parsed
+                                    .code_blocks
+                                    .retain(|b| b.range.start != line_start);
+                                let new_block = CodeBlock {
+                                    range: line_start..close_end,
+                                    fenced: true,
+                                    language,
+                                    open_line: line_start..open_end,
+                                    info_span: info_start..open_end,
+                                    content: content_start..close_start,
+                                    close_line: Some(close_start..close_end),
+                                };
+                                let pos = self
+                                    .editor
+                                    .parsed
+                                    .code_blocks
+                                    .partition_point(|b| b.range.start < new_block.range.start);
+                                self.editor.parsed.code_blocks.insert(pos, new_block);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        self.insert(nl, cx);
+    }
+
+    fn indent_code_block(&mut self, dedent: bool, cx: &mut Context<Self>) -> bool {
+        if self.editor.source {
+            return false;
+        }
+        let selection = self.editor.selection;
+        let sel_range = selection.range();
+        let Some(block) = self
+            .editor
+            .analysis()
+            .and_then(|syntax| syntax.code_block_at(selection.head))
+            .filter(|block| block.fenced)
+            .cloned()
+        else {
+            return false;
+        };
+        if !dedent && sel_range.is_empty() {
+            self.insert("    ", cx);
+            return true;
+        }
+        let doc = &self.editor.doc;
+        let (first_body, last_body) = code_block_body_lines(doc, &block);
+        let start_line = doc.line_at(sel_range.start).clamp(first_body, last_body);
+        let mut end_line = doc.line_at(sel_range.end).clamp(first_body, last_body);
+        if !sel_range.is_empty() && end_line > start_line && sel_range.end == doc.line_start(end_line)
+        {
+            end_line -= 1;
+        }
+
+        let edit_start = doc.line_start(start_line);
+        let edit_end = doc.line_end(end_line);
+        let nl = self.newline();
+        let mut replaced = String::with_capacity(edit_end - edit_start + (end_line - start_line + 1) * 4);
+        let mut new_anchor = selection.anchor;
+        let mut new_head = selection.head;
+        let mut delta_anchor: isize = 0;
+        let mut delta_head: isize = 0;
+
+        for line_idx in start_line..=end_line {
+            if line_idx > start_line {
+                replaced.push_str(nl);
+            }
+            let ls = doc.line_start(line_idx);
+            let le = doc.line_end(line_idx);
+            let line_str = doc.slice(ls..le);
+            let change: isize = if dedent {
+                let removed = if line_str.starts_with('\t') {
+                    1
+                } else {
+                    line_str.bytes().take(4).take_while(|b| *b == b' ').count()
+                };
+                replaced.push_str(&line_str[removed..]);
+                -(removed as isize)
+            } else {
+                replaced.push_str("    ");
+                replaced.push_str(&line_str);
+                4
+            };
+            if change < 0 {
+                let removed = (-change) as usize;
+                if selection.anchor > ls {
+                    delta_anchor -= (selection.anchor - ls).min(removed) as isize;
+                }
+                if selection.head > ls {
+                    delta_head -= (selection.head - ls).min(removed) as isize;
+                }
+            } else if change > 0 {
+                if selection.anchor >= ls {
+                    delta_anchor += change;
+                }
+                if selection.head >= ls {
+                    delta_head += change;
+                }
+            }
+        }
+
+        new_anchor = (new_anchor as isize + delta_anchor).max(edit_start as isize) as usize;
+        new_head = (new_head as isize + delta_head).max(edit_start as isize) as usize;
+        if replaced == doc.slice(edit_start..edit_end) {
+            return true;
+        }
+        self.replace_with_selection(
+            edit_start..edit_end,
+            &replaced,
+            Selection {
+                anchor: new_anchor,
+                head: new_head,
+            },
+            cx,
+        );
+        true
+    }
+
+    fn exit_code_block(&mut self, cx: &mut Context<Self>) {
+        if self.editor.source {
+            self.insert(self.newline(), cx);
+            return;
+        }
+        let head = self.editor.selection.head;
+        let Some(block) = self
+            .editor
+            .analysis()
+            .and_then(|syntax| syntax.code_block_at(head))
+            .filter(|block| block.fenced)
+            .cloned()
+        else {
+            self.insert(self.newline(), cx);
+            return;
+        };
+        let doc = &self.editor.doc;
+        let close_end = block.close_line.as_ref().map_or(block.range.end, |c| c.end);
+        let close_line = doc.line_at(close_end);
+        if close_line + 1 < doc.line_count() {
+            let next_start = doc.line_start(close_line + 1);
+            let next_end = doc.line_end(close_line + 1);
+            if next_start == next_end {
+                self.editor.move_to(next_start, false);
+                cx.notify();
+            } else {
+                let nl = self.newline();
+                self.replace_with_selection(
+                    next_start..next_start,
+                    nl,
+                    Selection::caret(next_start),
+                    cx,
+                );
+            }
+        } else {
+            let nl = self.newline();
+            let end = doc.len();
+            self.replace_with_selection(end..end, nl, Selection::caret(end + nl.len()), cx);
+        }
+    }
+
+    fn select_all_smart(&mut self, cx: &mut Context<Self>) {
+        if !self.editor.source
+            && let Some(block) = self
+                .editor
+                .analysis()
+                .and_then(|syntax| syntax.code_block_at(self.editor.selection.head))
+                .filter(|block| block.fenced)
+        {
+            let body = code_block_copy_range(&self.editor.doc, block);
+            if !body.is_empty() && self.editor.selection.range() != body {
+                self.editor.selection = Selection {
+                    anchor: body.start,
+                    head: body.end,
+                };
+                self.editor.caret_on = true;
+                cx.notify();
+                return;
+            }
+        }
+        self.editor.selection = Selection {
+            anchor: 0,
+            head: self.editor.doc.len(),
+        };
+        cx.notify();
+    }
+
     fn navigate(&mut self, kind: &str, select: bool, cx: &mut Context<Self>) {
         self.clear_composition(cx);
         let head = self.editor.selection.head;
@@ -401,7 +762,21 @@ impl Workspace {
             "left" => self.editor.doc.grapheme(head, false),
             "right" => self.editor.doc.grapheme(head, true),
             "home" => start,
-            "end" => self.editor.doc.line_end(line),
+            "end" => {
+                if !self.editor.source
+                    && let Some(block) = self
+                        .editor
+                        .analysis()
+                        .and_then(|syntax| syntax.code_block_at(head))
+                    && block.fenced
+                    && block.content.is_empty()
+                    && block.close_line.as_ref().is_some_and(|c| head == c.start)
+                {
+                    start
+                } else {
+                    self.editor.doc.line_end(line)
+                }
+            }
             "start" => 0,
             "finish" => self.editor.doc.len(),
             "up" | "down" => {
@@ -433,6 +808,89 @@ impl Workspace {
             }
             _ => head,
         };
+        let endpoint = if !self.editor.source
+            && let Some(syntax) = self.editor.analysis()
+        {
+            let doc = &self.editor.doc;
+            let landed_line = doc.line_at(endpoint);
+            if let Some(block) = syntax.code_block_at(endpoint)
+                && is_hidden_fence_line(doc, block, landed_line)
+            {
+                let open_line = doc.line_at(block.open_line.start);
+                let close_line = block.close_line.as_ref().map(|c| doc.line_at(c.start));
+                let (first_body, last_body) = code_block_body_lines(doc, block);
+                let col = head.saturating_sub(start);
+                match kind {
+                    "left" => {
+                        if landed_line == open_line {
+                            if open_line > 0 {
+                                doc.line_end(open_line - 1)
+                            } else {
+                                head
+                            }
+                        } else {
+                            doc.line_end(last_body)
+                        }
+                    }
+                    "right" => {
+                        if Some(landed_line) == close_line {
+                            let c_line = close_line.unwrap();
+                            if c_line + 1 < doc.line_count() {
+                                doc.line_start(c_line + 1)
+                            } else {
+                                head
+                            }
+                        } else if !block.content.is_empty() {
+                            block.content.start
+                        } else {
+                            close_line.map_or(head, |c| doc.line_start(c))
+                        }
+                    }
+                    "up" => {
+                        if landed_line == open_line {
+                            if open_line > 0 {
+                                let t = open_line - 1;
+                                doc.floor_boundary(
+                                    (doc.line_start(t) + col).min(doc.line_end(t)),
+                                )
+                            } else {
+                                head
+                            }
+                        } else {
+                            doc.floor_boundary(
+                                (doc.line_start(last_body) + col).min(doc.line_end(last_body)),
+                            )
+                        }
+                    }
+                    "down" => {
+                        if landed_line == open_line {
+                            if !block.content.is_empty() {
+                                doc.floor_boundary(
+                                    (doc.line_start(first_body) + col)
+                                        .min(doc.line_end(first_body)),
+                                )
+                            } else {
+                                close_line.map_or(head, |c| doc.line_start(c))
+                            }
+                        } else if let Some(c_line) = close_line
+                            && c_line + 1 < doc.line_count()
+                        {
+                            let t = c_line + 1;
+                            doc.floor_boundary(
+                                (doc.line_start(t) + col).min(doc.line_end(t)),
+                            )
+                        } else {
+                            head
+                        }
+                    }
+                    _ => endpoint,
+                }
+            } else {
+                endpoint
+            }
+        } else {
+            endpoint
+        };
         self.editor.move_to(endpoint, select);
         cx.notify();
     }
@@ -441,6 +899,34 @@ impl Workspace {
         self.clear_composition(cx);
         let range = self.editor.selection.range();
         if range.is_empty() {
+            if !forward
+                && !self.editor.source
+                && let Some(block) = self
+                    .editor
+                    .analysis()
+                    .and_then(|syntax| syntax.code_block_at(range.start))
+                && block.fenced
+            {
+                let doc = &self.editor.doc;
+                let (first_body, last_body) = code_block_body_lines(doc, block);
+                let cur_line = doc.line_at(range.start);
+                let body_empty = block.content.is_empty()
+                    || (first_body == last_body
+                        && doc.line_start(first_body) == doc.line_end(first_body)
+                        && cur_line == first_body
+                        && range.start == doc.line_start(cur_line));
+                if body_empty {
+                    let full_start = block.open_line.start;
+                    let full_end = block.close_line.as_ref().map_or(block.range.end, |c| c.end);
+                    self.replace_with_selection(
+                        full_start..full_end,
+                        "",
+                        Selection::caret(full_start),
+                        cx,
+                    );
+                    return;
+                }
+            }
             let next = self.editor.doc.grapheme(range.start, forward);
             self.replace(next.min(range.start)..next.max(range.start), "", cx);
         } else {
@@ -472,6 +958,7 @@ impl Workspace {
                 self.editor.parsed_revision = self.editor.doc.revision();
                 self.editor.parsed_generation = self.editor.generation;
             }
+            self.normalize_live_caret();
             self.schedule_parse(cx);
             self.schedule_draft(cx);
             cx.notify();
@@ -506,9 +993,11 @@ impl Workspace {
 
     pub fn toggle_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.grid_leave(window, cx);
+        self.cancel_lang_edit(window, cx);
         self.clear_composition(cx);
         let scroll = self.editor.list.logical_scroll_top();
         self.editor.source = !self.editor.source;
+        self.normalize_live_caret();
         self.editor
             .list
             .reset(self.editor.rows.count(&self.editor.doc));
@@ -566,15 +1055,17 @@ impl Workspace {
             .on_action(cx.listener(|this, _: &Finish, _, cx| this.navigate("finish", false, cx)))
             .on_action(cx.listener(|this, _: &Backspace, _, cx| this.erase(false, cx)))
             .on_action(cx.listener(|this, _: &Delete, _, cx| this.erase(true, cx)))
-            .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
-                this.editor.selection = Selection {
-                    anchor: 0,
-                    head: this.editor.doc.len(),
-                };
-                cx.notify();
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all_smart(cx)))
+            .on_action(cx.listener(|this, _: &Enter, _, cx| this.handle_enter(cx)))
+            .on_action(cx.listener(|this, _: &ExitCodeBlock, _, cx| this.exit_code_block(cx)))
+            .on_action(cx.listener(|this, _: &Tab, _, cx| {
+                if !this.indent_code_block(false, cx) {
+                    this.insert("    ", cx);
+                }
             }))
-            .on_action(cx.listener(|this, _: &Enter, _, cx| this.insert(this.newline(), cx)))
-            .on_action(cx.listener(|this, _: &Tab, _, cx| this.insert("    ", cx)))
+            .on_action(cx.listener(|this, _: &BackTab, _, cx| {
+                this.indent_code_block(true, cx);
+            }))
             .on_action(cx.listener(|this, _: &Copy, _, cx| this.clipboard_copy(false, cx)))
             .on_action(cx.listener(|this, _: &Cut, _, cx| this.clipboard_copy(true, cx)))
             .on_action(cx.listener(|this, _: &Paste, _, cx| this.clipboard_paste(cx)))
@@ -599,6 +1090,7 @@ impl Workspace {
                     }
                     let offset = hit(&this.editor.layouts.borrow(), event.position, true);
                     this.grid_leave(window, cx);
+                    this.commit_lang_edit(None, window, cx);
                     if let Some(offset) = offset.filter(|offset| *offset <= this.editor.doc.len()) {
                         let offset = this.editor.doc.floor_boundary(offset);
                         if !event.modifiers.shift {
@@ -634,7 +1126,7 @@ impl Workspace {
                     };
                     entity
                         .read(cx)
-                        .editor_row(row, width, theme, &entity, window)
+                        .editor_row(row, width, theme, &entity, window, cx)
                 })
                 .size_full(),
             )
@@ -657,15 +1149,16 @@ impl Workspace {
         theme: Theme,
         entity: &Entity<Self>,
         window: &mut Window,
+        cx: &App,
     ) -> AnyElement {
         let (doc, selection) = self.editor.view();
         let rows = self.editor.view_rows();
         if row >= rows.count(doc) {
             return div().into_any_element();
         }
-        let (line, span) = rows.range(doc, row);
+        let (line, mut span) = rows.range(doc, row);
         let start = span.start;
-        let raw = doc.slice(span.clone());
+        let mut raw = doc.slice(span.clone());
         let grid_end = if row == rows.first(line) {
             doc.line_start(line + 1)
         } else {
@@ -679,6 +1172,48 @@ impl Workspace {
         let syntax = (!self.editor.source && self.editor.composition.is_none())
             .then(|| self.editor.analysis())
             .flatten();
+        let line_start = doc.line_start(line);
+
+        let raw_code_block = syntax
+            .and_then(|syntax| syntax.code_block_at(line_start))
+            .filter(|block| !block.fenced || !block.content.is_empty() || block.close_line.is_some());
+        if let Some(block) = raw_code_block
+            && is_hidden_fence_line(doc, block, line)
+        {
+            return div().h_0().into_any_element();
+        }
+
+        let mut empty_placeholder = false;
+        let code_info = raw_code_block.map(|block| {
+            let (first_body, last_body) = code_block_body_lines(doc, block);
+            if block.fenced && block.content.is_empty() && block.close_line.is_some() {
+                empty_placeholder = true;
+            }
+            let first_body_row = rows.first(first_body);
+            let last_body_row = rows.first(last_body + 1).saturating_sub(1);
+            let total_lines = last_body.saturating_sub(first_body) + 1;
+            let digits = ((total_lines.max(1).ilog10() + 1).max(2)) as f32;
+            let gutter_w = px(digits * 8. + metrics::CODE_GUTTER_PAD + 10.);
+            let line_number = (row == rows.first(line)).then_some(line - first_body + 1);
+            let caret_inside = block.range.contains(&selection.head);
+            CodeRowInfo {
+                block_start: block.range.start,
+                fenced: block.fenced,
+                language: block.language.clone(),
+                info_span: block.info_span.clone(),
+                copy_range: code_block_copy_range(doc, block),
+                first_of_code: row == first_body_row,
+                last_of_code: row == last_body_row,
+                gutter_w,
+                line_number,
+                caret_inside,
+            }
+        });
+        if empty_placeholder {
+            raw.clear();
+            span = start..start;
+        }
+
         let reveal = selection
             .range()
             .is_empty()
@@ -696,7 +1231,6 @@ impl Workspace {
             .flatten();
         let marked = self.editor.composition.as_ref().map(|ime| &ime.marked);
         let caret = selection.range().is_empty().then_some(selection.head);
-        let line_start = doc.line_start(line);
 
         let mut heading = None;
         let mut rule = false;
@@ -717,15 +1251,6 @@ impl Workspace {
                 syntax.item_depth(line_start),
             )
         });
-        let code = syntax
-            .and_then(|syntax| syntax.code_block_at(line_start))
-            .map(|block| {
-                (
-                    block.range.clone(),
-                    doc.line_at(block.range.start) == line,
-                    doc.line_at(block.range.end.saturating_sub(1).max(block.range.start)) == line,
-                )
-            });
         let task = syntax.and_then(|syntax| {
             let index = syntax.tasks.partition_point(|task| task.range.end <= start);
             syntax
@@ -742,17 +1267,22 @@ impl Workspace {
             + item_depth as f32 * 24.
             + if checkbox { 25. } else { 0. })
         .min((width - px(80.)).max(px(0.)));
-        let text_width = width - indent;
+        let gutter_w = code_info.as_ref().map_or(px(0.), |info| info.gutter_w);
+        let text_width = (width - indent - gutter_w).max(px(80.));
 
-        let (pad_top, pad_bottom) = if code.is_some() {
+        let (pad_top, pad_bottom) = if let Some(info) = &code_info {
             (
-                if code.as_ref().is_some_and(|item| item.1) {
-                    px(6.)
+                if info.first_of_code {
+                    px(metrics::CODE_PAD_TOP)
                 } else {
                     px(0.)
                 },
-                if code.as_ref().is_some_and(|item| item.2) {
-                    px(10.)
+                if info.last_of_code {
+                    px(if info.fenced {
+                        metrics::CODE_PAD_BOTTOM
+                    } else {
+                        10.
+                    })
                 } else {
                     px(0.)
                 },
@@ -770,13 +1300,13 @@ impl Workspace {
             .cloned()
             .collect();
         let current = self.editor.current_hit();
-        let code_role = code.as_ref().map(|item| {
-            if item.1 {
-                CodeRole::Header
-            } else {
-                CodeRole::Body
-            }
-        });
+        let code_tokens = if let Some(info) = &code_info
+            && !raw.is_empty()
+        {
+            highlight_line(info.language.as_deref(), &raw)
+        } else {
+            Vec::new()
+        };
         let mut projection = Projection::new(
             &raw,
             start,
@@ -785,7 +1315,8 @@ impl Workspace {
             marked,
             self.editor.source,
             caret,
-            code_role,
+            code_info.is_some(),
+            &code_tokens,
             checked == Some(true),
             &theme,
             &row_hits,
@@ -817,11 +1348,9 @@ impl Workspace {
             .with_runs(std::mem::take(&mut projection.runs));
         let layouts = self.editor.layouts.clone();
         let focus = self.editor.focus.clone();
-        let first_of_code = code.as_ref().is_some_and(|item| item.1);
-        let last_of_code = code.as_ref().is_some_and(|item| item.2);
-        let has_code = code.is_some();
-        let copy_range = code.as_ref().map(|item| item.0.clone());
-        let pad_outer = px(10.);
+        let first_of_code = code_info.as_ref().is_some_and(|item| item.first_of_code);
+        let last_of_code = code_info.as_ref().is_some_and(|item| item.last_of_code);
+        let pad_outer = px(metrics::CODE_PAD_OUTER);
         let check_scale = Rc::new(Cell::new(1.0));
         let scale_at_paint = check_scale.clone();
         let editor_line = canvas(
@@ -847,44 +1376,16 @@ impl Workspace {
                 }
             },
             move |bounds, geometry, window, cx| {
-                if has_code {
-                    let mut radii = Corners::<Pixels>::default();
-                    if first_of_code {
-                        radii.top_left = px(8.);
-                        radii.top_right = px(8.);
-                    }
-                    if last_of_code {
-                        radii.bottom_left = px(8.);
-                        radii.bottom_right = px(8.);
-                    }
-                    let card = Bounds::new(
-                        point(bounds.left() - pad_outer, bounds.top() - pad_top),
-                        size(
-                            bounds.size.width + pad_outer * 2.,
-                            bounds.size.height + pad_top + pad_bottom,
-                        ),
-                    );
-                    window.paint_quad(quad(
-                        card,
-                        radii,
-                        theme.code_bg,
-                        Edges {
-                            top: if first_of_code { px(1.) } else { px(0.) },
-                            right: px(1.),
-                            bottom: if last_of_code { px(1.) } else { px(0.) },
-                            left: px(1.),
-                        },
-                        theme.border,
-                        BorderStyle::default(),
-                    ));
-                }
                 if focus.is_focused(window) {
                     geometry.paint_selection(selection, window);
                 }
                 if quote_depth > 0 {
                     window.paint_quad(fill(
                         Bounds::new(
-                            point(bounds.left() - indent + px(6.), bounds.top() - pad_top),
+                            point(
+                                bounds.left() - gutter_w - indent + px(6.),
+                                bounds.top() - pad_top,
+                            ),
                             size(px(3.), bounds.size.height + pad_top + pad_bottom),
                         ),
                         theme.border_strong,
@@ -962,51 +1463,143 @@ impl Workspace {
         .w(text_width)
         .h(height);
         // 由 GPUI 的文本元素绘制字形，画布只绘制光标、选区与块级装饰。
-        let copy_key: SharedString = format!("code:{start}").into();
-        let hovered = self.is_hovered(&copy_key);
-        let mut inner = div()
+        let inner = div()
             .id(("row", span.start))
             .relative()
             .w(text_width)
             .h(height)
             .text_size(font_size)
             .line_height(line_height)
-            .on_hover(hover_handler(
-                entity.clone(),
-                self.hover_state(),
-                copy_key.clone(),
-            ))
             .child(editor_line)
             .child(text);
-        if first_of_code && let Some(range) = copy_range {
-            let owner = entity.clone();
-            inner = inner.child(
-                div()
-                    .id(("copy-block", span.start))
-                    .absolute()
-                    .right(px(10.))
-                    .top(px(2.))
-                    .px(px(7.))
-                    .py(px(2.))
-                    .rounded(px(4.))
-                    .text_size(px(11.5))
-                    .text_color(theme.text_3)
-                    .cursor_pointer()
-                    .when(hovered, |el| el.bg(theme.hover).text_color(theme.text))
-                    .when(!hovered, |el| el.opacity(0.))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, _, cx| {
-                        let text = range.clone();
-                        owner.update(cx, |this, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                this.editor.doc.slice(text),
-                            ));
+        let stack = if let Some(info) = code_info {
+            let hover_key: SharedString = format!("code:{}", info.block_start).into();
+            let hovered = self.is_hovered(&hover_key);
+            let is_copied = self.code_block.is_copied(info.block_start);
+            // 卡片背景与行号分隔线必须在行号槽与正文之前绘制，避免遮盖左侧行号数字。
+            let card_bg = canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let mut radii = Corners::<Pixels>::default();
+                    if first_of_code {
+                        radii.top_left = px(8.);
+                        radii.top_right = px(8.);
+                    }
+                    if last_of_code {
+                        radii.bottom_left = px(8.);
+                        radii.bottom_right = px(8.);
+                    }
+                    let card = Bounds::new(
+                        point(bounds.left() - pad_outer, bounds.top()),
+                        size(bounds.size.width + pad_outer * 2., bounds.size.height),
+                    );
+                    window.paint_quad(quad(
+                        card,
+                        radii,
+                        theme.code_bg,
+                        Edges {
+                            top: if first_of_code { px(1.) } else { px(0.) },
+                            right: px(1.),
+                            bottom: if last_of_code { px(1.) } else { px(0.) },
+                            left: px(1.),
+                        },
+                        theme.border,
+                        BorderStyle::default(),
+                    ));
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(bounds.left() + gutter_w - px(8.), bounds.top()),
+                            size(px(1.), bounds.size.height),
+                        ),
+                        theme.border,
+                    ));
+                },
+            )
+            .absolute()
+            .inset_0();
+            let gutter = div()
+                .w(info.gutter_w)
+                .h(line_height)
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_end()
+                .pr(px(16.))
+                .text_size(px(11.5))
+                .font_family(theme.mono())
+                .text_color(theme.text_3)
+                .when_some(info.line_number, |el, num| el.child(num.to_string()));
+            let mut card_row = div()
+                .id(("code-row", row))
+                .relative()
+                .w(gutter_w + text_width)
+                .when(info.first_of_code, |el| el.mt(px(metrics::CODE_MARGIN_Y)))
+                .when(info.last_of_code, |el| el.mb(px(metrics::CODE_MARGIN_Y)))
+                .pt(pad_top)
+                .pb(pad_bottom)
+                .on_hover(hover_handler(
+                    entity.clone(),
+                    self.hover_state(),
+                    hover_key,
+                ))
+                .child(card_bg)
+                .child(div().flex().items_start().w_full().child(gutter).child(inner));
+            if info.first_of_code {
+                let owner = entity.clone();
+                let copy_range = info.copy_range.clone();
+                let block_start = info.block_start;
+                card_row = card_row.child(
+                    div()
+                        .id(("copy-block", block_start))
+                        .absolute()
+                        .right(px(0.))
+                        .top(px(5.))
+                        .px(px(7.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .bg(theme.code_bg)
+                        .text_size(px(11.5))
+                        .text_color(if is_copied { theme.accent } else { theme.text_3 })
+                        .cursor_pointer()
+                        .when(hovered || is_copied, |el| el.opacity(1.))
+                        .when(!hovered && !is_copied, |el| el.opacity(0.))
+                        .hover(|el| el.bg(theme.hover).text_color(theme.text))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            let text = copy_range.clone();
+                            owner.update(cx, |this, cx| {
+                                this.copy_code_block(block_start, text, cx);
+                            })
                         })
-                    })
-                    .child("复制"),
-            );
-        }
-        let stack = div().w(text_width).pt(pad_top).pb(pad_bottom).child(inner);
+                        .child(if is_copied { "已复制" } else { "复制" }),
+                );
+            }
+            if info.last_of_code && info.fenced {
+                card_row = card_row.child(
+                    div()
+                        .absolute()
+                        .right(px(0.))
+                        .bottom(px(4.))
+                        .child(self.render_lang_control(
+                            info.block_start,
+                            info.info_span,
+                            info.language.as_deref(),
+                            hovered,
+                            info.caret_inside,
+                            entity,
+                            cx,
+                        )),
+                );
+            }
+            card_row.into_any_element()
+        } else {
+            div()
+                .w(text_width)
+                .pt(pad_top)
+                .pb(pad_bottom)
+                .child(inner)
+                .into_any_element()
+        };
         let line_row = div()
             .flex()
             .w(width)
@@ -1040,6 +1633,69 @@ impl Workspace {
     }
 }
 
+struct CodeRowInfo {
+    block_start: usize,
+    fenced: bool,
+    language: Option<String>,
+    info_span: Range<usize>,
+    copy_range: Range<usize>,
+    first_of_code: bool,
+    last_of_code: bool,
+    gutter_w: Pixels,
+    line_number: Option<usize>,
+    caret_inside: bool,
+}
+
+fn code_block_body_lines(doc: &Document, block: &CodeBlock) -> (usize, usize) {
+    if !block.fenced {
+        return (
+            doc.line_at(block.range.start),
+            doc.line_at(block.range.end.saturating_sub(1).max(block.range.start)),
+        );
+    }
+    if !block.content.is_empty() {
+        let first = doc.line_at(block.content.start);
+        let last = if let Some(close) = &block.close_line {
+            doc.line_at(close.start).saturating_sub(1).max(first)
+        } else {
+            doc.line_at(block.content.end.saturating_sub(1).max(block.content.start))
+        };
+        return (first, last);
+    }
+    if let Some(close) = &block.close_line {
+        let line = doc.line_at(close.start);
+        return (line, line);
+    }
+    let line = doc.line_at(block.open_line.start);
+    (line, line)
+}
+
+fn code_block_copy_range(doc: &Document, block: &CodeBlock) -> Range<usize> {
+    if !block.fenced {
+        return block.range.clone();
+    }
+    if block.content.is_empty() {
+        return block.content.clone();
+    }
+    let (_, last) = code_block_body_lines(doc, block);
+    block.content.start..doc.line_end(last).max(block.content.start)
+}
+
+fn is_hidden_fence_line(doc: &Document, block: &CodeBlock, line: usize) -> bool {
+    if !block.fenced {
+        return false;
+    }
+    let open = doc.line_at(block.open_line.start);
+    if !block.content.is_empty() {
+        return line == open
+            || block
+                .close_line
+                .as_ref()
+                .is_some_and(|close| line == doc.line_at(close.start));
+    }
+    block.close_line.is_some() && line == open
+}
+
 struct Projection {
     source_start: usize,
     source_end: usize,
@@ -1048,13 +1704,6 @@ struct Projection {
     runs: Vec<TextRun>,
     font_size: Pixels,
     line_height: Pixels,
-}
-
-/// 围栏代码块的两种行：首行是语言标签，其余是代码正文。
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CodeRole {
-    Header,
-    Body,
 }
 
 impl Projection {
@@ -1067,7 +1716,8 @@ impl Projection {
         marked: Option<&Range<usize>>,
         source: bool,
         caret: Option<usize>,
-        code: Option<CodeRole>,
+        in_code: bool,
+        code_tokens: &[HighlightToken],
         dim: bool,
         theme: &Theme,
         hits: &[Range<usize>],
@@ -1095,6 +1745,10 @@ impl Projection {
             points.push(range.start.clamp(span.start, span.end));
             points.push(range.end.clamp(span.start, span.end));
         }
+        for token in code_tokens {
+            points.push((start + token.range.start).clamp(span.start, span.end));
+            points.push((start + token.range.end).clamp(span.start, span.end));
+        }
         points.sort_unstable();
         points.dedup();
         let mut result = Self {
@@ -1115,13 +1769,9 @@ impl Projection {
             result.font_size = size;
             result.line_height = line;
         }
-        if let Some(role) = code {
-            let (size, line) = match role {
-                CodeRole::Header => (px(11.5), px(18.)),
-                CodeRole::Body => (px(13.), px(22.)),
-            };
-            result.font_size = size;
-            result.line_height = line;
+        if in_code {
+            result.font_size = px(metrics::CODE_FONT_SIZE);
+            result.line_height = px(metrics::CODE_LINE_HEIGHT);
         }
         // 任务列表项的 `- ` 与 `[x] ` 会同时带 Bullet 与 Task 两种样式，
         // 方框由画布绘制，源列表标记不应再替换成圆点。
@@ -1137,14 +1787,10 @@ impl Projection {
             let Some(text) = raw.get(range.start - start..range.end - start) else {
                 continue;
             };
-            let base_color = if dim || code == Some(CodeRole::Header) {
-                theme.text_3
-            } else {
-                theme.text
-            };
+            let base_color = if dim { theme.text_3 } else { theme.text };
             let mut run = TextRun {
                 len: text.len(),
-                font: font(if source || code.is_some() {
+                font: font(if source || in_code {
                     theme.mono()
                 } else {
                     theme.font()
@@ -1172,7 +1818,7 @@ impl Projection {
                     MarkdownStyle::Code => {
                         run.font.family = theme.mono().into();
                         // 围栏代码块的底色由画布整卡绘制，行内代码才需要 run 背景。
-                        if code.is_none() {
+                        if !in_code {
                             run.background_color = Some(theme.code_bg.into());
                         }
                     }
@@ -1206,6 +1852,22 @@ impl Projection {
                     }
                     MarkdownStyle::Bullet | MarkdownStyle::Task(_) => {}
                     MarkdownStyle::Heading(_) => {}
+                }
+            }
+            if in_code
+                && let Some(token) = code_tokens.iter().find(|token| {
+                    start + token.range.start <= range.start && range.end <= start + token.range.end
+                })
+            {
+                match token.kind {
+                    TokenKind::Keyword => run.color = theme.accent.into(),
+                    TokenKind::String => run.color = theme.syn_string.into(),
+                    TokenKind::Comment => {
+                        run.color = theme.text_3.into();
+                        run.font.style = FontStyle::Italic;
+                    }
+                    TokenKind::Number => run.color = theme.syn_number.into(),
+                    TokenKind::Type => run.color = theme.syn_type.into(),
                 }
             }
             if let Some(hit) = hits.iter().find(|hit| hit.contains(&range.start)) {

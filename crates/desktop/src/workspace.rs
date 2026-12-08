@@ -13,6 +13,7 @@ use pumice_storage::*;
 
 use crate::{
     anim,
+    code_block::CodeBlockState,
     editor::{
         Dismiss, Editor, Find, InsertPicture, New, Open, Palette, Save, SaveAs, ToggleSidebar,
         ToggleSource,
@@ -48,6 +49,7 @@ enum Command {
     Theme,
     Settings,
     Picture,
+    CodeBlock,
 }
 
 const COMMANDS: &[(Command, &str, &str)] = &[
@@ -61,6 +63,7 @@ const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Theme, "切换外观", ""),
     (Command::Settings, "图片设置…", ""),
     (Command::Picture, "插入图片…", "Ctrl+Shift+I"),
+    (Command::CodeBlock, "插入代码块", ""),
 ];
 
 #[derive(Default)]
@@ -83,6 +86,7 @@ pub struct Workspace {
     root: Option<PathBuf>,
     folders: BTreeMap<PathBuf, Option<Vec<Entry>>>,
     pub grid: GridState,
+    pub code_block: CodeBlockState,
     show_outline: bool,
     show_sidebar: bool,
     pub(crate) show_settings: bool,
@@ -203,6 +207,7 @@ impl Workspace {
             root: None,
             folders: BTreeMap::new(),
             grid: GridState::default(),
+            code_block: CodeBlockState::default(),
             show_outline: true,
             show_sidebar: true,
             show_settings: false,
@@ -368,6 +373,7 @@ impl Workspace {
         self.palette_field
             .update(cx, |field, cx| field.set_theme(theme, cx));
         self.grid.set_theme(theme, cx);
+        self.code_block.set_theme(theme, cx);
         cx.notify();
     }
 
@@ -484,6 +490,7 @@ impl Workspace {
         self.notice = None;
         self.pending.clear();
         self.grid = GridState::default();
+        self.code_block.reset();
         self.outline_state.prepare_reset();
         self.find = FindState::default();
         self.find_field.update(cx, |field, cx| field.set("", cx));
@@ -857,6 +864,8 @@ impl Workspace {
             self.close_settings(window, cx);
         } else if self.grid.is_active() {
             self.grid_escape(window, cx);
+        } else if self.code_block.is_editing() {
+            self.cancel_lang_edit(window, cx);
         } else {
             self.clear_composition(cx);
         }
@@ -880,11 +889,26 @@ impl Workspace {
         }
         self.find.query = query;
         self.find.revision = revision;
-        self.find.hits = search::find_matches(
+        let mut hits = search::find_matches(
             &self.editor.doc.snapshot().to_string(),
             &self.find.query,
             FIND_LIMIT,
         );
+        if !self.editor.source
+            && let Some(syntax) = self.editor.analysis()
+        {
+            hits.retain(|hit| {
+                !syntax.code_blocks.iter().any(|block| {
+                    block.fenced
+                        && (!block.content.is_empty() && block.open_line.contains(&hit.start)
+                            || block
+                                .close_line
+                                .as_ref()
+                                .is_some_and(|c| !block.content.is_empty() && c.contains(&hit.start)))
+                })
+            });
+        }
+        self.find.hits = hits;
         self.find.current = 0;
         self.editor.hits = self.find.hits.clone();
         self.editor.hit = (!self.find.hits.is_empty()).then_some(0);
@@ -1008,6 +1032,7 @@ impl Workspace {
             Command::Theme => self.toggle_theme(cx),
             Command::Settings => self.open_settings(window, cx),
             Command::Picture => self.import_picture(window, cx),
+            Command::CodeBlock => self.insert_code_block(window, cx),
         }
     }
 
@@ -2285,6 +2310,7 @@ fn command_icon(command: Command) -> &'static str {
         Command::Theme => icons::SUN,
         Command::Settings => icons::SETTINGS,
         Command::Picture => icons::FILE,
+        Command::CodeBlock => icons::FILE,
     }
 }
 
