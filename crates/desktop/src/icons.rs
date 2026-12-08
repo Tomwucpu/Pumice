@@ -1,6 +1,6 @@
 use gpui::{
     App, Bounds, Element, ElementId, GlobalElementId, Hsla, InspectorElementId, IntoElement,
-    LayoutId, Pixels, Radians, Rgba, SharedString, Style, TransformationMatrix, Window, px,
+    LayoutId, Pixels, Radians, SharedString, Style, TransformationMatrix, Window, px,
 };
 
 /// 图标资源的公开路径，与 `assets.rs` 中 `include_bytes!` 的键保持一致。
@@ -127,7 +127,7 @@ impl IntoElement for Icon {
 }
 
 /// 固定颜色的图标。
-pub fn icon(path: &'static str, size: f32, color: Rgba) -> Icon {
+pub fn icon(path: &'static str, size: f32, color: impl Into<Hsla>) -> Icon {
     Icon {
         path: path.into(),
         size,

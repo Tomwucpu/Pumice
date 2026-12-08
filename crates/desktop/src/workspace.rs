@@ -1,6 +1,6 @@
 use std::{
-    cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
+    cell::RefCell,
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     rc::Rc,
@@ -98,13 +98,7 @@ pub struct Workspace {
     saving: bool,
     toast: Option<String>,
     toast_timer: Option<Task<()>>,
-    pub(crate) folded: BTreeSet<usize>,
-    /// 点击选中的大纲条目；为 `None` 时回落到跟随视口顶部的联动高亮。
-    pub(crate) outline_selected: Option<usize>,
-    /// 本次文档加载后是否还需要执行一次默认全折叠（等解析产出大纲后再执行）。
-    pub(crate) fold_pending: bool,
-    /// 默认全折叠后的首帧跳过折叠高度动画，避免打开文档时子标题闪现。
-    pub(crate) fold_instant: Cell<bool>,
+    pub(crate) outline_state: outline::OutlineState,
     /// 光标闪烁定时任务，失焦时丢弃以取消。
     blink: Option<Task<()>>,
     find: FindState,
@@ -223,10 +217,7 @@ impl Workspace {
             saving: false,
             toast: None,
             toast_timer: None,
-            folded: BTreeSet::new(),
-            outline_selected: None,
-            fold_pending: true,
-            fold_instant: Cell::new(true),
+            outline_state: outline::OutlineState::new(),
             blink: None,
             find: FindState::default(),
             find_field,
@@ -493,12 +484,8 @@ impl Workspace {
         self.notice = None;
         self.pending.clear();
         self.grid = GridState::default();
-        self.folded.clear();
-        // 大纲随解析异步产出，全折叠要等结果回来再执行。
-        self.fold_pending = true;
-        self.fold_instant.set(true);
+        self.outline_state.prepare_reset();
         self.find = FindState::default();
-        self.outline_selected = None;
         self.find_field.update(cx, |field, cx| field.set("", cx));
         self.editor.load(source, recovered, caret);
         self.editor.focus.focus(window);
@@ -1312,6 +1299,7 @@ impl Workspace {
                 |this, _, cx| {
                     this.tab_from = if this.show_outline { 1 } else { 0 };
                     this.show_outline = false;
+                    this.outline_state.clear_hover();
                     cx.notify();
                 },
             ))
@@ -1327,213 +1315,6 @@ impl Workspace {
                     cx.notify();
                 },
             ))
-    }
-
-    fn outline_row(
-        &self,
-        index: usize,
-        entry: &outline::Entry,
-        active: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = self.theme;
-        let has_children = outline::has_children(&self.editor.outline, index);
-        let folded = self.folded.contains(&index);
-        let indent = f32::from(entry.level.saturating_sub(1)) * 16.;
-        let (size, color, weight) = match entry.level {
-            1 => (px(13.), theme.text, FontWeight(550.)),
-            2 => (px(12.5), theme.text_2, FontWeight::NORMAL),
-            _ => (px(12.5), theme.text_3, FontWeight::NORMAL),
-        };
-        let offset = entry.start;
-        let key: SharedString = format!("outline:{index}").into();
-        let hovered = self.is_hovered(&key);
-        // 折叠箭头常驻：默认半透明，悬停或已折叠时提亮。
-        let arrow = if hovered || folded { 1.0 } else { 0.6 };
-        let arrow_color = if hovered || folded {
-            theme.text_2
-        } else {
-            theme.text_3
-        };
-        let lit = active || hovered;
-        let text_id: SharedString =
-            format!("outline-text:{index}:{}", usize::from(lit)).into();
-        let title = div()
-            .flex_1()
-            .min_w(px(0.))
-            .px(px(4.))
-            .truncate()
-            .text_size(size)
-            .font_weight(if active { FontWeight(550.) } else { weight })
-            .child(entry.title.clone())
-            .with_animation(text_id, anim::eased(anim::HOVER), move |el, delta| {
-                let t = if lit { delta } else { 1. - delta };
-                el.text_color(theme::mix(color, theme.text, t))
-            });
-        let row = div()
-            .id(("outline", index))
-            .flex()
-            .items_center()
-            .h(px(metrics::TOC_ROW_H))
-            .pl(px(indent))
-            .pr(px(6.))
-            .rounded(px(5.))
-            .cursor_pointer()
-            .on_hover(cx.listener(hover_setter(key.clone())))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                // 点击即选中，随后跳转；选中态盖过视口联动，直到点击正文或输入。
-                this.outline_selected = Some(index);
-                this.jump(offset, window, cx);
-            }))
-            .child(if has_children {
-                div()
-                    .id(("fold", index))
-                    .w(px(16.))
-                    .h(px(16.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .rounded(px(4.))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        if !this.folded.remove(&index) {
-                            this.folded.insert(index);
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        icons::icon(icons::CHEVRON_DOWN, 9., arrow_color).with_animation(
-                            ("fold-icon", index * 2 + usize::from(folded)),
-                            anim::eased(anim::FOLD),
-                            move |el, delta| {
-                                let angle = if folded {
-                                    anim::lerp(0., -90., delta)
-                                } else {
-                                    anim::lerp(-90., 0., delta)
-                                };
-                                el.with_rotation(radians(angle.to_radians()))
-                            },
-                        ),
-                    )
-                    .opacity(arrow)
-                    .into_any_element()
-            } else {
-                div()
-                    .w(px(16.))
-                    .h(px(16.))
-                    .flex_shrink_0()
-                    .into_any_element()
-            })
-            .child(title)
-            // 悬停底色：选中时让位给下层的选中色，避免两层叠色。
-            .with_animation(
-                SharedString::from(format!(
-                    "outline-hover:{index}:{}",
-                    usize::from(hovered && !active)
-                )),
-                anim::eased(anim::HOVER),
-                move |el, delta| {
-                    let t = if hovered && !active { delta } else { 1. - delta };
-                    el.bg(theme::fade(theme.hover, t))
-                },
-            );
-        // 选中底色单独一层，用淡入淡出代替原来的瞬时切换。
-        div()
-            .id(("outline-sel", index))
-            .rounded(px(5.))
-            .h(px(metrics::TOC_ROW_H))
-            .overflow_hidden()
-            .child(row)
-            .with_animation(
-                SharedString::from(format!(
-                    "outline-active:{index}:{}",
-                    usize::from(active)
-                )),
-                anim::eased(anim::HOVER),
-                move |el, delta| {
-                    let t = if active { delta } else { 1. - delta };
-                    el.bg(theme::fade(theme.selected, t))
-                },
-            )
-            .into_any_element()
-    }
-
-    fn outline_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = self.theme;
-        let entries = &self.editor.outline;
-        if entries.is_empty() {
-            return div()
-                .px(px(10.))
-                .py(px(14.))
-                .text_size(px(12.5))
-                .text_color(theme.text_3)
-                .child("此文档没有标题")
-                .into_any_element();
-        }
-        // 点击选中的条目优先；被折叠隐藏或尚未点击时，跟随视口顶部联动。
-        let active = self
-            .outline_selected
-            .filter(|index| outline::is_visible(entries, &self.folded, *index))
-            .or_else(|| outline::active_at(entries, &self.folded, self.editor.top_offset()));
-        // 默认全折叠发生在文档加载后的首帧，此时直接落位，不播收起动画。
-        let instant = self.fold_instant.replace(false);
-        let mut list = div().flex().flex_col();
-        for index in outline::roots(entries) {
-            list = list.child(self.outline_node(entries, index, active, instant, cx));
-        }
-        list.into_any_element()
-    }
-
-    /// 递归渲染标题节点：标题行 + 高度可动画的子项容器。
-    fn outline_node(
-        &self,
-        entries: &[outline::Entry],
-        index: usize,
-        active: Option<usize>,
-        instant: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let row = self.outline_row(index, &entries[index], active == Some(index), cx);
-        let children = outline::children(entries, index);
-        if children.is_empty() {
-            return row.into_any_element();
-        }
-        let folded = self.folded.contains(&index);
-        let full = outline::subtree_height(entries, &self.folded, index, metrics::TOC_ROW_H);
-        let static_height = if folded { 0. } else { full };
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .h(px(static_height));
-        for child in children {
-            body = body.child(self.outline_node(entries, child, active, instant, cx));
-        }
-        let body = if instant {
-            body.into_any_element()
-        } else {
-            body.with_animation(
-                ("fold-body", index * 2 + usize::from(folded)),
-                anim::eased(anim::FOLD),
-                move |el, delta| {
-                    let height = if folded {
-                        anim::lerp(full, 0., delta)
-                    } else {
-                        anim::lerp(0., full, delta)
-                    };
-                    el.h(px(height))
-                },
-            )
-            .into_any_element()
-        };
-        div()
-            .flex()
-            .flex_col()
-            .child(row)
-            .child(body)
-            .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1709,10 +1490,17 @@ impl Workspace {
         panel
     }
 
-    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let show = self.show_sidebar;
         let generation = self.sidebar_gen;
+        let body = if !show {
+            div().into_any_element()
+        } else if self.show_outline {
+            outline::view(self, window, cx)
+        } else {
+            self.files_view(cx)
+        };
         let inner = div()
             .id("sidebar-inner")
             .w(px(metrics::SIDEBAR_W))
@@ -1729,11 +1517,7 @@ impl Workspace {
                     .px(px(8.))
                     .pb(px(16.))
                     .on_hover(cx.listener(hover_setter("sidebar-body".into())))
-                    .child(if self.show_outline {
-                        self.outline_view(cx)
-                    } else {
-                        self.files_view(cx)
-                    }),
+                    .child(body),
             )
             .with_animation(
                 ("sidebar-inner", generation),
@@ -2625,6 +2409,9 @@ impl Render for Workspace {
                 if !this.show_settings {
                     this.sidebar_gen += 1;
                     this.show_sidebar = !this.show_sidebar;
+                    if !this.show_sidebar {
+                        this.outline_state.clear_hover();
+                    }
                     cx.notify();
                 }
             }))
@@ -2675,7 +2462,7 @@ impl Render for Workspace {
                     .min_h_0()
                     .w_full()
                     // 侧栏常驻渲染，折叠时由宽度动画收起到 0。
-                    .child(self.sidebar(cx))
+                    .child(self.sidebar(window, cx))
                     .child(editor)
                     .into_any_element()
             })

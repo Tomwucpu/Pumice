@@ -295,15 +295,8 @@ impl Workspace {
                     this.editor.words = parsed.2;
                     this.editor.parsed_revision = revision;
                     this.editor.parsed_generation = generation;
-                    // 新文档的大纲就绪后执行一次默认全折叠，之后的编辑重解析不再覆盖用户手动展开。
-                    if this.fold_pending {
-                        this.fold_pending = false;
-                        this.folded = outline::fold_all(&this.editor.outline);
-                        this.fold_instant.set(true);
-                    } else {
-                        let len = this.editor.outline.len();
-                        this.folded.retain(|index| *index < len);
-                    }
+                    // 新文档的大纲就绪后执行一次默认全折叠，之后的编辑重解析保留用户手动展开态。
+                    this.outline_state.sync(&this.editor.outline);
                     cx.notify();
                 } else {
                     this.schedule_parse(cx);
@@ -343,7 +336,7 @@ impl Workspace {
     ) {
         self.clear_composition(cx);
         // 一旦开始编辑，大纲高亮回到跟随视口，而不是停在点击项。
-        self.outline_selected = None;
+        self.outline_state.clear_selection();
         self.editor.caret_on = true;
         let before = self.editor.selection;
         let after = Selection::caret(range.start + text.len());
@@ -595,7 +588,7 @@ impl Workspace {
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     // 点击正文说明注意力回到文档，清除大纲的点击选中态。
-                    this.outline_selected = None;
+                    this.outline_state.clear_selection();
                     this.editor.caret_on = true;
                     let check = hit_check(&this.editor.layouts.borrow(), event.position);
                     if let Some(range) = check {
