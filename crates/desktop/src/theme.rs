@@ -50,6 +50,8 @@ pub struct Theme {
     pub accent_soft: Rgba,
 
     pub code_bg: Rgba,
+    pub inline_code_bg: Rgba,
+    pub inline_code_border: Rgba,
     pub head_bg: Rgba,
     pub seg_bg: Rgba,
     pub seg_thumb: Rgba,
@@ -95,6 +97,8 @@ pub fn light() -> Theme {
         accent_soft: rgba(0x31508c17),
 
         code_bg: rgb(0xf5f7fb),
+        inline_code_bg: rgb(0xedf1f7),
+        inline_code_border: rgb(0xd6dce8),
         head_bg: rgb(0xedf0f8),
         seg_bg: rgb(0xecf0f7),
         seg_thumb: rgb(0xffffff),
@@ -138,6 +142,8 @@ pub fn dark() -> Theme {
         accent_soft: rgba(0x7fa8e021),
 
         code_bg: rgb(0x212630),
+        inline_code_bg: rgb(0x282e39),
+        inline_code_border: rgb(0x3a4250),
         head_bg: rgb(0x282e39),
         seg_bg: rgb(0x171a21),
         seg_thumb: rgb(0x2e3644),

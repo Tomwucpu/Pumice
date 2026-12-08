@@ -141,3 +141,33 @@ fn empty_and_unclosed_code_blocks_report_accurate_spans() {
     assert_eq!(&unclosed[u.content.clone()], "x = 1");
     assert!(u.close_line.is_none());
 }
+
+#[test]
+fn set_task_checked_preserves_task_state_across_patch() {
+    let text = "- [ ] 第一项\n- [x] 第二项\n";
+    let mut parsed = Markdown::parse(text);
+    assert_eq!(parsed.tasks.len(), 2);
+    let first = parsed.tasks[0].range.clone();
+    let second = parsed.tasks[1].range.clone();
+
+    // 模拟点击第一个任务框：`[ ]` 替换为 `[x]`，patch 会删除原任务区间，随后同步恢复。
+    parsed.patch(first.clone(), 3, true, None);
+    parsed.set_task_checked(&first, true);
+
+    assert_eq!(parsed.tasks.len(), 2);
+    assert_eq!(parsed.tasks[0].range, first);
+    assert!(parsed.tasks[0].checked);
+    assert_eq!(parsed.tasks[1].range, second);
+    assert!(parsed.tasks[1].checked);
+    assert!(parsed.styles_in(first.clone()).any(|s| {
+        s.range == first && matches!(s.style, pumice_core::Style::Task(true))
+    }));
+
+    // 再次翻转为未完成。
+    parsed.patch(first.clone(), 3, true, None);
+    parsed.set_task_checked(&first, false);
+    assert!(!parsed.tasks[0].checked);
+    assert!(parsed.styles_in(first.clone()).any(|s| {
+        s.range == first && matches!(s.style, pumice_core::Style::Task(false))
+    }));
+}

@@ -483,6 +483,40 @@ impl Markdown {
         self.marker_ends = prefix_ends(self.markers.iter().map(|mark| mark.token.end));
         self.style_ends = prefix_ends(self.styles.iter().map(|item| item.range.end));
     }
+
+    /// 同步翻转或恢复指定任务标记范围的勾选状态，避免点击任务框后等待异步重解析时闪回源码。
+    pub fn set_task_checked(&mut self, range: &Span, checked: bool) {
+        if let Some(task) = self.tasks.iter_mut().find(|t| t.range == *range) {
+            task.checked = checked;
+        } else {
+            let pos = self.tasks.partition_point(|t| t.range.start < range.start);
+            self.tasks.insert(
+                pos,
+                Task {
+                    range: range.clone(),
+                    checked,
+                },
+            );
+        }
+
+        if let Some(item) = self
+            .styles
+            .iter_mut()
+            .find(|s| s.range == *range && matches!(s.style, Style::Task(_)))
+        {
+            item.style = Style::Task(checked);
+        } else {
+            let pos = self.styles.partition_point(|s| s.range.start < range.start);
+            self.styles.insert(
+                pos,
+                Styled {
+                    range: range.clone(),
+                    style: Style::Task(checked),
+                },
+            );
+            self.style_ends = prefix_ends(self.styles.iter().map(|item| item.range.end));
+        }
+    }
 }
 
 fn shift_bound(offset: usize, edit: &Span, delta: isize) -> usize {

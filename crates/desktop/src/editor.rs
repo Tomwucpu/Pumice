@@ -16,7 +16,7 @@ use crate::{
     anim, icons, outline,
     rows::Rows,
     search,
-    theme::{Theme, metrics},
+    theme::{Theme, fade, metrics, mix},
     workspace::{Workspace, hover_handler},
 };
 
@@ -138,6 +138,8 @@ pub struct Editor {
     dragging: bool,
     /// 光标当前是否处于可见相位，由聚焦时的定时任务翻转。
     pub caret_on: bool,
+    task_toggle_seq: u64,
+    task_anim: Option<(usize, bool, u64)>,
 }
 
 impl Editor {
@@ -163,6 +165,8 @@ impl Editor {
             layouts: Rc::default(),
             dragging: false,
             caret_on: true,
+            task_toggle_seq: 0,
+            task_anim: None,
         }
     }
 
@@ -209,6 +213,7 @@ impl Editor {
         self.words = 0;
         self.parsed_revision = u64::MAX;
         self.composition = None;
+        self.task_anim = None;
         self.rows = Rows::new(&self.doc);
         self.list.reset(self.rows.count(&self.doc));
         self.reveal(caret);
@@ -311,6 +316,7 @@ impl Workspace {
     }
 
     pub fn replace(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        self.editor.task_anim = None;
         self.replace_with_selection(
             range.clone(),
             text,
@@ -326,6 +332,7 @@ impl Workspace {
         selection: Selection,
         cx: &mut Context<Self>,
     ) {
+        self.editor.task_anim = None;
         self.replace_with(range, text, None, Some(selection), true, cx);
     }
 
@@ -437,10 +444,24 @@ impl Workspace {
         self.editor.focus.focus(window);
     }
 
-    /// 行内方框勾选：与表格和任务徽标共用同一条可撤销的文本替换路径。
+    /// 行内方框勾选：同步更新文档与解析树，保持当前选区并触发单次复选框过渡动画。
     fn toggle_task(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
-        let checked = self.editor.doc.slice(range.clone()).contains('x');
-        self.replace(range, if checked { "[ ]" } else { "[x]" }, cx);
+        let checked = self.editor.doc.slice(range.clone()).contains(['x', 'X']);
+        let next_checked = !checked;
+        let selection = self.editor.selection;
+        self.editor.task_toggle_seq = self.editor.task_toggle_seq.wrapping_add(1);
+        self.editor.task_anim = Some((range.start, next_checked, self.editor.task_toggle_seq));
+        self.replace_with(
+            range.clone(),
+            if next_checked { "[x]" } else { "[ ]" },
+            None,
+            Some(selection),
+            false,
+            cx,
+        );
+        if self.editor.parsed_generation == self.editor.generation {
+            self.editor.parsed.set_task_checked(&range, next_checked);
+        }
     }
 
     pub fn jump(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -761,7 +782,34 @@ impl Workspace {
             "right" if !select && !range.is_empty() => range.end,
             "left" => self.editor.doc.grapheme(head, false),
             "right" => self.editor.doc.grapheme(head, true),
-            "home" => start,
+            "home" => {
+                if !self.editor.source
+                    && let Some(syntax) = self.editor.analysis()
+                    && let Some(task) = syntax
+                        .tasks
+                        .get(syntax.tasks.partition_point(|t| t.range.end <= start))
+                        .filter(|t| t.range.start < self.editor.doc.line_end(line))
+                {
+                    let end = self.editor.doc.line_end(line);
+                    let content_start = if self
+                        .editor
+                        .doc
+                        .slice(task.range.end..end)
+                        .starts_with([' ', '\t'])
+                    {
+                        task.range.end + 1
+                    } else {
+                        task.range.end
+                    };
+                    if head > content_start {
+                        content_start
+                    } else {
+                        start
+                    }
+                } else {
+                    start
+                }
+            }
             "end" => {
                 if !self.editor.source
                     && let Some(block) = self
@@ -943,6 +991,7 @@ impl Workspace {
         };
         if let Some(selection) = result {
             self.clear_grid_selection();
+            self.editor.task_anim = None;
             self.editor.focus.focus(window);
             self.editor.selection = selection;
             let scroll = self.editor.list.logical_scroll_top();
@@ -1081,13 +1130,6 @@ impl Workspace {
                     // 点击正文说明注意力回到文档，清除大纲的点击选中态。
                     this.outline_state.clear_selection();
                     this.editor.caret_on = true;
-                    let check = hit_check(&this.editor.layouts.borrow(), event.position);
-                    if let Some(range) = check {
-                        this.grid_leave(window, cx);
-                        this.toggle_task(range, cx);
-                        this.editor.focus.focus(window);
-                        return;
-                    }
                     let offset = hit(&this.editor.layouts.borrow(), event.position, true);
                     this.grid_leave(window, cx);
                     this.commit_lang_edit(None, window, cx);
@@ -1251,17 +1293,56 @@ impl Workspace {
                 syntax.item_depth(line_start),
             )
         });
-        let task = syntax.and_then(|syntax| {
-            let index = syntax.tasks.partition_point(|task| task.range.end <= start);
+        let line_end = doc.line_end(line);
+        let line_task = syntax.and_then(|syntax| {
+            let index = syntax.tasks.partition_point(|task| task.range.end <= line_start);
             syntax
                 .tasks
                 .get(index)
-                .filter(|task| task.range.start < span.end)
+                .filter(|task| task.range.start < line_end)
         });
-        // 光标不在标记内时用真实方框替换 `[x]`，此时给方框留出 25px 槽位。
-        let checkbox = task.is_some_and(|task| !caret.is_some_and(|c| task.range.contains(&c)));
-        let checked = task.map(|task| task.checked);
-        let task_range = task.map(|task| task.range.clone());
+        let task = line_task.filter(|task| task.range.start >= start && task.range.start < span.end);
+        let task_info = task.map(|task| {
+            let bullet_start = syntax
+                .into_iter()
+                .flat_map(|s| s.styles_in(start..task.range.start))
+                .find_map(|s| matches!(s.style, MarkdownStyle::Bullet).then_some(s.range.start));
+            let prefix_start = bullet_start.unwrap_or(task.range.start);
+            let rel_end = task.range.end.saturating_sub(start).min(raw.len());
+            let trailing_space = raw[rel_end..]
+                .chars()
+                .next()
+                .is_some_and(|ch| ch == ' ' || ch == '\t');
+            let content_start = task.range.end + usize::from(trailing_space);
+            (
+                bullet_start,
+                prefix_start,
+                content_start,
+                task.range.clone(),
+                task.checked,
+            )
+        });
+        // 光标不在任务前缀标记内时隐藏 `- [x] ` 并由左侧交互复选框替代，留出 25px 槽位。
+        let checkbox = task_info
+            .as_ref()
+            .is_some_and(|(bullet_start, _, _, task_range, _)| {
+                !caret.is_some_and(|c| {
+                    (bullet_start.is_some_and(|b| b < c) || task_range.start <= c)
+                        && c <= task_range.end
+                })
+            });
+        let task_hide = if checkbox {
+            task_info
+                .as_ref()
+                .map(|(_, prefix_start, content_start, _, _)| *prefix_start..*content_start)
+        } else {
+            None
+        };
+        let task_strike_from = line_task.filter(|t| t.checked).map(|_| {
+            task_info
+                .as_ref()
+                .map_or(start, |(_, _, content_start, _, _)| *content_start)
+        });
 
         let indent = px(quote_depth as f32 * 18.
             + item_depth as f32 * 24.
@@ -1317,7 +1398,8 @@ impl Workspace {
             caret,
             code_info.is_some(),
             &code_tokens,
-            checked == Some(true),
+            task_hide.as_ref(),
+            task_strike_from,
             &theme,
             &row_hits,
             current.as_ref(),
@@ -1351,31 +1433,18 @@ impl Workspace {
         let first_of_code = code_info.as_ref().is_some_and(|item| item.first_of_code);
         let last_of_code = code_info.as_ref().is_some_and(|item| item.last_of_code);
         let pad_outer = px(metrics::CODE_PAD_OUTER);
-        let check_scale = Rc::new(Cell::new(1.0));
-        let scale_at_paint = check_scale.clone();
-        let editor_line = canvas(
-            move |bounds, _, _| {
-                let check = task_range.clone().map(|range| {
-                    let box_size = px(15.);
-                    let rect = Bounds::new(
-                        point(
-                            bounds.left() - px(25.),
-                            bounds.top() + (line_height - box_size) * 0.5,
-                        ),
-                        size(box_size, box_size),
-                    );
-                    (range, rect)
-                });
-                Geometry {
-                    bounds,
-                    lines,
-                    projection,
-                    line_height,
-                    selection: theme.sel,
-                    check,
-                }
+        let caret_pos = Rc::new(Cell::new(None));
+        let caret_pos_writer = caret_pos.clone();
+        let bg_canvas = canvas(
+            move |bounds, _, _| Geometry {
+                bounds,
+                lines,
+                projection,
+                line_height,
+                selection: theme.sel,
             },
-            move |bounds, geometry, window, cx| {
+            move |bounds, geometry, window, _| {
+                geometry.paint_code_pills(&theme, window);
                 if focus.is_focused(window) {
                     geometry.paint_selection(selection, window);
                 }
@@ -1409,50 +1478,12 @@ impl Workspace {
                         theme.border,
                     ));
                 }
-                if let Some((_, rect)) = &geometry.check {
-                    let scale = scale_at_paint.get();
-                    let center = rect.center();
-                    let box_size = px(15.) * scale;
-                    let square = Bounds::new(
-                        point(center.x - box_size * 0.5, center.y - box_size * 0.5),
-                        size(box_size, box_size),
-                    );
-                    if checked == Some(true) {
-                        window.paint_quad(
-                            fill(square, theme.accent).corner_radii(Corners::all(px(4.))),
-                        );
-                        let icon = px(9.) * scale;
-                        _ = window.paint_svg(
-                            Bounds::new(
-                                point(center.x - icon * 0.5, center.y - icon * 0.5),
-                                size(icon, icon),
-                            ),
-                            icons::CHECK.into(),
-                            TransformationMatrix::default(),
-                            white(),
-                            cx,
-                        );
-                    } else {
-                        window.paint_quad(quad(
-                            square,
-                            Corners::all(px(4.)),
-                            transparent_black(),
-                            px(1.4),
-                            theme.border_strong,
-                            BorderStyle::default(),
-                        ));
-                    }
-                }
                 if active
                     && caret_on
                     && selection.range().is_empty()
                     && focus.is_focused(window)
-                    && let Some(caret) = geometry.position(selection.head)
                 {
-                    window.paint_quad(fill(
-                        Bounds::new(caret, size(px(1.5), line_height)),
-                        theme.accent,
-                    ));
+                    caret_pos_writer.set(geometry.position(selection.head));
                 }
                 layouts.borrow_mut().insert(row, geometry);
             },
@@ -1462,7 +1493,20 @@ impl Workspace {
         .left_0()
         .w(text_width)
         .h(height);
-        // 由 GPUI 的文本元素绘制字形，画布只绘制光标、选区与块级装饰。
+        let caret_canvas = canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                if let Some(caret) = caret_pos.get() {
+                    window.paint_quad(fill(
+                        Bounds::new(caret, size(px(1.5), line_height)),
+                        theme.accent,
+                    ));
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
+        // 三层绘制顺序：底层胶囊背景与选区 → 中层文本字形 → 顶层光标，避免行内代码遮挡选区或光标。
         let inner = div()
             .id(("row", span.start))
             .relative()
@@ -1470,8 +1514,9 @@ impl Workspace {
             .h(height)
             .text_size(font_size)
             .line_height(line_height)
-            .child(editor_line)
-            .child(text);
+            .child(bg_canvas)
+            .child(text)
+            .child(caret_canvas);
         let stack = if let Some(info) = code_info {
             let hover_key: SharedString = format!("code:{}", info.block_start).into();
             let hovered = self.is_hovered(&hover_key);
@@ -1593,10 +1638,121 @@ impl Workspace {
             }
             card_row.into_any_element()
         } else {
+            let task_box = if checkbox && let Some((_, _, _, task_range, checked)) = task_info {
+                let hover_key: SharedString = format!("task:{}", task_range.start).into();
+                let hovered = self.is_hovered(&hover_key);
+                let anim_seq = self
+                    .editor
+                    .task_anim
+                    .and_then(|(start, _, seq)| (start == task_range.start).then_some(seq));
+                let anim_t = Rc::new(Cell::new(if anim_seq.is_some() { 0.0_f32 } else { 1.0_f32 }));
+                let anim_t_paint = anim_t.clone();
+                let box_canvas = canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, cx| {
+                        let t = anim_t_paint.get();
+                        let (fill_t, check_opacity, check_scale, box_scale) = if checked {
+                            (t, t, 0.6 + 0.4 * t, 0.92 + 0.08 * t)
+                        } else if anim_seq.is_some() {
+                            (1.0 - t, 1.0 - t, 1.0 - 0.35 * t, 0.96 + 0.04 * t)
+                        } else {
+                            (0.0, 0.0, 0.6, 1.0)
+                        };
+                        let center = bounds.center();
+                        let box_size = px(15.) * box_scale;
+                        let square = Bounds::new(
+                            point(center.x - box_size * 0.5, center.y - box_size * 0.5),
+                            size(box_size, box_size),
+                        );
+                        let rest_border = if hovered {
+                            theme.accent
+                        } else {
+                            theme.border_strong
+                        };
+                        if fill_t < 0.999 {
+                            let border_color = mix(rest_border, theme.accent, fill_t);
+                            window.paint_quad(quad(
+                                square,
+                                Corners::all(px(4.)),
+                                transparent_black(),
+                                px(1.4),
+                                border_color,
+                                BorderStyle::default(),
+                            ));
+                        }
+                        if fill_t > 0.001 {
+                            window.paint_quad(
+                                fill(square, fade(theme.accent, fill_t))
+                                    .corner_radii(Corners::all(px(4.))),
+                            );
+                        }
+                        if check_opacity > 0.01 {
+                            let icon = px(9.) * check_scale;
+                            _ = window.paint_svg(
+                                Bounds::new(
+                                    point(center.x - icon * 0.5, center.y - icon * 0.5),
+                                    size(icon, icon),
+                                ),
+                                icons::CHECK.into(),
+                                TransformationMatrix::default(),
+                                fade(rgb(0xffffff), check_opacity),
+                                cx,
+                            );
+                        }
+                    },
+                )
+                .size_full();
+                let owner = entity.clone();
+                let click_range = task_range.clone();
+                let box_el = div()
+                    .id(("task-box", task_range.start))
+                    .absolute()
+                    .left(px(-28.5))
+                    .top(pad_top + (line_height - px(22.)) * 0.5)
+                    .w(px(22.))
+                    .h(px(22.))
+                    .cursor_pointer()
+                    .on_hover(hover_handler(
+                        entity.clone(),
+                        self.hover_state(),
+                        hover_key,
+                    ))
+                    .active(|el| el.opacity(0.82))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
+                        owner.update(cx, |this, cx| {
+                            this.editor.caret_on = true;
+                            this.grid_leave(window, cx);
+                            this.toggle_task(click_range.clone(), cx);
+                            this.editor.focus.focus(window);
+                        });
+                    })
+                    .child(box_canvas);
+                let box_el = if let Some(seq) = anim_seq {
+                    let anim_writer = anim_t.clone();
+                    box_el
+                        .with_animation(
+                            ("task-check", seq),
+                            anim::eased(anim::CHECK),
+                            move |element, delta| {
+                                anim_writer.set(delta);
+                                element
+                            },
+                        )
+                        .into_any_element()
+                } else {
+                    box_el.into_any_element()
+                };
+                Some(box_el)
+            } else {
+                None
+            };
             div()
+                .relative()
                 .w(text_width)
                 .pt(pad_top)
                 .pb(pad_bottom)
+                .when_some(task_box, |el, bx| el.child(bx))
                 .child(inner)
                 .into_any_element()
         };
@@ -1614,20 +1770,6 @@ impl Workspace {
             .child(line_row);
         if let Some(syntax) = syntax {
             content = self.decorations(content, span, reveal.as_ref(), width, &theme, syntax);
-        }
-        if checkbox && let Some(task) = task {
-            let owner = check_scale.clone();
-            let checked = task.checked;
-            return content
-                .with_animation(
-                    ("task-check", task.range.start * 2 + usize::from(checked)),
-                    anim::eased(anim::CHECK),
-                    move |element, delta| {
-                        owner.set(if checked { 0.55 + 0.45 * delta } else { 1.0 });
-                        element
-                    },
-                )
-                .into_any_element();
         }
         content.into_any_element()
     }
@@ -1700,6 +1842,7 @@ struct Projection {
     source_start: usize,
     source_end: usize,
     ranges: Vec<(Range<usize>, Range<usize>)>,
+    code_spans: Vec<Range<usize>>,
     display: SharedString,
     runs: Vec<TextRun>,
     font_size: Pixels,
@@ -1718,7 +1861,8 @@ impl Projection {
         caret: Option<usize>,
         in_code: bool,
         code_tokens: &[HighlightToken],
-        dim: bool,
+        task_hide: Option<&Range<usize>>,
+        task_strike_from: Option<usize>,
         theme: &Theme,
         hits: &[Range<usize>],
         current: Option<&Range<usize>>,
@@ -1741,9 +1885,13 @@ impl Projection {
             .chain(hidden.iter().map(|mark| &mark.token))
             .chain(hits.iter())
             .chain(marked)
+            .chain(task_hide)
         {
             points.push(range.start.clamp(span.start, span.end));
             points.push(range.end.clamp(span.start, span.end));
+        }
+        if let Some(strike_from) = task_strike_from {
+            points.push(strike_from.clamp(span.start, span.end));
         }
         for token in code_tokens {
             points.push((start + token.range.start).clamp(span.start, span.end));
@@ -1755,6 +1903,7 @@ impl Projection {
             source_start: start,
             source_end: span.end,
             ranges: Vec::new(),
+            code_spans: Vec::new(),
             display: "".into(),
             runs: Vec::new(),
             font_size: px(metrics::BODY_SIZE),
@@ -1774,11 +1923,12 @@ impl Projection {
             result.line_height = px(metrics::CODE_LINE_HEIGHT);
         }
         // 任务列表项的 `- ` 与 `[x] ` 会同时带 Bullet 与 Task 两种样式，
-        // 方框由画布绘制，源列表标记不应再替换成圆点。
+        // 方框由左侧组件绘制，源列表标记不应再替换成圆点。
         let task_line = styles
             .iter()
             .any(|style| matches!(style.style, MarkdownStyle::Task(_)));
         let mut display = String::new();
+        let mut last_code_source: Option<Range<usize>> = None;
         for pair in points.windows(2) {
             let range = pair[0]..pair[1];
             if hidden.iter().any(|mark| mark.token.contains(&range.start)) {
@@ -1787,7 +1937,12 @@ impl Projection {
             let Some(text) = raw.get(range.start - start..range.end - start) else {
                 continue;
             };
-            let base_color = if dim { theme.text_3 } else { theme.text };
+            let task_done_content = task_strike_from.is_some_and(|from| range.start >= from);
+            let base_color = if task_done_content {
+                theme.text_3
+            } else {
+                theme.text
+            };
             let mut run = TextRun {
                 len: text.len(),
                 font: font(if source || in_code {
@@ -1808,6 +1963,7 @@ impl Projection {
                     _ => 620.,
                 });
             }
+            let mut inline_code_source: Option<Range<usize>> = None;
             for style in styles
                 .iter()
                 .filter(|style| style.range.contains(&range.start))
@@ -1817,13 +1973,15 @@ impl Projection {
                     MarkdownStyle::Emphasis => run.font.style = FontStyle::Italic,
                     MarkdownStyle::Code => {
                         run.font.family = theme.mono().into();
-                        // 围栏代码块的底色由画布整卡绘制，行内代码才需要 run 背景。
-                        if !in_code {
-                            run.background_color = Some(theme.code_bg.into());
+                        // 行内代码胶囊改由底层画布绘制，不设置 run.background_color 以免遮挡选区与光标。
+                        if !in_code && !source {
+                            inline_code_source = Some(style.range.clone());
                         }
                     }
                     MarkdownStyle::Link => {
-                        run.color = theme.accent.into();
+                        if !task_done_content {
+                            run.color = theme.accent.into();
+                        }
                         run.underline = Some(UnderlineStyle {
                             color: None,
                             thickness: px(1.),
@@ -1837,22 +1995,29 @@ impl Projection {
                             thickness: px(1.),
                         })
                     }
-                    MarkdownStyle::Quote | MarkdownStyle::Rule => run.color = theme.text_2.into(),
+                    MarkdownStyle::Quote | MarkdownStyle::Rule if !task_done_content => {
+                        run.color = theme.text_2.into();
+                    }
                     MarkdownStyle::Bullet
                         if !task_line && caret != Some(range.start) && style.range == range =>
                     {
                         display_text = "•";
                     }
-                    // 勾选框改由画布绘制，隐藏原始 `[x]` 标记；光标进入时仍显示原文。
-                    MarkdownStyle::Task(_)
-                        if !caret.is_some_and(|offset| style.range.contains(&offset))
-                            && style.range == range =>
-                    {
-                        display_text = "";
-                    }
-                    MarkdownStyle::Bullet | MarkdownStyle::Task(_) => {}
+                    MarkdownStyle::Quote
+                    | MarkdownStyle::Rule
+                    | MarkdownStyle::Bullet
+                    | MarkdownStyle::Task(_) => {}
                     MarkdownStyle::Heading(_) => {}
                 }
+            }
+            if task_hide.is_some_and(|hide| hide.contains(&range.start)) {
+                display_text = "";
+            }
+            if task_done_content && !display_text.is_empty() {
+                run.strikethrough = Some(StrikethroughStyle {
+                    color: Some(theme.text_3.into()),
+                    thickness: px(1.),
+                });
             }
             if in_code
                 && let Some(token) = code_tokens.iter().find(|token| {
@@ -1886,9 +2051,23 @@ impl Projection {
                 });
             }
             run.len = display_text.len();
-            result
-                .ranges
-                .push((range, display.len()..display.len() + run.len));
+            let d_start = display.len();
+            let d_end = d_start + run.len;
+            if run.len > 0
+                && let Some(src) = inline_code_source
+            {
+                if last_code_source.as_ref() == Some(&src)
+                    && let Some(last) = result.code_spans.last_mut()
+                {
+                    last.end = d_end;
+                } else {
+                    result.code_spans.push(d_start..d_end);
+                }
+                last_code_source = Some(src);
+            } else {
+                last_code_source = None;
+            }
+            result.ranges.push((range, d_start..d_end));
             display.push_str(display_text);
             result.runs.push(run);
         }
@@ -1940,18 +2119,82 @@ struct Geometry {
     projection: Projection,
     line_height: Pixels,
     selection: Rgba,
-    /// 行内任务方框：标记范围 + 命中矩形。
-    check: Option<(Range<usize>, Bounds<Pixels>)>,
 }
 
 impl Geometry {
-    fn check_at(&self, position: Point<Pixels>) -> Option<Range<usize>> {
-        let (range, rect) = self.check.as_ref()?;
-        (position.x >= rect.left()
-            && position.x < rect.right()
-            && position.y >= rect.top()
-            && position.y < rect.bottom())
-        .then(|| range.clone())
+    fn paint_code_pills(&self, theme: &Theme, window: &mut Window) {
+        if self.projection.code_spans.is_empty() || self.lines.is_empty() {
+            return;
+        }
+        let v_pad = (self.line_height * 0.12).clamp(px(2.5), px(4.));
+        let h_pad = px(2.5);
+        let radius = Corners::all(px(5.));
+        let mut line_display_start = 0;
+        let mut y = self.bounds.top();
+
+        for line in &self.lines {
+            let unwrapped = &line.unwrapped_layout;
+            let line_len = line.len();
+            let line_display_end = line_display_start + line_len;
+            let wraps = line.wrap_boundaries();
+            let subline_count = wraps.len() + 1;
+
+            for sub_ix in 0..subline_count {
+                let (sub_start_ix, sub_start_x) = if sub_ix == 0 {
+                    (0, px(0.))
+                } else {
+                    let b = wraps[sub_ix - 1];
+                    let g = &unwrapped.runs[b.run_ix].glyphs[b.glyph_ix];
+                    (g.index, g.position.x)
+                };
+                let (sub_end_ix, sub_end_x) = if sub_ix < wraps.len() {
+                    let b = wraps[sub_ix];
+                    let g = &unwrapped.runs[b.run_ix].glyphs[b.glyph_ix];
+                    (g.index, g.position.x)
+                } else {
+                    (unwrapped.len, unwrapped.width)
+                };
+                let sub_y = y + self.line_height * sub_ix as f32;
+
+                for span in &self.projection.code_spans {
+                    if span.end <= line_display_start || span.start >= line_display_end {
+                        continue;
+                    }
+                    let local_start = span.start.saturating_sub(line_display_start);
+                    let local_end = (span.end - line_display_start).min(line_len);
+                    let seg_start = local_start.max(sub_start_ix);
+                    let seg_end = local_end.min(sub_end_ix);
+                    if seg_start >= seg_end {
+                        continue;
+                    }
+                    let x0 = self.bounds.left() + (unwrapped.x_for_index(seg_start) - sub_start_x);
+                    let x1 = self.bounds.left()
+                        + if seg_end == sub_end_ix {
+                            sub_end_x - sub_start_x
+                        } else {
+                            unwrapped.x_for_index(seg_end) - sub_start_x
+                        };
+                    let pill = Bounds::new(
+                        point(x0 - h_pad, sub_y + v_pad),
+                        size(
+                            (x1 - x0 + h_pad * 2.).max(px(6.)),
+                            (self.line_height - v_pad * 2.).max(px(4.)),
+                        ),
+                    );
+                    window.paint_quad(quad(
+                        pill,
+                        radius,
+                        theme.inline_code_bg,
+                        Edges::all(px(1.)),
+                        theme.inline_code_border,
+                        BorderStyle::default(),
+                    ));
+                }
+            }
+
+            y += line.size(self.line_height).height;
+            line_display_start = line_display_end;
+        }
     }
 
     /// 定位显示偏移所在的折行：行下标、行内偏移与该行顶端的绝对 y。
@@ -2038,10 +2281,6 @@ impl Geometry {
             y += self.line_height;
         }
     }
-}
-
-fn hit_check(layouts: &BTreeMap<usize, Geometry>, point: Point<Pixels>) -> Option<Range<usize>> {
-    layouts.values().find_map(|row| row.check_at(point))
 }
 
 fn hit(layouts: &BTreeMap<usize, Geometry>, point: Point<Pixels>, nearest: bool) -> Option<usize> {
