@@ -124,6 +124,7 @@ pub struct Editor {
     pub hits: Vec<Range<usize>>,
     pub hit: Option<usize>,
     parsed_revision: u64,
+    parsed_generation: u64,
     generation: u64,
     parsing: bool,
     queued: Option<Task<()>>,
@@ -149,6 +150,7 @@ impl Editor {
             hits: Vec::new(),
             hit: None,
             parsed_revision: 0,
+            parsed_generation: u64::MAX,
             generation: 0,
             parsing: false,
             queued: None,
@@ -189,7 +191,13 @@ impl Editor {
         }
         self.selection = Selection::caret(caret);
         self.generation += 1;
-        self.parsed = Markdown::default();
+        if text.len() <= 64 * 1024 {
+            self.parsed = Markdown::parse(text);
+            self.parsed_generation = self.generation;
+        } else {
+            self.parsed = Markdown::default();
+            self.parsed_generation = u64::MAX;
+        }
         self.outline.clear();
         self.hits.clear();
         self.hit = None;
@@ -202,7 +210,7 @@ impl Editor {
     }
 
     pub fn analysis(&self) -> Option<&Markdown> {
-        (self.parsed_revision == self.doc.revision()).then_some(&self.parsed)
+        (self.parsed_generation == self.generation).then_some(&self.parsed)
     }
 
     pub fn has_composition(&self) -> bool {
@@ -241,7 +249,7 @@ impl Editor {
 
 impl Workspace {
     pub fn schedule_parse(&mut self, cx: &mut Context<Self>) {
-        if self.editor.parsing || self.editor.analysis().is_some() {
+        if self.editor.parsing || self.editor.parsed_revision == self.editor.doc.revision() {
             return;
         }
         self.editor.queued = Some(cx.spawn(async move |entity, cx| {
@@ -286,6 +294,7 @@ impl Workspace {
                     this.editor.outline = parsed.1;
                     this.editor.words = parsed.2;
                     this.editor.parsed_revision = revision;
+                    this.editor.parsed_generation = generation;
                     // 新文档的大纲就绪后执行一次默认全折叠，之后的编辑重解析不再覆盖用户手动展开。
                     if this.fold_pending {
                         this.fold_pending = false;
@@ -304,6 +313,34 @@ impl Workspace {
     }
 
     pub fn replace(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        self.replace_with(range, text, None, true, cx);
+    }
+
+    pub(crate) fn replace_table(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let mut scroll = self.editor.list.logical_scroll_top();
+        let next_range = range.start..range.start + text.len();
+        self.replace_with(range, text, Some(next_range), false, cx);
+        let max_row = self.editor.rows.count(&self.editor.doc).saturating_sub(1);
+        if scroll.item_ix > max_row {
+            scroll.item_ix = max_row;
+            scroll.offset_in_item = px(0.);
+        }
+        self.editor.list.scroll_to(scroll);
+    }
+
+    fn replace_with(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        updated_table: Option<Range<usize>>,
+        reveal_after: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.clear_composition(cx);
         // 一旦开始编辑，大纲高亮回到跟随视口，而不是停在点击项。
         self.outline_selected = None;
@@ -312,10 +349,16 @@ impl Workspace {
         let after = Selection::caret(range.start + text.len());
         let first = self.editor.doc.line_at(range.start);
         let last = self.editor.doc.line_at(range.end);
+        let same_line = first == last && !text.contains(['\r', '\n']);
         let old_count = self.editor.doc.line_count();
         let first_row = self.editor.rows.first(first);
         let last_row = self.editor.rows.first(last + 1);
-        self.editor.doc.edit(range, text, before, after);
+        self.editor.doc.edit(range.clone(), text, before, after);
+        if self.editor.parsed_generation == self.editor.generation {
+            self.editor
+                .parsed
+                .patch(range, text.len(), same_line, updated_table);
+        }
         self.editor.selection = after;
         let new_count = self.editor.doc.line_count();
         let added = new_count + last + 1 - first - old_count;
@@ -326,7 +369,9 @@ impl Workspace {
             first_row..last_row,
             self.editor.rows.first(first + added) - first_row,
         );
-        self.editor.reveal(after.head);
+        if reveal_after {
+            self.editor.reveal(after.head);
+        }
         self.schedule_parse(cx);
         self.schedule_draft(cx);
         self.refresh_find(cx);
@@ -428,6 +473,12 @@ impl Workspace {
                 .reset(self.editor.rows.count(&self.editor.doc));
             self.editor.list.scroll_to(scroll);
             self.editor.reveal(selection.head);
+            if self.editor.doc.len() <= 64 * 1024 {
+                let text = self.editor.doc.snapshot().to_string();
+                self.editor.parsed = Markdown::parse(&text);
+                self.editor.parsed_revision = self.editor.doc.revision();
+                self.editor.parsed_generation = self.editor.generation;
+            }
             self.schedule_parse(cx);
             self.schedule_draft(cx);
             cx.notify();

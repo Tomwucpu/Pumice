@@ -390,6 +390,105 @@ impl Markdown {
             .iter()
             .take_while(move |item| item.range.start < range.end)
     }
+
+    /// 在后台重新解析完成前，同步平移和局部修补字节区间，避免编辑时全屏闪烁回源码。
+    pub fn patch(
+        &mut self,
+        edit: Span,
+        inserted_len: usize,
+        same_line: bool,
+        updated_table: Option<Span>,
+    ) {
+        let delta = inserted_len as isize - (edit.end - edit.start) as isize;
+
+        self.markers.retain_mut(|mark| {
+            if mark.token.end <= edit.start {
+                patch_span(&mut mark.owner, &edit, delta, same_line)
+            } else if mark.token.start >= edit.end {
+                shift_span(&mut mark.token, delta);
+                mark.owner.start = shift_bound(mark.owner.start, &edit, delta);
+                mark.owner.end = (mark.owner.end as isize + delta).max(mark.owner.start as isize) as usize;
+                true
+            } else {
+                false
+            }
+        });
+
+        self.styles.retain_mut(|item| {
+            let stretch = same_line
+                && !matches!(item.style, Style::Bullet | Style::Task(_) | Style::Rule);
+            patch_span(&mut item.range, &edit, delta, stretch)
+        });
+
+        self.headings
+            .retain_mut(|h| patch_span(&mut h.range, &edit, delta, same_line));
+        self.pictures
+            .retain_mut(|p| patch_span(&mut p.range, &edit, delta, false));
+        self.tasks
+            .retain_mut(|t| patch_span(&mut t.range, &edit, delta, false));
+        self.code_blocks
+            .retain_mut(|b| patch_span(&mut b.range, &edit, delta, true));
+        self.quotes
+            .retain_mut(|q| patch_span(q, &edit, delta, true));
+        self.items
+            .retain_mut(|item| patch_span(item, &edit, delta, true));
+
+        let mut inserted_table = updated_table.clone();
+        self.tables.retain_mut(|table| {
+            if table.end <= edit.start {
+                true
+            } else if table.start >= edit.end {
+                shift_span(table, delta);
+                true
+            } else if let Some(next) = inserted_table.take() {
+                *table = next;
+                true
+            } else {
+                false
+            }
+        });
+        if let Some(next) = inserted_table {
+            let pos = self.tables.partition_point(|t| t.start < next.start);
+            self.tables.insert(pos, next);
+        }
+
+        self.marker_ends = prefix_ends(self.markers.iter().map(|mark| mark.token.end));
+        self.style_ends = prefix_ends(self.styles.iter().map(|item| item.range.end));
+    }
+}
+
+fn shift_bound(offset: usize, edit: &Span, delta: isize) -> usize {
+    if offset <= edit.start {
+        offset
+    } else if offset >= edit.end {
+        (offset as isize + delta) as usize
+    } else {
+        edit.start
+    }
+}
+
+fn shift_span(span: &mut Span, delta: isize) {
+    span.start = (span.start as isize + delta) as usize;
+    span.end = (span.end as isize + delta) as usize;
+}
+
+fn patch_span(span: &mut Span, edit: &Span, delta: isize, stretch_interior: bool) -> bool {
+    if span.end <= edit.start {
+        true
+    } else if span.start >= edit.end {
+        shift_span(span, delta);
+        true
+    } else if stretch_interior && edit.start > span.start && edit.end <= span.end {
+        let next_end = span.end as isize + delta;
+        if next_end > span.start as isize {
+            span.end = next_end as usize;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    }
 }
 
 fn prefix_ends(values: impl Iterator<Item = usize>) -> Vec<usize> {

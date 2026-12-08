@@ -65,3 +65,21 @@ fn headings_and_tasks_are_unaffected() {
     assert!(!parsed.tasks[1].checked);
     assert_eq!(parsed.items.len(), 2);
 }
+
+#[test]
+fn patch_keeps_unaffected_blocks_and_tables_aligned_across_edits() {
+    let text = "# 标题\n\n正文段落\n\n| 甲 | 乙 |\n| --- | --- |\n| 1 | 2 |\n";
+    let mut parsed = Markdown::parse(text);
+    let edit_at = text.find("段落").unwrap();
+    // 在“正文段落”中间插入 6 个字节，紧随其后的表格偏移应同步后移 6 字节。
+    let old_table = parsed.tables[0].clone();
+    parsed.patch(edit_at..edit_at, 6, true, None);
+    assert_eq!(parsed.headings[0].range, 0.."# 标题\n".len());
+    assert_eq!(parsed.tables[0], (old_table.start + 6)..(old_table.end + 6));
+
+    // 直接修补表格本身范围时，表格区间应保留且更新为新长度。
+    let cur = parsed.tables[0].clone();
+    let next = cur.start..(cur.end + 4);
+    parsed.patch(cur, next.len(), false, Some(next.clone()));
+    assert_eq!(parsed.tables[0], next);
+}

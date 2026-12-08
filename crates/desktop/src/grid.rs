@@ -2093,9 +2093,8 @@ impl Workspace {
         // 重新读取 GFM，只有单元格和对齐数据完整往返才提交。
         if original != table && Table::parse(&encoded).as_ref() == Some(&table) && source != encoded
         {
-            self.replace(range, &encoded, cx);
+            self.replace_table(range, &encoded, cx);
             selected.end = selected.start + encoded.len();
-            self.editor.reveal(selected.start);
         }
         self.grid.selected = Some(selected);
         self.editor.selection = Selection::caret(selected.start);

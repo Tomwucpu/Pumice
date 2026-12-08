@@ -28,6 +28,11 @@ pub fn eased(duration: Duration) -> Animation {
     Animation::new(duration).with_easing(ease_out_quint())
 }
 
+/// 与 `gpui::ease_out_quint` 相同的五次缓出采样，用于自管插值状态。
+pub fn ease_out(t: f32) -> f32 {
+    1. - (1. - t.clamp(0., 1.)).powi(5)
+}
+
 /// 循环呼吸：用于保存状态点。
 pub fn pulse() -> Animation {
     eased(PULSE)
