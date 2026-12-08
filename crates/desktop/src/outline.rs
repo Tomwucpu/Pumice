@@ -302,21 +302,36 @@ impl OutlineState {
             .collect();
     }
 
-    pub fn toggle_fold(&mut self, entries: &[Entry], index: usize, now: Instant) {
+    fn set_folded(&mut self, entries: &[Entry], index: usize, folded: bool, now: Instant) {
         if !has_children(entries, index) {
             return;
         }
         let Some(node) = self.nodes.get_mut(index) else {
             return;
         };
-        node.folded = !node.folded;
-        if node.folded {
+        if node.folded == folded {
+            return;
+        }
+        node.folded = folded;
+        if folded {
             self.folded.insert(index);
             node.open.set_target(0.0, now, false);
         } else {
             self.folded.remove(&index);
             node.open.set_target(1.0, now, false);
         }
+    }
+
+    pub fn toggle_fold(&mut self, entries: &[Entry], index: usize, now: Instant) {
+        if let Some(node) = self.nodes.get(index) {
+            let next = !node.folded;
+            self.set_folded(entries, index, next, now);
+        }
+    }
+
+    /// 展开处于折叠状态的标题；已展开或无子标题时保持原状。
+    pub fn expand(&mut self, entries: &[Entry], index: usize, now: Instant) {
+        self.set_folded(entries, index, false, now);
     }
 
     fn row_is_hovered(&self, index: usize) -> bool {
@@ -650,8 +665,10 @@ fn render_row(
             }
         }))
         .on_click(cx.listener(move |this, _, window, cx| {
-            // 点击即选中，随后跳转；选中态盖过视口联动，直到点击正文或输入。
+            // 点击即选中并自动展开已折叠分组，随后跳转；选中态盖过视口联动，直到点击正文或输入。
             this.outline_state.select(index);
+            this.outline_state
+                .expand(&this.editor.outline, index, Instant::now());
             this.jump(offset, window, cx);
         }))
         .child(toggle)
@@ -949,5 +966,28 @@ mod tests {
         assert!(!state.is_folded(0));
         assert!(!state.is_folded(1));
         assert!(state.is_folded(2));
+    }
+
+    #[test]
+    fn expand_opens_folded_heading_and_keeps_expanded_heading_open() {
+        let entries = sample();
+        let mut state = OutlineState::new();
+        let t0 = Instant::now();
+        state.sync(&entries);
+        assert!(state.is_folded(0));
+
+        // 展开已折叠的标题会触发向 1.0 的动画；再次调用保持展开而不收起。
+        state.expand(&entries, 0, t0);
+        assert!(!state.is_folded(0));
+        assert!(state.is_animating());
+
+        let t1 = t0 + anim::FOLD;
+        assert!(!state.advance(t1));
+        assert_eq!(state.open_progress(0), 1.0);
+
+        state.expand(&entries, 0, t1);
+        state.expand(&entries, 4, t1);
+        assert!(!state.is_folded(0));
+        assert!(!state.is_animating());
     }
 }

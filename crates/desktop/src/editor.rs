@@ -547,6 +547,63 @@ impl Workspace {
                 let line = doc.line_at(head);
                 let line_start = doc.line_start(line);
                 let line_end = doc.line_end(line);
+                let task = syntax
+                    .tasks
+                    .get(syntax.tasks.partition_point(|t| t.range.end <= line_start))
+                    .filter(|t| t.range.start < line_end)
+                    .cloned();
+                if let Some(task) = task {
+                    let raw_line = doc.slice(line_start..line_end);
+                    let rel_task_start = task.range.start.saturating_sub(line_start);
+                    let rel_task_end = task.range.end.saturating_sub(line_start).min(raw_line.len());
+                    let trailing_space = raw_line[rel_task_end..]
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| ch == ' ' || ch == '\t');
+                    let content_start = task.range.end + usize::from(trailing_space);
+                    if head >= content_start {
+                        let before_box = &raw_line[..rel_task_start];
+                        let bullet_rel = syntax
+                            .styles_in(line_start..task.range.start)
+                            .find_map(|s| {
+                                matches!(s.style, MarkdownStyle::Bullet)
+                                    .then_some(s.range.start - line_start)
+                            });
+                        let body = &raw_line[(content_start - line_start)..];
+                        if body.trim().is_empty() {
+                            let keep = bullet_rel
+                                .map(|b| &raw_line[..b])
+                                .filter(|s| s.contains('>'))
+                                .unwrap_or("");
+                            let next_caret = line_start + keep.len();
+                            let keep = keep.to_owned();
+                            self.replace_with_selection(
+                                line_start..line_end,
+                                &keep,
+                                Selection::caret(next_caret),
+                                cx,
+                            );
+                            return;
+                        }
+                        let prefix = format!("{before_box}[ ] ");
+                        let snippet = format!("{nl}{prefix}");
+                        let caret = head + snippet.len();
+                        let new_line_start = head + nl.len();
+                        let new_bullet = bullet_rel.map(|b| new_line_start + b);
+                        let new_box_start = new_line_start + before_box.len();
+                        let new_box_range = new_box_start..(new_box_start + 3);
+                        self.replace_with_selection(
+                            head..head,
+                            &snippet,
+                            Selection::caret(caret),
+                            cx,
+                        );
+                        if self.editor.parsed_generation == self.editor.generation {
+                            self.editor.parsed.insert_task(new_bullet, &new_box_range, false);
+                        }
+                        return;
+                    }
+                }
                 if head == line_end {
                     let raw_line = doc.slice(line_start..line_end);
                     let trimmed = raw_line.trim_start_matches(' ');
@@ -1929,6 +1986,28 @@ impl Projection {
             .any(|style| matches!(style.style, MarkdownStyle::Task(_)));
         let mut display = String::new();
         let mut last_code_source: Option<Range<usize>> = None;
+        let mut pending_right_margin: Option<(usize, bool)> = None;
+        let push_code_margin = |display: &mut String,
+                                runs: &mut Vec<TextRun>,
+                                ranges: &mut Vec<(Range<usize>, Range<usize>)>,
+                                offset: usize,
+                                strike: bool| {
+            let d_start = display.len();
+            display.push(' ');
+            let d_end = display.len();
+            ranges.push((offset..offset, d_start..d_end));
+            runs.push(TextRun {
+                len: 1,
+                font: font(theme.font()),
+                color: if strike { theme.text_3 } else { theme.text }.into(),
+                background_color: None,
+                underline: None,
+                strikethrough: strike.then(|| StrikethroughStyle {
+                    color: Some(theme.text_3.into()),
+                    thickness: px(1.),
+                }),
+            });
+        };
         for pair in points.windows(2) {
             let range = pair[0]..pair[1];
             if hidden.iter().any(|mark| mark.token.contains(&range.start)) {
@@ -2051,6 +2130,31 @@ impl Projection {
                 });
             }
             run.len = display_text.len();
+            if run.len > 0 {
+                let same_code = inline_code_source.is_some()
+                    && last_code_source.as_ref() == inline_code_source.as_ref();
+                if !same_code && let Some((margin_at, strike)) = pending_right_margin.take() {
+                    push_code_margin(
+                        &mut display,
+                        &mut result.runs,
+                        &mut result.ranges,
+                        margin_at,
+                        strike,
+                    );
+                }
+                if !same_code
+                    && let Some(src) = &inline_code_source
+                    && !display.is_empty()
+                {
+                    push_code_margin(
+                        &mut display,
+                        &mut result.runs,
+                        &mut result.ranges,
+                        src.start.clamp(span.start, span.end),
+                        task_done_content,
+                    );
+                }
+            }
             let d_start = display.len();
             let d_end = d_start + run.len;
             if run.len > 0
@@ -2063,8 +2167,10 @@ impl Projection {
                 } else {
                     result.code_spans.push(d_start..d_end);
                 }
+                pending_right_margin =
+                    Some((src.end.clamp(span.start, span.end), task_done_content));
                 last_code_source = Some(src);
-            } else {
+            } else if run.len > 0 {
                 last_code_source = None;
             }
             result.ranges.push((range, d_start..d_end));
@@ -2127,7 +2233,7 @@ impl Geometry {
             return;
         }
         let v_pad = (self.line_height * 0.12).clamp(px(2.5), px(4.));
-        let h_pad = px(2.5);
+        let h_pad = px(2.);
         let radius = Corners::all(px(5.));
         let mut line_display_start = 0;
         let mut y = self.bounds.top();

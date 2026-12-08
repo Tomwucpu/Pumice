@@ -171,3 +171,27 @@ fn set_task_checked_preserves_task_state_across_patch() {
         s.range == first && matches!(s.style, pumice_core::Style::Task(false))
     }));
 }
+
+#[test]
+fn insert_task_registers_bullet_and_task_after_enter_patch() {
+    let text = "- [x] 第一项\n";
+    let mut parsed = Markdown::parse(text);
+    let edit_at = "- [x] 第一项".len();
+    let inserted = "\n- [ ] ";
+    parsed.patch(edit_at..edit_at, inserted.len(), false, None);
+
+    let new_line_start = edit_at + 1;
+    let bullet = new_line_start;
+    let task_range = (new_line_start + 2)..(new_line_start + 5);
+    parsed.insert_task(Some(bullet), &task_range, false);
+
+    assert_eq!(parsed.tasks.len(), 2);
+    assert_eq!(parsed.tasks[1].range, task_range);
+    assert!(!parsed.tasks[1].checked);
+    assert!(parsed.styles_in(bullet..task_range.end).any(|s| {
+        s.range == (bullet..bullet + 1) && matches!(s.style, pumice_core::Style::Bullet)
+    }));
+    assert!(parsed.styles_in(task_range.clone()).any(|s| {
+        s.range == task_range && matches!(s.style, pumice_core::Style::Task(false))
+    }));
+}

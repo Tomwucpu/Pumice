@@ -517,6 +517,29 @@ impl Markdown {
             self.style_ends = prefix_ends(self.styles.iter().map(|item| item.range.end));
         }
     }
+
+    /// 同步插入新任务行对应的项目符号与复选框标记，避免回车新建任务时短暂闪现源码。
+    pub fn insert_task(&mut self, bullet: Option<usize>, range: &Span, checked: bool) {
+        if let Some(b) = bullet {
+            let b_range = b..b + 1;
+            if !self
+                .styles
+                .iter()
+                .any(|s| s.range == b_range && matches!(s.style, Style::Bullet))
+            {
+                let pos = self.styles.partition_point(|s| s.range.start < b);
+                self.styles.insert(
+                    pos,
+                    Styled {
+                        range: b_range,
+                        style: Style::Bullet,
+                    },
+                );
+            }
+        }
+        self.set_task_checked(range, checked);
+        self.style_ends = prefix_ends(self.styles.iter().map(|item| item.range.end));
+    }
 }
 
 fn shift_bound(offset: usize, edit: &Span, delta: isize) -> usize {
