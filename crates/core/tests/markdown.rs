@@ -83,3 +83,61 @@ fn patch_keeps_unaffected_blocks_and_tables_aligned_across_edits() {
     parsed.patch(cur, next.len(), false, Some(next.clone()));
     assert_eq!(parsed.tables[0], next);
 }
+
+#[test]
+fn code_block_tracks_fence_info_content_and_patch() {
+    let text = "前文\n\n```rust\nlet a = 1;\n```\n后文\n";
+    let mut parsed = Markdown::parse(text);
+    assert_eq!(parsed.code_blocks.len(), 1);
+    let block = &parsed.code_blocks[0];
+    assert!(block.fenced);
+    assert_eq!(&text[block.open_line.clone()], "```rust");
+    assert_eq!(&text[block.info_span.clone()], "rust");
+    assert_eq!(&text[block.content.clone()], "let a = 1;\n");
+    assert_eq!(
+        block.close_line.as_ref().map(|r| &text[r.clone()]),
+        Some("```")
+    );
+
+    // 在正文内部按 Enter 插入换行，代码块应完整保留且闭围栏同步后移。
+    let edit_at = block.content.start + 4;
+    let old_close = block.close_line.clone().unwrap();
+    parsed.patch(edit_at..edit_at, 1, false, None);
+    let patched = &parsed.code_blocks[0];
+    assert_eq!(patched.content.end, "前文\n\n```rust\nlet a = 1;\n".len() + 1);
+    assert_eq!(
+        patched.close_line,
+        Some((old_close.start + 1)..(old_close.end + 1))
+    );
+
+    // 修改语言区间时应保持块结构与偏移同步。
+    let info = patched.info_span.clone();
+    parsed.patch(info.clone(), "python".len(), true, None);
+    assert_eq!(
+        parsed.code_blocks[0].info_span,
+        info.start..(info.start + "python".len())
+    );
+}
+
+#[test]
+fn empty_and_unclosed_code_blocks_report_accurate_spans() {
+    let empty = "```\n```\n";
+    let parsed_empty = Markdown::parse(empty);
+    assert_eq!(parsed_empty.code_blocks.len(), 1);
+    let b = &parsed_empty.code_blocks[0];
+    assert_eq!(&empty[b.open_line.clone()], "```");
+    assert_eq!(&empty[b.info_span.clone()], "");
+    assert_eq!(&empty[b.content.clone()], "");
+    assert_eq!(
+        b.close_line.as_ref().map(|r| &empty[r.clone()]),
+        Some("```")
+    );
+
+    let unclosed = "```py\nx = 1";
+    let parsed_unclosed = Markdown::parse(unclosed);
+    assert_eq!(parsed_unclosed.code_blocks.len(), 1);
+    let u = &parsed_unclosed.code_blocks[0];
+    assert_eq!(u.language.as_deref(), Some("py"));
+    assert_eq!(&unclosed[u.content.clone()], "x = 1");
+    assert!(u.close_line.is_none());
+}

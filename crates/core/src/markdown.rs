@@ -50,11 +50,20 @@ pub struct Task {
     pub checked: bool,
 }
 
-/// 围栏代码块：范围覆盖整块（含上下围栏），语言取自信息串第一个词。
-#[derive(Clone, Debug)]
+/// 围栏代码块与缩进代码块元数据。
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeBlock {
     pub range: Span,
+    pub fenced: bool,
     pub language: Option<String>,
+    /// 开围栏整行（不含行尾换行符），如 ```` ```rust ````。缩进代码块为空范围。
+    pub open_line: Span,
+    /// 开围栏可编辑语言区间（紧随定界符后到开围栏行尾）。
+    pub info_span: Span,
+    /// 代码正文字节区间（开围栏换行之后到闭围栏行首之前；未闭合时到 `range.end`）。
+    pub content: Span,
+    /// 闭围栏整行（不含行尾换行符）；未闭合或缩进代码块为 `None`。
+    pub close_line: Option<Span>,
 }
 
 #[derive(Default)]
@@ -233,20 +242,28 @@ impl Markdown {
                             .map(str::to_owned),
                         CodeBlockKind::Indented => None,
                     };
-                    result.code_blocks.push(CodeBlock {
-                        range: range.clone(),
-                        language,
-                    });
+                    let mut fenced = false;
+                    let mut open_line = range.start..range.start;
+                    let mut info_span = range.start..range.start;
+                    let mut content = range.clone();
+                    let mut close_line = None;
                     if matches!(kind, CodeBlockKind::Fenced(_)) {
+                        fenced = true;
                         let mut lines = source.split_inclusive('\n');
                         if let Some(first) = lines.next() {
-                            let opening = first.trim();
-                            let marker = opening.as_bytes().first().copied();
-                            let length =
-                                opening.bytes().take_while(|ch| Some(*ch) == marker).count();
-                            let token = range.start
-                                ..range.start + first.trim_end_matches(['\r', '\n']).len();
-                            add_marks(&mut result, &token.clone(), [token]);
+                            let first_body = first.trim_end_matches(['\r', '\n']);
+                            open_line = range.start..range.start + first_body.len();
+                            let leading = first_body.bytes().take_while(|b| *b == b' ').count();
+                            let marker = first_body.as_bytes().get(leading).copied();
+                            let length = first_body[leading..]
+                                .bytes()
+                                .take_while(|ch| Some(*ch) == marker)
+                                .count();
+                            let after_fence = (leading + length).min(first_body.len());
+                            info_span =
+                                (range.start + after_fence)..(range.start + first_body.len());
+                            let content_start = (range.start + first.len()).min(range.end);
+                            let mut content_end = range.end;
                             if let Some(last) = lines.last() {
                                 let offset = range.end - last.len();
                                 let closing = last.trim();
@@ -254,13 +271,24 @@ impl Markdown {
                                     && closing.len() >= length
                                     && closing.bytes().all(|ch| Some(ch) == marker)
                                 {
-                                    let token =
-                                        offset..offset + last.trim_end_matches(['\r', '\n']).len();
-                                    add_marks(&mut result, &token.clone(), [token]);
+                                    close_line = Some(
+                                        offset..offset + last.trim_end_matches(['\r', '\n']).len(),
+                                    );
+                                    content_end = offset.max(content_start);
                                 }
                             }
+                            content = content_start..content_end;
                         }
                     }
+                    result.code_blocks.push(CodeBlock {
+                        range: range.clone(),
+                        fenced,
+                        language,
+                        open_line,
+                        info_span,
+                        content,
+                        close_line,
+                    });
                     Some(Style::Code)
                 }
                 Event::Start(Tag::BlockQuote(_)) => {
@@ -427,7 +455,7 @@ impl Markdown {
         self.tasks
             .retain_mut(|t| patch_span(&mut t.range, &edit, delta, false));
         self.code_blocks
-            .retain_mut(|b| patch_span(&mut b.range, &edit, delta, true));
+            .retain_mut(|b| patch_code_block(b, &edit, delta));
         self.quotes
             .retain_mut(|q| patch_span(q, &edit, delta, true));
         self.items
@@ -489,6 +517,63 @@ fn patch_span(span: &mut Span, edit: &Span, delta: isize, stretch_interior: bool
     } else {
         false
     }
+}
+
+fn patch_code_block(block: &mut CodeBlock, edit: &Span, delta: isize) -> bool {
+    if block.range.end <= edit.start {
+        return true;
+    }
+    if block.range.start >= edit.end {
+        shift_span(&mut block.range, delta);
+        shift_span(&mut block.open_line, delta);
+        shift_span(&mut block.info_span, delta);
+        shift_span(&mut block.content, delta);
+        if let Some(close) = &mut block.close_line {
+            shift_span(close, delta);
+        }
+        return true;
+    }
+    if !block.fenced {
+        let ok = patch_span(&mut block.range, edit, delta, true);
+        if ok {
+            block.open_line = block.range.start..block.range.start;
+            block.info_span = block.range.start..block.range.start;
+            block.content = block.range.clone();
+        }
+        return ok;
+    }
+    if edit.start >= block.content.start && edit.end <= block.content.end {
+        let next_content_end = block.content.end as isize + delta;
+        let next_range_end = block.range.end as isize + delta;
+        if next_content_end < block.content.start as isize
+            || next_range_end <= block.range.start as isize
+        {
+            return false;
+        }
+        block.content.end = next_content_end as usize;
+        block.range.end = next_range_end as usize;
+        if let Some(close) = &mut block.close_line {
+            shift_span(close, delta);
+        }
+        return true;
+    }
+    if edit.start >= block.info_span.start && edit.end <= block.info_span.end {
+        let next_info_end = block.info_span.end as isize + delta;
+        if next_info_end < block.info_span.start as isize {
+            return false;
+        }
+        block.info_span.end = next_info_end as usize;
+        block.open_line.end = (block.open_line.end as isize + delta)
+            .max(block.open_line.start as isize) as usize;
+        shift_span(&mut block.content, delta);
+        if let Some(close) = &mut block.close_line {
+            shift_span(close, delta);
+        }
+        block.range.end = (block.range.end as isize + delta)
+            .max(block.range.start as isize) as usize;
+        return true;
+    }
+    false
 }
 
 fn prefix_ends(values: impl Iterator<Item = usize>) -> Vec<usize> {
