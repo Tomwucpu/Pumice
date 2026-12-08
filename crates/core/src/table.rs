@@ -1,4 +1,5 @@
-use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
+pub use pulldown_cmark::Alignment;
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Table {
@@ -67,6 +68,84 @@ impl Table {
         for row in &mut self.rows {
             row.resize(columns, String::new());
         }
+    }
+
+    /// 设置指定列的对齐方式。
+    pub fn set_alignment(&mut self, column: usize, alignment: Alignment) -> bool {
+        let Some(slot) = self.alignment.get_mut(column) else {
+            return false;
+        };
+        if *slot == alignment {
+            return false;
+        }
+        *slot = alignment;
+        true
+    }
+
+    /// 在 `index` 处插入空白行，超界时夹到末尾。
+    pub fn insert_row(&mut self, index: usize) -> usize {
+        let pos = index.min(self.rows.len());
+        self.rows.insert(pos, vec![String::new(); self.alignment.len()]);
+        pos
+    }
+
+    /// 删除指定行；保证表格至少保留 1 行。
+    pub fn remove_row(&mut self, index: usize) -> bool {
+        if self.rows.len() <= 1 || index >= self.rows.len() {
+            return false;
+        }
+        self.rows.remove(index);
+        true
+    }
+
+    /// 在 `index` 处插入空白列（默认无显式对齐），超界时夹到末尾。
+    pub fn insert_column(&mut self, index: usize) -> usize {
+        let pos = index.min(self.alignment.len());
+        self.alignment.insert(pos, Alignment::None);
+        for row in &mut self.rows {
+            row.insert(pos, String::new());
+        }
+        pos
+    }
+
+    /// 删除指定列；保证表格至少保留 1 列。
+    pub fn remove_column(&mut self, index: usize) -> bool {
+        if self.alignment.len() <= 1 || index >= self.alignment.len() {
+            return false;
+        }
+        self.alignment.remove(index);
+        for row in &mut self.rows {
+            if index < row.len() {
+                row.remove(index);
+            }
+        }
+        true
+    }
+
+    /// 移动任意行（含表头第 0 行）到目标下标。
+    pub fn move_row(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.rows.len() || to >= self.rows.len() || from == to {
+            return false;
+        }
+        let row = self.rows.remove(from);
+        self.rows.insert(to, row);
+        true
+    }
+
+    /// 移动任意列到目标下标，同步更新列对齐与每行单元格顺序。
+    pub fn move_column(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.alignment.len() || to >= self.alignment.len() || from == to {
+            return false;
+        }
+        let alignment = self.alignment.remove(from);
+        self.alignment.insert(to, alignment);
+        for row in &mut self.rows {
+            if from < row.len() {
+                let cell = row.remove(from);
+                row.insert(to.min(row.len()), cell);
+            }
+        }
+        true
     }
 
     pub fn cell_text(value: &str) -> String {

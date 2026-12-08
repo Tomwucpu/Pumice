@@ -85,7 +85,7 @@ pub struct Workspace {
     pub grid: GridState,
     show_outline: bool,
     show_sidebar: bool,
-    show_settings: bool,
+    pub(crate) show_settings: bool,
     path_field: Entity<Field>,
     notice: Option<String>,
     draft_timer: Option<Task<()>>,
@@ -111,7 +111,7 @@ pub struct Workspace {
     find_field: Entity<Field>,
     find_open: bool,
     palette_field: Entity<Field>,
-    palette_open: bool,
+    pub(crate) palette_open: bool,
     palette_cursor: usize,
     /// 输入框通知订阅，必须随 Workspace 存活。
     _subscriptions: Vec<Subscription>,
@@ -2650,12 +2650,14 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &New, window, cx| this.visit(Destination::New, window, cx)),
             )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.handle_grid_mouse_move(event, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.handle_grid_mouse_up(window, cx)),
+            )
             .child(self.titlebar(cx))
-            .children(if self.show_settings {
-                None
-            } else {
-                self.grid_toolbar(cx)
-            })
             .child(if self.show_settings {
                 self.settings_page(cx).into_any_element()
             } else {

@@ -16,6 +16,10 @@ pub const SIDEBAR: Duration = Duration::from_millis(280);
 pub const FOLD: Duration = Duration::from_millis(220);
 /// 任务勾选框缩放。
 pub const CHECK: Duration = Duration::from_millis(180);
+/// 表格悬浮工具栏出入。
+pub const TOOLBAR: Duration = Duration::from_millis(160);
+/// 表格行列拖拽让位与松手归位。
+pub const REORDER: Duration = Duration::from_millis(200);
 /// 保存状态点呼吸周期。
 pub const PULSE: Duration = Duration::from_secs(1);
 

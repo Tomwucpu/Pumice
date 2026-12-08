@@ -1,4 +1,4 @@
-use pumice_core::{Document, Markdown, Selection, Table};
+use pumice_core::{Alignment, Document, Markdown, Selection, Table};
 
 #[test]
 fn unicode_history_tracks_saved_text() {
@@ -45,4 +45,39 @@ fn table_round_trips_pipes_empty_cells_and_alignment() {
     table.rows[2][2] = Table::cell_text("a|中");
     assert_eq!(Table::parse(&table.encode("\r\n")), Some(table));
     assert!(Table::parse("| a |\n| --- |\n| b | 丢失 |\n").is_none());
+}
+
+#[test]
+fn table_structural_commands_preserve_gfm_round_trip() {
+    let source = "| H1 | H2 |\n| :--- | ---: |\n| A1 | A2 |\n| B1 | B2 |\n";
+    let mut table = Table::parse(source).expect("表格应可解析");
+
+    assert!(table.set_alignment(0, Alignment::Center));
+    assert!(!table.set_alignment(0, Alignment::Center));
+    assert_eq!(table.alignment, vec![Alignment::Center, Alignment::Right]);
+
+    assert_eq!(table.insert_row(2), 2);
+    table.rows[2] = vec!["M1".into(), "M2".into()];
+    assert!(table.move_row(0, 3));
+    assert_eq!(table.rows[0], ["A1", "A2"]);
+    assert_eq!(table.rows[3], ["H1", "H2"]);
+
+    assert_eq!(table.insert_column(1), 1);
+    table.rows[0][1] = "MID".into();
+    assert!(table.move_column(1, 2));
+    assert_eq!(table.alignment, vec![Alignment::Center, Alignment::Right, Alignment::None]);
+    assert_eq!(table.rows[0], ["A1", "A2", "MID"]);
+
+    assert!(table.remove_row(1));
+    assert!(table.remove_column(2));
+    assert_eq!(Table::parse(&table.encode("\n")), Some(table.clone()));
+
+    while table.rows.len() > 1 {
+        assert!(table.remove_row(table.rows.len() - 1));
+    }
+    assert!(!table.remove_row(0));
+    while table.alignment.len() > 1 {
+        assert!(table.remove_column(table.alignment.len() - 1));
+    }
+    assert!(!table.remove_column(0));
 }

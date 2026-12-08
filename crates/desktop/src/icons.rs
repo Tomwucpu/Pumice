@@ -22,6 +22,11 @@ pub const FILE: &str = "icons/file.svg";
 pub const OUTLINE: &str = "icons/outline.svg";
 pub const MODE: &str = "icons/mode.svg";
 pub const CHECK: &str = "icons/check.svg";
+pub const ALIGN_LEFT: &str = "icons/align-left.svg";
+pub const ALIGN_CENTER: &str = "icons/align-center.svg";
+pub const ALIGN_RIGHT: &str = "icons/align-right.svg";
+pub const GRIP_VERTICAL: &str = "icons/grip-vertical.svg";
+pub const GRIP_HORIZONTAL: &str = "icons/grip-horizontal.svg";
 
 /// 单色描边图标元素。
 ///

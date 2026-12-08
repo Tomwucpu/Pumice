@@ -32,6 +32,11 @@ icons! {
     "icons/outline.svg" => "outline.svg",
     "icons/mode.svg" => "mode.svg",
     "icons/check.svg" => "check.svg",
+    "icons/align-left.svg" => "align-left.svg",
+    "icons/align-center.svg" => "align-center.svg",
+    "icons/align-right.svg" => "align-right.svg",
+    "icons/grip-vertical.svg" => "grip-vertical.svg",
+    "icons/grip-horizontal.svg" => "grip-horizontal.svg",
 }
 
 impl AssetSource for Assets {

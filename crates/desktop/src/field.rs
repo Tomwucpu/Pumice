@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use gpui::{prelude::*, *};
-use pumice_core::{Document, Selection};
+use pumice_core::{Alignment, Document, Selection};
 
 use crate::{
     editor::{
@@ -22,6 +22,14 @@ pub struct Field {
     placeholder: Option<SharedString>,
     plain: bool,
     large: bool,
+    inline: bool,
+    font_size_override: Option<Pixels>,
+    line_height_override: Option<Pixels>,
+    weight: FontWeight,
+    text_color_override: Option<Rgba>,
+    alignment: Alignment,
+    dragging: bool,
+    pending_click: Option<Point<Pixels>>,
 }
 
 impl Field {
@@ -45,7 +53,53 @@ impl Field {
             placeholder: None,
             plain: false,
             large: false,
+            inline: false,
+            font_size_override: None,
+            line_height_override: None,
+            weight: FontWeight::NORMAL,
+            text_color_override: None,
+            alignment: Alignment::None,
+            dragging: false,
+            pending_click: None,
         }
+    }
+
+    /// 无边框内联单元格模式：复用单元格外边距与字形排版，避免进入编辑时发生布局跳动。
+    pub fn inline_cell(
+        mut self,
+        font_size: Pixels,
+        line_height: Pixels,
+        weight: FontWeight,
+        color: Rgba,
+        alignment: Alignment,
+        click_at: Option<Point<Pixels>>,
+    ) -> Self {
+        self.inline = true;
+        self.plain = true;
+        self.font_size_override = Some(font_size);
+        self.line_height_override = Some(line_height);
+        self.weight = weight;
+        self.text_color_override = Some(color);
+        self.alignment = alignment;
+        self.pending_click = click_at;
+        self
+    }
+
+    pub fn drag_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(index) = self.point_index(position)
+            && self.selection.head != index
+        {
+            self.selection.head = index;
+            cx.notify();
+        }
+    }
+
+    pub fn end_drag(&mut self) {
+        self.dragging = false;
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.dragging
     }
 
     /// 空输入时显示的浅色提示文字。
@@ -97,7 +151,33 @@ impl Field {
     }
 
     fn font_size(&self) -> Pixels {
-        if self.mono { px(12.5) } else { px(13.5) }
+        if let Some(size) = self.font_size_override {
+            size
+        } else if self.mono {
+            px(12.5)
+        } else {
+            px(13.5)
+        }
+    }
+
+    fn word_range_at(&self, index: usize) -> Range<usize> {
+        let text = self.text();
+        let index = index.min(text.len());
+        let mut start = 0;
+        let mut end = text.len();
+        for (i, ch) in text.char_indices() {
+            if i < index && ch.is_whitespace() {
+                start = i + ch.len_utf8();
+            } else if i >= index && ch.is_whitespace() {
+                end = i;
+                break;
+            }
+        }
+        if start < end {
+            start..end
+        } else {
+            0..text.len()
+        }
     }
 
     fn font_family(&self) -> &'static str {
@@ -168,12 +248,19 @@ impl Render for Field {
         } else {
             self.font_size()
         };
+        let line_height = self.line_height_override.unwrap_or(px(30.));
         let height = if self.large {
             px(46.)
+        } else if self.inline {
+            line_height
         } else {
             px(metrics::FIELD_H)
         };
         let plain = self.plain;
+        let inline = self.inline;
+        let weight = self.weight;
+        let alignment = self.alignment;
+        let text_color = self.text_color_override.unwrap_or(theme.text);
         let family = self.font_family();
         let focused = self.focus.is_focused(window);
         let line_color = if focused {
@@ -189,11 +276,14 @@ impl Render for Field {
             .h(height)
             .w_full()
             .overflow_hidden()
-            .text_color(theme.text)
+            .text_color(text_color)
             .text_size(font_size)
             .font_family(family)
-            .when(plain, |el| {
+            .when(plain && !inline, |el| {
                 el.px(px(8.)).bg(transparent_black()).rounded(px(0.))
+            })
+            .when(inline, |el| {
+                el.px(px(0.)).py(px(0.)).bg(transparent_black()).rounded(px(0.))
             })
             .when(!plain, |el| {
                 el.border_1()
@@ -215,11 +305,49 @@ impl Render for Field {
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     this.focus.focus(window);
                     if let Some(index) = this.point_index(event.position) {
-                        this.selection = Selection::caret(index);
+                        if event.click_count >= 3 {
+                            this.selection = Selection {
+                                anchor: 0,
+                                head: this.text.len(),
+                            };
+                            this.dragging = false;
+                        } else if event.click_count == 2 {
+                            let range = this.word_range_at(index);
+                            this.selection = Selection {
+                                anchor: range.start,
+                                head: range.end,
+                            };
+                            this.dragging = false;
+                        } else {
+                            if !event.modifiers.shift {
+                                this.selection.anchor = index;
+                            }
+                            this.selection.head = index;
+                            this.dragging = true;
+                        }
                     }
                     cx.stop_propagation();
                     cx.notify();
                 }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if this.dragging && event.pressed_button == Some(MouseButton::Left) {
+                    if this.inline
+                        && let Some((bounds, _)) = &this.layout
+                        && (event.position.x < bounds.left()
+                            || event.position.x > bounds.right()
+                            || event.position.y < bounds.top()
+                            || event.position.y > bounds.bottom())
+                    {
+                        // 内联模式拖出单元格边界时放行给父级，切换为跨格框选。
+                        return;
+                    }
+                    this.drag_to(event.position, cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.dragging = false),
             )
             .on_action(cx.listener(|this, _: &Left, _, cx| this.move_by(false, false, cx)))
             .on_action(cx.listener(|this, _: &Right, _, cx| this.move_by(true, false, cx)))
@@ -256,10 +384,12 @@ impl Render for Field {
             .child(
                 canvas(
                     move |bounds, window, _| {
+                        let mut font_desc = font(family);
+                        font_desc.weight = weight;
                         let run = TextRun {
                             len: text.len(),
-                            font: font(family),
-                            color: theme.text.into(),
+                            font: font_desc.clone(),
+                            color: text_color.into(),
                             background_color: None,
                             underline: None,
                             strikethrough: None,
@@ -270,7 +400,7 @@ impl Render for Field {
                         let hint = (empty && !placeholder.is_empty()).then(|| {
                             let run = TextRun {
                                 len: placeholder.len(),
-                                font: font(family),
+                                font: font_desc,
                                 color: theme.text_3.into(),
                                 background_color: None,
                                 underline: None,
@@ -283,6 +413,11 @@ impl Render for Field {
                                 None,
                             )
                         });
+                        let align_offset = match alignment {
+                            Alignment::Center => (bounds.size.width - line.width).max(px(0.)) * 0.5,
+                            Alignment::Right => (bounds.size.width - line.width).max(px(0.)),
+                            Alignment::None | Alignment::Left => px(0.),
+                        };
                         let scroll = if focus.is_focused(window) {
                             (line.x_for_index(selection.head) + px(4.) - bounds.size.width)
                                 .max(px(0.))
@@ -290,21 +425,34 @@ impl Render for Field {
                             px(0.)
                         };
                         let shifted = Bounds::new(
-                            point(bounds.origin.x - scroll, bounds.origin.y),
+                            point(bounds.origin.x + align_offset - scroll, bounds.origin.y),
                             bounds.size,
                         );
                         (line, shifted, focus, hint)
                     },
                     move |bounds, (line, shifted, focus, hint), window, cx| {
                         window.handle_input(&focus, ElementInputHandler::new(bounds, input), cx);
+                        let active_selection = entity.update(cx, |this, _| {
+                            if let Some(click) = this.pending_click.take() {
+                                let index = line.closest_index_for_x(click.x - shifted.left());
+                                this.selection = Selection::caret(index);
+                                this.dragging = true;
+                            }
+                            this.selection
+                        });
                         if focus.is_focused(window) {
-                            let range = selection.range();
+                            let range = active_selection.range();
                             let left = shifted.left() + line.x_for_index(range.start);
                             let right = shifted.left() + line.x_for_index(range.end);
+                            let (caret_top, caret_h) = if inline {
+                                (bounds.top() + px(1.), (line_height - px(2.)).max(px(14.)))
+                            } else {
+                                (bounds.top() + px(4.), px(24.))
+                            };
                             window.paint_quad(fill(
                                 Bounds::new(
-                                    point(left, bounds.top() + px(4.)),
-                                    size((right - left).max(px(1.)), px(24.)),
+                                    point(left, caret_top),
+                                    size((right - left).max(px(1.5)), caret_h),
                                 ),
                                 if range.is_empty() {
                                     theme.accent
@@ -313,16 +461,16 @@ impl Render for Field {
                                 },
                             ));
                         }
-                        let _ = line.paint(shifted.origin, px(30.), window, cx);
+                        let _ = line.paint(shifted.origin, line_height, window, cx);
                         if let Some(hint) = hint {
-                            let _ = hint.paint(shifted.origin, px(30.), window, cx);
+                            let _ = hint.paint(shifted.origin, line_height, window, cx);
                         }
                         if let Some(mark) = mark {
                             let left = shifted.left() + line.x_for_index(mark.start);
                             let right = shifted.left() + line.x_for_index(mark.end);
                             window.paint_quad(fill(
                                 Bounds::new(
-                                    point(left, bounds.bottom() - px(5.)),
+                                    point(left, bounds.bottom() - px(3.)),
                                     size(right - left, px(1.)),
                                 ),
                                 theme.accent,
