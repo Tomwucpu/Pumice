@@ -12,19 +12,26 @@ pub mod metrics {
     pub const TABS_H: f32 = 32.;
     pub const TOC_ROW_H: f32 = 27.;
     pub const TREE_ROW_H: f32 = 26.;
-    pub const DOC_MAX_W: f32 = 716.;
+    /// 正文列宽上限。内容宽度 = DOC_MAX_W - 2 * DOC_PAD_X，
+    /// 取 800 让正文约 45em，接近 Typora 默认主题的 50em。
+    pub const DOC_MAX_W: f32 = 800.;
     pub const DOC_PAD_X: f32 = 36.;
     pub const DOC_PAD_TOP: f32 = 58.;
     pub const BODY_SIZE: f32 = 16.;
-    pub const BODY_LINE: f32 = 28.;
+    /// 正文行高按 1.7 倍字号（Typora 默认主题 1.6–1.75 之间取中值）。
+    pub const BODY_LINE: f32 = 27.2;
     pub const FIND_H: f32 = 38.;
     pub const FIELD_H: f32 = 32.;
     pub const CODE_PAD_OUTER: f32 = 10.;
     pub const CODE_PAD_TOP: f32 = 10.;
     pub const CODE_PAD_BOTTOM: f32 = 28.;
     pub const CODE_MARGIN_Y: f32 = 10.;
-    pub const CODE_FONT_SIZE: f32 = 13.;
-    pub const CODE_LINE_HEIGHT: f32 = 22.;
+    /// 代码块字号为正文的 0.9em。
+    pub const CODE_FONT_SIZE: f32 = 14.4;
+    pub const CODE_LINE_HEIGHT: f32 = 24.;
+    /// 行内代码胶囊的左右内边距：间距由胶囊自身的内边距提供，
+    /// 不再往显示文本里插空格（那样会污染显示与源文的映射）。
+    pub const INLINE_CODE_PAD_X: f32 = 3.5;
     pub const CODE_GUTTER_PAD: f32 = 12.;
 }
 
@@ -230,17 +237,47 @@ impl Theme {
         }
     }
 
-    /// 标题字重：中文回退字体缺少可变字重，六级标题统一走接近 700 的合成粗体。
-    pub fn heading_weight(&self, level: u8) -> FontWeight {
-        match level {
-            1 => FontWeight(640.),
-            2 | 3 => FontWeight(630.),
-            _ => FontWeight(650.),
-        }
+    /// 标题字重：中文回退字体缺少可变字重，620/630 之类的中间值只会被合成，
+    /// 观感与粗细都不稳定，六级标题统一用 700。
+    pub fn heading_weight(&self, _level: u8) -> FontWeight {
+        FontWeight::BOLD
     }
 
     /// H6 与正文层次过近，用次级文字色拉开差距。
     pub fn heading_color(&self, level: u8) -> Rgba {
         if level >= 6 { self.text_2 } else { self.text }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn body_metrics_match_typora_defaults() {
+        // 正文 16px、行高 1.6–1.75 倍字号。
+        let ratio = metrics::BODY_LINE / metrics::BODY_SIZE;
+        assert!((1.6..=1.75).contains(&ratio), "正文行高倍数 {ratio}");
+        // 正文列宽约 45em，接近 Typora 默认的 50em。
+        let content = metrics::DOC_MAX_W - metrics::DOC_PAD_X * 2.;
+        assert!((700. ..=860.).contains(&content), "正文列宽 {content}");
+    }
+
+    #[test]
+    fn code_block_font_is_ninety_percent_of_body() {
+        let ratio = metrics::CODE_FONT_SIZE / metrics::BODY_SIZE;
+        assert!((ratio - 0.9).abs() < 0.01, "代码块字号比例 {ratio}");
+        assert!(metrics::CODE_LINE_HEIGHT >= metrics::CODE_FONT_SIZE * 1.5);
+        // 行内代码内边距按 Typora 的 3–4px 取值。
+        assert!((3. ..=4.).contains(&metrics::INLINE_CODE_PAD_X));
+    }
+
+    #[test]
+    fn heading_weight_avoids_synthesized_intermediate_weights() {
+        let theme = light();
+        // 中文回退字体没有可变字重，六级标题统一 700，避免合成粗细。
+        for level in 1..=6 {
+            assert_eq!(theme.heading_weight(level), FontWeight::BOLD);
+        }
     }
 }

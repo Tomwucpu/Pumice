@@ -1993,12 +1993,13 @@ impl Workspace {
                     ));
                 }
                 if heading == Some(2) {
+                    // H2 下边线比分割线更淡：两者同为横线，靠明度区分层次。
                     window.paint_quad(fill(
                         Bounds::new(
                             point(bounds.left(), bounds.bottom() - px(2.)),
                             size(bounds.size.width, px(1.)),
                         ),
-                        theme.border,
+                        fade(theme.rule, 0.6),
                     ));
                 }
                 if active
@@ -2119,7 +2120,7 @@ impl Workspace {
                 .pr(px(16.))
                 .text_size(px(11.5))
                 .font_family(theme.mono())
-                .text_color(theme.text_3)
+                .text_color(fade(theme.text_3, 0.7))
                 .when_some(info.line_number, |el, num| el.child(num.to_string()));
             let mut card_row = div()
                 .id(("code-row", row))
@@ -2600,28 +2601,6 @@ impl Projection {
         }
         let mut display = String::new();
         let mut last_code_source: Option<Range<usize>> = None;
-        let mut pending_right_margin: Option<(usize, bool)> = None;
-        let push_code_margin = |display: &mut String,
-                                runs: &mut Vec<TextRun>,
-                                ranges: &mut Vec<(Range<usize>, Range<usize>)>,
-                                offset: usize,
-                                strike: bool| {
-            let d_start = display.len();
-            display.push(' ');
-            let d_end = display.len();
-            ranges.push((offset..offset, d_start..d_end));
-            runs.push(TextRun {
-                len: 1,
-                font: font(theme.font()),
-                color: if strike { theme.text_3 } else { theme.text }.into(),
-                background_color: None,
-                underline: None,
-                strikethrough: strike.then(|| StrikethroughStyle {
-                    color: Some(theme.text_3.into()),
-                    thickness: px(1.),
-                }),
-            });
-        };
         for pair in points.windows(2) {
             let range = pair[0]..pair[1];
             if hidden.iter().any(|mark| mark.token.contains(&range.start)) {
@@ -2791,33 +2770,10 @@ impl Projection {
                 });
             }
             run.len = display_text.len();
-            if run.len > 0 {
-                let same_code = inline_code_source.is_some()
-                    && last_code_source.as_ref() == inline_code_source.as_ref();
-                if !same_code && let Some((margin_at, strike)) = pending_right_margin.take() {
-                    push_code_margin(
-                        &mut display,
-                        &mut result.runs,
-                        &mut result.ranges,
-                        margin_at,
-                        strike,
-                    );
-                }
-                if !same_code
-                    && let Some(src) = &inline_code_source
-                    && !display.is_empty()
-                {
-                    push_code_margin(
-                        &mut display,
-                        &mut result.runs,
-                        &mut result.ranges,
-                        src.start.clamp(span.start, span.end),
-                        task_done_content,
-                    );
-                }
-            }
             let d_start = display.len();
             let d_end = d_start + run.len;
+            // 行内代码胶囊：相邻分段合并成一段显示区间，间距由胶囊内边距提供，
+            // 不再往显示文本里插空格（那会污染显示与源文的映射）。
             if run.len > 0
                 && let Some(src) = inline_code_source
             {
@@ -2828,8 +2784,6 @@ impl Projection {
                 } else {
                     result.code_spans.push(d_start..d_end);
                 }
-                pending_right_margin =
-                    Some((src.end.clamp(span.start, span.end), task_done_content));
                 last_code_source = Some(src);
             } else if run.len > 0 {
                 last_code_source = None;
@@ -2922,7 +2876,7 @@ impl Geometry {
             return;
         }
         let v_pad = (self.line_height * 0.12).clamp(px(2.5), px(4.));
-        let h_pad = px(2.);
+        let h_pad = px(metrics::INLINE_CODE_PAD_X);
         let radius = Corners::all(px(5.));
         let mut line_display_start = 0;
         let mut y = self.bounds.top();
@@ -2981,7 +2935,9 @@ impl Geometry {
                         radius,
                         theme.inline_code_bg,
                         Edges::all(px(1.)),
-                        theme.inline_code_border,
+                        // 边框降到 50% 透明度：Typora 的行内代码是浅灰底无边框，
+                        // 保留一点描边只是为了让深色主题下边界可辨。
+                        fade(theme.inline_code_border, 0.5),
                         BorderStyle::default(),
                     ));
                 }
