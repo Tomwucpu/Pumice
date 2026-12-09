@@ -73,8 +73,10 @@ pub struct Theme {
     pub tip_bg: Rgba,
     pub tip_fg: Rgba,
 
-    /// 分隔线与 h2 下边线。
+    /// 分隔线。
     pub rule: Rgba,
+    /// 一级标题下边线。
+    pub heading_rule: Rgba,
 
     pub find: Rgba,
     pub find_current: Rgba,
@@ -127,6 +129,7 @@ pub fn light() -> Theme {
         tip_fg: rgb(0xf2f4f9),
 
         rule: rgb(0xe2e6ee),
+        heading_rule: rgb(0xb8c0ce),
 
         find: rgba(0xffd04a57),
         find_current: rgba(0xffc13099),
@@ -179,6 +182,7 @@ pub fn dark() -> Theme {
         tip_fg: rgb(0x181b20),
 
         rule: rgb(0x2f3542),
+        heading_rule: rgb(0x555e6e),
 
         find: rgba(0xffcd502b),
         find_current: rgba(0xffc84652),
@@ -278,6 +282,23 @@ mod tests {
         // 中文回退字体没有可变字重，六级标题统一 700，避免合成粗细。
         for level in 1..=6 {
             assert_eq!(theme.heading_weight(level), FontWeight::BOLD);
+        }
+    }
+
+    #[test]
+    fn heading_rule_has_stronger_contrast_than_rule() {
+        for theme in [light(), dark()] {
+            let bg = theme.window_bg;
+            let rule_dist = (theme.rule.r - bg.r).abs()
+                + (theme.rule.g - bg.g).abs()
+                + (theme.rule.b - bg.b).abs();
+            let heading_dist = (theme.heading_rule.r - bg.r).abs()
+                + (theme.heading_rule.g - bg.g).abs()
+                + (theme.heading_rule.b - bg.b).abs();
+            assert!(
+                heading_dist > rule_dist,
+                "H1 下边线应比普通分割线更明显 (heading={heading_dist}, rule={rule_dist})"
+            );
         }
     }
 }

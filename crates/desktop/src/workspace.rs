@@ -377,6 +377,7 @@ impl Workspace {
 
     fn apply_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
+        self.editor.clear_shape_cache();
         self.path_field
             .update(cx, |field, cx| field.set_theme(theme, cx));
         self.find_field

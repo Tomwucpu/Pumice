@@ -244,6 +244,11 @@ impl Editor {
         self.reveal(caret);
     }
 
+    /// 主题切换时清空行排版缓存，避免继续复用旧主题色的 `TextRun`。
+    pub fn clear_shape_cache(&self) {
+        self.shapes.borrow_mut().clear();
+    }
+
     /// 取得代码块整块的高亮 token（按行），带修订号缓存。
     pub fn code_highlight(&self, block: &CodeBlock) -> Rc<Vec<Vec<HighlightToken>>> {
         let revision = self.doc.revision();
@@ -1792,11 +1797,12 @@ impl Workspace {
         let text_width = (width - indent - gutter_w).max(px(80.));
 
         // 超长行会被拆成多个显示行，块间距只挂在源文行的首/末显示行上，避免分段重复叠加。
+        let last_row_of_line = row == rows.first(line + 1).saturating_sub(1);
         let mut spacing = layout::row_spacing(syntax_live, line);
         if row != rows.first(line) {
             spacing.before = 0.;
         }
-        if row != rows.first(line + 1).saturating_sub(1) {
+        if !last_row_of_line {
             spacing.after = 0.;
         }
         let (pad_top, pad_bottom) = if let Some(info) = &code_info {
@@ -1885,6 +1891,7 @@ impl Workspace {
             hits: self.editor.hits.len(),
             hit: self.editor.hit,
             composing: self.editor.composition.is_some(),
+            dark: theme.dark,
         };
         let cached = self
             .editor
@@ -1944,6 +1951,8 @@ impl Workspace {
         let focus = self.editor.focus.clone();
         let first_of_code = code_info.as_ref().is_some_and(|item| item.first_of_code);
         let last_of_code = code_info.as_ref().is_some_and(|item| item.last_of_code);
+        let setext_line = syntax_live.is_some_and(|s| s.setext_underline(line_start));
+        let h1_underline = should_draw_heading_underline(heading, last_row_of_line, setext_line);
         let pad_outer = px(metrics::CODE_PAD_OUTER);
         let caret_pos = Rc::new(Cell::new(None));
         let caret_pos_writer = caret_pos.clone();
@@ -1992,14 +2001,13 @@ impl Workspace {
                         theme.rule,
                     ));
                 }
-                if heading == Some(2) {
-                    // H2 下边线比分割线更淡：两者同为横线，靠明度区分层次。
+                if h1_underline {
                     window.paint_quad(fill(
                         Bounds::new(
                             point(bounds.left(), bounds.bottom() - px(2.)),
-                            size(bounds.size.width, px(1.)),
+                            size(bounds.size.width, px(2.)),
                         ),
-                        fade(theme.rule, 0.6),
+                        theme.heading_rule,
                     ));
                 }
                 if active
@@ -2833,8 +2841,17 @@ impl Projection {
     }
 }
 
+/// 仅在一级标题的末尾显示行下画强调底线；跳过 Setext 的 `===` 标记行。
+fn should_draw_heading_underline(
+    heading: Option<u8>,
+    last_row_of_line: bool,
+    setext_line: bool,
+) -> bool {
+    heading == Some(1) && last_row_of_line && !setext_line
+}
+
 /// 行排版缓存键：任一维度变化都会重新 shaping。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ShapeKey {
     revision: u64,
     generation: u64,
@@ -2846,6 +2863,7 @@ struct ShapeKey {
     hits: usize,
     hit: Option<usize>,
     composing: bool,
+    dark: bool,
 }
 
 /// 单行的 shaping 结果与投影，按行缓存。
@@ -3372,5 +3390,41 @@ mod tests {
                 .any(|run| run.background_color == Some(code_bg))
         );
         assert_eq!(inline.display.as_ref(), "`code`");
+    }
+
+    #[test]
+    fn heading_underline_only_draws_for_h1_last_row() {
+        use super::should_draw_heading_underline;
+
+        assert!(should_draw_heading_underline(Some(1), true, false));
+        assert!(!should_draw_heading_underline(Some(1), false, false));
+        assert!(!should_draw_heading_underline(Some(1), true, true));
+        for level in 2..=6 {
+            assert!(!should_draw_heading_underline(Some(level), true, false));
+        }
+        assert!(!should_draw_heading_underline(None, true, false));
+    }
+
+    #[test]
+    fn shape_key_differs_across_themes() {
+        use super::ShapeKey;
+
+        let light = ShapeKey {
+            revision: 1,
+            generation: 0,
+            width: 728.0_f32.to_bits(),
+            anchor: 0,
+            head: 0,
+            source: false,
+            hits: 0,
+            hit: None,
+            composing: false,
+            dark: theme::light().dark,
+        };
+        let dark = ShapeKey {
+            dark: theme::dark().dark,
+            ..light
+        };
+        assert_ne!(light, dark);
     }
 }

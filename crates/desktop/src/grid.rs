@@ -194,7 +194,17 @@ impl GridState {
 
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Workspace>) {
         if let Some(field) = &self.edit {
-            field.update(cx, |field, cx| field.set_theme(theme, cx));
+            let override_color = self.edit_cell.map(|(row, col)| {
+                if row == 0 || col == 0 {
+                    theme.text
+                } else {
+                    theme.text_2
+                }
+            });
+            field.update(cx, |field, cx| {
+                field.set_text_color_override(override_color);
+                field.set_theme(theme, cx);
+            });
         }
     }
 }

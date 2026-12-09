@@ -143,6 +143,10 @@ impl Field {
         cx.notify();
     }
 
+    pub fn set_text_color_override(&mut self, color: Option<Rgba>) {
+        self.text_color_override = color;
+    }
+
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         if self.theme.dark != theme.dark {
             self.theme = theme;
