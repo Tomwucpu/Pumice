@@ -1,0 +1,211 @@
+use pumice_core::{BlockKind, Markdown, Style};
+
+#[test]
+fn front_matter_is_a_block_instead_of_rule_and_setext() {
+    let text = "---\ntitle: 甲\ntags: [a]\n---\n\n正文\n";
+    let parsed = Markdown::parse(text);
+    let front = parsed.front_matter.clone().expect("front matter 应被识别");
+    assert!(text[front.clone()].starts_with("---"));
+    assert!(text[front.clone()].trim_end().ends_with("---"));
+    // 不再被解析成 Setext 标题，也不产生分割线样式。
+    assert!(parsed.headings.is_empty());
+    assert!(!parsed
+        .styles
+        .iter()
+        .any(|style| matches!(style.style, Style::Rule)));
+    assert!(parsed
+        .styles
+        .iter()
+        .any(|style| matches!(style.style, Style::FrontMatter)));
+    // 两行围栏按隐藏行处理，正文行保留。
+    assert!(parsed.front_matter_fence(0));
+    let close = text.rfind("---").unwrap();
+    assert!(parsed.front_matter_fence(close));
+    assert!(!parsed.front_matter_fence(text.find("title").unwrap()));
+    // 围栏行的 `---` 是可隐藏标记。
+    let marks: Vec<_> = parsed.markers.iter().map(|mark| &mark.token).collect();
+    assert!(marks.iter().any(|token| **token == (0..3)));
+    assert!(marks.iter().any(|token| token.start == close));
+}
+
+#[test]
+fn leading_rule_without_yaml_body_is_not_front_matter() {
+    // 第一行 `---` 之后紧跟空行：仍是分割线，不能被吞成 front matter。
+    let text = "---\n\n正文\n";
+    let parsed = Markdown::parse(text);
+    assert!(parsed.front_matter.is_none());
+    assert!(parsed
+        .styles
+        .iter()
+        .any(|style| matches!(style.style, Style::Rule)));
+}
+
+#[test]
+fn unterminated_yaml_is_not_front_matter() {
+    let text = "---\ntitle: 甲\n\n正文\n";
+    let parsed = Markdown::parse(text);
+    assert!(parsed.front_matter.is_none());
+}
+
+#[test]
+fn setext_heading_records_underline_line() {
+    let text = "标题\n===\n\n正文\n";
+    let parsed = Markdown::parse(text);
+    assert_eq!(parsed.headings.len(), 1);
+    let heading = &parsed.headings[0];
+    assert_eq!(heading.level, 1);
+    let underline = heading.underline.clone().expect("Setext 下划线应被记录");
+    assert_eq!(&text[underline.clone()], "===");
+    assert!(parsed.setext_underline(underline.start));
+    assert!(!parsed.setext_underline(0));
+}
+
+#[test]
+fn block_model_reports_headings_paragraphs_lists_quotes_and_rules() {
+    let text = "# 标题\n\n段落一\n\n- 甲\n- 乙\n\n> 引用\n\n---\n";
+    let parsed = Markdown::parse(text);
+    let kinds: Vec<BlockKind> = parsed.blocks.iter().map(|block| block.kind).collect();
+    assert!(kinds.contains(&BlockKind::Heading(1)));
+    assert!(kinds.contains(&BlockKind::Paragraph));
+    assert!(kinds.contains(&BlockKind::List { ordered: false }));
+    assert!(kinds.contains(&BlockKind::ListItem { ordered: false }));
+    assert!(kinds.contains(&BlockKind::Quote));
+    assert!(kinds.contains(&BlockKind::Rule));
+
+    // 段落块覆盖单行，标题块从第 0 行开始。
+    let heading = parsed
+        .blocks
+        .iter()
+        .find(|block| matches!(block.kind, BlockKind::Heading(1)))
+        .unwrap();
+    assert_eq!((heading.first_line, heading.last_line), (0, 0));
+    let paragraph = parsed
+        .blocks
+        .iter()
+        .find(|block| matches!(block.kind, BlockKind::Paragraph))
+        .unwrap();
+    assert_eq!(paragraph.first_line, 2);
+
+    // 第 4 行（`- 甲`）同时落在列表块与列表项块内。
+    let at_item: Vec<BlockKind> = parsed.blocks_at_line(4).map(|block| block.kind).collect();
+    assert!(at_item.contains(&BlockKind::List { ordered: false }));
+    assert!(at_item.contains(&BlockKind::ListItem { ordered: false }));
+}
+
+#[test]
+fn ordered_list_is_marked_in_block_model() {
+    let text = "1. 甲\n2. 乙\n";
+    let parsed = Markdown::parse(text);
+    assert!(parsed
+        .blocks
+        .iter()
+        .any(|block| block.kind == BlockKind::List { ordered: true }));
+}
+
+#[test]
+fn owners_at_returns_block_and_inline_ancestors() {
+    let text = "# **粗体** 标题\n";
+    let parsed = Markdown::parse(text);
+    let owners = parsed.owners_at(text.find("粗").unwrap());
+    // 外层标题块标记与内层粗体标记都要能被揭示。
+    assert!(owners.len() >= 2, "应同时包含标题与粗体 owner：{owners:?}");
+    let heading = owners.iter().find(|span| span.start == 0).unwrap();
+    assert_eq!(&text[heading.start..heading.end], "# **粗体** 标题\n");
+    let strong = owners
+        .iter()
+        .find(|span| text[span.start..span.end].starts_with("**"))
+        .unwrap();
+    assert_eq!(&text[strong.start..strong.end], "**粗体**");
+}
+
+#[test]
+fn owners_at_hits_line_start_so_home_reveals_markers() {
+    let text = "# 标题\n";
+    let parsed = Markdown::parse(text);
+    assert!(!parsed.owners_at(0).is_empty());
+}
+
+#[test]
+fn owners_at_reaches_cross_line_emphasis() {
+    let text = "**第一行\n第二行**\n";
+    let parsed = Markdown::parse(text);
+    let middle = text.find("二").unwrap();
+    let owners = parsed.owners_at(middle);
+    assert!(owners.iter().any(|span| span.start == 0));
+}
+
+#[test]
+fn revealed_at_unions_both_selection_ends() {
+    let text = "**甲** 与 *乙*\n";
+    let parsed = Markdown::parse(text);
+    let left = text.find('甲').unwrap();
+    let right = text.find('乙').unwrap();
+    let both = parsed.revealed_at(left, right);
+    assert!(both.iter().any(|span| text[span.start..span.end].starts_with("**")));
+    assert!(both.iter().any(|span| text[span.start..span.end].starts_with('*')));
+}
+
+#[test]
+fn shift_for_composition_keeps_every_span() {
+    let text = "**粗体**\n";
+    let mut parsed = Markdown::parse(text);
+    let marks = parsed.markers.len();
+    let styles = parsed.styles.len();
+    let owners = parsed.owners_at(text.find('体').unwrap()).len();
+
+    // 在「体」之后插入 3 字节拼音（组合起点落在粗体内部）。
+    let at = text.find('体').unwrap() + '体'.len_utf8();
+    parsed.shift_for_composition(at, 0, 3);
+
+    assert_eq!(parsed.markers.len(), marks, "组合态不得丢弃标记");
+    assert_eq!(parsed.styles.len(), styles, "组合态不得丢弃样式");
+    assert_eq!(parsed.owners_at(at).len(), owners, "owner 应被拉伸而非丢弃");
+
+    let strong = parsed
+        .markers
+        .iter()
+        .find(|mark| mark.token.start == 0)
+        .unwrap();
+    assert_eq!(strong.owner, 0..text.len() - 1 + 3);
+    let close = parsed
+        .markers
+        .iter()
+        .find(|mark| mark.token.start > 0)
+        .unwrap();
+    assert_eq!(close.token, (text.len() - 3 + 3)..(text.len() - 1 + 3));
+}
+
+#[test]
+fn shift_for_composition_replaces_previous_marked_range() {
+    let text = "**粗体**\n";
+    let mut parsed = Markdown::parse(text);
+    let at = text.find('体').unwrap() + '体'.len_utf8();
+    // 第一次：插入 3 字节预编辑。
+    parsed.shift_for_composition(at, 0, 3);
+    // 第二次：预编辑变长，替换掉刚才那 3 字节。
+    parsed.shift_for_composition(at, 3, 5);
+    let strong = parsed
+        .markers
+        .iter()
+        .find(|mark| mark.token.start == 0)
+        .unwrap();
+    assert_eq!(strong.owner.end, text.len() - 1 + 5);
+}
+
+#[test]
+fn patch_clears_blocks_on_newline_edit_and_keeps_them_on_inline_edit() {
+    let text = "段落一\n\n段落二\n";
+    let mut parsed = Markdown::parse(text);
+    let before = parsed.blocks.len();
+    assert!(before > 0);
+    // 行内插入：块范围随之拉伸，块模型保留。
+    let at = text.find('一').unwrap() + '一'.len_utf8();
+    parsed.patch(at..at, 2, true, 0, None);
+    assert_eq!(parsed.blocks.len(), before);
+    // 跨行编辑：跨越编辑点的块被丢弃，其后的块按行增量整体下移。
+    parsed.patch(at..at, 1, false, 1, None);
+    assert!(parsed
+        .blocks
+        .iter()
+        .all(|block| block.range.start >= at + 1));
+}

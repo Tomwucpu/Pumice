@@ -73,14 +73,14 @@ fn patch_keeps_unaffected_blocks_and_tables_aligned_across_edits() {
     let edit_at = text.find("段落").unwrap();
     // 在“正文段落”中间插入 6 个字节，紧随其后的表格偏移应同步后移 6 字节。
     let old_table = parsed.tables[0].clone();
-    parsed.patch(edit_at..edit_at, 6, true, None);
+    parsed.patch(edit_at..edit_at, 6, true, 0, None);
     assert_eq!(parsed.headings[0].range, 0.."# 标题\n".len());
     assert_eq!(parsed.tables[0], (old_table.start + 6)..(old_table.end + 6));
 
     // 直接修补表格本身范围时，表格区间应保留且更新为新长度。
     let cur = parsed.tables[0].clone();
     let next = cur.start..(cur.end + 4);
-    parsed.patch(cur, next.len(), false, Some(next.clone()));
+    parsed.patch(cur, next.len(), false, 0, Some(next.clone()));
     assert_eq!(parsed.tables[0], next);
 }
 
@@ -102,7 +102,7 @@ fn code_block_tracks_fence_info_content_and_patch() {
     // 在正文内部按 Enter 插入换行，代码块应完整保留且闭围栏同步后移。
     let edit_at = block.content.start + 4;
     let old_close = block.close_line.clone().unwrap();
-    parsed.patch(edit_at..edit_at, 1, false, None);
+    parsed.patch(edit_at..edit_at, 1, false, 1, None);
     let patched = &parsed.code_blocks[0];
     assert_eq!(patched.content.end, "前文\n\n```rust\nlet a = 1;\n".len() + 1);
     assert_eq!(
@@ -112,7 +112,7 @@ fn code_block_tracks_fence_info_content_and_patch() {
 
     // 修改语言区间时应保持块结构与偏移同步。
     let info = patched.info_span.clone();
-    parsed.patch(info.clone(), "python".len(), true, None);
+    parsed.patch(info.clone(), "python".len(), true, 0, None);
     assert_eq!(
         parsed.code_blocks[0].info_span,
         info.start..(info.start + "python".len())
@@ -151,7 +151,7 @@ fn set_task_checked_preserves_task_state_across_patch() {
     let second = parsed.tasks[1].range.clone();
 
     // 模拟点击第一个任务框：`[ ]` 替换为 `[x]`，patch 会删除原任务区间，随后同步恢复。
-    parsed.patch(first.clone(), 3, true, None);
+    parsed.patch(first.clone(), 3, true, 0, None);
     parsed.set_task_checked(&first, true);
 
     assert_eq!(parsed.tasks.len(), 2);
@@ -164,7 +164,7 @@ fn set_task_checked_preserves_task_state_across_patch() {
     }));
 
     // 再次翻转为未完成。
-    parsed.patch(first.clone(), 3, true, None);
+    parsed.patch(first.clone(), 3, true, 0, None);
     parsed.set_task_checked(&first, false);
     assert!(!parsed.tasks[0].checked);
     assert!(parsed.styles_in(first.clone()).any(|s| {
@@ -178,7 +178,7 @@ fn insert_task_registers_bullet_and_task_after_enter_patch() {
     let mut parsed = Markdown::parse(text);
     let edit_at = "- [x] 第一项".len();
     let inserted = "\n- [ ] ";
-    parsed.patch(edit_at..edit_at, inserted.len(), false, None);
+    parsed.patch(edit_at..edit_at, inserted.len(), false, 1, None);
 
     let new_line_start = edit_at + 1;
     let bullet = new_line_start;
