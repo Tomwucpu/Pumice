@@ -16,8 +16,24 @@ pub enum Style {
     Bullet,
     Task(bool),
     Rule,
+    /// `==高亮==`：pulldown-cmark 没有该扩展，由本地扫描补齐。
+    Highlight,
+    /// 脚注引用 `[^1]`，渲染成强调色小标。
+    Footnote,
+    Superscript,
+    Subscript,
     /// YAML front matter 正文，渲染层按紧凑等宽块显示。
     FrontMatter,
+}
+
+/// 「源文里是转义/实体，显示时替换成解码后的字符」的映射。
+///
+/// 渲染用源文切片而不是事件文本，因此转义 `\*` 与实体 `&amp;` 需要单独映射；
+/// 区间很小（2 字节到一个实体），显示映射的错位影响可以忽略。
+#[derive(Clone, Debug)]
+pub struct Replacement {
+    pub range: Span,
+    pub text: String,
 }
 
 #[derive(Clone, Debug)]
@@ -141,6 +157,8 @@ pub struct Markdown {
     pub items: Vec<Span>,
     /// 列表项的标记槽信息。
     pub item_marks: Vec<ItemMark>,
+    /// 转义与 HTML 实体的显示替换，按起点有序。
+    pub replacements: Vec<Replacement>,
     /// 块级模型：段落、标题、列表、引用、代码、表格、分割线、front matter。
     pub blocks: Vec<Block>,
     /// YAML front matter 的整块范围。
@@ -256,7 +274,12 @@ impl Markdown {
         let options = Options::ENABLE_TABLES
             | Options::ENABLE_TASKLISTS
             | Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+            | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+            // GFM 裸 URL 自动链接、脚注与上下标。
+            | Options::ENABLE_GFM
+            | Options::ENABLE_FOOTNOTES
+            | Options::ENABLE_SUPERSCRIPT
+            | Options::ENABLE_SUBSCRIPT;
         let starts = line_starts(text);
         let mut heading: Option<Heading> = None;
         let mut picture: Option<Picture> = None;
@@ -520,6 +543,13 @@ impl Markdown {
                                 ],
                             );
                         }
+                    } else if source.starts_with('<') && source.ends_with('>') {
+                        // `<url>` 自动链接：只隐藏尖括号，URL 本身仍是链接文字。
+                        add_marks(
+                            &mut result,
+                            &range,
+                            [range.start..range.start + 1, range.end - 1..range.end],
+                        );
                     }
                     link = Some(Link {
                         range: range.clone(),
@@ -591,7 +621,39 @@ impl Markdown {
                     if let Some(link) = &mut link {
                         link.label.push_str(&value);
                     }
+                    result
+                        .replacements
+                        .extend(text_replacements(text, &range, &value));
                     None
+                }
+                Event::HardBreak => {
+                    // 行尾的 `\\` 或两个空格：隐藏标记，换行本身由行模型负责。
+                    let token = range.start
+                        ..range.start + source.trim_end_matches(['\r', '\n']).len();
+                    add_marks(&mut result, &range, [token]);
+                    None
+                }
+                Event::FootnoteReference(_) => {
+                    if source.starts_with("[^") && source.ends_with(']') {
+                        add_marks(
+                            &mut result,
+                            &range,
+                            [range.start..range.start + 2, range.end - 1..range.end],
+                        );
+                    }
+                    Some(Style::Footnote)
+                }
+                Event::Start(Tag::Superscript) => {
+                    if let Some(tokens) = paired(text, &range, 1, b"^") {
+                        add_marks(&mut result, &range, tokens);
+                    }
+                    Some(Style::Superscript)
+                }
+                Event::Start(Tag::Subscript) => {
+                    if let Some(tokens) = paired(text, &range, 1, b"~") {
+                        add_marks(&mut result, &range, tokens);
+                    }
+                    Some(Style::Subscript)
                 }
                 Event::TaskListMarker(checked) => {
                     result.tasks.push(Task {
@@ -625,6 +687,13 @@ impl Markdown {
         result.pictures.sort_by_key(|item| item.range.start);
         result.links.sort_by_key(|link| link.range.start);
         result.item_marks.sort_by_key(|mark| mark.item.start);
+        scan_highlights(text, &mut result);
+        scan_escapes(text, &mut result);
+        scan_bare_urls(text, &mut result);
+        result.replacements.sort_by_key(|item| item.range.start);
+        result.links.sort_by_key(|link| link.range.start);
+        result.styles.sort_by_key(|item| item.range.start);
+        result.replacements.sort_by_key(|item| item.range.start);
         result.tasks.sort_by_key(|task| task.range.start);
         result.markers.sort_by_key(|mark| mark.token.start);
         result.styles.sort_by_key(|item| item.range.start);
@@ -696,6 +765,16 @@ impl Markdown {
             .rev()
             .take(64)
             .find(|block| offset < block.range.end)
+    }
+
+    /// 起点正好是该偏移的显示替换。
+    pub fn replacement_at(&self, offset: usize) -> Option<&Replacement> {
+        let index = self
+            .replacements
+            .partition_point(|item| item.range.start < offset);
+        self.replacements
+            .get(index)
+            .filter(|item| item.range.start == offset)
     }
 
     /// 命中包含该偏移的列表项标记。
@@ -834,6 +913,9 @@ impl Markdown {
                 mark.content = (mark.content as isize + delta) as usize;
             }
         }
+        for item in &mut self.replacements {
+            stretch_span(&mut item.range, start, end, delta);
+        }
         for table in &mut self.tables {
             stretch_span(table, start, end, delta);
         }
@@ -896,6 +978,8 @@ impl Markdown {
             mark.content = shift_bound(mark.content, &edit, delta);
             marker && item
         });
+        self.replacements
+            .retain_mut(|item| patch_span(&mut item.range, &edit, delta, false));
         self.tasks
             .retain_mut(|t| patch_span(&mut t.range, &edit, delta, false));
         self.code_blocks
@@ -1128,6 +1212,275 @@ fn prefix_ends(values: impl Iterator<Item = usize>) -> Vec<usize> {
             Some(*maximum)
         })
         .collect()
+}
+
+/// 把 `Event::Text` 的解码文本与源文逐字符对齐，为转义与实体生成替换映射。
+///
+/// 对齐一旦失败（解码文本与源文长度/内容不一致）就放弃整段，宁可显示原样
+/// 也不能错位替换。逐字符校验保证替换只发生在「源文 token 与解码字符一一对应」的地方。
+fn text_replacements(source: &str, range: &Span, decoded: &str) -> Vec<Replacement> {
+    let mut result = Vec::new();
+    let slice = match source.get(range.clone()) {
+        Some(slice) => slice,
+        None => return result,
+    };
+    let bytes = slice.as_bytes();
+    let mut si = 0;
+    let mut di = 0;
+    while si < bytes.len() && di < decoded.len() {
+        let b = bytes[si];
+        if b == b'\\' && bytes.get(si + 1).is_some_and(u8::is_ascii_punctuation) {
+            let escaped = slice[si + 1..].chars().next();
+            let shown = decoded[di..].chars().next();
+            if escaped.is_some() && escaped == shown {
+                let ch = escaped.unwrap();
+                result.push(Replacement {
+                    range: range.start + si..range.start + si + 2,
+                    text: ch.to_string(),
+                });
+                si += 2;
+                di += ch.len_utf8();
+                continue;
+            }
+        }
+        if b == b'&'
+            && let Some(semi) = slice[si..].find(';')
+            && semi <= 32
+            && !slice[si + 1..si + semi]
+                .bytes()
+                .any(|c| c.is_ascii_whitespace())
+        {
+            let token = &slice[si..si + semi + 1];
+            let shown = decoded[di..].chars().next();
+            if shown.is_some() && decode_entity(token) == shown {
+                let ch = shown.unwrap();
+                result.push(Replacement {
+                    range: range.start + si..range.start + si + semi + 1,
+                    text: ch.to_string(),
+                });
+                si += semi + 1;
+                di += ch.len_utf8();
+                continue;
+            }
+        }
+        // 逐字符对齐校验：不一致说明有未覆盖的解码规则，放弃整段。
+        let raw = slice[si..].chars().next();
+        let shown = decoded[di..].chars().next();
+        if raw.is_none() || shown.is_none() || raw != shown {
+            result.clear();
+            return result;
+        }
+        si += raw.unwrap().len_utf8();
+        di += shown.unwrap().len_utf8();
+    }
+    result
+}
+
+/// 最小 HTML 实体表：覆盖技术写作常见符号，其余交给「显示原样」。
+fn decode_entity(token: &str) -> Option<char> {
+    let body = token.strip_prefix('&')?.strip_suffix(';')?;
+    if let Some(number) = body.strip_prefix('#') {
+        let value = if let Some(hex) = number.strip_prefix(['x', 'X']) {
+            u32::from_str_radix(hex, 16).ok()?
+        } else {
+            number.parse::<u32>().ok()?
+        };
+        return char::from_u32(value);
+    }
+    Some(match body {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => '\u{a0}',
+        "hellip" => '…',
+        "mdash" => '—',
+        "ndash" => '–',
+        "lsquo" => '‘',
+        "rsquo" => '’',
+        "ldquo" => '“',
+        "rdquo" => '”',
+        "laquo" => '«',
+        "raquo" => '»',
+        "copy" => '©',
+        "reg" => '®',
+        "trade" => '™',
+        "times" => '×',
+        "divide" => '÷',
+        "plusmn" => '±',
+        "deg" => '°',
+        "middot" => '·',
+        "bull" => '•',
+        "sect" => '§',
+        "para" => '¶',
+        "euro" => '€',
+        "pound" => '£',
+        "yen" => '¥',
+        "cent" => '¢',
+        "larr" => '←',
+        "rarr" => '→',
+        "uarr" => '↑',
+        "darr" => '↓',
+        "le" => '≤',
+        "ge" => '≥',
+        "ne" => '≠',
+        "infin" => '∞',
+        _ => return None,
+    })
+}
+
+/// 这些区域内不做本地扫描：代码里 `\` 与 `http://` 都是普通文本，
+/// 链接语法内部（包括 URL 部分）也不需要再识别。
+fn skip_ranges(result: &Markdown) -> Vec<Span> {
+    let mut skip: Vec<Span> = result
+        .code_blocks
+        .iter()
+        .map(|block| block.range.clone())
+        .collect();
+    skip.extend(
+        result
+            .styles
+            .iter()
+            .filter(|style| matches!(style.style, Style::Code | Style::Link))
+            .map(|style| style.range.clone()),
+    );
+    skip.sort_by_key(|span| span.start);
+    skip
+}
+
+/// GFM 风格的裸 URL 自动链接。pulldown-cmark 0.13 的 `ENABLE_GFM` 只作用于
+/// 引用标签（`> [!NOTE]`），不支持裸 URL，因此这里本地识别。
+fn scan_bare_urls(text: &str, result: &mut Markdown) {
+    let skip = skip_ranges(result);
+    let skipped = |offset: usize| -> bool {
+        let index = skip.partition_point(|span| span.start <= offset);
+        index > 0 && offset < skip[index - 1].end
+    };
+    let mut push = |start: usize, end: usize| {
+        let span = start..end;
+        let target = text[span.clone()].to_owned();
+        result.links.push(Link {
+            range: span.clone(),
+            target,
+            label: String::new(),
+        });
+        result.styles.push(Styled {
+            range: span,
+            style: Style::Link,
+        });
+    };
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let is_scheme = (bytes[i..].starts_with(b"https://") || bytes[i..].starts_with(b"http://"))
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric());
+        if is_scheme && !skipped(i) {
+            let mut end = i;
+            while end < bytes.len() {
+                let ch = text[end..].chars().next().unwrap();
+                if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '`') {
+                    break;
+                }
+                end += ch.len_utf8();
+            }
+            // GFM 会去掉结尾的标点与不成对的右括号。
+            while end > i {
+                let ch = text[..end].chars().next_back().unwrap();
+                if matches!(ch, '.' | ',' | ';' | ':' | '!' | '?' | '*' | '_' | '~') {
+                    end -= ch.len_utf8();
+                    continue;
+                }
+                if ch == ')' {
+                    let opens = text[i..end].matches('(').count();
+                    let closes = text[i..end].matches(')').count();
+                    if closes > opens {
+                        end -= 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if end > i + 8 {
+                push(i, end);
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// 转义序列的显示替换。被转义的字符由 pulldown 拆成独立事件，反斜杠本身
+/// 不在任何事件里，只能按源文补扫。`\` + 反斜杠也算一对。
+fn scan_escapes(text: &str, result: &mut Markdown) {
+    let skip = skip_ranges(result);
+    let skipped = |offset: usize| -> bool {
+        let index = skip.partition_point(|span| span.start <= offset);
+        index > 0 && offset < skip[index - 1].end
+    };
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        // 补扫是顺序进行的，前面刚写入的替换也要挡住，避免 `\\` 被重复处理。
+        let covered = result
+            .replacements
+            .iter()
+            .any(|item| item.range.contains(&i));
+        if bytes[i] == b'\\'
+            && bytes[i + 1].is_ascii_punctuation()
+            && !skipped(i)
+            && !covered
+        {
+            result.replacements.push(Replacement {
+                range: i..i + 2,
+                text: text[i + 1..].chars().next().unwrap().to_string(),
+            });
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+/// 本地扫描 `==高亮==`。pulldown-cmark 没有这个扩展，跳过代码块、行内代码
+/// 与链接（URL 里可能出现 `==`），同一行内成对才生效。
+fn scan_highlights(text: &str, result: &mut Markdown) {
+    let skip = skip_ranges(result);
+    let skipped = |offset: usize| -> bool {
+        let index = skip.partition_point(|span| span.start <= offset);
+        index > 0 && offset < skip[index - 1].end
+    };
+
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'=' && bytes[i + 1] == b'=' && !skipped(i) {
+            let line_end = text[i..].find('\n').map_or(text.len(), |at| i + at);
+            let mut j = i + 2;
+            let mut close = None;
+            while j + 1 < line_end {
+                if bytes[j] == b'=' && bytes[j + 1] == b'=' && !skipped(j) {
+                    close = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = close
+                && !text[i + 2..end].trim().is_empty()
+            {
+                let span = i..end + 2;
+                add_marks(result, &span, [i..i + 2, end..end + 2]);
+                result.styles.push(Styled {
+                    range: span,
+                    style: Style::Highlight,
+                });
+                i = end + 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
 }
 
 /// 图片是否独占一行：整行去掉空白后就是图片语法本身。

@@ -2320,6 +2320,12 @@ impl Projection {
             .copied()
             .filter(|mark| link_owners.contains(&mark.owner))
             .collect();
+        // 转义与实体的显示替换：按起点查找，渲染时用解码文本替换源文切片。
+        let replacements: Vec<&pumice_core::Replacement> = syntax
+            .into_iter()
+            .flat_map(|syntax| syntax.replacements.iter())
+            .filter(|item| item.range.end > start && item.range.start < span.end)
+            .collect();
         // 围栏行（含语言信息）在源码模式整行弱化，与代码正文拉开层次。
         let fence_line = syntax.is_some_and(|syntax| {
             syntax.code_blocks.iter().any(|block| {
@@ -2350,6 +2356,11 @@ impl Projection {
         for mark in &link_marks {
             points.push(mark.token.start.clamp(span.start, span.end));
             points.push(mark.token.end.clamp(span.start, span.end));
+        }
+        // 转义/实体的替换必须整段对齐，否则显示映射会错位。
+        for item in &replacements {
+            points.push(item.range.start.clamp(span.start, span.end));
+            points.push(item.range.end.clamp(span.start, span.end));
         }
         if let Some(strike_from) = task_strike_from {
             points.push(strike_from.clamp(span.start, span.end));
@@ -2442,6 +2453,14 @@ impl Projection {
                 strikethrough: None,
             };
             let mut display_text = text;
+            // 源码模式显示原始源文，替换只作用于实时模式。
+            if !source
+                && let Some(replacement) = replacements
+                    .iter()
+                    .find(|item| item.range == range)
+            {
+                display_text = replacement.text.as_str();
+            }
             if let Some(level) = header {
                 run.font.weight = theme.heading_weight(level);
                 if level >= 6 {
@@ -2495,6 +2514,19 @@ impl Projection {
                     MarkdownStyle::FrontMatter => {
                         run.font.family = theme.mono().into();
                         run.color = theme.text_3.into();
+                    }
+                    MarkdownStyle::Highlight => {
+                        // 记号笔底色：走 run 背景而不是画布，选区叠在上面仍然可见。
+                        run.background_color = Some(theme.mark_bg.into());
+                    }
+                    MarkdownStyle::Footnote => {
+                        if !source && !task_done_content {
+                            run.color = theme.accent.into();
+                        }
+                    }
+                    MarkdownStyle::Superscript | MarkdownStyle::Subscript => {
+                        // GPUI 的 TextRun 不支持基线偏移，用次级文字色区分上下标。
+                        run.color = theme.text_2.into();
                     }
                     MarkdownStyle::Quote | MarkdownStyle::Rule | MarkdownStyle::Task(_) => {}
                     MarkdownStyle::Heading(_) => {}
@@ -3111,6 +3143,28 @@ mod tests {
             .expect("URL 应单独成段");
         assert_eq!(url.1, dim);
         assert!(!url.2);
+    }
+
+    #[test]
+    fn escapes_and_entities_render_decoded_text() {
+        let theme = theme::light();
+        let mark_bg: Hsla = theme.mark_bg.into();
+        let text = "\\*高亮==甲==&amp;";
+
+        let live = project(text, RenderMode::Live, &[]);
+        // 实时模式：转义与实体替换成解码字符，`==` 定界符隐藏。
+        assert_eq!(live.display.as_ref(), "*高亮甲&");
+
+        // 高亮用记号笔底色，定界符隐藏。
+        assert!(
+            live.runs
+                .iter()
+                .any(|run| run.background_color == Some(mark_bg))
+        );
+
+        // 源码模式保持原样。
+        let source = project(text, RenderMode::Source, &[]);
+        assert_eq!(source.display.as_ref(), text);
     }
 
     #[test]

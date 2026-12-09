@@ -228,7 +228,8 @@ fn pictures_report_block_and_inline_layout() {
 fn links_record_target_and_label() {
     let text = "见 [文档](https://example.com/a) 与 [引用][id]\n\n[id]: https://example.com/b\n";
     let parsed = Markdown::parse(text);
-    assert_eq!(parsed.links.len(), 2);
+    // 行内链接、引用式链接，以及定义行里的裸 URL（GFM 自动链接）。
+    assert_eq!(parsed.links.len(), 3);
 
     let inline = parsed.link_at(text.find("文档").unwrap()).expect("应命中行内链接");
     assert_eq!(inline.target, "https://example.com/a");
@@ -239,8 +240,13 @@ fn links_record_target_and_label() {
         .link_at(text.find("引用").unwrap())
         .expect("应命中引用式链接");
     assert_eq!(reference.target, "https://example.com/b");
-    // 链接范围之外的偏移不命中。
+    // 链接范围之外的偏移不命中；定义行的裸 URL 也登记成链接。
     assert!(parsed.link_at(text.find("见").unwrap()).is_none());
+    let bare = parsed
+        .link_at(text.rfind("https://").unwrap())
+        .expect("裸 URL 应命中");
+    assert_eq!(bare.target, "https://example.com/b");
+    assert_eq!(&text[bare.range.clone()], "https://example.com/b");
 }
 
 #[test]
@@ -297,4 +303,103 @@ fn item_marks_survive_inline_patch_and_drop_on_marker_edit() {
     let mut parsed = Markdown::parse(text);
     parsed.patch(1..1, 1, true, 0, None);
     assert!(parsed.item_marks.is_empty());
+}
+
+#[test]
+fn escapes_and_entities_map_to_decoded_text() {
+    let text = "转义 \\* 与实体 &amp; &copy; &#x41;\n";
+    let parsed = Markdown::parse(text);
+    let map: Vec<(String, String)> = parsed
+        .replacements
+        .iter()
+        .map(|item| (text[item.range.clone()].to_owned(), item.text.clone()))
+        .collect();
+    assert_eq!(
+        map,
+        vec![
+            ("\\*".to_owned(), "*".to_owned()),
+            ("&amp;".to_owned(), "&".to_owned()),
+            ("&copy;".to_owned(), "©".to_owned()),
+            ("&#x41;".to_owned(), "A".to_owned()),
+        ]
+    );
+    // 每条替换都能在解码文本里找到对应字符。
+    for (token, shown) in &map {
+        assert_ne!(*token, *shown);
+        assert!(text.contains(token.as_str()));
+    }
+}
+
+#[test]
+fn autolink_brackets_and_hard_breaks_are_hidden() {
+    let text = "<https://example.com> 结尾\\\n下一行\n";
+    let parsed = Markdown::parse(text);
+    let tokens: Vec<&str> = parsed
+        .markers
+        .iter()
+        .map(|mark| &text[mark.token.clone()])
+        .collect();
+    // 尖括号各成一个标记，硬换行的反斜杠整体隐藏。
+    assert!(tokens.iter().any(|token| *token == "<"));
+    assert!(tokens.iter().any(|token| *token == ">"));
+    assert!(tokens.iter().any(|token| *token == "\\"));
+    // 自动链接本身就是链接样式，裸 URL 不产生标记。
+    let link = parsed
+        .link_at(text.find("example.com").unwrap())
+        .expect("尖括号自动链接应命中");
+    assert_eq!(link.target, "https://example.com");
+
+    let bare = "访问 https://example.com/docs 即可\n";
+    let parsed_bare = Markdown::parse(bare);
+    assert!(
+        parsed_bare
+            .link_at(bare.find("example.com").unwrap())
+            .is_some(),
+        "GFM 裸 URL 应被识别为链接"
+    );
+    assert!(parsed_bare.markers.is_empty(), "裸 URL 没有可隐藏标记");
+}
+
+#[test]
+fn footnotes_superscript_and_subscript_produce_marks() {
+    let text = "脚注[^1] 与上标 ^2^ 和下标 ~x~\n\n[^1]: 定义\n";
+    let parsed = Markdown::parse(text);
+    let tokens: Vec<&str> = parsed
+        .markers
+        .iter()
+        .map(|mark| &text[mark.token.clone()])
+        .collect();
+    assert!(tokens.iter().any(|token| *token == "[^"), "脚注前缀应可隐藏");
+    assert!(tokens.iter().any(|token| *token == "]"), "脚注后缀应可隐藏");
+    assert!(tokens.iter().any(|token| *token == "^"), "上标定界符应可隐藏");
+    assert!(tokens.iter().any(|token| *token == "~"), "下标定界符应可隐藏");
+    assert!(parsed
+        .styles
+        .iter()
+        .any(|style| matches!(style.style, Style::Footnote)));
+    assert!(parsed
+        .styles
+        .iter()
+        .any(|style| matches!(style.style, Style::Superscript)));
+    assert!(parsed
+        .styles
+        .iter()
+        .any(|style| matches!(style.style, Style::Subscript)));
+}
+
+#[test]
+fn highlight_scans_pairs_but_skips_code() {
+    let text = "==重点== 与 `a == b` 与代码\n\n```rust\nlet x = a == b;\n```\n";
+    let parsed = Markdown::parse(text);
+    let highlights: Vec<&str> = parsed
+        .styles
+        .iter()
+        .filter(|style| matches!(style.style, Style::Highlight))
+        .map(|style| &text[style.range.clone()])
+        .collect();
+    assert_eq!(highlights, vec!["==重点=="], "代码里的 == 不应算高亮");
+    assert!(parsed
+        .markers
+        .iter()
+        .any(|mark| &text[mark.token.clone()] == "=="));
 }
