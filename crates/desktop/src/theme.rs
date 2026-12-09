@@ -78,6 +78,11 @@ pub struct Theme {
     pub syn_string: Rgba,
     pub syn_number: Rgba,
     pub syn_type: Rgba,
+    pub syn_function: Rgba,
+    pub syn_property: Rgba,
+    pub syn_punct: Rgba,
+    pub syn_attribute: Rgba,
+    pub syn_tag: Rgba,
 
     /// `==高亮==` 的记号笔底色，与查找命中区分开。
     pub mark_bg: Rgba,
@@ -125,6 +130,11 @@ pub fn light() -> Theme {
         syn_string: rgb(0x5e7a46),
         syn_number: rgb(0x9a5b25),
         syn_type: rgb(0x2e6f73),
+        syn_function: rgb(0x6f42c1),
+        syn_property: rgb(0x0550ae),
+        syn_punct: rgb(0x6a737d),
+        syn_attribute: rgb(0x953800),
+        syn_tag: rgb(0x116329),
 
         mark_bg: rgba(0xf5c54252),
     }
@@ -172,6 +182,11 @@ pub fn dark() -> Theme {
         syn_string: rgb(0xa6b77f),
         syn_number: rgb(0xd49b6a),
         syn_type: rgb(0x7cb8bc),
+        syn_function: rgb(0xb392f0),
+        syn_property: rgb(0x79b8ff),
+        syn_punct: rgb(0x8b949e),
+        syn_attribute: rgb(0xffab70),
+        syn_tag: rgb(0x7ec27a),
 
         mark_bg: rgba(0xf5c5423d),
     }

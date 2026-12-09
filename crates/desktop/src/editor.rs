@@ -9,7 +9,7 @@ use std::{
 use gpui::{prelude::*, *};
 use pumice_core::{
     CodeBlock, Continuation, Document, HighlightToken, Markdown, Selection, Style as MarkdownStyle,
-    TokenKind, continuation, dedent_line, highlight_line, indent_line, indent_step, parse_prefix,
+    TokenKind, continuation, dedent_line, highlight_block, indent_line, indent_step, parse_prefix,
     renumber,
 };
 
@@ -143,6 +143,9 @@ pub struct Editor {
     queued: Option<Task<()>>,
     composition: Option<Composition>,
     layouts: Rc<RefCell<BTreeMap<usize, Geometry>>>,
+    /// 跨行词法高亮缓存：按「代码块起点 + 修订号」缓存整块 token，
+    /// 行渲染只做一次查表，不再每行重扫。
+    highlights: RefCell<BTreeMap<usize, CachedHighlight>>,
     dragging: bool,
     /// 光标当前是否处于可见相位，由聚焦时的定时任务翻转。
     pub caret_on: bool,
@@ -171,6 +174,7 @@ impl Editor {
             queued: None,
             composition: None,
             layouts: Rc::default(),
+            highlights: RefCell::default(),
             dragging: false,
             caret_on: true,
             task_toggle_seq: 0,
@@ -214,6 +218,7 @@ impl Editor {
         } else {
             self.parsed = Markdown::default();
             self.parsed_generation = u64::MAX;
+        self.highlights.borrow_mut().clear();
         }
         self.outline.clear();
         self.hits.clear();
@@ -225,6 +230,29 @@ impl Editor {
         self.rows = Rows::new(&self.doc);
         self.list.reset(self.rows.count(&self.doc));
         self.reveal(caret);
+    }
+
+    /// 取得代码块整块的高亮 token（按行），带修订号缓存。
+    pub fn code_highlight(&self, block: &CodeBlock) -> Rc<Vec<Vec<HighlightToken>>> {
+        let revision = self.doc.revision();
+        if let Some(cached) = self.highlights.borrow().get(&block.range.start)
+            && cached.revision == revision
+        {
+            return cached.lines.clone();
+        }
+        let content = self.doc.slice(block.content.clone());
+        let lines = Rc::new(highlight_block(block.language.as_deref(), &content));
+        let mut cache = self.highlights.borrow_mut();
+        // 编辑后旧修订号的缓存整体失效，避免长会话里无限增长。
+        cache.retain(|_, entry| entry.revision == revision);
+        cache.insert(
+            block.range.start,
+            CachedHighlight {
+                revision,
+                lines: lines.clone(),
+            },
+        );
+        lines
     }
 
     pub fn analysis(&self) -> Option<&Markdown> {
@@ -1699,12 +1727,35 @@ impl Workspace {
         let current = self.editor.current_hit();
         // 源码模式下围栏行不折成卡片，但仍属于代码块：保留等宽字体与语言着色。
         let in_code = code_info.is_some() || (mode.is_source() && code_meta.is_some());
-        let code_language = code_info
-            .as_ref()
-            .map(|info| info.language.as_deref())
-            .unwrap_or_else(|| code_meta.and_then(|block| block.language.as_deref()));
         let code_tokens = if in_code && !raw.is_empty() {
-            highlight_line(code_language, &raw)
+            code_meta
+                .map(|block| {
+                    let lines = self.editor.code_highlight(block);
+                    // 整块 token 相对代码行行首，换算到本显示行（超长行会被拆段）。
+                    let first = doc.line_at(block.content.start);
+                    let shift = line_start as isize - start as isize;
+                    lines
+                        .get(line.saturating_sub(first))
+                        .map(|tokens| {
+                            tokens
+                                .iter()
+                                .filter_map(|token| {
+                                    let from = (token.range.start as isize + shift)
+                                        .clamp(0, raw.len() as isize)
+                                        as usize;
+                                    let to = (token.range.end as isize + shift)
+                                        .clamp(0, raw.len() as isize)
+                                        as usize;
+                                    (to > from).then(|| HighlightToken {
+                                        range: from..to,
+                                        kind: token.kind,
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -2572,6 +2623,11 @@ impl Projection {
                     }
                     TokenKind::Number => run.color = theme.syn_number.into(),
                     TokenKind::Type => run.color = theme.syn_type.into(),
+                    TokenKind::Function => run.color = theme.syn_function.into(),
+                    TokenKind::Property => run.color = theme.syn_property.into(),
+                    TokenKind::Punctuation => run.color = theme.syn_punct.into(),
+                    TokenKind::Attribute => run.color = theme.syn_attribute.into(),
+                    TokenKind::Tag => run.color = theme.syn_tag.into(),
                 }
             }
             if let Some(hit) = hits.iter().find(|hit| hit.contains(&range.start)) {
@@ -2676,6 +2732,12 @@ impl Projection {
         }
         self.source_end
     }
+}
+
+/// 整块代码高亮缓存条目。
+struct CachedHighlight {
+    revision: u64,
+    lines: Rc<Vec<Vec<HighlightToken>>>,
 }
 
 struct Geometry {
