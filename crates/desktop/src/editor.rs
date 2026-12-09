@@ -1858,7 +1858,7 @@ impl Workspace {
         } else {
             Vec::new()
         };
-        let mut projection = Projection::new(
+        let projection = Projection::new(
             &raw,
             start,
             syntax,
