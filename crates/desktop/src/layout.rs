@@ -34,6 +34,40 @@ impl RenderMode {
     }
 }
 
+/// 行高变化后把列表滚动位置平移 `delta` 像素，必要时跨行。
+///
+/// `height_of` 返回某一显示行的高度；拿不到高度（该行不在视口内）时停在上一个边界，
+/// 宁可少修正一点也不要跳到不可预期的位置。
+pub fn shift_scroll(
+    top: usize,
+    offset: f32,
+    delta: f32,
+    height_of: &dyn Fn(usize) -> Option<f32>,
+) -> (usize, f32) {
+    let mut item = top;
+    let mut offset = offset - delta;
+    // 内容下移（delta > 0）时滚动位置要上移，跨过行边界时借用上一行的高度。
+    while offset < 0. {
+        if item == 0 {
+            return (0, 0.);
+        }
+        let Some(height) = height_of(item - 1) else {
+            return (item, 0.);
+        };
+        item -= 1;
+        offset += height;
+    }
+    // 内容上移时行内偏移可能超过当前行高，顺延到下一行。
+    while let Some(height) = height_of(item)
+        && offset > height
+        && item + 1 <= top
+    {
+        offset -= height;
+        item += 1;
+    }
+    (item, offset)
+}
+
 /// 列表标记槽宽度。标记本身被隐藏，正文从槽位右侧开始，
 /// 圆点与编号右对齐在槽内，因此进出列表项时正文不会左右跳动。
 pub const LIST_SLOT_W: f32 = 22.;
@@ -299,6 +333,20 @@ mod tests {
         assert!(source_gutter_width(1000) > source_gutter_width(99));
         assert!(source_gutter_width(100_000) > source_gutter_width(1000));
         assert!(source_gutter_width(0) >= SOURCE_GUTTER_MIN);
+    }
+
+    #[test]
+    fn shift_scroll_moves_across_rows_and_clamps() {
+        let heights = |row: usize| Some(if row == 0 { 40. } else { 30. });
+        // 行内偏移足够时不动行号。
+        assert_eq!(shift_scroll(2, 20., -5., &heights), (2, 25.));
+        // 上移跨过行边界：借用上一行的高度。
+        assert_eq!(shift_scroll(2, 10., 25., &heights), (1, 15.));
+        // 一直上移到文档开头时夹住。
+        assert_eq!(shift_scroll(1, 5., 200., &heights), (0, 0.));
+        // 拿不到高度时停在边界，不做跨行推测。
+        let unknown = |_: usize| None;
+        assert_eq!(shift_scroll(2, 10., 25., &unknown), (2, 0.));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use pumice_core::{BlockKind, Markdown, Style};
+use pumice_core::{BlockKind, Markdown, Style, prefix_boundary};
 
 #[test]
 fn front_matter_is_a_block_instead_of_rule_and_setext() {
@@ -402,4 +402,82 @@ fn highlight_scans_pairs_but_skips_code() {
         .markers
         .iter()
         .any(|mark| &text[mark.token.clone()] == "=="));
+}
+
+#[test]
+fn patch_invalidates_element_when_editing_inside_delimiter() {
+    let text = "**粗体** 与 `code`\n";
+    // 在两个 `*` 之间插入：定界符被破坏，加粗必须立刻失效。
+    let mut parsed = Markdown::parse(text);
+    parsed.patch(1..1, 1, true, 0, None);
+    assert!(
+        !parsed
+            .styles
+            .iter()
+            .any(|style| matches!(style.style, Style::Strong)),
+        "编辑落在定界符内部时不应继续加粗"
+    );
+
+    // 删掉一个 `*`：同样失效。
+    let mut parsed = Markdown::parse(text);
+    parsed.patch(0..1, 0, true, 0, None);
+    assert!(!parsed
+        .styles
+        .iter()
+        .any(|style| matches!(style.style, Style::Strong)));
+
+    // 在定界符之后插入（`**|`）不算破坏定界符，样式保留。
+    let mut parsed = Markdown::parse(text);
+    parsed.patch(2..2, 1, true, 0, None);
+    assert!(parsed
+        .styles
+        .iter()
+        .any(|style| matches!(style.style, Style::Strong)));
+}
+
+#[test]
+fn merge_block_replaces_only_the_given_range() {
+    let text = "# 标题\n\n段落一\n\n段落二\n";
+    let mut parsed = Markdown::parse(text);
+    let start = text.find("段落一").unwrap();
+    let end = text.find("段落二").unwrap();
+    let base_line = text[..start].bytes().filter(|b| *b == b'\n').count();
+    let slice = &text[start..end];
+    parsed.merge_block(slice, start..end, base_line);
+
+    // 其它块不受影响：标题仍在，段落二仍在。
+    assert_eq!(parsed.headings.len(), 1);
+    assert!(parsed
+        .blocks
+        .iter()
+        .any(|block| matches!(block.kind, BlockKind::Paragraph) && block.first_line == 2));
+    assert!(parsed
+        .blocks
+        .iter()
+        .any(|block| matches!(block.kind, BlockKind::Paragraph) && block.first_line == 4));
+
+    // 区间内的新内容带正确偏移：把「段落一」改成加粗后样式落在该区间内。
+    let mut parsed = Markdown::parse(text);
+    let edited = text.replace("段落一", "**加粗**");
+    let start = edited.find("**").unwrap();
+    let end = start + "**加粗**\n".len();
+    parsed.merge_block(&edited[start..end], start..end, 2);
+    assert!(parsed
+        .styles
+        .iter()
+        .any(|style| matches!(style.style, Style::Strong) && style.range.start == start));
+}
+
+#[test]
+fn prefix_boundary_cuts_at_blank_line_outside_fences() {
+    let text = "段落一\n\n段落二\n\n```rust\nfn a() {}\n\n```\n\n段落三\n";
+    let limit = text.find("段落三").unwrap();
+    let cut = prefix_boundary(text, limit);
+    assert!(cut > 0 && cut <= limit);
+    // 切点必须落在空行之后，而不是围栏内部。
+    assert_eq!(&text[cut - 1..cut], "\n");
+    assert!(!text[..cut].ends_with("fn a() {}\n\n"));
+
+    // 完全没有空行时不分片。
+    assert_eq!(prefix_boundary("一行到底没有空行\n", 64), 0);
 }

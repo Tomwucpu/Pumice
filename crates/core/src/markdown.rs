@@ -232,6 +232,30 @@ fn prefix_marker(text: &str, allowed: &str) -> usize {
     }
 }
 
+/// 大文档首屏分片的切点：不超过 `limit` 的最后一个「围栏之外的空行」。
+///
+/// 分片只用于让首屏先有格式：解析结果按前缀对齐，越界部分仍是纯文本。
+/// 切在围栏内会把代码块拆成两半，因此要跟踪围栏状态；找不到合适切点时返回 0。
+pub fn prefix_boundary(text: &str, limit: usize) -> usize {
+    let mut best = 0;
+    let mut fence = false;
+    let mut start = 0;
+    while start < text.len() && start < limit {
+        let end = text[start..]
+            .find('\n')
+            .map_or(text.len(), |index| start + index);
+        let line = &text[start..end];
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fence = !fence;
+        } else if !fence && line.trim().is_empty() {
+            best = (end + 1).min(text.len());
+        }
+        start = end + 1;
+    }
+    best
+}
+
 fn line_starts(text: &str) -> Vec<usize> {
     let mut starts = vec![0];
     starts.extend(
@@ -945,6 +969,20 @@ impl Markdown {
     ) {
         let delta = inserted_len as isize - (edit.end - edit.start) as isize;
 
+        // 编辑落在定界符上（删掉一部分，或在定界符内部插入）时主动失效该元素：
+        // 宁可短暂显示源码，也不要错误地继续加粗/保持链接。
+        // 边界插入（`**|`）不算，用户仍可继续往元素里追加内容。
+        let touched: Vec<Span> = self
+            .markers
+            .iter()
+            .filter(|mark| {
+                let token = &mark.token;
+                (edit.start < token.end && token.start < edit.end)
+                    || (edit.start == edit.end && token.start < edit.start && edit.start < token.end)
+            })
+            .map(|mark| mark.owner.clone())
+            .collect();
+
         self.markers.retain_mut(|mark| {
             if mark.token.end <= edit.start {
                 patch_span(&mut mark.owner, &edit, delta, same_line)
@@ -962,11 +1000,12 @@ impl Markdown {
         self.styles.retain_mut(|item| {
             let stretch = same_line
                 && !matches!(item.style, Style::Bullet | Style::Task(_) | Style::Rule);
-            patch_span(&mut item.range, &edit, delta, stretch)
+            !touched.contains(&item.range) && patch_span(&mut item.range, &edit, delta, stretch)
         });
 
-        self.headings
-            .retain_mut(|h| patch_span(&mut h.range, &edit, delta, same_line));
+        self.headings.retain_mut(|h| {
+            !touched.contains(&h.range) && patch_span(&mut h.range, &edit, delta, same_line)
+        });
         self.pictures
             .retain_mut(|p| patch_span(&mut p.range, &edit, delta, false));
         self.links
@@ -1037,6 +1076,142 @@ impl Markdown {
             self.tables.insert(pos, next);
         }
 
+        self.rebuild_indices();
+    }
+
+    /// 用「只解析一个块」的结果局部替换已有解析，覆盖 `range`。
+    ///
+    /// 大文档逐键全文解析太贵，这里只重解析光标所在的块：调用方传入该块的源文切片、
+    /// 它在全文中的绝对区间与起始行号，旧条目按「与区间相交」丢弃，新条目整体平移。
+    pub fn merge_block(&mut self, slice: &str, range: Span, base_line: usize) {
+        if slice.is_empty() {
+            return;
+        }
+        let fresh = Self::parse(slice);
+        let shift = range.start;
+        let hit = |span: &Span| span.start < range.end && range.start < span.end;
+
+        self.markers
+            .retain(|mark| !(hit(&mark.token) || hit(&mark.owner)));
+        self.markers.extend(fresh.markers.into_iter().map(|mark| Mark {
+            owner: mark.owner.start + shift..mark.owner.end + shift,
+            token: mark.token.start + shift..mark.token.end + shift,
+        }));
+        self.styles.retain(|item| !hit(&item.range));
+        self.styles.extend(fresh.styles.into_iter().map(|item| Styled {
+            range: item.range.start + shift..item.range.end + shift,
+            style: item.style,
+        }));
+        self.headings.retain(|item| !hit(&item.range));
+        self.headings
+            .extend(fresh.headings.into_iter().map(|heading| Heading {
+                range: heading.range.start + shift..heading.range.end + shift,
+                level: heading.level,
+                title: heading.title,
+                underline: heading
+                    .underline
+                    .map(|span| span.start + shift..span.end + shift),
+            }));
+        self.pictures.retain(|item| !hit(&item.range));
+        self.pictures
+            .extend(fresh.pictures.into_iter().map(|item| Picture {
+                range: item.range.start + shift..item.range.end + shift,
+                target: item.target,
+                alt: item.alt,
+                block: item.block,
+            }));
+        self.tasks.retain(|item| !hit(&item.range));
+        self.tasks
+            .extend(fresh.tasks.into_iter().map(|item| Task {
+                range: item.range.start + shift..item.range.end + shift,
+                checked: item.checked,
+            }));
+        self.links.retain(|item| !hit(&item.range));
+        self.links
+            .extend(fresh.links.into_iter().map(|item| Link {
+                range: item.range.start + shift..item.range.end + shift,
+                target: item.target,
+                label: item.label,
+            }));
+        self.item_marks.retain(|item| !(hit(&item.item) || hit(&item.marker)));
+        self.item_marks
+            .extend(fresh.item_marks.into_iter().map(|item| ItemMark {
+                item: item.item.start + shift..item.item.end + shift,
+                marker: item.marker.start + shift..item.marker.end + shift,
+                ordered: item.ordered,
+                number: item.number,
+                delimiter: item.delimiter,
+                content: item.content + shift,
+            }));
+        self.replacements.retain(|item| !hit(&item.range));
+        self.replacements
+            .extend(fresh.replacements.into_iter().map(|item| Replacement {
+                range: item.range.start + shift..item.range.end + shift,
+                text: item.text,
+            }));
+        self.code_blocks.retain(|item| !hit(&item.range));
+        self.code_blocks
+            .extend(fresh.code_blocks.into_iter().map(|item| CodeBlock {
+                range: item.range.start + shift..item.range.end + shift,
+                fenced: item.fenced,
+                language: item.language,
+                open_line: item.open_line.start + shift..item.open_line.end + shift,
+                info_span: item.info_span.start + shift..item.info_span.end + shift,
+                content: item.content.start + shift..item.content.end + shift,
+                close_line: item
+                    .close_line
+                    .map(|span| span.start + shift..span.end + shift),
+            }));
+        self.quotes.retain(|item| !hit(item));
+        self.quotes
+            .extend(fresh.quotes.into_iter().map(|span| span.start + shift..span.end + shift));
+        self.items.retain(|item| !hit(item));
+        self.items
+            .extend(fresh.items.into_iter().map(|span| span.start + shift..span.end + shift));
+        self.tables.retain(|item| !hit(item));
+        self.tables
+            .extend(fresh.tables.into_iter().map(|span| span.start + shift..span.end + shift));
+        self.blocks.retain(|item| !hit(&item.range));
+        self.blocks.extend(fresh.blocks.into_iter().map(|item| Block {
+            range: item.range.start + shift..item.range.end + shift,
+            kind: item.kind,
+            first_line: item.first_line + base_line,
+            last_line: item.last_line + base_line,
+        }));
+        self.setext_lines.retain(|item| !hit(item));
+        self.setext_lines.extend(
+            fresh
+                .setext_lines
+                .into_iter()
+                .map(|span| span.start + shift..span.end + shift),
+        );
+        self.front_matter_lines.retain(|item| !hit(item));
+        self.front_matter_lines.extend(
+            fresh
+                .front_matter_lines
+                .into_iter()
+                .map(|span| span.start + shift..span.end + shift),
+        );
+        if range.start == 0 {
+            // 只有文档开头才可能重新识别出 front matter。
+            self.front_matter = fresh
+                .front_matter
+                .map(|span| span.start..span.end);
+        }
+
+        self.markers.sort_by_key(|mark| mark.token.start);
+        self.styles.sort_by_key(|item| item.range.start);
+        self.pictures.sort_by_key(|item| item.range.start);
+        self.tasks.sort_by_key(|item| item.range.start);
+        self.links.sort_by_key(|item| item.range.start);
+        self.item_marks.sort_by_key(|item| item.item.start);
+        self.replacements.sort_by_key(|item| item.range.start);
+        self.setext_lines.sort_by_key(|item| item.start);
+        self.blocks.sort_by(|a, b| {
+            a.first_line
+                .cmp(&b.first_line)
+                .then(b.last_line.cmp(&a.last_line))
+        });
         self.rebuild_indices();
     }
 

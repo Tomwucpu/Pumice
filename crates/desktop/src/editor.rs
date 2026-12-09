@@ -10,7 +10,7 @@ use gpui::{prelude::*, *};
 use pumice_core::{
     CodeBlock, Continuation, Document, HighlightToken, Markdown, Selection, Style as MarkdownStyle,
     TokenKind, continuation, dedent_line, highlight_block, indent_line, indent_step, parse_prefix,
-    renumber,
+    prefix_boundary, renumber,
 };
 
 /// 同步解析与同步重排的上限：超过后交给后台解析，编辑路径不再做全文扫描。
@@ -146,6 +146,8 @@ pub struct Editor {
     /// 跨行词法高亮缓存：按「代码块起点 + 修订号」缓存整块 token，
     /// 行渲染只做一次查表，不再每行重扫。
     highlights: RefCell<BTreeMap<usize, CachedHighlight>>,
+    /// 行排版缓存（按显示行），滚动时复用 shaping 结果。
+    shapes: RefCell<BTreeMap<usize, Rc<ShapeEntry>>>,
     dragging: bool,
     /// 光标当前是否处于可见相位，由聚焦时的定时任务翻转。
     pub caret_on: bool,
@@ -175,6 +177,7 @@ impl Editor {
             composition: None,
             layouts: Rc::default(),
             highlights: RefCell::default(),
+            shapes: RefCell::default(),
             dragging: false,
             caret_on: true,
             task_toggle_seq: 0,
@@ -212,14 +215,23 @@ impl Editor {
         }
         self.selection = Selection::caret(caret);
         self.generation += 1;
-        if text.len() <= 64 * 1024 {
+        if text.len() <= SYNC_PARSE_LIMIT {
             self.parsed = Markdown::parse(text);
             self.parsed_generation = self.generation;
         } else {
-            self.parsed = Markdown::default();
-            self.parsed_generation = u64::MAX;
-        self.highlights.borrow_mut().clear();
+            // 大文档先解析首屏分片：前缀对齐的解析结果让视口附近立刻有格式，
+            // 分片之外仍是纯文本，全文解析由后台任务补齐。
+            let cut = prefix_boundary(text, SYNC_PARSE_LIMIT);
+            if cut > 0 {
+                self.parsed = Markdown::parse(&text[..cut]);
+                self.parsed_generation = self.generation;
+            } else {
+                self.parsed = Markdown::default();
+                self.parsed_generation = u64::MAX;
+            }
         }
+        self.highlights.borrow_mut().clear();
+        self.shapes.borrow_mut().clear();
         self.outline.clear();
         self.hits.clear();
         self.hit = None;
@@ -345,14 +357,7 @@ impl Workspace {
                             start: heading.range.start,
                         })
                         .collect::<Vec<_>>();
-                    let words = markdown
-                        .front_matter
-                        .as_ref()
-                        .and_then(|front| text.get(front.end..))
-                        .unwrap_or(&text)
-                        .chars()
-                        .filter(|ch| !ch.is_whitespace())
-                        .count();
+                    let words = count_words(&text, markdown.front_matter.as_ref());
                     (markdown, outline, words)
                 })
                 .await;
@@ -372,6 +377,86 @@ impl Workspace {
                 }
             });
         }));
+    }
+
+    /// 编辑后的同步解析：小文档整篇、大文档只解析光标所在的块。
+    fn sync_parse_after_edit(&mut self) {
+        if self.editor.parsed_generation != self.editor.generation {
+            return;
+        }
+        let len = self.editor.doc.len();
+        if len <= SYNC_PARSE_LIMIT {
+            let text = self.editor.doc.snapshot().to_string();
+            let markdown = Markdown::parse(&text);
+            self.editor.outline = markdown
+                .headings
+                .iter()
+                .map(|heading| outline::Entry {
+                    level: heading.level,
+                    title: heading.title.clone(),
+                    start: heading.range.start,
+                })
+                .collect();
+            self.editor.words = count_words(&text, markdown.front_matter.as_ref());
+            self.editor.parsed = markdown;
+            self.editor.parsed_revision = self.editor.doc.revision();
+            self.outline_state.sync(&self.editor.outline);
+            return;
+        }
+        // 大文档：取包含光标的最外层块，按整行扩展后局部重解析。
+        let head = self.editor.selection.head;
+        let line = self.editor.doc.line_at(head);
+        let Some(block) = self
+            .editor
+            .analysis()
+            .and_then(|syntax| syntax.blocks_at_line(line).last())
+        else {
+            return;
+        };
+        let (first_line, last_line) = (block.first_line, block.last_line);
+        let start = self.editor.doc.line_start(first_line);
+        let end = (self.editor.doc.line_end(last_line) + 1).min(len);
+        if start >= end {
+            return;
+        }
+        let slice = self.editor.doc.slice(start..end);
+        self.editor
+            .parsed
+            .merge_block(&slice, start..end, first_line);
+    }
+
+    /// 块间距/字号变化导致光标行整体位移时，反向调整滚动位置。
+    ///
+    /// 渲染在下一帧才发生，这里只做同步修正：光标在行内的纵向位置由段前间距决定，
+    /// 行高变化只会推走后面的行，因此补偿量取「编辑前后段前间距之差」。
+    fn anchor_scroll_after_edit(&mut self, before_pad: f32, cx: &mut Context<Self>) {
+        if self.editor.source {
+            return;
+        }
+        let line = self.editor.doc.line_at(self.editor.selection.head);
+        let after_pad = layout::row_spacing(self.editor.analysis(), line).before;
+        let delta = after_pad - before_pad;
+        if delta.abs() < 0.5 {
+            return;
+        }
+        let scroll = self.editor.list.logical_scroll_top();
+        let layouts = self.editor.layouts.clone();
+        let (item_ix, offset) = layout::shift_scroll(
+            scroll.item_ix,
+            f32::from(scroll.offset_in_item),
+            delta,
+            &|row: usize| {
+                layouts
+                    .borrow()
+                    .get(&row)
+                    .map(|geometry| f32::from(geometry.bounds.size.height))
+            },
+        );
+        self.editor.list.scroll_to(ListOffset {
+            item_ix,
+            offset_in_item: px(offset),
+        });
+        cx.notify();
     }
 
     pub fn replace(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
@@ -427,6 +512,15 @@ impl Workspace {
         self.editor.caret_on = true;
         let before = self.editor.selection;
         let after = selection_override.unwrap_or_else(|| Selection::caret(range.start + text.len()));
+        // 记录编辑前光标行的段前间距：块间距变化会让光标上下移动，
+        // 事后据此补偿滚动位置（见 anchor_scroll_after_edit）。
+        let before_pad = layout::row_spacing(
+            (!self.editor.source)
+                .then(|| self.editor.analysis())
+                .flatten(),
+            self.editor.doc.line_at(range.start),
+        )
+        .before;
         let first = self.editor.doc.line_at(range.start);
         let last = self.editor.doc.line_at(range.end);
         let same_line = first == last && !text.contains(['\r', '\n']);
@@ -453,6 +547,11 @@ impl Workspace {
         if reveal_after {
             self.editor.reveal(after.head);
         }
+        self.editor.shapes.borrow_mut().clear();
+        // 逐键解析策略：小文档编辑后同步全文解析（同时更新大纲与字数），
+        // 大文档只同步解析光标所在的块，全文解析仍交给后台任务。
+        self.sync_parse_after_edit();
+        self.anchor_scroll_after_edit(before_pad, cx);
         self.schedule_parse(cx);
         self.schedule_draft(cx);
         self.refresh_find(cx);
@@ -1774,17 +1873,52 @@ impl Workspace {
             &row_hits,
             current.as_ref(),
         );
-        let lines = window
-            .text_system()
-            .shape_text(
-                projection.display.clone(),
-                projection.font_size,
-                &projection.runs,
-                Some(text_width),
-                None,
-            )
-            .map(|lines| lines.into_iter().collect::<Vec<_>>())
-            .unwrap_or_default();
+        // 行排版缓存：纯滚动时 revision、选区、宽度都没变，直接复用上一帧的
+        // shaping 结果，避免每帧重复排版（shaping 是行渲染里最贵的一步）。
+        let shape_key = ShapeKey {
+            revision: doc.revision(),
+            generation: self.editor.generation,
+            width: f32::from(text_width).to_bits(),
+            anchor: selection.anchor,
+            head: selection.head,
+            source: mode.is_source(),
+            hits: self.editor.hits.len(),
+            hit: self.editor.hit,
+            composing: self.editor.composition.is_some(),
+        };
+        let cached = self
+            .editor
+            .shapes
+            .borrow()
+            .get(&row)
+            .filter(|entry| entry.key == shape_key)
+            .cloned();
+        let (lines, projection) = match cached {
+            Some(entry) => (entry.lines.clone(), entry.projection.clone()),
+            None => {
+                let lines = window
+                    .text_system()
+                    .shape_text(
+                        projection.display.clone(),
+                        projection.font_size,
+                        &projection.runs,
+                        Some(text_width),
+                        None,
+                    )
+                    .map(|lines| lines.into_iter().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                self.editor.shapes.borrow_mut().insert(
+                    row,
+                    Rc::new(ShapeEntry {
+                        key: shape_key,
+                        lines: lines.clone(),
+                        projection: projection.clone(),
+                    }),
+                );
+                (lines, projection)
+            }
+        };
+        let mut projection = projection;
         // 一个源文本行可能被折成多行，行高必须累计所有折行，
         // 否则下一行元素会叠在本行溢出的文字上。
         let mut height = if lines.is_empty() {
@@ -2298,6 +2432,16 @@ fn code_block_copy_range(doc: &Document, block: &CodeBlock) -> Range<usize> {
     block.content.start..doc.line_end(last).max(block.content.start)
 }
 
+/// 非空白字符数；front matter 不计入字数。
+fn count_words(text: &str, front_matter: Option<&Range<usize>>) -> usize {
+    front_matter
+        .and_then(|front| text.get(front.end..))
+        .unwrap_or(text)
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .count()
+}
+
 fn is_hidden_fence_line(doc: &Document, block: &CodeBlock, line: usize) -> bool {
     if !block.fenced {
         return false;
@@ -2313,6 +2457,7 @@ fn is_hidden_fence_line(doc: &Document, block: &CodeBlock, line: usize) -> bool 
     block.close_line.is_some() && line == open
 }
 
+#[derive(Clone)]
 struct Projection {
     source_start: usize,
     source_end: usize,
@@ -2732,6 +2877,28 @@ impl Projection {
         }
         self.source_end
     }
+}
+
+/// 行排版缓存键：任一维度变化都会重新 shaping。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ShapeKey {
+    revision: u64,
+    generation: u64,
+    /// 正文列宽（按位比较，避免浮点比较）。
+    width: u32,
+    anchor: usize,
+    head: usize,
+    source: bool,
+    hits: usize,
+    hit: Option<usize>,
+    composing: bool,
+}
+
+/// 单行的 shaping 结果与投影，按行缓存。
+struct ShapeEntry {
+    key: ShapeKey,
+    lines: Vec<WrappedLine>,
+    projection: Projection,
 }
 
 /// 整块代码高亮缓存条目。
