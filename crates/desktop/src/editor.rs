@@ -14,6 +14,7 @@ use pumice_core::{
 
 use crate::{
     anim, icons, layout, outline,
+    layout::RenderMode,
     rows::Rows,
     search,
     theme::{Theme, fade, metrics, mix},
@@ -224,6 +225,15 @@ impl Editor {
 
     pub fn analysis(&self) -> Option<&Markdown> {
         (self.parsed_generation == self.generation).then_some(&self.parsed)
+    }
+
+    /// 当前渲染模式。`source` 仍是唯一状态，模式只是它的语义化视图。
+    pub fn mode(&self) -> RenderMode {
+        if self.source {
+            RenderMode::Source
+        } else {
+            RenderMode::Live
+        }
     }
 
     /// 当前显示所用文档对应的解析结果。
@@ -1286,16 +1296,18 @@ impl Workspace {
         }
         let active = rows.row(doc, selection.head) == row;
         let caret_on = self.editor.caret_on;
-        // 组合态不再关闭语法渲染：显示 overlay 文本，样式与标记来自平移后的解析结果。
-        let syntax = (!self.editor.source)
-            .then(|| self.editor.view_syntax())
-            .flatten();
+        let mode = self.editor.mode();
+        // 两种模式都要解析结果：实时模式用它隐藏标记，源码模式用它给标记、代码与链接着色。
+        // 组合态也走同一份平移过的解析，因此这里不再对组合做特殊处理。
+        let syntax = self.editor.view_syntax();
+        // 块级装饰（零高度行、代码卡片、网格、图片）只在实时模式生效。
+        let syntax_live = (!mode.is_source()).then_some(syntax).flatten();
         let line_start = doc.line_start(line);
 
         // Setext 下划线与 front matter 围栏不占块：整行零高度。
         // 光标停在这一行时恢复整行高度，否则光标会落进看不见的零高度行。
         let on_line = doc.line_at(selection.head) == line;
-        if syntax.is_some_and(|syntax| {
+        if syntax_live.is_some_and(|syntax| {
             (syntax.setext_underline(line_start) || syntax.front_matter_fence(line_start))
                 && !on_line
         }) {
@@ -1305,7 +1317,9 @@ impl Workspace {
                 .into_any_element();
         }
 
-        let raw_code_block = syntax
+        // 代码块元数据在两种模式下都要：源码模式要用语言着色并保留围栏文本。
+        let code_meta = syntax.and_then(|syntax| syntax.code_block_at(line_start));
+        let raw_code_block = syntax_live
             .and_then(|syntax| syntax.code_block_at(line_start))
             .filter(|block| !block.fenced || !block.content.is_empty() || block.close_line.is_some());
         if let Some(block) = raw_code_block
@@ -1354,7 +1368,7 @@ impl Workspace {
             None => (selection.anchor, selection.head),
         };
         let selection_range = selection.range();
-        let revealed: Vec<Range<usize>> = syntax.map_or_else(Vec::new, |syntax| {
+        let revealed: Vec<Range<usize>> = syntax_live.map_or_else(Vec::new, |syntax| {
             let mut spans = syntax.revealed_at(reveal_anchor, reveal_head);
             if !selection_range.is_empty() {
                 for mark in syntax.markers_in(span.clone()) {
@@ -1373,7 +1387,7 @@ impl Workspace {
 
         let mut heading = None;
         let mut rule = false;
-        if let Some(syntax) = syntax {
+        if let Some(syntax) = syntax_live {
             for style in syntax.styles_in(span.clone()) {
                 match style.style {
                     MarkdownStyle::Heading(level) => heading = Some(level),
@@ -1384,14 +1398,14 @@ impl Workspace {
         }
 
         // 块级信息来自 core 的解析结果：引用/列表给出缩进，代码块给出卡片边界。
-        let (quote_depth, item_depth) = syntax.map_or((0, 0), |syntax| {
+        let (quote_depth, item_depth) = syntax_live.map_or((0, 0), |syntax| {
             (
                 syntax.quote_depth(line_start),
                 syntax.item_depth(line_start),
             )
         });
         let line_end = doc.line_end(line);
-        let line_task = syntax.and_then(|syntax| {
+        let line_task = syntax_live.and_then(|syntax| {
             let index = syntax.tasks.partition_point(|task| task.range.end <= line_start);
             syntax
                 .tasks
@@ -1445,11 +1459,16 @@ impl Workspace {
             + item_depth as f32 * 24.
             + if checkbox { 25. } else { 0. })
         .min((width - px(80.)).max(px(0.)));
-        let gutter_w = code_info.as_ref().map_or(px(0.), |info| info.gutter_w);
+        // 源码模式把行号槽放在正文左侧，与代码块行号槽同一套度量。
+        let gutter_w = if mode.is_source() {
+            px(layout::source_gutter_width(doc.line_count()))
+        } else {
+            code_info.as_ref().map_or(px(0.), |info| info.gutter_w)
+        };
         let text_width = (width - indent - gutter_w).max(px(80.));
 
         // 超长行会被拆成多个显示行，块间距只挂在源文行的首/末显示行上，避免分段重复叠加。
-        let mut spacing = layout::row_spacing(syntax, line);
+        let mut spacing = layout::row_spacing(syntax_live, line);
         if row != rows.first(line) {
             spacing.before = 0.;
         }
@@ -1481,10 +1500,14 @@ impl Workspace {
             .cloned()
             .collect();
         let current = self.editor.current_hit();
-        let code_tokens = if let Some(info) = &code_info
-            && !raw.is_empty()
-        {
-            highlight_line(info.language.as_deref(), &raw)
+        // 源码模式下围栏行不折成卡片，但仍属于代码块：保留等宽字体与语言着色。
+        let in_code = code_info.is_some() || (mode.is_source() && code_meta.is_some());
+        let code_language = code_info
+            .as_ref()
+            .map(|info| info.language.as_deref())
+            .unwrap_or_else(|| code_meta.and_then(|block| block.language.as_deref()));
+        let code_tokens = if in_code && !raw.is_empty() {
+            highlight_line(code_language, &raw)
         } else {
             Vec::new()
         };
@@ -1494,9 +1517,9 @@ impl Workspace {
             syntax,
             &revealed,
             marked,
-            self.editor.source,
+            mode,
             caret,
-            code_info.is_some(),
+            in_code,
             &code_tokens,
             task_hide.as_ref(),
             task_strike_from,
@@ -1525,10 +1548,10 @@ impl Workspace {
                 .fold(px(0.), |sum, line| sum + line.size(projection.line_height).height)
         };
         // 空行不再按行高堆叠：连续空行折叠成一个块间距，光标所在空行保留整行高度。
-        if syntax.is_some()
+        if syntax_live.is_some()
             && code_info.is_none()
             && let Some(gap) =
-                layout::blank_line_height(syntax, doc, line, doc.line_at(selection.head))
+                layout::blank_line_height(syntax_live, doc, line, doc.line_at(selection.head))
         {
             height = px(gap);
         }
@@ -1552,6 +1575,17 @@ impl Workspace {
                 selection: theme.sel,
             },
             move |bounds, geometry, window, _| {
+                // 源码模式的当前行淡底：先于文字绘制，避免盖住选区与光标。
+                // 向左扩出 gutter_w，让底色覆盖行号槽，形成整行高亮。
+                if mode.is_source() && active {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(bounds.left() - gutter_w, bounds.top()),
+                            size(bounds.size.width + gutter_w, bounds.size.height),
+                        ),
+                        theme.hover,
+                    ));
+                }
                 geometry.paint_code_pills(&theme, window);
                 if focus.is_focused(window) {
                     geometry.paint_selection(selection, window);
@@ -1745,6 +1779,30 @@ impl Workspace {
                 );
             }
             card_row.into_any_element()
+        } else if mode.is_source() {
+            // 源码模式：行号槽 + 正文，行号只挂在源文行的首个显示行上。
+            let number = (row == rows.first(line)).then_some(line + 1);
+            let gutter = div()
+                .w(gutter_w)
+                .h(line_height)
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_end()
+                .pr(px(12.))
+                .text_size(px(11.5))
+                .font_family(theme.mono())
+                .text_color(fade(theme.text_3, 0.85))
+                .when_some(number, |el, num| el.child(num.to_string()));
+            div()
+                .flex()
+                .items_start()
+                .w_full()
+                .pt(pad_top)
+                .pb(pad_bottom)
+                .child(gutter)
+                .child(inner)
+                .into_any_element()
         } else {
             let task_box = if checkbox && let Some((_, _, _, task_range, checked)) = task_info {
                 let hover_key: SharedString = format!("task:{}", task_range.start).into();
@@ -1876,7 +1934,7 @@ impl Workspace {
             .w_full()
             .when(row == 0, |el| el.pt(px(metrics::DOC_PAD_TOP)))
             .child(line_row);
-        if let Some(syntax) = syntax {
+        if let Some(syntax) = syntax_live {
             content = self.decorations(content, span, &revealed, width, &theme, syntax);
         }
         content.into_any_element()
@@ -1965,7 +2023,7 @@ impl Projection {
         syntax: Option<&Markdown>,
         revealed: &[Range<usize>],
         marked: Option<&Range<usize>>,
-        source: bool,
+        mode: RenderMode,
         caret: Option<usize>,
         in_code: bool,
         code_tokens: &[HighlightToken],
@@ -1975,17 +2033,31 @@ impl Projection {
         hits: &[Range<usize>],
         current: Option<&Range<usize>>,
     ) -> Self {
+        let source = mode.is_source();
         let span = start..start + raw.len();
         let styles: Vec<_> = syntax
             .into_iter()
             .flat_map(|syntax| syntax.styles_in(span.clone()))
             .filter(|style| style.range.end > start)
             .collect();
-        let hidden: Vec<_> = syntax
+        // 本行的全部标记 token：实时模式下未揭示的要隐藏，源码模式下要保留并弱化着色。
+        let marks: Vec<_> = syntax
             .into_iter()
             .flat_map(|syntax| syntax.markers_in(span.clone()))
-            .filter(|mark| mark.token.end > start && !revealed.contains(&mark.owner))
+            .filter(|mark| mark.token.end > start)
             .collect();
+        let hidden: Vec<_> = marks
+            .iter()
+            .copied()
+            .filter(|mark| mode.show_markers() && !revealed.contains(&mark.owner))
+            .collect();
+        // 围栏行（含语言信息）在源码模式整行弱化，与代码正文拉开层次。
+        let fence_line = syntax.is_some_and(|syntax| {
+            syntax.code_blocks.iter().any(|block| {
+                block.open_line.start == start
+                    || block.close_line.as_ref().is_some_and(|c| c.start == start)
+            })
+        });
         let mut points = vec![span.start, span.end];
         for range in styles
             .iter()
@@ -1997,6 +2069,13 @@ impl Projection {
         {
             points.push(range.start.clamp(span.start, span.end));
             points.push(range.end.clamp(span.start, span.end));
+        }
+        if source {
+            // 源码模式不隐藏标记，但要按标记边界切分 run 才能单独着色。
+            for mark in &marks {
+                points.push(mark.token.start.clamp(span.start, span.end));
+                points.push(mark.token.end.clamp(span.start, span.end));
+            }
         }
         if let Some(strike_from) = task_strike_from {
             points.push(strike_from.clamp(span.start, span.end));
@@ -2111,7 +2190,10 @@ impl Projection {
                     MarkdownStyle::Code => {
                         run.font.family = theme.mono().into();
                         // 行内代码胶囊改由底层画布绘制，不设置 run.background_color 以免遮挡选区与光标。
-                        if !in_code && !source {
+                        // 源码模式不画胶囊，改用弱底色标记这段代码。
+                        if source {
+                            run.background_color = Some(theme.inline_code_bg.into());
+                        } else if !in_code {
                             inline_code_source = Some(style.range.clone());
                         }
                     }
@@ -2119,11 +2201,14 @@ impl Projection {
                         if !task_done_content {
                             run.color = theme.accent.into();
                         }
-                        run.underline = Some(UnderlineStyle {
-                            color: None,
-                            thickness: px(1.),
-                            wavy: false,
-                        });
+                        // 源码模式里 URL 紧跟正文，下划线会让整行显得杂乱，只保留蓝色。
+                        if !source {
+                            run.underline = Some(UnderlineStyle {
+                                color: None,
+                                thickness: px(1.),
+                                wavy: false,
+                            });
+                        }
                     }
                     MarkdownStyle::Strike => {
                         run.color = theme.text_3.into();
@@ -2137,7 +2222,10 @@ impl Projection {
                     }
                     MarkdownStyle::Bullet if !task_line && style.range == range => {
                         // 光标停在标记内（含行首 Home）时显示原文 `-`，否则用圆点代替。
-                        if !caret.is_some_and(|c| range.start <= c && c <= range.end) {
+                        // 源码模式始终显示原文。
+                        if !source
+                            && !caret.is_some_and(|c| range.start <= c && c <= range.end)
+                        {
                             display_text = "•";
                         }
                     }
@@ -2151,6 +2239,15 @@ impl Projection {
                     | MarkdownStyle::Task(_) => {}
                     MarkdownStyle::Heading(_) => {}
                 }
+            }
+            // 源码模式的分层着色：定界符、围栏与链接 URL 都是标记，统一弱化到次级文字色，
+            // 这样「语法」与「内容」在纯文本视图里一眼可分。
+            if source
+                && (fence_line || marks.iter().any(|mark| mark.token.contains(&range.start)))
+            {
+                run.color = theme.text_3.into();
+                run.underline = None;
+                run.strikethrough = None;
             }
             if task_hide.is_some_and(|hide| hide.contains(&range.start)) {
                 display_text = "";
@@ -2643,5 +2740,94 @@ impl EntityInputHandler for Workspace {
     ) -> Option<usize> {
         let index = hit(&self.editor.layouts.borrow(), point, false)?;
         Some(self.editor.view().0.to_utf16(index))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // 注意：不能 `use super::*`。editor 模块顶部 `use gpui::*` 引入了 gpui 的
+    // `test` 属性宏，glob 到本模块会让 `#[test]` 自我展开直到触及递归上限。
+    use std::ops::Range;
+
+    use gpui::{Hsla, px};
+
+    use super::{Projection, RenderMode};
+    use crate::theme;
+    use crate::theme::metrics;
+    use pumice_core::Markdown;
+
+    fn project(text: &str, mode: RenderMode, revealed: &[Range<usize>]) -> Projection {
+        let theme = theme::light();
+        let parsed = Markdown::parse(text);
+        Projection::new(
+            text,
+            0,
+            Some(&parsed),
+            revealed,
+            None,
+            mode,
+            None,
+            false,
+            &[],
+            None,
+            None,
+            &theme,
+            &[],
+            None,
+        )
+    }
+
+    #[test]
+    fn live_mode_hides_markers_and_source_mode_keeps_them_dimmed() {
+        let theme = theme::light();
+        let dim: Hsla = theme.text_3.into();
+        let body: Hsla = theme.text.into();
+        let text = "# 标题";
+
+        let live = project(text, RenderMode::Live, &[]);
+        assert_eq!(live.display.as_ref(), "标题");
+        assert!(live.runs.iter().all(|run| run.color != dim));
+
+        let source = project(text, RenderMode::Source, &[]);
+        assert_eq!(source.display.as_ref(), "# 标题");
+        // `# ` 单独成一段（定界符连同其后的空格），用次级文字色；标题正文仍按标题字号加粗。
+        assert_eq!(source.runs[0].len, 2);
+        assert_eq!(source.runs[0].color, dim);
+        assert!(source.font_size > px(metrics::BODY_SIZE));
+        assert_eq!(source.runs[1].font.weight, theme.heading_weight(1));
+        assert_eq!(source.runs[1].color, body);
+    }
+
+    #[test]
+    fn revealed_markers_stay_at_body_color_in_live_mode() {
+        let body: Hsla = theme::light().text.into();
+        let text = "# 标题";
+        let revealed = [0..text.len()];
+        let live = project(text, RenderMode::Live, &revealed);
+        // 揭示后标记回到正文色，避免编辑时整行变色。
+        assert_eq!(live.display.as_ref(), "# 标题");
+        assert_eq!(live.runs[0].color, body);
+    }
+
+    #[test]
+    fn source_mode_dims_code_fences_and_highlights_inline_code() {
+        let theme = theme::light();
+        let dim: Hsla = theme.text_3.into();
+        let code_bg: Hsla = theme.inline_code_bg.into();
+
+        let fence = project("```rust", RenderMode::Source, &[]);
+        assert_eq!(fence.display.as_ref(), "```rust");
+        assert!(fence.runs.iter().all(|run| run.color == dim));
+
+        let inline = project("`code`", RenderMode::Source, &[]);
+        // 源码模式用弱底色代替胶囊，因此不再产生胶囊区间。
+        assert!(inline.code_spans.is_empty());
+        assert!(
+            inline
+                .runs
+                .iter()
+                .any(|run| run.background_color == Some(code_bg))
+        );
+        assert_eq!(inline.display.as_ref(), "`code`");
     }
 }

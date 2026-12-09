@@ -13,6 +13,38 @@ pub const PARAGRAPH_GAP: f32 = 12.;
 /// 列表项之间的间距。
 pub const LIST_ITEM_GAP: f32 = 3.;
 
+/// 渲染模式。源码模式是一等模式，而不是「关掉语法渲染」。
+///
+/// 两种模式共用同一份源文、选区、撤销历史与显示行索引，只改变「标记是否隐藏」
+/// 与「文字如何着色」，因此 `Ctrl+/` 往返不会丢失光标或滚动位置。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderMode {
+    Live,
+    Source,
+}
+
+impl RenderMode {
+    /// 实时模式隐藏定界符；源码模式保留全部标记。
+    pub fn show_markers(self) -> bool {
+        matches!(self, RenderMode::Live)
+    }
+
+    pub fn is_source(self) -> bool {
+        matches!(self, RenderMode::Source)
+    }
+}
+
+/// 源码模式行号槽的最小宽度。
+const SOURCE_GUTTER_MIN: f32 = 30.;
+/// 行号数字的字宽估算（等宽字体 11.5px 约 6.9px/位）。
+const SOURCE_GUTTER_DIGIT: f32 = 6.9;
+
+/// 源码模式行号槽宽度：按总行数的位数估算，最少容纳两位数。
+pub fn source_gutter_width(lines: usize) -> f32 {
+    let digits = lines.max(1).to_string().len().max(2);
+    (digits as f32 * SOURCE_GUTTER_DIGIT + 14.).max(SOURCE_GUTTER_MIN)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Spacing {
     pub before: f32,
@@ -208,5 +240,22 @@ mod tests {
         let parsed = Markdown::parse(text);
         assert_eq!(row_spacing(Some(&parsed), 0), Spacing::default());
         assert_eq!(row_spacing(Some(&parsed), 2), Spacing::default());
+    }
+
+    #[test]
+    fn render_mode_only_hides_markers_in_live_mode() {
+        assert!(RenderMode::Live.show_markers());
+        assert!(!RenderMode::Source.show_markers());
+        assert!(RenderMode::Source.is_source());
+        assert!(!RenderMode::Live.is_source());
+    }
+
+    #[test]
+    fn source_gutter_grows_with_line_count_and_keeps_a_floor() {
+        // 个位数行号也保留两位宽度，避免文档变长时整列文字左右平移。
+        assert_eq!(source_gutter_width(1), source_gutter_width(99));
+        assert!(source_gutter_width(1000) > source_gutter_width(99));
+        assert!(source_gutter_width(100_000) > source_gutter_width(1000));
+        assert!(source_gutter_width(0) >= SOURCE_GUTTER_MIN);
     }
 }
