@@ -82,6 +82,20 @@ pub struct CodeBlock {
     pub close_line: Option<Span>,
 }
 
+/// 列表项的行首标记，渲染层据此画固定宽度的标记槽（`•` / `1.`）。
+#[derive(Clone, Debug)]
+pub struct ItemMark {
+    /// 列表项整体范围。
+    pub item: Span,
+    /// 行首标记（`- ` / `1. `），含尾随空白，整体作为可隐藏标记。
+    pub marker: Span,
+    pub ordered: bool,
+    pub number: Option<u64>,
+    pub delimiter: char,
+    /// 正文起点。
+    pub content: usize,
+}
+
 /// 块级语义，供排版层计算段前/段后间距。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockKind {
@@ -125,6 +139,8 @@ pub struct Markdown {
     pub code_blocks: Vec<CodeBlock>,
     pub quotes: Vec<Span>,
     pub items: Vec<Span>,
+    /// 列表项的标记槽信息。
+    pub item_marks: Vec<ItemMark>,
     /// 块级模型：段落、标题、列表、引用、代码、表格、分割线、front matter。
     pub blocks: Vec<Block>,
     /// YAML front matter 的整块范围。
@@ -454,6 +470,30 @@ impl Markdown {
                             style: Style::Bullet,
                         });
                     }
+                    // 标记连同尾随空白一起隐藏，由固定宽度的标记槽接管；
+                    // owner 取标记本身，光标只有落进标记字节内才显示原文。
+                    if prefix > 0 {
+                        let trailing = usize::from(
+                            source[prefix..]
+                                .bytes()
+                                .next()
+                                .is_some_and(|b| matches!(b, b' ' | b'\t')),
+                        );
+                        let marker = range.start..range.start + prefix + trailing;
+                        let last = source.as_bytes()[prefix - 1];
+                        let ordered = matches!(last, b'.' | b')');
+                        add_marks(&mut result, &marker, [marker.clone()]);
+                        result.item_marks.push(ItemMark {
+                            item: range.clone(),
+                            marker,
+                            ordered,
+                            number: ordered
+                                .then(|| source[..prefix - 1].trim().parse().ok())
+                                .flatten(),
+                            delimiter: if ordered { last as char } else { '.' },
+                            content: range.start + prefix + trailing,
+                        });
+                    }
                     None
                 }
                 Event::End(TagEnd::Item) => {
@@ -584,6 +624,7 @@ impl Markdown {
         }
         result.pictures.sort_by_key(|item| item.range.start);
         result.links.sort_by_key(|link| link.range.start);
+        result.item_marks.sort_by_key(|mark| mark.item.start);
         result.tasks.sort_by_key(|task| task.range.start);
         result.markers.sort_by_key(|mark| mark.token.start);
         result.styles.sort_by_key(|item| item.range.start);
@@ -655,6 +696,18 @@ impl Markdown {
             .rev()
             .take(64)
             .find(|block| offset < block.range.end)
+    }
+
+    /// 命中包含该偏移的列表项标记。
+    pub fn item_mark_at(&self, offset: usize) -> Option<&ItemMark> {
+        let index = self
+            .item_marks
+            .partition_point(|mark| mark.item.start <= offset);
+        self.item_marks[..index]
+            .iter()
+            .rev()
+            .take(64)
+            .find(|mark| offset < mark.item.end)
     }
 
     /// 命中包含该偏移的链接。
@@ -774,6 +827,13 @@ impl Markdown {
         for item in &mut self.items {
             stretch_span(item, start, end, delta);
         }
+        for mark in &mut self.item_marks {
+            stretch_span(&mut mark.item, start, end, delta);
+            stretch_span(&mut mark.marker, start, end, delta);
+            if mark.content >= end {
+                mark.content = (mark.content as isize + delta) as usize;
+            }
+        }
         for table in &mut self.tables {
             stretch_span(table, start, end, delta);
         }
@@ -829,6 +889,13 @@ impl Markdown {
             .retain_mut(|p| patch_span(&mut p.range, &edit, delta, false));
         self.links
             .retain_mut(|l| patch_span(&mut l.range, &edit, delta, same_line));
+        self.item_marks.retain_mut(|mark| {
+            // 标记本身被编辑过就整条失效，等后台重解析重新给出槽位。
+            let marker = patch_span(&mut mark.marker, &edit, delta, false);
+            let item = patch_span(&mut mark.item, &edit, delta, true);
+            mark.content = shift_bound(mark.content, &edit, delta);
+            marker && item
+        });
         self.tasks
             .retain_mut(|t| patch_span(&mut t.range, &edit, delta, false));
         self.code_blocks

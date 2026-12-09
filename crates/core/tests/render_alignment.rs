@@ -258,3 +258,43 @@ fn links_survive_patch_and_composition_shift() {
     let link = shifted.links.first().expect("组合态不应丢弃链接");
     assert_eq!(link.range.end, text.len() - 1 + 3);
 }
+
+#[test]
+fn list_items_expose_marker_slots() {
+    let text = "- 甲\n1. 乙\n";
+    let parsed = Markdown::parse(text);
+    assert_eq!(parsed.item_marks.len(), 2);
+
+    let bullet = &parsed.item_marks[0];
+    assert!(!bullet.ordered);
+    // 标记连同尾随空白整体可隐藏，正文从空白之后开始。
+    assert_eq!(&text[bullet.marker.clone()], "- ");
+    assert_eq!(bullet.content, 2);
+
+    let ordered = &parsed.item_marks[1];
+    assert!(ordered.ordered);
+    assert_eq!(ordered.number, Some(1));
+    assert_eq!(ordered.delimiter, '.');
+    assert_eq!(&text[ordered.marker.clone()], "1. ");
+
+    // 标记本身是独立的可隐藏 token，owner 只有标记自身：
+    // 光标在正文里不会把标记揭示成 `-`。
+    assert!(parsed.markers.iter().any(|mark| mark.token == bullet.marker));
+    assert!(parsed.owners_at(bullet.content).iter().all(|owner| *owner != bullet.marker));
+}
+
+#[test]
+fn item_marks_survive_inline_patch_and_drop_on_marker_edit() {
+    let text = "- 甲\n";
+    let mut parsed = Markdown::parse(text);
+    let at = text.find('甲').unwrap();
+    // 正文里插入内容：槽位保留，正文起点不变。
+    parsed.patch(at..at, 2, true, 0, None);
+    assert_eq!(parsed.item_marks.len(), 1);
+    assert_eq!(parsed.item_marks[0].content, 2);
+
+    // 在标记上编辑：整条槽位失效，等重解析。
+    let mut parsed = Markdown::parse(text);
+    parsed.patch(1..1, 1, true, 0, None);
+    assert!(parsed.item_marks.is_empty());
+}

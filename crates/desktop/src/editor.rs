@@ -8,9 +8,13 @@ use std::{
 
 use gpui::{prelude::*, *};
 use pumice_core::{
-    CodeBlock, Document, HighlightToken, Markdown, Selection, Style as MarkdownStyle, TokenKind,
-    highlight_line,
+    CodeBlock, Continuation, Document, HighlightToken, Markdown, Selection, Style as MarkdownStyle,
+    TokenKind, continuation, dedent_line, highlight_line, indent_line, indent_step, parse_prefix,
+    renumber,
 };
+
+/// 同步解析与同步重排的上限：超过后交给后台解析，编辑路径不再做全文扫描。
+pub const SYNC_PARSE_LIMIT: usize = 64 * 1024;
 
 use crate::{
     anim, icons, layout, outline,
@@ -694,7 +698,128 @@ impl Workspace {
                 }
             }
         }
+        // 列表与引用的续写：Enter 续标记，空项 Enter 退出块。
+        if range.is_empty() && !self.editor.source {
+            let doc = &self.editor.doc;
+            let line = doc.line_at(head);
+            let line_start = doc.line_start(line);
+            let line_end = doc.line_end(line);
+            let raw_line = doc.slice(line_start..line_end);
+            match continuation(&raw_line) {
+                Some(Continuation::Prefix(prefix)) => {
+                    let ordered = parse_prefix(&raw_line).is_some_and(|p| p.ordered);
+                    let snippet = format!("{nl}{prefix}");
+                    let caret = head + snippet.len();
+                    self.insert(&snippet, cx);
+                    // 有序列表：新项之后同级的编号顺延。大文档不做全文重排。
+                    if ordered && self.editor.doc.len() <= SYNC_PARSE_LIMIT {
+                        let text = self.editor.doc.snapshot().to_string();
+                        if let Some((span, rebuilt)) = renumber(&text, caret) {
+                            self.replace_with_selection(
+                                span,
+                                &rebuilt,
+                                Selection::caret(caret),
+                                cx,
+                            );
+                        }
+                    }
+                    return;
+                }
+                Some(Continuation::Exit(keep)) => {
+                    let caret = line_start + keep.len();
+                    self.replace_with_selection(
+                        line_start..line_end,
+                        &keep,
+                        Selection::caret(caret),
+                        cx,
+                    );
+                    return;
+                }
+                None => {}
+            }
+        }
         self.insert(nl, cx);
+    }
+
+    /// Tab / Shift+Tab：列表调层级；代码块内保持原有缩进行为；
+    /// 其余情况 Tab 只插两个空格（不足 4 个，不会把段落变成缩进代码块）。
+    fn indent_list(&mut self, dedent: bool, cx: &mut Context<Self>) {
+        if self.editor.source {
+            return;
+        }
+        if !dedent && self.indent_code_block(false, cx) {
+            return;
+        }
+        let selection = self.editor.selection;
+        let range = selection.range();
+        let doc = &self.editor.doc;
+        let first = doc.line_at(range.start);
+        let mut last = doc.line_at(range.end);
+        if last > first && range.end == doc.line_start(last) {
+            last -= 1;
+        }
+        let nl = self.newline();
+        let edit_start = doc.line_start(first);
+        let edit_end = doc.line_end(last);
+        let mut replaced = String::with_capacity(edit_end - edit_start + 8);
+        let mut delta_anchor: isize = 0;
+        let mut delta_head: isize = 0;
+        let mut touched = false;
+        for line in first..=last {
+            if line > first {
+                replaced.push_str(&nl);
+            }
+            let start = doc.line_start(line);
+            let text = doc.slice(start..doc.line_end(line));
+            let step = indent_step(&text);
+            if dedent {
+                if let Some((at, len)) = dedent_line(&text, start, step) {
+                    let rel = at - start;
+                    replaced.push_str(&text[..rel]);
+                    replaced.push_str(&text[rel + len..]);
+                    touched = true;
+                    if selection.anchor > at {
+                        delta_anchor -= (selection.anchor - at).min(len) as isize;
+                    }
+                    if selection.head > at {
+                        delta_head -= (selection.head - at).min(len) as isize;
+                    }
+                    continue;
+                }
+            } else if let Some((at, insert)) = indent_line(&text, start, step) {
+                let rel = at - start;
+                replaced.push_str(&text[..rel]);
+                replaced.push_str(&insert);
+                replaced.push_str(&text[rel..]);
+                touched = true;
+                if selection.anchor >= at {
+                    delta_anchor += insert.len() as isize;
+                }
+                if selection.head >= at {
+                    delta_head += insert.len() as isize;
+                }
+                continue;
+            }
+            replaced.push_str(&text);
+        }
+        if !touched {
+            // 不是列表行：Tab 插两个空格，Shift+Tab 什么都不做。
+            if !dedent {
+                self.insert("  ", cx);
+            }
+            return;
+        }
+        let anchor = (selection.anchor as isize + delta_anchor).max(edit_start as isize) as usize;
+        let head = (selection.head as isize + delta_head).max(edit_start as isize) as usize;
+        if replaced == doc.slice(edit_start..edit_end) {
+            return;
+        }
+        self.replace_with_selection(
+            edit_start..edit_end,
+            &replaced,
+            Selection { anchor, head },
+            cx,
+        );
     }
 
     fn indent_code_block(&mut self, dedent: bool, cx: &mut Context<Self>) -> bool {
@@ -1060,6 +1185,40 @@ impl Workspace {
                     return;
                 }
             }
+            if !forward && !self.editor.source {
+                // 光标紧贴在标记之后按退格：删掉整个标记并退出列表/引用。
+                let doc = &self.editor.doc;
+                let line = doc.line_at(range.start);
+                let line_start = doc.line_start(line);
+                let raw_line = doc.slice(line_start..doc.line_end(line));
+                if let Some(mark) = self
+                    .editor
+                    .analysis()
+                    .and_then(|syntax| syntax.item_mark_at(range.start))
+                    .filter(|mark| mark.content == range.start)
+                {
+                    let start = mark.marker.start;
+                    self.replace_with_selection(
+                        start..range.start,
+                        "",
+                        Selection::caret(start),
+                        cx,
+                    );
+                    return;
+                }
+                if let Some(prefix) = parse_prefix(&raw_line)
+                    && !prefix.quote.is_empty()
+                    && range.start == line_start + prefix.quote.len()
+                {
+                    self.replace_with_selection(
+                        line_start..range.start,
+                        "",
+                        Selection::caret(line_start),
+                        cx,
+                    );
+                    return;
+                }
+            }
             let next = self.editor.doc.grapheme(range.start, forward);
             self.replace(next.min(range.start)..next.max(range.start), "", cx);
         } else {
@@ -1192,13 +1351,11 @@ impl Workspace {
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all_smart(cx)))
             .on_action(cx.listener(|this, _: &Enter, _, cx| this.handle_enter(cx)))
             .on_action(cx.listener(|this, _: &ExitCodeBlock, _, cx| this.exit_code_block(cx)))
-            .on_action(cx.listener(|this, _: &Tab, _, cx| {
-                if !this.indent_code_block(false, cx) {
-                    this.insert("    ", cx);
-                }
-            }))
+            .on_action(cx.listener(|this, _: &Tab, _, cx| this.indent_list(false, cx)))
             .on_action(cx.listener(|this, _: &BackTab, _, cx| {
-                this.indent_code_block(true, cx);
+                if !this.indent_code_block(true, cx) {
+                    this.indent_list(true, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &Copy, _, cx| this.clipboard_copy(false, cx)))
             .on_action(cx.listener(|this, _: &Cut, _, cx| this.clipboard_copy(true, cx)))
@@ -1481,9 +1638,23 @@ impl Workspace {
                 .map_or(start, |(_, _, content_start, _, _)| *content_start)
         });
 
+        // 列表标记被隐藏后由固定宽度槽位接管：光标不在标记内时留出槽宽，
+        // 光标落进标记字节时把槽宽收回，让原文 `- ` 顶到缩进位置。
+        let item_mark = syntax_live
+            .and_then(|syntax| syntax.item_mark_at(line_start))
+            .filter(|mark| mark.marker.start >= start && mark.marker.start < span.end);
+        let marker_revealed = item_mark.is_some_and(|mark| revealed.contains(&mark.marker));
+        let slot = if checkbox {
+            0.
+        } else if item_mark.is_some() && !marker_revealed {
+            layout::LIST_SLOT_W
+        } else {
+            0.
+        };
         let indent = px(quote_depth as f32 * 18.
             + item_depth as f32 * 24.
-            + if checkbox { 25. } else { 0. })
+            + if checkbox { 25. } else { 0. }
+            + slot)
         .min((width - px(80.)).max(px(0.)));
         // 源码模式把行号槽放在正文左侧，与代码块行号槽同一套度量。
         let gutter_w = if mode.is_source() {
@@ -1544,7 +1715,6 @@ impl Workspace {
             &revealed,
             marked,
             mode,
-            caret,
             in_code,
             &code_tokens,
             task_hide.as_ref(),
@@ -1675,6 +1845,29 @@ impl Workspace {
         .absolute()
         .inset_0();
         // 三层绘制顺序：底层胶囊背景与选区 → 中层文本字形 → 顶层光标，避免行内代码遮挡选区或光标。
+        // 列表标记槽：圆点或编号右对齐在槽内，与任务复选框同一套绝对定位。
+        let bullet = (slot > 0.).then(|| {
+            let label = match item_mark {
+                Some(mark) if mark.ordered => {
+                    format!("{}{}", mark.number.unwrap_or(1), mark.delimiter)
+                }
+                _ => "•".to_owned(),
+            };
+            let ordered = item_mark.is_some_and(|mark| mark.ordered);
+            div()
+                .absolute()
+                .left(px(-slot))
+                .top_0()
+                .w(px(slot))
+                .h(line_height)
+                .flex()
+                .items_center()
+                .justify_end()
+                .pr(px(if ordered { 4. } else { 7. }))
+                .text_size(font_size)
+                .text_color(theme.text_2)
+                .child(label)
+        });
         let inner = div()
             .id(("row", span.start))
             .relative()
@@ -1684,6 +1877,7 @@ impl Workspace {
             .line_height(line_height)
             .child(bg_canvas)
             .child(text)
+            .when_some(bullet, |el, bullet| el.child(bullet))
             .child(caret_canvas);
         let stack = if let Some(info) = code_info {
             let hover_key: SharedString = format!("code:{}", info.block_start).into();
@@ -2088,7 +2282,6 @@ impl Projection {
         revealed: &[Range<usize>],
         marked: Option<&Range<usize>>,
         mode: RenderMode,
-        caret: Option<usize>,
         in_code: bool,
         code_tokens: &[HighlightToken],
         task_hide: Option<&Range<usize>>,
@@ -2198,11 +2391,6 @@ impl Projection {
             result.font_size = px(13.5);
             result.line_height = px(20.);
         }
-        // 任务列表项的 `- ` 与 `[x] ` 会同时带 Bullet 与 Task 两种样式，
-        // 方框由左侧组件绘制，源列表标记不应再替换成圆点。
-        let task_line = styles
-            .iter()
-            .any(|style| matches!(style.style, MarkdownStyle::Task(_)));
         let mut display = String::new();
         let mut last_code_source: Option<Range<usize>> = None;
         let mut pending_right_margin: Option<(usize, bool)> = None;
@@ -2301,23 +2489,14 @@ impl Projection {
                     MarkdownStyle::Quote | MarkdownStyle::Rule if !task_done_content => {
                         run.color = theme.text_2.into();
                     }
-                    MarkdownStyle::Bullet if !task_line && style.range == range => {
-                        // 光标停在标记内（含行首 Home）时显示原文 `-`，否则用圆点代替。
-                        // 源码模式始终显示原文。
-                        if !source
-                            && !caret.is_some_and(|c| range.start <= c && c <= range.end)
-                        {
-                            display_text = "•";
-                        }
-                    }
+                    // 列表符号改由固定宽度的标记槽绘制：标记本身是可隐藏 token，
+                    // 隐藏时整段跳过，揭示时显示原文，这里不再替换成 `•`。
+                    MarkdownStyle::Bullet => {}
                     MarkdownStyle::FrontMatter => {
                         run.font.family = theme.mono().into();
                         run.color = theme.text_3.into();
                     }
-                    MarkdownStyle::Quote
-                    | MarkdownStyle::Rule
-                    | MarkdownStyle::Bullet
-                    | MarkdownStyle::Task(_) => {}
+                    MarkdownStyle::Quote | MarkdownStyle::Rule | MarkdownStyle::Task(_) => {}
                     MarkdownStyle::Heading(_) => {}
                 }
             }
@@ -2855,7 +3034,6 @@ mod tests {
             revealed,
             None,
             mode,
-            None,
             false,
             &[],
             None,

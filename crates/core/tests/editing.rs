@@ -29,7 +29,8 @@ fn discovers_exact_markers_and_interactive_ranges() {
         .map(|mark| &text[mark.token.clone()])
         .collect();
     assert_eq!(syntax.headings[0].title, "标题 加粗");
-    assert_eq!(tokens, ["# ", "**", "**", "![中文](pumice-pending:a)"]);
+    // 列表标记（含尾随空白）现在也是可隐藏标记，由固定宽度的标记槽接管。
+    assert_eq!(tokens, ["# ", "**", "**", "- ", "![中文](pumice-pending:a)"]);
     assert_eq!(&text[syntax.tasks[0].range.clone()], "[x]");
     assert_eq!(syntax.pictures[0].target, "pumice-pending:a");
 }

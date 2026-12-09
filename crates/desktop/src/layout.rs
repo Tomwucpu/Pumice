@@ -34,6 +34,10 @@ impl RenderMode {
     }
 }
 
+/// 列表标记槽宽度。标记本身被隐藏，正文从槽位右侧开始，
+/// 圆点与编号右对齐在槽内，因此进出列表项时正文不会左右跳动。
+pub const LIST_SLOT_W: f32 = 22.;
+
 /// 源码模式行号槽的最小宽度。
 const SOURCE_GUTTER_MIN: f32 = 30.;
 /// 行号数字的字宽估算（等宽字体 11.5px 约 6.9px/位）。
@@ -295,6 +299,12 @@ mod tests {
         assert!(source_gutter_width(1000) > source_gutter_width(99));
         assert!(source_gutter_width(100_000) > source_gutter_width(1000));
         assert!(source_gutter_width(0) >= SOURCE_GUTTER_MIN);
+    }
+
+    #[test]
+    fn list_slot_is_wide_enough_for_two_digit_numbers() {
+        // 正文 16px 下 `10.` 约 21px，槽位留 22px 才能容纳两位数编号。
+        assert!(LIST_SLOT_W >= 22.);
     }
 
     #[test]
