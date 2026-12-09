@@ -223,3 +223,38 @@ fn pictures_report_block_and_inline_layout() {
     assert!(!inline.block, "与文字同行的图片应按行内排版");
     assert_eq!(inline.alt, "行内");
 }
+
+#[test]
+fn links_record_target_and_label() {
+    let text = "见 [文档](https://example.com/a) 与 [引用][id]\n\n[id]: https://example.com/b\n";
+    let parsed = Markdown::parse(text);
+    assert_eq!(parsed.links.len(), 2);
+
+    let inline = parsed.link_at(text.find("文档").unwrap()).expect("应命中行内链接");
+    assert_eq!(inline.target, "https://example.com/a");
+    assert_eq!(inline.label, "文档");
+    assert_eq!(&text[inline.range.clone()], "[文档](https://example.com/a)");
+
+    let reference = parsed
+        .link_at(text.find("引用").unwrap())
+        .expect("应命中引用式链接");
+    assert_eq!(reference.target, "https://example.com/b");
+    // 链接范围之外的偏移不命中。
+    assert!(parsed.link_at(text.find("见").unwrap()).is_none());
+}
+
+#[test]
+fn links_survive_patch_and_composition_shift() {
+    let text = "[文档](https://example.com)\n";
+    let mut parsed = Markdown::parse(text);
+    // 在链接文字中间插入 2 字节：范围应随之拉伸而不是丢弃。
+    let at = text.find("档").unwrap() + '档'.len_utf8();
+    parsed.patch(at..at, 2, true, 0, None);
+    let link = parsed.links.first().expect("行内编辑不应丢弃链接");
+    assert_eq!(link.range.end, text.len() - 1 + 2);
+
+    let mut shifted = Markdown::parse(text);
+    shifted.shift_for_composition(at, 0, 3);
+    let link = shifted.links.first().expect("组合态不应丢弃链接");
+    assert_eq!(link.range.end, text.len() - 1 + 3);
+}

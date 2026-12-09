@@ -70,3 +70,23 @@ fn typora_directory_overrides_reference_only_if_enabled() {
     assert!(fallback.is_none());
     assert!(warning.is_some());
 }
+
+#[test]
+fn settings_keep_table_widths_and_tolerate_missing_field() {
+    use pumice_storage::Settings;
+
+    let mut settings = Settings::default();
+    settings
+        .table_widths
+        .insert(r"C:/notes/a.md#0".to_owned(), vec![120., 180.5]);
+    let json = serde_json::to_string(&settings).unwrap();
+    let restored: Settings = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        restored.table_widths.get(r"C:/notes/a.md#0"),
+        Some(&vec![120., 180.5])
+    );
+
+    // 旧版 settings.json 没有 table_widths，仍要能读出来。
+    let legacy: Settings = serde_json::from_str("{\"appearance\":\"dark\"}").unwrap();
+    assert!(legacy.table_widths.is_empty());
+}

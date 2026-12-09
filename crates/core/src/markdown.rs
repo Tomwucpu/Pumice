@@ -50,6 +50,16 @@ pub struct Picture {
     pub block: bool,
 }
 
+/// 链接（含自动链接与引用式链接）的源文范围与目标地址。
+///
+/// 渲染层需要它做三件事：Ctrl+点击打开、悬停提示 URL、编辑态把 URL 弱化。
+#[derive(Clone, Debug)]
+pub struct Link {
+    pub range: Span,
+    pub target: String,
+    pub label: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct Task {
     pub range: Span,
@@ -109,6 +119,7 @@ pub struct Markdown {
     pub headings: Vec<Heading>,
     pub pictures: Vec<Picture>,
     pub tasks: Vec<Task>,
+    pub links: Vec<Link>,
     pub tables: Vec<Span>,
     /// 代码块、引用块与列表项的整段范围，渲染层用它补块级留白与卡片。
     pub code_blocks: Vec<CodeBlock>,
@@ -233,6 +244,7 @@ impl Markdown {
         let starts = line_starts(text);
         let mut heading: Option<Heading> = None;
         let mut picture: Option<Picture> = None;
+        let mut link: Option<Link> = None;
         let mut blocks: Vec<Block> = Vec::new();
         let mut open: Vec<(BlockKind, usize)> = Vec::new();
         let mut lists: Vec<bool> = Vec::new();
@@ -325,6 +337,9 @@ impl Markdown {
                     }
                     if let Some(picture) = &mut picture {
                         picture.alt.push_str(&code);
+                    }
+                    if let Some(link) = &mut link {
+                        link.label.push_str(&code);
                     }
                     Some(Style::Code)
                 }
@@ -453,7 +468,7 @@ impl Markdown {
                     close_block(&mut open, &mut blocks, range.end, &starts);
                     None
                 }
-                Event::Start(Tag::Link { .. }) => {
+                Event::Start(Tag::Link { dest_url, .. }) => {
                     if source.starts_with('[') {
                         if let Some(label_end) = link_label_end(source) {
                             add_marks(
@@ -466,7 +481,18 @@ impl Markdown {
                             );
                         }
                     }
+                    link = Some(Link {
+                        range: range.clone(),
+                        target: dest_url.into_string(),
+                        label: String::new(),
+                    });
                     Some(Style::Link)
+                }
+                Event::End(TagEnd::Link) => {
+                    if let Some(value) = link.take() {
+                        result.links.push(value);
+                    }
+                    None
                 }
                 Event::Start(Tag::Image { dest_url, .. }) => {
                     picture = Some(Picture {
@@ -522,6 +548,9 @@ impl Markdown {
                     if let Some(picture) = &mut picture {
                         picture.alt.push_str(&value);
                     }
+                    if let Some(link) = &mut link {
+                        link.label.push_str(&value);
+                    }
                     None
                 }
                 Event::TaskListMarker(checked) => {
@@ -554,6 +583,7 @@ impl Markdown {
             }
         }
         result.pictures.sort_by_key(|item| item.range.start);
+        result.links.sort_by_key(|link| link.range.start);
         result.tasks.sort_by_key(|task| task.range.start);
         result.markers.sort_by_key(|mark| mark.token.start);
         result.styles.sort_by_key(|item| item.range.start);
@@ -625,6 +655,17 @@ impl Markdown {
             .rev()
             .take(64)
             .find(|block| offset < block.range.end)
+    }
+
+    /// 命中包含该偏移的链接。
+    pub fn link_at(&self, offset: usize) -> Option<&Link> {
+        let index = self
+            .links
+            .partition_point(|link| link.range.start <= offset);
+        self.links[..index]
+            .iter()
+            .rev()
+            .find(|link| offset < link.range.end)
     }
 
     /// 该行是否为 Setext 标题的下划线行（渲染为零高度）。
@@ -712,6 +753,9 @@ impl Markdown {
         for picture in &mut self.pictures {
             stretch_span(&mut picture.range, start, end, delta);
         }
+        for link in &mut self.links {
+            stretch_span(&mut link.range, start, end, delta);
+        }
         for task in &mut self.tasks {
             stretch_span(&mut task.range, start, end, delta);
         }
@@ -783,6 +827,8 @@ impl Markdown {
             .retain_mut(|h| patch_span(&mut h.range, &edit, delta, same_line));
         self.pictures
             .retain_mut(|p| patch_span(&mut p.range, &edit, delta, false));
+        self.links
+            .retain_mut(|l| patch_span(&mut l.range, &edit, delta, same_line));
         self.tasks
             .retain_mut(|t| patch_span(&mut t.range, &edit, delta, false));
         self.code_blocks

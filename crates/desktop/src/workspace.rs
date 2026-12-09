@@ -50,6 +50,7 @@ enum Command {
     Settings,
     Picture,
     CodeBlock,
+    TableSource,
 }
 
 const COMMANDS: &[(Command, &str, &str)] = &[
@@ -64,6 +65,7 @@ const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Settings, "图片设置…", ""),
     (Command::Picture, "插入图片…", "Ctrl+Shift+I"),
     (Command::CodeBlock, "插入代码块", ""),
+    (Command::TableSource, "切换表格源码", ""),
 ];
 
 #[derive(Default)]
@@ -78,8 +80,8 @@ pub struct Workspace {
     pub editor: Editor,
     pub theme: Theme,
     store: Option<Store>,
-    settings: Settings,
-    path: Option<PathBuf>,
+    pub(crate) settings: Settings,
+    pub(crate) path: Option<PathBuf>,
     bom: bool,
     hash: Option<[u8; 32]>,
     pending: Vec<PendingPicture>,
@@ -89,6 +91,8 @@ pub struct Workspace {
     pub code_block: CodeBlockState,
     /// 当前选中的块级图片（图片语法在源文中的起点）。点击图片只选中，不回退源码。
     pub selected_picture: Option<usize>,
+    /// 鼠标悬停在链接上时显示的 URL。由行渲染里的鼠标移动更新。
+    pub link_tip: Option<SharedString>,
     /// 图片原始尺寸缓存：解码器不暴露同步尺寸，读文件头的开销要避免每帧重复。
     picture_sizes: RefCell<BTreeMap<PathBuf, Option<(u32, u32)>>>,
     show_outline: bool,
@@ -213,6 +217,7 @@ impl Workspace {
             grid: GridState::default(),
             code_block: CodeBlockState::default(),
             selected_picture: None,
+            link_tip: None,
             picture_sizes: RefCell::default(),
             show_outline: true,
             show_sidebar: true,
@@ -707,7 +712,7 @@ impl Workspace {
         self.persist_settings(cx);
     }
 
-    fn persist_settings(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn persist_settings(&mut self, cx: &mut Context<Self>) {
         if let Some(store) = &self.store
             && let Err(error) = store.save_settings(&self.settings)
         {
@@ -1054,6 +1059,7 @@ impl Workspace {
             Command::Settings => self.open_settings(window, cx),
             Command::Picture => self.import_picture(window, cx),
             Command::CodeBlock => self.insert_code_block(window, cx),
+            Command::TableSource => self.grid_toggle_source(window, cx),
         }
     }
 
@@ -2332,17 +2338,21 @@ fn command_icon(command: Command) -> &'static str {
         Command::Settings => icons::SETTINGS,
         Command::Picture => icons::FILE,
         Command::CodeBlock => icons::FILE,
+        Command::TableSource => icons::OUTLINE,
     }
 }
 
-struct Tip {
-    text: &'static str,
+pub(crate) struct Tip {
+    text: SharedString,
     theme: Theme,
 }
 
 impl Tip {
-    fn new(text: &'static str, theme: Theme) -> Self {
-        Self { text, theme }
+    pub(crate) fn new(text: impl Into<SharedString>, theme: Theme) -> Self {
+        Self {
+            text: text.into(),
+            theme,
+        }
     }
 }
 
@@ -2355,7 +2365,7 @@ impl Render for Tip {
             .bg(self.theme.tip_bg)
             .text_color(self.theme.tip_fg)
             .text_size(px(11.5))
-            .child(self.text)
+            .child(self.text.clone())
     }
 }
 

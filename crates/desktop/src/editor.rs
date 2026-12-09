@@ -18,7 +18,7 @@ use crate::{
     rows::Rows,
     search,
     theme::{Theme, fade, metrics, mix},
-    workspace::{Workspace, hover_handler},
+    workspace::{Tip, Workspace, hover_handler},
 };
 
 actions!(
@@ -1220,6 +1220,20 @@ impl Workspace {
                     let offset = hit(&this.editor.layouts.borrow(), event.position, true);
                     this.grid_leave(window, cx);
                     this.commit_lang_edit(None, window, cx);
+                    // Ctrl+点击链接：打开默认浏览器，不移动光标。
+                    if (event.modifiers.platform || event.modifiers.control)
+                        && let Some(target) = offset
+                            .and_then(|offset| {
+                                this.editor
+                                    .view_syntax()
+                                    .and_then(|syntax| syntax.link_at(offset))
+                            })
+                            .map(|link| link.target.clone())
+                    {
+                        cx.open_url(&target);
+                        this.editor.focus.focus(window);
+                        return;
+                    }
                     if let Some(offset) = offset.filter(|offset| *offset <= this.editor.doc.len()) {
                         let offset = this.editor.doc.floor_boundary(offset);
                         if !event.modifiers.shift {
@@ -1947,7 +1961,45 @@ impl Workspace {
             .when(row == 0, |el| el.pt(px(metrics::DOC_PAD_TOP)))
             .child(line_row);
         if let Some(syntax) = syntax_live {
-            content = self.decorations(content, span, &revealed, width, &theme, syntax, entity);
+            content =
+                self.decorations(content, span.clone(), &revealed, width, &theme, syntax, entity);
+        }
+        // 悬停显示 URL：行内链接不是独立元素，只能把 tooltip 挂在行上，
+        // 再用鼠标位置反查当前链接，命中时才挂，避免整行都弹提示。
+        // `tooltip` 属于 Stateful 的交互 API，所以行容器先取一个 id。
+        let row_links: Vec<(Range<usize>, SharedString)> =
+            syntax_live.map_or_else(Vec::new, |syntax| {
+                syntax
+                    .links
+                    .iter()
+                    .filter(|link| link.range.start < span.end && span.start < link.range.end)
+                    .map(|link| (link.range.clone(), SharedString::from(link.target.clone())))
+                    .collect()
+            });
+        let mut content = content.id(("row-wrap", start));
+        if !row_links.is_empty() {
+            let links = row_links;
+            let layouts = self.editor.layouts.clone();
+            let owner = entity.clone();
+            content = content.on_mouse_move(move |event, _, cx| {
+                let offset = hit(&layouts.borrow(), event.position, false);
+                let target = offset.and_then(|offset| {
+                    links
+                        .iter()
+                        .find(|(range, _)| range.contains(&offset))
+                        .map(|(_, target)| target.clone())
+                });
+                owner.update(cx, |this, cx| {
+                    if this.link_tip != target {
+                        this.link_tip = target;
+                        cx.notify();
+                    }
+                });
+            });
+            if let Some(tip) = self.link_tip.clone() {
+                content =
+                    content.tooltip(move |_, cx| cx.new(|_| Tip::new(tip.clone(), theme)).into());
+            }
         }
         content.into_any_element()
     }
@@ -2063,6 +2115,18 @@ impl Projection {
             .copied()
             .filter(|mark| mode.show_markers() && !revealed.contains(&mark.owner))
             .collect();
+        // 链接 URL 属于标记：实时模式把它揭示出来时也要弱化，不能整段套链接色与下划线。
+        let link_owners: Vec<Range<usize>> = syntax
+            .into_iter()
+            .flat_map(|syntax| syntax.links.iter())
+            .filter(|link| link.range.start < span.end && span.start < link.range.end)
+            .map(|link| link.range.clone())
+            .collect();
+        let link_marks: Vec<_> = marks
+            .iter()
+            .copied()
+            .filter(|mark| link_owners.contains(&mark.owner))
+            .collect();
         // 围栏行（含语言信息）在源码模式整行弱化，与代码正文拉开层次。
         let fence_line = syntax.is_some_and(|syntax| {
             syntax.code_blocks.iter().any(|block| {
@@ -2088,6 +2152,11 @@ impl Projection {
                 points.push(mark.token.start.clamp(span.start, span.end));
                 points.push(mark.token.end.clamp(span.start, span.end));
             }
+        }
+        // 链接标记（`](url)`）无论是否揭示都要单独成段：揭示态用弱化色显示 URL。
+        for mark in &link_marks {
+            points.push(mark.token.start.clamp(span.start, span.end));
+            points.push(mark.token.end.clamp(span.start, span.end));
         }
         if let Some(strike_from) = task_strike_from {
             points.push(strike_from.clamp(span.start, span.end));
@@ -2251,6 +2320,14 @@ impl Projection {
                     | MarkdownStyle::Task(_) => {}
                     MarkdownStyle::Heading(_) => {}
                 }
+            }
+            let in_link_marker = link_marks
+                .iter()
+                .any(|mark| mark.token.contains(&range.start));
+            if in_link_marker && !source {
+                // 编辑态显示 `](url)` 时只弱化 URL，链接文字仍是蓝字。
+                run.color = theme.text_3.into();
+                run.underline = None;
             }
             // 源码模式的分层着色：定界符、围栏与链接 URL 都是标记，统一弱化到次级文字色，
             // 这样「语法」与「内容」在纯文本视图里一眼可分。
@@ -2819,6 +2896,43 @@ mod tests {
         // 揭示后标记回到正文色，避免编辑时整行变色。
         assert_eq!(live.display.as_ref(), "# 标题");
         assert_eq!(live.runs[0].color, body);
+    }
+
+    /// 把投影结果拆成 (显示文本, 颜色, 是否有下划线) 三段组，便于断言局部着色。
+    fn runs_of(projection: &Projection) -> Vec<(String, Hsla, bool)> {
+        let mut offset = 0;
+        projection
+            .runs
+            .iter()
+            .map(|run| {
+                let text = projection.display[offset..offset + run.len].to_owned();
+                offset += run.len;
+                (text, run.color, run.underline.is_some())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn revealed_link_dims_url_but_keeps_label_accent() {
+        let theme = theme::light();
+        let accent: Hsla = theme.accent.into();
+        let dim: Hsla = theme.text_3.into();
+        let text = "[文档](https://example.com)";
+        let revealed = [0..text.len()];
+        let projection = project(text, RenderMode::Live, &revealed);
+        assert_eq!(projection.display.as_ref(), text);
+
+        let runs = runs_of(&projection);
+        let label = runs.iter().find(|(text, _, _)| text == "文档").unwrap();
+        assert_eq!(label.1, accent);
+        assert!(label.2, "链接文字保持下划线");
+        // `](url)` 是标记：编辑态只弱化，不套链接色与下划线。
+        let url = runs
+            .iter()
+            .find(|(text, _, _)| text.starts_with(']'))
+            .expect("URL 应单独成段");
+        assert_eq!(url.1, dim);
+        assert!(!url.2);
     }
 
     #[test]

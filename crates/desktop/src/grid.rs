@@ -21,7 +21,10 @@ use crate::{
 
 type Cell = (usize, usize);
 
-const ROW_LINE_H: f32 = 22.;
+/// 网格字号与正文保持固定比例（0.9em of 16px），正文改字号时表格跟着变。
+const GRID_FONT_SIZE: f32 = 14.4;
+/// 行高按 1.6 倍字号，和正文的行距节奏一致。
+const ROW_LINE_H: f32 = 23.;
 const CELL_PAD_X: f32 = 13.;
 const CELL_PAD_Y: f32 = 8.;
 const SETTLE_DURATION: Duration = Duration::from_millis(160);
@@ -163,6 +166,8 @@ struct TableMetrics {
 #[derive(Default)]
 pub struct GridState {
     selected: Option<GridSelection>,
+    /// 显式要求「显示表格源码」的表格（按表格起点）。默认始终显示网格。
+    source_tables: std::collections::BTreeSet<usize>,
     edit: Option<Entity<Field>>,
     edit_cell: Option<Cell>,
     widths: BTreeMap<usize, Vec<Pixels>>,
@@ -454,13 +459,14 @@ impl Workspace {
         if range.start >= line.end {
             return None;
         }
+        // 光标进入表格不再回退源码：网格是默认形态，源码是显式开关。
+        if self.grid.source_tables.contains(&range.start) {
+            return None;
+        }
         let selected = self
             .grid
             .selected
             .filter(|selection| selection.start == range.start);
-        if selected.is_none() && range.contains(&self.editor.selection.head) {
-            return None;
-        }
         let start_line = source.line_at(range.start);
         if let Some(table) = Table::parse(&source.slice(range.clone())) {
             if row == start_line {
@@ -476,6 +482,7 @@ impl Workspace {
     fn grid_col_widths(&self, start: usize, columns: usize, width: Pixels) -> Vec<Pixels> {
         let default_w =
             ((width - px(2.)) / columns.max(1) as f32).clamp(px(110.), px(230.));
+        let saved = self.settings.table_widths.get(&self.table_key(start));
         (0..columns)
             .map(|col| {
                 self.grid
@@ -483,9 +490,39 @@ impl Workspace {
                     .get(&start)
                     .and_then(|widths| widths.get(col))
                     .copied()
+                    .or_else(|| saved.and_then(|widths| widths.get(col)).map(|w| px(*w)))
                     .unwrap_or(default_w)
             })
             .collect()
+    }
+
+    /// 列宽的持久化键：文档路径（未命名文档用空串）+ 表格在文档中的序号。
+    fn table_key(&self, start: usize) -> String {
+        let index = self
+            .editor
+            .analysis()
+            .and_then(|syntax| syntax.tables.iter().position(|table| table.start == start))
+            .unwrap_or(0);
+        let path = self
+            .path
+            .as_deref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        format!("{path}#{index}")
+    }
+
+    /// 把当前会话的列宽写回设置，跨会话保留用户拖出来的列宽。
+    fn save_table_widths(&mut self, start: usize, cx: &mut Context<Self>) {
+        let Some(widths) = self.grid.widths.get(&start) else {
+            return;
+        };
+        let key = self.table_key(start);
+        let values: Vec<f32> = widths.iter().map(|w| f32::from(*w)).collect();
+        if self.settings.table_widths.get(&key) == Some(&values) {
+            return;
+        }
+        self.settings.table_widths.insert(key, values);
+        self.persist_settings(cx);
     }
 
     fn grid_view(
@@ -556,7 +593,7 @@ impl Workspace {
             .bg(theme.window_bg)
             .overflow_x_scroll()
             .track_scroll(&scroll_handle)
-            .text_size(px(14.))
+            .text_size(px(GRID_FONT_SIZE))
             .line_height(px(ROW_LINE_H))
             .cursor(CursorStyle::Arrow)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1704,6 +1741,13 @@ impl Workspace {
                 Self::grid_remove_column,
             ))
             .child(sep())
+            .child(text_btn(
+                "grid-source",
+                "源码",
+                true,
+                false,
+                Self::grid_toggle_source,
+            ))
             .child(delete_table_btn);
 
         Some(
@@ -1714,6 +1758,34 @@ impl Workspace {
             )
             .into_any_element(),
         )
+    }
+
+    /// 在网格与源码之间切换某张表格。
+    ///
+    /// 光标进入表格时保持网格，源码只由这个显式开关打开：
+    /// 表格位置取自网格选区，退化成源码后取光标所在的表格范围。
+    pub(crate) fn grid_toggle_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let offset = self
+            .grid
+            .selected
+            .map(|selection| selection.start)
+            .unwrap_or(self.editor.selection.head);
+        let Some(range) = self
+            .editor
+            .analysis()
+            .and_then(|syntax| syntax.tables.iter().find(|table| table.contains(&offset)))
+            .cloned()
+        else {
+            return;
+        };
+        if !self.grid.source_tables.remove(&range.start) {
+            self.grid.source_tables.insert(range.start);
+        }
+        self.grid.selected = None;
+        self.editor.selection = Selection::caret(range.start);
+        self.editor.reveal(range.start);
+        self.editor.focus.focus(window);
+        cx.notify();
     }
 
     fn grid_insert_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1872,8 +1944,9 @@ impl Workspace {
         if let Some(edit) = &self.grid.edit {
             edit.update(cx, |field, _| field.end_drag());
         }
-        if self.grid.resize.take().is_some() {
+        if let Some((start, _, _, _)) = self.grid.resize.take() {
             changed = true;
+            self.save_table_widths(start, cx);
         }
         if let Some(drag) = self.grid.reorder.take() {
             changed = true;
