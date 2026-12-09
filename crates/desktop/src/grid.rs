@@ -14,6 +14,7 @@ use crate::{
     editor::{BackTab, Copy, Delete, Down, Enter, Left, Paste, Right, Tab, Up},
     field::Field,
     icons,
+    layout,
     theme::{Theme, metrics},
     workspace::Workspace,
 };
@@ -301,6 +302,38 @@ impl IntoElement for FloatingToolbarPin {
     }
 }
 
+/// 图片占位：路径无法解析或解码失败时，把 alt 与原始路径都显示出来，
+/// 用户至少能判断是路径错了还是文件坏了。
+fn picture_placeholder(theme: Theme, alt: &str, target: &str, w: Pixels, h: Pixels) -> AnyElement {
+    div()
+        .w(w)
+        .h(h)
+        .rounded(px(6.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.panel_bg)
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(3.))
+        .px(px(10.))
+        .text_size(px(12.5))
+        .text_color(theme.text_3)
+        .child(if alt.trim().is_empty() {
+            "图片无法显示".to_owned()
+        } else {
+            alt.to_owned()
+        })
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(theme.text_3)
+                .child(target.to_owned()),
+        )
+        .into_any_element()
+}
+
 impl Workspace {
     pub fn decorations(
         &self,
@@ -310,6 +343,7 @@ impl Workspace {
         width: Pixels,
         theme: &Theme,
         syntax: &Markdown,
+        entity: &Entity<Self>,
     ) -> Div {
         let pictures = &syntax.pictures[syntax
             .pictures
@@ -318,52 +352,79 @@ impl Workspace {
             .iter()
             .take_while(|item| item.range.start < span.end)
         {
+            // 揭示态（光标在图片语法里）继续显示源码，避免与编辑冲突。
             if revealed.contains(&picture.range) {
                 continue;
             }
-            if let Some(path) = self.picture(&picture.target) {
-                line = line.child(
-                    div().w(width).py(px(6.)).child(
-                        img(path)
-                            .max_w(width)
-                            .w(width.min(px(640.)))
-                            .h(px(260.))
-                            .rounded(px(8.))
-                            .object_fit(ObjectFit::Contain)
-                            .with_fallback({
-                                let alt = picture.alt.clone();
-                                let theme = *theme;
-                                move || {
-                                    div()
-                                        .p(px(12.))
-                                        .rounded(px(8.))
-                                        .border_1()
-                                        .border_color(theme.border)
-                                        .bg(theme.panel_bg)
-                                        .text_size(px(12.5))
-                                        .text_color(theme.text_3)
-                                        .child(format!("无法显示图片 {alt}"))
-                                        .into_any_element()
-                                }
-                            }),
-                    ),
-                );
-            } else {
-                line = line.child(
-                    div().w(width).py(px(6.)).child(
-                        div()
-                            .px(px(12.))
-                            .py(px(10.))
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.panel_bg)
-                            .text_size(px(12.5))
-                            .text_color(theme.text_3)
-                            .child(format!("图片 {}", picture.alt)),
-                    ),
-                );
+            let path = self.picture(&picture.target);
+            let size = path.as_deref().and_then(|path| self.picture_size(path));
+            let (w, h) = layout::picture_box(
+                size,
+                f32::from(width),
+                layout::PICTURE_MAX_H,
+                !picture.block,
+            );
+            let selected = self.selected_picture == Some(picture.range.start);
+            let owner = entity.clone();
+            let start = picture.range.start;
+            let mut frame = div()
+                .id(("picture", start))
+                .relative()
+                .w(px(w))
+                .h(px(h))
+                .rounded(px(6.))
+                // 加载态占位：解码完成前先占住最终尺寸，避免排版跳动。
+                .bg(theme.panel_bg)
+                .overflow_hidden()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    // 单击只选中图片：不移动光标，因此不会触发标记揭示把图片换成源码。
+                    owner.update(cx, |this, cx| {
+                        this.selected_picture = Some(start);
+                        this.editor.focus.focus(window);
+                        cx.notify();
+                    });
+                });
+            if selected {
+                frame = frame
+                    .border_2()
+                    .border_color(theme.accent);
             }
+            let image = match path {
+                Some(path) => {
+                    let theme = *theme;
+                    let alt = picture.alt.clone();
+                    let target = picture.target.clone();
+                    img(path)
+                        .w(px(w))
+                        .h(px(h))
+                        .object_fit(ObjectFit::Contain)
+                        .with_fallback(move || {
+                            picture_placeholder(theme, &alt, &target, px(w), px(h))
+                        })
+                        .into_any_element()
+                }
+                None => picture_placeholder(*theme, &picture.alt, &picture.target, px(w), px(h)),
+            };
+            let frame = frame.child(image).into_any_element();
+            line = line.child(if picture.block {
+                // 块级图片在正文列内居中。
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .py(px(6.))
+                    .child(frame)
+            } else {
+                // 行内图片跟随文字左对齐，尺寸已被行高上限压住。
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_start()
+                    .py(px(2.))
+                    .child(frame)
+            });
         }
         line
     }

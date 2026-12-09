@@ -45,6 +45,44 @@ pub fn source_gutter_width(lines: usize) -> f32 {
     (digits as f32 * SOURCE_GUTTER_DIGIT + 14.).max(SOURCE_GUTTER_MIN)
 }
 
+/// 块级图片的最大高度。Typora 默认 `max-height: 70vh`，桌面窗口正文区约 740px 高，
+/// 取 520px 既能让竖图完整可读，又不会把整屏占满。
+pub const PICTURE_MAX_H: f32 = 520.;
+/// 行内图片的高度上限：约两行正文，超过就退化成小图，避免把行距撑破。
+pub const PICTURE_INLINE_H: f32 = 48.;
+/// 读不到原始尺寸时的回退宽度。
+const PICTURE_FALLBACK_W: f32 = 640.;
+/// 读不到原始尺寸时的回退比例（16:10）。
+const PICTURE_FALLBACK_RATIO: f32 = 0.625;
+
+/// 计算图片显示框：按原始比例缩放到正文宽度内，不放大、不裁切。
+///
+/// `original` 为 `None` 时（远程图片、无法识别的格式）用固定回退比例占位，
+/// 这样加载前后高度一致，不会因为图片解码完成而跳动。
+pub fn picture_box(
+    original: Option<(u32, u32)>,
+    content_w: f32,
+    max_h: f32,
+    inline: bool,
+) -> (f32, f32) {
+    let content_w = content_w.max(1.);
+    let limit_h = if inline { max_h.min(PICTURE_INLINE_H) } else { max_h };
+    let Some((width, height)) = original.filter(|(w, h)| *w > 0 && *h > 0) else {
+        let w = content_w.min(PICTURE_FALLBACK_W);
+        let h = w * PICTURE_FALLBACK_RATIO;
+        return (w, h.min(limit_h));
+    };
+    let (width, height) = (width as f32, height as f32);
+    // 先按宽度约束，再按高度约束；两次都只缩不放。
+    let mut w = content_w.min(width);
+    let mut h = w * height / width;
+    if h > limit_h {
+        h = limit_h;
+        w = h * width / height;
+    }
+    (w.max(1.), h.max(1.))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Spacing {
     pub before: f32,
@@ -257,5 +295,42 @@ mod tests {
         assert!(source_gutter_width(1000) > source_gutter_width(99));
         assert!(source_gutter_width(100_000) > source_gutter_width(1000));
         assert!(source_gutter_width(0) >= SOURCE_GUTTER_MIN);
+    }
+
+    #[test]
+    fn wide_picture_fills_content_width_and_keeps_ratio() {
+        let (w, h) = picture_box(Some((2000, 1000)), 700., PICTURE_MAX_H, false);
+        assert_eq!((w, h), (700., 350.));
+    }
+
+    #[test]
+    fn tall_picture_is_limited_by_max_height() {
+        let (w, h) = picture_box(Some((500, 2000)), 700., PICTURE_MAX_H, false);
+        assert_eq!(h, PICTURE_MAX_H);
+        assert!((w - PICTURE_MAX_H * 500. / 2000.).abs() < 0.01);
+        assert!(w < 700.);
+    }
+
+    #[test]
+    fn small_picture_is_never_upscaled() {
+        assert_eq!(
+            picture_box(Some((300, 200)), 700., PICTURE_MAX_H, false),
+            (300., 200.)
+        );
+    }
+
+    #[test]
+    fn inline_picture_is_capped_by_line_height() {
+        let (_, h) = picture_box(Some((400, 400)), 700., PICTURE_MAX_H, true);
+        assert_eq!(h, PICTURE_INLINE_H);
+    }
+
+    #[test]
+    fn unknown_picture_uses_fallback_box() {
+        let (w, h) = picture_box(None, 700., PICTURE_MAX_H, false);
+        assert_eq!(w, PICTURE_FALLBACK_W);
+        assert!((h - PICTURE_FALLBACK_W * PICTURE_FALLBACK_RATIO).abs() < 0.01);
+        // 正文更窄时跟随正文宽度。
+        assert_eq!(picture_box(None, 320., PICTURE_MAX_H, false).0, 320.);
     }
 }

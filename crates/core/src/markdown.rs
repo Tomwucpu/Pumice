@@ -46,6 +46,8 @@ pub struct Picture {
     pub range: Span,
     pub target: String,
     pub alt: String,
+    /// 独占一行的图片按块级排版（居中、限宽）；与文字同行的按行内排版。
+    pub block: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -471,11 +473,13 @@ impl Markdown {
                         range,
                         target: dest_url.into_string(),
                         alt: String::new(),
+                        block: false,
                     });
                     continue;
                 }
                 Event::End(TagEnd::Image) => {
-                    if let Some(value) = picture.take() {
+                    if let Some(mut value) = picture.take() {
+                        value.block = picture_is_block(text, &value.range);
                         add_marks(&mut result, &value.range, [value.range.clone()]);
                         result.pictures.push(value);
                     }
@@ -1011,6 +1015,28 @@ fn prefix_ends(values: impl Iterator<Item = usize>) -> Vec<usize> {
             Some(*maximum)
         })
         .collect()
+}
+
+/// 图片是否独占一行：整行去掉空白后就是图片语法本身。
+///
+/// Typora 区分块级与行内图片：块级按正文宽度居中，行内随文字排版。
+/// 这里只看单行（跨行 alt 极少见），代价是跨行写法按行内处理。
+fn picture_is_block(text: &str, range: &Span) -> bool {
+    let Some(before) = text.get(..range.start) else {
+        return false;
+    };
+    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
+    let Some(after) = text.get(range.end..) else {
+        return false;
+    };
+    let line_end = after.find('\n').map_or(text.len(), |index| range.end + index);
+    let Some(line) = text.get(line_start..line_end) else {
+        return false;
+    };
+    let Some(token) = text.get(range.clone()) else {
+        return false;
+    };
+    !token.trim().is_empty() && line.trim() == token.trim()
 }
 
 fn link_label_end(source: &str) -> Option<usize> {

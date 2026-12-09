@@ -87,6 +87,10 @@ pub struct Workspace {
     folders: BTreeMap<PathBuf, Option<Vec<Entry>>>,
     pub grid: GridState,
     pub code_block: CodeBlockState,
+    /// 当前选中的块级图片（图片语法在源文中的起点）。点击图片只选中，不回退源码。
+    pub selected_picture: Option<usize>,
+    /// 图片原始尺寸缓存：解码器不暴露同步尺寸，读文件头的开销要避免每帧重复。
+    picture_sizes: RefCell<BTreeMap<PathBuf, Option<(u32, u32)>>>,
     show_outline: bool,
     show_sidebar: bool,
     pub(crate) show_settings: bool,
@@ -208,6 +212,8 @@ impl Workspace {
             folders: BTreeMap::new(),
             grid: GridState::default(),
             code_block: CodeBlockState::default(),
+            selected_picture: None,
+            picture_sizes: RefCell::default(),
             show_outline: true,
             show_sidebar: true,
             show_settings: false,
@@ -491,6 +497,8 @@ impl Workspace {
         self.pending.clear();
         self.grid = GridState::default();
         self.code_block.reset();
+        self.selected_picture = None;
+        self.picture_sizes.borrow_mut().clear();
         self.outline_state.prepare_reset();
         self.find = FindState::default();
         self.find_field.update(cx, |field, cx| field.set("", cx));
@@ -816,6 +824,19 @@ impl Workspace {
 
     pub fn picture(&self, target: &str) -> Option<PathBuf> {
         picture_path(self.path.as_deref(), &self.pending, target)
+    }
+
+    /// 图片原始尺寸，带会话内缓存；读不到时缓存 `None`，避免反复打开坏文件。
+    pub fn picture_size(&self, path: &Path) -> Option<(u32, u32)> {
+        let cached = self.picture_sizes.borrow().get(path).copied();
+        if let Some(size) = cached {
+            return size;
+        }
+        let size = image_size(path);
+        self.picture_sizes
+            .borrow_mut()
+            .insert(path.to_path_buf(), size);
+        size
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {

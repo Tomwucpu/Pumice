@@ -209,3 +209,17 @@ fn patch_clears_blocks_on_newline_edit_and_keeps_them_on_inline_edit() {
         .iter()
         .all(|block| block.range.start >= at + 1));
 }
+
+#[test]
+fn pictures_report_block_and_inline_layout() {
+    let text = "段落\n\n![块级](a.png)\n\n文字 ![行内](b.png) 收尾\n";
+    let parsed = Markdown::parse(text);
+    assert_eq!(parsed.pictures.len(), 2);
+    let block = &parsed.pictures[0];
+    assert!(block.block, "独占一行的图片应按块级排版");
+    assert_eq!(block.alt, "块级");
+    assert_eq!(block.target, "a.png");
+    let inline = &parsed.pictures[1];
+    assert!(!inline.block, "与文字同行的图片应按行内排版");
+    assert_eq!(inline.alt, "行内");
+}

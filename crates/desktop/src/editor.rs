@@ -1215,6 +1215,8 @@ impl Workspace {
                     // 点击正文说明注意力回到文档，清除大纲的点击选中态。
                     this.outline_state.clear_selection();
                     this.editor.caret_on = true;
+                    // 点正文等于离开图片，清除图片选中态。
+                    this.selected_picture = None;
                     let offset = hit(&this.editor.layouts.borrow(), event.position, true);
                     this.grid_leave(window, cx);
                     this.commit_lang_edit(None, window, cx);
@@ -1368,7 +1370,7 @@ impl Workspace {
             None => (selection.anchor, selection.head),
         };
         let selection_range = selection.range();
-        let revealed: Vec<Range<usize>> = syntax_live.map_or_else(Vec::new, |syntax| {
+        let mut revealed: Vec<Range<usize>> = syntax_live.map_or_else(Vec::new, |syntax| {
             let mut spans = syntax.revealed_at(reveal_anchor, reveal_head);
             if !selection_range.is_empty() {
                 for mark in syntax.markers_in(span.clone()) {
@@ -1382,6 +1384,16 @@ impl Workspace {
             }
             spans
         });
+        // 图片不因为「光标落在这行」就退回源码：点图只选中。
+        // 只有显式选中图片语法（选区与它相交）时才显示源文，便于改路径。
+        if let Some(syntax) = syntax_live {
+            revealed.retain(|owner| {
+                !syntax.pictures.iter().any(|item| item.range == *owner)
+                    || (!selection_range.is_empty()
+                        && selection_range.start < owner.end
+                        && owner.start < selection_range.end)
+            });
+        }
         let marked = self.editor.composition.as_ref().map(|ime| &ime.marked);
         let caret = selection.range().is_empty().then_some(selection.head);
 
@@ -1935,7 +1947,7 @@ impl Workspace {
             .when(row == 0, |el| el.pt(px(metrics::DOC_PAD_TOP)))
             .child(line_row);
         if let Some(syntax) = syntax_live {
-            content = self.decorations(content, span, &revealed, width, &theme, syntax);
+            content = self.decorations(content, span, &revealed, width, &theme, syntax, entity);
         }
         content.into_any_element()
     }
