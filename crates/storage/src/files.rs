@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{ImageSettings, PendingPicture};
+use crate::{ImageSettings, PendingPicture, SidebarSettings};
 
 /// 界面外观偏好。`System` 跟随窗口外观，其余为用户显式选择。
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -30,6 +30,8 @@ pub struct Settings {
     /// 表格列宽，键为「文档路径#表格序号」，值为每列宽度（px）。
     /// 表格在源文中的偏移会随编辑漂移，所以键用路径加序号而不是偏移。
     pub table_widths: BTreeMap<String, Vec<f32>>,
+    /// 左侧边栏视图、根目录、排序与过滤设置。
+    pub sidebar: SidebarSettings,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

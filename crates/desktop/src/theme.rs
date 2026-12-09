@@ -7,7 +7,11 @@ pub const MONO_FONT: &str = "Cascadia Code";
 /// 尺寸常量，与原型 CSS 中的固定值一一对应。
 pub mod metrics {
     pub const TITLEBAR_H: f32 = 40.;
-    pub const SIDEBAR_W: f32 = 268.;
+    pub const SIDEBAR_MIN_W: f32 = 200.;
+    pub const SIDEBAR_MAX_W: f32 = 480.;
+    pub const SIDEBAR_DEFAULT_W: f32 = 268.;
+    pub const SIDEBAR_FOOTER_H: f32 = 34.;
+    pub const LIBRARY_CARD_PAD: f32 = 10.;
     pub const STATUSBAR_H: f32 = 32.;
     pub const TABS_H: f32 = 32.;
     pub const TOC_ROW_H: f32 = 27.;
@@ -67,6 +71,7 @@ pub struct Theme {
     /// 列表选中行底色。
     pub selected: Rgba,
     pub hover: Rgba,
+    #[allow(dead_code)]
     pub active: Rgba,
 
     pub tip_bg: Rgba,

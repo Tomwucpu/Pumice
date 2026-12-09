@@ -11,10 +11,12 @@ use pumice_core::{Alignment, Markdown, Selection, Table};
 
 use crate::{
     anim,
-    editor::{BackTab, Copy, Delete, Down, Enter, Left, Paste, Right, Tab, Up},
+    editor::{
+        BackTab, Copy, Delete, Down, Enter, Left, Paste, Projection, Right, Tab, Up,
+    },
     field::Field,
     icons,
-    layout,
+    layout::{self, RenderMode},
     theme::{Theme, metrics},
     workspace::Workspace,
 };
@@ -443,6 +445,52 @@ impl Workspace {
         line
     }
 
+    pub(crate) fn hit_table_offset(&self, pos: Point<Pixels>, anchor: usize) -> Option<usize> {
+        if self.editor.source {
+            return None;
+        }
+        let (doc, _) = self.editor.view();
+        let syntax = self.editor.view_syntax()?;
+        let metrics = self.grid.metrics.borrow();
+        for (&table_start, entry) in metrics.iter() {
+            let Some(tb) = entry.table_bounds else {
+                continue;
+            };
+            if pos.y < tb.top() || pos.y > tb.bottom() || entry.rows.is_empty() {
+                continue;
+            }
+            let table_idx = syntax
+                .tables
+                .partition_point(|table| table.start < table_start);
+            let Some(table_range) = syntax
+                .tables
+                .get(table_idx)
+                .filter(|table| table.start == table_start)
+            else {
+                continue;
+            };
+            let row_ix = entry
+                .rows
+                .iter()
+                .position(|bounds| pos.y <= bounds.bottom())
+                .unwrap_or_else(|| entry.rows.len() - 1);
+            let col_ix = entry
+                .cols
+                .iter()
+                .position(|bounds| pos.x <= bounds.right())
+                .unwrap_or_else(|| entry.cols.len().saturating_sub(1));
+            let spans = Table::cell_spans(&doc.slice(table_range.clone()));
+            let cell_span = spans.get(row_ix).and_then(|row| row.get(col_ix))?;
+            let offset = if anchor <= table_range.start {
+                table_range.start + cell_span.end
+            } else {
+                table_range.start + cell_span.start
+            };
+            return Some(offset.min(table_range.end));
+        }
+        None
+    }
+
     pub fn grid_for_row(
         &self,
         row: usize,
@@ -712,6 +760,12 @@ impl Workspace {
         // 计算用于自适应铺满宽度的最后一列扩展量，不改变基础列宽比例。
         let min_table_w = width - px(2.);
         let extra_last_w = (min_table_w - total_inner_w).max(px(0.));
+        let (doc_view, doc_selection) = self.editor.view();
+        let syntax = self.editor.view_syntax();
+        let doc_sel = (!self.editor.source)
+            .then(|| doc_selection.range())
+            .filter(|sel| !sel.is_empty() && sel.start < range.end && range.start < sel.end);
+        let cell_spans = Table::cell_spans(&doc_view.slice(range.clone()));
 
         for (row_index, cells) in table.rows.iter().enumerate() {
             let is_dragged_row =
@@ -764,10 +818,17 @@ impl Workspace {
                     .is_some_and(|d| d.axis == DragAxis::Column && d.from == column);
                 let cell_metrics_ref = self.grid.metrics.clone();
 
+                let cell_span = cell_spans
+                    .get(row_index)
+                    .and_then(|row| row.get(column))
+                    .map(|span| (range.start + span.start)..(range.start + span.end));
                 let mut cell_el = self.render_cell(
                     &range,
                     cell_id,
                     cell,
+                    cell_span.as_ref(),
+                    syntax,
+                    doc_sel.as_ref(),
                     cell_width,
                     columns,
                     alignment,
@@ -1067,6 +1128,9 @@ impl Workspace {
         range: &Range<usize>,
         cell_id: Cell,
         cell: &str,
+        cell_span: Option<&Range<usize>>,
+        syntax: Option<&Markdown>,
+        doc_sel: Option<&Range<usize>>,
         cell_width: Pixels,
         columns: usize,
         alignment: Alignment,
@@ -1212,16 +1276,50 @@ impl Workspace {
         if is_editing_here && let Some(field) = &self.grid.edit {
             element = element.child(field.clone());
         } else if !is_dragged_col {
-            let text = cell.replace("\\|", "|");
-            let aligned = div()
-                .w_full()
-                .h(px(ROW_LINE_H))
-                .line_height(px(ROW_LINE_H))
-                .flex()
-                .items_center()
-                .when(alignment == Alignment::Center, |el| el.justify_center())
-                .when(alignment == Alignment::Right, |el| el.justify_end())
-                .child(div().max_w_full().truncate().child(text));
+            let aligned = if let Some(span) = cell_span {
+                let doc = self.editor.view().0;
+                let raw = doc.slice(span.clone());
+                let mut projection = Projection::new(
+                    &raw,
+                    span.start,
+                    syntax,
+                    &[],
+                    None,
+                    RenderMode::Live,
+                    false,
+                    &[],
+                    None,
+                    None,
+                    &theme,
+                    &[],
+                    None,
+                );
+                projection.apply_cell_styling(text_color, is_header, doc_sel, &theme);
+                let mut box_el = div()
+                    .w_full()
+                    .min_h(px(ROW_LINE_H))
+                    .line_height(px(ROW_LINE_H))
+                    .text_size(px(GRID_FONT_SIZE))
+                    .when(alignment == Alignment::Center, |el| el.text_center())
+                    .when(alignment == Alignment::Right, |el| el.text_right());
+                if !projection.display.is_empty() {
+                    box_el = box_el.child(
+                        StyledText::new(projection.display).with_runs(projection.runs),
+                    );
+                }
+                box_el
+            } else {
+                let text = cell.replace("\\|", "|");
+                div()
+                    .w_full()
+                    .min_h(px(ROW_LINE_H))
+                    .line_height(px(ROW_LINE_H))
+                    .flex()
+                    .items_center()
+                    .when(alignment == Alignment::Center, |el| el.justify_center())
+                    .when(alignment == Alignment::Right, |el| el.justify_end())
+                    .child(text)
+            };
             element = element.child(aligned);
         }
 

@@ -148,6 +148,40 @@ impl Table {
         true
     }
 
+    /// 解析每个单元格内容在 `source` 中的相对字节范围（与 `rows` 行列下标一一对应）。
+    pub fn cell_spans(source: &str) -> Vec<Vec<std::ops::Range<usize>>> {
+        let mut rows = Vec::new();
+        let mut row: Option<Vec<std::ops::Range<usize>>> = None;
+        let mut cols = 0;
+        for (event, range) in Parser::new_ext(source, Options::ENABLE_TABLES).into_offset_iter() {
+            match event {
+                Event::Start(Tag::Table(alignment)) if range == (0..source.len()) => {
+                    cols = alignment.len();
+                }
+                Event::Start(Tag::TableHead | Tag::TableRow) => row = Some(Vec::new()),
+                Event::Start(Tag::TableCell) => {
+                    if let Some(current) = row.as_mut() {
+                        let raw = source.get(range.clone()).unwrap_or("");
+                        let lead = raw.len() - raw.trim_start().len();
+                        let trail = raw.len() - raw.trim_end().len();
+                        let start = range.start + lead;
+                        let end = range.end.saturating_sub(trail).max(start);
+                        current.push(start..end);
+                    }
+                }
+                Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
+                    if let Some(mut current) = row.take() {
+                        let fallback = current.last().map_or(0, |r| r.end);
+                        current.resize(cols, fallback..fallback);
+                        rows.push(current);
+                    }
+                }
+                _ => {}
+            }
+        }
+        rows
+    }
+
     pub fn cell_text(value: &str) -> String {
         let mut encoded = String::new();
         let mut escaped = false;
@@ -189,4 +223,21 @@ fn physical_rows_fit(source: &str, columns: usize) -> bool {
             + usize::from(line.ends_with('|') && !line.ends_with("\\|"));
         n.saturating_sub(edges) <= columns
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Table;
+
+    #[test]
+    fn cell_spans_match_trimmed_cells_and_pad_missing_columns() {
+        let src = "| **P1** | 源码模式 |\n| --- | --- |\n| P2 |\n";
+        let table = Table::parse(src).unwrap();
+        let spans = Table::cell_spans(src);
+        assert_eq!(spans.len(), table.rows.len());
+        assert_eq!(&src[spans[0][0].clone()], "**P1**");
+        assert_eq!(&src[spans[0][1].clone()], "源码模式");
+        assert_eq!(&src[spans[1][0].clone()], "P2");
+        assert_eq!(&src[spans[1][1].clone()], "");
+    }
 }

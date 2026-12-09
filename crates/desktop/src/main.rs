@@ -11,6 +11,8 @@ mod layout;
 mod outline;
 mod rows;
 mod search;
+mod settings_ui;
+mod sidebar;
 mod theme;
 mod welcome;
 mod workspace;

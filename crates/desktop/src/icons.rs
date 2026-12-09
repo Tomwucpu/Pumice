@@ -27,6 +27,22 @@ pub const ALIGN_CENTER: &str = "icons/align-center.svg";
 pub const ALIGN_RIGHT: &str = "icons/align-right.svg";
 pub const GRIP_VERTICAL: &str = "icons/grip-vertical.svg";
 pub const GRIP_HORIZONTAL: &str = "icons/grip-horizontal.svg";
+pub const PLUS: &str = "icons/plus.svg";
+pub const MORE_VERTICAL: &str = "icons/more-vertical.svg";
+pub const FILE_TREE: &str = "icons/file-tree.svg";
+pub const FILE_LIST: &str = "icons/file-list.svg";
+pub const FOLDER_OPEN: &str = "icons/folder-open.svg";
+pub const PIN: &str = "icons/pin.svg";
+pub const TRASH: &str = "icons/trash.svg";
+pub const REFRESH: &str = "icons/refresh.svg";
+pub const FOLDER_GROUP: &str = "icons/folder-group.svg";
+pub const SORT_NATURAL: &str = "icons/sort-natural.svg";
+pub const SORT_ALPHA: &str = "icons/sort-alpha.svg";
+pub const SORT_MODIFIED: &str = "icons/sort-modified.svg";
+pub const SORT_CREATED: &str = "icons/sort-created.svg";
+pub const CASE_SENSITIVE: &str = "icons/case-sensitive.svg";
+pub const WHOLE_WORD: &str = "icons/whole-word.svg";
+pub const REGEX: &str = "icons/regex.svg";
 
 /// 单色描边图标元素。
 ///

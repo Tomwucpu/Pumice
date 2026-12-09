@@ -15,12 +15,14 @@ use crate::{
     anim,
     code_block::CodeBlockState,
     editor::{
-        Dismiss, Editor, Find, InsertPicture, New, Open, Palette, Save, SaveAs, ToggleSidebar,
-        ToggleSource,
+        Dismiss, Editor, Find, InsertPicture, New, Open, OpenFolder, Palette, Save, SaveAs,
+        SearchFiles, ToggleSidebar, ToggleSource,
     },
     field::Field,
     grid::GridState,
     icons, outline, search,
+    settings_ui::SettingsUiState,
+    sidebar::SidebarState,
     theme::{self, Theme, metrics},
 };
 
@@ -31,9 +33,10 @@ const TOAST_MS: u64 = 2200;
 const CARET_BLINK_MS: u64 = 530;
 
 #[derive(Clone)]
-enum Destination {
+pub(crate) enum Destination {
     New,
     Open(PathBuf),
+    OpenAt(PathBuf, usize),
     Close,
 }
 
@@ -41,11 +44,14 @@ enum Destination {
 enum Command {
     New,
     Open,
+    OpenFolder,
     Save,
     SaveAs,
     Find,
+    SearchFiles,
     Source,
     Sidebar,
+    ToggleView,
     Theme,
     Settings,
     Picture,
@@ -56,13 +62,16 @@ enum Command {
 const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::New, "新建文档", "Ctrl+N"),
     (Command::Open, "打开文件…", "Ctrl+O"),
+    (Command::OpenFolder, "打开文件夹…", "Ctrl+Shift+O"),
     (Command::Save, "保存", "Ctrl+S"),
     (Command::SaveAs, "另存为…", "Ctrl+Shift+S"),
     (Command::Find, "在文档中查找…", "Ctrl+F"),
+    (Command::SearchFiles, "在文件夹中查找…", "Ctrl+Shift+F"),
     (Command::Source, "切换源码模式", "Ctrl+/"),
     (Command::Sidebar, "切换侧边栏", "Ctrl+\\"),
+    (Command::ToggleView, "切换文件树 / 文件库视图", ""),
     (Command::Theme, "切换外观", ""),
-    (Command::Settings, "图片设置…", ""),
+    (Command::Settings, "设置…", ""),
     (Command::Picture, "插入图片…", "Ctrl+Shift+I"),
     (Command::CodeBlock, "插入代码块", ""),
     (Command::TableSource, "切换表格源码", ""),
@@ -85,8 +94,8 @@ pub struct Workspace {
     bom: bool,
     hash: Option<[u8; 32]>,
     pending: Vec<PendingPicture>,
-    root: Option<PathBuf>,
-    folders: BTreeMap<PathBuf, Option<Vec<Entry>>>,
+    pub(crate) sidebar: SidebarState,
+    pub(crate) settings_ui: SettingsUiState,
     pub grid: GridState,
     pub code_block: CodeBlockState,
     /// 当前选中的块级图片（图片语法在源文中的起点）。点击图片只选中，不回退源码。
@@ -95,14 +104,14 @@ pub struct Workspace {
     pub link_tip: Option<SharedString>,
     /// 图片原始尺寸缓存：解码器不暴露同步尺寸，读文件头的开销要避免每帧重复。
     picture_sizes: RefCell<BTreeMap<PathBuf, Option<(u32, u32)>>>,
-    show_outline: bool,
-    show_sidebar: bool,
+    pub(crate) show_outline: bool,
+    pub(crate) show_sidebar: bool,
     pub(crate) show_settings: bool,
-    path_field: Entity<Field>,
+    pub(crate) path_field: Entity<Field>,
     notice: Option<String>,
     draft_timer: Option<Task<()>>,
     activation_check: Option<Task<()>>,
-    modal: bool,
+    pub(crate) modal: bool,
     closing: bool,
     conflict: bool,
 
@@ -120,17 +129,17 @@ pub struct Workspace {
     pub(crate) palette_open: bool,
     palette_cursor: usize,
     /// 输入框通知订阅，必须随 Workspace 存活。
-    _subscriptions: Vec<Subscription>,
+    pub(crate) _subscriptions: Vec<Subscription>,
     /// 当前悬停元素的键。放在 Rc 里，渲染闭包无需 &mut 上下文即可写入。
     hover: Rc<RefCell<Option<SharedString>>>,
     /// 分段控件上一格下标，供滑块位移动画使用。
-    tab_from: usize,
+    pub(crate) tab_from: usize,
     /// 侧栏展开/收起次数；为 0 时首帧直接落位，不做入场滑动。
-    sidebar_gen: usize,
+    pub(crate) sidebar_gen: usize,
     /// 浮层打开次数，作为动画 id 让每次打开都重播入场动画。
     find_gen: usize,
     palette_gen: usize,
-    settings_gen: usize,
+    pub(crate) settings_gen: usize,
     toast_gen: usize,
 }
 
@@ -203,6 +212,7 @@ impl Workspace {
             }
         })
         .detach();
+        let sidebar = SidebarState::new(&settings.sidebar, theme, cx);
         let mut work = Self {
             editor,
             theme,
@@ -212,8 +222,8 @@ impl Workspace {
             bom: false,
             hash: None,
             pending: Vec::new(),
-            root: None,
-            folders: BTreeMap::new(),
+            sidebar,
+            settings_ui: SettingsUiState::default(),
             grid: GridState::default(),
             code_block: CodeBlockState::default(),
             selected_picture: None,
@@ -250,6 +260,7 @@ impl Workspace {
             settings_gen: 0,
             toast_gen: 0,
         };
+        work.init_sidebar(cx);
         cx.on_next_frame(window, move |this, window, cx| {
             let draft = this
                 .store
@@ -280,7 +291,7 @@ impl Workspace {
         work
     }
 
-    fn update_title(&mut self, window: &mut Window) {
+    pub(crate) fn update_title(&mut self, window: &mut Window) {
         window.set_window_title(&format!("{} — Pumice", self.name()));
     }
 
@@ -354,13 +365,13 @@ impl Workspace {
         }
     }
 
-    fn note(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+    pub(crate) fn note(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         let message = message.into();
         self.notice = Some(message.clone());
         self.show_toast(message, cx);
     }
 
-    fn show_toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+    pub(crate) fn show_toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.toast_gen += 1;
         self.toast = Some(message.into());
         self.toast_timer = Some(cx.spawn(async move |weak, cx| {
@@ -386,6 +397,8 @@ impl Workspace {
             .update(cx, |field, cx| field.set_theme(theme, cx));
         self.grid.set_theme(theme, cx);
         self.code_block.set_theme(theme, cx);
+        self.sidebar.set_theme(theme, cx);
+        self.settings_ui.set_theme(theme, cx);
         cx.notify();
     }
 
@@ -410,14 +423,15 @@ impl Workspace {
             return;
         }
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Markdown", &["md", "markdown"])
+            .add_filter("Markdown 与文本文件", SUPPORTED_EXTENSIONS)
+            .add_filter("所有文件", &["*"])
             .pick_file()
         {
             self.visit(Destination::Open(path), window, cx);
         }
     }
 
-    fn visit(&mut self, next: Destination, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn visit(&mut self, next: Destination, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal {
             return;
         }
@@ -450,7 +464,8 @@ impl Workspace {
 
     fn finish_visit(&mut self, next: Destination, window: &mut Window, cx: &mut Context<Self>) {
         match next {
-            Destination::Open(path) => self.open(path, window, cx),
+            Destination::Open(path) => self.open_at(path, None, window, cx),
+            Destination::OpenAt(path, offset) => self.open_at(path, Some(offset), window, cx),
             Destination::New => self.load(None, false, None, "", false, 0, window, cx),
             Destination::Close => {
                 self.discard_draft();
@@ -461,27 +476,44 @@ impl Workspace {
     }
 
     fn open(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_at(path, None, window, cx);
+    }
+
+    fn open_at(
+        &mut self,
+        path: PathBuf,
+        caret: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let path = std::path::absolute(&path).unwrap_or(path);
         match read_document(&path) {
             Ok(file) => {
                 self.add_recent(&path, cx);
                 self.load(
-                    Some(path),
+                    Some(path.clone()),
                     file.bom,
                     Some(file.hash),
                     &file.source,
                     false,
-                    0,
+                    caret.unwrap_or(0),
                     window,
                     cx,
                 );
+                if self.sidebar.root.is_none() {
+                    if let Some(parent) = path.parent() {
+                        self.mount_folder(parent.to_path_buf(), true, cx);
+                    }
+                } else {
+                    self.reveal_in_tree(&path, cx);
+                }
             }
             Err(error) => self.note(format!("{error:#}"), cx),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn load(
+    pub(crate) fn load(
         &mut self,
         path: Option<PathBuf>,
         bom: bool,
@@ -593,6 +625,15 @@ impl Workspace {
                 self.add_recent(&target, cx);
                 self.update_title(window);
                 self.notice = None;
+                if self
+                    .sidebar
+                    .root
+                    .as_ref()
+                    .is_some_and(|root| target.starts_with(root))
+                {
+                    self.refresh_sidebar(cx);
+                    self.reveal_in_tree(&target, cx);
+                }
                 self.show_toast("已保存", cx);
                 true
             }
@@ -721,46 +762,6 @@ impl Workspace {
         }
     }
 
-    fn choose_folder(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = rfd::FileDialog::new().pick_folder() {
-            self.folders.clear();
-            self.root = Some(path.clone());
-            self.folder(path, cx);
-        }
-    }
-
-    fn folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.folders.remove(&path).is_some() {
-            cx.notify();
-            return;
-        }
-        self.folders.insert(path.clone(), None);
-        let root = self.root.clone();
-        cx.spawn(async move |weak, cx| {
-            let directory = path.clone();
-            let entries = cx
-                .background_executor()
-                .spawn(async move { list_directory(&directory) })
-                .await;
-            _ = weak.update(cx, |this, cx| {
-                if this.root == root && matches!(this.folders.get(&path), Some(None)) {
-                    match entries {
-                        Ok(entries) => {
-                            this.folders.insert(path, Some(entries));
-                        }
-                        Err(error) => {
-                            this.folders.remove(&path);
-                            this.note(format!("无法打开目录：{error:#}"), cx);
-                        }
-                    }
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
     fn import_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.grid_leave(window, cx);
         let path = rfd::FileDialog::new()
@@ -868,6 +869,8 @@ impl Workspace {
             return;
         }
         self.settings.images.directory = directory;
+        self.settings_ui.dropdown_open = None;
+        self.settings_ui.glob_modal = None;
         self.persist_settings(cx);
         self.show_settings = false;
         self.editor.focus.focus(window);
@@ -883,10 +886,26 @@ impl Workspace {
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.palette_open {
+        if self.sidebar.context_menu.is_some() {
+            self.sidebar.context_menu = None;
+            cx.notify();
+        } else if self.sidebar.footer_menu_open {
+            self.sidebar.footer_menu_open = false;
+            cx.notify();
+        } else if self.settings_ui.glob_modal.is_some() {
+            self.close_glob_modal(cx);
+        } else if self.settings_ui.dropdown_open.is_some() {
+            self.settings_ui.dropdown_open = None;
+            cx.notify();
+        } else if self.sidebar.inline_edit.is_some() {
+            self.cancel_inline_edit(cx);
+            self.editor.focus.focus(window);
+        } else if self.palette_open {
             self.close_palette(window, cx);
         } else if self.find_open {
             self.close_find(window, cx);
+        } else if self.sidebar.search_open {
+            self.close_sidebar_search(window, cx);
         } else if self.show_settings {
             self.close_settings(window, cx);
         } else if self.grid.is_active() {
@@ -1043,6 +1062,7 @@ impl Workspace {
         match command {
             Command::New => self.visit(Destination::New, window, cx),
             Command::Open => self.open_dialog(window, cx),
+            Command::OpenFolder => self.choose_folder_dialog(cx),
             Command::Save => {
                 self.save(false, window, cx);
             }
@@ -1050,12 +1070,14 @@ impl Workspace {
                 self.save(true, window, cx);
             }
             Command::Find => self.open_find(window, cx),
+            Command::SearchFiles => self.open_sidebar_search(window, cx),
             Command::Source => self.toggle_source(window, cx),
             Command::Sidebar => {
                 self.sidebar_gen += 1;
                 self.show_sidebar = !self.show_sidebar;
                 cx.notify();
             }
+            Command::ToggleView => self.toggle_sidebar_view_mode(cx),
             Command::Theme => self.toggle_theme(cx),
             Command::Settings => self.open_settings(window, cx),
             Command::Picture => self.import_picture(window, cx),
@@ -1182,7 +1204,7 @@ impl Workspace {
                         .ml(px(6.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text)
-                        .child("图片设置"),
+                        .child("设置"),
                 )
             })
             .when(!self.show_settings, |el| {
@@ -1241,7 +1263,7 @@ impl Workspace {
                 icons::SETTINGS,
                 14.,
                 self.show_settings,
-                "图片设置",
+                "设置",
                 cx,
                 |this, window, cx| this.toggle_settings(window, cx),
             ))
@@ -1258,7 +1280,7 @@ impl Workspace {
             .child(self.window_button("win-close", icons::CLOSE, WindowControlArea::Close, cx))
     }
 
-    fn tab_button(
+    pub(crate) fn tab_button(
         &self,
         id: &'static str,
         icon: &'static str,
@@ -1302,328 +1324,6 @@ impl Workspace {
             )
             .into_any_element()
         }
-    }
-
-    fn segmented(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.theme;
-        let files = !self.show_outline;
-        let to = usize::from(!files);
-        let from = self.tab_from.min(1);
-        let thumb = div()
-            .absolute()
-            .top(px(3.))
-            .w(px(119.))
-            .h(px(26.))
-            .rounded(px(6.))
-            .bg(theme.seg_thumb)
-            .shadow(vec![BoxShadow {
-                color: if theme.dark {
-                    rgba(0x00000073)
-                } else {
-                    rgba(0x10182821)
-                }
-                .into(),
-                offset: point(px(0.), px(1.)),
-                blur_radius: px(2.),
-                spread_radius: px(0.),
-            }])
-            .with_animation(("thumb", to), anim::eased(anim::THUMB), move |el, delta| {
-                let x = anim::lerp(3. + from as f32 * 119., 3. + to as f32 * 119., delta);
-                el.left(px(x))
-            });
-        div()
-            .relative()
-            .flex()
-            .flex_shrink_0()
-            .mx(px(12.))
-            .mt(px(10.))
-            .mb(px(6.))
-            .h(px(metrics::TABS_H))
-            .p(px(3.))
-            .bg(theme.seg_bg)
-            .rounded(px(8.))
-            .child(thumb)
-            .child(self.tab_button(
-                "tab-files",
-                icons::FOLDER,
-                "文件",
-                files,
-                cx,
-                |this, _, cx| {
-                    this.tab_from = if this.show_outline { 1 } else { 0 };
-                    this.show_outline = false;
-                    this.outline_state.clear_hover();
-                    cx.notify();
-                },
-            ))
-            .child(self.tab_button(
-                "tab-outline",
-                icons::OUTLINE,
-                "大纲",
-                !files,
-                cx,
-                |this, _, cx| {
-                    this.tab_from = if this.show_outline { 1 } else { 0 };
-                    this.show_outline = true;
-                    cx.notify();
-                },
-            ))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn file_row(
-        &self,
-        id: impl Into<ElementId>,
-        key: SharedString,
-        label: String,
-        indent: usize,
-        folder: Option<bool>,
-        active: bool,
-        cx: &mut Context<Self>,
-        callback: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
-    ) -> AnyElement {
-        let theme = self.theme;
-        let hovered = self.is_hovered(&key);
-        let element = div()
-            .id(id)
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .h(px(metrics::TREE_ROW_H))
-            .pl(px(indent as f32 * 12.))
-            .pr(px(8.))
-            .rounded(px(5.))
-            .cursor_pointer()
-            .text_size(px(12.5))
-            .text_color(if active { theme.text } else { theme.text_2 })
-            .when(active, |el| el.bg(theme.selected))
-            .on_hover(cx.listener(hover_setter(key.clone())))
-            .on_click(cx.listener(move |this, _, window, cx| callback(this, window, cx)))
-            .child(
-                div()
-                    .w(px(10.))
-                    .h(px(10.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .when(folder.is_some(), |el| {
-                        el.child(icons::icon(
-                            if folder == Some(true) {
-                                icons::CHEVRON_DOWN
-                            } else {
-                                icons::CHEVRON_RIGHT
-                            },
-                            8.,
-                            theme.text_3,
-                        ))
-                    }),
-            )
-            .child(icons::icon(
-                if folder.is_some() {
-                    icons::FOLDER
-                } else {
-                    icons::FILE
-                },
-                12.,
-                theme.text_3,
-            ))
-            .child(div().flex_1().min_w(px(0.)).truncate().child(label));
-        if active {
-            element.into_any_element()
-        } else {
-            hover_fade(
-                element,
-                key,
-                hovered,
-                theme,
-                theme.text_2,
-                theme.text,
-                Some(theme.hover),
-            )
-            .into_any_element()
-        }
-    }
-
-    fn files_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = self.theme;
-        let mut panel = div()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .flex()
-                    .gap(px(2.))
-                    .py(px(4.))
-                    .child(command(
-                        theme,
-                        "folder",
-                        "打开文件夹",
-                        cx,
-                        |this, _, cx| this.choose_folder(cx),
-                    ))
-                    .child(command(theme, "refresh", "刷新", cx, |this, _, cx| {
-                        if let Some(path) = this.root.clone() {
-                            this.folders.clear();
-                            this.folder(path, cx);
-                        }
-                    })),
-            )
-            .child(div().h(px(1.)).my(px(6.)).mx(px(4.)).bg(theme.border));
-        if let Some(root) = &self.root {
-            panel = self.tree(panel, root, 0, cx);
-        } else {
-            for (index, path) in self.settings.recent.iter().cloned().enumerate() {
-                let title = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                panel = panel.child(self.file_row(
-                    ("recent", index),
-                    format!("recent:{index}").into(),
-                    title,
-                    0,
-                    None,
-                    self.path.as_ref() == Some(&path),
-                    cx,
-                    move |this, window, cx| this.visit(Destination::Open(path.clone()), window, cx),
-                ));
-            }
-            if self.settings.recent.is_empty() {
-                panel = panel.child(
-                    div()
-                        .px(px(10.))
-                        .py(px(14.))
-                        .text_size(px(12.5))
-                        .text_color(theme.text_3)
-                        .child("打开文件夹浏览本地 Markdown"),
-                );
-            }
-        }
-        panel.into_any_element()
-    }
-
-    fn tree(&self, mut panel: Div, folder: &Path, depth: usize, cx: &mut Context<Self>) -> Div {
-        if depth > 64 {
-            return panel;
-        }
-        if let Some(Some(entries)) = self.folders.get(folder) {
-            for entry in entries {
-                let path = entry.path.clone();
-                let directory = entry.directory;
-                let title = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                let open = directory.then(|| self.folders.contains_key(&path));
-                let active = !directory && self.path.as_ref() == Some(&path);
-                let key = SharedString::from(path.to_string_lossy().into_owned());
-                panel = panel.child(self.file_row(
-                    key.clone(),
-                    key,
-                    title,
-                    depth,
-                    open,
-                    active,
-                    cx,
-                    move |this, window, cx| {
-                        if directory {
-                            this.folder(path.clone(), cx);
-                        } else {
-                            this.visit(Destination::Open(path.clone()), window, cx);
-                        }
-                    },
-                ));
-                if directory {
-                    panel = self.tree(panel, &entry.path, depth + 1, cx);
-                }
-            }
-        }
-        panel
-    }
-
-    fn sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.theme;
-        let show = self.show_sidebar;
-        let generation = self.sidebar_gen;
-        let body = if !show {
-            div().into_any_element()
-        } else if self.show_outline {
-            outline::view(self, window, cx)
-        } else {
-            self.files_view(cx)
-        };
-        let inner = div()
-            .id("sidebar-inner")
-            .w(px(metrics::SIDEBAR_W))
-            .h_full()
-            .flex()
-            .flex_col()
-            .child(self.segmented(cx))
-            .child(
-                div()
-                    .id("sidebar-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(8.))
-                    .pb(px(16.))
-                    .on_hover(cx.listener(hover_setter("sidebar-body".into())))
-                    .child(body),
-            )
-            .with_animation(
-                ("sidebar-inner", generation),
-                anim::eased(anim::SIDEBAR),
-                move |el, delta| {
-                    let alpha = if generation == 0 {
-                        1.
-                    } else if show {
-                        delta
-                    } else {
-                        1.
-                    };
-                    let shift = if generation == 0 || !show {
-                        0.
-                    } else {
-                        -10. * (1. - delta)
-                    };
-                    el.opacity(alpha).ml(px(shift))
-                },
-            );
-        // 收起时不再渲染内容，避免被裁剪的子项继续接收点击。
-        let content = if show {
-            inner.into_any_element()
-        } else {
-            div().into_any_element()
-        };
-        div()
-            .id("sidebar")
-            .h_full()
-            .flex_shrink_0()
-            .overflow_hidden()
-            .bg(theme.panel_bg)
-            .border_r_1()
-            .border_color(if show {
-                theme.border.into()
-            } else {
-                transparent_black()
-            })
-            .child(content)
-            .with_animation(
-                ("sidebar", generation),
-                anim::eased(anim::SIDEBAR),
-                move |el, delta| {
-                    let width = if generation == 0 {
-                        if show { metrics::SIDEBAR_W } else { 0. }
-                    } else if show {
-                        anim::lerp(0., metrics::SIDEBAR_W, delta)
-                    } else {
-                        anim::lerp(metrics::SIDEBAR_W, 0., delta)
-                    };
-                    el.w(px(width))
-                },
-            )
     }
 
     fn find_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1844,328 +1544,6 @@ impl Workspace {
             })
     }
 
-    fn section_card(&self, children: Vec<AnyElement>) -> Div {
-        let theme = self.theme;
-        div()
-            .flex()
-            .flex_col()
-            .p(px(4.))
-            .bg(theme.panel_bg)
-            .border_1()
-            .border_color(theme.border)
-            .rounded(px(10.))
-            .children(children)
-    }
-
-    fn settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.theme;
-        let mode = self.settings.images.mode;
-        let allow_typora = self.settings.images.allow_typora;
-        let mut radios = Vec::new();
-        for (value, title, detail) in [
-            (
-                ImageMode::PerDocument,
-                "每篇文档的资源目录",
-                "复制到 ./${filename}.assets/，与文稿同名同目录",
-            ),
-            (
-                ImageMode::SameDirectory,
-                "与文档同目录",
-                "图片直接放在 Markdown 文件旁边",
-            ),
-            (
-                ImageMode::Custom,
-                "自定义目录",
-                "绝对路径，或相对于文档的路径",
-            ),
-            (
-                ImageMode::Reference,
-                "引用原图",
-                "导入时不复制，直接写本地文件 URI",
-            ),
-        ] {
-            radios.push(self.radio_row(value, title, detail, value == mode, cx));
-        }
-        let mut save_group = self.section_card(radios);
-        if mode == ImageMode::Custom {
-            save_group =
-                save_group.child(div().px(px(12.)).pb(px(10.)).child(self.path_field.clone()));
-        }
-        let switch = self.switch_row(
-            "typora-switch",
-            "允许文档指定图片目录",
-            "读取文档头部 YAML 中的 typora-copy-images-to 本地相对路径。",
-            allow_typora,
-            cx,
-            |this, _, cx| {
-                this.settings.images.allow_typora = !this.settings.images.allow_typora;
-                this.persist_settings(cx);
-                cx.notify();
-            },
-        );
-        let page = div()
-            .id("settings-scroll")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scroll()
-            .bg(theme.window_bg)
-            .text_color(theme.text)
-            .child(
-                div()
-                    .max_w(px(648.))
-                    .mx_auto()
-                    .px(px(32.))
-                    .pt(px(46.))
-                    .pb(px(72.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(30.))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .line_height(px(21.))
-                            .text_color(theme.text_3)
-                            .child("插入图片时的落盘位置、命名规则与剪贴板处理，都集中在这一页。"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("保存位置"),
-                            )
-                            .child(save_group)
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .line_height(px(19.))
-                                    .text_color(theme.text_3)
-                                    .child("支持 ${filename} 变量；跨盘保存时自动改写为文件 URI。"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("文档覆盖"),
-                            )
-                            .child(self.section_card(vec![switch.into_any_element()])),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("剪贴板"),
-                            )
-                            .child(
-                                self.switch_row(
-                                    "paste-switch",
-                                    "粘贴时自动保存为 PNG",
-                                    "从剪贴板读取位图，按当前规则写入资源目录。此行为始终开启。",
-                                    true,
-                                    cx,
-                                    |_, _, cx| {
-                                        cx.notify();
-                                    },
-                                )
-                                .into_any_element(),
-                            ),
-                    ),
-            );
-        let generation = self.settings_gen;
-        page.with_animation(
-            ("settings-page", generation),
-            anim::eased(anim::PAGE),
-            move |el, delta| el.mt(px(8. * (1. - delta))).opacity(delta),
-        )
-    }
-
-    fn radio_row(
-        &self,
-        value: ImageMode,
-        title: &'static str,
-        detail: &'static str,
-        selected: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = self.theme;
-        let key: SharedString = format!("radio:{}", value as u8).into();
-        let hovered = self.is_hovered(&key);
-        let element = div()
-            .id(("image-mode", value as u8 as usize))
-            .flex()
-            .gap(px(11.))
-            .p(px(12.))
-            .mb(px(1.))
-            .rounded(px(7.))
-            .cursor_pointer()
-            .on_hover(cx.listener(hover_setter(key.clone())))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.settings.images.mode = value;
-                this.persist_settings(cx);
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .w(px(15.))
-                    .h(px(15.))
-                    .mt(px(1.))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(if selected {
-                        theme.accent
-                    } else {
-                        theme.border_strong
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(selected, |el| {
-                        el.child(div().w(px(7.)).h(px(7.)).rounded_full().bg(theme.accent))
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .line_height(px(19.))
-                            .text_color(theme.text)
-                            .when(selected, |el| el.font_weight(FontWeight(550.)))
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .mt(px(3.))
-                            .text_size(px(12.))
-                            .line_height(px(18.))
-                            .text_color(theme.text_3)
-                            .child(detail),
-                    ),
-            );
-        hover_fade(
-            element,
-            key,
-            hovered,
-            theme,
-            theme.text,
-            theme.text,
-            Some(theme.hover),
-        )
-        .into_any_element()
-    }
-
-    fn switch_row(
-        &self,
-        id: &'static str,
-        title: &'static str,
-        detail: &'static str,
-        on: bool,
-        cx: &mut Context<Self>,
-        callback: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
-    ) -> impl IntoElement {
-        let theme = self.theme;
-        let key: SharedString = format!("switch:{id}").into();
-        let hovered = self.is_hovered(&key);
-        let knob_from = if on { 2. } else { 16. };
-        let knob_to = if on { 16. } else { 2. };
-        let track_id: SharedString = format!("switch-track:{id}:{}", usize::from(on)).into();
-        let knob_id: SharedString = format!("switch-knob:{id}:{}", usize::from(on)).into();
-        let element = div()
-            .id(id)
-            .flex()
-            .items_start()
-            .gap(px(12.))
-            .p(px(12.))
-            .rounded(px(7.))
-            .cursor_pointer()
-            .on_hover(cx.listener(hover_setter(key.clone())))
-            .on_click(cx.listener(move |this, _, window, cx| callback(this, window, cx)))
-            .child(
-                div()
-                    .relative()
-                    .w(px(34.))
-                    .h(px(20.))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(2.))
-                            .w(px(16.))
-                            .h(px(16.))
-                            .rounded_full()
-                            .bg(white())
-                            .with_animation(knob_id, anim::eased(anim::HOVER), move |el, delta| {
-                                el.left(px(anim::lerp(knob_from, knob_to, delta)))
-                            }),
-                    )
-                    .with_animation(track_id, anim::eased(anim::HOVER), move |el, delta| {
-                        let color = theme::mix(
-                            if on {
-                                theme.border_strong
-                            } else {
-                                theme.accent
-                            },
-                            if on {
-                                theme.accent
-                            } else {
-                                theme.border_strong
-                            },
-                            delta,
-                        );
-                        el.bg(color)
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .line_height(px(19.))
-                            .text_color(theme.text)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .mt(px(3.))
-                            .text_size(px(12.))
-                            .line_height(px(18.))
-                            .text_color(theme.text_3)
-                            .child(detail),
-                    ),
-            );
-        hover_fade(
-            element,
-            key,
-            hovered,
-            theme,
-            theme.text,
-            theme.text,
-            Some(theme.hover),
-        )
-    }
-
     fn palette(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let items = self.palette_items(cx);
@@ -2330,11 +1708,12 @@ impl Workspace {
 fn command_icon(command: Command) -> &'static str {
     match command {
         Command::New => icons::FILE,
-        Command::Open => icons::FOLDER,
+        Command::Open | Command::OpenFolder => icons::FOLDER,
         Command::Save | Command::SaveAs => icons::FILE,
-        Command::Find => icons::SEARCH,
+        Command::Find | Command::SearchFiles => icons::SEARCH,
         Command::Source => icons::MODE,
         Command::Sidebar => icons::OUTLINE,
+        Command::ToggleView => icons::FILE_LIST,
         Command::Theme => icons::SUN,
         Command::Settings => icons::SETTINGS,
         Command::Picture => icons::FILE,
@@ -2393,14 +1772,14 @@ pub fn hover_handler(
     }
 }
 
-fn hover_setter(
+pub(crate) fn hover_setter(
     key: SharedString,
 ) -> impl Fn(&mut Workspace, &bool, &mut Window, &mut Context<Workspace>) + 'static {
     move |this, hovered: &bool, _, cx| this.set_hover(hovered.then(|| key.clone()), cx)
 }
 
 /// 悬停过渡：背景叠色与文字色在 160ms 内插值，元素 id 随悬停态变化以重启动画。
-fn hover_fade(
+pub(crate) fn hover_fade(
     element: Stateful<Div>,
     key: SharedString,
     hovered: bool,
@@ -2420,33 +1799,11 @@ fn hover_fade(
     })
 }
 
-pub fn command(
-    theme: Theme,
-    id: impl Into<ElementId>,
-    text: impl Into<SharedString>,
-    cx: &mut Context<Workspace>,
-    callback: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .min_w(px(0.))
-        .rounded(px(6.))
-        .px(px(8.))
-        .py(px(4.))
-        .text_size(px(12.5))
-        .text_color(theme.text_2)
-        .cursor_pointer()
-        .hover(move |el| el.bg(theme.hover).text_color(theme.text))
-        .active(move |el| el.bg(theme.active))
-        .on_click(cx.listener(move |this, _, window, cx| callback(this, window, cx)))
-        .child(text.into())
-}
-
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let sidebar = if self.show_sidebar && !self.show_settings {
-            metrics::SIDEBAR_W
+            self.sidebar.width
         } else {
             0.
         };
@@ -2469,11 +1826,21 @@ impl Render for Workspace {
                     this.show_sidebar = !this.show_sidebar;
                     if !this.show_sidebar {
                         this.outline_state.clear_hover();
+                        this.sidebar.footer_menu_open = false;
+                        this.sidebar.context_menu = None;
                     }
                     cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &Find, window, cx| this.open_find(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &SearchFiles, window, cx| {
+                    this.open_sidebar_search(window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &OpenFolder, _, cx| this.choose_folder_dialog(cx)),
+            )
             .on_action(cx.listener(|this, _: &Palette, window, cx| {
                 if this.palette_open {
                     this.close_palette(window, cx);
@@ -2496,11 +1863,17 @@ impl Render for Workspace {
                 cx.listener(|this, _: &New, window, cx| this.visit(Destination::New, window, cx)),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if this.handle_sidebar_resize_move(event, cx) {
+                    return;
+                }
                 this.handle_grid_mouse_move(event, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.handle_grid_mouse_up(window, cx)),
+                cx.listener(|this, _, window, cx| {
+                    this.handle_sidebar_resize_up(cx);
+                    this.handle_grid_mouse_up(window, cx);
+                }),
             )
             .child(self.titlebar(cx))
             .child(if self.show_settings {
@@ -2520,11 +1893,15 @@ impl Render for Workspace {
                     .min_h_0()
                     .w_full()
                     // 侧栏常驻渲染，折叠时由宽度动画收起到 0。
-                    .child(self.sidebar(window, cx))
+                    .child(self.render_sidebar(window, cx))
                     .child(editor)
                     .into_any_element()
             })
             .when(!self.show_settings, |el| el.child(self.statusbar(cx)))
+            .when(!self.show_settings, |el| {
+                el.children(self.render_sidebar_overlays(window, cx))
+            })
+            .when(self.show_settings, |el| el.children(self.render_glob_modal(cx)))
             .when(self.palette_open, |el| el.child(self.palette(cx)))
             .when(self.toast.is_some(), |el| el.child(self.toast_view()))
     }

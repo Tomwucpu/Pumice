@@ -37,6 +37,22 @@ icons! {
     "icons/align-right.svg" => "align-right.svg",
     "icons/grip-vertical.svg" => "grip-vertical.svg",
     "icons/grip-horizontal.svg" => "grip-horizontal.svg",
+    "icons/plus.svg" => "plus.svg",
+    "icons/more-vertical.svg" => "more-vertical.svg",
+    "icons/file-tree.svg" => "file-tree.svg",
+    "icons/file-list.svg" => "file-list.svg",
+    "icons/folder-open.svg" => "folder-open.svg",
+    "icons/pin.svg" => "pin.svg",
+    "icons/trash.svg" => "trash.svg",
+    "icons/refresh.svg" => "refresh.svg",
+    "icons/folder-group.svg" => "folder-group.svg",
+    "icons/sort-natural.svg" => "sort-natural.svg",
+    "icons/sort-alpha.svg" => "sort-alpha.svg",
+    "icons/sort-modified.svg" => "sort-modified.svg",
+    "icons/sort-created.svg" => "sort-created.svg",
+    "icons/case-sensitive.svg" => "case-sensitive.svg",
+    "icons/whole-word.svg" => "whole-word.svg",
+    "icons/regex.svg" => "regex.svg",
 }
 
 impl AssetSource for Assets {

@@ -63,6 +63,8 @@ actions!(
         New,
         InsertPicture,
         Find,
+        SearchFiles,
+        OpenFolder,
         Palette,
         Dismiss
     ]
@@ -101,6 +103,8 @@ pub fn bindings(cx: &mut App) {
         KeyBinding::new("ctrl-/", ToggleSource, None),
         KeyBinding::new("ctrl-\\", ToggleSidebar, None),
         KeyBinding::new("ctrl-f", Find, None),
+        KeyBinding::new("ctrl-shift-f", SearchFiles, None),
+        KeyBinding::new("ctrl-shift-o", OpenFolder, None),
         KeyBinding::new("ctrl-k", Palette, None),
         KeyBinding::new("ctrl-shift-i", InsertPicture, None),
         KeyBinding::new("ctrl-s", Save, None),
@@ -1179,6 +1183,7 @@ impl Workspace {
                 return;
             }
         }
+        self.clear_grid_selection();
         self.editor.selection = Selection {
             anchor: 0,
             head: self.editor.doc.len(),
@@ -1702,13 +1707,17 @@ impl Workspace {
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 // 只依赖自维护的 dragging：某些平台在拖拽中不上报 pressed_button。
-                if this.editor.dragging
-                    && let Some(offset) = hit(&this.editor.layouts.borrow(), event.position, true)
-                {
-                    let (doc, _) = this.editor.view();
-                    this.editor.selection.head = doc.floor_boundary(offset);
-                    this.editor.caret_on = true;
-                    cx.notify();
+                if this.editor.dragging {
+                    let anchor = this.editor.selection.anchor;
+                    let offset = this
+                        .hit_table_offset(event.position, anchor)
+                        .or_else(|| hit(&this.editor.layouts.borrow(), event.position, true));
+                    if let Some(offset) = offset {
+                        let (doc, _) = this.editor.view();
+                        this.editor.selection.head = doc.floor_boundary(offset);
+                        this.editor.caret_on = true;
+                        cx.notify();
+                    }
                 }
             }))
             .on_mouse_up(
@@ -2611,20 +2620,20 @@ fn is_hidden_fence_line(doc: &Document, block: &CodeBlock, line: usize) -> bool 
 }
 
 #[derive(Clone)]
-struct Projection {
+pub(crate) struct Projection {
     source_start: usize,
     source_end: usize,
     ranges: Vec<(Range<usize>, Range<usize>)>,
     code_spans: Vec<Range<usize>>,
-    display: SharedString,
-    runs: Vec<TextRun>,
+    pub(crate) display: SharedString,
+    pub(crate) runs: Vec<TextRun>,
     font_size: Pixels,
     line_height: Pixels,
 }
 
 impl Projection {
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    pub(crate) fn new(
         raw: &str,
         start: usize,
         syntax: Option<&Markdown>,
@@ -2948,7 +2957,103 @@ impl Projection {
         result
     }
 
-    fn display_index(&self, source: usize) -> usize {
+    /// 为表格单元格应用基础前景色、表头字重、行内代码底色以及文档选区高亮。
+    pub(crate) fn apply_cell_styling(
+        &mut self,
+        base_color: Rgba,
+        is_header: bool,
+        doc_sel: Option<&Range<usize>>,
+        theme: &Theme,
+    ) {
+        let default_text: Hsla = theme.text.into();
+        let muted_text: Hsla = theme.text_2.into();
+        let sel_display = doc_sel
+            .filter(|sel| !sel.is_empty() && sel.end > self.source_start && sel.start < self.source_end)
+            .and_then(|sel| {
+                let d_start = if sel.start <= self.source_start {
+                    0
+                } else {
+                    self.display_index(sel.start)
+                };
+                let d_end = if sel.end >= self.source_end {
+                    self.display.len()
+                } else {
+                    self.display_index(sel.end)
+                };
+                (d_start < d_end).then_some(d_start..d_end)
+            });
+
+        let mut styled_runs = Vec::with_capacity(self.runs.len());
+        let mut offset = 0;
+        for mut run in std::mem::take(&mut self.runs) {
+            let r_start = offset;
+            let r_end = offset + run.len;
+            offset = r_end;
+            if run.len == 0 {
+                continue;
+            }
+            if run.color == default_text && base_color != theme.text {
+                run.color = base_color.into();
+            }
+            if is_header && run.font.weight == FontWeight::NORMAL {
+                run.font.weight = FontWeight::SEMIBOLD;
+            }
+
+            let mut pts = vec![r_start, r_end];
+            if let Some(sel) = &sel_display {
+                if r_start < sel.start && sel.start < r_end {
+                    pts.push(sel.start);
+                }
+                if r_start < sel.end && sel.end < r_end {
+                    pts.push(sel.end);
+                }
+            }
+            for code in &self.code_spans {
+                if r_start < code.start && code.start < r_end {
+                    pts.push(code.start);
+                }
+                if r_start < code.end && code.end < r_end {
+                    pts.push(code.end);
+                }
+            }
+            pts.sort_unstable();
+            pts.dedup();
+
+            for pair in pts.windows(2) {
+                let p0 = pair[0];
+                let p1 = pair[1];
+                let mut sub = run.clone();
+                sub.len = p1 - p0;
+                let is_code = self
+                    .code_spans
+                    .iter()
+                    .any(|code| code.start <= p0 && p1 <= code.end);
+                let is_sel = sel_display
+                    .as_ref()
+                    .is_some_and(|sel| sel.start <= p0 && p1 <= sel.end);
+                match (is_code, is_sel) {
+                    (true, false) => {
+                        sub.background_color = Some(theme.inline_code_bg.into());
+                    }
+                    (true, true) => {
+                        sub.background_color =
+                            Some(mix(theme.inline_code_bg, theme.sel, 0.55).into());
+                    }
+                    (false, true) => {
+                        sub.background_color = Some(theme.sel.into());
+                        if sub.color == muted_text {
+                            sub.color = default_text;
+                        }
+                    }
+                    (false, false) => {}
+                }
+                styled_runs.push(sub);
+            }
+        }
+        self.runs = styled_runs;
+    }
+
+    pub(crate) fn display_index(&self, source: usize) -> usize {
         for (range, display) in &self.ranges {
             if source <= range.start {
                 return display.start;
@@ -3557,6 +3662,22 @@ mod tests {
         let rest = project(text, RenderMode::Live, &[]);
         assert_eq!(rest.display.as_ref(), "粗体 与 链接");
         assert_eq!(rest.runs.len(), 3);
+    }
+
+    #[test]
+    fn table_cell_styling_highlights_selected_text_and_inline_code() {
+        let theme = theme::dark();
+        let text = "`Ctrl+/` 后体验断崖";
+        let mut projection = project(text, RenderMode::Live, &[]);
+        let full = 0..text.len();
+        projection.apply_cell_styling(theme.text_2, false, Some(&full), &theme);
+        assert_eq!(projection.display.as_ref(), "Ctrl+/ 后体验断崖");
+        assert!(projection.runs.len() >= 2);
+        // 选中的普通正文使用选区底色，行内代码保留胶囊底色混合态。
+        let sel_bg: Hsla = theme.sel.into();
+        let code_bg: Hsla = crate::theme::mix(theme.inline_code_bg, theme.sel, 0.55).into();
+        assert_eq!(projection.runs[0].background_color, Some(code_bg));
+        assert_eq!(projection.runs[1].background_color, Some(sel_bg));
     }
 
     #[test]

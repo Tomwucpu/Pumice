@@ -23,6 +23,7 @@ pub struct Field {
     plain: bool,
     large: bool,
     inline: bool,
+    compact: bool,
     font_size_override: Option<Pixels>,
     line_height_override: Option<Pixels>,
     weight: FontWeight,
@@ -54,6 +55,7 @@ impl Field {
             plain: false,
             large: false,
             inline: false,
+            compact: false,
             font_size_override: None,
             line_height_override: None,
             weight: FontWeight::NORMAL,
@@ -120,6 +122,22 @@ impl Field {
         self
     }
 
+    /// 紧凑形态：用于文件树内联重命名、内联新建与侧栏搜索框。
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
+    }
+
+    pub fn select_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        let start = self.text.floor_boundary(range.start.min(self.text.len()));
+        let end = self.text.floor_boundary(range.end.min(self.text.len())).max(start);
+        self.selection = Selection {
+            anchor: start,
+            head: end,
+        };
+        cx.notify();
+    }
+
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         self.selection = Selection {
             anchor: 0,
@@ -157,7 +175,7 @@ impl Field {
     fn font_size(&self) -> Pixels {
         if let Some(size) = self.font_size_override {
             size
-        } else if self.mono {
+        } else if self.compact || self.mono {
             px(12.5)
         } else {
             px(13.5)
@@ -252,16 +270,21 @@ impl Render for Field {
         } else {
             self.font_size()
         };
-        let line_height = self.line_height_override.unwrap_or(px(30.));
+        let line_height = self
+            .line_height_override
+            .unwrap_or_else(|| if self.compact { px(20.) } else { px(30.) });
         let height = if self.large {
             px(46.)
         } else if self.inline {
             line_height
+        } else if self.compact {
+            px(22.)
         } else {
             px(metrics::FIELD_H)
         };
         let plain = self.plain;
         let inline = self.inline;
+        let compact = self.compact;
         let weight = self.weight;
         let alignment = self.alignment;
         let text_color = self.text_color_override.unwrap_or(theme.text);
@@ -292,8 +315,8 @@ impl Render for Field {
             .when(!plain, |el| {
                 el.border_1()
                     .border_color(line_color)
-                    .rounded(px(6.))
-                    .px(px(10.))
+                    .rounded(px(if compact { 4. } else { 6. }))
+                    .px(px(if compact { 6. } else { 10. }))
                     .bg(theme.panel_bg)
             })
             .when(focused && !plain, |el| {
@@ -448,8 +471,8 @@ impl Render for Field {
                             let range = active_selection.range();
                             let left = shifted.left() + line.x_for_index(range.start);
                             let right = shifted.left() + line.x_for_index(range.end);
-                            let (caret_top, caret_h) = if inline {
-                                (bounds.top() + px(1.), (line_height - px(2.)).max(px(14.)))
+                            let (caret_top, caret_h) = if inline || compact {
+                                (bounds.top() + px(2.), (line_height - px(4.)).max(px(14.)))
                             } else {
                                 (bounds.top() + px(4.), px(24.))
                             };
