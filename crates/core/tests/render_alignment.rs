@@ -481,3 +481,80 @@ fn prefix_boundary_cuts_at_blank_line_outside_fences() {
     // 完全没有空行时不分片。
     assert_eq!(prefix_boundary("一行到底没有空行\n", 64), 0);
 }
+
+#[test]
+fn inline_owners_exclude_block_and_block_picture_markers() {
+    let text = "# **粗体** 标题\n\n> - [x] `代码` 与 [链接](https://a.com)\n\n![大图](a.png)\n\n文字 ![小图](b.png)\n";
+    let parsed = Markdown::parse(text);
+
+    // 标题内的粗体只返回粗体 owner，不返回标题 `# `。
+    let bold_at = text.find("粗").unwrap();
+    let inline = parsed.inline_owners_at(bold_at);
+    assert_eq!(inline.len(), 1);
+    assert_eq!(&text[inline[0].clone()], "**粗体**");
+    assert!(parsed.inline_owners_at(text.find("标").unwrap()).is_empty());
+
+    // 引用与任务列表里的行内代码只返回代码 owner，不返回 `> ` 或 `- `。
+    let code_at = text.find("代").unwrap();
+    let inline_code = parsed.inline_owners_at(code_at);
+    assert_eq!(inline_code.len(), 1);
+    assert_eq!(&text[inline_code[0].clone()], "`代码`");
+
+    // 块级图片排除在 inline_owners 之外，行内图片保留。
+    let block_pic_at = text.find("大图").unwrap();
+    assert!(parsed.inline_owners_at(block_pic_at).is_empty());
+    let inline_pic_at = text.find("小图").unwrap();
+    assert_eq!(parsed.inline_owners_at(inline_pic_at).len(), 1);
+}
+
+#[test]
+fn live_content_start_skips_hidden_block_prefixes() {
+    let text = "# 标题\n> 引用\n- 列表\n> - [x] 任务\n普通段\n";
+    let parsed = Markdown::parse(text);
+
+    let lines: Vec<(usize, &str)> = {
+        let mut out = Vec::new();
+        let mut start = 0;
+        for line in text.lines() {
+            out.push((start, line));
+            start += line.len() + 1;
+        }
+        out
+    };
+
+    assert_eq!(
+        &lines[0].1[parsed.live_content_start(lines[0].0, lines[0].1) - lines[0].0..],
+        "标题"
+    );
+    assert_eq!(
+        parsed.heading_prefix_range(lines[0].0, lines[0].1),
+        Some(0..2)
+    );
+    assert_eq!(
+        &lines[1].1[parsed.live_content_start(lines[1].0, lines[1].1) - lines[1].0..],
+        "引用"
+    );
+    assert_eq!(
+        &lines[2].1[parsed.live_content_start(lines[2].0, lines[2].1) - lines[2].0..],
+        "列表"
+    );
+    assert_eq!(
+        &lines[3].1[parsed.live_content_start(lines[3].0, lines[3].1) - lines[3].0..],
+        "任务"
+    );
+    assert_eq!(
+        parsed.live_content_start(lines[4].0, lines[4].1),
+        lines[4].0
+    );
+}
+
+#[test]
+fn block_picture_line_only_matches_standalone_block_images() {
+    let text = "![大图](a.png)\n文字 ![小图](b.png)\n";
+    let parsed = Markdown::parse(text);
+    let line0_end = text.find('\n').unwrap();
+    let line1_start = line0_end + 1;
+    let line1_end = text.len() - 1;
+    assert!(parsed.is_block_picture_line(0, line0_end));
+    assert!(!parsed.is_block_picture_line(line1_start, line1_end));
+}

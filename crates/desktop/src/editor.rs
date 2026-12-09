@@ -45,6 +45,7 @@ actions!(
         Backspace,
         Delete,
         Enter,
+        SoftBreak,
         ExitCodeBlock,
         Tab,
         BackTab,
@@ -86,6 +87,7 @@ pub fn bindings(cx: &mut App) {
         KeyBinding::new("backspace", Backspace, Some("Editor")),
         KeyBinding::new("delete", Delete, Some("Editor")),
         KeyBinding::new("enter", Enter, Some("Editor")),
+        KeyBinding::new("shift-enter", SoftBreak, Some("Editor")),
         KeyBinding::new("ctrl-enter", ExitCodeBlock, Some("Editor")),
         KeyBinding::new("tab", Tab, Some("Editor")),
         KeyBinding::new("shift-tab", BackTab, Some("Editor")),
@@ -432,14 +434,18 @@ impl Workspace {
 
     /// 块间距/字号变化导致光标行整体位移时，反向调整滚动位置。
     ///
-    /// 渲染在下一帧才发生，这里只做同步修正：光标在行内的纵向位置由段前间距决定，
+    /// 渲染在下一帧才发生，这里只做同步修正：光标在行内的纵向位置由段前折叠间距决定，
     /// 行高变化只会推走后面的行，因此补偿量取「编辑前后段前间距之差」。
     fn anchor_scroll_after_edit(&mut self, before_pad: f32, cx: &mut Context<Self>) {
         if self.editor.source {
             return;
         }
         let line = self.editor.doc.line_at(self.editor.selection.head);
-        let after_pad = layout::row_spacing(self.editor.analysis(), line).before;
+        let after_pad = layout::collapsed_gap_before(
+            self.editor.analysis(),
+            &self.editor.doc,
+            line,
+        );
         let delta = after_pad - before_pad;
         if delta.abs() < 0.5 {
             return;
@@ -517,15 +523,17 @@ impl Workspace {
         self.editor.caret_on = true;
         let before = self.editor.selection;
         let after = selection_override.unwrap_or_else(|| Selection::caret(range.start + text.len()));
-        // 记录编辑前光标行的段前间距：块间距变化会让光标上下移动，
+        // 记录编辑前光标行的段前折叠间距：块间距变化会让光标上下移动，
         // 事后据此补偿滚动位置（见 anchor_scroll_after_edit）。
-        let before_pad = layout::row_spacing(
-            (!self.editor.source)
-                .then(|| self.editor.analysis())
-                .flatten(),
-            self.editor.doc.line_at(range.start),
-        )
-        .before;
+        let before_pad = if self.editor.source {
+            0.
+        } else {
+            layout::collapsed_gap_before(
+                self.editor.analysis(),
+                &self.editor.doc,
+                self.editor.doc.line_at(range.start),
+            )
+        };
         let first = self.editor.doc.line_at(range.start);
         let last = self.editor.doc.line_at(range.end);
         let same_line = first == last && !text.contains(['\r', '\n']);
@@ -636,6 +644,44 @@ impl Workspace {
         cx.notify();
     }
 
+    /// 实时模式下某一行隐藏所有块级前缀（`> `、`- ` / `1. `、`- [ ] `、`# `）后的正文起点。
+    fn live_content_start(&self, line: usize) -> usize {
+        let start = self.editor.doc.line_start(line);
+        if self.editor.source {
+            return start;
+        }
+        let Some(syntax) = self.editor.analysis() else {
+            return start;
+        };
+        let end = self.editor.doc.line_end(line);
+        let text = self.editor.doc.slice(start..end);
+        syntax.live_content_start(start, &text)
+    }
+
+    fn is_live_hidden_line(&self, line: usize) -> bool {
+        if self.editor.source {
+            return false;
+        }
+        layout::is_live_hidden_line(self.editor.analysis(), &self.editor.doc, line)
+    }
+
+    fn next_visible_line(&self, mut line: usize, forward: bool) -> Option<usize> {
+        let total = self.editor.doc.line_count();
+        loop {
+            if forward {
+                line += 1;
+                if line >= total {
+                    return None;
+                }
+            } else {
+                line = line.checked_sub(1)?;
+            }
+            if !self.is_live_hidden_line(line) {
+                return Some(line);
+            }
+        }
+    }
+
     fn normalize_live_caret(&mut self) {
         if self.editor.source {
             return;
@@ -645,32 +691,52 @@ impl Workspace {
         };
         let doc = &self.editor.doc;
         let head = self.editor.selection.head;
-        let Some(block) = syntax.code_block_at(head) else {
-            return;
-        };
-        if !block.fenced {
-            return;
-        }
         let line = doc.line_at(head);
-        if !is_hidden_fence_line(doc, block, line) {
-            return;
-        }
-        let open_line = doc.line_at(block.open_line.start);
-        let next = if line == open_line {
-            if !block.content.is_empty() {
-                block.content.start
+        if let Some(block) = syntax.code_block_at(head)
+            && block.fenced
+            && is_hidden_fence_line(doc, block, line)
+        {
+            let open_line = doc.line_at(block.open_line.start);
+            let next = if line == open_line {
+                if !block.content.is_empty() {
+                    block.content.start
+                } else {
+                    block.close_line.as_ref().map_or(head, |c| c.start)
+                }
             } else {
-                block.close_line.as_ref().map_or(head, |c| c.start)
+                let (_, last) = code_block_body_lines(doc, block);
+                doc.line_end(last)
+            };
+            if self.editor.selection.range().is_empty() {
+                self.editor.selection = Selection::caret(next);
+            } else {
+                self.editor.selection.head = next;
             }
-        } else {
-            let (_, last) = code_block_body_lines(doc, block);
-            doc.line_end(last)
-        };
-        if self.editor.selection.range().is_empty() {
-            self.editor.selection = Selection::caret(next);
-        } else {
-            self.editor.selection.head = next;
         }
+
+        if self.editor.selection.range().is_empty() {
+            let cur = self.editor.doc.line_at(self.editor.selection.head);
+            if self.is_live_hidden_line(cur) {
+                if let Some(target) = self
+                    .next_visible_line(cur, true)
+                    .or_else(|| self.next_visible_line(cur, false))
+                {
+                    let next = self.live_content_start(target);
+                    self.editor.selection = Selection::caret(next);
+                    return;
+                }
+            }
+            let min_col = self.live_content_start(cur);
+            if self.editor.selection.head < min_col {
+                self.editor.selection = Selection::caret(min_col);
+            }
+        }
+    }
+
+    fn handle_soft_break(&mut self, cx: &mut Context<Self>) {
+        self.clear_composition(cx);
+        let nl = self.newline();
+        self.insert(nl, cx);
     }
 
     fn handle_enter(&mut self, cx: &mut Context<Self>) {
@@ -870,7 +936,14 @@ impl Workspace {
                 None => {}
             }
         }
-        self.insert(nl, cx);
+        // 普通段落与标题：Typora 习惯 Enter 另起一段（写入 `\n\n`），
+        // 已处在多空行中的空段上则只追加单换行以免一次跳出两行。
+        let cur_line = self.editor.doc.line_at(head);
+        if range.is_empty() && layout::is_blank_line(&self.editor.doc, cur_line) && self.editor.doc.len() > 0 {
+            self.insert(nl, cx);
+        } else {
+            self.insert(&format!("{nl}{nl}"), cx);
+        }
     }
 
     /// Tab / Shift+Tab：列表调层级；代码块内保持原有缩进行为；
@@ -1119,35 +1192,29 @@ impl Workspace {
         let range = self.editor.selection.range();
         let line = self.editor.doc.line_at(head);
         let start = self.editor.doc.line_start(line);
+        let live_min = self.live_content_start(line);
         let endpoint = match kind {
             "left" if !select && !range.is_empty() => range.start,
             "right" if !select && !range.is_empty() => range.end,
-            "left" => self.editor.doc.grapheme(head, false),
-            "right" => self.editor.doc.grapheme(head, true),
+            "left" => {
+                if !self.editor.source && head <= live_min {
+                    self.next_visible_line(line, false)
+                        .map_or(head, |prev| self.editor.doc.line_end(prev))
+                } else {
+                    self.editor.doc.grapheme(head, false).max(live_min)
+                }
+            }
+            "right" => {
+                if !self.editor.source && head >= self.editor.doc.line_end(line) {
+                    self.next_visible_line(line, true)
+                        .map_or(head, |next| self.live_content_start(next))
+                } else {
+                    self.editor.doc.grapheme(head, true)
+                }
+            }
             "home" => {
-                if !self.editor.source
-                    && let Some(syntax) = self.editor.analysis()
-                    && let Some(task) = syntax
-                        .tasks
-                        .get(syntax.tasks.partition_point(|t| t.range.end <= start))
-                        .filter(|t| t.range.start < self.editor.doc.line_end(line))
-                {
-                    let end = self.editor.doc.line_end(line);
-                    let content_start = if self
-                        .editor
-                        .doc
-                        .slice(task.range.end..end)
-                        .starts_with([' ', '\t'])
-                    {
-                        task.range.end + 1
-                    } else {
-                        task.range.end
-                    };
-                    if head > content_start {
-                        content_start
-                    } else {
-                        start
-                    }
+                if !self.editor.source {
+                    live_min
                 } else {
                     start
                 }
@@ -1167,8 +1234,28 @@ impl Workspace {
                     self.editor.doc.line_end(line)
                 }
             }
-            "start" => 0,
-            "finish" => self.editor.doc.len(),
+            "start" => {
+                if !self.editor.source && self.is_live_hidden_line(0) {
+                    self.next_visible_line(0, true)
+                        .map_or(0, |first| self.live_content_start(first))
+                } else {
+                    self.live_content_start(0)
+                }
+            }
+            "finish" => {
+                let end = self.editor.doc.len();
+                if !self.editor.source {
+                    let last = self.editor.doc.line_at(end);
+                    if self.is_live_hidden_line(last) {
+                        self.next_visible_line(last, false)
+                            .map_or(end, |prev| self.editor.doc.line_end(prev))
+                    } else {
+                        end
+                    }
+                } else {
+                    end
+                }
+            }
             "up" | "down" => {
                 let offset = self
                     .editor
@@ -1182,18 +1269,16 @@ impl Workspace {
                         hit(&self.editor.layouts.borrow(), position, false)
                     });
                 offset.filter(|offset| *offset != head).unwrap_or_else(|| {
-                    let target = if kind == "up" {
-                        line.saturating_sub(1)
-                    } else {
-                        (line + 1).min(self.editor.doc.line_count() - 1)
-                    };
-                    if target == line {
+                    let Some(target) = self.next_visible_line(line, kind == "down") else {
                         return head;
-                    }
+                    };
                     let offset = self.editor.doc.line_start(target);
-                    self.editor.doc.floor_boundary(
-                        (offset + head - start).min(self.editor.doc.line_end(target)),
-                    )
+                    let col = head.saturating_sub(live_min);
+                    let target_min = self.live_content_start(target);
+                    self.editor
+                        .doc
+                        .floor_boundary((target_min + col).min(self.editor.doc.line_end(target)))
+                        .max(offset)
                 })
             }
             _ => head,
@@ -1213,11 +1298,8 @@ impl Workspace {
                 match kind {
                     "left" => {
                         if landed_line == open_line {
-                            if open_line > 0 {
-                                doc.line_end(open_line - 1)
-                            } else {
-                                head
-                            }
+                            self.next_visible_line(open_line, false)
+                                .map_or(head, |prev| doc.line_end(prev))
                         } else {
                             doc.line_end(last_body)
                         }
@@ -1225,11 +1307,8 @@ impl Workspace {
                     "right" => {
                         if Some(landed_line) == close_line {
                             let c_line = close_line.unwrap();
-                            if c_line + 1 < doc.line_count() {
-                                doc.line_start(c_line + 1)
-                            } else {
-                                head
-                            }
+                            self.next_visible_line(c_line, true)
+                                .map_or(head, |next| self.live_content_start(next))
                         } else if !block.content.is_empty() {
                             block.content.start
                         } else {
@@ -1238,14 +1317,10 @@ impl Workspace {
                     }
                     "up" => {
                         if landed_line == open_line {
-                            if open_line > 0 {
-                                let t = open_line - 1;
-                                doc.floor_boundary(
-                                    (doc.line_start(t) + col).min(doc.line_end(t)),
-                                )
-                            } else {
-                                head
-                            }
+                            self.next_visible_line(open_line, false).map_or(head, |t| {
+                                doc.floor_boundary((doc.line_start(t) + col).min(doc.line_end(t)))
+                                    .max(self.live_content_start(t))
+                            })
                         } else {
                             doc.floor_boundary(
                                 (doc.line_start(last_body) + col).min(doc.line_end(last_body)),
@@ -1262,19 +1337,30 @@ impl Workspace {
                             } else {
                                 close_line.map_or(head, |c| doc.line_start(c))
                             }
-                        } else if let Some(c_line) = close_line
-                            && c_line + 1 < doc.line_count()
-                        {
-                            let t = c_line + 1;
-                            doc.floor_boundary(
-                                (doc.line_start(t) + col).min(doc.line_end(t)),
-                            )
+                        } else if let Some(c_line) = close_line {
+                            self.next_visible_line(c_line, true).map_or(head, |t| {
+                                doc.floor_boundary((doc.line_start(t) + col).min(doc.line_end(t)))
+                                    .max(self.live_content_start(t))
+                            })
                         } else {
                             head
                         }
                     }
                     _ => endpoint,
                 }
+            } else if self.is_live_hidden_line(landed_line) {
+                let forward = matches!(kind, "right" | "down" | "start");
+                self.next_visible_line(landed_line, forward)
+                    .or_else(|| self.next_visible_line(landed_line, !forward))
+                    .map_or(head, |target| {
+                        if matches!(kind, "left" | "finish") {
+                            doc.line_end(target)
+                        } else {
+                            self.live_content_start(target)
+                        }
+                    })
+            } else if !select || kind == "home" {
+                endpoint.max(self.live_content_start(landed_line))
             } else {
                 endpoint
             }
@@ -1318,38 +1404,114 @@ impl Workspace {
                 }
             }
             if !forward && !self.editor.source {
-                // 光标紧贴在标记之后按退格：删掉整个标记并退出列表/引用。
+                // 视觉行首按退格：先剥离当前行块前缀（任务框 → 列表/引用/标题），再按才合并上一段。
                 let doc = &self.editor.doc;
                 let line = doc.line_at(range.start);
                 let line_start = doc.line_start(line);
-                let raw_line = doc.slice(line_start..doc.line_end(line));
-                if let Some(mark) = self
-                    .editor
-                    .analysis()
-                    .and_then(|syntax| syntax.item_mark_at(range.start))
-                    .filter(|mark| mark.content == range.start)
+                let line_end = doc.line_end(line);
+                let raw_line = doc.slice(line_start..line_end);
+                let content_start = self.live_content_start(line);
+                if range.start == content_start && content_start > line_start {
+                    if let Some(syntax) = self.editor.analysis() {
+                        let task_idx = syntax.tasks.partition_point(|t| t.range.end <= line_start);
+                        if let Some(task) = syntax
+                            .tasks
+                            .get(task_idx)
+                            .filter(|t| t.range.start >= line_start && t.range.end <= line_end)
+                        {
+                            let rel_end = task.range.end - line_start;
+                            let trailing = raw_line[rel_end..]
+                                .chars()
+                                .next()
+                                .is_some_and(|ch| ch == ' ' || ch == '\t');
+                            let task_end = (task.range.end + usize::from(trailing)).min(line_end);
+                            if range.start == task_end {
+                                let start = task.range.start;
+                                self.replace_with_selection(
+                                    start..task_end,
+                                    "",
+                                    Selection::caret(start),
+                                    cx,
+                                );
+                                return;
+                            }
+                        }
+                        if let Some(mark) = syntax
+                            .item_mark_at(range.start)
+                            .filter(|mark| mark.content == range.start)
+                        {
+                            let start = mark.marker.start;
+                            self.replace_with_selection(
+                                start..range.start,
+                                "",
+                                Selection::caret(start),
+                                cx,
+                            );
+                            return;
+                        }
+                        if let Some(heading_prefix) =
+                            syntax.heading_prefix_range(line_start, &raw_line)
+                            && heading_prefix.end == range.start
+                        {
+                            let start = heading_prefix.start;
+                            self.replace_with_selection(
+                                start..heading_prefix.end,
+                                "",
+                                Selection::caret(start),
+                                cx,
+                            );
+                            return;
+                        }
+                    }
+                    if let Some(prefix) = parse_prefix(&raw_line)
+                        && !prefix.quote.is_empty()
+                        && range.start == line_start + prefix.quote.len()
+                    {
+                        let rel_gt = raw_line[..prefix.quote.len()].rfind('>').unwrap_or(0);
+                        let strip_from = line_start + rel_gt;
+                        self.replace_with_selection(
+                            strip_from..range.start,
+                            "",
+                            Selection::caret(strip_from),
+                            cx,
+                        );
+                        return;
+                    }
+                }
+                if range.start == line_start
+                    && line >= 2
+                    && self.is_live_hidden_line(line - 1)
+                    && layout::is_blank_line(doc, line - 1)
+                    && !self.is_live_hidden_line(line - 2)
                 {
-                    let start = mark.marker.start;
+                    let prev_end = doc.line_end(line - 2);
                     self.replace_with_selection(
-                        start..range.start,
+                        prev_end..line_start,
                         "",
-                        Selection::caret(start),
+                        Selection::caret(prev_end),
                         cx,
                     );
                     return;
                 }
-                if let Some(prefix) = parse_prefix(&raw_line)
-                    && !prefix.quote.is_empty()
-                    && range.start == line_start + prefix.quote.len()
-                {
-                    self.replace_with_selection(
-                        line_start..range.start,
-                        "",
-                        Selection::caret(line_start),
-                        cx,
-                    );
-                    return;
-                }
+            }
+            if forward
+                && !self.editor.source
+                && let doc = &self.editor.doc
+                && let line = doc.line_at(range.start)
+                && range.start == doc.line_end(line)
+                && line + 2 < doc.line_count()
+                && self.is_live_hidden_line(line + 1)
+                && layout::is_blank_line(doc, line + 1)
+                && !self.is_live_hidden_line(line + 2)
+            {
+                let next_start = doc.line_start(line + 2);
+                self.replace_with_selection(
+                    range.start..next_start,
+                    "",
+                    Selection::caret(range.start),
+                    cx,
+                );
+                return;
             }
             let next = self.editor.doc.grapheme(range.start, forward);
             self.replace(next.min(range.start)..next.max(range.start), "", cx);
@@ -1482,6 +1644,7 @@ impl Workspace {
             .on_action(cx.listener(|this, _: &Delete, _, cx| this.erase(true, cx)))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all_smart(cx)))
             .on_action(cx.listener(|this, _: &Enter, _, cx| this.handle_enter(cx)))
+            .on_action(cx.listener(|this, _: &SoftBreak, _, cx| this.handle_soft_break(cx)))
             .on_action(cx.listener(|this, _: &ExitCodeBlock, _, cx| this.exit_code_block(cx)))
             .on_action(cx.listener(|this, _: &Tab, _, cx| this.indent_list(false, cx)))
             .on_action(cx.listener(|this, _: &BackTab, _, cx| {
@@ -1529,6 +1692,7 @@ impl Workspace {
                             this.editor.selection.anchor = offset;
                         }
                         this.editor.selection.head = offset;
+                        this.normalize_live_caret();
                     }
                     this.clear_composition(cx);
                     this.editor.dragging = true;
@@ -1609,13 +1773,9 @@ impl Workspace {
         let syntax_live = (!mode.is_source()).then_some(syntax).flatten();
         let line_start = doc.line_start(line);
 
-        // Setext 下划线与 front matter 围栏不占块：整行零高度。
-        // 光标停在这一行时恢复整行高度，否则光标会落进看不见的零高度行。
-        let on_line = doc.line_at(selection.head) == line;
-        if syntax_live.is_some_and(|syntax| {
-            (syntax.setext_underline(line_start) || syntax.front_matter_fence(line_start))
-                && !on_line
-        }) {
+        // 实时模式零高度行：单个段落分隔空行、Setext 下划线、FrontMatter 围栏、隐藏代码围栏。
+        // 它们统一折叠为 0px 高度，由导航跳过且不因光标停留而弹高。
+        if syntax_live.is_some() && layout::is_live_hidden_line(syntax_live, doc, line) {
             return div()
                 .when(row == 0, |el| el.pt(px(metrics::DOC_PAD_TOP)))
                 .h_0()
@@ -1627,11 +1787,6 @@ impl Workspace {
         let raw_code_block = syntax_live
             .and_then(|syntax| syntax.code_block_at(line_start))
             .filter(|block| !block.fenced || !block.content.is_empty() || block.close_line.is_some());
-        if let Some(block) = raw_code_block
-            && is_hidden_fence_line(doc, block, line)
-        {
-            return div().h_0().into_any_element();
-        }
 
         let mut empty_placeholder = false;
         let code_info = raw_code_block.map(|block| {
@@ -1664,41 +1819,22 @@ impl Workspace {
             span = start..start;
         }
 
-        // 揭示规则：光标所在元素及其全部祖先的标记同时可见。
-        // 空选区取 `head`，非空选区取两端并集，并额外保留与本行相交的元素，
-        // 这样「选中即全部隐藏」与「跨行元素无法揭示」都不会再出现。
-        // 输入法组合期间固定用组合起点计算，保持组合前的揭示集合不变，避免整行跳动。
-        let (reveal_anchor, reveal_head) = match self.editor.composition.as_ref() {
-            Some(ime) => (ime.original.start, ime.original.start),
-            None => (selection.anchor, selection.head),
-        };
+        // 混合模式揭示规则：
+        // 1. 非空选区（拖选、Shift 选区、全选）强制不展开任何标记，保证选区期间排版零跳动；
+        // 2. 单光标仅展开所在行内元素及其祖先定界符（`**`、`*`、`` ` ``、`[](url)` 等），
+        //    块级标记（`#`、`>`、`-`、`1.`、`---`、块级图片）保持隐藏；
+        // 3. 输入法组合期间固定用组合起点计算，避免组合期间整行跳动。
         let selection_range = selection.range();
-        let mut revealed: Vec<Range<usize>> = syntax_live.map_or_else(Vec::new, |syntax| {
-            let mut spans = syntax.revealed_at(reveal_anchor, reveal_head);
-            if !selection_range.is_empty() {
-                for mark in syntax.markers_in(span.clone()) {
-                    if mark.owner.start < selection_range.end
-                        && selection_range.start < mark.owner.end
-                        && !spans.contains(&mark.owner)
-                    {
-                        spans.push(mark.owner.clone());
-                    }
-                }
-            }
-            spans
-        });
-        // 图片不因为「光标落在这行」就退回源码：点图只选中。
-        // 只有显式选中图片语法（选区与它相交）时才显示源文，便于改路径。
-        if let Some(syntax) = syntax_live {
-            revealed.retain(|owner| {
-                !syntax.pictures.iter().any(|item| item.range == *owner)
-                    || (!selection_range.is_empty()
-                        && selection_range.start < owner.end
-                        && owner.start < selection_range.end)
-            });
-        }
+        let reveal_head = match self.editor.composition.as_ref() {
+            Some(ime) => ime.original.start,
+            None => selection.head,
+        };
+        let revealed: Vec<Range<usize>> = if selection_range.is_empty() {
+            syntax_live.map_or_else(Vec::new, |syntax| syntax.inline_owners_at(reveal_head))
+        } else {
+            Vec::new()
+        };
         let marked = self.editor.composition.as_ref().map(|ime| &ime.marked);
-        let caret = selection.range().is_empty().then_some(selection.head);
 
         let mut heading = None;
         let mut rule = false;
@@ -1748,15 +1884,8 @@ impl Workspace {
                 task.checked,
             )
         });
-        // 光标不在任务前缀标记内时隐藏 `- [x] ` 并由左侧交互复选框替代，留出 25px 槽位。
-        let checkbox = task_info
-            .as_ref()
-            .is_some_and(|(bullet_start, _, _, task_range, _)| {
-                !caret.is_some_and(|c| {
-                    (bullet_start.is_some_and(|b| b < c) || task_range.start <= c)
-                        && c <= task_range.end
-                })
-            });
+        // 块级前缀（`- [ ] ` / `- ` / `1. `）在实时模式下由固定槽位承担，永不因光标或选区退回源码。
+        let checkbox = task_info.is_some();
         let task_hide = if checkbox {
             task_info
                 .as_ref()
@@ -1770,15 +1899,12 @@ impl Workspace {
                 .map_or(start, |(_, _, content_start, _, _)| *content_start)
         });
 
-        // 列表标记被隐藏后由固定宽度槽位接管：光标不在标记内时留出槽宽，
-        // 光标落进标记字节时把槽宽收回，让原文 `- ` 顶到缩进位置。
         let item_mark = syntax_live
             .and_then(|syntax| syntax.item_mark_at(line_start))
             .filter(|mark| mark.marker.start >= start && mark.marker.start < span.end);
-        let marker_revealed = item_mark.is_some_and(|mark| revealed.contains(&mark.marker));
         let slot = if checkbox {
             0.
-        } else if item_mark.is_some() && !marker_revealed {
+        } else if item_mark.is_some() {
             layout::LIST_SLOT_W
         } else {
             0.
@@ -1796,15 +1922,20 @@ impl Workspace {
         };
         let text_width = (width - indent - gutter_w).max(px(80.));
 
-        // 超长行会被拆成多个显示行，块间距只挂在源文行的首/末显示行上，避免分段重复叠加。
+        // 块间外边距由外层容器 `gap_before` 按 CSS 折叠一次承担；
+        // 内层 `pad_top`/`pad_bottom` 只承载代码卡片与引用块自身的视觉内边距。
         let last_row_of_line = row == rows.first(line + 1).saturating_sub(1);
-        let mut spacing = layout::row_spacing(syntax_live, line);
-        if row != rows.first(line) {
-            spacing.before = 0.;
-        }
-        if !last_row_of_line {
-            spacing.after = 0.;
-        }
+        let first_row_of_line = row == rows.first(line);
+        let gap_before = if syntax_live.is_some() && first_row_of_line {
+            layout::collapsed_gap_before(syntax_live, doc, line)
+        } else {
+            0.
+        };
+        let (quote_pad_top, quote_pad_bottom) = if syntax_live.is_some() {
+            layout::quote_inner_padding(syntax_live, doc, line)
+        } else {
+            (0., 0.)
+        };
         let (pad_top, pad_bottom) = if let Some(info) = &code_info {
             (
                 if info.first_of_code {
@@ -1823,7 +1954,14 @@ impl Workspace {
                 },
             )
         } else {
-            (px(spacing.before), px(spacing.after))
+            (
+                px(if first_row_of_line { quote_pad_top } else { 0. }),
+                px(if last_row_of_line {
+                    quote_pad_bottom
+                } else {
+                    0.
+                }),
+            )
         };
 
         let row_hits: Vec<Range<usize>> = search::hits_in_row(&self.editor.hits, span.clone())
@@ -1926,23 +2064,18 @@ impl Workspace {
             }
         };
         let mut projection = projection;
-        // 一个源文本行可能被折成多行，行高必须累计所有折行，
-        // 否则下一行元素会叠在本行溢出的文字上。
-        let mut height = if lines.is_empty() {
+        // 块级图片独占一行时，隐藏语法后行内无文本，不保留 27.2px 空行高度。
+        let block_picture_line = syntax_live
+            .is_some_and(|syntax| syntax.is_block_picture_line(line_start, line_end));
+        let height = if block_picture_line {
+            px(0.)
+        } else if lines.is_empty() {
             projection.line_height
         } else {
             lines
                 .iter()
                 .fold(px(0.), |sum, line| sum + line.size(projection.line_height).height)
         };
-        // 空行不再按行高堆叠：连续空行折叠成一个块间距，光标所在空行保留整行高度。
-        if syntax_live.is_some()
-            && code_info.is_none()
-            && let Some(gap) =
-                layout::blank_line_height(syntax_live, doc, line, doc.line_at(selection.head))
-        {
-            height = px(gap);
-        }
         let line_height = projection.line_height;
         let font_size = projection.font_size;
         let text = StyledText::new(projection.display.clone())
@@ -1952,7 +2085,7 @@ impl Workspace {
         let first_of_code = code_info.as_ref().is_some_and(|item| item.first_of_code);
         let last_of_code = code_info.as_ref().is_some_and(|item| item.last_of_code);
         let setext_line = syntax_live.is_some_and(|s| s.setext_underline(line_start));
-        let h1_underline = should_draw_heading_underline(heading, last_row_of_line, setext_line);
+        let heading_underline = should_draw_heading_underline(heading, last_row_of_line, setext_line);
         let pad_outer = px(metrics::CODE_PAD_OUTER);
         let caret_pos = Rc::new(Cell::new(None));
         let caret_pos_writer = caret_pos.clone();
@@ -1981,16 +2114,18 @@ impl Workspace {
                     geometry.paint_selection(selection, window);
                 }
                 if quote_depth > 0 {
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            point(
-                                bounds.left() - gutter_w - indent + px(6.),
-                                bounds.top() - pad_top,
+                    for level in 0..quote_depth {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(
+                                    bounds.left() - gutter_w - indent + px(6. + level as f32 * 18.),
+                                    bounds.top() - pad_top,
+                                ),
+                                size(px(3.), bounds.size.height + pad_top + pad_bottom),
                             ),
-                            size(px(3.), bounds.size.height + pad_top + pad_bottom),
-                        ),
-                        theme.border_strong,
-                    ));
+                            theme.border_strong,
+                        ));
+                    }
                 }
                 if rule {
                     window.paint_quad(fill(
@@ -2001,16 +2136,22 @@ impl Workspace {
                         theme.rule,
                     ));
                 }
-                if h1_underline {
+                if heading_underline {
+                    let color = if heading == Some(1) {
+                        theme.heading_rule
+                    } else {
+                        theme.rule
+                    };
                     window.paint_quad(fill(
                         Bounds::new(
-                            point(bounds.left(), bounds.bottom() - px(2.)),
-                            size(bounds.size.width, px(2.)),
+                            point(bounds.left(), bounds.bottom() - px(1.)),
+                            size(bounds.size.width, px(1.)),
                         ),
-                        theme.heading_rule,
+                        color,
                     ));
                 }
                 if active
+                    && !block_picture_line
                     && caret_on
                     && selection.range().is_empty()
                     && focus.is_focused(window)
@@ -2134,8 +2275,6 @@ impl Workspace {
                 .id(("code-row", row))
                 .relative()
                 .w(gutter_w + text_width)
-                .when(info.first_of_code, |el| el.mt(px(metrics::CODE_MARGIN_Y)))
-                .when(info.last_of_code, |el| el.mb(px(metrics::CODE_MARGIN_Y)))
                 .pt(pad_top)
                 .pb(pad_bottom)
                 .on_hover(hover_handler(
@@ -2341,12 +2480,17 @@ impl Workspace {
             .w(width)
             .child(div().w(indent).flex_shrink_0())
             .child(stack);
+        let top_pad = if row == 0 {
+            metrics::DOC_PAD_TOP + gap_before
+        } else {
+            gap_before
+        };
         let mut content = div()
             .flex()
             .flex_col()
             .items_center()
             .w_full()
-            .when(row == 0, |el| el.pt(px(metrics::DOC_PAD_TOP)))
+            .when(top_pad > 0., |el| el.pt(px(top_pad)))
             .child(line_row);
         if let Some(syntax) = syntax_live {
             content =
@@ -2841,13 +2985,13 @@ impl Projection {
     }
 }
 
-/// 仅在一级标题的末尾显示行下画强调底线；跳过 Setext 的 `===` 标记行。
+/// 一、二级标题在末尾显示行下绘制 1px 底边线（对齐 Typora GitHub 主题）；跳过 Setext 的 `===` 标记行。
 fn should_draw_heading_underline(
     heading: Option<u8>,
     last_row_of_line: bool,
     setext_line: bool,
 ) -> bool {
-    heading == Some(1) && last_row_of_line && !setext_line
+    matches!(heading, Some(1 | 2)) && last_row_of_line && !setext_line
 }
 
 /// 行排版缓存键：任一维度变化都会重新 shaping。
@@ -3393,16 +3537,26 @@ mod tests {
     }
 
     #[test]
-    fn heading_underline_only_draws_for_h1_last_row() {
+    fn heading_underline_draws_for_h1_and_h2_last_row() {
         use super::should_draw_heading_underline;
 
         assert!(should_draw_heading_underline(Some(1), true, false));
+        assert!(should_draw_heading_underline(Some(2), true, false));
         assert!(!should_draw_heading_underline(Some(1), false, false));
+        assert!(!should_draw_heading_underline(Some(2), false, false));
         assert!(!should_draw_heading_underline(Some(1), true, true));
-        for level in 2..=6 {
+        for level in 3..=6 {
             assert!(!should_draw_heading_underline(Some(level), true, false));
         }
         assert!(!should_draw_heading_underline(None, true, false));
+    }
+
+    #[test]
+    fn empty_reveal_keeps_selection_projection_identical_to_rest_state() {
+        let text = "# **粗体** 与 [链接](https://example.com/very/long/url)";
+        let rest = project(text, RenderMode::Live, &[]);
+        assert_eq!(rest.display.as_ref(), "粗体 与 链接");
+        assert_eq!(rest.runs.len(), 3);
     }
 
     #[test]

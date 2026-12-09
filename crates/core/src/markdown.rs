@@ -40,6 +40,9 @@ pub struct Replacement {
 pub struct Mark {
     pub owner: Span,
     pub token: Span,
+    /// 块级标记（`#`、`>`、`-`、`1.`、`---`、Setext、FrontMatter、硬换行尾缀）在实时模式下
+    /// 始终隐藏，不随单光标或选区展开；行内标记仅在单光标停留时展开。
+    pub block: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -169,6 +172,9 @@ pub struct Markdown {
     // 标记 owner 的唯一集合，按起点排序，用于「光标所在元素及其祖先」的揭示查询。
     owners: Vec<Span>,
     owner_ends: Vec<usize>,
+    // 仅包含行内标记的 owner 集合，供混合模式实时渲染单光标展开使用。
+    inline_owners: Vec<Span>,
+    inline_owner_ends: Vec<usize>,
     // front matter 的两行围栏，渲染层按隐藏行处理。
     front_matter_lines: Vec<Span>,
     // Setext 标题的下划线行，渲染层按零高度行处理。
@@ -186,7 +192,12 @@ fn nesting(spans: &[Span], offset: usize) -> usize {
         .count()
 }
 
-fn add_marks(analysis: &mut Markdown, owner: &Span, tokens: impl IntoIterator<Item = Span>) {
+fn push_marks(
+    analysis: &mut Markdown,
+    owner: &Span,
+    tokens: impl IntoIterator<Item = Span>,
+    block: bool,
+) {
     analysis.markers.extend(
         tokens
             .into_iter()
@@ -194,8 +205,70 @@ fn add_marks(analysis: &mut Markdown, owner: &Span, tokens: impl IntoIterator<It
             .map(|token| Mark {
                 owner: owner.clone(),
                 token,
+                block,
             }),
     );
+}
+
+fn add_marks(analysis: &mut Markdown, owner: &Span, tokens: impl IntoIterator<Item = Span>) {
+    push_marks(analysis, owner, tokens, false);
+}
+
+fn add_block_marks(analysis: &mut Markdown, owner: &Span, tokens: impl IntoIterator<Item = Span>) {
+    push_marks(analysis, owner, tokens, true);
+}
+
+fn rebuild_owner_index(
+    source: impl Iterator<Item = Span>,
+    owners: &mut Vec<Span>,
+    owner_ends: &mut Vec<usize>,
+) {
+    owners.clear();
+    owners.extend(source);
+    owners.sort_unstable_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+    owners.dedup();
+    *owner_ends = owners
+        .iter()
+        .scan(0, |maximum, span| {
+            *maximum = (*maximum).max(span.end);
+            Some(*maximum)
+        })
+        .collect();
+}
+
+fn owners_in_index(owners: &[Span], owner_ends: &[usize], offset: usize) -> Vec<Span> {
+    let index = owners.partition_point(|span| span.start <= offset);
+    let mut found = Vec::new();
+    for k in (0..index).rev() {
+        if owner_ends[k] <= offset {
+            break;
+        }
+        let span = &owners[k];
+        if span.start <= offset && offset < span.end {
+            found.push(span.clone());
+        }
+    }
+    found.reverse();
+    found
+}
+
+fn quote_prefix_len(line_text: &str) -> usize {
+    let bytes = line_text.as_bytes();
+    let mut i = 0;
+    loop {
+        let start = i;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'>' {
+            i += 1;
+            if i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+            continue;
+        }
+        return start;
+    }
 }
 
 fn paired(text: &str, range: &Span, count: usize, allowed: &[u8]) -> Option<[Span; 2]> {
@@ -340,12 +413,12 @@ impl Markdown {
                         let tail = source.trim_end_matches([' ', '\t', '\r', '\n']);
                         let hashes = tail.bytes().rev().take_while(|b| *b == b'#').count();
                         let closing = tail.len() - hashes;
-                        add_marks(&mut result, &range, [offset..end]);
+                        add_block_marks(&mut result, &range, [offset..end]);
                         if hashes > 0
                             && closing > end - range.start
                             && tail.as_bytes()[closing - 1].is_ascii_whitespace()
                         {
-                            add_marks(
+                            add_block_marks(
                                 &mut result,
                                 &range,
                                 [range.start + closing - 1..range.start + tail.len()],
@@ -355,7 +428,7 @@ impl Markdown {
                         // Setext 标题：下划线并入标题块，渲染时按零高度行处理。
                         let line = range.start + i + 1
                             ..range.start + source.trim_end_matches(['\r', '\n']).len();
-                        add_marks(&mut result, &range, [line.clone()]);
+                        add_block_marks(&mut result, &range, [line.clone()]);
                         result.setext_lines.push(line.clone());
                         underline = Some(line);
                     }
@@ -480,7 +553,7 @@ impl Markdown {
                         if trimmed.starts_with('>') {
                             let end =
                                 offset + 1 + usize::from(trimmed.as_bytes().get(1) == Some(&b' '));
-                            add_marks(&mut result, &(start..start + line.len()), [offset..end]);
+                            add_block_marks(&mut result, &(start..start + line.len()), [offset..end]);
                         }
                         start += line.len();
                     }
@@ -529,7 +602,7 @@ impl Markdown {
                         let marker = range.start..range.start + prefix + trailing;
                         let last = source.as_bytes()[prefix - 1];
                         let ordered = matches!(last, b'.' | b')');
-                        add_marks(&mut result, &marker, [marker.clone()]);
+                        add_block_marks(&mut result, &marker, [marker.clone()]);
                         result.item_marks.push(ItemMark {
                             item: range.clone(),
                             marker,
@@ -600,7 +673,7 @@ impl Markdown {
                 Event::End(TagEnd::Image) => {
                     if let Some(mut value) = picture.take() {
                         value.block = picture_is_block(text, &value.range);
-                        add_marks(&mut result, &value.range, [value.range.clone()]);
+                        push_marks(&mut result, &value.range, [value.range.clone()], value.block);
                         result.pictures.push(value);
                     }
                     None
@@ -625,7 +698,7 @@ impl Markdown {
                     if last_start > 0 && matches!(last, "---" | "...") {
                         fences.push(start + last_start..start + without_newline.len());
                     }
-                    add_marks(&mut result, &block, fences.clone());
+                    add_block_marks(&mut result, &block, fences.clone());
                     result.front_matter_lines.extend(fences);
                     result.styles.push(Styled {
                         range: block.clone(),
@@ -654,7 +727,7 @@ impl Markdown {
                     // 行尾的 `\\` 或两个空格：隐藏标记，换行本身由行模型负责。
                     let token = range.start
                         ..range.start + source.trim_end_matches(['\r', '\n']).len();
-                    add_marks(&mut result, &range, [token]);
+                    add_block_marks(&mut result, &range, [token]);
                     None
                 }
                 Event::FootnoteReference(_) => {
@@ -698,7 +771,7 @@ impl Markdown {
                 Event::Rule => {
                     let token =
                         range.start..range.start + source.trim_end_matches(['\r', '\n']).len();
-                    add_marks(&mut result, &range, [token]);
+                    add_block_marks(&mut result, &range, [token]);
                     push_block(&mut blocks, BlockKind::Rule, range.start, range.end, &starts);
                     Some(Style::Rule)
                 }
@@ -736,19 +809,19 @@ impl Markdown {
     fn rebuild_indices(&mut self) {
         self.marker_ends = prefix_ends(self.markers.iter().map(|mark| mark.token.end));
         self.style_ends = prefix_ends(self.styles.iter().map(|item| item.range.end));
-        self.owners.clear();
-        self.owners
-            .extend(self.markers.iter().map(|mark| mark.owner.clone()));
-        self.owners.sort_unstable_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
-        self.owners.dedup();
-        self.owner_ends = self
-            .owners
-            .iter()
-            .scan(0, |maximum, span| {
-                *maximum = (*maximum).max(span.end);
-                Some(*maximum)
-            })
-            .collect();
+        rebuild_owner_index(
+            self.markers.iter().map(|mark| mark.owner.clone()),
+            &mut self.owners,
+            &mut self.owner_ends,
+        );
+        rebuild_owner_index(
+            self.markers
+                .iter()
+                .filter(|mark| !mark.block)
+                .map(|mark| mark.owner.clone()),
+            &mut self.inline_owners,
+            &mut self.inline_owner_ends,
+        );
     }
 
     /// 命中包含 `offset` 的围栏代码块。代码块不会嵌套，按起点二分即可。
@@ -843,19 +916,101 @@ impl Markdown {
     /// 揭示规则依赖它：光标停在 `# **粗**` 里时，`#` 与 `**` 必须同时可见；
     /// 跨行元素（粗体、链接）也能在中间行被揭示。
     pub fn owners_at(&self, offset: usize) -> Vec<Span> {
-        let index = self.owners.partition_point(|span| span.start <= offset);
-        let mut found = Vec::new();
-        for k in (0..index).rev() {
-            if self.owner_ends[k] <= offset {
-                break;
-            }
-            let span = &self.owners[k];
-            if span.start <= offset && offset < span.end {
-                found.push(span.clone());
-            }
+        owners_in_index(&self.owners, &self.owner_ends, offset)
+    }
+
+    /// 仅返回包含 `offset` 的行内元素 owner（由外向内），不包含任何块级标记与块级图片。
+    pub fn inline_owners_at(&self, offset: usize) -> Vec<Span> {
+        owners_in_index(&self.inline_owners, &self.inline_owner_ends, offset)
+    }
+
+    /// 该行是否仅包含一张独占一行的块级图片（隐藏标记后无其他正文）。
+    pub fn is_block_picture_line(&self, line_start: usize, line_end: usize) -> bool {
+        let index = self
+            .pictures
+            .partition_point(|item| item.range.end <= line_start);
+        self.pictures.get(index).is_some_and(|item| {
+            item.block && item.range.start >= line_start && item.range.end <= line_end
+        })
+    }
+
+    /// 实时模式下隐藏块级前缀（`> `、`- ` / `1. `、`- [ ] `、`# `）后的正文起始字节偏移。
+    pub fn live_content_start(&self, line_start: usize, line_text: &str) -> usize {
+        let line_end = line_start + line_text.len();
+        let mut pos = line_start;
+        if self.quote_depth(line_start) > 0 {
+            pos = pos.max(line_start + quote_prefix_len(line_text));
         }
-        found.reverse();
-        found
+        if let Some(mark) = self
+            .item_mark_at(line_start)
+            .filter(|mark| mark.marker.start >= line_start && mark.marker.start < line_end)
+        {
+            pos = pos.max(mark.content.min(line_end));
+        }
+        let task_idx = self.tasks.partition_point(|task| task.range.end <= line_start);
+        if let Some(task) = self
+            .tasks
+            .get(task_idx)
+            .filter(|task| task.range.start >= line_start && task.range.end <= line_end)
+        {
+            let rel_end = task.range.end - line_start;
+            let trailing = line_text[rel_end..]
+                .chars()
+                .next()
+                .is_some_and(|ch| ch == ' ' || ch == '\t');
+            pos = pos.max((task.range.end + usize::from(trailing)).min(line_end));
+        }
+        if let Some((_, prefix_end)) = self.heading_prefix_at(line_start, pos, line_text) {
+            pos = pos.max(prefix_end);
+        }
+        pos
+    }
+
+    /// 若该行存在 ATX 标题前缀（`# `），返回 `(前缀起点, 正文起点)` 的绝对字节范围。
+    pub fn heading_prefix_range(&self, line_start: usize, line_text: &str) -> Option<Span> {
+        let line_end = line_start + line_text.len();
+        let after_quote = if self.quote_depth(line_start) > 0 {
+            (line_start + quote_prefix_len(line_text)).min(line_end)
+        } else {
+            line_start
+        };
+        self.heading_prefix_at(line_start, after_quote, line_text)
+            .map(|(start, end)| start..end)
+    }
+
+    fn heading_prefix_at(
+        &self,
+        line_start: usize,
+        search_from: usize,
+        line_text: &str,
+    ) -> Option<(usize, usize)> {
+        let line_end = line_start + line_text.len();
+        let idx = self
+            .headings
+            .partition_point(|heading| heading.range.end <= search_from);
+        let heading = self.headings.get(idx).filter(|heading| {
+            heading.range.start <= search_from
+                && search_from < heading.range.end
+                && heading.underline.is_none()
+        })?;
+        let rel = search_from.saturating_sub(line_start);
+        let slice = line_text.get(rel..)?;
+        let trimmed = slice.trim_start_matches(' ');
+        let lead_spaces = slice.len() - trimmed.len();
+        let hashes = trimmed.bytes().take_while(|b| *b == b'#').count();
+        if hashes != heading.level as usize || hashes == 0 {
+            return None;
+        }
+        let ws = trimmed[hashes..]
+            .bytes()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .count();
+        if ws == 0 && hashes < trimmed.len() {
+            return None;
+        }
+        let prefix_start = search_from + lead_spaces;
+        let prefix_end = (prefix_start + hashes + ws).min(line_end);
+        Some((prefix_start, prefix_end))
     }
 
     /// 空选区取 `head`，非空选区取两端的并集。
@@ -1096,6 +1251,7 @@ impl Markdown {
         self.markers.extend(fresh.markers.into_iter().map(|mark| Mark {
             owner: mark.owner.start + shift..mark.owner.end + shift,
             token: mark.token.start + shift..mark.token.end + shift,
+            block: mark.block,
         }));
         self.styles.retain(|item| !hit(&item.range));
         self.styles.extend(fresh.styles.into_iter().map(|item| Styled {

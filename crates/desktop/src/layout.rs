@@ -6,12 +6,14 @@
 //! - 相邻块的外边距折叠：取 `max(prev.after, self.before)`，与 CSS 的 margin collapse 一致；
 //! - 连续空行折叠为一个间距，光标所在空行保留整行高度，保证可点击、可定位。
 
-use pumice_core::{BlockKind, Document, Markdown};
+use pumice_core::{BlockKind, CodeBlock, Document, Markdown, Table};
 
-/// 相邻段落之间的最小间距（空行折叠后的高度）。
-pub const PARAGRAPH_GAP: f32 = 12.;
-/// 列表项之间的间距。
-pub const LIST_ITEM_GAP: f32 = 3.;
+/// 相邻段落之间的间距（Typora 默认主题约 0.85–1em）。
+pub const PARAGRAPH_GAP: f32 = 14.;
+/// 紧密列表项之间的间距。
+pub const LIST_ITEM_GAP: f32 = 4.;
+/// 引用块首末行的内部上下留白（竖线随之延伸，不与外部块间距混淆）。
+pub const QUOTE_INNER_PAD_Y: f32 = 3.;
 
 /// 渲染模式。源码模式是一等模式，而不是「关掉语法渲染」。
 ///
@@ -133,50 +135,36 @@ impl Spacing {
     }
 }
 
-/// 单个块的段前/段后间距。起始参数取自评估文档，需与 Typora 默认主题逐项校准。
+/// 单个块的段前/段后外边距，按 Typora 默认 GitHub 主题比例校准。
 pub fn block_spacing(kind: BlockKind) -> Spacing {
     match kind {
-        BlockKind::Heading(1) => Spacing::new(28., 12.),
-        BlockKind::Heading(2) => Spacing::new(24., 10.),
+        BlockKind::Heading(1) => Spacing::new(24., 14.),
+        BlockKind::Heading(2) => Spacing::new(22., 12.),
         BlockKind::Heading(3) => Spacing::new(18., 8.),
         BlockKind::Heading(4) => Spacing::new(14., 6.),
         BlockKind::Heading(5) | BlockKind::Heading(6) => Spacing::new(12., 6.),
         BlockKind::Heading(_) => Spacing::new(12., 6.),
-        // 段落自身不留白：段落之间的距离由空行折叠出的 `PARAGRAPH_GAP` 提供。
-        BlockKind::Paragraph => Spacing::new(0., 0.),
-        BlockKind::List { .. } => Spacing::new(8., 8.),
+        BlockKind::Paragraph => Spacing::new(PARAGRAPH_GAP, PARAGRAPH_GAP),
+        BlockKind::List { .. } => Spacing::new(10., 10.),
         BlockKind::ListItem { .. } => Spacing::new(LIST_ITEM_GAP, 0.),
-        BlockKind::Quote => Spacing::new(10., 10.),
-        // 代码块的外边距由卡片自身的 `CODE_MARGIN_Y` 负责，避免叠加。
-        BlockKind::Code => Spacing::new(0., 0.),
-        BlockKind::Table => Spacing::new(10., 10.),
+        BlockKind::Quote => Spacing::new(12., 12.),
+        BlockKind::Code => Spacing::new(14., 14.),
+        BlockKind::Table => Spacing::new(14., 14.),
         BlockKind::Rule => Spacing::new(18., 18.),
-        BlockKind::FrontMatter => Spacing::new(0., 12.),
+        BlockKind::FrontMatter => Spacing::new(0., 14.),
     }
 }
 
-/// 该源文行作为块首/块尾时承担的间距。
-///
-/// 同一行可能同时是多个块的边界（例如引用块的首行里还有列表），
-/// 按外边距折叠取最大值，嵌套不会把间距累加成一堆空白。
-pub fn row_spacing(syntax: Option<&Markdown>, line: usize) -> Spacing {
-    let Some(syntax) = syntax else {
-        return Spacing::default();
-    };
-    let mut spacing = Spacing::default();
-    for block in syntax.blocks_at_line(line) {
-        let value = block_spacing(block.kind);
-        if block.first_line == line {
-            spacing.before = spacing.before.max(value.before);
-        }
-        if block.last_line == line {
-            spacing.after = spacing.after.max(value.after);
-        }
-    }
-    spacing
+/// 实时模式下空行的角色。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlankKind {
+    /// 单个 `\n\n` 段落/块分隔空行，或文件首尾的单余空行：高度为 `0px`，导航自动跳过。
+    Separator,
+    /// 连续多按回车产生的可编辑空段落：保留行高并参与段落间距折叠。
+    EditableParagraph,
 }
 
-fn is_blank(doc: &Document, line: usize) -> bool {
+pub fn is_blank_line(doc: &Document, line: usize) -> bool {
     if line >= doc.line_count() {
         return true;
     }
@@ -185,54 +173,199 @@ fn is_blank(doc: &Document, line: usize) -> bool {
         .is_empty()
 }
 
-/// 从 `line` 向外找最近的非空行，最多回溯 256 行。
-fn neighbor(doc: &Document, line: usize, forward: bool) -> Option<usize> {
-    let mut current = line;
-    for _ in 0..256 {
-        if forward {
-            current += 1;
-            if current >= doc.line_count() {
-                return None;
+/// 将连续空行区间的每一行归类为「隐形段落分隔符」或「可编辑空段」。
+pub fn classify_blank_line(doc: &Document, line: usize) -> BlankKind {
+    let total = doc.line_count();
+    if line >= total || !is_blank_line(doc, line) {
+        return BlankKind::EditableParagraph;
+    }
+    let mut run_start = line;
+    while run_start > 0 && is_blank_line(doc, run_start - 1) {
+        run_start -= 1;
+    }
+    let mut run_end = line + 1;
+    while run_end < total && is_blank_line(doc, run_end) {
+        run_end += 1;
+    }
+    let run_len = run_end - run_start;
+    let has_before = run_start > 0;
+    let has_after = run_end < total;
+
+    match (has_before, has_after) {
+        (true, true) => {
+            if run_len == 1 {
+                BlankKind::Separator
+            } else if run_len == 2 {
+                if line == run_start {
+                    BlankKind::Separator
+                } else {
+                    BlankKind::EditableParagraph
+                }
+            } else if line == run_start || line == run_end - 1 {
+                BlankKind::Separator
+            } else {
+                BlankKind::EditableParagraph
             }
-        } else {
-            current = current.checked_sub(1)?;
         }
-        if !is_blank(doc, current) {
+        (false, true) => {
+            if run_len == 1 || line == run_end - 1 {
+                BlankKind::Separator
+            } else {
+                BlankKind::EditableParagraph
+            }
+        }
+        (true, false) => {
+            if run_len == 1 || line == run_start {
+                BlankKind::Separator
+            } else {
+                BlankKind::EditableParagraph
+            }
+        }
+        (false, false) => {
+            if line == 0 || (run_len >= 3 && line >= 2) {
+                BlankKind::EditableParagraph
+            } else {
+                BlankKind::Separator
+            }
+        }
+    }
+}
+
+fn is_hidden_code_fence(doc: &Document, block: &CodeBlock, line: usize) -> bool {
+    if !block.fenced {
+        return false;
+    }
+    let open = doc.line_at(block.open_line.start);
+    if !block.content.is_empty() {
+        return line == open
+            || block
+                .close_line
+                .as_ref()
+                .is_some_and(|close| line == doc.line_at(close.start));
+    }
+    block.close_line.is_some() && line == open
+}
+
+fn is_hidden_table_continuation(syntax: &Markdown, doc: &Document, line: usize) -> bool {
+    let line_start = doc.line_start(line);
+    let idx = syntax
+        .tables
+        .partition_point(|table| table.end <= line_start);
+    let Some(table) = syntax.tables.get(idx) else {
+        return false;
+    };
+    if table.start >= doc.line_start(line + 1) {
+        return false;
+    }
+    let first_line = doc.line_at(table.start);
+    line > first_line && Table::parse(&doc.slice(table.clone())).is_some()
+}
+
+/// 实时模式下该源文行是否被折叠为零高度（分隔空行、隐藏围栏、Setext 下划线、FrontMatter 围栏、表格后续行）。
+pub fn is_live_hidden_line(syntax: Option<&Markdown>, doc: &Document, line: usize) -> bool {
+    if line >= doc.line_count() {
+        return false;
+    }
+    let line_start = doc.line_start(line);
+    if let Some(syntax) = syntax {
+        if syntax.setext_underline(line_start) || syntax.front_matter_fence(line_start) {
+            return true;
+        }
+        if let Some(block) = syntax.code_block_at(line_start) {
+            return is_hidden_code_fence(doc, block, line);
+        }
+        if is_hidden_table_continuation(syntax, doc, line) {
+            return true;
+        }
+    }
+    is_blank_line(doc, line) && classify_blank_line(doc, line) == BlankKind::Separator
+}
+
+fn prev_visible_line(syntax: Option<&Markdown>, doc: &Document, line: usize) -> Option<usize> {
+    let mut current = line;
+    for _ in 0..512 {
+        current = current.checked_sub(1)?;
+        if !is_live_hidden_line(syntax, doc, current) {
             return Some(current);
         }
     }
     None
 }
 
-/// 空行的高度：`None` 表示按正常行高渲染。
+/// `line` 相对于其上方最近可见内容行的 CSS 外边距折叠间距。
 ///
-/// - 光标所在空行保留整行高度，保证能落光标、能点进去；
-/// - 连续空行只保留第一个，其余折叠为零高度；
-/// - 保留的那个空行高度取两侧块间距与段落间距的较大值；
-/// - 文档首尾的空行不产生额外空白。
-pub fn blank_line_height(
-    syntax: Option<&Markdown>,
-    doc: &Document,
-    line: usize,
-    caret_line: usize,
-) -> Option<f32> {
-    if line == caret_line || line >= doc.line_count() || !is_blank(doc, line) {
-        return None;
+/// - 同一块内的软换行/代码行/多行引用返回 `0.`；
+/// - 跨越块边界时，取「在 `prev` 结束的块之 `after`」与「在 `line` 开始的块之 `before`」的最大值；
+/// - 空的可编辑段落行视为虚拟 `Paragraph`，同样参与折叠；
+/// - 不与 `Separator` 空行重复累加。
+pub fn collapsed_gap_before(syntax: Option<&Markdown>, doc: &Document, line: usize) -> f32 {
+    let Some(syntax) = syntax else {
+        return 0.;
+    };
+    if is_live_hidden_line(Some(syntax), doc, line) {
+        return 0.;
     }
-    if line > 0 && is_blank(doc, line - 1) {
-        return Some(0.);
+    let Some(prev) = prev_visible_line(Some(syntax), doc, line) else {
+        return 0.;
+    };
+
+    let mut after = 0.0_f32;
+    let mut prev_has_block = false;
+    for block in syntax.blocks_at_line(prev) {
+        prev_has_block = true;
+        if !(block.first_line <= line && line <= block.last_line) {
+            after = after.max(block_spacing(block.kind).after);
+        }
     }
-    let previous = neighbor(doc, line, false);
-    let next = neighbor(doc, line, true);
-    let after = previous.map_or(0., |line| row_spacing(syntax, line).after);
-    let before = next.map_or(0., |line| row_spacing(syntax, line).before);
-    let mut gap = after.max(before);
-    if previous.is_some() && next.is_some() {
-        gap = gap.max(PARAGRAPH_GAP);
+    if !prev_has_block && is_blank_line(doc, prev) {
+        after = after.max(block_spacing(BlockKind::Paragraph).after);
+    }
+
+    let mut before = 0.0_f32;
+    let mut line_has_block = false;
+    for block in syntax.blocks_at_line(line) {
+        line_has_block = true;
+        if !(block.first_line <= prev && prev <= block.last_line) {
+            before = before.max(block_spacing(block.kind).before);
+        }
+    }
+    if !line_has_block && is_blank_line(doc, line) {
+        before = before.max(block_spacing(BlockKind::Paragraph).before);
+    }
+
+    after.max(before)
+}
+
+/// 引用块首/末可见行的内部上下留白。
+pub fn quote_inner_padding(syntax: Option<&Markdown>, doc: &Document, line: usize) -> (f32, f32) {
+    let Some(syntax) = syntax else {
+        return (0., 0.);
+    };
+    let Some(outer_quote) = syntax
+        .blocks_at_line(line)
+        .filter(|block| matches!(block.kind, BlockKind::Quote))
+        .last()
+    else {
+        return (0., 0.);
+    };
+    let top = if prev_visible_line(Some(syntax), doc, line)
+        .is_none_or(|prev| prev < outer_quote.first_line)
+    {
+        QUOTE_INNER_PAD_Y
     } else {
-        gap = 0.;
+        0.
+    };
+    let mut next = line + 1;
+    let total = doc.line_count();
+    while next < total && is_live_hidden_line(Some(syntax), doc, next) {
+        next += 1;
     }
-    Some(gap)
+    let bottom = if next >= total || next > outer_quote.last_line {
+        QUOTE_INNER_PAD_Y
+    } else {
+        0.
+    };
+    (top, bottom)
 }
 
 #[cfg(test)]
@@ -255,9 +388,10 @@ mod tests {
             assert!(spacing.before >= spacing.after);
             last = spacing.before;
         }
-        // H1–H4 逐级收紧，H5/H6 落在同一档。
-        assert!(block_spacing(BlockKind::Heading(4)).before
-            < block_spacing(BlockKind::Heading(3)).before);
+        assert!(
+            block_spacing(BlockKind::Heading(4)).before
+                < block_spacing(BlockKind::Heading(3)).before
+        );
         assert_eq!(
             block_spacing(BlockKind::Heading(5)).before,
             block_spacing(BlockKind::Heading(6)).before
@@ -265,57 +399,81 @@ mod tests {
     }
 
     #[test]
-    fn nested_blocks_collapse_to_the_larger_margin() {
-        let text = "> - 甲\n";
-        let parsed = Markdown::parse(text);
-        let spacing = row_spacing(Some(&parsed), 0);
-        // 引用块 10/10 与列表块 8/8 折叠后取 10，而不是 18。
-        assert_eq!(spacing.before, 10.);
-        assert_eq!(spacing.after, 10.);
-    }
-
-    #[test]
-    fn consecutive_blank_lines_collapse_into_one_gap() {
-        let text = "段落一\n\n\n\n段落二\n";
-        let doc = doc(text);
-        let parsed = Markdown::parse(text);
-        assert_eq!(blank_line_height(Some(&parsed), &doc, 1, 0), Some(12.));
-        assert_eq!(blank_line_height(Some(&parsed), &doc, 2, 0), Some(0.));
-        assert_eq!(blank_line_height(Some(&parsed), &doc, 3, 0), Some(0.));
-    }
-
-    #[test]
-    fn caret_blank_line_keeps_full_height() {
+    fn paragraph_gap_collapses_across_single_blank_line_without_double_counting() {
         let text = "段落一\n\n段落二\n";
         let doc = doc(text);
         let parsed = Markdown::parse(text);
-        assert_eq!(blank_line_height(Some(&parsed), &doc, 1, 1), None);
+        // 第 0 行作为首个可见行不额外加段前距；第 1 行为分隔空行（0px）；第 2 行只承受一次 14px 折叠距。
+        assert_eq!(collapsed_gap_before(Some(&parsed), &doc, 0), 0.);
+        assert!(is_live_hidden_line(Some(&parsed), &doc, 1));
+        assert_eq!(collapsed_gap_before(Some(&parsed), &doc, 2), PARAGRAPH_GAP);
     }
 
     #[test]
-    fn leading_and_trailing_blank_lines_do_not_add_space() {
-        let text = "\n段落\n\n";
+    fn soft_break_inside_paragraph_adds_no_gap() {
+        let text = "第一行\n第二行\n";
         let doc = doc(text);
         let parsed = Markdown::parse(text);
-        assert_eq!(blank_line_height(Some(&parsed), &doc, 0, 1), Some(0.));
-        assert_eq!(blank_line_height(Some(&parsed), &doc, 2, 1), Some(0.));
+        assert_eq!(collapsed_gap_before(Some(&parsed), &doc, 1), 0.);
     }
 
     #[test]
-    fn heading_neighbor_gap_wins_over_paragraph_gap() {
-        let text = "段落\n\n# 标题\n";
+    fn quote_to_h2_collapses_margins_instead_of_adding() {
+        let text = "> 引用\n\n## 二级标题\n";
         let doc = doc(text);
         let parsed = Markdown::parse(text);
-        // 空行两侧：段落 after = 0，标题 before = 28。
-        assert_eq!(blank_line_height(Some(&parsed), &doc, 1, 0), Some(28.));
+        // 引用内段后 14，H2 段前 22，折叠取最大值 22（而非旧版 10 + 24 + 24 = 58）。
+        assert!(is_live_hidden_line(Some(&parsed), &doc, 1));
+        assert_eq!(collapsed_gap_before(Some(&parsed), &doc, 2), 22.);
     }
 
     #[test]
-    fn paragraph_rows_have_no_padding_of_their_own() {
-        let text = "段落一\n\n段落二\n";
+    fn code_block_gap_crosses_hidden_fence_lines() {
+        let text = "段落一\n\n```rust\nlet x = 1;\n```\n\n段落二\n";
+        let doc = doc(text);
         let parsed = Markdown::parse(text);
-        assert_eq!(row_spacing(Some(&parsed), 0), Spacing::default());
-        assert_eq!(row_spacing(Some(&parsed), 2), Spacing::default());
+        // 行 1（空行）与行 2（开围栏）均隐藏，行 3（代码正文首行）承担 14px 段前距。
+        assert!(is_live_hidden_line(Some(&parsed), &doc, 1));
+        assert!(is_live_hidden_line(Some(&parsed), &doc, 2));
+        assert_eq!(collapsed_gap_before(Some(&parsed), &doc, 3), 14.);
+        // 行 4（闭围栏）与行 5（空行）均隐藏，行 6（段落二）承担 14px 段前距。
+        assert!(is_live_hidden_line(Some(&parsed), &doc, 4));
+        assert!(is_live_hidden_line(Some(&parsed), &doc, 5));
+        assert_eq!(collapsed_gap_before(Some(&parsed), &doc, 6), 14.);
+    }
+
+    #[test]
+    fn consecutive_blank_lines_keep_separators_hidden_and_middle_editable() {
+        // 1 个空行：仅分隔符。
+        let single = doc("段1\n\n段2\n");
+        assert_eq!(classify_blank_line(&single, 1), BlankKind::Separator);
+
+        // 3 个空行：首尾为分隔符，中间为可编辑空段。
+        let triple = doc("段1\n\n\n\n段2\n");
+        assert_eq!(classify_blank_line(&triple, 1), BlankKind::Separator);
+        assert_eq!(classify_blank_line(&triple, 2), BlankKind::EditableParagraph);
+        assert_eq!(classify_blank_line(&triple, 3), BlankKind::Separator);
+    }
+
+    #[test]
+    fn leading_and_single_trailing_blank_lines_are_separators() {
+        let text = "\n段落\n";
+        let document = doc(text);
+        assert_eq!(classify_blank_line(&document, 0), BlankKind::Separator);
+        assert_eq!(classify_blank_line(&document, 2), BlankKind::Separator);
+
+        let empty = doc("");
+        assert_eq!(classify_blank_line(&empty, 0), BlankKind::EditableParagraph);
+    }
+
+    #[test]
+    fn list_items_keep_tight_gap_and_outer_list_margins() {
+        let text = "段落\n\n- 甲\n- 乙\n\n后续\n";
+        let doc = doc(text);
+        let parsed = Markdown::parse(text);
+        assert_eq!(collapsed_gap_before(Some(&parsed), &doc, 2), 14.);
+        assert_eq!(collapsed_gap_before(Some(&parsed), &doc, 3), LIST_ITEM_GAP);
+        assert_eq!(collapsed_gap_before(Some(&parsed), &doc, 5), 14.);
     }
 
     #[test]

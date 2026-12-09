@@ -424,12 +424,11 @@ impl Workspace {
             };
             let frame = frame.child(image).into_any_element();
             line = line.child(if picture.block {
-                // 块级图片在正文列内居中。
+                // 块级图片在正文列内居中，前后间距由外层块外边距折叠统一提供。
                 div()
                     .w_full()
                     .flex()
                     .justify_center()
-                    .py(px(6.))
                     .child(frame)
             } else {
                 // 行内图片跟随文字左对齐，尺寸已被行高上限压住。
@@ -480,7 +479,14 @@ impl Workspace {
         let start_line = source.line_at(range.start);
         if let Some(table) = Table::parse(&source.slice(range.clone())) {
             if row == start_line {
-                Some(self.grid_view(range.clone(), table, selected, width, entity))
+                let gap_before =
+                    layout::collapsed_gap_before(self.editor.view_syntax(), source, start_line);
+                let top_pad = if start_line == 0 {
+                    metrics::DOC_PAD_TOP + gap_before
+                } else {
+                    gap_before
+                };
+                Some(self.grid_view(range.clone(), table, selected, width, top_pad, entity))
             } else {
                 Some(div().h_0().into_any_element())
             }
@@ -541,6 +547,7 @@ impl Workspace {
         table: Table,
         selected: Option<GridSelection>,
         width: Pixels,
+        top_pad: f32,
         entity: &Entity<Self>,
     ) -> AnyElement {
         let start = range.start;
@@ -946,7 +953,7 @@ impl Workspace {
 
         scroll_box = scroll_box.child(table_rows_el);
 
-        let mut table_shell = div().relative().w(width).my(px(8.)).child(scroll_box);
+        let mut table_shell = div().relative().w(width).child(scroll_box);
 
         // 边缘抓手：不占布局空间，仅在悬停对应行/列或拖拽中显示。
         if active_reorder.is_none() && self.grid.resize.is_none() {
@@ -1049,6 +1056,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .items_center()
+            .when(top_pad > 0., |el| el.pt(px(top_pad)))
             .child(table_shell)
             .into_any_element()
     }

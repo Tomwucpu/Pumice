@@ -25,7 +25,6 @@ pub mod metrics {
     pub const CODE_PAD_OUTER: f32 = 10.;
     pub const CODE_PAD_TOP: f32 = 10.;
     pub const CODE_PAD_BOTTOM: f32 = 28.;
-    pub const CODE_MARGIN_Y: f32 = 10.;
     /// 代码块字号为正文的 0.9em。
     pub const CODE_FONT_SIZE: f32 = 14.4;
     pub const CODE_LINE_HEIGHT: f32 = 24.;
