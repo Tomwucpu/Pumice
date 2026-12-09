@@ -1,0 +1,212 @@
+//! 块级排版：把「段落、标题、列表、引用、代码、表格、分割线」的间距从渲染代码里抽出来，
+//! 用纯函数计算，便于单测与逐项校准 Typora 默认主题。
+//!
+//! 设计要点（对应 `docs/typora-rendering-alignment.md` 4.2）：
+//! - 行高与块间距分离：行高仍由字号/行高决定，间距只来自块的段前/段后；
+//! - 相邻块的外边距折叠：取 `max(prev.after, self.before)`，与 CSS 的 margin collapse 一致；
+//! - 连续空行折叠为一个间距，光标所在空行保留整行高度，保证可点击、可定位。
+
+use pumice_core::{BlockKind, Document, Markdown};
+
+/// 相邻段落之间的最小间距（空行折叠后的高度）。
+pub const PARAGRAPH_GAP: f32 = 12.;
+/// 列表项之间的间距。
+pub const LIST_ITEM_GAP: f32 = 3.;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Spacing {
+    pub before: f32,
+    pub after: f32,
+}
+
+impl Spacing {
+    const fn new(before: f32, after: f32) -> Self {
+        Self { before, after }
+    }
+}
+
+/// 单个块的段前/段后间距。起始参数取自评估文档，需与 Typora 默认主题逐项校准。
+pub fn block_spacing(kind: BlockKind) -> Spacing {
+    match kind {
+        BlockKind::Heading(1) => Spacing::new(28., 12.),
+        BlockKind::Heading(2) => Spacing::new(24., 10.),
+        BlockKind::Heading(3) => Spacing::new(18., 8.),
+        BlockKind::Heading(4) => Spacing::new(14., 6.),
+        BlockKind::Heading(5) | BlockKind::Heading(6) => Spacing::new(12., 6.),
+        BlockKind::Heading(_) => Spacing::new(12., 6.),
+        // 段落自身不留白：段落之间的距离由空行折叠出的 `PARAGRAPH_GAP` 提供。
+        BlockKind::Paragraph => Spacing::new(0., 0.),
+        BlockKind::List { .. } => Spacing::new(8., 8.),
+        BlockKind::ListItem { .. } => Spacing::new(LIST_ITEM_GAP, 0.),
+        BlockKind::Quote => Spacing::new(10., 10.),
+        // 代码块的外边距由卡片自身的 `CODE_MARGIN_Y` 负责，避免叠加。
+        BlockKind::Code => Spacing::new(0., 0.),
+        BlockKind::Table => Spacing::new(10., 10.),
+        BlockKind::Rule => Spacing::new(18., 18.),
+        BlockKind::FrontMatter => Spacing::new(0., 12.),
+    }
+}
+
+/// 该源文行作为块首/块尾时承担的间距。
+///
+/// 同一行可能同时是多个块的边界（例如引用块的首行里还有列表），
+/// 按外边距折叠取最大值，嵌套不会把间距累加成一堆空白。
+pub fn row_spacing(syntax: Option<&Markdown>, line: usize) -> Spacing {
+    let Some(syntax) = syntax else {
+        return Spacing::default();
+    };
+    let mut spacing = Spacing::default();
+    for block in syntax.blocks_at_line(line) {
+        let value = block_spacing(block.kind);
+        if block.first_line == line {
+            spacing.before = spacing.before.max(value.before);
+        }
+        if block.last_line == line {
+            spacing.after = spacing.after.max(value.after);
+        }
+    }
+    spacing
+}
+
+fn is_blank(doc: &Document, line: usize) -> bool {
+    if line >= doc.line_count() {
+        return true;
+    }
+    doc.slice(doc.line_start(line)..doc.line_end(line))
+        .trim()
+        .is_empty()
+}
+
+/// 从 `line` 向外找最近的非空行，最多回溯 256 行。
+fn neighbor(doc: &Document, line: usize, forward: bool) -> Option<usize> {
+    let mut current = line;
+    for _ in 0..256 {
+        if forward {
+            current += 1;
+            if current >= doc.line_count() {
+                return None;
+            }
+        } else {
+            current = current.checked_sub(1)?;
+        }
+        if !is_blank(doc, current) {
+            return Some(current);
+        }
+    }
+    None
+}
+
+/// 空行的高度：`None` 表示按正常行高渲染。
+///
+/// - 光标所在空行保留整行高度，保证能落光标、能点进去；
+/// - 连续空行只保留第一个，其余折叠为零高度；
+/// - 保留的那个空行高度取两侧块间距与段落间距的较大值；
+/// - 文档首尾的空行不产生额外空白。
+pub fn blank_line_height(
+    syntax: Option<&Markdown>,
+    doc: &Document,
+    line: usize,
+    caret_line: usize,
+) -> Option<f32> {
+    if line == caret_line || line >= doc.line_count() || !is_blank(doc, line) {
+        return None;
+    }
+    if line > 0 && is_blank(doc, line - 1) {
+        return Some(0.);
+    }
+    let previous = neighbor(doc, line, false);
+    let next = neighbor(doc, line, true);
+    let after = previous.map_or(0., |line| row_spacing(syntax, line).after);
+    let before = next.map_or(0., |line| row_spacing(syntax, line).before);
+    let mut gap = after.max(before);
+    if previous.is_some() && next.is_some() {
+        gap = gap.max(PARAGRAPH_GAP);
+    } else {
+        gap = 0.;
+    }
+    Some(gap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc(text: &str) -> Document {
+        Document::new(text)
+    }
+
+    #[test]
+    fn heading_levels_scale_down_monotonically() {
+        let mut last = f32::MAX;
+        for level in 1..=6 {
+            let spacing = block_spacing(BlockKind::Heading(level));
+            assert!(
+                spacing.before <= last,
+                "H{level} 段前不得大于上一级（{last}）"
+            );
+            assert!(spacing.before >= spacing.after);
+            last = spacing.before;
+        }
+        // H1–H4 逐级收紧，H5/H6 落在同一档。
+        assert!(block_spacing(BlockKind::Heading(4)).before
+            < block_spacing(BlockKind::Heading(3)).before);
+        assert_eq!(
+            block_spacing(BlockKind::Heading(5)).before,
+            block_spacing(BlockKind::Heading(6)).before
+        );
+    }
+
+    #[test]
+    fn nested_blocks_collapse_to_the_larger_margin() {
+        let text = "> - 甲\n";
+        let parsed = Markdown::parse(text);
+        let spacing = row_spacing(Some(&parsed), 0);
+        // 引用块 10/10 与列表块 8/8 折叠后取 10，而不是 18。
+        assert_eq!(spacing.before, 10.);
+        assert_eq!(spacing.after, 10.);
+    }
+
+    #[test]
+    fn consecutive_blank_lines_collapse_into_one_gap() {
+        let text = "段落一\n\n\n\n段落二\n";
+        let doc = doc(text);
+        let parsed = Markdown::parse(text);
+        assert_eq!(blank_line_height(Some(&parsed), &doc, 1, 0), Some(12.));
+        assert_eq!(blank_line_height(Some(&parsed), &doc, 2, 0), Some(0.));
+        assert_eq!(blank_line_height(Some(&parsed), &doc, 3, 0), Some(0.));
+    }
+
+    #[test]
+    fn caret_blank_line_keeps_full_height() {
+        let text = "段落一\n\n段落二\n";
+        let doc = doc(text);
+        let parsed = Markdown::parse(text);
+        assert_eq!(blank_line_height(Some(&parsed), &doc, 1, 1), None);
+    }
+
+    #[test]
+    fn leading_and_trailing_blank_lines_do_not_add_space() {
+        let text = "\n段落\n\n";
+        let doc = doc(text);
+        let parsed = Markdown::parse(text);
+        assert_eq!(blank_line_height(Some(&parsed), &doc, 0, 1), Some(0.));
+        assert_eq!(blank_line_height(Some(&parsed), &doc, 2, 1), Some(0.));
+    }
+
+    #[test]
+    fn heading_neighbor_gap_wins_over_paragraph_gap() {
+        let text = "段落\n\n# 标题\n";
+        let doc = doc(text);
+        let parsed = Markdown::parse(text);
+        // 空行两侧：段落 after = 0，标题 before = 28。
+        assert_eq!(blank_line_height(Some(&parsed), &doc, 1, 0), Some(28.));
+    }
+
+    #[test]
+    fn paragraph_rows_have_no_padding_of_their_own() {
+        let text = "段落一\n\n段落二\n";
+        let parsed = Markdown::parse(text);
+        assert_eq!(row_spacing(Some(&parsed), 0), Spacing::default());
+        assert_eq!(row_spacing(Some(&parsed), 2), Spacing::default());
+    }
+}

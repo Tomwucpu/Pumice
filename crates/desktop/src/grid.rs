@@ -306,7 +306,7 @@ impl Workspace {
         &self,
         mut line: Div,
         span: Range<usize>,
-        reveal: Option<&Range<usize>>,
+        revealed: &[Range<usize>],
         width: Pixels,
         theme: &Theme,
         syntax: &Markdown,
@@ -318,7 +318,7 @@ impl Workspace {
             .iter()
             .take_while(|item| item.range.start < span.end)
         {
-            if reveal == Some(&picture.range) {
+            if revealed.contains(&picture.range) {
                 continue;
             }
             if let Some(path) = self.picture(&picture.target) {
@@ -375,15 +375,16 @@ impl Workspace {
         width: Pixels,
         entity: &Entity<Self>,
     ) -> Option<AnyElement> {
-        if self.editor.source || self.editor.has_composition() {
+        if self.editor.source {
             return None;
         }
-        let source = &self.editor.doc;
+        // 组合态沿用平移后的解析结果，表格在输入法预编辑期间保持网格形态。
+        let source = self.editor.view().0;
         let active = self
             .grid
             .selected
             .map(|selection| selection.start..selection.end);
-        let range = if let Some(syntax) = self.editor.analysis() {
+        let range = if let Some(syntax) = self.editor.view_syntax() {
             let tables = &syntax.tables;
             tables.get(tables.partition_point(|table| table.end <= line.start))?
         } else {

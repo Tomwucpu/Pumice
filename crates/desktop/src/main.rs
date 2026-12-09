@@ -7,6 +7,7 @@ mod editor;
 mod field;
 mod grid;
 mod icons;
+mod layout;
 mod outline;
 mod rows;
 mod search;

@@ -13,7 +13,7 @@ use pumice_core::{
 };
 
 use crate::{
-    anim, icons, outline,
+    anim, icons, layout, outline,
     rows::Rows,
     search,
     theme::{Theme, fade, metrics, mix},
@@ -111,6 +111,9 @@ struct Composition {
     rows: Rows,
     marked: Range<usize>,
     selection: Selection,
+    /// 与 overlay 文本对齐的解析结果：整篇区间按预编辑量平移，不丢弃任何元素。
+    /// 这样组合期间标题、加粗、列表、代码卡片、表格与图片都不需要退回纯文本。
+    syntax: Option<Markdown>,
 }
 
 pub struct Editor {
@@ -223,11 +226,18 @@ impl Editor {
         (self.parsed_generation == self.generation).then_some(&self.parsed)
     }
 
-    pub fn has_composition(&self) -> bool {
-        self.composition.is_some()
+    /// 当前显示所用文档对应的解析结果。
+    ///
+    /// 输入法组合期间返回随 overlay 平移过的副本，其余情况返回缓存解析；
+    /// 渲染层不再需要为了组合态整篇退回纯文本。
+    pub fn view_syntax(&self) -> Option<&Markdown> {
+        match self.composition.as_ref() {
+            Some(ime) => ime.syntax.as_ref().or_else(|| self.analysis()),
+            None => self.analysis(),
+        }
     }
 
-    fn view(&self) -> (&Document, Selection) {
+    pub(crate) fn view(&self) -> (&Document, Selection) {
         self.composition
             .as_ref()
             .map_or((&self.doc, self.selection), |ime| {
@@ -293,7 +303,14 @@ impl Workspace {
                             start: heading.range.start,
                         })
                         .collect::<Vec<_>>();
-                    let words = text.chars().filter(|ch| !ch.is_whitespace()).count();
+                    let words = markdown
+                        .front_matter
+                        .as_ref()
+                        .and_then(|front| text.get(front.end..))
+                        .unwrap_or(&text)
+                        .chars()
+                        .filter(|ch| !ch.is_whitespace())
+                        .count();
                     (markdown, outline, words)
                 })
                 .await;
@@ -376,9 +393,10 @@ impl Workspace {
         let last_row = self.editor.rows.first(last + 1);
         self.editor.doc.edit(range.clone(), text, before, after);
         if self.editor.parsed_generation == self.editor.generation {
+            let line_delta = self.editor.doc.line_count() as isize - old_count as isize;
             self.editor
                 .parsed
-                .patch(range, text.len(), same_line, updated_table);
+                .patch(range, text.len(), same_line, line_delta, updated_table);
         }
         self.editor.selection = after;
         let new_count = self.editor.doc.line_count();
@@ -1268,10 +1286,24 @@ impl Workspace {
         }
         let active = rows.row(doc, selection.head) == row;
         let caret_on = self.editor.caret_on;
-        let syntax = (!self.editor.source && self.editor.composition.is_none())
-            .then(|| self.editor.analysis())
+        // 组合态不再关闭语法渲染：显示 overlay 文本，样式与标记来自平移后的解析结果。
+        let syntax = (!self.editor.source)
+            .then(|| self.editor.view_syntax())
             .flatten();
         let line_start = doc.line_start(line);
+
+        // Setext 下划线与 front matter 围栏不占块：整行零高度。
+        // 光标停在这一行时恢复整行高度，否则光标会落进看不见的零高度行。
+        let on_line = doc.line_at(selection.head) == line;
+        if syntax.is_some_and(|syntax| {
+            (syntax.setext_underline(line_start) || syntax.front_matter_fence(line_start))
+                && !on_line
+        }) {
+            return div()
+                .when(row == 0, |el| el.pt(px(metrics::DOC_PAD_TOP)))
+                .h_0()
+                .into_any_element();
+        }
 
         let raw_code_block = syntax
             .and_then(|syntax| syntax.code_block_at(line_start))
@@ -1313,21 +1345,29 @@ impl Workspace {
             span = start..start;
         }
 
-        let reveal = selection
-            .range()
-            .is_empty()
-            .then(|| {
-                syntax?
-                    .markers_in(span.clone())
-                    // 光标停在标记起点（如行首的 `#`）时不揭示源码，
-                    // 只有移入标记之后才还原 Markdown 记号。
-                    .filter(|mark| {
-                        mark.token.start < selection.head && selection.head <= mark.owner.end
-                    })
-                    .min_by_key(|mark| (mark.owner.len(), mark.owner.start != selection.head))
-                    .map(|mark| mark.owner.clone())
-            })
-            .flatten();
+        // 揭示规则：光标所在元素及其全部祖先的标记同时可见。
+        // 空选区取 `head`，非空选区取两端并集，并额外保留与本行相交的元素，
+        // 这样「选中即全部隐藏」与「跨行元素无法揭示」都不会再出现。
+        // 输入法组合期间固定用组合起点计算，保持组合前的揭示集合不变，避免整行跳动。
+        let (reveal_anchor, reveal_head) = match self.editor.composition.as_ref() {
+            Some(ime) => (ime.original.start, ime.original.start),
+            None => (selection.anchor, selection.head),
+        };
+        let selection_range = selection.range();
+        let revealed: Vec<Range<usize>> = syntax.map_or_else(Vec::new, |syntax| {
+            let mut spans = syntax.revealed_at(reveal_anchor, reveal_head);
+            if !selection_range.is_empty() {
+                for mark in syntax.markers_in(span.clone()) {
+                    if mark.owner.start < selection_range.end
+                        && selection_range.start < mark.owner.end
+                        && !spans.contains(&mark.owner)
+                    {
+                        spans.push(mark.owner.clone());
+                    }
+                }
+            }
+            spans
+        });
         let marked = self.editor.composition.as_ref().map(|ime| &ime.marked);
         let caret = selection.range().is_empty().then_some(selection.head);
 
@@ -1337,7 +1377,7 @@ impl Workspace {
             for style in syntax.styles_in(span.clone()) {
                 match style.style {
                     MarkdownStyle::Heading(level) => heading = Some(level),
-                    MarkdownStyle::Rule if reveal.as_ref() != Some(&style.range) => rule = true,
+                    MarkdownStyle::Rule if !revealed.contains(&style.range) => rule = true,
                     _ => {}
                 }
             }
@@ -1408,6 +1448,14 @@ impl Workspace {
         let gutter_w = code_info.as_ref().map_or(px(0.), |info| info.gutter_w);
         let text_width = (width - indent - gutter_w).max(px(80.));
 
+        // 超长行会被拆成多个显示行，块间距只挂在源文行的首/末显示行上，避免分段重复叠加。
+        let mut spacing = layout::row_spacing(syntax, line);
+        if row != rows.first(line) {
+            spacing.before = 0.;
+        }
+        if row != rows.first(line + 1).saturating_sub(1) {
+            spacing.after = 0.;
+        }
         let (pad_top, pad_bottom) = if let Some(info) = &code_info {
             (
                 if info.first_of_code {
@@ -1426,12 +1474,7 @@ impl Workspace {
                 },
             )
         } else {
-            match heading {
-                Some(1) => (px(10.), px(10.)),
-                Some(2) => (px(18.), px(8.)),
-                Some(3) => (px(12.), px(4.)),
-                _ => (px(0.), px(0.)),
-            }
+            (px(spacing.before), px(spacing.after))
         };
 
         let row_hits: Vec<Range<usize>> = search::hits_in_row(&self.editor.hits, span.clone())
@@ -1449,7 +1492,7 @@ impl Workspace {
             &raw,
             start,
             syntax,
-            reveal.as_ref(),
+            &revealed,
             marked,
             self.editor.source,
             caret,
@@ -1474,13 +1517,21 @@ impl Workspace {
             .unwrap_or_default();
         // 一个源文本行可能被折成多行，行高必须累计所有折行，
         // 否则下一行元素会叠在本行溢出的文字上。
-        let height = if lines.is_empty() {
+        let mut height = if lines.is_empty() {
             projection.line_height
         } else {
             lines
                 .iter()
                 .fold(px(0.), |sum, line| sum + line.size(projection.line_height).height)
         };
+        // 空行不再按行高堆叠：连续空行折叠成一个块间距，光标所在空行保留整行高度。
+        if syntax.is_some()
+            && code_info.is_none()
+            && let Some(gap) =
+                layout::blank_line_height(syntax, doc, line, doc.line_at(selection.head))
+        {
+            height = px(gap);
+        }
         let line_height = projection.line_height;
         let font_size = projection.font_size;
         let text = StyledText::new(projection.display.clone())
@@ -1826,7 +1877,7 @@ impl Workspace {
             .when(row == 0, |el| el.pt(px(metrics::DOC_PAD_TOP)))
             .child(line_row);
         if let Some(syntax) = syntax {
-            content = self.decorations(content, span, reveal.as_ref(), width, &theme, syntax);
+            content = self.decorations(content, span, &revealed, width, &theme, syntax);
         }
         content.into_any_element()
     }
@@ -1912,7 +1963,7 @@ impl Projection {
         raw: &str,
         start: usize,
         syntax: Option<&Markdown>,
-        reveal: Option<&Range<usize>>,
+        revealed: &[Range<usize>],
         marked: Option<&Range<usize>>,
         source: bool,
         caret: Option<usize>,
@@ -1933,7 +1984,7 @@ impl Projection {
         let hidden: Vec<_> = syntax
             .into_iter()
             .flat_map(|syntax| syntax.markers_in(span.clone()))
-            .filter(|mark| mark.token.end > start && reveal != Some(&mark.owner))
+            .filter(|mark| mark.token.end > start && !revealed.contains(&mark.owner))
             .collect();
         let mut points = vec![span.start, span.end];
         for range in styles
@@ -1978,6 +2029,14 @@ impl Projection {
         if in_code {
             result.font_size = px(metrics::CODE_FONT_SIZE);
             result.line_height = px(metrics::CODE_LINE_HEIGHT);
+        }
+        // YAML front matter 按紧凑元数据块渲染：等宽、次级文字色、更小的行高。
+        let front_matter = styles
+            .iter()
+            .any(|style| matches!(style.style, MarkdownStyle::FrontMatter));
+        if front_matter {
+            result.font_size = px(13.5);
+            result.line_height = px(20.);
         }
         // 任务列表项的 `- ` 与 `[x] ` 会同时带 Bullet 与 Task 两种样式，
         // 方框由左侧组件绘制，源列表标记不应再替换成圆点。
@@ -2036,11 +2095,10 @@ impl Projection {
             };
             let mut display_text = text;
             if let Some(level) = header {
-                run.font.weight = FontWeight(match level {
-                    1 => 640.,
-                    2 => 630.,
-                    _ => 620.,
-                });
+                run.font.weight = theme.heading_weight(level);
+                if level >= 6 {
+                    run.color = theme.heading_color(level).into();
+                }
             }
             let mut inline_code_source: Option<Range<usize>> = None;
             for style in styles
@@ -2077,10 +2135,15 @@ impl Projection {
                     MarkdownStyle::Quote | MarkdownStyle::Rule if !task_done_content => {
                         run.color = theme.text_2.into();
                     }
-                    MarkdownStyle::Bullet
-                        if !task_line && caret != Some(range.start) && style.range == range =>
-                    {
-                        display_text = "•";
+                    MarkdownStyle::Bullet if !task_line && style.range == range => {
+                        // 光标停在标记内（含行首 Home）时显示原文 `-`，否则用圆点代替。
+                        if !caret.is_some_and(|c| range.start <= c && c <= range.end) {
+                            display_text = "•";
+                        }
+                    }
+                    MarkdownStyle::FrontMatter => {
+                        run.font.family = theme.mono().into();
+                        run.color = theme.text_3.into();
                     }
                     MarkdownStyle::Quote
                     | MarkdownStyle::Rule
@@ -2517,6 +2580,24 @@ impl EntityInputHandler for Workspace {
                 head: view.from_utf16(base + selected.end).min(end),
             }
         });
+        // 组合期间沿用整篇解析：只把被替换的源文区间按 overlay 长度平移，
+        // 除正在组合的词以外，其余元素的样式、标记与块结构保持不变。
+        let syntax = match self.editor.composition.as_ref().and_then(|ime| ime.syntax.clone()) {
+            Some(mut previous) => {
+                let marked = self
+                    .editor
+                    .composition
+                    .as_ref()
+                    .map_or(0, |ime| ime.marked.len());
+                previous.shift_for_composition(start, marked, text.len());
+                Some(previous)
+            }
+            None => {
+                let mut fresh = self.editor.analysis().cloned().unwrap_or_default();
+                fresh.shift_for_composition(original.start, original.len(), text.len());
+                Some(fresh)
+            }
+        };
         let scroll = self.editor.list.logical_scroll_top();
         let rows = Rows::new(&view);
         if self.editor.view_rows().count(self.editor.view().0) != rows.count(&view) {
@@ -2532,6 +2613,7 @@ impl EntityInputHandler for Workspace {
             rows,
             marked: start..start + text.len(),
             selection,
+            syntax,
         });
         cx.notify();
     }

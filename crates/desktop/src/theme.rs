@@ -1,4 +1,4 @@
-use gpui::{Hsla, Pixels, Rgba, px, rgb, rgba};
+use gpui::{FontWeight, Hsla, Pixels, Rgba, px, rgb, rgba};
 
 /// 界面字体。Windows 11 自带 Segoe UI Variable，缺失时 DirectWrite 会回退到 Segoe UI。
 pub const UI_FONT: &str = "Segoe UI Variable Text";
@@ -196,13 +196,29 @@ impl Theme {
         MONO_FONT
     }
 
-    /// 标题字号与行高：对应原型 h1 31/1.32、h2 21/1.4、h3 17/1.55。
+    /// 标题字号与行高：六级递减，H4 起回落到接近正文的大小。
     pub fn heading(&self, level: u8) -> (Pixels, Pixels) {
         match level {
-            1 => (px(31.), px(41.)),
-            2 => (px(21.), px(30.)),
-            3 => (px(17.), px(26.)),
-            _ => (px(19.), px(28.)),
+            1 => (px(30.), px(42.)),
+            2 => (px(22.), px(32.)),
+            3 => (px(18.), px(28.)),
+            4 => (px(16.), px(26.)),
+            5 => (px(15.), px(24.)),
+            _ => (px(14.), px(22.)),
         }
+    }
+
+    /// 标题字重：中文回退字体缺少可变字重，六级标题统一走接近 700 的合成粗体。
+    pub fn heading_weight(&self, level: u8) -> FontWeight {
+        match level {
+            1 => FontWeight(640.),
+            2 | 3 => FontWeight(630.),
+            _ => FontWeight(650.),
+        }
+    }
+
+    /// H6 与正文层次过近，用次级文字色拉开差距。
+    pub fn heading_color(&self, level: u8) -> Rgba {
+        if level >= 6 { self.text_2 } else { self.text }
     }
 }
