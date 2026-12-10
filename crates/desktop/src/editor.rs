@@ -4936,6 +4936,26 @@ mod tests {
     }
 
     #[test]
+    fn focusing_nested_inline_styles_reveals_all_layers_in_live_mode() {
+        let text = "前 ***粗斜体*** 与 ~~**<u>混合</u>**~~ 后";
+        let md = Markdown::parse(text);
+
+        let bi_start = text.find("***粗斜体***").unwrap();
+        let bi_end = bi_start + "***粗斜体***".len();
+        for pos in [bi_start, bi_start + 1, text.find('斜').unwrap(), bi_end] {
+            let proj = project(text, RenderMode::Live, &md.inline_owners_at(pos));
+            assert_eq!(proj.display.as_ref(), "前 ***粗斜体*** 与 混合 后");
+        }
+
+        let mix_start = text.find("~~**<u>混合</u>**~~").unwrap();
+        let mix_end = mix_start + "~~**<u>混合</u>**~~".len();
+        for pos in [mix_start, mix_start + 2, text.find('混').unwrap(), mix_end - 1, mix_end] {
+            let proj = project(text, RenderMode::Live, &md.inline_owners_at(pos));
+            assert_eq!(proj.display.as_ref(), "前 粗斜体 与 ~~**<u>混合</u>**~~ 后");
+        }
+    }
+
+    #[test]
     fn source_mode_dims_code_fences_and_highlights_inline_code() {
         let theme = theme::light();
         let dim: Hsla = theme.text_3.into();

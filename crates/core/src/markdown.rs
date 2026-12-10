@@ -1224,10 +1224,68 @@ impl Markdown {
         owners_in_index(&self.owners, &self.owner_ends, offset, false)
     }
 
+    fn inline_span_for(&self, owner: &Span) -> Option<&InlineSpan> {
+        let index = self
+            .inline_spans
+            .partition_point(|span| span.owner.start < owner.start);
+        self.inline_spans[index..]
+            .iter()
+            .take_while(|span| span.owner.start == owner.start)
+            .find(|span| span.owner == *owner)
+    }
+
     /// 返回包含或紧贴 `offset`（含末尾 `span.end`）的行内元素 owner（由外向内），
     /// 不包含任何块级标记与块级图片。
+    ///
+    /// 当光标落在外层行内元素的开/闭定界符区间（含起止边界）时，沿对应侧边界向内级联
+    /// 展开所有紧贴内容边界的嵌套行内样式（如 `***粗斜体***`、`~~**<u>文字</u>**~~`、
+    /// `[**链接**](url)`），保证聚焦该文字时展开其全部内联样式而非仅最外层。
     pub fn inline_owners_at(&self, offset: usize) -> Vec<Span> {
-        owners_in_index(&self.inline_owners, &self.inline_owner_ends, offset, true)
+        let mut found = owners_in_index(&self.inline_owners, &self.inline_owner_ends, offset, true);
+        if found.is_empty() || self.inline_spans.is_empty() {
+            return found;
+        }
+        let mut queue: Vec<(Span, bool, bool)> = Vec::new();
+        for owner in &found {
+            if let Some(span) = self.inline_span_for(owner) {
+                let left = offset <= span.content.start;
+                let right = offset >= span.content.end;
+                if left || right {
+                    queue.push((owner.clone(), left, right));
+                }
+            }
+        }
+        let mut cursor = 0;
+        while cursor < queue.len() {
+            let (owner, left, right) = queue[cursor].clone();
+            cursor += 1;
+            let Some(outer) = self.inline_span_for(&owner) else {
+                continue;
+            };
+            let content = outer.content.clone();
+            if content.is_empty() {
+                continue;
+            }
+            let start_idx = self
+                .inline_owners
+                .partition_point(|span| span.start < content.start);
+            for child in &self.inline_owners[start_idx..] {
+                if child.start >= content.end {
+                    break;
+                }
+                if child == &owner || child.end > content.end {
+                    continue;
+                }
+                let hit_left = left && child.start == content.start;
+                let hit_right = right && child.end == content.end;
+                if (hit_left || hit_right) && !found.contains(child) {
+                    found.push(child.clone());
+                    queue.push((child.clone(), hit_left, hit_right));
+                }
+            }
+        }
+        found.sort_unstable_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+        found
     }
 
     /// 选区两端（聚焦头和尾）各自命中的行内元素并集；选区内部分选取时保持展开态不关闭。
@@ -1458,10 +1516,14 @@ impl Markdown {
     ) {
         let delta = inserted_len as isize - (edit.end - edit.start) as isize;
         self.inline_spans.retain_mut(|s| {
-            patch_span(&mut s.open, &edit, delta, false)
+            let keep = patch_span(&mut s.open, &edit, delta, false)
                 && patch_span(&mut s.close, &edit, delta, false)
                 && patch_span(&mut s.owner, &edit, delta, true)
-                && patch_span(&mut s.content, &edit, delta, true)
+                && s.open.end <= s.close.start;
+            if keep {
+                s.content = s.open.end..s.close.start;
+            }
+            keep
         });
         self.empty_pairs
             .retain_mut(|s| patch_span(s, &edit, delta, false));

@@ -632,6 +632,95 @@ fn inline_reveal_includes_end_boundary_and_selection_endpoints() {
 }
 
 #[test]
+fn inline_reveal_expands_all_nested_inline_styles_at_any_position() {
+    // 1. 粗斜体：起止边界、定界符内部与正文内部都应同时展开外层与内层。
+    let text = "前 ***粗斜体*** 后";
+    let parsed = Markdown::parse(text);
+    let start = text.find("***粗斜体***").unwrap();
+    let end = start + "***粗斜体***".len();
+    let inner_start = start + 1;
+    let inner_end = end - 1;
+    for pos in [start, start + 1, start + 3, text.find('斜').unwrap(), end - 1, end] {
+        let revealed = parsed.inline_owners_at(pos);
+        assert_eq!(
+            revealed,
+            vec![start..end, inner_start..inner_end],
+            "offset {pos} should reveal both outer and inner spans"
+        );
+    }
+
+    // 2. 四层嵌套：从起点到终点任意字符边界都应展开全部四层。
+    let deep = "~~***<u>文字</u>***~~";
+    let deep_md = Markdown::parse(deep);
+    let expected_deep = vec![
+        0..deep.len(),
+        2..deep.len() - 2,
+        3..deep.len() - 3,
+        5..deep.len() - 5,
+    ];
+    for (idx, _) in deep.char_indices() {
+        assert_eq!(
+            deep_md.inline_owners_at(idx),
+            expected_deep,
+            "deep offset {idx} should reveal all 4 layers"
+        );
+    }
+    assert_eq!(deep_md.inline_owners_at(deep.len()), expected_deep);
+
+    // 3. 链接与高亮内嵌粗体：起止边界及链接 URL 内部都应级联展开内层样式。
+    let link = "[**链接**](https://example.com)";
+    let link_md = Markdown::parse(link);
+    let bold_in_link = 1..1 + "**链接**".len();
+    for pos in [0, 1, link.find("https").unwrap(), link.len()] {
+        let revealed = link_md.inline_owners_at(pos);
+        assert!(revealed.contains(&(0..link.len())), "pos {pos} missing link");
+        assert!(revealed.contains(&bold_in_link), "pos {pos} missing inner bold");
+    }
+
+    let hi = "==**高亮**==";
+    let hi_md = Markdown::parse_with(hi, pumice_core::MarkdownOptions::all());
+    for pos in [0, 1, hi.len() - 1, hi.len()] {
+        assert_eq!(hi_md.inline_owners_at(pos), vec![0..hi.len(), 2..hi.len() - 2]);
+    }
+
+    // 4. 部分嵌套：非紧贴边界时不误展开无关内层，紧贴边界或落入内层时全部展开。
+    let partial = "**前 *斜体* 后**";
+    let partial_md = Markdown::parse(partial);
+    let em_start = partial.find("*斜体*").unwrap();
+    let em_end = em_start + "*斜体*".len();
+    assert_eq!(partial_md.inline_owners_at(0), vec![0..partial.len()]);
+    assert_eq!(partial_md.inline_owners_at(partial.len()), vec![0..partial.len()]);
+    assert_eq!(
+        partial_md.inline_owners_at(partial.find('斜').unwrap()),
+        vec![0..partial.len(), em_start..em_end]
+    );
+
+    let edge_left = "**_斜体_ 后**";
+    let edge_left_md = Markdown::parse(edge_left);
+    let el_end = 2 + "_斜体_".len();
+    assert_eq!(edge_left_md.inline_owners_at(0), vec![0..edge_left.len(), 2..el_end]);
+    assert_eq!(edge_left_md.inline_owners_at(edge_left.len()), vec![0..edge_left.len()]);
+
+    let edge_right = "**前 _斜体_**";
+    let edge_right_md = Markdown::parse(edge_right);
+    let er_start = edge_right.find("_斜体_").unwrap();
+    assert_eq!(edge_right_md.inline_owners_at(0), vec![0..edge_right.len()]);
+    assert_eq!(
+        edge_right_md.inline_owners_at(edge_right.len()),
+        vec![0..edge_right.len(), er_start..edge_right.len() - 2]
+    );
+
+    // 5. 边界前删/退格后通过 patch 同步修补时，立即保留多层展开能力不闪烁。
+    let mut patched_fwd = Markdown::parse("***abc***");
+    patched_fwd.patch(3..4, 0, true, 0, None);
+    assert_eq!(patched_fwd.inline_owners_at(0), vec![0..8, 1..7]);
+
+    let mut patched_back = Markdown::parse("***abc***");
+    patched_back.patch(5..6, 0, true, 0, None);
+    assert_eq!(patched_back.inline_owners_at(8), vec![0..8, 1..7]);
+}
+
+#[test]
 fn details_groups_editable_children_but_ignores_fenced_html() {
     let text = "<details>\n<summary>详情</summary>\n\n正文 **粗体**\n\n</details>\n\n```html\n<details>\n<summary>源码</summary>\n</details>\n```";
     let parsed = Markdown::parse(text);
