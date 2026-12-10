@@ -13,7 +13,7 @@ use crate::{
     field::Field,
     icons,
     sidebar::Tween,
-    theme::{self, Theme},
+    theme::{self, Theme, metrics},
     workspace::{Workspace, hover_fade, hover_setter},
 };
 
@@ -88,6 +88,129 @@ impl SettingsUiState {
             running |= tween.advance(now);
         }
         running
+    }
+}
+
+/// 过滤选择器触发器高度。锚点矩形依赖它，改动时要与触发器保持一致。
+const FILTER_TRIGGER_H: f32 = 32.;
+
+/// 设置页下拉浮层锚点：使用 deferred 层绘制，既不受 `#settings-scroll` 的裁剪，
+/// 也不受卡片内后续兄弟节点的绘制顺序影响；锚点节点与触发器矩形重合，
+/// 因此菜单宽度天然对齐触发器，下方空间不足时向上翻转。
+struct SettingsDropdownPin {
+    child: Option<AnyElement>,
+}
+
+impl SettingsDropdownPin {
+    fn new(child: impl IntoElement) -> Self {
+        Self {
+            child: Some(child.into_any_element()),
+        }
+    }
+}
+
+impl Element for SettingsDropdownPin {
+    type RequestLayoutState = LayoutId;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let child_layout = self.child.as_mut().unwrap().request_layout(window, cx);
+        // 左右贴边 + 固定高度 = 与触发器完全重合的锚点矩形：宽度不需要额外测量。
+        let style = Style {
+            position: Position::Absolute,
+            inset: Edges {
+                top: px(0.).into(),
+                bottom: Length::Auto,
+                left: px(0.).into(),
+                right: px(0.).into(),
+            },
+            size: Size {
+                width: Length::Auto,
+                height: px(FILTER_TRIGGER_H).into(),
+            },
+            ..Style::default()
+        };
+        let layout_id = window.request_layout(style, [child_layout], cx);
+        (layout_id, child_layout)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        child_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        let Some(child) = self.child.take() else {
+            return;
+        };
+        let child_bounds = window.layout_bounds(*child_layout);
+        let viewport = window.viewport_size();
+        // 设置页没有状态栏，底部只留一点余量；顶部要让开标题栏。
+        let top_limit = px(metrics::TITLEBAR_H + 8.);
+        let bottom_limit = (viewport.height - px(8.)).max(top_limit);
+        let right_limit = (viewport.width - px(10.)).max(px(10.));
+        let gap = px(4.);
+
+        let mut desired_x = bounds.origin.x;
+        if desired_x + child_bounds.size.width > right_limit {
+            desired_x = (right_limit - child_bounds.size.width).max(px(8.));
+        }
+
+        let mut desired_y = bounds.origin.y + bounds.size.height + gap;
+        if desired_y + child_bounds.size.height > bottom_limit {
+            // 展开后被视口底部截断时翻到触发器上方。
+            desired_y = bounds.origin.y - child_bounds.size.height - gap;
+        }
+        if desired_y < top_limit {
+            desired_y = top_limit;
+        }
+        if desired_y + child_bounds.size.height > bottom_limit {
+            desired_y = (bottom_limit - child_bounds.size.height).max(top_limit);
+        }
+
+        let offset = point(desired_x.round(), desired_y.round());
+        window.defer_draw(
+            child,
+            offset - child_bounds.origin + window.element_offset(),
+            2,
+        );
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+}
+
+impl IntoElement for SettingsDropdownPin {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
     }
 }
 
@@ -489,13 +612,12 @@ impl Workspace {
             FilterTarget::Library => "filter-cfg-library",
         };
 
+        // 菜单经 deferred 层绘制，脱离滚动容器裁剪与兄弟节点绘制顺序。
         let dropdown = match target {
-            FilterTarget::Tree => open.then(|| {
-                self.render_tree_dropdown(cx)
-            }),
-            FilterTarget::Library => open.then(|| {
-                self.render_library_dropdown(cx)
-            }),
+            FilterTarget::Tree => open
+                .then(|| SettingsDropdownPin::new(self.render_tree_dropdown(cx))),
+            FilterTarget::Library => open
+                .then(|| SettingsDropdownPin::new(self.render_library_dropdown(cx))),
         };
 
         div()
@@ -520,7 +642,7 @@ impl Workspace {
                     .child(
                         div()
                             .id(trigger_id)
-                            .h(px(32.))
+                            .h(px(FILTER_TRIGGER_H))
                             .px(px(10.))
                             .rounded(px(6.))
                             .bg(theme.window_bg)
@@ -587,7 +709,7 @@ impl Workspace {
         let mut menu = div()
             .id("tree-filter-dropdown")
             .absolute()
-            .top(px(36.))
+            .top(px(4.))
             .left_0()
             .right_0()
             .p(px(4.))
@@ -650,7 +772,7 @@ impl Workspace {
         let mut menu = div()
             .id("lib-filter-dropdown")
             .absolute()
-            .top(px(36.))
+            .top(px(4.))
             .left_0()
             .right_0()
             .p(px(4.))
