@@ -16,6 +16,7 @@ pub enum SettingsSection {
     #[default]
     File,
     Image,
+    Markdown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,11 +216,13 @@ impl Workspace {
                     .child("分组"),
             )
             .child(nav_item(SettingsSection::File, icons::FOLDER, "文件"))
-            .child(nav_item(SettingsSection::Image, icons::FILE, "图片"));
+            .child(nav_item(SettingsSection::Image, icons::FILE, "图片"))
+            .child(nav_item(SettingsSection::Markdown, icons::MODE, "Markdown"));
 
         let content = match section {
             SettingsSection::File => self.file_settings_panel(cx),
             SettingsSection::Image => self.image_settings_panel(cx),
+            SettingsSection::Markdown => self.markdown_settings_panel(cx),
         };
 
         let page = div()
@@ -333,6 +336,90 @@ impl Workspace {
                     ),
             )
             .child(filter_card)
+            .into_any_element()
+    }
+
+    fn markdown_settings_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+        let md = self.settings.markdown;
+
+        let highlight_switch = self.switch_row(
+            "md-highlight-switch",
+            "高亮（例：==key==）",
+            "使用 ==文本== 语法标记重点内容，对齐 Typora 默认关闭规则，开启后即时生效。",
+            md.enable_highlight,
+            cx,
+            |this, _, cx| {
+                this.settings.markdown.enable_highlight = !this.settings.markdown.enable_highlight;
+                this.persist_settings(cx);
+                this.apply_markdown_settings(cx);
+            },
+        );
+
+        let superscript_switch = self.switch_row(
+            "md-superscript-switch",
+            "上标（例：X^2^）",
+            "使用 ^内容^ 语法渲染上标（含词内上标），开启后即时生效。",
+            md.enable_superscript,
+            cx,
+            |this, _, cx| {
+                this.settings.markdown.enable_superscript =
+                    !this.settings.markdown.enable_superscript;
+                this.persist_settings(cx);
+                this.apply_markdown_settings(cx);
+            },
+        );
+
+        let subscript_switch = self.switch_row(
+            "md-subscript-switch",
+            "下标（例：H~2~O）",
+            "使用 ~内容~ 语法渲染下标（含词内下标，不影响 ~~删除线~~），开启后即时生效。",
+            md.enable_subscript,
+            cx,
+            |this, _, cx| {
+                this.settings.markdown.enable_subscript = !this.settings.markdown.enable_subscript;
+                this.persist_settings(cx);
+                this.apply_markdown_settings(cx);
+            },
+        );
+
+        let syntax_card = self.section_card(vec![
+            highlight_switch,
+            div().h(px(1.)).mx(px(8.)).bg(theme.border).into_any_element(),
+            superscript_switch,
+            div().h(px(1.)).mx(px(8.)).bg(theme.border).into_any_element(),
+            subscript_switch,
+        ]);
+
+        div()
+            .max_w(px(648.))
+            .mx_auto()
+            .px(px(32.))
+            .pt(px(40.))
+            .pb(px(72.))
+            .flex()
+            .flex_col()
+            .gap(px(24.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Markdown 扩展语法"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .line_height(px(20.))
+                            .text_color(theme.text_3)
+                            .child("按 Typora 默认偏好管理扩展内联语法，默认关闭，开启后立即应用到当前文档。"),
+                    ),
+            )
+            .child(syntax_card)
             .into_any_element()
     }
 

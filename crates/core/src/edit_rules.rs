@@ -300,6 +300,8 @@ pub fn plan_erase(text: &str, sel: Selection, md: &Markdown, forward: bool) -> O
             ("`", "`"),
             ("*", "*"),
             ("_", "_"),
+            ("^", "^"),
+            ("~", "~"),
             ("（", "）"),
             ("【", "】"),
             ("「", "」"),
@@ -309,7 +311,8 @@ pub fn plan_erase(text: &str, sel: Selection, md: &Markdown, forward: bool) -> O
             }
         }
     }
-    // 折叠边缘先删除内容中的一个完整字素，保留两端标记。
+    // 折叠边缘先删除内容中的一个完整字素，保留两端标记；
+    // 若外层包含嵌套行内样式（如 `***abc***`），向内钻取到共享同侧边缘的真实正文容器。
     let boundary = md
         .inline_spans
         .iter()
@@ -321,8 +324,25 @@ pub fn plan_erase(text: &str, sel: Selection, md: &Markdown, forward: bool) -> O
             }
         })
         .min_by_key(|s| s.owner.len());
-    if let Some(span) = boundary {
-        let content = &text[span.content.clone()];
+    if let Some(outer) = boundary {
+        let mut inner = outer;
+        while let Some(nested) = md
+            .inline_spans
+            .iter()
+            .filter(|s| {
+                s.owner.start >= inner.content.start
+                    && s.owner.end <= inner.content.end
+                    && if forward {
+                        s.owner.start == inner.content.start
+                    } else {
+                        s.owner.end == inner.content.end
+                    }
+            })
+            .min_by_key(|s| s.owner.len())
+        {
+            inner = nested;
+        }
+        let content = &text[inner.content.clone()];
         let g = if forward {
             content.graphemes(true).next()
         } else {
@@ -330,15 +350,23 @@ pub fn plan_erase(text: &str, sel: Selection, md: &Markdown, forward: bool) -> O
         };
         let n = g.map_or(0, str::len);
         if n == content.len() {
-            return Some(replace(span.owner.clone(), ""));
+            let remove = if outer.content == inner.owner
+                || (outer.content.start == inner.owner.start
+                    && outer.content.end == inner.owner.end)
+            {
+                outer.owner.clone()
+            } else {
+                inner.owner.clone()
+            };
+            return Some(replace(remove, ""));
         }
         let erased = if forward {
-            span.content.start..span.content.start + n
+            inner.content.start..inner.content.start + n
         } else {
-            span.content.end - n..span.content.end
+            inner.content.end - n..inner.content.end
         };
         let mut p = edit(erased, "", if forward { at } else { at - n });
-        p.expand_owner = Some(span.owner.start..span.owner.end - n);
+        p.expand_owner = Some(outer.owner.start..outer.owner.end - n);
         return Some(p);
     }
     if !forward {
@@ -430,6 +458,9 @@ pub enum FormatCmd {
     Underline,
     Code,
     Strike,
+    Highlight,
+    Superscript,
+    Subscript,
     Link,
     ClearFormat,
     Heading(u8),
@@ -455,6 +486,9 @@ pub fn plan_format(text: &str, sel: Selection, md: &Markdown, cmd: FormatCmd) ->
         Underline => Some(("<u>", "</u>", Style::Underline)),
         Code => Some(("`", "`", Style::Code)),
         Strike => Some(("~~", "~~", Style::Strike)),
+        Highlight => Some(("==", "==", Style::Highlight)),
+        Superscript => Some(("^", "^", Style::Superscript)),
+        Subscript => Some(("~", "~", Style::Subscript)),
         Link => Some(("[", "]()", Style::Link)),
         _ => None,
     };

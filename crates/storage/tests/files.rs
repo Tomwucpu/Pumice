@@ -86,9 +86,23 @@ fn settings_keep_table_widths_and_tolerate_missing_field() {
         Some(&vec![120., 180.5])
     );
 
-    // 旧版 settings.json 没有 table_widths，仍要能读出来。
+    // 旧版 settings.json 没有 table_widths 和 markdown，仍要能读出来。
     let legacy: Settings = serde_json::from_str("{\"appearance\":\"dark\"}").unwrap();
     assert!(legacy.table_widths.is_empty());
+    assert_eq!(legacy.markdown, MarkdownSettings::default());
+    assert!(!legacy.markdown.enable_highlight);
+    assert!(!legacy.markdown.enable_superscript);
+    assert!(!legacy.markdown.enable_subscript);
+
+    let mut custom = Settings::default();
+    custom.markdown = MarkdownSettings {
+        enable_highlight: true,
+        enable_superscript: true,
+        enable_subscript: false,
+    };
+    let custom_json = serde_json::to_string(&custom).unwrap();
+    let restored_custom: Settings = serde_json::from_str(&custom_json).unwrap();
+    assert_eq!(restored_custom.markdown, custom.markdown);
 }
 
 #[test]

@@ -84,6 +84,9 @@ const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Format(pumice_core::FormatCmd::Underline),"下划线","Ctrl+U"),
     (Command::Format(pumice_core::FormatCmd::Code),"行内代码","Ctrl+Shift+`"),
     (Command::Format(pumice_core::FormatCmd::Strike),"删除线","Alt+Shift+5"),
+    (Command::Format(pumice_core::FormatCmd::Highlight),"高亮",""),
+    (Command::Format(pumice_core::FormatCmd::Superscript),"上标",""),
+    (Command::Format(pumice_core::FormatCmd::Subscript),"下标",""),
     (Command::Format(pumice_core::FormatCmd::Link),"链接","Ctrl+K"),
     (Command::Format(pumice_core::FormatCmd::ClearFormat),"清除格式","Ctrl+\\"),
     (Command::Format(pumice_core::FormatCmd::Paragraph),"段落","Ctrl+0"),
@@ -397,6 +400,14 @@ impl Workspace {
         self.show_toast(message, cx);
     }
 
+    pub(crate) fn markdown_options(&self) -> pumice_core::MarkdownOptions {
+        pumice_core::MarkdownOptions {
+            highlight: self.settings.markdown.enable_highlight,
+            superscript: self.settings.markdown.enable_superscript,
+            subscript: self.settings.markdown.enable_subscript,
+        }
+    }
+
     pub(crate) fn show_toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.toast_gen += 1;
         self.toast = Some(message.into());
@@ -566,7 +577,8 @@ impl Workspace {
         self.outline_state.prepare_reset();
         self.find = FindState::default();
         self.find_field.update(cx, |field, cx| field.set("", cx));
-        self.editor.load(source, recovered, caret);
+        let options = self.markdown_options();
+        self.editor.load(source, recovered, caret, options);
         self.editor.focus.focus(window);
         self.schedule_parse(cx);
         self.update_title(window);

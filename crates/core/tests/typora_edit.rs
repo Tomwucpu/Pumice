@@ -212,3 +212,30 @@ fn yaml_values_are_literal_and_keep_indentation() {
     let plan = plan_enter(text, Selection::caret(at), &md, false);
     assert_eq!(plan.replacement, "\r\n  ");
 }
+
+#[test]
+fn inline_extended_formats_toggle_clear_and_erase_nested_boundaries() {
+    let md_all = MarkdownOptions::all();
+    // 高亮、上标、下标格式命令包裹、取消与清除格式。
+    let mut s = "H2O".to_owned();
+    let p = plan_format(&s, Selection { anchor: 1, head: 2 }, &Markdown::parse_with(&s, md_all), FormatCmd::Subscript);
+    s.replace_range(p.range, &p.replacement);
+    assert_eq!(s, "H~2~O");
+    let p = plan_format(&s, Selection::caret(2), &Markdown::parse_with(&s, md_all), FormatCmd::Subscript);
+    s.replace_range(p.range, &p.replacement);
+    assert_eq!(s, "H2O");
+
+    let mut hi = "重点".to_owned();
+    let p = plan_format(&hi, Selection::caret(0), &Markdown::parse_with(&hi, md_all), FormatCmd::Highlight);
+    hi.replace_range(p.range, &p.replacement);
+    assert_eq!(hi, "==重点==");
+    let p = plan_format(&hi, Selection::caret(2), &Markdown::parse_with(&hi, md_all), FormatCmd::ClearFormat);
+    hi.replace_range(p.range, &p.replacement);
+    assert_eq!(hi, "重点");
+
+    // 嵌套粗斜体末尾退格应删除内容末字素，不破坏内层定界符。
+    let mut bold_em = "***abc***".to_owned();
+    let p = plan_erase(&bold_em, Selection::caret(bold_em.len()), &Markdown::parse(&bold_em), false).unwrap();
+    bold_em.replace_range(p.range, &p.replacement);
+    assert_eq!(bold_em, "***ab***");
+}

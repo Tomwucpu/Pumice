@@ -50,7 +50,8 @@ impl TopBlockKind {
         match self {
             // GitHub 主题对六级标题统一使用 1rem 上下外边距。
             Heading(_) => (16., 16.),
-            ListItem { .. } => (0., 0.),
+            // 对齐 Typora `li p { margin: 0.5rem 0; }`：列表项间距 8px。
+            ListItem { .. } => (8., 8.),
             Code | CodeChunk | MathPlaceholder => (15., 15.),
             Rule => (16., 16.),
             Toc => (20., 20.),
@@ -297,13 +298,22 @@ impl BlockTree {
             }).cloned().collect();
             items.splice(start..=end, [group]);
         }
-        fn gaps(nodes: &mut [TopBlock]) {
+        fn gaps(nodes: &mut [TopBlock], parent_kind: Option<TopBlockKind>, parent_first_line: usize) {
             let mut previous = None;
             for n in nodes {
-                let (before, after) = n.kind.margins();
-                n.gap_before = previous.map_or(0., |p: f32| p.max(before));
+                let (before, after) = match (parent_kind, n.kind) {
+                    // 列表项内部的段落与嵌套列表遵循 Typora `li p { margin: 0.5rem 0 }` / `li>ul { margin: 0 }`。
+                    (Some(K::ListItem { .. }), K::Paragraph) => (8., 8.),
+                    (Some(K::ListItem { .. }), K::List { .. }) => (0., 0.),
+                    _ => n.kind.margins(),
+                };
+                n.gap_before = match (parent_kind, previous) {
+                    (Some(K::ListItem { .. }), None) if n.first_line > parent_first_line => 8.,
+                    (_, Some(p)) => f32::max(p, before),
+                    (_, None) => 0.,
+                };
                 previous = Some(after);
-                gaps(&mut n.children);
+                gaps(&mut n.children, Some(n.kind), n.first_line);
             }
         }
         // 压力样本可能把整份文档放在同一段内。每页最多放四个长行片段。
@@ -333,7 +343,7 @@ impl BlockTree {
             }
         }
         let mut items = pages;
-        gaps(&mut items);
+        gaps(&mut items, None, 0);
         for i in 1..items.len() {
             let (prev, cur) = items.split_at_mut(i);
             let p = &prev[i - 1];
@@ -341,11 +351,14 @@ impl BlockTree {
             // 文末一个换行是段内续行，无需段前距。
             if (n.kind == K::Empty && n.range.is_empty() && n.first_line == p.last_line + 1)
                 || p.last_line == n.first_line
-                || (matches!(n.kind, K::ListChunk { .. } | K::CodeChunk)
-                    && p.kind == n.kind
-                    && p.range.end == n.range.start)
+                || (n.kind == K::CodeChunk && p.kind == n.kind && p.range.end == n.range.start)
             {
                 n.gap_before = 0.;
+            } else if matches!(n.kind, K::ListChunk { .. })
+                && p.kind == n.kind
+                && p.range.end == n.range.start
+            {
+                n.gap_before = 8.;
             }
         }
         Self { items }
@@ -360,9 +373,21 @@ mod tests {
         let t = BlockTree::build(text, &Markdown::parse(text));
         assert_eq!(t.items.len(), 2);
         assert!(!t.items[0].children.is_empty());
+
+        let nested = "* a\n* b\n  * b1\n  * b2\n* c";
+        let t = BlockTree::build(nested, &Markdown::parse(nested));
+        let outer = &t.items[0].children;
+        assert_eq!(outer[0].gap_before, 0.);
+        assert_eq!(outer[1].gap_before, 8.);
+        assert_eq!(outer[1].children[0].gap_before, 8.);
+        assert_eq!(outer[1].children[0].children[0].gap_before, 0.);
+        assert_eq!(outer[1].children[0].children[1].gap_before, 8.);
+        assert_eq!(outer[2].gap_before, 8.);
+
         let text = "- abc\n".repeat(130);
         let t = BlockTree::build(&text, &Markdown::parse(&text));
         assert_eq!(t.items[1].children.len(), 64);
+        assert_eq!(t.items[1].gap_before, 8.);
         assert_eq!(t.item_for_offset(64 * 6), 1);
     }
 }

@@ -8,9 +8,9 @@ use std::{
 
 use gpui::{prelude::*, *};
 use pumice_core::{
-    BlockTree, CodeBlock, Continuation, Document, HighlightToken, Markdown, Selection,
-    Style as MarkdownStyle, TokenKind, continuation, dedent_line, highlight_block, indent_line,
-    indent_step, parse_prefix, prefix_boundary, renumber,
+    BlockTree, CodeBlock, Continuation, Document, HighlightToken, Markdown, MarkdownOptions,
+    Selection, Style as MarkdownStyle, TokenKind, continuation, dedent_line, highlight_block,
+    indent_line, indent_step, parse_prefix, prefix_boundary, renumber,
 };
 
 /// 同步解析与同步重排的上限：超过后交给后台解析，编辑路径不再做全文扫描。
@@ -299,7 +299,7 @@ impl Editor {
         self.hit.and_then(|index| self.hits.get(index).cloned())
     }
 
-    pub fn load(&mut self, text: &str, recovered: bool, caret: usize) {
+    pub fn load(&mut self, text: &str, recovered: bool, caret: usize, options: MarkdownOptions) {
         self.expanded_inline = None;
         self.text_drag = TextDrag::Idle;
         self.open_details.clear();
@@ -314,14 +314,14 @@ impl Editor {
         self.selection = Selection::caret(caret);
         self.generation += 1;
         if text.len() <= SYNC_PARSE_LIMIT {
-            self.parsed = Markdown::parse(text);
+            self.parsed = Markdown::parse_with(text, options);
             self.parsed_generation = self.generation;
         } else {
             // 大文档先解析首屏分片：前缀对齐的解析结果让视口附近立刻有格式，
             // 分片之外仍是纯文本，全文解析由后台任务补齐。
             let cut = prefix_boundary(text, SYNC_PARSE_LIMIT);
             if cut > 0 {
-                self.parsed = Markdown::parse(&text[..cut]);
+                self.parsed = Markdown::parse_with(&text[..cut], options);
                 self.parsed_generation = self.generation;
             } else {
                 self.parsed = Markdown::default();
@@ -465,17 +465,18 @@ impl Workspace {
                         this.editor.doc.snapshot(),
                         this.editor.doc.revision(),
                         this.editor.generation,
+                        this.markdown_options(),
                     )
                 })
                 .ok();
-            let Some((snapshot, revision, generation)) = snapshot else {
+            let Some((snapshot, revision, generation, options)) = snapshot else {
                 return;
             };
             let parsed = cx
                 .background_executor()
                 .spawn(async move {
                     let text = snapshot.to_string();
-                    let markdown = Markdown::parse(&text);
+                    let markdown = Markdown::parse_with(&text, options);
                     let outline = markdown
                         .headings
                         .iter()
@@ -516,15 +517,51 @@ impl Workspace {
         }));
     }
 
+    /// 切换 Markdown 偏好开关后立即清理缓存并重解析当前文档，无需重启。
+    pub(crate) fn apply_markdown_settings(&mut self, cx: &mut Context<Self>) {
+        self.editor.clear_shape_cache();
+        let options = self.markdown_options();
+        let len = self.editor.doc.len();
+        if len <= SYNC_PARSE_LIMIT {
+            let text = self.editor.doc.snapshot().to_string();
+            let markdown = Markdown::parse_with(&text, options);
+            self.editor.outline = markdown
+                .headings
+                .iter()
+                .map(|heading| outline::Entry {
+                    level: heading.level,
+                    title: heading.title.clone(),
+                    start: heading.range.start,
+                })
+                .collect();
+            self.editor.words = count_words(&text, markdown.front_matter.as_ref());
+            let top = self.editor.top_offset();
+            let mut scroll = self.editor.list.logical_scroll_top();
+            self.editor.block_tree = BlockTree::build(&text, &markdown);
+            self.editor.reset_items();
+            scroll.item_ix = self.editor.item_at(top);
+            self.editor.list.scroll_to(scroll);
+            self.editor.parsed = markdown;
+            self.editor.parsed_revision = self.editor.doc.revision();
+            self.editor.parsed_generation = self.editor.generation;
+            self.outline_state.sync(&self.editor.outline);
+        } else {
+            self.editor.parsed_revision = u64::MAX;
+            self.schedule_parse(cx);
+        }
+        cx.notify();
+    }
+
     /// 编辑后的同步解析：小文档整篇、大文档只解析光标所在的块。
     fn sync_parse_after_edit(&mut self) {
         if self.editor.parsed_generation != self.editor.generation {
             return;
         }
+        let options = self.markdown_options();
         let len = self.editor.doc.len();
         if len <= SYNC_PARSE_LIMIT {
             let text = self.editor.doc.snapshot().to_string();
-            let markdown = Markdown::parse(&text);
+            let markdown = Markdown::parse_with(&text, options);
             self.editor.outline = markdown
                 .headings
                 .iter()
@@ -559,7 +596,7 @@ impl Workspace {
         let slice = self.editor.doc.slice(start..end);
         self.editor
             .parsed
-            .merge_block(&slice, start..end, first_line);
+            .merge_block_with(&slice, start..end, first_line, options);
     }
 
     /// 块间距/字号变化导致光标行整体位移时，反向调整滚动位置。
@@ -795,11 +832,12 @@ impl Workspace {
         self.clear_composition(cx);
         let nl = self.newline();
         // 异步解析尚未完成时也以当前文档判断，避免重复插入。
+        let options = self.markdown_options();
         let parsed;
         let syntax = if let Some(syntax) = self.editor.analysis() {
             syntax
         } else {
-            parsed = Markdown::parse(&self.editor.doc.snapshot().to_string());
+            parsed = Markdown::parse_with(&self.editor.doc.snapshot().to_string(), options);
             &parsed
         };
         if syntax.front_matter.is_some() {
@@ -1855,7 +1893,7 @@ impl Workspace {
             self.editor.rows = Rows::new(&self.editor.doc);
             if self.editor.doc.len() <= 64 * 1024 {
                 let text = self.editor.doc.snapshot().to_string();
-                self.editor.parsed = Markdown::parse(&text);
+                self.editor.parsed = Markdown::parse_with(&text, self.markdown_options());
                 self.editor.parsed_revision = self.editor.doc.revision();
                 self.editor.parsed_generation = self.editor.generation;
             }
@@ -2407,21 +2445,22 @@ impl Workspace {
         }
 
         // 混合模式揭示规则：
-        // 1. 非空选区（拖选、Shift 选区、全选）强制不展开任何标记，保证选区期间排版零跳动；
-        // 2. 单光标仅展开所在行内元素及其祖先定界符（`**`、`*`、`` ` ``、`[](url)` 等），
-        //    当前 ATX 标题展开前缀，其余块级标记（`>`、`-`、`1.`、`---`、块级图片）保持隐藏；
+        // 1. 光标停留在行内元素内部或末尾（`offset == span.end`）时展开其及祖先定界符；
+        // 2. 非空选区按「聚焦头和尾（anchor 与 head）」并集展开对应行内元素，
+        //    在展开内容中选区不会关闭；其余块级标记与块级图片保持隐藏；
         // 3. 输入法组合期间固定用组合起点计算，避免组合期间整行跳动。
         let selection_range = selection.range();
         let reveal_head = match self.editor.composition.as_ref() {
             Some(ime) => ime.original.start,
             None => selection.head,
         };
-        let revealed: Vec<Range<usize>> = if selection_range.is_empty() {
+        let mut revealed: Vec<Range<usize>> = if self.editor.composition.is_some() {
             syntax_live.map_or_else(Vec::new, |syntax| syntax.inline_owners_at(reveal_head))
         } else {
-            Vec::new()
+            syntax_live.map_or_else(Vec::new, |syntax| {
+                syntax.inline_revealed_at(selection.anchor, selection.head)
+            })
         };
-        let mut revealed = revealed;
         // 仅揭示当前标题的开头，行内标记仍按光标位置独立处理。
         let editor_focused = self.editor.focus.is_focused(window);
         if editor_focused
@@ -2432,9 +2471,10 @@ impl Workspace {
         {
             revealed.push(prefix);
         }
-        if selection.range().is_empty()
-            && let Some(owner) = &self.editor.expanded_inline
-            && (selection.head == owner.end || selection.head == owner.start)
+        if let Some(owner) = &self.editor.expanded_inline
+            && ((owner.start..=owner.end).contains(&selection.head)
+                || (owner.start..=owner.end).contains(&selection.anchor))
+            && !revealed.contains(owner)
         {
             revealed.push(owner.clone());
         }
@@ -2530,7 +2570,7 @@ impl Workspace {
         } else {
             0.
         };
-        let indent = px(item_depth as f32 * 24. + if checkbox { 25. } else { 0. } + slot)
+        let indent = px(item_depth as f32 * layout::LIST_INDENT)
             .min((width - px(80.)).max(px(0.)));
         // 源码模式把行号槽放在正文左侧，与代码块行号槽同一套度量。
         let gutter_w = if mode.is_source() {
@@ -2608,7 +2648,7 @@ impl Workspace {
         } else {
             Vec::new()
         };
-        let projection = Projection::new(
+        let mut projection = Projection::new(
             &raw,
             start,
             syntax,
@@ -2626,15 +2666,24 @@ impl Workspace {
         // 行排版缓存：纯滚动时 revision、选区、宽度都没变，直接复用上一帧的
         // shaping 结果，避免每帧重复排版（shaping 是行渲染里最贵的一步）。
         let width = if segmented {
-            let natural = window
-                .text_system()
-                .shape_line(
-                    projection.display.clone(),
-                    projection.font_size,
-                    &projection.runs,
-                    None,
-                )
-                .width;
+            let natural = if projection.has_scaled_runs() {
+                shape_rich_row(&projection, px(100_000.), window)
+                    .iter()
+                    .flat_map(|sub| sub.chunks.iter())
+                    .map(|c| c.x_end)
+                    .max()
+                    .unwrap_or(px(0.))
+            } else {
+                window
+                    .text_system()
+                    .shape_line(
+                        projection.display.clone(),
+                        projection.font_size,
+                        &projection.runs,
+                        None,
+                    )
+                    .width
+            };
             text_width = text_width.min(natural.ceil().max(px(1.)));
             text_width + indent + gutter_w
         } else {
@@ -2661,20 +2710,31 @@ impl Workspace {
             .filter(|entry| !shape_key.composing && entry.key == shape_key
                 && entry.projection.display == projection.display)
             .cloned();
-        let (lines, projection) = match cached {
-            Some(entry) => (entry.lines.clone(), entry.projection.clone()),
+        let (layout, mut projection, bg_spans) = match cached {
+            Some(entry) => (
+                entry.layout.clone(),
+                entry.projection.clone(),
+                entry.bg_spans.clone(),
+            ),
             None => {
-                let lines = window
-                    .text_system()
-                    .shape_text(
-                        projection.display.clone(),
-                        projection.font_size,
-                        &projection.runs,
-                        Some(text_width),
-                        None,
-                    )
-                    .map(|lines| lines.into_iter().collect::<Vec<_>>())
-                    .unwrap_or_default();
+                // 把高亮/自定义背景/查找命中的底色抽到底层画布，确保选区叠在上面始终可见。
+                let bg_spans = extract_bg_spans(&mut projection);
+                let layout = if projection.has_scaled_runs() {
+                    RowLayout::Rich(shape_rich_row(&projection, text_width, window))
+                } else {
+                    let lines = window
+                        .text_system()
+                        .shape_text(
+                            projection.display.clone(),
+                            projection.font_size,
+                            &projection.runs,
+                            Some(text_width),
+                            None,
+                        )
+                        .map(|lines| lines.into_iter().collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    RowLayout::Wrapped(lines)
+                };
                 if self.editor.shapes.borrow().len() > 1024 {
                     self.editor.shapes.borrow_mut().clear();
                 }
@@ -2682,31 +2742,58 @@ impl Workspace {
                     start,
                     Rc::new(ShapeEntry {
                         key: shape_key,
-                        lines: lines.clone(),
+                        layout: layout.clone(),
                         projection: projection.clone(),
+                        bg_spans: bg_spans.clone(),
                     }),
                 );
-                (lines, projection)
+                (layout, projection, bg_spans)
             }
         };
-        let mut projection = projection;
         // 块级图片独占一行时，隐藏语法后行内无文本，不保留 27.2px 空行高度。
         let block_picture_line =
             syntax_live.is_some_and(|syntax| syntax.is_block_picture_line(line_start, line_end));
         let block_picture_line = block_picture_line && picture_edit.is_none();
         let height = if block_picture_line {
             px(0.)
-        } else if lines.is_empty() {
-            projection.line_height
         } else {
-            lines.iter().fold(px(0.), |sum, line| {
-                sum + line.size(projection.line_height).height
-            })
+            layout.height(projection.line_height)
         };
         let line_height = projection.line_height;
         let font_size = projection.font_size;
-        let text = StyledText::new(projection.display.clone())
-            .with_runs(std::mem::take(&mut projection.runs));
+        let rich_sublines = match &layout {
+            RowLayout::Rich(sublines) => Some(sublines.clone()),
+            RowLayout::Wrapped(_) => None,
+        };
+        let runs_for_text = if rich_sublines.is_some() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut projection.runs)
+        };
+        let text_el = if let Some(sublines) = rich_sublines {
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, cx| {
+                    for (sub_ix, sub) in sublines.iter().enumerate() {
+                        let sub_y = bounds.top() + line_height * sub_ix as f32;
+                        for chunk in &sub.chunks {
+                            _ = chunk.shaped.paint(
+                                point(bounds.left() + chunk.x_start, sub_y + chunk.y_offset),
+                                line_height,
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                },
+            )
+            .size_full()
+            .into_any_element()
+        } else {
+            StyledText::new(projection.display.clone())
+                .with_runs(runs_for_text)
+                .into_any_element()
+        };
         let layouts = self.editor.layouts.clone();
         let focus = self.editor.focus.clone();
         let first_of_code = code_info.as_ref().is_some_and(|item| item.first_of_code);
@@ -2720,10 +2807,11 @@ impl Workspace {
         let bg_canvas = canvas(
             move |bounds, _, _| Geometry {
                 bounds,
-                lines,
+                layout,
                 projection,
                 line_height,
                 selection: theme.sel,
+                bg_spans,
             },
             move |bounds, geometry, window, _| {
                 // 源码模式的当前行淡底：先于文字绘制，避免盖住选区与光标。
@@ -2738,6 +2826,7 @@ impl Workspace {
                     ));
                 }
                 geometry.paint_code_pills(&theme, window);
+                geometry.paint_bg_spans(window);
                 if focus.is_focused(window) {
                     geometry.paint_selection(selection, window);
                 }
@@ -2814,7 +2903,7 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .justify_end()
-                .pr(px(if ordered { 4. } else { 7. }))
+                .pr(px(if ordered { 7. } else { 10. }))
                 .text_size(font_size)
                 .text_color(theme.text_2)
                 .child(label)
@@ -2827,7 +2916,7 @@ impl Workspace {
             .text_size(font_size)
             .line_height(line_height)
             .child(bg_canvas)
-            .child(text)
+            .child(text_el)
             .when_some(bullet, |el, bullet| el.child(bullet))
             .child(caret_canvas);
         let stack = if let Some(info) = code_info {
@@ -3236,6 +3325,19 @@ fn is_hidden_fence_line(doc: &Document, block: &CodeBlock, line: usize) -> bool 
     block.close_line.is_some() && line == open
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RunScale {
+    scale: f32,
+    y_shift: f32,
+}
+
+impl RunScale {
+    const NORMAL: Self = Self {
+        scale: 1.0,
+        y_shift: 0.0,
+    };
+}
+
 #[derive(Clone)]
 pub(crate) struct Projection {
     source_start: usize,
@@ -3245,6 +3347,7 @@ pub(crate) struct Projection {
     key_spans: Vec<Range<usize>>,
     pub(crate) display: SharedString,
     pub(crate) runs: Vec<TextRun>,
+    run_scales: Vec<RunScale>,
     font_size: Pixels,
     line_height: Pixels,
 }
@@ -3364,6 +3467,7 @@ impl Projection {
             key_spans: Vec::new(),
             display: "".into(),
             runs: Vec::new(),
+            run_scales: Vec::new(),
             font_size: px(metrics::BODY_SIZE),
             line_height: px(metrics::BODY_LINE),
         };
@@ -3439,6 +3543,9 @@ impl Projection {
                 }
             }
             let mut inline_code_source: Option<Range<usize>> = None;
+            let mut explicit_color = false;
+            let mut explicit_bg = false;
+            let mut run_scale = RunScale::NORMAL;
             for style in styles
                 .iter()
                 .filter(|style| style.range.contains(&range.start))
@@ -3451,9 +3558,21 @@ impl Projection {
                             wavy: false,
                         })
                     }
-                    MarkdownStyle::HtmlTextColor(color) => run.color = rgb(color).into(),
-                    MarkdownStyle::HtmlBackground(color) => run.background_color = Some(rgb(color).into()),
-                    MarkdownStyle::Keyboard => run.font.family = theme.mono().into(),
+                    MarkdownStyle::HtmlTextColor(color) => {
+                        explicit_color = true;
+                        run.color = rgb(color).into();
+                    }
+                    MarkdownStyle::HtmlBackground(color) => {
+                        explicit_bg = true;
+                        run.background_color = Some(rgb(color).into());
+                    }
+                    MarkdownStyle::Keyboard => {
+                        run.font.family = theme.mono().into();
+                        if !source {
+                            run.color = theme.kbd_fg.into();
+                            run_scale.scale = metrics::KBD_SCALE;
+                        }
+                    }
                     MarkdownStyle::Math => {
                         run.font.family = theme.mono().into();
                         run.background_color = Some(theme.inline_code_bg.into());
@@ -3468,6 +3587,9 @@ impl Projection {
                             run.background_color = Some(theme.inline_code_bg.into());
                         } else if !in_code {
                             inline_code_source = Some(style.range.clone());
+                            if header.is_none() {
+                                run_scale.scale = metrics::INLINE_CODE_SCALE;
+                            }
                         }
                     }
                     MarkdownStyle::Link => {
@@ -3484,7 +3606,7 @@ impl Projection {
                         }
                     }
                     MarkdownStyle::Strike => {
-                        run.color = theme.text_3.into();
+                        // 对齐 Typora：删除线仅绘制横线，保留正文原本前景色。
                         run.strikethrough = Some(StrikethroughStyle {
                             color: None,
                             thickness: px(1.),
@@ -3501,17 +3623,33 @@ impl Projection {
                         run.color = theme.metadata_text.into();
                     }
                     MarkdownStyle::Highlight => {
-                        // 记号笔底色：走 run 背景而不是画布，选区叠在上面仍然可见。
-                        run.background_color = Some(theme.mark_bg.into());
+                        if !explicit_bg {
+                            run.background_color = Some(theme.mark_bg.into());
+                        }
+                        if !explicit_color && !task_done_content {
+                            run.color = theme.mark_fg.into();
+                        }
                     }
                     MarkdownStyle::Footnote => {
                         if !source && !task_done_content {
                             run.color = theme.accent.into();
                         }
                     }
-                    MarkdownStyle::Superscript | MarkdownStyle::Subscript => {
-                        // GPUI 的 TextRun 不支持基线偏移，用次级文字色区分上下标。
-                        run.color = theme.text_2.into();
+                    MarkdownStyle::Superscript => {
+                        if !source && !in_code {
+                            run_scale = RunScale {
+                                scale: metrics::SUP_SUB_SCALE,
+                                y_shift: -0.35,
+                            };
+                        }
+                    }
+                    MarkdownStyle::Subscript => {
+                        if !source && !in_code {
+                            run_scale = RunScale {
+                                scale: metrics::SUP_SUB_SCALE,
+                                y_shift: 0.22,
+                            };
+                        }
                     }
                     MarkdownStyle::Quote | MarkdownStyle::Rule | MarkdownStyle::Task(_) => {}
                     MarkdownStyle::Heading(_) => {}
@@ -3527,15 +3665,24 @@ impl Projection {
                         .any(|m| !m.block && m.token.contains(&range.start)))
             {
                 run.strikethrough = None;
-                // 编辑态显示 `](url)` 时只弱化 URL，链接文字仍是蓝字。
+                // 编辑态显示 `](url)` 时只弱化 URL，链接文字仍是蓝字；斜体定界符保持正体。
                 run.color = theme.text_3.into();
+                run.font.style = FontStyle::Normal;
                 run.underline = None;
+                run.background_color = None;
+                run_scale = RunScale::NORMAL;
+            }
+            if let Some(underline) = &mut run.underline
+                && underline.color.is_none()
+            {
+                underline.color = Some(run.color);
             }
             // 源码模式的分层着色：定界符、围栏与链接 URL 都是标记，统一弱化到次级文字色，
             // 这样「语法」与「内容」在纯文本视图里一眼可分。
             if source && (fence_line || marks.iter().any(|mark| mark.token.contains(&range.start)))
             {
                 run.color = theme.text_3.into();
+                run.font.style = FontStyle::Normal;
                 run.underline = None;
                 run.strikethrough = None;
             }
@@ -3623,9 +3770,14 @@ impl Projection {
             result.ranges.push((range, d_start..d_end));
             display.push_str(display_text);
             result.runs.push(run);
+            result.run_scales.push(run_scale);
         }
         result.display = display.into();
         result
+    }
+
+    fn has_scaled_runs(&self) -> bool {
+        self.run_scales.iter().any(|s| *s != RunScale::NORMAL)
     }
 
     /// 为表格单元格应用基础前景色、表头字重、行内代码底色以及文档选区高亮。
@@ -3789,11 +3941,237 @@ struct ShapeKey {
     dark: bool,
 }
 
+#[derive(Clone)]
+struct RichChunk {
+    display_range: Range<usize>,
+    x_start: Pixels,
+    x_end: Pixels,
+    y_offset: Pixels,
+    shaped: ShapedLine,
+}
+
+#[derive(Clone)]
+struct RichSubline {
+    display_range: Range<usize>,
+    chunks: Vec<RichChunk>,
+}
+
+#[derive(Clone)]
+enum RowLayout {
+    Wrapped(Vec<WrappedLine>),
+    Rich(Vec<RichSubline>),
+}
+
+impl RowLayout {
+    fn height(&self, line_height: Pixels) -> Pixels {
+        match self {
+            Self::Wrapped(lines) => {
+                if lines.is_empty() {
+                    line_height
+                } else {
+                    lines
+                        .iter()
+                        .fold(px(0.), |sum, line| sum + line.size(line_height).height)
+                }
+            }
+            Self::Rich(sublines) => line_height * sublines.len().max(1) as f32,
+        }
+    }
+}
+
+fn extract_bg_spans(projection: &mut Projection) -> Vec<(Range<usize>, Hsla)> {
+    let mut bg_spans = Vec::new();
+    let mut d_pos = 0;
+    for run in &mut projection.runs {
+        let d_end = d_pos + run.len;
+        if let Some(bg) = run.background_color.take()
+            && !projection
+                .code_spans
+                .iter()
+                .any(|c| c.start <= d_pos && d_end <= c.end)
+            && !projection
+                .key_spans
+                .iter()
+                .any(|k| k.start <= d_pos && d_end <= k.end)
+        {
+            bg_spans.push((d_pos..d_end, bg));
+        }
+        d_pos = d_end;
+    }
+    bg_spans
+}
+
+fn slice_runs(run_offsets: &[(Range<usize>, &TextRun)], from: usize, to: usize) -> Vec<TextRun> {
+    let mut out = Vec::new();
+    for (range, run) in run_offsets {
+        if range.end <= from || range.start >= to {
+            continue;
+        }
+        let s = range.start.max(from);
+        let e = range.end.min(to);
+        if s < e {
+            let mut sub = (*run).clone();
+            sub.len = e - s;
+            out.push(sub);
+        }
+    }
+    out
+}
+
+fn shape_rich_row(projection: &Projection, text_width: Pixels, window: &Window) -> Vec<RichSubline> {
+    let display = projection.display.as_ref();
+    if display.is_empty() {
+        return Vec::new();
+    }
+    let mut run_offsets = Vec::with_capacity(projection.runs.len());
+    let mut pos = 0;
+    for run in &projection.runs {
+        let end = pos + run.len;
+        if run.len > 0 {
+            run_offsets.push((pos..end, run));
+        }
+        pos = end;
+    }
+    let ref_font = projection
+        .runs
+        .first()
+        .map(|r| r.font.clone())
+        .unwrap_or_else(|| font(crate::theme::UI_FONT));
+    let ref_run = [TextRun {
+        len: 2,
+        font: ref_font,
+        color: black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }];
+    let ref_line = window
+        .text_system()
+        .shape_line("Ag".into(), projection.font_size, &ref_run, None);
+    let norm_baseline = (projection.line_height - ref_line.ascent - ref_line.descent) / 2. + ref_line.ascent;
+
+    // 合并具有相同缩放与垂直偏移的相邻 run，以减少整形调用与切分边界。
+    let mut groups: Vec<(Range<usize>, RunScale)> = Vec::new();
+    let mut g_pos = 0;
+    for (run, &scale) in projection.runs.iter().zip(&projection.run_scales) {
+        let g_end = g_pos + run.len;
+        if run.len > 0 {
+            if let Some(last) = groups.last_mut()
+                && last.1 == scale
+                && last.0.end == g_pos
+            {
+                last.0.end = g_end;
+            } else {
+                groups.push((g_pos..g_end, scale));
+            }
+        }
+        g_pos = g_end;
+    }
+
+    let mut sublines = Vec::new();
+    let mut cur_chunks: Vec<RichChunk> = Vec::new();
+    let mut cur_x = px(0.);
+
+    let flush_subline = |sublines: &mut Vec<RichSubline>, chunks: &mut Vec<RichChunk>| {
+        if let (Some(first), Some(last)) = (chunks.first(), chunks.last()) {
+            let range = first.display_range.start..last.display_range.end;
+            sublines.push(RichSubline {
+                display_range: range,
+                chunks: std::mem::take(chunks),
+            });
+        }
+    };
+
+    for (group_range, rs) in groups {
+        let chunk_font_size = projection.font_size * rs.scale;
+        let mut rem_start = group_range.start;
+        let group_end = group_range.end;
+        while rem_start < group_end {
+            let rem_runs = slice_runs(&run_offsets, rem_start, group_end);
+            let slice = &display[rem_start..group_end];
+            let shaped = window.text_system().shape_line(
+                SharedString::from(slice.to_owned()),
+                chunk_font_size,
+                &rem_runs,
+                None,
+            );
+            let chunk_baseline =
+                (projection.line_height - shaped.ascent - shaped.descent) / 2. + shaped.ascent;
+            let y_offset = norm_baseline - chunk_baseline + projection.font_size * rs.y_shift;
+            if cur_x + shaped.width <= text_width {
+                let x_end = cur_x + shaped.width;
+                cur_chunks.push(RichChunk {
+                    display_range: rem_start..group_end,
+                    x_start: cur_x,
+                    x_end,
+                    y_offset,
+                    shaped,
+                });
+                cur_x = x_end;
+                break;
+            }
+            let avail = (text_width - cur_x).max(px(0.));
+            let mut best_fit = 0;
+            let mut word_fit = 0;
+            let mut prev_space = false;
+            for (idx, ch) in slice.char_indices() {
+                let next_idx = idx + ch.len_utf8();
+                if shaped.x_for_index(next_idx) > avail {
+                    break;
+                }
+                best_fit = next_idx;
+                if ch.is_whitespace() {
+                    word_fit = next_idx;
+                    prev_space = true;
+                } else if prev_space {
+                    word_fit = idx;
+                    prev_space = false;
+                }
+            }
+            let mut split = if word_fit > 0 { word_fit } else { best_fit };
+            if split == 0 && !cur_chunks.is_empty() {
+                flush_subline(&mut sublines, &mut cur_chunks);
+                cur_x = px(0.);
+                continue;
+            }
+            if split == 0 {
+                split = slice.chars().next().map_or(0, char::len_utf8);
+            }
+            let piece_end = rem_start + split;
+            let piece_runs = slice_runs(&run_offsets, rem_start, piece_end);
+            let piece_shaped = window.text_system().shape_line(
+                SharedString::from(display[rem_start..piece_end].to_owned()),
+                chunk_font_size,
+                &piece_runs,
+                None,
+            );
+            let piece_baseline = (projection.line_height - piece_shaped.ascent - piece_shaped.descent)
+                / 2.
+                + piece_shaped.ascent;
+            let piece_y = norm_baseline - piece_baseline + projection.font_size * rs.y_shift;
+            let x_end = cur_x + piece_shaped.width;
+            cur_chunks.push(RichChunk {
+                display_range: rem_start..piece_end,
+                x_start: cur_x,
+                x_end,
+                y_offset: piece_y,
+                shaped: piece_shaped,
+            });
+            flush_subline(&mut sublines, &mut cur_chunks);
+            cur_x = px(0.);
+            rem_start = piece_end;
+        }
+    }
+    flush_subline(&mut sublines, &mut cur_chunks);
+    sublines
+}
+
 /// 单行的 shaping 结果与投影，按行缓存。
 struct ShapeEntry {
     key: ShapeKey,
-    lines: Vec<WrappedLine>,
+    layout: RowLayout,
     projection: Projection,
+    bg_spans: Vec<(Range<usize>, Hsla)>,
 }
 
 /// 整块代码高亮缓存条目。
@@ -3804,117 +4182,189 @@ struct CachedHighlight {
 
 struct Geometry {
     bounds: Bounds<Pixels>,
-    /// 一个源文本行折行后的全部排版行。
-    lines: Vec<WrappedLine>,
+    layout: RowLayout,
     projection: Projection,
     line_height: Pixels,
     selection: Rgba,
+    bg_spans: Vec<(Range<usize>, Hsla)>,
 }
 
 impl Geometry {
+    fn rich_x_in_subline(sub: &RichSubline, display_pos: usize) -> Pixels {
+        for chunk in &sub.chunks {
+            if display_pos <= chunk.display_range.start {
+                return chunk.x_start;
+            }
+            if display_pos <= chunk.display_range.end {
+                let local = display_pos - chunk.display_range.start;
+                return chunk.x_start + chunk.shaped.x_for_index(local);
+            }
+        }
+        sub.chunks.last().map_or(px(0.), |c| c.x_end)
+    }
+
+    fn for_each_display_span(&self, span: &Range<usize>, mut f: impl FnMut(Bounds<Pixels>)) {
+        match &self.layout {
+            RowLayout::Wrapped(lines) => {
+                if lines.is_empty() {
+                    return;
+                }
+                let mut line_display_start = 0;
+                let mut y = self.bounds.top();
+                for line in lines {
+                    let unwrapped = &line.unwrapped_layout;
+                    let line_len = line.len();
+                    let line_display_end = line_display_start + line_len;
+                    let wraps = line.wrap_boundaries();
+                    let subline_count = wraps.len() + 1;
+
+                    if span.end > line_display_start && span.start < line_display_end {
+                        let local_start = span.start.saturating_sub(line_display_start);
+                        let local_end = (span.end - line_display_start).min(line_len);
+                        for sub_ix in 0..subline_count {
+                            let (sub_start_ix, sub_start_x) = if sub_ix == 0 {
+                                (0, px(0.))
+                            } else {
+                                let b = wraps[sub_ix - 1];
+                                let g = &unwrapped.runs[b.run_ix].glyphs[b.glyph_ix];
+                                (g.index, g.position.x)
+                            };
+                            let (sub_end_ix, sub_end_x) = if sub_ix < wraps.len() {
+                                let b = wraps[sub_ix];
+                                let g = &unwrapped.runs[b.run_ix].glyphs[b.glyph_ix];
+                                (g.index, g.position.x)
+                            } else {
+                                (unwrapped.len, unwrapped.width)
+                            };
+                            let seg_start = local_start.max(sub_start_ix);
+                            let seg_end = local_end.min(sub_end_ix);
+                            if seg_start >= seg_end {
+                                continue;
+                            }
+                            let sub_y = y + self.line_height * sub_ix as f32;
+                            let x0 = self.bounds.left()
+                                + (unwrapped.x_for_index(seg_start) - sub_start_x);
+                            let x1 = self.bounds.left()
+                                + if seg_end == sub_end_ix {
+                                    sub_end_x - sub_start_x
+                                } else {
+                                    unwrapped.x_for_index(seg_end) - sub_start_x
+                                };
+                            f(Bounds::new(
+                                point(x0, sub_y),
+                                size((x1 - x0).max(px(0.)), self.line_height),
+                            ));
+                        }
+                    }
+
+                    y += line.size(self.line_height).height;
+                    line_display_start = line_display_end;
+                }
+            }
+            RowLayout::Rich(sublines) => {
+                for (sub_ix, sub) in sublines.iter().enumerate() {
+                    if span.end <= sub.display_range.start || span.start >= sub.display_range.end {
+                        continue;
+                    }
+                    let seg_start = span.start.max(sub.display_range.start);
+                    let seg_end = span.end.min(sub.display_range.end);
+                    if seg_start >= seg_end {
+                        continue;
+                    }
+                    let sub_y = self.bounds.top() + self.line_height * sub_ix as f32;
+                    let x0 = self.bounds.left() + Self::rich_x_in_subline(sub, seg_start);
+                    let x1 = self.bounds.left() + Self::rich_x_in_subline(sub, seg_end);
+                    f(Bounds::new(
+                        point(x0, sub_y),
+                        size((x1 - x0).max(px(0.)), self.line_height),
+                    ));
+                }
+            }
+        }
+    }
+
     fn paint_code_pills(&self, theme: &Theme, window: &mut Window) {
-        if (self.projection.code_spans.is_empty() && self.projection.key_spans.is_empty())
-            || self.lines.is_empty()
-        {
+        if self.projection.code_spans.is_empty() && self.projection.key_spans.is_empty() {
             return;
         }
         let v_pad = (self.line_height * 0.12).clamp(px(2.5), px(4.));
         let h_pad = px(metrics::INLINE_CODE_PAD_X);
-        let radius = Corners::all(px(5.));
-        let mut line_display_start = 0;
-        let mut y = self.bounds.top();
+        let radius = Corners::all(px(3.));
 
-        for line in &self.lines {
-            let unwrapped = &line.unwrapped_layout;
-            let line_len = line.len();
-            let line_display_end = line_display_start + line_len;
-            let wraps = line.wrap_boundaries();
-            let subline_count = wraps.len() + 1;
+        for span in &self.projection.code_spans {
+            self.for_each_display_span(span, |rect| {
+                let pill = Bounds::new(
+                    point(rect.left() - h_pad, rect.top() + v_pad),
+                    size(
+                        (rect.size.width + h_pad * 2.).max(px(6.)),
+                        (self.line_height - v_pad * 2.).max(px(4.)),
+                    ),
+                );
+                window.paint_quad(quad(
+                    pill,
+                    radius,
+                    theme.inline_code_bg,
+                    Edges::all(px(1.)),
+                    fade(theme.inline_code_border, 0.5),
+                    BorderStyle::default(),
+                ));
+            });
+        }
+        for span in &self.projection.key_spans {
+            self.for_each_display_span(span, |rect| {
+                let kbd_pad_x = px(4.5);
+                let kbd_v_pad = (self.line_height * 0.14).clamp(px(3.), px(4.5));
+                let pill = Bounds::new(
+                    point(rect.left() - kbd_pad_x, rect.top() + kbd_v_pad),
+                    size(
+                        (rect.size.width + kbd_pad_x * 2.).max(px(8.)),
+                        (self.line_height - kbd_v_pad * 2.).max(px(4.)),
+                    ),
+                );
+                window.paint_quad(quad(
+                    pill,
+                    radius,
+                    theme.kbd_bg,
+                    Edges {
+                        bottom: px(2.5),
+                        ..Edges::all(px(1.))
+                    },
+                    theme.kbd_border,
+                    BorderStyle::default(),
+                ));
+            });
+        }
+    }
 
-            for sub_ix in 0..subline_count {
-                let (sub_start_ix, sub_start_x) = if sub_ix == 0 {
-                    (0, px(0.))
-                } else {
-                    let b = wraps[sub_ix - 1];
-                    let g = &unwrapped.runs[b.run_ix].glyphs[b.glyph_ix];
-                    (g.index, g.position.x)
-                };
-                let (sub_end_ix, sub_end_x) = if sub_ix < wraps.len() {
-                    let b = wraps[sub_ix];
-                    let g = &unwrapped.runs[b.run_ix].glyphs[b.glyph_ix];
-                    (g.index, g.position.x)
-                } else {
-                    (unwrapped.len, unwrapped.width)
-                };
-                let sub_y = y + self.line_height * sub_ix as f32;
-
-                for (span, keycap) in self
-                    .projection
-                    .code_spans
-                    .iter()
-                    .map(|s| (s, false))
-                    .chain(self.projection.key_spans.iter().map(|s| (s, true)))
-                {
-                    if span.end <= line_display_start || span.start >= line_display_end {
-                        continue;
-                    }
-                    let local_start = span.start.saturating_sub(line_display_start);
-                    let local_end = (span.end - line_display_start).min(line_len);
-                    let seg_start = local_start.max(sub_start_ix);
-                    let seg_end = local_end.min(sub_end_ix);
-                    if seg_start >= seg_end {
-                        continue;
-                    }
-                    let x0 = self.bounds.left() + (unwrapped.x_for_index(seg_start) - sub_start_x);
-                    let x1 = self.bounds.left()
-                        + if seg_end == sub_end_ix {
-                            sub_end_x - sub_start_x
-                        } else {
-                            unwrapped.x_for_index(seg_end) - sub_start_x
-                        };
-                    let pill = Bounds::new(
-                        point(x0 - h_pad, sub_y + v_pad),
-                        size(
-                            (x1 - x0 + h_pad * 2.).max(px(6.)),
-                            (self.line_height - v_pad * 2.).max(px(4.)),
-                        ),
-                    );
-                    window.paint_quad(quad(
-                        pill,
-                        radius,
-                        theme.inline_code_bg,
-                        if keycap {
-                            Edges {
-                                bottom: px(3.),
-                                ..Edges::all(px(1.))
-                            }
-                        } else {
-                            Edges::all(px(1.))
-                        },
-                        // 边框降到 50% 透明度：Typora 的行内代码是浅灰底无边框，
-                        // 保留一点描边只是为了让深色主题下边界可辨。
-                        fade(theme.inline_code_border, 0.5),
-                        BorderStyle::default(),
-                    ));
-                }
-            }
-
-            y += line.size(self.line_height).height;
-            line_display_start = line_display_end;
+    fn paint_bg_spans(&self, window: &mut Window) {
+        if self.bg_spans.is_empty() {
+            return;
+        }
+        let v_pad = (self.line_height * 0.1).clamp(px(2.), px(3.));
+        for (span, color) in &self.bg_spans {
+            self.for_each_display_span(span, |rect| {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(rect.left(), rect.top() + v_pad),
+                        size(rect.size.width.max(px(1.)), (self.line_height - v_pad * 2.).max(px(4.))),
+                    ),
+                    *color,
+                ));
+            });
         }
     }
 
     /// 定位显示偏移所在的折行：行下标、行内偏移与该行顶端的绝对 y。
-    fn line_at(&self, display: usize) -> Option<(usize, usize, Pixels)> {
+    fn wrapped_line_at(lines: &[WrappedLine], bounds_top: Pixels, line_height: Pixels, display: usize) -> Option<(usize, usize, Pixels)> {
         let mut start = 0;
-        let mut y = self.bounds.top();
-        let last = self.lines.len().checked_sub(1)?;
-        for (index, line) in self.lines.iter().enumerate() {
+        let mut y = bounds_top;
+        let last = lines.len().checked_sub(1)?;
+        for (index, line) in lines.iter().enumerate() {
             let len = line.len();
             if display < start + len || index == last {
                 return Some((index, display.clamp(start, start + len) - start, y));
             }
-            y += line.size(self.line_height).height;
+            y += line.size(line_height).height;
             start += len;
         }
         None
@@ -3926,14 +4376,29 @@ impl Geometry {
             return Some(self.bounds.origin);
         }
         let display = self.projection.display_index(source);
-        let (index, within, top) = self.line_at(display)?;
-        let caret = self
-            .lines
-            .get(index)?
-            .position_for_index(within, self.line_height)?;
-        // `position_for_index` 的 y 是折行顶端相对整段的高度偏移（首折行为 0），
-        // 加上行顶才能让光标与选区落在正确的折行上。
-        Some(point(caret.x + self.bounds.left(), top + caret.y))
+        match &self.layout {
+            RowLayout::Wrapped(lines) => {
+                let (index, within, top) =
+                    Self::wrapped_line_at(lines, self.bounds.top(), self.line_height, display)?;
+                let caret = lines
+                    .get(index)?
+                    .position_for_index(within, self.line_height)?;
+                // `position_for_index` 的 y 是折行顶端相对整段的高度偏移（首折行为 0），
+                // 加上行顶才能让光标与选区落在正确的折行上。
+                Some(point(caret.x + self.bounds.left(), top + caret.y))
+            }
+            RowLayout::Rich(sublines) => {
+                let last = sublines.len().checked_sub(1)?;
+                for (sub_ix, sub) in sublines.iter().enumerate() {
+                    if display < sub.display_range.end || sub_ix == last {
+                        let x = Self::rich_x_in_subline(sub, display);
+                        let y = self.bounds.top() + self.line_height * sub_ix as f32;
+                        return Some(point(self.bounds.left() + x, y));
+                    }
+                }
+                None
+            }
+        }
     }
 
     fn byte_at(&self, position: Point<Pixels>) -> usize {
@@ -3941,24 +4406,50 @@ impl Geometry {
         // 命中行可能是“最近行”，纵向略超出当前行，这里夹到行内再求索引。
         let max_y = (self.bounds.size.height - px(1.)).max(px(0.));
         let local = point(local.x, local.y.clamp(px(0.), max_y));
-        let mut start = 0;
-        let mut y = px(0.);
-        let last = match self.lines.len().checked_sub(1) {
-            Some(last) => last,
-            None => return self.projection.source_end,
-        };
-        for (index, line) in self.lines.iter().enumerate() {
-            let height = line.size(self.line_height).height;
-            if local.y < y + height || index == last {
-                let within = line
-                    .closest_index_for_position(point(local.x, local.y - y), self.line_height)
-                    .unwrap_or_else(|index| index);
-                return self.projection.source_index(start + within);
+        match &self.layout {
+            RowLayout::Wrapped(lines) => {
+                let mut start = 0;
+                let mut y = px(0.);
+                let last = match lines.len().checked_sub(1) {
+                    Some(last) => last,
+                    None => return self.projection.source_end,
+                };
+                for (index, line) in lines.iter().enumerate() {
+                    let height = line.size(self.line_height).height;
+                    if local.y < y + height || index == last {
+                        let within = line
+                            .closest_index_for_position(point(local.x, local.y - y), self.line_height)
+                            .unwrap_or_else(|index| index);
+                        return self.projection.source_index(start + within);
+                    }
+                    y += height;
+                    start += line.len();
+                }
+                self.projection.source_end
             }
-            y += height;
-            start += line.len();
+            RowLayout::Rich(sublines) => {
+                if sublines.is_empty() {
+                    return self.projection.source_end;
+                }
+                let lh = f32::from(self.line_height).max(1.);
+                let sub_ix = ((f32::from(local.y) / lh).floor() as usize)
+                    .min(sublines.len().saturating_sub(1));
+                let sub = &sublines[sub_ix];
+                let Some(last_chunk) = sub.chunks.last() else {
+                    return self.projection.source_end;
+                };
+                let target_chunk = sub
+                    .chunks
+                    .iter()
+                    .find(|c| local.x <= c.x_end)
+                    .unwrap_or(last_chunk);
+                let within = target_chunk
+                    .shaped
+                    .closest_index_for_x((local.x - target_chunk.x_start).max(px(0.)));
+                self.projection
+                    .source_index(target_chunk.display_range.start + within)
+            }
         }
-        self.projection.source_end
     }
 
     fn paint_selection(&self, selection: Selection, window: &mut Window) {
@@ -4234,9 +4725,14 @@ mod tests {
         assert!(!TextDrag::Idle.should_extend(origin));
     }
 
-    fn project(text: &str, mode: RenderMode, revealed: &[Range<usize>]) -> Projection {
+    fn project_with(
+        text: &str,
+        mode: RenderMode,
+        revealed: &[Range<usize>],
+        options: pumice_core::MarkdownOptions,
+    ) -> Projection {
         let theme = theme::light();
-        let parsed = Markdown::parse(text);
+        let parsed = Markdown::parse_with(text, options);
         Projection::new(
             text,
             0,
@@ -4252,6 +4748,10 @@ mod tests {
             &[],
             None,
         )
+    }
+
+    fn project(text: &str, mode: RenderMode, revealed: &[Range<usize>]) -> Projection {
+        project_with(text, mode, revealed, pumice_core::MarkdownOptions::default())
     }
 
     #[test]
@@ -4299,6 +4799,14 @@ mod tests {
         // 柔化已揭示的标记，内部文字保留加粗样式。
         assert_eq!(live.display.as_ref(), text);
         assert_eq!(live.runs[0].color, body);
+
+        for em in ["*斜体*", "_斜体_"] {
+            let em_live = project(em, RenderMode::Live, &[0..em.len()]);
+            assert_eq!(em_live.display.as_ref(), em);
+            assert_eq!(em_live.runs[0].font.style, gpui::FontStyle::Normal);
+            assert_eq!(em_live.runs[1].font.style, gpui::FontStyle::Italic);
+            assert_eq!(em_live.runs[2].font.style, gpui::FontStyle::Normal);
+        }
     }
 
     /// 把投影结果拆成 (显示文本, 颜色, 是否有下划线) 三段组，便于断言局部着色。
@@ -4344,7 +4852,12 @@ mod tests {
         let mark_bg: Hsla = theme.mark_bg.into();
         let text = "\\*高亮==甲==&amp;";
 
-        let live = project(text, RenderMode::Live, &[]);
+        let live = project_with(
+            text,
+            RenderMode::Live,
+            &[],
+            pumice_core::MarkdownOptions::all(),
+        );
         // 实时模式：转义与实体替换成解码字符，`==` 定界符隐藏。
         assert_eq!(live.display.as_ref(), "*高亮甲&");
 
@@ -4356,8 +4869,70 @@ mod tests {
         );
 
         // 源码模式保持原样。
-        let source = project(text, RenderMode::Source, &[]);
+        let source = project_with(
+            text,
+            RenderMode::Source,
+            &[],
+            pumice_core::MarkdownOptions::all(),
+        );
         assert_eq!(source.display.as_ref(), text);
+    }
+
+    #[test]
+    fn inline_styles_match_typora_scaling_and_colors() {
+        let theme = theme::light();
+        let text = "~~删除线~~ X^2^ H~2~O `code` <kbd>P</kbd> <u>下划线</u>";
+        let live = project_with(
+            text,
+            RenderMode::Live,
+            &[],
+            pumice_core::MarkdownOptions::all(),
+        );
+        assert_eq!(live.display.as_ref(), "删除线 X2 H2O code P 下划线");
+        assert!(live.has_scaled_runs());
+
+        // 删除线保留正文颜色，不置灰。
+        let strike_run = &live.runs[0];
+        assert!(strike_run.strikethrough.is_some());
+        assert_eq!(strike_run.color, Hsla::from(theme.text));
+
+        // 下划线颜色跟随正文。
+        let ul_run = live.runs.last().unwrap();
+        assert_eq!(
+            ul_run.underline.as_ref().and_then(|u| u.color),
+            Some(Hsla::from(theme.text))
+        );
+
+        // 上标、下标、行内代码与键帽的缩放和垂直偏移对齐 Typora。
+        assert!(
+            live.run_scales
+                .iter()
+                .any(|s| (s.scale - metrics::SUP_SUB_SCALE).abs() < 0.001 && s.y_shift < 0.)
+        );
+        assert!(
+            live.run_scales
+                .iter()
+                .any(|s| (s.scale - metrics::SUP_SUB_SCALE).abs() < 0.001 && s.y_shift > 0.)
+        );
+        assert!(
+            live.run_scales
+                .iter()
+                .any(|s| (s.scale - metrics::INLINE_CODE_SCALE).abs() < 0.001)
+        );
+        assert!(
+            live.run_scales
+                .iter()
+                .any(|s| (s.scale - metrics::KBD_SCALE).abs() < 0.001)
+        );
+    }
+
+    #[test]
+    fn revealed_inline_spans_keep_markers_expanded_on_selection() {
+        let text = "前 _斜体_ 后";
+        let md = Markdown::parse(text);
+        let revealed = md.inline_revealed_at(text.find('斜').unwrap(), text.find('体').unwrap());
+        let proj = project(text, RenderMode::Live, &revealed);
+        assert_eq!(proj.display.as_ref(), "前 _斜体_ 后");
     }
 
     #[test]

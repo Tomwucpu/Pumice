@@ -164,6 +164,23 @@ pub struct InlineSpan {
     pub kind: Style,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MarkdownOptions {
+    pub highlight: bool,
+    pub superscript: bool,
+    pub subscript: bool,
+}
+
+impl MarkdownOptions {
+    pub const fn all() -> Self {
+        Self {
+            highlight: true,
+            superscript: true,
+            subscript: true,
+        }
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct Markdown {
     pub inline_spans: Vec<InlineSpan>,
@@ -257,15 +274,29 @@ fn rebuild_owner_index(
         .collect();
 }
 
-fn owners_in_index(owners: &[Span], owner_ends: &[usize], offset: usize) -> Vec<Span> {
+fn owners_in_index(
+    owners: &[Span],
+    owner_ends: &[usize],
+    offset: usize,
+    inclusive_end: bool,
+) -> Vec<Span> {
     let index = owners.partition_point(|span| span.start <= offset);
     let mut found = Vec::new();
     for k in (0..index).rev() {
-        if owner_ends[k] <= offset {
+        if inclusive_end {
+            if owner_ends[k] < offset {
+                break;
+            }
+        } else if owner_ends[k] <= offset {
             break;
         }
         let span = &owners[k];
-        if span.start <= offset && offset < span.end {
+        let contains = if inclusive_end {
+            span.start <= offset && offset <= span.end
+        } else {
+            span.start <= offset && offset < span.end
+        };
+        if contains {
             found.push(span.clone());
         }
     }
@@ -396,20 +427,28 @@ fn close_block(
 
 impl Markdown {
     pub fn parse(text: &str) -> Self {
-        Self::parse_fragment(text, true)
+        Self::parse_with(text, MarkdownOptions::default())
     }
 
-    fn parse_fragment(text: &str, document_start: bool) -> Self {
+    pub fn parse_with(text: &str, options: MarkdownOptions) -> Self {
+        Self::parse_fragment(text, true, options)
+    }
+
+    fn parse_fragment(text: &str, document_start: bool, markdown_options: MarkdownOptions) -> Self {
         let mut result = Self::default();
-        let options = Options::ENABLE_TABLES
+        let mut options = Options::ENABLE_TABLES
             | Options::ENABLE_TASKLISTS
             | Options::ENABLE_STRIKETHROUGH
-            // GFM 裸 URL 自动链接、脚注与上下标。
+            // GFM 裸 URL 自动链接、脚注与按偏好开启的上下标。
             | Options::ENABLE_MATH
             | Options::ENABLE_GFM
-            | Options::ENABLE_FOOTNOTES
-            | Options::ENABLE_SUPERSCRIPT
-            | Options::ENABLE_SUBSCRIPT;
+            | Options::ENABLE_FOOTNOTES;
+        if markdown_options.superscript {
+            options |= Options::ENABLE_SUPERSCRIPT;
+        }
+        if markdown_options.subscript {
+            options |= Options::ENABLE_SUBSCRIPT;
+        }
         let starts = line_starts(text);
         let mut heading: Option<Heading> = None;
         let mut picture: Option<Picture> = None;
@@ -861,9 +900,12 @@ impl Markdown {
                         let mut styles = match name {
                             "u" => vec![Style::Underline],
                             "kbd" => vec![Style::Keyboard],
-                            "mark" => vec![Style::Highlight],
+                            "s" | "del" => vec![Style::Strike],
+                            "sup" => vec![Style::Superscript],
+                            "sub" => vec![Style::Subscript],
                             _ => Vec::new(),
                         };
+                        let mut has_bg = false;
                         if let Some(css) = html_style(&text[opening.clone()]) {
                             for declaration in css.split(';') {
                                 let Some((key, value)) = declaration.split_once(':') else { continue };
@@ -876,11 +918,17 @@ impl Markdown {
                                 {
                                     match key.trim() {
                                         "color" => styles.push(Style::HtmlTextColor(color)),
-                                        "background-color" => styles.push(Style::HtmlBackground(color)),
+                                        "background-color" => {
+                                            has_bg = true;
+                                            styles.push(Style::HtmlBackground(color));
+                                        }
                                         _ => {}
                                     }
                                 }
                             }
+                        }
+                        if name == "mark" && !has_bg {
+                            styles.push(Style::Highlight);
                         }
                         for style in styles {
                             result.styles.push(Styled { range: owner.clone(), style });
@@ -945,7 +993,12 @@ impl Markdown {
         result.pictures.sort_by_key(|item| item.range.start);
         result.links.sort_by_key(|link| link.range.start);
         result.item_marks.sort_by_key(|mark| mark.item.start);
-        scan_highlights(text, &mut result);
+        if markdown_options.highlight {
+            scan_highlights(text, &mut result);
+        }
+        if markdown_options.superscript || markdown_options.subscript {
+            scan_sup_sub(text, markdown_options, &mut result);
+        }
         scan_escapes(text, &mut result);
         scan_bare_urls(text, &mut result);
         result.replacements.sort_by_key(|item| item.range.start);
@@ -998,6 +1051,9 @@ impl Markdown {
                     "~" => Style::Subscript,
                     "<u>" => Style::Underline,
                     "<kbd>" => Style::Keyboard,
+                    "<s>" | "<del>" => Style::Strike,
+                    "<sup>" => Style::Superscript,
+                    "<sub>" => Style::Subscript,
                     "$" | "$$" => Style::Math,
                     "[" | "<" => Style::Link,
                     "[^" => Style::Footnote,
@@ -1165,12 +1221,26 @@ impl Markdown {
     /// 揭示规则依赖它：光标停在 `# **粗**` 里时，`#` 与 `**` 必须同时可见；
     /// 跨行元素（粗体、链接）也能在中间行被揭示。
     pub fn owners_at(&self, offset: usize) -> Vec<Span> {
-        owners_in_index(&self.owners, &self.owner_ends, offset)
+        owners_in_index(&self.owners, &self.owner_ends, offset, false)
     }
 
-    /// 仅返回包含 `offset` 的行内元素 owner（由外向内），不包含任何块级标记与块级图片。
+    /// 返回包含或紧贴 `offset`（含末尾 `span.end`）的行内元素 owner（由外向内），
+    /// 不包含任何块级标记与块级图片。
     pub fn inline_owners_at(&self, offset: usize) -> Vec<Span> {
-        owners_in_index(&self.inline_owners, &self.inline_owner_ends, offset)
+        owners_in_index(&self.inline_owners, &self.inline_owner_ends, offset, true)
+    }
+
+    /// 选区两端（聚焦头和尾）各自命中的行内元素并集；选区内部分选取时保持展开态不关闭。
+    pub fn inline_revealed_at(&self, anchor: usize, head: usize) -> Vec<Span> {
+        let mut found = self.inline_owners_at(head);
+        if anchor != head {
+            for span in self.inline_owners_at(anchor) {
+                if !found.contains(&span) {
+                    found.push(span);
+                }
+            }
+        }
+        found
     }
 
     /// 该行是否仅包含一张独占一行的块级图片（隐藏标记后无其他正文）。
@@ -1513,10 +1583,20 @@ impl Markdown {
     /// 大文档逐键全文解析太贵，这里只重解析光标所在的块：调用方传入该块的源文切片、
     /// 它在全文中的绝对区间与起始行号，旧条目按「与区间相交」丢弃，新条目整体平移。
     pub fn merge_block(&mut self, slice: &str, range: Span, base_line: usize) {
+        self.merge_block_with(slice, range, base_line, MarkdownOptions::default())
+    }
+
+    pub fn merge_block_with(
+        &mut self,
+        slice: &str,
+        range: Span,
+        base_line: usize,
+        options: MarkdownOptions,
+    ) {
         if slice.is_empty() {
             return;
         }
-        let fresh = Self::parse_fragment(slice, range.start == 0);
+        let fresh = Self::parse_fragment(slice, range.start == 0, options);
         let shift = range.start;
         let hit = |span: &Span| span.start < range.end && range.start < span.end;
 
@@ -1857,7 +1937,8 @@ fn inline_html_tag(raw: &str) -> Option<(&str, bool)> {
     let inner = raw.strip_prefix('<')?.strip_suffix('>')?.trim();
     if inner.ends_with('/') { return None; }
     let tag = inner.trim_start_matches('/').split_ascii_whitespace().next()?;
-    matches!(tag, "u" | "kbd" | "mark" | "span").then_some((tag, inner.starts_with('/')))
+    matches!(tag, "u" | "kbd" | "mark" | "span" | "s" | "del" | "sup" | "sub")
+        .then_some((tag, inner.starts_with('/')))
 }
 
 /// 按属性边界查找引号包围的 style 值，跳过其他属性的完整值。
@@ -2188,6 +2269,100 @@ fn scan_highlights(text: &str, result: &mut Markdown) {
                 i = end + 2;
                 continue;
             }
+        }
+        i += 1;
+    }
+}
+
+/// 扫描词内上标 `X^2^` 与下标 `H~2~O`（pulldown-cmark 受 CommonMark 侧翼限制无法识别词内 `^`/`~`）。
+fn scan_sup_sub(text: &str, options: MarkdownOptions, result: &mut Markdown) {
+    let mut skip = skip_ranges(result);
+    skip.extend(
+        result
+            .styles
+            .iter()
+            .filter(|style| {
+                matches!(
+                    style.style,
+                    Style::Math | Style::Strike | Style::Superscript | Style::Subscript
+                )
+            })
+            .map(|style| style.range.clone()),
+    );
+    skip.extend(result.markers.iter().map(|mark| mark.token.clone()));
+    skip.sort_by_key(|span| span.start);
+
+    let skipped = |offset: usize| -> bool {
+        let index = skip.partition_point(|span| span.start <= offset);
+        index > 0 && offset < skip[index - 1].end
+    };
+    let escaped = |offset: usize| -> bool {
+        text[..offset]
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'\\')
+            .count()
+            % 2
+            == 1
+    };
+
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        let style = match ch {
+            b'^' if options.superscript => Some(Style::Superscript),
+            b'~' if options.subscript => Some(Style::Subscript),
+            _ => None,
+        };
+        let Some(style) = style else {
+            i += 1;
+            continue;
+        };
+        let single = (i == 0 || bytes[i - 1] != ch) && bytes.get(i + 1) != Some(&ch);
+        if !single || skipped(i) || escaped(i) {
+            i += 1;
+            continue;
+        }
+        let line_end = text[i..].find(['\r', '\n']).map_or(text.len(), |at| i + at);
+        let mut j = i + 1;
+        let mut spaces = Vec::new();
+        let mut close = None;
+        while j < line_end {
+            if skipped(j) {
+                break;
+            }
+            if bytes[j] == b'\\' && j + 1 < line_end {
+                if bytes[j + 1] == b' ' {
+                    spaces.push(j..j + 2);
+                }
+                j += 2;
+                continue;
+            }
+            if bytes[j] == ch {
+                if bytes.get(j + 1) != Some(&ch) && j > i + 1 {
+                    close = Some(j);
+                }
+                break;
+            }
+            let next = text[j..].chars().next().unwrap();
+            if next.is_whitespace() {
+                break;
+            }
+            j += next.len_utf8();
+        }
+        if let Some(end) = close {
+            let span = i..end + 1;
+            add_marks(result, &span, [i..i + 1, end..end + 1]);
+            result.styles.push(Styled { range: span, style });
+            for space in spaces {
+                result.replacements.push(Replacement {
+                    range: space,
+                    text: " ".into(),
+                });
+            }
+            i = end + 1;
+            continue;
         }
         i += 1;
     }

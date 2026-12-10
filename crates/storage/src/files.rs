@@ -21,6 +21,15 @@ pub enum Appearance {
     Dark,
 }
 
+/// Typora 风格的 Markdown 扩展语法开关，默认全关以对齐 Typora 1.14.9。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct MarkdownSettings {
+    pub enable_highlight: bool,
+    pub enable_superscript: bool,
+    pub enable_subscript: bool,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
@@ -32,6 +41,8 @@ pub struct Settings {
     pub table_widths: BTreeMap<String, Vec<f32>>,
     /// 左侧边栏视图、根目录、排序与过滤设置。
     pub sidebar: SidebarSettings,
+    /// Markdown 扩展内联语法偏好设置。
+    pub markdown: MarkdownSettings,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

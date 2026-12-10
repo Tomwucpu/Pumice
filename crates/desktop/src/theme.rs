@@ -39,9 +39,13 @@ pub mod metrics {
     /// 代码块字号为正文的 0.9em。
     pub const CODE_FONT_SIZE: f32 = 14.4;
     pub const CODE_LINE_HEIGHT: f32 = 24.;
+    /// 行内代码、键盘按键与上下标相对父文本的字号缩放比例（对齐 Typora CSS）。
+    pub const INLINE_CODE_SCALE: f32 = 0.9;
+    pub const KBD_SCALE: f32 = 0.8;
+    pub const SUP_SUB_SCALE: f32 = 0.75;
     /// 行内代码胶囊的左右内边距：间距由胶囊自身的内边距提供，
     /// 不再往显示文本里插空格（那样会污染显示与源文的映射）。
-    pub const INLINE_CODE_PAD_X: f32 = 3.5;
+    pub const INLINE_CODE_PAD_X: f32 = 3.;
     pub const CODE_GUTTER_PAD: f32 = 12.;
 }
 
@@ -110,8 +114,13 @@ pub struct Theme {
     pub syn_attribute: Rgba,
     pub syn_tag: Rgba,
 
-    /// `==高亮==` 的记号笔底色，与查找命中区分开。
+    /// `==高亮==` 的记号笔底色与文字色，与查找命中区分开。
     pub mark_bg: Rgba,
+    pub mark_fg: Rgba,
+    /// `<kbd>` 键帽颜色。
+    pub kbd_bg: Rgba,
+    pub kbd_fg: Rgba,
+    pub kbd_border: Rgba,
 }
 
 pub fn light() -> Theme {
@@ -175,7 +184,11 @@ pub fn light() -> Theme {
         syn_attribute: rgb(0x953800),
         syn_tag: rgb(0x116329),
 
-        mark_bg: rgba(0xf5c54252),
+        mark_bg: rgb(0xffff00),
+        mark_fg: rgb(0x000000),
+        kbd_bg: rgb(0xffffff),
+        kbd_fg: rgb(0x242729),
+        kbd_border: rgb(0xadb3b9),
     }
 }
 
@@ -240,7 +253,11 @@ pub fn dark() -> Theme {
         syn_attribute: rgb(0xffab70),
         syn_tag: rgb(0x7ec27a),
 
-        mark_bg: rgba(0xf5c5423d),
+        mark_bg: rgb(0xd3d40e),
+        mark_fg: rgb(0x181b20),
+        kbd_bg: rgb(0x2f353f),
+        kbd_fg: rgb(0xf0f2f5),
+        kbd_border: rgb(0x525a67),
     }
 }
 

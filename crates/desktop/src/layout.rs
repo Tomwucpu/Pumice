@@ -10,8 +10,10 @@ use pumice_core::{BlockKind, CodeBlock, Document, Markdown, Table};
 
 /// 相邻段落之间的间距（Typora 默认主题为 0.8em）。
 pub const PARAGRAPH_GAP: f32 = 12.8;
-/// 紧密列表项之间的间距。
-pub const LIST_ITEM_GAP: f32 = 4.;
+/// 列表项之间的垂直间距（对齐 Typora `li p { margin: 0.5rem 0; }`）。
+pub const LIST_ITEM_GAP: f32 = 8.;
+/// 每级列表的水平缩进（对齐 Typora `github.css`: `ul, ol { padding-left: 30px; }`）。
+pub const LIST_INDENT: f32 = 30.;
 /// 渲染模式。源码模式是一等模式，而不是「关掉语法渲染」。
 ///
 /// 两种模式共用同一份源文、选区、撤销历史与显示行索引，只改变「标记是否隐藏」
@@ -67,9 +69,8 @@ pub fn shift_scroll(
     (item, offset)
 }
 
-/// 列表标记槽宽度。标记本身被隐藏，正文从槽位右侧开始，
-/// 圆点与编号右对齐在槽内，因此进出列表项时正文不会左右跳动。
-pub const LIST_SLOT_W: f32 = 22.;
+/// 列表标记槽宽度（对齐 Typora 30px 左内边距，圆点与编号右对齐在槽内）。
+pub const LIST_SLOT_W: f32 = 30.;
 
 /// 源码模式行号槽的最小宽度。
 const SOURCE_GUTTER_MIN: f32 = 30.;

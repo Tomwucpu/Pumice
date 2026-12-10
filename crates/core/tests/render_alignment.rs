@@ -362,8 +362,12 @@ fn autolink_brackets_and_hard_breaks_are_hidden() {
 
 #[test]
 fn footnotes_superscript_and_subscript_produce_marks() {
-    let text = "脚注[^1] 与上标 ^2^ 和下标 ~x~\n\n[^1]: 定义\n";
-    let parsed = Markdown::parse(text);
+    let text = "脚注[^1] 与上标 ^2^、X^2^ 和下标 ~x~、H~2~O 与 CO~2~\n\n[^1]: 定义\n";
+    let default_parsed = Markdown::parse(text);
+    assert!(default_parsed.styles.iter().any(|style| matches!(style.style, Style::Footnote)));
+    assert!(!default_parsed.styles.iter().any(|style| matches!(style.style, Style::Superscript | Style::Subscript)));
+
+    let parsed = Markdown::parse_with(text, pumice_core::MarkdownOptions::all());
     let tokens: Vec<&str> = parsed
         .markers
         .iter()
@@ -377,20 +381,34 @@ fn footnotes_superscript_and_subscript_produce_marks() {
         .styles
         .iter()
         .any(|style| matches!(style.style, Style::Footnote)));
-    assert!(parsed
-        .styles
-        .iter()
-        .any(|style| matches!(style.style, Style::Superscript)));
-    assert!(parsed
-        .styles
-        .iter()
-        .any(|style| matches!(style.style, Style::Subscript)));
+    assert_eq!(
+        parsed
+            .styles
+            .iter()
+            .filter(|style| matches!(style.style, Style::Superscript))
+            .map(|style| &text[style.range.clone()])
+            .collect::<Vec<_>>(),
+        vec!["^2^", "^2^"]
+    );
+    assert_eq!(
+        parsed
+            .styles
+            .iter()
+            .filter(|style| matches!(style.style, Style::Subscript))
+            .map(|style| &text[style.range.clone()])
+            .collect::<Vec<_>>(),
+        vec!["~x~", "~2~", "~2~"]
+    );
 }
 
 #[test]
 fn highlight_scans_pairs_but_skips_code() {
     let text = "==重点== 与 `a == b` 与代码\n\n```rust\nlet x = a == b;\n```\n";
-    let parsed = Markdown::parse(text);
+    assert!(!Markdown::parse(text)
+        .styles
+        .iter()
+        .any(|style| matches!(style.style, Style::Highlight)));
+    let parsed = Markdown::parse_with(text, pumice_core::MarkdownOptions::all());
     let highlights: Vec<&str> = parsed
         .styles
         .iter()
@@ -587,6 +605,30 @@ fn html_colors_survive_inline_markdown() {
     for style in [Style::HtmlTextColor(0xe74c3c), Style::Strong, Style::HtmlBackground(0xa3e4d7)] {
         assert!(parsed.styles.iter().any(|s| s.style == style));
     }
+    // 带显式背景色的 <mark> 不再叠加默认 Highlight。
+    assert!(!parsed.styles.iter().any(|s| s.style == Style::Highlight));
+}
+
+#[test]
+fn inline_reveal_includes_end_boundary_and_selection_endpoints() {
+    let text = "前 **甲** 中 *乙* 后\n";
+    let parsed = Markdown::parse(text);
+    let bold_start = text.find("**甲**").unwrap();
+    let bold_end = bold_start + "**甲**".len();
+    let em_start = text.find("*乙*").unwrap();
+    let em_inside = em_start + 1;
+
+    // 聚焦内联样式末尾也应展开。
+    let at_end = parsed.inline_owners_at(bold_end);
+    assert_eq!(at_end, vec![bold_start..bold_end]);
+
+    // 选区仅按头和尾展开对应元素；内部选取保持展开态。
+    let sel_ends = parsed.inline_revealed_at(bold_end, em_inside);
+    assert!(sel_ends.contains(&(bold_start..bold_end)));
+    assert!(sel_ends.contains(&(em_start..em_start + "*乙*".len())));
+
+    let inner_sel = parsed.inline_revealed_at(bold_start + 2, bold_end - 2);
+    assert_eq!(inner_sel, vec![bold_start..bold_end]);
 }
 
 #[test]
