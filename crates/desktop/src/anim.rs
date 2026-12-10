@@ -44,3 +44,46 @@ pub fn pulse() -> Animation {
 pub fn lerp(from: f32, to: f32, delta: f32) -> f32 {
     from + (to - from) * delta
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::settings_ui::SettingsUiState;
+
+    #[test]
+    fn switch_first_render_settles_without_animation() {
+        let mut ui = SettingsUiState::default();
+        assert_eq!(ui.switch_progress("x", false), 0.);
+        assert_eq!(ui.switch_progress("x", true), 1.);
+        // 没有记录时不创建 tween，也就没有需要推进的动画。
+        assert!(!ui.advance_switches(Instant::now()));
+        assert_eq!(ui.switch_progress("x", true), 1.);
+    }
+
+    #[test]
+    fn switch_toggles_and_reverses_from_current_progress() {
+        let mut ui = SettingsUiState::default();
+        let t0 = Instant::now();
+
+        // 传入点击前的状态（关），目标取反为开；进度从关开始，不会先跳到开。
+        ui.set_switch("x", false, t0, false);
+        assert_eq!(ui.switch_progress("x", false), 0.);
+        assert!(ui.advance_switches(t0 + Duration::from_millis(80)));
+        let opening = ui.switch_progress("x", false);
+        assert!(opening > 0. && opening < 1.);
+        assert!(!ui.advance_switches(t0 + Duration::from_millis(200)));
+        assert_eq!(ui.switch_progress("x", false), 1.);
+
+        // 中途反向必须从当前值继续，而不是重新从关闭态起步。
+        ui.set_switch("x", true, t0 + Duration::from_millis(210), false);
+        assert_eq!(ui.switch_progress("x", true), 1.);
+        assert!(ui.advance_switches(t0 + Duration::from_millis(290)));
+        let closing = ui.switch_progress("x", true);
+        assert!(closing > 0. && closing < 1.);
+        assert!(!ui.advance_switches(t0 + Duration::from_millis(420)));
+        assert_eq!(ui.switch_progress("x", true), 0.);
+    }
+}
+

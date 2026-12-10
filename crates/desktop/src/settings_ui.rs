@@ -1,3 +1,8 @@
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    time::Instant,
+};
+
 use gpui::{prelude::*, *};
 use pumice_storage::{
     ImageMode, LibraryFilterMode, TreeFilterMode, validate_glob_patterns,
@@ -7,6 +12,7 @@ use crate::{
     anim,
     field::Field,
     icons,
+    sidebar::Tween,
     theme::{self, Theme},
     workspace::{Workspace, hover_fade, hover_setter},
 };
@@ -36,6 +42,8 @@ pub struct SettingsUiState {
     pub active_section: SettingsSection,
     pub dropdown_open: Option<FilterTarget>,
     pub glob_modal: Option<GlobModalState>,
+    /// 开关的缓动进度；随 Workspace 存活，切分组与重开设置页都不重置。
+    switch_tweens: HashMap<&'static str, Tween>,
 }
 
 impl SettingsUiState {
@@ -45,6 +53,41 @@ impl SettingsUiState {
                 field.update(cx, |f, cx| f.set_theme(theme, cx));
             }
         }
+    }
+
+    /// 读取当前进度；没有记录时直接落位到目标值，避免首次渲染回放动画。
+    pub(crate) fn switch_progress(&self, id: &'static str, on: bool) -> f32 {
+        self.switch_tweens
+            .get(id)
+            .map_or(if on { 1. } else { 0. }, Tween::value)
+    }
+
+    pub(crate) fn set_switch(
+        &mut self,
+        id: &'static str,
+        on: bool,
+        now: Instant,
+        instant: bool,
+    ) {
+        // `on` 是点击前的状态，目标必须取反；否则首次点击会直接落位到原状态。
+        let target = if on { 0. } else { 1. };
+        match self.switch_tweens.entry(id) {
+            Entry::Occupied(mut entry) => entry.get_mut().set_target(target, now, instant),
+            Entry::Vacant(entry) => {
+                let mut tween = Tween::settled(if on { 1. } else { 0. }, anim::HOVER);
+                tween.set_target(target, now, instant);
+                entry.insert(tween);
+            }
+        }
+    }
+
+    /// 推进全部开关缓动，返回是否仍有动画在跑。
+    pub(crate) fn advance_switches(&mut self, now: Instant) -> bool {
+        let mut running = false;
+        for tween in self.switch_tweens.values_mut() {
+            running |= tween.advance(now);
+        }
+        running
     }
 }
 
@@ -272,6 +315,7 @@ impl Workspace {
             "显示隐藏的文件夹 / 文件",
             "包含名称以 \".\" 开头或带有 Windows 隐藏属性的项目。",
             show_hidden,
+            false,
             cx,
             |this, _, cx| {
                 this.settings.sidebar.show_hidden_files = !this.settings.sidebar.show_hidden_files;
@@ -348,6 +392,7 @@ impl Workspace {
             "高亮（例：==key==）",
             "使用 ==文本== 语法标记重点内容，对齐 Typora 默认关闭规则，开启后即时生效。",
             md.enable_highlight,
+            false,
             cx,
             |this, _, cx| {
                 this.settings.markdown.enable_highlight = !this.settings.markdown.enable_highlight;
@@ -361,6 +406,7 @@ impl Workspace {
             "上标（例：X^2^）",
             "使用 ^内容^ 语法渲染上标（含词内上标），开启后即时生效。",
             md.enable_superscript,
+            false,
             cx,
             |this, _, cx| {
                 this.settings.markdown.enable_superscript =
@@ -375,6 +421,7 @@ impl Workspace {
             "下标（例：H~2~O）",
             "使用 ~内容~ 语法渲染下标（含词内下标，不影响 ~~删除线~~），开启后即时生效。",
             md.enable_subscript,
+            false,
             cx,
             |this, _, cx| {
                 this.settings.markdown.enable_subscript = !this.settings.markdown.enable_subscript;
@@ -890,6 +937,7 @@ impl Workspace {
             "允许文档指定图片目录",
             "读取文档头部 YAML 中的 typora-copy-images-to 本地相对路径。",
             allow_typora,
+            false,
             cx,
             |this, _, cx| {
                 this.settings.images.allow_typora = !this.settings.images.allow_typora;
@@ -962,6 +1010,7 @@ impl Workspace {
                             "paste-switch",
                             "粘贴时自动保存为 PNG",
                             "从剪贴板读取位图，按当前规则写入资源目录。此行为始终开启。",
+                            true,
                             true,
                             cx,
                             |_, _, cx| cx.notify(),
@@ -1063,22 +1112,44 @@ impl Workspace {
         .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn switch_row(
         &self,
         id: &'static str,
         title: &'static str,
         detail: &'static str,
         on: bool,
+        disabled: bool,
         cx: &mut Context<Self>,
         callback: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
     ) -> AnyElement {
         let theme = self.theme;
         let key: SharedString = format!("switch:{id}").into();
-        let hovered = self.is_hovered(&key);
-        let knob_from = if on { 2. } else { 16. };
-        let knob_to = if on { 16. } else { 2. };
-        let track_id: SharedString = format!("switch-track:{id}:{}", usize::from(on)).into();
-        let knob_id: SharedString = format!("switch-knob:{id}:{}", usize::from(on)).into();
+        let hovered = !disabled && self.is_hovered(&key);
+        // 从 Tween 读取进度；没有记录时直接落位到当前状态，切页与重开不回放。
+        let progress = self.settings_ui.switch_progress(id, on);
+        let knob_left = anim::lerp(2., 16., progress);
+        let track_color = theme::mix(theme.border_strong, theme.accent, progress);
+
+        // 每次都渲染同一类静态元素，避免静态/动画分支切换导致元素身份变化与抖动。
+        let track = div()
+            .relative()
+            .w(px(34.))
+            .h(px(20.))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(track_color)
+            .child(
+                div()
+                    .absolute()
+                    .top(px(2.))
+                    .left(px(knob_left))
+                    .w(px(16.))
+                    .h(px(16.))
+                    .rounded_full()
+                    .bg(white()),
+            );
+
         let element = div()
             .id(id)
             .flex()
@@ -1086,45 +1157,17 @@ impl Workspace {
             .gap(px(12.))
             .p(px(12.))
             .rounded(px(7.))
-            .cursor_pointer()
-            .on_hover(cx.listener(hover_setter(key.clone())))
-            .on_click(cx.listener(move |this, _, window, cx| callback(this, window, cx)))
-            .child(
-                div()
-                    .relative()
-                    .w(px(34.))
-                    .h(px(20.))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(2.))
-                            .w(px(16.))
-                            .h(px(16.))
-                            .rounded_full()
-                            .bg(white())
-                            .with_animation(knob_id, anim::eased(anim::HOVER), move |el, delta| {
-                                el.left(px(anim::lerp(knob_from, knob_to, delta)))
-                            }),
-                    )
-                    .with_animation(track_id, anim::eased(anim::HOVER), move |el, delta| {
-                        let color = theme::mix(
-                            if on {
-                                theme.border_strong
-                            } else {
-                                theme.accent
-                            },
-                            if on {
-                                theme.accent
-                            } else {
-                                theme.border_strong
-                            },
-                            delta,
-                        );
-                        el.bg(color)
-                    }),
-            )
+            .when(disabled, |el| el.opacity(0.6))
+            .when(!disabled, |el| {
+                el.cursor_pointer()
+                    .on_hover(cx.listener(hover_setter(key.clone())))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.settings_ui
+                            .set_switch(id, on, Instant::now(), false);
+                        callback(this, window, cx);
+                    }))
+            })
+            .child(track)
             .child(
                 div()
                     .flex()

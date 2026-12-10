@@ -4,7 +4,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result};
@@ -1888,6 +1888,9 @@ pub(crate) fn hover_fade(
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.settings_ui.advance_switches(Instant::now()) {
+            window.request_animation_frame();
+        }
         let theme = self.theme;
         let sidebar = if self.show_sidebar && !self.show_settings {
             self.sidebar.width

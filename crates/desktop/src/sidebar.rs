@@ -114,7 +114,7 @@ pub struct VisibleTreeItem {
 
 /// 单个可中断缓动值：目标变更时从当前插值平滑转向，避免闪烁与跳变。
 #[derive(Clone, Debug)]
-struct Tween {
+pub(crate) struct Tween {
     from: f32,
     to: f32,
     value: f32,
@@ -123,7 +123,7 @@ struct Tween {
 }
 
 impl Tween {
-    fn settled(value: f32, duration: Duration) -> Self {
+    pub(crate) fn settled(value: f32, duration: Duration) -> Self {
         Self {
             from: value,
             to: value,
@@ -133,7 +133,7 @@ impl Tween {
         }
     }
 
-    fn set_target(&mut self, target: f32, now: Instant, instant: bool) {
+    pub(crate) fn set_target(&mut self, target: f32, now: Instant, instant: bool) {
         if instant {
             self.from = target;
             self.to = target;
@@ -150,7 +150,7 @@ impl Tween {
         self.started = Some(now);
     }
 
-    fn advance(&mut self, now: Instant) -> bool {
+    pub(crate) fn advance(&mut self, now: Instant) -> bool {
         let Some(started) = self.started else {
             return false;
         };
@@ -172,6 +172,10 @@ impl Tween {
 
     fn is_idle_zero(&self) -> bool {
         self.started.is_none() && self.value <= SETTLED_EPSILON
+    }
+
+    pub(crate) fn value(&self) -> f32 {
+        self.value
     }
 }
 
