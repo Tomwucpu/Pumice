@@ -1,6 +1,6 @@
 use pumice_core::Document;
 
-const CHUNK_BYTES: usize = 768;
+use pumice_core::ROW_CHUNK_BYTES as CHUNK_BYTES;
 
 #[derive(Default)]
 pub struct Rows {

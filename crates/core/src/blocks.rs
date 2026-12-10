@@ -1,0 +1,337 @@
+//! 以源文字节区间组织递归容器，顶层条目直接对应虚拟列表。
+use crate::{BlockKind, Markdown, Span};
+/// 源码行与超长段落的分页共享字节步长，避免重复排版同一片文字。
+pub const ROW_CHUNK_BYTES: usize = 768;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlertKind {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopBlockKind {
+    FrontMatter,
+    Heading(u8),
+    Paragraph,
+    List { ordered: bool },
+    ListItem { ordered: bool },
+    Quote,
+    Code,
+    Table,
+    Rule,
+    Empty,
+    ListChunk { ordered: bool },
+    CodeChunk,
+    Alert(AlertKind),
+    Toc,
+    FootnoteDef,
+    ImageBlock,
+    MathPlaceholder,
+}
+#[derive(Debug, Clone)]
+pub struct TopBlock {
+    pub range: Span,
+    pub first_line: usize,
+    pub last_line: usize,
+    pub gap_before: f32,
+    pub kind: TopBlockKind,
+    pub children: Vec<TopBlock>,
+}
+#[derive(Default, Debug, Clone)]
+pub struct BlockTree {
+    pub items: Vec<TopBlock>,
+}
+impl TopBlockKind {
+    fn margins(self) -> (f32, f32) {
+        use TopBlockKind::*;
+        match self {
+            Heading(1) => (24., 16.),
+            Heading(2) => (22., 16.),
+            Heading(3) => (18., 14.),
+            Heading(4) => (16., 12.),
+            Heading(_) => (14., 10.),
+            ListItem { .. } => (0., 0.),
+            Code | CodeChunk | MathPlaceholder => (15., 15.),
+            Rule => (16., 16.),
+            Toc => (20., 20.),
+            FrontMatter => (0., 16.),
+            FootnoteDef => (8., 8.),
+            Empty => (0., 0.),
+            _ => (13., 13.),
+        }
+    }
+}
+impl BlockTree {
+    /// 在已解析结构上平移组合区间，预编辑文本本身不会改变容器种类。
+    pub fn shift_edit(
+        &mut self,
+        range: Span,
+        inserted: usize,
+        first: usize,
+        last: usize,
+        added_lines: usize,
+    ) {
+        let bytes = inserted as isize - range.len() as isize;
+        let lines = added_lines as isize - (last - first) as isize;
+        fn shift(
+            nodes: &mut [TopBlock],
+            r: &Span,
+            bytes: isize,
+            first: usize,
+            last: usize,
+            lines: isize,
+        ) {
+            let index = nodes.partition_point(|n| n.range.end < r.start);
+            for n in &mut nodes[index..] {
+                let map = |x: usize| {
+                    if x >= r.end {
+                        x.saturating_add_signed(bytes)
+                    } else {
+                        x.min(r.start)
+                    }
+                };
+                if n.range.start > r.start {
+                    n.range.start = map(n.range.start);
+                }
+                let end = n.range.end;
+                n.range.end = if end >= r.start {
+                    map(end).max(n.range.start)
+                } else {
+                    end
+                };
+                if n.first_line > last {
+                    n.first_line = n.first_line.saturating_add_signed(lines);
+                } else if n.first_line > first {
+                    n.first_line = first;
+                }
+                if n.last_line >= last {
+                    n.last_line = n.last_line.saturating_add_signed(lines).max(n.first_line);
+                } else if n.last_line > first {
+                    n.last_line = first;
+                }
+                shift(&mut n.children, r, bytes, first, last, lines);
+            }
+        }
+        shift(&mut self.items, &range, bytes, first, last, lines);
+    }
+    pub fn item_for_offset(&self, offset: usize) -> usize {
+        self.items
+            .partition_point(|b| b.range.start <= offset)
+            .saturating_sub(1)
+    }
+    pub fn build(text: &str, md: &Markdown) -> Self {
+        use TopBlockKind as K;
+        let starts: Vec<_> = std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(p, _)| p + 1))
+            .collect();
+        let pos = |i: usize| starts.get(i).copied().unwrap_or(text.len());
+        let node = |kind, first_line, last_line| TopBlock {
+            kind,
+            first_line,
+            last_line,
+            range: pos(first_line)..pos(last_line + 1),
+            gap_before: 0.,
+            children: vec![],
+        };
+        let mut nodes = Vec::new();
+        for b in &md.blocks {
+            let Some(raw) = text.get(b.range.clone()) else {
+                continue;
+            };
+            let raw = raw.trim();
+            let kind = match b.kind {
+                BlockKind::Heading(n) => K::Heading(n),
+                BlockKind::FrontMatter => K::FrontMatter,
+                BlockKind::List { ordered } => K::List { ordered },
+                BlockKind::ListItem { ordered } => K::ListItem { ordered },
+                BlockKind::Code => K::Code,
+                BlockKind::Rule => K::Rule,
+                BlockKind::Table => K::Table,
+                BlockKind::Quote => {
+                    match raw
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .trim_start_matches('>')
+                        .trim()
+                    {
+                        "[!NOTE]" => K::Alert(AlertKind::Note),
+                        "[!TIP]" => K::Alert(AlertKind::Tip),
+                        "[!IMPORTANT]" => K::Alert(AlertKind::Important),
+                        "[!WARNING]" => K::Alert(AlertKind::Warning),
+                        "[!CAUTION]" => K::Alert(AlertKind::Caution),
+                        _ => K::Quote,
+                    }
+                }
+                BlockKind::Paragraph if raw.eq_ignore_ascii_case("[toc]") => K::Toc,
+                BlockKind::Paragraph if raw.starts_with("[^") && raw.contains("]:") => {
+                    K::FootnoteDef
+                }
+                BlockKind::Paragraph if raw.starts_with("$$") && raw.ends_with("$$") => {
+                    K::MathPlaceholder
+                }
+                BlockKind::Paragraph
+                    if raw.starts_with("![")
+                        && md.is_block_picture_line(b.range.start, b.range.end) =>
+                {
+                    K::ImageBlock
+                }
+                _ => K::Paragraph,
+            };
+            let mut n = node(kind, b.first_line, b.last_line);
+            n.range = b.range.clone();
+            nodes.push(n);
+        }
+        nodes.sort_by_key(|n| {
+            (
+                n.range.start,
+                std::cmp::Reverse(n.range.end),
+                match n.kind {
+                    K::Quote | K::Alert(_) | K::FootnoteDef => 0,
+                    K::List { .. } => 1,
+                    K::ListItem { .. } => 2,
+                    _ => 3,
+                },
+            )
+        });
+        let mut stack: Vec<TopBlock> = vec![];
+        let mut roots = vec![];
+        fn pop(stack: &mut Vec<TopBlock>, roots: &mut Vec<TopBlock>) {
+            let child = stack.pop().unwrap();
+            if let Some(parent) = stack.last_mut() {
+                parent.children.push(child)
+            } else {
+                roots.push(child)
+            }
+        }
+        for n in nodes {
+            while stack
+                .last()
+                .is_some_and(|p| p.range.end <= n.range.start || p.range.end < n.range.end)
+            {
+                pop(&mut stack, &mut roots);
+            }
+            stack.push(n);
+        }
+        while !stack.is_empty() {
+            pop(&mut stack, &mut roots);
+        }
+        let mut items = vec![];
+        let mut next = 0;
+        for mut n in roots {
+            for i in next..n.first_line {
+                if i != next || next == 0 || !text[pos(i)..pos(i + 1)].trim().is_empty() {
+                    items.push(node(K::Empty, i, i));
+                }
+            }
+            next = n.last_line + 1;
+            match n.kind {
+                K::List { ordered } if n.children.len() > 64 => {
+                    let children = std::mem::take(&mut n.children);
+                    let mut iter = children.into_iter().peekable();
+                    while iter.peek().is_some() {
+                        let children: Vec<_> = iter.by_ref().take(64).collect();
+                        let mut chunk = node(
+                            K::ListChunk { ordered },
+                            children[0].first_line,
+                            children.last().unwrap().last_line,
+                        );
+                        chunk.children = children;
+                        items.push(chunk);
+                    }
+                }
+                K::Code => {
+                    let code = md.code_block_at(n.range.start);
+                    let open = usize::from(code.is_some_and(|c| c.fenced));
+                    let close = usize::from(code.is_some_and(|c| c.close_line.is_some()));
+                    let begin = n.first_line + open;
+                    let end = (n.last_line + 1).saturating_sub(close);
+                    if end.saturating_sub(begin) <= 128 {
+                        items.push(n);
+                        continue;
+                    }
+                    for body in (begin..end).step_by(128) {
+                        let first = if body == begin { n.first_line } else { body };
+                        let last = if body + 128 >= end {
+                            n.last_line
+                        } else {
+                            body + 127
+                        };
+                        items.push(node(K::CodeChunk, first, last));
+                    }
+                }
+                _ => items.push(n),
+            }
+        }
+        for i in next..starts.len() {
+            items.push(node(K::Empty, i, i));
+        }
+        fn gaps(nodes: &mut [TopBlock]) {
+            let mut previous = None;
+            for n in nodes {
+                let (before, after) = n.kind.margins();
+                n.gap_before = previous.map_or(0., |p: f32| p.max(before));
+                previous = Some(after);
+                gaps(&mut n.children);
+            }
+        }
+        // 压力样本可能把整份文档放在同一段内。每页最多放四个长行片段。
+        let mut pages = Vec::with_capacity(items.len());
+        for n in items {
+            if matches!(n.kind, K::Empty | K::Paragraph)
+                && n.children.is_empty()
+                && n.range.len() > ROW_CHUNK_BYTES * 4
+            {
+                let mut start = n.range.start;
+                while start < n.range.end {
+                    let line = starts.partition_point(|p| *p <= start).saturating_sub(1);
+                    let next = pos(line + 1).min(n.range.end);
+                    let mut end = (pos(line)
+                        + ((start - pos(line)) / ROW_CHUNK_BYTES + 4) * ROW_CHUNK_BYTES)
+                        .min(next);
+                    while !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    let mut page = node(n.kind, line, line);
+                    page.range = start..end;
+                    pages.push(page);
+                    start = end;
+                }
+            } else {
+                pages.push(n);
+            }
+        }
+        let mut items = pages;
+        gaps(&mut items);
+        for i in 1..items.len() {
+            let (prev, cur) = items.split_at_mut(i);
+            let p = &prev[i - 1];
+            let n = &mut cur[0];
+            if p.last_line == n.first_line
+                || (matches!(n.kind, K::ListChunk { .. } | K::CodeChunk)
+                    && p.kind == n.kind
+                    && p.range.end == n.range.start)
+            {
+                n.gap_before = 0.;
+            }
+        }
+        Self { items }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn nested_and_chunked() {
+        let text = "> - item\n>   - child\n\ntext";
+        let t = BlockTree::build(text, &Markdown::parse(text));
+        assert_eq!(t.items.len(), 2);
+        assert!(!t.items[0].children.is_empty());
+        let text = "- abc\n".repeat(130);
+        let t = BlockTree::build(&text, &Markdown::parse(&text));
+        assert_eq!(t.items[1].children.len(), 64);
+        assert_eq!(t.item_for_offset(64 * 6), 1);
+    }
+}

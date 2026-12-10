@@ -42,6 +42,8 @@ pub(crate) enum Destination {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Command {
+    Format(pumice_core::FormatCmd),
+    CopyPlain,
     New,
     Open,
     OpenFolder,
@@ -68,12 +70,34 @@ const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Find, "在文档中查找…", "Ctrl+F"),
     (Command::SearchFiles, "在文件夹中查找…", "Ctrl+Shift+F"),
     (Command::Source, "切换源码模式", "Ctrl+/"),
-    (Command::Sidebar, "切换侧边栏", "Ctrl+\\"),
+    (Command::Sidebar, "切换侧边栏", "Ctrl+Shift+L"),
     (Command::ToggleView, "切换文件树 / 文件库视图", ""),
     (Command::Theme, "切换外观", ""),
     (Command::Settings, "设置…", ""),
     (Command::Picture, "插入图片…", "Ctrl+Shift+I"),
-    (Command::CodeBlock, "插入代码块", ""),
+    (Command::CodeBlock, "插入代码块", "Ctrl+Shift+K"),
+    (Command::CopyPlain,"复制纯文本","Ctrl+Shift+C"),
+    (Command::Format(pumice_core::FormatCmd::Bold),"粗体","Ctrl+B"),
+    (Command::Format(pumice_core::FormatCmd::Italic),"斜体","Ctrl+I"),
+    (Command::Format(pumice_core::FormatCmd::Underline),"下划线","Ctrl+U"),
+    (Command::Format(pumice_core::FormatCmd::Code),"行内代码","Ctrl+Shift+`"),
+    (Command::Format(pumice_core::FormatCmd::Strike),"删除线","Alt+Shift+5"),
+    (Command::Format(pumice_core::FormatCmd::Link),"链接","Ctrl+K"),
+    (Command::Format(pumice_core::FormatCmd::ClearFormat),"清除格式","Ctrl+\\"),
+    (Command::Format(pumice_core::FormatCmd::Paragraph),"段落","Ctrl+0"),
+    (Command::Format(pumice_core::FormatCmd::PromoteHeading),"提升标题","Ctrl+="),
+    (Command::Format(pumice_core::FormatCmd::DemoteHeading),"降低标题","Ctrl+-"),
+    (Command::Format(pumice_core::FormatCmd::Quote),"引用","Ctrl+Shift+Q"),
+    (Command::Format(pumice_core::FormatCmd::OrderedList),"有序列表","Ctrl+Shift+["),
+    (Command::Format(pumice_core::FormatCmd::UnorderedList),"无序列表","Ctrl+Shift+]"),
+    (Command::Format(pumice_core::FormatCmd::Table),"表格","Ctrl+T"),
+    (Command::Format(pumice_core::FormatCmd::Heading(1)),"1 级标题","Ctrl+1"),
+    (Command::Format(pumice_core::FormatCmd::Heading(2)),"2 级标题","Ctrl+2"),
+    (Command::Format(pumice_core::FormatCmd::Heading(3)),"3 级标题","Ctrl+3"),
+    (Command::Format(pumice_core::FormatCmd::Heading(4)),"4 级标题","Ctrl+4"),
+    (Command::Format(pumice_core::FormatCmd::Heading(5)),"5 级标题","Ctrl+5"),
+    (Command::Format(pumice_core::FormatCmd::Heading(6)),"6 级标题","Ctrl+6"),
+
     (Command::TableSource, "切换表格源码", ""),
 ];
 
@@ -1081,6 +1105,8 @@ impl Workspace {
             Command::Theme => self.toggle_theme(cx),
             Command::Settings => self.open_settings(window, cx),
             Command::Picture => self.import_picture(window, cx),
+            Command::Format(cmd)=>self.apply_format(cmd,cx),
+            Command::CopyPlain=>self.copy_plain(cx),
             Command::CodeBlock => self.insert_code_block(window, cx),
             Command::TableSource => self.grid_toggle_source(window, cx),
         }
@@ -1213,7 +1239,7 @@ impl Workspace {
                     icons::SIDEBAR,
                     14.,
                     self.show_sidebar,
-                    "侧边栏  Ctrl+\\",
+                    "侧边栏  Ctrl+Shift+L",
                     cx,
                     |this, _, cx| {
                         this.sidebar_gen += 1;
@@ -1717,7 +1743,7 @@ fn command_icon(command: Command) -> &'static str {
         Command::Theme => icons::SUN,
         Command::Settings => icons::SETTINGS,
         Command::Picture => icons::FILE,
-        Command::CodeBlock => icons::FILE,
+        Command::Format(_)|Command::CopyPlain|Command::CodeBlock => icons::FILE,
         Command::TableSource => icons::OUTLINE,
     }
 }
@@ -1809,7 +1835,7 @@ impl Render for Workspace {
         };
         let width = (window.viewport_size().width - px(sidebar) - px(metrics::DOC_PAD_X * 2.))
             .max(px(200.))
-            .min(px(metrics::DOC_MAX_W - metrics::DOC_PAD_X * 2.));
+            .min(px(metrics::doc_max_width(f32::from(window.viewport_size().width)) - metrics::DOC_PAD_X * 2.));
         div()
             .size_full()
             .flex()

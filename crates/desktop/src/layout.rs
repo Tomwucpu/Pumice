@@ -138,20 +138,20 @@ impl Spacing {
 /// 单个块的段前/段后外边距，按 Typora 默认 GitHub 主题比例校准。
 pub fn block_spacing(kind: BlockKind) -> Spacing {
     match kind {
-        BlockKind::Heading(1) => Spacing::new(24., 14.),
-        BlockKind::Heading(2) => Spacing::new(22., 12.),
-        BlockKind::Heading(3) => Spacing::new(18., 8.),
-        BlockKind::Heading(4) => Spacing::new(14., 6.),
-        BlockKind::Heading(5) | BlockKind::Heading(6) => Spacing::new(12., 6.),
-        BlockKind::Heading(_) => Spacing::new(12., 6.),
+        BlockKind::Heading(1) => Spacing::new(24., 16.),
+        BlockKind::Heading(2) => Spacing::new(22., 16.),
+        BlockKind::Heading(3) => Spacing::new(18., 14.),
+        BlockKind::Heading(4) => Spacing::new(16., 12.),
+        BlockKind::Heading(5) | BlockKind::Heading(6) => Spacing::new(14., 10.),
+        BlockKind::Heading(_) => Spacing::new(14., 10.),
         BlockKind::Paragraph => Spacing::new(PARAGRAPH_GAP, PARAGRAPH_GAP),
-        BlockKind::List { .. } => Spacing::new(10., 10.),
+        BlockKind::List { .. } => Spacing::new(13., 13.),
         BlockKind::ListItem { .. } => Spacing::new(LIST_ITEM_GAP, 0.),
-        BlockKind::Quote => Spacing::new(12., 12.),
-        BlockKind::Code => Spacing::new(14., 14.),
-        BlockKind::Table => Spacing::new(14., 14.),
-        BlockKind::Rule => Spacing::new(18., 18.),
-        BlockKind::FrontMatter => Spacing::new(0., 14.),
+        BlockKind::Quote => Spacing::new(13., 13.),
+        BlockKind::Code => Spacing::new(15., 15.),
+        BlockKind::Table => Spacing::new(13., 13.),
+        BlockKind::Rule => Spacing::new(16., 16.),
+        BlockKind::FrontMatter => Spacing::new(0., 16.),
     }
 }
 
@@ -168,9 +168,7 @@ pub fn is_blank_line(doc: &Document, line: usize) -> bool {
     if line >= doc.line_count() {
         return true;
     }
-    doc.slice(doc.line_start(line)..doc.line_end(line))
-        .trim()
-        .is_empty()
+    doc.is_blank_line(line)
 }
 
 /// 将连续空行区间的每一行归类为「隐形段落分隔符」或「可编辑空段」。
@@ -432,14 +430,14 @@ mod tests {
         let text = "段落一\n\n```rust\nlet x = 1;\n```\n\n段落二\n";
         let doc = doc(text);
         let parsed = Markdown::parse(text);
-        // 行 1（空行）与行 2（开围栏）均隐藏，行 3（代码正文首行）承担 14px 段前距。
+        // 行 1（空行）与行 2（开围栏）均隐藏，行 3（代码正文首行）承担 15px 段前距。
         assert!(is_live_hidden_line(Some(&parsed), &doc, 1));
         assert!(is_live_hidden_line(Some(&parsed), &doc, 2));
-        assert_eq!(collapsed_gap_before(Some(&parsed), &doc, 3), 14.);
-        // 行 4（闭围栏）与行 5（空行）均隐藏，行 6（段落二）承担 14px 段前距。
+        assert_eq!(collapsed_gap_before(Some(&parsed), &doc, 3), 15.);
+        // 行 4（闭围栏）与行 5（空行）均隐藏，行 6（段落二）承担 15px 段前距。
         assert!(is_live_hidden_line(Some(&parsed), &doc, 4));
         assert!(is_live_hidden_line(Some(&parsed), &doc, 5));
-        assert_eq!(collapsed_gap_before(Some(&parsed), &doc, 6), 14.);
+        assert_eq!(collapsed_gap_before(Some(&parsed), &doc, 6), 15.);
     }
 
     #[test]

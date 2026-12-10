@@ -16,14 +16,21 @@ pub mod metrics {
     pub const TABS_H: f32 = 32.;
     pub const TOC_ROW_H: f32 = 27.;
     pub const TREE_ROW_H: f32 = 26.;
-    /// 正文列宽上限。内容宽度 = DOC_MAX_W - 2 * DOC_PAD_X，
-    /// 取 800 让正文约 45em，接近 Typora 默认主题的 50em。
-    pub const DOC_MAX_W: f32 = 800.;
+    /// 窗口宽度决定正文列宽，侧栏仍可进一步限制可用空间。
+    pub fn doc_max_width(width: f32) -> f32 {
+        if width >= 1800. {
+            1200.
+        } else if width >= 1400. {
+            1024.
+        } else {
+            860.
+        }
+    }
     pub const DOC_PAD_X: f32 = 36.;
     pub const DOC_PAD_TOP: f32 = 58.;
     pub const BODY_SIZE: f32 = 16.;
-    /// 正文行高按 1.7 倍字号（Typora 默认主题 1.6–1.75 之间取中值）。
-    pub const BODY_LINE: f32 = 27.2;
+    /// 正文行高按 1.6 倍字号。
+    pub const BODY_LINE: f32 = 25.6;
     pub const FIND_H: f32 = 38.;
     pub const FIELD_H: f32 = 32.;
     pub const CODE_PAD_OUTER: f32 = 10.;
@@ -62,6 +69,8 @@ pub struct Theme {
     pub code_bg: Rgba,
     pub inline_code_bg: Rgba,
     pub inline_code_border: Rgba,
+    pub table_stripe: Rgba,
+    pub alerts: [Rgba; 5],
     pub head_bg: Rgba,
     pub seg_bg: Rgba,
     pub seg_thumb: Rgba,
@@ -120,6 +129,14 @@ pub fn light() -> Theme {
         code_bg: rgb(0xf5f7fb),
         inline_code_bg: rgb(0xedf1f7),
         inline_code_border: rgb(0xd6dce8),
+        table_stripe: rgb(0xf6f8fb),
+        alerts: [
+            rgb(0x0969da),
+            rgb(0x1a7f37),
+            rgb(0x8250df),
+            rgb(0x9a6700),
+            rgb(0xcf222e),
+        ],
         head_bg: rgb(0xedf0f8),
         seg_bg: rgb(0xecf0f7),
         seg_thumb: rgb(0xffffff),
@@ -173,6 +190,14 @@ pub fn dark() -> Theme {
         code_bg: rgb(0x212630),
         inline_code_bg: rgb(0x282e39),
         inline_code_border: rgb(0x3a4250),
+        table_stripe: rgb(0x242932),
+        alerts: [
+            rgb(0x58a6ff),
+            rgb(0x56d364),
+            rgb(0xbc8cff),
+            rgb(0xe3b341),
+            rgb(0xff7b72),
+        ],
         head_bg: rgb(0x282e39),
         seg_bg: rgb(0x171a21),
         seg_thumb: rgb(0x2e3644),
@@ -236,12 +261,12 @@ impl Theme {
     /// 标题字号与行高：六级递减，H4 起回落到接近正文的大小。
     pub fn heading(&self, level: u8) -> (Pixels, Pixels) {
         match level {
-            1 => (px(30.), px(42.)),
-            2 => (px(22.), px(32.)),
-            3 => (px(18.), px(28.)),
-            4 => (px(16.), px(26.)),
-            5 => (px(15.), px(24.)),
-            _ => (px(14.), px(22.)),
+            1 => (px(36.), px(43.2)),
+            2 => (px(28.), px(34.3)),
+            3 => (px(24.), px(34.3)),
+            4 => (px(20.), px(28.)),
+            5 => (px(16.), px(22.4)),
+            _ => (px(16.), px(22.4)),
         }
     }
 
@@ -267,8 +292,35 @@ mod tests {
         let ratio = metrics::BODY_LINE / metrics::BODY_SIZE;
         assert!((1.6..=1.75).contains(&ratio), "正文行高倍数 {ratio}");
         // 正文列宽约 45em，接近 Typora 默认的 50em。
-        let content = metrics::DOC_MAX_W - metrics::DOC_PAD_X * 2.;
+        let content = metrics::doc_max_width(1280.) - metrics::DOC_PAD_X * 2.;
         assert!((700. ..=860.).contains(&content), "正文列宽 {content}");
+    }
+
+    #[test]
+    fn responsive_width_and_heading_metrics() {
+        for (w, expected) in [
+            (1399., 860.),
+            (1400., 1024.),
+            (1799., 1024.),
+            (1800., 1200.),
+        ] {
+            assert_eq!(metrics::doc_max_width(w), expected);
+        }
+        for t in [light(), dark()] {
+            for (i, (size, height)) in [
+                (36., 43.2),
+                (28., 34.3),
+                (24., 34.3),
+                (20., 28.),
+                (16., 22.4),
+                (16., 22.4),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(t.heading(i as u8 + 1), (px(size), px(height)));
+            }
+        }
     }
 
     #[test]

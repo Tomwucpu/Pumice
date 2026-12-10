@@ -24,11 +24,11 @@ use crate::{
 type Cell = (usize, usize);
 
 /// 网格字号与正文保持固定比例（0.9em of 16px），正文改字号时表格跟着变。
-const GRID_FONT_SIZE: f32 = 14.4;
+const GRID_FONT_SIZE: f32 = 14.5;
 /// 行高按 1.6 倍字号，和正文的行距节奏一致。
 const ROW_LINE_H: f32 = 23.;
 const CELL_PAD_X: f32 = 13.;
-const CELL_PAD_Y: f32 = 8.;
+const CELL_PAD_Y: f32 = 6.;
 const SETTLE_DURATION: Duration = Duration::from_millis(160);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -370,7 +370,7 @@ impl Workspace {
             .take_while(|item| item.range.start < span.end)
         {
             // 揭示态（光标在图片语法里）继续显示源码，避免与编辑冲突。
-            if revealed.contains(&picture.range) {
+            if !picture.block && revealed.contains(&picture.range) {
                 continue;
             }
             let path = self.picture(&picture.target);
@@ -384,6 +384,7 @@ impl Workspace {
             let selected = self.selected_picture == Some(picture.range.start);
             let owner = entity.clone();
             let start = picture.range.start;
+            let alt=picture.alt_range(&self.editor.view().0.slice(picture.range.clone()));
             let mut frame = div()
                 .id(("picture", start))
                 .relative()
@@ -396,9 +397,10 @@ impl Workspace {
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, window, cx| {
-                    // 单击只选中图片：不移动光标，因此不会触发标记揭示把图片换成源码。
+                    // 先选中替代文字，元信息栏与下方图片使用同一源文位置。
                     owner.update(cx, |this, cx| {
                         this.selected_picture = Some(start);
+                        if let Some(r)=&alt{this.editor.selection=pumice_core::Selection{anchor:r.start,head:r.end};}
                         this.editor.focus.focus(window);
                         cx.notify();
                     });
@@ -783,10 +785,10 @@ impl Workspace {
                     el.bg(theme.head_bg)
                         .rounded_t(px(7.))
                         .text_color(theme.text)
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::BOLD)
                 })
                 .when(row_index > 0, |el| {
-                    el.bg(theme.window_bg).when(is_last_row, |el| el.rounded_b(px(7.)))
+                    el.bg(if row_index % 2 == 0 {theme.table_stripe}else{theme.window_bg}).when(is_last_row, |el| el.rounded_b(px(7.)))
                 })
                 .child(
                     canvas(
@@ -1219,7 +1221,7 @@ impl Workspace {
                         this.grid_enter_at(
                             cell_id,
                             if is_first_row {
-                                FontWeight::SEMIBOLD
+                                FontWeight::BOLD
                             } else {
                                 FontWeight::NORMAL
                             },
@@ -1592,9 +1594,9 @@ impl Workspace {
                             .px(px(CELL_PAD_X))
                             .py(px(CELL_PAD_Y))
                             .when(col > 0, |el| el.border_l_1().border_color(theme.border))
-                            .text_size(px(14.))
+                            .text_size(px(14.5))
                             .line_height(px(ROW_LINE_H))
-                            .when(drag.from == 0, |el| el.font_weight(FontWeight::SEMIBOLD))
+                            .when(drag.from == 0, |el| el.font_weight(FontWeight::BOLD))
                             .text_color(if drag.from == 0 || col == 0 {
                                 theme.text
                             } else {
@@ -1651,9 +1653,9 @@ impl Workspace {
                                 theme.window_bg
                             })
                             .when(!is_last, |el| el.border_b_1().border_color(theme.border))
-                            .text_size(px(14.))
+                            .text_size(px(14.5))
                             .line_height(px(ROW_LINE_H))
-                            .when(r == 0, |el| el.font_weight(FontWeight::SEMIBOLD))
+                            .when(r == 0, |el| el.font_weight(FontWeight::BOLD))
                             .text_color(if r == 0 || drag.from == 0 {
                                 theme.text
                             } else {
@@ -2245,7 +2247,7 @@ impl Workspace {
         };
         let cell = selected.head;
         let weight = if cell.0 == 0 {
-            FontWeight::SEMIBOLD
+            FontWeight::BOLD
         } else {
             FontWeight::NORMAL
         };

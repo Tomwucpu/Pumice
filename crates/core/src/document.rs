@@ -117,6 +117,11 @@ impl Document {
         self.line_start(line) + bytes
     }
 
+    /// 逐块判断空行，超长段落在第一个非空白字处即可返回。
+    pub fn is_blank_line(&self, line: usize) -> bool {
+        self.text.line(line).chunks().all(|s| s.trim().is_empty())
+    }
+
     pub fn floor_boundary(&self, offset: usize) -> usize {
         self.text
             .char_to_byte(self.text.byte_to_char(offset.min(self.len())))

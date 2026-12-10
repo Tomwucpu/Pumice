@@ -7,6 +7,9 @@ pub type Span = Range<usize>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
     Heading(u8),
+    Underline,
+    Keyboard,
+    Math,
     Strong,
     Emphasis,
     Code,
@@ -69,6 +72,15 @@ pub struct Picture {
     pub block: bool,
 }
 
+impl Picture {
+    /// 替代文字允许转义括号和嵌套链接文字，不能用第一个右括号作为终点。
+    pub fn alt_range(&self, source: &str) -> Option<Span> {
+        let label = source.strip_prefix('!')?;
+        let end = link_label_end(label)?;
+        Some(self.range.start + 2..self.range.start + 1 + end)
+    }
+}
+
 /// 链接（含自动链接与引用式链接）的源文范围与目标地址。
 ///
 /// 渲染层需要它做三件事：Ctrl+点击打开、悬停提示 URL、编辑态把 URL 弱化。
@@ -121,12 +133,8 @@ pub enum BlockKind {
     FrontMatter,
     Heading(u8),
     Paragraph,
-    List {
-        ordered: bool,
-    },
-    ListItem {
-        ordered: bool,
-    },
+    List { ordered: bool },
+    ListItem { ordered: bool },
     Quote,
     Code,
     Table,
@@ -145,8 +153,19 @@ pub struct Block {
     pub last_line: usize,
 }
 
+#[derive(Clone, Debug)]
+pub struct InlineSpan {
+    pub owner: Span,
+    pub open: Span,
+    pub close: Span,
+    pub content: Span,
+    pub kind: Style,
+}
+
 #[derive(Default, Clone)]
 pub struct Markdown {
+    pub inline_spans: Vec<InlineSpan>,
+    pub empty_pairs: Vec<Span>,
     pub markers: Vec<Mark>,
     pub styles: Vec<Styled>,
     pub headings: Vec<Heading>,
@@ -341,10 +360,18 @@ fn line_starts(text: &str) -> Vec<usize> {
 }
 
 fn line_of(starts: &[usize], offset: usize) -> usize {
-    starts.partition_point(|start| *start <= offset).saturating_sub(1)
+    starts
+        .partition_point(|start| *start <= offset)
+        .saturating_sub(1)
 }
 
-fn push_block(blocks: &mut Vec<Block>, kind: BlockKind, start: usize, end: usize, starts: &[usize]) {
+fn push_block(
+    blocks: &mut Vec<Block>,
+    kind: BlockKind,
+    start: usize,
+    end: usize,
+    starts: &[usize],
+) {
     let end = end.max(start);
     blocks.push(Block {
         range: start..end,
@@ -373,6 +400,7 @@ impl Markdown {
             | Options::ENABLE_STRIKETHROUGH
             | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
             // GFM 裸 URL 自动链接、脚注与上下标。
+            | Options::ENABLE_MATH
             | Options::ENABLE_GFM
             | Options::ENABLE_FOOTNOTES
             | Options::ENABLE_SUPERSCRIPT
@@ -384,7 +412,19 @@ impl Markdown {
         let mut blocks: Vec<Block> = Vec::new();
         let mut open: Vec<(BlockKind, usize)> = Vec::new();
         let mut lists: Vec<bool> = Vec::new();
-        for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+        let mut html_stack = Vec::new();
+        let parser = Parser::new_ext(text, options);
+        // 引用定义由解析器收集，不出现在普通事件流中。
+        for (_, def) in parser.reference_definitions().iter() {
+            push_block(
+                &mut blocks,
+                BlockKind::Paragraph,
+                def.span.start,
+                def.span.end,
+                &starts,
+            );
+        }
+        for (event, range) in parser.into_offset_iter() {
             // 语义事件范围可能覆盖整个元素。只有通过原文校验的定界符才可隐藏。
             let Some(source) = text.get(range.clone()) else {
                 continue;
@@ -543,7 +583,17 @@ impl Markdown {
                     close_block(&mut open, &mut blocks, range.end, &starts);
                     None
                 }
-                Event::Start(Tag::BlockQuote(_)) => {
+                Event::Start(Tag::BlockQuote(kind)) => {
+                    if kind.is_some()
+                        && let Some(pos) = source.find("[!")
+                        && let Some(end) = source[pos..].find(']')
+                    {
+                        add_block_marks(
+                            &mut result,
+                            &range,
+                            [range.start + pos..range.start + pos + end + 1],
+                        );
+                    }
                     open.push((BlockKind::Quote, range.start));
                     result.quotes.push(range.clone());
                     let mut start = range.start;
@@ -553,7 +603,11 @@ impl Markdown {
                         if trimmed.starts_with('>') {
                             let end =
                                 offset + 1 + usize::from(trimmed.as_bytes().get(1) == Some(&b' '));
-                            add_block_marks(&mut result, &(start..start + line.len()), [offset..end]);
+                            add_block_marks(
+                                &mut result,
+                                &(start..start + line.len()),
+                                [offset..end],
+                            );
                         }
                         start += line.len();
                     }
@@ -620,7 +674,19 @@ impl Markdown {
                     close_block(&mut open, &mut blocks, range.end, &starts);
                     None
                 }
+                Event::Start(Tag::FootnoteDefinition(_)) => {
+                    open.push((BlockKind::Paragraph, range.start));
+                    None
+                }
+                Event::End(TagEnd::FootnoteDefinition) => {
+                    close_block(&mut open, &mut blocks, range.end, &starts);
+                    None
+                }
                 Event::Start(Tag::Paragraph) => {
+                    if source.trim().eq_ignore_ascii_case("[toc]") {
+                        let pos = range.start + source.find('[').unwrap();
+                        add_block_marks(&mut result, &range, [pos..pos + 5]);
+                    }
                     open.push((BlockKind::Paragraph, range.start));
                     None
                 }
@@ -673,7 +739,12 @@ impl Markdown {
                 Event::End(TagEnd::Image) => {
                     if let Some(mut value) = picture.take() {
                         value.block = picture_is_block(text, &value.range);
-                        push_marks(&mut result, &value.range, [value.range.clone()], value.block);
+                        push_marks(
+                            &mut result,
+                            &value.range,
+                            [value.range.clone()],
+                            value.block,
+                        );
                         result.pictures.push(value);
                     }
                     None
@@ -705,7 +776,13 @@ impl Markdown {
                         style: Style::FrontMatter,
                     });
                     result.front_matter = Some(block.clone());
-                    push_block(&mut blocks, BlockKind::FrontMatter, block.start, block.end, &starts);
+                    push_block(
+                        &mut blocks,
+                        BlockKind::FrontMatter,
+                        block.start,
+                        block.end,
+                        &starts,
+                    );
                     None
                 }
                 Event::Text(value) => {
@@ -725,8 +802,8 @@ impl Markdown {
                 }
                 Event::HardBreak => {
                     // 行尾的 `\\` 或两个空格：隐藏标记，换行本身由行模型负责。
-                    let token = range.start
-                        ..range.start + source.trim_end_matches(['\r', '\n']).len();
+                    let token =
+                        range.start..range.start + source.trim_end_matches(['\r', '\n']).len();
                     add_block_marks(&mut result, &range, [token]);
                     None
                 }
@@ -768,11 +845,72 @@ impl Markdown {
                     close_block(&mut open, &mut blocks, range.end, &starts);
                     None
                 }
+                Event::InlineHtml(_) if matches!(source, "<u>" | "<kbd>") => {
+                    html_stack.push((source, range));
+                    continue;
+                }
+                Event::InlineHtml(_) if matches!(source, "</u>" | "</kbd>") => {
+                    if html_stack
+                        .last()
+                        .is_some_and(|(open, _)| open[1..] == source[2..])
+                    {
+                        let (_, opening) = html_stack.pop().unwrap();
+                        let owner = opening.start..range.end;
+                        let kind = if source == "</u>" {
+                            Style::Underline
+                        } else {
+                            Style::Keyboard
+                        };
+                        result.styles.push(Styled {
+                            range: owner.clone(),
+                            style: kind,
+                        });
+                        add_marks(&mut result, &owner, [opening, range]);
+                    }
+                    continue;
+                }
+                Event::Html(_) | Event::InlineHtml(_)
+                    if source.trim_start().starts_with("<!--") =>
+                {
+                    add_marks(&mut result, &range, [range.clone()]);
+                    continue;
+                }
+                Event::InlineMath(_) | Event::DisplayMath(_) => {
+                    let width = if source.starts_with("$$") { 2 } else { 1 };
+                    if range.len() >= 2 * width {
+                        add_marks(
+                            &mut result,
+                            &range,
+                            [
+                                range.start..range.start + width,
+                                range.end - width..range.end,
+                            ],
+                        );
+                    }
+                    Some(Style::Math)
+                }
+                Event::Rule if source.trim() == "****" => {
+                    // 空加粗对与四星分割线有歧义，编辑器优先保留可编辑的标记。
+                    push_block(
+                        &mut blocks,
+                        BlockKind::Paragraph,
+                        range.start,
+                        range.end,
+                        &starts,
+                    );
+                    None
+                }
                 Event::Rule => {
                     let token =
                         range.start..range.start + source.trim_end_matches(['\r', '\n']).len();
                     add_block_marks(&mut result, &range, [token]);
-                    push_block(&mut blocks, BlockKind::Rule, range.start, range.end, &starts);
+                    push_block(
+                        &mut blocks,
+                        BlockKind::Rule,
+                        range.start,
+                        range.end,
+                        &starts,
+                    );
                     Some(Style::Rule)
                 }
                 _ => None,
@@ -802,8 +940,74 @@ impl Markdown {
         });
         result.blocks = blocks;
         result.setext_lines.sort_by_key(|line| line.start);
+        result.scan_inline_pairs(text);
         result.rebuild_indices();
         result
+    }
+
+    /// 复用解析器的定界符区间，避免在代码正文中再次解释 Markdown。
+    fn scan_inline_pairs(&mut self, text: &str) {
+        let mut pairs =
+            std::collections::BTreeMap::<(usize, usize), (Option<Span>, Option<Span>)>::new();
+        for m in self
+            .markers
+            .iter()
+            .filter(|m| !m.block && m.owner != m.token)
+        {
+            let p = pairs.entry((m.owner.start, m.owner.end)).or_default();
+            if m.token.start == m.owner.start {
+                p.0 = Some(m.token.clone());
+            }
+            if m.token.end == m.owner.end {
+                p.1 = Some(m.token.clone());
+            }
+        }
+        for ((a, b), (open, close)) in pairs {
+            if let (Some(open), Some(close)) = (open, close)
+                && open.end <= close.start
+            {
+                let kind = match &text[open.clone()] {
+                    "**" | "__" => Style::Strong,
+                    "*" | "_" => Style::Emphasis,
+                    "~~" => Style::Strike,
+                    "==" => Style::Highlight,
+                    "^" => Style::Superscript,
+                    "~" => Style::Subscript,
+                    "<u>" => Style::Underline,
+                    "<kbd>" => Style::Keyboard,
+                    "$" | "$$" => Style::Math,
+                    "[" | "<" => Style::Link,
+                    "[^" => Style::Footnote,
+                    _ => Style::Code,
+                };
+                let content = open.end..close.start;
+                if content.is_empty() {
+                    self.empty_pairs.push(a..b);
+                }
+                self.inline_spans.push(InlineSpan {
+                    owner: a..b,
+                    open,
+                    close,
+                    content,
+                    kind,
+                });
+            }
+        }
+        for pair in ["****", "``", "~~ ~~", "====", "<u></u>", "[]()"] {
+            for (pos, _) in text.match_indices(pair) {
+                let owner = pos..pos + pair.len();
+                if self.code_block_at(pos).is_none()
+                    && !self
+                        .inline_spans
+                        .iter()
+                        .any(|s| s.owner.contains(&pos) && s.kind == Style::Code)
+                {
+                    self.empty_pairs.push(owner);
+                }
+            }
+        }
+        self.empty_pairs.sort_by_key(|r| r.start);
+        self.empty_pairs.dedup();
     }
 
     fn rebuild_indices(&mut self) {
@@ -844,7 +1048,9 @@ impl Markdown {
 
     /// 命中包含该源文行的块，由内向外返回（最多回溯 64 个）。
     pub fn blocks_at_line(&self, line: usize) -> impl Iterator<Item = &Block> {
-        let index = self.blocks.partition_point(|block| block.first_line <= line);
+        let index = self
+            .blocks
+            .partition_point(|block| block.first_line <= line);
         self.blocks[..index]
             .iter()
             .rev()
@@ -947,7 +1153,9 @@ impl Markdown {
         {
             pos = pos.max(mark.content.min(line_end));
         }
-        let task_idx = self.tasks.partition_point(|task| task.range.end <= line_start);
+        let task_idx = self
+            .tasks
+            .partition_point(|task| task.range.end <= line_start);
         if let Some(task) = self
             .tasks
             .get(task_idx)
@@ -1048,6 +1256,14 @@ impl Markdown {
         if delta == 0 && removed == 0 {
             return;
         }
+        for s in &mut self.inline_spans {
+            for r in [&mut s.owner, &mut s.open, &mut s.close, &mut s.content] {
+                stretch_span(r, start, end, delta);
+            }
+        }
+        for r in &mut self.empty_pairs {
+            stretch_span(r, start, end, delta);
+        }
         for mark in &mut self.markers {
             stretch_span(&mut mark.token, start, end, delta);
             stretch_span(&mut mark.owner, start, end, delta);
@@ -1123,6 +1339,14 @@ impl Markdown {
         updated_table: Option<Span>,
     ) {
         let delta = inserted_len as isize - (edit.end - edit.start) as isize;
+        self.inline_spans.retain_mut(|s| {
+            patch_span(&mut s.open, &edit, delta, false)
+                && patch_span(&mut s.close, &edit, delta, false)
+                && patch_span(&mut s.owner, &edit, delta, true)
+                && patch_span(&mut s.content, &edit, delta, true)
+        });
+        self.empty_pairs
+            .retain_mut(|s| patch_span(s, &edit, delta, false));
 
         // 编辑落在定界符上（删掉一部分，或在定界符内部插入）时主动失效该元素：
         // 宁可短暂显示源码，也不要错误地继续加粗/保持链接。
@@ -1133,7 +1357,9 @@ impl Markdown {
             .filter(|mark| {
                 let token = &mark.token;
                 (edit.start < token.end && token.start < edit.end)
-                    || (edit.start == edit.end && token.start < edit.start && edit.start < token.end)
+                    || (edit.start == edit.end
+                        && token.start < edit.start
+                        && edit.start < token.end)
             })
             .map(|mark| mark.owner.clone())
             .collect();
@@ -1153,8 +1379,8 @@ impl Markdown {
         });
 
         self.styles.retain_mut(|item| {
-            let stretch = same_line
-                && !matches!(item.style, Style::Bullet | Style::Task(_) | Style::Rule);
+            let stretch =
+                same_line && !matches!(item.style, Style::Bullet | Style::Task(_) | Style::Rule);
             !touched.contains(&item.range) && patch_span(&mut item.range, &edit, delta, stretch)
         });
 
@@ -1191,8 +1417,8 @@ impl Markdown {
             } else if block.range.start >= edit.end {
                 shift_span(&mut block.range, delta);
                 block.first_line = (block.first_line as isize + line_delta).max(0) as usize;
-                block.last_line = (block.last_line as isize + line_delta)
-                    .max(block.first_line as isize) as usize;
+                block.last_line =
+                    (block.last_line as isize + line_delta).max(block.first_line as isize) as usize;
                 true
             } else if same_line && edit.start > block.range.start && edit.end <= block.range.end {
                 // 行内编辑：块只是变长，行号不变。
@@ -1246,27 +1472,47 @@ impl Markdown {
         let shift = range.start;
         let hit = |span: &Span| span.start < range.end && range.start < span.end;
 
+        self.inline_spans.retain(|s| !hit(&s.owner));
+        self.inline_spans
+            .extend(fresh.inline_spans.into_iter().map(|mut s| {
+                for r in [&mut s.owner, &mut s.open, &mut s.close, &mut s.content] {
+                    shift_span(r, shift as isize);
+                }
+                s
+            }));
+        self.inline_spans.sort_by_key(|s| s.owner.start);
+        self.empty_pairs.retain(|r| !hit(r));
+        self.empty_pairs.extend(
+            fresh
+                .empty_pairs
+                .into_iter()
+                .map(|r| r.start + shift..r.end + shift),
+        );
         self.markers
             .retain(|mark| !(hit(&mark.token) || hit(&mark.owner)));
-        self.markers.extend(fresh.markers.into_iter().map(|mark| Mark {
-            owner: mark.owner.start + shift..mark.owner.end + shift,
-            token: mark.token.start + shift..mark.token.end + shift,
-            block: mark.block,
-        }));
+        self.markers
+            .extend(fresh.markers.into_iter().map(|mark| Mark {
+                owner: mark.owner.start + shift..mark.owner.end + shift,
+                token: mark.token.start + shift..mark.token.end + shift,
+                block: mark.block,
+            }));
         self.styles.retain(|item| !hit(&item.range));
-        self.styles.extend(fresh.styles.into_iter().map(|item| Styled {
-            range: item.range.start + shift..item.range.end + shift,
-            style: item.style,
-        }));
+        self.styles
+            .extend(fresh.styles.into_iter().map(|item| Styled {
+                range: item.range.start + shift..item.range.end + shift,
+                style: item.style,
+            }));
         self.headings.retain(|item| !hit(&item.range));
         self.headings
-            .extend(fresh.headings.into_iter().map(|heading| Heading {
-                range: heading.range.start + shift..heading.range.end + shift,
-                level: heading.level,
-                title: heading.title,
-                underline: heading
-                    .underline
-                    .map(|span| span.start + shift..span.end + shift),
+            .extend(fresh.headings.into_iter().map(|heading| {
+                Heading {
+                    range: heading.range.start + shift..heading.range.end + shift,
+                    level: heading.level,
+                    title: heading.title,
+                    underline: heading
+                        .underline
+                        .map(|span| span.start + shift..span.end + shift),
+                }
             }));
         self.pictures.retain(|item| !hit(&item.range));
         self.pictures
@@ -1277,19 +1523,18 @@ impl Markdown {
                 block: item.block,
             }));
         self.tasks.retain(|item| !hit(&item.range));
-        self.tasks
-            .extend(fresh.tasks.into_iter().map(|item| Task {
-                range: item.range.start + shift..item.range.end + shift,
-                checked: item.checked,
-            }));
+        self.tasks.extend(fresh.tasks.into_iter().map(|item| Task {
+            range: item.range.start + shift..item.range.end + shift,
+            checked: item.checked,
+        }));
         self.links.retain(|item| !hit(&item.range));
-        self.links
-            .extend(fresh.links.into_iter().map(|item| Link {
-                range: item.range.start + shift..item.range.end + shift,
-                target: item.target,
-                label: item.label,
-            }));
-        self.item_marks.retain(|item| !(hit(&item.item) || hit(&item.marker)));
+        self.links.extend(fresh.links.into_iter().map(|item| Link {
+            range: item.range.start + shift..item.range.end + shift,
+            target: item.target,
+            label: item.label,
+        }));
+        self.item_marks
+            .retain(|item| !(hit(&item.item) || hit(&item.marker)));
         self.item_marks
             .extend(fresh.item_marks.into_iter().map(|item| ItemMark {
                 item: item.item.start + shift..item.item.end + shift,
@@ -1307,33 +1552,48 @@ impl Markdown {
             }));
         self.code_blocks.retain(|item| !hit(&item.range));
         self.code_blocks
-            .extend(fresh.code_blocks.into_iter().map(|item| CodeBlock {
-                range: item.range.start + shift..item.range.end + shift,
-                fenced: item.fenced,
-                language: item.language,
-                open_line: item.open_line.start + shift..item.open_line.end + shift,
-                info_span: item.info_span.start + shift..item.info_span.end + shift,
-                content: item.content.start + shift..item.content.end + shift,
-                close_line: item
-                    .close_line
-                    .map(|span| span.start + shift..span.end + shift),
+            .extend(fresh.code_blocks.into_iter().map(|item| {
+                CodeBlock {
+                    range: item.range.start + shift..item.range.end + shift,
+                    fenced: item.fenced,
+                    language: item.language,
+                    open_line: item.open_line.start + shift..item.open_line.end + shift,
+                    info_span: item.info_span.start + shift..item.info_span.end + shift,
+                    content: item.content.start + shift..item.content.end + shift,
+                    close_line: item
+                        .close_line
+                        .map(|span| span.start + shift..span.end + shift),
+                }
             }));
         self.quotes.retain(|item| !hit(item));
-        self.quotes
-            .extend(fresh.quotes.into_iter().map(|span| span.start + shift..span.end + shift));
+        self.quotes.extend(
+            fresh
+                .quotes
+                .into_iter()
+                .map(|span| span.start + shift..span.end + shift),
+        );
         self.items.retain(|item| !hit(item));
-        self.items
-            .extend(fresh.items.into_iter().map(|span| span.start + shift..span.end + shift));
+        self.items.extend(
+            fresh
+                .items
+                .into_iter()
+                .map(|span| span.start + shift..span.end + shift),
+        );
         self.tables.retain(|item| !hit(item));
-        self.tables
-            .extend(fresh.tables.into_iter().map(|span| span.start + shift..span.end + shift));
+        self.tables.extend(
+            fresh
+                .tables
+                .into_iter()
+                .map(|span| span.start + shift..span.end + shift),
+        );
         self.blocks.retain(|item| !hit(&item.range));
-        self.blocks.extend(fresh.blocks.into_iter().map(|item| Block {
-            range: item.range.start + shift..item.range.end + shift,
-            kind: item.kind,
-            first_line: item.first_line + base_line,
-            last_line: item.last_line + base_line,
-        }));
+        self.blocks
+            .extend(fresh.blocks.into_iter().map(|item| Block {
+                range: item.range.start + shift..item.range.end + shift,
+                kind: item.kind,
+                first_line: item.first_line + base_line,
+                last_line: item.last_line + base_line,
+            }));
         self.setext_lines.retain(|item| !hit(item));
         self.setext_lines.extend(
             fresh
@@ -1350,9 +1610,7 @@ impl Markdown {
         );
         if range.start == 0 {
             // 只有文档开头才可能重新识别出 front matter。
-            self.front_matter = fresh
-                .front_matter
-                .map(|span| span.start..span.end);
+            self.front_matter = fresh.front_matter.map(|span| span.start..span.end);
         }
 
         self.markers.sort_by_key(|mark| mark.token.start);
@@ -1523,14 +1781,14 @@ fn patch_code_block(block: &mut CodeBlock, edit: &Span, delta: isize) -> bool {
             return false;
         }
         block.info_span.end = next_info_end as usize;
-        block.open_line.end = (block.open_line.end as isize + delta)
-            .max(block.open_line.start as isize) as usize;
+        block.open_line.end =
+            (block.open_line.end as isize + delta).max(block.open_line.start as isize) as usize;
         shift_span(&mut block.content, delta);
         if let Some(close) = &mut block.close_line {
             shift_span(close, delta);
         }
-        block.range.end = (block.range.end as isize + delta)
-            .max(block.range.start as isize) as usize;
+        block.range.end =
+            (block.range.end as isize + delta).max(block.range.start as isize) as usize;
         return true;
     }
     false
@@ -1758,11 +2016,7 @@ fn scan_escapes(text: &str, result: &mut Markdown) {
             .replacements
             .iter()
             .any(|item| item.range.contains(&i));
-        if bytes[i] == b'\\'
-            && bytes[i + 1].is_ascii_punctuation()
-            && !skipped(i)
-            && !covered
-        {
+        if bytes[i] == b'\\' && bytes[i + 1].is_ascii_punctuation() && !skipped(i) && !covered {
             result.replacements.push(Replacement {
                 range: i..i + 2,
                 text: text[i + 1..].chars().next().unwrap().to_string(),
@@ -1826,7 +2080,9 @@ fn picture_is_block(text: &str, range: &Span) -> bool {
     let Some(after) = text.get(range.end..) else {
         return false;
     };
-    let line_end = after.find('\n').map_or(text.len(), |index| range.end + index);
+    let line_end = after
+        .find('\n')
+        .map_or(text.len(), |index| range.end + index);
     let Some(line) = text.get(line_start..line_end) else {
         return false;
     };

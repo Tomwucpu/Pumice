@@ -8,17 +8,18 @@ use std::{
 
 use gpui::{prelude::*, *};
 use pumice_core::{
-    CodeBlock, Continuation, Document, HighlightToken, Markdown, Selection, Style as MarkdownStyle,
-    TokenKind, continuation, dedent_line, highlight_block, indent_line, indent_step, parse_prefix,
-    prefix_boundary, renumber,
+    BlockTree, CodeBlock, Continuation, Document, HighlightToken, Markdown, Selection,
+    Style as MarkdownStyle, TokenKind, continuation, dedent_line, highlight_block, indent_line,
+    indent_step, parse_prefix, prefix_boundary, renumber,
 };
 
 /// 同步解析与同步重排的上限：超过后交给后台解析，编辑路径不再做全文扫描。
 pub const SYNC_PARSE_LIMIT: usize = 64 * 1024;
 
 use crate::{
-    anim, icons, layout, outline,
+    anim, icons, layout,
     layout::RenderMode,
+    outline,
     rows::Rows,
     search,
     theme::{Theme, fade, metrics, mix},
@@ -65,6 +66,28 @@ actions!(
         Find,
         SearchFiles,
         OpenFolder,
+        Bold,
+        Italic,
+        Underline,
+        InlineCode,
+        Strike,
+        InsertLink,
+        ClearFormat,
+        Paragraph,
+        PromoteHeading,
+        DemoteHeading,
+        Quote,
+        OrderedList,
+        UnorderedList,
+        InsertTable,
+        Heading1,
+        Heading2,
+        Heading3,
+        Heading4,
+        Heading5,
+        Heading6,
+        CopyPlain,
+        InsertCodeFence,
         Palette,
         Dismiss
     ]
@@ -94,6 +117,28 @@ pub fn bindings(cx: &mut App) {
         KeyBinding::new("tab", Tab, Some("Editor")),
         KeyBinding::new("shift-tab", BackTab, Some("Editor")),
         KeyBinding::new("ctrl-a", SelectAll, Some("Editor")),
+        KeyBinding::new("ctrl-b", Bold, Some("Editor")),
+        KeyBinding::new("ctrl-i", Italic, Some("Editor")),
+        KeyBinding::new("ctrl-u", Underline, Some("Editor")),
+        KeyBinding::new("ctrl-shift-`", InlineCode, Some("Editor")),
+        KeyBinding::new("alt-shift-5", Strike, Some("Editor")),
+        KeyBinding::new("ctrl-k", InsertLink, Some("Editor")),
+        KeyBinding::new("ctrl-\\", ClearFormat, Some("Editor")),
+        KeyBinding::new("ctrl-0", Paragraph, Some("Editor")),
+        KeyBinding::new("ctrl-=", PromoteHeading, Some("Editor")),
+        KeyBinding::new("ctrl--", DemoteHeading, Some("Editor")),
+        KeyBinding::new("ctrl-shift-q", Quote, Some("Editor")),
+        KeyBinding::new("ctrl-shift-[", OrderedList, Some("Editor")),
+        KeyBinding::new("ctrl-shift-]", UnorderedList, Some("Editor")),
+        KeyBinding::new("ctrl-t", InsertTable, Some("Editor")),
+        KeyBinding::new("ctrl-1", Heading1, Some("Editor")),
+        KeyBinding::new("ctrl-2", Heading2, Some("Editor")),
+        KeyBinding::new("ctrl-3", Heading3, Some("Editor")),
+        KeyBinding::new("ctrl-4", Heading4, Some("Editor")),
+        KeyBinding::new("ctrl-5", Heading5, Some("Editor")),
+        KeyBinding::new("ctrl-6", Heading6, Some("Editor")),
+        KeyBinding::new("ctrl-shift-c", CopyPlain, Some("Editor")),
+        KeyBinding::new("ctrl-shift-k", InsertCodeFence, Some("Editor")),
         KeyBinding::new("ctrl-c", Copy, Some("Editor")),
         KeyBinding::new("ctrl-x", Cut, Some("Editor")),
         KeyBinding::new("ctrl-v", Paste, Some("Editor")),
@@ -101,11 +146,11 @@ pub fn bindings(cx: &mut App) {
         KeyBinding::new("ctrl-y", Redo, Some("Editor")),
         KeyBinding::new("ctrl-shift-z", Redo, Some("Editor")),
         KeyBinding::new("ctrl-/", ToggleSource, None),
-        KeyBinding::new("ctrl-\\", ToggleSidebar, None),
+        KeyBinding::new("ctrl-shift-l", ToggleSidebar, None),
         KeyBinding::new("ctrl-f", Find, None),
         KeyBinding::new("ctrl-shift-f", SearchFiles, None),
         KeyBinding::new("ctrl-shift-o", OpenFolder, None),
-        KeyBinding::new("ctrl-k", Palette, None),
+        KeyBinding::new("ctrl-shift-p", Palette, None),
         KeyBinding::new("ctrl-shift-i", InsertPicture, None),
         KeyBinding::new("ctrl-s", Save, None),
         KeyBinding::new("ctrl-shift-s", SaveAs, None),
@@ -120,6 +165,7 @@ struct Composition {
     original: Range<usize>,
     view: Document,
     rows: Rows,
+    block_tree: BlockTree,
     marked: Range<usize>,
     selection: Selection,
     /// 与 overlay 文本对齐的解析结果：整篇区间按预编辑量平移，不丢弃任何元素。
@@ -134,6 +180,7 @@ pub struct Editor {
     pub focus: FocusHandle,
     pub list: ListState,
     rows: Rows,
+    block_tree: BlockTree,
     pub parsed: Markdown,
     /// 解析时一并构建的大纲，避免每次渲染重新分配标题字符串。
     pub outline: Vec<outline::Entry>,
@@ -154,6 +201,8 @@ pub struct Editor {
     highlights: RefCell<BTreeMap<usize, CachedHighlight>>,
     /// 行排版缓存（按显示行），滚动时复用 shaping 结果。
     shapes: RefCell<BTreeMap<usize, Rc<ShapeEntry>>>,
+    expanded_inline: Option<Range<usize>>,
+    preferred_x: Cell<Option<Pixels>>,
     dragging: bool,
     /// 光标当前是否处于可见相位，由聚焦时的定时任务翻转。
     pub caret_on: bool,
@@ -170,6 +219,7 @@ impl Editor {
             focus: cx.focus_handle(),
             list: ListState::new(1, ListAlignment::Top, px(160.)),
             rows: Rows::default(),
+            block_tree: BlockTree::default(),
             parsed: Markdown::default(),
             outline: Vec::new(),
             words: 0,
@@ -184,6 +234,8 @@ impl Editor {
             layouts: Rc::default(),
             highlights: RefCell::default(),
             shapes: RefCell::default(),
+            expanded_inline: None,
+            preferred_x: Cell::new(None),
             dragging: false,
             caret_on: true,
             task_toggle_seq: 0,
@@ -191,19 +243,32 @@ impl Editor {
         }
     }
 
-    /// 第 `row` 个显示行对应的源文行号。
-    pub fn line_at_row(&self, row: usize) -> usize {
-        let count = self.rows.count(&self.doc);
-        if count == 0 {
-            return 0;
-        }
-        self.rows.range(&self.doc, row.min(count - 1)).0
-    }
-
     /// 视口第一行对应的源文偏移，用于大纲滚动联动。
     pub fn top_offset(&self) -> usize {
-        let row = self.list.logical_scroll_top().item_ix;
-        self.doc.line_start(self.line_at_row(row))
+        let scroll = self.list.logical_scroll_top();
+        let row = scroll.item_ix;
+        if let Some(bounds) = self.list.bounds_for_item(row) {
+            let top = bounds.top() + scroll.offset_in_item;
+            if let Some(g) = self
+                .layouts
+                .borrow()
+                .values()
+                .find(|g| g.bounds.bottom() > top && g.bounds.top() >= bounds.top())
+            {
+                return g.byte_at(point(g.bounds.left(), top.max(g.bounds.top())));
+            }
+        }
+        if self.source {
+            self.rows
+                .range(
+                    &self.doc,
+                    row.min(self.rows.count(&self.doc).saturating_sub(1)),
+                )
+                .1
+                .start
+        } else {
+            self.tree().items.get(row).map_or(0, |n| n.range.start)
+        }
     }
 
     pub fn current_hit(&self) -> Option<Range<usize>> {
@@ -211,6 +276,7 @@ impl Editor {
     }
 
     pub fn load(&mut self, text: &str, recovered: bool, caret: usize) {
+        self.expanded_inline = None;
         self.doc = Document::new(text);
         if recovered {
             self.doc.mark_recovered();
@@ -246,7 +312,8 @@ impl Editor {
         self.composition = None;
         self.task_anim = None;
         self.rows = Rows::new(&self.doc);
-        self.list.reset(self.rows.count(&self.doc));
+        self.block_tree = BlockTree::build(text, &self.parsed);
+        self.reset_items();
         self.reveal(caret);
     }
 
@@ -310,18 +377,37 @@ impl Editor {
             })
     }
 
-    fn view_rows(&self) -> &Rows {
+    pub(crate) fn view_rows(&self) -> &Rows {
         self.composition
             .as_ref()
             .map_or(&self.rows, |ime| &ime.rows)
     }
 
+    fn tree(&self) -> &BlockTree {
+        self.composition
+            .as_ref()
+            .map_or(&self.block_tree, |ime| &ime.block_tree)
+    }
+    fn item_at(&self, offset: usize) -> usize {
+        if self.source {
+            self.view_rows().row(self.view().0, offset)
+        } else {
+            self.tree().item_for_offset(offset)
+        }
+    }
+    fn reset_items(&self) {
+        self.list.reset(if self.source {
+            self.view_rows().count(self.view().0)
+        } else {
+            self.tree().items.len()
+        });
+    }
     pub fn reveal(&self, offset: usize) {
-        self.list
-            .scroll_to_reveal_item(self.rows.row(&self.doc, offset));
+        self.list.scroll_to_reveal_item(self.item_at(offset));
     }
 
     fn move_to(&mut self, offset: usize, extend: bool) {
+        self.expanded_inline = None;
         self.selection.head = offset;
         if !extend {
             self.selection.anchor = offset;
@@ -369,12 +455,21 @@ impl Workspace {
                         })
                         .collect::<Vec<_>>();
                     let words = count_words(&text, markdown.front_matter.as_ref());
-                    (markdown, outline, words)
+                    {
+                        let tree = BlockTree::build(&text, &markdown);
+                        (markdown, outline, words, tree)
+                    }
                 })
                 .await;
             let _ = entity.update(cx, |this, cx| {
                 this.editor.parsing = false;
                 if this.editor.doc.revision() == revision && this.editor.generation == generation {
+                    let top = this.editor.top_offset();
+                    let mut scroll = this.editor.list.logical_scroll_top();
+                    this.editor.block_tree = parsed.3;
+                    this.editor.reset_items();
+                    scroll.item_ix = this.editor.item_at(top);
+                    this.editor.list.scroll_to(scroll);
                     this.editor.parsed = parsed.0;
                     this.editor.outline = parsed.1;
                     this.editor.words = parsed.2;
@@ -427,7 +522,7 @@ impl Workspace {
         let (first_line, last_line) = (block.first_line, block.last_line);
         let start = self.editor.doc.line_start(first_line);
         let end = (self.editor.doc.line_end(last_line) + 1).min(len);
-        if start >= end {
+        if start >= end || end - start > SYNC_PARSE_LIMIT {
             return;
         }
         let slice = self.editor.doc.slice(start..end);
@@ -445,11 +540,8 @@ impl Workspace {
             return;
         }
         let line = self.editor.doc.line_at(self.editor.selection.head);
-        let after_pad = layout::collapsed_gap_before(
-            self.editor.analysis(),
-            &self.editor.doc,
-            line,
-        );
+        let after_pad =
+            layout::collapsed_gap_before(self.editor.analysis(), &self.editor.doc, line);
         let delta = after_pad - before_pad;
         if delta.abs() < 0.5 {
             return;
@@ -463,7 +555,18 @@ impl Workspace {
             &|row: usize| {
                 layouts
                     .borrow()
-                    .get(&row)
+                    .get(&if self.editor.source {
+                        self.editor
+                            .rows
+                            .range(
+                                &self.editor.doc,
+                                row.min(self.editor.rows.count(&self.editor.doc).saturating_sub(1)),
+                            )
+                            .1
+                            .start
+                    } else {
+                        self.editor.tree().items.get(row)?.range.start
+                    })
                     .map(|geometry| f32::from(geometry.bounds.size.height))
             },
         );
@@ -526,7 +629,8 @@ impl Workspace {
         self.outline_state.clear_selection();
         self.editor.caret_on = true;
         let before = self.editor.selection;
-        let after = selection_override.unwrap_or_else(|| Selection::caret(range.start + text.len()));
+        let after =
+            selection_override.unwrap_or_else(|| Selection::caret(range.start + text.len()));
         // 记录编辑前光标行的段前折叠间距：块间距变化会让光标上下移动，
         // 事后据此补偿滚动位置（见 anchor_scroll_after_edit）。
         let before_pad = if self.editor.source {
@@ -547,20 +651,27 @@ impl Workspace {
         self.editor.doc.edit(range.clone(), text, before, after);
         if self.editor.parsed_generation == self.editor.generation {
             let line_delta = self.editor.doc.line_count() as isize - old_count as isize;
-            self.editor
-                .parsed
-                .patch(range, text.len(), same_line, line_delta, updated_table);
+            self.editor.parsed.patch(
+                range.clone(),
+                text.len(),
+                same_line,
+                line_delta,
+                updated_table,
+            );
         }
+        self.editor.expanded_inline = None;
         self.editor.selection = after;
         let new_count = self.editor.doc.line_count();
         let added = new_count + last + 1 - first - old_count;
         self.editor
             .rows
             .update(first, last + 1 - first, added, &self.editor.doc);
-        self.editor.list.splice(
-            first_row..last_row,
-            self.editor.rows.first(first + added) - first_row,
-        );
+        if self.editor.source {
+            self.editor.list.splice(
+                first_row..last_row,
+                self.editor.rows.first(first + added) - first_row,
+            );
+        }
         if reveal_after {
             self.editor.reveal(after.head);
         }
@@ -568,6 +679,22 @@ impl Workspace {
         // 逐键解析策略：小文档编辑后同步全文解析（同时更新大纲与字数），
         // 大文档只同步解析光标所在的块，全文解析仍交给后台任务。
         self.sync_parse_after_edit();
+        if self.editor.doc.len() > SYNC_PARSE_LIMIT && same_line {
+            self.editor
+                .block_tree
+                .shift_edit(range, text.len(), first, last, 0);
+        } else {
+            self.editor.block_tree =
+                BlockTree::build(&self.editor.doc.snapshot().to_string(), &self.editor.parsed);
+        }
+        if !self.editor.source {
+            let scroll = self.editor.list.logical_scroll_top();
+            self.editor.reset_items();
+            self.editor.list.scroll_to(scroll);
+            if reveal_after {
+                self.editor.reveal(after.head);
+            }
+        }
         self.anchor_scroll_after_edit(before_pad, cx);
         self.schedule_parse(cx);
         self.schedule_draft(cx);
@@ -603,7 +730,30 @@ impl Workspace {
             );
             return;
         }
-        self.replace(range, text, cx);
+        if !self.editor.source && text.chars().count() == 1 {
+            let raw = self.editor.doc.slice(range.clone());
+            let mut local = pumice_core::Selection {
+                anchor: self.editor.selection.anchor - range.start,
+                head: self.editor.selection.head - range.start,
+            };
+            let mut context = raw;
+            if range.end < self.editor.doc.len() {
+                context.push_str(
+                    &self
+                        .editor
+                        .doc
+                        .slice(range.end..self.editor.doc.grapheme(range.end, true)),
+                );
+            }
+            let mut plan = pumice_core::plan_text_input(&context, local, text);
+            plan.range = range;
+            local.anchor = plan.selection.anchor + plan.range.start;
+            local.head = plan.selection.head + plan.range.start;
+            plan.selection = local;
+            self.apply_plan(plan, cx);
+        } else {
+            self.replace(range, text, cx);
+        }
     }
 
     pub fn insert_code_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -750,6 +900,25 @@ impl Workspace {
             self.insert(nl, cx);
             return;
         }
+        let current = self
+            .editor
+            .doc
+            .line(self.editor.doc.line_at(self.editor.selection.head))
+            .1;
+        let in_code = self
+            .editor
+            .parsed
+            .code_block_at(self.editor.selection.head.saturating_sub(1))
+            .is_some();
+        let fence =
+            current.trim_start().starts_with("```") || current.trim_start().starts_with("~~~");
+        if !in_code || fence {
+            let text = self.editor.doc.snapshot().to_string();
+            let plan =
+                pumice_core::plan_enter(&text, self.editor.selection, &self.editor.parsed, false);
+            self.apply_plan(plan, cx);
+            return;
+        }
         let selection = self.editor.selection;
         let range = selection.range();
         let head = selection.head;
@@ -789,7 +958,11 @@ impl Workspace {
                 if let Some(task) = task {
                     let raw_line = doc.slice(line_start..line_end);
                     let rel_task_start = task.range.start.saturating_sub(line_start);
-                    let rel_task_end = task.range.end.saturating_sub(line_start).min(raw_line.len());
+                    let rel_task_end = task
+                        .range
+                        .end
+                        .saturating_sub(line_start)
+                        .min(raw_line.len());
                     let trailing_space = raw_line[rel_task_end..]
                         .chars()
                         .next()
@@ -797,12 +970,13 @@ impl Workspace {
                     let content_start = task.range.end + usize::from(trailing_space);
                     if head >= content_start {
                         let before_box = &raw_line[..rel_task_start];
-                        let bullet_rel = syntax
-                            .styles_in(line_start..task.range.start)
-                            .find_map(|s| {
-                                matches!(s.style, MarkdownStyle::Bullet)
-                                    .then_some(s.range.start - line_start)
-                            });
+                        let bullet_rel =
+                            syntax
+                                .styles_in(line_start..task.range.start)
+                                .find_map(|s| {
+                                    matches!(s.style, MarkdownStyle::Bullet)
+                                        .then_some(s.range.start - line_start)
+                                });
                         let body = &raw_line[(content_start - line_start)..];
                         if body.trim().is_empty() {
                             let keep = bullet_rel
@@ -833,7 +1007,9 @@ impl Workspace {
                             cx,
                         );
                         if self.editor.parsed_generation == self.editor.generation {
-                            self.editor.parsed.insert_task(new_bullet, &new_box_range, false);
+                            self.editor
+                                .parsed
+                                .insert_task(new_bullet, &new_box_range, false);
                         }
                         return;
                     }
@@ -846,10 +1022,7 @@ impl Workspace {
                         && let Some(fence_ch) = trimmed.as_bytes().first().copied()
                         && matches!(fence_ch, b'`' | b'~')
                     {
-                        let fence_len = trimmed
-                            .bytes()
-                            .take_while(|ch| *ch == fence_ch)
-                            .count();
+                        let fence_len = trimmed.bytes().take_while(|ch| *ch == fence_ch).count();
                         let info = &trimmed[fence_len..];
                         if fence_len >= 3 && (fence_ch == b'~' || !info.contains('`')) {
                             let indent = &raw_line[..lead];
@@ -943,7 +1116,10 @@ impl Workspace {
         // 普通段落与标题：Typora 习惯 Enter 另起一段（写入 `\n\n`），
         // 已处在多空行中的空段上则只追加单换行以免一次跳出两行。
         let cur_line = self.editor.doc.line_at(head);
-        if range.is_empty() && layout::is_blank_line(&self.editor.doc, cur_line) && self.editor.doc.len() > 0 {
+        if range.is_empty()
+            && layout::is_blank_line(&self.editor.doc, cur_line)
+            && self.editor.doc.len() > 0
+        {
             self.insert(nl, cx);
         } else {
             self.insert(&format!("{nl}{nl}"), cx);
@@ -1054,7 +1230,9 @@ impl Workspace {
         let (first_body, last_body) = code_block_body_lines(doc, &block);
         let start_line = doc.line_at(sel_range.start).clamp(first_body, last_body);
         let mut end_line = doc.line_at(sel_range.end).clamp(first_body, last_body);
-        if !sel_range.is_empty() && end_line > start_line && sel_range.end == doc.line_start(end_line)
+        if !sel_range.is_empty()
+            && end_line > start_line
+            && sel_range.end == doc.line_start(end_line)
         {
             end_line -= 1;
         }
@@ -1062,7 +1240,8 @@ impl Workspace {
         let edit_start = doc.line_start(start_line);
         let edit_end = doc.line_end(end_line);
         let nl = self.newline();
-        let mut replaced = String::with_capacity(edit_end - edit_start + (end_line - start_line + 1) * 4);
+        let mut replaced =
+            String::with_capacity(edit_end - edit_start + (end_line - start_line + 1) * 4);
         let mut new_anchor = selection.anchor;
         let mut new_head = selection.head;
         let mut delta_anchor: isize = 0;
@@ -1198,6 +1377,9 @@ impl Workspace {
         let line = self.editor.doc.line_at(head);
         let start = self.editor.doc.line_start(line);
         let live_min = self.live_content_start(line);
+        if !matches!(kind, "up" | "down") {
+            self.editor.preferred_x.set(None);
+        }
         let endpoint = match kind {
             "left" if !select && !range.is_empty() => range.start,
             "right" if !select && !range.is_empty() => range.end,
@@ -1266,9 +1448,13 @@ impl Workspace {
                     .editor
                     .layouts
                     .borrow()
-                    .get(&self.editor.rows.row(&self.editor.doc, head))
+                    .range(..=head)
+                    .next_back()
+                    .map(|(_, g)| g)
                     .and_then(|geometry| {
                         let mut position = geometry.position(head)?;
+                        position.x = self.editor.preferred_x.get().unwrap_or(position.x);
+                        self.editor.preferred_x.set(Some(position.x));
                         let forward = kind == "down";
                         position.y += geometry.line_height * if forward { 1.5 } else { -0.5 };
                         hit(&self.editor.layouts.borrow(), position, false)
@@ -1379,6 +1565,19 @@ impl Workspace {
     fn erase(&mut self, forward: bool, cx: &mut Context<Self>) {
         self.clear_composition(cx);
         let range = self.editor.selection.range();
+        if !self.editor.source && range.is_empty() {
+            let text = self.editor.doc.snapshot().to_string();
+            if let Some(plan) =
+                pumice_core::plan_erase(&text, self.editor.selection, &self.editor.parsed, forward)
+            {
+                let ordinary = self.editor.doc.grapheme(range.start, forward);
+                let normal = ordinary.min(range.start)..ordinary.max(range.start);
+                if plan.range != normal || plan.expand_owner.is_some() {
+                    self.apply_plan(plan, cx);
+                    return;
+                }
+            }
+        }
         if range.is_empty() {
             if !forward
                 && !self.editor.source
@@ -1550,6 +1749,10 @@ impl Workspace {
                 self.editor.parsed_revision = self.editor.doc.revision();
                 self.editor.parsed_generation = self.editor.generation;
             }
+            self.editor.block_tree =
+                BlockTree::build(&self.editor.doc.snapshot().to_string(), &self.editor.parsed);
+            self.editor.reset_items();
+            self.editor.reveal(selection.head);
             self.normalize_live_caret();
             self.schedule_parse(cx);
             self.schedule_draft(cx);
@@ -1569,6 +1772,34 @@ impl Workspace {
         }
     }
 
+    fn apply_plan(&mut self, plan: pumice_core::EditPlan, cx: &mut Context<Self>) {
+        if plan.range.is_empty() && plan.replacement.is_empty() {
+            self.editor.selection = plan.selection;
+            self.editor.reveal(plan.selection.head);
+            cx.notify();
+        } else {
+            self.replace_with_selection(plan.range, &plan.replacement, plan.selection, cx);
+            self.editor.expanded_inline = plan.expand_owner;
+        }
+    }
+    pub(crate) fn apply_format(&mut self, cmd: pumice_core::FormatCmd, cx: &mut Context<Self>) {
+        let text = self.editor.doc.snapshot().to_string();
+        self.apply_plan(
+            pumice_core::plan_format(&text, self.editor.selection, &self.editor.parsed, cmd),
+            cx,
+        );
+    }
+    pub(crate) fn copy_plain(&self, cx: &mut Context<Self>) {
+        let r = self.editor.selection.range();
+        if !r.is_empty() {
+            let text = self.editor.doc.snapshot().to_string();
+            cx.write_to_clipboard(ClipboardItem::new_string(pumice_core::plain_text_slice(
+                &text,
+                &self.editor.parsed,
+                r,
+            )));
+        }
+    }
     fn clipboard_paste(&mut self, cx: &mut Context<Self>) {
         if let Some(data) = cx.read_from_clipboard() {
             if let Some(ClipboardEntry::Image(image)) = data
@@ -1578,7 +1809,11 @@ impl Workspace {
             {
                 self.paste_image(image.bytes().to_vec(), cx);
             } else if let Some(text) = data.text() {
-                self.insert(&text, cx);
+                let doc = self.editor.doc.snapshot().to_string();
+                self.apply_plan(
+                    pumice_core::plan_paste(&doc, self.editor.selection, &text),
+                    cx,
+                );
             }
         }
     }
@@ -1587,13 +1822,37 @@ impl Workspace {
         self.grid_leave(window, cx);
         self.cancel_lang_edit(window, cx);
         self.clear_composition(cx);
-        let scroll = self.editor.list.logical_scroll_top();
+        let top = self.editor.top_offset();
+        let anchor_y = self
+            .editor
+            .layouts
+            .borrow()
+            .range(..=top)
+            .next_back()
+            .and_then(|(_, g)| g.position(top))
+            .map(|p| p.y);
+        let mut scroll = self.editor.list.logical_scroll_top();
         self.editor.source = !self.editor.source;
         self.normalize_live_caret();
-        self.editor
-            .list
-            .reset(self.editor.rows.count(&self.editor.doc));
+        self.editor.reset_items();
+        scroll.item_ix = self.editor.item_at(top);
+        scroll.offset_in_item = px(0.);
         self.editor.list.scroll_to(scroll);
+        if let Some(y) = anchor_y {
+            cx.on_next_frame(window, move |this, _, cx| {
+                if let Some(pos) = this
+                    .editor
+                    .layouts
+                    .borrow()
+                    .range(..=top)
+                    .next_back()
+                    .and_then(|(_, g)| g.position(top))
+                {
+                    this.editor.list.scroll_by(pos.y - y);
+                    cx.notify();
+                }
+            });
+        }
         self.editor.focus.focus(window);
         cx.notify();
     }
@@ -1601,10 +1860,10 @@ impl Workspace {
     pub fn clear_composition(&mut self, cx: &mut Context<Self>) {
         if let Some(old) = self.editor.composition.take() {
             let scroll = self.editor.list.logical_scroll_top();
-            if old.rows.count(&old.view) != self.editor.rows.count(&self.editor.doc) {
-                self.editor
-                    .list
-                    .reset(self.editor.rows.count(&self.editor.doc));
+            if !self.editor.source
+                || old.rows.count(&old.view) != self.editor.rows.count(&self.editor.doc)
+            {
+                self.editor.reset_items();
                 self.editor.list.scroll_to(scroll);
             }
             cx.notify();
@@ -1657,6 +1916,70 @@ impl Workspace {
                     this.indent_list(true, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &Bold, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Bold, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Italic, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Italic, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Underline, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Underline, cx)
+            }))
+            .on_action(cx.listener(|this, _: &InlineCode, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Code, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Strike, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Strike, cx)
+            }))
+            .on_action(cx.listener(|this, _: &InsertLink, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Link, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ClearFormat, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::ClearFormat, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Paragraph, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Paragraph, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PromoteHeading, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::PromoteHeading, cx)
+            }))
+            .on_action(cx.listener(|this, _: &DemoteHeading, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::DemoteHeading, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Quote, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Quote, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OrderedList, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::OrderedList, cx)
+            }))
+            .on_action(cx.listener(|this, _: &UnorderedList, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::UnorderedList, cx)
+            }))
+            .on_action(cx.listener(|this, _: &InsertTable, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Table, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Heading1, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Heading(1), cx)
+            }))
+            .on_action(cx.listener(|this, _: &Heading2, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Heading(2), cx)
+            }))
+            .on_action(cx.listener(|this, _: &Heading3, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Heading(3), cx)
+            }))
+            .on_action(cx.listener(|this, _: &Heading4, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Heading(4), cx)
+            }))
+            .on_action(cx.listener(|this, _: &Heading5, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Heading(5), cx)
+            }))
+            .on_action(cx.listener(|this, _: &Heading6, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Heading(6), cx)
+            }))
+            .on_action(cx.listener(|this, _: &CopyPlain, _, cx| this.copy_plain(cx)))
+            .on_action(cx.listener(|this, _: &InsertCodeFence, window, cx| {
+                this.insert_code_block(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &Copy, _, cx| this.clipboard_copy(false, cx)))
             .on_action(cx.listener(|this, _: &Cut, _, cx| this.clipboard_copy(true, cx)))
             .on_action(cx.listener(|this, _: &Paste, _, cx| this.clipboard_paste(cx)))
@@ -1673,10 +1996,37 @@ impl Workspace {
                     this.outline_state.clear_selection();
                     this.editor.caret_on = true;
                     // 点正文等于离开图片，清除图片选中态。
+                    this.editor.expanded_inline = None;
                     this.selected_picture = None;
                     let offset = hit(&this.editor.layouts.borrow(), event.position, true);
                     this.grid_leave(window, cx);
                     this.commit_lang_edit(None, window, cx);
+                    this.editor.preferred_x.set(None);
+                    if event.modifiers.platform || event.modifiers.control {
+                        let target = offset.and_then(|at| {
+                            let reference = this.editor.parsed.styles_in(at..at + 1).find(|s| {
+                                s.style == MarkdownStyle::Footnote && s.range.contains(&at)
+                            })?;
+                            let label = this.editor.doc.slice(reference.range.clone()) + ":";
+                            this.editor
+                                .parsed
+                                .blocks
+                                .iter()
+                                .find(|b| {
+                                    this.editor.doc.slice(
+                                        b.range.start
+                                            ..this.editor.doc.floor_boundary(
+                                                (b.range.start + label.len()).min(b.range.end),
+                                            ),
+                                    ) == label
+                                })
+                                .map(|def| def.range.start)
+                        });
+                        if let Some(target) = target {
+                            this.jump(target, window, cx);
+                            return;
+                        }
+                    }
                     // Ctrl+点击链接：打开默认浏览器，不移动光标。
                     if (event.modifiers.platform || event.modifiers.control)
                         && let Some(target) = offset
@@ -1729,9 +2079,18 @@ impl Workspace {
                     let Some(entity) = weak.upgrade() else {
                         return div().into_any_element();
                     };
-                    entity
-                        .read(cx)
-                        .editor_row(row, width, theme, &entity, window, cx)
+                    let w = entity.read(cx);
+                    if w.editor.source {
+                        return w.editor_row(row, width, theme, &entity, window, cx);
+                    }
+                    let tree = w.editor.tree();
+                    let Some(block) = tree.items.get(row) else {
+                        return div().into_any_element();
+                    };
+                    div()
+                        .when(row + 1 == tree.items.len(), |el| el.pb(px(100.)))
+                        .child(w.render_block(block, width, theme, &entity, window, cx))
+                        .into_any_element()
                 })
                 .size_full(),
             )
@@ -1747,7 +2106,7 @@ impl Workspace {
             )
     }
 
-    fn editor_row(
+    pub(crate) fn editor_row(
         &self,
         row: usize,
         width: Pixels,
@@ -1757,11 +2116,85 @@ impl Workspace {
         cx: &App,
     ) -> AnyElement {
         let (doc, selection) = self.editor.view();
+        if !self.editor.source
+            && let Some(md) = self.editor.view_syntax()
+        {
+            let (_, r) = self.editor.view_rows().range(doc, row);
+            let mut cursor = r.start;
+            let mut flow = div().flex().flex_wrap().items_center().w(width);
+            let mut mixed = false;
+            for pic in md.pictures[md.pictures.partition_point(|p| p.range.start < r.start)..]
+                .iter()
+                .take_while(|p| p.range.start < r.end)
+                .filter(|p| !p.block && p.range.end <= r.end)
+            {
+                if selection.range().is_empty()
+                    && pic.range.start <= selection.head
+                    && selection.head <= pic.range.end
+                {
+                    continue;
+                }
+                mixed = true;
+                if cursor < pic.range.start {
+                    flow = flow.child(self.render_segment(
+                        row,
+                        width,
+                        theme,
+                        entity,
+                        window,
+                        cx,
+                        Some(cursor..pic.range.start),
+                    ));
+                }
+                let frame = self.decorations(
+                    div().flex_shrink_0(),
+                    pic.range.clone(),
+                    &[],
+                    width,
+                    &theme,
+                    md,
+                    entity,
+                );
+                flow = flow.child(frame);
+                cursor = pic.range.end;
+            }
+            if mixed {
+                if cursor < r.end {
+                    flow = flow.child(self.render_segment(
+                        row,
+                        width,
+                        theme,
+                        entity,
+                        window,
+                        cx,
+                        Some(cursor..r.end),
+                    ));
+                }
+                return flow.into_any_element();
+            }
+        }
+        self.render_segment(row, width, theme, entity, window, cx, None)
+    }
+    fn render_segment(
+        &self,
+        row: usize,
+        width: Pixels,
+        theme: Theme,
+        entity: &Entity<Self>,
+        window: &mut Window,
+        cx: &App,
+        segment: Option<Range<usize>>,
+    ) -> AnyElement {
+        let (doc, selection) = self.editor.view();
         let rows = self.editor.view_rows();
         if row >= rows.count(doc) {
             return div().into_any_element();
         }
         let (line, mut span) = rows.range(doc, row);
+        let segmented = segment.is_some();
+        if let Some(range) = segment {
+            span = range;
+        }
         let start = span.start;
         let mut raw = doc.slice(span.clone());
         let grid_end = if row == rows.first(line) {
@@ -1772,7 +2205,8 @@ impl Workspace {
         if let Some(table) = self.grid_for_row(line, start..grid_end, width, entity) {
             return table;
         }
-        let active = rows.row(doc, selection.head) == row;
+        let active = rows.row(doc, selection.head) == row
+            && (!segmented || (span.start <= selection.head && selection.head <= span.end));
         let caret_on = self.editor.caret_on;
         let mode = self.editor.mode();
         // 两种模式都要解析结果：实时模式用它隐藏标记，源码模式用它给标记、代码与链接着色。
@@ -1795,7 +2229,9 @@ impl Workspace {
         let code_meta = syntax.and_then(|syntax| syntax.code_block_at(line_start));
         let raw_code_block = syntax_live
             .and_then(|syntax| syntax.code_block_at(line_start))
-            .filter(|block| !block.fenced || !block.content.is_empty() || block.close_line.is_some());
+            .filter(|block| {
+                !block.fenced || !block.content.is_empty() || block.close_line.is_some()
+            });
 
         let mut empty_placeholder = false;
         let code_info = raw_code_block.map(|block| {
@@ -1808,7 +2244,8 @@ impl Workspace {
             let total_lines = last_body.saturating_sub(first_body) + 1;
             let digits = ((total_lines.max(1).ilog10() + 1).max(2)) as f32;
             let gutter_w = px(digits * 8. + metrics::CODE_GUTTER_PAD + 10.);
-            let line_number = (row == rows.first(line)).then_some(line - first_body + 1);
+            let line_number =
+                (row == rows.first(line)).then(|| line.saturating_sub(first_body) + 1);
             let caret_inside = block.range.contains(&selection.head);
             CodeRowInfo {
                 block_start: block.range.start,
@@ -1843,6 +2280,27 @@ impl Workspace {
         } else {
             Vec::new()
         };
+        let mut revealed = revealed;
+        if selection.range().is_empty()
+            && let Some(owner) = &self.editor.expanded_inline
+            && (selection.head == owner.end || selection.head == owner.start)
+        {
+            revealed.push(owner.clone());
+        }
+        let picture_edit = syntax_live.and_then(|m| {
+            m.pictures.iter().find(|p| {
+                p.block
+                    && p.range.start >= start
+                    && p.range.start < span.end
+                    && ((active && selection_range.is_empty())
+                        || (self.selected_picture == Some(p.range.start)
+                            && selection_range.start >= p.range.start
+                            && selection_range.end <= p.range.end))
+            })
+        });
+        if let Some(p) = picture_edit {
+            revealed.push(p.range.clone());
+        }
         let marked = self.editor.composition.as_ref().map(|ime| &ime.marked);
 
         let mut heading = None;
@@ -1858,7 +2316,7 @@ impl Workspace {
         }
 
         // 块级信息来自 core 的解析结果：引用/列表给出缩进，代码块给出卡片边界。
-        let (quote_depth, item_depth) = syntax_live.map_or((0, 0), |syntax| {
+        let (_quote_depth, item_depth) = syntax_live.map_or((0, 0), |syntax| {
             (
                 syntax.quote_depth(line_start),
                 syntax.item_depth(line_start),
@@ -1866,13 +2324,16 @@ impl Workspace {
         });
         let line_end = doc.line_end(line);
         let line_task = syntax_live.and_then(|syntax| {
-            let index = syntax.tasks.partition_point(|task| task.range.end <= line_start);
+            let index = syntax
+                .tasks
+                .partition_point(|task| task.range.end <= line_start);
             syntax
                 .tasks
                 .get(index)
                 .filter(|task| task.range.start < line_end)
         });
-        let task = line_task.filter(|task| task.range.start >= start && task.range.start < span.end);
+        let task =
+            line_task.filter(|task| task.range.start >= start && task.range.start < span.end);
         let task_info = task.map(|task| {
             let bullet_start = syntax
                 .into_iter()
@@ -1918,24 +2379,21 @@ impl Workspace {
         } else {
             0.
         };
-        let indent = px(quote_depth as f32 * 18.
-            + item_depth as f32 * 24.
-            + if checkbox { 25. } else { 0. }
-            + slot)
-        .min((width - px(80.)).max(px(0.)));
+        let indent = px(item_depth as f32 * 24. + if checkbox { 25. } else { 0. } + slot)
+            .min((width - px(80.)).max(px(0.)));
         // 源码模式把行号槽放在正文左侧，与代码块行号槽同一套度量。
         let gutter_w = if mode.is_source() {
             px(layout::source_gutter_width(doc.line_count()))
         } else {
             code_info.as_ref().map_or(px(0.), |info| info.gutter_w)
         };
-        let text_width = (width - indent - gutter_w).max(px(80.));
+        let mut text_width = (width - indent - gutter_w).max(px(1.));
 
         // 块间外边距由外层容器 `gap_before` 按 CSS 折叠一次承担；
         // 内层 `pad_top`/`pad_bottom` 只承载代码卡片与引用块自身的视觉内边距。
         let last_row_of_line = row == rows.first(line + 1).saturating_sub(1);
         let first_row_of_line = row == rows.first(line);
-        let gap_before = if syntax_live.is_some() && first_row_of_line {
+        let gap_before = if mode.is_source() && first_row_of_line {
             layout::collapsed_gap_before(syntax_live, doc, line)
         } else {
             0.
@@ -2028,6 +2486,21 @@ impl Workspace {
         );
         // 行排版缓存：纯滚动时 revision、选区、宽度都没变，直接复用上一帧的
         // shaping 结果，避免每帧重复排版（shaping 是行渲染里最贵的一步）。
+        let width = if segmented {
+            let natural = window
+                .text_system()
+                .shape_line(
+                    projection.display.clone(),
+                    projection.font_size,
+                    &projection.runs,
+                    None,
+                )
+                .width;
+            text_width = text_width.min(natural.ceil().max(px(1.)));
+            text_width + indent + gutter_w
+        } else {
+            width
+        };
         let shape_key = ShapeKey {
             revision: doc.revision(),
             generation: self.editor.generation,
@@ -2044,8 +2517,8 @@ impl Workspace {
             .editor
             .shapes
             .borrow()
-            .get(&row)
-            .filter(|entry| entry.key == shape_key)
+            .get(&start)
+            .filter(|entry| !shape_key.composing && entry.key == shape_key)
             .cloned();
         let (lines, projection) = match cached {
             Some(entry) => (entry.lines.clone(), entry.projection.clone()),
@@ -2061,8 +2534,11 @@ impl Workspace {
                     )
                     .map(|lines| lines.into_iter().collect::<Vec<_>>())
                     .unwrap_or_default();
+                if self.editor.shapes.borrow().len() > 1024 {
+                    self.editor.shapes.borrow_mut().clear();
+                }
                 self.editor.shapes.borrow_mut().insert(
-                    row,
+                    start,
                     Rc::new(ShapeEntry {
                         key: shape_key,
                         lines: lines.clone(),
@@ -2074,16 +2550,17 @@ impl Workspace {
         };
         let mut projection = projection;
         // 块级图片独占一行时，隐藏语法后行内无文本，不保留 27.2px 空行高度。
-        let block_picture_line = syntax_live
-            .is_some_and(|syntax| syntax.is_block_picture_line(line_start, line_end));
+        let block_picture_line =
+            syntax_live.is_some_and(|syntax| syntax.is_block_picture_line(line_start, line_end));
+        let block_picture_line = block_picture_line && picture_edit.is_none();
         let height = if block_picture_line {
             px(0.)
         } else if lines.is_empty() {
             projection.line_height
         } else {
-            lines
-                .iter()
-                .fold(px(0.), |sum, line| sum + line.size(projection.line_height).height)
+            lines.iter().fold(px(0.), |sum, line| {
+                sum + line.size(projection.line_height).height
+            })
         };
         let line_height = projection.line_height;
         let font_size = projection.font_size;
@@ -2094,7 +2571,8 @@ impl Workspace {
         let first_of_code = code_info.as_ref().is_some_and(|item| item.first_of_code);
         let last_of_code = code_info.as_ref().is_some_and(|item| item.last_of_code);
         let setext_line = syntax_live.is_some_and(|s| s.setext_underline(line_start));
-        let heading_underline = should_draw_heading_underline(heading, last_row_of_line, setext_line);
+        let heading_underline =
+            should_draw_heading_underline(heading, last_row_of_line, setext_line);
         let pad_outer = px(metrics::CODE_PAD_OUTER);
         let caret_pos = Rc::new(Cell::new(None));
         let caret_pos_writer = caret_pos.clone();
@@ -2122,25 +2600,11 @@ impl Workspace {
                 if focus.is_focused(window) {
                     geometry.paint_selection(selection, window);
                 }
-                if quote_depth > 0 {
-                    for level in 0..quote_depth {
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(
-                                    bounds.left() - gutter_w - indent + px(6. + level as f32 * 18.),
-                                    bounds.top() - pad_top,
-                                ),
-                                size(px(3.), bounds.size.height + pad_top + pad_bottom),
-                            ),
-                            theme.border_strong,
-                        ));
-                    }
-                }
                 if rule {
                     window.paint_quad(fill(
                         Bounds::new(
                             point(bounds.left(), bounds.top() + line_height * 0.5),
-                            size(bounds.size.width, px(1.)),
+                            size(bounds.size.width, px(2.)),
                         ),
                         theme.rule,
                     ));
@@ -2167,7 +2631,9 @@ impl Workspace {
                 {
                     caret_pos_writer.set(geometry.position(selection.head));
                 }
-                layouts.borrow_mut().insert(row, geometry);
+                layouts
+                    .borrow_mut()
+                    .insert(geometry.projection.source_start, geometry);
             },
         )
         .absolute()
@@ -2195,7 +2661,7 @@ impl Workspace {
                 Some(mark) if mark.ordered => {
                     format!("{}{}", mark.number.unwrap_or(1), mark.delimiter)
                 }
-                _ => "•".to_owned(),
+                _ => ["•", "◦", "▪"][item_depth.saturating_sub(1) % 3].to_owned(),
             };
             let ordered = item_mark.is_some_and(|mark| mark.ordered);
             div()
@@ -2286,13 +2752,16 @@ impl Workspace {
                 .w(gutter_w + text_width)
                 .pt(pad_top)
                 .pb(pad_bottom)
-                .on_hover(hover_handler(
-                    entity.clone(),
-                    self.hover_state(),
-                    hover_key,
-                ))
+                .on_hover(hover_handler(entity.clone(), self.hover_state(), hover_key))
                 .child(card_bg)
-                .child(div().flex().items_start().w_full().child(gutter).child(inner));
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .w_full()
+                        .child(gutter)
+                        .child(inner),
+                );
             if info.first_of_code {
                 let owner = entity.clone();
                 let copy_range = info.copy_range.clone();
@@ -2308,7 +2777,11 @@ impl Workspace {
                         .rounded(px(4.))
                         .bg(theme.code_bg)
                         .text_size(px(11.5))
-                        .text_color(if is_copied { theme.accent } else { theme.text_3 })
+                        .text_color(if is_copied {
+                            theme.accent
+                        } else {
+                            theme.text_3
+                        })
                         .cursor_pointer()
                         .when(hovered || is_copied, |el| el.opacity(1.))
                         .when(!hovered && !is_copied, |el| el.opacity(0.))
@@ -2324,21 +2797,17 @@ impl Workspace {
                 );
             }
             if info.last_of_code && info.fenced {
-                card_row = card_row.child(
-                    div()
-                        .absolute()
-                        .right(px(0.))
-                        .bottom(px(4.))
-                        .child(self.render_lang_control(
-                            info.block_start,
-                            info.info_span,
-                            info.language.as_deref(),
-                            hovered,
-                            info.caret_inside,
-                            entity,
-                            cx,
-                        )),
-                );
+                card_row = card_row.child(div().absolute().right(px(0.)).bottom(px(4.)).child(
+                    self.render_lang_control(
+                        info.block_start,
+                        info.info_span,
+                        info.language.as_deref(),
+                        hovered,
+                        info.caret_inside,
+                        entity,
+                        cx,
+                    ),
+                ));
             }
             card_row.into_any_element()
         } else if mode.is_source() {
@@ -2373,7 +2842,11 @@ impl Workspace {
                     .editor
                     .task_anim
                     .and_then(|(start, _, seq)| (start == task_range.start).then_some(seq));
-                let anim_t = Rc::new(Cell::new(if anim_seq.is_some() { 0.0_f32 } else { 1.0_f32 }));
+                let anim_t = Rc::new(Cell::new(if anim_seq.is_some() {
+                    0.0_f32
+                } else {
+                    1.0_f32
+                }));
                 let anim_t_paint = anim_t.clone();
                 let box_canvas = canvas(
                     |_, _, _| (),
@@ -2440,11 +2913,7 @@ impl Workspace {
                     .w(px(22.))
                     .h(px(22.))
                     .cursor_pointer()
-                    .on_hover(hover_handler(
-                        entity.clone(),
-                        self.hover_state(),
-                        hover_key,
-                    ))
+                    .on_hover(hover_handler(entity.clone(), self.hover_state(), hover_key))
                     .active(|el| el.opacity(0.82))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, window, cx| {
@@ -2489,7 +2958,7 @@ impl Workspace {
             .w(width)
             .child(div().w(indent).flex_shrink_0())
             .child(stack);
-        let top_pad = if row == 0 {
+        let top_pad = if row == 0 && !segmented {
             metrics::DOC_PAD_TOP + gap_before
         } else {
             gap_before
@@ -2501,9 +2970,16 @@ impl Workspace {
             .w_full()
             .when(top_pad > 0., |el| el.pt(px(top_pad)))
             .child(line_row);
-        if let Some(syntax) = syntax_live {
-            content =
-                self.decorations(content, span.clone(), &revealed, width, &theme, syntax, entity);
+        if !segmented && let Some(syntax) = syntax_live {
+            content = self.decorations(
+                content,
+                span.clone(),
+                &revealed,
+                width,
+                &theme,
+                syntax,
+                entity,
+            );
         }
         // 悬停显示 URL：行内链接不是独立元素，只能把 tooltip 挂在行上，
         // 再用鼠标位置反查当前链接，命中时才挂，避免整行都弹提示。
@@ -2625,6 +3101,7 @@ pub(crate) struct Projection {
     source_end: usize,
     ranges: Vec<(Range<usize>, Range<usize>)>,
     code_spans: Vec<Range<usize>>,
+    key_spans: Vec<Range<usize>>,
     pub(crate) display: SharedString,
     pub(crate) runs: Vec<TextRun>,
     font_size: Pixels,
@@ -2664,7 +3141,15 @@ impl Projection {
         let hidden: Vec<_> = marks
             .iter()
             .copied()
-            .filter(|mark| mode.show_markers() && !revealed.contains(&mark.owner))
+            .filter(|mark| {
+                mode.show_markers()
+                    && !syntax.is_some_and(|m| {
+                        m.empty_pairs
+                            .iter()
+                            .any(|r| r.start <= mark.token.start && mark.token.end <= r.end)
+                    })
+                    && !revealed.contains(&mark.owner)
+            })
             .collect();
         // 链接 URL 属于标记：实时模式把它揭示出来时也要弱化，不能整段套链接色与下划线。
         let link_owners: Vec<Range<usize>> = syntax
@@ -2703,7 +3188,7 @@ impl Projection {
             points.push(range.start.clamp(span.start, span.end));
             points.push(range.end.clamp(span.start, span.end));
         }
-        if source {
+        {
             // 源码模式不隐藏标记，但要按标记边界切分 run 才能单独着色。
             for mark in &marks {
                 points.push(mark.token.start.clamp(span.start, span.end));
@@ -2734,6 +3219,7 @@ impl Projection {
             source_end: span.end,
             ranges: Vec::new(),
             code_spans: Vec::new(),
+            key_spans: Vec::new(),
             display: "".into(),
             runs: Vec::new(),
             font_size: px(metrics::BODY_SIZE),
@@ -2764,7 +3250,16 @@ impl Projection {
         let mut last_code_source: Option<Range<usize>> = None;
         for pair in points.windows(2) {
             let range = pair[0]..pair[1];
-            if hidden.iter().any(|mark| mark.token.contains(&range.start)) {
+            // 未展开的行内公式使用开标记的位置承载徽标，命中仍映射回源文。
+            let math_badge = hidden.iter().any(|mark| {
+                mark.token == range
+                    && mark.token.len() == 1
+                    && mark.token.start == mark.owner.start
+                    && styles.iter().any(|style| {
+                        style.style == MarkdownStyle::Math && style.range == mark.owner
+                    })
+            });
+            if !math_badge && hidden.iter().any(|mark| mark.token.contains(&range.start)) {
                 continue;
             }
             let Some(text) = raw.get(range.start - start..range.end - start) else {
@@ -2788,12 +3283,10 @@ impl Projection {
                 underline: None,
                 strikethrough: None,
             };
-            let mut display_text = text;
+            let mut display_text = if math_badge { "Math " } else { text };
             // 源码模式显示原始源文，替换只作用于实时模式。
             if !source
-                && let Some(replacement) = replacements
-                    .iter()
-                    .find(|item| item.range == range)
+                && let Some(replacement) = replacements.iter().find(|item| item.range == range)
             {
                 display_text = replacement.text.as_str();
             }
@@ -2809,6 +3302,18 @@ impl Projection {
                 .filter(|style| style.range.contains(&range.start))
             {
                 match style.style {
+                    MarkdownStyle::Underline => {
+                        run.underline = Some(UnderlineStyle {
+                            thickness: px(1.),
+                            color: None,
+                            wavy: false,
+                        })
+                    }
+                    MarkdownStyle::Keyboard => run.font.family = theme.mono().into(),
+                    MarkdownStyle::Math => {
+                        run.font.family = theme.mono().into();
+                        run.background_color = Some(theme.inline_code_bg.into());
+                    }
                     MarkdownStyle::Strong => run.font.weight = FontWeight::BOLD,
                     MarkdownStyle::Emphasis => run.font.style = FontStyle::Italic,
                     MarkdownStyle::Code => {
@@ -2871,15 +3376,20 @@ impl Projection {
             let in_link_marker = link_marks
                 .iter()
                 .any(|mark| mark.token.contains(&range.start));
-            if in_link_marker && !source {
+            if !source
+                && (in_link_marker
+                    || marks
+                        .iter()
+                        .any(|m| !m.block && m.token.contains(&range.start)))
+            {
+                run.strikethrough = None;
                 // 编辑态显示 `](url)` 时只弱化 URL，链接文字仍是蓝字。
                 run.color = theme.text_3.into();
                 run.underline = None;
             }
             // 源码模式的分层着色：定界符、围栏与链接 URL 都是标记，统一弱化到次级文字色，
             // 这样「语法」与「内容」在纯文本视图里一眼可分。
-            if source
-                && (fence_line || marks.iter().any(|mark| mark.token.contains(&range.start)))
+            if source && (fence_line || marks.iter().any(|mark| mark.token.contains(&range.start)))
             {
                 run.color = theme.text_3.into();
                 run.underline = None;
@@ -2949,6 +3459,21 @@ impl Projection {
             } else if run.len > 0 {
                 last_code_source = None;
             }
+            if !source
+                && d_start < d_end
+                && styles
+                    .iter()
+                    .any(|s| s.style == MarkdownStyle::Keyboard && s.range.contains(&range.start))
+                && !marks.iter().any(|m| m.token.contains(&range.start))
+            {
+                if let Some(last) = result.key_spans.last_mut()
+                    && last.end == d_start
+                {
+                    last.end = d_end;
+                } else {
+                    result.key_spans.push(d_start..d_end);
+                }
+            }
             result.ranges.push((range, d_start..d_end));
             display.push_str(display_text);
             result.runs.push(run);
@@ -2968,7 +3493,9 @@ impl Projection {
         let default_text: Hsla = theme.text.into();
         let muted_text: Hsla = theme.text_2.into();
         let sel_display = doc_sel
-            .filter(|sel| !sel.is_empty() && sel.end > self.source_start && sel.start < self.source_end)
+            .filter(|sel| {
+                !sel.is_empty() && sel.end > self.source_start && sel.start < self.source_end
+            })
             .and_then(|sel| {
                 let d_start = if sel.start <= self.source_start {
                     0
@@ -3139,7 +3666,9 @@ struct Geometry {
 
 impl Geometry {
     fn paint_code_pills(&self, theme: &Theme, window: &mut Window) {
-        if self.projection.code_spans.is_empty() || self.lines.is_empty() {
+        if (self.projection.code_spans.is_empty() && self.projection.key_spans.is_empty())
+            || self.lines.is_empty()
+        {
             return;
         }
         let v_pad = (self.line_height * 0.12).clamp(px(2.5), px(4.));
@@ -3172,7 +3701,13 @@ impl Geometry {
                 };
                 let sub_y = y + self.line_height * sub_ix as f32;
 
-                for span in &self.projection.code_spans {
+                for (span, keycap) in self
+                    .projection
+                    .code_spans
+                    .iter()
+                    .map(|s| (s, false))
+                    .chain(self.projection.key_spans.iter().map(|s| (s, true)))
+                {
                     if span.end <= line_display_start || span.start >= line_display_end {
                         continue;
                     }
@@ -3201,7 +3736,14 @@ impl Geometry {
                         pill,
                         radius,
                         theme.inline_code_bg,
-                        Edges::all(px(1.)),
+                        if keycap {
+                            Edges {
+                                bottom: px(3.),
+                                ..Edges::all(px(1.))
+                            }
+                        } else {
+                            Edges::all(px(1.))
+                        },
                         // 边框降到 50% 透明度：Typora 的行内代码是浅灰底无边框，
                         // 保留一点描边只是为了让深色主题下边界可辨。
                         fade(theme.inline_code_border, 0.5),
@@ -3302,6 +3844,9 @@ impl Geometry {
 }
 
 fn hit(layouts: &BTreeMap<usize, Geometry>, point: Point<Pixels>, nearest: bool) -> Option<usize> {
+    if let Some(row) = layouts.values().find(|g| g.bounds.contains(&point)) {
+        return Some(row.byte_at(point));
+    }
     if let Some(row) = layouts
         .values()
         .find(|row| row.bounds.top() <= point.y && point.y < row.bounds.bottom())
@@ -3379,6 +3924,10 @@ impl EntityInputHandler for Workspace {
             self.clear_composition(cx);
             return;
         }
+        if range.is_none() && self.editor.composition.is_none() {
+            self.insert(text, cx);
+            return;
+        }
         let original = self
             .editor
             .composition
@@ -3431,7 +3980,12 @@ impl EntityInputHandler for Workspace {
         });
         // 组合期间沿用整篇解析：只把被替换的源文区间按 overlay 长度平移，
         // 除正在组合的词以外，其余元素的样式、标记与块结构保持不变。
-        let syntax = match self.editor.composition.as_ref().and_then(|ime| ime.syntax.clone()) {
+        let syntax = match self
+            .editor
+            .composition
+            .as_ref()
+            .and_then(|ime| ime.syntax.clone())
+        {
             Some(mut previous) => {
                 let marked = self
                     .editor
@@ -3449,14 +4003,18 @@ impl EntityInputHandler for Workspace {
         };
         let scroll = self.editor.list.logical_scroll_top();
         let rows = Rows::new(&view);
-        if self.editor.view_rows().count(self.editor.view().0) != rows.count(&view) {
-            self.editor.list.reset(rows.count(&view));
-            self.editor.list.scroll_to(scroll);
-        }
-        self.editor
-            .list
-            .scroll_to_reveal_item(rows.row(&view, selection.head));
+        let mut block_tree = self.editor.block_tree.clone();
+        let first = self.editor.doc.line_at(original.start);
+        let last = self.editor.doc.line_at(original.end);
+        block_tree.shift_edit(
+            original.clone(),
+            text.len(),
+            first,
+            last,
+            view.line_at(original.start + text.len()) - first,
+        );
         self.editor.composition = Some(Composition {
+            block_tree,
             original,
             view,
             rows,
@@ -3464,6 +4022,9 @@ impl EntityInputHandler for Workspace {
             selection,
             syntax,
         });
+        self.editor.reset_items();
+        self.editor.list.scroll_to(scroll);
+        self.editor.reveal(selection.head);
         cx.notify();
     }
 
@@ -3477,7 +4038,7 @@ impl EntityInputHandler for Workspace {
         let (doc, _) = self.editor.view();
         let start = doc.from_utf16(range.start);
         let layouts = self.editor.layouts.borrow();
-        let row = layouts.get(&self.editor.view_rows().row(doc, start))?;
+        let row = layouts.range(..=start).next_back()?.1;
         Some(Bounds::new(
             row.position(start)?,
             size(px(1.), row.line_height),
@@ -3550,13 +4111,13 @@ mod tests {
     }
 
     #[test]
-    fn revealed_markers_stay_at_body_color_in_live_mode() {
-        let body: Hsla = theme::light().text.into();
-        let text = "# 标题";
+    fn revealed_inline_markers_are_muted_in_live_mode() {
+        let body: Hsla = theme::light().text_3.into();
+        let text = "**标题**";
         let revealed = [0..text.len()];
         let live = project(text, RenderMode::Live, &revealed);
-        // 揭示后标记回到正文色，避免编辑时整行变色。
-        assert_eq!(live.display.as_ref(), "# 标题");
+        // 柔化已揭示的标记，内部文字保留加粗样式。
+        assert_eq!(live.display.as_ref(), text);
         assert_eq!(live.runs[0].color, body);
     }
 
