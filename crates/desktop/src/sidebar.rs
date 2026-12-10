@@ -1,11 +1,11 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering as AtomicOrdering},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use gpui::{prelude::*, *};
@@ -22,8 +22,10 @@ use crate::{
     field::Field,
     icons, outline,
     theme::{self, Theme, metrics},
-    workspace::{Destination, Tip, Workspace, hover_setter},
+    workspace::{Destination, Tip, Workspace},
 };
+
+const SETTLED_EPSILON: f32 = 0.0005;
 
 /// 顶部「文件 / 大纲」分段控件的滑块几何参数（轨道内边距 3px、右侧搜索按钮 28px、间距 6px）。
 pub fn segmented_metrics(sidebar_width: f32) -> (f32, f32) {
@@ -110,6 +112,222 @@ pub struct VisibleTreeItem {
     pub expanded: bool,
 }
 
+/// 单个可中断缓动值：目标变更时从当前插值平滑转向，避免闪烁与跳变。
+#[derive(Clone, Debug)]
+struct Tween {
+    from: f32,
+    to: f32,
+    value: f32,
+    started: Option<Instant>,
+    duration: Duration,
+}
+
+impl Tween {
+    fn settled(value: f32, duration: Duration) -> Self {
+        Self {
+            from: value,
+            to: value,
+            value,
+            started: None,
+            duration,
+        }
+    }
+
+    fn set_target(&mut self, target: f32, now: Instant, instant: bool) {
+        if instant {
+            self.from = target;
+            self.to = target;
+            self.value = target;
+            self.started = None;
+            return;
+        }
+        if (self.to - target).abs() <= 1e-4 {
+            return;
+        }
+        self.advance(now);
+        self.from = self.value;
+        self.to = target;
+        self.started = Some(now);
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        let Some(started) = self.started else {
+            return false;
+        };
+        let total = self.duration.as_secs_f32();
+        let progress = if total <= f32::EPSILON {
+            1.0
+        } else {
+            (now.saturating_duration_since(started).as_secs_f32() / total).clamp(0.0, 1.0)
+        };
+        self.value = anim::lerp(self.from, self.to, anim::ease_out(progress));
+        if progress >= 1.0 {
+            self.value = self.to;
+            self.started = None;
+            false
+        } else {
+            true
+        }
+    }
+
+    fn is_idle_zero(&self) -> bool {
+        self.started.is_none() && self.value <= SETTLED_EPSILON
+    }
+}
+
+/// 侧栏列表项悬停动画器：按 key 独立管理缓动，旧项离开事件不会误清已进入的新项。
+#[derive(Clone, Debug, Default)]
+pub struct HoverAnimator {
+    current: Option<SharedString>,
+    tweens: HashMap<SharedString, Tween>,
+}
+
+impl HoverAnimator {
+    pub fn set_hover(&mut self, key: SharedString, hovered: bool, now: Instant) -> bool {
+        let prev = self.current.clone();
+        if hovered {
+            if self.current.as_ref() == Some(&key) {
+                return false;
+            }
+            self.current = Some(key);
+        } else if self.current.as_ref() == Some(&key) {
+            self.current = None;
+        } else {
+            return false;
+        }
+
+        if let Some(old) = prev
+            && self.current.as_ref() != Some(&old)
+            && let Some(tween) = self.tweens.get_mut(&old)
+        {
+            tween.set_target(0.0, now, false);
+        }
+        if let Some(active) = &self.current {
+            self.tweens
+                .entry(active.clone())
+                .or_insert_with(|| Tween::settled(0.0, anim::HOVER))
+                .set_target(1.0, now, false);
+        }
+        true
+    }
+
+    pub fn clear(&mut self, instant: bool, now: Instant) -> bool {
+        let mut changed = self.current.take().is_some();
+        if instant {
+            if !self.tweens.is_empty() {
+                self.tweens.clear();
+                changed = true;
+            }
+            return changed;
+        }
+        for tween in self.tweens.values_mut() {
+            if tween.to > SETTLED_EPSILON || tween.value > SETTLED_EPSILON {
+                tween.set_target(0.0, now, false);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn is_hovered(&self, key: &str) -> bool {
+        self.current.as_ref().is_some_and(|cur| cur.as_ref() == key)
+    }
+
+    pub fn progress(&self, key: &str) -> f32 {
+        self.tweens.get(key).map_or(0.0, |tween| tween.value)
+    }
+
+    pub fn advance(&mut self, now: Instant) -> bool {
+        let mut running = false;
+        for tween in self.tweens.values_mut() {
+            running |= tween.advance(now);
+        }
+        self.tweens.retain(|key, tween| {
+            self.current.as_ref() == Some(key) || !tween.is_idle_zero()
+        });
+        running
+    }
+}
+
+/// 侧栏当前激活文档高亮的平滑过渡状态，首次加载静默落位，切换文档时平滑切换。
+#[derive(Clone, Debug)]
+struct ActiveAnimator {
+    current: Option<PathBuf>,
+    tweens: HashMap<PathBuf, Tween>,
+    pending: bool,
+}
+
+impl Default for ActiveAnimator {
+    fn default() -> Self {
+        Self {
+            current: None,
+            tweens: HashMap::new(),
+            pending: true,
+        }
+    }
+}
+
+impl ActiveAnimator {
+    fn reset(&mut self) {
+        self.current = None;
+        self.tweens.clear();
+        self.pending = true;
+    }
+
+    fn sync(&mut self, active: Option<&Path>, now: Instant) {
+        let instant = std::mem::take(&mut self.pending);
+        if self.current.as_deref() == active {
+            if instant
+                && let Some(path) = active
+                && !self.tweens.contains_key(path)
+            {
+                self.tweens
+                    .insert(path.to_path_buf(), Tween::settled(1.0, anim::HOVER));
+            }
+            return;
+        }
+        if let Some(old) = self.current.take()
+            && let Some(tween) = self.tweens.get_mut(&old)
+        {
+            tween.set_target(0.0, now, instant);
+        }
+        if let Some(path) = active {
+            let owned = path.to_path_buf();
+            self.tweens
+                .entry(owned.clone())
+                .or_insert_with(|| Tween::settled(if instant { 1.0 } else { 0.0 }, anim::HOVER))
+                .set_target(1.0, now, instant);
+            self.current = Some(owned);
+        }
+    }
+
+    fn progress(&self, path: &Path) -> f32 {
+        self.tweens.get(path).map_or(0.0, |tween| tween.value)
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        let mut running = false;
+        for tween in self.tweens.values_mut() {
+            running |= tween.advance(now);
+        }
+        self.tweens
+            .retain(|path, tween| self.current.as_ref() == Some(path) || !tween.is_idle_zero());
+        running
+    }
+}
+
+fn sidebar_hover_handler(
+    key: SharedString,
+) -> impl Fn(&mut Workspace, &bool, &mut Window, &mut Context<Workspace>) + 'static {
+    move |this, hovered: &bool, _, cx| this.set_sidebar_item_hover(key.clone(), *hovered, cx)
+}
+
+fn overlay_hover_handler(
+    key: SharedString,
+) -> impl Fn(&mut Workspace, &bool, &mut Window, &mut Context<Workspace>) + 'static {
+    move |this, hovered: &bool, _, cx| this.set_sidebar_overlay_hover(key.clone(), *hovered, cx)
+}
+
 pub struct SidebarState {
     pub width: f32,
     pub root: Option<PathBuf>,
@@ -136,6 +354,9 @@ pub struct SidebarState {
     pub focus: FocusHandle,
     pub footer_anim_gen: usize,
     last_footer_visible: bool,
+    pub item_hover: HoverAnimator,
+    pub overlay_hover: HoverAnimator,
+    active_anim: ActiveAnimator,
     watcher: Option<FolderWatcher>,
     watcher_task: Option<Task<()>>,
     refresh_gen: u64,
@@ -180,6 +401,9 @@ impl SidebarState {
             focus: cx.focus_handle(),
             footer_anim_gen: 0,
             last_footer_visible: true,
+            item_hover: HoverAnimator::default(),
+            overlay_hover: HoverAnimator::default(),
+            active_anim: ActiveAnimator::default(),
             watcher: None,
             watcher_task: None,
             refresh_gen: 0,
@@ -196,8 +420,34 @@ impl SidebarState {
         }
     }
 
+    pub fn overlay_open(&self) -> bool {
+        self.context_menu.is_some() || self.footer_menu_open
+    }
+
     pub fn footer_visible(&self) -> bool {
-        self.hovered || self.footer_menu_open || self.root.is_none()
+        self.hovered
+            || self.footer_menu_open
+            || self.context_menu.is_some()
+            || self.root.is_none()
+    }
+
+    pub fn clear_hover(&mut self) {
+        let now = Instant::now();
+        self.item_hover.clear(true, now);
+        self.overlay_hover.clear(true, now);
+        self.resize_hovered = false;
+    }
+
+    pub fn advance_animations(&mut self, active: Option<&Path>, now: Instant) -> bool {
+        self.active_anim.sync(active, now);
+        let hover_running = self.item_hover.advance(now);
+        let overlay_running = self.overlay_hover.advance(now);
+        let active_running = self.active_anim.advance(now);
+        hover_running || overlay_running || active_running
+    }
+
+    pub fn active_progress(&self, path: &Path) -> f32 {
+        self.active_anim.progress(path)
     }
 
     fn sync_footer_anim(&mut self) {
@@ -268,6 +518,76 @@ pub fn step_selection(paths: &[PathBuf], current: Option<&Path>, delta: isize) -
 }
 
 impl Workspace {
+    fn set_sidebar_item_hover(
+        &mut self,
+        key: SharedString,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if hovered && self.sidebar.overlay_open() {
+            return;
+        }
+        if self.sidebar.item_hover.set_hover(key, hovered, Instant::now()) {
+            cx.notify();
+        }
+    }
+
+    fn set_sidebar_overlay_hover(
+        &mut self,
+        key: SharedString,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .sidebar
+            .overlay_hover
+            .set_hover(key, hovered, Instant::now())
+        {
+            cx.notify();
+        }
+    }
+
+    fn clear_background_hovers(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        self.sidebar.item_hover.clear(true, now);
+        self.sidebar.resize_hovered = false;
+        self.outline_state.clear_hover();
+        self.clear_hover(cx);
+    }
+
+    fn open_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        target: ContextTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar.footer_menu_open = false;
+        self.sidebar.context_menu = Some(ContextMenuState { position, target });
+        self.clear_background_hovers(cx);
+        self.sidebar.overlay_hover.clear(true, Instant::now());
+        cx.notify();
+    }
+
+    pub(crate) fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar.context_menu.take().is_some() {
+            self.sidebar.overlay_hover.clear(true, Instant::now());
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_footer_menu_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.sidebar.footer_menu_open == open {
+            return;
+        }
+        self.sidebar.footer_menu_open = open;
+        if open {
+            self.sidebar.context_menu = None;
+            self.clear_background_hovers(cx);
+        }
+        self.sidebar.overlay_hover.clear(true, Instant::now());
+        cx.notify();
+    }
+
     pub(crate) fn init_sidebar(&mut self, cx: &mut Context<Self>) {
         let search_field = self.sidebar.search_field.clone();
         self._subscriptions
@@ -294,6 +614,8 @@ impl Workspace {
         self.sidebar.footer_menu_open = false;
         self.sidebar.context_menu = None;
         self.sidebar.inline_edit = None;
+        self.sidebar.clear_hover();
+        self.sidebar.active_anim.reset();
         self.sidebar.sync_footer_anim();
 
         self.settings.sidebar.root_folder = Some(path.clone());
@@ -605,6 +927,8 @@ impl Workspace {
         self.show_outline = false;
         self.sidebar.search_open = false;
         self.sidebar.inline_edit = None;
+        self.sidebar.clear_hover();
+        self.sidebar.active_anim.reset();
         self.persist_settings(cx);
         self.refresh_sidebar(cx);
     }
@@ -670,6 +994,7 @@ impl Workspace {
         self.sidebar.search_open = true;
         self.sidebar.footer_menu_open = false;
         self.sidebar.context_menu = None;
+        self.sidebar.clear_hover();
         let field = self.sidebar.search_field.clone();
         field.update(cx, |f, cx| f.select_all(cx));
         field.read(cx).focus().focus(window);
@@ -778,6 +1103,7 @@ impl Workspace {
         self.sidebar.search_open = false;
         self.sidebar.context_menu = None;
         self.sidebar.footer_menu_open = false;
+        self.sidebar.overlay_hover.clear(true, Instant::now());
         if dir != root {
             self.expand_tree_folder(dir.clone(), root, cx);
         }
@@ -829,6 +1155,7 @@ impl Workspace {
             field,
         });
         self.sidebar.context_menu = None;
+        self.sidebar.overlay_hover.clear(true, Instant::now());
         focus.focus(window);
         cx.notify();
     }
@@ -926,6 +1253,7 @@ impl Workspace {
             .to_owned();
         self.modal = true;
         self.sidebar.context_menu = None;
+        self.sidebar.overlay_hover.clear(true, Instant::now());
         let reply = window.prompt(
             PromptLevel::Warning,
             &format!("将“{name}”移至回收站？"),
@@ -1171,6 +1499,13 @@ impl Workspace {
         let generation = self.sidebar_gen;
         let width_val = self.sidebar.width;
         self.sidebar.sync_footer_anim();
+        let now = Instant::now();
+        if self
+            .sidebar
+            .advance_animations(self.path.as_deref(), now)
+        {
+            window.request_animation_frame();
+        }
 
         let body = if !show {
             div().into_any_element()
@@ -1209,17 +1544,11 @@ impl Workspace {
                     } else {
                         16.
                     }))
-                    .on_hover(cx.listener(hover_setter("sidebar-body".into())))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(|this, event: &MouseDownEvent, _, cx| {
                             if !this.show_outline && !this.sidebar.search_open {
-                                this.sidebar.footer_menu_open = false;
-                                this.sidebar.context_menu = Some(ContextMenuState {
-                                    position: event.position,
-                                    target: ContextTarget::Empty,
-                                });
-                                cx.notify();
+                                this.open_context_menu(event.position, ContextTarget::Empty, cx);
                             }
                         }),
                     )
@@ -1283,6 +1612,9 @@ impl Workspace {
                 transparent_black()
             })
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if *hovered && this.sidebar.overlay_open() {
+                    return;
+                }
                 if this.sidebar.hovered != *hovered {
                     this.sidebar.hovered = *hovered;
                     cx.notify();
@@ -1302,6 +1634,9 @@ impl Workspace {
                         .flex()
                         .justify_end()
                         .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                            if *hovered && this.sidebar.overlay_open() {
+                                return;
+                            }
                             if this.sidebar.resize_hovered != *hovered {
                                 this.sidebar.resize_hovered = *hovered;
                                 cx.notify();
@@ -1403,12 +1738,13 @@ impl Workspace {
                 |this, _, cx| {
                     this.tab_from = if this.show_outline { 1 } else { 0 };
                     this.show_outline = true;
+                    this.sidebar.clear_hover();
                     cx.notify();
                 },
             ));
 
         let search_key: SharedString = "sidebar-search-btn".into();
-        let search_hovered = self.is_hovered(&search_key);
+        let search_hover = self.sidebar.item_hover.progress(&search_key);
         let search_btn = div()
             .id("sidebar-search-btn")
             .w(px(28.))
@@ -1419,14 +1755,10 @@ impl Workspace {
             .justify_center()
             .rounded(px(6.))
             .cursor_pointer()
-            .text_color(if search_hovered {
-                theme.text
-            } else {
-                theme.text_2
-            })
-            .when(search_hovered, |el| el.bg(theme.hover))
+            .text_color(theme::mix(theme.text_2, theme.text, search_hover))
+            .bg(theme::fade(theme.hover, search_hover))
             .tooltip(move |_, cx| cx.new(|_| Tip::new("查找文件  Ctrl+Shift+F", theme)).into())
-            .on_hover(cx.listener(hover_setter(search_key)))
+            .on_hover(cx.listener(sidebar_hover_handler(search_key)))
             .on_click(cx.listener(|this, _, window, cx| this.open_sidebar_search(window, cx)))
             .child(icons::inherit(icons::SEARCH, 13.5));
 
@@ -1544,13 +1876,19 @@ impl Workspace {
         let theme = self.theme;
         let mut panel = div().flex().flex_col().gap(px(8.)).pt(px(4.));
 
+        let open_key: SharedString = "empty-open-folder".into();
+        let open_hover = self.sidebar.item_hover.progress(&open_key);
         let open_btn = div()
             .id("empty-open-folder")
             .mx(px(4.))
             .px(px(12.))
             .py(px(10.))
             .rounded(px(8.))
-            .bg(theme.accent_soft)
+            .bg(theme::mix(
+                theme.accent_soft,
+                theme::fade(theme.accent, 0.18).into(),
+                open_hover,
+            ))
             .border_1()
             .border_color(theme::fade(theme.accent, 0.35))
             .cursor_pointer()
@@ -1560,7 +1898,7 @@ impl Workspace {
             .text_size(px(12.5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.accent)
-            .hover(move |el| el.bg(theme::fade(theme.accent, 0.18)))
+            .on_hover(cx.listener(sidebar_hover_handler(open_key)))
             .on_click(cx.listener(|this, _, _, cx| this.choose_folder_dialog(cx)))
             .child(icons::icon(icons::FOLDER_OPEN, 14., theme.accent))
             .child("打开文件夹…");
@@ -1583,50 +1921,63 @@ impl Workspace {
                     .to_string_lossy()
                     .into_owned();
                 let (stem, ext) = split_name_parts(&name, false);
-                let active = self.path.as_ref() == Some(&path);
+                let active_t = self.sidebar.active_progress(&path);
                 let key: SharedString = format!("recent:{index}").into();
-                let hovered = self.is_hovered(&key);
+                let hover_t = self.sidebar.item_hover.progress(&key);
+                let lit = active_t.max(hover_t);
                 panel = panel.child(
                     div()
-                        .id(("recent-doc", index))
-                        .relative()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .h(px(metrics::TREE_ROW_H))
-                        .px(px(10.))
                         .rounded(px(5.))
-                        .cursor_pointer()
-                        .text_size(px(12.5))
-                        .when(active, |el| el.bg(theme.selected))
-                        .when(!active && hovered, |el| el.bg(theme.hover))
-                        .on_hover(cx.listener(hover_setter(key)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.visit(Destination::Open(path.clone()), window, cx);
-                        }))
-                        .child(icons::icon(icons::FILE, 12., theme.text_3))
+                        .bg(theme::fade(theme.selected, active_t))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w(px(0.))
+                                .id(("recent-doc", index))
+                                .relative()
                                 .flex()
-                                .items_baseline()
-                                .truncate()
+                                .items_center()
+                                .gap(px(6.))
+                                .h(px(metrics::TREE_ROW_H))
+                                .px(px(10.))
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .text_size(px(12.5))
+                                .bg(theme::fade(theme.hover, hover_t * (1.0 - active_t)))
+                                .on_hover(cx.listener(sidebar_hover_handler(key)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.visit(Destination::Open(path.clone()), window, cx);
+                                }))
+                                .child(icons::icon(
+                                    icons::FILE,
+                                    12.,
+                                    theme::mix(theme.text_3, theme.accent, active_t),
+                                ))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .items_baseline()
                                         .truncate()
-                                        .text_color(if active { theme.text } else { theme.text_2 })
-                                        .child(stem),
-                                )
-                                .when(!ext.is_empty(), |el| {
-                                    el.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(px(11.5))
-                                            .text_color(theme::fade(theme.text_3, 0.72))
-                                            .child(ext),
-                                    )
-                                }),
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_color(theme::mix(
+                                                    theme.text_2,
+                                                    theme.text,
+                                                    lit,
+                                                ))
+                                                .child(stem),
+                                        )
+                                        .when(!ext.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme::fade(theme.text_3, 0.72))
+                                                    .child(ext),
+                                            )
+                                        }),
+                                ),
                         ),
                 );
             }
@@ -1692,10 +2043,16 @@ impl Workspace {
         let entry = &item.entry;
         let path = entry.path.clone();
         let active = !entry.is_dir && self.path.as_ref() == Some(&path);
+        let active_t = if entry.is_dir {
+            0.0
+        } else {
+            self.sidebar.active_progress(&path)
+        };
         let kb_selected = self.sidebar.selected_path.as_ref() == Some(&path);
         let indent = 8. + item.depth as f32 * 14.;
         let key: SharedString = format!("tree:{}", path.display()).into();
-        let hovered = self.is_hovered(&key);
+        let hover_t = self.sidebar.item_hover.progress(&key);
+        let lit = active_t.max(hover_t);
 
         let is_renaming = matches!(
             &self.sidebar.inline_edit,
@@ -1717,13 +2074,22 @@ impl Workspace {
                         icons::CHEVRON_RIGHT
                     },
                     8.,
-                    theme.text_3,
+                    theme::mix(theme.text_3, theme.text_2, hover_t),
                 ))
                 .into_any_element()
         } else {
             div().w(px(12.)).h(px(12.)).flex_shrink_0().into_any_element()
         };
 
+        let icon_color = if entry.is_dir {
+            theme::mix(theme.text_3, theme.text_2, hover_t)
+        } else {
+            theme::mix(
+                theme::mix(theme.text_3, theme.text_2, hover_t * 0.5),
+                theme.accent,
+                active_t,
+            )
+        };
         let icon = icons::icon(
             if entry.is_dir {
                 if item.expanded {
@@ -1735,11 +2101,7 @@ impl Workspace {
                 icons::FILE
             },
             12.5,
-            if active {
-                theme.accent
-            } else {
-                theme.text_3
-            },
+            icon_color,
         );
 
         let name_cell = if let Some(InlineEdit::Rename { path: p, field, .. }) =
@@ -1765,11 +2127,7 @@ impl Workspace {
                 .child(field.clone())
                 .into_any_element()
         } else {
-            let text_color = if active || hovered {
-                theme.text
-            } else {
-                theme.text_2
-            };
+            let text_color = theme::mix(theme.text_2, theme.text, lit);
             div()
                 .flex_1()
                 .min_w(px(0.))
@@ -1780,7 +2138,7 @@ impl Workspace {
                     div()
                         .truncate()
                         .text_color(text_color)
-                        .when(active, |el| el.font_weight(FontWeight(550.)))
+                        .when(active_t > 0.5, |el| el.font_weight(FontWeight(550.)))
                         .child(entry.stem.clone()),
                 )
                 .when(!entry.ext.is_empty(), |el| {
@@ -1821,12 +2179,19 @@ impl Workspace {
             .cursor_pointer()
             .text_size(px(12.5))
             .when(!entry.is_dir && !entry.editable, |el| el.opacity(0.65))
-            .when(active, |el| el.bg(theme.selected))
-            .when(!active && hovered, |el| el.bg(theme.hover))
+            // 悬停底色在激活时让位给下层选中色，避免两层叠色偏暗。
+            .bg(theme::fade(theme.hover, hover_t * (1.0 - active_t)))
             .when(kb_selected && !active, |el| {
-                el.border_1().border_color(theme.accent)
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(theme.accent),
+                )
             })
-            .when(active, |el| {
+            .when(active_t > SETTLED_EPSILON, |el| {
                 el.child(
                     div()
                         .absolute()
@@ -1835,21 +2200,16 @@ impl Workspace {
                         .bottom(px(4.))
                         .w(px(3.))
                         .rounded_r(px(2.))
-                        .bg(theme.accent),
+                        .bg(theme::fade(theme.accent, active_t)),
                 )
             })
-            .on_hover(cx.listener(hover_setter(key)))
+            .on_hover(cx.listener(sidebar_hover_handler(key)))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     this.sidebar.selected_path = Some(row_path.clone());
-                    this.sidebar.footer_menu_open = false;
-                    this.sidebar.context_menu = Some(ContextMenuState {
-                        position: event.position,
-                        target: target_ctx.clone(),
-                    });
-                    cx.notify();
+                    this.open_context_menu(event.position, target_ctx.clone(), cx);
                 }),
             )
             .when(!is_renaming, |el| {
@@ -1884,12 +2244,16 @@ impl Workspace {
                 }));
         }
 
-        row.into_any_element()
+        div()
+            .rounded(px(5.))
+            .bg(theme::fade(theme.selected, active_t))
+            .child(row)
+            .into_any_element()
     }
 
     fn render_library_card(
         &self,
-        index: usize,
+        _index: usize,
         item: &pumice_storage::LibraryItem,
         show_dir: bool,
         now: SystemTime,
@@ -1899,9 +2263,11 @@ impl Workspace {
         let entry = &item.entry;
         let path = entry.path.clone();
         let active = self.path.as_ref() == Some(&path);
+        let active_t = self.sidebar.active_progress(&path);
         let kb_selected = self.sidebar.selected_path.as_ref() == Some(&path);
-        let key: SharedString = format!("lib:{index}:{}", path.display()).into();
-        let hovered = self.is_hovered(&key);
+        let key: SharedString = format!("lib:{}", path.display()).into();
+        let hover_t = self.sidebar.item_hover.progress(&key);
+        let lit = active_t.max(hover_t);
 
         let time_label = entry
             .modified
@@ -1971,7 +2337,7 @@ impl Workspace {
         let click_entry = entry.clone();
         let ctx_path = path.clone();
 
-        div()
+        let card = div()
             .id(key.clone())
             .relative()
             .flex()
@@ -1983,12 +2349,19 @@ impl Workspace {
             .border_color(theme.border)
             .cursor_pointer()
             .when(!entry.editable, |el| el.opacity(0.65))
-            .when(active, |el| el.bg(theme.selected))
-            .when(!active && hovered, |el| el.bg(theme.hover))
+            // 悬停底色在激活时让位给下层选中色，避免两层叠色偏暗。
+            .bg(theme::fade(theme.hover, hover_t * (1.0 - active_t)))
             .when(kb_selected && !active, |el| {
-                el.border_1().border_color(theme.accent)
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(theme.accent),
+                )
             })
-            .when(active, |el| {
+            .when(active_t > SETTLED_EPSILON, |el| {
                 el.child(
                     div()
                         .absolute()
@@ -1997,21 +2370,20 @@ impl Workspace {
                         .bottom(px(6.))
                         .w(px(3.))
                         .rounded_r(px(2.))
-                        .bg(theme.accent),
+                        .bg(theme::fade(theme.accent, active_t)),
                 )
             })
-            .on_hover(cx.listener(hover_setter(key)))
+            .on_hover(cx.listener(sidebar_hover_handler(key)))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     this.sidebar.selected_path = Some(ctx_path.clone());
-                    this.sidebar.footer_menu_open = false;
-                    this.sidebar.context_menu = Some(ContextMenuState {
-                        position: event.position,
-                        target: ContextTarget::File(ctx_path.clone()),
-                    });
-                    cx.notify();
+                    this.open_context_menu(
+                        event.position,
+                        ContextTarget::File(ctx_path.clone()),
+                        cx,
+                    );
                 }),
             )
             .when(!is_renaming, |el| {
@@ -2028,7 +2400,7 @@ impl Workspace {
                         .items_center()
                         .gap(px(8.))
                         .text_size(px(11.))
-                        .text_color(theme.text_3)
+                        .text_color(theme::mix(theme.text_3, theme.text_2, lit * 0.45))
                         .child(div().flex_1().min_w(px(0.)).truncate().child(folder_label))
                         .child(div().flex_shrink_0().child(time_label)),
                 )
@@ -2039,11 +2411,16 @@ impl Workspace {
                     div()
                         .text_size(px(12.))
                         .line_height(px(17.))
-                        .text_color(theme.text_2)
+                        .text_color(theme::mix(theme.text_2, theme.text, lit * 0.35))
                         .line_clamp(2)
                         .child(item.summary.clone()),
                 )
-            })
+            });
+
+        div()
+            .rounded(px(6.))
+            .bg(theme::fade(theme.selected, active_t))
+            .child(card)
             .into_any_element()
     }
 
@@ -2104,7 +2481,7 @@ impl Workspace {
 
         let plus_btn = has_root.then(|| {
             let key: SharedString = "footer-plus".into();
-            let hovered = self.is_hovered(&key);
+            let hover_t = self.sidebar.item_hover.progress(&key);
             div()
                 .id("footer-plus")
                 .w(px(26.))
@@ -2115,10 +2492,10 @@ impl Workspace {
                 .justify_center()
                 .rounded(px(5.))
                 .cursor_pointer()
-                .text_color(if hovered { theme.text } else { theme.text_2 })
-                .when(hovered, |el| el.bg(theme.hover))
+                .text_color(theme::mix(theme.text_2, theme.text, hover_t))
+                .bg(theme::fade(theme.hover, hover_t))
                 .tooltip(move |_, cx| cx.new(|_| Tip::new("新建文件", theme)).into())
-                .on_hover(cx.listener(hover_setter(key)))
+                .on_hover(cx.listener(sidebar_hover_handler(key)))
                 .on_click(cx.listener(|this, _, window, cx| {
                     if let Some(root) = this.sidebar.root.clone() {
                         this.start_inline_create(root, false, window, cx);
@@ -2128,7 +2505,11 @@ impl Workspace {
         });
 
         let center_key: SharedString = "footer-menu-trigger".into();
-        let center_hovered = self.is_hovered(&center_key);
+        let center_t = if self.sidebar.footer_menu_open {
+            1.0
+        } else {
+            self.sidebar.item_hover.progress(&center_key)
+        };
         let center_btn = div()
             .id("footer-menu-trigger")
             .flex_1()
@@ -2142,26 +2523,18 @@ impl Workspace {
             .justify_center()
             .gap(px(4.))
             .text_size(px(12.))
-            .text_color(if center_hovered || self.sidebar.footer_menu_open {
-                theme.text
-            } else {
-                theme.text_2
-            })
-            .when(center_hovered || self.sidebar.footer_menu_open, |el| {
-                el.bg(theme.hover)
-            })
-            .on_hover(cx.listener(hover_setter(center_key)))
+            .text_color(theme::mix(theme.text_2, theme.text, center_t))
+            .bg(theme::fade(theme.hover, center_t))
+            .on_hover(cx.listener(sidebar_hover_handler(center_key)))
             .on_click(cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
-                this.sidebar.context_menu = None;
-                this.sidebar.footer_menu_open = !this.sidebar.footer_menu_open;
-                cx.notify();
+                this.set_footer_menu_open(!this.sidebar.footer_menu_open, cx);
             }))
             .child(div().truncate().child(root_name))
             .child(icons::inherit(icons::MORE_VERTICAL, 12.));
 
         let view_key: SharedString = "footer-view-toggle".into();
-        let view_hovered = self.is_hovered(&view_key);
+        let view_t = self.sidebar.item_hover.progress(&view_key);
         let view_tip = if is_library {
             "切换到文件树视图"
         } else {
@@ -2177,10 +2550,10 @@ impl Workspace {
             .justify_center()
             .rounded(px(5.))
             .cursor_pointer()
-            .text_color(if view_hovered { theme.text } else { theme.text_2 })
-            .when(view_hovered, |el| el.bg(theme.hover))
+            .text_color(theme::mix(theme.text_2, theme.text, view_t))
+            .bg(theme::fade(theme.hover, view_t))
             .tooltip(move |_, cx| cx.new(|_| Tip::new(view_tip, theme)).into())
-            .on_hover(cx.listener(hover_setter(view_key)))
+            .on_hover(cx.listener(sidebar_hover_handler(view_key)))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar_view_mode(cx)))
             .child(icons::inherit(
                 if is_library {
@@ -2223,7 +2596,7 @@ impl Workspace {
         let opts = self.sidebar.search_options;
 
         let back_key: SharedString = "search-back".into();
-        let back_hovered = self.is_hovered(&back_key);
+        let back_t = self.sidebar.item_hover.progress(&back_key);
         let back_btn = div()
             .id("search-back")
             .w(px(24.))
@@ -2234,10 +2607,10 @@ impl Workspace {
             .justify_center()
             .rounded(px(5.))
             .cursor_pointer()
-            .text_color(if back_hovered { theme.text } else { theme.text_2 })
-            .when(back_hovered, |el| el.bg(theme.hover))
+            .text_color(theme::mix(theme.text_2, theme.text, back_t))
+            .bg(theme::fade(theme.hover, back_t))
             .tooltip(move |_, cx| cx.new(|_| Tip::new("返回文件列表  Esc", theme)).into())
-            .on_hover(cx.listener(hover_setter(back_key)))
+            .on_hover(cx.listener(sidebar_hover_handler(back_key)))
             .on_click(cx.listener(|this, _, window, cx| this.close_sidebar_search(window, cx)))
             .child(icons::inherit(icons::BACK, 13.));
 
@@ -2247,7 +2620,7 @@ impl Workspace {
                           tip: &'static str,
                           cb: fn(&mut Workspace, &mut Context<Workspace>)| {
             let key: SharedString = format!("search-opt:{id}").into();
-            let hovered = self.is_hovered(&key);
+            let hover_t = self.sidebar.item_hover.progress(&key);
             div()
                 .id(id)
                 .w(px(22.))
@@ -2260,15 +2633,13 @@ impl Workspace {
                 .cursor_pointer()
                 .text_color(if active {
                     theme.accent
-                } else if hovered {
-                    theme.text
                 } else {
-                    theme.text_3
+                    theme::mix(theme.text_3, theme.text, hover_t)
                 })
                 .when(active, |el| el.bg(theme.accent_soft))
-                .when(!active && hovered, |el| el.bg(theme.hover))
+                .when(!active, |el| el.bg(theme::fade(theme.hover, hover_t)))
                 .tooltip(move |_, cx| cx.new(|_| Tip::new(tip, theme)).into())
-                .on_hover(cx.listener(hover_setter(key)))
+                .on_hover(cx.listener(sidebar_hover_handler(key)))
                 .on_click(cx.listener(move |this, _, _, cx| cb(this, cx)))
                 .child(icons::inherit(icon, 12.5))
         };
@@ -2427,7 +2798,7 @@ impl Workspace {
             let collapsed = self.sidebar.search_collapsed.contains(&group.path);
             let group_path = group.path.clone();
             let head_key: SharedString = format!("search-group:{g_idx}").into();
-            let head_hovered = self.is_hovered(&head_key);
+            let head_t = self.sidebar.item_hover.progress(&head_key);
 
             let group_header = div()
                 .id(head_key.clone())
@@ -2438,8 +2809,8 @@ impl Workspace {
                 .px(px(6.))
                 .rounded(px(5.))
                 .cursor_pointer()
-                .when(head_hovered, |el| el.bg(theme.hover))
-                .on_hover(cx.listener(hover_setter(head_key)))
+                .bg(theme::fade(theme.hover, head_t))
+                .on_hover(cx.listener(sidebar_hover_handler(head_key)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if !this.sidebar.search_collapsed.remove(&group_path) {
                         this.sidebar.search_collapsed.insert(group_path.clone());
@@ -2496,7 +2867,7 @@ impl Workspace {
             if !collapsed {
                 for (h_idx, hit) in group.hits.iter().enumerate() {
                     let hit_key: SharedString = format!("search-hit:{g_idx}:{h_idx}").into();
-                    let hit_hovered = self.is_hovered(&hit_key);
+                    let hit_t = self.sidebar.item_hover.progress(&hit_key);
                     let target_path = group.path.clone();
                     let byte_offset = hit.byte_offset;
                     let styled = styled_search_line(&hit.line_text, &hit.highlight, theme);
@@ -2512,8 +2883,8 @@ impl Workspace {
                             .py(px(3.))
                             .rounded(px(4.))
                             .cursor_pointer()
-                            .when(hit_hovered, |el| el.bg(theme.hover))
-                            .on_hover(cx.listener(hover_setter(hit_key)))
+                            .bg(theme::fade(theme.hover, hit_t))
+                            .on_hover(cx.listener(sidebar_hover_handler(hit_key)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.path.as_ref() == Some(&target_path) {
                                     this.jump(byte_offset, window, cx);
@@ -2581,7 +2952,7 @@ impl Workspace {
                           enabled: bool,
                           cb: fn(&mut Workspace, &mut Window, &mut Context<Workspace>)| {
             let key: SharedString = format!("fmenu:{id}").into();
-            let hovered = self.is_hovered(&key);
+            let hover_t = self.sidebar.overlay_hover.progress(&key);
             div()
                 .id(id)
                 .flex()
@@ -2593,18 +2964,16 @@ impl Workspace {
                 .text_size(px(12.5))
                 .text_color(if !enabled {
                     theme.text_3
-                } else if hovered {
-                    theme.text
                 } else {
-                    theme.text_2
+                    theme::mix(theme.text_2, theme.text, hover_t)
                 })
                 .when(!enabled, |el| el.opacity(0.5))
                 .when(enabled, |el| {
                     el.cursor_pointer()
-                        .when(hovered, |el| el.bg(theme.hover))
-                        .on_hover(cx.listener(hover_setter(key)))
+                        .bg(theme::fade(theme.hover, hover_t))
+                        .on_hover(cx.listener(overlay_hover_handler(key)))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.sidebar.footer_menu_open = false;
+                            this.set_footer_menu_open(false, cx);
                             cb(this, window, cx);
                         }))
                 })
@@ -2619,7 +2988,7 @@ impl Workspace {
         let sort_btn = |id: &'static str, icon: &'static str, by: SortBy, base_tip: &'static str| {
             let active = sort_by == by;
             let key: SharedString = format!("fsort:{id}").into();
-            let hovered = self.is_hovered(&key);
+            let hover_t = self.sidebar.overlay_hover.progress(&key);
             let tip: SharedString = if active {
                 format!("{base_tip}{order_suffix}").into()
             } else {
@@ -2636,15 +3005,13 @@ impl Workspace {
                 .cursor_pointer()
                 .text_color(if active {
                     theme.accent
-                } else if hovered {
-                    theme.text
                 } else {
-                    theme.text_2
+                    theme::mix(theme.text_2, theme.text, hover_t)
                 })
                 .when(active, |el| el.bg(theme.accent_soft))
-                .when(!active && hovered, |el| el.bg(theme.hover))
+                .when(!active, |el| el.bg(theme::fade(theme.hover, hover_t)))
                 .tooltip(move |_, cx| cx.new(|_| Tip::new(tip.clone(), theme)).into())
-                .on_hover(cx.listener(hover_setter(key)))
+                .on_hover(cx.listener(overlay_hover_handler(key)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.set_sort(by, cx);
@@ -2653,7 +3020,7 @@ impl Workspace {
         };
 
         let group_key: SharedString = "fsort:group".into();
-        let group_hovered = self.is_hovered(&group_key);
+        let group_t = self.sidebar.overlay_hover.progress(&group_key);
         let group_btn = div()
             .id("fsort-group")
             .w(px(26.))
@@ -2665,15 +3032,13 @@ impl Workspace {
             .cursor_pointer()
             .text_color(if group {
                 theme.accent
-            } else if group_hovered {
-                theme.text
             } else {
-                theme.text_2
+                theme::mix(theme.text_2, theme.text, group_t)
             })
             .when(group, |el| el.bg(theme.accent_soft))
-            .when(!group && group_hovered, |el| el.bg(theme.hover))
+            .when(!group, |el| el.bg(theme::fade(theme.hover, group_t)))
             .tooltip(move |_, cx| cx.new(|_| Tip::new("按文件夹分组", theme)).into())
-            .on_hover(cx.listener(hover_setter(group_key)))
+            .on_hover(cx.listener(overlay_hover_handler(group_key)))
             .on_click(cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
                 this.toggle_group_by_folder(cx);
@@ -2711,12 +3076,19 @@ impl Workspace {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| folder.display().to_string());
             let row_key: SharedString = format!("floc:{idx}").into();
-            let row_hovered = self.is_hovered(&row_key);
             let pin_key: SharedString = format!("floc-pin:{idx}").into();
             let del_key: SharedString = format!("floc-del:{idx}").into();
-            let show_actions = row_hovered
-                || self.is_hovered(&pin_key)
-                || self.is_hovered(&del_key)
+            let row_t = self
+                .sidebar
+                .overlay_hover
+                .progress(&row_key)
+                .max(self.sidebar.overlay_hover.progress(&pin_key))
+                .max(self.sidebar.overlay_hover.progress(&del_key));
+            let pin_t = self.sidebar.overlay_hover.progress(&pin_key);
+            let del_t = self.sidebar.overlay_hover.progress(&del_key);
+            let show_actions = self.sidebar.overlay_hover.is_hovered(&row_key)
+                || self.sidebar.overlay_hover.is_hovered(&pin_key)
+                || self.sidebar.overlay_hover.is_hovered(&del_key)
                 || is_pinned;
 
             let folder_click = folder.clone();
@@ -2735,9 +3107,9 @@ impl Workspace {
                     .rounded(px(5.))
                     .cursor_pointer()
                     .when(is_current, |el| el.bg(theme.selected))
-                    .when(!is_current && row_hovered, |el| el.bg(theme.hover))
+                    .when(!is_current, |el| el.bg(theme::fade(theme.hover, row_t)))
                     .tooltip(move |_, cx| cx.new(|_| Tip::new(path_tip.clone(), theme)).into())
-                    .on_hover(cx.listener(hover_setter(row_key)))
+                    .on_hover(cx.listener(overlay_hover_handler(row_key)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.mount_folder(folder_click.clone(), true, cx);
                     }))
@@ -2759,7 +3131,7 @@ impl Workspace {
                             .text_color(if is_current {
                                 theme.text
                             } else {
-                                theme.text_2
+                                theme::mix(theme.text_2, theme.text, row_t)
                             })
                             .when(is_current, |el| el.font_weight(FontWeight::SEMIBOLD))
                             .child(name),
@@ -2777,9 +3149,9 @@ impl Workspace {
                                 .text_color(if is_pinned {
                                     theme.accent
                                 } else {
-                                    theme.text_3
+                                    theme::mix(theme.text_3, theme.text, pin_t)
                                 })
-                                .hover(move |el| el.bg(theme.hover))
+                                .bg(theme::fade(theme.hover, pin_t))
                                 .tooltip(move |_, cx| {
                                     cx.new(|_| {
                                         Tip::new(
@@ -2789,7 +3161,7 @@ impl Workspace {
                                     })
                                     .into()
                                 })
-                                .on_hover(cx.listener(hover_setter(pin_key)))
+                                .on_hover(cx.listener(overlay_hover_handler(pin_key)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.toggle_pin_folder(&folder_pin, cx);
@@ -2806,12 +3178,12 @@ impl Workspace {
                                     .items_center()
                                     .justify_center()
                                     .rounded(px(4.))
-                                    .text_color(theme.text_3)
-                                    .hover(move |el| el.bg(theme.hover).text_color(theme.danger))
+                                    .text_color(theme::mix(theme.text_3, theme.danger, del_t))
+                                    .bg(theme::fade(theme.hover, del_t))
                                     .tooltip(move |_, cx| {
                                         cx.new(|_| Tip::new("从列表中移除", theme)).into()
                                     })
-                                    .on_hover(cx.listener(hover_setter(del_key)))
+                                    .on_hover(cx.listener(overlay_hover_handler(del_key)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.remove_folder_from_list(&folder_del, cx);
@@ -2841,6 +3213,8 @@ impl Workspace {
                 spread_radius: px(-8.),
             }])
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .occlude()
             .flex()
             .flex_col()
             .gap(px(4.))
@@ -2924,18 +3298,17 @@ impl Workspace {
             .id("footer-menu-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.sidebar.footer_menu_open = false;
-                    cx.notify();
+                    this.set_footer_menu_open(false, cx);
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _, _, cx| {
-                    this.sidebar.footer_menu_open = false;
-                    cx.notify();
+                    this.set_footer_menu_open(false, cx);
                 }),
             )
             .child(card)
@@ -2964,7 +3337,7 @@ impl Workspace {
                          cx: &mut Context<Self>,
                          cb: Box<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>| {
             let key: SharedString = format!("ctx:{id}").into();
-            let hovered = self.is_hovered(&key);
+            let hover_t = self.sidebar.overlay_hover.progress(&key);
             div()
                 .id(id)
                 .flex()
@@ -2977,15 +3350,13 @@ impl Workspace {
                 .text_size(px(12.5))
                 .text_color(if danger {
                     theme.danger
-                } else if hovered {
-                    theme.text
                 } else {
-                    theme.text_2
+                    theme::mix(theme.text_2, theme.text, hover_t)
                 })
-                .when(hovered, |el| el.bg(theme.hover))
-                .on_hover(cx.listener(hover_setter(key)))
+                .bg(theme::fade(theme.hover, hover_t))
+                .on_hover(cx.listener(overlay_hover_handler(key)))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.sidebar.context_menu = None;
+                    this.close_context_menu(cx);
                     cb(this, window, cx);
                 }))
                 .child(div().flex_1().child(label))
@@ -3147,6 +3518,8 @@ impl Workspace {
                 spread_radius: px(-8.),
             }])
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .occlude()
             .flex()
             .flex_col()
             .children(items);
@@ -3155,18 +3528,17 @@ impl Workspace {
             .id("context-menu-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.sidebar.context_menu = None;
-                    cx.notify();
+                    this.close_context_menu(cx);
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _, _, cx| {
-                    this.sidebar.context_menu = None;
-                    cx.notify();
+                    this.close_context_menu(cx);
                 }),
             )
             .child(panel)
@@ -3215,9 +3587,14 @@ fn styled_search_line(line: &str, highlight: &std::ops::Range<usize>, theme: The
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::{
+        path::{Path, PathBuf},
+        time::{Duration, Instant},
+    };
 
-    use super::{metrics, segmented_metrics, step_selection};
+    use gpui::SharedString;
+
+    use super::{ActiveAnimator, HoverAnimator, metrics, segmented_metrics, step_selection};
 
     #[test]
     fn segmented_metrics_scales_across_sidebar_widths() {
@@ -3252,5 +3629,55 @@ mod tests {
             step_selection(&paths, Some(Path::new("c.md")), 1),
             Some(PathBuf::from("c.md"))
         );
+    }
+
+    #[test]
+    fn hover_animator_ignores_stale_leave_and_interpolates_smoothly() {
+        let mut anim = HoverAnimator::default();
+        let t0 = Instant::now();
+        let k1: SharedString = "tree:a.md".into();
+        let k2: SharedString = "tree:b.md".into();
+
+        assert!(anim.set_hover(k1.clone(), true, t0));
+        assert!(anim.advance(t0 + Duration::from_millis(80)));
+        let mid = anim.progress(&k1);
+        assert!(mid > 0.0 && mid < 1.0);
+
+        // 新项先触发 enter，旧项滞后触发 leave 时不能误清新项。
+        assert!(anim.set_hover(k2.clone(), true, t0 + Duration::from_millis(80)));
+        assert!(!anim.set_hover(k1.clone(), false, t0 + Duration::from_millis(85)));
+        assert!(anim.is_hovered(&k2));
+
+        assert!(!anim.advance(t0 + Duration::from_millis(400)));
+        assert!((anim.progress(&k2) - 1.0).abs() < 1e-4);
+        assert_eq!(anim.progress(&k1), 0.0);
+
+        // 浮层弹出时立即清理背景悬停态。
+        assert!(anim.clear(true, t0 + Duration::from_millis(410)));
+        assert!(!anim.is_hovered(&k2));
+        assert_eq!(anim.progress(&k2), 0.0);
+    }
+
+    #[test]
+    fn active_animator_settles_initial_and_tweens_switch() {
+        let mut anim = ActiveAnimator::default();
+        let t0 = Instant::now();
+        let a = PathBuf::from("a.md");
+        let b = PathBuf::from("b.md");
+
+        // 首次激活静默落位，不回放动画。
+        anim.sync(Some(&a), t0);
+        assert!(!anim.advance(t0));
+        assert_eq!(anim.progress(&a), 1.0);
+
+        // 切换文档时平滑过渡。
+        anim.sync(Some(&b), t0 + Duration::from_millis(10));
+        assert!(anim.advance(t0 + Duration::from_millis(70)));
+        assert!(anim.progress(&a) > 0.0 && anim.progress(&a) < 1.0);
+        assert!(anim.progress(&b) > 0.0 && anim.progress(&b) < 1.0);
+
+        assert!(!anim.advance(t0 + Duration::from_millis(400)));
+        assert_eq!(anim.progress(&a), 0.0);
+        assert_eq!(anim.progress(&b), 1.0);
     }
 }

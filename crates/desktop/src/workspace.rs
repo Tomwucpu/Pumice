@@ -343,14 +343,30 @@ impl Workspace {
         self.hover.clone()
     }
 
-    fn set_hover(&mut self, next: Option<SharedString>, cx: &mut Context<Self>) {
+    pub(crate) fn clear_hover(&mut self, cx: &mut Context<Self>) {
+        if self.hover.borrow_mut().take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn set_hover_key(&mut self, key: SharedString, hovered: bool, cx: &mut Context<Self>) {
+        if hovered && self.sidebar.overlay_open() {
+            return;
+        }
         let changed = {
             let mut current = self.hover.borrow_mut();
-            if *current == next {
-                false
-            } else {
-                *current = next;
+            if hovered {
+                if current.as_ref() == Some(&key) {
+                    false
+                } else {
+                    *current = Some(key);
+                    true
+                }
+            } else if current.as_ref() == Some(&key) {
+                *current = None;
                 true
+            } else {
+                false
             }
         };
         if changed {
@@ -942,11 +958,9 @@ impl Workspace {
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.sidebar.context_menu.is_some() {
-            self.sidebar.context_menu = None;
-            cx.notify();
+            self.close_context_menu(cx);
         } else if self.sidebar.footer_menu_open {
-            self.sidebar.footer_menu_open = false;
-            cx.notify();
+            self.set_footer_menu_open(false, cx);
         } else if self.settings_ui.glob_modal.is_some() {
             self.close_glob_modal(cx);
         } else if self.settings_ui.dropdown_open.is_some() {
@@ -1276,6 +1290,12 @@ impl Workspace {
                     |this, _, cx| {
                         this.sidebar_gen += 1;
                         this.show_sidebar = !this.show_sidebar;
+                        if !this.show_sidebar {
+                            this.outline_state.clear_hover();
+                            this.sidebar.clear_hover();
+                            this.close_context_menu(cx);
+                            this.set_footer_menu_open(false, cx);
+                        }
                         cx.notify();
                     },
                 ))
@@ -1680,6 +1700,7 @@ impl Workspace {
                 },
             ])
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .occlude()
             .child(
                 div()
                     .border_b_1()
@@ -1688,8 +1709,10 @@ impl Workspace {
             )
             .child(list);
         div()
+            .id("palette-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .flex()
             .justify_center()
             .items_start()
@@ -1814,14 +1837,20 @@ pub fn hover_handler(
     key: SharedString,
 ) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
     move |hovered: &bool, _: &mut Window, cx: &mut App| {
-        let next = hovered.then(|| key.clone());
         let changed = {
             let mut current = state.borrow_mut();
-            if *current == next {
-                false
-            } else {
-                *current = next;
+            if *hovered {
+                if current.as_ref() == Some(&key) {
+                    false
+                } else {
+                    *current = Some(key.clone());
+                    true
+                }
+            } else if current.as_ref() == Some(&key) {
+                *current = None;
                 true
+            } else {
+                false
             }
         };
         if changed {
@@ -1833,7 +1862,7 @@ pub fn hover_handler(
 pub(crate) fn hover_setter(
     key: SharedString,
 ) -> impl Fn(&mut Workspace, &bool, &mut Window, &mut Context<Workspace>) + 'static {
-    move |this, hovered: &bool, _, cx| this.set_hover(hovered.then(|| key.clone()), cx)
+    move |this, hovered: &bool, _, cx| this.set_hover_key(key.clone(), *hovered, cx)
 }
 
 /// 悬停过渡：背景叠色与文字色在 160ms 内插值，元素 id 随悬停态变化以重启动画。
@@ -1884,8 +1913,9 @@ impl Render for Workspace {
                     this.show_sidebar = !this.show_sidebar;
                     if !this.show_sidebar {
                         this.outline_state.clear_hover();
-                        this.sidebar.footer_menu_open = false;
-                        this.sidebar.context_menu = None;
+                        this.sidebar.clear_hover();
+                        this.close_context_menu(cx);
+                        this.set_footer_menu_open(false, cx);
                     }
                     cx.notify();
                 }
