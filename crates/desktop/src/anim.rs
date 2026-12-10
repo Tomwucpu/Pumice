@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use gpui::{Animation, ease_out_quint};
+use gpui::{Animation, ease_in_out, ease_out_quint};
 
 /// 悬停与激活的过渡时长。
 pub const HOVER: Duration = Duration::from_millis(160);
@@ -22,10 +22,17 @@ pub const TOOLBAR: Duration = Duration::from_millis(160);
 pub const REORDER: Duration = Duration::from_millis(200);
 /// 保存状态点呼吸周期。
 pub const PULSE: Duration = Duration::from_secs(1);
+/// 侧栏底栏收起：比悬停略长，让向下滑出与淡出清晰可感知。
+pub const FOOTER_HIDE: Duration = Duration::from_millis(220);
 
 /// 统一使用缓出曲线，避免回弹带来的廉价感。
 pub fn eased(duration: Duration) -> Animation {
     Animation::new(duration).with_easing(ease_out_quint())
+}
+
+/// 底栏收起专用动画：平缓进出，避免五次缓出把位移压缩到前几十毫秒。
+pub fn footer_hide() -> Animation {
+    Animation::new(FOOTER_HIDE).with_easing(ease_in_out)
 }
 
 /// 与 `gpui::ease_out_quint` 相同的五次缓出采样，用于自管插值状态。
@@ -84,6 +91,16 @@ mod tests {
         assert!(closing > 0. && closing < 1.);
         assert!(!ui.advance_switches(t0 + Duration::from_millis(420)));
         assert_eq!(ui.switch_progress("x", true), 0.);
+    }
+
+    #[test]
+    fn footer_hide_easing_spreads_movement_across_duration() {
+        // GPUI 在把 delta 交给动画闭包前已经应用 easing；五次缓出在前 25% 就推进
+        // 约 0.76，收起会肉眼近乎瞬间完成。收起缓动必须明显平缓。
+        let hide = (footer_hide().easing)(0.25);
+        let enter = (eased(HOVER).easing)(0.25);
+        assert!(hide < enter * 0.5, "hide={hide}, enter={enter}");
+        assert!(hide > 0.05, "hide={hide}");
     }
 }
 

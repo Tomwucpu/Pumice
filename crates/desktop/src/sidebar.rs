@@ -1563,9 +1563,14 @@ impl Workspace {
             )
             .when(show_footer, |el| {
                 let footer = self.render_footer(cx);
+                let footer_anim = if footer_visible {
+                    anim::eased(anim::HOVER)
+                } else {
+                    anim::footer_hide()
+                };
                 el.child(footer.with_animation(
                     ("sidebar-footer", footer_gen),
-                    anim::eased(anim::HOVER),
+                    footer_anim,
                     move |el, delta| {
                         let t = if footer_visible { delta } else { 1. - delta };
                         el.bottom(px(-metrics::SIDEBAR_FOOTER_H * (1. - t)))
