@@ -14,6 +14,7 @@ pub const COMMON_LANGUAGES: &[&str] = &[
     "rust",
     "python",
     "typescript",
+    "diff",
     "javascript",
     "json",
     "toml",

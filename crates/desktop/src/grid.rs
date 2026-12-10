@@ -23,10 +23,10 @@ use crate::{
 
 type Cell = (usize, usize);
 
-/// 网格字号与正文保持固定比例（0.9em of 16px），正文改字号时表格跟着变。
-const GRID_FONT_SIZE: f32 = 14.5;
+/// GitHub 主题表格继承正文字号与行高。
+const GRID_FONT_SIZE: f32 = metrics::BODY_SIZE;
 /// 行高按 1.6 倍字号，和正文的行距节奏一致。
-const ROW_LINE_H: f32 = 23.;
+const ROW_LINE_H: f32 = metrics::BODY_LINE;
 const CELL_PAD_X: f32 = 13.;
 const CELL_PAD_Y: f32 = 6.;
 const SETTLE_DURATION: Duration = Duration::from_millis(160);

@@ -99,6 +99,8 @@ pub struct Theme {
     pub danger: Rgba,
     pub shadow: Rgba,
 
+    pub syn_added: Rgba,
+    pub syn_removed: Rgba,
     pub syn_string: Rgba,
     pub syn_number: Rgba,
     pub syn_type: Rgba,
@@ -162,6 +164,8 @@ pub fn light() -> Theme {
         danger: rgb(0xc42b1c),
         shadow: rgba(0x1018284d),
 
+        syn_added: rgb(0x176733),
+        syn_removed: rgb(0xa52632),
         syn_string: rgb(0x5e7a46),
         syn_number: rgb(0x9a5b25),
         syn_type: rgb(0x2e6f73),
@@ -225,6 +229,8 @@ pub fn dark() -> Theme {
         danger: rgb(0xc42b1c),
         shadow: rgba(0x00000094),
 
+        syn_added: rgb(0x83d999),
+        syn_removed: rgb(0xff969c),
         syn_string: rgb(0xa6b77f),
         syn_number: rgb(0xd49b6a),
         syn_type: rgb(0x7cb8bc),

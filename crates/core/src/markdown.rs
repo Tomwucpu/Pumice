@@ -8,6 +8,8 @@ pub type Span = Range<usize>;
 pub enum Style {
     Heading(u8),
     Underline,
+    HtmlTextColor(u32),
+    HtmlBackground(u32),
     Keyboard,
     Math,
     Strong,
@@ -787,6 +789,9 @@ impl Markdown {
                     None
                 }
                 Event::Text(value) => {
+                    if literal {
+                        scan_emoji(source, range.start, &mut result);
+                    }
                     if let Some(heading) = &mut heading {
                         heading.title.push_str(&value);
                     }
@@ -846,26 +851,40 @@ impl Markdown {
                     close_block(&mut open, &mut blocks, range.end, &starts);
                     None
                 }
-                Event::InlineHtml(_) if matches!(source, "<u>" | "<kbd>") => {
-                    html_stack.push((source, range));
-                    continue;
-                }
-                Event::InlineHtml(_) if matches!(source, "</u>" | "</kbd>") => {
-                    if html_stack
-                        .last()
-                        .is_some_and(|(open, _)| open[1..] == source[2..])
-                    {
+                Event::InlineHtml(_) if inline_html_tag(source).is_some() => {
+                    let (name, closing) = inline_html_tag(source).unwrap();
+                    if !closing {
+                        html_stack.push((name, range));
+                    } else if html_stack.last().is_some_and(|(tag, _)| *tag == name) {
                         let (_, opening) = html_stack.pop().unwrap();
                         let owner = opening.start..range.end;
-                        let kind = if source == "</u>" {
-                            Style::Underline
-                        } else {
-                            Style::Keyboard
+                        let mut styles = match name {
+                            "u" => vec![Style::Underline],
+                            "kbd" => vec![Style::Keyboard],
+                            "mark" => vec![Style::Highlight],
+                            _ => Vec::new(),
                         };
-                        result.styles.push(Styled {
-                            range: owner.clone(),
-                            style: kind,
-                        });
+                        if let Some(css) = html_style(&text[opening.clone()]) {
+                            for declaration in css.split(';') {
+                                let Some((key, value)) = declaration.split_once(':') else { continue };
+                                let value = value.trim();
+                                if key.trim() == "font-weight" && matches!(value, "bold" | "700") {
+                                    styles.push(Style::Strong);
+                                }
+                                if let Some(hex) = value.strip_prefix('#').filter(|h| h.len() == 6)
+                                    && let Ok(color) = u32::from_str_radix(hex, 16)
+                                {
+                                    match key.trim() {
+                                        "color" => styles.push(Style::HtmlTextColor(color)),
+                                        "background-color" => styles.push(Style::HtmlBackground(color)),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        for style in styles {
+                            result.styles.push(Styled { range: owner.clone(), style });
+                        }
                         add_marks(&mut result, &owner, [opening, range]);
                     }
                     continue;
@@ -1095,6 +1114,19 @@ impl Markdown {
             .rev()
             .take(64)
             .find(|mark| offset < mark.item.end)
+    }
+
+    /// 按可见标题生成页内锚点，保留相邻空格产生的多个连字符。
+    pub fn heading_anchor(&self, fragment: &str) -> Option<usize> {
+        let target = fragment.to_lowercase();
+        self.headings.iter().find(|heading| {
+            let slug: String = heading.title.trim().to_lowercase().chars().filter_map(|ch| {
+                if ch.is_whitespace() { Some('-') }
+                else if ch.is_alphanumeric() || matches!(ch, '-' | '_') { Some(ch) }
+                else { None }
+            }).collect();
+            slug == target
+        }).map(|heading| heading.range.start)
     }
 
     /// 命中包含该偏移的链接。
@@ -1820,6 +1852,54 @@ fn prefix_ends(values: impl Iterator<Item = usize>) -> Vec<usize> {
         .collect()
 }
 
+/// 识别允许参与行内排版的标签，其他 HTML 交给原文显示。
+fn inline_html_tag(raw: &str) -> Option<(&str, bool)> {
+    let inner = raw.strip_prefix('<')?.strip_suffix('>')?.trim();
+    if inner.ends_with('/') { return None; }
+    let tag = inner.trim_start_matches('/').split_ascii_whitespace().next()?;
+    matches!(tag, "u" | "kbd" | "mark" | "span").then_some((tag, inner.starts_with('/')))
+}
+
+/// 按属性边界查找引号包围的 style 值，跳过其他属性的完整值。
+fn html_style(raw: &str) -> Option<&str> {
+    let mut rest = raw.get(raw.find(char::is_whitespace)?..)?.trim_start();
+    while !rest.is_empty() {
+        let (name, value) = rest.split_once('=')?;
+        let value = value.trim_start();
+        let quote = value.chars().next()?;
+        if !matches!(quote, '\'' | '"') { return None; }
+        let (body, tail) = value[1..].split_once(quote)?;
+        if name.trim() == "style" { return Some(body); }
+        rest = tail.trim_start();
+    }
+    None
+}
+
+/// 样本涉及的短码和 Unicode 表情，供解析与编辑候选共用。
+pub const EMOJI_CODES: &[(&str, &str)] = &[
+    ("smile", "😄"), ("rocket", "🚀"), ("tada", "🎉"), ("sparkles", "✨"),
+    ("white_check_mark", "✅"), ("warning", "⚠️"), ("bulb", "💡"), ("book", "📖"),
+];
+
+/// 只替换普通文本中的已知短码，保留原始字节供源码编辑与撤销使用。
+fn scan_emoji(raw: &str, start: usize, result: &mut Markdown) {
+    let mut cursor = 0;
+    while let Some(open) = raw[cursor..].find(':') {
+        let open = cursor + open;
+        let tail = &raw[open + 1..];
+        let len = tail.bytes().take_while(|b| b.is_ascii_lowercase() || *b == b'_').count();
+        cursor = open + 1;
+        if !tail[len..].starts_with(':') || len == 0 {
+            continue;
+        }
+        let Some(&(_, glyph)) = EMOJI_CODES.iter().find(|(name, _)| *name == &tail[..len]) else {
+            continue;
+        };
+        cursor += len + 1;
+        result.replacements.push(Replacement { range: start + open..start + cursor, text: glyph.into() });
+    }
+}
+
 /// 把 `Event::Text` 的解码文本与源文逐字符对齐，为转义与实体生成替换映射。
 ///
 /// 对齐一旦失败（解码文本与源文长度/内容不一致）就放弃整段，宁可显示原样
@@ -2057,7 +2137,7 @@ fn scan_escapes(text: &str, result: &mut Markdown) {
     let mut i = 0;
     while i + 1 < bytes.len() {
         // 补扫是顺序进行的，前面刚写入的替换也要挡住，避免 `\\` 被重复处理。
-        let covered = result
+        let covered = bytes[i] == b'\\' && result
             .replacements
             .iter()
             .any(|item| item.range.contains(&i));

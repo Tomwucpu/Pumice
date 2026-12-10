@@ -570,3 +570,31 @@ fn composing_over_inline_delimiters_preserves_utf8_boundaries() {
         assert!(view.get(mark.token).is_some());
     }
 }
+
+#[test]
+fn github_anchor_and_emoji_display_keep_source_offsets() {
+    let text = "# 1. 标题 (Headings & TOC)\n\n正文 :rocket: `:smile:`\n\n```ts\n:tada:\n```";
+    let parsed = Markdown::parse(text);
+    assert_eq!(parsed.heading_anchor("1-标题-headings--toc"), Some(0));
+    let shown: Vec<_> = parsed.replacements.iter().map(|r| (&text[r.range.clone()], r.text.as_str())).collect();
+    assert_eq!(shown, vec![(":rocket:", "🚀")]);
+}
+
+#[test]
+fn html_colors_survive_inline_markdown() {
+    let text = r##"<span style="color: #e74c3c; font-weight: bold;">红色</span><mark style="background-color: #a3e4d7;">背景</mark>"##;
+    let parsed = Markdown::parse(text);
+    for style in [Style::HtmlTextColor(0xe74c3c), Style::Strong, Style::HtmlBackground(0xa3e4d7)] {
+        assert!(parsed.styles.iter().any(|s| s.style == style));
+    }
+}
+
+#[test]
+fn details_groups_editable_children_but_ignores_fenced_html() {
+    let text = "<details>\n<summary>详情</summary>\n\n正文 **粗体**\n\n</details>\n\n```html\n<details>\n<summary>源码</summary>\n</details>\n```";
+    let parsed = Markdown::parse(text);
+    let blocks = pumice_core::BlockTree::build(text, &parsed);
+    assert_eq!(blocks.items[0].kind, pumice_core::TopBlockKind::Details);
+    assert!(blocks.items[0].children.iter().any(|child| child.first_line == 3));
+    assert_eq!(blocks.items[1].kind, pumice_core::TopBlockKind::Code);
+}

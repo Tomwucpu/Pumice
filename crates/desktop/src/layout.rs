@@ -8,8 +8,8 @@
 
 use pumice_core::{BlockKind, CodeBlock, Document, Markdown, Table};
 
-/// 相邻段落之间的间距（Typora 默认主题约 0.85–1em）。
-pub const PARAGRAPH_GAP: f32 = 14.;
+/// 相邻段落之间的间距（Typora 默认主题为 0.8em）。
+pub const PARAGRAPH_GAP: f32 = 12.8;
 /// 紧密列表项之间的间距。
 pub const LIST_ITEM_GAP: f32 = 4.;
 /// 渲染模式。源码模式是一等模式，而不是「关掉语法渲染」。
@@ -135,18 +135,13 @@ impl Spacing {
 /// 单个块的段前/段后外边距，按 Typora 默认 GitHub 主题比例校准。
 pub fn block_spacing(kind: BlockKind) -> Spacing {
     match kind {
-        BlockKind::Heading(1) => Spacing::new(24., 16.),
-        BlockKind::Heading(2) => Spacing::new(22., 16.),
-        BlockKind::Heading(3) => Spacing::new(18., 14.),
-        BlockKind::Heading(4) => Spacing::new(16., 12.),
-        BlockKind::Heading(5) | BlockKind::Heading(6) => Spacing::new(14., 10.),
-        BlockKind::Heading(_) => Spacing::new(14., 10.),
+        BlockKind::Heading(_) => Spacing::new(16., 16.),
         BlockKind::Paragraph => Spacing::new(PARAGRAPH_GAP, PARAGRAPH_GAP),
-        BlockKind::List { .. } => Spacing::new(13., 13.),
+        BlockKind::List { .. } => Spacing::new(12.8, 12.8),
         BlockKind::ListItem { .. } => Spacing::new(LIST_ITEM_GAP, 0.),
-        BlockKind::Quote => Spacing::new(13., 13.),
+        BlockKind::Quote => Spacing::new(12.8, 12.8),
         BlockKind::Code => Spacing::new(15., 15.),
-        BlockKind::Table => Spacing::new(13., 13.),
+        BlockKind::Table => Spacing::new(12.8, 12.8),
         BlockKind::Rule => Spacing::new(16., 16.),
         BlockKind::FrontMatter => Spacing::new(0., 16.),
     }
@@ -344,25 +339,11 @@ mod tests {
     }
 
     #[test]
-    fn heading_levels_scale_down_monotonically() {
-        let mut last = f32::MAX;
+    fn headings_use_one_rem_margins() {
         for level in 1..=6 {
             let spacing = block_spacing(BlockKind::Heading(level));
-            assert!(
-                spacing.before <= last,
-                "H{level} 段前不得大于上一级（{last}）"
-            );
-            assert!(spacing.before >= spacing.after);
-            last = spacing.before;
+            assert_eq!((spacing.before, spacing.after), (16., 16.));
         }
-        assert!(
-            block_spacing(BlockKind::Heading(4)).before
-                < block_spacing(BlockKind::Heading(3)).before
-        );
-        assert_eq!(
-            block_spacing(BlockKind::Heading(5)).before,
-            block_spacing(BlockKind::Heading(6)).before
-        );
     }
 
     #[test]
@@ -370,7 +351,7 @@ mod tests {
         let text = "段落一\n\n段落二\n";
         let doc = doc(text);
         let parsed = Markdown::parse(text);
-        // 第 0 行作为首个可见行不额外加段前距；第 1 行为分隔空行（0px）；第 2 行只承受一次 14px 折叠距。
+        // 第 0 行作为首个可见行不额外加段前距；第 1 行为分隔空行（0px）；第 2 行只承受一次 12.8px 折叠距。
         assert_eq!(collapsed_gap_before(Some(&parsed), &doc, 0), 0.);
         assert!(is_live_hidden_line(Some(&parsed), &doc, 1));
         assert_eq!(collapsed_gap_before(Some(&parsed), &doc, 2), PARAGRAPH_GAP);
@@ -389,9 +370,9 @@ mod tests {
         let text = "> 引用\n\n## 二级标题\n";
         let doc = doc(text);
         let parsed = Markdown::parse(text);
-        // 引用内段后 14，H2 段前 22，折叠取最大值 22（而非旧版 10 + 24 + 24 = 58）。
+        // 引用和标题之间的折叠间距取两者最大值 16px。
         assert!(is_live_hidden_line(Some(&parsed), &doc, 1));
-        assert_eq!(collapsed_gap_before(Some(&parsed), &doc, 2), 22.);
+        assert_eq!(collapsed_gap_before(Some(&parsed), &doc, 2), 16.);
     }
 
     #[test]
@@ -438,9 +419,9 @@ mod tests {
         let text = "段落\n\n- 甲\n- 乙\n\n后续\n";
         let doc = doc(text);
         let parsed = Markdown::parse(text);
-        assert_eq!(collapsed_gap_before(Some(&parsed), &doc, 2), 14.);
+        assert_eq!(collapsed_gap_before(Some(&parsed), &doc, 2), PARAGRAPH_GAP);
         assert_eq!(collapsed_gap_before(Some(&parsed), &doc, 3), LIST_ITEM_GAP);
-        assert_eq!(collapsed_gap_before(Some(&parsed), &doc, 5), 14.);
+        assert_eq!(collapsed_gap_before(Some(&parsed), &doc, 5), PARAGRAPH_GAP);
     }
 
     #[test]

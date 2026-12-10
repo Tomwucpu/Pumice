@@ -27,6 +27,7 @@ pub enum TopBlockKind {
     Alert(AlertKind),
     Toc,
     FootnoteDef,
+    Details,
     ImageBlock,
     MathPlaceholder,
 }
@@ -47,11 +48,8 @@ impl TopBlockKind {
     fn margins(self) -> (f32, f32) {
         use TopBlockKind::*;
         match self {
-            Heading(1) => (24., 16.),
-            Heading(2) => (22., 16.),
-            Heading(3) => (18., 14.),
-            Heading(4) => (16., 12.),
-            Heading(_) => (14., 10.),
+            // GitHub 主题对六级标题统一使用 1rem 上下外边距。
+            Heading(_) => (16., 16.),
             ListItem { .. } => (0., 0.),
             Code | CodeChunk | MathPlaceholder => (15., 15.),
             Rule => (16., 16.),
@@ -59,8 +57,8 @@ impl TopBlockKind {
             FrontMatter => (0., 16.),
             FootnoteDef => (8., 8.),
             // 可编辑空段沿用正文间距，输入首字时保持原位。
-            Empty => (13., 13.),
-            _ => (13., 13.),
+            Empty => (12.8, 12.8),
+            _ => (12.8, 12.8),
         }
     }
 }
@@ -277,6 +275,27 @@ impl BlockTree {
                 continue;
             }
             items.push(node(K::Empty, i, i));
+        }
+        // 仅组合带独立 summary 行且闭合的详情块，代码围栏保持普通代码。
+        let mut groups = Vec::new();
+        let mut opening = None;
+        for (index, item) in items.iter().enumerate() {
+            if !matches!(item.kind, K::Paragraph | K::Empty) { continue; }
+            let raw = text[pos(item.first_line)..pos(item.first_line + 1)].trim();
+            if raw == "<details>" {
+                let summary = text[pos(item.first_line + 1)..pos(item.first_line + 2)].trim();
+                opening = (summary.starts_with("<summary>") && summary.ends_with("</summary>")).then_some(index);
+            } else if raw == "</details>" && let Some(start) = opening.take() {
+                groups.push((start, index));
+            }
+        }
+        for (start, end) in groups.into_iter().rev() {
+            let mut group = node(K::Details, items[start].first_line, items[end].last_line);
+            let first_body = group.first_line + 2;
+            group.children = items[start..=end].iter().filter(|child| {
+                child.first_line >= first_body && child.last_line < group.last_line
+            }).cloned().collect();
+            items.splice(start..=end, [group]);
         }
         fn gaps(nodes: &mut [TopBlock]) {
             let mut previous = None;

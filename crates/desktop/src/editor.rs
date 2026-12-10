@@ -204,6 +204,7 @@ pub struct Editor {
     rows: Rows,
     block_tree: BlockTree,
     pub parsed: Markdown,
+    pub(crate) open_details: std::collections::BTreeSet<usize>,
     /// 解析时一并构建的大纲，避免每次渲染重新分配标题字符串。
     pub outline: Vec<outline::Entry>,
     /// 非空白字符数，随解析任务更新。
@@ -243,6 +244,7 @@ impl Editor {
             rows: Rows::default(),
             block_tree: BlockTree::default(),
             parsed: Markdown::default(),
+            open_details: Default::default(),
             outline: Vec::new(),
             words: 0,
             hits: Vec::new(),
@@ -300,6 +302,7 @@ impl Editor {
     pub fn load(&mut self, text: &str, recovered: bool, caret: usize) {
         self.expanded_inline = None;
         self.text_drag = TextDrag::Idle;
+        self.open_details.clear();
         self.doc = Document::new(text);
         if recovered {
             self.doc.mark_recovered();
@@ -673,6 +676,11 @@ impl Workspace {
         let old_count = self.editor.doc.line_count();
         let first_row = self.editor.rows.first(first);
         let last_row = self.editor.rows.first(last + 1);
+        self.editor.open_details = self.editor.open_details.iter().filter_map(|&start| {
+            if start < range.start { Some(start) } else if start >= range.end {
+                Some(start - range.len() + text.len())
+            } else { None }
+        }).collect();
         self.editor.doc.edit(range.clone(), text, before, after);
         if self.editor.parsed_generation == self.editor.generation {
             let line_delta = self.editor.doc.line_count() as isize - old_count as isize;
@@ -1831,12 +1839,14 @@ impl Workspace {
                 .map_or(self.editor.doc.len(), |block| block.range.start)
         };
         let anchor = self.editor.doc.history_anchor(start, redo);
+        let detail_positions = self.editor.open_details.iter().map(|&pos| self.editor.doc.history_anchor(pos, redo)).collect();
         let result = if redo {
             self.editor.doc.redo()
         } else {
             self.editor.doc.undo()
         };
         if let Some(selection) = result {
+            self.editor.open_details = detail_positions;
             self.clear_grid_selection();
             self.editor.task_anim = None;
             self.editor.focus.focus(window);
@@ -2143,7 +2153,13 @@ impl Workspace {
                             })
                             .map(|link| link.target.clone())
                     {
-                        cx.open_url(&target);
+                        if let Some(fragment) = target.strip_prefix('#') {
+                            if let Some(position) = this.editor.parsed.heading_anchor(fragment) {
+                                this.jump(position, window, cx);
+                            }
+                        } else {
+                            cx.open_url(&target);
+                        }
                         this.editor.focus.focus(window);
                         return;
                     }
@@ -3435,6 +3451,8 @@ impl Projection {
                             wavy: false,
                         })
                     }
+                    MarkdownStyle::HtmlTextColor(color) => run.color = rgb(color).into(),
+                    MarkdownStyle::HtmlBackground(color) => run.background_color = Some(rgb(color).into()),
                     MarkdownStyle::Keyboard => run.font.family = theme.mono().into(),
                     MarkdownStyle::Math => {
                         run.font.family = theme.mono().into();
@@ -3548,6 +3566,8 @@ impl Projection {
                     TokenKind::Property => run.color = theme.syn_property.into(),
                     TokenKind::Punctuation => run.color = theme.syn_punct.into(),
                     TokenKind::Attribute => run.color = theme.syn_attribute.into(),
+                    TokenKind::Addition => run.color = theme.syn_added.into(),
+                    TokenKind::Deletion => run.color = theme.syn_removed.into(),
                     TokenKind::Tag => run.color = theme.syn_tag.into(),
                 }
             }

@@ -16,6 +16,8 @@ pub enum TokenKind {
     Punctuation,
     Attribute,
     Tag,
+    Addition,
+    Deletion,
 }
 
 /// 单行内的词法着色区间（UTF-8 字节偏移，相对传入行首）。
@@ -40,6 +42,7 @@ pub struct LexState {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lang {
     Plain,
+    Diff,
     Rust,
     Python,
     JsTs,
@@ -60,6 +63,7 @@ fn normalize_lang(language: Option<&str>) -> Lang {
         return Lang::Plain;
     };
     match raw.trim().to_ascii_lowercase().as_str() {
+        "diff" | "patch" => Lang::Diff,
         "rs" | "rust" => Lang::Rust,
         "py" | "python" | "py3" => Lang::Python,
         "js" | "jsx" | "mjs" | "cjs" | "javascript" | "ts" | "tsx" | "typescript" => Lang::JsTs,
@@ -98,7 +102,7 @@ struct LangSpec {
 
 fn spec(lang: Lang) -> Option<LangSpec> {
     match lang {
-        Lang::Plain => None,
+        Lang::Plain | Lang::Diff => None,
         Lang::Rust => Some(LangSpec {
             slash_comment: true,
             hash_comment: false,
@@ -526,6 +530,26 @@ fn scan_html(line: &str, tokens: &mut Vec<HighlightToken>) {
 }
 
 fn scan_line(lang: Lang, line: &str, state: &LexState) -> (Vec<HighlightToken>, LexState) {
+    // 差异围栏按整行着色，文件头和区块头单独标记。
+    if lang == Lang::Diff {
+        let kind = if line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("@@")
+        {
+            TokenKind::Comment
+        } else if line.starts_with('+') {
+            TokenKind::Addition
+        } else if line.starts_with('-') {
+            TokenKind::Deletion
+        } else {
+            return (Vec::new(), LexState::default());
+        };
+        return (
+            vec![HighlightToken {
+                range: 0..line.len(),
+                kind,
+            }],
+            LexState::default(),
+        );
+    }
     let Some(spec) = spec(lang) else {
         return (Vec::new(), LexState::default());
     };
@@ -759,6 +783,15 @@ fn scan_line(lang: Lang, line: &str, state: &LexState) -> (Vec<HighlightToken>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_preserves_context_and_utf8_ranges() {
+        let lines = highlight_block(Some("diff"), "-旧值\r\n+新值\r\n 保留");
+        assert_eq!(lines[0][0].range, 0.."-旧值".len());
+        assert_eq!(lines[1][0].range, 0.."+新值".len());
+        assert_ne!(lines[0][0].kind, lines[1][0].kind);
+        assert!(lines[2].is_empty());
+    }
 
     fn kinds(tokens: &[HighlightToken]) -> Vec<TokenKind> {
         tokens.iter().map(|token| token.kind).collect()
