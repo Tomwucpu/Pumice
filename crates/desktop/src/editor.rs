@@ -781,6 +781,32 @@ impl Workspace {
         }
     }
 
+    /// 从任意段落创建文档头，重复调用时定位到已有元数据。
+    pub fn insert_front_matter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.grid_leave(window, cx);
+        self.clear_composition(cx);
+        let nl = self.newline();
+        // 异步解析尚未完成时也以当前文档判断，避免重复插入。
+        let parsed;
+        let syntax = if let Some(syntax) = self.editor.analysis() {
+            syntax
+        } else {
+            parsed = Markdown::parse(&self.editor.doc.snapshot().to_string());
+            &parsed
+        };
+        if syntax.front_matter.is_some() {
+            let at = self.editor.doc.line_start(1);
+            if syntax.front_matter_fence(at) {
+                self.replace_with_selection(at..at, nl, Selection::caret(at), cx);
+            } else {
+                self.jump(at, window, cx);
+            }
+        } else {
+            self.replace_with_selection(0..0, &format!("---{nl}{nl}---{nl}"), Selection::caret(3 + nl.len()), cx);
+        }
+        self.editor.focus.focus(window);
+    }
+
     pub fn insert_code_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.grid_leave(window, cx);
         self.clear_composition(cx);
@@ -875,6 +901,15 @@ impl Workspace {
         let doc = &self.editor.doc;
         let head = self.editor.selection.head;
         let line = doc.line_at(head);
+        // 从源码模式切回时，把围栏上的光标定位到可见正文。
+        if syntax.front_matter_fence(doc.line_start(line))
+            && let Some(body) = syntax.front_matter_body()
+            && !body.is_empty() && self.editor.selection.range().is_empty()
+        {
+            let next = if line == 0 { body.start } else { doc.line_end(line - 1) };
+            self.editor.move_to(next, false);
+            return;
+        }
         if let Some(block) = syntax.code_block_at(head)
             && block.fenced
             && is_hidden_fence_line(doc, block, line)
@@ -1248,21 +1283,22 @@ impl Workspace {
         }
         let selection = self.editor.selection;
         let sel_range = selection.range();
-        let Some(block) = self
-            .editor
-            .analysis()
-            .and_then(|syntax| syntax.code_block_at(selection.head))
-            .filter(|block| block.fenced)
-            .cloned()
-        else {
+        let doc = &self.editor.doc;
+        let Some(syntax) = self.editor.analysis() else { return false };
+        let (first_body, last_body, spaces) = if let Some(body) = syntax.front_matter_body()
+            && body.contains(&sel_range.start) && sel_range.end <= body.end {
+            // YAML 使用空格，每一级缩进两个字符。
+            (doc.line_at(body.start), doc.line_at(body.end.saturating_sub(1)), "  ")
+        } else if let Some(block) = syntax.code_block_at(selection.head).filter(|b| b.fenced) {
+            let (first, last) = code_block_body_lines(doc, block);
+            (first, last, "    ")
+        } else {
             return false;
         };
         if !dedent && sel_range.is_empty() {
-            self.insert("    ", cx);
+            self.insert(spaces, cx);
             return true;
         }
-        let doc = &self.editor.doc;
-        let (first_body, last_body) = code_block_body_lines(doc, &block);
         let start_line = doc.line_at(sel_range.start).clamp(first_body, last_body);
         let mut end_line = doc.line_at(sel_range.end).clamp(first_body, last_body);
         if !sel_range.is_empty()
@@ -1293,14 +1329,14 @@ impl Workspace {
                 let removed = if line_str.starts_with('\t') {
                     1
                 } else {
-                    line_str.bytes().take(4).take_while(|b| *b == b' ').count()
+                    line_str.bytes().take(spaces.len()).take_while(|b| *b == b' ').count()
                 };
                 replaced.push_str(&line_str[removed..]);
                 -(removed as isize)
             } else {
-                replaced.push_str("    ");
+                replaced.push_str(spaces);
                 replaced.push_str(&line_str);
-                4
+                spaces.len() as isize
             };
             if change < 0 {
                 let removed = (-change) as usize;
@@ -1343,6 +1379,18 @@ impl Workspace {
             return;
         }
         let head = self.editor.selection.head;
+        // 跳过闭围栏，文档结束于围栏时创建可输入的正文行。
+        if let Some(block) = self.editor.parsed.front_matter.as_ref().filter(|r| r.contains(&head)) {
+            let end = block.end;
+            if end == self.editor.doc.len() && self.editor.doc.line_start(self.editor.doc.line_at(end)) != end {
+                let nl = self.newline();
+                self.replace_with_selection(end..end, nl, Selection::caret(end + nl.len()), cx);
+            } else {
+                self.editor.move_to(end, false);
+                cx.notify();
+            }
+            return;
+        }
         let Some(block) = self
             .editor
             .analysis()
@@ -1379,6 +1427,18 @@ impl Workspace {
     }
 
     fn select_all_smart(&mut self, cx: &mut Context<Self>) {
+        // 第一次全选选中块内文字，再次全选扩展至整篇。
+        if !self.editor.source && let Some(body) = self.editor.parsed.front_matter_body()
+            && body.contains(&self.editor.selection.head)
+        {
+            let last = self.editor.doc.line_at(body.end.saturating_sub(1));
+            let end = self.editor.doc.line_end(last);
+            if body.start < end && self.editor.selection.range() != (body.start..end) {
+                self.editor.selection = Selection { anchor: body.start, head: end };
+                cx.notify();
+                return;
+            }
+        }
         if !self.editor.source
             && let Some(block) = self
                 .editor
@@ -1850,6 +1910,11 @@ impl Workspace {
             {
                 self.paste_image(image.bytes().to_vec(), cx);
             } else if let Some(text) = data.text() {
+                if self.editor.parsed.front_matter.as_ref().is_some_and(|span| span.contains(&self.editor.selection.head)) {
+                    // 粘贴到 YAML 选区时保留原文，避免网址被转换为 Markdown 链接。
+                    self.replace(self.editor.selection.range(), &text, cx);
+                    return;
+                }
                 let doc = self.editor.doc.snapshot().to_string();
                 self.apply_plan(
                     pumice_core::plan_paste(&doc, self.editor.selection, &text),
@@ -3304,8 +3369,8 @@ impl Projection {
             .iter()
             .any(|style| matches!(style.style, MarkdownStyle::FrontMatter));
         if front_matter {
-            result.font_size = px(13.5);
-            result.line_height = px(20.);
+            result.font_size = px(13.6);
+            result.line_height = px(13.6 * 1.45);
         }
         let mut display = String::new();
         let mut last_code_source: Option<Range<usize>> = None;
@@ -3415,7 +3480,7 @@ impl Projection {
                     MarkdownStyle::Bullet => {}
                     MarkdownStyle::FrontMatter => {
                         run.font.family = theme.mono().into();
-                        run.color = theme.text_3.into();
+                        run.color = theme.metadata_text.into();
                     }
                     MarkdownStyle::Highlight => {
                         // 记号笔底色：走 run 背景而不是画布，选区叠在上面仍然可见。

@@ -156,6 +156,13 @@ pub fn plan_enter(text: &str, sel: Selection, md: &Markdown, soft: bool) -> Edit
     let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
     let line = text[start..end].trim_end_matches('\r');
     let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    // 元数据保留当前缩进，列表和引用标记均按 YAML 原文处理。
+    if md.front_matter.as_ref().is_some_and(|block| block.contains(&at))
+        && !md.front_matter_fence(start)
+    {
+        let indent: String = text[start..at].chars().take_while(|c| matches!(c, ' ' | '\t')).collect();
+        return replace(r, &format!("{nl}{indent}"));
+    }
     if soft {
         // 引用的软换行延续当前引用层级，代码正文中的大于号保持字面含义。
         if md.quote_depth(start) > 0 && md.code_block_at(at.saturating_sub(1)).is_none()
@@ -265,6 +272,18 @@ pub fn plan_erase(text: &str, sel: Selection, md: &Markdown, forward: bool) -> O
     let at = r.start;
     if !r.is_empty() {
         return Some(replace(r, ""));
+    }
+    if let Some(body) = md.front_matter_body() {
+        let content = &text[body.clone()];
+        let end = body.start + content.strip_suffix("\r\n").or_else(|| content.strip_suffix('\n')).unwrap_or(content).len();
+        if (!forward && at == body.start) || (forward && at == end) {
+            // 空块整体删除；非空块边缘保护隐藏围栏。
+            return Some(if end == body.start {
+                edit(md.front_matter.clone()?, "", 0)
+            } else {
+                edit(at..at, "", at)
+            });
+        }
     }
     let before = &text[..at];
     let after = &text[at..];

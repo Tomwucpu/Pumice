@@ -183,3 +183,32 @@ fn breaks_preserve_quote_structure_and_caret() {
         }
     }
 }
+
+#[test]
+fn yaml_creation_edit_and_removal_preserve_body() {
+    // 新建块时保留原有正文；空块可用一次退格删除。
+    for nl in ["\n", "\r\n"] {
+        let original = format!("---{nl}正文");
+        let create = plan_enter(&original, Selection::caret(3), &Markdown::parse(&original), false);
+        let mut source = original.clone();
+        source.replace_range(create.range, &create.replacement);
+        let md = Markdown::parse(&source);
+        assert_eq!(&source[md.front_matter_body().unwrap()], nl);
+        let remove = plan_erase(&source, create.selection, &md, false).unwrap();
+        source.replace_range(remove.range, &remove.replacement);
+        assert_eq!(source, "正文");
+    }
+}
+
+#[test]
+fn yaml_values_are_literal_and_keep_indentation() {
+    // 注释、Markdown 形状的值和空行不触发正文排版。
+    let text = "---\r\n# 注释\r\n  - ==标签== https://example.org\r\n\r\n...\r\n# 正文";
+    let md = Markdown::parse(text);
+    assert_eq!(md.headings.len(), 1);
+    assert!(md.links.is_empty());
+    assert!(!md.styles.iter().any(|s| s.style == Style::Highlight));
+    let at = text.find("org").unwrap() + 3;
+    let plan = plan_enter(text, Selection::caret(at), &md, false);
+    assert_eq!(plan.replacement, "\r\n  ");
+}

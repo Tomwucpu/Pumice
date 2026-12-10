@@ -266,6 +266,10 @@ pub fn is_live_hidden_line(syntax: Option<&Markdown>, doc: &Document, line: usiz
         if syntax.setext_underline(line_start) || syntax.front_matter_fence(line_start) {
             return true;
         }
+        // 元数据内部的空行也占一行，可直接点击编辑。
+        if syntax.front_matter.as_ref().is_some_and(|block| block.contains(&line_start)) {
+            return false;
+        }
         if let Some(block) = syntax.code_block_at(line_start) {
             return is_hidden_code_fence(doc, block, line);
         }

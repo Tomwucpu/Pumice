@@ -70,22 +70,21 @@ impl Workspace {
                     );
                 }
             }
-            K::FrontMatter | K::MathPlaceholder => {
-                body = body.bg(theme.code_bg).rounded(px(4.)).px(px(12.)).child(
-                    div()
-                        .text_color(theme.text_3)
-                        .child(if node.kind == K::FrontMatter {
-                            "YAML"
-                        } else {
-                            "Math"
-                        }),
-                );
+            K::FrontMatter => {
+                // 内边距和行宽同步调整，使选区、光标与文本共享坐标。
+                body = body.bg(theme.metadata_bg).rounded(px(3.)).p(px(16.));
+            }
+            K::MathPlaceholder => {
+                body = body.bg(theme.code_bg).rounded(px(4.)).px(px(12.))
+                    .child(div().text_color(theme.text_3).child("Math"));
             }
             _ => {}
         }
         let rows = self.editor.view_rows();
         let inner = if matches!(node.kind, K::Quote | K::Alert(_)) {
             (width - px(34.)).max(px(80.))
+        } else if node.kind == K::FrontMatter {
+            (width - px(32.)).max(px(1.))
         } else {
             width
         };

@@ -66,6 +66,8 @@ pub struct Theme {
     pub accent: Rgba,
     pub accent_soft: Rgba,
 
+    pub metadata_bg: Rgba,
+    pub metadata_text: Rgba,
     pub code_bg: Rgba,
     pub inline_code_bg: Rgba,
     pub inline_code_border: Rgba,
@@ -113,6 +115,8 @@ pub struct Theme {
 pub fn light() -> Theme {
     Theme {
         dark: false,
+        metadata_bg: rgb(0xf7f7f7),
+        metadata_text: rgb(0x777777),
 
         window_bg: rgb(0xffffff),
         panel_bg: rgb(0xf8f9fc),
@@ -174,6 +178,8 @@ pub fn light() -> Theme {
 pub fn dark() -> Theme {
     Theme {
         dark: true,
+        metadata_bg: rgb(0x282b31),
+        metadata_text: rgb(0xb4b9c4),
 
         window_bg: rgb(0x181b20),
         panel_bg: rgb(0x1f2229),

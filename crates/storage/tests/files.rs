@@ -90,3 +90,14 @@ fn settings_keep_table_widths_and_tolerate_missing_field() {
     let legacy: Settings = serde_json::from_str("{\"appearance\":\"dark\"}").unwrap();
     assert!(legacy.table_widths.is_empty());
 }
+
+#[test]
+fn root_relative_preview_uses_yaml_root() {
+    // 根相对图片按站点目录解码，普通相对路径继续使用原有解析。
+    let temp = tempfile::tempdir().unwrap();
+    let doc = temp.path().join("样本.md");
+    let yaml = "title: 测试\ntypora-root-url: site\n";
+    assert_eq!(typora_root_picture(&doc, yaml, "/img/a%20b.jpg"), Some(temp.path().join("site/img/a b.jpg")));
+    assert!(typora_root_picture(&doc, yaml, "img/a.jpg").is_none());
+    assert!(typora_root_picture(&doc, yaml, "//cdn.example/a.jpg").is_none());
+}

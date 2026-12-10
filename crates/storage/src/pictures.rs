@@ -143,6 +143,22 @@ pub fn original_reference(path: &Path) -> Result<String> {
     Ok(url.into())
 }
 
+/// 按文档头给出的本地根目录解析站点图片，保留 URL 的百分号解码规则。
+pub fn typora_root_picture(document: &Path, yaml: &str, target: &str) -> Option<PathBuf> {
+    #[derive(Deserialize)]
+    struct Root {
+        #[serde(rename = "typora-root-url")]
+        path: String,
+    }
+    let relative = target.strip_prefix('/')?;
+    if relative.starts_with('/') { return None; }
+    let config: Root = serde_saphyr::from_str(yaml).ok()?;
+    if config.path.is_empty() { return None; }
+    let base = document.parent()?.join(config.path);
+    let url = Url::from_directory_path(base).ok()?.join(&format!("./{relative}")).ok()?;
+    url.to_file_path().ok()
+}
+
 pub fn picture_path(
     document: Option<&Path>,
     pending: &[PendingPicture],

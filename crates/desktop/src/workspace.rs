@@ -58,6 +58,7 @@ enum Command {
     Settings,
     Picture,
     CodeBlock,
+    FrontMatter,
     TableSource,
 }
 
@@ -75,6 +76,7 @@ const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Theme, "切换外观", ""),
     (Command::Settings, "设置…", ""),
     (Command::Picture, "插入图片…", "Ctrl+Shift+I"),
+    (Command::FrontMatter, "插入 YAML 元数据块", ""),
     (Command::CodeBlock, "插入代码块", "Ctrl+Shift+K"),
     (Command::CopyPlain,"复制纯文本","Ctrl+Shift+C"),
     (Command::Format(pumice_core::FormatCmd::Bold),"粗体","Ctrl+B"),
@@ -864,6 +866,13 @@ impl Workspace {
     }
 
     pub fn picture(&self, target: &str) -> Option<PathBuf> {
+        if target.starts_with('/') && !target.starts_with("//")
+            && let Some(document) = self.path.as_deref()
+            && let Some(body) = self.editor.analysis().and_then(|md| md.front_matter_body())
+            && let Some(path) = typora_root_picture(document, &self.editor.doc.slice(body), target)
+        {
+            return Some(path);
+        }
         picture_path(self.path.as_deref(), &self.pending, target)
     }
 
@@ -1117,6 +1126,7 @@ impl Workspace {
             Command::Picture => self.import_picture(window, cx),
             Command::Format(cmd)=>self.apply_format(cmd,cx),
             Command::CopyPlain=>self.copy_plain(cx),
+            Command::FrontMatter => self.insert_front_matter(window, cx),
             Command::CodeBlock => self.insert_code_block(window, cx),
             Command::TableSource => self.grid_toggle_source(window, cx),
         }
@@ -1753,7 +1763,7 @@ fn command_icon(command: Command) -> &'static str {
         Command::Theme => icons::SUN,
         Command::Settings => icons::SETTINGS,
         Command::Picture => icons::FILE,
-        Command::Format(_)|Command::CopyPlain|Command::CodeBlock => icons::FILE,
+        Command::Format(_)|Command::CopyPlain|Command::CodeBlock|Command::FrontMatter => icons::FILE,
         Command::TableSource => icons::OUTLINE,
     }
 }

@@ -394,11 +394,14 @@ fn close_block(
 
 impl Markdown {
     pub fn parse(text: &str) -> Self {
+        Self::parse_fragment(text, true)
+    }
+
+    fn parse_fragment(text: &str, document_start: bool) -> Self {
         let mut result = Self::default();
         let options = Options::ENABLE_TABLES
             | Options::ENABLE_TASKLISTS
             | Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
             // GFM 裸 URL 自动链接、脚注与上下标。
             | Options::ENABLE_MATH
             | Options::ENABLE_GFM
@@ -413,19 +416,41 @@ impl Markdown {
         let mut open: Vec<(BlockKind, usize)> = Vec::new();
         let mut lists: Vec<bool> = Vec::new();
         let mut html_stack = Vec::new();
-        let parser = Parser::new_ext(text, options);
+        // 单独识别文档头，使刚创建的空块和以空行起始的元数据也能编辑。
+        let mut offset = 0;
+        let mut lines = text.split_inclusive('\n');
+        if document_start && let Some(first) = lines.next() && first.trim_end() == "---" {
+            let mut pos = first.len();
+            for line in lines {
+                if matches!(line.trim_end(), "---" | "...") {
+                    offset = pos + line.len();
+                    let block = 0..offset;
+                    let fences = [0..first.trim_end_matches('\n').len(),
+                        pos..pos + line.trim_end_matches(['\r', '\n']).len()];
+                    add_block_marks(&mut result, &block, fences.clone());
+                    result.front_matter_lines.extend(fences);
+                    result.styles.push(Styled { range: block.clone(), style: Style::FrontMatter });
+                    result.front_matter = Some(block);
+                    push_block(&mut blocks, BlockKind::FrontMatter, 0, offset, &starts);
+                    break;
+                }
+                pos += line.len();
+            }
+        }
+        let parser = Parser::new_ext(&text[offset..], options);
         // 引用定义由解析器收集，不出现在普通事件流中。
         for (_, def) in parser.reference_definitions().iter() {
             push_block(
                 &mut blocks,
                 BlockKind::Paragraph,
-                def.span.start,
-                def.span.end,
+                offset + def.span.start,
+                offset + def.span.end,
                 &starts,
             );
         }
         let mut literal_run: Option<Span> = None;
         for (event, range) in parser.into_offset_iter() {
+            let range = offset + range.start..offset + range.end;
             // 只在连续的普通文本事件内补识别标签，代码、链接目标和块边界均隔开处理。
             let literal = matches!(&event, Event::Text(value) if text.get(range.clone()) == Some(value.as_ref()))
                 && !matches!(open.last(), Some((BlockKind::Code | BlockKind::FrontMatter, _)));
@@ -761,42 +786,6 @@ impl Markdown {
                     }
                     None
                 }
-                Event::Start(Tag::MetadataBlock(_)) => {
-                    open.push((BlockKind::FrontMatter, range.start));
-                    continue;
-                }
-                Event::End(TagEnd::MetadataBlock(_)) => {
-                    let end = range.end;
-                    let start = open.pop().map_or(end, |(_, start)| start);
-                    let block = start..end;
-                    let body = text.get(block.clone()).unwrap_or("");
-                    let without_newline = body.trim_end_matches(['\r', '\n']);
-                    let mut fences = Vec::new();
-                    // 开围栏：块的第一行。
-                    let open_len = body.find('\n').unwrap_or(body.len());
-                    fences.push(start..start + open_len);
-                    // 闭围栏：块的最后一行且必须是 `---` 或 `...`。
-                    let last_start = without_newline.rfind('\n').map_or(0, |i| i + 1);
-                    let last = without_newline[last_start..].trim_end();
-                    if last_start > 0 && matches!(last, "---" | "...") {
-                        fences.push(start + last_start..start + without_newline.len());
-                    }
-                    add_block_marks(&mut result, &block, fences.clone());
-                    result.front_matter_lines.extend(fences);
-                    result.styles.push(Styled {
-                        range: block.clone(),
-                        style: Style::FrontMatter,
-                    });
-                    result.front_matter = Some(block.clone());
-                    push_block(
-                        &mut blocks,
-                        BlockKind::FrontMatter,
-                        block.start,
-                        block.end,
-                        &starts,
-                    );
-                    None
-                }
                 Event::Text(value) => {
                     if let Some(heading) = &mut heading {
                         heading.title.push_str(&value);
@@ -1011,7 +1000,8 @@ impl Markdown {
         for pair in ["****", "``", "~~ ~~", "====", "<u></u>", "[]()"] {
             for (pos, _) in text.match_indices(pair) {
                 let owner = pos..pos + pair.len();
-                if self.code_block_at(pos).is_none()
+                if !self.front_matter.as_ref().is_some_and(|span| span.contains(&pos))
+                    && self.code_block_at(pos).is_none()
                     && !self
                         .inline_spans
                         .iter()
@@ -1130,6 +1120,12 @@ impl Markdown {
         self.front_matter_lines
             .iter()
             .any(|line| line.start == line_start)
+    }
+
+    /// 两行围栏之间的原文区间，包含正文末尾换行。
+    pub fn front_matter_body(&self) -> Option<Span> {
+        let [open, close] = self.front_matter_lines.as_slice() else { return None };
+        Some(open.end + 1..close.start)
     }
 
     /// 光标所在元素及其全部祖先的 owner，由外向内。
@@ -1488,7 +1484,7 @@ impl Markdown {
         if slice.is_empty() {
             return;
         }
-        let fresh = Self::parse(slice);
+        let fresh = Self::parse_fragment(slice, range.start == 0);
         let shift = range.start;
         let hit = |span: &Span| span.start < range.end && range.start < span.end;
 
@@ -1952,7 +1948,7 @@ fn skip_ranges(result: &Markdown) -> Vec<Span> {
         result
             .styles
             .iter()
-            .filter(|style| matches!(style.style, Style::Code | Style::Link))
+            .filter(|style| matches!(style.style, Style::Code | Style::Link | Style::FrontMatter))
             .map(|style| style.range.clone()),
     );
     skip.sort_by_key(|span| span.start);
