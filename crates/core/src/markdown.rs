@@ -424,7 +424,19 @@ impl Markdown {
                 &starts,
             );
         }
+        let mut literal_run: Option<Span> = None;
         for (event, range) in parser.into_offset_iter() {
+            // 只在连续的普通文本事件内补识别标签，代码、链接目标和块边界均隔开处理。
+            let literal = matches!(&event, Event::Text(value) if text.get(range.clone()) == Some(value.as_ref()))
+                && !matches!(open.last(), Some((BlockKind::Code | BlockKind::FrontMatter, _)));
+            if literal_run.as_ref().is_some_and(|run| !literal || run.end != range.start)
+                && let Some(run) = literal_run.take()
+            {
+                scan_strong_labels(text, run, &mut result);
+            }
+            if literal {
+                literal_run.get_or_insert_with(|| range.clone()).end = range.end;
+            }
             // 语义事件范围可能覆盖整个元素。只有通过原文校验的定界符才可隐藏。
             let Some(source) = text.get(range.clone()) else {
                 continue;
@@ -919,6 +931,9 @@ impl Markdown {
                 result.styles.push(Styled { range, style });
             }
         }
+        if let Some(run) = literal_run {
+            scan_strong_labels(text, run, &mut result);
+        }
         result.pictures.sort_by_key(|item| item.range.start);
         result.links.sort_by_key(|link| link.range.start);
         result.item_marks.sort_by_key(|mark| mark.item.start);
@@ -1176,14 +1191,19 @@ impl Markdown {
 
     /// 若该行存在 ATX 标题前缀（`# `），返回 `(前缀起点, 正文起点)` 的绝对字节范围。
     pub fn heading_prefix_range(&self, line_start: usize, line_text: &str) -> Option<Span> {
-        let line_end = line_start + line_text.len();
-        let after_quote = if self.quote_depth(line_start) > 0 {
-            (line_start + quote_prefix_len(line_text)).min(line_end)
-        } else {
-            line_start
-        };
-        self.heading_prefix_at(line_start, after_quote, line_text)
-            .map(|(start, end)| start..end)
+        // 使用解析出的前缀位置，同时支持缩进、引用和列表项中的标题。
+        let end = line_start + line_text.len();
+        let index = self.headings.partition_point(|h| h.range.end <= line_start);
+        let heading = self.headings.get(index)?;
+        if heading.underline.is_some() || heading.range.start >= end {
+            return None;
+        }
+        self.markers_in(line_start..end)
+            .find(|mark| {
+                mark.block && mark.token.start >= line_start && mark.owner == heading.range
+                    && line_text.as_bytes().get(mark.token.start - line_start) == Some(&b'#')
+            })
+            .map(|mark| mark.token.clone())
     }
 
     fn heading_prefix_at(
@@ -1696,7 +1716,8 @@ fn stretch_span(span: &mut Span, start: usize, end: usize, delta: isize) {
         shift_span(span, delta);
         return;
     }
-    let next_end = (span.end as isize + delta).max(start as isize) as usize;
+    // 落在被替换文本内的右端点映射到预编辑文本末尾，避免切开汉字。
+    let next_end = (span.end.max(end) as isize + delta) as usize;
     span.end = next_end;
     if span.start > start {
         span.start = start;
@@ -1936,6 +1957,34 @@ fn skip_ranges(result: &Markdown) -> Vec<Span> {
     );
     skip.sort_by_key(|span| span.start);
     skip
+}
+
+/// 兼容中文标签后紧接正文的写法，例如双星号包住“输入：”后直接跟变量名。
+fn scan_strong_labels(text: &str, run: Span, result: &mut Markdown) {
+    let raw = &text[run.clone()];
+    if !raw.contains("：**") {
+        return;
+    }
+    let mut opening = None;
+    for (relative, _) in raw.match_indices("**") {
+        let pos = run.start + relative;
+        let before = &text[..pos];
+        let after = &text[pos + 2..];
+        if before.ends_with('*') || after.starts_with('*')
+            || before.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+        {
+            continue;
+        }
+        if before.ends_with('：') && after.starts_with(char::is_alphanumeric)
+            && let Some(start) = opening.take()
+        {
+            let owner = start..pos + 2;
+            add_marks(result, &owner, [start..start + 2, pos..pos + 2]);
+            result.styles.push(Styled { range: owner, style: Style::Strong });
+        } else {
+            opening = after.chars().next().filter(|c| !c.is_whitespace()).map(|_| pos);
+        }
+    }
 }
 
 /// GFM 风格的裸 URL 自动链接。pulldown-cmark 0.13 的 `ENABLE_GFM` 只作用于

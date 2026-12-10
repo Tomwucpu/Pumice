@@ -558,3 +558,15 @@ fn block_picture_line_only_matches_standalone_block_images() {
     assert!(parsed.is_block_picture_line(0, line0_end));
     assert!(!parsed.is_block_picture_line(line1_start, line1_end));
 }
+
+#[test]
+fn composing_over_inline_delimiters_preserves_utf8_boundaries() {
+    let text = "**x**tail";
+    let mut parsed = Markdown::parse(text);
+    // 选中部分标记后用汉字替换，区间端点只能落在字符边界。
+    parsed.shift_for_composition(0, 4, "字".len());
+    let view = "字*tail";
+    for mark in parsed.markers {
+        assert!(view.get(mark.token).is_some());
+    }
+}

@@ -138,3 +138,48 @@ fn block_tree_recognizes_cards_and_splits_fenced_code() {
     assert_eq!(t.items[1].first_line, 129);
     assert_eq!(t.items[1].gap_before, 0.);
 }
+
+#[test]
+fn typing_in_empty_paragraph_preserves_block_spacing() {
+    // 预编辑沿用原块树，提交首字后应具有相同的可见行和间距。
+    let geometry = |text: &str| {
+        BlockTree::build(text, &Markdown::parse(text)).items.into_iter()
+            .map(|block| (block.first_line, block.gap_before)).collect::<Vec<_>>()
+    };
+    for (before, after) in [
+        ("前\n\n", "前\n\n字"),
+        ("前\n\n\n\n后", "前\n\n字\n\n后"),
+        ("\n\n后", "字\n\n后"),
+        ("\n\n", "字\n\n"),
+    ] {
+        assert_eq!(geometry(before), geometry(after));
+    }
+}
+
+#[test]
+fn breaks_preserve_quote_structure_and_caret() {
+    for nl in ["\n", "\r\n"] {
+        for (soft, tail) in [(true, format!("{nl}> ")), (false, format!("{nl}>{nl}> "))] {
+            let text = format!("前{nl}{nl}> 引用");
+            let plan = plan_enter(&text, Selection::caret(text.len()), &Markdown::parse(&text), soft);
+            assert_eq!(plan.replacement, tail);
+            assert_eq!(plan.selection.head, text.len() + tail.len());
+            if !soft {
+                let mut result = text.clone() + &tail;
+                let exit = plan_enter(&result, plan.selection, &Markdown::parse(&result), false);
+                result.replace_range(exit.range, &exit.replacement);
+                assert_eq!(result, format!("{text}{nl}{nl}"));
+            }
+        }
+        // 文末软换行紧接上行，新段落保留独立的段前距。
+        for soft in [false, true] {
+            let text = format!("前{nl}一行");
+            let plan = plan_enter(&text, Selection::caret(text.len()), &Markdown::parse(&text), soft);
+            let result = text + &plan.replacement;
+            let tree = BlockTree::build(&result, &Markdown::parse(&result));
+            let last = &tree.items[tree.item_for_offset(plan.selection.head)];
+            assert_eq!(last.range.start, result.len());
+            assert_eq!(last.gap_before == 0., soft);
+        }
+    }
+}

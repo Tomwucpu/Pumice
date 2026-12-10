@@ -157,6 +157,12 @@ pub fn plan_enter(text: &str, sel: Selection, md: &Markdown, soft: bool) -> Edit
     let line = text[start..end].trim_end_matches('\r');
     let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
     if soft {
+        // 引用的软换行延续当前引用层级，代码正文中的大于号保持字面含义。
+        if md.quote_depth(start) > 0 && md.code_block_at(at.saturating_sub(1)).is_none()
+            && let Some(prefix) = parse_prefix(line)
+        {
+            return replace(r, &format!("{nl}{}", prefix.quote));
+        }
         return replace(r, nl);
     }
     let t = line.trim();
@@ -216,12 +222,23 @@ pub fn plan_enter(text: &str, sel: Selection, md: &Markdown, soft: bool) -> Edit
             if let Some((p, n)) = dedent_line(line, start, indent_step(line)) {
                 return edit(p..p + n, "", at.saturating_sub(n));
             }
+            // 空引用段退出时把前一行的引用分隔符还原为空行。
+            if pre.marker.is_empty() && let Some(before) = text[..start].strip_suffix(nl) {
+                let previous_start = before.rfind('\n').map_or(0, |i| i + 1);
+                if before[previous_start..].trim_end() == pre.quote.trim_end() {
+                    return replace(previous_start..start + line.len(), nl);
+                }
+            }
             let keep = if pre.marker.is_empty() {
                 ""
             } else {
                 &pre.quote
             };
             return replace(start..start + line.len(), keep);
+        }
+        // 引用内另起一段时，空的引用标记行分隔前后两段。
+        if pre.marker.is_empty() && !pre.quote.is_empty() {
+            return replace(r, &format!("{nl}{}{nl}{}", pre.quote.trim_end(), pre.quote));
         }
         if let Some(Continuation::Prefix(next)) = continuation(line) {
             let mut plan = replace(r, &format!("{nl}{next}{}", if task { "[ ] " } else { "" }));

@@ -82,3 +82,20 @@ fn table_structural_commands_preserve_gfm_round_trip() {
     }
     assert!(!table.remove_column(0));
 }
+
+#[test]
+fn history_preserves_viewport_anchor_across_edits() {
+    use pumice_core::{Document, Selection};
+    let mut doc = Document::new("标题\n正文");
+    let top = "标题\n".len();
+    doc.edit(0..0, "前言\n", Selection::caret(0), Selection::caret(top));
+    // 在视口上方插入多字节文本，来回切换历史后仍应指向同一段。
+    let shifted = top + "前言\n".len();
+    assert_eq!(doc.history_anchor(shifted, false), top);
+    doc.undo().unwrap();
+    assert_eq!(doc.history_anchor(top, true), shifted);
+    doc.redo().unwrap();
+    doc.edit(shifted..doc.len(), "新正文", Selection::caret(shifted), Selection::caret(shifted));
+    assert_eq!(doc.history_anchor(shifted, false), shifted);
+    assert_eq!(doc.history_anchor(shifted + "新".len(), false), shifted);
+}

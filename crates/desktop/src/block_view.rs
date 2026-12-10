@@ -12,7 +12,7 @@ impl Workspace {
         window: &mut Window,
         cx: &App,
     ) -> AnyElement {
-        let mut body = div().flex().flex_col().w(width).pt(px(node.gap_before));
+        let mut body = div().flex().flex_col().w(width);
         match node.kind {
             K::Quote | K::Alert(_) => {
                 let color = if let K::Alert(a) = node.kind {
@@ -34,7 +34,7 @@ impl Workspace {
                 } else {
                     theme.border_strong
                 };
-                body = body.border_l(px(4.)).border_color(color).pl(px(12.));
+                body = body.border_l(px(4.)).border_color(color).px(px(15.));
             }
             K::FootnoteDef => {
                 body = body.text_size(px(13.5)).text_color(theme.text_2);
@@ -81,36 +81,30 @@ impl Workspace {
                         }),
                 );
             }
-            K::Heading(n)
-                if n >= 3
-                    && self.editor.selection.range().is_empty()
-                    && node.range.contains(&self.editor.selection.head) =>
-            {
-                body = body.relative().child(
-                    div()
-                        .absolute()
-                        .left(px(-26.))
-                        .text_size(px(9.))
-                        .border_1()
-                        .border_color(theme.border)
-                        .text_color(theme.text_3)
-                        .child(format!("h{n}")),
-                );
-            }
             _ => {}
         }
         let rows = self.editor.view_rows();
         let inner = if matches!(node.kind, K::Quote | K::Alert(_)) {
-            (width - px(16.)).max(px(80.))
+            (width - px(34.)).max(px(80.))
         } else {
             width
         };
-        let (doc, _) = self.editor.view();
+        let (doc, selection) = self.editor.view();
+        let quote_separator = |line: usize| {
+            let (_, raw) = doc.line(line);
+            raw.contains('>') && raw.chars().all(|c| c == '>' || c.is_whitespace())
+        };
+        let quoted = matches!(node.kind, K::Quote | K::Alert(_));
+        let editing_line = doc.line_at(selection.head);
         let visible_rows = rows.row(doc, node.range.start)
             ..rows.row(doc, node.range.end.saturating_sub(1).max(node.range.start)) + 1;
         let mut next = node.first_line;
         for child in &node.children {
             for line in next..child.first_line {
+                // 两个引用段之间的标记行由下一段的段前距表示。
+                if quoted && line > node.first_line && line != editing_line && quote_separator(line) {
+                    continue;
+                }
                 for row in rows.first(line).max(visible_rows.start)
                     ..rows.first(line + 1).min(visible_rows.end)
                 {
@@ -121,6 +115,13 @@ impl Workspace {
             next = next.max(child.last_line + 1);
         }
         for line in next..=node.last_line {
+            if quoted && line < node.last_line && line != editing_line && quote_separator(line) {
+                continue;
+            }
+            // 最后一个空引用段尚无段落子节点，预留与输入正文后相同的间距。
+            if quoted && line > next && quote_separator(line - 1) {
+                body = body.child(div().h(px(13.)));
+            }
             for row in
                 rows.first(line).max(visible_rows.start)..rows.first(line + 1).min(visible_rows.end)
             {
@@ -129,6 +130,8 @@ impl Workspace {
         }
         div()
             .flex()
+            // 段前距位于边框外，竖线仅覆盖引用内容。
+            .pt(px(node.gap_before))
             .justify_center()
             .w_full()
             .child(body)

@@ -195,3 +195,20 @@ fn insert_task_registers_bullet_and_task_after_enter_patch() {
         s.range == task_range && matches!(s.style, pumice_core::Style::Task(false))
     }));
 }
+
+#[test]
+fn chinese_label_before_adjacent_text_is_strong() {
+    use pumice_core::Style;
+    for tail in ["parent = [-1,0]", "数组", "123", " [6,3,1]"] {
+        let text = format!("**输入：**{tail}");
+        let md = Markdown::parse(&text);
+        let span = md.inline_spans.iter().find(|s| s.kind == Style::Strong).unwrap();
+        assert_eq!(&text[span.content.clone()], "输入：");
+        assert_eq!(&text[span.owner.clone()], "**输入：**");
+        assert_eq!(md.markers.iter().filter(|m| m.owner == span.owner).count(), 2);
+    }
+    // 转义文本及代码中的星号保持字面含义。
+    for text in [r"\**输入：**parent", "\x60**输入：**parent\x60", "~~~\n**输入：**parent\n~~~"] {
+        assert!(!Markdown::parse(text).inline_spans.iter().any(|s| s.kind == Style::Strong));
+    }
+}

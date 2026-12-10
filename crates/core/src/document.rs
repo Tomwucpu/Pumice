@@ -208,6 +208,24 @@ impl Document {
         self.redo.clear();
     }
 
+    /// 将视口锚点映射到撤销或重做后的原文，替换区内的锚点回到编辑起点。
+    pub fn history_anchor(&self, offset: usize, redo: bool) -> usize {
+        let change = if redo { self.redo.last() } else { self.undo.last() };
+        let Some(change) = change else { return offset };
+        let (old, new) = if redo {
+            (change.removed.len(), change.inserted.len())
+        } else {
+            (change.inserted.len(), change.removed.len())
+        };
+        if offset <= change.start {
+            offset
+        } else if offset < change.start + old {
+            change.start
+        } else {
+            offset - old + new
+        }
+    }
+
     pub fn undo(&mut self) -> Option<Selection> {
         let edit = self.undo.pop()?;
         self.replace_bytes(edit.start..edit.start + edit.inserted.len(), &edit.removed);

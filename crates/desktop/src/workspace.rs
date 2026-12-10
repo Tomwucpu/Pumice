@@ -477,7 +477,7 @@ impl Workspace {
             _ = weak.update_in(cx, |this, window, cx| {
                 this.modal = false;
                 match answer {
-                    Some(0) if this.save(false, window, cx) => this.finish_visit(next, window, cx),
+                    Some(0) => this.save(false, Some(next), window, cx),
                     Some(1) => this.finish_visit(next, window, cx),
                     _ => {}
                 }
@@ -571,28 +571,38 @@ impl Workspace {
         cx.notify();
     }
 
-    fn save(&mut self, as_new: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn save(&mut self, as_new: bool, next: Option<Destination>, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal {
-            return false;
+            return;
         }
         self.grid_commit(window, cx);
-        let target = if !as_new && self.path.is_some() {
-            self.path.clone()
-        } else {
-            rfd::FileDialog::new()
-                .add_filter("Markdown", &["md", "markdown"])
-                .set_file_name(
-                    self.path
-                        .as_ref()
-                        .and_then(|p| p.file_name())
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("未命名.md"),
-                )
-                .save_file()
-        };
-        let Some(mut target) = target else {
-            return false;
-        };
+        if !as_new && let Some(path) = self.path.clone() {
+            if self.save_to(path, window, cx) && let Some(next) = next {
+                self.finish_visit(next, window, cx);
+            }
+            return;
+        }
+        // 异步打开原生对话框，避免消息循环重入正在处理保存的窗口。
+        self.modal = true;
+        let dialog = rfd::AsyncFileDialog::new()
+            .set_parent(window)
+            .add_filter("Markdown", &["md", "markdown"])
+            .set_file_name(self.path.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("未命名.md"));
+        cx.spawn_in(window, async move |weak, cx| {
+            let target = dialog.save_file().await;
+            _ = weak.update_in(cx, |this, window, cx| {
+                this.modal = false;
+                if let Some(target) = target
+                    && this.save_to(target.path().to_path_buf(), window, cx)
+                    && let Some(next) = next
+                {
+                    this.finish_visit(next, window, cx);
+                }
+            });
+        }).detach();
+    }
+
+    fn save_to(&mut self, mut target: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if target.extension().is_none() {
             target.set_extension("md");
         }
@@ -1088,10 +1098,10 @@ impl Workspace {
             Command::Open => self.open_dialog(window, cx),
             Command::OpenFolder => self.choose_folder_dialog(cx),
             Command::Save => {
-                self.save(false, window, cx);
+                self.save(false, None, window, cx);
             }
             Command::SaveAs => {
-                self.save(true, window, cx);
+                self.save(true, None, window, cx);
             }
             Command::Find => self.open_find(window, cx),
             Command::SearchFiles => self.open_sidebar_search(window, cx),
@@ -1879,10 +1889,10 @@ impl Render for Workspace {
                 cx.listener(|this, _: &InsertPicture, window, cx| this.import_picture(window, cx)),
             )
             .on_action(cx.listener(|this, _: &Save, window, cx| {
-                this.save(false, window, cx);
+                this.save(false, None, window, cx);
             }))
             .on_action(cx.listener(|this, _: &SaveAs, window, cx| {
-                this.save(true, window, cx);
+                this.save(true, None, window, cx);
             }))
             .on_action(cx.listener(|this, _: &Open, window, cx| this.open_dialog(window, cx)))
             .on_action(

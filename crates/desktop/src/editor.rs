@@ -173,6 +173,28 @@ struct Composition {
     syntax: Option<Markdown>,
 }
 
+#[derive(Default)]
+enum TextDrag {
+    #[default]
+    Idle,
+    Pressed(Point<Pixels>),
+    Selecting,
+}
+
+impl TextDrag {
+    fn should_extend(&mut self, position: Point<Pixels>) -> bool {
+        match self {
+            Self::Idle => false,
+            // 标记展开会改变同一屏幕坐标对应的字符，按下后的轻微抖动不能触发二次命中。
+            Self::Pressed(origin) if (position - *origin).magnitude() <= 2. => false,
+            Self::Pressed(_) | Self::Selecting => {
+                *self = Self::Selecting;
+                true
+            }
+        }
+    }
+}
+
 pub struct Editor {
     pub doc: Document,
     pub selection: Selection,
@@ -203,7 +225,7 @@ pub struct Editor {
     shapes: RefCell<BTreeMap<usize, Rc<ShapeEntry>>>,
     expanded_inline: Option<Range<usize>>,
     preferred_x: Cell<Option<Pixels>>,
-    dragging: bool,
+    text_drag: TextDrag,
     /// 光标当前是否处于可见相位，由聚焦时的定时任务翻转。
     pub caret_on: bool,
     task_toggle_seq: u64,
@@ -236,7 +258,7 @@ impl Editor {
             shapes: RefCell::default(),
             expanded_inline: None,
             preferred_x: Cell::new(None),
-            dragging: false,
+            text_drag: TextDrag::Idle,
             caret_on: true,
             task_toggle_seq: 0,
             task_anim: None,
@@ -277,6 +299,7 @@ impl Editor {
 
     pub fn load(&mut self, text: &str, recovered: bool, caret: usize) {
         self.expanded_inline = None;
+        self.text_drag = TextDrag::Idle;
         self.doc = Document::new(text);
         if recovered {
             self.doc.mark_recovered();
@@ -324,6 +347,11 @@ impl Editor {
 
     /// 取得代码块整块的高亮 token（按行），带修订号缓存。
     pub fn code_highlight(&self, block: &CodeBlock) -> Rc<Vec<Vec<HighlightToken>>> {
+        // 组合态代码块的区间属于临时文档，不能复用正式文档的切片或缓存。
+        if let Some(ime) = &self.composition {
+            let content = ime.view.slice(block.content.clone());
+            return Rc::new(highlight_block(block.language.as_deref(), &content));
+        }
         let revision = self.doc.revision();
         if let Some(cached) = self.highlights.borrow().get(&block.range.start)
             && cached.revision == revision
@@ -539,9 +567,9 @@ impl Workspace {
         if self.editor.source {
             return;
         }
-        let line = self.editor.doc.line_at(self.editor.selection.head);
-        let after_pad =
-            layout::collapsed_gap_before(self.editor.analysis(), &self.editor.doc, line);
+        let tree = self.editor.tree();
+        let after_pad = tree.items.get(tree.item_for_offset(self.editor.selection.head))
+            .map_or(0., |block| block.gap_before);
         let delta = after_pad - before_pad;
         if delta.abs() < 0.5 {
             return;
@@ -636,11 +664,8 @@ impl Workspace {
         let before_pad = if self.editor.source {
             0.
         } else {
-            layout::collapsed_gap_before(
-                self.editor.analysis(),
-                &self.editor.doc,
-                self.editor.doc.line_at(range.start),
-            )
+            self.editor.tree().items.get(self.editor.item_at(range.start))
+                .map_or(0., |block| block.gap_before)
         };
         let first = self.editor.doc.line_at(range.start);
         let last = self.editor.doc.line_at(range.end);
@@ -672,7 +697,7 @@ impl Workspace {
                 self.editor.rows.first(first + added) - first_row,
             );
         }
-        if reveal_after {
+        if reveal_after && self.editor.source {
             self.editor.reveal(after.head);
         }
         self.editor.shapes.borrow_mut().clear();
@@ -809,6 +834,10 @@ impl Workspace {
         };
         let end = self.editor.doc.line_end(line);
         let text = self.editor.doc.slice(start..end);
+        // 标题前缀可编辑，Home 和方向键也应能到达井号。
+        if let Some(prefix) = syntax.heading_prefix_range(start, &text) {
+            return prefix.start;
+        }
         syntax.live_content_start(start, &text)
     }
 
@@ -890,7 +919,13 @@ impl Workspace {
     fn handle_soft_break(&mut self, cx: &mut Context<Self>) {
         self.clear_composition(cx);
         let nl = self.newline();
-        self.insert(nl, cx);
+        if self.editor.source {
+            self.insert(nl, cx);
+            return;
+        }
+        let text = self.editor.doc.snapshot().to_string();
+        let plan = pumice_core::plan_enter(&text, self.editor.selection, &self.editor.parsed, true);
+        self.apply_plan(plan, cx);
     }
 
     fn handle_enter(&mut self, cx: &mut Context<Self>) {
@@ -1726,6 +1761,16 @@ impl Workspace {
 
     fn edit_history(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_composition(cx);
+        let mut scroll = self.editor.list.logical_scroll_top();
+        // 保存条目起点和条目内像素偏移，避免折行或长代码块被滚到块首。
+        let start = if self.editor.source {
+            let row = scroll.item_ix.min(self.editor.rows.count(&self.editor.doc).saturating_sub(1));
+            self.editor.rows.range(&self.editor.doc, row).1.start
+        } else {
+            self.editor.tree().items.get(scroll.item_ix)
+                .map_or(self.editor.doc.len(), |block| block.range.start)
+        };
+        let anchor = self.editor.doc.history_anchor(start, redo);
         let result = if redo {
             self.editor.doc.redo()
         } else {
@@ -1736,13 +1781,8 @@ impl Workspace {
             self.editor.task_anim = None;
             self.editor.focus.focus(window);
             self.editor.selection = selection;
-            let scroll = self.editor.list.logical_scroll_top();
+            self.editor.caret_on = true;
             self.editor.rows = Rows::new(&self.editor.doc);
-            self.editor
-                .list
-                .reset(self.editor.rows.count(&self.editor.doc));
-            self.editor.list.scroll_to(scroll);
-            self.editor.reveal(selection.head);
             if self.editor.doc.len() <= 64 * 1024 {
                 let text = self.editor.doc.snapshot().to_string();
                 self.editor.parsed = Markdown::parse(&text);
@@ -1751,9 +1791,10 @@ impl Workspace {
             }
             self.editor.block_tree =
                 BlockTree::build(&self.editor.doc.snapshot().to_string(), &self.editor.parsed);
-            self.editor.reset_items();
-            self.editor.reveal(selection.head);
             self.normalize_live_caret();
+            self.editor.reset_items();
+            scroll.item_ix = self.editor.item_at(anchor);
+            self.editor.list.scroll_to(scroll);
             self.schedule_parse(cx);
             self.schedule_draft(cx);
             cx.notify();
@@ -2050,14 +2091,13 @@ impl Workspace {
                         this.normalize_live_caret();
                     }
                     this.clear_composition(cx);
-                    this.editor.dragging = true;
+                    this.editor.text_drag = TextDrag::Pressed(event.position);
                     this.editor.focus.focus(window);
                     cx.notify();
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                // 只依赖自维护的 dragging：某些平台在拖拽中不上报 pressed_button。
-                if this.editor.dragging {
+                if this.editor.text_drag.should_extend(event.position) {
                     let anchor = this.editor.selection.anchor;
                     let offset = this
                         .hit_table_offset(event.position, anchor)
@@ -2072,7 +2112,11 @@ impl Workspace {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.editor.dragging = false),
+                cx.listener(|this, _, _, _| this.editor.text_drag = TextDrag::Idle),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.editor.text_drag = TextDrag::Idle),
             )
             .child(
                 list(self.editor.list.clone(), move |row, window, cx| {
@@ -2087,9 +2131,26 @@ impl Workspace {
                     let Some(block) = tree.items.get(row) else {
                         return div().into_any_element();
                     };
+                    // 段落分隔行通常不入块树，光标落在其中时临时排出该行。
+                    let (doc, selection) = w.editor.view();
+                    let line = doc.line_at(selection.head);
+                    let editing_gap = selection.range().is_empty()
+                        && row == tree.item_for_offset(selection.head)
+                        && doc.is_blank_line(line);
+                    let gap_row = |window: &mut Window| w.editor_row(
+                        w.editor.view_rows().first(line), width, theme, &entity, window, cx,
+                    );
                     div()
+                        // 虚拟列表单独测量每一项，外层须占满视口才能居中正文列。
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .when(row == 0, |el| el.pt(px(metrics::DOC_PAD_TOP)))
+                        .when(editing_gap && line < block.first_line, |el| el.child(gap_row(window)))
                         .when(row + 1 == tree.items.len(), |el| el.pb(px(100.)))
                         .child(w.render_block(block, width, theme, &entity, window, cx))
+                        .when(editing_gap && line > block.last_line, |el| el.child(gap_row(window)))
                         .into_any_element()
                 })
                 .size_full(),
@@ -2218,11 +2279,10 @@ impl Workspace {
 
         // 实时模式零高度行：单个段落分隔空行、Setext 下划线、FrontMatter 围栏、隐藏代码围栏。
         // 它们统一折叠为 0px 高度，由导航跳过且不因光标停留而弹高。
-        if syntax_live.is_some() && layout::is_live_hidden_line(syntax_live, doc, line) {
-            return div()
-                .when(row == 0, |el| el.pt(px(metrics::DOC_PAD_TOP)))
-                .h_0()
-                .into_any_element();
+        if syntax_live.is_some() && layout::is_live_hidden_line(syntax_live, doc, line)
+            && !(active && selection.range().is_empty() && doc.is_blank_line(line))
+        {
+            return div().h_0().into_any_element();
         }
 
         // 代码块元数据在两种模式下都要：源码模式要用语言着色并保留围栏文本。
@@ -2268,7 +2328,7 @@ impl Workspace {
         // 混合模式揭示规则：
         // 1. 非空选区（拖选、Shift 选区、全选）强制不展开任何标记，保证选区期间排版零跳动；
         // 2. 单光标仅展开所在行内元素及其祖先定界符（`**`、`*`、`` ` ``、`[](url)` 等），
-        //    块级标记（`#`、`>`、`-`、`1.`、`---`、块级图片）保持隐藏；
+        //    当前 ATX 标题展开前缀，其余块级标记（`>`、`-`、`1.`、`---`、块级图片）保持隐藏；
         // 3. 输入法组合期间固定用组合起点计算，避免组合期间整行跳动。
         let selection_range = selection.range();
         let reveal_head = match self.editor.composition.as_ref() {
@@ -2281,6 +2341,16 @@ impl Workspace {
             Vec::new()
         };
         let mut revealed = revealed;
+        // 仅揭示当前标题的开头，行内标记仍按光标位置独立处理。
+        let editor_focused = self.editor.focus.is_focused(window);
+        if editor_focused
+            && selection_range.is_empty()
+            && start == line_start
+            && doc.line_at(reveal_head) == line
+            && let Some(prefix) = syntax_live.and_then(|md| md.heading_prefix_range(start, &raw))
+        {
+            revealed.push(prefix);
+        }
         if selection.range().is_empty()
             && let Some(owner) = &self.editor.expanded_inline
             && (selection.head == owner.end || selection.head == owner.start)
@@ -2398,11 +2468,6 @@ impl Workspace {
         } else {
             0.
         };
-        let (quote_pad_top, quote_pad_bottom) = if syntax_live.is_some() {
-            layout::quote_inner_padding(syntax_live, doc, line)
-        } else {
-            (0., 0.)
-        };
         let (pad_top, pad_bottom) = if let Some(info) = &code_info {
             (
                 if info.first_of_code {
@@ -2421,14 +2486,7 @@ impl Workspace {
                 },
             )
         } else {
-            (
-                px(if first_row_of_line { quote_pad_top } else { 0. }),
-                px(if last_row_of_line {
-                    quote_pad_bottom
-                } else {
-                    0.
-                }),
-            )
+            (px(0.), px(0.))
         };
 
         let row_hits: Vec<Range<usize>> = search::hits_in_row(&self.editor.hits, span.clone())
@@ -2510,6 +2568,7 @@ impl Workspace {
             source: mode.is_source(),
             hits: self.editor.hits.len(),
             hit: self.editor.hit,
+            editor_focused,
             composing: self.editor.composition.is_some(),
             dark: theme.dark,
         };
@@ -2518,7 +2577,8 @@ impl Workspace {
             .shapes
             .borrow()
             .get(&start)
-            .filter(|entry| !shape_key.composing && entry.key == shape_key)
+            .filter(|entry| !shape_key.composing && entry.key == shape_key
+                && entry.projection.display == projection.display)
             .cloned();
         let (lines, projection) = match cached {
             Some(entry) => (entry.lines.clone(), entry.projection.clone()),
@@ -2958,7 +3018,7 @@ impl Workspace {
             .w(width)
             .child(div().w(indent).flex_shrink_0())
             .child(stack);
-        let top_pad = if row == 0 && !segmented {
+        let top_pad = if mode.is_source() && row == 0 && !segmented {
             metrics::DOC_PAD_TOP + gap_before
         } else {
             gap_before
@@ -3149,6 +3209,7 @@ impl Projection {
                             .any(|r| r.start <= mark.token.start && mark.token.end <= r.end)
                     })
                     && !revealed.contains(&mark.owner)
+                    && !(mark.block && revealed.contains(&mark.token))
             })
             .collect();
         // 链接 URL 属于标记：实时模式把它揭示出来时也要弱化，不能整段套链接色与下划线。
@@ -3638,6 +3699,7 @@ struct ShapeKey {
     source: bool,
     hits: usize,
     hit: Option<usize>,
+    editor_focused: bool,
     composing: bool,
     dark: bool,
 }
@@ -3774,6 +3836,10 @@ impl Geometry {
     }
 
     fn position(&self, source: usize) -> Option<Point<Pixels>> {
+        // 空行及只含隐藏标记的行没有字形，插入点在正文起点。
+        if self.projection.display.is_empty() {
+            return Some(self.bounds.origin);
+        }
         let display = self.projection.display_index(source);
         let (index, within, top) = self.line_at(display)?;
         let caret = self
@@ -4069,6 +4135,20 @@ mod tests {
     use crate::theme::metrics;
     use pumice_core::Markdown;
 
+    #[test]
+    fn marker_reflow_does_not_start_a_text_drag() {
+        use super::TextDrag;
+        use gpui::point;
+        let origin = point(px(20.), px(40.));
+        let mut drag = TextDrag::Pressed(origin);
+        assert!(!drag.should_extend(origin));
+        assert!(!drag.should_extend(point(px(21.), px(41.))));
+        assert!(drag.should_extend(point(px(24.), px(40.))));
+        // 真正的拖选即使回到起点，也应继续更新选区。
+        assert!(drag.should_extend(origin));
+        assert!(!TextDrag::Idle.should_extend(origin));
+    }
+
     fn project(text: &str, mode: RenderMode, revealed: &[Range<usize>]) -> Projection {
         let theme = theme::light();
         let parsed = Markdown::parse(text);
@@ -4108,6 +4188,21 @@ mod tests {
         assert!(source.font_size > px(metrics::BODY_SIZE));
         assert_eq!(source.runs[1].font.weight, theme.heading_weight(1));
         assert_eq!(source.runs[1].color, body);
+    }
+
+    #[test]
+    fn heading_focus_preserves_inline_preview() {
+        for level in 1..=6 {
+            let hashes = "#".repeat(level);
+            let text = format!("{hashes} 安装**步骤** {hashes}");
+            let md = Markdown::parse(&text);
+            let prefix = md.heading_prefix_range(0, &text).unwrap();
+            let live = project(&text, RenderMode::Live, &[prefix]);
+            assert_eq!(live.display.as_ref(), format!("{hashes} 安装步骤"));
+            let preview = project(&text, RenderMode::Live, &[]);
+            assert_eq!(preview.display.as_ref(), "安装步骤");
+            assert_eq!(live.line_height, preview.line_height);
+        }
     }
 
     #[test]
@@ -4254,6 +4349,7 @@ mod tests {
             source: false,
             hits: 0,
             hit: None,
+            editor_focused: true,
             composing: false,
             dark: theme::light().dark,
         };

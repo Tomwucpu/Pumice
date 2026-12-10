@@ -12,9 +12,6 @@ use pumice_core::{BlockKind, CodeBlock, Document, Markdown, Table};
 pub const PARAGRAPH_GAP: f32 = 14.;
 /// 紧密列表项之间的间距。
 pub const LIST_ITEM_GAP: f32 = 4.;
-/// 引用块首末行的内部上下留白（竖线随之延伸，不与外部块间距混淆）。
-pub const QUOTE_INNER_PAD_Y: f32 = 3.;
-
 /// 渲染模式。源码模式是一等模式，而不是「关掉语法渲染」。
 ///
 /// 两种模式共用同一份源文、选区、撤销历史与显示行索引，只改变「标记是否隐藏」
@@ -213,14 +210,14 @@ pub fn classify_blank_line(doc: &Document, line: usize) -> BlankKind {
             }
         }
         (true, false) => {
-            if run_len == 1 || line == run_start {
+            if run_len > 1 && line == run_start {
                 BlankKind::Separator
             } else {
                 BlankKind::EditableParagraph
             }
         }
         (false, false) => {
-            if line == 0 || (run_len >= 3 && line >= 2) {
+            if run_len == 2 || line == 0 || (run_len >= 3 && line >= 2) {
                 BlankKind::EditableParagraph
             } else {
                 BlankKind::Separator
@@ -334,38 +331,6 @@ pub fn collapsed_gap_before(syntax: Option<&Markdown>, doc: &Document, line: usi
     after.max(before)
 }
 
-/// 引用块首/末可见行的内部上下留白。
-pub fn quote_inner_padding(syntax: Option<&Markdown>, doc: &Document, line: usize) -> (f32, f32) {
-    let Some(syntax) = syntax else {
-        return (0., 0.);
-    };
-    let Some(outer_quote) = syntax
-        .blocks_at_line(line)
-        .filter(|block| matches!(block.kind, BlockKind::Quote))
-        .last()
-    else {
-        return (0., 0.);
-    };
-    let top = if prev_visible_line(Some(syntax), doc, line)
-        .is_none_or(|prev| prev < outer_quote.first_line)
-    {
-        QUOTE_INNER_PAD_Y
-    } else {
-        0.
-    };
-    let mut next = line + 1;
-    let total = doc.line_count();
-    while next < total && is_live_hidden_line(Some(syntax), doc, next) {
-        next += 1;
-    }
-    let bottom = if next >= total || next > outer_quote.last_line {
-        QUOTE_INNER_PAD_Y
-    } else {
-        0.
-    };
-    (top, bottom)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,11 +419,11 @@ mod tests {
     }
 
     #[test]
-    fn leading_and_single_trailing_blank_lines_are_separators() {
+    fn trailing_soft_break_keeps_an_editable_line() {
         let text = "\n段落\n";
         let document = doc(text);
         assert_eq!(classify_blank_line(&document, 0), BlankKind::Separator);
-        assert_eq!(classify_blank_line(&document, 2), BlankKind::Separator);
+        assert_eq!(classify_blank_line(&document, 2), BlankKind::EditableParagraph);
 
         let empty = doc("");
         assert_eq!(classify_blank_line(&empty, 0), BlankKind::EditableParagraph);

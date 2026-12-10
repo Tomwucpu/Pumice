@@ -58,7 +58,8 @@ impl TopBlockKind {
             Toc => (20., 20.),
             FrontMatter => (0., 16.),
             FootnoteDef => (8., 8.),
-            Empty => (0., 0.),
+            // 可编辑空段沿用正文间距，输入首字时保持原位。
+            Empty => (13., 13.),
             _ => (13., 13.),
         }
     }
@@ -222,7 +223,10 @@ impl BlockTree {
         let mut next = 0;
         for mut n in roots {
             for i in next..n.first_line {
-                if i != next || next == 0 || !text[pos(i)..pos(i + 1)].trim().is_empty() {
+                // 首尾分隔行已由块间距表示，无需额外的空节点。
+                let separator = (next > 0 && i == next)
+                    || (i + 1 == n.first_line && (next == 0 || n.first_line - next >= 3));
+                if !separator || !text[pos(i)..pos(i + 1)].trim().is_empty() {
                     items.push(node(K::Empty, i, i));
                 }
             }
@@ -266,6 +270,12 @@ impl BlockTree {
             }
         }
         for i in next..starts.len() {
+            // 文末首个空行是分隔符；全空文档保留首行供输入。
+            if i + 1 < starts.len() && ((next > 0 && i == next) || (next == 0 && i == 1))
+                && text[pos(i)..pos(i + 1)].trim().is_empty()
+            {
+                continue;
+            }
             items.push(node(K::Empty, i, i));
         }
         fn gaps(nodes: &mut [TopBlock]) {
@@ -309,7 +319,9 @@ impl BlockTree {
             let (prev, cur) = items.split_at_mut(i);
             let p = &prev[i - 1];
             let n = &mut cur[0];
-            if p.last_line == n.first_line
+            // 文末一个换行是段内续行，无需段前距。
+            if (n.kind == K::Empty && n.range.is_empty() && n.first_line == p.last_line + 1)
+                || p.last_line == n.first_line
                 || (matches!(n.kind, K::ListChunk { .. } | K::CodeChunk)
                     && p.kind == n.kind
                     && p.range.end == n.range.start)
