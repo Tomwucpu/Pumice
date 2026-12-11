@@ -665,11 +665,12 @@ fn render_row(
             }
         }))
         .on_click(cx.listener(move |this, _, window, cx| {
-            // 点击即选中并自动展开已折叠分组，随后跳转；选中态盖过视口联动，直到点击正文或输入。
+            // 点击即选中并自动展开已折叠分组，随后把标题顶部对齐到视口；
+            // 选中态盖过视口联动，直到点击正文或输入。
             this.outline_state.select(index);
             this.outline_state
                 .expand(&this.editor.outline, index, Instant::now());
-            this.jump(offset, window, cx);
+            this.jump_top(offset, window, cx);
         }))
         .child(toggle)
         .child(

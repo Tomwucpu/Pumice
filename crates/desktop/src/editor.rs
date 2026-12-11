@@ -434,10 +434,32 @@ impl Editor {
         });
     }
     pub fn reveal(&self, offset: usize) {
-        self.list.scroll_to_reveal_item(self.item_at(offset));
+        let item = self.item_at(offset);
+        match reveal_scroll(&self.list, item) {
+            Some(top) => self.list.scroll_to(top),
+            None => self.list.scroll_to_reveal_item(item),
+        }
+    }
+
+    /// 把偏移所在块的顶部对齐视口顶部。
+    ///
+    /// 不依赖该块是否已被渲染测量，因此跳转到视口下方很远的块也不会失效。
+    pub fn scroll_top_to(&self, offset: usize) {
+        self.list.scroll_to(top_aligned(self.item_at(offset)));
     }
 
     fn move_to(&mut self, offset: usize, extend: bool) {
+        self.place_caret(offset, extend);
+        self.reveal(offset);
+    }
+
+    /// 移动光标并把所在块顶部对齐视口，用于大纲、目录与页内锚点跳转。
+    fn move_to_top(&mut self, offset: usize) {
+        self.place_caret(offset, false);
+        self.scroll_top_to(offset);
+    }
+
+    fn place_caret(&mut self, offset: usize, extend: bool) {
         self.expanded_inline = None;
         self.selection.head = offset;
         if !extend {
@@ -445,8 +467,24 @@ impl Editor {
         }
         // 移动光标后立刻可见，闪烁从下一次计时重新开始。
         self.caret_on = true;
-        self.reveal(offset);
     }
+}
+
+/// 顶部对齐的列表定位：`scroll_to` 只记录目标，渲染时从该条目开始，未测量的条目也能正确定位。
+fn top_aligned(item: usize) -> ListOffset {
+    ListOffset {
+        item_ix: item,
+        offset_in_item: px(0.),
+    }
+}
+
+/// 未测量的条目在列表求和树里高度为 0，`scroll_to_reveal_item` 会据此算出无效目标并静默丢弃
+/// 滚动请求（表现为向下的跳转完全不动）。此时退回顶部对齐保证可达；
+/// 已测量（含当前可见）的条目仍走最小滚动，保持光标移动的既有手感。
+fn reveal_scroll(list: &ListState, item: usize) -> Option<ListOffset> {
+    list.bounds_for_item(item)
+        .is_none()
+        .then(|| top_aligned(item))
 }
 
 impl Workspace {
@@ -887,10 +925,30 @@ impl Workspace {
         }
     }
 
+    /// 跳转到源文偏移，仅保证目标进入视口（脚注、搜索命中、保存后光标恢复）。
     pub fn jump(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.jump_with(offset, false, window, cx);
+    }
+
+    /// 跳转到源文偏移，并把所在块顶部对齐视口（大纲、文内目录与页内锚点）。
+    pub fn jump_top(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.jump_with(offset, true, window, cx);
+    }
+
+    fn jump_with(
+        &mut self,
+        offset: usize,
+        top: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.grid_leave(window, cx);
-        self.editor
-            .move_to(self.editor.doc.floor_boundary(offset), false);
+        let offset = self.editor.doc.floor_boundary(offset);
+        if top {
+            self.editor.move_to_top(offset);
+        } else {
+            self.editor.move_to(offset, false);
+        }
         self.editor.focus.focus(window);
         cx.notify();
     }
@@ -2193,7 +2251,7 @@ impl Workspace {
                     {
                         if let Some(fragment) = target.strip_prefix('#') {
                             if let Some(position) = this.editor.parsed.heading_anchor(fragment) {
-                                this.jump(position, window, cx);
+                                this.jump_top(position, window, cx);
                             }
                         } else {
                             cx.open_url(&target);
@@ -4723,6 +4781,32 @@ mod tests {
         // 真正的拖选即使回到起点，也应继续更新选区。
         assert!(drag.should_extend(origin));
         assert!(!TextDrag::Idle.should_extend(origin));
+    }
+
+    /// 大纲、目录与锚点跳转依赖 `scroll_to` 的顶部对齐：即使目标块尚未测量
+    /// （求和树里高度为 0）也必须能定位，而 `scroll_to_reveal_item` 在这种情况下
+    /// 会算出无效目标并静默丢弃滚动请求。
+    #[test]
+    fn top_aligned_scroll_reaches_unmeasured_blocks() {
+        use super::{reveal_scroll, top_aligned};
+        use gpui::{ListAlignment, ListState};
+
+        let list = ListState::new(8, ListAlignment::Top, px(160.));
+        list.scroll_to(top_aligned(2));
+        let scroll = list.logical_scroll_top();
+        assert_eq!(scroll.item_ix, 2);
+        assert_eq!(scroll.offset_in_item, px(0.));
+
+        // 未测量块上 reveal 不会移动滚动位置，因此不能作为跳转手段。
+        list.scroll_to_reveal_item(6);
+        assert_eq!(list.logical_scroll_top().item_ix, 2);
+        // 兜底分支把它改判为顶部对齐。
+        assert_eq!(reveal_scroll(&list, 6).map(|top| top.item_ix), Some(6));
+
+        list.scroll_to(top_aligned(6));
+        let scroll = list.logical_scroll_top();
+        assert_eq!(scroll.item_ix, 6);
+        assert_eq!(scroll.offset_in_item, px(0.));
     }
 
     fn project_with(

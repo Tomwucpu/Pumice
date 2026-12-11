@@ -89,7 +89,7 @@ impl Workspace {
                             .cursor_pointer()
                             .child(h.title.clone())
                             .on_click(move |_, win, cx| {
-                                owner.update(cx, |w, cx| w.jump(offset, win, cx))
+                                owner.update(cx, |w, cx| w.jump_top(offset, win, cx))
                             }),
                     );
                 }
