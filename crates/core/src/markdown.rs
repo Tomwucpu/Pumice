@@ -1241,7 +1241,24 @@ impl Markdown {
     /// 展开所有紧贴内容边界的嵌套行内样式（如 `***粗斜体***`、`~~**<u>文字</u>**~~`、
     /// `[**链接**](url)`），保证聚焦该文字时展开其全部内联样式而非仅最外层。
     pub fn inline_owners_at(&self, offset: usize) -> Vec<Span> {
-        let mut found = owners_in_index(&self.inline_owners, &self.inline_owner_ends, offset, true);
+        self.inline_owners_with(offset, true)
+    }
+
+    /// 半开命中：仅当 `span.start <= offset < span.end` 时算作落在该行内元素内。
+    ///
+    /// 用于非空选区的首尾字符：`offset == span.end`（紧贴样式之后）不再展开该样式，
+    /// 级联展开规则与 [`Markdown::inline_owners_at`] 一致。
+    pub fn inline_owners_inside(&self, offset: usize) -> Vec<Span> {
+        self.inline_owners_with(offset, false)
+    }
+
+    fn inline_owners_with(&self, offset: usize, inclusive_end: bool) -> Vec<Span> {
+        let mut found = owners_in_index(
+            &self.inline_owners,
+            &self.inline_owner_ends,
+            offset,
+            inclusive_end,
+        );
         if found.is_empty() || self.inline_spans.is_empty() {
             return found;
         }
@@ -1288,15 +1305,20 @@ impl Markdown {
         found
     }
 
-    /// 选区两端（聚焦头和尾）各自命中的行内元素并集；选区内部分选取时保持展开态不关闭。
-    pub fn inline_revealed_at(&self, anchor: usize, head: usize) -> Vec<Span> {
-        let mut found = self.inline_owners_at(head);
-        if anchor != head {
-            for span in self.inline_owners_at(anchor) {
+    /// 非空选区的揭示集合：`first` 是选区首个字符的起点，`last` 是选区末个字符的起点
+    /// （调用方用 `Document::grapheme(end, false)` 求出），两处按半开区间命中后取并集。
+    ///
+    /// 因此选区末端紧贴某行内样式之后时不会误展开该样式；被选区完整包住、但不接触
+    /// 首尾字符的样式保持隐藏。
+    pub fn inline_revealed_between(&self, first: usize, last: usize) -> Vec<Span> {
+        let mut found = self.inline_owners_inside(first);
+        if last != first {
+            for span in self.inline_owners_inside(last) {
                 if !found.contains(&span) {
                     found.push(span);
                 }
             }
+            found.sort_unstable_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
         }
         found
     }

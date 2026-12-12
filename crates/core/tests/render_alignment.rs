@@ -610,25 +610,113 @@ fn html_colors_survive_inline_markdown() {
 }
 
 #[test]
-fn inline_reveal_includes_end_boundary_and_selection_endpoints() {
+fn inline_reveal_includes_end_boundary_for_caret() {
+    let text = "前 **甲** 中 *乙* 后\n";
+    let parsed = Markdown::parse(text);
+    let bold_start = text.find("**甲**").unwrap();
+    let bold_end = bold_start + "**甲**".len();
+
+    // 光标语义（闭区间）：聚焦内联样式末尾也应展开。
+    let at_end = parsed.inline_owners_at(bold_end);
+    assert_eq!(at_end, vec![bold_start..bold_end]);
+}
+
+#[test]
+fn inline_owners_inside_uses_half_open_bounds() {
+    let text = "前 **甲** 中 *乙* 后\n";
+    let parsed = Markdown::parse(text);
+    let bold_start = text.find("**甲**").unwrap();
+    let bold_end = bold_start + "**甲**".len();
+
+    // 紧贴样式之前的字符不属于该样式。
+    assert!(parsed.inline_owners_inside(bold_start - 1).is_empty());
+    // 开定界符、正文与闭定界符本身都算在样式内。
+    for pos in [bold_start, bold_start + 2, bold_end - 1] {
+        assert_eq!(
+            parsed.inline_owners_inside(pos),
+            vec![bold_start..bold_end],
+            "offset {pos} should be inside bold"
+        );
+    }
+    // 紧贴样式之后的偏移（`span.end`）不再命中。
+    assert!(parsed.inline_owners_inside(bold_end).is_empty());
+}
+
+#[test]
+fn inline_reveal_between_uses_first_and_last_character() {
     let text = "前 **甲** 中 *乙* 后\n";
     let parsed = Markdown::parse(text);
     let bold_start = text.find("**甲**").unwrap();
     let bold_end = bold_start + "**甲**".len();
     let em_start = text.find("*乙*").unwrap();
-    let em_inside = em_start + 1;
+    let em_end = em_start + "*乙*".len();
 
-    // 聚焦内联样式末尾也应展开。
-    let at_end = parsed.inline_owners_at(bold_end);
-    assert_eq!(at_end, vec![bold_start..bold_end]);
+    // 1. 选区末端紧贴样式之后（末字符是样式后的空格）：不展开该样式。
+    assert!(
+        parsed
+            .inline_revealed_between(bold_end, bold_end)
+            .is_empty()
+    );
 
-    // 选区仅按头和尾展开对应元素；内部选取保持展开态。
-    let sel_ends = parsed.inline_revealed_at(bold_end, em_inside);
-    assert!(sel_ends.contains(&(bold_start..bold_end)));
-    assert!(sel_ends.contains(&(em_start..em_start + "*乙*".len())));
+    // 2. 选区从样式内部开始：展开该样式。
+    assert_eq!(
+        parsed.inline_revealed_between(bold_start + 2, bold_start + 5),
+        vec![bold_start..bold_end]
+    );
 
-    let inner_sel = parsed.inline_revealed_at(bold_start + 2, bold_end - 2);
-    assert_eq!(inner_sel, vec![bold_start..bold_end]);
+    // 3. 选区完整包含定界符：仍展开。
+    assert_eq!(
+        parsed.inline_revealed_between(bold_start, bold_end - 1),
+        vec![bold_start..bold_end]
+    );
+
+    // 4. 首尾分处两个样式：两处都展开。
+    let both = parsed.inline_revealed_between(bold_start + 2, em_start + 1);
+    assert!(both.contains(&(bold_start..bold_end)));
+    assert!(both.contains(&(em_start..em_end)));
+
+    // 5. 样式完全被选区包住但不接触首尾字符：保持隐藏。
+    let whole = parsed.inline_revealed_between(0, text.find('后').unwrap());
+    assert!(
+        whole.is_empty(),
+        "middle inline spans must stay hidden: {whole:?}"
+    );
+
+    // 6. 末字符恰为 `span.end`、首字符在样式之前：末字符按半开区间不命中。
+    assert!(
+        parsed
+            .inline_revealed_between(bold_start - 1, bold_end)
+            .is_empty(),
+        "end boundary must not count as inside"
+    );
+
+    // 7. 首字符在样式之前、末字符在样式内：仍展开。
+    assert_eq!(
+        parsed.inline_revealed_between(bold_start - 1, bold_start + 2),
+        vec![bold_start..bold_end]
+    );
+}
+
+#[test]
+fn inline_owners_inside_still_cascades_nested_styles() {
+    let deep = "~~***<u>文字</u>***~~";
+    let parsed = Markdown::parse(deep);
+    let expected = vec![
+        0..deep.len(),
+        2..deep.len() - 2,
+        3..deep.len() - 3,
+        5..deep.len() - 5,
+    ];
+    // 起点、正文与最后一个字素都落在样式内：四层全部展开。
+    for pos in [0, 5, deep.len() - 1] {
+        assert_eq!(
+            parsed.inline_owners_inside(pos),
+            expected,
+            "half-open offset {pos} should reveal all 4 layers"
+        );
+    }
+    // 末尾边界（`span.end`）不属于任何层。
+    assert!(parsed.inline_owners_inside(deep.len()).is_empty());
 }
 
 #[test]

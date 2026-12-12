@@ -195,6 +195,89 @@ impl TextDrag {
     }
 }
 
+/// 从鼠标按下到松开之间使用的冻结快照；`Idle`（已松开）返回 `None`，回到实时计算。
+fn drag_frozen<'a>(
+    text_drag: &TextDrag,
+    frozen: Option<&'a [Range<usize>]>,
+) -> Option<&'a [Range<usize>]> {
+    match text_drag {
+        TextDrag::Idle => None,
+        TextDrag::Pressed(_) | TextDrag::Selecting => frozen,
+    }
+}
+
+/// 鼠标按下瞬间要冻结的展开集合：保持「按下之前」的显示不变。
+///
+/// 行内样式直接取按下前选区的揭示集合：`expanded_inline` 粘性 owner 的判定
+/// （[`inline_owner_revealed`]）与揭示集合使用同一命中谓词，必然已被包含。
+/// 标题前缀是块级标记、单独揭示，这里按同样的「按下前」条件补进来。
+fn frozen_at_press(
+    syntax: &Markdown,
+    doc: &Document,
+    selection: Selection,
+    focused: bool,
+) -> Vec<Range<usize>> {
+    let mut frozen = revealed_inline_at(syntax, doc, selection, None);
+    if focused
+        && selection.range().is_empty()
+        && let Some(prefix) = heading_prefix_at(syntax, doc, selection.head)
+        && !frozen.contains(&prefix)
+    {
+        frozen.push(prefix);
+    }
+    frozen
+}
+
+/// 光标所在行的 ATX 标题前缀范围（`# `、`## ` … `###### `）。
+///
+/// 取法与 `Editor::live_content_start` 一致：`Document::line_end` 已排除行尾换行符。
+fn heading_prefix_at(syntax: &Markdown, doc: &Document, offset: usize) -> Option<Range<usize>> {
+    let line = doc.line_at(offset.min(doc.len()));
+    let start = doc.line_start(line);
+    let text = doc.slice(start..doc.line_end(line));
+    syntax.heading_prefix_range(start, &text)
+}
+
+/// 行内揭示集合：空选区沿用光标语义（含 `span.end`），非空选区只看首尾字符。
+///
+/// `frozen` 在鼠标按下到松开之间传入，用于保持按下前的展开态：按下瞬间界面不重排，
+/// 松开后才按新选区的首尾字符收敛。冻结优先于选区判断，因此按下后选区为空也不会绕过它。
+fn revealed_inline_at(
+    syntax: &Markdown,
+    doc: &Document,
+    selection: Selection,
+    frozen: Option<&[Range<usize>]>,
+) -> Vec<Range<usize>> {
+    if let Some(frozen) = frozen {
+        return frozen.to_vec();
+    }
+    let range = selection.range();
+    if range.is_empty() {
+        return syntax.inline_owners_at(selection.head);
+    }
+    syntax.inline_revealed_between(range.start, last_char_start(doc, range.end, range.start))
+}
+
+/// 选区末个字符的起点：`end` 回退一个字符边界；异常输入时退回 `first`。
+fn last_char_start(doc: &Document, end: usize, first: usize) -> usize {
+    let end = doc.floor_boundary(end);
+    doc.grapheme(end, false).max(first)
+}
+
+/// `owner` 是否被选区**直接**命中（首个或末个字符落在其中）。
+///
+/// 级联出的嵌套子 span 不在这里判定，由调用方配合 `!revealed.contains(owner)` 兜底。
+fn inline_owner_revealed(owner: &Range<usize>, doc: &Document, selection: Selection) -> bool {
+    let range = selection.range();
+    if range.is_empty() {
+        return owner.contains(&selection.head) || owner.end == selection.head;
+    }
+    let last = last_char_start(doc, range.end, range.start);
+    [range.start, last]
+        .into_iter()
+        .any(|offset| owner.start <= offset && offset < owner.end)
+}
+
 pub struct Editor {
     pub doc: Document,
     pub selection: Selection,
@@ -225,6 +308,8 @@ pub struct Editor {
     /// 行排版缓存（按显示行），滚动时复用 shaping 结果。
     shapes: RefCell<BTreeMap<usize, Rc<ShapeEntry>>>,
     expanded_inline: Option<Range<usize>>,
+    /// 按下前的行内展开快照：`Pressed`/`Selecting` 期间沿用，松开后丢弃。
+    frozen_inline: Option<Vec<Range<usize>>>,
     preferred_x: Cell<Option<Pixels>>,
     text_drag: TextDrag,
     /// 光标当前是否处于可见相位，由聚焦时的定时任务翻转。
@@ -259,6 +344,7 @@ impl Editor {
             highlights: RefCell::default(),
             shapes: RefCell::default(),
             expanded_inline: None,
+            frozen_inline: None,
             preferred_x: Cell::new(None),
             text_drag: TextDrag::Idle,
             caret_on: true,
@@ -301,6 +387,7 @@ impl Editor {
 
     pub fn load(&mut self, text: &str, recovered: bool, caret: usize, options: MarkdownOptions) {
         self.expanded_inline = None;
+        self.frozen_inline = None;
         self.text_drag = TextDrag::Idle;
         self.open_details.clear();
         self.doc = Document::new(text);
@@ -461,6 +548,7 @@ impl Editor {
 
     fn place_caret(&mut self, offset: usize, extend: bool) {
         self.expanded_inline = None;
+        self.frozen_inline = None;
         self.selection.head = offset;
         if !extend {
             self.selection.anchor = offset;
@@ -768,6 +856,8 @@ impl Workspace {
             );
         }
         self.editor.expanded_inline = None;
+        // 编辑后旧快照的字节偏移已失效，必须丢弃，避免拖选期间命中无关区间。
+        self.editor.frozen_inline = None;
         self.editor.selection = after;
         let new_count = self.editor.doc.line_count();
         let added = new_count + last + 1 - first - old_count;
@@ -1531,6 +1621,8 @@ impl Workspace {
     }
 
     fn select_all_smart(&mut self, cx: &mut Context<Self>) {
+        // 非拖拽的选区变更：丢弃拖选快照，回到按选区首尾实时计算。
+        self.editor.frozen_inline = None;
         // 第一次全选选中块内文字，再次全选扩展至整篇。
         if !self.editor.source && let Some(body) = self.editor.parsed.front_matter_body()
             && body.contains(&self.editor.selection.head)
@@ -2204,6 +2296,19 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    // 先冻结「按下之前」的展开态：按下瞬间界面保持不动，不会因为光标
+                    // 移到按下点而重排；松开鼠标后才按新选区的首尾字符收敛。
+                    let focused = this.editor.focus.is_focused(window);
+                    let frozen = if this.editor.composition.is_some() {
+                        // 组合态的 `view()` 是 overlay 文档，`clear_composition` 之后偏移失效。
+                        None
+                    } else {
+                        let (doc, selection) = this.editor.view();
+                        this.editor
+                            .view_syntax()
+                            .map(|syntax| frozen_at_press(syntax, doc, selection, focused))
+                    };
+                    this.editor.frozen_inline = frozen;
                     // 点击正文说明注意力回到文档，清除大纲的点击选中态。
                     this.outline_state.clear_selection();
                     this.editor.caret_on = true;
@@ -2274,6 +2379,16 @@ impl Workspace {
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                // 窗口外松开或失焦会丢掉 mouse_up：未按住左键却仍在拖选状态时立即复位，
+                // 否则冻结快照会一直生效，后续无按键的移动也会继续扩选。
+                if event.pressed_button.is_none()
+                    && !matches!(this.editor.text_drag, TextDrag::Idle)
+                {
+                    this.editor.text_drag = TextDrag::Idle;
+                    if this.editor.frozen_inline.take().is_some() {
+                        cx.notify();
+                    }
+                }
                 if this.editor.text_drag.should_extend(event.position) {
                     let anchor = this.editor.selection.anchor;
                     let offset = this
@@ -2289,11 +2404,22 @@ impl Workspace {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.editor.text_drag = TextDrag::Idle),
+                cx.listener(|this, _, _, cx| {
+                    this.editor.text_drag = TextDrag::Idle;
+                    // 拖选结束：解除冻结并按首尾字符重算，需要重绘才能收敛。
+                    if this.editor.frozen_inline.take().is_some() {
+                        cx.notify();
+                    }
+                }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.editor.text_drag = TextDrag::Idle),
+                cx.listener(|this, _, _, cx| {
+                    this.editor.text_drag = TextDrag::Idle;
+                    if this.editor.frozen_inline.take().is_some() {
+                        cx.notify();
+                    }
+                }),
             )
             .child(
                 list(self.editor.list.clone(), move |row, window, cx| {
@@ -2504,24 +2630,33 @@ impl Workspace {
 
         // 混合模式揭示规则：
         // 1. 光标停留在行内元素内部或末尾（`offset == span.end`）时展开其及祖先定界符；
-        // 2. 非空选区按「聚焦头和尾（anchor 与 head）」并集展开对应行内元素，
-        //    在展开内容中选区不会关闭；其余块级标记与块级图片保持隐藏；
-        // 3. 输入法组合期间固定用组合起点计算，避免组合期间整行跳动。
+        // 2. 非空选区只看首尾两个字符：命中哪处就展开哪处（含嵌套层），末端紧贴样式之后
+        //    不展开该样式，被完整包住但不接触首尾的样式保持隐藏；
+        // 3. 鼠标按下到松开之间沿用「按下前」的展开集合：按下瞬间界面不重排，拖动时
+        //    末端移动也不改变展开，松开后才按新选区的首尾字符收敛；
+        // 4. 输入法组合期间固定用组合起点计算，避免组合期间整行跳动。
         let selection_range = selection.range();
         let reveal_head = match self.editor.composition.as_ref() {
             Some(ime) => ime.original.start,
             None => selection.head,
         };
+        let frozen = if self.editor.composition.is_some() {
+            None
+        } else {
+            drag_frozen(&self.editor.text_drag, self.editor.frozen_inline.as_deref())
+        };
         let mut revealed: Vec<Range<usize>> = if self.editor.composition.is_some() {
             syntax_live.map_or_else(Vec::new, |syntax| syntax.inline_owners_at(reveal_head))
         } else {
             syntax_live.map_or_else(Vec::new, |syntax| {
-                syntax.inline_revealed_at(selection.anchor, selection.head)
+                revealed_inline_at(syntax, doc, selection, frozen)
             })
         };
         // 仅揭示当前标题的开头，行内标记仍按光标位置独立处理。
+        // 按下到松开之间完全以冻结快照为准，标题前缀同样延后到松开后再判定。
         let editor_focused = self.editor.focus.is_focused(window);
         if editor_focused
+            && frozen.is_none()
             && selection_range.is_empty()
             && start == line_start
             && doc.line_at(reveal_head) == line
@@ -2530,8 +2665,7 @@ impl Workspace {
             revealed.push(prefix);
         }
         if let Some(owner) = &self.editor.expanded_inline
-            && ((owner.start..=owner.end).contains(&selection.head)
-                || (owner.start..=owner.end).contains(&selection.anchor))
+            && inline_owner_revealed(owner, doc, selection)
             && !revealed.contains(owner)
         {
             revealed.push(owner.clone());
@@ -4776,12 +4910,15 @@ mod tests {
     // `test` 属性宏，glob 到本模块会让 `#[test]` 自我展开直到触及递归上限。
     use std::ops::Range;
 
-    use gpui::{Hsla, px};
+    use gpui::{Hsla, point, px};
 
-    use super::{Projection, RenderMode, hanging_tail};
+    use super::{
+        Projection, RenderMode, TextDrag, drag_frozen, frozen_at_press, hanging_tail,
+        inline_owner_revealed, last_char_start, revealed_inline_at,
+    };
     use crate::theme;
     use crate::theme::metrics;
-    use pumice_core::Markdown;
+    use pumice_core::{Document, Markdown, Selection};
 
     #[test]
     fn marker_reflow_does_not_start_a_text_drag() {
@@ -5076,7 +5213,8 @@ mod tests {
     fn revealed_inline_spans_keep_markers_expanded_on_selection() {
         let text = "前 _斜体_ 后";
         let md = Markdown::parse(text);
-        let revealed = md.inline_revealed_at(text.find('斜').unwrap(), text.find('体').unwrap());
+        let revealed =
+            md.inline_revealed_between(text.find('斜').unwrap(), text.find('体').unwrap());
         let proj = project(text, RenderMode::Live, &revealed);
         assert_eq!(proj.display.as_ref(), "前 _斜体_ 后");
     }
@@ -5099,6 +5237,155 @@ mod tests {
             let proj = project(text, RenderMode::Live, &md.inline_owners_at(pos));
             assert_eq!(proj.display.as_ref(), "前 粗斜体 与 ~~**<u>混合</u>**~~ 后");
         }
+    }
+
+    #[test]
+    fn revealed_inline_at_uses_selection_ends_and_freezes_on_drag() {
+        let text = "前 **甲** 中 *乙* 后";
+        let md = Markdown::parse(text);
+        let doc = Document::new(text);
+        let bold_start = text.find("**甲**").unwrap();
+        let bold_end = bold_start + "**甲**".len();
+        let bold = bold_start..bold_end;
+
+        // 空选区沿用光标语义：紧贴样式末尾仍展开。
+        assert_eq!(
+            revealed_inline_at(&md, &doc, Selection::caret(bold_end), None),
+            vec![bold.clone()]
+        );
+
+        // 选区末字符是样式之后的空格：该样式不再展开。
+        let after = Selection {
+            anchor: 0,
+            head: bold_end + 1,
+        };
+        assert!(
+            revealed_inline_at(&md, &doc, after, None).is_empty(),
+            "trailing span must stay hidden"
+        );
+        assert!(!inline_owner_revealed(&bold, &doc, after));
+
+        // 选区末字符仍在样式内：展开。
+        let inside = Selection {
+            anchor: bold_start + 2,
+            head: bold_start + 5,
+        };
+        assert_eq!(
+            revealed_inline_at(&md, &doc, inside, None),
+            vec![bold.clone()]
+        );
+
+        // 拖选期间冻结：忽略当前选区，直接沿用按下瞬间的快照。
+        let frozen = vec![bold.clone()];
+        assert_eq!(
+            revealed_inline_at(&md, &doc, after, Some(&frozen)),
+            vec![bold.clone()]
+        );
+
+        // 冻结优先：按下后选区是空光标，也必须沿用按下前的快照。
+        assert_eq!(
+            revealed_inline_at(&md, &doc, Selection::caret(0), Some(&frozen)),
+            vec![bold.clone()]
+        );
+        let back = Selection::caret(bold_end);
+
+        // 空选区下粘性 owner 仍按闭区间展开（需求：光标停在样式末尾）。
+        assert!(inline_owner_revealed(&bold, &doc, back));
+        assert!(!inline_owner_revealed(&bold, &doc, Selection::caret(0)));
+    }
+
+    #[test]
+    fn last_char_start_walks_back_one_grapheme() {
+        // 行尾换行符（CRLF 是单个字素簇）整体回退到簇起点。
+        let crlf = Document::new("ab\r\ncd");
+        assert_eq!(last_char_start(&crlf, 4, 0), 2);
+        // 普通多字节字符回退到字符起点。
+        let wide = Document::new("甲x");
+        assert_eq!(last_char_start(&wide, 4, 0), 3);
+        // 偏移落在字符中间时先取整到字符边界。
+        assert_eq!(last_char_start(&wide, 2, 0), 0);
+        // 不会退到选区起点之前。
+        assert_eq!(last_char_start(&wide, 1, 0), 0);
+    }
+
+    #[test]
+    fn frozen_at_press_keeps_previous_expansion() {
+        let text = "前 **甲** 中 *乙* 后";
+        let md = Markdown::parse(text);
+        let doc = Document::new(text);
+        let bold_start = text.find("**甲**").unwrap();
+        let bold_end = bold_start + "**甲**".len();
+        let bold = bold_start..bold_end;
+
+        // 按下前光标停在粗体末尾：按下瞬间保持原样，粗体仍展开。
+        assert_eq!(
+            frozen_at_press(&md, &doc, Selection::caret(bold_end), true),
+            vec![bold.clone()]
+        );
+        // 按下前光标在无样式处：按下瞬间不展开任何样式。
+        assert!(frozen_at_press(&md, &doc, Selection::caret(0), true).is_empty());
+        // 按下前是非空选区：沿用首尾字符命中的集合。
+        let prev = Selection {
+            anchor: bold_start + 2,
+            head: bold_start + 5,
+        };
+        assert_eq!(frozen_at_press(&md, &doc, prev, true), vec![bold.clone()]);
+    }
+
+    #[test]
+    fn frozen_at_press_keeps_heading_prefix_for_all_levels() {
+        for level in 1..=6 {
+            let hashes = "#".repeat(level);
+            let text = format!("{hashes} 安装**步骤**");
+            let md = Markdown::parse(&text);
+            let doc = Document::new(&text);
+            let prefix = md.heading_prefix_range(0, &text).unwrap();
+            let bold_start = text.find("**步骤**").unwrap();
+            let bold = bold_start..bold_start + "**步骤**".len();
+            let caret = Selection::caret(bold_start + 5);
+
+            // 按下前光标停在该标题行：前缀与行内样式都保持展开。
+            let frozen = frozen_at_press(&md, &doc, caret, true);
+            assert!(
+                frozen.contains(&prefix),
+                "level {level} prefix missing: {frozen:?}"
+            );
+            assert!(
+                frozen.contains(&bold),
+                "level {level} inline style missing: {frozen:?}"
+            );
+
+            // 未聚焦时不并入前缀。
+            assert!(!frozen_at_press(&md, &doc, caret, false).contains(&prefix));
+
+            // 按下前是非空选区：前缀保持隐藏，与实时规则一致。
+            let selected = Selection {
+                anchor: 0,
+                head: text.len(),
+            };
+            assert!(!frozen_at_press(&md, &doc, selected, true).contains(&prefix));
+        }
+    }
+
+    #[test]
+    fn frozen_at_press_skips_heading_prefix_off_line() {
+        let text = "# 标题\n正文";
+        let md = Markdown::parse(text);
+        let doc = Document::new(text);
+        let body = Selection::caret(text.find("正文").unwrap());
+        assert!(frozen_at_press(&md, &doc, body, true).is_empty());
+    }
+
+    #[test]
+    fn drag_frozen_applies_from_press_until_release() {
+        let frozen = vec![0..4, 8..12];
+        let pressed = TextDrag::Pressed(point(px(0.), px(0.)));
+        assert!(drag_frozen(&TextDrag::Idle, Some(&frozen)).is_none());
+        assert_eq!(drag_frozen(&pressed, Some(&frozen)), Some(&frozen[..]));
+        assert_eq!(
+            drag_frozen(&TextDrag::Selecting, Some(&frozen)),
+            Some(&frozen[..])
+        );
     }
 
     #[test]
