@@ -2706,8 +2706,15 @@ impl Workspace {
         } else {
             Vec::new()
         };
+        // 分段路径（行内图片）依赖分段尾随空格提供图文间距，保持原样；
+        // 整行则让行尾空白悬挂，不参与整形宽度。
+        let projection_raw = if segmented {
+            raw.as_str()
+        } else {
+            hanging_tail(&raw)
+        };
         let mut projection = Projection::new(
-            &raw,
+            projection_raw,
             start,
             syntax,
             &revealed,
@@ -3973,6 +3980,13 @@ impl Projection {
     }
 }
 
+/// 行尾空白在换行点对外悬挂（对齐浏览器 `white-space: pre-wrap` 的处理）：它不进入显示文本，
+/// 也就不参与整形宽度。否则行尾空格会把可见内容挤出列宽，而换行断点只落在非空白汉字上，
+/// `# 吴鸿荣` 这类标题在窄窗口下会被折成「吴鸿」/「荣」两行。
+fn hanging_tail(raw: &str) -> &str {
+    raw.trim_end_matches([' ', '\t'])
+}
+
 /// 一、二级标题在末尾显示行下绘制 1px 底边线（对齐 Typora GitHub 主题）；跳过 Setext 的 `===` 标记行。
 fn should_draw_heading_underline(
     heading: Option<u8>,
@@ -4764,7 +4778,7 @@ mod tests {
 
     use gpui::{Hsla, px};
 
-    use super::{Projection, RenderMode};
+    use super::{Projection, RenderMode, hanging_tail};
     use crate::theme;
     use crate::theme::metrics;
     use pumice_core::Markdown;
@@ -4872,6 +4886,54 @@ mod tests {
             assert_eq!(preview.display.as_ref(), "安装步骤");
             assert_eq!(live.line_height, preview.line_height);
         }
+    }
+
+    #[test]
+    fn hanging_tail_drops_only_line_end_blanks() {
+        // 行首缩进与行内空格属于内容，只有行尾空格与制表符悬挂。
+        assert_eq!(hanging_tail("  - 缩进保留"), "  - 缩进保留");
+        assert_eq!(hanging_tail("22岁  1367@qq.com"), "22岁  1367@qq.com");
+        assert_eq!(hanging_tail("标题 \t \t "), "标题");
+        assert_eq!(hanging_tail(""), "");
+        assert_eq!(hanging_tail("   \t"), "");
+    }
+
+    #[test]
+    fn trailing_blanks_cannot_wrap_a_heading_mid_title() {
+        // 复现 `简历.md` 首行：`# 吴鸿荣` 后跟 68 个行尾空格。空白若参与整形宽度，
+        // 列宽一窄断点就落在最后一个汉字之前，标题被折成「吴鸿」/「荣」。
+        let text = format!("# 吴鸿荣{}", " ".repeat(68));
+        let visible = "# 吴鸿荣";
+        let parsed = Markdown::parse(&text);
+        let theme = theme::light();
+        let project_row = |mode: RenderMode| {
+            Projection::new(
+                hanging_tail(&text),
+                0,
+                Some(&parsed),
+                &[],
+                None,
+                mode,
+                false,
+                &[],
+                None,
+                None,
+                &theme,
+                &[],
+                None,
+            )
+        };
+
+        let live = project_row(RenderMode::Live);
+        assert_eq!(live.display.as_ref(), "吴鸿荣");
+        // 投影覆盖到最后一个可见字符为止，行尾光标因此停在文字末尾。
+        assert_eq!(live.source_end, visible.len());
+        assert_eq!(live.display_index(text.len()), live.display.len());
+
+        // 源码模式同样悬挂行尾空白，标记本身照常保留。
+        let source = project_row(RenderMode::Source);
+        assert_eq!(source.display.as_ref(), visible);
+        assert_eq!(source.display_index(text.len()), visible.len());
     }
 
     #[test]
