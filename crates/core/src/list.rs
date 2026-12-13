@@ -181,6 +181,99 @@ fn line_bounds(text: &str, line: usize) -> Span {
     start..end
 }
 
+fn renumber_span(
+    text: &str,
+    first_line: usize,
+    last_line: usize,
+    first: &LinePrefix,
+    start_number: u64,
+) -> Option<(Span, String)> {
+    let same = |prefix: &LinePrefix| {
+        prefix.ordered
+            && prefix.quote == first.quote
+            && prefix.indent == first.indent
+            && prefix.delimiter == first.delimiter
+    };
+    let start = line_bounds(text, first_line).start;
+    let end = line_bounds(text, last_line).end;
+    let newline = if text[end..].starts_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut rebuilt = String::with_capacity(end - start);
+    let mut number = Some(start_number);
+    let mut changed = false;
+    for index in first_line..=last_line {
+        if index > first_line {
+            rebuilt.push_str(newline);
+        }
+        let bounds = line_bounds(text, index);
+        let line_text = &text[bounds.clone()];
+        let Some(prefix) = parse_prefix(line_text).filter(|prefix| same(prefix)) else {
+            // 嵌套项、其它层级与普通文本原样保留，也不推进编号。
+            rebuilt.push_str(line_text);
+            continue;
+        };
+        let digits_start = prefix.quote.len() + prefix.indent.len();
+        // 标记去掉尾随空白后是「数字 + 分隔符」，只替换数字部分。
+        let digits = prefix.marker.trim_end().len().saturating_sub(1);
+        let current = prefix.number.unwrap_or(1);
+        let Some(value) = number else {
+            rebuilt.push_str(line_text);
+            continue;
+        };
+        if current != value {
+            changed = true;
+        }
+        rebuilt.push_str(&line_text[..digits_start]);
+        rebuilt.push_str(&value.to_string());
+        rebuilt.push_str(&line_text[digits_start + digits..]);
+        number = Some(value.saturating_add(1));
+    }
+    changed.then_some((start..end, rebuilt))
+}
+
+/// 从 `line_end` 之后的下一行起重排同级有序列表，首项编号为 `start_number`。
+pub fn renumber_following(
+    text: &str,
+    line_end: usize,
+    first: &LinePrefix,
+    start_number: u64,
+) -> Option<(Span, String)> {
+    if !first.ordered {
+        return None;
+    }
+    let next_line = line_index_at(text, line_end) + 1;
+    let total = text.bytes().filter(|b| *b == b'\n').count() + 1;
+    if next_line >= total {
+        return None;
+    }
+    let same = |prefix: &LinePrefix| {
+        prefix.ordered
+            && prefix.quote == first.quote
+            && prefix.indent == first.indent
+            && prefix.delimiter == first.delimiter
+    };
+    let nested = |prefix: &LinePrefix| {
+        prefix.quote == first.quote && prefix.indent.len() > first.indent.len()
+    };
+    let head_bounds = line_bounds(text, next_line);
+    match parse_prefix(text[head_bounds].trim_end_matches('\r')) {
+        Some(prefix) if same(&prefix) || nested(&prefix) => {}
+        _ => return None,
+    }
+    let mut last_line = next_line;
+    while last_line + 1 < total {
+        let bounds = line_bounds(text, last_line + 1);
+        match parse_prefix(text[bounds].trim_end_matches('\r')) {
+            Some(prefix) if same(&prefix) || nested(&prefix) => last_line += 1,
+            _ => break,
+        }
+    }
+    renumber_span(text, next_line, last_line, first, start_number)
+}
+
 /// 把 `caret` 所在的同级有序列表项重新编号，返回被替换的整段区间与新文本。
 ///
 /// Typora 在有序列表中间插入一项后会把后续编号顺延。这里只处理「同级、同分隔符、
@@ -222,44 +315,8 @@ pub fn renumber(text: &str, caret: usize) -> Option<(Span, String)> {
         }
     }
 
-    let start = line_bounds(text, first_line).start;
-    let end = line_bounds(text, last_line).end;
-    let newline = if text[end..].starts_with("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let mut rebuilt = String::with_capacity(end - start);
-    let mut number = parse_prefix(&text[line_bounds(text, first_line)]).and_then(|p| p.number);
-    let mut changed = false;
-    for index in first_line..=last_line {
-        if index > first_line {
-            rebuilt.push_str(newline);
-        }
-        let bounds = line_bounds(text, index);
-        let line_text = &text[bounds.clone()];
-        let Some(prefix) = parse_prefix(line_text).filter(|prefix| same(prefix)) else {
-            // 嵌套项、其它层级与普通文本原样保留，也不推进编号。
-            rebuilt.push_str(line_text);
-            continue;
-        };
-        let digits_start = prefix.quote.len() + prefix.indent.len();
-        // 标记去掉尾随空白后是「数字 + 分隔符」，只替换数字部分。
-        let digits = prefix.marker.trim_end().len().saturating_sub(1);
-        let current = prefix.number.unwrap_or(1);
-        let Some(value) = number else {
-            rebuilt.push_str(line_text);
-            continue;
-        };
-        if current != value {
-            changed = true;
-        }
-        rebuilt.push_str(&line_text[..digits_start]);
-        rebuilt.push_str(&value.to_string());
-        rebuilt.push_str(&line_text[digits_start + digits..]);
-        number = Some(value + 1);
-    }
-    changed.then_some((start..end, rebuilt))
+    let start_number = parse_prefix(&text[line_bounds(text, first_line)]).and_then(|p| p.number)?;
+    renumber_span(text, first_line, last_line, &first, start_number)
 }
 
 #[cfg(test)]

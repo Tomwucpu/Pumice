@@ -1,0 +1,403 @@
+//! Markdown 解析结果的只读查询与混合揭示规则。
+
+use super::model::{
+    Block, CodeBlock, InlineSpan, ItemMark, Link, Mark, Markdown, Replacement, Span, Styled,
+};
+use crate::list::parse_prefix;
+
+/// 统计包含 `offset` 的嵌套区间层数。区间按起点有序，最多回溯几层即可。
+fn nesting(spans: &[Span], offset: usize) -> usize {
+    let index = spans.partition_point(|span| span.start <= offset);
+    spans[..index]
+        .iter()
+        .rev()
+        .take(16)
+        .filter(|span| offset < span.end)
+        .count()
+}
+
+fn owners_in_index(
+    owners: &[Span],
+    owner_ends: &[usize],
+    offset: usize,
+    inclusive_end: bool,
+) -> Vec<Span> {
+    let index = owners.partition_point(|span| span.start <= offset);
+    let mut found = Vec::new();
+    for k in (0..index).rev() {
+        if inclusive_end {
+            if owner_ends[k] < offset {
+                break;
+            }
+        } else if owner_ends[k] <= offset {
+            break;
+        }
+        let span = &owners[k];
+        let contains = if inclusive_end {
+            span.start <= offset && offset <= span.end
+        } else {
+            span.start <= offset && offset < span.end
+        };
+        if contains {
+            found.push(span.clone());
+        }
+    }
+    found.reverse();
+    found
+}
+
+impl Markdown {
+    /// 命中包含 `offset` 的围栏代码块。代码块不会嵌套，按起点二分即可。
+    pub fn code_block_at(&self, offset: usize) -> Option<&CodeBlock> {
+        let index = self
+            .code_blocks
+            .partition_point(|block| block.range.start <= offset);
+        let block = self.code_blocks.get(index.checked_sub(1)?)?;
+        (offset < block.range.end).then_some(block)
+    }
+
+    /// 引用块与列表项的嵌套层数，渲染层据此给出缩进。
+    pub fn quote_depth(&self, offset: usize) -> usize {
+        nesting(&self.quotes, offset)
+    }
+
+    pub fn item_depth(&self, offset: usize) -> usize {
+        nesting(&self.items, offset)
+    }
+
+    /// 命中包含该源文行的块，由内向外返回（最多回溯 64 个）。
+    pub fn blocks_at_line(&self, line: usize) -> impl Iterator<Item = &Block> {
+        let index = self
+            .blocks
+            .partition_point(|block| block.first_line <= line);
+        self.blocks[..index]
+            .iter()
+            .rev()
+            .take(64)
+            .filter(move |block| block.last_line >= line)
+    }
+
+    /// 命中包含该偏移的最内层块。
+    pub fn block_at(&self, offset: usize) -> Option<&Block> {
+        let line = self
+            .blocks
+            .partition_point(|block| block.range.start <= offset);
+        self.blocks[..line]
+            .iter()
+            .rev()
+            .take(64)
+            .find(|block| offset < block.range.end)
+    }
+
+    /// 起点正好是该偏移的显示替换。
+    pub fn replacement_at(&self, offset: usize) -> Option<&Replacement> {
+        let index = self
+            .replacements
+            .partition_point(|item| item.range.start < offset);
+        self.replacements
+            .get(index)
+            .filter(|item| item.range.start == offset)
+    }
+
+    /// 命中包含该偏移的列表项标记。
+    pub fn item_mark_at(&self, offset: usize) -> Option<&ItemMark> {
+        let index = self
+            .item_marks
+            .partition_point(|mark| mark.item.start <= offset);
+        self.item_marks[..index]
+            .iter()
+            .rev()
+            .take(64)
+            .find(|mark| offset < mark.item.end)
+    }
+
+    /// 按可见标题生成页内锚点，保留相邻空格产生的多个连字符。
+    pub fn heading_anchor(&self, fragment: &str) -> Option<usize> {
+        let target = fragment.to_lowercase();
+        self.headings
+            .iter()
+            .find(|heading| {
+                let slug: String = heading
+                    .title
+                    .trim()
+                    .to_lowercase()
+                    .chars()
+                    .filter_map(|ch| {
+                        if ch.is_whitespace() {
+                            Some('-')
+                        } else if ch.is_alphanumeric() || matches!(ch, '-' | '_') {
+                            Some(ch)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                slug == target
+            })
+            .map(|heading| heading.range.start)
+    }
+
+    /// 命中包含该偏移的链接。
+    pub fn link_at(&self, offset: usize) -> Option<&Link> {
+        let index = self
+            .links
+            .partition_point(|link| link.range.start <= offset);
+        self.links[..index]
+            .iter()
+            .rev()
+            .find(|link| offset < link.range.end)
+    }
+
+    /// 该行是否为 Setext 标题的下划线行（渲染为零高度）。
+    pub fn setext_underline(&self, line_start: usize) -> bool {
+        self.setext_lines
+            .binary_search_by_key(&line_start, |line| line.start)
+            .is_ok()
+    }
+
+    /// 该行是否为 front matter 的围栏行（渲染为零高度）。
+    pub fn front_matter_fence(&self, line_start: usize) -> bool {
+        self.front_matter_lines
+            .iter()
+            .any(|line| line.start == line_start)
+    }
+
+    /// 两行围栏之间的原文区间，包含正文末尾换行。
+    pub fn front_matter_body(&self) -> Option<Span> {
+        let [open, close] = self.front_matter_lines.as_slice() else {
+            return None;
+        };
+        Some(open.end + 1..close.start)
+    }
+
+    /// 光标所在元素及其全部祖先的 owner，由外向内。
+    ///
+    /// 揭示规则依赖它：光标停在 `# **粗**` 里时，`#` 与 `**` 必须同时可见；
+    /// 跨行元素（粗体、链接）也能在中间行被揭示。
+    pub fn owners_at(&self, offset: usize) -> Vec<Span> {
+        owners_in_index(&self.owners, &self.owner_ends, offset, false)
+    }
+
+    fn inline_span_for(&self, owner: &Span) -> Option<&InlineSpan> {
+        let index = self
+            .inline_spans
+            .partition_point(|span| span.owner.start < owner.start);
+        self.inline_spans[index..]
+            .iter()
+            .take_while(|span| span.owner.start == owner.start)
+            .find(|span| span.owner == *owner)
+    }
+
+    /// 返回包含或紧贴 `offset`（含末尾 `span.end`）的行内元素 owner（由外向内），
+    /// 不包含任何块级标记与块级图片。
+    ///
+    /// 当光标落在外层行内元素的开/闭定界符区间（含起止边界）时，沿对应侧边界向内级联
+    /// 展开所有紧贴内容边界的嵌套行内样式（如 `***粗斜体***`、`~~**<u>文字</u>**~~`、
+    /// `[**链接**](url)`），保证聚焦该文字时展开其全部内联样式而非仅最外层。
+    pub fn inline_owners_at(&self, offset: usize) -> Vec<Span> {
+        self.inline_owners_with(offset, true)
+    }
+
+    /// 半开命中：仅当 `span.start <= offset < span.end` 时算作落在该行内元素内。
+    ///
+    /// 用于非空选区的首尾字符：`offset == span.end`（紧贴样式之后）不再展开该样式，
+    /// 级联展开规则与 [`Markdown::inline_owners_at`] 一致。
+    pub fn inline_owners_inside(&self, offset: usize) -> Vec<Span> {
+        self.inline_owners_with(offset, false)
+    }
+
+    fn inline_owners_with(&self, offset: usize, inclusive_end: bool) -> Vec<Span> {
+        let mut found = owners_in_index(
+            &self.inline_owners,
+            &self.inline_owner_ends,
+            offset,
+            inclusive_end,
+        );
+        if found.is_empty() || self.inline_spans.is_empty() {
+            return found;
+        }
+        let mut queue: Vec<(Span, bool, bool)> = Vec::new();
+        for owner in &found {
+            if let Some(span) = self.inline_span_for(owner) {
+                let left = offset <= span.content.start;
+                let right = offset >= span.content.end;
+                if left || right {
+                    queue.push((owner.clone(), left, right));
+                }
+            }
+        }
+        let mut cursor = 0;
+        while cursor < queue.len() {
+            let (owner, left, right) = queue[cursor].clone();
+            cursor += 1;
+            let Some(outer) = self.inline_span_for(&owner) else {
+                continue;
+            };
+            let content = outer.content.clone();
+            if content.is_empty() {
+                continue;
+            }
+            let start_idx = self
+                .inline_owners
+                .partition_point(|span| span.start < content.start);
+            for child in &self.inline_owners[start_idx..] {
+                if child.start >= content.end {
+                    break;
+                }
+                if child == &owner || child.end > content.end {
+                    continue;
+                }
+                let hit_left = left && child.start == content.start;
+                let hit_right = right && child.end == content.end;
+                if (hit_left || hit_right) && !found.contains(child) {
+                    found.push(child.clone());
+                    queue.push((child.clone(), hit_left, hit_right));
+                }
+            }
+        }
+        found.sort_unstable_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+        found
+    }
+
+    /// 非空选区的揭示集合：`first` 是选区首个字符的起点，`last` 是选区末个字符的起点
+    /// （调用方用 `Document::grapheme(end, false)` 求出），两处按半开区间命中后取并集。
+    ///
+    /// 因此选区末端紧贴某行内样式之后时不会误展开该样式；被选区完整包住、但不接触
+    /// 首尾字符的样式保持隐藏。
+    pub fn inline_revealed_between(&self, first: usize, last: usize) -> Vec<Span> {
+        let mut found = self.inline_owners_inside(first);
+        if last != first {
+            for span in self.inline_owners_inside(last) {
+                if !found.contains(&span) {
+                    found.push(span);
+                }
+            }
+            found.sort_unstable_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+        }
+        found
+    }
+
+    /// 该行是否仅包含一张独占一行的块级图片（隐藏标记后无其他正文）。
+    pub fn is_block_picture_line(&self, line_start: usize, line_end: usize) -> bool {
+        let index = self
+            .pictures
+            .partition_point(|item| item.range.end <= line_start);
+        self.pictures.get(index).is_some_and(|item| {
+            item.block && item.range.start >= line_start && item.range.end <= line_end
+        })
+    }
+
+    /// 实时模式下隐藏块级前缀（`> `、`- ` / `1. `、`- [ ] `、`# `）后的正文起始字节偏移。
+    pub fn live_content_start(&self, line_start: usize, line_text: &str) -> usize {
+        let line_end = line_start + line_text.len();
+        let mut pos = line_start;
+        if self.quote_depth(line_start) > 0 {
+            let quote_len = parse_prefix(line_text).map_or(0, |p| p.quote.len());
+            pos = pos.max(line_start + quote_len);
+        }
+        if let Some(mark) = self
+            .item_mark_at(line_start)
+            .filter(|mark| mark.marker.start >= line_start && mark.marker.start < line_end)
+        {
+            pos = pos.max(mark.content.min(line_end));
+        }
+        let task_idx = self
+            .tasks
+            .partition_point(|task| task.range.end <= line_start);
+        if let Some(task) = self
+            .tasks
+            .get(task_idx)
+            .filter(|task| task.range.start >= line_start && task.range.end <= line_end)
+        {
+            let rel_end = task.range.end - line_start;
+            let trailing = line_text[rel_end..]
+                .chars()
+                .next()
+                .is_some_and(|ch| ch == ' ' || ch == '\t');
+            pos = pos.max((task.range.end + usize::from(trailing)).min(line_end));
+        }
+        if let Some((_, prefix_end)) = self.heading_prefix_at(line_start, pos, line_text) {
+            pos = pos.max(prefix_end);
+        }
+        pos
+    }
+
+    /// 若该行存在 ATX 标题前缀（`# `），返回 `(前缀起点, 正文起点)` 的绝对字节范围。
+    pub fn heading_prefix_range(&self, line_start: usize, line_text: &str) -> Option<Span> {
+        // 使用解析出的前缀位置，同时支持缩进、引用和列表项中的标题。
+        let end = line_start + line_text.len();
+        let index = self.headings.partition_point(|h| h.range.end <= line_start);
+        let heading = self.headings.get(index)?;
+        if heading.underline.is_some() || heading.range.start >= end {
+            return None;
+        }
+        self.markers_in(line_start..end)
+            .find(|mark| {
+                mark.block
+                    && mark.token.start >= line_start
+                    && mark.owner == heading.range
+                    && line_text.as_bytes().get(mark.token.start - line_start) == Some(&b'#')
+            })
+            .map(|mark| mark.token.clone())
+    }
+
+    fn heading_prefix_at(
+        &self,
+        line_start: usize,
+        search_from: usize,
+        line_text: &str,
+    ) -> Option<(usize, usize)> {
+        let line_end = line_start + line_text.len();
+        let idx = self
+            .headings
+            .partition_point(|heading| heading.range.end <= search_from);
+        let heading = self.headings.get(idx).filter(|heading| {
+            heading.range.start <= search_from
+                && search_from < heading.range.end
+                && heading.underline.is_none()
+        })?;
+        let rel = search_from.saturating_sub(line_start);
+        let slice = line_text.get(rel..)?;
+        let trimmed = slice.trim_start_matches(' ');
+        let lead_spaces = slice.len() - trimmed.len();
+        let hashes = trimmed.bytes().take_while(|b| *b == b'#').count();
+        if hashes != heading.level as usize || hashes == 0 {
+            return None;
+        }
+        let ws = trimmed[hashes..]
+            .bytes()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .count();
+        if ws == 0 && hashes < trimmed.len() {
+            return None;
+        }
+        let prefix_start = search_from + lead_spaces;
+        let prefix_end = (prefix_start + hashes + ws).min(line_end);
+        Some((prefix_start, prefix_end))
+    }
+
+    /// 空选区取 `head`，非空选区取两端的并集。
+    pub fn revealed_at(&self, anchor: usize, head: usize) -> Vec<Span> {
+        let mut found = self.owners_at(head);
+        if anchor != head {
+            for span in self.owners_at(anchor) {
+                if !found.contains(&span) {
+                    found.push(span);
+                }
+            }
+        }
+        found
+    }
+
+    pub fn markers_in(&self, range: Span) -> impl Iterator<Item = &Mark> {
+        self.markers[self.marker_ends.partition_point(|end| *end <= range.start)..]
+            .iter()
+            .take_while(move |mark| mark.token.start < range.end)
+    }
+
+    pub fn styles_in(&self, range: Span) -> impl Iterator<Item = &Styled> {
+        self.styles[self.style_ends.partition_point(|end| *end <= range.start)..]
+            .iter()
+            .take_while(move |item| item.range.start < range.end)
+    }
+}

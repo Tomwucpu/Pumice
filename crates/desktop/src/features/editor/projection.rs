@@ -1,0 +1,1125 @@
+//! 行内投影系统：Markdown 样式着色、定界符揭示/隐藏、混排缩放与单元格高亮适配。
+
+use std::ops::Range;
+
+use gpui::*;
+use pumice_core::{HighlightToken, Markdown, Style as MarkdownStyle, TokenKind};
+
+use super::layout::RenderMode;
+use crate::ui::theme::{Theme, metrics, mix};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct RunScale {
+    pub scale: f32,
+    pub y_shift: f32,
+}
+
+impl RunScale {
+    pub const NORMAL: Self = Self {
+        scale: 1.0,
+        y_shift: 0.0,
+    };
+}
+
+#[derive(Clone)]
+pub(crate) struct Projection {
+    pub(crate) source_start: usize,
+    pub(crate) source_end: usize,
+    ranges: Vec<(Range<usize>, Range<usize>)>,
+    code_spans: Vec<Range<usize>>,
+    pub(crate) key_spans: Vec<Range<usize>>,
+    pub(crate) display: SharedString,
+    pub(crate) runs: Vec<TextRun>,
+    run_scales: Vec<RunScale>,
+    pub(crate) font_size: Pixels,
+    pub(crate) line_height: Pixels,
+}
+
+impl Projection {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        raw: &str,
+        start: usize,
+        syntax: Option<&Markdown>,
+        revealed: &[Range<usize>],
+        marked: Option<&Range<usize>>,
+        mode: RenderMode,
+        in_code: bool,
+        code_tokens: &[HighlightToken],
+        task_hide: Option<&Range<usize>>,
+        task_strike_from: Option<usize>,
+        theme: &Theme,
+        hits: &[Range<usize>],
+        current: Option<&Range<usize>>,
+    ) -> Self {
+        let source = mode.is_source();
+        let span = start..start + raw.len();
+        let styles: Vec<_> = syntax
+            .into_iter()
+            .flat_map(|syntax| syntax.styles_in(span.clone()))
+            .filter(|style| style.range.end > start)
+            .collect();
+        let marks: Vec<_> = syntax
+            .into_iter()
+            .flat_map(|syntax| syntax.markers_in(span.clone()))
+            .filter(|mark| mark.token.end > start)
+            .collect();
+        let hidden: Vec<_> = marks
+            .iter()
+            .copied()
+            .filter(|mark| {
+                mode.show_markers()
+                    && !syntax.is_some_and(|m| {
+                        m.empty_pairs
+                            .iter()
+                            .any(|r| r.start <= mark.token.start && mark.token.end <= r.end)
+                    })
+                    && !revealed.contains(&mark.owner)
+                    && !(mark.block && revealed.contains(&mark.token))
+            })
+            .collect();
+        let link_owners: Vec<Range<usize>> = syntax
+            .into_iter()
+            .flat_map(|syntax| syntax.links.iter())
+            .filter(|link| link.range.start < span.end && span.start < link.range.end)
+            .map(|link| link.range.clone())
+            .collect();
+        let link_marks: Vec<_> = marks
+            .iter()
+            .copied()
+            .filter(|mark| link_owners.contains(&mark.owner))
+            .collect();
+        let replacements: Vec<&pumice_core::Replacement> = syntax
+            .into_iter()
+            .flat_map(|syntax| syntax.replacements.iter())
+            .filter(|item| item.range.end > start && item.range.start < span.end)
+            .collect();
+        let fence_line = syntax.is_some_and(|syntax| {
+            syntax.code_blocks.iter().any(|block| {
+                block.open_line.start == start
+                    || block.close_line.as_ref().is_some_and(|c| c.start == start)
+            })
+        });
+        let mut points = vec![span.start, span.end];
+        for range in styles
+            .iter()
+            .map(|style| &style.range)
+            .chain(hidden.iter().map(|mark| &mark.token))
+            .chain(hits.iter())
+            .chain(marked)
+            .chain(task_hide)
+        {
+            points.push(range.start.clamp(span.start, span.end));
+            points.push(range.end.clamp(span.start, span.end));
+        }
+        for mark in &marks {
+            points.push(mark.token.start.clamp(span.start, span.end));
+            points.push(mark.token.end.clamp(span.start, span.end));
+        }
+        for mark in &link_marks {
+            points.push(mark.token.start.clamp(span.start, span.end));
+            points.push(mark.token.end.clamp(span.start, span.end));
+        }
+        for item in &replacements {
+            points.push(item.range.start.clamp(span.start, span.end));
+            points.push(item.range.end.clamp(span.start, span.end));
+        }
+        if let Some(strike_from) = task_strike_from {
+            points.push(strike_from.clamp(span.start, span.end));
+        }
+        for token in code_tokens {
+            points.push((start + token.range.start).clamp(span.start, span.end));
+            points.push((start + token.range.end).clamp(span.start, span.end));
+        }
+        points.sort_unstable();
+        points.dedup();
+        let mut result = Self {
+            source_start: start,
+            source_end: span.end,
+            ranges: Vec::new(),
+            code_spans: Vec::new(),
+            key_spans: Vec::new(),
+            display: "".into(),
+            runs: Vec::new(),
+            run_scales: Vec::new(),
+            font_size: px(metrics::BODY_SIZE),
+            line_height: px(metrics::BODY_LINE),
+        };
+        let header = styles.iter().find_map(|style| match style.style {
+            MarkdownStyle::Heading(level) => Some(level),
+            _ => None,
+        });
+        if let Some(level) = header {
+            let (size, line) = theme.heading(level);
+            result.font_size = size;
+            result.line_height = line;
+        }
+        if in_code {
+            result.font_size = px(metrics::CODE_FONT_SIZE);
+            result.line_height = px(metrics::CODE_LINE_HEIGHT);
+        }
+        let front_matter = styles
+            .iter()
+            .any(|style| matches!(style.style, MarkdownStyle::FrontMatter));
+        if front_matter {
+            result.font_size = px(13.6);
+            result.line_height = px(13.6 * 1.45);
+        }
+        let mut display = String::new();
+        let mut last_code_source: Option<Range<usize>> = None;
+        for pair in points.windows(2) {
+            let range = pair[0]..pair[1];
+            let math_badge = hidden.iter().any(|mark| {
+                mark.token == range
+                    && mark.token.len() == 1
+                    && mark.token.start == mark.owner.start
+                    && styles.iter().any(|style| {
+                        style.style == MarkdownStyle::Math && style.range == mark.owner
+                    })
+            });
+            if !math_badge && hidden.iter().any(|mark| mark.token.contains(&range.start)) {
+                continue;
+            }
+            let Some(text) = raw.get(range.start - start..range.end - start) else {
+                continue;
+            };
+            let task_done_content = task_strike_from.is_some_and(|from| range.start >= from);
+            let base_color = if task_done_content {
+                theme.text.muted
+            } else {
+                theme.text.primary
+            };
+            let mut run = TextRun {
+                len: text.len(),
+                font: font(if source || in_code {
+                    theme.mono()
+                } else {
+                    theme.font()
+                }),
+                color: base_color.into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let mut display_text = if math_badge { "Math " } else { text };
+            if !source
+                && let Some(replacement) = replacements.iter().find(|item| item.range == range)
+            {
+                display_text = replacement.text.as_str();
+            }
+            if let Some(level) = header {
+                run.font.weight = theme.heading_weight(level);
+                if level >= 6 {
+                    run.color = theme.heading_color(level).into();
+                }
+            }
+            let mut inline_code_source: Option<Range<usize>> = None;
+            let mut explicit_color = false;
+            let mut explicit_bg = false;
+            let mut run_scale = RunScale::NORMAL;
+            for style in styles
+                .iter()
+                .filter(|style| style.range.contains(&range.start))
+            {
+                match style.style {
+                    MarkdownStyle::Underline => {
+                        run.underline = Some(UnderlineStyle {
+                            thickness: px(1.),
+                            color: None,
+                            wavy: false,
+                        })
+                    }
+                    MarkdownStyle::HtmlTextColor(color) => {
+                        explicit_color = true;
+                        run.color = rgb(color).into();
+                    }
+                    MarkdownStyle::HtmlBackground(color) => {
+                        explicit_bg = true;
+                        run.background_color = Some(rgb(color).into());
+                    }
+                    MarkdownStyle::Keyboard => {
+                        run.font.family = theme.mono().into();
+                        if !source {
+                            run.color = theme.markdown.kbd_fg.into();
+                            run_scale.scale = metrics::KBD_SCALE;
+                        }
+                    }
+                    MarkdownStyle::Math => {
+                        run.font.family = theme.mono().into();
+                        run.background_color = Some(theme.markdown.inline_code_bg.into());
+                    }
+                    MarkdownStyle::Strong => run.font.weight = FontWeight::BOLD,
+                    MarkdownStyle::Emphasis => run.font.style = FontStyle::Italic,
+                    MarkdownStyle::Code => {
+                        run.font.family = theme.mono().into();
+                        if source {
+                            run.background_color = Some(theme.markdown.inline_code_bg.into());
+                        } else if !in_code {
+                            inline_code_source = Some(style.range.clone());
+                            if header.is_none() {
+                                run_scale.scale = metrics::INLINE_CODE_SCALE;
+                            }
+                        }
+                    }
+                    MarkdownStyle::Link => {
+                        if !task_done_content {
+                            run.color = theme.accent.primary.into();
+                        }
+                        if !source {
+                            run.underline = Some(UnderlineStyle {
+                                color: None,
+                                thickness: px(1.),
+                                wavy: false,
+                            });
+                        }
+                    }
+                    MarkdownStyle::Strike => {
+                        run.strikethrough = Some(StrikethroughStyle {
+                            color: None,
+                            thickness: px(1.),
+                        })
+                    }
+                    MarkdownStyle::Quote | MarkdownStyle::Rule if !task_done_content => {
+                        run.color = theme.text.secondary.into();
+                    }
+                    MarkdownStyle::Bullet => {}
+                    MarkdownStyle::FrontMatter => {
+                        run.font.family = theme.mono().into();
+                        run.color = theme.text.metadata.into();
+                    }
+                    MarkdownStyle::Highlight => {
+                        if !explicit_bg {
+                            run.background_color = Some(theme.markdown.mark_bg.into());
+                        }
+                        if !explicit_color && !task_done_content {
+                            run.color = theme.markdown.mark_fg.into();
+                        }
+                    }
+                    MarkdownStyle::Footnote => {
+                        if !source && !task_done_content {
+                            run.color = theme.accent.primary.into();
+                        }
+                    }
+                    MarkdownStyle::Superscript => {
+                        if !source && !in_code {
+                            run_scale = RunScale {
+                                scale: metrics::SUP_SUB_SCALE,
+                                y_shift: -0.35,
+                            };
+                        }
+                    }
+                    MarkdownStyle::Subscript => {
+                        if !source && !in_code {
+                            run_scale = RunScale {
+                                scale: metrics::SUP_SUB_SCALE,
+                                y_shift: 0.22,
+                            };
+                        }
+                    }
+                    MarkdownStyle::Quote | MarkdownStyle::Rule | MarkdownStyle::Task(_) => {}
+                    MarkdownStyle::Heading(_) => {}
+                }
+            }
+            let in_link_marker = link_marks
+                .iter()
+                .any(|mark| mark.token.contains(&range.start));
+            if !source
+                && (in_link_marker
+                    || marks
+                        .iter()
+                        .any(|m| !m.block && m.token.contains(&range.start)))
+            {
+                run.strikethrough = None;
+                run.color = theme.text.muted.into();
+                run.font.style = FontStyle::Normal;
+                run.underline = None;
+                run.background_color = None;
+                run_scale = RunScale::NORMAL;
+            }
+            if let Some(underline) = &mut run.underline
+                && underline.color.is_none()
+            {
+                underline.color = Some(run.color);
+            }
+            if source && (fence_line || marks.iter().any(|mark| mark.token.contains(&range.start)))
+            {
+                run.color = theme.text.muted.into();
+                run.font.style = FontStyle::Normal;
+                run.underline = None;
+                run.strikethrough = None;
+            }
+            if task_hide.is_some_and(|hide| hide.contains(&range.start)) {
+                display_text = "";
+            }
+            if task_done_content && !display_text.is_empty() {
+                run.strikethrough = Some(StrikethroughStyle {
+                    color: Some(theme.text.muted.into()),
+                    thickness: px(1.),
+                });
+            }
+            if in_code
+                && let Some(token) = code_tokens.iter().find(|token| {
+                    start + token.range.start <= range.start && range.end <= start + token.range.end
+                })
+            {
+                match token.kind {
+                    TokenKind::Keyword => run.color = theme.accent.primary.into(),
+                    TokenKind::String => run.color = theme.syntax.string.into(),
+                    TokenKind::Comment => {
+                        run.color = theme.text.muted.into();
+                        run.font.style = FontStyle::Italic;
+                    }
+                    TokenKind::Number => run.color = theme.syntax.number.into(),
+                    TokenKind::Type => run.color = theme.syntax.type_name.into(),
+                    TokenKind::Function => run.color = theme.syntax.function.into(),
+                    TokenKind::Property => run.color = theme.syntax.property.into(),
+                    TokenKind::Punctuation => run.color = theme.syntax.punct.into(),
+                    TokenKind::Attribute => run.color = theme.syntax.attribute.into(),
+                    TokenKind::Addition => run.color = theme.syntax.added.into(),
+                    TokenKind::Deletion => run.color = theme.syntax.removed.into(),
+                    TokenKind::Tag => run.color = theme.syntax.tag.into(),
+                }
+            }
+            if let Some(hit) = hits.iter().find(|hit| hit.contains(&range.start)) {
+                let color = if current == Some(hit) {
+                    theme.states.find_current
+                } else {
+                    theme.states.find
+                };
+                run.background_color = Some(color.into());
+            }
+            if marked.is_some_and(|marked| marked.contains(&range.start)) {
+                run.underline = Some(UnderlineStyle {
+                    color: None,
+                    thickness: px(1.),
+                    wavy: false,
+                });
+            }
+            run.len = display_text.len();
+            let d_start = display.len();
+            let d_end = d_start + run.len;
+            if run.len > 0
+                && let Some(src) = inline_code_source
+            {
+                if last_code_source.as_ref() == Some(&src)
+                    && let Some(last) = result.code_spans.last_mut()
+                {
+                    last.end = d_end;
+                } else {
+                    result.code_spans.push(d_start..d_end);
+                }
+                last_code_source = Some(src);
+            } else if run.len > 0 {
+                last_code_source = None;
+            }
+            if !source
+                && d_start < d_end
+                && styles
+                    .iter()
+                    .any(|s| s.style == MarkdownStyle::Keyboard && s.range.contains(&range.start))
+                && !marks.iter().any(|m| m.token.contains(&range.start))
+            {
+                if let Some(last) = result.key_spans.last_mut()
+                    && last.end == d_start
+                {
+                    last.end = d_end;
+                } else {
+                    result.key_spans.push(d_start..d_end);
+                }
+            }
+            result.ranges.push((range, d_start..d_end));
+            display.push_str(display_text);
+            result.runs.push(run);
+            result.run_scales.push(run_scale);
+        }
+        result.display = display.into();
+        result
+    }
+
+    pub(crate) fn code_spans(&self) -> &[Range<usize>] {
+        &self.code_spans
+    }
+
+    pub(crate) fn has_scaled_runs(&self) -> bool {
+        self.run_scales.iter().any(|s| *s != RunScale::NORMAL)
+    }
+
+    pub(crate) fn apply_cell_styling(
+        &mut self,
+        base_color: Rgba,
+        is_header: bool,
+        doc_sel: Option<&Range<usize>>,
+        theme: &Theme,
+    ) {
+        let default_text: Hsla = theme.text.primary.into();
+        let muted_text: Hsla = theme.text.secondary.into();
+        let sel_display = doc_sel
+            .filter(|sel| {
+                !sel.is_empty() && sel.end > self.source_start && sel.start < self.source_end
+            })
+            .and_then(|sel| {
+                let d_start = if sel.start <= self.source_start {
+                    0
+                } else {
+                    self.display_index(sel.start)
+                };
+                let d_end = if sel.end >= self.source_end {
+                    self.display.len()
+                } else {
+                    self.display_index(sel.end)
+                };
+                (d_start < d_end).then_some(d_start..d_end)
+            });
+
+        let mut styled_runs = Vec::with_capacity(self.runs.len());
+        let mut offset = 0;
+        for mut run in std::mem::take(&mut self.runs) {
+            let r_start = offset;
+            let r_end = offset + run.len;
+            offset = r_end;
+            if run.len == 0 {
+                continue;
+            }
+            if run.color == default_text && base_color != theme.text.primary {
+                run.color = base_color.into();
+            }
+            if is_header && run.font.weight == FontWeight::NORMAL {
+                run.font.weight = FontWeight::SEMIBOLD;
+            }
+
+            let mut pts = vec![r_start, r_end];
+            if let Some(sel) = &sel_display {
+                if r_start < sel.start && sel.start < r_end {
+                    pts.push(sel.start);
+                }
+                if r_start < sel.end && sel.end < r_end {
+                    pts.push(sel.end);
+                }
+            }
+            for code in &self.code_spans {
+                if r_start < code.start && code.start < r_end {
+                    pts.push(code.start);
+                }
+                if r_start < code.end && code.end < r_end {
+                    pts.push(code.end);
+                }
+            }
+            pts.sort_unstable();
+            pts.dedup();
+
+            for pair in pts.windows(2) {
+                let p0 = pair[0];
+                let p1 = pair[1];
+                let mut sub = run.clone();
+                sub.len = p1 - p0;
+                let is_code = self
+                    .code_spans
+                    .iter()
+                    .any(|code| code.start <= p0 && p1 <= code.end);
+                let is_sel = sel_display
+                    .as_ref()
+                    .is_some_and(|sel| sel.start <= p0 && p1 <= sel.end);
+                match (is_code, is_sel) {
+                    (true, false) => {
+                        sub.background_color = Some(theme.markdown.inline_code_bg.into());
+                    }
+                    (true, true) => {
+                        sub.background_color = Some(
+                            mix(theme.markdown.inline_code_bg, theme.states.sel, 0.55).into(),
+                        );
+                    }
+                    (false, true) => {
+                        sub.background_color = Some(theme.states.sel.into());
+                        if sub.color == muted_text {
+                            sub.color = default_text;
+                        }
+                    }
+                    (false, false) => {}
+                }
+                styled_runs.push(sub);
+            }
+        }
+        self.runs = styled_runs;
+    }
+
+    pub(crate) fn display_index(&self, source: usize) -> usize {
+        for (range, display) in &self.ranges {
+            if source <= range.start {
+                return display.start;
+            }
+            if source <= range.end {
+                if range.len() == display.len()
+                    && self
+                        .display
+                        .is_char_boundary(display.start + source - range.start)
+                {
+                    return display.start + source - range.start;
+                }
+                return if source == range.end {
+                    display.end
+                } else {
+                    display.start
+                };
+            }
+        }
+        self.display.len()
+    }
+
+    pub(crate) fn source_index(&self, display: usize) -> usize {
+        for (range, visible) in &self.ranges {
+            if display < visible.end {
+                return if range.len() == visible.len() && self.display.is_char_boundary(display) {
+                    range.start + display.saturating_sub(visible.start)
+                } else {
+                    range.start
+                };
+            }
+        }
+        self.source_end
+    }
+}
+
+pub(crate) fn hanging_tail(raw: &str) -> &str {
+    raw.trim_end_matches([' ', '\t'])
+}
+
+pub(crate) fn should_draw_heading_underline(
+    heading: Option<u8>,
+    last_row_of_line: bool,
+    setext_line: bool,
+) -> bool {
+    matches!(heading, Some(1 | 2)) && last_row_of_line && !setext_line
+}
+
+#[derive(Clone)]
+pub(crate) struct RichChunk {
+    pub display_range: Range<usize>,
+    pub x_start: Pixels,
+    pub x_end: Pixels,
+    pub y_offset: Pixels,
+    pub shaped: ShapedLine,
+}
+
+#[derive(Clone)]
+pub(crate) struct RichSubline {
+    pub display_range: Range<usize>,
+    pub chunks: Vec<RichChunk>,
+}
+
+#[derive(Clone)]
+pub(crate) enum RowLayout {
+    Wrapped(Vec<WrappedLine>),
+    Rich(Vec<RichSubline>),
+}
+
+impl RowLayout {
+    pub fn height(&self, line_height: Pixels) -> Pixels {
+        match self {
+            Self::Wrapped(lines) => {
+                if lines.is_empty() {
+                    line_height
+                } else {
+                    lines
+                        .iter()
+                        .fold(px(0.), |sum, line| sum + line.size(line_height).height)
+                }
+            }
+            Self::Rich(sublines) => line_height * sublines.len().max(1) as f32,
+        }
+    }
+}
+
+pub(crate) fn extract_bg_spans(projection: &mut Projection) -> Vec<(Range<usize>, Hsla)> {
+    let mut bg_spans = Vec::new();
+    let mut d_pos = 0;
+    let code_spans = &projection.code_spans;
+    let key_spans = &projection.key_spans;
+    for run in &mut projection.runs {
+        let d_end = d_pos + run.len;
+        if let Some(bg) = run.background_color.take()
+            && !code_spans.iter().any(|c| c.start <= d_pos && d_end <= c.end)
+            && !key_spans.iter().any(|k| k.start <= d_pos && d_end <= k.end)
+        {
+            bg_spans.push((d_pos..d_end, bg));
+        }
+        d_pos = d_end;
+    }
+    bg_spans
+}
+
+fn slice_runs(run_offsets: &[(Range<usize>, &TextRun)], from: usize, to: usize) -> Vec<TextRun> {
+    let mut out = Vec::new();
+    for (range, run) in run_offsets {
+        if range.end <= from || range.start >= to {
+            continue;
+        }
+        let s = range.start.max(from);
+        let e = range.end.min(to);
+        if s < e {
+            let mut sub = (*run).clone();
+            sub.len = e - s;
+            out.push(sub);
+        }
+    }
+    out
+}
+
+pub(crate) fn shape_rich_row(
+    projection: &Projection,
+    text_width: Pixels,
+    window: &Window,
+) -> Vec<RichSubline> {
+    let display = projection.display.as_ref();
+    if display.is_empty() {
+        return Vec::new();
+    }
+    let mut run_offsets = Vec::with_capacity(projection.runs.len());
+    let mut pos = 0;
+    for run in &projection.runs {
+        let end = pos + run.len;
+        if run.len > 0 {
+            run_offsets.push((pos..end, run));
+        }
+        pos = end;
+    }
+    let ref_font = projection
+        .runs
+        .first()
+        .map(|r| r.font.clone())
+        .unwrap_or_else(|| font(crate::ui::theme::UI_FONT));
+    let ref_run = [TextRun {
+        len: 2,
+        font: ref_font,
+        color: black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }];
+    let ref_line = window
+        .text_system()
+        .shape_line("Ag".into(), projection.font_size, &ref_run, None);
+    let norm_baseline =
+        (projection.line_height - ref_line.ascent - ref_line.descent) / 2. + ref_line.ascent;
+
+    let mut groups: Vec<(Range<usize>, RunScale)> = Vec::new();
+    let mut g_pos = 0;
+    for (run, &scale) in projection.runs.iter().zip(&projection.run_scales) {
+        let g_end = g_pos + run.len;
+        if run.len > 0 {
+            if let Some(last) = groups.last_mut()
+                && last.1 == scale
+                && last.0.end == g_pos
+            {
+                last.0.end = g_end;
+            } else {
+                groups.push((g_pos..g_end, scale));
+            }
+        }
+        g_pos = g_end;
+    }
+
+    let mut sublines = Vec::new();
+    let mut cur_chunks: Vec<RichChunk> = Vec::new();
+    let mut cur_x = px(0.);
+
+    let flush_subline = |sublines: &mut Vec<RichSubline>, chunks: &mut Vec<RichChunk>| {
+        if let (Some(first), Some(last)) = (chunks.first(), chunks.last()) {
+            let range = first.display_range.start..last.display_range.end;
+            sublines.push(RichSubline {
+                display_range: range,
+                chunks: std::mem::take(chunks),
+            });
+        }
+    };
+
+    for (group_range, rs) in groups {
+        let chunk_font_size = projection.font_size * rs.scale;
+        let mut rem_start = group_range.start;
+        let group_end = group_range.end;
+        while rem_start < group_end {
+            let rem_runs = slice_runs(&run_offsets, rem_start, group_end);
+            let slice = &display[rem_start..group_end];
+            let shaped = window.text_system().shape_line(
+                SharedString::from(slice.to_owned()),
+                chunk_font_size,
+                &rem_runs,
+                None,
+            );
+            let chunk_baseline =
+                (projection.line_height - shaped.ascent - shaped.descent) / 2. + shaped.ascent;
+            let y_offset = norm_baseline - chunk_baseline + projection.font_size * rs.y_shift;
+            if cur_x + shaped.width <= text_width {
+                let x_end = cur_x + shaped.width;
+                cur_chunks.push(RichChunk {
+                    display_range: rem_start..group_end,
+                    x_start: cur_x,
+                    x_end,
+                    y_offset,
+                    shaped,
+                });
+                cur_x = x_end;
+                break;
+            }
+            let avail = (text_width - cur_x).max(px(0.));
+            let mut best_fit = 0;
+            let mut word_fit = 0;
+            let mut prev_space = false;
+            for (idx, ch) in slice.char_indices() {
+                let next_idx = idx + ch.len_utf8();
+                if shaped.x_for_index(next_idx) > avail {
+                    break;
+                }
+                best_fit = next_idx;
+                if ch.is_whitespace() {
+                    word_fit = next_idx;
+                    prev_space = true;
+                } else if prev_space {
+                    word_fit = idx;
+                    prev_space = false;
+                }
+            }
+            let mut split = if word_fit > 0 { word_fit } else { best_fit };
+            if split == 0 && !cur_chunks.is_empty() {
+                flush_subline(&mut sublines, &mut cur_chunks);
+                cur_x = px(0.);
+                continue;
+            }
+            if split == 0 {
+                split = slice.chars().next().map_or(0, char::len_utf8);
+            }
+            let piece_end = rem_start + split;
+            let piece_runs = slice_runs(&run_offsets, rem_start, piece_end);
+            let piece_shaped = window.text_system().shape_line(
+                SharedString::from(display[rem_start..piece_end].to_owned()),
+                chunk_font_size,
+                &piece_runs,
+                None,
+            );
+            let piece_baseline =
+                (projection.line_height - piece_shaped.ascent - piece_shaped.descent) / 2.
+                    + piece_shaped.ascent;
+            let piece_y = norm_baseline - piece_baseline + projection.font_size * rs.y_shift;
+            let x_end = cur_x + piece_shaped.width;
+            cur_chunks.push(RichChunk {
+                display_range: rem_start..piece_end,
+                x_start: cur_x,
+                x_end,
+                y_offset: piece_y,
+                shaped: piece_shaped,
+            });
+            flush_subline(&mut sublines, &mut cur_chunks);
+            cur_x = px(0.);
+            rem_start = piece_end;
+        }
+    }
+    flush_subline(&mut sublines, &mut cur_chunks);
+    sublines
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::Range;
+
+    use gpui::{Hsla, px};
+    use pumice_core::{Markdown, MarkdownOptions};
+
+    use super::{Projection, hanging_tail, should_draw_heading_underline};
+    use crate::features::editor::layout::RenderMode;
+    use crate::ui::theme::{self, metrics, mix};
+
+    fn project_with(
+        text: &str,
+        mode: RenderMode,
+        revealed: &[Range<usize>],
+        options: MarkdownOptions,
+    ) -> Projection {
+        let theme = theme::light();
+        let parsed = Markdown::parse_with(text, options);
+        Projection::new(
+            text,
+            0,
+            Some(&parsed),
+            revealed,
+            None,
+            mode,
+            false,
+            &[],
+            None,
+            None,
+            &theme,
+            &[],
+            None,
+        )
+    }
+
+    fn project(text: &str, mode: RenderMode, revealed: &[Range<usize>]) -> Projection {
+        project_with(text, mode, revealed, MarkdownOptions::default())
+    }
+
+    fn runs_of(projection: &Projection) -> Vec<(String, Hsla, bool)> {
+        let mut offset = 0;
+        projection
+            .runs
+            .iter()
+            .map(|run| {
+                let text = projection.display[offset..offset + run.len].to_owned();
+                offset += run.len;
+                (text, run.color, run.underline.is_some())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn live_mode_hides_markers_and_source_mode_keeps_them_dimmed() {
+        let theme = theme::light();
+        let dim: Hsla = theme.text.muted.into();
+        let body: Hsla = theme.text.primary.into();
+        let text = "# 标题";
+
+        let live = project(text, RenderMode::Live, &[]);
+        assert_eq!(live.display.as_ref(), "标题");
+        assert!(live.runs.iter().all(|run| run.color != dim));
+
+        let source = project(text, RenderMode::Source, &[]);
+        assert_eq!(source.display.as_ref(), "# 标题");
+        assert_eq!(source.runs[0].len, 2);
+        assert_eq!(source.runs[0].color, dim);
+        assert!(source.font_size > px(metrics::BODY_SIZE));
+        assert_eq!(source.runs[1].font.weight, theme.heading_weight(1));
+        assert_eq!(source.runs[1].color, body);
+    }
+
+    #[test]
+    fn heading_focus_preserves_inline_preview() {
+        for level in 1..=6 {
+            let hashes = "#".repeat(level);
+            let text = format!("{hashes} 安装**步骤** {hashes}");
+            let md = Markdown::parse(&text);
+            let prefix = md.heading_prefix_range(0, &text).unwrap();
+            let live = project(&text, RenderMode::Live, &[prefix]);
+            assert_eq!(live.display.as_ref(), format!("{hashes} 安装步骤"));
+            let preview = project(&text, RenderMode::Live, &[]);
+            assert_eq!(preview.display.as_ref(), "安装步骤");
+            assert_eq!(live.line_height, preview.line_height);
+        }
+    }
+
+    #[test]
+    fn hanging_tail_drops_only_line_end_blanks() {
+        assert_eq!(hanging_tail("  - 缩进保留"), "  - 缩进保留");
+        assert_eq!(hanging_tail("22岁  1367@qq.com"), "22岁  1367@qq.com");
+        assert_eq!(hanging_tail("标题 \t \t "), "标题");
+        assert_eq!(hanging_tail(""), "");
+        assert_eq!(hanging_tail("   \t"), "");
+    }
+
+    #[test]
+    fn trailing_blanks_cannot_wrap_a_heading_mid_title() {
+        let text = format!("# 吴鸿荣{}", " ".repeat(68));
+        let visible = "# 吴鸿荣";
+        let parsed = Markdown::parse(&text);
+        let theme = theme::light();
+        let project_row = |mode: RenderMode| {
+            Projection::new(
+                hanging_tail(&text),
+                0,
+                Some(&parsed),
+                &[],
+                None,
+                mode,
+                false,
+                &[],
+                None,
+                None,
+                &theme,
+                &[],
+                None,
+            )
+        };
+
+        let live = project_row(RenderMode::Live);
+        assert_eq!(live.display.as_ref(), "吴鸿荣");
+        assert_eq!(live.source_end, visible.len());
+        assert_eq!(live.display_index(text.len()), live.display.len());
+
+        let source = project_row(RenderMode::Source);
+        assert_eq!(source.display.as_ref(), visible);
+        assert_eq!(source.display_index(text.len()), visible.len());
+    }
+
+    #[test]
+    fn revealed_inline_markers_are_muted_in_live_mode() {
+        let body: Hsla = theme::light().text.muted.into();
+        let text = "**标题**";
+        let revealed = [0..text.len()];
+        let live = project(text, RenderMode::Live, &revealed);
+        assert_eq!(live.display.as_ref(), text);
+        assert_eq!(live.runs[0].color, body);
+
+        for em in ["*斜体*", "_斜体_"] {
+            let em_live = project(em, RenderMode::Live, &[0..em.len()]);
+            assert_eq!(em_live.display.as_ref(), em);
+            assert_eq!(em_live.runs[0].font.style, gpui::FontStyle::Normal);
+            assert_eq!(em_live.runs[1].font.style, gpui::FontStyle::Italic);
+            assert_eq!(em_live.runs[2].font.style, gpui::FontStyle::Normal);
+        }
+    }
+
+    #[test]
+    fn revealed_link_dims_url_but_keeps_label_accent() {
+        let theme = theme::light();
+        let accent: Hsla = theme.accent.primary.into();
+        let dim: Hsla = theme.text.muted.into();
+        let text = "[文档](https://example.com)";
+        let revealed = [0..text.len()];
+        let projection = project(text, RenderMode::Live, &revealed);
+        assert_eq!(projection.display.as_ref(), text);
+
+        let runs = runs_of(&projection);
+        let label = runs.iter().find(|(text, _, _)| text == "文档").unwrap();
+        assert_eq!(label.1, accent);
+        assert!(label.2);
+        let url = runs
+            .iter()
+            .find(|(text, _, _)| text.starts_with(']'))
+            .expect("URL 应单独成段");
+        assert_eq!(url.1, dim);
+        assert!(!url.2);
+    }
+
+    #[test]
+    fn escapes_and_entities_render_decoded_text() {
+        let theme = theme::light();
+        let mark_bg: Hsla = theme.markdown.mark_bg.into();
+        let text = "\\*高亮==甲==&amp;";
+
+        let live = project_with(text, RenderMode::Live, &[], MarkdownOptions::all());
+        assert_eq!(live.display.as_ref(), "*高亮甲&");
+        assert!(live.runs.iter().any(|run| run.background_color == Some(mark_bg)));
+
+        let source = project_with(text, RenderMode::Source, &[], MarkdownOptions::all());
+        assert_eq!(source.display.as_ref(), text);
+    }
+
+    #[test]
+    fn inline_styles_match_typora_scaling_and_colors() {
+        let theme = theme::light();
+        let text = "~~删除线~~ X^2^ H~2~O `code` <kbd>P</kbd> <u>下划线</u>";
+        let live = project_with(text, RenderMode::Live, &[], MarkdownOptions::all());
+        assert_eq!(live.display.as_ref(), "删除线 X2 H2O code P 下划线");
+        assert!(live.has_scaled_runs());
+
+        let strike_run = &live.runs[0];
+        assert!(strike_run.strikethrough.is_some());
+        assert_eq!(strike_run.color, Hsla::from(theme.text.primary));
+
+        let ul_run = live.runs.last().unwrap();
+        assert_eq!(
+            ul_run.underline.as_ref().and_then(|u| u.color),
+            Some(Hsla::from(theme.text.primary))
+        );
+
+        assert!(
+            live.run_scales
+                .iter()
+                .any(|s| (s.scale - metrics::SUP_SUB_SCALE).abs() < 0.001 && s.y_shift < 0.)
+        );
+        assert!(
+            live.run_scales
+                .iter()
+                .any(|s| (s.scale - metrics::SUP_SUB_SCALE).abs() < 0.001 && s.y_shift > 0.)
+        );
+        assert!(
+            live.run_scales
+                .iter()
+                .any(|s| (s.scale - metrics::INLINE_CODE_SCALE).abs() < 0.001)
+        );
+        assert!(
+            live.run_scales
+                .iter()
+                .any(|s| (s.scale - metrics::KBD_SCALE).abs() < 0.001)
+        );
+    }
+
+    #[test]
+    fn revealed_inline_spans_keep_markers_expanded_on_selection() {
+        let text = "前 _斜体_ 后";
+        let md = Markdown::parse(text);
+        let revealed =
+            md.inline_revealed_between(text.find('斜').unwrap(), text.find('体').unwrap());
+        let proj = project(text, RenderMode::Live, &revealed);
+        assert_eq!(proj.display.as_ref(), "前 _斜体_ 后");
+    }
+
+    #[test]
+    fn focusing_nested_inline_styles_reveals_all_layers_in_live_mode() {
+        let text = "前 ***粗斜体*** 与 ~~**<u>混合</u>**~~ 后";
+        let md = Markdown::parse(text);
+
+        let bi_start = text.find("***粗斜体***").unwrap();
+        let bi_end = bi_start + "***粗斜体***".len();
+        for pos in [bi_start, bi_start + 1, text.find('斜').unwrap(), bi_end] {
+            let proj = project(text, RenderMode::Live, &md.inline_owners_at(pos));
+            assert_eq!(proj.display.as_ref(), "前 ***粗斜体*** 与 混合 后");
+        }
+
+        let mix_start = text.find("~~**<u>混合</u>**~~").unwrap();
+        let mix_end = mix_start + "~~**<u>混合</u>**~~".len();
+        for pos in [mix_start, mix_start + 2, text.find('混').unwrap(), mix_end - 1, mix_end] {
+            let proj = project(text, RenderMode::Live, &md.inline_owners_at(pos));
+            assert_eq!(proj.display.as_ref(), "前 粗斜体 与 ~~**<u>混合</u>**~~ 后");
+        }
+    }
+
+    #[test]
+    fn source_mode_dims_code_fences_and_highlights_inline_code() {
+        let theme = theme::light();
+        let dim: Hsla = theme.text.muted.into();
+        let code_bg: Hsla = theme.markdown.inline_code_bg.into();
+
+        let fence = project("```rust", RenderMode::Source, &[]);
+        assert_eq!(fence.display.as_ref(), "```rust");
+        assert!(fence.runs.iter().all(|run| run.color == dim));
+
+        let inline = project("`code`", RenderMode::Source, &[]);
+        assert!(inline.code_spans().is_empty());
+        assert!(inline.runs.iter().any(|run| run.background_color == Some(code_bg)));
+        assert_eq!(inline.display.as_ref(), "`code`");
+    }
+
+    #[test]
+    fn heading_underline_draws_for_h1_and_h2_last_row() {
+        assert!(should_draw_heading_underline(Some(1), true, false));
+        assert!(should_draw_heading_underline(Some(2), true, false));
+        assert!(!should_draw_heading_underline(Some(1), false, false));
+        assert!(!should_draw_heading_underline(Some(2), false, false));
+        assert!(!should_draw_heading_underline(Some(1), true, true));
+        for level in 3..=6 {
+            assert!(!should_draw_heading_underline(Some(level), true, false));
+        }
+        assert!(!should_draw_heading_underline(None, true, false));
+    }
+
+    #[test]
+    fn empty_reveal_keeps_selection_projection_identical_to_rest_state() {
+        let text = "# **粗体** 与 [链接](https://example.com/very/long/url)";
+        let rest = project(text, RenderMode::Live, &[]);
+        assert_eq!(rest.display.as_ref(), "粗体 与 链接");
+        assert_eq!(rest.runs.len(), 3);
+    }
+
+    #[test]
+    fn table_cell_styling_highlights_selected_text_and_inline_code() {
+        let theme = theme::dark();
+        let text = "`Ctrl+/` 后体验断崖";
+        let mut projection = project(text, RenderMode::Live, &[]);
+        let full = 0..text.len();
+        projection.apply_cell_styling(theme.text.secondary, false, Some(&full), &theme);
+        assert_eq!(projection.display.as_ref(), "Ctrl+/ 后体验断崖");
+        assert!(projection.runs.len() >= 2);
+        let sel_bg: Hsla = theme.states.sel.into();
+        let code_bg: Hsla = mix(theme.markdown.inline_code_bg, theme.states.sel, 0.55).into();
+        assert_eq!(projection.runs[0].background_color, Some(code_bg));
+        assert_eq!(projection.runs[1].background_color, Some(sel_bg));
+    }
+}

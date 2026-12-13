@@ -1,0 +1,485 @@
+//! 编辑器独立 GPUI 实体模块：统一文档编辑、IME 组合、代码卡片、表格与图片嵌入。
+
+mod block_view;
+pub mod code_block;
+mod commands;
+mod geometry;
+mod input;
+pub mod layout;
+mod parse;
+pub mod picture;
+pub mod projection;
+mod render;
+mod state;
+
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap},
+    ops::Range,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use gpui::*;
+use pumice_core::{Markdown, MarkdownOptions, Selection};
+use pumice_storage::{PendingPicture, image_size, picture_path, typora_root_picture};
+
+use self::{
+    code_block::{CodeBlockHost, CodeBlockState},
+    picture::PictureHost,
+    projection::Projection,
+};
+use crate::features::{outline::Entry as OutlineEntry, table::{self, TableHost, TableState}};
+use crate::ui::{
+    anim::HoverAnimator,
+    theme::{Theme, metrics},
+};
+
+const CARET_BLINK_MS: u64 = 530;
+
+pub use state::EditorState;
+
+#[derive(Clone, Debug)]
+pub enum EditorEvent {
+    OutlineChanged(Vec<OutlineEntry>),
+    DocEdited,
+    Interacted,
+    PasteImage(Vec<u8>),
+    TableWidthsChanged { key: String, widths: Vec<f32> },
+    SourceToggled,
+}
+
+pub struct EditorView {
+    pub editor: EditorState,
+    pub table: TableState,
+    pub code_block: CodeBlockState,
+    pub markdown_options: MarkdownOptions,
+    pub doc_path: Option<PathBuf>,
+    pub pending_pictures: Vec<PendingPicture>,
+    pub table_widths: BTreeMap<String, Vec<f32>>,
+    pub sidebar_reserved_w: f32,
+    pub overlay_blocked: bool,
+    pub selected_picture: Option<usize>,
+    pub link_tip: Option<SharedString>,
+    picture_sizes: RefCell<HashMap<PathBuf, Option<(u32, u32)>>>,
+    hover: HoverAnimator,
+    blink: Option<Task<()>>,
+    _focus_subs: [Subscription; 2],
+}
+
+impl EventEmitter<EditorEvent> for EditorView {}
+
+impl EditorView {
+    pub fn new(
+        markdown_options: MarkdownOptions,
+        table_widths: BTreeMap<String, Vec<f32>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let editor = EditorState::new(cx);
+        let focus = editor.focus.clone();
+        let on_focus = cx.on_focus(&focus, window, |this, _, cx| this.start_blink(cx));
+        let on_blur = cx.on_blur(&focus, window, |this, _, cx| this.stop_blink(cx));
+        Self {
+            editor,
+            table: TableState::default(),
+            code_block: CodeBlockState::default(),
+            markdown_options,
+            doc_path: None,
+            pending_pictures: Vec::new(),
+            table_widths,
+            sidebar_reserved_w: 0.0,
+            overlay_blocked: false,
+            selected_picture: None,
+            link_tip: None,
+            picture_sizes: RefCell::new(HashMap::new()),
+            hover: HoverAnimator::default(),
+            blink: None,
+            _focus_subs: [on_focus, on_blur],
+        }
+    }
+
+    pub fn newline(&self) -> &'static str {
+        let doc = &self.editor.doc;
+        if doc.slice(doc.line_end(0)..doc.line_start(1)) == "\r\n" {
+            "\r\n"
+        } else {
+            "\n"
+        }
+    }
+
+    pub fn load_document(
+        &mut self,
+        path: Option<PathBuf>,
+        pending_pictures: Vec<PendingPicture>,
+        text: &str,
+        recovered: bool,
+        caret: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.doc_path = path;
+        self.pending_pictures = pending_pictures;
+        self.selected_picture = None;
+        self.link_tip = None;
+        table::clear_grid_selection(self);
+        self.code_block.reset();
+        self.editor.load(text, recovered, caret, self.markdown_options);
+        self.schedule_parse(cx);
+        let initial_outline: Vec<OutlineEntry> = self
+            .editor
+            .analysis()
+            .map(|md| {
+                md.headings
+                    .iter()
+                    .map(|h| OutlineEntry {
+                        level: h.level,
+                        title: h.title.clone(),
+                        start: h.range.start,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.editor.outline = initial_outline.clone();
+        cx.emit(EditorEvent::OutlineChanged(initial_outline));
+        self.editor.focus.focus(window);
+        cx.notify();
+    }
+
+    pub fn set_document_path(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.doc_path = path;
+        self.picture_sizes.borrow_mut().clear();
+        cx.notify();
+    }
+
+    pub fn set_pending_pictures(&mut self, pictures: Vec<PendingPicture>, cx: &mut Context<Self>) {
+        self.pending_pictures = pictures;
+        cx.notify();
+    }
+
+    pub fn set_sidebar_reserved_width(&mut self, width: f32) {
+        self.sidebar_reserved_w = width;
+    }
+
+    pub fn set_overlay_blocked(&mut self, blocked: bool, cx: &mut Context<Self>) {
+        if self.overlay_blocked != blocked {
+            self.overlay_blocked = blocked;
+            cx.notify();
+        }
+    }
+
+    pub fn clear_render_cache(&self, cx: &mut Context<Self>) {
+        self.editor.clear_shape_cache();
+        cx.notify();
+    }
+
+    pub fn set_hover(&mut self, key: SharedString, hovered: bool, cx: &mut Context<Self>) {
+        if self.hover.set_hover(key, hovered, Instant::now()) {
+            cx.notify();
+        }
+    }
+
+    pub fn focus_view(&self, window: &mut Window) {
+        self.editor.focus.focus(window);
+    }
+
+    pub fn start_blink(&mut self, cx: &mut Context<Self>) {
+        self.blink.take();
+        self.editor.caret_on = true;
+        self.blink = Some(cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(CARET_BLINK_MS))
+                    .await;
+                let alive = weak.update(cx, |this, cx| {
+                    this.editor.caret_on = !this.editor.caret_on;
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    pub fn stop_blink(&mut self, cx: &mut Context<Self>) {
+        self.blink.take();
+        self.editor.caret_on = true;
+        cx.notify();
+    }
+
+    pub fn handle_esc_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.table.is_active() {
+            table::grid_escape(self, window, cx);
+            return true;
+        }
+        if self.code_block.is_editing() {
+            code_block::cancel_lang_edit(self, window, cx);
+            return true;
+        }
+        if self.editor.composition.is_some() {
+            self.clear_composition(cx);
+            return true;
+        }
+        false
+    }
+
+    pub fn handle_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        table::handle_grid_mouse_move(self, event, cx);
+    }
+
+    pub fn handle_mouse_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        table::handle_grid_mouse_up(self, window, cx);
+    }
+}
+
+impl Render for EditorView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.hover.advance(Instant::now()) {
+            window.request_animation_frame();
+        }
+        let vp_w = window.viewport_size().width;
+        let width = (vp_w - px(self.sidebar_reserved_w) - px(metrics::DOC_PAD_X * 2.))
+            .max(px(200.))
+            .min(px(metrics::doc_max_width(f32::from(vp_w)) - metrics::DOC_PAD_X * 2.));
+        self.render_editor_viewport(width, window, cx)
+    }
+}
+
+impl PictureHost for EditorView {
+    fn resolve_picture(&self, target: &str) -> Option<PathBuf> {
+        if target.starts_with('/')
+            && !target.starts_with("//")
+            && let Some(document) = self.doc_path.as_deref()
+            && let Some(body) = self.editor.analysis().and_then(|md| md.front_matter_body())
+            && let Some(path) =
+                typora_root_picture(document, &self.editor.doc.slice(body), target)
+        {
+            return Some(path);
+        }
+        picture_path(self.doc_path.as_deref(), &self.pending_pictures, target)
+    }
+
+    fn picture_size(&self, path: &Path) -> Option<(u32, u32)> {
+        if let Some(size) = self.picture_sizes.borrow().get(path).copied() {
+            return size;
+        }
+        let size = image_size(path);
+        self.picture_sizes
+            .borrow_mut()
+            .insert(path.to_path_buf(), size);
+        size
+    }
+
+    fn selected_picture(&self) -> Option<usize> {
+        self.selected_picture
+    }
+
+    fn slice_doc(&self, range: Range<usize>) -> String {
+        self.editor.view().0.slice(range)
+    }
+
+    fn select_picture(
+        &mut self,
+        start: usize,
+        alt_range: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_picture = Some(start);
+        if let Some(r) = alt_range {
+            self.editor.selection = Selection {
+                anchor: r.start,
+                head: r.end,
+            };
+        }
+        self.editor.focus.focus(window);
+        cx.notify();
+    }
+}
+
+impl CodeBlockHost for EditorView {
+    fn code_block_state(&self) -> &CodeBlockState {
+        &self.code_block
+    }
+
+    fn code_block_state_mut(&mut self) -> &mut CodeBlockState {
+        &mut self.code_block
+    }
+
+    fn doc_len(&self) -> usize {
+        self.editor.doc.len()
+    }
+
+    fn slice_doc(&self, range: Range<usize>) -> String {
+        self.editor.doc.slice(range)
+    }
+
+    fn selection_head(&self) -> usize {
+        self.editor.selection.head
+    }
+
+    fn code_block_content_start(&self, block_start: usize) -> Option<usize> {
+        self.editor
+            .analysis()
+            .and_then(|s| s.code_blocks.iter().find(|b| b.range.start == block_start))
+            .map(|b| b.content.start)
+    }
+
+    fn replace_with_selection(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        selection: Selection,
+        cx: &mut Context<Self>,
+    ) {
+        self.replace_with_selection(range, text, selection, cx);
+    }
+
+    fn update_code_block_language(&mut self, block_start: usize, lang: Option<String>) {
+        if let Some(block) = self
+            .editor
+            .parsed
+            .code_blocks
+            .iter_mut()
+            .find(|b| b.range.start == block_start)
+        {
+            block.language = lang;
+        }
+    }
+
+    fn leave_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        table::grid_leave(self, window, cx);
+    }
+
+    fn clear_composition(&mut self, cx: &mut Context<Self>) {
+        self.clear_composition(cx);
+    }
+
+    fn focus_editor(&self, window: &mut Window) {
+        self.editor.focus.focus(window);
+    }
+}
+
+impl TableHost for EditorView {
+    fn table_state(&self) -> &TableState {
+        &self.table
+    }
+
+    fn table_state_mut(&mut self) -> &mut TableState {
+        &mut self.table
+    }
+
+    fn editor_source(&self) -> bool {
+        self.editor.source
+    }
+
+    fn overlay_blocked(&self) -> bool {
+        self.overlay_blocked
+    }
+
+    fn doc_len(&self) -> usize {
+        self.editor.doc.len()
+    }
+
+    fn doc_slice(&self, range: Range<usize>) -> String {
+        self.editor.view().0.slice(range)
+    }
+
+    fn view_syntax(&self) -> Option<&Markdown> {
+        self.editor.view_syntax()
+    }
+
+    fn doc_selection_range(&self) -> Range<usize> {
+        self.editor.view().1.range()
+    }
+
+    fn collapsed_gap_before(&self, row: usize) -> f32 {
+        let (doc, _) = self.editor.view();
+        let line = self.editor.view_rows().range(doc, row).0;
+        layout::collapsed_gap_before(self.editor.view_syntax(), doc, line)
+    }
+
+    fn table_key(&self, start: usize) -> String {
+        let index = self
+            .editor
+            .analysis()
+            .and_then(|syntax| syntax.tables.iter().position(|table| table.start == start))
+            .unwrap_or(0);
+        let path = self
+            .doc_path
+            .as_deref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        format!("{path}#{index}")
+    }
+
+    fn saved_table_widths(&self, key: &str) -> Option<&Vec<f32>> {
+        self.table_widths.get(key)
+    }
+
+    fn save_table_widths(&mut self, start: usize, cx: &mut Context<Self>) {
+        let Some(widths) = self.table.widths.get(&start) else {
+            return;
+        };
+        let key = self.table_key(start);
+        let values: Vec<f32> = widths.iter().map(|w| f32::from(*w)).collect();
+        if self.table_widths.get(&key) == Some(&values) {
+            return;
+        }
+        self.table_widths.insert(key.clone(), values.clone());
+        cx.emit(EditorEvent::TableWidthsChanged {
+            key,
+            widths: values,
+        });
+    }
+
+    fn replace_table(&mut self, range: Range<usize>, encoded: &str, cx: &mut Context<Self>) {
+        self.replace_table(range, encoded, cx);
+    }
+
+    fn delete_table_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        self.replace(range, "", cx);
+    }
+
+    fn set_caret(&mut self, offset: usize) {
+        self.editor.selection = Selection::caret(offset);
+    }
+
+    fn reveal_offset(&mut self, offset: usize) {
+        self.editor.reveal(offset);
+    }
+
+    fn focus_editor(&self, window: &mut Window) {
+        self.editor.focus.focus(window);
+    }
+
+    fn project_cell_text(
+        &self,
+        span: Range<usize>,
+        syntax: Option<&Markdown>,
+        text_color: Rgba,
+        is_header: bool,
+        doc_sel: Option<&Range<usize>>,
+        theme: &Theme,
+    ) -> (SharedString, Vec<TextRun>) {
+        let raw = self.editor.view().0.slice(span.clone());
+        let mut projection = Projection::new(
+            &raw,
+            span.start,
+            syntax,
+            &[],
+            None,
+            layout::RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            theme,
+            &[],
+            None,
+        );
+        projection.apply_cell_styling(text_color, is_header, doc_sel, theme);
+        (projection.display, projection.runs)
+    }
+}

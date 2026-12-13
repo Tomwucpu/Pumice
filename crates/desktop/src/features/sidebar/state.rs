@@ -1,0 +1,318 @@
+//! 侧栏状态模型、拖拽载荷、可见树快照与动画状态管理。
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::AtomicBool},
+    time::Instant,
+};
+
+use gpui::{prelude::*, *};
+use pumice_storage::{
+    FileEntry, FileSearchGroup, FolderWatcher, LibraryScanResult, SearchOptions, SidebarSettings,
+    SidebarViewMode,
+};
+
+use crate::ui::{
+    Field,
+    anim::{ActiveAnimator, HoverAnimator},
+    theme::{ActiveTheme, metrics},
+};
+
+/// 顶部「文件 / 大纲」分段控件的滑块几何参数（轨道内边距 3px、右侧搜索按钮 28px、间距 6px）。
+pub fn segmented_metrics(sidebar_width: f32) -> (f32, f32) {
+    let w = sidebar_width.clamp(metrics::SIDEBAR_MIN_W, metrics::SIDEBAR_MAX_W);
+    let track_w = (w - 24. - 28. - 6. - 6.).max(80.);
+    let thumb_w = track_w * 0.5;
+    (3.0, thumb_w)
+}
+
+#[derive(Clone, Debug)]
+pub struct DraggedEntry {
+    pub path: PathBuf,
+    pub name: String,
+    pub is_dir: bool,
+}
+
+pub(super) struct DragBadge {
+    pub(super) label: SharedString,
+}
+
+impl Render for DragBadge {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(6.))
+            .bg(theme.surfaces.panel_bg)
+            .border_1()
+            .border_color(theme.accent.primary)
+            .text_size(px(12.))
+            .text_color(theme.text.primary)
+            .shadow(theme.shadow_card())
+            .child(self.label.clone())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContextTarget {
+    File(PathBuf),
+    Folder(PathBuf),
+    Empty,
+}
+
+#[derive(Clone, Debug)]
+pub struct ContextMenuState {
+    pub position: Point<Pixels>,
+    pub target: ContextTarget,
+}
+
+#[derive(Clone)]
+pub enum InlineEdit {
+    Rename {
+        path: PathBuf,
+        is_dir: bool,
+        field: Entity<Field>,
+    },
+    Create {
+        dir: PathBuf,
+        is_dir: bool,
+        field: Entity<Field>,
+    },
+}
+
+impl InlineEdit {
+    pub fn field(&self) -> &Entity<Field> {
+        match self {
+            InlineEdit::Rename { field, .. } | InlineEdit::Create { field, .. } => field,
+        }
+    }
+}
+
+/// 树视图与键盘导航共享的可见行快照。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisibleTreeItem {
+    pub entry: FileEntry,
+    pub parent: PathBuf,
+    pub depth: usize,
+    pub expanded: bool,
+}
+
+pub struct SidebarState {
+    pub width: f32,
+    pub root: Option<PathBuf>,
+    pub folders: BTreeMap<PathBuf, Option<Vec<FileEntry>>>,
+    pub library: Option<LibraryScanResult>,
+    pub library_loading: bool,
+    pub hovered: bool,
+    pub footer_menu_open: bool,
+    pub context_menu: Option<ContextMenuState>,
+    pub inline_edit: Option<InlineEdit>,
+    pub search_open: bool,
+    pub search_field: Entity<Field>,
+    pub search_options: SearchOptions,
+    pub search_results: Vec<FileSearchGroup>,
+    pub search_error: Option<String>,
+    pub search_searching: bool,
+    pub search_collapsed: BTreeSet<PathBuf>,
+    pub(super) search_cancel: Arc<AtomicBool>,
+    pub(super) search_task: Option<Task<()>>,
+    pub(super) search_gen: u64,
+    pub selected_path: Option<PathBuf>,
+    pub resizing: Option<(Pixels, f32)>,
+    pub resize_hovered: bool,
+    pub focus: FocusHandle,
+    pub footer_anim_gen: usize,
+    last_footer_visible: bool,
+    pub item_hover: HoverAnimator,
+    pub overlay_hover: HoverAnimator,
+    pub(super) active_anim: ActiveAnimator,
+    pub(super) watcher: Option<FolderWatcher>,
+    pub(super) watcher_task: Option<Task<()>>,
+    pub(super) refresh_gen: u64,
+    pub(super) inline_sub: Option<Subscription>,
+}
+
+impl SidebarState {
+    pub fn new(settings: &SidebarSettings, cx: &mut Context<super::SidebarView>) -> Self {
+        let search_field = cx.new(|cx| Field::new("", cx).placeholder("搜索文件内容…").compact());
+        let raw_w = if settings.width.is_finite() && settings.width > 0.0 {
+            settings.width
+        } else {
+            metrics::SIDEBAR_DEFAULT_W
+        };
+        Self {
+            width: raw_w.clamp(metrics::SIDEBAR_MIN_W, metrics::SIDEBAR_MAX_W),
+            root: None,
+            folders: BTreeMap::new(),
+            library: None,
+            library_loading: false,
+            hovered: false,
+            footer_menu_open: false,
+            context_menu: None,
+            inline_edit: None,
+            search_open: false,
+            search_field,
+            search_options: SearchOptions::default(),
+            search_results: Vec::new(),
+            search_error: None,
+            search_searching: false,
+            search_collapsed: BTreeSet::new(),
+            search_cancel: Arc::new(AtomicBool::new(false)),
+            search_task: None,
+            search_gen: 0,
+            selected_path: None,
+            resizing: None,
+            resize_hovered: false,
+            focus: cx.focus_handle(),
+            footer_anim_gen: 0,
+            last_footer_visible: true,
+            item_hover: HoverAnimator::default(),
+            overlay_hover: HoverAnimator::default(),
+            active_anim: ActiveAnimator::default(),
+            watcher: None,
+            watcher_task: None,
+            refresh_gen: 0,
+            inline_sub: None,
+        }
+    }
+
+    pub fn overlay_open(&self) -> bool {
+        self.context_menu.is_some() || self.footer_menu_open
+    }
+
+    pub fn footer_visible(&self) -> bool {
+        self.hovered
+            || self.footer_menu_open
+            || self.context_menu.is_some()
+            || self.root.is_none()
+    }
+
+    pub fn clear_hover(&mut self) {
+        let now = Instant::now();
+        self.item_hover.clear(true, now);
+        self.overlay_hover.clear(true, now);
+        self.resize_hovered = false;
+    }
+
+    pub fn advance_animations(&mut self, active: Option<&Path>, now: Instant) -> bool {
+        self.active_anim.sync(active, now);
+        let hover_running = self.item_hover.advance(now);
+        let overlay_running = self.overlay_hover.advance(now);
+        let active_running = self.active_anim.advance(now);
+        hover_running || overlay_running || active_running
+    }
+
+    pub fn active_progress(&self, path: &Path) -> f32 {
+        self.active_anim.progress(path)
+    }
+
+    pub(super) fn sync_footer_anim(&mut self) {
+        let visible = self.footer_visible();
+        if visible != self.last_footer_visible {
+            self.last_footer_visible = visible;
+            self.footer_anim_gen += 1;
+        }
+    }
+
+    pub fn visible_tree_items(&self) -> Vec<VisibleTreeItem> {
+        let mut out = Vec::new();
+        if let Some(root) = &self.root {
+            self.collect_tree_items(root, 0, &mut out);
+        }
+        out
+    }
+
+    fn collect_tree_items(&self, folder: &Path, depth: usize, out: &mut Vec<VisibleTreeItem>) {
+        if depth > 64 {
+            return;
+        }
+        let Some(Some(entries)) = self.folders.get(folder) else {
+            return;
+        };
+        for entry in entries {
+            let expanded = entry.is_dir && self.folders.contains_key(&entry.path);
+            out.push(VisibleTreeItem {
+                entry: entry.clone(),
+                parent: folder.to_path_buf(),
+                depth,
+                expanded,
+            });
+            if expanded {
+                self.collect_tree_items(&entry.path, depth + 1, out);
+            }
+        }
+    }
+
+    pub fn visible_nav_paths(&self, mode: SidebarViewMode) -> Vec<PathBuf> {
+        match mode {
+            SidebarViewMode::Tree => self
+                .visible_tree_items()
+                .into_iter()
+                .map(|item| item.entry.path)
+                .collect(),
+            SidebarViewMode::Library => match &self.library {
+                Some(LibraryScanResult::Items(items)) => {
+                    items.iter().map(|item| item.entry.path.clone()).collect()
+                }
+                _ => Vec::new(),
+            },
+        }
+    }
+}
+
+/// 键盘列表移动纯函数，便于单元测试。
+pub fn step_selection(paths: &[PathBuf], current: Option<&Path>, delta: isize) -> Option<PathBuf> {
+    if paths.is_empty() {
+        return None;
+    }
+    let idx = current
+        .and_then(|cur| paths.iter().position(|p| p.as_path() == cur))
+        .map_or(0, |pos| {
+            (pos as isize + delta).clamp(0, paths.len() as isize - 1) as usize
+        });
+    Some(paths[idx].clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{metrics, segmented_metrics, step_selection};
+
+    #[test]
+    fn segmented_metrics_scales_across_sidebar_widths() {
+        let (pad_min, thumb_min) = segmented_metrics(metrics::SIDEBAR_MIN_W);
+        let (pad_def, thumb_def) = segmented_metrics(metrics::SIDEBAR_DEFAULT_W);
+        let (pad_max, thumb_max) = segmented_metrics(metrics::SIDEBAR_MAX_W);
+        assert_eq!(pad_min, 3.0);
+        assert_eq!(pad_def, 3.0);
+        assert_eq!(pad_max, 3.0);
+        assert!(thumb_min < thumb_def && thumb_def < thumb_max);
+        assert_eq!(thumb_def, (268.0 - 64.0) * 0.5);
+    }
+
+    #[test]
+    fn step_selection_clamps_and_starts_at_first() {
+        let paths = vec![
+            PathBuf::from("a.md"),
+            PathBuf::from("b.md"),
+            PathBuf::from("c.md"),
+        ];
+        assert_eq!(step_selection(&[], None, 1), None);
+        assert_eq!(step_selection(&paths, None, 1), Some(PathBuf::from("a.md")));
+        assert_eq!(
+            step_selection(&paths, Some(Path::new("a.md")), -1),
+            Some(PathBuf::from("a.md"))
+        );
+        assert_eq!(
+            step_selection(&paths, Some(Path::new("a.md")), 1),
+            Some(PathBuf::from("b.md"))
+        );
+        assert_eq!(
+            step_selection(&paths, Some(Path::new("c.md")), 1),
+            Some(PathBuf::from("c.md"))
+        );
+    }
+}

@@ -1,0 +1,204 @@
+//! 通用视口避让延迟浮层定位锚点（合并原 LangPopupPin / FloatingToolbarPin / SettingsDropdownPin）。
+
+use gpui::{
+    AnyElement, App, Bounds, Edges, Element, ElementId, GlobalElementId, InspectorElementId,
+    IntoElement, LayoutId, Length, Pixels, Position, Size, Style, Window, point, px,
+};
+
+use crate::ui::theme::metrics;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PopoverPlacement {
+    Above,
+    Below,
+    AutoFlip,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PopoverAlign {
+    Start,
+    End,
+}
+
+/// 使用 GPUI `window.defer_draw` 脱离外层裁剪并自动避让标题栏、状态栏与屏幕边缘。
+pub struct DeferredPopoverPin {
+    child: Option<AnyElement>,
+    placement: PopoverPlacement,
+    align: PopoverAlign,
+    gap: f32,
+    bottom_margin: f32,
+    priority: usize,
+    match_anchor_width: bool,
+    anchor_height: Option<f32>,
+}
+
+impl DeferredPopoverPin {
+    pub fn new(child: impl IntoElement) -> Self {
+        Self {
+            child: Some(child.into_any_element()),
+            placement: PopoverPlacement::AutoFlip,
+            align: PopoverAlign::Start,
+            gap: 4.,
+            bottom_margin: 8.,
+            priority: 2,
+            match_anchor_width: false,
+            anchor_height: None,
+        }
+    }
+
+    pub fn placement(mut self, placement: PopoverPlacement) -> Self {
+        self.placement = placement;
+        self
+    }
+
+    pub fn align(mut self, align: PopoverAlign) -> Self {
+        self.align = align;
+        self
+    }
+
+    pub fn gap(mut self, gap: f32) -> Self {
+        self.gap = gap;
+        self
+    }
+
+    pub fn bottom_margin(mut self, margin: f32) -> Self {
+        self.bottom_margin = margin;
+        self
+    }
+
+    pub fn priority(mut self, priority: usize) -> Self {
+        self.priority = priority;
+        self
+    }
+
+    pub fn match_anchor_width(mut self, height: f32) -> Self {
+        self.match_anchor_width = true;
+        self.anchor_height = Some(height);
+        self
+    }
+}
+
+impl Element for DeferredPopoverPin {
+    type RequestLayoutState = LayoutId;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let child_layout = self.child.as_mut().unwrap().request_layout(window, cx);
+        let style = if self.match_anchor_width {
+            Style {
+                position: Position::Absolute,
+                inset: Edges {
+                    top: px(0.).into(),
+                    bottom: Length::Auto,
+                    left: px(0.).into(),
+                    right: px(0.).into(),
+                },
+                size: Size {
+                    width: Length::Auto,
+                    height: px(self.anchor_height.unwrap_or(metrics::FIELD_H)).into(),
+                },
+                ..Style::default()
+            }
+        } else {
+            Style {
+                position: Position::Absolute,
+                ..Style::default()
+            }
+        };
+        let layout_id = window.request_layout(style, [child_layout], cx);
+        (layout_id, child_layout)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        child_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        let Some(child) = self.child.take() else {
+            return;
+        };
+        let child_bounds = window.layout_bounds(*child_layout);
+        let viewport = window.viewport_size();
+        let top_limit = px(metrics::TITLEBAR_H + 8.);
+        let bottom_limit = (viewport.height - px(self.bottom_margin)).max(top_limit);
+        let right_limit = (viewport.width - px(10.)).max(px(10.));
+        let gap = px(self.gap);
+
+        let mut desired_x = match self.align {
+            PopoverAlign::Start => bounds.origin.x,
+            PopoverAlign::End => (bounds.right() - child_bounds.size.width).max(px(8.)),
+        };
+        if desired_x + child_bounds.size.width > right_limit {
+            desired_x = (right_limit - child_bounds.size.width).max(px(8.));
+        }
+        if desired_x < px(8.) {
+            desired_x = px(8.);
+        }
+
+        let below_y = bounds.bottom() + gap;
+        let above_y = bounds.origin.y - child_bounds.size.height - gap;
+        let mut desired_y = match self.placement {
+            PopoverPlacement::Below => below_y,
+            PopoverPlacement::Above => above_y,
+            PopoverPlacement::AutoFlip => {
+                if below_y + child_bounds.size.height <= bottom_limit {
+                    below_y
+                } else {
+                    above_y
+                }
+            }
+        };
+
+        if desired_y < top_limit {
+            desired_y = top_limit;
+        }
+        if desired_y + child_bounds.size.height > bottom_limit {
+            desired_y = (bottom_limit - child_bounds.size.height).max(top_limit);
+        }
+
+        let offset = point(desired_x.round(), desired_y.round());
+        window.defer_draw(
+            child,
+            offset - child_bounds.origin + window.element_offset(),
+            self.priority,
+        );
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+}
+
+impl IntoElement for DeferredPopoverPin {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}

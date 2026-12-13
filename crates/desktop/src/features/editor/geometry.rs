@@ -1,0 +1,355 @@
+//! 排版几何测量、点击命中反算、行内代码胶囊与选区绘制。
+
+use std::{collections::BTreeMap, ops::Range};
+
+use gpui::*;
+use pumice_core::Selection;
+
+use super::projection::{Projection, RichSubline, RowLayout};
+use crate::ui::theme::{Theme, fade, metrics};
+
+pub(crate) struct Geometry {
+    pub bounds: Bounds<Pixels>,
+    pub layout: RowLayout,
+    pub projection: Projection,
+    pub line_height: Pixels,
+    pub selection: Rgba,
+    pub bg_spans: Vec<(Range<usize>, Hsla)>,
+}
+
+impl Geometry {
+    fn rich_x_in_subline(sub: &RichSubline, display_pos: usize) -> Pixels {
+        for chunk in &sub.chunks {
+            if display_pos <= chunk.display_range.start {
+                return chunk.x_start;
+            }
+            if display_pos <= chunk.display_range.end {
+                let local = display_pos - chunk.display_range.start;
+                return chunk.x_start + chunk.shaped.x_for_index(local);
+            }
+        }
+        sub.chunks.last().map_or(px(0.), |c| c.x_end)
+    }
+
+    fn for_each_display_span(&self, span: &Range<usize>, mut f: impl FnMut(Bounds<Pixels>)) {
+        match &self.layout {
+            RowLayout::Wrapped(lines) => {
+                if lines.is_empty() {
+                    return;
+                }
+                let mut line_display_start = 0;
+                let mut y = self.bounds.top();
+                for line in lines {
+                    let unwrapped = &line.unwrapped_layout;
+                    let line_len = line.len();
+                    let line_display_end = line_display_start + line_len;
+                    let wraps = line.wrap_boundaries();
+                    let subline_count = wraps.len() + 1;
+
+                    if span.end > line_display_start && span.start < line_display_end {
+                        let local_start = span.start.saturating_sub(line_display_start);
+                        let local_end = (span.end - line_display_start).min(line_len);
+                        for sub_ix in 0..subline_count {
+                            let (sub_start_ix, sub_start_x) = if sub_ix == 0 {
+                                (0, px(0.))
+                            } else {
+                                let b = wraps[sub_ix - 1];
+                                let g = &unwrapped.runs[b.run_ix].glyphs[b.glyph_ix];
+                                (g.index, g.position.x)
+                            };
+                            let (sub_end_ix, sub_end_x) = if sub_ix < wraps.len() {
+                                let b = wraps[sub_ix];
+                                let g = &unwrapped.runs[b.run_ix].glyphs[b.glyph_ix];
+                                (g.index, g.position.x)
+                            } else {
+                                (unwrapped.len, unwrapped.width)
+                            };
+                            let seg_start = local_start.max(sub_start_ix);
+                            let seg_end = local_end.min(sub_end_ix);
+                            if seg_start >= seg_end {
+                                continue;
+                            }
+                            let sub_y = y + self.line_height * sub_ix as f32;
+                            let x0 = self.bounds.left()
+                                + (unwrapped.x_for_index(seg_start) - sub_start_x);
+                            let x1 = self.bounds.left()
+                                + if seg_end == sub_end_ix {
+                                    sub_end_x - sub_start_x
+                                } else {
+                                    unwrapped.x_for_index(seg_end) - sub_start_x
+                                };
+                            f(Bounds::new(
+                                point(x0, sub_y),
+                                size((x1 - x0).max(px(0.)), self.line_height),
+                            ));
+                        }
+                    }
+
+                    y += line.size(self.line_height).height;
+                    line_display_start = line_display_end;
+                }
+            }
+            RowLayout::Rich(sublines) => {
+                for (sub_ix, sub) in sublines.iter().enumerate() {
+                    if span.end <= sub.display_range.start || span.start >= sub.display_range.end {
+                        continue;
+                    }
+                    let seg_start = span.start.max(sub.display_range.start);
+                    let seg_end = span.end.min(sub.display_range.end);
+                    if seg_start >= seg_end {
+                        continue;
+                    }
+                    let sub_y = self.bounds.top() + self.line_height * sub_ix as f32;
+                    let x0 = self.bounds.left() + Self::rich_x_in_subline(sub, seg_start);
+                    let x1 = self.bounds.left() + Self::rich_x_in_subline(sub, seg_end);
+                    f(Bounds::new(
+                        point(x0, sub_y),
+                        size((x1 - x0).max(px(0.)), self.line_height),
+                    ));
+                }
+            }
+        }
+    }
+
+    pub fn paint_code_pills(&self, theme: &Theme, window: &mut Window) {
+        if self.projection.code_spans().is_empty() && self.projection.key_spans.is_empty() {
+            return;
+        }
+        let v_pad = (self.line_height * 0.12).clamp(px(2.5), px(4.));
+        let h_pad = px(metrics::INLINE_CODE_PAD_X);
+        let radius = Corners::all(px(3.));
+
+        for span in self.projection.code_spans() {
+            self.for_each_display_span(span, |rect| {
+                let pill = Bounds::new(
+                    point(rect.left() - h_pad, rect.top() + v_pad),
+                    size(
+                        (rect.size.width + h_pad * 2.).max(px(6.)),
+                        (self.line_height - v_pad * 2.).max(px(4.)),
+                    ),
+                );
+                window.paint_quad(quad(
+                    pill,
+                    radius,
+                    theme.markdown.inline_code_bg,
+                    Edges::all(px(1.)),
+                    fade(theme.markdown.inline_code_border, 0.5),
+                    BorderStyle::default(),
+                ));
+            });
+        }
+        for span in &self.projection.key_spans {
+            self.for_each_display_span(span, |rect| {
+                let kbd_pad_x = px(4.5);
+                let kbd_v_pad = (self.line_height * 0.14).clamp(px(3.), px(4.5));
+                let pill = Bounds::new(
+                    point(rect.left() - kbd_pad_x, rect.top() + kbd_v_pad),
+                    size(
+                        (rect.size.width + kbd_pad_x * 2.).max(px(8.)),
+                        (self.line_height - kbd_v_pad * 2.).max(px(4.)),
+                    ),
+                );
+                window.paint_quad(quad(
+                    pill,
+                    radius,
+                    theme.markdown.kbd_bg,
+                    Edges {
+                        bottom: px(2.5),
+                        ..Edges::all(px(1.))
+                    },
+                    theme.markdown.kbd_border,
+                    BorderStyle::default(),
+                ));
+            });
+        }
+    }
+
+    pub fn paint_bg_spans(&self, window: &mut Window) {
+        if self.bg_spans.is_empty() {
+            return;
+        }
+        let v_pad = (self.line_height * 0.1).clamp(px(2.), px(3.));
+        for (span, color) in &self.bg_spans {
+            self.for_each_display_span(span, |rect| {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(rect.left(), rect.top() + v_pad),
+                        size(
+                            rect.size.width.max(px(1.)),
+                            (self.line_height - v_pad * 2.).max(px(4.)),
+                        ),
+                    ),
+                    *color,
+                ));
+            });
+        }
+    }
+
+    fn wrapped_line_at(
+        lines: &[WrappedLine],
+        bounds_top: Pixels,
+        line_height: Pixels,
+        display: usize,
+    ) -> Option<(usize, usize, Pixels)> {
+        let mut start = 0;
+        let mut y = bounds_top;
+        let last = lines.len().checked_sub(1)?;
+        for (index, line) in lines.iter().enumerate() {
+            let len = line.len();
+            if display < start + len || index == last {
+                return Some((index, display.clamp(start, start + len) - start, y));
+            }
+            y += line.size(line_height).height;
+            start += len;
+        }
+        None
+    }
+
+    pub fn position(&self, source: usize) -> Option<Point<Pixels>> {
+        if self.projection.display.is_empty() {
+            return Some(self.bounds.origin);
+        }
+        let display = self.projection.display_index(source);
+        match &self.layout {
+            RowLayout::Wrapped(lines) => {
+                let (index, within, top) =
+                    Self::wrapped_line_at(lines, self.bounds.top(), self.line_height, display)?;
+                let caret = lines
+                    .get(index)?
+                    .position_for_index(within, self.line_height)?;
+                Some(point(caret.x + self.bounds.left(), top + caret.y))
+            }
+            RowLayout::Rich(sublines) => {
+                let last = sublines.len().checked_sub(1)?;
+                for (sub_ix, sub) in sublines.iter().enumerate() {
+                    if display < sub.display_range.end || sub_ix == last {
+                        let x = Self::rich_x_in_subline(sub, display);
+                        let y = self.bounds.top() + self.line_height * sub_ix as f32;
+                        return Some(point(self.bounds.left() + x, y));
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    pub fn byte_at(&self, position: Point<Pixels>) -> usize {
+        let local = position - self.bounds.origin;
+        let max_y = (self.bounds.size.height - px(1.)).max(px(0.));
+        let local = point(local.x, local.y.clamp(px(0.), max_y));
+        match &self.layout {
+            RowLayout::Wrapped(lines) => {
+                let mut start = 0;
+                let mut y = px(0.);
+                let last = match lines.len().checked_sub(1) {
+                    Some(last) => last,
+                    None => return self.projection.source_end,
+                };
+                for (index, line) in lines.iter().enumerate() {
+                    let height = line.size(self.line_height).height;
+                    if local.y < y + height || index == last {
+                        let within = line
+                            .closest_index_for_position(
+                                point(local.x, local.y - y),
+                                self.line_height,
+                            )
+                            .unwrap_or_else(|index| index);
+                        return self.projection.source_index(start + within);
+                    }
+                    y += height;
+                    start += line.len();
+                }
+                self.projection.source_end
+            }
+            RowLayout::Rich(sublines) => {
+                if sublines.is_empty() {
+                    return self.projection.source_end;
+                }
+                let lh = f32::from(self.line_height).max(1.);
+                let sub_ix = ((f32::from(local.y) / lh).floor() as usize)
+                    .min(sublines.len().saturating_sub(1));
+                let sub = &sublines[sub_ix];
+                let Some(last_chunk) = sub.chunks.last() else {
+                    return self.projection.source_end;
+                };
+                let target_chunk = sub
+                    .chunks
+                    .iter()
+                    .find(|c| local.x <= c.x_end)
+                    .unwrap_or(last_chunk);
+                let within = target_chunk
+                    .shaped
+                    .closest_index_for_x((local.x - target_chunk.x_start).max(px(0.)));
+                self.projection
+                    .source_index(target_chunk.display_range.start + within)
+            }
+        }
+    }
+
+    pub fn paint_selection(&self, selection: Selection, window: &mut Window) {
+        let range = selection.range();
+        if range.is_empty()
+            || range.end <= self.projection.source_start
+            || range.start > self.projection.source_end
+        {
+            return;
+        }
+        let (Some(start), Some(end)) = (self.position(range.start), self.position(range.end))
+        else {
+            return;
+        };
+        let mut y = start.y;
+        while y <= end.y {
+            let x = if y == start.y {
+                start.x
+            } else {
+                self.bounds.left()
+            };
+            let right = if y == end.y {
+                end.x
+            } else {
+                self.bounds.right()
+            };
+            window.paint_quad(fill(
+                Bounds::new(point(x, y), size((right - x).max(px(1.)), self.line_height)),
+                self.selection,
+            ));
+            y += self.line_height;
+        }
+    }
+}
+
+pub(crate) fn hit(
+    layouts: &BTreeMap<usize, Geometry>,
+    point: Point<Pixels>,
+    nearest: bool,
+) -> Option<usize> {
+    if let Some(row) = layouts.values().find(|g| g.bounds.contains(&point)) {
+        return Some(row.byte_at(point));
+    }
+    if let Some(row) = layouts
+        .values()
+        .find(|row| row.bounds.top() <= point.y && point.y < row.bounds.bottom())
+    {
+        return Some(row.byte_at(point));
+    }
+    if !nearest {
+        return None;
+    }
+    let first = layouts.values().next()?;
+    let last = layouts.values().next_back()?;
+    if point.y >= last.bounds.bottom() {
+        return Some(last.projection.source_end);
+    }
+    if point.y < first.bounds.top() {
+        return Some(first.projection.source_start);
+    }
+    let row = layouts.values().min_by_key(|row| {
+        if point.y < row.bounds.top() {
+            row.bounds.top() - point.y
+        } else {
+            point.y - row.bounds.bottom()
+        }
+    })?;
+    Some(row.byte_at(point))
+}

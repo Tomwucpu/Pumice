@@ -5,40 +5,14 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use pumice_core::Markdown;
+use pumice_core::{Markdown, markdown::front_matter_bounds};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::{Store, digest};
-
-const DEFAULT_DIRECTORY: &str = "./${filename}.assets";
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub enum ImageMode {
-    #[default]
-    PerDocument,
-    SameDirectory,
-    Custom,
-    Reference,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default)]
-pub struct ImageSettings {
-    pub mode: ImageMode,
-    pub directory: String,
-    pub allow_typora: bool,
-}
-
-impl Default for ImageSettings {
-    fn default() -> Self {
-        Self {
-            mode: ImageMode::PerDocument,
-            directory: DEFAULT_DIRECTORY.into(),
-            allow_typora: false,
-        }
-    }
-}
+use crate::{
+    Store, digest,
+    settings::{DEFAULT_IMAGE_DIRECTORY as DEFAULT_DIRECTORY, ImageMode, ImageSettings},
+};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PendingPicture {
@@ -87,24 +61,15 @@ impl ImageSettings {
 }
 
 fn typora_directory(source: &str) -> Result<Option<String>> {
-    let mut lines = source.split_inclusive('\n');
-    if lines.next().map(str::trim_end) != Some("---") {
+    let Some((start, end)) = front_matter_bounds(source) else {
         return Ok(None);
-    }
-    let mut yaml = String::new();
-    let mut closed = false;
-    for line in lines {
-        if matches!(line.trim_end(), "---" | "...") {
-            closed = true;
-            break;
-        }
-        yaml.push_str(line);
-    }
-    if !closed || !yaml.contains("typora-copy-images-to") {
+    };
+    let yaml = &source[start..end];
+    if !yaml.contains("typora-copy-images-to") {
         return Ok(None);
     }
     let config: Typora =
-        serde_saphyr::from_str(&yaml).context("Typora 图片目录所在的 YAML 无效")?;
+        serde_saphyr::from_str(yaml).context("Typora 图片目录所在的 YAML 无效")?;
     match config.directory {
         None => Ok(None),
         Some(serde_json::Value::String(path)) => {

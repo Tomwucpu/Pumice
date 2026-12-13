@@ -1,0 +1,304 @@
+//! 居中命令面板（支持模糊过滤、键盘上下选择与点击执行）。
+
+use gpui::{prelude::*, *};
+
+use super::Workspace;
+use crate::ui::{
+    Backdrop, EmptyState, Field, ListRow, anim, icons,
+    theme::{ActiveTheme, fade, metrics},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    Format(pumice_core::FormatCmd),
+    CopyPlain,
+    New,
+    Open,
+    OpenFolder,
+    Save,
+    SaveAs,
+    Find,
+    SearchFiles,
+    Source,
+    Sidebar,
+    ToggleView,
+    Theme,
+    Settings,
+    Picture,
+    CodeBlock,
+    FrontMatter,
+    TableSource,
+}
+
+const COMMANDS: &[(Command, &str, &str)] = &[
+    (Command::New, "新建文档", "Ctrl+N"),
+    (Command::Open, "打开文件…", "Ctrl+O"),
+    (Command::OpenFolder, "打开文件夹…", "Ctrl+Shift+O"),
+    (Command::Save, "保存", "Ctrl+S"),
+    (Command::SaveAs, "另存为…", "Ctrl+Shift+S"),
+    (Command::Find, "在文档中查找…", "Ctrl+F"),
+    (Command::SearchFiles, "在文件夹中查找…", "Ctrl+Shift+F"),
+    (Command::Source, "切换源码模式", "Ctrl+/"),
+    (Command::Sidebar, "切换侧边栏", "Ctrl+Shift+L"),
+    (Command::ToggleView, "切换文件树 / 文件库视图", ""),
+    (Command::Theme, "切换外观", ""),
+    (Command::Settings, "设置…", ""),
+    (Command::Picture, "插入图片…", "Ctrl+Shift+I"),
+    (Command::FrontMatter, "插入 YAML 元数据块", ""),
+    (Command::CodeBlock, "插入代码块", "Ctrl+Shift+K"),
+    (Command::CopyPlain, "复制纯文本", "Ctrl+Shift+C"),
+    (Command::Format(pumice_core::FormatCmd::Bold), "粗体", "Ctrl+B"),
+    (Command::Format(pumice_core::FormatCmd::Italic), "斜体", "Ctrl+I"),
+    (Command::Format(pumice_core::FormatCmd::Underline), "下划线", "Ctrl+U"),
+    (Command::Format(pumice_core::FormatCmd::Code), "行内代码", "Ctrl+Shift+`"),
+    (Command::Format(pumice_core::FormatCmd::Strike), "删除线", "Alt+Shift+5"),
+    (Command::Format(pumice_core::FormatCmd::Highlight), "高亮", ""),
+    (Command::Format(pumice_core::FormatCmd::Superscript), "上标", ""),
+    (Command::Format(pumice_core::FormatCmd::Subscript), "下标", ""),
+    (Command::Format(pumice_core::FormatCmd::Link), "链接", "Ctrl+K"),
+    (Command::Format(pumice_core::FormatCmd::ClearFormat), "清除格式", "Ctrl+\\"),
+    (Command::Format(pumice_core::FormatCmd::Paragraph), "段落", "Ctrl+0"),
+    (Command::Format(pumice_core::FormatCmd::PromoteHeading), "提升标题", "Ctrl+="),
+    (Command::Format(pumice_core::FormatCmd::DemoteHeading), "降低标题", "Ctrl+-"),
+    (Command::Format(pumice_core::FormatCmd::Quote), "引用", "Ctrl+Shift+Q"),
+    (Command::Format(pumice_core::FormatCmd::OrderedList), "有序列表", "Ctrl+Shift+["),
+    (Command::Format(pumice_core::FormatCmd::UnorderedList), "无序列表", "Ctrl+Shift+]"),
+    (Command::Format(pumice_core::FormatCmd::Table), "表格", "Ctrl+T"),
+    (Command::Format(pumice_core::FormatCmd::Heading(1)), "1 级标题", "Ctrl+1"),
+    (Command::Format(pumice_core::FormatCmd::Heading(2)), "2 级标题", "Ctrl+2"),
+    (Command::Format(pumice_core::FormatCmd::Heading(3)), "3 级标题", "Ctrl+3"),
+    (Command::Format(pumice_core::FormatCmd::Heading(4)), "4 级标题", "Ctrl+4"),
+    (Command::Format(pumice_core::FormatCmd::Heading(5)), "5 级标题", "Ctrl+5"),
+    (Command::Format(pumice_core::FormatCmd::Heading(6)), "6 级标题", "Ctrl+6"),
+    (Command::TableSource, "切换表格源码", ""),
+];
+
+pub struct PaletteState {
+    pub open: bool,
+    pub cursor: usize,
+    pub gen_id: usize,
+    pub field: Entity<Field>,
+    _sub: Subscription,
+}
+
+impl PaletteState {
+    pub fn new(cx: &mut Context<Workspace>) -> Self {
+        let field = cx.new(|cx| Field::new("", cx).placeholder("输入命令…").plain().large());
+        let sub = cx.observe(&field, |this, _, cx| {
+            this.palette.cursor = 0;
+            cx.notify();
+        });
+        Self {
+            open: false,
+            cursor: 0,
+            gen_id: 0,
+            field,
+            _sub: sub,
+        }
+    }
+
+    pub fn filtered_items(&self, cx: &App) -> Vec<(Command, &'static str, &'static str)> {
+        let query = self.field.read(cx).text().to_lowercase();
+        COMMANDS
+            .iter()
+            .copied()
+            .filter(|(_, name, _)| query.is_empty() || name.to_lowercase().contains(&query))
+            .collect()
+    }
+
+    pub fn open(&mut self, window: &mut Window, cx: &mut Context<Workspace>) {
+        if self.open {
+            return;
+        }
+        self.gen_id += 1;
+        self.open = true;
+        self.cursor = 0;
+        self.field.update(cx, |f, cx| f.set("", cx));
+        self.field.read(cx).focus().focus(window);
+    }
+
+    pub fn close(&mut self, cx: &mut Context<Workspace>) -> bool {
+        if !self.open {
+            return false;
+        }
+        self.open = false;
+        self.field.update(cx, |f, cx| f.set("", cx));
+        true
+    }
+
+    pub fn move_cursor(&mut self, delta: isize, cx: &App) -> bool {
+        let count = self.filtered_items(cx).len();
+        if count == 0 {
+            return false;
+        }
+        let cursor = self.cursor.min(count - 1) as isize + delta;
+        self.cursor = cursor.clamp(0, count as isize - 1) as usize;
+        true
+    }
+
+    pub fn render(&self, entity: &Entity<Workspace>, cx: &App) -> Option<AnyElement> {
+        if !self.open {
+            return None;
+        }
+        let theme = *cx.theme();
+        let items = self.filtered_items(cx);
+        let active_cursor = self.cursor.min(items.len().saturating_sub(1));
+        let owner_dismiss = entity.clone();
+        let owner_keys = entity.clone();
+
+        let mut list = div()
+            .id("palette-list")
+            .max_h(px(340.))
+            .overflow_y_scroll()
+            .p(px(6.))
+            .flex()
+            .flex_col()
+            .gap(px(2.));
+
+        if items.is_empty() {
+            list = list.child(EmptyState::new("没有匹配的命令").padding(16., 24.));
+        } else {
+            for (idx, (cmd, name, shortcut)) in items.into_iter().enumerate() {
+                let selected = idx == active_cursor;
+                let owner_exec = entity.clone();
+                list = list.child(
+                    ListRow::new(("palette-item", idx))
+                        .height(32.)
+                        .padding(10., 0.)
+                        .gap(8.)
+                        .active(selected)
+                        .on_click(move |_, window, cx| {
+                            owner_exec.update(cx, |this, cx| this.execute_command(cmd, window, cx));
+                        })
+                        .child(icons::icon(
+                            command_icon(cmd),
+                            14.,
+                            if selected {
+                                theme.accent.primary
+                            } else {
+                                theme.text.muted
+                            },
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(13.))
+                                .text_color(theme.text.primary)
+                                .child(name),
+                        )
+                        .when(!shortcut.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(theme.surfaces.seg_bg)
+                                    .text_size(px(11.))
+                                    .font_family(theme.mono())
+                                    .text_color(theme.text.muted)
+                                    .child(shortcut),
+                            )
+                        }),
+                );
+            }
+        }
+
+        let card = div()
+            .id("palette-card")
+            .w(px(540.))
+            .max_w(px(540.))
+            .rounded(px(12.))
+            .bg(theme.surfaces.window_bg)
+            .border_1()
+            .border_color(theme.borders.subtle)
+            .shadow(theme.shadow_modal())
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "up" => {
+                        owner_keys.update(cx, |this, cx| {
+                            if this.palette.move_cursor(-1, cx) {
+                                cx.notify();
+                            }
+                        });
+                        cx.stop_propagation();
+                    }
+                    "down" => {
+                        owner_keys.update(cx, |this, cx| {
+                            if this.palette.move_cursor(1, cx) {
+                                cx.notify();
+                            }
+                        });
+                        cx.stop_propagation();
+                    }
+                    "enter" => {
+                        owner_keys.update(cx, |this, cx| this.run_palette(window, cx));
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        owner_keys.update(cx, |this, cx| this.close_palette(window, cx));
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            })
+            .child(
+                div()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .border_b_1()
+                    .border_color(fade(theme.borders.subtle, 0.7))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(icons::icon(icons::SEARCH, 15., theme.text.muted))
+                    .child(div().flex_1().min_w_0().child(self.field.clone())),
+            )
+            .child(list);
+
+        let wrapped = anim::fade_slide_in(
+            card,
+            ("palette-anim", self.gen_id),
+            -10.,
+            anim::OVERLAY,
+        );
+
+        Some(
+            Backdrop::scrim("palette-backdrop", move |window, cx| {
+                owner_dismiss.update(cx, |this, cx| this.close_palette(window, cx));
+            })
+            .child(
+                div()
+                    .size_full()
+                    .pt(px(metrics::TITLEBAR_H + 54.))
+                    .flex()
+                    .justify_center()
+                    .items_start()
+                    .child(wrapped),
+            )
+            .into_any_element(),
+        )
+    }
+}
+
+fn command_icon(command: Command) -> &'static str {
+    match command {
+        Command::New => icons::PLUS,
+        Command::Open => icons::FOLDER_OPEN,
+        Command::OpenFolder => icons::FOLDER,
+        Command::Save | Command::SaveAs => icons::CHECK,
+        Command::Find | Command::SearchFiles => icons::SEARCH,
+        Command::Source | Command::CodeBlock | Command::TableSource => icons::MODE,
+        Command::Sidebar => icons::SIDEBAR,
+        Command::ToggleView => icons::FILE_LIST,
+        Command::Theme => icons::SUN,
+        Command::Settings => icons::SETTINGS,
+        Command::Picture => icons::FILE,
+        Command::FrontMatter => icons::FILE,
+        Command::CopyPlain => icons::FILE_LIST,
+        Command::Format(_) => icons::MODE,
+    }
+}

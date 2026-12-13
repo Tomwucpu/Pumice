@@ -1,0 +1,1435 @@
+//! 编辑器视图渲染：虚拟列表装配、行分片调度、代码块卡片与任务列表交互。
+
+use std::{cell::Cell, ops::Range, rc::Rc, time::Instant};
+
+use gpui::{prelude::*, *};
+use pumice_core::{HighlightToken, Markdown, Style as MarkdownStyle, hits_in_row};
+
+use super::{
+    EditorEvent, EditorView,
+    code_block,
+    geometry::{Geometry, hit},
+    layout, picture,
+    projection::{Projection, RowLayout, extract_bg_spans, hanging_tail, shape_rich_row, should_draw_heading_underline},
+    state::{
+        CodeRowInfo, ShapeEntry, ShapeKey, TextDrag, code_block_body_lines, code_block_copy_range,
+        drag_frozen, frozen_at_press, inline_owner_revealed, revealed_inline_at,
+    },
+};
+use crate::features::table;
+use crate::ui::{
+    actions::{
+        Backspace, BackTab, Bold, ClearFormat, Copy, CopyPlain, Cut, Delete, DemoteHeading, Down,
+        End, Enter, ExitCodeBlock, Finish, Heading1, Heading2, Heading3, Heading4, Heading5,
+        Heading6, Home, InlineCode, InsertCodeFence, InsertLink, InsertTable, Italic, Left,
+        OrderedList, Paragraph, Paste, PromoteHeading, Quote, Right, SelectAll, SelectDown,
+        SelectEnd, SelectHome, SelectLeft, SelectRight, SelectUp, SoftBreak, Start, Strike, Tab,
+        Underline, Undo, Redo, UnorderedList, Up,
+    },
+    anim, icons,
+    theme::{ActiveTheme, Theme, fade, metrics, mix},
+    tooltip_text,
+};
+
+impl EditorView {
+    pub(super) fn render_editor_viewport(
+        &self,
+        width: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = *cx.theme();
+        let weak = cx.weak_entity();
+        let input = cx.entity();
+        let focus = self.editor.focus.clone();
+        self.editor.layouts.borrow_mut().clear();
+
+        let _ = window;
+        let root = div()
+            .id("editor")
+            .key_context("Editor")
+            .track_focus(&self.editor.focus)
+            .flex_1()
+            .min_h_0()
+            .size_full()
+            .overflow_hidden()
+            .bg(theme.surfaces.window_bg)
+            .cursor(CursorStyle::IBeam);
+
+        let root = self.bind_editor_actions(root, cx);
+        self.bind_editor_mouse(root, cx)
+            .child(
+                list(self.editor.list.clone(), move |row, window, cx| {
+                    let Some(entity) = weak.upgrade() else {
+                        return div().into_any_element();
+                    };
+                    let ed = entity.read(cx);
+                    if ed.editor.source {
+                        return ed.editor_row(row, width, theme, &entity, window, cx);
+                    }
+                    let tree = ed.editor.tree();
+                    let Some(block) = tree.items.get(row) else {
+                        return div().into_any_element();
+                    };
+                    let (doc, selection) = ed.editor.view();
+                    let line = doc.line_at(selection.head);
+                    let editing_gap = selection.range().is_empty()
+                        && row == tree.item_for_offset(selection.head)
+                        && doc.is_blank_line(line);
+                    let gap_row = |window: &mut Window| {
+                        ed.editor_row(
+                            ed.editor.view_rows().first(line),
+                            width,
+                            theme,
+                            &entity,
+                            window,
+                            cx,
+                        )
+                    };
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .when(row == 0, |el| el.pt(px(metrics::DOC_PAD_TOP)))
+                        .when(editing_gap && line < block.first_line, |el| {
+                            el.child(gap_row(window))
+                        })
+                        .when(row + 1 == tree.items.len(), |el| el.pb(px(100.)))
+                        .child(ed.render_block(block, width, theme, &entity, window, cx))
+                        .when(editing_gap && line > block.last_line, |el| {
+                            el.child(gap_row(window))
+                        })
+                        .into_any_element()
+                })
+                .size_full(),
+            )
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        window.handle_input(&focus, ElementInputHandler::new(bounds, input), cx);
+                    },
+                )
+                .absolute()
+                .size_0(),
+            )
+    }
+
+    fn bind_editor_actions(&self, el: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        el.on_action(cx.listener(|this, _: &Left, _, cx| this.navigate("left", false, cx)))
+            .on_action(cx.listener(|this, _: &Right, _, cx| this.navigate("right", false, cx)))
+            .on_action(cx.listener(|this, _: &Up, _, cx| this.navigate("up", false, cx)))
+            .on_action(cx.listener(|this, _: &Down, _, cx| this.navigate("down", false, cx)))
+            .on_action(cx.listener(|this, _: &SelectLeft, _, cx| this.navigate("left", true, cx)))
+            .on_action(cx.listener(|this, _: &SelectRight, _, cx| this.navigate("right", true, cx)))
+            .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.navigate("up", true, cx)))
+            .on_action(cx.listener(|this, _: &SelectDown, _, cx| this.navigate("down", true, cx)))
+            .on_action(cx.listener(|this, _: &Home, _, cx| this.navigate("home", false, cx)))
+            .on_action(cx.listener(|this, _: &End, _, cx| this.navigate("end", false, cx)))
+            .on_action(cx.listener(|this, _: &SelectHome, _, cx| this.navigate("home", true, cx)))
+            .on_action(cx.listener(|this, _: &SelectEnd, _, cx| this.navigate("end", true, cx)))
+            .on_action(cx.listener(|this, _: &Start, _, cx| this.navigate("start", false, cx)))
+            .on_action(cx.listener(|this, _: &Finish, _, cx| this.navigate("finish", false, cx)))
+            .on_action(cx.listener(|this, _: &Backspace, _, cx| this.erase(false, cx)))
+            .on_action(cx.listener(|this, _: &Delete, _, cx| this.erase(true, cx)))
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all_smart(cx)))
+            .on_action(cx.listener(|this, _: &Enter, _, cx| this.handle_enter(cx)))
+            .on_action(cx.listener(|this, _: &SoftBreak, _, cx| this.handle_soft_break(cx)))
+            .on_action(cx.listener(|this, _: &ExitCodeBlock, _, cx| this.exit_code_block(cx)))
+            .on_action(cx.listener(|this, _: &Tab, _, cx| this.indent_list(false, cx)))
+            .on_action(cx.listener(|this, _: &BackTab, _, cx| {
+                if !this.indent_code_block(true, cx) {
+                    this.indent_list(true, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Bold, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Bold, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Italic, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Italic, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Underline, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Underline, cx)
+            }))
+            .on_action(cx.listener(|this, _: &InlineCode, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Code, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Strike, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Strike, cx)
+            }))
+            .on_action(cx.listener(|this, _: &InsertLink, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Link, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ClearFormat, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::ClearFormat, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Paragraph, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Paragraph, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PromoteHeading, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::PromoteHeading, cx)
+            }))
+            .on_action(cx.listener(|this, _: &DemoteHeading, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::DemoteHeading, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Quote, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Quote, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OrderedList, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::OrderedList, cx)
+            }))
+            .on_action(cx.listener(|this, _: &UnorderedList, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::UnorderedList, cx)
+            }))
+            .on_action(cx.listener(|this, _: &InsertTable, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Table, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Heading1, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Heading(1), cx)
+            }))
+            .on_action(cx.listener(|this, _: &Heading2, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Heading(2), cx)
+            }))
+            .on_action(cx.listener(|this, _: &Heading3, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Heading(3), cx)
+            }))
+            .on_action(cx.listener(|this, _: &Heading4, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Heading(4), cx)
+            }))
+            .on_action(cx.listener(|this, _: &Heading5, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Heading(5), cx)
+            }))
+            .on_action(cx.listener(|this, _: &Heading6, _, cx| {
+                this.apply_format(pumice_core::FormatCmd::Heading(6), cx)
+            }))
+            .on_action(cx.listener(|this, _: &CopyPlain, _, cx| this.copy_plain(cx)))
+            .on_action(cx.listener(|this, _: &InsertCodeFence, window, cx| {
+                this.insert_code_block(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Copy, _, cx| this.clipboard_copy(false, cx)))
+            .on_action(cx.listener(|this, _: &Cut, _, cx| this.clipboard_copy(true, cx)))
+            .on_action(cx.listener(|this, _: &Paste, _, cx| this.clipboard_paste(cx)))
+            .on_action(
+                cx.listener(|this, _: &Undo, window, cx| this.edit_history(false, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &Redo, window, cx| this.edit_history(true, window, cx)),
+            )
+    }
+
+    fn bind_editor_mouse(&self, el: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        el.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                let focused = this.editor.focus.is_focused(window);
+                let frozen = if this.editor.composition.is_some() {
+                    None
+                } else {
+                    let (doc, selection) = this.editor.view();
+                    this.editor
+                        .view_syntax()
+                        .map(|syntax| frozen_at_press(syntax, doc, selection, focused))
+                };
+                this.editor.frozen_inline = frozen;
+                cx.emit(EditorEvent::Interacted);
+                this.editor.caret_on = true;
+                this.editor.expanded_inline = None;
+                this.selected_picture = None;
+                let offset = hit(&this.editor.layouts.borrow(), event.position, true);
+                table::grid_leave(this, window, cx);
+                code_block::commit_lang_edit(this, None, window, cx);
+                this.editor.preferred_x.set(None);
+
+                if event.modifiers.platform || event.modifiers.control {
+                    let target = offset.and_then(|at| {
+                        let reference = this.editor.parsed.styles_in(at..at + 1).find(|s| {
+                            s.style == MarkdownStyle::Footnote && s.range.contains(&at)
+                        })?;
+                        let label = this.editor.doc.slice(reference.range.clone()) + ":";
+                        this.editor
+                            .parsed
+                            .blocks
+                            .iter()
+                            .find(|b| {
+                                this.editor.doc.slice(
+                                    b.range.start
+                                        ..this.editor.doc.floor_boundary(
+                                            (b.range.start + label.len()).min(b.range.end),
+                                        ),
+                                ) == label
+                            })
+                            .map(|def| def.range.start)
+                    });
+                    if let Some(target) = target {
+                        this.jump(target, window, cx);
+                        return;
+                    }
+                    if let Some(target) = offset
+                        .and_then(|offset| {
+                            this.editor
+                                .view_syntax()
+                                .and_then(|syntax| syntax.link_at(offset))
+                        })
+                        .map(|link| link.target.clone())
+                    {
+                        if let Some(fragment) = target.strip_prefix('#') {
+                            if let Some(position) = this.editor.parsed.heading_anchor(fragment) {
+                                this.jump_top(position, window, cx);
+                            }
+                        } else {
+                            cx.open_url(&target);
+                        }
+                        this.editor.focus.focus(window);
+                        return;
+                    }
+                }
+
+                if let Some(offset) = offset.filter(|offset| *offset <= this.editor.doc.len()) {
+                    let offset = this.editor.doc.floor_boundary(offset);
+                    if !event.modifiers.shift {
+                        this.editor.selection.anchor = offset;
+                    }
+                    this.editor.selection.head = offset;
+                    this.normalize_live_caret();
+                }
+                this.clear_composition(cx);
+                this.editor.text_drag = TextDrag::Pressed(event.position);
+                this.editor.focus.focus(window);
+                cx.notify();
+            }),
+        )
+        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+            if event.pressed_button.is_none()
+                && !matches!(this.editor.text_drag, TextDrag::Idle)
+            {
+                this.editor.text_drag = TextDrag::Idle;
+                if this.editor.frozen_inline.take().is_some() {
+                    cx.notify();
+                }
+            }
+            if this.editor.text_drag.should_extend(event.position) {
+                let anchor = this.editor.selection.anchor;
+                let offset = table::hit_table_offset(this, event.position, anchor)
+                    .or_else(|| hit(&this.editor.layouts.borrow(), event.position, true));
+                if let Some(offset) = offset {
+                    let (doc, _) = this.editor.view();
+                    this.editor.selection.head = doc.floor_boundary(offset);
+                    this.editor.caret_on = true;
+                    cx.notify();
+                }
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.editor.text_drag = TextDrag::Idle;
+                if this.editor.frozen_inline.take().is_some() {
+                    cx.notify();
+                }
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.editor.text_drag = TextDrag::Idle;
+                if this.editor.frozen_inline.take().is_some() {
+                    cx.notify();
+                }
+            }),
+        )
+    }
+
+    pub(crate) fn editor_row(
+        &self,
+        row: usize,
+        width: Pixels,
+        theme: Theme,
+        entity: &Entity<Self>,
+        window: &mut Window,
+        cx: &App,
+    ) -> AnyElement {
+        let (doc, selection) = self.editor.view();
+        if !self.editor.source
+            && let Some(md) = self.editor.view_syntax()
+        {
+            let (_, r) = self.editor.view_rows().range(doc, row);
+            let mut cursor = r.start;
+            let mut flow = div().flex().flex_wrap().items_center().w(width);
+            let mut mixed = false;
+            for pic in md.pictures[md.pictures.partition_point(|p| p.range.start < r.start)..]
+                .iter()
+                .take_while(|p| p.range.start < r.end)
+                .filter(|p| !p.block && p.range.end <= r.end)
+            {
+                if selection.range().is_empty()
+                    && pic.range.start <= selection.head
+                    && selection.head <= pic.range.end
+                {
+                    continue;
+                }
+                mixed = true;
+                if cursor < pic.range.start {
+                    flow = flow.child(self.render_segment(
+                        row,
+                        width,
+                        theme,
+                        entity,
+                        window,
+                        cx,
+                        Some(cursor..pic.range.start),
+                    ));
+                }
+                let frame = picture::append_picture_decorations(
+                    self,
+                    div().flex_shrink_0(),
+                    pic.range.clone(),
+                    &[],
+                    width,
+                    theme,
+                    md,
+                    entity,
+                );
+                flow = flow.child(frame);
+                cursor = pic.range.end;
+            }
+            if mixed {
+                if cursor < r.end {
+                    flow = flow.child(self.render_segment(
+                        row,
+                        width,
+                        theme,
+                        entity,
+                        window,
+                        cx,
+                        Some(cursor..r.end),
+                    ));
+                }
+                return flow.into_any_element();
+            }
+        }
+        self.render_segment(row, width, theme, entity, window, cx, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_segment(
+        &self,
+        row: usize,
+        width: Pixels,
+        theme: Theme,
+        entity: &Entity<Self>,
+        window: &mut Window,
+        cx: &App,
+        segment: Option<Range<usize>>,
+    ) -> AnyElement {
+        let (doc, selection) = self.editor.view();
+        let rows = self.editor.view_rows();
+        if row >= rows.count(doc) {
+            return div().into_any_element();
+        }
+        let (line, mut span) = rows.range(doc, row);
+        let segmented = segment.is_some();
+        if let Some(range) = segment {
+            span = range;
+        }
+        let start = span.start;
+        let mut raw = doc.slice(span.clone());
+        let grid_end = if row == rows.first(line) {
+            doc.line_start(line + 1)
+        } else {
+            span.end
+        };
+        if let Some(table_el) = table::grid_for_row(self, row, start..grid_end, width, entity, cx) {
+            return table_el;
+        }
+
+        let active = rows.row(doc, selection.head) == row
+            && (!segmented || (span.start <= selection.head && selection.head <= span.end));
+        let caret_on = self.editor.caret_on;
+        let mode = self.editor.mode();
+        let syntax = self.editor.view_syntax();
+        let syntax_live = (!mode.is_source()).then_some(syntax).flatten();
+        let line_start = doc.line_start(line);
+
+        if syntax_live.is_some()
+            && layout::is_live_hidden_line(syntax_live, doc, line)
+            && !(active && selection.range().is_empty() && doc.is_blank_line(line))
+        {
+            return div().h_0().into_any_element();
+        }
+
+        let code_meta = syntax.and_then(|s| s.code_block_at(line_start));
+        let (code_info, empty_placeholder) =
+            self.build_code_row_info(row, line, line_start, syntax_live);
+        if empty_placeholder {
+            raw.clear();
+            span = start..start;
+        }
+
+        let editor_focused = self.editor.focus.is_focused(window);
+        let mut revealed =
+            self.resolve_revealed_spans(line, start, line_start, &raw, syntax_live, editor_focused);
+        let picture_edit = syntax_live.and_then(|m| {
+            let selection_range = selection.range();
+            m.pictures.iter().find(|p| {
+                p.block
+                    && p.range.start >= start
+                    && p.range.start < span.end
+                    && ((active && selection_range.is_empty())
+                        || (self.selected_picture == Some(p.range.start)
+                            && selection_range.start >= p.range.start
+                            && selection_range.end <= p.range.end))
+            })
+        });
+        if let Some(p) = picture_edit {
+            revealed.push(p.range.clone());
+        }
+        let marked = self.editor.composition.as_ref().map(|ime| &ime.marked);
+
+        let mut heading = None;
+        let mut rule = false;
+        if let Some(syntax) = syntax_live {
+            for style in syntax.styles_in(span.clone()) {
+                match style.style {
+                    MarkdownStyle::Heading(level) => heading = Some(level),
+                    MarkdownStyle::Rule if !revealed.contains(&style.range) => rule = true,
+                    _ => {}
+                }
+            }
+        }
+
+        let (_, item_depth) = syntax_live.map_or((0, 0), |s| {
+            (s.quote_depth(line_start), s.item_depth(line_start))
+        });
+        let line_end = doc.line_end(line);
+        let line_task = syntax_live.and_then(|s| {
+            let index = s.tasks.partition_point(|task| task.range.end <= line_start);
+            s.tasks.get(index).filter(|task| task.range.start < line_end)
+        });
+        let task = line_task.filter(|t| t.range.start >= start && t.range.start < span.end);
+        let task_info = task.map(|task| {
+            let bullet_start = syntax
+                .into_iter()
+                .flat_map(|s| s.styles_in(start..task.range.start))
+                .find_map(|s| matches!(s.style, MarkdownStyle::Bullet).then_some(s.range.start));
+            let prefix_start = bullet_start.unwrap_or(task.range.start);
+            let rel_end = task.range.end.saturating_sub(start).min(raw.len());
+            let trailing_space = raw[rel_end..]
+                .chars()
+                .next()
+                .is_some_and(|ch| ch == ' ' || ch == '\t');
+            let content_start = task.range.end + usize::from(trailing_space);
+            (
+                bullet_start,
+                prefix_start,
+                content_start,
+                task.range.clone(),
+                task.checked,
+            )
+        });
+
+        let checkbox = task_info.is_some();
+        let task_hide = if checkbox {
+            task_info
+                .as_ref()
+                .map(|(_, prefix_start, content_start, _, _)| *prefix_start..*content_start)
+        } else {
+            None
+        };
+        let task_strike_from = line_task.filter(|t| t.checked).map(|_| {
+            task_info
+                .as_ref()
+                .map_or(start, |(_, _, content_start, _, _)| *content_start)
+        });
+
+        let item_mark = syntax_live
+            .and_then(|s| s.item_mark_at(line_start))
+            .filter(|mark| mark.marker.start >= start && mark.marker.start < span.end);
+        let slot = if checkbox || item_mark.is_none() {
+            0.
+        } else {
+            layout::LIST_SLOT_W
+        };
+        let indent = px(item_depth as f32 * layout::LIST_INDENT)
+            .min((width - px(80.)).max(px(0.)));
+        let gutter_w = if mode.is_source() {
+            px(layout::source_gutter_width(doc.line_count()))
+        } else {
+            code_info.as_ref().map_or(px(0.), |info| info.gutter_w)
+        };
+        let mut text_width = (width - indent - gutter_w).max(px(1.));
+
+        let last_row_of_line = row == rows.first(line + 1).saturating_sub(1);
+        let first_row_of_line = row == rows.first(line);
+        let gap_before = if mode.is_source() && first_row_of_line {
+            layout::collapsed_gap_before(syntax_live, doc, line)
+        } else {
+            0.
+        };
+        let (pad_top, pad_bottom) = code_row_padding(code_info.as_ref());
+
+        let row_hits: Vec<Range<usize>> = hits_in_row(&self.editor.hits, span.clone())
+            .cloned()
+            .collect();
+        let current = self.editor.current_hit();
+        let in_code = code_info.is_some() || (mode.is_source() && code_meta.is_some());
+        let code_tokens = if in_code && !raw.is_empty() {
+            self.extract_code_tokens(code_meta, line, line_start, start, raw.len())
+        } else {
+            Vec::new()
+        };
+        let projection_raw = if segmented { raw.as_str() } else { hanging_tail(&raw) };
+        let projection = Projection::new(
+            projection_raw,
+            start,
+            syntax,
+            &revealed,
+            marked,
+            mode,
+            in_code,
+            &code_tokens,
+            task_hide.as_ref(),
+            task_strike_from,
+            &theme,
+            &row_hits,
+            current.as_ref(),
+        );
+
+        let width = if segmented {
+            let natural = if projection.has_scaled_runs() {
+                shape_rich_row(&projection, px(100_000.), window)
+                    .iter()
+                    .flat_map(|sub| sub.chunks.iter())
+                    .map(|c| c.x_end)
+                    .max()
+                    .unwrap_or(px(0.))
+            } else {
+                window
+                    .text_system()
+                    .shape_line(
+                        projection.display.clone(),
+                        projection.font_size,
+                        &projection.runs,
+                        None,
+                    )
+                    .width
+            };
+            text_width = text_width.min(natural.ceil().max(px(1.)));
+            text_width + indent + gutter_w
+        } else {
+            width
+        };
+
+        let (layout_obj, mut projection, bg_spans) =
+            self.shape_or_cached_row(start, text_width, editor_focused, theme.dark, projection, window);
+
+        let block_picture_line = syntax_live
+            .is_some_and(|s| s.is_block_picture_line(line_start, doc.line_end(line)))
+            && picture_edit.is_none();
+        let height = if block_picture_line {
+            px(0.)
+        } else {
+            layout_obj.height(projection.line_height)
+        };
+        let line_height = projection.line_height;
+        let font_size = projection.font_size;
+        let rich_sublines = match &layout_obj {
+            RowLayout::Rich(sublines) => Some(sublines.clone()),
+            RowLayout::Wrapped(_) => None,
+        };
+        let runs_for_text = if rich_sublines.is_some() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut projection.runs)
+        };
+
+        let text_el = render_text_layer(rich_sublines, &projection.display, runs_for_text, line_height);
+        let layouts = self.editor.layouts.clone();
+        let focus = self.editor.focus.clone();
+        let setext_line = syntax_live.is_some_and(|s| s.setext_underline(line_start));
+        let heading_underline =
+            should_draw_heading_underline(heading, last_row_of_line, setext_line);
+        let caret_pos = Rc::new(Cell::new(None));
+        let caret_pos_writer = caret_pos.clone();
+
+        let bg_canvas = canvas(
+            move |bounds, _, _| Geometry {
+                bounds,
+                layout: layout_obj,
+                projection,
+                line_height,
+                selection: theme.states.sel,
+                bg_spans,
+            },
+            move |bounds, geometry, window, _| {
+                if mode.is_source() && active {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(bounds.left() - gutter_w, bounds.top()),
+                            size(bounds.size.width + gutter_w, bounds.size.height),
+                        ),
+                        theme.states.hover,
+                    ));
+                }
+                geometry.paint_code_pills(&theme, window);
+                geometry.paint_bg_spans(window);
+                if focus.is_focused(window) {
+                    geometry.paint_selection(selection, window);
+                }
+                if rule {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(bounds.left(), bounds.top() + line_height * 0.5),
+                            size(bounds.size.width, px(2.)),
+                        ),
+                        theme.borders.rule,
+                    ));
+                }
+                if heading_underline {
+                    let color = if heading == Some(1) {
+                        theme.borders.heading_rule
+                    } else {
+                        theme.borders.rule
+                    };
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(bounds.left(), bounds.bottom() - px(1.)),
+                            size(bounds.size.width, px(1.)),
+                        ),
+                        color,
+                    ));
+                }
+                if active
+                    && !block_picture_line
+                    && caret_on
+                    && selection.range().is_empty()
+                    && focus.is_focused(window)
+                {
+                    caret_pos_writer.set(geometry.position(selection.head));
+                }
+                layouts
+                    .borrow_mut()
+                    .insert(geometry.projection.source_start, geometry);
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .w(text_width)
+        .h(height);
+
+        let caret_canvas = canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                if let Some(caret) = caret_pos.get() {
+                    window.paint_quad(fill(
+                        Bounds::new(caret, size(px(1.5), line_height)),
+                        theme.accent.primary,
+                    ));
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
+
+        let bullet = (slot > 0.).then(|| {
+            render_list_bullet(item_mark, item_depth, slot, line_height, font_size, theme)
+        });
+
+        let inner = div()
+            .id(("row", span.start))
+            .relative()
+            .w(text_width)
+            .h(height)
+            .text_size(font_size)
+            .line_height(line_height)
+            .child(bg_canvas)
+            .child(text_el)
+            .when_some(bullet, |el, b| el.child(b))
+            .child(caret_canvas);
+
+        let stack = if let Some(info) = code_info {
+            self.render_code_card_row(row, info, inner, gutter_w, text_width, line_height, pad_top, pad_bottom, theme, entity, cx)
+        } else if mode.is_source() {
+            let number = (row == rows.first(line)).then_some(line + 1);
+            render_source_row(number, gutter_w, line_height, pad_top, pad_bottom, inner, theme)
+        } else {
+            let task_box = task_info.and_then(|(_, _, _, task_range, checked)| {
+                self.render_task_checkbox(task_range, checked, pad_top, line_height, theme, entity)
+            });
+            div()
+                .relative()
+                .w(text_width)
+                .pt(pad_top)
+                .pb(pad_bottom)
+                .when_some(task_box, |el, bx| el.child(bx))
+                .child(inner)
+                .into_any_element()
+        };
+
+        let line_row = div()
+            .flex()
+            .w(width)
+            .child(div().w(indent).flex_shrink_0())
+            .child(stack);
+        let top_pad = if mode.is_source() && row == 0 && !segmented {
+            metrics::DOC_PAD_TOP + gap_before
+        } else {
+            gap_before
+        };
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .w_full()
+            .when(top_pad > 0., |el| el.pt(px(top_pad)))
+            .child(line_row);
+        if !segmented && let Some(syntax) = syntax_live {
+            content = picture::append_picture_decorations(
+                self,
+                content,
+                span.clone(),
+                &revealed,
+                width,
+                theme,
+                syntax,
+                entity,
+            );
+        }
+
+        self.attach_link_tooltip(content, start, span, syntax_live, entity)
+    }
+
+    fn build_code_row_info(
+        &self,
+        row: usize,
+        line: usize,
+        line_start: usize,
+        syntax_live: Option<&Markdown>,
+    ) -> (Option<CodeRowInfo>, bool) {
+        let (doc, selection) = self.editor.view();
+        let rows = self.editor.view_rows();
+        let raw_code_block = syntax_live
+            .and_then(|syntax| syntax.code_block_at(line_start))
+            .filter(|block| {
+                !block.fenced || !block.content.is_empty() || block.close_line.is_some()
+            });
+        let mut empty_placeholder = false;
+        let info = raw_code_block.map(|block| {
+            let (first_body, last_body) = code_block_body_lines(doc, block);
+            if block.fenced && block.content.is_empty() && block.close_line.is_some() {
+                empty_placeholder = true;
+            }
+            let first_body_row = rows.first(first_body);
+            let last_body_row = rows.first(last_body + 1).saturating_sub(1);
+            let total_lines = last_body.saturating_sub(first_body) + 1;
+            let digits = ((total_lines.max(1).ilog10() + 1).max(2)) as f32;
+            let gutter_w = px(digits * 8. + metrics::CODE_GUTTER_PAD + 10.);
+            let line_number =
+                (row == rows.first(line)).then(|| line.saturating_sub(first_body) + 1);
+            let caret_inside = block.range.contains(&selection.head);
+            CodeRowInfo {
+                block_start: block.range.start,
+                fenced: block.fenced,
+                language: block.language.clone(),
+                info_span: block.info_span.clone(),
+                copy_range: code_block_copy_range(doc, block),
+                first_of_code: row == first_body_row,
+                last_of_code: row == last_body_row,
+                gutter_w,
+                line_number,
+                caret_inside,
+            }
+        });
+        (info, empty_placeholder)
+    }
+
+    fn resolve_revealed_spans(
+        &self,
+        line: usize,
+        start: usize,
+        line_start: usize,
+        raw: &str,
+        syntax_live: Option<&Markdown>,
+        editor_focused: bool,
+    ) -> Vec<Range<usize>> {
+        let (doc, selection) = self.editor.view();
+        let selection_range = selection.range();
+        let reveal_head = match self.editor.composition.as_ref() {
+            Some(ime) => ime.original.start,
+            None => selection.head,
+        };
+        let frozen = if self.editor.composition.is_some() {
+            None
+        } else {
+            drag_frozen(&self.editor.text_drag, self.editor.frozen_inline.as_deref())
+        };
+        let mut revealed = if self.editor.composition.is_some() {
+            syntax_live.map_or_else(Vec::new, |s| s.inline_owners_at(reveal_head))
+        } else {
+            syntax_live.map_or_else(Vec::new, |s| revealed_inline_at(s, doc, selection, frozen))
+        };
+        if editor_focused
+            && frozen.is_none()
+            && selection_range.is_empty()
+            && start == line_start
+            && doc.line_at(reveal_head) == line
+            && let Some(prefix) = syntax_live.and_then(|md| md.heading_prefix_range(start, raw))
+        {
+            revealed.push(prefix);
+        }
+        if let Some(owner) = &self.editor.expanded_inline
+            && inline_owner_revealed(owner, doc, selection)
+            && !revealed.contains(owner)
+        {
+            revealed.push(owner.clone());
+        }
+        revealed
+    }
+
+    fn extract_code_tokens(
+        &self,
+        code_meta: Option<&pumice_core::CodeBlock>,
+        line: usize,
+        line_start: usize,
+        start: usize,
+        raw_len: usize,
+    ) -> Vec<HighlightToken> {
+        let (doc, _) = self.editor.view();
+        code_meta
+            .map(|block| {
+                let lines = self.editor.code_highlight(block);
+                let first = doc.line_at(block.content.start);
+                let shift = line_start as isize - start as isize;
+                lines
+                    .get(line.saturating_sub(first))
+                    .map(|tokens| {
+                        tokens
+                            .iter()
+                            .filter_map(|token| {
+                                let from = (token.range.start as isize + shift)
+                                    .clamp(0, raw_len as isize)
+                                    as usize;
+                                let to = (token.range.end as isize + shift)
+                                    .clamp(0, raw_len as isize)
+                                    as usize;
+                                (to > from).then(|| HighlightToken {
+                                    range: from..to,
+                                    kind: token.kind,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default()
+    }
+
+    fn shape_or_cached_row(
+        &self,
+        start: usize,
+        text_width: Pixels,
+        editor_focused: bool,
+        dark: bool,
+        mut projection: Projection,
+        window: &Window,
+    ) -> (RowLayout, Projection, Vec<(Range<usize>, Hsla)>) {
+        let (doc, selection) = self.editor.view();
+        let shape_key = ShapeKey {
+            revision: doc.revision(),
+            generation: self.editor.generation,
+            width: f32::from(text_width).to_bits(),
+            anchor: selection.anchor,
+            head: selection.head,
+            source: self.editor.source,
+            hits: self.editor.hits.len(),
+            hit: self.editor.hit,
+            editor_focused,
+            composing: self.editor.composition.is_some(),
+            dark,
+        };
+        let cached = self
+            .editor
+            .shapes
+            .borrow()
+            .get(&start)
+            .filter(|entry| {
+                !shape_key.composing
+                    && entry.key == shape_key
+                    && entry.projection.display == projection.display
+            })
+            .cloned();
+        match cached {
+            Some(entry) => (
+                entry.layout.clone(),
+                entry.projection.clone(),
+                entry.bg_spans.clone(),
+            ),
+            None => {
+                let bg_spans = extract_bg_spans(&mut projection);
+                let layout = if projection.has_scaled_runs() {
+                    RowLayout::Rich(shape_rich_row(&projection, text_width, window))
+                } else {
+                    let lines = window
+                        .text_system()
+                        .shape_text(
+                            projection.display.clone(),
+                            projection.font_size,
+                            &projection.runs,
+                            Some(text_width),
+                            None,
+                        )
+                        .map(|lines| lines.into_iter().collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    RowLayout::Wrapped(lines)
+                };
+                if self.editor.shapes.borrow().len() > 1024 {
+                    self.editor.shapes.borrow_mut().clear();
+                }
+                self.editor.shapes.borrow_mut().insert(
+                    start,
+                    Rc::new(ShapeEntry {
+                        key: shape_key,
+                        layout: layout.clone(),
+                        projection: projection.clone(),
+                        bg_spans: bg_spans.clone(),
+                    }),
+                );
+                (layout, projection, bg_spans)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_code_card_row(
+        &self,
+        row: usize,
+        info: CodeRowInfo,
+        inner: Stateful<Div>,
+        gutter_w: Pixels,
+        text_width: Pixels,
+        line_height: Pixels,
+        pad_top: Pixels,
+        pad_bottom: Pixels,
+        theme: Theme,
+        entity: &Entity<Self>,
+        cx: &App,
+    ) -> AnyElement {
+        let hover_key: SharedString = format!("code:{}", info.block_start).into();
+        let hovered = self.hover.is_hovered(&hover_key);
+        let is_copied = self.code_block.is_copied(info.block_start);
+        let first_of_code = info.first_of_code;
+        let last_of_code = info.last_of_code;
+        let pad_outer = px(metrics::CODE_PAD_OUTER);
+
+        let card_bg = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let mut radii = Corners::<Pixels>::default();
+                if first_of_code {
+                    radii.top_left = px(8.);
+                    radii.top_right = px(8.);
+                }
+                if last_of_code {
+                    radii.bottom_left = px(8.);
+                    radii.bottom_right = px(8.);
+                }
+                let card = Bounds::new(
+                    point(bounds.left() - pad_outer, bounds.top()),
+                    size(bounds.size.width + pad_outer * 2., bounds.size.height),
+                );
+                window.paint_quad(quad(
+                    card,
+                    radii,
+                    theme.surfaces.code_bg,
+                    Edges {
+                        top: if first_of_code { px(1.) } else { px(0.) },
+                        right: px(1.),
+                        bottom: if last_of_code { px(1.) } else { px(0.) },
+                        left: px(1.),
+                    },
+                    theme.borders.subtle,
+                    BorderStyle::default(),
+                ));
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(bounds.left() + gutter_w - px(8.), bounds.top()),
+                        size(px(1.), bounds.size.height),
+                    ),
+                    theme.borders.subtle,
+                ));
+            },
+        )
+        .absolute()
+        .inset_0();
+
+        let gutter = div()
+            .w(info.gutter_w)
+            .h(line_height)
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_end()
+            .pr(px(16.))
+            .text_size(px(11.5))
+            .font_family(theme.mono())
+            .text_color(fade(theme.text.muted, 0.7))
+            .when_some(info.line_number, |el, num| el.child(num.to_string()));
+
+        let hover_owner = entity.clone();
+        let hover_key_evt = hover_key.clone();
+        let mut card_row = div()
+            .id(("code-row", row))
+            .relative()
+            .w(gutter_w + text_width)
+            .pt(pad_top)
+            .pb(pad_bottom)
+            .on_hover(move |&is_hovered, _, cx| {
+                hover_owner.update(cx, |this, cx| {
+                    this.set_hover(hover_key_evt.clone(), is_hovered, cx);
+                });
+            })
+            .child(card_bg)
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .w_full()
+                    .child(gutter)
+                    .child(inner),
+            );
+
+        if info.first_of_code {
+            let owner = entity.clone();
+            let copy_range = info.copy_range.clone();
+            let block_start = info.block_start;
+            card_row = card_row.child(
+                div()
+                    .id(("copy-block", block_start))
+                    .absolute()
+                    .right(px(0.))
+                    .top(px(5.))
+                    .px(px(7.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .bg(theme.surfaces.code_bg)
+                    .text_size(px(11.5))
+                    .text_color(if is_copied {
+                        theme.accent.primary
+                    } else {
+                        theme.text.muted
+                    })
+                    .cursor_pointer()
+                    .when(hovered || is_copied, |el| el.opacity(1.))
+                    .when(!hovered && !is_copied, |el| el.opacity(0.))
+                    .hover(move |el| el.bg(theme.states.hover).text_color(theme.text.primary))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        let text = copy_range.clone();
+                        owner.update(cx, |this, cx| {
+                            code_block::copy_code_block(this, block_start, text, cx);
+                        });
+                    })
+                    .child(if is_copied { "已复制" } else { "复制" }),
+            );
+        }
+
+        if info.last_of_code && info.fenced {
+            card_row = card_row.child(div().absolute().right(px(0.)).bottom(px(4.)).child(
+                code_block::render_lang_control(
+                    self,
+                    info.block_start,
+                    info.info_span,
+                    info.language.as_deref(),
+                    hovered,
+                    info.caret_inside,
+                    entity,
+                    cx,
+                ),
+            ));
+        }
+        card_row.into_any_element()
+    }
+
+    fn render_task_checkbox(
+        &self,
+        task_range: Range<usize>,
+        checked: bool,
+        pad_top: Pixels,
+        line_height: Pixels,
+        theme: Theme,
+        entity: &Entity<Self>,
+    ) -> Option<AnyElement> {
+        let hover_key: SharedString = format!("task:{}", task_range.start).into();
+        let hovered = self.hover.is_hovered(&hover_key);
+        let anim_seq = self
+            .editor
+            .task_anim
+            .and_then(|(start, _, seq)| (start == task_range.start).then_some(seq));
+        let anim_t = Rc::new(Cell::new(if anim_seq.is_some() { 0.0_f32 } else { 1.0_f32 }));
+        let anim_t_paint = anim_t.clone();
+
+        let box_canvas = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                let t = anim_t_paint.get();
+                let (fill_t, check_opacity, check_scale, box_scale) = if checked {
+                    (t, t, 0.6 + 0.4 * t, 0.92 + 0.08 * t)
+                } else if anim_seq.is_some() {
+                    (1.0 - t, 1.0 - t, 1.0 - 0.35 * t, 0.96 + 0.04 * t)
+                } else {
+                    (0.0, 0.0, 0.6, 1.0)
+                };
+                let center = bounds.center();
+                let box_size = px(15.) * box_scale;
+                let square = Bounds::new(
+                    point(center.x - box_size * 0.5, center.y - box_size * 0.5),
+                    size(box_size, box_size),
+                );
+                let rest_border = if hovered {
+                    theme.accent.primary
+                } else {
+                    theme.borders.strong
+                };
+                if fill_t < 0.999 {
+                    let border_color = mix(rest_border, theme.accent.primary, fill_t);
+                    window.paint_quad(quad(
+                        square,
+                        Corners::all(px(4.)),
+                        transparent_black(),
+                        px(1.4),
+                        border_color,
+                        BorderStyle::default(),
+                    ));
+                }
+                if fill_t > 0.001 {
+                    window.paint_quad(
+                        fill(square, fade(theme.accent.primary, fill_t))
+                            .corner_radii(Corners::all(px(4.))),
+                    );
+                }
+                if check_opacity > 0.01 {
+                    let icon = px(9.) * check_scale;
+                    _ = window.paint_svg(
+                        Bounds::new(
+                            point(center.x - icon * 0.5, center.y - icon * 0.5),
+                            size(icon, icon),
+                        ),
+                        icons::CHECK.into(),
+                        TransformationMatrix::default(),
+                        fade(theme.text.on_accent, check_opacity),
+                        cx,
+                    );
+                }
+            },
+        )
+        .size_full();
+
+        let owner = entity.clone();
+        let hover_owner = entity.clone();
+        let click_range = task_range.clone();
+        let box_el = div()
+            .id(("task-box", task_range.start))
+            .absolute()
+            .left(px(-28.5))
+            .top(pad_top + (line_height - px(22.)) * 0.5)
+            .w(px(22.))
+            .h(px(22.))
+            .cursor_pointer()
+            .on_hover(move |&is_hovered, _, cx| {
+                hover_owner.update(cx, |this, cx| {
+                    this.set_hover(hover_key.clone(), is_hovered, cx);
+                });
+            })
+            .active(|el| el.opacity(0.82))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, window, cx| {
+                owner.update(cx, |this, cx| {
+                    this.editor.caret_on = true;
+                    table::grid_leave(this, window, cx);
+                    this.toggle_task(click_range.clone(), cx);
+                    this.editor.focus.focus(window);
+                });
+            })
+            .child(box_canvas);
+
+        if let Some(seq) = anim_seq {
+            let anim_writer = anim_t;
+            Some(
+                box_el
+                    .with_animation(
+                        ("task-check", seq),
+                        anim::eased(anim::CHECK),
+                        move |element, delta| {
+                            anim_writer.set(delta);
+                            element
+                        },
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            Some(box_el.into_any_element())
+        }
+    }
+
+    fn attach_link_tooltip(
+        &self,
+        content: Div,
+        start: usize,
+        span: Range<usize>,
+        syntax_live: Option<&Markdown>,
+        entity: &Entity<Self>,
+    ) -> AnyElement {
+        let row_links: Vec<(Range<usize>, SharedString)> = syntax_live.map_or_else(Vec::new, |s| {
+            s.links
+                .iter()
+                .filter(|link| link.range.start < span.end && span.start < link.range.end)
+                .map(|link| (link.range.clone(), SharedString::from(link.target.clone())))
+                .collect()
+        });
+        let mut content = content.id(("row-wrap", start));
+        if !row_links.is_empty() {
+            let layouts = self.editor.layouts.clone();
+            let owner = entity.clone();
+            content = content.on_mouse_move(move |event, _, cx| {
+                let offset = hit(&layouts.borrow(), event.position, false);
+                let target = offset.and_then(|offset| {
+                    row_links
+                        .iter()
+                        .find(|(range, _)| range.contains(&offset))
+                        .map(|(_, target)| target.clone())
+                });
+                owner.update(cx, |this, cx| {
+                    if this.link_tip != target {
+                        this.link_tip = target;
+                        cx.notify();
+                    }
+                });
+            });
+            if let Some(tip) = self.link_tip.clone() {
+                content = content.tooltip(tooltip_text(tip));
+            }
+        }
+        content.into_any_element()
+    }
+}
+
+fn code_row_padding(code_info: Option<&CodeRowInfo>) -> (Pixels, Pixels) {
+    if let Some(info) = code_info {
+        (
+            if info.first_of_code {
+                px(metrics::CODE_PAD_TOP)
+            } else {
+                px(0.)
+            },
+            if info.last_of_code {
+                px(if info.fenced {
+                    metrics::CODE_PAD_BOTTOM
+                } else {
+                    10.
+                })
+            } else {
+                px(0.)
+            },
+        )
+    } else {
+        (px(0.), px(0.))
+    }
+}
+
+fn render_text_layer(
+    rich_sublines: Option<Vec<super::projection::RichSubline>>,
+    display: &SharedString,
+    runs_for_text: Vec<TextRun>,
+    line_height: Pixels,
+) -> AnyElement {
+    if let Some(sublines) = rich_sublines {
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                for (sub_ix, sub) in sublines.iter().enumerate() {
+                    let sub_y = bounds.top() + line_height * sub_ix as f32;
+                    for chunk in &sub.chunks {
+                        _ = chunk.shaped.paint(
+                            point(bounds.left() + chunk.x_start, sub_y + chunk.y_offset),
+                            line_height,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            },
+        )
+        .size_full()
+        .into_any_element()
+    } else {
+        StyledText::new(display.clone())
+            .with_runs(runs_for_text)
+            .into_any_element()
+    }
+}
+
+fn render_list_bullet(
+    item_mark: Option<&pumice_core::ItemMark>,
+    item_depth: usize,
+    slot: f32,
+    line_height: Pixels,
+    font_size: Pixels,
+    theme: Theme,
+) -> Div {
+    let label = match item_mark {
+        Some(mark) if mark.ordered => {
+            format!("{}{}", mark.number.unwrap_or(1), mark.delimiter)
+        }
+        _ => ["•", "◦", "▪"][item_depth.saturating_sub(1) % 3].to_owned(),
+    };
+    let ordered = item_mark.is_some_and(|mark| mark.ordered);
+    div()
+        .absolute()
+        .left(px(-slot))
+        .top_0()
+        .w(px(slot))
+        .h(line_height)
+        .flex()
+        .items_center()
+        .justify_end()
+        .pr(px(if ordered { 7. } else { 10. }))
+        .text_size(font_size)
+        .text_color(theme.text.secondary)
+        .child(label)
+}
+
+fn render_source_row(
+    number: Option<usize>,
+    gutter_w: Pixels,
+    line_height: Pixels,
+    pad_top: Pixels,
+    pad_bottom: Pixels,
+    inner: Stateful<Div>,
+    theme: Theme,
+) -> AnyElement {
+    let gutter = div()
+        .w(gutter_w)
+        .h(line_height)
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_end()
+        .pr(px(12.))
+        .text_size(px(11.5))
+        .font_family(theme.mono())
+        .text_color(fade(theme.text.muted, 0.85))
+        .when_some(number, |el, num| el.child(num.to_string()));
+    div()
+        .flex()
+        .items_start()
+        .w_full()
+        .pt(pad_top)
+        .pb(pad_bottom)
+        .child(gutter)
+        .child(inner)
+        .into_any_element()
+}
+
+#[allow(dead_code)]
+fn _use_instant(_: Instant) {}

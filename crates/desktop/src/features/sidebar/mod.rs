@@ -1,0 +1,413 @@
+//! 侧栏独立 GPUI 实体模块：组合文件树、文件库、大纲与跨文件检索。
+
+mod actions;
+mod footer;
+mod library;
+mod menus;
+mod search;
+mod state;
+mod time;
+mod tree;
+
+use std::{path::PathBuf, time::Instant};
+
+use gpui::{prelude::*, *};
+use pumice_storage::SidebarSettings;
+
+pub use state::{SidebarState, segmented_metrics};
+
+use self::state::{ContextTarget, DraggedEntry};
+use super::outline::OutlineView;
+use crate::ui::{
+    IconButton, IconButtonSize, ResizeHandle, SegmentedControl, SegmentedOption, anim, icons,
+    theme::{ActiveTheme, metrics},
+};
+
+#[derive(Clone, Debug)]
+pub enum SidebarEvent {
+    OpenFile(PathBuf),
+    OpenFileAt { path: PathBuf, offset: usize },
+    SettingsChanged(SidebarSettings),
+    FileRenamed { from: PathBuf, to: PathBuf, is_dir: bool },
+    FileTrashed(PathBuf),
+    Toast(String),
+    Notice(String),
+    FocusEditor,
+}
+
+pub struct SidebarView {
+    pub state: SidebarState,
+    pub settings: SidebarSettings,
+    pub outline: Entity<OutlineView>,
+    pub active_path: Option<PathBuf>,
+    pub recent_files: Vec<PathBuf>,
+    pub visible: bool,
+    pub show_outline: bool,
+    pub tab_from: usize,
+    pub generation: usize,
+    pub modal_busy: bool,
+    _search_sub: Subscription,
+}
+
+impl EventEmitter<SidebarEvent> for SidebarView {}
+
+impl SidebarView {
+    pub fn new(
+        settings: &SidebarSettings,
+        recent_files: &[PathBuf],
+        outline: Entity<OutlineView>,
+        visible: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let state = SidebarState::new(settings, cx);
+        let search_field = state.search_field.clone();
+        let search_sub = cx.observe(&search_field, |this, _, cx| {
+            if this.state.search_open {
+                this.schedule_cross_search(cx);
+            }
+        });
+
+        let mut view = Self {
+            state,
+            settings: settings.clone(),
+            outline,
+            active_path: None,
+            recent_files: recent_files.to_vec(),
+            visible,
+            show_outline: false,
+            tab_from: 0,
+            generation: 0,
+            modal_busy: false,
+            _search_sub: search_sub,
+        };
+
+        if let Some(root) = settings.root_folder.clone()
+            && root.is_dir()
+        {
+            view.mount_folder(root, false, cx);
+        }
+        view
+    }
+
+    pub fn sync_settings(&mut self, settings: &SidebarSettings, cx: &mut Context<Self>) {
+        self.settings = settings.clone();
+        self.refresh(cx);
+        cx.notify();
+    }
+
+    pub fn set_active_file(
+        &mut self,
+        path: Option<PathBuf>,
+        recent_files: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_path = path.clone();
+        self.recent_files = recent_files;
+        if let Some(ref p) = path {
+            self.reveal_in_tree(p, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_visible(&mut self, cx: &mut Context<Self>) {
+        self.generation += 1;
+        self.visible = !self.visible;
+        if !self.visible {
+            self.state.clear_hover();
+            self.close_context_menu(cx);
+            self.set_footer_menu_open(false, cx);
+            self.outline.update(cx, |o, cx| o.clear_hover(cx));
+        }
+        cx.notify();
+    }
+
+    pub fn dismiss_menu(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.state.context_menu.is_some() {
+            self.close_context_menu(cx);
+            return true;
+        }
+        if self.state.footer_menu_open {
+            self.set_footer_menu_open(false, cx);
+            return true;
+        }
+        false
+    }
+
+    pub fn dismiss_inline_edit(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.state.inline_edit.is_some() {
+            self.cancel_inline_edit(cx);
+            return true;
+        }
+        false
+    }
+
+    pub fn dismiss_search(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.state.search_open {
+            self.close_search(cx);
+            return true;
+        }
+        false
+    }
+
+    pub fn switch_tab(&mut self, show_outline: bool, cx: &mut Context<Self>) {
+        if self.show_outline == show_outline {
+            return;
+        }
+        self.tab_from = usize::from(self.show_outline);
+        self.show_outline = show_outline;
+        if show_outline {
+            self.state.clear_hover();
+        } else {
+            self.outline.update(cx, |o, cx| o.clear_hover(cx));
+        }
+        if self.state.search_open {
+            self.close_search(cx);
+        }
+        cx.notify();
+    }
+
+    fn render_top_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let active_idx = usize::from(self.show_outline);
+        let (_, thumb_w) = segmented_metrics(self.state.width);
+        let total_w = thumb_w * 2.0 + 6.0;
+
+        let tabs = SegmentedControl::new("sidebar-tabs", active_idx, total_w)
+            .from_index(self.tab_from)
+            .option(
+                SegmentedOption::new(
+                    "tab-files",
+                    "文件",
+                    cx.listener(|this, _, _, cx| this.switch_tab(false, cx)),
+                )
+                .icon(icons::FOLDER),
+            )
+            .option(
+                SegmentedOption::new(
+                    "tab-outline",
+                    "大纲",
+                    cx.listener(|this, _, _, cx| this.switch_tab(true, cx)),
+                )
+                .icon(icons::OUTLINE),
+            );
+
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(6.))
+            .mx(px(12.))
+            .mt(px(10.))
+            .mb(px(6.))
+            .child(tabs)
+            .child(
+                IconButton::new("sidebar-search-toggle", icons::SEARCH)
+                    .size(IconButtonSize::Lg)
+                    .icon_size(13.5)
+                    .active(self.state.search_open)
+                    .tooltip("查找文件  Ctrl+Shift+F")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.state.search_open {
+                            this.close_search(cx);
+                        } else {
+                            this.open_search(window, cx);
+                        }
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_files_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = *cx.theme();
+        let Some(root) = self.state.root.clone() else {
+            return self.render_no_folder(cx);
+        };
+
+        let mut panel = div()
+            .id("sidebar-drop-root")
+            .flex()
+            .flex_col()
+            .min_h_full()
+            .drag_over::<DraggedEntry>(move |style, _, _, _| {
+                style.bg(theme.accent.soft).rounded(px(6.))
+            })
+            .on_drop(cx.listener(move |this, dragged: &DraggedEntry, window, cx| {
+                this.handle_drop(dragged, root.clone(), window, cx);
+            }));
+
+        panel = match self.settings.view_mode {
+            pumice_storage::SidebarViewMode::Tree => panel.child(self.render_tree(window, cx)),
+            pumice_storage::SidebarViewMode::Library => {
+                panel.child(self.render_library(window, cx))
+            }
+        };
+        panel.into_any_element()
+    }
+}
+
+impl Render for SidebarView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = *cx.theme();
+        self.state.sync_footer_anim();
+        if self.state.advance_animations(self.active_path.as_deref(), Instant::now()) {
+            window.request_animation_frame();
+        }
+
+        let show = self.visible;
+        let generation = self.generation;
+        let width_val = self.state.width;
+        let show_footer = show && !self.show_outline && !self.state.search_open;
+        let footer_visible = self.state.footer_visible();
+        let footer_gen = self.state.footer_anim_gen;
+        let resize_lit = self.state.resize_hovered || self.state.resizing.is_some();
+
+        let body: AnyElement = if self.state.search_open {
+            self.render_search_panel(cx)
+        } else if self.show_outline {
+            self.outline.clone().into_any_element()
+        } else {
+            self.render_files_panel(window, cx)
+        };
+
+        let scroll = div()
+            .id("sidebar-scroll")
+            .track_focus(&self.state.focus)
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(8.))
+            .pb(px(if show_footer {
+                metrics::SIDEBAR_FOOTER_H + 8.
+            } else {
+                16.
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    if !this.show_outline && !this.state.search_open {
+                        cx.stop_propagation();
+                        this.open_context_menu(event.position, ContextTarget::Empty, cx);
+                    }
+                }),
+            )
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                this.handle_key_down(event, window, cx);
+            }))
+            .child(body);
+
+        let inner = div()
+            .id("sidebar-inner")
+            .relative()
+            .w(px(width_val))
+            .h_full()
+            .flex()
+            .flex_col()
+            .when(!self.state.search_open, |el| {
+                el.child(self.render_top_bar(cx))
+            })
+            .child(scroll)
+            .when(show_footer, |el| {
+                let footer = self.render_footer(cx);
+                let footer_anim = if footer_visible {
+                    anim::eased(anim::HOVER)
+                } else {
+                    anim::footer_hide()
+                };
+                el.child(footer.with_animation(
+                    ("sidebar-footer", footer_gen),
+                    footer_anim,
+                    move |el, delta| {
+                        let t = if footer_visible { delta } else { 1. - delta };
+                        el.bottom(px(-metrics::SIDEBAR_FOOTER_H * (1. - t)))
+                            .opacity(t)
+                    },
+                ))
+            })
+            .with_animation(
+                ("sidebar-inner", generation),
+                anim::eased(anim::SIDEBAR),
+                move |el, delta| {
+                    let alpha = if generation == 0 || !show { 1. } else { delta };
+                    let shift = if generation == 0 || !show {
+                        0.
+                    } else {
+                        -10. * (1. - delta)
+                    };
+                    el.opacity(alpha).ml(px(shift))
+                },
+            );
+
+        let content = if show {
+            inner.into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
+        div()
+            .id("sidebar")
+            .relative()
+            .h_full()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .bg(theme.surfaces.panel_bg)
+            .border_r_1()
+            .border_color(if show {
+                theme.borders.subtle.into()
+            } else {
+                transparent_black()
+            })
+            .on_hover(cx.listener(|this, &hovered, _, cx| {
+                if hovered && this.state.overlay_open() {
+                    return;
+                }
+                if this.state.hovered != hovered {
+                    this.state.hovered = hovered;
+                    cx.notify();
+                }
+            }))
+            .child(content)
+            .when(show, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .child(
+                            ResizeHandle::new("sidebar-resize")
+                                .hit_width(5.)
+                                .align_right()
+                                .lit(resize_lit)
+                                .on_hover(cx.listener(|this, &hovered, _, cx| {
+                                    if hovered && this.state.overlay_open() {
+                                        return;
+                                    }
+                                    if this.state.resize_hovered != hovered {
+                                        this.state.resize_hovered = hovered;
+                                        cx.notify();
+                                    }
+                                }))
+                                .on_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                    this.state.resizing =
+                                        Some((event.position.x, this.state.width));
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .with_animation(
+                ("sidebar", generation),
+                anim::eased(anim::SIDEBAR),
+                move |el, delta| {
+                    let width = if generation == 0 {
+                        if show { width_val } else { 0. }
+                    } else if show {
+                        anim::lerp(0., width_val, delta)
+                    } else {
+                        anim::lerp(width_val, 0., delta)
+                    };
+                    el.w(px(width))
+                },
+            )
+    }
+}

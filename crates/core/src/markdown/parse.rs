@@ -1,0 +1,971 @@
+//! pulldown-cmark 事件翻译、front matter 边界、首屏切分与行内对索引构建。
+
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+
+use super::model::{
+    Block, BlockKind, CodeBlock, Heading, InlineSpan, ItemMark, Link, Mark, Markdown,
+    MarkdownOptions, Picture, Span, Style, Styled, Task,
+};
+use super::scanners::{
+    build_skip_ranges, scan_bare_urls, scan_emoji, scan_escapes, scan_highlights,
+    scan_strong_labels, scan_sup_sub, text_replacements,
+};
+
+fn push_marks(
+    analysis: &mut Markdown,
+    owner: &Span,
+    tokens: impl IntoIterator<Item = Span>,
+    block: bool,
+) {
+    analysis.markers.extend(
+        tokens
+            .into_iter()
+            .filter(|token| !token.is_empty())
+            .map(|token| Mark {
+                owner: owner.clone(),
+                token,
+                block,
+            }),
+    );
+}
+
+pub(super) fn add_marks(
+    analysis: &mut Markdown,
+    owner: &Span,
+    tokens: impl IntoIterator<Item = Span>,
+) {
+    push_marks(analysis, owner, tokens, false);
+}
+
+fn add_block_marks(analysis: &mut Markdown, owner: &Span, tokens: impl IntoIterator<Item = Span>) {
+    push_marks(analysis, owner, tokens, true);
+}
+
+fn rebuild_owner_index(
+    source: impl Iterator<Item = Span>,
+    owners: &mut Vec<Span>,
+    owner_ends: &mut Vec<usize>,
+) {
+    owners.clear();
+    owners.extend(source);
+    owners.sort_unstable_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+    owners.dedup();
+    *owner_ends = owners
+        .iter()
+        .scan(0, |maximum, span| {
+            *maximum = (*maximum).max(span.end);
+            Some(*maximum)
+        })
+        .collect();
+}
+
+pub(super) fn prefix_ends(values: impl Iterator<Item = usize>) -> Vec<usize> {
+    values
+        .scan(0, |maximum, end| {
+            *maximum = (*maximum).max(end);
+            Some(*maximum)
+        })
+        .collect()
+}
+
+fn paired(text: &str, range: &Span, count: usize, allowed: &[u8]) -> Option<[Span; 2]> {
+    let slice = text.get(range.clone())?.as_bytes();
+    let ch = *slice.first()?;
+    if !allowed.contains(&ch) || slice.len() <= count * 2 {
+        return None;
+    }
+    (slice[..count]
+        .iter()
+        .chain(&slice[slice.len() - count..])
+        .all(|b| *b == ch))
+    .then(|| {
+        [
+            range.start..range.start + count,
+            range.end - count..range.end,
+        ]
+    })
+}
+
+fn prefix_marker(text: &str, allowed: &str) -> usize {
+    let mut chars = text.char_indices();
+    match chars.next() {
+        Some((_, ch)) if allowed.contains(ch) => ch.len_utf8(),
+        Some((_, ch)) if ch.is_ascii_digit() && allowed.contains('.') => {
+            let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+            if matches!(text.as_bytes().get(digits), Some(b'.' | b')')) {
+                digits + 1
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// 识别文档开头的 YAML front matter，返回 `(body_start, close_start)` 字节偏移。
+///
+/// `body_start` 为首行 `---` 换行后的正文起点；`close_start` 为闭围栏 `---` 或 `...` 的行首。
+pub fn front_matter_bounds(text: &str) -> Option<(usize, usize)> {
+    let mut lines = text.split_inclusive('\n');
+    let first = lines.next()?;
+    if first.trim_end() != "---" {
+        return None;
+    }
+    let body_start = first.len();
+    let mut pos = body_start;
+    for line in lines {
+        if matches!(line.trim_end(), "---" | "...") {
+            return Some((body_start, pos));
+        }
+        pos += line.len();
+    }
+    None
+}
+
+/// 大文档首屏分片的切点：不超过 `limit` 的最后一个「围栏之外的空行」。
+///
+/// 分片只用于让首屏先有格式：解析结果按前缀对齐，越界部分仍是纯文本。
+/// 切在围栏内会把代码块拆成两半，因此要跟踪围栏状态；找不到合适切点时返回 0。
+pub fn prefix_boundary(text: &str, limit: usize) -> usize {
+    let mut best = 0;
+    let mut fence = false;
+    let mut start = 0;
+    while start < text.len() && start < limit {
+        let end = text[start..]
+            .find('\n')
+            .map_or(text.len(), |index| start + index);
+        let line = &text[start..end];
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fence = !fence;
+        } else if !fence && line.trim().is_empty() {
+            best = (end + 1).min(text.len());
+        }
+        start = end + 1;
+    }
+    best
+}
+
+fn line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    starts.extend(
+        text.bytes()
+            .enumerate()
+            .filter(|(_, byte)| *byte == b'\n')
+            .map(|(index, _)| index + 1),
+    );
+    starts
+}
+
+fn line_of(starts: &[usize], offset: usize) -> usize {
+    starts
+        .partition_point(|start| *start <= offset)
+        .saturating_sub(1)
+}
+
+fn push_block(
+    blocks: &mut Vec<Block>,
+    kind: BlockKind,
+    start: usize,
+    end: usize,
+    starts: &[usize],
+) {
+    let end = end.max(start);
+    blocks.push(Block {
+        range: start..end,
+        kind,
+        first_line: line_of(starts, start),
+        last_line: line_of(starts, end.saturating_sub(1).max(start)),
+    });
+}
+
+fn close_block(
+    open: &mut Vec<(BlockKind, usize)>,
+    blocks: &mut Vec<Block>,
+    end: usize,
+    starts: &[usize],
+) {
+    if let Some((kind, start)) = open.pop() {
+        push_block(blocks, kind, start, end, starts);
+    }
+}
+
+/// 识别允许参与行内排版的标签，其他 HTML 交给原文显示。
+fn inline_html_tag(raw: &str) -> Option<(&str, bool)> {
+    let inner = raw.strip_prefix('<')?.strip_suffix('>')?.trim();
+    if inner.ends_with('/') {
+        return None;
+    }
+    let tag = inner.trim_start_matches('/').split_ascii_whitespace().next()?;
+    matches!(
+        tag,
+        "u" | "kbd" | "mark" | "span" | "s" | "del" | "sup" | "sub"
+    )
+    .then_some((tag, inner.starts_with('/')))
+}
+
+/// 按属性边界查找引号包围的 style 值，跳过其他属性的完整值。
+fn html_style(raw: &str) -> Option<&str> {
+    let mut rest = raw.get(raw.find(char::is_whitespace)?..)?.trim_start();
+    while !rest.is_empty() {
+        let (name, value) = rest.split_once('=')?;
+        let value = value.trim_start();
+        let quote = value.chars().next()?;
+        if !matches!(quote, '\'' | '"') {
+            return None;
+        }
+        let (body, tail) = value[1..].split_once(quote)?;
+        if name.trim() == "style" {
+            return Some(body);
+        }
+        rest = tail.trim_start();
+    }
+    None
+}
+
+/// 图片是否独占一行：整行去掉空白后就是图片语法本身。
+///
+/// Typora 区分块级与行内图片：块级按正文宽度居中，行内随文字排版。
+/// 这里只看单行（跨行 alt 极少见），代价是跨行写法按行内处理。
+fn picture_is_block(text: &str, range: &Span) -> bool {
+    let Some(before) = text.get(..range.start) else {
+        return false;
+    };
+    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
+    let Some(after) = text.get(range.end..) else {
+        return false;
+    };
+    let line_end = after
+        .find('\n')
+        .map_or(text.len(), |index| range.end + index);
+    let Some(line) = text.get(line_start..line_end) else {
+        return false;
+    };
+    let Some(token) = text.get(range.clone()) else {
+        return false;
+    };
+    !token.trim().is_empty() && line.trim() == token.trim()
+}
+
+pub(super) fn link_label_end(source: &str) -> Option<usize> {
+    let mut depth = 0;
+    let mut escaped = false;
+    for (index, ch) in source.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+impl Markdown {
+    pub fn parse(text: &str) -> Self {
+        Self::parse_with(text, MarkdownOptions::default())
+    }
+
+    pub fn parse_with(text: &str, options: MarkdownOptions) -> Self {
+        Self::parse_fragment(text, true, options)
+    }
+
+    pub(super) fn parse_fragment(
+        text: &str,
+        document_start: bool,
+        markdown_options: MarkdownOptions,
+    ) -> Self {
+        let mut result = Self::default();
+        let mut options = Options::ENABLE_TABLES
+            | Options::ENABLE_TASKLISTS
+            | Options::ENABLE_STRIKETHROUGH
+            // GFM 裸 URL 自动链接、脚注与按偏好开启的上下标。
+            | Options::ENABLE_MATH
+            | Options::ENABLE_GFM
+            | Options::ENABLE_FOOTNOTES;
+        if markdown_options.superscript {
+            options |= Options::ENABLE_SUPERSCRIPT;
+        }
+        if markdown_options.subscript {
+            options |= Options::ENABLE_SUBSCRIPT;
+        }
+        let starts = line_starts(text);
+        let mut heading: Option<Heading> = None;
+        let mut picture: Option<Picture> = None;
+        let mut link: Option<Link> = None;
+        let mut blocks: Vec<Block> = Vec::new();
+        let mut open: Vec<(BlockKind, usize)> = Vec::new();
+        let mut lists: Vec<bool> = Vec::new();
+        let mut html_stack = Vec::new();
+        // 单独识别文档头，使刚创建的空块和以空行起始的元数据也能编辑。
+        let mut offset = 0;
+        if document_start && let Some((body_start, close_start)) = front_matter_bounds(text) {
+            let close_len = text[close_start..]
+                .find('\n')
+                .map_or(text.len() - close_start, |i| i + 1);
+            offset = close_start + close_len;
+            let block = 0..offset;
+            let fences = [
+                0..text[..body_start].trim_end_matches('\n').len(),
+                close_start
+                    ..close_start + text[close_start..offset].trim_end_matches(['\r', '\n']).len(),
+            ];
+            add_block_marks(&mut result, &block, fences.clone());
+            result.front_matter_lines.extend(fences);
+            result.styles.push(Styled {
+                range: block.clone(),
+                style: Style::FrontMatter,
+            });
+            result.front_matter = Some(block);
+            push_block(&mut blocks, BlockKind::FrontMatter, 0, offset, &starts);
+        }
+        let parser = Parser::new_ext(&text[offset..], options);
+        // 引用定义由解析器收集，不出现在普通事件流中。
+        for (_, def) in parser.reference_definitions().iter() {
+            push_block(
+                &mut blocks,
+                BlockKind::Paragraph,
+                offset + def.span.start,
+                offset + def.span.end,
+                &starts,
+            );
+        }
+        let mut literal_run: Option<Span> = None;
+        for (event, range) in parser.into_offset_iter() {
+            let range = offset + range.start..offset + range.end;
+            // 只在连续的普通文本事件内补识别标签，代码、链接目标和块边界均隔开处理。
+            let literal = matches!(&event, Event::Text(value) if text.get(range.clone()) == Some(value.as_ref()))
+                && !matches!(open.last(), Some((BlockKind::Code | BlockKind::FrontMatter, _)));
+            if literal_run
+                .as_ref()
+                .is_some_and(|run| !literal || run.end != range.start)
+                && let Some(run) = literal_run.take()
+            {
+                scan_strong_labels(text, run, &mut result);
+            }
+            if literal {
+                literal_run.get_or_insert_with(|| range.clone()).end = range.end;
+            }
+            // 语义事件范围可能覆盖整个元素。只有通过原文校验的定界符才可隐藏。
+            let Some(source) = text.get(range.clone()) else {
+                continue;
+            };
+            let style = match event {
+                Event::Start(Tag::Heading { level, .. }) => {
+                    let level = level as u8;
+                    open.push((BlockKind::Heading(level), range.start));
+                    let mut underline = None;
+                    heading = Some(Heading {
+                        range: range.clone(),
+                        level,
+                        title: String::new(),
+                        underline: None,
+                    });
+                    let trimmed = source.trim_start_matches(' ');
+                    let offset = range.start + source.len() - trimmed.len();
+                    let leading = trimmed.bytes().take_while(|b| *b == b'#').count();
+                    if leading == level as usize {
+                        let end = offset
+                            + leading
+                            + trimmed[leading..]
+                                .bytes()
+                                .take_while(|b| matches!(b, b' ' | b'\t'))
+                                .count();
+                        let tail = source.trim_end_matches([' ', '\t', '\r', '\n']);
+                        let hashes = tail.bytes().rev().take_while(|b| *b == b'#').count();
+                        let closing = tail.len() - hashes;
+                        add_block_marks(&mut result, &range, [offset..end]);
+                        if hashes > 0
+                            && closing > end - range.start
+                            && tail.as_bytes()[closing - 1].is_ascii_whitespace()
+                        {
+                            add_block_marks(
+                                &mut result,
+                                &range,
+                                [range.start + closing - 1..range.start + tail.len()],
+                            );
+                        }
+                    } else if let Some(i) = source.trim_end_matches(['\r', '\n']).rfind('\n') {
+                        // Setext 标题：下划线并入标题块，渲染时按零高度行处理。
+                        let line = range.start + i + 1
+                            ..range.start + source.trim_end_matches(['\r', '\n']).len();
+                        add_block_marks(&mut result, &range, [line.clone()]);
+                        result.setext_lines.push(line.clone());
+                        underline = Some(line);
+                    }
+                    if let Some(value) = heading.as_mut() {
+                        value.underline = underline;
+                    }
+                    Some(Style::Heading(level))
+                }
+                Event::End(TagEnd::Heading(_)) => {
+                    close_block(&mut open, &mut blocks, range.end, &starts);
+                    if let Some(value) = heading.take() {
+                        result.headings.push(value);
+                    }
+                    None
+                }
+                Event::Start(Tag::Emphasis) => {
+                    if let Some(tokens) = paired(text, &range, 1, b"*_") {
+                        add_marks(&mut result, &range, tokens);
+                    }
+                    Some(Style::Emphasis)
+                }
+                Event::Start(Tag::Strong) => {
+                    if let Some(tokens) = paired(text, &range, 2, b"*_") {
+                        add_marks(&mut result, &range, tokens);
+                    }
+                    Some(Style::Strong)
+                }
+                Event::Start(Tag::Strikethrough) => {
+                    let count = source.bytes().take_while(|b| *b == b'~').count();
+                    if let Some(tokens) = paired(text, &range, count, b"~") {
+                        add_marks(&mut result, &range, tokens);
+                    }
+                    Some(Style::Strike)
+                }
+                Event::Code(code) => {
+                    let count = source.bytes().take_while(|b| *b == b'\x60').count();
+                    if let Some(tokens) = paired(text, &range, count, b"\x60") {
+                        add_marks(&mut result, &range, tokens);
+                    }
+                    if let Some(heading) = &mut heading {
+                        heading.title.push_str(&code);
+                    }
+                    if let Some(picture) = &mut picture {
+                        picture.alt.push_str(&code);
+                    }
+                    if let Some(link) = &mut link {
+                        link.label.push_str(&code);
+                    }
+                    Some(Style::Code)
+                }
+                Event::Start(Tag::CodeBlock(kind)) => {
+                    open.push((BlockKind::Code, range.start));
+                    let language = match &kind {
+                        CodeBlockKind::Fenced(info) => info
+                            .split_whitespace()
+                            .next()
+                            .map(|word| word.trim_start_matches('{').trim_end_matches('}'))
+                            .filter(|word| !word.is_empty())
+                            .map(str::to_owned),
+                        CodeBlockKind::Indented => None,
+                    };
+                    let mut fenced = false;
+                    let mut open_line = range.start..range.start;
+                    let mut info_span = range.start..range.start;
+                    let mut content = range.clone();
+                    let mut close_line = None;
+                    if matches!(kind, CodeBlockKind::Fenced(_)) {
+                        fenced = true;
+                        let mut lines = source.split_inclusive('\n');
+                        if let Some(first) = lines.next() {
+                            let first_body = first.trim_end_matches(['\r', '\n']);
+                            open_line = range.start..range.start + first_body.len();
+                            let leading = first_body.bytes().take_while(|b| *b == b' ').count();
+                            let marker = first_body.as_bytes().get(leading).copied();
+                            let length = first_body[leading..]
+                                .bytes()
+                                .take_while(|ch| Some(*ch) == marker)
+                                .count();
+                            let after_fence = (leading + length).min(first_body.len());
+                            info_span =
+                                (range.start + after_fence)..(range.start + first_body.len());
+                            let content_start = (range.start + first.len()).min(range.end);
+                            let mut content_end = range.end;
+                            if let Some(last) = lines.last() {
+                                let offset = range.end - last.len();
+                                let closing = last.trim();
+                                if length >= 3
+                                    && closing.len() >= length
+                                    && closing.bytes().all(|ch| Some(ch) == marker)
+                                {
+                                    close_line = Some(
+                                        offset..offset + last.trim_end_matches(['\r', '\n']).len(),
+                                    );
+                                    content_end = offset.max(content_start);
+                                }
+                            }
+                            content = content_start..content_end;
+                        }
+                    }
+                    result.code_blocks.push(CodeBlock {
+                        range: range.clone(),
+                        fenced,
+                        language,
+                        open_line,
+                        info_span,
+                        content,
+                        close_line,
+                    });
+                    Some(Style::Code)
+                }
+                Event::End(TagEnd::CodeBlock) => {
+                    close_block(&mut open, &mut blocks, range.end, &starts);
+                    None
+                }
+                Event::Start(Tag::BlockQuote(kind)) => {
+                    if kind.is_some()
+                        && let Some(pos) = source.find("[!")
+                        && let Some(end) = source[pos..].find(']')
+                    {
+                        add_block_marks(
+                            &mut result,
+                            &range,
+                            [range.start + pos..range.start + pos + end + 1],
+                        );
+                    }
+                    open.push((BlockKind::Quote, range.start));
+                    result.quotes.push(range.clone());
+                    let mut start = range.start;
+                    for line in source.split_inclusive('\n') {
+                        let trimmed = line.trim_start_matches(' ');
+                        let offset = start + line.len() - trimmed.len();
+                        if trimmed.starts_with('>') {
+                            let end =
+                                offset + 1 + usize::from(trimmed.as_bytes().get(1) == Some(&b' '));
+                            add_block_marks(
+                                &mut result,
+                                &(start..start + line.len()),
+                                [offset..end],
+                            );
+                        }
+                        start += line.len();
+                    }
+                    Some(Style::Quote)
+                }
+                Event::End(TagEnd::BlockQuote(_)) => {
+                    close_block(&mut open, &mut blocks, range.end, &starts);
+                    None
+                }
+                Event::Start(Tag::List(start)) => {
+                    let ordered = start.is_some();
+                    lists.push(ordered);
+                    open.push((BlockKind::List { ordered }, range.start));
+                    None
+                }
+                Event::End(TagEnd::List(_)) => {
+                    lists.pop();
+                    close_block(&mut open, &mut blocks, range.end, &starts);
+                    None
+                }
+                Event::Start(Tag::Item) => {
+                    open.push((
+                        BlockKind::ListItem {
+                            ordered: lists.last().copied().unwrap_or(false),
+                        },
+                        range.start,
+                    ));
+                    result.items.push(range.clone());
+                    let prefix = prefix_marker(source, "-+*.");
+                    // 行内投影将无序列表标记显示为圆点，有序列表保留编号。
+                    if prefix == 1 && source.starts_with(['-', '+', '*']) {
+                        result.styles.push(Styled {
+                            range: range.start..range.start + 1,
+                            style: Style::Bullet,
+                        });
+                    }
+                    // 标记连同尾随空白一起隐藏，由固定宽度的标记槽接管；
+                    // owner 取标记本身，光标只有落进标记字节内才显示原文。
+                    if prefix > 0 {
+                        let trailing = usize::from(
+                            source[prefix..]
+                                .bytes()
+                                .next()
+                                .is_some_and(|b| matches!(b, b' ' | b'\t')),
+                        );
+                        let marker = range.start..range.start + prefix + trailing;
+                        let last = source.as_bytes()[prefix - 1];
+                        let ordered = matches!(last, b'.' | b')');
+                        add_block_marks(&mut result, &marker, [marker.clone()]);
+                        result.item_marks.push(ItemMark {
+                            item: range.clone(),
+                            marker,
+                            ordered,
+                            number: ordered
+                                .then(|| source[..prefix - 1].trim().parse().ok())
+                                .flatten(),
+                            delimiter: if ordered { last as char } else { '.' },
+                            content: range.start + prefix + trailing,
+                        });
+                    }
+                    None
+                }
+                Event::End(TagEnd::Item) => {
+                    close_block(&mut open, &mut blocks, range.end, &starts);
+                    None
+                }
+                Event::Start(Tag::FootnoteDefinition(_)) => {
+                    open.push((BlockKind::Paragraph, range.start));
+                    None
+                }
+                Event::End(TagEnd::FootnoteDefinition) => {
+                    close_block(&mut open, &mut blocks, range.end, &starts);
+                    None
+                }
+                Event::Start(Tag::Paragraph) => {
+                    if source.trim().eq_ignore_ascii_case("[toc]") {
+                        let pos = range.start + source.find('[').unwrap();
+                        add_block_marks(&mut result, &range, [pos..pos + 5]);
+                    }
+                    open.push((BlockKind::Paragraph, range.start));
+                    None
+                }
+                Event::End(TagEnd::Paragraph) => {
+                    close_block(&mut open, &mut blocks, range.end, &starts);
+                    None
+                }
+                Event::Start(Tag::Link { dest_url, .. }) => {
+                    if source.starts_with('[') {
+                        if let Some(label_end) = link_label_end(source) {
+                            add_marks(
+                                &mut result,
+                                &range,
+                                [
+                                    range.start..range.start + 1,
+                                    range.start + label_end..range.end,
+                                ],
+                            );
+                        }
+                    } else if source.starts_with('<') && source.ends_with('>') {
+                        // `<url>` 自动链接：只隐藏尖括号，URL 本身仍是链接文字。
+                        add_marks(
+                            &mut result,
+                            &range,
+                            [range.start..range.start + 1, range.end - 1..range.end],
+                        );
+                    }
+                    link = Some(Link {
+                        range: range.clone(),
+                        target: dest_url.into_string(),
+                        label: String::new(),
+                    });
+                    Some(Style::Link)
+                }
+                Event::End(TagEnd::Link) => {
+                    if let Some(value) = link.take() {
+                        result.links.push(value);
+                    }
+                    None
+                }
+                Event::Start(Tag::Image { dest_url, .. }) => {
+                    picture = Some(Picture {
+                        range,
+                        target: dest_url.into_string(),
+                        alt: String::new(),
+                        block: false,
+                    });
+                    continue;
+                }
+                Event::End(TagEnd::Image) => {
+                    if let Some(mut value) = picture.take() {
+                        value.block = picture_is_block(text, &value.range);
+                        push_marks(
+                            &mut result,
+                            &value.range,
+                            [value.range.clone()],
+                            value.block,
+                        );
+                        result.pictures.push(value);
+                    }
+                    None
+                }
+                Event::Text(value) => {
+                    if literal {
+                        scan_emoji(source, range.start, &mut result);
+                    }
+                    if let Some(heading) = &mut heading {
+                        heading.title.push_str(&value);
+                    }
+                    if let Some(picture) = &mut picture {
+                        picture.alt.push_str(&value);
+                    }
+                    if let Some(link) = &mut link {
+                        link.label.push_str(&value);
+                    }
+                    result
+                        .replacements
+                        .extend(text_replacements(text, &range, &value));
+                    None
+                }
+                Event::HardBreak => {
+                    // 行尾的 `\\` 或两个空格：隐藏标记，换行本身由行模型负责。
+                    let token =
+                        range.start..range.start + source.trim_end_matches(['\r', '\n']).len();
+                    add_block_marks(&mut result, &range, [token]);
+                    None
+                }
+                Event::FootnoteReference(_) => {
+                    if source.starts_with("[^") && source.ends_with(']') {
+                        add_marks(
+                            &mut result,
+                            &range,
+                            [range.start..range.start + 2, range.end - 1..range.end],
+                        );
+                    }
+                    Some(Style::Footnote)
+                }
+                Event::Start(Tag::Superscript) => {
+                    if let Some(tokens) = paired(text, &range, 1, b"^") {
+                        add_marks(&mut result, &range, tokens);
+                    }
+                    Some(Style::Superscript)
+                }
+                Event::Start(Tag::Subscript) => {
+                    if let Some(tokens) = paired(text, &range, 1, b"~") {
+                        add_marks(&mut result, &range, tokens);
+                    }
+                    Some(Style::Subscript)
+                }
+                Event::TaskListMarker(checked) => {
+                    result.tasks.push(Task {
+                        range: range.clone(),
+                        checked,
+                    });
+                    Some(Style::Task(checked))
+                }
+                Event::Start(Tag::Table(_)) => {
+                    open.push((BlockKind::Table, range.start));
+                    result.tables.push(range);
+                    continue;
+                }
+                Event::End(TagEnd::Table) => {
+                    close_block(&mut open, &mut blocks, range.end, &starts);
+                    None
+                }
+                Event::InlineHtml(_) if inline_html_tag(source).is_some() => {
+                    let (name, closing) = inline_html_tag(source).unwrap();
+                    if !closing {
+                        html_stack.push((name, range));
+                    } else if html_stack.last().is_some_and(|(tag, _)| *tag == name) {
+                        let (_, opening) = html_stack.pop().unwrap();
+                        let owner = opening.start..range.end;
+                        let mut styles = match name {
+                            "u" => vec![Style::Underline],
+                            "kbd" => vec![Style::Keyboard],
+                            "s" | "del" => vec![Style::Strike],
+                            "sup" => vec![Style::Superscript],
+                            "sub" => vec![Style::Subscript],
+                            _ => Vec::new(),
+                        };
+                        let mut has_bg = false;
+                        if let Some(css) = html_style(&text[opening.clone()]) {
+                            for declaration in css.split(';') {
+                                let Some((key, value)) = declaration.split_once(':') else {
+                                    continue;
+                                };
+                                let value = value.trim();
+                                if key.trim() == "font-weight" && matches!(value, "bold" | "700")
+                                {
+                                    styles.push(Style::Strong);
+                                }
+                                if let Some(hex) = value.strip_prefix('#').filter(|h| h.len() == 6)
+                                    && let Ok(color) = u32::from_str_radix(hex, 16)
+                                {
+                                    match key.trim() {
+                                        "color" => styles.push(Style::HtmlTextColor(color)),
+                                        "background-color" => {
+                                            has_bg = true;
+                                            styles.push(Style::HtmlBackground(color));
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        if name == "mark" && !has_bg {
+                            styles.push(Style::Highlight);
+                        }
+                        for style in styles {
+                            result.styles.push(Styled {
+                                range: owner.clone(),
+                                style,
+                            });
+                        }
+                        add_marks(&mut result, &owner, [opening, range]);
+                    }
+                    continue;
+                }
+                Event::Html(_) | Event::InlineHtml(_)
+                    if source.trim_start().starts_with("<!--") =>
+                {
+                    add_marks(&mut result, &range, [range.clone()]);
+                    continue;
+                }
+                Event::InlineMath(_) | Event::DisplayMath(_) => {
+                    let width = if source.starts_with("$$") { 2 } else { 1 };
+                    if range.len() >= 2 * width {
+                        add_marks(
+                            &mut result,
+                            &range,
+                            [
+                                range.start..range.start + width,
+                                range.end - width..range.end,
+                            ],
+                        );
+                    }
+                    Some(Style::Math)
+                }
+                Event::Rule if source.trim() == "****" => {
+                    // 空加粗对与四星分割线有歧义，编辑器优先保留可编辑的标记。
+                    push_block(
+                        &mut blocks,
+                        BlockKind::Paragraph,
+                        range.start,
+                        range.end,
+                        &starts,
+                    );
+                    None
+                }
+                Event::Rule => {
+                    let token =
+                        range.start..range.start + source.trim_end_matches(['\r', '\n']).len();
+                    add_block_marks(&mut result, &range, [token]);
+                    push_block(
+                        &mut blocks,
+                        BlockKind::Rule,
+                        range.start,
+                        range.end,
+                        &starts,
+                    );
+                    Some(Style::Rule)
+                }
+                _ => None,
+            };
+            if let Some(style) = style {
+                result.styles.push(Styled { range, style });
+            }
+        }
+        if let Some(run) = literal_run {
+            scan_strong_labels(text, run, &mut result);
+        }
+
+        let skip = build_skip_ranges(&result);
+        if markdown_options.highlight {
+            scan_highlights(text, &skip, &mut result);
+        }
+        if markdown_options.superscript || markdown_options.subscript {
+            scan_sup_sub(text, markdown_options, &skip, &mut result);
+        }
+        scan_escapes(text, &skip, &mut result);
+        scan_bare_urls(text, &skip, &mut result);
+
+        result.pictures.sort_by_key(|item| item.range.start);
+        result.item_marks.sort_by_key(|mark| mark.item.start);
+        result.links.sort_by_key(|link| link.range.start);
+        result.replacements.sort_by_key(|item| item.range.start);
+        result.tasks.sort_by_key(|task| task.range.start);
+        result.markers.sort_by_key(|mark| mark.token.start);
+        result.styles.sort_by_key(|item| item.range.start);
+        // 外层块在前，同一起点时较长者优先，便于按行回溯。
+        blocks.sort_by(|a, b| {
+            a.first_line
+                .cmp(&b.first_line)
+                .then(b.last_line.cmp(&a.last_line))
+        });
+        result.blocks = blocks;
+        result.setext_lines.sort_by_key(|line| line.start);
+        result.scan_inline_pairs(text);
+        result.rebuild_indices();
+        result
+    }
+
+    /// 复用解析器的定界符区间，避免在代码正文中再次解释 Markdown。
+    fn scan_inline_pairs(&mut self, text: &str) {
+        let mut pairs =
+            std::collections::BTreeMap::<(usize, usize), (Option<Span>, Option<Span>)>::new();
+        for m in self
+            .markers
+            .iter()
+            .filter(|m| !m.block && m.owner != m.token)
+        {
+            let p = pairs.entry((m.owner.start, m.owner.end)).or_default();
+            if m.token.start == m.owner.start {
+                p.0 = Some(m.token.clone());
+            }
+            if m.token.end == m.owner.end {
+                p.1 = Some(m.token.clone());
+            }
+        }
+        for ((a, b), (open, close)) in pairs {
+            if let (Some(open), Some(close)) = (open, close)
+                && open.end <= close.start
+            {
+                let kind = match &text[open.clone()] {
+                    "**" | "__" => Style::Strong,
+                    "*" | "_" => Style::Emphasis,
+                    "~~" => Style::Strike,
+                    "==" => Style::Highlight,
+                    "^" => Style::Superscript,
+                    "~" => Style::Subscript,
+                    "<u>" => Style::Underline,
+                    "<kbd>" => Style::Keyboard,
+                    "<s>" | "<del>" => Style::Strike,
+                    "<sup>" => Style::Superscript,
+                    "<sub>" => Style::Subscript,
+                    "$" | "$$" => Style::Math,
+                    "[" | "<" => Style::Link,
+                    "[^" => Style::Footnote,
+                    _ => Style::Code,
+                };
+                let content = open.end..close.start;
+                if content.is_empty() {
+                    self.empty_pairs.push(a..b);
+                }
+                self.inline_spans.push(InlineSpan {
+                    owner: a..b,
+                    open,
+                    close,
+                    content,
+                    kind,
+                });
+            }
+        }
+        for pair in ["****", "``", "~~ ~~", "====", "<u></u>", "[]()"] {
+            for (pos, _) in text.match_indices(pair) {
+                let owner = pos..pos + pair.len();
+                if !self
+                    .front_matter
+                    .as_ref()
+                    .is_some_and(|span| span.contains(&pos))
+                    && self.code_block_at(pos).is_none()
+                    && !self
+                        .inline_spans
+                        .iter()
+                        .any(|s| s.owner.contains(&pos) && s.kind == Style::Code)
+                {
+                    self.empty_pairs.push(owner);
+                }
+            }
+        }
+        self.empty_pairs.sort_by_key(|r| r.start);
+        self.empty_pairs.dedup();
+    }
+
+    pub(super) fn rebuild_indices(&mut self) {
+        self.marker_ends = prefix_ends(self.markers.iter().map(|mark| mark.token.end));
+        self.style_ends = prefix_ends(self.styles.iter().map(|item| item.range.end));
+        rebuild_owner_index(
+            self.markers.iter().map(|mark| mark.owner.clone()),
+            &mut self.owners,
+            &mut self.owner_ends,
+        );
+        rebuild_owner_index(
+            self.markers
+                .iter()
+                .filter(|mark| !mark.block)
+                .map(|mark| mark.owner.clone()),
+            &mut self.inline_owners,
+            &mut self.inline_owner_ends,
+        );
+    }
+}

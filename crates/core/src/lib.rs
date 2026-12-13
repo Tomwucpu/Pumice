@@ -1,16 +1,19 @@
-mod document;
-mod highlight;
-mod list;
-mod markdown;
-mod table;
+pub mod blocks;
+pub mod document;
+pub mod edit_rules;
+pub mod highlight;
+pub mod list;
+pub mod markdown;
+pub mod rows;
+pub mod search;
+pub mod table;
 
+pub use blocks::*;
 pub use document::*;
+pub use edit_rules::*;
 pub use highlight::*;
 pub use list::*;
 pub use markdown::*;
+pub use rows::*;
+pub use search::*;
 pub use table::*;
-pub mod edit_rules;
-pub use edit_rules::*;
-
-pub mod blocks;
-pub use blocks::*;

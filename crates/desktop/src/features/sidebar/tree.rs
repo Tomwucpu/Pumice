@@ -1,0 +1,428 @@
+//! 侧栏文件夹树视图、无文件夹空态（含最近打开文件）与行内新建/重命名渲染。
+
+use gpui::{prelude::*, *};
+use pumice_storage::split_name_parts;
+
+use super::{
+    SidebarEvent, SidebarView,
+    state::{ContextTarget, DragBadge, DraggedEntry, InlineEdit, VisibleTreeItem},
+};
+use crate::ui::{
+    SplitFilename, bind_submit_cancel, icons,
+    theme::{ActiveTheme, fade, metrics, mix},
+};
+
+const SETTLED_EPSILON: f32 = 0.0005;
+
+impl SidebarView {
+    pub(super) fn render_tree(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = *cx.theme();
+        let Some(root) = self.state.root.clone() else {
+            return self.render_no_folder(cx);
+        };
+
+        let items = self.state.visible_tree_items();
+        let inline_create = match &self.state.inline_edit {
+            Some(InlineEdit::Create { dir, is_dir, field }) => {
+                Some((dir.clone(), *is_dir, field.clone()))
+            }
+            _ => None,
+        };
+        let inline_rename = match &self.state.inline_edit {
+            Some(InlineEdit::Rename { path, is_dir, field }) => {
+                Some((path.clone(), *is_dir, field.clone()))
+            }
+            _ => None,
+        };
+
+        let mut list = div().flex().flex_col();
+
+        if let Some((ref dir, is_dir, ref field)) = inline_create
+            && dir == &root
+        {
+            list = list.child(self.render_inline_create_row(0, is_dir, field, window, cx));
+        }
+
+        if items.is_empty() && inline_create.is_none() {
+            return list
+                .child(
+                    div()
+                        .px(px(10.))
+                        .py(px(16.))
+                        .text_size(px(12.5))
+                        .text_color(theme.text.muted)
+                        .child("文件夹为空或无匹配文件"),
+                )
+                .into_any_element();
+        }
+
+        for item in items {
+            let rename_field = inline_rename
+                .as_ref()
+                .and_then(|(p, _, f)| (p == &item.entry.path).then_some(f));
+            list = list.child(self.render_tree_row(&item, rename_field, window, cx));
+
+            if item.entry.is_dir
+                && item.expanded
+                && let Some((ref dir, is_dir, ref field)) = inline_create
+                && dir == &item.entry.path
+            {
+                list = list.child(self.render_inline_create_row(
+                    item.depth + 1,
+                    is_dir,
+                    field,
+                    window,
+                    cx,
+                ));
+            }
+        }
+
+        list.into_any_element()
+    }
+
+    fn render_tree_row(
+        &self,
+        item: &VisibleTreeItem,
+        rename_field: Option<&Entity<crate::ui::Field>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = *cx.theme();
+        let entry = &item.entry;
+        let path = entry.path.clone();
+        let is_dir = entry.is_dir;
+        let active = !is_dir && self.active_path.as_ref() == Some(&path);
+        let active_t = if is_dir { 0.0 } else { self.state.active_progress(&path) };
+        let kb_selected = self.state.selected_path.as_ref() == Some(&path);
+        let indent = 8.0 + item.depth as f32 * 14.0;
+        let key: SharedString = format!("tree:{}", path.display()).into();
+        let hover_t = self.state.item_hover.progress(&key);
+        let lit = active_t.max(hover_t);
+
+        let chevron = if is_dir {
+            div()
+                .w(px(12.))
+                .h(px(12.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icons::icon(
+                    if item.expanded {
+                        icons::CHEVRON_DOWN
+                    } else {
+                        icons::CHEVRON_RIGHT
+                    },
+                    8.,
+                    mix(theme.text.muted, theme.text.secondary, hover_t),
+                ))
+                .into_any_element()
+        } else {
+            div().w(px(12.)).h(px(12.)).flex_shrink_0().into_any_element()
+        };
+
+        let icon_color = if is_dir {
+            mix(theme.text.muted, theme.text.secondary, hover_t)
+        } else {
+            mix(
+                mix(theme.text.muted, theme.text.secondary, hover_t * 0.5),
+                theme.accent.primary,
+                active_t,
+            )
+        };
+        let icon = icons::icon(
+            if is_dir {
+                if item.expanded {
+                    icons::FOLDER_OPEN
+                } else {
+                    icons::FOLDER
+                }
+            } else {
+                icons::FILE
+            },
+            12.5,
+            icon_color,
+        );
+
+        let name_cell: AnyElement = if let Some(field) = rename_field {
+            if !field.read(cx).focus().is_focused(window) {
+                field.read(cx).focus().focus(window);
+            }
+            let owner_enter = cx.entity().clone();
+            let owner_esc = cx.entity().clone();
+            bind_submit_cancel(
+                div().flex_1().min_w_0().child(field.clone()),
+                move |window, cx| owner_enter.update(cx, |this, cx| this.commit_inline_edit(window, cx)),
+                move |_, cx| owner_esc.update(cx, |this, cx| this.cancel_inline_edit(cx)),
+            )
+            .into_any_element()
+        } else if is_dir {
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(mix(theme.text.secondary, theme.text.primary, lit))
+                .child(entry.name.clone())
+                .into_any_element()
+        } else {
+            let text_color = mix(theme.text.secondary, theme.text.primary, lit);
+            let ext_color: Rgba = fade(theme.text.muted, 0.72).into();
+            SplitFilename::new(entry.stem.clone(), entry.ext.clone())
+                .colors(text_color, ext_color)
+                .font_size(12.5)
+                .ext_size(11.5)
+                .font_weight(if active_t > 0.5 {
+                    FontWeight(550.)
+                } else {
+                    FontWeight::NORMAL
+                })
+                .into_any_element()
+        };
+
+        let is_renaming = rename_field.is_some();
+        let drag_payload = DraggedEntry {
+            path: path.clone(),
+            name: entry.name.clone(),
+            is_dir,
+        };
+        let target_ctx = if is_dir {
+            ContextTarget::Folder(path.clone())
+        } else {
+            ContextTarget::File(path.clone())
+        };
+        let click_entry = entry.clone();
+        let row_path = path.clone();
+        let drop_dir = if is_dir { path.clone() } else { item.parent.clone() };
+        let hover_key = key.clone();
+
+        let row = div()
+            .id(key)
+            .relative()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .h(px(metrics::TREE_ROW_H))
+            .pl(px(indent))
+            .pr(px(8.))
+            .rounded(px(5.))
+            .cursor_pointer()
+            .text_size(px(12.5))
+            .when(!is_dir && !entry.editable, |el| el.opacity(0.65))
+            .bg(fade(theme.states.hover, hover_t * (1.0 - active_t)))
+            .when(kb_selected && !active, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(theme.accent.primary),
+                )
+            })
+            .when(active_t > SETTLED_EPSILON, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(4.))
+                        .bottom(px(4.))
+                        .w(px(3.))
+                        .rounded_r(px(2.))
+                        .bg(fade(theme.accent.primary, active_t)),
+                )
+            })
+            .on_hover(cx.listener(move |this, &hovered, _, cx| {
+                this.set_item_hover(hover_key.clone(), hovered, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.state.selected_path = Some(row_path.clone());
+                    this.open_context_menu(event.position, target_ctx.clone(), cx);
+                }),
+            )
+            .when(!is_renaming, |el| {
+                el.on_click(cx.listener(move |this, _, window, cx| {
+                    this.state.selected_path = Some(click_entry.path.clone());
+                    this.state.focus.focus(window);
+                    this.open_entry(&click_entry, cx);
+                }))
+                .on_drag(drag_payload, move |drag, _, _, cx| {
+                    cx.new(|_| DragBadge {
+                        label: drag.name.clone().into(),
+                    })
+                })
+                .drag_over::<DraggedEntry>(move |style, _, _, _| {
+                    style.bg(theme.accent.soft).rounded(px(5.))
+                })
+                .on_drop(cx.listener(move |this, drag: &DraggedEntry, window, cx| {
+                    cx.stop_propagation();
+                    this.handle_drop(drag, drop_dir.clone(), window, cx);
+                }))
+            })
+            .child(chevron)
+            .child(icon)
+            .child(name_cell);
+
+        div()
+            .rounded(px(5.))
+            .bg(fade(theme.states.selected, active_t))
+            .child(row)
+            .into_any_element()
+    }
+
+    fn render_inline_create_row(
+        &self,
+        depth: usize,
+        is_dir: bool,
+        field: &Entity<crate::ui::Field>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = *cx.theme();
+        let indent = 8.0 + depth as f32 * 14.0;
+        if !field.read(cx).focus().is_focused(window) {
+            field.read(cx).focus().focus(window);
+        }
+
+        let owner_enter = cx.entity().clone();
+        let owner_esc = cx.entity().clone();
+        let field_box = bind_submit_cancel(
+            div().flex_1().min_w_0().child(field.clone()),
+            move |window, cx| owner_enter.update(cx, |this, cx| this.commit_inline_edit(window, cx)),
+            move |_, cx| owner_esc.update(cx, |this, cx| this.cancel_inline_edit(cx)),
+        );
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(metrics::TREE_ROW_H))
+            .pl(px(indent + 16.))
+            .pr(px(6.))
+            .child(icons::icon(
+                if is_dir { icons::FOLDER } else { icons::FILE },
+                12.,
+                theme.accent.primary,
+            ))
+            .child(field_box)
+            .into_any_element()
+    }
+
+    pub(super) fn render_no_folder(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = *cx.theme();
+        let mut panel = div().flex().flex_col().gap(px(8.)).pt(px(4.));
+
+        let open_key: SharedString = "empty-open-folder".into();
+        let open_hover = self.state.item_hover.progress(&open_key);
+        let open_btn = div()
+            .id("empty-open-folder")
+            .mx(px(4.))
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(8.))
+            .bg(mix(
+                theme.accent.soft,
+                fade(theme.accent.primary, 0.18).into(),
+                open_hover,
+            ))
+            .border_1()
+            .border_color(fade(theme.accent.primary, 0.35))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_size(px(12.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.accent.primary)
+            .on_hover(cx.listener(move |this, &hovered, _, cx| {
+                this.set_item_hover(open_key.clone(), hovered, cx);
+            }))
+            .on_click(cx.listener(|this, _, _, cx| this.choose_folder_dialog(cx)))
+            .child(icons::icon(icons::FOLDER_OPEN, 14., theme.accent.primary))
+            .child("打开文件夹…");
+        panel = panel.child(open_btn);
+
+        if !self.recent_files.is_empty() {
+            panel = panel.child(
+                div()
+                    .px(px(8.))
+                    .pt(px(6.))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text.muted)
+                    .child("最近打开的文件"),
+            );
+            for (index, path) in self.recent_files.iter().cloned().enumerate() {
+                let name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let (stem, ext) = split_name_parts(&name, false);
+                let active_t = self.state.active_progress(&path);
+                let key: SharedString = format!("recent:{index}").into();
+                let hover_t = self.state.item_hover.progress(&key);
+                let lit = active_t.max(hover_t);
+                let hover_key = key.clone();
+                let click_path = path.clone();
+
+                panel = panel.child(
+                    div()
+                        .rounded(px(5.))
+                        .bg(fade(theme.states.selected, active_t))
+                        .child(
+                            div()
+                                .id(("recent-doc", index))
+                                .relative()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .h(px(metrics::TREE_ROW_H))
+                                .px(px(10.))
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .text_size(px(12.5))
+                                .bg(fade(theme.states.hover, hover_t * (1.0 - active_t)))
+                                .on_hover(cx.listener(move |this, &hovered, _, cx| {
+                                    this.set_item_hover(hover_key.clone(), hovered, cx);
+                                }))
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(SidebarEvent::OpenFile(click_path.clone()));
+                                }))
+                                .child(icons::icon(
+                                    icons::FILE,
+                                    12.,
+                                    mix(theme.text.muted, theme.accent.primary, active_t),
+                                ))
+                                .child(
+                                    SplitFilename::new(stem, ext)
+                                        .colors(
+                                            mix(theme.text.secondary, theme.text.primary, lit),
+                                            fade(theme.text.muted, 0.72).into(),
+                                        )
+                                        .font_size(12.5)
+                                        .ext_size(11.5),
+                                ),
+                        ),
+                );
+            }
+        } else {
+            panel = panel.child(
+                div()
+                    .px(px(10.))
+                    .py(px(10.))
+                    .text_size(px(12.))
+                    .text_color(theme.text.muted)
+                    .child("打开文件夹浏览与搜索本地笔记"),
+            );
+        }
+
+        panel.into_any_element()
+    }
+}

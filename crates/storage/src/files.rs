@@ -1,5 +1,6 @@
+//! 文档与草稿的原子读写、SHA-256 校验以及本地 Store。
+
 use std::{
-    collections::BTreeMap,
     env, fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -9,41 +10,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{ImageSettings, PendingPicture, SidebarSettings};
-
-/// 界面外观偏好。`System` 跟随窗口外观，其余为用户显式选择。
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Appearance {
-    #[default]
-    System,
-    Light,
-    Dark,
-}
-
-/// Typora 风格的 Markdown 扩展语法开关，默认全关以对齐 Typora 1.14.9。
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(default)]
-pub struct MarkdownSettings {
-    pub enable_highlight: bool,
-    pub enable_superscript: bool,
-    pub enable_subscript: bool,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct Settings {
-    pub images: ImageSettings,
-    pub recent: Vec<PathBuf>,
-    pub appearance: Appearance,
-    /// 表格列宽，键为「文档路径#表格序号」，值为每列宽度（px）。
-    /// 表格在源文中的偏移会随编辑漂移，所以键用路径加序号而不是偏移。
-    pub table_widths: BTreeMap<String, Vec<f32>>,
-    /// 左侧边栏视图、根目录、排序与过滤设置。
-    pub sidebar: SidebarSettings,
-    /// Markdown 扩展内联语法偏好设置。
-    pub markdown: MarkdownSettings,
-}
+use crate::{PendingPicture, Settings};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Draft {
@@ -65,8 +32,12 @@ pub struct FileText {
     pub hash: [u8; 32],
 }
 
+pub fn read_bytes(path: &Path) -> Result<Vec<u8>> {
+    fs::read(path).with_context(|| format!("无法读取 {}", path.display()))
+}
+
 pub fn read_document(path: &Path) -> Result<FileText> {
-    let bytes = fs::read(path).with_context(|| format!("无法读取 {}", path.display()))?;
+    let bytes = read_bytes(path)?;
     let bom = bytes.starts_with(b"\xef\xbb\xbf");
     let source = std::str::from_utf8(if bom { &bytes[3..] } else { &bytes })
         .context("文件不是有效的 UTF-8")?
@@ -175,46 +146,4 @@ impl Store {
         crate::write_picture(&path, bytes)?;
         Ok(path)
     }
-}
-
-#[derive(Clone)]
-pub struct Entry {
-    pub path: PathBuf,
-    pub directory: bool,
-}
-
-pub fn list_directory(path: &Path) -> Result<Vec<Entry>> {
-    let mut items = Vec::new();
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        let path = entry.path();
-        if kind.is_dir()
-            || kind.is_file()
-                && path
-                    .extension()
-                    .and_then(|value| value.to_str())
-                    .is_some_and(|value| {
-                        ["md", "markdown"]
-                            .iter()
-                            .any(|ext| value.eq_ignore_ascii_case(ext))
-                    })
-        {
-            items.push(Entry {
-                path,
-                directory: kind.is_dir(),
-            });
-        }
-    }
-    items.sort_by_key(|item| {
-        (
-            !item.directory,
-            item.path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_lowercase(),
-        )
-    });
-    Ok(items)
 }

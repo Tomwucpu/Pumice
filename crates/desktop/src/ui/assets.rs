@@ -1,0 +1,106 @@
+//! 编译期嵌入 SVG 图标资源注册源。
+
+use std::borrow::Cow;
+
+use gpui::{AssetSource, Result, SharedString};
+
+/// 全部图标在编译期嵌入可执行文件，运行时不依赖外部目录。
+pub struct Assets;
+
+macro_rules! icons {
+    ($($name:literal => $file:literal),* $(,)?) => {
+        const ICONS: &[(&str, &[u8])] = &[
+            $(($name, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons/", $file)))),*
+        ];
+    };
+}
+
+icons! {
+    "icons/sidebar.svg" => "sidebar.svg",
+    "icons/back.svg" => "back.svg",
+    "icons/sun.svg" => "sun.svg",
+    "icons/moon.svg" => "moon.svg",
+    "icons/settings.svg" => "settings.svg",
+    "icons/minimize.svg" => "minimize.svg",
+    "icons/maximize.svg" => "maximize.svg",
+    "icons/close.svg" => "close.svg",
+    "icons/search.svg" => "search.svg",
+    "icons/arrow-up.svg" => "arrow-up.svg",
+    "icons/arrow-down.svg" => "arrow-down.svg",
+    "icons/chevron-down.svg" => "chevron-down.svg",
+    "icons/chevron-right.svg" => "chevron-right.svg",
+    "icons/folder.svg" => "folder.svg",
+    "icons/file.svg" => "file.svg",
+    "icons/outline.svg" => "outline.svg",
+    "icons/mode.svg" => "mode.svg",
+    "icons/check.svg" => "check.svg",
+    "icons/align-left.svg" => "align-left.svg",
+    "icons/align-center.svg" => "align-center.svg",
+    "icons/align-right.svg" => "align-right.svg",
+    "icons/grip-vertical.svg" => "grip-vertical.svg",
+    "icons/grip-horizontal.svg" => "grip-horizontal.svg",
+    "icons/plus.svg" => "plus.svg",
+    "icons/more-vertical.svg" => "more-vertical.svg",
+    "icons/file-tree.svg" => "file-tree.svg",
+    "icons/file-list.svg" => "file-list.svg",
+    "icons/folder-open.svg" => "folder-open.svg",
+    "icons/pin.svg" => "pin.svg",
+    "icons/trash.svg" => "trash.svg",
+    "icons/refresh.svg" => "refresh.svg",
+    "icons/folder-group.svg" => "folder-group.svg",
+    "icons/sort-natural.svg" => "sort-natural.svg",
+    "icons/sort-alpha.svg" => "sort-alpha.svg",
+    "icons/sort-modified.svg" => "sort-modified.svg",
+    "icons/sort-created.svg" => "sort-created.svg",
+    "icons/case-sensitive.svg" => "case-sensitive.svg",
+    "icons/whole-word.svg" => "whole-word.svg",
+    "icons/regex.svg" => "regex.svg",
+}
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        Ok(ICONS
+            .iter()
+            .find(|(name, _)| *name == path)
+            .map(|(_, bytes)| Cow::Borrowed(*bytes)))
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        if path.is_empty() {
+            return Ok(vec!["icons".into()]);
+        }
+        if path == "icons" {
+            return Ok(ICONS
+                .iter()
+                .filter_map(|(name, _)| name.strip_prefix("icons/").map(SharedString::from))
+                .collect());
+        }
+        Ok(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_icon_loads_from_the_registry() {
+        for (name, bytes) in ICONS {
+            assert!(
+                bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml"),
+                "{name} 不是 SVG"
+            );
+            let loaded = Assets.load(name).unwrap().expect("图标应能加载");
+            assert_eq!(loaded.len(), bytes.len(), "{name}");
+        }
+    }
+
+    #[test]
+    fn list_exposes_the_icon_directory() {
+        let names = Assets.list("icons").unwrap();
+        assert_eq!(names.len(), ICONS.len());
+        assert_eq!(Assets.list("").unwrap(), vec![SharedString::from("icons")]);
+        assert!(Assets.list("missing").unwrap().is_empty());
+        assert!(Assets.load("icons/missing.svg").unwrap().is_none());
+    }
+}

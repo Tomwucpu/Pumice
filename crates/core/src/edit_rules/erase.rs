@@ -1,0 +1,205 @@
+//! 退格与前向删除：成对定界符消除、字素边界剥离与块首标记退回。
+
+use unicode_segmentation::UnicodeSegmentation;
+
+use super::{EditPlan, apply_renumber_tail, edit, replace};
+use crate::{Markdown, Selection, dedent_line, indent_step, parse_prefix};
+
+pub fn plan_erase(text: &str, sel: Selection, md: &Markdown, forward: bool) -> Option<EditPlan> {
+    let r = sel.range();
+    let at = r.start;
+    if !r.is_empty() {
+        return Some(replace(r, ""));
+    }
+    if let Some(body) = md.front_matter_body() {
+        let content = &text[body.clone()];
+        let end = body.start
+            + content
+                .strip_suffix("\r\n")
+                .or_else(|| content.strip_suffix('\n'))
+                .unwrap_or(content)
+                .len();
+        if (!forward && at == body.start) || (forward && at == end) {
+            // 空块整体删除；非空块边缘保护隐藏围栏。
+            return Some(if end == body.start {
+                edit(md.front_matter.clone()?, "", 0)
+            } else {
+                edit(at..at, "", at)
+            });
+        }
+    }
+    let before = &text[..at];
+    let after = &text[at..];
+    if !forward {
+        for (left, right) in [
+            ("**", "**"),
+            ("~~", "~~"),
+            ("==", "=="),
+            ("(", ")"),
+            ("[", "]"),
+            ("{", "}"),
+            ("\"", "\""),
+            ("'", "'"),
+            ("`", "`"),
+            ("*", "*"),
+            ("_", "_"),
+            ("^", "^"),
+            ("~", "~"),
+            ("（", "）"),
+            ("【", "】"),
+            ("「", "」"),
+        ] {
+            if before.ends_with(left) && after.starts_with(right) {
+                return Some(replace(at - left.len()..at + right.len(), ""));
+            }
+        }
+    }
+    // 折叠边缘先删除内容中的一个完整字素，保留两端标记；
+    // 若外层包含嵌套行内样式（如 `***abc***`），向内钻取到共享同侧边缘的真实正文容器。
+    let boundary = md
+        .inline_spans
+        .iter()
+        .filter(|s| {
+            if forward {
+                s.owner.start == at
+            } else {
+                s.owner.end == at
+            }
+        })
+        .min_by_key(|s| s.owner.len());
+    if let Some(outer) = boundary {
+        let mut inner = outer;
+        while let Some(nested) = md
+            .inline_spans
+            .iter()
+            .filter(|s| {
+                s.owner.start >= inner.content.start
+                    && s.owner.end <= inner.content.end
+                    && if forward {
+                        s.owner.start == inner.content.start
+                    } else {
+                        s.owner.end == inner.content.end
+                    }
+            })
+            .min_by_key(|s| s.owner.len())
+        {
+            inner = nested;
+        }
+        let content = &text[inner.content.clone()];
+        let g = if forward {
+            content.graphemes(true).next()
+        } else {
+            content.graphemes(true).next_back()
+        };
+        let n = g.map_or(0, str::len);
+        if n == content.len() {
+            let remove = if outer.content == inner.owner
+                || (outer.content.start == inner.owner.start
+                    && outer.content.end == inner.owner.end)
+            {
+                outer.owner.clone()
+            } else {
+                inner.owner.clone()
+            };
+            return Some(replace(remove, ""));
+        }
+        let erased = if forward {
+            inner.content.start..inner.content.start + n
+        } else {
+            inner.content.end - n..inner.content.end
+        };
+        let mut p = edit(erased, "", if forward { at } else { at - n });
+        p.expand_owner = Some(outer.owner.start..outer.owner.end - n);
+        return Some(p);
+    }
+    if !forward {
+        if let Some(code) = md
+            .code_blocks
+            .iter()
+            .find(|b| b.fenced && at == b.content.start)
+        {
+            if text[code.content.clone()]
+                .trim_end_matches(['\r', '\n'])
+                .is_empty()
+            {
+                return Some(replace(code.range.clone(), ""));
+            }
+            return Some(edit(at..at, "", at));
+        }
+        let start = before.rfind('\n').map_or(0, |i| i + 1);
+        let line = text[start..].split('\n').next().unwrap_or("");
+        if let Some(p) = parse_prefix(line) {
+            let body = &line[p.content..];
+            if at == start + p.content + 4
+                && ["[ ] ", "[x] ", "[X] "]
+                    .iter()
+                    .any(|s| body.starts_with(s))
+            {
+                return Some(replace(at - 4..at, ""));
+            }
+            if at == start + p.content {
+                if let Some((p, n)) = dedent_line(line, start, indent_step(line)) {
+                    return Some(edit(p..p + n, "", at - n));
+                }
+                if !p.marker.is_empty() {
+                    let mut plan = replace(at - p.marker.len()..at, "");
+                    if p.ordered {
+                        apply_renumber_tail(
+                            text,
+                            start + line.trim_end_matches('\r').len(),
+                            &p,
+                            p.number.unwrap_or(1),
+                            &mut plan,
+                        );
+                    }
+                    return Some(plan);
+                }
+                if let Some(i) = p.quote.rfind('>') {
+                    return Some(replace(start + i..at, ""));
+                }
+            }
+        }
+        if let Some(prefix) = md.heading_prefix_range(start, line)
+            && at == prefix.end
+        {
+            return Some(replace(prefix, ""));
+        }
+        if at == start && before.ends_with("\r\n\r\n") {
+            return Some(replace(at - 4..at, ""));
+        }
+        if at == start && before.ends_with("\n\n") {
+            return Some(replace(at - 2..at, ""));
+        }
+    }
+    // 在正文内部删去最后一个字素时，两个标记要一起消失。
+    if let Some(span) = md
+        .inline_spans
+        .iter()
+        .filter(|s| {
+            if forward {
+                s.content.start == at
+            } else {
+                s.content.end == at
+            }
+        })
+        .min_by_key(|s| s.content.len())
+        && text[span.content.clone()].graphemes(true).count() == 1
+    {
+        return Some(replace(span.owner.clone(), ""));
+    }
+    let n = if forward {
+        after.graphemes(true).next()?
+    } else {
+        before.graphemes(true).next_back()?
+    }
+    .len();
+    Some(replace(if forward { at..at + n } else { at - n..at }, ""))
+}
+
+pub fn plan_backspace(text: &str, sel: Selection, md: &Markdown) -> Option<EditPlan> {
+    plan_erase(text, sel, md, false)
+}
+
+pub fn plan_delete(text: &str, sel: Selection, md: &Markdown) -> Option<EditPlan> {
+    plan_erase(text, sel, md, true)
+}

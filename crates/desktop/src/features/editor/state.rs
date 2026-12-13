@@ -1,0 +1,668 @@
+//! 编辑器状态模型：文档、选区、块树、高亮/排版缓存、IME 组合态与拖选快照。
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    rc::Rc,
+};
+
+use gpui::*;
+use pumice_core::{
+    BlockTree, CodeBlock, Document, HighlightToken, Markdown, MarkdownOptions, Rows, Selection,
+    highlight_block, prefix_boundary,
+};
+
+use super::{
+    geometry::Geometry,
+    layout::RenderMode,
+    projection::RowLayout,
+};
+use crate::features::outline::Entry as OutlineEntry;
+
+pub const SYNC_PARSE_LIMIT: usize = 64 * 1024;
+
+pub(super) struct Composition {
+    pub original: Range<usize>,
+    pub view: Document,
+    pub rows: Rows,
+    pub block_tree: BlockTree,
+    pub marked: Range<usize>,
+    pub selection: Selection,
+    pub syntax: Option<Markdown>,
+}
+
+#[derive(Default)]
+pub(super) enum TextDrag {
+    #[default]
+    Idle,
+    Pressed(Point<Pixels>),
+    Selecting,
+}
+
+impl TextDrag {
+    pub fn should_extend(&mut self, position: Point<Pixels>) -> bool {
+        match self {
+            Self::Idle => false,
+            Self::Pressed(origin) if (position - *origin).magnitude() <= 2. => false,
+            Self::Pressed(_) | Self::Selecting => {
+                *self = Self::Selecting;
+                true
+            }
+        }
+    }
+}
+
+pub(super) fn drag_frozen<'a>(
+    text_drag: &TextDrag,
+    frozen: Option<&'a [Range<usize>]>,
+) -> Option<&'a [Range<usize>]> {
+    match text_drag {
+        TextDrag::Idle => None,
+        TextDrag::Pressed(_) | TextDrag::Selecting => frozen,
+    }
+}
+
+pub(super) fn frozen_at_press(
+    syntax: &Markdown,
+    doc: &Document,
+    selection: Selection,
+    focused: bool,
+) -> Vec<Range<usize>> {
+    let mut frozen = revealed_inline_at(syntax, doc, selection, None);
+    if focused
+        && selection.range().is_empty()
+        && let Some(prefix) = heading_prefix_at(syntax, doc, selection.head)
+        && !frozen.contains(&prefix)
+    {
+        frozen.push(prefix);
+    }
+    frozen
+}
+
+pub(super) fn heading_prefix_at(
+    syntax: &Markdown,
+    doc: &Document,
+    offset: usize,
+) -> Option<Range<usize>> {
+    let line = doc.line_at(offset.min(doc.len()));
+    let start = doc.line_start(line);
+    let text = doc.slice(start..doc.line_end(line));
+    syntax.heading_prefix_range(start, &text)
+}
+
+pub(super) fn revealed_inline_at(
+    syntax: &Markdown,
+    doc: &Document,
+    selection: Selection,
+    frozen: Option<&[Range<usize>]>,
+) -> Vec<Range<usize>> {
+    if let Some(frozen) = frozen {
+        return frozen.to_vec();
+    }
+    let range = selection.range();
+    if range.is_empty() {
+        return syntax.inline_owners_at(selection.head);
+    }
+    syntax.inline_revealed_between(range.start, last_char_start(doc, range.end, range.start))
+}
+
+pub(super) fn last_char_start(doc: &Document, end: usize, first: usize) -> usize {
+    let end = doc.floor_boundary(end);
+    doc.grapheme(end, false).max(first)
+}
+
+pub(super) fn inline_owner_revealed(
+    owner: &Range<usize>,
+    doc: &Document,
+    selection: Selection,
+) -> bool {
+    let range = selection.range();
+    if range.is_empty() {
+        return owner.contains(&selection.head) || owner.end == selection.head;
+    }
+    let last = last_char_start(doc, range.end, range.start);
+    [range.start, last]
+        .into_iter()
+        .any(|offset| owner.start <= offset && offset < owner.end)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ShapeKey {
+    pub revision: u64,
+    pub generation: u64,
+    pub width: u32,
+    pub anchor: usize,
+    pub head: usize,
+    pub source: bool,
+    pub hits: usize,
+    pub hit: Option<usize>,
+    pub editor_focused: bool,
+    pub composing: bool,
+    pub dark: bool,
+}
+
+pub(super) struct ShapeEntry {
+    pub key: ShapeKey,
+    pub layout: RowLayout,
+    pub projection: super::projection::Projection,
+    pub bg_spans: Vec<(Range<usize>, Hsla)>,
+}
+
+pub(super) struct CachedHighlight {
+    pub revision: u64,
+    pub lines: Rc<Vec<Vec<HighlightToken>>>,
+}
+
+pub(super) struct CodeRowInfo {
+    pub block_start: usize,
+    pub fenced: bool,
+    pub language: Option<String>,
+    pub info_span: Range<usize>,
+    pub copy_range: Range<usize>,
+    pub first_of_code: bool,
+    pub last_of_code: bool,
+    pub gutter_w: Pixels,
+    pub line_number: Option<usize>,
+    pub caret_inside: bool,
+}
+
+pub struct EditorState {
+    pub doc: Document,
+    pub selection: Selection,
+    pub source: bool,
+    pub focus: FocusHandle,
+    pub list: ListState,
+    pub rows: Rows,
+    pub block_tree: BlockTree,
+    pub parsed: Markdown,
+    pub open_details: BTreeSet<usize>,
+    pub outline: Vec<OutlineEntry>,
+    pub words: usize,
+    pub hits: Vec<Range<usize>>,
+    pub hit: Option<usize>,
+    pub parsed_revision: u64,
+    pub parsed_generation: u64,
+    pub generation: u64,
+    pub parsing: bool,
+    pub queued: Option<Task<()>>,
+    pub(super) composition: Option<Composition>,
+    pub(super) layouts: Rc<RefCell<BTreeMap<usize, Geometry>>>,
+    pub(super) highlights: RefCell<BTreeMap<usize, CachedHighlight>>,
+    pub(super) shapes: RefCell<BTreeMap<usize, Rc<ShapeEntry>>>,
+    pub expanded_inline: Option<Range<usize>>,
+    pub frozen_inline: Option<Vec<Range<usize>>>,
+    pub preferred_x: Cell<Option<Pixels>>,
+    pub(super) text_drag: TextDrag,
+    pub caret_on: bool,
+    pub task_toggle_seq: u64,
+    pub task_anim: Option<(usize, bool, u64)>,
+}
+
+impl EditorState {
+    pub fn new(cx: &mut Context<super::EditorView>) -> Self {
+        Self {
+            doc: Document::new(""),
+            selection: Selection::default(),
+            source: false,
+            focus: cx.focus_handle(),
+            list: ListState::new(1, ListAlignment::Top, px(160.)),
+            rows: Rows::default(),
+            block_tree: BlockTree::default(),
+            parsed: Markdown::default(),
+            open_details: Default::default(),
+            outline: Vec::new(),
+            words: 0,
+            hits: Vec::new(),
+            hit: None,
+            parsed_revision: 0,
+            parsed_generation: u64::MAX,
+            generation: 0,
+            parsing: false,
+            queued: None,
+            composition: None,
+            layouts: Rc::default(),
+            highlights: RefCell::default(),
+            shapes: RefCell::default(),
+            expanded_inline: None,
+            frozen_inline: None,
+            preferred_x: Cell::new(None),
+            text_drag: TextDrag::Idle,
+            caret_on: true,
+            task_toggle_seq: 0,
+            task_anim: None,
+        }
+    }
+
+    pub fn top_offset(&self) -> usize {
+        let scroll = self.list.logical_scroll_top();
+        let row = scroll.item_ix;
+        if let Some(bounds) = self.list.bounds_for_item(row) {
+            let top = bounds.top() + scroll.offset_in_item;
+            if let Some(g) = self
+                .layouts
+                .borrow()
+                .values()
+                .find(|g| g.bounds.bottom() > top && g.bounds.top() >= bounds.top())
+            {
+                return g.byte_at(point(g.bounds.left(), top.max(g.bounds.top())));
+            }
+        }
+        if self.source {
+            self.rows
+                .range(
+                    &self.doc,
+                    row.min(self.rows.count(&self.doc).saturating_sub(1)),
+                )
+                .1
+                .start
+        } else {
+            self.tree().items.get(row).map_or(0, |n| n.range.start)
+        }
+    }
+
+    pub fn current_hit(&self) -> Option<Range<usize>> {
+        self.hit.and_then(|index| self.hits.get(index).cloned())
+    }
+
+    pub fn load(&mut self, text: &str, recovered: bool, caret: usize, options: MarkdownOptions) {
+        self.expanded_inline = None;
+        self.frozen_inline = None;
+        self.text_drag = TextDrag::Idle;
+        self.open_details.clear();
+        self.doc = Document::new(text);
+        if recovered {
+            self.doc.mark_recovered();
+        }
+        let mut caret = caret.min(text.len());
+        while !text.is_char_boundary(caret) {
+            caret -= 1;
+        }
+        self.selection = Selection::caret(caret);
+        self.generation += 1;
+        if text.len() <= SYNC_PARSE_LIMIT {
+            self.parsed = Markdown::parse_with(text, options);
+            self.parsed_generation = self.generation;
+        } else {
+            let cut = prefix_boundary(text, SYNC_PARSE_LIMIT);
+            if cut > 0 {
+                self.parsed = Markdown::parse_with(&text[..cut], options);
+                self.parsed_generation = self.generation;
+            } else {
+                self.parsed = Markdown::default();
+                self.parsed_generation = u64::MAX;
+            }
+        }
+        self.highlights.borrow_mut().clear();
+        self.shapes.borrow_mut().clear();
+        self.outline.clear();
+        self.hits.clear();
+        self.hit = None;
+        self.words = 0;
+        self.parsed_revision = u64::MAX;
+        self.composition = None;
+        self.task_anim = None;
+        self.rows = Rows::new(&self.doc);
+        self.block_tree = BlockTree::build(text, &self.parsed);
+        self.reset_items();
+        self.reveal(caret);
+    }
+
+    pub fn clear_shape_cache(&self) {
+        self.shapes.borrow_mut().clear();
+    }
+
+    pub fn code_highlight(&self, block: &CodeBlock) -> Rc<Vec<Vec<HighlightToken>>> {
+        if let Some(ime) = &self.composition {
+            let content = ime.view.slice(block.content.clone());
+            return Rc::new(highlight_block(block.language.as_deref(), &content));
+        }
+        let revision = self.doc.revision();
+        if let Some(cached) = self.highlights.borrow().get(&block.range.start)
+            && cached.revision == revision
+        {
+            return cached.lines.clone();
+        }
+        let content = self.doc.slice(block.content.clone());
+        let lines = Rc::new(highlight_block(block.language.as_deref(), &content));
+        let mut cache = self.highlights.borrow_mut();
+        cache.retain(|_, entry| entry.revision == revision);
+        cache.insert(
+            block.range.start,
+            CachedHighlight {
+                revision,
+                lines: lines.clone(),
+            },
+        );
+        lines
+    }
+
+    pub fn analysis(&self) -> Option<&Markdown> {
+        (self.parsed_generation == self.generation).then_some(&self.parsed)
+    }
+
+    pub fn mode(&self) -> RenderMode {
+        if self.source {
+            RenderMode::Source
+        } else {
+            RenderMode::Live
+        }
+    }
+
+    pub fn view_syntax(&self) -> Option<&Markdown> {
+        match self.composition.as_ref() {
+            Some(ime) => ime.syntax.as_ref().or_else(|| self.analysis()),
+            None => self.analysis(),
+        }
+    }
+
+    pub fn view(&self) -> (&Document, Selection) {
+        self.composition
+            .as_ref()
+            .map_or((&self.doc, self.selection), |ime| (&ime.view, ime.selection))
+    }
+
+    pub fn view_rows(&self) -> &Rows {
+        self.composition
+            .as_ref()
+            .map_or(&self.rows, |ime| &ime.rows)
+    }
+
+    pub fn tree(&self) -> &BlockTree {
+        self.composition
+            .as_ref()
+            .map_or(&self.block_tree, |ime| &ime.block_tree)
+    }
+
+    pub fn item_at(&self, offset: usize) -> usize {
+        if self.source {
+            self.view_rows().row(self.view().0, offset)
+        } else {
+            self.tree().item_for_offset(offset)
+        }
+    }
+
+    pub fn reset_items(&self) {
+        self.list.reset(if self.source {
+            self.view_rows().count(self.view().0)
+        } else {
+            self.tree().items.len()
+        });
+    }
+
+    pub fn reveal(&self, offset: usize) {
+        let item = self.item_at(offset);
+        match reveal_scroll(&self.list, item) {
+            Some(top) => self.list.scroll_to(top),
+            None => self.list.scroll_to_reveal_item(item),
+        }
+    }
+
+    pub fn scroll_top_to(&self, offset: usize) {
+        self.list.scroll_to(top_aligned(self.item_at(offset)));
+    }
+
+    pub fn move_to(&mut self, offset: usize, extend: bool) {
+        self.place_caret(offset, extend);
+        self.reveal(offset);
+    }
+
+    pub fn move_to_top(&mut self, offset: usize) {
+        self.place_caret(offset, false);
+        self.scroll_top_to(offset);
+    }
+
+    pub fn place_caret(&mut self, offset: usize, extend: bool) {
+        self.expanded_inline = None;
+        self.frozen_inline = None;
+        self.selection.head = offset;
+        if !extend {
+            self.selection.anchor = offset;
+        }
+        self.caret_on = true;
+    }
+}
+
+pub(super) fn top_aligned(item: usize) -> ListOffset {
+    ListOffset {
+        item_ix: item,
+        offset_in_item: px(0.),
+    }
+}
+
+pub(super) fn reveal_scroll(list: &ListState, item: usize) -> Option<ListOffset> {
+    list.bounds_for_item(item)
+        .is_none()
+        .then(|| top_aligned(item))
+}
+
+pub(super) fn code_block_body_lines(doc: &Document, block: &CodeBlock) -> (usize, usize) {
+    if !block.fenced {
+        return (
+            doc.line_at(block.range.start),
+            doc.line_at(block.range.end.saturating_sub(1).max(block.range.start)),
+        );
+    }
+    if !block.content.is_empty() {
+        let first = doc.line_at(block.content.start);
+        let last = if let Some(close) = &block.close_line {
+            doc.line_at(close.start).saturating_sub(1).max(first)
+        } else {
+            doc.line_at(block.content.end.saturating_sub(1).max(block.content.start))
+        };
+        return (first, last);
+    }
+    if let Some(close) = &block.close_line {
+        let line = doc.line_at(close.start);
+        return (line, line);
+    }
+    let line = doc.line_at(block.open_line.start);
+    (line, line)
+}
+
+pub(super) fn code_block_copy_range(doc: &Document, block: &CodeBlock) -> Range<usize> {
+    if !block.fenced {
+        return block.range.clone();
+    }
+    if block.content.is_empty() {
+        return block.content.clone();
+    }
+    let (_, last) = code_block_body_lines(doc, block);
+    block.content.start..doc.line_end(last).max(block.content.start)
+}
+
+pub(super) fn count_words(text: &str, front_matter: Option<&Range<usize>>) -> usize {
+    front_matter
+        .and_then(|front| text.get(front.end..))
+        .unwrap_or(text)
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .count()
+}
+
+pub(super) fn is_hidden_fence_line(doc: &Document, block: &CodeBlock, line: usize) -> bool {
+    if !block.fenced {
+        return false;
+    }
+    let open = doc.line_at(block.open_line.start);
+    if !block.content.is_empty() {
+        return line == open
+            || block
+                .close_line
+                .as_ref()
+                .is_some_and(|close| line == doc.line_at(close.start));
+    }
+    block.close_line.is_some() && line == open
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{ListAlignment, ListState, point, px};
+    use pumice_core::{Document, Markdown, Selection};
+
+    use super::{
+        ShapeKey, TextDrag, drag_frozen, frozen_at_press, inline_owner_revealed, last_char_start,
+        reveal_scroll, revealed_inline_at, top_aligned,
+    };
+    use crate::ui::theme;
+
+    #[test]
+    fn marker_reflow_does_not_start_a_text_drag() {
+        let origin = point(px(20.), px(40.));
+        let mut drag = TextDrag::Pressed(origin);
+        assert!(!drag.should_extend(origin));
+        assert!(!drag.should_extend(point(px(21.), px(41.))));
+        assert!(drag.should_extend(point(px(24.), px(40.))));
+        assert!(drag.should_extend(origin));
+        assert!(!TextDrag::Idle.should_extend(origin));
+    }
+
+    #[test]
+    fn top_aligned_scroll_reaches_unmeasured_blocks() {
+        let list = ListState::new(8, ListAlignment::Top, px(160.));
+        list.scroll_to(top_aligned(2));
+        let scroll = list.logical_scroll_top();
+        assert_eq!(scroll.item_ix, 2);
+        assert_eq!(scroll.offset_in_item, px(0.));
+
+        list.scroll_to_reveal_item(6);
+        assert_eq!(list.logical_scroll_top().item_ix, 2);
+        assert_eq!(reveal_scroll(&list, 6).map(|top| top.item_ix), Some(6));
+
+        list.scroll_to(top_aligned(6));
+        let scroll = list.logical_scroll_top();
+        assert_eq!(scroll.item_ix, 6);
+        assert_eq!(scroll.offset_in_item, px(0.));
+    }
+
+    #[test]
+    fn revealed_inline_at_uses_selection_ends_and_freezes_on_drag() {
+        let text = "前 **甲** 中 *乙* 后";
+        let md = Markdown::parse(text);
+        let doc = Document::new(text);
+        let bold_start = text.find("**甲**").unwrap();
+        let bold_end = bold_start + "**甲**".len();
+        let bold = bold_start..bold_end;
+
+        assert_eq!(
+            revealed_inline_at(&md, &doc, Selection::caret(bold_end), None),
+            vec![bold.clone()]
+        );
+
+        let after = Selection {
+            anchor: 0,
+            head: bold_end + 1,
+        };
+        assert!(revealed_inline_at(&md, &doc, after, None).is_empty());
+        assert!(!inline_owner_revealed(&bold, &doc, after));
+
+        let inside = Selection {
+            anchor: bold_start + 2,
+            head: bold_start + 5,
+        };
+        assert_eq!(revealed_inline_at(&md, &doc, inside, None), vec![bold.clone()]);
+
+        let frozen = vec![bold.clone()];
+        assert_eq!(revealed_inline_at(&md, &doc, after, Some(&frozen)), vec![bold.clone()]);
+        assert_eq!(
+            revealed_inline_at(&md, &doc, Selection::caret(0), Some(&frozen)),
+            vec![bold.clone()]
+        );
+        let back = Selection::caret(bold_end);
+        assert!(inline_owner_revealed(&bold, &doc, back));
+        assert!(!inline_owner_revealed(&bold, &doc, Selection::caret(0)));
+    }
+
+    #[test]
+    fn last_char_start_walks_back_one_grapheme() {
+        let crlf = Document::new("ab\r\ncd");
+        assert_eq!(last_char_start(&crlf, 4, 0), 2);
+        let wide = Document::new("甲x");
+        assert_eq!(last_char_start(&wide, 4, 0), 3);
+        assert_eq!(last_char_start(&wide, 2, 0), 0);
+        assert_eq!(last_char_start(&wide, 1, 0), 0);
+    }
+
+    #[test]
+    fn frozen_at_press_keeps_previous_expansion() {
+        let text = "前 **甲** 中 *乙* 后";
+        let md = Markdown::parse(text);
+        let doc = Document::new(text);
+        let bold_start = text.find("**甲**").unwrap();
+        let bold_end = bold_start + "**甲**".len();
+        let bold = bold_start..bold_end;
+
+        assert_eq!(frozen_at_press(&md, &doc, Selection::caret(bold_end), true), vec![bold.clone()]);
+        assert!(frozen_at_press(&md, &doc, Selection::caret(0), true).is_empty());
+        let prev = Selection {
+            anchor: bold_start + 2,
+            head: bold_start + 5,
+        };
+        assert_eq!(frozen_at_press(&md, &doc, prev, true), vec![bold]);
+    }
+
+    #[test]
+    fn frozen_at_press_keeps_heading_prefix_for_all_levels() {
+        for level in 1..=6 {
+            let hashes = "#".repeat(level);
+            let text = format!("{hashes} 安装**步骤**");
+            let md = Markdown::parse(&text);
+            let doc = Document::new(&text);
+            let prefix = md.heading_prefix_range(0, &text).unwrap();
+            let bold_start = text.find("**步骤**").unwrap();
+            let bold = bold_start..bold_start + "**步骤**".len();
+            let caret = Selection::caret(bold_start + 5);
+
+            let frozen = frozen_at_press(&md, &doc, caret, true);
+            assert!(frozen.contains(&prefix));
+            assert!(frozen.contains(&bold));
+            assert!(!frozen_at_press(&md, &doc, caret, false).contains(&prefix));
+
+            let selected = Selection {
+                anchor: 0,
+                head: text.len(),
+            };
+            assert!(!frozen_at_press(&md, &doc, selected, true).contains(&prefix));
+        }
+    }
+
+    #[test]
+    fn frozen_at_press_skips_heading_prefix_off_line() {
+        let text = "# 标题\n正文";
+        let md = Markdown::parse(text);
+        let doc = Document::new(text);
+        let body = Selection::caret(text.find("正文").unwrap());
+        assert!(frozen_at_press(&md, &doc, body, true).is_empty());
+    }
+
+    #[test]
+    fn drag_frozen_applies_from_press_until_release() {
+        let frozen = vec![0..4, 8..12];
+        let pressed = TextDrag::Pressed(point(px(0.), px(0.)));
+        assert!(drag_frozen(&TextDrag::Idle, Some(&frozen)).is_none());
+        assert_eq!(drag_frozen(&pressed, Some(&frozen)), Some(&frozen[..]));
+        assert_eq!(drag_frozen(&TextDrag::Selecting, Some(&frozen)), Some(&frozen[..]));
+    }
+
+    #[test]
+    fn shape_key_differs_across_themes() {
+        let light = ShapeKey {
+            revision: 1,
+            generation: 0,
+            width: 728.0_f32.to_bits(),
+            anchor: 0,
+            head: 0,
+            source: false,
+            hits: 0,
+            hit: None,
+            editor_focused: true,
+            composing: false,
+            dark: theme::light().dark,
+        };
+        let dark = ShapeKey {
+            dark: theme::dark().dark,
+            ..light
+        };
+        assert_ne!(light, dark);
+    }
+}

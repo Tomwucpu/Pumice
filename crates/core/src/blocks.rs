@@ -2,6 +2,48 @@
 use crate::{BlockKind, Markdown, Span};
 /// 源码行与超长段落的分页共享字节步长，避免重复排版同一片文字。
 pub const ROW_CHUNK_BYTES: usize = 768;
+/// 相邻段落之间的默认间距（Typora 默认主题为 0.8em）。
+pub const PARAGRAPH_GAP: f32 = 12.8;
+/// 列表项之间的默认垂直间距（对齐 Typora `li p { margin: 0.5rem 0; }`）。
+pub const LIST_ITEM_GAP: f32 = 8.0;
+
+/// 块级垂直外边距配置，默认对齐 Typora GitHub 主题像素值。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlockMetrics {
+    pub heading: f32,
+    pub paragraph: f32,
+    pub list_item: f32,
+    pub code: f32,
+    pub toc: f32,
+}
+
+impl Default for BlockMetrics {
+    fn default() -> Self {
+        Self {
+            heading: 16.0,
+            paragraph: PARAGRAPH_GAP,
+            list_item: LIST_ITEM_GAP,
+            code: 15.0,
+            toc: 20.0,
+        }
+    }
+}
+
+/// 按块类型与度量配置返回 `(段前外边距, 段后外边距)`。
+pub fn margins_for(kind: TopBlockKind, metrics: &BlockMetrics) -> (f32, f32) {
+    use TopBlockKind::*;
+    match kind {
+        // GitHub 主题对六级标题统一使用 1rem 上下外边距。
+        Heading(_) | Rule => (metrics.heading, metrics.heading),
+        // 对齐 Typora `li p { margin: 0.5rem 0; }`：列表项间距 8px。
+        ListItem { .. } | FootnoteDef => (metrics.list_item, metrics.list_item),
+        Code | CodeChunk | MathPlaceholder => (metrics.code, metrics.code),
+        Toc => (metrics.toc, metrics.toc),
+        FrontMatter => (0., metrics.heading),
+        // 可编辑空段沿用正文间距，输入首字时保持原位。
+        Empty | _ => (metrics.paragraph, metrics.paragraph),
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlertKind {
     Note,
@@ -45,22 +87,9 @@ pub struct BlockTree {
     pub items: Vec<TopBlock>,
 }
 impl TopBlockKind {
+    #[allow(dead_code)]
     fn margins(self) -> (f32, f32) {
-        use TopBlockKind::*;
-        match self {
-            // GitHub 主题对六级标题统一使用 1rem 上下外边距。
-            Heading(_) => (16., 16.),
-            // 对齐 Typora `li p { margin: 0.5rem 0; }`：列表项间距 8px。
-            ListItem { .. } => (8., 8.),
-            Code | CodeChunk | MathPlaceholder => (15., 15.),
-            Rule => (16., 16.),
-            Toc => (20., 20.),
-            FrontMatter => (0., 16.),
-            FootnoteDef => (8., 8.),
-            // 可编辑空段沿用正文间距，输入首字时保持原位。
-            Empty => (12.8, 12.8),
-            _ => (12.8, 12.8),
-        }
+        margins_for(self, &BlockMetrics::default())
     }
 }
 impl BlockTree {
@@ -122,6 +151,10 @@ impl BlockTree {
             .saturating_sub(1)
     }
     pub fn build(text: &str, md: &Markdown) -> Self {
+        Self::build_with_metrics(text, md, &BlockMetrics::default())
+    }
+
+    pub fn build_with_metrics(text: &str, md: &Markdown, metrics: &BlockMetrics) -> Self {
         use TopBlockKind as K;
         let starts: Vec<_> = std::iter::once(0)
             .chain(text.match_indices('\n').map(|(p, _)| p + 1))
@@ -298,22 +331,31 @@ impl BlockTree {
             }).cloned().collect();
             items.splice(start..=end, [group]);
         }
-        fn gaps(nodes: &mut [TopBlock], parent_kind: Option<TopBlockKind>, parent_first_line: usize) {
+        fn gaps(
+            nodes: &mut [TopBlock],
+            parent_kind: Option<TopBlockKind>,
+            parent_first_line: usize,
+            metrics: &BlockMetrics,
+        ) {
             let mut previous = None;
             for n in nodes {
                 let (before, after) = match (parent_kind, n.kind) {
                     // 列表项内部的段落与嵌套列表遵循 Typora `li p { margin: 0.5rem 0 }` / `li>ul { margin: 0 }`。
-                    (Some(K::ListItem { .. }), K::Paragraph) => (8., 8.),
+                    (Some(K::ListItem { .. }), K::Paragraph) => {
+                        (metrics.list_item, metrics.list_item)
+                    }
                     (Some(K::ListItem { .. }), K::List { .. }) => (0., 0.),
-                    _ => n.kind.margins(),
+                    _ => margins_for(n.kind, metrics),
                 };
                 n.gap_before = match (parent_kind, previous) {
-                    (Some(K::ListItem { .. }), None) if n.first_line > parent_first_line => 8.,
+                    (Some(K::ListItem { .. }), None) if n.first_line > parent_first_line => {
+                        metrics.list_item
+                    }
                     (_, Some(p)) => f32::max(p, before),
                     (_, None) => 0.,
                 };
                 previous = Some(after);
-                gaps(&mut n.children, Some(n.kind), n.first_line);
+                gaps(&mut n.children, Some(n.kind), n.first_line, metrics);
             }
         }
         // 压力样本可能把整份文档放在同一段内。每页最多放四个长行片段。
@@ -343,7 +385,7 @@ impl BlockTree {
             }
         }
         let mut items = pages;
-        gaps(&mut items, None, 0);
+        gaps(&mut items, None, 0, metrics);
         for i in 1..items.len() {
             let (prev, cur) = items.split_at_mut(i);
             let p = &prev[i - 1];
@@ -358,7 +400,7 @@ impl BlockTree {
                 && p.kind == n.kind
                 && p.range.end == n.range.start
             {
-                n.gap_before = 8.;
+                n.gap_before = metrics.list_item;
             }
         }
         Self { items }
@@ -389,5 +431,26 @@ mod tests {
         assert_eq!(t.items[1].children.len(), 64);
         assert_eq!(t.items[1].gap_before, 8.);
         assert_eq!(t.item_for_offset(64 * 6), 1);
+    }
+
+    #[test]
+    fn custom_block_metrics_override_collapsed_gaps() {
+        let metrics = BlockMetrics {
+            heading: 24.0,
+            paragraph: 10.0,
+            list_item: 6.0,
+            code: 18.0,
+            toc: 28.0,
+        };
+        let text = "# 标题\n\n正文\n\n```\ncode\n```\n";
+        let tree = BlockTree::build_with_metrics(text, &Markdown::parse(text), &metrics);
+        assert_eq!(tree.items[0].gap_before, 0.0);
+        assert_eq!(tree.items[1].gap_before, 24.0);
+        assert_eq!(tree.items[2].gap_before, 18.0);
+        assert_eq!(margins_for(TopBlockKind::Toc, &metrics), (28.0, 28.0));
+        assert_eq!(
+            margins_for(TopBlockKind::Empty, &BlockMetrics::default()),
+            (PARAGRAPH_GAP, PARAGRAPH_GAP)
+        );
     }
 }
