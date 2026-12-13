@@ -64,7 +64,7 @@ impl ToastState {
             div()
                 .absolute()
                 .right(px(18.))
-                .bottom(px(metrics::STATUSBAR_H + 14.))
+                .bottom(px(metrics::CONTENT_FOOTER_H + 14.))
                 .child(anim::fade_slide_in(
                     pill,
                     ("toast-anim", self.generation),

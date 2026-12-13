@@ -40,8 +40,10 @@ impl SidebarView {
         } else {
             self.state.item_hover.progress(&center_key)
         };
+        let trigger_bounds = self.state.footer_trigger_bounds.clone();
         let center_btn = div()
             .id("footer-menu-trigger")
+            .relative()
             .flex_1()
             .min_w_0()
             .h(px(26.))
@@ -63,6 +65,16 @@ impl SidebarView {
                 cx.stop_propagation();
                 this.set_footer_menu_open(!this.state.footer_menu_open, cx);
             }))
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        trigger_bounds.set(bounds);
+                    },
+                    |_, _, _, _| (),
+                )
+                .absolute()
+                .inset_0(),
+            )
             .child(div().truncate().child(root_name))
             .child(icons::inherit(icons::MORE_VERTICAL, 12.));
 

@@ -19,7 +19,7 @@ pub use state::{SidebarState, segmented_metrics};
 use self::state::{ContextTarget, DraggedEntry};
 use super::outline::OutlineView;
 use crate::ui::{
-    IconButton, IconButtonSize, ResizeHandle, SegmentedControl, SegmentedOption, anim, icons,
+    ResizeHandle, SegmentedControl, SegmentedOption, anim, icons,
     theme::{ActiveTheme, metrics},
 };
 
@@ -27,6 +27,7 @@ use crate::ui::{
 pub enum SidebarEvent {
     OpenFile(PathBuf),
     OpenFileAt { path: PathBuf, offset: usize },
+    NewDocument,
     SettingsChanged(SidebarSettings),
     FileRenamed { from: PathBuf, to: PathBuf, is_dir: bool },
     FileTrashed(PathBuf),
@@ -113,9 +114,11 @@ impl SidebarView {
         self.generation += 1;
         self.visible = !self.visible;
         if !self.visible {
+            self.state.hovered = false;
             self.state.clear_hover();
             self.close_context_menu(cx);
             self.set_footer_menu_open(false, cx);
+            self.state.reset_footer_hidden();
             self.outline.update(cx, |o, cx| o.clear_hover(cx));
         }
         cx.notify();
@@ -194,25 +197,10 @@ impl SidebarView {
             .flex()
             .flex_shrink_0()
             .items_center()
-            .gap(px(6.))
             .mx(px(12.))
             .mt(px(10.))
             .mb(px(6.))
             .child(tabs)
-            .child(
-                IconButton::new("sidebar-search-toggle", icons::SEARCH)
-                    .size(IconButtonSize::Lg)
-                    .icon_size(13.5)
-                    .active(self.state.search_open)
-                    .tooltip("查找文件  Ctrl+Shift+F")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.state.search_open {
-                            this.close_search(cx);
-                        } else {
-                            this.open_search(window, cx);
-                        }
-                    })),
-            )
             .into_any_element()
     }
 
@@ -247,17 +235,19 @@ impl SidebarView {
 impl Render for SidebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.theme();
-        self.state.sync_footer_anim();
-        if self.state.advance_animations(self.active_path.as_deref(), Instant::now()) {
+        let now = Instant::now();
+        let show = self.visible;
+        let show_footer = show && !self.show_outline && !self.state.search_open;
+        self.state.sync_footer_anim(show_footer, now);
+        if self.state.advance_animations(self.active_path.as_deref(), now) {
             window.request_animation_frame();
         }
 
-        let show = self.visible;
         let generation = self.generation;
         let width_val = self.state.width;
-        let show_footer = show && !self.show_outline && !self.state.search_open;
         let footer_visible = self.state.footer_visible();
-        let footer_gen = self.state.footer_anim_gen;
+        let mount_footer = show_footer && (footer_visible || self.state.footer_hide_animating(now));
+        let footer_gen = self.state.footer_anim.gen_id;
         let resize_lit = self.state.resize_hovered || self.state.resizing.is_some();
 
         let body: AnyElement = if self.state.search_open {
@@ -305,7 +295,7 @@ impl Render for SidebarView {
                 el.child(self.render_top_bar(cx))
             })
             .child(scroll)
-            .when(show_footer, |el| {
+            .when(mount_footer, |el| {
                 let footer = self.render_footer(cx);
                 let footer_anim = if footer_visible {
                     anim::eased(anim::HOVER)

@@ -1,8 +1,10 @@
 //! 侧栏状态模型、拖拽载荷、可见树快照与动画状态管理。
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{Arc, atomic::AtomicBool},
     time::Instant,
 };
@@ -15,14 +17,14 @@ use pumice_storage::{
 
 use crate::ui::{
     Field,
-    anim::{ActiveAnimator, HoverAnimator},
+    anim::{self, ActiveAnimator, HoverAnimator},
     theme::{ActiveTheme, metrics},
 };
 
-/// 顶部「文件 / 大纲」分段控件的滑块几何参数（轨道内边距 3px、右侧搜索按钮 28px、间距 6px）。
+/// 顶部「文件 / 大纲」分段控件的滑块几何参数（左右外边距各 12px，轨道内边距各 3px）。
 pub fn segmented_metrics(sidebar_width: f32) -> (f32, f32) {
     let w = sidebar_width.clamp(metrics::SIDEBAR_MIN_W, metrics::SIDEBAR_MAX_W);
-    let track_w = (w - 24. - 28. - 6. - 6.).max(80.);
+    let track_w = (w - 24. - 6.).max(80.);
     let thumb_w = track_w * 0.5;
     (3.0, thumb_w)
 }
@@ -99,6 +101,54 @@ pub struct VisibleTreeItem {
     pub expanded: bool,
 }
 
+/// 侧栏底栏显现/收起动画状态机（仅在可见页发生显隐切换时触发过渡）。
+#[derive(Clone, Debug, Default)]
+pub struct FooterAnimState {
+    pub gen_id: usize,
+    last_visible: bool,
+    hide_until: Option<Instant>,
+}
+
+impl FooterAnimState {
+    pub fn sync(&mut self, visible: bool, can_show: bool, now: Instant) {
+        if !can_show {
+            self.last_visible = visible;
+            self.hide_until = None;
+            return;
+        }
+        if visible != self.last_visible {
+            self.last_visible = visible;
+            self.gen_id += 1;
+            self.hide_until = if visible {
+                None
+            } else {
+                Some(now + anim::FOOTER_HIDE)
+            };
+        }
+    }
+
+    pub fn advance(&mut self, now: Instant) -> bool {
+        let Some(until) = self.hide_until else {
+            return false;
+        };
+        if now < until {
+            true
+        } else {
+            self.hide_until = None;
+            false
+        }
+    }
+
+    pub fn is_hiding(&self, now: Instant) -> bool {
+        self.hide_until.is_some_and(|until| now < until)
+    }
+
+    pub fn reset(&mut self, visible: bool) {
+        self.last_visible = visible;
+        self.hide_until = None;
+    }
+}
+
 pub struct SidebarState {
     pub width: f32,
     pub root: Option<PathBuf>,
@@ -123,8 +173,8 @@ pub struct SidebarState {
     pub resizing: Option<(Pixels, f32)>,
     pub resize_hovered: bool,
     pub focus: FocusHandle,
-    pub footer_anim_gen: usize,
-    last_footer_visible: bool,
+    pub footer_anim: FooterAnimState,
+    pub footer_trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub item_hover: HoverAnimator,
     pub overlay_hover: HoverAnimator,
     pub(super) active_anim: ActiveAnimator,
@@ -166,8 +216,8 @@ impl SidebarState {
             resizing: None,
             resize_hovered: false,
             focus: cx.focus_handle(),
-            footer_anim_gen: 0,
-            last_footer_visible: true,
+            footer_anim: FooterAnimState::default(),
+            footer_trigger_bounds: Rc::new(Cell::new(Bounds::default())),
             item_hover: HoverAnimator::default(),
             overlay_hover: HoverAnimator::default(),
             active_anim: ActiveAnimator::default(),
@@ -201,19 +251,26 @@ impl SidebarState {
         let hover_running = self.item_hover.advance(now);
         let overlay_running = self.overlay_hover.advance(now);
         let active_running = self.active_anim.advance(now);
-        hover_running || overlay_running || active_running
+        let footer_hiding = self.footer_anim.advance(now);
+        hover_running || overlay_running || active_running || footer_hiding
     }
 
     pub fn active_progress(&self, path: &Path) -> f32 {
         self.active_anim.progress(path)
     }
 
-    pub(super) fn sync_footer_anim(&mut self) {
+    pub(super) fn sync_footer_anim(&mut self, can_show_footer: bool, now: Instant) {
         let visible = self.footer_visible();
-        if visible != self.last_footer_visible {
-            self.last_footer_visible = visible;
-            self.footer_anim_gen += 1;
-        }
+        self.footer_anim.sync(visible, can_show_footer, now);
+    }
+
+    pub(super) fn footer_hide_animating(&self, now: Instant) -> bool {
+        self.footer_anim.is_hiding(now)
+    }
+
+    pub(super) fn reset_footer_hidden(&mut self) {
+        let visible = self.footer_visible();
+        self.footer_anim.reset(visible);
     }
 
     pub fn visible_tree_items(&self) -> Vec<VisibleTreeItem> {
@@ -277,9 +334,44 @@ pub fn step_selection(paths: &[PathBuf], current: Option<&Path>, delta: isize) -
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::{
+        path::{Path, PathBuf},
+        time::{Duration, Instant},
+    };
 
-    use super::{metrics, segmented_metrics, step_selection};
+    use super::{FooterAnimState, anim, metrics, segmented_metrics, step_selection};
+
+    #[test]
+    fn footer_stays_hidden_without_hide_animation_on_initial_and_reopen() {
+        let mut anim_state = FooterAnimState::default();
+        let t0 = Instant::now();
+        // 初始有目录且未悬停：不触发收起动画
+        anim_state.sync(false, true, t0);
+        assert!(!anim_state.is_hiding(t0));
+        assert_eq!(anim_state.gen_id, 0);
+
+        // 悬停进入后再离开：触发一次收起动画并在 FOOTER_HIDE 后自动结束
+        let t1 = t0 + Duration::from_millis(50);
+        anim_state.sync(true, true, t1);
+        assert!(!anim_state.is_hiding(t1));
+        assert_eq!(anim_state.gen_id, 1);
+
+        let t2 = t1 + Duration::from_millis(200);
+        anim_state.sync(false, true, t2);
+        assert!(anim_state.is_hiding(t2));
+        assert_eq!(anim_state.gen_id, 2);
+        assert!(anim_state.advance(t2 + Duration::from_millis(100)));
+        assert!(!anim_state.advance(t2 + anim::FOOTER_HIDE));
+        assert!(!anim_state.is_hiding(t2 + anim::FOOTER_HIDE));
+
+        // 折叠再重新展开侧边栏（reset 后 visible 仍为 false）：不触发收起动画
+        let t3 = t2 + anim::FOOTER_HIDE + Duration::from_millis(50);
+        anim_state.sync(true, true, t3);
+        anim_state.reset(false);
+        anim_state.sync(false, false, t3);
+        anim_state.sync(false, true, t3);
+        assert!(!anim_state.is_hiding(t3));
+    }
 
     #[test]
     fn segmented_metrics_scales_across_sidebar_widths() {
@@ -290,7 +382,7 @@ mod tests {
         assert_eq!(pad_def, 3.0);
         assert_eq!(pad_max, 3.0);
         assert!(thumb_min < thumb_def && thumb_def < thumb_max);
-        assert_eq!(thumb_def, (268.0 - 64.0) * 0.5);
+        assert_eq!(thumb_def, (268.0 - 30.0) * 0.5);
     }
 
     #[test]

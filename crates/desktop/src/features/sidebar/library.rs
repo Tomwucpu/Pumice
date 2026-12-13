@@ -9,7 +9,7 @@ use super::{
     time::format_relative_time,
 };
 use crate::ui::{
-    SplitFilename, bind_submit_cancel,
+    SplitFilename, attach_anchored_tooltip, bind_submit_cancel,
     theme::{ActiveTheme, fade, metrics, mix},
 };
 
@@ -210,11 +210,17 @@ impl SidebarView {
                 )
             });
 
-        div()
+        let tip_id = ElementId::from(SharedString::from(format!("lib-tip:{}", path.display())));
+        let mut wrap = div()
+            .id(tip_id.clone())
+            .relative()
             .rounded(px(6.))
-            .bg(fade(theme.states.selected, active_t))
-            .child(card)
-            .into_any_element()
+            .bg(fade(theme.states.selected, active_t));
+        if !is_renaming {
+            let path_tip: SharedString = path.display().to_string().into();
+            wrap = attach_anchored_tooltip(wrap, tip_id, path_tip, cx);
+        }
+        wrap.child(card).into_any_element()
     }
 
     fn render_oversize_notice(&self, limit: usize, cx: &mut Context<Self>) -> AnyElement {

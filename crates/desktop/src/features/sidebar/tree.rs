@@ -8,7 +8,7 @@ use super::{
     state::{ContextTarget, DragBadge, DraggedEntry, InlineEdit, VisibleTreeItem},
 };
 use crate::ui::{
-    SplitFilename, bind_submit_cancel, icons,
+    SplitFilename, attach_anchored_tooltip, bind_submit_cancel, icons,
     theme::{ActiveTheme, fade, metrics, mix},
 };
 
@@ -269,11 +269,17 @@ impl SidebarView {
             .child(icon)
             .child(name_cell);
 
-        div()
+        let tip_id = ElementId::from(SharedString::from(format!("tree-tip:{}", path.display())));
+        let mut wrap = div()
+            .id(tip_id.clone())
+            .relative()
             .rounded(px(5.))
-            .bg(fade(theme.states.selected, active_t))
-            .child(row)
-            .into_any_element()
+            .bg(fade(theme.states.selected, active_t));
+        if !is_dir && !is_renaming {
+            let path_tip: SharedString = path.display().to_string().into();
+            wrap = attach_anchored_tooltip(wrap, tip_id, path_tip, cx);
+        }
+        wrap.child(row).into_any_element()
     }
 
     fn render_inline_create_row(
@@ -371,46 +377,55 @@ impl SidebarView {
                 let lit = active_t.max(hover_t);
                 let hover_key = key.clone();
                 let click_path = path.clone();
+                let recent_tip_id = ElementId::from(("recent-doc-tip", index));
+                let path_tip: SharedString = path.display().to_string().into();
 
-                panel = panel.child(
+                let recent_row = div()
+                    .id(("recent-doc", index))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(metrics::TREE_ROW_H))
+                    .px(px(10.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .bg(fade(theme.states.hover, hover_t * (1.0 - active_t)))
+                    .on_hover(cx.listener(move |this, &hovered, _, cx| {
+                        this.set_item_hover(hover_key.clone(), hovered, cx);
+                    }))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(SidebarEvent::OpenFile(click_path.clone()));
+                    }))
+                    .child(icons::icon(
+                        icons::FILE,
+                        12.,
+                        mix(theme.text.muted, theme.accent.primary, active_t),
+                    ))
+                    .child(
+                        SplitFilename::new(stem, ext)
+                            .colors(
+                                mix(theme.text.secondary, theme.text.primary, lit),
+                                fade(theme.text.muted, 0.72).into(),
+                            )
+                            .font_size(12.5)
+                            .ext_size(11.5),
+                    );
+
+                let recent_wrap = attach_anchored_tooltip(
                     div()
+                        .id(recent_tip_id.clone())
+                        .relative()
                         .rounded(px(5.))
-                        .bg(fade(theme.states.selected, active_t))
-                        .child(
-                            div()
-                                .id(("recent-doc", index))
-                                .relative()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .h(px(metrics::TREE_ROW_H))
-                                .px(px(10.))
-                                .rounded(px(5.))
-                                .cursor_pointer()
-                                .text_size(px(12.5))
-                                .bg(fade(theme.states.hover, hover_t * (1.0 - active_t)))
-                                .on_hover(cx.listener(move |this, &hovered, _, cx| {
-                                    this.set_item_hover(hover_key.clone(), hovered, cx);
-                                }))
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.emit(SidebarEvent::OpenFile(click_path.clone()));
-                                }))
-                                .child(icons::icon(
-                                    icons::FILE,
-                                    12.,
-                                    mix(theme.text.muted, theme.accent.primary, active_t),
-                                ))
-                                .child(
-                                    SplitFilename::new(stem, ext)
-                                        .colors(
-                                            mix(theme.text.secondary, theme.text.primary, lit),
-                                            fade(theme.text.muted, 0.72).into(),
-                                        )
-                                        .font_size(12.5)
-                                        .ext_size(11.5),
-                                ),
-                        ),
-                );
+                        .bg(fade(theme.states.selected, active_t)),
+                    recent_tip_id,
+                    path_tip,
+                    cx,
+                )
+                .child(recent_row);
+
+                panel = panel.child(recent_wrap);
             }
         } else {
             panel = panel.child(

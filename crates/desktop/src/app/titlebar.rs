@@ -24,9 +24,6 @@ pub fn render_titlebar(
 ) -> AnyElement {
     let theme = *cx.theme();
     let owner_sidebar = entity.clone();
-    let owner_new = entity.clone();
-    let owner_open = entity.clone();
-    let owner_save = entity.clone();
     let owner_theme = entity.clone();
     let owner_settings = entity.clone();
 
@@ -68,33 +65,6 @@ pub fn render_titlebar(
                         .tooltip("切换侧边栏 (Ctrl+Shift+L)")
                         .on_click(move |_, window, cx| {
                             owner_sidebar.update(cx, |this, cx| this.toggle_sidebar(window, cx));
-                        }),
-                )
-                .child(
-                    IconButton::new("tb-new", icons::PLUS)
-                        .size(IconButtonSize::Lg)
-                        .tooltip("新建文档 (Ctrl+N)")
-                        .on_click(move |_, window, cx| {
-                            owner_new.update(cx, |this, cx| {
-                                this.visit(super::files::Destination::New, window, cx);
-                            });
-                        }),
-                )
-                .child(
-                    IconButton::new("tb-open", icons::FOLDER_OPEN)
-                        .size(IconButtonSize::Lg)
-                        .tooltip("打开文件 (Ctrl+O)")
-                        .on_click(move |_, window, cx| {
-                            owner_open.update(cx, |this, cx| this.open_dialog(window, cx));
-                        }),
-                )
-                .child(
-                    IconButton::new("tb-save", icons::CHECK)
-                        .size(IconButtonSize::Lg)
-                        .active(props.dirty)
-                        .tooltip("保存 (Ctrl+S)")
-                        .on_click(move |_, window, cx| {
-                            owner_save.update(cx, |this, cx| this.save(false, None, window, cx));
                         }),
                 ),
         )

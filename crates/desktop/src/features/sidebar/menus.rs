@@ -5,10 +5,9 @@ use std::path::PathBuf;
 use gpui::{prelude::*, *};
 use pumice_storage::{SortBy, SortOrder, open_with_default_app, reveal_in_explorer};
 
-use super::{SidebarView, state::ContextTarget};
+use super::{SidebarEvent, SidebarView, state::ContextTarget};
 use crate::ui::{
-    Backdrop, Divider, IconButton, IconButtonSize, MenuItem, MenuSurface, attach_anchored_tooltip,
-    icons,
+    Divider, IconButton, IconButtonSize, MenuItem, MenuSurface, attach_anchored_tooltip, icons,
     theme::{ActiveTheme, metrics},
 };
 
@@ -193,14 +192,17 @@ impl SidebarView {
             }
         }
 
-        let panel = div().absolute().left(px(left)).top(px(top)).child(surface);
-
         let entity = cx.entity().clone();
-        Backdrop::transparent("sidebar-ctx-backdrop", move |_, cx| {
-            entity.update(cx, |this, cx| this.close_context_menu(cx));
-        })
-        .child(panel)
-        .into_any_element()
+        div()
+            .id("sidebar-ctx-panel")
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .on_mouse_down_out(move |_, _, cx| {
+                entity.update(cx, |this, cx| this.close_context_menu(cx));
+            })
+            .child(surface)
+            .into_any_element()
     }
 
     fn render_footer_menu(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -219,14 +221,33 @@ impl SidebarView {
             .padding(6.)
             .gap(2.);
 
-        surface = surface.child(
-            MenuItem::new("footer-choose-folder", "打开文件夹…")
-                .leading_icon(icons::FOLDER_OPEN)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.set_footer_menu_open(false, cx);
-                    this.choose_folder_dialog(cx);
-                })),
-        );
+        surface = surface
+            .child(
+                MenuItem::new("footer-new-doc", "新建文档")
+                    .leading_icon(icons::PLUS)
+                    .shortcut("Ctrl+N")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_footer_menu_open(false, cx);
+                        cx.emit(SidebarEvent::NewDocument);
+                    })),
+            )
+            .child(
+                MenuItem::new("footer-search", "搜索…")
+                    .leading_icon(icons::SEARCH)
+                    .shortcut("Ctrl+Shift+F")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_footer_menu_open(false, cx);
+                        this.open_search(window, cx);
+                    })),
+            )
+            .child(
+                MenuItem::new("footer-choose-folder", "打开文件夹…")
+                    .leading_icon(icons::FOLDER_OPEN)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_footer_menu_open(false, cx);
+                        this.choose_folder_dialog(cx);
+                    })),
+            );
 
         let root_for_reveal = self.state.root.clone();
         surface = surface.child(
@@ -386,18 +407,20 @@ impl SidebarView {
                 .child(loc_list);
         }
 
-        let panel = div()
+        let trigger_bounds = self.state.footer_trigger_bounds.clone();
+        let entity = cx.entity().clone();
+        div()
+            .id("sidebar-footer-panel")
             .absolute()
             .left(px(left))
             .bottom(px(bottom))
             .max_h(px((f32::from(viewport.height) - metrics::TITLEBAR_H - 64.0).max(200.0)))
-            .child(surface);
-
-        let entity = cx.entity().clone();
-        Backdrop::transparent("sidebar-footer-backdrop", move |_, cx| {
-            entity.update(cx, |this, cx| this.set_footer_menu_open(false, cx));
-        })
-        .child(panel)
-        .into_any_element()
+            .on_mouse_down_out(move |event, _, cx| {
+                if !trigger_bounds.get().contains(&event.position) {
+                    entity.update(cx, |this, cx| this.set_footer_menu_open(false, cx));
+                }
+            })
+            .child(surface)
+            .into_any_element()
     }
 }

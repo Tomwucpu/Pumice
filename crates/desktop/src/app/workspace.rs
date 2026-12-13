@@ -85,6 +85,9 @@ impl Workspace {
                 SidebarEvent::OpenFileAt { path, offset } => {
                     this.visit(Destination::OpenAt(path.clone(), *offset), window, cx);
                 }
+                SidebarEvent::NewDocument => {
+                    this.visit(Destination::New, window, cx);
+                }
                 SidebarEvent::SettingsChanged(next_sidebar) => {
                     this.session.settings.sidebar = next_sidebar.clone();
                     this.settings_view.update(cx, |sv, cx| {

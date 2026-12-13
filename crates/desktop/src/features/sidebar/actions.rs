@@ -88,7 +88,7 @@ impl SidebarView {
         self.state.inline_edit = None;
         self.state.clear_hover();
         self.state.active_anim.reset();
-        self.state.sync_footer_anim();
+        self.state.reset_footer_hidden();
 
         self.settings.root_folder = Some(path.clone());
         self.record_recent_folder(&path);
