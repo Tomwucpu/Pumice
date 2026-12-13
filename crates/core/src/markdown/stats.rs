@@ -1,0 +1,339 @@
+//! 对齐 Typora 1.14.9 的词数、字符数与选区统计算法。
+
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+
+use super::{
+    model::MarkdownOptions,
+    parse::{front_matter_bounds, pulldown_options},
+};
+use crate::{Document, Selection};
+
+/// 文档正文统计指标（词数按渲染后可见文本计，字符数按完整 Markdown 原文长度计）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DocStats {
+    pub words: usize,
+    pub chars: usize,
+}
+
+/// 当前选区统计指标。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SelectionStats {
+    pub words: usize,
+    pub chars: usize,
+}
+
+/// 对齐 Typora `a(e)` 中的东亚字符范围：`[\u3040-\uABFF\uD7A4-\uFAFF]` 及扩展区汉字。
+fn is_typora_cjk(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0xABFF | 0xD7A4..=0xFAFF | 0x20000..=0x2FA1F
+    )
+}
+
+/// 对齐 Typora 独立标点清理集合：`[(\u3000-\u303F)!-\/:-@\[-`{-~]`。
+fn is_typora_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3000}'..='\u{303F}' | '!'..='/' | ':'..='@' | '['..='`' | '{'..='~'
+    )
+}
+
+/// 对齐 Typora `split` 分隔符集合：`[(\u3000-\u303F)\s!-,\\:-@\[-`{-~]`（保留 `-` `.` `/`）。
+fn is_typora_split_sep(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '\u{3000}'..='\u{303F}' | '!'..=',' | ':'..='@' | '['..='`' | '{'..='~'
+        )
+}
+
+fn is_js_word_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+/// 按 Typora 1.14.9 `a(e)` 分词规则统计可见文本词数。
+pub fn count_typora_words(text: &str) -> usize {
+    if text.trim().is_empty() {
+        return 0;
+    }
+
+    let mut cjk_count = 0usize;
+    let mut normalized = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if is_typora_cjk(ch) {
+            cjk_count += 1;
+            normalized.push(' ');
+        } else if (ch == '\'' || ch == '\u{2019}') && chars.peek().is_some_and(|&n| is_js_word_char(n))
+        {
+            while chars.peek().is_some_and(|&n| is_js_word_char(n)) {
+                chars.next();
+            }
+            normalized.push('b');
+        } else {
+            normalized.push(ch);
+        }
+    }
+
+    // 清理被空白包围的纯标点片段（如 `---`、`+`、`->`），避免 `.split` 保留 `-` `.` `/` 后误计为词。
+    let mut cleaned = String::with_capacity(normalized.len());
+    let mut i = 0;
+    let bytes = normalized.as_bytes();
+    while i < bytes.len() {
+        let ch = normalized[i..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            cleaned.push(ch);
+            i += ch.len_utf8();
+        } else {
+            let start = i;
+            while i < bytes.len() {
+                let next = normalized[i..].chars().next().unwrap();
+                if next.is_whitespace() {
+                    break;
+                }
+                i += next.len_utf8();
+            }
+            let token = &normalized[start..i];
+            if token.chars().all(is_typora_punct) {
+                cleaned.push(' ');
+            } else {
+                cleaned.push_str(token);
+            }
+        }
+    }
+
+    let latin_count = cleaned
+        .split(is_typora_split_sep)
+        .filter(|part| !part.is_empty())
+        .count();
+
+    cjk_count + latin_count
+}
+
+/// 对齐 Typora `editor.getMarkdown().length`：统计完整 Markdown 原文的字符数（含 Front Matter 与 `\n`）。
+pub fn count_markdown_chars(text: &str) -> usize {
+    text.chars()
+        .filter(|&ch| ch != '\r')
+        .map(char::len_utf16)
+        .sum()
+}
+
+fn push_visible_piece(out: &mut String, need_sep: &mut bool, piece: &str) {
+    if piece.is_empty() {
+        return;
+    }
+    if *need_sep && !out.is_empty() && !out.ends_with(['\n', ' ']) && !piece.starts_with(['\n', ' '])
+    {
+        out.push('\n');
+    }
+    *need_sep = false;
+    out.push_str(piece);
+}
+
+fn strip_html_tags(raw: &str, out: &mut String, need_sep: &mut bool) {
+    let mut in_tag = false;
+    let mut tag_buf = String::new();
+    let mut text_buf = String::new();
+    for ch in raw.chars() {
+        if in_tag {
+            if ch == '>' {
+                in_tag = false;
+                let tag_name = tag_buf
+                    .trim()
+                    .trim_start_matches('/')
+                    .split_ascii_whitespace()
+                    .next()
+                    .unwrap_or("");
+                let is_block_break = tag_name.eq_ignore_ascii_case("br")
+                    || matches!(
+                        tag_name.to_ascii_lowercase().as_str(),
+                        "p" | "div"
+                            | "li"
+                            | "tr"
+                            | "td"
+                            | "th"
+                            | "h1"
+                            | "h2"
+                            | "h3"
+                            | "h4"
+                            | "h5"
+                            | "h6"
+                            | "summary"
+                            | "details"
+                            | "blockquote"
+                            | "section"
+                            | "article"
+                            | "header"
+                            | "footer"
+                    );
+                if is_block_break {
+                    push_visible_piece(out, need_sep, &text_buf);
+                    text_buf.clear();
+                    *need_sep = true;
+                }
+                tag_buf.clear();
+            } else {
+                tag_buf.push(ch);
+            }
+        } else if ch == '<' {
+            in_tag = true;
+            tag_buf.clear();
+        } else {
+            text_buf.push(ch);
+        }
+    }
+    push_visible_piece(out, need_sep, &text_buf);
+}
+
+/// 提取与 Typora DOM 渲染一致的可见文本用于词数统计，剥离 Markdown 语法标记与链接/图片 URL。
+pub fn extract_visible_text(
+    text: &str,
+    document_start: bool,
+    markdown_options: MarkdownOptions,
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut need_sep = false;
+    let mut offset = 0;
+
+    if document_start && let Some((body_start, close_start)) = front_matter_bounds(text) {
+        let close_len = text[close_start..]
+            .find('\n')
+            .map_or(text.len() - close_start, |i| i + 1);
+        offset = close_start + close_len;
+        let fm_body = text[body_start..close_start].trim_end_matches(['\r', '\n']);
+        push_visible_piece(&mut out, &mut need_sep, fm_body);
+        need_sep = true;
+    }
+
+    let options: Options = pulldown_options(markdown_options);
+    let parser = Parser::new_ext(&text[offset..], options);
+    let mut in_image = 0usize;
+
+    for event in parser {
+        match event {
+            Event::Start(Tag::Image { .. }) => {
+                in_image += 1;
+            }
+            Event::End(TagEnd::Image) => {
+                in_image = in_image.saturating_sub(1);
+            }
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(lang))) => {
+                if !lang.is_empty() {
+                    push_visible_piece(&mut out, &mut need_sep, lang.as_ref());
+                    need_sep = true;
+                }
+            }
+            Event::End(
+                TagEnd::CodeBlock
+                | TagEnd::Paragraph
+                | TagEnd::Heading(_)
+                | TagEnd::BlockQuote(_)
+                | TagEnd::Item
+                | TagEnd::TableCell
+                | TagEnd::TableRow
+                | TagEnd::FootnoteDefinition,
+            ) => {
+                need_sep = true;
+            }
+            Event::Text(value)
+            | Event::Code(value)
+            | Event::InlineMath(value)
+            | Event::DisplayMath(value) => {
+                if in_image == 0 {
+                    push_visible_piece(&mut out, &mut need_sep, value.as_ref());
+                }
+            }
+            Event::FootnoteReference(label) => {
+                if in_image == 0 {
+                    push_visible_piece(&mut out, &mut need_sep, label.as_ref());
+                }
+            }
+            Event::Html(raw) | Event::InlineHtml(raw) => {
+                if in_image == 0 {
+                    strip_html_tags(raw.as_ref(), &mut out, &mut need_sep);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                need_sep = true;
+            }
+            _ => {}
+        }
+    }
+
+    out
+}
+
+/// 统计整篇文档的 Typora 口径词数与字符数。
+pub fn count_doc_stats(text: &str, markdown_options: MarkdownOptions) -> DocStats {
+    let visible = extract_visible_text(text, true, markdown_options);
+    DocStats {
+        words: count_typora_words(&visible),
+        chars: count_markdown_chars(text),
+    }
+}
+
+/// 统计当前选区的词数与字符数：实时预览按可见文本统计，源码模式按源码选区统计。
+pub fn count_selection_stats(
+    doc: &Document,
+    selection: Selection,
+    source_mode: bool,
+    markdown_options: MarkdownOptions,
+) -> Option<SelectionStats> {
+    let range = selection.range();
+    if range.is_empty() {
+        return None;
+    }
+    let slice = doc.slice(range);
+    if source_mode {
+        Some(SelectionStats {
+            words: count_typora_words(&slice),
+            chars: count_markdown_chars(&slice),
+        })
+    } else {
+        let visible = extract_visible_text(&slice, false, markdown_options);
+        Some(SelectionStats {
+            words: count_typora_words(&visible),
+            chars: count_markdown_chars(&visible),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typora_word_count_handles_contractions_hyphens_and_cjk() {
+        assert_eq!(count_typora_words("   \n\t "), 0);
+        assert_eq!(count_typora_words("Hello world, 你好世界。"), 6);
+        assert_eq!(count_typora_words("Hello world，你好世界！"), 7);
+        assert_eq!(count_typora_words("don't it’s well-known v1.14.9"), 4);
+        assert_eq!(count_typora_words("foo --- bar + baz"), 3);
+    }
+
+    #[test]
+    fn markdown_syntax_urls_images_and_html_tags_do_not_inflate_words() {
+        let text = "---\ntitle: Demo\n---\n\n# 1. 标题\n\n- [x] [Typora](https://typora.io \"官网\")\n\n![图片](https://placehold.co/600x150)\n\n<kbd>Ctrl</kbd> + <span style=\"color: #e74c3c;\">警告</span>\n";
+        let stats = count_doc_stats(text, MarkdownOptions::default());
+        // 可见文本词: title(1) Demo(2) 1.(3) 标(4) 题(5) Typora(6) Ctrl(7) 警(8) 告(9)
+        assert_eq!(stats.words, 9);
+        assert_eq!(stats.chars, text.chars().count());
+    }
+
+    #[test]
+    fn selection_stats_differ_between_preview_and_source_mode() {
+        let doc = Document::new("[Typora](https://typora.io)");
+        let sel = Selection {
+            anchor: 0,
+            head: doc.len(),
+        };
+        let preview = count_selection_stats(&doc, sel, false, MarkdownOptions::default()).unwrap();
+        assert_eq!(preview.words, 1);
+        assert_eq!(preview.chars, 6);
+
+        let source = count_selection_stats(&doc, sel, true, MarkdownOptions::default()).unwrap();
+        assert_eq!(source.words, 3);
+        assert_eq!(source.chars, doc.len());
+    }
+}

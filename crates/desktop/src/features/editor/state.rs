@@ -9,8 +9,8 @@ use std::{
 
 use gpui::*;
 use pumice_core::{
-    BlockTree, CodeBlock, Document, HighlightToken, Markdown, MarkdownOptions, Rows, Selection,
-    highlight_block, prefix_boundary,
+    BlockTree, CodeBlock, DocStats, Document, HighlightToken, Markdown, MarkdownOptions, Rows,
+    Selection, count_doc_stats, highlight_block, prefix_boundary,
 };
 
 use super::{
@@ -178,7 +178,7 @@ pub struct EditorState {
     pub parsed: Markdown,
     pub open_details: BTreeSet<usize>,
     pub outline: Vec<OutlineEntry>,
-    pub words: usize,
+    pub stats: DocStats,
     pub hits: Vec<Range<usize>>,
     pub hit: Option<usize>,
     pub parsed_revision: u64,
@@ -212,7 +212,7 @@ impl EditorState {
             parsed: Markdown::default(),
             open_details: Default::default(),
             outline: Vec::new(),
-            words: 0,
+            stats: DocStats::default(),
             hits: Vec::new(),
             hit: None,
             parsed_revision: 0,
@@ -298,7 +298,11 @@ impl EditorState {
         self.outline.clear();
         self.hits.clear();
         self.hit = None;
-        self.words = 0;
+        self.stats = if self.parsed_generation == self.generation {
+            count_doc_stats(text, options)
+        } else {
+            DocStats::default()
+        };
         self.parsed_revision = u64::MAX;
         self.composition = None;
         self.task_anim = None;
@@ -469,15 +473,6 @@ pub(super) fn code_block_copy_range(doc: &Document, block: &CodeBlock) -> Range<
     }
     let (_, last) = code_block_body_lines(doc, block);
     block.content.start..doc.line_end(last).max(block.content.start)
-}
-
-pub(super) fn count_words(text: &str, front_matter: Option<&Range<usize>>) -> usize {
-    front_matter
-        .and_then(|front| text.get(front.end..))
-        .unwrap_or(text)
-        .chars()
-        .filter(|ch| !ch.is_whitespace())
-        .count()
 }
 
 pub(super) fn is_hidden_fence_line(doc: &Document, block: &CodeBlock, line: usize) -> bool {

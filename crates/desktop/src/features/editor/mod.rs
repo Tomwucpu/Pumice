@@ -36,6 +36,7 @@ use crate::ui::{
     theme::{Theme, metrics},
 };
 
+pub use pumice_core::{DocStats, SelectionStats, count_selection_stats};
 pub use state::EditorState;
 
 #[derive(Clone, Debug)]

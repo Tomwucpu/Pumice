@@ -1318,7 +1318,7 @@ impl EditorView {
                     })
                     .collect();
                 self.editor.outline = outline.clone();
-                self.editor.words = super::state::count_words(&text, parsed.front_matter.as_ref());
+                self.editor.stats = pumice_core::count_doc_stats(&text, self.markdown_options);
                 self.editor.parsed = parsed;
                 self.editor.parsed_revision = self.editor.doc.revision();
                 self.editor.parsed_generation = self.editor.generation;

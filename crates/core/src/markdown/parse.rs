@@ -270,6 +270,23 @@ pub(super) fn link_label_end(source: &str) -> Option<usize> {
     None
 }
 
+pub(super) fn pulldown_options(markdown_options: MarkdownOptions) -> Options {
+    let mut options = Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_STRIKETHROUGH
+        // GFM 裸 URL 自动链接、脚注与按偏好开启的上下标。
+        | Options::ENABLE_MATH
+        | Options::ENABLE_GFM
+        | Options::ENABLE_FOOTNOTES;
+    if markdown_options.superscript {
+        options |= Options::ENABLE_SUPERSCRIPT;
+    }
+    if markdown_options.subscript {
+        options |= Options::ENABLE_SUBSCRIPT;
+    }
+    options
+}
+
 impl Markdown {
     pub fn parse(text: &str) -> Self {
         Self::parse_with(text, MarkdownOptions::default())
@@ -285,19 +302,7 @@ impl Markdown {
         markdown_options: MarkdownOptions,
     ) -> Self {
         let mut result = Self::default();
-        let mut options = Options::ENABLE_TABLES
-            | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_STRIKETHROUGH
-            // GFM 裸 URL 自动链接、脚注与按偏好开启的上下标。
-            | Options::ENABLE_MATH
-            | Options::ENABLE_GFM
-            | Options::ENABLE_FOOTNOTES;
-        if markdown_options.superscript {
-            options |= Options::ENABLE_SUPERSCRIPT;
-        }
-        if markdown_options.subscript {
-            options |= Options::ENABLE_SUBSCRIPT;
-        }
+        let options = pulldown_options(markdown_options);
         let starts = line_starts(text);
         let mut heading: Option<Heading> = None;
         let mut picture: Option<Picture> = None;

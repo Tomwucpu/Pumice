@@ -3,13 +3,9 @@
 use std::time::Duration;
 
 use gpui::*;
-use pumice_core::{BlockTree, Markdown};
+use pumice_core::{BlockTree, Markdown, count_doc_stats};
 
-use super::{
-    EditorEvent, EditorView,
-    layout,
-    state::{SYNC_PARSE_LIMIT, count_words},
-};
+use super::{EditorEvent, EditorView, layout, state::SYNC_PARSE_LIMIT};
 use crate::features::outline::Entry as OutlineEntry;
 
 impl EditorView {
@@ -49,9 +45,9 @@ impl EditorView {
                             start: heading.range.start,
                         })
                         .collect::<Vec<_>>();
-                    let words = count_words(&text, markdown.front_matter.as_ref());
+                    let stats = count_doc_stats(&text, options);
                     let tree = BlockTree::build(&text, &markdown);
-                    (markdown, outline, words, tree)
+                    (markdown, outline, stats, tree)
                 })
                 .await;
             let _ = entity.update(cx, |this, cx| {
@@ -65,7 +61,7 @@ impl EditorView {
                     this.editor.list.scroll_to(scroll);
                     this.editor.parsed = parsed.0;
                     this.editor.outline = parsed.1.clone();
-                    this.editor.words = parsed.2;
+                    this.editor.stats = parsed.2;
                     this.editor.parsed_revision = revision;
                     this.editor.parsed_generation = generation;
                     cx.emit(EditorEvent::OutlineChanged(parsed.1));
@@ -99,7 +95,7 @@ impl EditorView {
                 })
                 .collect();
             self.editor.outline = outline.clone();
-            self.editor.words = count_words(&text, markdown.front_matter.as_ref());
+            self.editor.stats = count_doc_stats(&text, options);
             let top = self.top_offset_helper();
             let mut scroll = self.editor.list.logical_scroll_top();
             self.editor.block_tree = BlockTree::build(&text, &markdown);
@@ -140,7 +136,7 @@ impl EditorView {
                 })
                 .collect();
             self.editor.outline = outline.clone();
-            self.editor.words = count_words(&text, markdown.front_matter.as_ref());
+            self.editor.stats = count_doc_stats(&text, options);
             self.editor.parsed = markdown;
             self.editor.parsed_revision = self.editor.doc.revision();
             cx.emit(EditorEvent::OutlineChanged(outline));

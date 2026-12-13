@@ -5,7 +5,9 @@ pub mod parse;
 pub mod patch;
 pub mod query;
 pub mod scanners;
+pub mod stats;
 
 pub use model::*;
 pub use parse::{front_matter_bounds, prefix_boundary};
 pub use scanners::EMOJI_CODES;
+pub use stats::{DocStats, SelectionStats, count_doc_stats, count_selection_stats};

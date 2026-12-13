@@ -65,7 +65,12 @@ impl EditorView {
                     };
                     let ed = entity.read(cx);
                     if ed.editor.source {
-                        return ed.editor_row(row, width, theme, &entity, window, cx);
+                        let is_last = row + 1 == ed.editor.view_rows().count(&ed.editor.doc);
+                        let row_el = ed.editor_row(row, width, theme, &entity, window, cx);
+                        if is_last {
+                            return div().w_full().pb(px(64.)).child(row_el).into_any_element();
+                        }
+                        return row_el;
                     }
                     let tree = ed.editor.tree();
                     let Some(block) = tree.items.get(row) else {

@@ -212,7 +212,7 @@ impl SidebarView {
         let sort_by = self.settings.sort_by;
         let sort_order = self.settings.sort_order;
         let group = self.settings.group_by_folder;
-        let bottom = metrics::STATUSBAR_H + metrics::SIDEBAR_FOOTER_H + 6.0;
+        let bottom = metrics::SIDEBAR_FOOTER_H + 6.0;
         let left = 8.0_f32;
         let menu_w = (self.state.width - 16.0).clamp(230.0, (f32::from(viewport.width) - 16.0).max(230.0));
 

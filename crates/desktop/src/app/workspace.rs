@@ -10,15 +10,17 @@ use pumice_core::Selection;
 use pumice_storage::{Appearance, Draft, SUPPORTED_EXTENSIONS, read_document};
 
 use super::{
+    content_footer::{
+        ContentFooterProps, ContentFooterState, render_content_footer, render_word_count_popover,
+    },
     files::{Destination, DocumentSession},
     find_bar::FindBarState,
     palette::{Command, PaletteState},
-    statusbar::{StatusbarProps, render_statusbar},
     titlebar::{TitlebarProps, render_titlebar},
     toast::ToastState,
 };
 use crate::features::{
-    editor::{EditorEvent, EditorView},
+    editor::{EditorEvent, EditorView, count_selection_stats},
     outline::{OutlineEvent, OutlineView},
     settings::{SettingsEvent, SettingsView},
     sidebar::{SidebarEvent, SidebarView},
@@ -29,7 +31,7 @@ use crate::ui::{
         Dismiss, Find, InsertPicture, New, Open, OpenFolder, Palette, Save, SaveAs, SearchFiles,
         ToggleSidebar, ToggleSource,
     },
-    theme::{self, ActiveTheme},
+    theme::{self, ActiveTheme, metrics},
 };
 
 pub struct Workspace {
@@ -40,6 +42,7 @@ pub struct Workspace {
     pub session: DocumentSession,
     pub find: FindBarState,
     pub palette: PaletteState,
+    pub content_footer: ContentFooterState,
     pub toast: ToastState,
     pub show_settings: bool,
     _subscriptions: Vec<Subscription>,
@@ -254,6 +257,7 @@ impl Workspace {
             session,
             find,
             palette,
+            content_footer: ContentFooterState::default(),
             toast: ToastState::default(),
             show_settings: false,
             _subscriptions: subscriptions,
@@ -440,6 +444,7 @@ impl Workspace {
 
         self.outline.update(cx, |o, cx| o.prepare_reset(cx));
         self.find.reset(cx);
+        self.content_footer.close_word_count(cx);
         let recent = self.session.settings.recent.clone();
         self.sidebar
             .update(cx, |sb, cx| sb.set_active_file(path.clone(), recent, cx));
@@ -660,6 +665,7 @@ impl Workspace {
         self.editor.update(cx, |ed, cx| table::grid_commit(ed, window, cx));
         self.close_find(window, cx);
         self.close_palette(window, cx);
+        self.content_footer.close_word_count(cx);
         self.sidebar.update(cx, |sb, cx| sb.dismiss_menu(cx));
         let snapshot = self.session.settings.clone();
         self.settings_view
@@ -713,7 +719,11 @@ impl Workspace {
             self.close_palette(window, cx);
             return;
         }
-        // 7. 查找条
+        // 7. 内容区字数统计浮层
+        if self.content_footer.close_word_count(cx) {
+            return;
+        }
+        // 8. 查找条
         if self.find.open {
             self.close_find(window, cx);
             return;
@@ -772,6 +782,7 @@ impl Workspace {
         if self.show_settings {
             return;
         }
+        self.content_footer.close_word_count(cx);
         self.find.open(window, cx);
         self.refresh_find(cx);
         cx.notify();
@@ -791,6 +802,7 @@ impl Workspace {
     }
 
     pub fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.content_footer.close_word_count(cx);
         self.palette.open(window, cx);
         self.sync_overlay_blocks(cx);
         cx.notify();
@@ -873,21 +885,28 @@ impl Render for Workspace {
         self.outline
             .update(cx, |o, cx| o.set_active_offset(top_offset, cx));
 
-        let (doc_dirty, words, line, column, newline, source_mode) = {
+        let (doc_dirty, stats, lines, selection_stats, source_mode) = {
             let ed = self.editor.read(cx);
-            let sel = ed.editor.selection;
-            let l = ed.editor.doc.line_at(sel.head);
-            let col = ed.editor.doc.slice(ed.editor.doc.line_start(l)..sel.head).chars().count();
             (
                 ed.editor.doc.is_dirty(),
-                ed.editor.words,
-                l + 1,
-                col + 1,
-                ed.newline(),
+                ed.editor.stats,
+                ed.editor.doc.line_count(),
+                count_selection_stats(
+                    &ed.editor.doc,
+                    ed.editor.selection,
+                    ed.editor.source,
+                    ed.markdown_options,
+                ),
                 ed.editor.source,
             )
         };
         let sidebar_visible = self.sidebar.read(cx).visible;
+        let sidebar_w = if sidebar_visible {
+            self.sidebar.read(cx).state.width
+        } else {
+            0.0
+        };
+        let content_w = (f32::from(window.viewport_size().width) - sidebar_w).max(0.0);
         let sidebar_overlay = self.sidebar.update(cx, |sb, cx| sb.render_overlays(window, cx));
 
         let titlebar = render_titlebar(
@@ -903,21 +922,16 @@ impl Render for Workspace {
             cx,
         );
 
-        let statusbar = render_statusbar(
-            StatusbarProps {
-                words,
-                line,
-                column,
-                newline,
-                source_mode,
-                dirty: doc_dirty,
-                saving: self.session.saving,
-                conflict: self.session.conflict,
-                notice: self.session.notice.clone(),
-            },
-            &entity,
-            cx,
-        );
+        let footer_props = ContentFooterProps {
+            stats,
+            lines,
+            selection: selection_stats,
+            source_mode,
+            dirty: doc_dirty,
+            saving: self.session.saving,
+            conflict: self.session.conflict,
+            wide: content_w >= metrics::CONTENT_FOOTER_WIDE_W,
+        };
 
         let main_area: AnyElement = if self.show_settings {
             div()
@@ -938,13 +952,29 @@ impl Render for Workspace {
                 .child(self.sidebar.clone())
                 .child(
                     div()
+                        .relative()
                         .flex()
                         .flex_col()
                         .flex_1()
                         .min_w_0()
                         .min_h_0()
                         .h_full()
-                        .child(self.editor.clone()),
+                        .child(self.editor.clone())
+                        .child(render_content_footer(
+                            &footer_props,
+                            &self.content_footer,
+                            &entity,
+                            cx,
+                        ))
+                        .when_some(
+                            render_word_count_popover(
+                                &footer_props,
+                                &self.content_footer,
+                                &entity,
+                                cx,
+                            ),
+                            |el, popover| el.child(popover),
+                        ),
                 )
                 .into_any_element()
         };
@@ -1029,8 +1059,7 @@ impl Render for Workspace {
                 }),
             )
             .child(titlebar)
-            .child(main_area)
-            .child(statusbar);
+            .child(main_area);
 
         if let Some(find_el) = self.find.render(&entity, cx) {
             root = root.child(find_el);
