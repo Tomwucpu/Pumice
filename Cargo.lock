@@ -3569,6 +3569,7 @@ name = "pumice-core"
 version = "0.1.0"
 dependencies = [
  "pulldown-cmark",
+ "regex",
  "ropey",
  "unicode-segmentation",
 ]

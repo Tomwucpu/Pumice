@@ -16,10 +16,11 @@ impl SidebarView {
         let theme = *cx.theme();
         let opts = self.state.search_options;
 
+        let owner_enter = cx.entity().clone();
         let owner_esc = cx.entity().clone();
         let search_input = bind_submit_cancel(
             div().flex_1().min_w_0().child(self.state.search_field.clone()),
-            |_, _| {},
+            move |_, cx| owner_enter.update(cx, |this, cx| this.submit_cross_search(cx)),
             move |_, cx| owner_esc.update(cx, |this, cx| this.close_search(cx)),
         );
 
@@ -47,7 +48,7 @@ impl SidebarView {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.search_options.case_sensitive =
                             !this.state.search_options.case_sensitive;
-                        this.schedule_cross_search(cx);
+                        this.rerun_cross_search_if_submitted(cx);
                     })),
             )
             .child(
@@ -59,7 +60,7 @@ impl SidebarView {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.search_options.whole_word =
                             !this.state.search_options.whole_word;
-                        this.schedule_cross_search(cx);
+                        this.rerun_cross_search_if_submitted(cx);
                     })),
             )
             .child(
@@ -70,7 +71,7 @@ impl SidebarView {
                     .tooltip("正则表达式")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.search_options.use_regex = !this.state.search_options.use_regex;
-                        this.schedule_cross_search(cx);
+                        this.rerun_cross_search_if_submitted(cx);
                     })),
             );
 
@@ -88,7 +89,6 @@ impl SidebarView {
             return body.into_any_element();
         }
 
-        let query = self.state.search_field.read(cx).text();
         if self.state.search_searching && self.state.search_results.is_empty() {
             body = body.child(
                 div()
@@ -101,14 +101,14 @@ impl SidebarView {
             return body.into_any_element();
         }
 
-        if query.is_empty() {
+        if self.state.search_submitted_query.is_none() {
             body = body.child(
                 div()
                     .px(px(8.))
                     .py(px(12.))
                     .text_size(px(12.))
                     .text_color(theme.text.muted)
-                    .child("输入关键词在当前文件夹内全文检索"),
+                    .child("输入关键词并按回车在当前文件夹内检索"),
             );
             return body.into_any_element();
         }

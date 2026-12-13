@@ -5,12 +5,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 use gpui::*;
 use pumice_core::{
     BlockTree, CodeBlock, DocStats, Document, HighlightToken, Markdown, MarkdownOptions, Rows,
-    Selection, count_doc_stats, highlight_block, prefix_boundary,
+    Selection, TopBlock, count_doc_stats, highlight_block, prefix_boundary,
 };
 
 use super::{
@@ -18,9 +19,15 @@ use super::{
     layout::RenderMode,
     projection::RowLayout,
 };
-use crate::features::outline::Entry as OutlineEntry;
+use crate::{
+    features::outline::Entry as OutlineEntry,
+    ui::anim::{self, Tween},
+};
 
 pub const SYNC_PARSE_LIMIT: usize = 64 * 1024;
+pub const MEASURE_ALL_LIMIT: usize = 2000;
+pub const SCROLLBAR_HOLD: Duration = Duration::from_millis(1200);
+pub const SCROLLBAR_MIN_THUMB: f32 = 28.0;
 
 pub(super) struct Composition {
     pub original: Range<usize>,
@@ -167,6 +174,122 @@ pub(super) struct CodeRowInfo {
     pub caret_inside: bool,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct ScrollAnim {
+    pub start_y: f32,
+    pub target_y: f32,
+    pub target_item: usize,
+    pub started: Instant,
+    pub duration: Duration,
+}
+
+impl ScrollAnim {
+    pub fn sample(&self, now: Instant) -> (f32, bool) {
+        let total = self.duration.as_secs_f32();
+        let progress = if total <= f32::EPSILON {
+            1.0
+        } else {
+            (now.saturating_duration_since(self.started).as_secs_f32() / total).clamp(0.0, 1.0)
+        };
+        let eased = anim::ease_out(progress);
+        let y = anim::lerp(self.start_y, self.target_y, eased);
+        (y, progress < 1.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ScrollbarDrag {
+    pub start_mouse_y: Pixels,
+    pub start_scroll_y: f32,
+    pub track_height: f32,
+    pub thumb_height: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ScrollbarMetrics {
+    pub track_height: f32,
+    pub thumb_height: f32,
+    pub thumb_top: f32,
+    pub max_scroll: f32,
+    pub scroll_y: f32,
+}
+
+/// 根据视口高度、最大可滚动距离、当前滚动位置与轨道高度计算滚动条滑块几何参数。
+pub(super) fn compute_scrollbar_metrics(
+    viewport_h: f32,
+    max_scroll: f32,
+    scroll_y: f32,
+    track_h: f32,
+) -> Option<ScrollbarMetrics> {
+    if !viewport_h.is_finite()
+        || !max_scroll.is_finite()
+        || !track_h.is_finite()
+        || viewport_h <= 1.0
+        || max_scroll <= 1.0
+        || track_h <= 1.0
+    {
+        return None;
+    }
+    let total_h = viewport_h + max_scroll;
+    let thumb_height = ((viewport_h / total_h) * track_h).clamp(SCROLLBAR_MIN_THUMB.min(track_h), track_h);
+    let scroll_y = scroll_y.clamp(0.0, max_scroll);
+    let travel = (track_h - thumb_height).max(0.0);
+    let thumb_top = if max_scroll > 0.0 {
+        (scroll_y / max_scroll) * travel
+    } else {
+        0.0
+    };
+    Some(ScrollbarMetrics {
+        track_height: track_h,
+        thumb_height,
+        thumb_top,
+        max_scroll,
+        scroll_y,
+    })
+}
+
+/// 比较编辑前后的顶层块列表，返回可增量 `splice` 的旧区间与新条目数。
+pub(super) fn diff_block_splice(
+    old: &[TopBlock],
+    new: &[TopBlock],
+    edit_range: &Range<usize>,
+    inserted_len: usize,
+) -> (Range<usize>, usize) {
+    let common_cap = old.len().min(new.len());
+    let mut prefix = 0;
+    while prefix < common_cap {
+        let a = &old[prefix];
+        let b = &new[prefix];
+        if a.range.end >= edit_range.start
+            || a.range != b.range
+            || a.kind != b.kind
+            || (a.gap_before - b.gap_before).abs() >= 0.01
+        {
+            break;
+        }
+        prefix += 1;
+    }
+    let delta = inserted_len as isize - edit_range.len() as isize;
+    let remain = (old.len() - prefix).min(new.len() - prefix);
+    let mut suffix = 0;
+    while suffix < remain {
+        let a = &old[old.len() - 1 - suffix];
+        let b = &new[new.len() - 1 - suffix];
+        if a.range.start <= edit_range.end
+            || a.range.start.checked_add_signed(delta) != Some(b.range.start)
+            || a.range.end.checked_add_signed(delta) != Some(b.range.end)
+            || a.kind != b.kind
+            || (a.gap_before - b.gap_before).abs() >= 0.01
+        {
+            break;
+        }
+        suffix += 1;
+    }
+    let old_end = old.len() - suffix;
+    let new_count = new.len() - prefix - suffix;
+    (prefix..old_end, new_count)
+}
+
 pub struct EditorState {
     pub doc: Document,
     pub selection: Selection,
@@ -197,16 +320,25 @@ pub struct EditorState {
     pub caret_on: bool,
     pub task_toggle_seq: u64,
     pub task_anim: Option<(usize, bool, u64)>,
+    pub(super) pending_reveal: Option<usize>,
+    pub(super) scroll_anim: Option<ScrollAnim>,
+    pub(super) scrollbar_hovered: bool,
+    pub(super) scrollbar_drag: Option<ScrollbarDrag>,
+    pub(super) scrollbar_hold_until: Option<Instant>,
+    pub(super) scrollbar_opacity: Tween,
+    pub(super) scrollbar_fade_task: Option<Task<()>>,
+    pub(super) scrollbar_track_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 impl EditorState {
     pub fn new(cx: &mut Context<super::EditorView>) -> Self {
+        let list = Self::build_list(1, cx);
         Self {
             doc: Document::new(""),
             selection: Selection::default(),
             source: false,
             focus: cx.focus_handle(),
-            list: ListState::new(1, ListAlignment::Top, px(160.)),
+            list,
             rows: Rows::default(),
             block_tree: BlockTree::default(),
             parsed: Markdown::default(),
@@ -231,7 +363,31 @@ impl EditorState {
             caret_on: true,
             task_toggle_seq: 0,
             task_anim: None,
+            pending_reveal: None,
+            scroll_anim: None,
+            scrollbar_hovered: false,
+            scrollbar_drag: None,
+            scrollbar_hold_until: None,
+            scrollbar_opacity: Tween::settled(0.0, anim::SCROLLBAR_OUT),
+            scrollbar_fade_task: None,
+            scrollbar_track_bounds: Rc::new(Cell::new(None)),
         }
+    }
+
+    pub(super) fn build_list(count: usize, cx: &mut Context<super::EditorView>) -> ListState {
+        let list = ListState::new(count, ListAlignment::Top, px(160.));
+        let list = if count <= MEASURE_ALL_LIMIT {
+            list.measure_all()
+        } else {
+            list
+        };
+        let weak = cx.weak_entity();
+        list.set_scroll_handler(move |_, _, cx| {
+            let _ = weak.update(cx, |ed, cx| {
+                ed.on_list_scrolled(cx);
+            });
+        });
+        list
     }
 
     pub fn top_offset(&self) -> usize {
@@ -306,6 +462,9 @@ impl EditorState {
         self.parsed_revision = u64::MAX;
         self.composition = None;
         self.task_anim = None;
+        self.pending_reveal = None;
+        self.scroll_anim = None;
+        self.scrollbar_drag = None;
         self.rows = Rows::new(&self.doc);
         self.block_tree = BlockTree::build(text, &self.parsed);
         self.reset_items();
@@ -386,12 +545,105 @@ impl EditorState {
         }
     }
 
-    pub fn reset_items(&self) {
-        self.list.reset(if self.source {
+    pub fn list_len(&self) -> usize {
+        if self.source {
             self.view_rows().count(self.view().0)
         } else {
             self.tree().items.len()
-        });
+        }
+    }
+
+    pub fn reset_items(&self) {
+        self.list.reset(self.list_len());
+    }
+
+    /// 零副作用查询目标列表项顶部的像素滚动坐标（依赖全量测量，超大文档可能未测量）。
+    pub fn item_scroll_top(&self, item: usize) -> Option<f32> {
+        let count = self.list.item_count();
+        if count == 0 || item >= count {
+            return None;
+        }
+        let saved = self.list.logical_scroll_top();
+        self.list.scroll_to(top_aligned(item));
+        let y = -f32::from(self.list.scroll_px_offset_for_scrollbar().y);
+        self.list.scroll_to(saved);
+        Some(y.max(0.0))
+    }
+
+    /// 在列表完成测量后检查目标偏移是否在当前视口内；若已在视野中则保持不动，仅在溢出时最小幅度揭示。
+    pub fn ensure_offset_visible(&self, offset: usize) -> bool {
+        let item = self.item_at(offset);
+        let viewport = self.list.viewport_bounds();
+        if viewport.size.height <= px(0.) {
+            return false;
+        }
+        if let Some(bounds) = self.list.bounds_for_item(item) {
+            if bounds.size.height <= viewport.size.height {
+                if bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom() {
+                    return false;
+                }
+                if bounds.top() < viewport.top() {
+                    self.list.scroll_by(bounds.top() - viewport.top());
+                    return true;
+                }
+                if bounds.bottom() > viewport.bottom() {
+                    self.list.scroll_by(bounds.bottom() - viewport.bottom());
+                    return true;
+                }
+                return false;
+            }
+            // 超长块（高度大于视口）：通过已绘制行几何精确定位光标，避免误滚动。
+            if let Some(caret_pos) = self
+                .layouts
+                .borrow()
+                .range(..=offset)
+                .next_back()
+                .and_then(|(_, g)| g.position(offset).map(|p| (p.y, g.line_height)))
+            {
+                let (caret_top, line_h) = caret_pos;
+                let caret_bottom = caret_top + line_h;
+                if caret_top >= viewport.top() && caret_bottom <= viewport.bottom() {
+                    return false;
+                }
+                if caret_top < viewport.top() {
+                    self.list.scroll_by(caret_top - viewport.top());
+                    return true;
+                }
+                if caret_bottom > viewport.bottom() {
+                    self.list.scroll_by(caret_bottom - viewport.bottom());
+                    return true;
+                }
+                return false;
+            }
+            if bounds.top() <= viewport.top() && bounds.bottom() >= viewport.bottom() {
+                return false;
+            }
+        }
+        let scroll_top = self.list.logical_scroll_top();
+        if item < scroll_top.item_ix {
+            self.list.scroll_to(top_aligned(item));
+            return true;
+        }
+        if item > scroll_top.item_ix {
+            if self.list.item_count() <= MEASURE_ALL_LIMIT {
+                if let Some(target_top) = self.item_scroll_top(item) {
+                    let next_item_top = self
+                        .item_scroll_top(item + 1)
+                        .unwrap_or_else(|| target_top + f32::from(viewport.size.height).min(40.0));
+                    let view_h = f32::from(viewport.size.height);
+                    let cur_y = -f32::from(self.list.scroll_px_offset_for_scrollbar().y);
+                    if target_top >= cur_y && next_item_top <= cur_y + view_h {
+                        return false;
+                    }
+                    let goal = (next_item_top - view_h).max(0.0).min(target_top);
+                    self.list.set_offset_from_scrollbar(point(px(0.), -px(goal)));
+                    return true;
+                }
+            }
+            self.list.scroll_to(top_aligned(item));
+            return true;
+        }
+        false
     }
 
     pub fn reveal(&self, offset: usize) {
@@ -409,11 +661,6 @@ impl EditorState {
     pub fn move_to(&mut self, offset: usize, extend: bool) {
         self.place_caret(offset, extend);
         self.reveal(offset);
-    }
-
-    pub fn move_to_top(&mut self, offset: usize) {
-        self.place_caret(offset, false);
-        self.scroll_top_to(offset);
     }
 
     pub fn place_caret(&mut self, offset: usize, extend: bool) {
@@ -659,5 +906,89 @@ mod tests {
             ..light
         };
         assert_ne!(light, dark);
+    }
+
+    #[test]
+    fn scrollbar_metrics_handles_fit_clamp_and_min_thumb() {
+        assert_eq!(super::compute_scrollbar_metrics(600., 0., 0., 560.), None);
+        assert_eq!(super::compute_scrollbar_metrics(600., 1., 0., 560.), None);
+
+        let m = super::compute_scrollbar_metrics(600., 600., 300., 560.).unwrap();
+        assert!((m.thumb_height - 280.).abs() < 0.01);
+        assert!((m.thumb_top - 140.).abs() < 0.01);
+
+        let tiny = super::compute_scrollbar_metrics(500., 50_000., 50_000., 460.).unwrap();
+        assert_eq!(tiny.thumb_height, super::SCROLLBAR_MIN_THUMB);
+        assert!((tiny.thumb_top - (460. - super::SCROLLBAR_MIN_THUMB)).abs() < 0.01);
+    }
+
+    #[test]
+    fn diff_block_splice_keeps_untouched_prefix_and_suffix() {
+        use pumice_core::{BlockTree, Markdown};
+        let before_src = "第一段\n\n第二段甲\n\n第三段\n\n第四段";
+        let after_src = "第一段\n\n第二段乙丙丁\n\n第三段\n\n第四段";
+        let old_tree = BlockTree::build(before_src, &Markdown::parse(before_src));
+        let new_tree = BlockTree::build(after_src, &Markdown::parse(after_src));
+        let edit_start = before_src.find("甲").unwrap();
+        let (old_range, new_count) = super::diff_block_splice(
+            &old_tree.items,
+            &new_tree.items,
+            &(edit_start..edit_start + "甲".len()),
+            "乙丙丁".len(),
+        );
+        assert_eq!(old_range, 1..2);
+        assert_eq!(new_count, 1);
+
+        // 跨段删除触及第四段起点时，安全重编排受触及区间并保留前置段落
+        let del_src = "第一段\n\n第四段";
+        let del_tree = BlockTree::build(del_src, &Markdown::parse(del_src));
+        let del_start = before_src.find("第二段").unwrap();
+        let del_end = before_src.find("第四段").unwrap();
+        let (old_range, new_count) = super::diff_block_splice(
+            &old_tree.items,
+            &del_tree.items,
+            &(del_start..del_end),
+            0,
+        );
+        assert_eq!(old_range, 1..4);
+        assert_eq!(new_count, 1);
+
+        // 仅编辑第二、三段内部区间时，前后未触及段落全部保留
+        let mid_src = "第一段\n\n合并段\n\n第四段";
+        let mid_tree = BlockTree::build(mid_src, &Markdown::parse(mid_src));
+        let mid_start = before_src.find("第二段").unwrap();
+        let mid_end = before_src.find("第三段").unwrap() + "第三段".len();
+        let (old_range, new_count) = super::diff_block_splice(
+            &old_tree.items,
+            &mid_tree.items,
+            &(mid_start..mid_end),
+            "合并段".len(),
+        );
+        assert_eq!(old_range, 1..3);
+        assert_eq!(new_count, 1);
+    }
+
+    #[test]
+    fn scroll_anim_interpolates_with_ease_out_and_finishes() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let anim = super::ScrollAnim {
+            start_y: 100.0,
+            target_y: 500.0,
+            target_item: 8,
+            started: t0,
+            duration: Duration::from_millis(240),
+        };
+        let (y0, r0) = anim.sample(t0);
+        assert_eq!(y0, 100.0);
+        assert!(r0);
+
+        let (ymid, rmid) = anim.sample(t0 + Duration::from_millis(120));
+        assert!(ymid > 300.0 && ymid < 500.0);
+        assert!(rmid);
+
+        let (yend, rend) = anim.sample(t0 + Duration::from_millis(240));
+        assert_eq!(yend, 500.0);
+        assert!(!rend);
     }
 }

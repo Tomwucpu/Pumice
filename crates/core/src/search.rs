@@ -1,6 +1,53 @@
-//! 文内查找纯算法：ASCII 大小写折叠与按行相交切片。
+//! 文内查找纯算法：ASCII 大小写折叠、正则/全字/大小写选项与按行相交切片。
 
 use std::ops::Range;
+
+use regex::RegexBuilder;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FindOptions {
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub use_regex: bool,
+}
+
+/// 按给定查找选项执行文内检索（支持区分大小写、全字匹配与正则表达式）。
+pub fn find_matches_with(
+    text: &str,
+    query: &str,
+    options: FindOptions,
+    limit: usize,
+) -> Result<Vec<Range<usize>>, String> {
+    if query.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let base = if options.use_regex {
+        query.to_owned()
+    } else {
+        regex::escape(query)
+    };
+    let pattern = if options.whole_word {
+        format!(r"\b(?:{base})\b")
+    } else {
+        base
+    };
+    let regex = RegexBuilder::new(&pattern)
+        .case_insensitive(!options.case_sensitive)
+        .build()
+        .map_err(|_| "无效的正则表达式".to_string())?;
+
+    let mut hits = Vec::new();
+    for m in regex.find_iter(text) {
+        if m.start() == m.end() {
+            continue;
+        }
+        hits.push(m.start()..m.end());
+        if hits.len() >= limit {
+            break;
+        }
+    }
+    Ok(hits)
+}
 
 /// 大小写不敏感的逐字节查找，只折叠 ASCII 大小写。
 ///
@@ -83,5 +130,59 @@ mod tests {
         let ids: Vec<_> = hits_in_row(&hits, 11..15).map(|hit| hit.start).collect();
         assert_eq!(ids, vec![12]);
         assert!(hits_in_row(&hits, 0..3).next().is_none());
+    }
+
+    #[test]
+    fn find_matches_with_supports_case_word_and_regex_options() {
+        let text = "Foo foo foobar FOO_1";
+        let case_hits = find_matches_with(
+            text,
+            "Foo",
+            FindOptions {
+                case_sensitive: true,
+                whole_word: false,
+                use_regex: false,
+            },
+            10,
+        )
+        .unwrap();
+        assert_eq!(case_hits, vec![0..3]);
+
+        let word_hits = find_matches_with(
+            text,
+            "foo",
+            FindOptions {
+                case_sensitive: false,
+                whole_word: true,
+                use_regex: false,
+            },
+            10,
+        )
+        .unwrap();
+        assert_eq!(word_hits, vec![0..3, 4..7]);
+
+        let regex_hits = find_matches_with(
+            text,
+            r"FOO_\d+",
+            FindOptions {
+                case_sensitive: true,
+                whole_word: false,
+                use_regex: true,
+            },
+            10,
+        )
+        .unwrap();
+        assert_eq!(regex_hits, vec![15..20]);
+
+        assert!(find_matches_with(
+            text,
+            "[unclosed",
+            FindOptions {
+                use_regex: true,
+                ..FindOptions::default()
+            },
+            10,
+        )
+        .is_err());
     }
 }

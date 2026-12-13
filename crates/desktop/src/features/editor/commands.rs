@@ -1,6 +1,6 @@
 //! 编辑器编辑、导航、剪贴板、历史撤销/重做与格式命令执行。
 
-use std::ops::Range;
+use std::{ops::Range, time::Instant};
 
 use gpui::*;
 use pumice_core::{
@@ -12,12 +12,16 @@ use super::{
     EditorEvent, EditorView,
     geometry::hit,
     layout,
-    state::{SYNC_PARSE_LIMIT, code_block_body_lines, code_block_copy_range, is_hidden_fence_line},
+    state::{
+        EditorState, MEASURE_ALL_LIMIT, SYNC_PARSE_LIMIT, ScrollAnim, code_block_body_lines,
+        code_block_copy_range, diff_block_splice, is_hidden_fence_line, top_aligned,
+    },
 };
 use crate::features::{
     editor::code_block,
     table,
 };
+use crate::ui::anim;
 
 impl EditorView {
     pub fn replace(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
@@ -68,10 +72,15 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         self.clear_composition(cx);
+        self.editor.scroll_anim = None;
         cx.emit(EditorEvent::Interacted);
         self.editor.caret_on = true;
         let before = self.editor.selection;
         let after = selection_override.unwrap_or_else(|| Selection::caret(range.start + text.len()));
+        let prev_top_offset = self.editor.top_offset();
+        let prev_scroll = self.editor.list.logical_scroll_top();
+        let top_was_deleted =
+            !range.is_empty() && prev_top_offset >= range.start && prev_top_offset <= range.end;
         let before_pad = if self.editor.source {
             0.
         } else {
@@ -131,20 +140,53 @@ impl EditorView {
         }
         self.editor.shapes.borrow_mut().clear();
         self.sync_parse_after_edit(cx);
+        let old_items = if self.editor.source {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.editor.block_tree.items)
+        };
         if self.editor.doc.len() > SYNC_PARSE_LIMIT && same_line {
-            self.editor
-                .block_tree
-                .shift_edit(range, text.len(), first, last, 0);
+            let mut shifted = BlockTree { items: old_items.clone() };
+            shifted.shift_edit(range.clone(), text.len(), first, last, 0);
+            self.editor.block_tree = shifted;
         } else {
             self.editor.block_tree =
                 BlockTree::build(&self.editor.doc.snapshot().to_string(), &self.editor.parsed);
         }
         if !self.editor.source {
-            let scroll = self.editor.list.logical_scroll_top();
-            self.editor.reset_items();
-            self.editor.list.scroll_to(scroll);
+            let new_items = &self.editor.block_tree.items;
+            let (old_splice, new_count) =
+                diff_block_splice(&old_items, new_items, &range, text.len());
+            let old_count = old_items.len();
+            if (old_count <= MEASURE_ALL_LIMIT) != (new_items.len() <= MEASURE_ALL_LIMIT) {
+                self.editor.list = EditorState::build_list(new_items.len(), cx);
+                let anchor_offset = if top_was_deleted {
+                    after.head
+                } else {
+                    prev_top_offset
+                };
+                self.editor.list.scroll_to(ListOffset {
+                    item_ix: self.editor.item_at(anchor_offset),
+                    offset_in_item: if top_was_deleted {
+                        px(0.)
+                    } else {
+                        prev_scroll.offset_in_item
+                    },
+                });
+            } else {
+                let top_in_splice = old_splice.contains(&prev_scroll.item_ix);
+                self.editor.list.splice(old_splice, new_count);
+                if top_was_deleted {
+                    self.editor.list.scroll_to(top_aligned(self.editor.item_at(after.head)));
+                } else if top_in_splice {
+                    self.editor.list.scroll_to(ListOffset {
+                        item_ix: self.editor.item_at(prev_top_offset),
+                        offset_in_item: prev_scroll.offset_in_item,
+                    });
+                }
+            }
             if reveal_after {
-                self.editor.reveal(after.head);
+                self.editor.pending_reveal = Some(after.head);
             }
         }
         self.anchor_scroll_after_edit(before_pad, cx);
@@ -287,8 +329,34 @@ impl EditorView {
         table::grid_leave(self, window, cx);
         let offset = self.editor.doc.floor_boundary(offset);
         if top {
-            self.editor.move_to_top(offset);
+            self.editor.place_caret(offset, false);
+            let target_item = self.editor.item_at(offset);
+            let max_scroll = f32::from(self.editor.list.max_offset_for_scrollbar().height);
+            let start_y = -f32::from(self.editor.list.scroll_px_offset_for_scrollbar().y);
+            let can_smooth = self.editor.list_len() <= MEASURE_ALL_LIMIT && max_scroll > 1.0;
+            if can_smooth
+                && let Some(raw_target_y) = self.editor.item_scroll_top(target_item)
+            {
+                let target_y = raw_target_y.clamp(0.0, max_scroll);
+                if (target_y - start_y).abs() > 1.0 {
+                    self.editor.scroll_anim = Some(ScrollAnim {
+                        start_y,
+                        target_y,
+                        target_item,
+                        started: Instant::now(),
+                        duration: anim::SCROLL_JUMP,
+                    });
+                    self.wake_scrollbar(cx);
+                } else {
+                    self.editor.scroll_anim = None;
+                    self.editor.scroll_top_to(offset);
+                }
+            } else {
+                self.editor.scroll_anim = None;
+                self.editor.scroll_top_to(offset);
+            }
         } else {
+            self.editor.scroll_anim = None;
             self.editor.move_to(offset, false);
         }
         self.editor.focus.focus(window);
@@ -919,6 +987,7 @@ impl EditorView {
 
     pub(super) fn navigate(&mut self, kind: &str, select: bool, cx: &mut Context<Self>) {
         self.clear_composition(cx);
+        self.editor.scroll_anim = None;
         let head = self.editor.selection.head;
         let range = self.editor.selection.range();
         let line = self.editor.doc.line_at(head);
@@ -1272,6 +1341,7 @@ impl EditorView {
 
     pub(super) fn edit_history(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_composition(cx);
+        self.editor.scroll_anim = None;
         let mut scroll = self.editor.list.logical_scroll_top();
         let start = if self.editor.source {
             let row = scroll
@@ -1411,6 +1481,8 @@ impl EditorView {
         table::grid_leave(self, window, cx);
         code_block::cancel_lang_edit(self, window, cx);
         self.clear_composition(cx);
+        self.editor.scroll_anim = None;
+        self.editor.pending_reveal = None;
         let top = self.editor.top_offset();
         let anchor_y = self
             .editor
@@ -1423,7 +1495,7 @@ impl EditorView {
         let mut scroll = self.editor.list.logical_scroll_top();
         self.editor.source = !self.editor.source;
         self.normalize_live_caret();
-        self.editor.reset_items();
+        self.editor.list = EditorState::build_list(self.editor.list_len(), cx);
         scroll.item_ix = self.editor.item_at(top);
         scroll.offset_in_item = px(0.);
         self.editor.list.scroll_to(scroll);

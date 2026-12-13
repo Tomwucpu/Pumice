@@ -12,8 +12,9 @@ use super::{
     layout, picture,
     projection::{Projection, RowLayout, extract_bg_spans, hanging_tail, shape_rich_row, should_draw_heading_underline},
     state::{
-        CodeRowInfo, ShapeEntry, ShapeKey, TextDrag, code_block_body_lines, code_block_copy_range,
-        drag_frozen, frozen_at_press, inline_owner_revealed, revealed_inline_at,
+        CodeRowInfo, SCROLLBAR_HOLD, ShapeEntry, ShapeKey, TextDrag, code_block_body_lines,
+        code_block_copy_range, compute_scrollbar_metrics, drag_frozen, frozen_at_press,
+        inline_owner_revealed, revealed_inline_at, top_aligned,
     },
 };
 use crate::features::table;
@@ -33,7 +34,7 @@ use crate::ui::{
 
 impl EditorView {
     pub(super) fn render_editor_viewport(
-        &self,
+        &mut self,
         width: Pixels,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -44,9 +45,55 @@ impl EditorView {
         let focus = self.editor.focus.clone();
         self.editor.layouts.borrow_mut().clear();
 
-        let _ = window;
+        let now = Instant::now();
+        if let Some(scroll_anim) = self.editor.scroll_anim.clone() {
+            let (cur_y, running) = scroll_anim.sample(now);
+            self.editor
+                .list
+                .set_offset_from_scrollbar(point(px(0.), -px(cur_y)));
+            self.editor.scrollbar_hold_until = Some(now + SCROLLBAR_HOLD);
+            if running {
+                window.request_animation_frame();
+            } else {
+                self.editor.scroll_anim = None;
+                let max_scroll = f32::from(self.editor.list.max_offset_for_scrollbar().height);
+                if scroll_anim.target_y < max_scroll - 0.5 {
+                    self.editor
+                        .list
+                        .scroll_to(top_aligned(scroll_anim.target_item));
+                }
+            }
+        }
+        let max_scroll = f32::from(self.editor.list.max_offset_for_scrollbar().height);
+        let keep_sb_lit = self.editor.scrollbar_hovered
+            || self.editor.scrollbar_drag.is_some()
+            || self.editor.scroll_anim.is_some()
+            || self
+                .editor
+                .scrollbar_hold_until
+                .is_some_and(|until| now < until);
+        let sb_target = if keep_sb_lit && max_scroll > 1.0 {
+            1.0
+        } else {
+            0.0
+        };
+        if (self.editor.scrollbar_opacity.target() - sb_target).abs() > 1e-4 {
+            let dur = if sb_target > 0.5 {
+                anim::SCROLLBAR_IN
+            } else {
+                anim::SCROLLBAR_OUT
+            };
+            self.editor.scrollbar_opacity =
+                anim::Tween::settled(self.editor.scrollbar_opacity.value(), dur);
+            self.editor.scrollbar_opacity.set_target(sb_target, now, false);
+        }
+        if self.editor.scrollbar_opacity.advance(now) {
+            window.request_animation_frame();
+        }
+
         let root = div()
             .id("editor")
+            .relative()
             .key_context("Editor")
             .track_focus(&self.editor.focus)
             .flex_1()
@@ -55,6 +102,75 @@ impl EditorView {
             .overflow_hidden()
             .bg(theme.surfaces.window_bg)
             .cursor(CursorStyle::IBeam);
+
+        let track_bounds_cell = self.editor.scrollbar_track_bounds.clone();
+        let sb_opacity = self.editor.scrollbar_opacity.value();
+        let sb_hovered = self.editor.scrollbar_hovered || self.editor.scrollbar_drag.is_some();
+        let sb_weak = cx.weak_entity();
+        let sb_hover_weak = cx.weak_entity();
+        let scrollbar = div()
+            .id("editor-scrollbar")
+            .absolute()
+            .top(px(6.))
+            .bottom(px(metrics::CONTENT_FOOTER_H + 8.))
+            .right(px(4.))
+            .w(px(12.))
+            .cursor(CursorStyle::Arrow)
+            .on_hover(move |&hovered, _, cx| {
+                let _ = sb_hover_weak.update(cx, |this, cx| {
+                    this.set_scrollbar_hovered(hovered, cx);
+                });
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.handle_scrollbar_mouse_down(event, cx);
+                }),
+            )
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        track_bounds_cell.set(Some(bounds));
+                        bounds
+                    },
+                    move |bounds, _, window, cx| {
+                        let Some(entity) = sb_weak.upgrade() else {
+                            return;
+                        };
+                        let ed = entity.read(cx);
+                        let viewport_h = f32::from(ed.editor.list.viewport_bounds().size.height);
+                        let max_scroll =
+                            f32::from(ed.editor.list.max_offset_for_scrollbar().height);
+                        let scroll_y =
+                            -f32::from(ed.editor.list.scroll_px_offset_for_scrollbar().y);
+                        let Some(m) = compute_scrollbar_metrics(
+                            viewport_h,
+                            max_scroll,
+                            scroll_y,
+                            f32::from(bounds.size.height),
+                        ) else {
+                            return;
+                        };
+                        if sb_opacity <= 0.01 {
+                            return;
+                        }
+                        let bar_w = if sb_hovered { 7.0 } else { 5.0 };
+                        let x = bounds.right() - px(bar_w + 1.0);
+                        let y = bounds.top() + px(m.thumb_top);
+                        let base_alpha = if sb_hovered { 0.56 } else { 0.34 };
+                        let color = fade(theme.text.muted, base_alpha * sb_opacity);
+                        window.paint_quad(quad(
+                            Bounds::new(point(x, y), size(px(bar_w), px(m.thumb_height))),
+                            Corners::all(px(bar_w * 0.5)),
+                            color,
+                            Edges::default(),
+                            transparent_black(),
+                            BorderStyle::default(),
+                        ));
+                    },
+                )
+                .size_full(),
+            );
 
         let root = self.bind_editor_actions(root, cx);
         self.bind_editor_mouse(root, cx)
@@ -109,11 +225,28 @@ impl EditorView {
                 })
                 .size_full(),
             )
+            .when(max_scroll > 1.0, |el| el.child(scrollbar))
             .child(
                 canvas(
                     |_, _, _| (),
                     move |bounds, (), window, cx| {
-                        window.handle_input(&focus, ElementInputHandler::new(bounds, input), cx);
+                        window.handle_input(
+                            &focus,
+                            ElementInputHandler::new(bounds, input.clone()),
+                            cx,
+                        );
+                        if let Some(offset) = input.read(cx).editor.pending_reveal {
+                            let adjusted = input.update(cx, |this, _| {
+                                this.editor.pending_reveal = None;
+                                this.editor.ensure_offset_visible(offset)
+                            });
+                            if adjusted {
+                                let next_input = input.clone();
+                                window.on_next_frame(move |_, cx| {
+                                    let _ = next_input.update(cx, |_, cx| cx.notify());
+                                });
+                            }
+                        }
                     },
                 )
                 .absolute()
@@ -227,6 +360,7 @@ impl EditorView {
         el.on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                this.editor.scroll_anim = None;
                 let focused = this.editor.focus.is_focused(window);
                 let frozen = if this.editor.composition.is_some() {
                     None

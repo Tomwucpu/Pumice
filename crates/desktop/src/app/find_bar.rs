@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use gpui::{prelude::*, *};
-use pumice_core::{Document, Markdown, find_matches};
+use pumice_core::{Document, FindOptions, Markdown, find_matches_with};
 
 use super::Workspace;
 use crate::ui::{
@@ -15,28 +15,31 @@ const FIND_LIMIT: usize = 2000;
 
 pub struct FindBarState {
     pub query: String,
+    pub submitted_query: Option<String>,
+    pub options: FindOptions,
+    pub error: Option<String>,
     pub hits: Vec<Range<usize>>,
     pub current: usize,
     pub revision: u64,
     pub open: bool,
     pub gen_id: usize,
     pub field: Entity<Field>,
-    _sub: Subscription,
 }
 
 impl FindBarState {
     pub fn new(cx: &mut Context<Workspace>) -> Self {
-        let field = cx.new(|cx| Field::new("", cx).placeholder("在文档中查找").plain());
-        let sub = cx.observe(&field, |this, _, cx| this.on_find_input(cx));
+        let field = cx.new(|cx| Field::new("", cx).placeholder("在文档中查找（按回车搜索）").plain());
         Self {
             query: String::new(),
+            submitted_query: None,
+            options: FindOptions::default(),
+            error: None,
             hits: Vec::new(),
             current: 0,
             revision: 0,
             open: false,
             gen_id: 0,
             field,
-            _sub: sub,
         }
     }
 
@@ -49,24 +52,27 @@ impl FindBarState {
         self.field.read(cx).focus().focus(window);
     }
 
+    pub fn clear_results(&mut self) {
+        self.query.clear();
+        self.submitted_query = None;
+        self.error = None;
+        self.hits.clear();
+        self.current = 0;
+        self.revision = 0;
+    }
+
     pub fn close(&mut self, cx: &mut Context<Workspace>) -> bool {
         if !self.open {
             return false;
         }
         self.open = false;
-        self.query.clear();
-        self.hits.clear();
-        self.current = 0;
-        self.revision = 0;
+        self.clear_results();
         self.field.update(cx, |f, cx| f.set("", cx));
         true
     }
 
     pub fn reset(&mut self, cx: &mut Context<Workspace>) {
-        self.query.clear();
-        self.hits.clear();
-        self.current = 0;
-        self.revision = 0;
+        self.clear_results();
         self.field.update(cx, |f, cx| f.set("", cx));
     }
 
@@ -75,19 +81,37 @@ impl FindBarState {
         doc: &Document,
         source_mode: bool,
         syntax: Option<&Markdown>,
-        cx: &App,
+        force: bool,
     ) -> Option<(Vec<Range<usize>>, Option<usize>, Option<usize>)> {
         if !self.open {
             return None;
         }
-        let query = self.field.read(cx).text();
+        let Some(query) = self.submitted_query.clone() else {
+            return None;
+        };
         let revision = doc.revision();
-        if self.query == query && self.revision == revision {
+        if !force && self.query == query && self.revision == revision {
             return None;
         }
         self.query = query;
         self.revision = revision;
-        let mut hits = find_matches(&doc.snapshot().to_string(), &self.query, FIND_LIMIT);
+        let mut hits = match find_matches_with(
+            &doc.snapshot().to_string(),
+            &self.query,
+            self.options,
+            FIND_LIMIT,
+        ) {
+            Ok(hits) => {
+                self.error = None;
+                hits
+            }
+            Err(err) => {
+                self.error = Some(err);
+                self.hits.clear();
+                self.current = 0;
+                return Some((Vec::new(), None, None));
+            }
+        };
         if !source_mode && let Some(syntax) = syntax {
             hits.retain(|hit| {
                 !syntax.code_blocks.iter().any(|block| {
@@ -127,11 +151,17 @@ impl FindBarState {
         }
         let theme = *cx.theme();
         let owner_key = entity.clone();
+        let owner_case = entity.clone();
+        let owner_word = entity.clone();
+        let owner_regex = entity.clone();
         let owner_prev = entity.clone();
         let owner_next = entity.clone();
         let owner_close = entity.clone();
 
-        let count_text = if self.query.is_empty() {
+        let has_error = self.error.is_some();
+        let count_text = if has_error {
+            "正则错误".to_string()
+        } else if self.submitted_query.is_none() {
             String::new()
         } else if self.hits.is_empty() {
             "0/0".to_string()
@@ -142,12 +172,16 @@ impl FindBarState {
         let bar = div()
             .id("find-bar")
             .h(px(metrics::FIND_H))
-            .w(px(330.))
+            .w(px(420.))
             .px(px(10.))
             .rounded(px(9.))
             .bg(theme.surfaces.window_bg)
             .border_1()
-            .border_color(theme.borders.subtle)
+            .border_color(if has_error {
+                theme.accent.danger
+            } else {
+                theme.borders.subtle
+            })
             .shadow(theme.shadow_find_bar())
             .flex()
             .items_center()
@@ -156,7 +190,9 @@ impl FindBarState {
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "enter" {
                     let forward = !event.keystroke.modifiers.shift;
-                    owner_key.update(cx, |this, cx| this.find_step(forward, window, cx));
+                    owner_key.update(cx, |this, cx| {
+                        this.submit_or_step_find(forward, window, cx);
+                    });
                     cx.stop_propagation();
                 } else if event.keystroke.key == "escape" {
                     owner_key.update(cx, |this, cx| this.close_find(window, cx));
@@ -165,12 +201,55 @@ impl FindBarState {
             })
             .child(icons::icon(icons::SEARCH, 13.5, theme.text.muted))
             .child(div().flex_1().min_w_0().child(self.field.clone()))
+            .child(
+                IconButton::new("find-opt-case", icons::CASE_SENSITIVE)
+                    .size(IconButtonSize::Xs)
+                    .icon_size(12.5)
+                    .active(self.options.case_sensitive)
+                    .tooltip("区分大小写")
+                    .on_click(move |_, window, cx| {
+                        owner_case.update(cx, |this, cx| {
+                            this.find.options.case_sensitive = !this.find.options.case_sensitive;
+                            this.rerun_find_if_submitted(window, cx);
+                        });
+                    }),
+            )
+            .child(
+                IconButton::new("find-opt-word", icons::WHOLE_WORD)
+                    .size(IconButtonSize::Xs)
+                    .icon_size(12.5)
+                    .active(self.options.whole_word)
+                    .tooltip("全字匹配")
+                    .on_click(move |_, window, cx| {
+                        owner_word.update(cx, |this, cx| {
+                            this.find.options.whole_word = !this.find.options.whole_word;
+                            this.rerun_find_if_submitted(window, cx);
+                        });
+                    }),
+            )
+            .child(
+                IconButton::new("find-opt-regex", icons::REGEX)
+                    .size(IconButtonSize::Xs)
+                    .icon_size(12.5)
+                    .active(self.options.use_regex)
+                    .tooltip("正则表达式")
+                    .on_click(move |_, window, cx| {
+                        owner_regex.update(cx, |this, cx| {
+                            this.find.options.use_regex = !this.find.options.use_regex;
+                            this.rerun_find_if_submitted(window, cx);
+                        });
+                    }),
+            )
             .when(!count_text.is_empty(), |el| {
                 el.child(
                     div()
                         .flex_shrink_0()
                         .text_size(px(11.5))
-                        .text_color(theme.text.muted)
+                        .text_color(if has_error {
+                            theme.accent.danger
+                        } else {
+                            theme.text.muted
+                        })
                         .child(count_text),
                 )
             })

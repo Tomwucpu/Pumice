@@ -28,10 +28,11 @@ use self::{
     code_block::{CodeBlockHost, CodeBlockState},
     picture::PictureHost,
     projection::Projection,
+    state::{SCROLLBAR_HOLD, ScrollbarDrag, compute_scrollbar_metrics},
 };
 use crate::features::{outline::Entry as OutlineEntry, table::{self, TableHost, TableState}};
 use crate::ui::{
-    anim::HoverAnimator,
+    anim::{self, HoverAnimator},
     caret::spawn_caret_blink,
     theme::{Theme, metrics},
 };
@@ -125,6 +126,8 @@ impl EditorView {
         table::clear_grid_selection(self);
         self.code_block.reset();
         self.editor.load(text, recovered, caret, self.markdown_options);
+        self.editor.list = EditorState::build_list(self.editor.list_len(), cx);
+        self.editor.reveal(caret);
         self.schedule_parse(cx);
         let initial_outline: Vec<OutlineEntry> = self
             .editor
@@ -221,11 +224,113 @@ impl EditorView {
         false
     }
 
+    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if self.editor.scrollbar_hovered == hovered {
+            return;
+        }
+        self.editor.scrollbar_hovered = hovered;
+        if hovered {
+            let max_scroll = f32::from(self.editor.list.max_offset_for_scrollbar().height);
+            if max_scroll > 1.0 {
+                self.wake_scrollbar(cx);
+                return;
+            }
+        } else {
+            self.editor.scrollbar_hold_until = Some(Instant::now() + SCROLLBAR_HOLD);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn handle_scrollbar_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(track_bounds) = self.editor.scrollbar_track_bounds.get() else {
+            return;
+        };
+        let viewport_h = f32::from(self.editor.list.viewport_bounds().size.height);
+        let max_scroll = f32::from(self.editor.list.max_offset_for_scrollbar().height);
+        let scroll_y = -f32::from(self.editor.list.scroll_px_offset_for_scrollbar().y);
+        let Some(m) = compute_scrollbar_metrics(
+            viewport_h,
+            max_scroll,
+            scroll_y,
+            f32::from(track_bounds.size.height),
+        ) else {
+            return;
+        };
+        cx.stop_propagation();
+        self.editor.scroll_anim = None;
+        let local_y = f32::from(event.position.y - track_bounds.top());
+        let start_scroll_y = if local_y >= m.thumb_top && local_y <= m.thumb_top + m.thumb_height {
+            m.scroll_y
+        } else {
+            let travel = (m.track_height - m.thumb_height).max(1.0);
+            let target_thumb_top = (local_y - m.thumb_height * 0.5).clamp(0.0, travel);
+            let target_scroll_y = (target_thumb_top / travel) * m.max_scroll;
+            self.editor
+                .list
+                .set_offset_from_scrollbar(point(px(0.), -px(target_scroll_y)));
+            target_scroll_y
+        };
+        self.editor.list.scrollbar_drag_started();
+        self.editor.scrollbar_drag = Some(ScrollbarDrag {
+            start_mouse_y: event.position.y,
+            start_scroll_y,
+            track_height: m.track_height,
+            thumb_height: m.thumb_height,
+        });
+        self.wake_scrollbar(cx);
+    }
+
+    pub fn on_list_scrolled(&mut self, cx: &mut Context<Self>) {
+        self.editor.scroll_anim = None;
+        self.wake_scrollbar(cx);
+    }
+
+    pub fn wake_scrollbar(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        self.editor.scrollbar_hold_until = Some(now + SCROLLBAR_HOLD);
+        let needs_in = (self.editor.scrollbar_opacity.target() - 1.0).abs() > 1e-4;
+        if needs_in {
+            self.editor.scrollbar_opacity =
+                anim::Tween::settled(self.editor.scrollbar_opacity.value(), anim::SCROLLBAR_IN);
+            self.editor.scrollbar_opacity.set_target(1.0, now, false);
+        }
+        self.editor.scrollbar_fade_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(SCROLLBAR_HOLD + std::time::Duration::from_millis(40))
+                .await;
+            _ = weak.update(cx, |this, cx| {
+                this.editor.scrollbar_fade_task = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     pub fn handle_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if let Some(drag) = self.editor.scrollbar_drag {
+            let max_scroll = f32::from(self.editor.list.max_offset_for_scrollbar().height);
+            let travel = (drag.track_height - drag.thumb_height).max(1.0);
+            let delta_y = f32::from(event.position.y - drag.start_mouse_y);
+            let next_y = (drag.start_scroll_y + delta_y * (max_scroll / travel)).clamp(0.0, max_scroll);
+            self.editor
+                .list
+                .set_offset_from_scrollbar(point(px(0.), -px(next_y)));
+            self.editor.scrollbar_hold_until = Some(Instant::now() + SCROLLBAR_HOLD);
+            cx.notify();
+            return;
+        }
         table::handle_grid_mouse_move(self, event, cx);
     }
 
     pub fn handle_mouse_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor.scrollbar_drag.take().is_some() {
+            self.editor.list.scrollbar_drag_ended();
+            self.wake_scrollbar(cx);
+        }
         table::handle_grid_mouse_up(self, window, cx);
     }
 }

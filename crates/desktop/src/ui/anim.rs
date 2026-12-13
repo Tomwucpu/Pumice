@@ -28,6 +28,12 @@ pub const TOOLBAR: Duration = Duration::from_millis(160);
 pub const REORDER: Duration = Duration::from_millis(200);
 /// 保存状态点呼吸周期。
 pub const PULSE: Duration = Duration::from_secs(1);
+/// 大纲与锚点平滑跳转滚动。
+pub const SCROLL_JUMP: Duration = Duration::from_millis(240);
+/// 编辑器浮动滚动条淡入。
+pub const SCROLLBAR_IN: Duration = Duration::from_millis(120);
+/// 编辑器浮动滚动条淡出。
+pub const SCROLLBAR_OUT: Duration = Duration::from_millis(240);
 /// 侧栏底栏收起：比悬停略长，让向下滑出与淡出清晰可感知。
 pub const FOOTER_HIDE: Duration = Duration::from_millis(220);
 

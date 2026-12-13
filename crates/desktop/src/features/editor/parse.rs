@@ -167,16 +167,20 @@ impl EditorView {
         if self.editor.source {
             return;
         }
+        let scroll = self.editor.list.logical_scroll_top();
         let tree = self.editor.tree();
+        let edited_item = tree.item_for_offset(self.editor.selection.head);
+        if edited_item > scroll.item_ix {
+            return;
+        }
         let after_pad = tree
             .items
-            .get(tree.item_for_offset(self.editor.selection.head))
+            .get(edited_item)
             .map_or(0., |block| block.gap_before);
         let delta = after_pad - before_pad;
         if delta.abs() < 0.5 {
             return;
         }
-        let scroll = self.editor.list.logical_scroll_top();
         let layouts = self.editor.layouts.clone();
         let (item_ix, offset) = layout::shift_scroll(
             scroll.item_ix,

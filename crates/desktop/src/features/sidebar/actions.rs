@@ -86,6 +86,13 @@ impl SidebarView {
         self.state.footer_menu_open = false;
         self.state.context_menu = None;
         self.state.inline_edit = None;
+        self.state.search_cancel.store(true, AtomicOrdering::Relaxed);
+        self.state.search_task = None;
+        self.state.search_searching = false;
+        self.state.search_submitted_query = None;
+        self.state.search_results.clear();
+        self.state.search_error = None;
+        self.state.search_collapsed.clear();
         self.state.clear_hover();
         self.state.active_anim.reset();
         self.state.reset_footer_hidden();
@@ -394,6 +401,13 @@ impl SidebarView {
         self.show_outline = false;
         self.state.search_open = false;
         self.state.inline_edit = None;
+        self.state.search_cancel.store(true, AtomicOrdering::Relaxed);
+        self.state.search_task = None;
+        self.state.search_searching = false;
+        self.state.search_submitted_query = None;
+        self.state.search_results.clear();
+        self.state.search_error = None;
+        self.state.search_collapsed.clear();
         self.state.clear_hover();
         self.state.active_anim.reset();
         cx.emit(SidebarEvent::SettingsChanged(self.settings.clone()));
@@ -458,11 +472,17 @@ impl SidebarView {
         self.state.search_open = true;
         self.state.footer_menu_open = false;
         self.state.context_menu = None;
+        self.state.search_cancel.store(true, AtomicOrdering::Relaxed);
+        self.state.search_task = None;
+        self.state.search_searching = false;
+        self.state.search_submitted_query = None;
+        self.state.search_results.clear();
+        self.state.search_error = None;
+        self.state.search_collapsed.clear();
         self.state.clear_hover();
         let field = self.state.search_field.clone();
         field.update(cx, |f, cx| f.select_all(cx));
         field.read(cx).focus().focus(window);
-        self.schedule_cross_search(cx);
         cx.notify();
     }
 
@@ -478,14 +498,47 @@ impl SidebarView {
         cx.notify();
     }
 
-    pub(super) fn schedule_cross_search(&mut self, cx: &mut Context<Self>) {
+    /// 按下回车提交跨文件搜索；若输入为空则清除已有结果。
+    pub(super) fn submit_cross_search(&mut self, cx: &mut Context<Self>) {
+        if !self.state.search_open {
+            return;
+        }
+        let query = self.state.search_field.read(cx).text();
+        if query.is_empty() {
+            self.state.search_cancel.store(true, AtomicOrdering::Relaxed);
+            self.state.search_gen += 1;
+            self.state.search_submitted_query = None;
+            self.state.search_results.clear();
+            self.state.search_error = None;
+            self.state.search_searching = false;
+            self.state.search_task = None;
+            self.state.search_collapsed.clear();
+            cx.notify();
+            return;
+        }
+        self.state.search_submitted_query = Some(query.clone());
+        self.run_cross_search(query, cx);
+    }
+
+    /// 切换大小写/全字/正则选项时，若已提交过搜索则使用已提交关键词自动重搜。
+    pub(super) fn rerun_cross_search_if_submitted(&mut self, cx: &mut Context<Self>) {
+        if !self.state.search_open {
+            return;
+        }
+        if let Some(query) = self.state.search_submitted_query.clone() {
+            self.run_cross_search(query, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn run_cross_search(&mut self, query: String, cx: &mut Context<Self>) {
         if !self.state.search_open {
             return;
         }
         self.state.search_cancel.store(true, AtomicOrdering::Relaxed);
         self.state.search_gen += 1;
         let generation = self.state.search_gen;
-        let query = self.state.search_field.read(cx).text();
         if query.is_empty() {
             self.state.search_results.clear();
             self.state.search_error = None;
@@ -514,12 +567,6 @@ impl SidebarView {
         });
 
         self.state.search_task = Some(cx.spawn(async move |weak, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(180))
-                .await;
-            if cancel.load(AtomicOrdering::Relaxed) {
-                return;
-            }
             let bg_cancel = cancel.clone();
             let result = cx
                 .background_executor()

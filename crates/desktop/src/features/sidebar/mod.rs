@@ -47,7 +47,6 @@ pub struct SidebarView {
     pub tab_from: usize,
     pub generation: usize,
     pub modal_busy: bool,
-    _search_sub: Subscription,
 }
 
 impl EventEmitter<SidebarEvent> for SidebarView {}
@@ -61,12 +60,6 @@ impl SidebarView {
         cx: &mut Context<Self>,
     ) -> Self {
         let state = SidebarState::new(settings, cx);
-        let search_field = state.search_field.clone();
-        let search_sub = cx.observe(&search_field, |this, _, cx| {
-            if this.state.search_open {
-                this.schedule_cross_search(cx);
-            }
-        });
 
         let mut view = Self {
             state,
@@ -79,7 +72,6 @@ impl SidebarView {
             tab_from: 0,
             generation: 0,
             modal_busy: false,
-            _search_sub: search_sub,
         };
 
         if let Some(root) = settings.root_folder.clone()

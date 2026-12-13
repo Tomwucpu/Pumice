@@ -147,7 +147,7 @@ impl Workspace {
                 }
                 EditorEvent::DocEdited => {
                     this.session.schedule_draft(cx);
-                    this.refresh_find(cx);
+                    this.refresh_find(false, false, cx);
                 }
                 EditorEvent::Interacted => {
                     this.outline.update(cx, |o, cx| o.clear_selection(cx));
@@ -744,21 +744,51 @@ impl Workspace {
         });
     }
 
-    pub fn on_find_input(&mut self, cx: &mut Context<Self>) {
-        self.refresh_find(cx);
+    pub fn submit_or_step_find(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = self.find.field.read(cx).text();
+        if input.is_empty() {
+            self.find.clear_results();
+            self.editor.update(cx, |ed, cx| {
+                ed.editor.hits.clear();
+                ed.editor.hit = None;
+                cx.notify();
+            });
+            cx.notify();
+            return;
+        }
+        if self.find.submitted_query.as_deref() != Some(input.as_str()) {
+            self.find.submitted_query = Some(input);
+            self.refresh_find(true, true, cx);
+        } else {
+            self.find_step(forward, window, cx);
+        }
     }
 
-    pub fn refresh_find(&mut self, cx: &mut Context<Self>) {
+    pub fn rerun_find_if_submitted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find.field.read(cx).focus().focus(window);
+        if self.find.submitted_query.is_some() {
+            self.refresh_find(true, true, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn refresh_find(&mut self, force: bool, reveal_hit: bool, cx: &mut Context<Self>) {
         let computed = {
             let ed = self.editor.read(cx);
             self.find
-                .recompute(&ed.editor.doc, ed.editor.source, ed.editor.analysis(), cx)
+                .recompute(&ed.editor.doc, ed.editor.source, ed.editor.analysis(), force)
         };
         if let Some((hits, active, first_offset)) = computed {
             self.editor.update(cx, |ed, cx| {
                 ed.editor.hits = hits;
                 ed.editor.hit = active;
-                if let Some(off) = first_offset {
+                if reveal_hit && let Some(off) = first_offset {
                     ed.editor.reveal(off);
                 }
                 cx.notify();
@@ -784,7 +814,7 @@ impl Workspace {
         }
         self.content_footer.close_word_count(cx);
         self.find.open(window, cx);
-        self.refresh_find(cx);
+        self.refresh_find(false, false, cx);
         cx.notify();
     }
 
