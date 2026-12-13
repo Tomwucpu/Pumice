@@ -1,0 +1,46 @@
+# AGENTS.md
+
+Pumice is a native Windows 11 x64 Markdown desktop editor written in Rust (edition 2024, resolver 3) and GPUI (`0.2.2`). Each window hosts a single document; Live (block-virtualized) and Source (line-virtualized) modes share one source text, selection, and undo/redo history.
+
+For deeper local design notes (when present; `/docs/` is gitignored), see [docs/architecture.md](docs/architecture.md) and [docs/requirements.md](docs/requirements.md).
+
+## Workspace & Layering
+
+The workspace has three crates with strict one-way dependencies:
+
+```text
+app/ ─▶ features/ ─▶ ui/ ─▶ {pumice-core, pumice-storage}
+                              pumice-storage ─▶ pumice-core
+```
+
+- `crates/core` (`pumice-core`): Pure logic—`Document` (`Rope`, UTF-8/UTF-16, undo/redo), `markdown/` (`model`, `parse`, `patch`, `query`, `scanners`, `stats` aligned with Typora 1.14.9), `blocks` (`BlockTree`, `BlockMetrics`), `rows`, `search` (`FindOptions`, `find_matches_with`), `list`, `table`, `highlight/`, and `edit_rules/`. No UI or filesystem I/O.
+- `crates/storage` (`pumice-storage`): Persistence under `%LOCALAPPDATA%\Pumice` (`settings.json`, `draft.json`, `draft-assets/`), atomic file I/O with BOM & SHA-256 conflict detection, picture staging/migration, and `library/` folder scan/filter/sort/search/watcher.
+- `crates/desktop` (`pumice`): GPUI desktop application:
+  - `src/ui/`: Business-agnostic UI primitives, `anim`, `caret`, `tooltip`, and `theme/` (`ActiveTheme` injected via GPUI `Global`, read via `cx.theme()`).
+  - `src/features/`: Independent `gpui::Entity<T>` modules (`editor`, `sidebar`, `outline`, `settings`, `table`) communicating upward via `EventEmitter` only. Must not reverse-import `app/` or `Workspace`. Inside `editor` and `table`, sub-components integrate via Host traits (`TableHost`, `CodeBlockHost`, `PictureHost`).
+  - `src/app/`: Top-level `Workspace` orchestrator (`workspace.rs`, `files.rs`, `bindings.rs`, `titlebar.rs`, `content_footer.rs`, `find_bar.rs`, `palette.rs`, `toast.rs`, `welcome.rs`).
+
+## Critical Invariants
+
+- **Coordinates**: All core and editor positions are UTF-8 byte offsets with half-open `Range<usize>`. IME (`features/editor/input.rs`) converts UTF-16 ↔ UTF-8 through `Document::to_utf16` and `Document::from_utf16`.
+- **Async Staleness Guards**: `generation` increments on document load; `revision` increments on edits and undo/redo. Async parse and disk-check results must validate both before applying.
+- **Edit Entry & Viewport Stability**: All editor mutations go through `EditorView::replace_with` (`features/editor/commands.rs`), using `diff_block_splice` to preserve measured `ListState` bounds instead of resetting all items. Outline/TOC/`#anchor` jumps run a 240ms `ease_out_quint` animation driven in `render_editor_viewport`.
+- **Focus & Esc Chain**: Opening or switching documents leaves the editor unfocused (caret hidden) until clicked. `Workspace::dismiss` (`app/workspace.rs`) closes overlays in strict priority order (menus → settings overlay/page → inline rename/create → palette → content-footer word-count popover → find bar → sidebar search → table/code-block/IME).
+- **Persistence Compatibility**: Keep field-level `serde` backward compatibility on `settings.json` and `draft.json` (`#[serde(default)]` for new fields).
+- **Spacing Single Source**: Editor vertical block spacing in `features/editor/layout.rs` must reuse `pumice_core::blocks::{BlockMetrics, PARAGRAPH_GAP, LIST_ITEM_GAP, margins_for}`.
+
+## Build & Verification
+
+Requires Windows 11 with Rust MSVC toolchain, Visual Studio C++ Build Tools, and Windows SDK (`fxc.exe` is required for release builds; set `GPUI_FXC_PATH` if not in `PATH`).
+
+```powershell
+cargo test --workspace --locked
+cargo test --locked -p pumice-core
+cargo test --locked -p pumice-storage
+cargo build --release --locked -p pumice
+```
+
+## Repo Conventions
+
+- All source and documentation files use UTF-8; code comments are written in Simplified Chinese.
+- Do not create git commits unless explicitly requested by the maintainer.
