@@ -9,7 +9,7 @@ use gpui::{
 use crate::ui::{
     icons,
     theme::{ActiveTheme, metrics},
-    tooltip::tooltip_text,
+    tooltip::attach_anchored_tooltip,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,6 +154,7 @@ impl RenderOnce for IconButton {
             )
         };
 
+        let tip_id = self.id.clone();
         let mut el = div()
             .id(self.id)
             .w(px(w))
@@ -185,12 +186,12 @@ impl RenderOnce for IconButton {
                 });
         }
 
-        if let Some(tip) = self.tooltip {
-            el = el.tooltip(tooltip_text(tip));
-        }
-
         if self.stop_propagation {
             el = el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        }
+
+        if let Some(tip) = self.tooltip {
+            el = attach_anchored_tooltip(el, tip_id, tip, cx);
         }
 
         if !self.disabled

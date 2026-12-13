@@ -6,7 +6,7 @@ use gpui::{
     Window, div, prelude::FluentBuilder as _, px,
 };
 
-use crate::ui::{icons, theme::ActiveTheme, tooltip::tooltip_text};
+use crate::ui::{icons, theme::ActiveTheme, tooltip::attach_anchored_tooltip};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonVariant {
@@ -123,6 +123,7 @@ impl RenderOnce for Button {
             ButtonSize::Md => (32., 12., 12.5, 6.),
         };
 
+        let tip_id = self.id.clone();
         let mut el = div()
             .id(self.id)
             .h(px(h))
@@ -192,12 +193,12 @@ impl RenderOnce for Button {
             });
         }
 
-        if let Some(tip) = self.tooltip {
-            el = el.tooltip(tooltip_text(tip));
-        }
-
         if self.stop_propagation {
             el = el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        }
+
+        if let Some(tip) = self.tooltip {
+            el = attach_anchored_tooltip(el, tip_id, tip, cx);
         }
 
         if !self.disabled

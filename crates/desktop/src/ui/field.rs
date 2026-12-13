@@ -5,7 +5,10 @@ use std::ops::Range;
 use gpui::{prelude::*, *};
 use pumice_core::{Alignment, Document, Selection};
 
-use crate::ui::theme::{ActiveTheme, MONO_FONT, UI_FONT, metrics};
+use crate::ui::{
+    caret::{caret_bounds, spawn_caret_blink},
+    theme::{ActiveTheme, MONO_FONT, UI_FONT, metrics},
+};
 
 actions!(
     editor,
@@ -63,6 +66,9 @@ pub struct Field {
     alignment: Alignment,
     dragging: bool,
     pending_click: Option<Point<Pixels>>,
+    caret_on: bool,
+    blink_focused: bool,
+    blink: Option<Task<()>>,
 }
 
 impl Field {
@@ -94,6 +100,9 @@ impl Field {
             alignment: Alignment::None,
             dragging: false,
             pending_click: None,
+            caret_on: true,
+            blink_focused: false,
+            blink: None,
         }
     }
 
@@ -233,10 +242,38 @@ impl Field {
         if self.mono { MONO_FONT } else { UI_FONT }
     }
 
+    fn restart_blink(&mut self, cx: &mut Context<Self>) {
+        self.blink.take();
+        self.caret_on = true;
+        self.blink = Some(spawn_caret_blink(cx, |this, _| {
+            this.caret_on = !this.caret_on;
+        }));
+    }
+
+    fn stop_blink(&mut self) {
+        self.blink.take();
+        self.caret_on = true;
+    }
+
+    fn sync_blink(&mut self, focused: bool, cx: &mut Context<Self>) {
+        if focused && !self.blink_focused {
+            self.blink_focused = true;
+            self.restart_blink(cx);
+        } else if !focused && self.blink_focused {
+            self.blink_focused = false;
+            self.stop_blink();
+        }
+    }
+
     fn modify(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
         let after = Selection::caret(range.start + text.len());
         self.text.edit(range, text, self.selection, after);
         self.selection = after;
+        if self.blink_focused {
+            self.restart_blink(cx);
+        } else {
+            self.caret_on = true;
+        }
         cx.notify();
     }
 
@@ -250,6 +287,11 @@ impl Field {
         self.selection.head = index;
         if !extend {
             self.selection.anchor = index;
+        }
+        if self.blink_focused {
+            self.restart_blink(cx);
+        } else {
+            self.caret_on = true;
         }
         cx.notify();
     }
@@ -316,6 +358,8 @@ impl Render for Field {
         let text_color = self.text_color_override.unwrap_or(theme.text.primary);
         let family = self.font_family();
         let focused = self.focus.is_focused(window);
+        self.sync_blink(focused, cx);
+        let caret_on = self.caret_on;
         let line_color = if focused {
             theme.accent.primary
         } else {
@@ -350,6 +394,8 @@ impl Render for Field {
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     this.focus.focus(window);
+                    this.blink_focused = true;
+                    this.restart_blink(cx);
                     if let Some(index) = this.point_index(event.position) {
                         if event.click_count >= 3 {
                             this.selection = Selection {
@@ -401,10 +447,16 @@ impl Render for Field {
             .on_action(cx.listener(|this, _: &SelectRight, _, cx| this.move_by(true, true, cx)))
             .on_action(cx.listener(|this, _: &Home, _, cx| {
                 this.selection = Selection::caret(0);
+                if this.blink_focused {
+                    this.restart_blink(cx);
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &End, _, cx| {
                 this.selection = Selection::caret(this.text.len());
+                if this.blink_focused {
+                    this.restart_blink(cx);
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
@@ -490,22 +542,33 @@ impl Render for Field {
                             let range = active_selection.range();
                             let left = shifted.left() + line.x_for_index(range.start);
                             let right = shifted.left() + line.x_for_index(range.end);
-                            let (caret_top, caret_h) = if inline || compact {
-                                (bounds.top() + px(2.), (line_height - px(4.)).max(px(14.)))
+                            if range.is_empty() {
+                                if caret_on {
+                                    window.paint_quad(fill(
+                                        caret_bounds(
+                                            left,
+                                            shifted.top(),
+                                            font_size,
+                                            line_height,
+                                            window.scale_factor(),
+                                        ),
+                                        theme.accent.primary,
+                                    ));
+                                }
                             } else {
-                                (bounds.top() + px(4.), px(24.))
-                            };
-                            window.paint_quad(fill(
-                                Bounds::new(
-                                    point(left, caret_top),
-                                    size((right - left).max(px(1.5)), caret_h),
-                                ),
-                                if range.is_empty() {
-                                    theme.accent.primary
+                                let (sel_top, sel_h) = if inline || compact {
+                                    (shifted.top() + px(2.), (line_height - px(4.)).max(px(14.)))
                                 } else {
-                                    theme.states.sel
-                                },
-                            ));
+                                    (shifted.top() + px(4.), px(24.))
+                                };
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(left, sel_top),
+                                        size((right - left).max(px(1.5)), sel_h),
+                                    ),
+                                    theme.states.sel,
+                                ));
+                            }
                         }
                         let _ = line.paint(shifted.origin, line_height, window, cx);
                         if let Some(hint) = hint {

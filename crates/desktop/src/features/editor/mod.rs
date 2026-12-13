@@ -17,7 +17,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     ops::Range,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use gpui::*;
@@ -32,10 +32,9 @@ use self::{
 use crate::features::{outline::Entry as OutlineEntry, table::{self, TableHost, TableState}};
 use crate::ui::{
     anim::HoverAnimator,
+    caret::spawn_caret_blink,
     theme::{Theme, metrics},
 };
-
-const CARET_BLINK_MS: u64 = 530;
 
 pub use state::EditorState;
 
@@ -142,7 +141,15 @@ impl EditorView {
             .unwrap_or_default();
         self.editor.outline = initial_outline.clone();
         cx.emit(EditorEvent::OutlineChanged(initial_outline));
-        self.editor.focus.focus(window);
+        let table_focused = self
+            .table
+            .focus
+            .as_ref()
+            .is_some_and(|focus| focus.is_focused(window));
+        if self.editor.focus.is_focused(window) || table_focused {
+            window.blur();
+        }
+        self.stop_blink(cx);
         cx.notify();
     }
 
@@ -186,19 +193,8 @@ impl EditorView {
     pub fn start_blink(&mut self, cx: &mut Context<Self>) {
         self.blink.take();
         self.editor.caret_on = true;
-        self.blink = Some(cx.spawn(async move |weak, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(CARET_BLINK_MS))
-                    .await;
-                let alive = weak.update(cx, |this, cx| {
-                    this.editor.caret_on = !this.editor.caret_on;
-                    cx.notify();
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
+        self.blink = Some(spawn_caret_blink(cx, |this, _| {
+            this.editor.caret_on = !this.editor.caret_on;
         }));
     }
 

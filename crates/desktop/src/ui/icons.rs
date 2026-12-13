@@ -13,6 +13,7 @@ pub const MOON: &str = "icons/moon.svg";
 pub const SETTINGS: &str = "icons/settings.svg";
 pub const MINIMIZE: &str = "icons/minimize.svg";
 pub const MAXIMIZE: &str = "icons/maximize.svg";
+pub const RESTORE: &str = "icons/restore.svg";
 pub const CLOSE: &str = "icons/close.svg";
 pub const SEARCH: &str = "icons/search.svg";
 pub const ARROW_UP: &str = "icons/arrow-up.svg";

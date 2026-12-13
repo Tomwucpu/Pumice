@@ -13,9 +13,8 @@ pub struct TitlebarProps {
     pub dirty: bool,
     pub sidebar_open: bool,
     pub show_settings: bool,
-    pub source_mode: bool,
-    pub find_open: bool,
     pub is_dark: bool,
+    pub is_maximized: bool,
 }
 
 pub fn render_titlebar(
@@ -28,9 +27,6 @@ pub fn render_titlebar(
     let owner_new = entity.clone();
     let owner_open = entity.clone();
     let owner_save = entity.clone();
-    let owner_find = entity.clone();
-    let owner_source = entity.clone();
-    let owner_palette = entity.clone();
     let owner_theme = entity.clone();
     let owner_settings = entity.clone();
 
@@ -52,9 +48,13 @@ pub fn render_titlebar(
         .border_color(fade(theme.borders.subtle, 0.8))
         .flex()
         .items_center()
-        .pl(px(10.))
-        .pr(px(0.))
-        .window_control_area(WindowControlArea::Drag)
+        .child(
+            div()
+                .w(px(10.))
+                .h_full()
+                .flex_shrink_0()
+                .window_control_area(WindowControlArea::Drag),
+        )
         .child(
             div()
                 .flex()
@@ -101,11 +101,13 @@ pub fn render_titlebar(
         .child(
             div()
                 .flex_1()
+                .h_full()
                 .min_w_0()
                 .flex()
                 .items_center()
                 .justify_center()
                 .px(px(12.))
+                .window_control_area(WindowControlArea::Drag)
                 .child(
                     div()
                         .max_w(px(360.))
@@ -123,34 +125,7 @@ pub fn render_titlebar(
                 .flex()
                 .items_center()
                 .gap(px(4.))
-                .pr(px(8.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    IconButton::new("tb-find", icons::SEARCH)
-                        .size(IconButtonSize::Lg)
-                        .active(props.find_open && !props.show_settings)
-                        .tooltip("在文档中查找 (Ctrl+F)")
-                        .on_click(move |_, window, cx| {
-                            owner_find.update(cx, |this, cx| this.toggle_find(window, cx));
-                        }),
-                )
-                .child(
-                    IconButton::new("tb-source", icons::MODE)
-                        .size(IconButtonSize::Lg)
-                        .active(props.source_mode && !props.show_settings)
-                        .tooltip("切换源码模式 (Ctrl+/)")
-                        .on_click(move |_, window, cx| {
-                            owner_source.update(cx, |this, cx| this.toggle_source_mode(window, cx));
-                        }),
-                )
-                .child(
-                    IconButton::new("tb-palette", icons::MODE)
-                        .size(IconButtonSize::Lg)
-                        .tooltip("命令面板 (Ctrl+Shift+P)")
-                        .on_click(move |_, window, cx| {
-                            owner_palette.update(cx, |this, cx| this.open_palette(window, cx));
-                        }),
-                )
                 .child(
                     IconButton::new(
                         "tb-theme",
@@ -178,25 +153,49 @@ pub fn render_titlebar(
         )
         .child(
             div()
+                .w(px(8.))
+                .h_full()
+                .flex_shrink_0()
+                .window_control_area(WindowControlArea::Drag),
+        )
+        .child({
+            let min_btn = IconButton::new("win-min", icons::MINIMIZE)
+                .window_control(WindowControlArea::Min)
+                .tooltip("最小化");
+            let max_btn = IconButton::new(
+                "win-max",
+                if props.is_maximized {
+                    icons::RESTORE
+                } else {
+                    icons::MAXIMIZE
+                },
+            )
+            .window_control(WindowControlArea::Max)
+            .tooltip(if props.is_maximized {
+                "向下还原"
+            } else {
+                "最大化"
+            });
+            let close_btn = IconButton::new("win-close", icons::CLOSE)
+                .danger(true)
+                .window_control(WindowControlArea::Close)
+                .tooltip("关闭");
+
+            // Windows 下由原生非客户区消息（HTMINBUTTON/HTMAXBUTTON/HTCLOSE）处理点击与还原，
+            // 避免 gpui::Window::zoom_window() 无条件执行 SW_MAXIMIZE 导致无法缩小还原。
+            #[cfg(not(target_os = "windows"))]
+            let (min_btn, max_btn, close_btn) = (
+                min_btn.on_click(|_, window, _| window.minimize_window()),
+                max_btn.on_click(|_, window, _| window.zoom_window()),
+                close_btn.on_click(|_, window, _| window.remove_window()),
+            );
+
+            div()
                 .flex()
                 .items_center()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    IconButton::new("win-min", icons::MINIMIZE)
-                        .window_control(WindowControlArea::Min)
-                        .on_click(|_, window, _| window.minimize_window()),
-                )
-                .child(
-                    IconButton::new("win-max", icons::MAXIMIZE)
-                    .window_control(WindowControlArea::Max)
-                    .on_click(|_, window, _| window.zoom_window()),
-                )
-                .child(
-                    IconButton::new("win-close", icons::CLOSE)
-                        .danger(true)
-                        .window_control(WindowControlArea::Close)
-                        .on_click(|_, window, _| window.remove_window()),
-                ),
-        )
+                .child(min_btn)
+                .child(max_btn)
+                .child(close_btn)
+        })
         .into_any_element()
 }

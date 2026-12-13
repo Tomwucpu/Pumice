@@ -475,7 +475,7 @@ impl EditorView {
                 p.block
                     && p.range.start >= start
                     && p.range.start < span.end
-                    && ((active && selection_range.is_empty())
+                    && ((editor_focused && active && selection_range.is_empty())
                         || (self.selected_picture == Some(p.range.start)
                             && selection_range.start >= p.range.start
                             && selection_range.end <= p.range.end))
@@ -662,7 +662,7 @@ impl EditorView {
                 bg_spans,
             },
             move |bounds, geometry, window, _| {
-                if mode.is_source() && active {
+                if mode.is_source() && active && focus.is_focused(window) {
                     window.paint_quad(fill(
                         Bounds::new(
                             point(bounds.left() - gutter_w, bounds.top()),
@@ -723,7 +723,13 @@ impl EditorView {
             move |_, _, window, _| {
                 if let Some(caret) = caret_pos.get() {
                     window.paint_quad(fill(
-                        Bounds::new(caret, size(px(1.5), line_height)),
+                        crate::ui::caret::caret_bounds(
+                            caret.x,
+                            caret.y,
+                            font_size,
+                            line_height,
+                            window.scale_factor(),
+                        ),
                         theme.accent.primary,
                     ));
                 }

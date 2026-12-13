@@ -7,9 +7,9 @@ use pumice_storage::{SortBy, SortOrder, open_with_default_app, reveal_in_explore
 
 use super::{SidebarView, state::ContextTarget};
 use crate::ui::{
-    Backdrop, Divider, IconButton, IconButtonSize, MenuItem, MenuSurface, icons,
+    Backdrop, Divider, IconButton, IconButtonSize, MenuItem, MenuSurface, attach_anchored_tooltip,
+    icons,
     theme::{ActiveTheme, metrics},
-    tooltip_text,
 };
 
 impl SidebarView {
@@ -323,23 +323,29 @@ impl SidebarView {
                 let f_pin = folder.clone();
                 let f_del = folder.clone();
 
+                let folder_tip_id = ElementId::from(("footer-folder-tip", idx));
+                let folder_wrap = attach_anchored_tooltip(
+                    div().id(folder_tip_id.clone()).flex_1().min_w_0(),
+                    folder_tip_id,
+                    path_tip,
+                    cx,
+                )
+                .child(
+                    MenuItem::new(("footer-folder", idx), label)
+                        .checkmark(is_current)
+                        .selected(is_current)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_footer_menu_open(false, cx);
+                            this.mount_folder(f_mount.clone(), true, cx);
+                        })),
+                );
+
                 let row = div()
                     .id(("footer-loc-row", idx))
                     .flex()
                     .items_center()
                     .gap(px(2.))
-                    .tooltip(tooltip_text(path_tip))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            MenuItem::new(("footer-folder", idx), label)
-                                .checkmark(is_current)
-                                .selected(is_current)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_footer_menu_open(false, cx);
-                                    this.mount_folder(f_mount.clone(), true, cx);
-                                })),
-                        ),
-                    )
+                    .child(folder_wrap)
                     .child(
                         IconButton::new(("footer-pin", idx), icons::PIN)
                             .size(IconButtonSize::Xs)

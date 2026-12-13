@@ -67,7 +67,6 @@ impl Workspace {
         let initial_sidebar_w = sidebar.read(cx).state.width;
         editor.update(cx, |ed, _| {
             ed.set_sidebar_reserved_width(initial_sidebar_w);
-            ed.focus_view(window);
         });
 
         let find = FindBarState::new(cx);
@@ -207,6 +206,8 @@ impl Workspace {
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.session.check_disk(cx);
+            } else {
+                crate::ui::dismiss_tooltip(cx);
             }
         }));
 
@@ -764,14 +765,6 @@ impl Workspace {
         }
     }
 
-    pub fn toggle_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find.open {
-            self.close_find(window, cx);
-        } else {
-            self.open_find(window, cx);
-        }
-    }
-
     pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.show_settings {
             return;
@@ -900,9 +893,8 @@ impl Render for Workspace {
                 dirty: doc_dirty,
                 sidebar_open: sidebar_visible,
                 show_settings: self.show_settings,
-                source_mode,
-                find_open: self.find.open,
                 is_dark: theme.dark,
+                is_maximized: window.is_maximized(),
             },
             &entity,
             cx,
@@ -1048,6 +1040,9 @@ impl Render for Workspace {
         }
         if let Some(toast_el) = self.toast.render(cx) {
             root = root.child(toast_el);
+        }
+        if let Some(tooltip_el) = crate::ui::render_active_tooltip(cx) {
+            root = root.child(tooltip_el);
         }
 
         root

@@ -23,6 +23,7 @@ icons! {
     "icons/settings.svg" => "settings.svg",
     "icons/minimize.svg" => "minimize.svg",
     "icons/maximize.svg" => "maximize.svg",
+    "icons/restore.svg" => "restore.svg",
     "icons/close.svg" => "close.svg",
     "icons/search.svg" => "search.svg",
     "icons/arrow-up.svg" => "arrow-up.svg",
