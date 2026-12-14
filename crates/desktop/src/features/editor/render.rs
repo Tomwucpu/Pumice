@@ -68,6 +68,10 @@ impl EditorView {
                     self.editor
                         .list
                         .scroll_to(top_aligned(scroll_anim.target_item));
+                } else {
+                    self.editor
+                        .list
+                        .scroll_to_reveal_item(scroll_anim.target_item);
                 }
             }
         }
@@ -510,15 +514,19 @@ impl EditorView {
             let mut cursor = r.start;
             let mut flow = div().flex().flex_wrap().items_center().w(width);
             let mut mixed = false;
+            let sel_range = selection.range();
             for pic in md.pictures[md.pictures.partition_point(|p| p.range.start < r.start)..]
                 .iter()
                 .take_while(|p| p.range.start < r.end)
                 .filter(|p| !p.block && p.range.end <= r.end)
             {
-                if selection.range().is_empty()
+                let editing_inline = (sel_range.is_empty()
                     && pic.range.start <= selection.head
-                    && selection.head <= pic.range.end
-                {
+                    && selection.head <= pic.range.end)
+                    || (self.selected_picture == Some(pic.range.start)
+                        && sel_range.start >= pic.range.start
+                        && sel_range.end <= pic.range.end);
+                if editing_inline {
                     continue;
                 }
                 mixed = true;
@@ -542,6 +550,8 @@ impl EditorView {
                     theme,
                     md,
                     entity,
+                    true,
+                    cx,
                 );
                 flow = flow.child(frame);
                 cursor = pic.range.end;
@@ -981,6 +991,8 @@ impl EditorView {
                 theme,
                 syntax,
                 entity,
+                false,
+                cx,
             );
         }
 

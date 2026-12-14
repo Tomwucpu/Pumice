@@ -301,24 +301,37 @@ impl EditorView {
     }
 
     pub fn jump(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.jump_with(offset, false, window, cx);
+        self.jump_with(offset, false, true, window, cx);
     }
 
     pub fn jump_top(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.jump_with(offset, true, window, cx);
+        self.jump_with(offset, true, true, window, cx);
+    }
+
+    /// 仅将目标偏移平滑滚动到视口顶部，保持编辑器原有光标与选区不动，同时将焦点交回编辑器。
+    pub fn scroll_top_preserving_caret(
+        &mut self,
+        offset: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.jump_with(offset, true, false, window, cx);
     }
 
     fn jump_with(
         &mut self,
         offset: usize,
         top: bool,
+        move_caret: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         table::grid_leave(self, window, cx);
         let offset = self.editor.doc.floor_boundary(offset);
         if top {
-            self.editor.place_caret(offset, false);
+            if move_caret {
+                self.editor.place_caret(offset, false);
+            }
             let target_item = self.editor.item_at(offset);
             let viewport_h = f32::from(self.editor.list.viewport_bounds().size.height);
             let max_scroll = self.editor.estimated_max_scroll(viewport_h);

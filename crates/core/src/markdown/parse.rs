@@ -4,7 +4,7 @@ use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 use super::model::{
     Block, BlockKind, CodeBlock, Heading, InlineSpan, ItemMark, Link, Mark, Markdown,
-    MarkdownOptions, Picture, Span, Style, Styled, Task,
+    MarkdownOptions, Picture, PictureSizing, Span, Style, Styled, Task,
 };
 use super::scanners::{
     build_skip_ranges, scan_bare_urls, scan_emoji, scan_escapes, scan_highlights,
@@ -221,6 +221,247 @@ fn html_style(raw: &str) -> Option<&str> {
         rest = tail.trim_start();
     }
     None
+}
+
+fn unescape_html_attr(value: &str) -> String {
+    if !value.contains('&') {
+        return value.to_owned();
+    }
+    value
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+fn parse_css_px(value: &str) -> Option<f32> {
+    let trimmed = value.trim();
+    let num = trimmed
+        .strip_suffix("px")
+        .or_else(|| trimmed.strip_suffix("PX"))
+        .unwrap_or(trimmed)
+        .trim();
+    if num.ends_with('%') {
+        return None;
+    }
+    num.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn parse_css_zoom(value: &str) -> Option<f32> {
+    let trimmed = value.trim();
+    let ratio = if let Some(pct) = trimmed.strip_suffix('%') {
+        pct.trim().parse::<f32>().ok()? / 100.0
+    } else {
+        trimmed.parse::<f32>().ok()?
+    };
+    (ratio.is_finite() && ratio > 0.0).then_some(ratio)
+}
+
+struct ParsedHtmlImg {
+    src: String,
+    alt: String,
+    sizing: PictureSizing,
+    alt_value_span: Option<Span>,
+    src_value_span: Option<Span>,
+}
+
+/// 解析单个 `<img ...>` HTML 标签（忽略注释与非 `img` 标签）。
+fn parse_html_img(raw: &str) -> Option<ParsedHtmlImg> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('<') || !trimmed.ends_with('>') || trimmed.starts_with("<!--") {
+        return None;
+    }
+    let inner_start = raw.find('<')? + 1;
+    let inner_end = raw.rfind('>')?;
+    if inner_start >= inner_end {
+        return None;
+    }
+    let mut rest = &raw[inner_start..inner_end];
+    let lead_trim = rest.len() - rest.trim_start().len();
+    let mut cursor = inner_start + lead_trim;
+    rest = rest.trim_start();
+
+    let name_len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric())
+        .count();
+    let tag_name = rest.get(..name_len)?;
+    if !tag_name.eq_ignore_ascii_case("img") {
+        return None;
+    }
+    if let Some(next) = rest.as_bytes().get(name_len)
+        && !next.is_ascii_whitespace()
+        && *next != b'/'
+    {
+        return None;
+    }
+    cursor += name_len;
+
+    let mut src: Option<String> = None;
+    let mut alt = String::new();
+    let mut sizing = PictureSizing::default();
+    let mut alt_value_span = None;
+    let mut src_value_span = None;
+
+    while cursor < inner_end {
+        let slice = &raw[cursor..inner_end];
+        let ws = slice
+            .bytes()
+            .take_while(|b| b.is_ascii_whitespace() || *b == b'/')
+            .count();
+        cursor += ws;
+        if cursor >= inner_end {
+            break;
+        }
+        let attr_slice = &raw[cursor..inner_end];
+        let attr_len = attr_slice
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            .count();
+        if attr_len == 0 {
+            cursor += attr_slice.chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        let attr_name = &attr_slice[..attr_len];
+        cursor += attr_len;
+
+        let after_name = &raw[cursor..inner_end];
+        let ws_eq = after_name.len() - after_name.trim_start().len();
+        if !after_name[ws_eq..].starts_with('=') {
+            cursor += ws_eq;
+            continue;
+        }
+        cursor += ws_eq + 1;
+
+        let val_slice = &raw[cursor..inner_end];
+        let ws_val = val_slice.len() - val_slice.trim_start().len();
+        cursor += ws_val;
+        if cursor >= inner_end {
+            break;
+        }
+
+        let (val_start, val_end, next_cursor) = match raw.as_bytes().get(cursor).copied() {
+            Some(quote @ (b'"' | b'\'')) => {
+                let start = cursor + 1;
+                let close_rel = raw[start..inner_end].find(quote as char)?;
+                let end = start + close_rel;
+                (start, end, end + 1)
+            }
+            _ => {
+                let end_rel = raw[cursor..inner_end]
+                    .bytes()
+                    .take_while(|b| !b.is_ascii_whitespace())
+                    .count();
+                let mut end = cursor + end_rel;
+                if end == inner_end && end > cursor && raw.as_bytes()[end - 1] == b'/' {
+                    end -= 1;
+                }
+                (cursor, end, end)
+            }
+        };
+        cursor = next_cursor;
+        let raw_val = &raw[val_start..val_end];
+        if attr_name.eq_ignore_ascii_case("src") {
+            let decoded = unescape_html_attr(raw_val).trim().to_owned();
+            if !decoded.is_empty() {
+                src = Some(decoded);
+                src_value_span = Some(val_start..val_end);
+            }
+        } else if attr_name.eq_ignore_ascii_case("alt") {
+            alt = unescape_html_attr(raw_val);
+            alt_value_span = Some(val_start..val_end);
+        } else if attr_name.eq_ignore_ascii_case("width") {
+            if sizing.width.is_none() {
+                sizing.width = parse_css_px(raw_val);
+            }
+        } else if attr_name.eq_ignore_ascii_case("height") {
+            if sizing.height.is_none() {
+                sizing.height = parse_css_px(raw_val);
+            }
+        } else if attr_name.eq_ignore_ascii_case("style") {
+            for decl in unescape_html_attr(raw_val).split(';') {
+                let Some((k, v)) = decl.split_once(':') else {
+                    continue;
+                };
+                let k = k.trim();
+                if k.eq_ignore_ascii_case("zoom") {
+                    sizing.zoom = parse_css_zoom(v);
+                } else if k.eq_ignore_ascii_case("width") {
+                    sizing.width = parse_css_px(v);
+                } else if k.eq_ignore_ascii_case("height") {
+                    sizing.height = parse_css_px(v);
+                }
+            }
+        }
+    }
+
+    Some(ParsedHtmlImg {
+        src: src?,
+        alt,
+        sizing,
+        alt_value_span,
+        src_value_span,
+    })
+}
+
+pub(super) fn html_img_focus_range(raw: &str) -> Option<Span> {
+    let parsed = parse_html_img(raw)?;
+    parsed
+        .alt_value_span
+        .filter(|s| !s.is_empty())
+        .or(parsed.src_value_span)
+}
+
+/// 在 HTML 文本中扫描所有 `<img ...>` 标签的相对字节区间。
+fn find_html_img_tags(raw: &str) -> Vec<Span> {
+    let mut tags = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(rel) = raw[i..].find('<') else {
+            break;
+        };
+        let start = i + rel;
+        let tail = &raw[start..];
+        if tail.starts_with("<!--") {
+            if let Some(end) = tail.find("-->") {
+                i = start + end + 3;
+                continue;
+            }
+            break;
+        }
+        let is_img = tail.len() >= 4
+            && tail[1..4].eq_ignore_ascii_case("img")
+            && tail
+                .as_bytes()
+                .get(4)
+                .is_some_and(|b| b.is_ascii_whitespace() || matches!(*b, b'/' | b'>'));
+        if !is_img {
+            i = start + 1;
+            continue;
+        }
+        let mut quote: Option<u8> = None;
+        let mut j = start + 4;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                tags.push(start..j + 1);
+                j += 1;
+                break;
+            }
+            j += 1;
+        }
+        i = j;
+    }
+    tags
 }
 
 /// 图片是否独占一行：整行去掉空白后就是图片语法本身。
@@ -668,6 +909,7 @@ impl Markdown {
                         target: dest_url.into_string(),
                         alt: String::new(),
                         block: false,
+                        sizing: PictureSizing::default(),
                     });
                     continue;
                 }
@@ -804,6 +1046,85 @@ impl Markdown {
                     if source.trim_start().starts_with("<!--") =>
                 {
                     add_marks(&mut result, &range, [range.clone()]);
+                    continue;
+                }
+                Event::Html(_) => {
+                    let tags = find_html_img_tags(source);
+                    if !tags.is_empty() {
+                        let standalone_single = tags.len() == 1 && {
+                            let tag_end = tags[0].end;
+                            let after = source[tag_end..].trim();
+                            source[..tags[0].start].trim().is_empty()
+                                && (after.is_empty() || after.eq_ignore_ascii_case("</img>"))
+                        };
+                        if standalone_single {
+                            let tag_slice = &source[tags[0].clone()];
+                            if let Some(parsed) = parse_html_img(tag_slice) {
+                                let trimmed_end = source.trim_end().len();
+                                let img_start = range.start + tags[0].start;
+                                let img_end = range.start + trimmed_end;
+                                let img_range = img_start..img_end;
+                                let is_block = picture_is_block(text, &img_range);
+                                if is_block {
+                                    push_block(
+                                        &mut blocks,
+                                        BlockKind::Paragraph,
+                                        range.start,
+                                        range.start + trimmed_end.max(1),
+                                        &starts,
+                                    );
+                                }
+                                push_marks(
+                                    &mut result,
+                                    &img_range,
+                                    [img_range.clone()],
+                                    is_block,
+                                );
+                                result.pictures.push(Picture {
+                                    range: img_range,
+                                    target: parsed.src,
+                                    alt: parsed.alt,
+                                    block: is_block,
+                                    sizing: parsed.sizing,
+                                });
+                            }
+                        } else {
+                            for tag in tags {
+                                if let Some(parsed) = parse_html_img(&source[tag.clone()]) {
+                                    let img_range =
+                                        (range.start + tag.start)..(range.start + tag.end);
+                                    let is_block = picture_is_block(text, &img_range);
+                                    push_marks(
+                                        &mut result,
+                                        &img_range,
+                                        [img_range.clone()],
+                                        is_block,
+                                    );
+                                    result.pictures.push(Picture {
+                                        range: img_range,
+                                        target: parsed.src,
+                                        alt: parsed.alt,
+                                        block: is_block,
+                                        sizing: parsed.sizing,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Event::InlineHtml(_) if parse_html_img(source).is_some() => {
+                    if let Some(parsed) = parse_html_img(source) {
+                        let is_block = picture_is_block(text, &range);
+                        push_marks(&mut result, &range, [range.clone()], is_block);
+                        result.pictures.push(Picture {
+                            range,
+                            target: parsed.src,
+                            alt: parsed.alt,
+                            block: is_block,
+                            sizing: parsed.sizing,
+                        });
+                    }
                     continue;
                 }
                 Event::InlineMath(_) | Event::DisplayMath(_) => {

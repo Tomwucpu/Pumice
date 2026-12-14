@@ -78,7 +78,8 @@ impl Workspace {
         let mut subscriptions = vec![
             cx.subscribe_in(&outline, window, |this, _, event, window, cx| match event {
                 OutlineEvent::JumpTo(offset) => {
-                    this.editor.update(cx, |ed, cx| ed.jump_top(*offset, window, cx));
+                    this.editor
+                        .update(cx, |ed, cx| ed.scroll_top_preserving_caret(*offset, window, cx));
                 }
             }),
             cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| match event {

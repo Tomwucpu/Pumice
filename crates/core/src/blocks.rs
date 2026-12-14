@@ -226,10 +226,7 @@ impl BlockTree {
                 BlockKind::Paragraph if raw.starts_with("$$") && raw.ends_with("$$") => {
                     K::MathPlaceholder
                 }
-                BlockKind::Paragraph
-                    if raw.starts_with("![")
-                        && md.is_block_picture_line(b.range.start, b.range.end) =>
-                {
+                BlockKind::Paragraph if md.is_block_picture_line(b.range.start, b.range.end) => {
                     K::ImageBlock
                 }
                 _ => K::Paragraph,

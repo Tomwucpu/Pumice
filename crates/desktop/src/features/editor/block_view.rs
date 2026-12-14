@@ -114,7 +114,9 @@ impl EditorView {
                             .cursor_pointer()
                             .child(h.title.clone())
                             .on_click(move |_, win, cx| {
-                                owner.update(cx, |ed, cx| ed.jump_top(offset, win, cx));
+                                owner.update(cx, |ed, cx| {
+                                    ed.scroll_top_preserving_caret(offset, win, cx);
+                                });
                             }),
                     );
                 }

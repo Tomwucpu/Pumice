@@ -115,3 +115,54 @@ fn root_relative_preview_uses_yaml_root() {
     assert!(typora_root_picture(&doc, yaml, "img/a.jpg").is_none());
     assert!(typora_root_picture(&doc, yaml, "//cdn.example/a.jpg").is_none());
 }
+
+#[test]
+fn typora_picture_source_resolves_local_remote_and_data_uris() {
+    let temp = tempfile::tempdir().unwrap();
+    let assets = temp.path().join("note.assets");
+    fs::create_dir_all(&assets).unwrap();
+    let spaced = assets.join("图 1.png");
+    fs::write(&spaced, b"png").unwrap();
+    let doc = temp.path().join("note.md");
+
+    // 相对路径（含 %20 编码、反斜杠与 #fragment）
+    assert_eq!(
+        resolve_picture_source(Some(&doc), None, &[], "note.assets/%E5%9B%BE%201.png#center"),
+        Some(ResolvedPicture::Local(spaced.clone()))
+    );
+    assert_eq!(
+        resolve_picture_source(Some(&doc), None, &[], r".\note.assets\图 1.png"),
+        Some(ResolvedPicture::Local(spaced.clone()))
+    );
+
+    // Windows 绝对路径与 Typora 双斜杠 file:// 路径
+    let abs_str = spaced.to_string_lossy().into_owned();
+    assert_eq!(
+        resolve_picture_source(Some(&doc), None, &[], &abs_str),
+        Some(ResolvedPicture::Local(spaced.clone()))
+    );
+    let file_two_slash = format!("file://{}", abs_str.replace('\\', "/"));
+    assert_eq!(
+        resolve_picture_source(Some(&doc), None, &[], &file_two_slash),
+        Some(ResolvedPicture::Local(spaced.clone()))
+    );
+
+    // 远程 URL 与协议相对 URL
+    assert_eq!(
+        resolve_picture_source(None, None, &[], "https://example.com/a.png"),
+        Some(ResolvedPicture::Remote("https://example.com/a.png".to_owned()))
+    );
+    assert_eq!(
+        resolve_picture_source(None, None, &[], "//cdn.example.com/a.png"),
+        Some(ResolvedPicture::Remote("https://cdn.example.com/a.png".to_owned()))
+    );
+
+    // data: base64 URI
+    assert_eq!(
+        resolve_picture_source(None, None, &[], "data:image/png;base64,SGVsbG8="),
+        Some(ResolvedPicture::DataUri {
+            mime: "image/png".to_owned(),
+            bytes: b"Hello".to_vec(),
+        })
+    );
+}

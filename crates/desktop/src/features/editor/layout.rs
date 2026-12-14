@@ -1,7 +1,7 @@
 //! 编辑器排版几何参数、跨模式滚动锚定与段落折叠间距（复用 core 块度量常量）。
 
 use pumice_core::{
-    BlockKind, Document, Markdown,
+    BlockKind, Document, Markdown, PictureSizing,
     blocks::{BlockMetrics, TopBlockKind, margins_for},
 };
 
@@ -73,27 +73,62 @@ pub fn source_gutter_width(lines: usize) -> f32 {
 }
 
 /// 根据图片原始尺寸与容器可用宽度计算显示盒像素宽高。
+#[cfg(test)]
 pub fn picture_box(
     size: Option<(u32, u32)>,
     max_w: f32,
     max_h: f32,
     inline: bool,
 ) -> (f32, f32) {
+    picture_box_sized(size, PictureSizing::default(), max_w, max_h, inline)
+}
+
+/// 结合 HTML `<img>` 缩放属性（`zoom` / `width` / `height`）计算显示盒像素宽高。
+pub fn picture_box_sized(
+    size: Option<(u32, u32)>,
+    sizing: PictureSizing,
+    max_w: f32,
+    max_h: f32,
+    inline: bool,
+) -> (f32, f32) {
     let max_w = max_w.max(64.);
     let max_h = if inline { PICTURE_INLINE_H } else { max_h.max(64.) };
-    let (nat_w, nat_h) = match size {
-        Some((w, h)) if w > 0 && h > 0 => (w as f32, h as f32),
-        _ => {
-            let w = if inline {
-                PICTURE_INLINE_H / PICTURE_FALLBACK_RATIO
-            } else {
-                max_w.min(PICTURE_FALLBACK_W)
-            };
-            return (w, w * PICTURE_FALLBACK_RATIO);
-        }
+    let ratio = match size {
+        Some((w, h)) if w > 0 && h > 0 => Some(h as f32 / w as f32),
+        _ => None,
     };
-    let mut w = nat_w;
-    let mut h = nat_h;
+
+    let (mut w, mut h) = match (sizing.width, sizing.height) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => {
+            let r = ratio.unwrap_or(PICTURE_FALLBACK_RATIO);
+            (w, w * r)
+        }
+        (None, Some(h)) => {
+            let r = ratio.unwrap_or(PICTURE_FALLBACK_RATIO);
+            (h / r, h)
+        }
+        (None, None) => match size {
+            Some((w, h)) if w > 0 && h > 0 => (w as f32, h as f32),
+            _ => {
+                let w = if inline {
+                    PICTURE_INLINE_H / PICTURE_FALLBACK_RATIO
+                } else {
+                    max_w.min(PICTURE_FALLBACK_W)
+                };
+                (w, w * PICTURE_FALLBACK_RATIO)
+            }
+        },
+    };
+
+    if let Some(zoom) = sizing.zoom
+        && zoom.is_finite()
+        && zoom > 0.0
+    {
+        w *= zoom;
+        h *= zoom;
+    }
+
     if w > max_w {
         let scale = max_w / w;
         w *= scale;
@@ -252,6 +287,37 @@ mod tests {
         assert_eq!((w, h), (400., 250.));
         let (w, h) = picture_box(Some((1600, 800)), 800., 200., false);
         assert_eq!((w, h), (400., 200.));
+    }
+
+    #[test]
+    fn picture_box_sized_applies_zoom_and_explicit_dimensions() {
+        use pumice_core::PictureSizing;
+
+        let (w, h) = super::picture_box_sized(
+            Some((400, 120)),
+            PictureSizing {
+                zoom: Some(0.5),
+                width: None,
+                height: None,
+            },
+            800.,
+            520.,
+            false,
+        );
+        assert_eq!((w, h), (200., 60.));
+
+        let (w, h) = super::picture_box_sized(
+            Some((400, 200)),
+            PictureSizing {
+                zoom: Some(0.5),
+                width: Some(300.),
+                height: None,
+            },
+            800.,
+            520.,
+            false,
+        );
+        assert_eq!((w, h), (150., 75.));
     }
 
     #[test]

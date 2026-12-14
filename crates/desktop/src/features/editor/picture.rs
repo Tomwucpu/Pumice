@@ -1,22 +1,33 @@
-//! 编辑器内图片占位框与块/行内图片渲染。
+//! 编辑器内图片解码缓存、占位框与块/行内图片渲染。
 
 use std::{
+    collections::HashMap,
+    future::Future,
+    hash::{Hash, Hasher},
     ops::Range,
-    path::{Path, PathBuf},
+    path::Path,
+    sync::Arc,
 };
 
-use gpui::{prelude::*, *};
-use pumice_core::{Markdown, Selection};
+use anyhow::Context as _;
+use gpui::{http_client::Inner as HttpBodyInner, prelude::*, *};
+use pumice_core::{Markdown, PictureSizing, Selection};
+use pumice_storage::{ResolvedPicture, image_size_of};
 
 use super::layout;
 use crate::ui::{
+    assets::{insert_transient_asset, remove_transient_asset},
     icons,
     theme::{ActiveTheme, Theme},
 };
 
-/// 宿主编辑器需提供图片路径解析、尺寸查询与选区聚焦能力。
+/// GPUI `ImageAssetLoader` 对 SVG 默认使用的 2 倍光栅化采样系数。
+const SVG_SCALE_FACTOR: f32 = 2.0;
+
+/// 宿主编辑器需提供图片路径解析、尺寸查询、图片缓存与选区聚焦能力。
 pub trait PictureHost: Sized + 'static {
-    fn resolve_picture(&self, target: &str) -> Option<PathBuf>;
+    fn resolve_picture(&self, target: &str) -> Option<ResolvedPicture>;
+    fn image_cache(&self) -> &Entity<EditorImageCache>;
     fn picture_size(&self, path: &Path) -> Option<(u32, u32)>;
     fn selected_picture(&self) -> Option<usize>;
     fn slice_doc(&self, range: Range<usize>) -> String;
@@ -29,7 +40,255 @@ pub trait PictureHost: Sized + 'static {
     );
 }
 
-fn picture_placeholder(theme: Theme, alt: &str, target: &str, w: Pixels, h: Pixels) -> AnyElement {
+#[derive(Clone)]
+pub struct DecodedPicture {
+    pub image: Arc<RenderImage>,
+    pub logical_size: (u32, u32),
+}
+
+pub enum PictureCacheState {
+    Loading,
+    Ready(DecodedPicture),
+    Failed,
+}
+
+enum CacheEntry {
+    Loading,
+    Loaded(Result<DecodedPicture, ImageCacheError>),
+}
+
+/// 编辑器私有图片缓存：统一缓存本地文件与远程 HTTP(S) 图片的解码结果及真实逻辑尺寸。
+pub struct EditorImageCache {
+    items: HashMap<u64, CacheEntry>,
+}
+
+impl EditorImageCache {
+    pub fn new(cx: &mut App) -> Entity<Self> {
+        let entity = cx.new(|_| Self {
+            items: HashMap::new(),
+        });
+        cx.observe_release(&entity, |cache, cx| {
+            for (_, entry) in std::mem::take(&mut cache.items) {
+                if let CacheEntry::Loaded(Ok(decoded)) = entry {
+                    cx.drop_image(decoded.image, None);
+                }
+            }
+        })
+        .detach();
+        entity
+    }
+
+    pub fn clear(&mut self, window: &mut Window, cx: &mut App) {
+        for (_, entry) in std::mem::take(&mut self.items) {
+            if let CacheEntry::Loaded(Ok(decoded)) = entry {
+                cx.drop_image(decoded.image, Some(window));
+            }
+        }
+    }
+
+    pub fn peek(&self, resource: &Resource) -> Option<PictureCacheState> {
+        let key = resource_hash(resource);
+        match self.items.get(&key)? {
+            CacheEntry::Loading => Some(PictureCacheState::Loading),
+            CacheEntry::Loaded(Ok(decoded)) => Some(PictureCacheState::Ready(decoded.clone())),
+            CacheEntry::Loaded(Err(_)) => Some(PictureCacheState::Failed),
+        }
+    }
+}
+
+fn resource_hash(resource: &Resource) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    resource.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[derive(Clone, Hash)]
+struct BytesDecodeSource {
+    mime: Option<String>,
+    bytes: Arc<Vec<u8>>,
+}
+
+#[derive(Clone)]
+enum BytesDecodeAsset {}
+
+impl Asset for BytesDecodeAsset {
+    type Source = BytesDecodeSource;
+    type Output = Result<DecodedPicture, ImageCacheError>;
+
+    fn load(
+        source: Self::Source,
+        cx: &mut App,
+    ) -> impl Future<Output = Self::Output> + Send + 'static {
+        decode_picture_bytes(source.bytes, source.mime, cx)
+    }
+}
+
+#[derive(Clone)]
+enum LocalPictureAsset {}
+
+impl Asset for LocalPictureAsset {
+    type Source = Arc<Path>;
+    type Output = Result<DecodedPicture, ImageCacheError>;
+
+    fn load(
+        path: Self::Source,
+        cx: &mut App,
+    ) -> impl Future<Output = Self::Output> + Send + 'static {
+        let is_svg = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
+        let probed = if is_svg {
+            None
+        } else {
+            pumice_storage::image_size(path.as_ref())
+        };
+        let fut = ImageAssetLoader::load(Resource::Path(path), cx);
+        async move {
+            let image = fut.await?;
+            let logical_size = probed.unwrap_or_else(|| {
+                let sz = image.size(0);
+                let (w, h) = (sz.width.0.max(1) as f32, sz.height.0.max(1) as f32);
+                if is_svg {
+                    (
+                        ((w / SVG_SCALE_FACTOR).round() as u32).max(1),
+                        ((h / SVG_SCALE_FACTOR).round() as u32).max(1),
+                    )
+                } else {
+                    (w as u32, h as u32)
+                }
+            });
+            Ok(DecodedPicture {
+                image,
+                logical_size,
+            })
+        }
+    }
+}
+
+#[derive(Clone)]
+enum RemoteFetchAsset {}
+
+impl Asset for RemoteFetchAsset {
+    type Source = SharedUri;
+    type Output = Result<Arc<Vec<u8>>, ImageCacheError>;
+
+    fn load(
+        uri: Self::Source,
+        cx: &mut App,
+    ) -> impl Future<Output = Self::Output> + Send + 'static {
+        let client = cx.http_client();
+        async move {
+            let response = client
+                .get(uri.as_ref(), ().into(), true)
+                .await
+                .with_context(|| format!("loading image asset from {uri:?}"))?;
+            if !response.status().is_success() {
+                return Err(ImageCacheError::BadStatus {
+                    uri,
+                    status: response.status(),
+                    body: String::new(),
+                });
+            }
+            let bytes = match response.into_body().0 {
+                HttpBodyInner::Empty => Vec::new(),
+                HttpBodyInner::Bytes(cursor) => cursor.into_inner().to_vec(),
+                HttpBodyInner::AsyncReader(_) => {
+                    return Err(ImageCacheError::Asset("不支持流式 HTTP 响应体".into()));
+                }
+            };
+            Ok(Arc::new(bytes))
+        }
+    }
+}
+
+fn sniff_image_format(bytes: &[u8], mime: Option<&str>) -> Option<ImageFormat> {
+    if let Some(m) = mime {
+        let normalized = m.trim().to_ascii_lowercase();
+        if let Some(fmt) = ImageFormat::from_mime_type(&normalized) {
+            return Some(fmt);
+        }
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        return Some(ImageFormat::Png);
+    }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Some(ImageFormat::Jpeg);
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some(ImageFormat::Gif);
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(ImageFormat::Webp);
+    }
+    if bytes.starts_with(b"BM") {
+        return Some(ImageFormat::Bmp);
+    }
+    if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
+        return Some(ImageFormat::Tiff);
+    }
+    let head = bytes.trim_ascii_start();
+    if head.starts_with(b"<svg") || head.starts_with(b"<?xml") {
+        return Some(ImageFormat::Svg);
+    }
+    None
+}
+
+fn decode_picture_bytes(
+    bytes: Arc<Vec<u8>>,
+    mime: Option<String>,
+    cx: &mut App,
+) -> impl Future<Output = Result<DecodedPicture, ImageCacheError>> + Send + 'static {
+    let format = sniff_image_format(&bytes, mime.as_deref());
+    if format == Some(ImageFormat::Svg) {
+        let key = insert_transient_asset((*bytes).clone());
+        let fut = ImageAssetLoader::load(Resource::Embedded(key.clone().into()), cx);
+        return Box::pin(async move {
+            let res = fut.await;
+            remove_transient_asset(&key);
+            let image = res?;
+            let sz = image.size(0);
+            let logical_w = ((sz.width.0 as f32 / SVG_SCALE_FACTOR).round() as u32).max(1);
+            let logical_h = ((sz.height.0 as f32 / SVG_SCALE_FACTOR).round() as u32).max(1);
+            Ok(DecodedPicture {
+                image,
+                logical_size: (logical_w, logical_h),
+            })
+        })
+            as std::pin::Pin<
+                Box<dyn Future<Output = Result<DecodedPicture, ImageCacheError>> + Send>,
+            >;
+    }
+
+    let svg_renderer = cx.svg_renderer();
+    Box::pin(async move {
+        let format = format.ok_or_else(|| ImageCacheError::Asset("无法识别的图片格式".into()))?;
+        let probed = image_size_of(&bytes);
+        let image = gpui::Image::from_bytes(format, (*bytes).clone()).to_image_data(svg_renderer)?;
+        let logical_size = probed.unwrap_or_else(|| {
+            let sz = image.size(0);
+            (sz.width.0.max(1) as u32, sz.height.0.max(1) as u32)
+        });
+        Ok(DecodedPicture {
+            image,
+            logical_size,
+        })
+    })
+}
+
+fn picture_placeholder(
+    theme: Theme,
+    message: &str,
+    alt: &str,
+    target: &str,
+    w: Pixels,
+    h: Pixels,
+) -> AnyElement {
+    let label = if alt.trim().is_empty() {
+        message.to_owned()
+    } else {
+        alt.to_owned()
+    };
     div()
         .w(w)
         .h(h)
@@ -46,11 +305,7 @@ fn picture_placeholder(theme: Theme, alt: &str, target: &str, w: Pixels, h: Pixe
         .text_size(px(12.5))
         .text_color(theme.text.muted)
         .child(icons::icon(icons::FILE, 20., theme.text.muted))
-        .child(if alt.trim().is_empty() {
-            "图片无法显示".to_owned()
-        } else {
-            alt.to_owned()
-        })
+        .child(label)
         .child(
             div()
                 .max_w_full()
@@ -65,6 +320,7 @@ fn picture_placeholder(theme: Theme, alt: &str, target: &str, w: Pixels, h: Pixe
 }
 
 /// 在已排版行容器末尾追加匹配的块级或行内图片装饰。
+#[allow(clippy::too_many_arguments)]
 pub fn append_picture_decorations<H: PictureHost>(
     host: &H,
     mut line: Div,
@@ -74,6 +330,8 @@ pub fn append_picture_decorations<H: PictureHost>(
     theme: Theme,
     syntax: &Markdown,
     entity: &Entity<H>,
+    inline_flow: bool,
+    cx: &App,
 ) -> Div {
     let pictures = &syntax.pictures[syntax
         .pictures
@@ -85,10 +343,38 @@ pub fn append_picture_decorations<H: PictureHost>(
         if !picture.block && revealed.contains(&picture.range) {
             continue;
         }
-        let path = host.resolve_picture(&picture.target);
-        let size = path.as_deref().and_then(|p| host.picture_size(p));
-        let (w, h) = layout::picture_box(
-            size,
+        let resolved = host.resolve_picture(&picture.target);
+        let probed_size = match &resolved {
+            Some(ResolvedPicture::Local(path)) => host.picture_size(path),
+            Some(ResolvedPicture::DataUri { bytes, .. }) => image_size_of(bytes),
+            _ => None,
+        };
+        let cache = host.image_cache();
+        let data_resource = match &resolved {
+            Some(ResolvedPicture::DataUri { mime, bytes }) => Some(data_uri_resource(mime, bytes)),
+            _ => None,
+        };
+        let cached_state = match &resolved {
+            Some(ResolvedPicture::Local(path)) => {
+                let res = Resource::Path(Arc::from(path.as_path()));
+                cache.read(cx).peek(&res)
+            }
+            Some(ResolvedPicture::Remote(uri)) => {
+                let res = Resource::Uri(SharedUri::from(uri.clone()));
+                cache.read(cx).peek(&res)
+            }
+            Some(ResolvedPicture::DataUri { .. }) => {
+                data_resource.as_ref().and_then(|res| cache.read(cx).peek(res))
+            }
+            None => None,
+        };
+        let effective_size = match &cached_state {
+            Some(PictureCacheState::Ready(decoded)) => Some(decoded.logical_size),
+            _ => probed_size,
+        };
+        let (w, h) = layout::picture_box_sized(
+            effective_size,
+            picture.sizing,
             f32::from(width),
             layout::PICTURE_MAX_H,
             !picture.block,
@@ -104,7 +390,6 @@ pub fn append_picture_decorations<H: PictureHost>(
             .w(px(w))
             .h(px(h))
             .rounded(px(6.))
-            .bg(theme.surfaces.panel_bg)
             .overflow_hidden()
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -118,25 +403,86 @@ pub fn append_picture_decorations<H: PictureHost>(
             frame = frame.border_2().border_color(theme.accent.primary);
         }
 
-        let image = match path {
-            Some(path) => {
-                let alt_text = picture.alt.clone();
-                let target = picture.target.clone();
-                img(path)
-                    .w(px(w))
-                    .h(px(h))
-                    .object_fit(ObjectFit::Contain)
-                    .with_fallback(move || {
-                        picture_placeholder(theme, &alt_text, &target, px(w), px(h))
-                    })
-                    .into_any_element()
+        let image = match resolved {
+            Some(ResolvedPicture::Local(path)) => {
+                let path_arc: Arc<Path> = Arc::from(path.as_path());
+                let resource = Resource::Path(path_arc.clone());
+                let cache_handle = cache.clone();
+                render_cached_img(
+                    start,
+                    w,
+                    h,
+                    theme,
+                    &picture.alt,
+                    &picture.target,
+                    move |window, cx| {
+                        ensure_cached_image(&cache_handle, &resource, window, cx, |window, cx| {
+                            window.use_asset::<AssetLogger<LocalPictureAsset>>(&path_arc, cx)
+                        })
+                    },
+                )
             }
-            None => picture_placeholder(theme, &picture.alt, &picture.target, px(w), px(h)),
+            Some(ResolvedPicture::Remote(uri)) => {
+                let uri_shared = SharedUri::from(uri);
+                let resource = Resource::Uri(uri_shared.clone());
+                let cache_handle = cache.clone();
+                render_cached_img(
+                    start,
+                    w,
+                    h,
+                    theme,
+                    &picture.alt,
+                    &picture.target,
+                    move |window, cx| {
+                        ensure_cached_image(&cache_handle, &resource, window, cx, |window, cx| {
+                            match window.use_asset::<AssetLogger<RemoteFetchAsset>>(&uri_shared, cx)?
+                            {
+                                Ok(bytes) => {
+                                    let decode_key = BytesDecodeSource { mime: None, bytes };
+                                    window.use_asset::<AssetLogger<BytesDecodeAsset>>(&decode_key, cx)
+                                }
+                                Err(err) => Some(Err(err)),
+                            }
+                        })
+                    },
+                )
+            }
+            Some(ResolvedPicture::DataUri { mime, bytes }) => {
+                let resource = data_resource.unwrap_or_else(|| data_uri_resource(&mime, &bytes));
+                let key = BytesDecodeSource {
+                    mime: Some(mime),
+                    bytes: Arc::new(bytes),
+                };
+                let cache_handle = cache.clone();
+                render_cached_img(
+                    start,
+                    w,
+                    h,
+                    theme,
+                    &picture.alt,
+                    &picture.target,
+                    move |window, cx| {
+                        ensure_cached_image(&cache_handle, &resource, window, cx, |window, cx| {
+                            window.use_asset::<AssetLogger<BytesDecodeAsset>>(&key, cx)
+                        })
+                    },
+                )
+            }
+            None => picture_placeholder(
+                theme,
+                "图片无法显示",
+                &picture.alt,
+                &picture.target,
+                px(w),
+                px(h),
+            ),
         };
 
         let frame = frame.child(image).into_any_element();
         line = line.child(if picture.block {
             div().w_full().flex().justify_center().child(frame)
+        } else if inline_flow {
+            div().flex_shrink_0().py(px(2.)).child(frame)
         } else {
             div()
                 .w_full()
@@ -149,6 +495,74 @@ pub fn append_picture_decorations<H: PictureHost>(
     line
 }
 
+fn data_uri_resource(mime: &str, bytes: &[u8]) -> Resource {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    mime.hash(&mut hasher);
+    bytes.hash(&mut hasher);
+    Resource::Embedded(format!("data-uri:{:016x}", hasher.finish()).into())
+}
+
+fn render_cached_img(
+    start: usize,
+    w: f32,
+    h: f32,
+    theme: Theme,
+    alt: &str,
+    target: &str,
+    loader: impl Fn(&mut Window, &mut App) -> Option<Result<Arc<RenderImage>, ImageCacheError>> + 'static,
+) -> AnyElement {
+    let alt_ld = alt.to_owned();
+    let target_ld = target.to_owned();
+    let alt_fb = alt.to_owned();
+    let target_fb = target.to_owned();
+    img(ImageSource::Custom(Arc::new(loader)))
+        .id(("pic-img", start))
+        .w(px(w))
+        .h(px(h))
+        .object_fit(ObjectFit::Contain)
+        .with_loading(move || {
+            picture_placeholder(theme, "加载图片中...", &alt_ld, &target_ld, px(w), px(h))
+        })
+        .with_fallback(move || {
+            picture_placeholder(theme, "图片无法显示", &alt_fb, &target_fb, px(w), px(h))
+        })
+        .into_any_element()
+}
+
+fn ensure_cached_image(
+    cache: &Entity<EditorImageCache>,
+    resource: &Resource,
+    window: &mut Window,
+    cx: &mut App,
+    fetch: impl FnOnce(&mut Window, &mut App) -> Option<Result<DecodedPicture, ImageCacheError>>,
+) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+    let key = resource_hash(resource);
+    if let Some(result) = cache.read(cx).items.get(&key).and_then(|entry| match entry {
+        CacheEntry::Loading => None,
+        CacheEntry::Loaded(res) => Some(res.clone().map(|d| d.image)),
+    }) {
+        return Some(result);
+    }
+
+    let notify_view = window.current_view();
+    if !matches!(cache.read(cx).items.get(&key), Some(CacheEntry::Loading)) {
+        cache.update(cx, |this, _| {
+            this.items.insert(key, CacheEntry::Loading);
+        });
+    }
+
+    if let Some(res) = fetch(window, cx) {
+        cache.update(cx, |this, _| {
+            this.items.insert(key, CacheEntry::Loaded(res.clone()));
+        });
+        window.on_next_frame(move |_, cx| {
+            cx.notify(notify_view);
+        });
+        return Some(res.map(|d| d.image));
+    }
+    None
+}
+
 #[allow(dead_code)]
 fn _use_theme_ext(_cx: &App) -> Theme {
     *_cx.theme()
@@ -156,3 +570,6 @@ fn _use_theme_ext(_cx: &App) -> Theme {
 
 #[allow(dead_code)]
 fn _use_selection(_: Selection) {}
+
+#[allow(dead_code)]
+fn _use_sizing(_: PictureSizing) {}

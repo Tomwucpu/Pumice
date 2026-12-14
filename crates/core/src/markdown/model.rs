@@ -65,6 +65,16 @@ pub struct Heading {
     pub underline: Option<Span>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PictureSizing {
+    /// `style="zoom: 50%"` 或 `zoom: 0.5` 解析后的缩放倍率。
+    pub zoom: Option<f32>,
+    /// `width` 属性或 `style="width: ...px"` 指定的显示宽度（像素）。
+    pub width: Option<f32>,
+    /// `height` 属性或 `style="height: ...px"` 指定的显示高度（像素）。
+    pub height: Option<f32>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Picture {
     pub range: Span,
@@ -72,14 +82,22 @@ pub struct Picture {
     pub alt: String,
     /// 独占一行的图片按块级排版（居中、限宽）；与文字同行的按行内排版。
     pub block: bool,
+    pub sizing: PictureSizing,
 }
 
 impl Picture {
-    /// 替代文字允许转义括号和嵌套链接文字，不能用第一个右括号作为终点。
+    /// 提取点击图片后应当选中的可编辑属性区间（Markdown 为 alt，HTML `<img>` 为 alt 或 src）。
     pub fn alt_range(&self, source: &str) -> Option<Span> {
-        let label = source.strip_prefix('!')?;
-        let end = super::parse::link_label_end(label)?;
-        Some(self.range.start + 2..self.range.start + 1 + end)
+        if let Some(label) = source.strip_prefix('!') {
+            let end = super::parse::link_label_end(label)?;
+            return Some(self.range.start + 2..self.range.start + 1 + end);
+        }
+        if source.starts_with('<') {
+            return super::parse::html_img_focus_range(source)
+                .map(|r| self.range.start + r.start..self.range.start + r.end)
+                .or_else(|| Some(self.range.start..self.range.end));
+        }
+        None
     }
 }
 

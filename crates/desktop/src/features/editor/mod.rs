@@ -22,11 +22,11 @@ use std::{
 
 use gpui::*;
 use pumice_core::{Markdown, MarkdownOptions, Selection};
-use pumice_storage::{PendingPicture, image_size, picture_path, typora_root_picture};
+use pumice_storage::{PendingPicture, ResolvedPicture, image_size, resolve_picture_source};
 
 use self::{
     code_block::{CodeBlockHost, CodeBlockState},
-    picture::PictureHost,
+    picture::{EditorImageCache, PictureHost},
     projection::Projection,
     state::{SCROLLBAR_HOLD, ScrollbarDrag, compute_scrollbar_metrics},
 };
@@ -68,6 +68,7 @@ pub struct EditorView {
     picture_probing: RefCell<HashSet<PathBuf>>,
     pending_picture_probes: RefCell<Vec<PathBuf>>,
     picture_probe_scheduled: std::cell::Cell<bool>,
+    image_cache: Entity<EditorImageCache>,
     hover: HoverAnimator,
     blink: Option<Task<()>>,
     _focus_subs: [Subscription; 2],
@@ -102,6 +103,7 @@ impl EditorView {
             picture_probing: RefCell::new(HashSet::new()),
             pending_picture_probes: RefCell::new(Vec::new()),
             picture_probe_scheduled: std::cell::Cell::new(false),
+            image_cache: EditorImageCache::new(cx),
             hover: HoverAnimator::default(),
             blink: None,
             _focus_subs: [on_focus, on_blur],
@@ -131,6 +133,10 @@ impl EditorView {
         self.pending_pictures = pending_pictures;
         self.selected_picture = None;
         self.link_tip = None;
+        self.picture_sizes.borrow_mut().clear();
+        self.picture_probing.borrow_mut().clear();
+        self.pending_picture_probes.borrow_mut().clear();
+        self.image_cache.update(cx, |cache, cx| cache.clear(window, cx));
         table::clear_grid_selection(self);
         self.code_block.reset();
         self.editor.load(text, recovered, caret, self.markdown_options);
@@ -179,6 +185,10 @@ impl EditorView {
         self.pending_pictures = pending_pictures;
         self.selected_picture = None;
         self.link_tip = None;
+        self.picture_sizes.borrow_mut().clear();
+        self.picture_probing.borrow_mut().clear();
+        self.pending_picture_probes.borrow_mut().clear();
+        self.image_cache.update(cx, |cache, cx| cache.clear(window, cx));
         table::clear_grid_selection(self);
         self.code_block.reset();
         self.editor.load_prebuilt(prebuilt, caret);
@@ -444,17 +454,22 @@ impl Render for EditorView {
 }
 
 impl PictureHost for EditorView {
-    fn resolve_picture(&self, target: &str) -> Option<PathBuf> {
-        if target.starts_with('/')
-            && !target.starts_with("//")
-            && let Some(document) = self.doc_path.as_deref()
-            && let Some(body) = self.editor.analysis().and_then(|md| md.front_matter_body())
-            && let Some(path) =
-                typora_root_picture(document, &self.editor.doc.slice(body), target)
-        {
-            return Some(path);
-        }
-        picture_path(self.doc_path.as_deref(), &self.pending_pictures, target)
+    fn resolve_picture(&self, target: &str) -> Option<ResolvedPicture> {
+        let yaml = self
+            .editor
+            .analysis()
+            .and_then(|md| md.front_matter_body())
+            .map(|body| self.editor.doc.slice(body));
+        resolve_picture_source(
+            self.doc_path.as_deref(),
+            yaml.as_deref(),
+            &self.pending_pictures,
+            target,
+        )
+    }
+
+    fn image_cache(&self) -> &Entity<EditorImageCache> {
+        &self.image_cache
     }
 
     fn picture_size(&self, path: &Path) -> Option<(u32, u32)> {

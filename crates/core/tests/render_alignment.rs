@@ -817,3 +817,31 @@ fn details_groups_editable_children_but_ignores_fenced_html() {
     assert!(blocks.items[0].children.iter().any(|child| child.first_line == 3));
     assert_eq!(blocks.items[1].kind, pumice_core::TopBlockKind::Code);
 }
+
+#[test]
+fn html_img_tags_parse_block_inline_and_sizing() {
+    let text = "<img src=\"https://example.com/a.png\" alt=\"缩放图片\" style=\"zoom:50%; width: 320px;\" />\n\n正文 <img src='assets/b.png' width=\"48\" height=\"32\"> 结尾\n";
+    let parsed = Markdown::parse(text);
+    assert_eq!(parsed.pictures.len(), 2);
+
+    let block_pic = &parsed.pictures[0];
+    assert!(block_pic.block);
+    assert_eq!(block_pic.target, "https://example.com/a.png");
+    assert_eq!(block_pic.alt, "缩放图片");
+    assert_eq!(block_pic.sizing.zoom, Some(0.5));
+    assert_eq!(block_pic.sizing.width, Some(320.0));
+    assert!(parsed.is_block_picture_line(0, text.find('\n').unwrap()));
+    let alt_span = block_pic.alt_range(&text[block_pic.range.clone()]).unwrap();
+    assert_eq!(&text[alt_span], "缩放图片");
+
+    let inline_pic = &parsed.pictures[1];
+    assert!(!inline_pic.block);
+    assert_eq!(inline_pic.target, "assets/b.png");
+    assert_eq!(inline_pic.sizing.width, Some(48.0));
+    assert_eq!(inline_pic.sizing.height, Some(32.0));
+    let src_span = inline_pic.alt_range(&text[inline_pic.range.clone()]).unwrap();
+    assert_eq!(&text[src_span], "assets/b.png");
+
+    let tree = pumice_core::BlockTree::build(text, &parsed);
+    assert_eq!(tree.items[0].kind, pumice_core::TopBlockKind::ImageBlock);
+}

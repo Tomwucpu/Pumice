@@ -15,6 +15,7 @@ fn main() {
     let initial = std::env::args_os().nth(1).map(PathBuf::from);
     Application::new()
         .with_assets(ui::assets::Assets)
+        .with_http_client(app::http::WinHttpClient::new())
         .run(move |cx: &mut App| {
             cx.set_global(ui::theme::light());
             app::bindings::register(cx);

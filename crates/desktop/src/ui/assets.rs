@@ -1,8 +1,40 @@
 //! 编译期嵌入 SVG 图标资源注册源。
 
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use gpui::{AssetSource, Result, SharedString};
+
+static TRANSIENT_ASSETS: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
+static NEXT_TRANSIENT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn transient_store() -> &'static Mutex<HashMap<String, Vec<u8>>> {
+    TRANSIENT_ASSETS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 注册一次性内存资源键（供 SVG 远程图片与 `data:` URI 复用 GPUI `ImageAssetLoader`）。
+pub fn insert_transient_asset(bytes: Vec<u8>) -> String {
+    let id = NEXT_TRANSIENT_ID.fetch_add(1, Ordering::Relaxed);
+    let key = format!("__pumice_transient/{id}");
+    transient_store()
+        .lock()
+        .expect("内存资源锁已损坏")
+        .insert(key.clone(), bytes);
+    key
+}
+
+pub fn remove_transient_asset(key: &str) {
+    transient_store()
+        .lock()
+        .expect("内存资源锁已损坏")
+        .remove(key);
+}
 
 /// 全部图标在编译期嵌入可执行文件，运行时不依赖外部目录。
 pub struct Assets;
@@ -60,6 +92,14 @@ icons! {
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some(bytes) = transient_store()
+            .lock()
+            .expect("内存资源锁已损坏")
+            .get(path)
+            .cloned()
+        {
+            return Ok(Some(Cow::Owned(bytes)));
+        }
         Ok(ICONS
             .iter()
             .find(|(name, _)| *name == path)

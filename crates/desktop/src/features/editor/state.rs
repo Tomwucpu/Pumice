@@ -1249,4 +1249,25 @@ mod tests {
         assert!(!prebuilt.block_tree.items.is_empty());
         assert!(prebuilt.stats.words > 0);
     }
+
+    #[test]
+    fn prebuilt_outline_target_maps_to_top_aligned_item_without_touching_selection() {
+        use gpui::{ListAlignment, ListState, px};
+        use pumice_core::{MarkdownOptions, Selection};
+
+        let src = "# 标题一\n\n第一段\n\n## 标题二\n\n第二段\n";
+        let prebuilt = super::PrebuiltDocument::build(src, MarkdownOptions::default());
+        let heading2 = prebuilt.outline[1].start;
+        let caret = src.find("第一段").unwrap();
+        let selection = Selection {
+            anchor: caret,
+            head: caret + 3,
+        };
+        let target_item = prebuilt.block_tree.item_for_offset(heading2);
+        let list = ListState::new(prebuilt.block_tree.items.len(), ListAlignment::Top, px(200.));
+        list.scroll_to(top_aligned(target_item));
+        assert_eq!(list.logical_scroll_top().item_ix, target_item);
+        assert_eq!(list.logical_scroll_top().offset_in_item, px(0.));
+        assert_eq!(selection, Selection { anchor: caret, head: caret + 3 });
+    }
 }

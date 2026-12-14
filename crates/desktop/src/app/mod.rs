@@ -4,6 +4,7 @@ mod content_footer;
 pub mod bindings;
 mod files;
 mod find_bar;
+pub mod http;
 mod palette;
 mod titlebar;
 mod toast;

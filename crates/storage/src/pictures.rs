@@ -108,20 +108,289 @@ pub fn original_reference(path: &Path) -> Result<String> {
     Ok(url.into())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedPicture {
+    Local(PathBuf),
+    Remote(String),
+    DataUri { mime: String, bytes: Vec<u8> },
+}
+
+fn is_windows_drive_path(target: &str) -> bool {
+    let bytes = target.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+fn is_unc_path(target: &str) -> bool {
+    target.starts_with(r"\\")
+}
+
+fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn percent_decode_str(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = [0u8; 4];
+    let mut len = 0usize;
+    let mut pad = 0usize;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            buf[len] = 0;
+            len += 1;
+            pad += 1;
+        } else {
+            if pad > 0 {
+                return None;
+            }
+            let val = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' | b'-' => 62,
+                b'/' | b'_' => 63,
+                _ => return None,
+            };
+            buf[len] = val;
+            len += 1;
+        }
+        if len == 4 {
+            out.push((buf[0] << 2) | (buf[1] >> 4));
+            if pad < 2 {
+                out.push((buf[1] << 4) | (buf[2] >> 2));
+            }
+            if pad == 0 {
+                out.push((buf[2] << 6) | buf[3]);
+            }
+            len = 0;
+            pad = 0;
+        }
+    }
+    if len != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+fn parse_data_uri(target: &str) -> Option<ResolvedPicture> {
+    let rest = target.get(5..)?;
+    let (meta, payload) = rest.split_once(',')?;
+    let mut is_base64 = false;
+    let mut mime = String::new();
+    for (idx, part) in meta.split(';').enumerate() {
+        let part = part.trim();
+        if idx == 0 && !part.is_empty() && !part.eq_ignore_ascii_case("base64") {
+            mime = part.to_owned();
+        } else if part.eq_ignore_ascii_case("base64") {
+            is_base64 = true;
+        }
+    }
+    if mime.is_empty() {
+        mime = "application/octet-stream".to_owned();
+    }
+    let bytes = if is_base64 {
+        decode_base64(payload)?
+    } else {
+        percent_decode_str(payload).into_bytes()
+    };
+    Some(ResolvedPicture::DataUri { mime, bytes })
+}
+
+fn strip_fragment_and_query(path: &str) -> &str {
+    let end = path.find(['#', '?']).unwrap_or(path.len());
+    &path[..end]
+}
+
+fn to_os_path(raw: &str) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(raw.replace('/', "\\"))
+    } else {
+        PathBuf::from(raw)
+    }
+}
+
+fn resolve_local_variants(base: Option<&Path>, raw: &str) -> Option<PathBuf> {
+    let mut candidates = Vec::with_capacity(4);
+    let mut push_candidate = |text: &str| {
+        if text.is_empty() {
+            return;
+        }
+        let rel = to_os_path(text);
+        let path = match base {
+            Some(dir) if !rel.is_absolute() => clean_path(&dir.join(rel)),
+            _ => clean_path(&rel),
+        };
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    };
+
+    let decoded = percent_decode_str(raw);
+    let stripped_decoded = strip_fragment_and_query(&decoded);
+    let stripped_raw = strip_fragment_and_query(raw);
+    push_candidate(stripped_decoded);
+    push_candidate(stripped_raw);
+    push_candidate(&decoded);
+    push_candidate(raw);
+
+    candidates
+        .iter()
+        .find(|p| p.exists())
+        .cloned()
+        .or_else(|| candidates.into_iter().next())
+}
+
+fn parse_file_uri_path(target: &str) -> Option<PathBuf> {
+    if let Ok(url) = Url::parse(target)
+        && url.scheme() == "file"
+        && let Ok(path) = url.to_file_path()
+    {
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    // 兼容 Typora 生成的非标准双斜杠路径（如 `file://C:/a.png`）及带 #fragment 的 file URI。
+    let mut rest = target.get(5..)?;
+    if let Some(after_slashes) = rest.strip_prefix("//") {
+        rest = after_slashes
+            .strip_prefix("localhost/")
+            .or_else(|| after_slashes.strip_prefix("localhost\\"))
+            .unwrap_or(after_slashes);
+        if rest.starts_with('/') && is_windows_drive_path(&rest[1..]) {
+            rest = &rest[1..];
+        }
+    }
+    resolve_local_variants(None, rest)
+}
+
 /// 按文档头给出的本地根目录解析站点图片，保留 URL 的百分号解码规则。
 pub fn typora_root_picture(document: &Path, yaml: &str, target: &str) -> Option<PathBuf> {
     #[derive(Deserialize)]
     struct Root {
         #[serde(rename = "typora-root-url")]
-        path: String,
+        path: Option<serde_json::Value>,
     }
     let relative = target.strip_prefix('/')?;
-    if relative.starts_with('/') { return None; }
+    if relative.starts_with('/') {
+        return None;
+    }
     let config: Root = serde_saphyr::from_str(yaml).ok()?;
-    if config.path.is_empty() { return None; }
-    let base = document.parent()?.join(config.path);
-    let url = Url::from_directory_path(base).ok()?.join(&format!("./{relative}")).ok()?;
-    url.to_file_path().ok()
+    let root_raw = match config.path {
+        Some(serde_json::Value::String(s)) => s,
+        _ => return None,
+    };
+    let root_trimmed = root_raw.trim();
+    if root_trimmed.is_empty() {
+        return None;
+    }
+    let doc_dir = document.parent()?;
+    let base = if let Some(uri_path) = starts_with_ignore_ascii_case(root_trimmed, "file:")
+        .then(|| parse_file_uri_path(root_trimmed))
+        .flatten()
+    {
+        uri_path
+    } else {
+        let root_os = to_os_path(&percent_decode_str(root_trimmed));
+        if root_os.is_absolute() {
+            clean_path(&root_os)
+        } else {
+            clean_path(&doc_dir.join(root_os))
+        }
+    };
+    resolve_local_variants(Some(&base), relative)
+}
+
+/// 对齐 Typora `getRealSrc` 的统一图片地址解析，覆盖本地路径、网络地址、`data:` URI 与 `typora-root-url`。
+pub fn resolve_picture_source(
+    document: Option<&Path>,
+    yaml: Option<&str>,
+    pending: &[PendingPicture],
+    target: &str,
+) -> Option<ResolvedPicture> {
+    if let Some(picture) = pending.iter().find(|item| item.target() == target) {
+        return Some(ResolvedPicture::Local(picture.staged_path.clone()));
+    }
+    let target = target.trim();
+    if target.is_empty() {
+        return None;
+    }
+    if starts_with_ignore_ascii_case(target, "data:") {
+        return parse_data_uri(target);
+    }
+    if target.starts_with("//") && !is_unc_path(target) {
+        return Some(ResolvedPicture::Remote(format!("https:{target}")));
+    }
+    if starts_with_ignore_ascii_case(target, "http://")
+        || starts_with_ignore_ascii_case(target, "https://")
+    {
+        return Some(ResolvedPicture::Remote(target.to_owned()));
+    }
+    if starts_with_ignore_ascii_case(target, "file:") {
+        return parse_file_uri_path(target).map(ResolvedPicture::Local);
+    }
+    if is_windows_drive_path(target) || is_unc_path(target) {
+        return resolve_local_variants(None, target).map(ResolvedPicture::Local);
+    }
+    if target.starts_with('/') {
+        if let (Some(doc), Some(yaml_text)) = (document, yaml)
+            && let Some(path) = typora_root_picture(doc, yaml_text, target)
+        {
+            return Some(ResolvedPicture::Local(path));
+        }
+        let direct = resolve_local_variants(None, target);
+        if direct.as_ref().is_some_and(|p| p.exists()) {
+            return direct.map(ResolvedPicture::Local);
+        }
+        if let Some(doc_dir) = document.and_then(Path::parent)
+            && let Some(rel) = resolve_local_variants(Some(doc_dir), target.trim_start_matches('/'))
+            && rel.exists()
+        {
+            return Some(ResolvedPicture::Local(rel));
+        }
+        return direct.map(ResolvedPicture::Local);
+    }
+    if let Ok(url) = Url::parse(target) {
+        return (url.scheme() == "file")
+            .then(|| url.to_file_path().ok())
+            .flatten()
+            .map(ResolvedPicture::Local);
+    }
+    let doc_dir = document.and_then(Path::parent)?;
+    resolve_local_variants(Some(doc_dir), target).map(ResolvedPicture::Local)
 }
 
 pub fn picture_path(
@@ -129,18 +398,9 @@ pub fn picture_path(
     pending: &[PendingPicture],
     target: &str,
 ) -> Option<PathBuf> {
-    if let Some(picture) = pending.iter().find(|item| item.target() == target) {
-        return Some(picture.staged_path.clone());
-    }
-    match Url::parse(target) {
-        Ok(url) if url.scheme() == "file" => url.to_file_path().ok(),
-        Ok(_) => None,
-        Err(url::ParseError::RelativeUrlWithoutBase) => {
-            let directory = document?.parent()?;
-            let base = Url::from_directory_path(directory).ok()?;
-            base.join(target).ok()?.to_file_path().ok()
-        }
-        Err(_) => None,
+    match resolve_picture_source(document, None, pending, target) {
+        Some(ResolvedPicture::Local(path)) => Some(path),
+        _ => None,
     }
 }
 

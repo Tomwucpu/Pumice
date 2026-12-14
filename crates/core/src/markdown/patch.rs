@@ -403,6 +403,7 @@ impl Markdown {
                 target: item.target,
                 alt: item.alt,
                 block: item.block,
+                sizing: item.sizing,
             }));
         self.tasks.retain(|item| !hit(&item.range));
         self.tasks.extend(fresh.tasks.into_iter().map(|item| Task {
