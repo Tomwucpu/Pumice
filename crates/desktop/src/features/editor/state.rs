@@ -28,11 +28,13 @@ use crate::{
 };
 
 pub const SYNC_PARSE_LIMIT: usize = 64 * 1024;
+pub const MEASURE_ALL_MAX_ITEMS: usize = 1000;
+pub const MEASURE_ALL_MAX_BYTES: usize = 256 * 1024;
+pub const MEASURE_FRAME_BUDGET: Duration = Duration::from_millis(4);
 pub const SCROLLBAR_HOLD: Duration = Duration::from_millis(1200);
 pub const SCROLLBAR_MIN_THUMB: f32 = 28.0;
 const EST_LIVE_LINE_H: f32 = 27.2;
 const EST_SOURCE_LINE_H: f32 = 24.0;
-const EST_BOTTOM_PAD: f32 = 64.0;
 
 /// 后台线程预构建完成的文档快照，供切文件时 O(1) 移交主线程，避免首帧同步解析。
 pub struct PrebuiltDocument {
@@ -78,45 +80,269 @@ impl PrebuiltDocument {
     }
 }
 
-/// 根据顶层块列表生成估算顶部像素前缀和（长度 `items.len() + 1`），用于零全量测量下的滚动条与跳转定位。
-pub(super) fn build_est_offsets_live(items: &[TopBlock]) -> Vec<f32> {
-    let mut offsets = Vec::with_capacity(items.len() + 1);
-    let mut acc = 0.0f32;
-    offsets.push(0.0);
-    for block in items {
-        let h = if block.kind == TopBlockKind::DetailsFooter {
+/// 根据顶层块列表生成默认估算高度序列（无窗口宽度上下文时的基准回退）。
+pub(super) fn build_est_heights_live(items: &[TopBlock]) -> Vec<f32> {
+    let len = items.len();
+    let mut heights = Vec::with_capacity(len);
+    for (ix, block) in items.iter().enumerate() {
+        let top_pad = if ix == 0 {
+            crate::ui::theme::metrics::DOC_PAD_TOP
+        } else {
             0.0
+        };
+        let bottom_pad = if ix + 1 == len {
+            super::layout::LIVE_BOTTOM_PAD
+        } else {
+            0.0
+        };
+        let h = if block.kind == TopBlockKind::DetailsFooter {
+            top_pad + bottom_pad
         } else {
             let lines = (block.last_line.saturating_sub(block.first_line) + 1) as f32;
             let body = match block.kind {
-                TopBlockKind::Heading(1) => lines * 44.0,
-                TopBlockKind::Heading(2) => lines * 36.0,
-                TopBlockKind::Heading(3) => lines * 31.0,
-                TopBlockKind::Heading(_) => lines * EST_LIVE_LINE_H,
-                TopBlockKind::Code | TopBlockKind::CodeChunk => lines * 22.0 + 18.0,
-                TopBlockKind::Table => lines * 34.0 + 12.0,
-                TopBlockKind::Rule => 24.0,
+                TopBlockKind::Heading(1) => lines * 43.2,
+                TopBlockKind::Heading(2) => lines * 34.3,
+                TopBlockKind::Heading(3) => lines * 34.3,
+                TopBlockKind::Heading(4) => lines * 28.0,
+                TopBlockKind::Heading(_) => lines * 22.4,
+                TopBlockKind::Code | TopBlockKind::CodeChunk => lines * 24.0 + 38.0,
+                TopBlockKind::Table => lines * 34.0 + 16.0,
+                TopBlockKind::Rule => EST_LIVE_LINE_H,
                 TopBlockKind::MathPlaceholder => 42.0,
                 _ => lines * EST_LIVE_LINE_H,
             };
-            (block.gap_before + body).max(1.0)
+            (top_pad + block.gap_before + body + bottom_pad).max(1.0)
         };
-        acc += h;
-        offsets.push(acc);
+        heights.push(h);
     }
-    offsets
+    heights
 }
 
-/// 根据源码模式总显示行数生成估算顶部像素前缀和。
-pub(super) fn build_est_offsets_source(count: usize) -> Vec<f32> {
-    let mut offsets = Vec::with_capacity(count + 1);
-    for i in 0..=count {
-        offsets.push(i as f32 * EST_SOURCE_LINE_H);
+/// 根据源码模式总显示行数生成默认估算高度序列。
+pub(super) fn build_est_heights_source(count: usize) -> Vec<f32> {
+    let mut heights = Vec::with_capacity(count);
+    for i in 0..count {
+        let top_pad = if i == 0 {
+            crate::ui::theme::metrics::DOC_PAD_TOP
+        } else {
+            0.0
+        };
+        let bottom_pad = if i + 1 == count {
+            super::layout::SOURCE_BOTTOM_PAD
+        } else {
+            0.0
+        };
+        heights.push(top_pad + EST_SOURCE_LINE_H + bottom_pad);
     }
-    offsets
+    heights
 }
 
-/// 将列表逻辑滚动位置映射为估算像素坐标。
+/// 统一条目高度表：支持从初始估算平滑升级为真实像素高度，并维护前缀和以供滚动条与锚点映射。
+#[derive(Clone, Debug, Default)]
+pub(super) struct HeightTable {
+    heights: Vec<f32>,
+    measured: Vec<bool>,
+    offsets: Vec<f32>,
+    unmeasured_count: usize,
+    next_probe_cursor: usize,
+}
+
+impl HeightTable {
+    pub fn from_estimates(estimates: Vec<f32>) -> Self {
+        let len = estimates.len();
+        let mut table = Self {
+            heights: estimates,
+            measured: vec![false; len],
+            offsets: Vec::with_capacity(len + 1),
+            unmeasured_count: len,
+            next_probe_cursor: 0,
+        };
+        table.rebuild_offsets_from(0);
+        table
+    }
+
+    fn rebuild_offsets_from(&mut self, start: usize) {
+        let len = self.heights.len();
+        if self.offsets.len() != len + 1 {
+            self.offsets.resize(len + 1, 0.0);
+        }
+        let start = start.min(len);
+        if start == 0 {
+            self.offsets[0] = 0.0;
+        }
+        let mut acc = self.offsets[start];
+        for i in start..len {
+            acc += self.heights[i].max(0.0);
+            self.offsets[i + 1] = acc;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.heights.len()
+    }
+
+    pub fn unmeasured_count(&self) -> usize {
+        self.unmeasured_count
+    }
+
+    #[cfg(test)]
+    pub fn is_measured(&self, ix: usize) -> bool {
+        self.measured.get(ix).copied().unwrap_or(false)
+    }
+
+    pub fn height(&self, ix: usize) -> Option<f32> {
+        self.heights.get(ix).copied()
+    }
+
+    pub fn offsets(&self) -> &[f32] {
+        &self.offsets
+    }
+
+    pub fn total_height(&self) -> f32 {
+        self.offsets.last().copied().unwrap_or(0.0)
+    }
+
+    pub fn item_top(&self, item: usize) -> Option<f32> {
+        if item >= self.heights.len() {
+            return None;
+        }
+        self.offsets.get(item).copied()
+    }
+
+    pub fn scroll_y_for(&self, scroll: ListOffset) -> f32 {
+        estimated_scroll_y_from(&self.offsets, scroll)
+    }
+
+    pub fn list_offset_for_y(&self, y: f32) -> ListOffset {
+        list_offset_for_y(&self.offsets, y)
+    }
+
+    /// 批量写入实测高度，仅从最小变更下标起重建一次前缀和。
+    pub fn set_measured_batch(&mut self, updates: &[(usize, f32)]) -> bool {
+        let mut min_dirty = usize::MAX;
+        for &(ix, raw_h) in updates {
+            if ix >= self.heights.len() {
+                continue;
+            }
+            let h = raw_h.max(0.0);
+            if !self.measured[ix] {
+                self.measured[ix] = true;
+                self.unmeasured_count = self.unmeasured_count.saturating_sub(1);
+            }
+            if (self.heights[ix] - h).abs() > 0.05 {
+                self.heights[ix] = h;
+                min_dirty = min_dirty.min(ix);
+            }
+        }
+        if min_dirty < self.heights.len() {
+            self.rebuild_offsets_from(min_dirty);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 更新尚未实测条目的估算高度（例如后台图片头尺寸探测完成）。
+    #[cfg(test)]
+    pub fn update_estimates(&mut self, updates: &[(usize, f32)]) -> bool {
+        let mut min_dirty = usize::MAX;
+        for &(ix, raw_h) in updates {
+            if ix >= self.heights.len() || self.measured[ix] {
+                continue;
+            }
+            let h = raw_h.max(0.0);
+            if (self.heights[ix] - h).abs() > 0.05 {
+                self.heights[ix] = h;
+                min_dirty = min_dirty.min(ix);
+            }
+        }
+        if min_dirty < self.heights.len() {
+            self.rebuild_offsets_from(min_dirty);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 将指定条目重新标为未实测并回填新的估算高度，用于异步图片加载导致高度变更时重测。
+    pub fn invalidate(&mut self, ix: usize, new_estimate: Option<f32>) {
+        if ix >= self.heights.len() {
+            return;
+        }
+        if self.measured[ix] {
+            self.measured[ix] = false;
+            self.unmeasured_count += 1;
+        }
+        if let Some(est) = new_estimate {
+            let h = est.max(0.0);
+            if (self.heights[ix] - h).abs() > 0.05 {
+                self.heights[ix] = h;
+                self.rebuild_offsets_from(ix);
+            }
+        }
+    }
+
+    /// 局部替换 `[old_range]` 为新估算序列，保留未触及前缀与后缀的实测缓存。
+    pub fn splice(&mut self, old_range: Range<usize>, new_estimates: Vec<f32>) {
+        let start = old_range.start.min(self.heights.len());
+        let end = old_range.end.clamp(start, self.heights.len());
+        let removed_unmeasured = self.measured[start..end].iter().filter(|&&m| !m).count();
+        let added_count = new_estimates.len();
+        self.unmeasured_count = self.unmeasured_count - removed_unmeasured + added_count;
+        self.heights.splice(start..end, new_estimates);
+        self.measured
+            .splice(start..end, std::iter::repeat_n(false, added_count));
+        self.next_probe_cursor = self.next_probe_cursor.min(self.heights.len());
+        self.rebuild_offsets_from(start);
+    }
+
+    /// 优先从当前视口中心附近挑选待测条目，再顺序扫描全篇，直至全部分析完毕。
+    pub fn next_unmeasured_batch(&mut self, center: usize, max_count: usize) -> Vec<usize> {
+        let len = self.heights.len();
+        if self.unmeasured_count == 0 || len == 0 || max_count == 0 {
+            return Vec::new();
+        }
+        let target = max_count.min(self.unmeasured_count);
+        let mut batch = Vec::with_capacity(target);
+        let center = center.min(len - 1);
+        for d in 0..=48 {
+            if batch.len() >= target {
+                break;
+            }
+            if let Some(ix) = center.checked_add(d).filter(|&ix| ix < len)
+                && !self.measured[ix]
+            {
+                batch.push(ix);
+            }
+            if batch.len() >= target {
+                break;
+            }
+            if d > 0
+                && let Some(ix) = center.checked_sub(d)
+                && !self.measured[ix]
+            {
+                batch.push(ix);
+            }
+        }
+        if batch.len() < target {
+            let start = self.next_probe_cursor % len;
+            for step in 0..len {
+                if batch.len() >= target {
+                    break;
+                }
+                let ix = (start + step) % len;
+                if !self.measured[ix] && !batch.contains(&ix) {
+                    batch.push(ix);
+                    self.next_probe_cursor = (ix + 1) % len;
+                }
+            }
+        }
+        batch
+    }
+}
+
+/// 将列表逻辑滚动位置映射为像素坐标。
 pub(super) fn estimated_scroll_y_from(offsets: &[f32], scroll: ListOffset) -> f32 {
     if offsets.len() <= 1 {
         return 0.0;
@@ -128,7 +354,7 @@ pub(super) fn estimated_scroll_y_from(offsets: &[f32], scroll: ListOffset) -> f3
     offsets[ix] + in_item
 }
 
-/// 将估算像素坐标二分映射为 `ListOffset`，支持在未全量测量时直接跳转/拖拽到文档任意位置。
+/// 将像素坐标二分映射为 `ListOffset`。
 pub(super) fn list_offset_for_y(offsets: &[f32], y: f32) -> ListOffset {
     if offsets.len() <= 1 {
         return top_aligned(0);
@@ -314,12 +540,22 @@ impl ScrollAnim {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct ScrollbarDrag {
     pub start_mouse_y: Pixels,
     pub start_scroll_y: f32,
     pub track_height: f32,
     pub thumb_height: f32,
+    pub locked_max_scroll: f32,
+    pub locked_offsets: Vec<f32>,
+    pub current_scroll_y: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ViewportAnchor {
+    pub top_offset: usize,
+    pub screen_dy: Option<f32>,
+    pub fallback_scroll: ListOffset,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -447,7 +683,11 @@ pub struct EditorState {
     pub(super) scrollbar_opacity: Tween,
     pub(super) scrollbar_fade_task: Option<Task<()>>,
     pub(super) scrollbar_track_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub(super) est_offsets: Vec<f32>,
+    pub(super) heights: HeightTable,
+    pub(super) measured_width_bits: Option<u32>,
+    pub(super) measured_dark: Option<bool>,
+    pub(super) measured_source: Option<bool>,
+    pub(super) pending_anchor: Option<ViewportAnchor>,
 }
 
 impl EditorState {
@@ -493,12 +733,31 @@ impl EditorState {
             scrollbar_opacity: Tween::settled(0.0, anim::SCROLLBAR_OUT),
             scrollbar_fade_task: None,
             scrollbar_track_bounds: Rc::new(Cell::new(None)),
-            est_offsets: vec![0.0],
+            heights: HeightTable::default(),
+            measured_width_bits: None,
+            measured_dark: None,
+            measured_source: None,
+            pending_anchor: None,
         }
     }
 
+    pub(super) fn is_tier1_full_measure(&self) -> bool {
+        self.list_len() <= MEASURE_ALL_MAX_ITEMS && self.doc.len() <= MEASURE_ALL_MAX_BYTES
+    }
+
     pub(super) fn build_list(count: usize, cx: &mut Context<super::EditorView>) -> ListState {
-        let list = ListState::new(count, ListAlignment::Top, px(360.));
+        Self::build_list_mode(count, false, cx)
+    }
+
+    pub(super) fn build_list_mode(
+        count: usize,
+        full_measure: bool,
+        cx: &mut Context<super::EditorView>,
+    ) -> ListState {
+        let mut list = ListState::new(count, ListAlignment::Top, px(360.));
+        if full_measure {
+            list = list.measure_all();
+        }
         let weak = cx.weak_entity();
         list.set_scroll_handler(move |_, _, cx| {
             let _ = weak.update(cx, |ed, cx| {
@@ -514,18 +773,18 @@ impl EditorState {
         self.last_scroll_probe = None;
     }
 
-    /// 重建估算高度前缀和，供悬浮滚动条与大纲平滑跳转在懒测量模式下使用。
+    /// 重建估算高度表（无窗口宽度上下文的基准路径），供悬浮滚动条与大纲平滑跳转使用。
     pub(super) fn rebuild_est_offsets(&mut self) {
-        self.est_offsets = if self.source {
-            build_est_offsets_source(self.view_rows().count(self.view().0))
+        let estimates = if self.source {
+            build_est_heights_source(self.view_rows().count(self.view().0))
         } else {
-            build_est_offsets_live(&self.tree().items)
+            build_est_heights_live(&self.tree().items)
         };
+        self.heights = HeightTable::from_estimates(estimates);
     }
 
     pub(super) fn estimated_total_height(&self) -> f32 {
-        let base = self.est_offsets.last().copied().unwrap_or(0.0);
-        if base > 0.0 { base + EST_BOTTOM_PAD } else { 0.0 }
+        self.heights.total_height()
     }
 
     pub(super) fn estimated_max_scroll(&self, viewport_h: f32) -> f32 {
@@ -542,19 +801,15 @@ impl EditorState {
     }
 
     pub(super) fn estimated_scroll_y(&self) -> f32 {
-        estimated_scroll_y_from(&self.est_offsets, self.list.logical_scroll_top())
+        self.heights.scroll_y_for(self.list.logical_scroll_top())
     }
 
     pub(super) fn estimated_item_top(&self, item: usize) -> Option<f32> {
-        let count = self.est_offsets.len().saturating_sub(1);
-        if count == 0 || item >= count {
-            return None;
-        }
-        self.est_offsets.get(item).copied()
+        self.heights.item_top(item)
     }
 
     pub(super) fn list_offset_for_estimated_y(&self, y: f32) -> ListOffset {
-        list_offset_for_y(&self.est_offsets, y)
+        self.heights.list_offset_for_y(y)
     }
 
     pub fn top_offset(&self) -> usize {
@@ -1221,38 +1476,100 @@ mod tests {
         use pumice_core::{BlockTree, Markdown};
 
         // 空列表与源码模式边界
-        assert_eq!(super::build_est_offsets_live(&[]), vec![0.0]);
-        let empty_mapped = super::list_offset_for_y(&[0.0], 100.0);
+        let empty = super::HeightTable::from_estimates(super::build_est_heights_live(&[]));
+        assert_eq!(empty.offsets(), &[0.0]);
+        let empty_mapped = empty.list_offset_for_y(100.0);
         assert_eq!(empty_mapped.item_ix, 0);
         assert_eq!(empty_mapped.offset_in_item, px(0.));
-        let src_offsets = super::build_est_offsets_source(5);
-        assert_eq!(src_offsets.len(), 6);
-        assert_eq!(src_offsets[0], 0.0);
-        assert_eq!(src_offsets[5], 120.0);
+        let src_table = super::HeightTable::from_estimates(super::build_est_heights_source(5));
+        assert_eq!(src_table.len(), 5);
+        assert_eq!(src_table.offsets()[0], 0.0);
+        assert!(src_table.total_height() > 120.0);
 
         // Live 模式包含标题、段落、代码块与表格
         let md_src = "# 标题\n\n第一段\n\n```rust\nfn main() {}\n```\n\n| A | B |\n| - | - |\n| 1 | 2 |\n";
         let md = Markdown::parse(md_src);
         let tree = BlockTree::build(md_src, &md);
-        let offsets = super::build_est_offsets_live(&tree.items);
+        let mut table =
+            super::HeightTable::from_estimates(super::build_est_heights_live(&tree.items));
+        let offsets = table.offsets().to_vec();
         assert_eq!(offsets.len(), tree.items.len() + 1);
         for w in offsets.windows(2) {
             assert!(w[1] >= w[0]);
         }
 
         // 负值与超界值均安全钳制，中间值精确回映射
-        let neg_mapped = super::list_offset_for_y(&offsets, -20.0);
+        let neg_mapped = table.list_offset_for_y(-20.0);
         assert_eq!(neg_mapped.item_ix, 0);
         assert_eq!(neg_mapped.offset_in_item, px(0.));
         let mid_y = offsets[2] + 5.0;
-        let mapped = super::list_offset_for_y(&offsets, mid_y);
+        let mapped = table.list_offset_for_y(mid_y);
         assert_eq!(mapped.item_ix, 2);
         assert!((f32::from(mapped.offset_in_item) - 5.0).abs() < 1e-3);
-        let recovered = super::estimated_scroll_y_from(&offsets, mapped);
+        let recovered = table.scroll_y_for(mapped);
         assert!((recovered - mid_y).abs() < 1e-3);
 
-        let end_mapped = super::list_offset_for_y(&offsets, *offsets.last().unwrap() + 500.0);
+        let end_mapped = table.list_offset_for_y(table.total_height() + 500.0);
         assert_eq!(end_mapped.item_ix, tree.items.len() - 1);
+
+        // 实测更新与局部 splice 均保持前缀和严格单调且保留未触及项缓存
+        assert!(table.set_measured_batch(&[(1, 320.0), (2, 180.0)]));
+        assert!(table.is_measured(1));
+        assert!(!table.is_measured(0));
+        assert_eq!(table.height(1), Some(320.0));
+        table.splice(0..1, vec![90.0, 45.0]);
+        assert!(!table.is_measured(0));
+        assert!(!table.is_measured(1));
+        assert!(table.is_measured(2));
+        assert_eq!(table.height(2), Some(320.0));
+        for w in table.offsets().windows(2) {
+            assert!(w[1] >= w[0]);
+        }
+
+        // 估算更新仅作用于未测量条目，invalidate 后重新计入待测队列
+        assert!(table.update_estimates(&[(0, 120.0), (2, 999.0)]));
+        assert_eq!(table.height(0), Some(120.0));
+        assert_eq!(table.height(2), Some(320.0));
+        table.invalidate(2, Some(480.0));
+        assert!(!table.is_measured(2));
+        assert_eq!(table.height(2), Some(480.0));
+        let batch = table.next_unmeasured_batch(2, 4);
+        assert_eq!(batch.first().copied(), Some(2));
+    }
+
+    #[test]
+    fn scrollbar_drag_snapshot_stays_invariant_while_height_table_refines() {
+        use gpui::{point, px};
+
+        let mut table = super::HeightTable::from_estimates(vec![30.0, 30.0, 30.0, 30.0]);
+        let viewport_h = 60.0;
+        let max_scroll = (table.total_height() - viewport_h).max(0.0);
+        let m = super::compute_scrollbar_metrics(viewport_h, max_scroll, 0.0, 120.0).unwrap();
+        let drag = super::ScrollbarDrag {
+            start_mouse_y: point(px(0.), px(10.)).y,
+            start_scroll_y: m.scroll_y,
+            track_height: m.track_height,
+            thumb_height: m.thumb_height,
+            locked_max_scroll: m.max_scroll,
+            locked_offsets: table.offsets().to_vec(),
+            current_scroll_y: m.scroll_y,
+        };
+
+        // 拖拽途中底层高度表发现第 1 块实际高达 500px，但锁定映射保持恒定不跳变
+        assert!(table.set_measured_batch(&[(1, 500.0)]));
+        let travel = (drag.track_height - drag.thumb_height).max(1.0);
+        let mid_y = (drag.start_scroll_y + (travel * 0.5) * (drag.locked_max_scroll / travel))
+            .clamp(0.0, drag.locked_max_scroll);
+        let mapped = super::list_offset_for_y(&drag.locked_offsets, mid_y);
+        assert_eq!(mapped.item_ix, 1);
+        assert!((f32::from(mapped.offset_in_item) - 0.0).abs() < 0.01);
+
+        // 松开后基于更新后的 HeightTable 向上回滚不会归零到 item 0
+        let scroll_at_item2 = super::top_aligned(2);
+        let y_at_item2 = table.scroll_y_for(scroll_at_item2);
+        let up_target = table.list_offset_for_y((y_at_item2 - 100.0).max(0.0));
+        assert_eq!(up_target.item_ix, 1);
+        assert!((f32::from(up_target.offset_in_item) - 400.0).abs() < 0.01);
     }
 
     #[test]

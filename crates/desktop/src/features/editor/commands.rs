@@ -130,10 +130,13 @@ impl EditorView {
             .rows
             .update(first, last + 1 - first, added, &self.editor.doc);
         if self.editor.source {
-            self.editor.list.splice(
-                first_row..last_row,
-                self.editor.rows.first(first + added) - first_row,
-            );
+            let new_count = self.editor.rows.first(first + added) - first_row;
+            let width = self.fallback_content_width();
+            let new_estimates: Vec<f32> = (first_row..first_row + new_count)
+                .map(|ix| self.estimate_item_height(ix, width))
+                .collect();
+            self.editor.heights.splice(first_row..last_row, new_estimates);
+            self.editor.list.splice(first_row..last_row, new_count);
         }
         if reveal_after && self.editor.source {
             self.editor.reveal(after.head);
@@ -161,7 +164,11 @@ impl EditorView {
             let new_items = &self.editor.block_tree.items;
             let (old_splice, new_count) =
                 diff_block_splice(&old_items, new_items, &range, text.len());
-            self.editor.rebuild_est_offsets();
+            let width = self.fallback_content_width();
+            let new_estimates: Vec<f32> = (old_splice.start..old_splice.start + new_count)
+                .map(|ix| self.estimate_item_height(ix, width))
+                .collect();
+            self.editor.heights.splice(old_splice.clone(), new_estimates);
             let top_in_splice = old_splice.contains(&prev_scroll.item_ix);
             self.editor.list.splice(old_splice, new_count);
             if top_was_deleted {
@@ -175,8 +182,6 @@ impl EditorView {
             if reveal_after {
                 self.editor.pending_reveal = Some(after.head);
             }
-        } else {
-            self.editor.rebuild_est_offsets();
         }
         self.anchor_scroll_after_edit(before_pad, cx);
         self.schedule_parse(cx);
@@ -1406,9 +1411,15 @@ impl EditorView {
                 &self.editor.open_details,
             );
             self.normalize_live_caret();
-            self.editor.reset_items();
+            self.rebuild_height_table(self.fallback_content_width());
+            self.editor.list = EditorState::build_list_mode(
+                self.editor.list_len(),
+                self.editor.is_tier1_full_measure(),
+                cx,
+            );
             scroll.item_ix = self.editor.item_at(anchor);
             self.editor.list.scroll_to(scroll);
+            self.spawn_all_picture_probes(cx);
             self.schedule_parse(cx);
             cx.emit(EditorEvent::DocEdited);
             cx.notify();
@@ -1504,22 +1515,27 @@ impl EditorView {
         let mut scroll = self.editor.list.logical_scroll_top();
         self.editor.source = !self.editor.source;
         self.normalize_live_caret();
-        self.editor.rebuild_est_offsets();
-        self.editor.list = EditorState::build_list(self.editor.list_len(), cx);
+        self.editor.measured_source = Some(self.editor.source);
+        self.rebuild_height_table(self.fallback_content_width());
+        self.editor.list = EditorState::build_list_mode(
+            self.editor.list_len(),
+            self.editor.is_tier1_full_measure(),
+            cx,
+        );
         scroll.item_ix = self.editor.item_at(top);
         scroll.offset_in_item = px(0.);
         self.editor.list.scroll_to(scroll);
         if let Some(y) = anchor_y {
             cx.on_next_frame(window, move |this, _, cx| {
-                if let Some(pos) = this
+                let pos = this
                     .editor
                     .layouts
                     .borrow()
                     .range(..=top)
                     .next_back()
-                    .and_then(|(_, g)| g.position(top))
-                {
-                    this.editor.list.scroll_by(pos.y - y);
+                    .and_then(|(_, g)| g.position(top));
+                if let Some(pos) = pos {
+                    this.scroll_by_stable(f32::from(pos.y - y));
                     cx.notify();
                 }
             });
@@ -1535,6 +1551,7 @@ impl EditorView {
             if !self.editor.source
                 || old.rows.count(&old.view) != self.editor.rows.count(&self.editor.doc)
             {
+                self.rebuild_height_table(self.fallback_content_width());
                 self.editor.reset_items();
                 self.editor.list.scroll_to(scroll);
             }

@@ -7,12 +7,14 @@ use super::EditorView;
 use crate::ui::theme::Theme;
 
 impl EditorView {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_block(
         &self,
         node: &TopBlock,
         width: Pixels,
         theme: Theme,
         entity: &Entity<Self>,
+        measure_only: bool,
         window: &mut Window,
         cx: &App,
     ) -> AnyElement {
@@ -172,10 +174,26 @@ impl EditorView {
                 for row in rows.first(line).max(visible_rows.start)
                     ..rows.first(line + 1).min(visible_rows.end)
                 {
-                    body = body.child(self.editor_row(row, inner, theme, entity, window, cx));
+                    body = body.child(self.editor_row(
+                        row,
+                        inner,
+                        theme,
+                        entity,
+                        measure_only,
+                        window,
+                        cx,
+                    ));
                 }
             }
-            body = body.child(self.render_block(child, inner, theme, entity, window, cx));
+            body = body.child(self.render_block(
+                child,
+                inner,
+                theme,
+                entity,
+                measure_only,
+                window,
+                cx,
+            ));
             next = next.max(child.last_line + 1);
         }
 
@@ -189,7 +207,15 @@ impl EditorView {
             for row in
                 rows.first(line).max(visible_rows.start)..rows.first(line + 1).min(visible_rows.end)
             {
-                body = body.child(self.editor_row(row, inner, theme, entity, window, cx));
+                body = body.child(self.editor_row(
+                    row,
+                    inner,
+                    theme,
+                    entity,
+                    measure_only,
+                    window,
+                    cx,
+                ));
             }
         }
 

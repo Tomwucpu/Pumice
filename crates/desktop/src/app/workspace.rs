@@ -1013,6 +1013,14 @@ impl Workspace {
         self.editor
             .update(cx, |ed, cx| ed.page_scroll(direction, cx));
     }
+
+    fn finish_pointer_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar.update(cx, |sb, cx| {
+            sb.handle_resize_up(cx);
+        });
+        self.editor
+            .update(cx, |ed, cx| ed.handle_mouse_up(window, cx));
+    }
 }
 
 impl Render for Workspace {
@@ -1220,14 +1228,11 @@ impl Render for Workspace {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.sidebar
-                        .update(cx, |sb, cx| {
-                            sb.handle_resize_up(cx);
-                        });
-                    this.editor
-                        .update(cx, |ed, cx| ed.handle_mouse_up(window, cx));
-                }),
+                cx.listener(|this, _, window, cx| this.finish_pointer_drag(window, cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.finish_pointer_drag(window, cx)),
             )
             .child(titlebar)
             .child(main_area);

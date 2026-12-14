@@ -1,9 +1,13 @@
-//! 编辑器排版几何参数、跨模式滚动锚定与段落折叠间距（复用 core 块度量常量）。
+//! 编辑器排版几何参数、跨模式滚动锚定、段落折叠间距与宽度感知块高估算（复用 core 块度量常量）。
+
+use std::collections::BTreeSet;
 
 use pumice_core::{
-    BlockKind, Document, Markdown, PictureSizing,
+    BlockKind, Document, Markdown, Picture, PictureSizing, Style as MarkdownStyle, TopBlock,
     blocks::{BlockMetrics, TopBlockKind, margins_for},
 };
+
+use crate::ui::theme::metrics;
 
 pub use pumice_core::blocks::PARAGRAPH_GAP;
 
@@ -11,6 +15,8 @@ pub const LIST_INDENT: f32 = 30.;
 pub const LIST_SLOT_W: f32 = 30.;
 pub const PICTURE_MAX_H: f32 = 520.;
 pub const PICTURE_INLINE_H: f32 = 48.;
+pub const LIVE_BOTTOM_PAD: f32 = 100.;
+pub const SOURCE_BOTTOM_PAD: f32 = 64.;
 
 const SOURCE_GUTTER_MIN: f32 = 30.;
 const SOURCE_GUTTER_DIGIT: f32 = 6.9;
@@ -253,6 +259,192 @@ pub fn collapsed_gap_before(syntax: Option<&Markdown>, doc: &Document, line: usi
     prev_after.max(curr_before)
 }
 
+pub fn heading_metrics(level: u8) -> (f32, f32) {
+    match level {
+        1 => (36., 43.2),
+        2 => (28., 34.3),
+        3 => (24., 34.3),
+        4 => (20., 28.),
+        _ => (16., 22.4),
+    }
+}
+
+/// 根据文本字符近似宽度与可用列宽估算自动换行后的视觉行数。
+pub fn estimate_wrapped_lines(text: &str, text_width: f32, font_size: f32, mono: bool) -> f32 {
+    if text.is_empty() {
+        return 1.0;
+    }
+    let avail = text_width.max(32.0);
+    let mut px_sum = 0.0f32;
+    for ch in text.chars() {
+        px_sum += if ch >= '\u{2E80}' {
+            font_size
+        } else if mono {
+            font_size * 0.60
+        } else if ch.is_ascii_whitespace() {
+            font_size * 0.35
+        } else {
+            font_size * 0.56
+        };
+    }
+    (px_sum / avail).ceil().max(1.0)
+}
+
+/// 在实时模式下结合正文列宽与已知图片尺寸估算单个顶层块的像素高度。
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_live_block_height(
+    block: &TopBlock,
+    index: usize,
+    total_items: usize,
+    doc: &Document,
+    syntax: Option<&Markdown>,
+    content_width: f32,
+    open_details: &BTreeSet<usize>,
+    picture_height: &dyn Fn(&Picture, f32) -> f32,
+) -> f32 {
+    let top_pad = if index == 0 { metrics::DOC_PAD_TOP } else { 0.0 };
+    let bottom_pad = if index + 1 == total_items {
+        LIVE_BOTTOM_PAD
+    } else {
+        0.0
+    };
+    if block.kind == TopBlockKind::DetailsFooter {
+        return top_pad + bottom_pad;
+    }
+    let body = match block.kind {
+        TopBlockKind::DetailsHeader => metrics::BODY_LINE,
+        TopBlockKind::Details if !open_details.contains(&block.range.start) => metrics::BODY_LINE,
+        TopBlockKind::Rule => metrics::BODY_LINE,
+        TopBlockKind::MathPlaceholder => metrics::BODY_LINE * 1.5,
+        TopBlockKind::Toc => {
+            let count = syntax.map_or(1, |s| s.headings.len().max(1)) as f32;
+            20.0 + count * metrics::BODY_LINE
+        }
+        TopBlockKind::FrontMatter => {
+            let lines = (block.last_line.saturating_sub(block.first_line) + 1) as f32;
+            lines * (13.6 * 1.45) + 32.0
+        }
+        TopBlockKind::Table => {
+            let lines = (block.last_line.saturating_sub(block.first_line) + 1).saturating_sub(1);
+            lines.max(1) as f32 * 34.0 + 16.0
+        }
+        TopBlockKind::Code | TopBlockKind::CodeChunk => {
+            let mut lines_h = 0.0f32;
+            let code_w = (content_width - 48.0).max(80.0);
+            for line in block.first_line..=block.last_line {
+                if is_live_hidden_line(syntax, doc, line) {
+                    continue;
+                }
+                let (_, raw) = doc.line(line);
+                let visual = estimate_wrapped_lines(&raw, code_w, metrics::CODE_FONT_SIZE, true);
+                lines_h += visual * metrics::CODE_LINE_HEIGHT;
+            }
+            let mermaid_extra = syntax
+                .and_then(|s| s.code_block_at(block.range.start))
+                .is_some_and(|c| c.language.as_deref() == Some("mermaid"));
+            lines_h.max(metrics::CODE_LINE_HEIGHT)
+                + metrics::CODE_PAD_TOP
+                + metrics::CODE_PAD_BOTTOM
+                + if mermaid_extra { metrics::BODY_LINE } else { 0.0 }
+        }
+        _ => {
+            let mut h = 0.0f32;
+            let (first_line, end_line) = if block.kind == TopBlockKind::Details {
+                h += metrics::BODY_LINE;
+                (
+                    (block.first_line + 2).min(block.last_line + 1),
+                    block.last_line,
+                )
+            } else {
+                (block.first_line, block.last_line + 1)
+            };
+            let quoted = matches!(
+                block.kind,
+                TopBlockKind::Quote | TopBlockKind::Alert(_) | TopBlockKind::QuoteChunk { .. }
+            );
+            let inner_w = if quoted {
+                (content_width - 34.0).max(80.0)
+            } else {
+                content_width.max(80.0)
+            };
+            if matches!(
+                block.kind,
+                TopBlockKind::Alert(_) | TopBlockKind::QuoteChunk { alert: Some(_), first: true }
+            ) {
+                h += metrics::BODY_LINE;
+            }
+            for line in first_line..end_line {
+                if is_live_hidden_line(syntax, doc, line) {
+                    continue;
+                }
+                let line_start = doc.line_start(line);
+                let line_end = doc.line_end(line);
+                let indent = syntax
+                    .map_or(0, |s| s.item_depth(line_start))
+                    as f32
+                    * LIST_INDENT;
+                let line_w = (inner_w - indent).max(80.0);
+                if let Some(s) = syntax
+                    && s.is_block_picture_line(line_start, line_end)
+                {
+                    let idx = s.pictures.partition_point(|p| p.range.start < line_start);
+                    for pic in s.pictures[idx..]
+                        .iter()
+                        .take_while(|p| p.range.start < line_end)
+                    {
+                        h += picture_height(pic, line_w);
+                    }
+                    continue;
+                }
+                let (font_size, line_h) = syntax
+                    .and_then(|s| {
+                        s.styles_in(line_start..line_end).find_map(|st| match st.style {
+                            MarkdownStyle::Heading(level) => Some(heading_metrics(level)),
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or((metrics::BODY_SIZE, metrics::BODY_LINE));
+                let raw = doc.slice(line_start..line_end);
+                let visual = estimate_wrapped_lines(&raw, line_w, font_size, false);
+                h += visual * line_h;
+                if let Some(s) = syntax {
+                    let idx = s.pictures.partition_point(|p| p.range.start < line_start);
+                    for pic in s.pictures[idx..]
+                        .iter()
+                        .take_while(|p| p.range.start < line_end)
+                        .filter(|p| !p.block)
+                    {
+                        h += picture_height(pic, line_w) + 4.0;
+                    }
+                }
+            }
+            h.max(metrics::BODY_LINE)
+        }
+    };
+    (top_pad + block.gap_before + body + bottom_pad).max(1.0)
+}
+
+/// 在源码模式下结合正文列宽估算单行（或分段）显示高度。
+pub fn estimate_source_row_height(
+    row: usize,
+    total_rows: usize,
+    doc: &Document,
+    span: &std::ops::Range<usize>,
+    content_width: f32,
+) -> f32 {
+    let top_pad = if row == 0 { metrics::DOC_PAD_TOP } else { 0.0 };
+    let bottom_pad = if row + 1 == total_rows {
+        SOURCE_BOTTOM_PAD
+    } else {
+        0.0
+    };
+    let gutter_w = source_gutter_width(doc.line_count());
+    let text_w = (content_width - gutter_w).max(64.0);
+    let raw = doc.slice(span.clone());
+    let visual = estimate_wrapped_lines(&raw, text_w, metrics::BODY_SIZE, true);
+    top_pad + visual * metrics::BODY_LINE + bottom_pad
+}
+
 #[cfg(test)]
 mod tests {
     use pumice_core::{BlockKind, Document, Markdown, blocks::LIST_ITEM_GAP};
@@ -331,5 +523,55 @@ mod tests {
     #[test]
     fn gutter_width_grows_for_more_digits() {
         assert!(source_gutter_width(10_000) > source_gutter_width(10));
+    }
+
+    #[test]
+    fn width_aware_live_estimates_distinguish_wrapped_text_and_pictures() {
+        use std::collections::BTreeSet;
+        use pumice_core::{BlockMetrics, BlockTree};
+
+        let long_para = "这是一段很长的中文正文段落内容，用于在窄栏宽下验证自动换行后的估算高度是否明显大于单行高度。".repeat(4);
+        let src = format!("{long_para}\n\n![cover](cover.png)\n\n| A | B |\n| - | - |\n| 1 | 2 |\n| 3 | 4 |");
+        let doc = Document::new(&src);
+        let md = Markdown::parse(&src);
+        let tree = BlockTree::build(&src, &md);
+        let open = BTreeSet::new();
+        assert_eq!(tree.items.len(), 3);
+
+        let narrow = super::estimate_live_block_height(
+            &tree.items[0],
+            0,
+            tree.items.len(),
+            &doc,
+            Some(&md),
+            320.0,
+            &open,
+            &|_, _| 200.0,
+        );
+        let wide = super::estimate_live_block_height(
+            &tree.items[0],
+            0,
+            tree.items.len(),
+            &doc,
+            Some(&md),
+            1100.0,
+            &open,
+            &|_, _| 200.0,
+        );
+        assert!(narrow > wide);
+
+        let pic_h = super::estimate_live_block_height(
+            &tree.items[1],
+            1,
+            tree.items.len(),
+            &doc,
+            Some(&md),
+            800.0,
+            &open,
+            &|_, _| 420.0,
+        );
+        assert!(pic_h >= 420.0);
+
+        let _ = BlockMetrics::default();
     }
 }

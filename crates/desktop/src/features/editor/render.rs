@@ -19,9 +19,9 @@ use super::{
     layout, picture,
     projection::{Projection, RowLayout, extract_bg_spans, hanging_tail, shape_rich_row, should_draw_heading_underline},
     state::{
-        CodeRowInfo, SCROLLBAR_HOLD, ShapeEntry, ShapeKey, TextDrag, code_block_body_lines,
-        code_block_copy_range, compute_scrollbar_metrics, drag_frozen, frozen_at_press,
-        inline_owner_revealed, revealed_inline_at, top_aligned,
+        CodeRowInfo, EditorState, MEASURE_FRAME_BUDGET, SCROLLBAR_HOLD, ShapeEntry, ShapeKey,
+        TextDrag, code_block_body_lines, code_block_copy_range, compute_scrollbar_metrics,
+        drag_frozen, frozen_at_press, inline_owner_revealed, revealed_inline_at, top_aligned,
     },
 };
 use crate::features::table;
@@ -52,6 +52,26 @@ impl EditorView {
         let focus = self.editor.focus.clone();
         self.editor.layouts.borrow_mut().clear();
 
+        let width_bits = f32::from(width).to_bits();
+        let layout_changed = self.editor.measured_width_bits != Some(width_bits)
+            || self.editor.measured_dark != Some(theme.dark)
+            || self.editor.measured_source != Some(self.editor.source);
+        if layout_changed {
+            let had_prev = self.editor.measured_width_bits.is_some();
+            let anchor = had_prev.then(|| self.capture_viewport_anchor());
+            self.editor.measured_width_bits = Some(width_bits);
+            self.editor.measured_dark = Some(theme.dark);
+            self.editor.measured_source = Some(self.editor.source);
+            self.rebuild_height_table(f32::from(width));
+            if had_prev && self.editor.is_tier1_full_measure() {
+                self.editor.list =
+                    EditorState::build_list_mode(self.editor.list_len(), true, cx);
+            }
+            if let Some(anchor) = anchor {
+                self.restore_viewport_anchor(anchor);
+            }
+        }
+
         let viewport_h = f32::from(self.editor.list.viewport_bounds().size.height);
         let now = Instant::now();
         if let Some(scroll_anim) = self.editor.scroll_anim.clone() {
@@ -64,8 +84,12 @@ impl EditorView {
             } else {
                 self.editor.scroll_anim = None;
                 if let Some(target_item) = scroll_anim.target_item {
+                    let target_y = self
+                        .editor
+                        .estimated_item_top(target_item)
+                        .unwrap_or(scroll_anim.target_y);
                     let max_scroll = self.editor.estimated_max_scroll(viewport_h);
-                    if scroll_anim.target_y < max_scroll - 0.5 {
+                    if target_y < max_scroll - 0.5 {
                         self.editor.list.scroll_to(top_aligned(target_item));
                     } else {
                         self.editor.list.scroll_to_reveal_item(target_item);
@@ -89,7 +113,7 @@ impl EditorView {
             }
             if let Some(step) = self.editor.wheel_scroll.step(now) {
                 self.editor.last_scroll_probe = Some((cur_top, step.signum()));
-                self.editor.list.scroll_by(px(step));
+                self.scroll_by_stable(step);
                 self.editor.scrollbar_hold_until = Some(now + SCROLLBAR_HOLD);
             }
             if self.editor.wheel_scroll.is_active() {
@@ -187,8 +211,13 @@ impl EditorView {
                         };
                         let ed = entity.read(cx);
                         let viewport_h = f32::from(ed.editor.list.viewport_bounds().size.height);
-                        let max_scroll = ed.editor.estimated_max_scroll(viewport_h);
-                        let scroll_y = ed.editor.estimated_scroll_y().clamp(0.0, max_scroll);
+                        let (max_scroll, scroll_y) = if let Some(drag) = ed.editor.scrollbar_drag.as_ref() {
+                            (drag.locked_max_scroll, drag.current_scroll_y)
+                        } else {
+                            let max_scroll = ed.editor.estimated_max_scroll(viewport_h);
+                            let scroll_y = ed.editor.estimated_scroll_y().clamp(0.0, max_scroll);
+                            (max_scroll, scroll_y)
+                        };
                         let Some(m) = compute_scrollbar_metrics(
                             viewport_h,
                             max_scroll,
@@ -227,58 +256,19 @@ impl EditorView {
         .absolute()
         .inset_0();
 
+        let measure_weak = cx.weak_entity();
+        let list_weak = weak.clone();
         let root = self.bind_editor_actions(root, cx);
         self.bind_editor_mouse(root, cx)
             .child(
                 list(self.editor.list.clone(), move |row, window, cx| {
-                    let Some(entity) = weak.upgrade() else {
+                    let Some(entity) = list_weak.upgrade() else {
                         return div().into_any_element();
                     };
                     let ed = entity.read(cx);
-                    if ed.editor.source {
-                        let is_last = row + 1 == ed.editor.view_rows().count(&ed.editor.doc);
-                        let row_el = ed.editor_row(row, width, theme, &entity, window, cx);
-                        if is_last {
-                            return div().w_full().pb(px(64.)).child(row_el).into_any_element();
-                        }
-                        return row_el;
-                    }
-                    let tree = ed.editor.tree();
-                    let Some(block) = tree.items.get(row) else {
-                        return div().into_any_element();
-                    };
-                    let (doc, selection) = ed.editor.view();
-                    let line = doc.line_at(selection.head);
-                    let editing_gap = selection.range().is_empty()
-                        && row == tree.item_for_offset(selection.head)
-                        && doc.is_blank_line(line);
-                    let gap_row = |window: &mut Window| {
-                        ed.editor_row(
-                            ed.editor.view_rows().first(line),
-                            width,
-                            theme,
-                            &entity,
-                            window,
-                            cx,
-                        )
-                    };
-                    let el = div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .when(row == 0, |el| el.pt(px(metrics::DOC_PAD_TOP)))
-                        .when(editing_gap && line < block.first_line, |el| {
-                            el.child(gap_row(window))
-                        })
-                        .when(row + 1 == tree.items.len(), |el| el.pb(px(100.)))
-                        .child(ed.render_block(block, width, theme, &entity, window, cx))
-                        .when(editing_gap && line > block.last_line, |el| {
-                            el.child(gap_row(window))
-                        })
-                        .into_any_element();
+                    let el = ed.build_list_item_element(row, width, theme, &entity, false, window, cx);
                     if ed.take_picture_probe_trigger() {
-                        let probe_weak = weak.clone();
+                        let probe_weak = list_weak.clone();
                         window.defer(cx, move |_, cx| {
                             let _ = probe_weak.update(cx, |this, cx| {
                                 this.flush_picture_probes(cx);
@@ -288,6 +278,78 @@ impl EditorView {
                     el
                 })
                 .size_full(),
+            )
+            .child(
+                canvas(
+                    move |_, window, cx| {
+                        let Some(entity) = measure_weak.upgrade() else {
+                            return;
+                        };
+                        let (is_tier1, unmeasured, dragging, center, avail_w) = {
+                            let ed = entity.read(cx);
+                            let vp_w = f32::from(ed.editor.list.viewport_bounds().size.width);
+                            (
+                                ed.editor.is_tier1_full_measure(),
+                                ed.editor.heights.unmeasured_count(),
+                                ed.editor.scrollbar_drag.is_some(),
+                                ed.editor.list.logical_scroll_top().item_ix,
+                                vp_w.max(f32::from(width)),
+                            )
+                        };
+                        entity.update(cx, |this, _| {
+                            this.sync_visible_heights();
+                        });
+                        if unmeasured == 0 || dragging {
+                            return;
+                        }
+                        let batch_cap = if is_tier1 { unmeasured } else { 64 };
+                        let batch = entity.update(cx, |this, _| {
+                            this.editor.heights.next_unmeasured_batch(center, batch_cap)
+                        });
+                        if batch.is_empty() {
+                            return;
+                        }
+                        let avail = size(
+                            AvailableSpace::Definite(px(avail_w)),
+                            AvailableSpace::MinContent,
+                        );
+                        let started = Instant::now();
+                        let mut measured = Vec::with_capacity(batch.len());
+                        for ix in batch {
+                            if !is_tier1
+                                && !measured.is_empty()
+                                && started.elapsed() >= MEASURE_FRAME_BUDGET
+                            {
+                                break;
+                            }
+                            let mut item_el = {
+                                let ed = entity.read(cx);
+                                ed.build_list_item_element(
+                                    ix,
+                                    width,
+                                    theme,
+                                    &entity,
+                                    true,
+                                    window,
+                                    cx,
+                                )
+                            };
+                            let sz = item_el.layout_as_root(avail, window, cx);
+                            measured.push((ix, f32::from(sz.height)));
+                        }
+                        if !measured.is_empty() {
+                            entity.update(cx, |this, _| {
+                                this.editor.heights.set_measured_batch(&measured);
+                            });
+                        }
+                        if entity.read(cx).editor.heights.unmeasured_count() > 0 {
+                            window.request_animation_frame();
+                        }
+                    },
+                    |_, (), _, _| (),
+                )
+                .absolute()
+                .size_0(),
             )
             .child(wheel_capture)
             .when(max_scroll > 1.0, |el| el.child(scrollbar))
@@ -312,11 +374,95 @@ impl EditorView {
                                 });
                             }
                         }
+                        if let Some(anchor) =
+                            input.update(cx, |this, _| this.editor.pending_anchor.take())
+                            && let Some(target_dy) = anchor.screen_dy
+                        {
+                            let cur_dy = {
+                                let ed = input.read(cx);
+                                let vp_top = f32::from(ed.editor.list.viewport_bounds().top());
+                                ed.editor
+                                    .layouts
+                                    .borrow()
+                                    .range(..=anchor.top_offset)
+                                    .next_back()
+                                    .and_then(|(_, g)| g.position(anchor.top_offset))
+                                    .map(|pos| f32::from(pos.y) - vp_top)
+                            };
+                            if let Some(cur_dy) = cur_dy
+                                && (cur_dy - target_dy).abs() > 0.5
+                            {
+                                let next_input = input.clone();
+                                let delta = cur_dy - target_dy;
+                                window.on_next_frame(move |_, cx| {
+                                    let _ = next_input.update(cx, |this, cx| {
+                                        this.scroll_by_stable(delta);
+                                        cx.notify();
+                                    });
+                                });
+                            }
+                        }
                     },
                 )
                 .absolute()
                 .size_0(),
             )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_list_item_element(
+        &self,
+        row: usize,
+        width: Pixels,
+        theme: Theme,
+        entity: &Entity<Self>,
+        measure_only: bool,
+        window: &mut Window,
+        cx: &App,
+    ) -> AnyElement {
+        if self.editor.source {
+            let is_last = row + 1 == self.editor.view_rows().count(&self.editor.doc);
+            let row_el = self.editor_row(row, width, theme, entity, measure_only, window, cx);
+            if is_last {
+                return div().w_full().pb(px(64.)).child(row_el).into_any_element();
+            }
+            return row_el;
+        }
+        let tree = self.editor.tree();
+        let Some(block) = tree.items.get(row) else {
+            return div().into_any_element();
+        };
+        let (doc, selection) = self.editor.view();
+        let line = doc.line_at(selection.head);
+        let editing_gap = selection.range().is_empty()
+            && row == tree.item_for_offset(selection.head)
+            && doc.is_blank_line(line);
+        let gap_row = |window: &mut Window| {
+            self.editor_row(
+                self.editor.view_rows().first(line),
+                width,
+                theme,
+                entity,
+                measure_only,
+                window,
+                cx,
+            )
+        };
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .when(row == 0, |el| el.pt(px(metrics::DOC_PAD_TOP)))
+            .when(editing_gap && line < block.first_line, |el| {
+                el.child(gap_row(window))
+            })
+            .when(row + 1 == tree.items.len(), |el| el.pb(px(100.)))
+            .child(self.render_block(block, width, theme, entity, measure_only, window, cx))
+            .when(editing_gap && line > block.last_line, |el| {
+                el.child(gap_row(window))
+            })
+            .into_any_element()
     }
 
     fn bind_editor_actions(&self, el: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -544,12 +690,14 @@ impl EditorView {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn editor_row(
         &self,
         row: usize,
         width: Pixels,
         theme: Theme,
         entity: &Entity<Self>,
+        measure_only: bool,
         window: &mut Window,
         cx: &App,
     ) -> AnyElement {
@@ -583,6 +731,7 @@ impl EditorView {
                         width,
                         theme,
                         entity,
+                        measure_only,
                         window,
                         cx,
                         Some(cursor..pic.range.start),
@@ -598,6 +747,7 @@ impl EditorView {
                     md,
                     entity,
                     true,
+                    measure_only,
                     cx,
                 );
                 flow = flow.child(frame);
@@ -610,6 +760,7 @@ impl EditorView {
                         width,
                         theme,
                         entity,
+                        measure_only,
                         window,
                         cx,
                         Some(cursor..r.end),
@@ -618,7 +769,7 @@ impl EditorView {
                 return flow.into_any_element();
             }
         }
-        self.render_segment(row, width, theme, entity, window, cx, None)
+        self.render_segment(row, width, theme, entity, measure_only, window, cx, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -628,6 +779,7 @@ impl EditorView {
         width: Pixels,
         theme: Theme,
         entity: &Entity<Self>,
+        measure_only: bool,
         window: &mut Window,
         cx: &App,
         segment: Option<Range<usize>>,
@@ -1062,6 +1214,7 @@ impl EditorView {
                 syntax,
                 entity,
                 false,
+                measure_only,
                 cx,
             );
         }
@@ -1231,12 +1384,13 @@ impl EditorView {
             bg_spans,
         });
         if !shape_key.composing {
+            let max_shapes = self.editor.view_rows().count(self.editor.view().0).clamp(2048, 8192);
             let mut shapes = self.editor.shapes.borrow_mut();
-            if shapes.len() > 2048 {
+            if shapes.len() > max_shapes {
                 let rev = shape_key.revision;
                 let gen_id = shape_key.generation;
                 shapes.retain(|_, e| e.key.revision == rev && e.key.generation == gen_id);
-                if shapes.len() > 2048 {
+                if shapes.len() > max_shapes {
                     shapes.clear();
                 }
             }

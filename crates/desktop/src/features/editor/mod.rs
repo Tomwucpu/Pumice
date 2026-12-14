@@ -28,7 +28,10 @@ use self::{
     code_block::{CodeBlockHost, CodeBlockState},
     picture::{EditorImageCache, PictureHost},
     projection::Projection,
-    state::{SCROLLBAR_HOLD, ScrollAnim, ScrollbarDrag, compute_scrollbar_metrics},
+    state::{
+        SCROLLBAR_HOLD, ScrollAnim, ScrollbarDrag, ViewportAnchor, compute_scrollbar_metrics,
+        list_offset_for_y,
+    },
 };
 use crate::features::{outline::Entry as OutlineEntry, table::{self, TableHost, TableState}};
 use crate::ui::{
@@ -42,7 +45,7 @@ use crate::ui::{
 pub use pumice_core::{DocStats, SelectionStats, count_selection_stats};
 pub use state::{EditorState, PrebuiltDocument};
 
-const MAX_PICTURE_SIZE_CACHE: usize = 256;
+const MAX_PICTURE_SIZE_CACHE: usize = 2048;
 
 #[derive(Clone, Debug)]
 pub enum EditorEvent {
@@ -71,6 +74,8 @@ pub struct EditorView {
     picture_probing: RefCell<HashSet<PathBuf>>,
     pending_picture_probes: RefCell<Vec<PathBuf>>,
     picture_probe_scheduled: std::cell::Cell<bool>,
+    picture_boxes: RefCell<HashMap<usize, (f32, f32)>>,
+    pending_picture_relayouts: RefCell<Vec<usize>>,
     image_cache: Entity<EditorImageCache>,
     pub(super) last_outline_sync: Option<Option<usize>>,
     hover: HoverAnimator,
@@ -107,6 +112,8 @@ impl EditorView {
             picture_probing: RefCell::new(HashSet::new()),
             pending_picture_probes: RefCell::new(Vec::new()),
             picture_probe_scheduled: std::cell::Cell::new(false),
+            picture_boxes: RefCell::new(HashMap::new()),
+            pending_picture_relayouts: RefCell::new(Vec::new()),
             image_cache: EditorImageCache::new(cx),
             last_outline_sync: None,
             hover: HoverAnimator::default(),
@@ -142,12 +149,24 @@ impl EditorView {
         self.picture_sizes.borrow_mut().clear();
         self.picture_probing.borrow_mut().clear();
         self.pending_picture_probes.borrow_mut().clear();
+        self.picture_boxes.borrow_mut().clear();
+        self.pending_picture_relayouts.borrow_mut().clear();
         self.image_cache.update(cx, |cache, cx| cache.clear(window, cx));
         table::clear_grid_selection(self);
         self.code_block.reset();
         self.editor.load(text, recovered, caret, self.markdown_options);
-        self.editor.list = EditorState::build_list(self.editor.list_len(), cx);
+        self.editor.measured_width_bits = None;
+        self.editor.measured_dark = None;
+        self.editor.measured_source = None;
+        self.editor.pending_anchor = None;
+        self.editor.list = EditorState::build_list_mode(
+            self.editor.list_len(),
+            self.editor.is_tier1_full_measure(),
+            cx,
+        );
+        self.rebuild_height_table(self.fallback_content_width());
         self.editor.reveal(caret);
+        self.spawn_all_picture_probes(cx);
         self.schedule_parse(cx);
         let initial_outline: Vec<OutlineEntry> = self
             .editor
@@ -195,12 +214,24 @@ impl EditorView {
         self.picture_sizes.borrow_mut().clear();
         self.picture_probing.borrow_mut().clear();
         self.pending_picture_probes.borrow_mut().clear();
+        self.picture_boxes.borrow_mut().clear();
+        self.pending_picture_relayouts.borrow_mut().clear();
         self.image_cache.update(cx, |cache, cx| cache.clear(window, cx));
         table::clear_grid_selection(self);
         self.code_block.reset();
         self.editor.load_prebuilt(prebuilt, caret);
-        self.editor.list = EditorState::build_list(self.editor.list_len(), cx);
+        self.editor.measured_width_bits = None;
+        self.editor.measured_dark = None;
+        self.editor.measured_source = None;
+        self.editor.pending_anchor = None;
+        self.editor.list = EditorState::build_list_mode(
+            self.editor.list_len(),
+            self.editor.is_tier1_full_measure(),
+            cx,
+        );
+        self.rebuild_height_table(self.fallback_content_width());
         self.editor.reveal(caret);
+        self.spawn_all_picture_probes(cx);
         let initial_outline = self.editor.outline.clone();
         cx.emit(EditorEvent::OutlineChanged(initial_outline));
         let table_focused = self
@@ -218,6 +249,9 @@ impl EditorView {
     pub fn set_document_path(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
         self.doc_path = path;
         self.picture_sizes.borrow_mut().clear();
+        self.picture_probing.borrow_mut().clear();
+        self.picture_boxes.borrow_mut().clear();
+        self.spawn_all_picture_probes(cx);
         cx.notify();
     }
 
@@ -308,6 +342,7 @@ impl EditorView {
         let Some(track_bounds) = self.editor.scrollbar_track_bounds.get() else {
             return;
         };
+        self.sync_visible_heights();
         let viewport_h = f32::from(self.editor.list.viewport_bounds().size.height);
         let max_scroll = self.editor.estimated_max_scroll(viewport_h);
         let scroll_y = self.editor.estimated_scroll_y().clamp(0.0, max_scroll);
@@ -349,6 +384,9 @@ impl EditorView {
             start_scroll_y,
             track_height: m.track_height,
             thumb_height: m.thumb_height,
+            locked_max_scroll: m.max_scroll,
+            locked_offsets: self.editor.heights.offsets().to_vec(),
+            current_scroll_y: m.scroll_y,
         });
         self.wake_scrollbar(cx);
     }
@@ -367,7 +405,7 @@ impl EditorView {
             WheelOutcome::Direct(px_delta) => {
                 self.editor.scroll_anim = None;
                 self.editor.last_scroll_probe = None;
-                self.editor.list.scroll_by(px(px_delta));
+                self.scroll_by_stable(px_delta);
                 self.wake_scrollbar(cx);
                 true
             }
@@ -422,14 +460,21 @@ impl EditorView {
     }
 
     pub fn handle_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if let Some(drag) = self.editor.scrollbar_drag {
+        if self.editor.scrollbar_drag.is_some() {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.end_scrollbar_drag(cx);
+                return;
+            }
             self.editor.cancel_scroll_animations();
-            let viewport_h = f32::from(self.editor.list.viewport_bounds().size.height);
-            let max_scroll = self.editor.estimated_max_scroll(viewport_h);
-            let travel = (drag.track_height - drag.thumb_height).max(1.0);
-            let delta_y = f32::from(event.position.y - drag.start_mouse_y);
-            let next_y = (drag.start_scroll_y + delta_y * (max_scroll / travel)).clamp(0.0, max_scroll);
-            let offset = self.editor.list_offset_for_estimated_y(next_y);
+            let offset = {
+                let drag = self.editor.scrollbar_drag.as_mut().unwrap();
+                let travel = (drag.track_height - drag.thumb_height).max(1.0);
+                let delta_y = f32::from(event.position.y - drag.start_mouse_y);
+                let next_y = (drag.start_scroll_y + delta_y * (drag.locked_max_scroll / travel))
+                    .clamp(0.0, drag.locked_max_scroll);
+                drag.current_scroll_y = next_y;
+                list_offset_for_y(&drag.locked_offsets, next_y)
+            };
             self.editor.list.scroll_to(offset);
             self.editor.scrollbar_hold_until = Some(Instant::now() + SCROLLBAR_HOLD);
             cx.notify();
@@ -438,24 +483,193 @@ impl EditorView {
         table::handle_grid_mouse_move(self, event, cx);
     }
 
-    /// 若本帧渲染收集到了新的待探测图片，仅触发一次 `window.defer` 调度。
-    pub(super) fn take_picture_probe_trigger(&self) -> bool {
-        if !self.pending_picture_probes.borrow().is_empty()
-            && !self.picture_probe_scheduled.replace(true)
-        {
-            true
-        } else {
-            false
+    pub(super) fn fallback_content_width(&self) -> f32 {
+        self.editor
+            .measured_width_bits
+            .map(f32::from_bits)
+            .unwrap_or_else(|| {
+                let vp_w = f32::from(self.editor.list.viewport_bounds().size.width);
+                if vp_w > 1.0 {
+                    vp_w.min(metrics::doc_max_width(vp_w + self.sidebar_reserved_w) - metrics::DOC_PAD_X * 2.)
+                        .max(200.)
+                } else {
+                    860. - metrics::DOC_PAD_X * 2.
+                }
+            })
+    }
+
+    /// 估算单个列表条目（Live 顶层块或 Source 显示行）的像素高度。
+    pub(super) fn estimate_item_height(&self, ix: usize, content_width: f32) -> f32 {
+        let (doc, _) = self.editor.view();
+        if self.editor.source {
+            let rows = self.editor.view_rows();
+            let total = rows.count(doc);
+            if ix >= total {
+                return 0.0;
+            }
+            let (_, span) = rows.range(doc, ix);
+            return layout::estimate_source_row_height(ix, total, doc, &span, content_width);
+        }
+        let tree = self.editor.tree();
+        let Some(block) = tree.items.get(ix) else {
+            return 0.0;
+        };
+        let syntax = self.editor.view_syntax();
+        layout::estimate_live_block_height(
+            block,
+            ix,
+            tree.items.len(),
+            doc,
+            syntax,
+            content_width,
+            &self.editor.open_details,
+            &|pic, max_w| {
+                let size = self.resolved_picture_size(&pic.target);
+                layout::picture_box_sized(
+                    size,
+                    pic.sizing,
+                    max_w,
+                    layout::PICTURE_MAX_H,
+                    !pic.block,
+                )
+                .1
+            },
+        )
+    }
+
+    /// 结合给定正文列宽重建整篇高度表。
+    pub(super) fn rebuild_height_table(&mut self, content_width: f32) {
+        let len = self.editor.list_len();
+        let mut estimates = Vec::with_capacity(len);
+        for ix in 0..len {
+            estimates.push(self.estimate_item_height(ix, content_width));
+        }
+        self.editor.heights = state::HeightTable::from_estimates(estimates);
+    }
+
+    /// 将当前视口已由 GPUI 测量的条目实际像素高度回写到 `HeightTable`。
+    pub(super) fn sync_visible_heights(&mut self) {
+        let len = self.editor.list_len();
+        if len == 0 {
+            return;
+        }
+        let start = self.editor.list.logical_scroll_top().item_ix.min(len);
+        let mut updates = Vec::new();
+        for ix in start..len {
+            let Some(bounds) = self.editor.list.bounds_for_item(ix) else {
+                if !updates.is_empty() {
+                    break;
+                }
+                continue;
+            };
+            updates.push((ix, f32::from(bounds.size.height)));
+        }
+        if !updates.is_empty() {
+            self.editor.heights.set_measured_batch(&updates);
         }
     }
 
-    /// 排空渲染阶段收集的未缓存图片路径，在后台线程批量探测文件头尺寸。
-    pub(super) fn flush_picture_probes(&self, cx: &mut Context<Self>) {
-        self.picture_probe_scheduled.set(false);
-        let paths: Vec<PathBuf> = self.pending_picture_probes.borrow_mut().drain(..).collect();
+    /// 捕获当前视口顶部可见源文位置，用于重排/重测后无跳动锚定恢复。
+    fn capture_viewport_anchor(&self) -> ViewportAnchor {
+        let fallback_scroll = self.editor.list.logical_scroll_top();
+        let top_offset = self.editor.top_offset();
+        let vp_top = f32::from(self.editor.list.viewport_bounds().top());
+        let screen_dy = self
+            .editor
+            .layouts
+            .borrow()
+            .range(..=top_offset)
+            .next_back()
+            .and_then(|(_, g)| g.position(top_offset))
+            .map(|pos| f32::from(pos.y) - vp_top);
+        ViewportAnchor {
+            top_offset,
+            screen_dy,
+            fallback_scroll,
+        }
+    }
+
+    /// 根据预先捕获的视口锚点恢复滚动位置，并在下一帧通过精确行坐标微调亚行偏差。
+    fn restore_viewport_anchor(&mut self, anchor: ViewportAnchor) {
+        let len = self.editor.list_len();
+        if len == 0 {
+            self.editor.pending_anchor = None;
+            return;
+        }
+        let item_ix = self.editor.item_at(anchor.top_offset).min(len - 1);
+        let max_in_item = self.editor.heights.height(item_ix).unwrap_or(0.0);
+        let offset_in_item = if item_ix == anchor.fallback_scroll.item_ix {
+            f32::from(anchor.fallback_scroll.offset_in_item).clamp(0.0, max_in_item)
+        } else {
+            0.0
+        };
+        self.editor.list.scroll_to(ListOffset {
+            item_ix,
+            offset_in_item: px(offset_in_item),
+        });
+        if anchor.screen_dy.is_some() {
+            self.editor.pending_anchor = Some(anchor);
+        }
+    }
+
+    /// 跨未测量块安全滚动：已测量相邻区直走 `ListState::scroll_by`，跨未测量区经 `HeightTable` 定位，防止向回跳回顶部。
+    pub(super) fn scroll_by_stable(&mut self, delta: f32) {
+        if delta.abs() <= 1e-4 || self.editor.list_len() == 0 {
+            return;
+        }
+        self.sync_visible_heights();
+        let cur = self.editor.list.logical_scroll_top();
+        let viewport_h = f32::from(self.editor.list.viewport_bounds().size.height);
+        let max_scroll = self.editor.estimated_max_scroll(viewport_h);
+        let cur_y = self.editor.heights.scroll_y_for(cur).clamp(0.0, max_scroll);
+        let next_y = (cur_y + delta).clamp(0.0, max_scroll);
+        let target = self.editor.heights.list_offset_for_y(next_y);
+        let all_measured_in_list = self.editor.is_tier1_full_measure()
+            && self.editor.measured_width_bits.is_some()
+            && self.editor.heights.unmeasured_count() == 0;
+        let within_current_or_down_bounds = all_measured_in_list
+            || (delta >= 0.0 && self.editor.list.bounds_for_item(target.item_ix).is_some())
+            || (delta < 0.0
+                && target.item_ix == cur.item_ix
+                && f32::from(cur.offset_in_item) + delta >= 0.0);
+        if within_current_or_down_bounds {
+            self.editor.list.scroll_by(px(delta));
+        } else {
+            self.editor.list.scroll_to(target);
+        }
+    }
+
+    fn resolved_picture_size(&self, target: &str) -> Option<(u32, u32)> {
+        let resolved = self.resolve_picture(target)?;
+        match resolved {
+            ResolvedPicture::Local(path) => self.picture_sizes.borrow().get(&path).copied().flatten(),
+            ResolvedPicture::DataUri { bytes, .. } => pumice_storage::image_size_of(&bytes),
+            ResolvedPicture::Remote(_) => None,
+        }
+    }
+
+    /// 载入或解析完成后，在后台线程批量预探测全篇本地图片文件头尺寸，避免滚动至图片时发生尺寸突变。
+    pub(super) fn spawn_all_picture_probes(&self, cx: &mut Context<Self>) {
+        let Some(syntax) = self.editor.analysis() else {
+            return;
+        };
+        let mut paths = Vec::new();
+        let mut probing = self.picture_probing.borrow_mut();
+        let sizes = self.picture_sizes.borrow();
+        for pic in &syntax.pictures {
+            if let Some(ResolvedPicture::Local(path)) = self.resolve_picture(&pic.target)
+                && !sizes.contains_key(&path)
+                && probing.insert(path.clone())
+            {
+                paths.push(path);
+            }
+        }
+        drop(sizes);
+        drop(probing);
         if paths.is_empty() {
             return;
         }
+        let generation = self.editor.generation;
         cx.spawn(async move |weak, cx| {
             let probed = cx
                 .background_executor()
@@ -470,33 +684,150 @@ impl EditorView {
                 })
                 .await;
             _ = weak.update(cx, |this, cx| {
-                let mut sizes = this.picture_sizes.borrow_mut();
-                let mut probing = this.picture_probing.borrow_mut();
-                if sizes.len() + probed.len() > MAX_PICTURE_SIZE_CACHE {
-                    sizes.clear();
+                if this.editor.generation != generation {
+                    return;
                 }
-                let mut changed = false;
-                for (path, size) in probed {
-                    probing.remove(&path);
-                    if sizes.insert(path, size) != Some(size) {
-                        changed = true;
-                    }
-                }
-                drop(sizes);
-                drop(probing);
-                if changed {
-                    cx.notify();
-                }
+                this.apply_picture_size_updates(probed, cx);
             });
         })
         .detach();
     }
 
-    pub fn handle_mouse_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.scrollbar_drag.take().is_some() {
+    fn apply_picture_size_updates(
+        &mut self,
+        probed: Vec<(PathBuf, Option<(u32, u32)>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed_paths = HashSet::new();
+        {
+            let mut sizes = self.picture_sizes.borrow_mut();
+            let mut probing = self.picture_probing.borrow_mut();
+            if sizes.len() + probed.len() > MAX_PICTURE_SIZE_CACHE {
+                sizes.clear();
+            }
+            for (path, size) in probed {
+                probing.remove(&path);
+                if sizes.insert(path.clone(), size) != Some(size) {
+                    changed_paths.insert(path);
+                }
+            }
+        }
+        if changed_paths.is_empty() {
+            return;
+        }
+        if !self.editor.source {
+            let mut affected_items = Vec::new();
+            if let Some(syntax) = self.editor.analysis() {
+                for pic in &syntax.pictures {
+                    if let Some(ResolvedPicture::Local(path)) = self.resolve_picture(&pic.target)
+                        && changed_paths.contains(&path)
+                    {
+                        affected_items.push(self.editor.item_at(pic.range.start));
+                    }
+                }
+            }
+            affected_items.sort_unstable();
+            affected_items.dedup();
+            if !affected_items.is_empty() {
+                let anchor = self.editor.scrollbar_drag.is_none().then(|| self.capture_viewport_anchor());
+                let width = self.fallback_content_width();
+                for ix in affected_items {
+                    if ix < self.editor.list_len() {
+                        let est = self.estimate_item_height(ix, width);
+                        self.editor.heights.invalidate(ix, Some(est));
+                        self.editor.list.splice(ix..ix + 1, 1);
+                    }
+                }
+                if let Some(anchor) = anchor {
+                    self.restore_viewport_anchor(anchor);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 若本帧渲染收集到了新的待探测图片，仅触发一次 `window.defer` 调度。
+    pub(super) fn take_picture_probe_trigger(&self) -> bool {
+        if (!self.pending_picture_probes.borrow().is_empty()
+            || !self.pending_picture_relayouts.borrow().is_empty())
+            && !self.picture_probe_scheduled.replace(true)
+        {
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 排空渲染阶段收集的未缓存图片路径与尺寸突变重排请求。
+    pub(super) fn flush_picture_probes(&mut self, cx: &mut Context<Self>) {
+        self.picture_probe_scheduled.set(false);
+        let relayout_offsets: Vec<usize> = self.pending_picture_relayouts.borrow_mut().drain(..).collect();
+        if !relayout_offsets.is_empty() && !self.editor.source {
+            let mut affected: Vec<usize> = relayout_offsets
+                .into_iter()
+                .map(|off| self.editor.item_at(off))
+                .collect();
+            affected.sort_unstable();
+            affected.dedup();
+            let anchor = self.editor.scrollbar_drag.is_none().then(|| self.capture_viewport_anchor());
+            let width = self.fallback_content_width();
+            let mut any = false;
+            for ix in affected {
+                if ix < self.editor.list_len() {
+                    let est = self.estimate_item_height(ix, width);
+                    self.editor.heights.invalidate(ix, Some(est));
+                    self.editor.list.splice(ix..ix + 1, 1);
+                    any = true;
+                }
+            }
+            if let Some(anchor) = anchor {
+                self.restore_viewport_anchor(anchor);
+            }
+            if any {
+                cx.notify();
+            }
+        }
+        let paths: Vec<PathBuf> = self.pending_picture_probes.borrow_mut().drain(..).collect();
+        if paths.is_empty() {
+            return;
+        }
+        let generation = self.editor.generation;
+        cx.spawn(async move |weak, cx| {
+            let probed = cx
+                .background_executor()
+                .spawn(async move {
+                    paths
+                        .into_iter()
+                        .map(|path| {
+                            let size = image_size(&path);
+                            (path, size)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            _ = weak.update(cx, |this, cx| {
+                if this.editor.generation != generation {
+                    return;
+                }
+                this.apply_picture_size_updates(probed, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn end_scrollbar_drag(&mut self, cx: &mut Context<Self>) {
+        if self.editor.scrollbar_drag.is_some() {
+            let anchor = self.capture_viewport_anchor();
+            self.editor.scrollbar_drag = None;
             self.editor.list.scrollbar_drag_ended();
+            self.sync_visible_heights();
+            self.restore_viewport_anchor(anchor);
             self.wake_scrollbar(cx);
         }
+    }
+
+    pub fn handle_mouse_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_scrollbar_drag(cx);
         table::handle_grid_mouse_up(self, window, cx);
     }
 }
@@ -551,6 +882,18 @@ impl PictureHost for EditorView {
 
     fn slice_doc(&self, range: Range<usize>) -> String {
         self.editor.view().0.slice(range)
+    }
+
+    fn record_picture_box(&self, start: usize, w: f32, h: f32) {
+        let mut boxes = self.picture_boxes.borrow_mut();
+        if let Some((prev_w, prev_h)) = boxes.insert(start, (w, h))
+            && ((prev_w - w).abs() > 0.5 || (prev_h - h).abs() > 0.5)
+        {
+            let mut relayouts = self.pending_picture_relayouts.borrow_mut();
+            if !relayouts.contains(&start) {
+                relayouts.push(start);
+            }
+        }
     }
 
     fn select_picture(

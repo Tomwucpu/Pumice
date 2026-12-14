@@ -31,6 +31,7 @@ pub trait PictureHost: Sized + 'static {
     fn picture_size(&self, path: &Path) -> Option<(u32, u32)>;
     fn selected_picture(&self) -> Option<usize>;
     fn slice_doc(&self, range: Range<usize>) -> String;
+    fn record_picture_box(&self, start: usize, w: f32, h: f32);
     fn select_picture(
         &mut self,
         start: usize,
@@ -331,6 +332,7 @@ pub fn append_picture_decorations<H: PictureHost>(
     syntax: &Markdown,
     entity: &Entity<H>,
     inline_flow: bool,
+    measure_only: bool,
     cx: &App,
 ) -> Div {
     let pictures = &syntax.pictures[syntax
@@ -379,6 +381,9 @@ pub fn append_picture_decorations<H: PictureHost>(
             layout::PICTURE_MAX_H,
             !picture.block,
         );
+        if !measure_only {
+            host.record_picture_box(picture.range.start, w, h);
+        }
         let selected = host.selected_picture() == Some(picture.range.start);
         let owner = entity.clone();
         let start = picture.range.start;
@@ -403,7 +408,10 @@ pub fn append_picture_decorations<H: PictureHost>(
             frame = frame.border_2().border_color(theme.accent.primary);
         }
 
-        let image = match resolved {
+        let image = if measure_only {
+            div().w(px(w)).h(px(h)).into_any_element()
+        } else {
+            match resolved {
             Some(ResolvedPicture::Local(path)) => {
                 let path_arc: Arc<Path> = Arc::from(path.as_path());
                 let resource = Resource::Path(path_arc.clone());
@@ -476,6 +484,7 @@ pub fn append_picture_decorations<H: PictureHost>(
                 px(w),
                 px(h),
             ),
+        }
         };
 
         let frame = frame.child(image).into_any_element();
