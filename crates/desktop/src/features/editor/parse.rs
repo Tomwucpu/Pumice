@@ -62,6 +62,7 @@ impl EditorView {
                     let top = this.editor.top_offset();
                     let mut scroll = this.editor.list.logical_scroll_top();
                     this.editor.block_tree = parsed.3;
+                    this.editor.rebuild_est_offsets();
                     this.editor.reset_items();
                     scroll.item_ix = this.editor.item_at(top);
                     this.editor.list.scroll_to(scroll);
@@ -110,6 +111,7 @@ impl EditorView {
                 &pumice_core::blocks::BlockMetrics::default(),
                 &self.editor.open_details,
             );
+            self.editor.rebuild_est_offsets();
             self.editor.reset_items();
             scroll.item_ix = self.editor.item_at(top);
             self.editor.list.scroll_to(scroll);
@@ -226,7 +228,7 @@ impl EditorView {
     pub(super) fn rebuild_block_tree_after_details(
         &mut self,
         details_start: usize,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) {
         if self.editor.source {
             return;
@@ -243,18 +245,7 @@ impl EditorView {
         let anchor_range = details_start..details_start;
         let (old_splice, new_count) =
             super::state::diff_block_splice(&old_items, new_items, &anchor_range, 0);
-        if (old_items.len() <= super::state::MEASURE_ALL_LIMIT)
-            != (new_items.len() <= super::state::MEASURE_ALL_LIMIT)
-        {
-            let top = self.editor.top_offset();
-            let prev = self.editor.list.logical_scroll_top();
-            self.editor.list = super::state::EditorState::build_list(new_items.len(), cx);
-            self.editor.list.scroll_to(ListOffset {
-                item_ix: self.editor.item_at(top),
-                offset_in_item: prev.offset_in_item,
-            });
-        } else {
-            self.editor.list.splice(old_splice, new_count);
-        }
+        self.editor.rebuild_est_offsets();
+        self.editor.list.splice(old_splice, new_count);
     }
 }

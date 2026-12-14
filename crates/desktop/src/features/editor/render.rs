@@ -52,18 +52,18 @@ impl EditorView {
         let focus = self.editor.focus.clone();
         self.editor.layouts.borrow_mut().clear();
 
+        let viewport_h = f32::from(self.editor.list.viewport_bounds().size.height);
         let now = Instant::now();
         if let Some(scroll_anim) = self.editor.scroll_anim.clone() {
             let (cur_y, running) = scroll_anim.sample(now);
-            self.editor
-                .list
-                .set_offset_from_scrollbar(point(px(0.), -px(cur_y)));
+            let offset = self.editor.list_offset_for_estimated_y(cur_y);
+            self.editor.list.scroll_to(offset);
             self.editor.scrollbar_hold_until = Some(now + SCROLLBAR_HOLD);
             if running {
                 window.request_animation_frame();
             } else {
                 self.editor.scroll_anim = None;
-                let max_scroll = f32::from(self.editor.list.max_offset_for_scrollbar().height);
+                let max_scroll = self.editor.estimated_max_scroll(viewport_h);
                 if scroll_anim.target_y < max_scroll - 0.5 {
                     self.editor
                         .list
@@ -71,7 +71,7 @@ impl EditorView {
                 }
             }
         }
-        let max_scroll = f32::from(self.editor.list.max_offset_for_scrollbar().height);
+        let max_scroll = self.editor.estimated_max_scroll(viewport_h);
         let keep_sb_lit = self.editor.scrollbar_hovered
             || self.editor.scrollbar_drag.is_some()
             || self.editor.scroll_anim.is_some()
@@ -146,10 +146,8 @@ impl EditorView {
                         };
                         let ed = entity.read(cx);
                         let viewport_h = f32::from(ed.editor.list.viewport_bounds().size.height);
-                        let max_scroll =
-                            f32::from(ed.editor.list.max_offset_for_scrollbar().height);
-                        let scroll_y =
-                            -f32::from(ed.editor.list.scroll_px_offset_for_scrollbar().y);
+                        let max_scroll = ed.editor.estimated_max_scroll(viewport_h);
+                        let scroll_y = ed.editor.estimated_scroll_y().clamp(0.0, max_scroll);
                         let Some(m) = compute_scrollbar_metrics(
                             viewport_h,
                             max_scroll,
@@ -214,7 +212,7 @@ impl EditorView {
                             cx,
                         )
                     };
-                    div()
+                    let el = div()
                         .w_full()
                         .flex()
                         .flex_col()
@@ -228,7 +226,16 @@ impl EditorView {
                         .when(editing_gap && line > block.last_line, |el| {
                             el.child(gap_row(window))
                         })
-                        .into_any_element()
+                        .into_any_element();
+                    if ed.take_picture_probe_trigger() {
+                        let probe_weak = weak.clone();
+                        window.defer(cx, move |_, cx| {
+                            let _ = probe_weak.update(cx, |this, cx| {
+                                this.flush_picture_probes(cx);
+                            });
+                        });
+                    }
+                    el
                 })
                 .size_full(),
             )

@@ -14,7 +14,7 @@ mod state;
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
     path::{Path, PathBuf},
     time::Instant,
@@ -38,7 +38,9 @@ use crate::ui::{
 };
 
 pub use pumice_core::{DocStats, SelectionStats, count_selection_stats};
-pub use state::EditorState;
+pub use state::{EditorState, PrebuiltDocument};
+
+const MAX_PICTURE_SIZE_CACHE: usize = 256;
 
 #[derive(Clone, Debug)]
 pub enum EditorEvent {
@@ -63,6 +65,9 @@ pub struct EditorView {
     pub selected_picture: Option<usize>,
     pub link_tip: Option<SharedString>,
     picture_sizes: RefCell<HashMap<PathBuf, Option<(u32, u32)>>>,
+    picture_probing: RefCell<HashSet<PathBuf>>,
+    pending_picture_probes: RefCell<Vec<PathBuf>>,
+    picture_probe_scheduled: std::cell::Cell<bool>,
     hover: HoverAnimator,
     blink: Option<Task<()>>,
     _focus_subs: [Subscription; 2],
@@ -94,6 +99,9 @@ impl EditorView {
             selected_picture: None,
             link_tip: None,
             picture_sizes: RefCell::new(HashMap::new()),
+            picture_probing: RefCell::new(HashSet::new()),
+            pending_picture_probes: RefCell::new(Vec::new()),
+            picture_probe_scheduled: std::cell::Cell::new(false),
             hover: HoverAnimator::default(),
             blink: None,
             _focus_subs: [on_focus, on_blur],
@@ -144,6 +152,39 @@ impl EditorView {
             })
             .unwrap_or_default();
         self.editor.outline = initial_outline.clone();
+        cx.emit(EditorEvent::OutlineChanged(initial_outline));
+        let table_focused = self
+            .table
+            .focus
+            .as_ref()
+            .is_some_and(|focus| focus.is_focused(window));
+        if self.editor.focus.is_focused(window) || table_focused {
+            window.blur();
+        }
+        self.stop_blink(cx);
+        cx.notify();
+    }
+
+    /// 载入后台线程已预解析完成的文档，避免切文件时主线程重复解析与建树。
+    pub fn load_prebuilt_document(
+        &mut self,
+        path: Option<PathBuf>,
+        pending_pictures: Vec<PendingPicture>,
+        prebuilt: PrebuiltDocument,
+        caret: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.doc_path = path;
+        self.pending_pictures = pending_pictures;
+        self.selected_picture = None;
+        self.link_tip = None;
+        table::clear_grid_selection(self);
+        self.code_block.reset();
+        self.editor.load_prebuilt(prebuilt, caret);
+        self.editor.list = EditorState::build_list(self.editor.list_len(), cx);
+        self.editor.reveal(caret);
+        let initial_outline = self.editor.outline.clone();
         cx.emit(EditorEvent::OutlineChanged(initial_outline));
         let table_focused = self
             .table
@@ -230,7 +271,8 @@ impl EditorView {
         }
         self.editor.scrollbar_hovered = hovered;
         if hovered {
-            let max_scroll = f32::from(self.editor.list.max_offset_for_scrollbar().height);
+            let viewport_h = f32::from(self.editor.list.viewport_bounds().size.height);
+            let max_scroll = self.editor.estimated_max_scroll(viewport_h);
             if max_scroll > 1.0 {
                 self.wake_scrollbar(cx);
                 return;
@@ -250,8 +292,8 @@ impl EditorView {
             return;
         };
         let viewport_h = f32::from(self.editor.list.viewport_bounds().size.height);
-        let max_scroll = f32::from(self.editor.list.max_offset_for_scrollbar().height);
-        let scroll_y = -f32::from(self.editor.list.scroll_px_offset_for_scrollbar().y);
+        let max_scroll = self.editor.estimated_max_scroll(viewport_h);
+        let scroll_y = self.editor.estimated_scroll_y().clamp(0.0, max_scroll);
         let Some(m) = compute_scrollbar_metrics(
             viewport_h,
             max_scroll,
@@ -269,9 +311,8 @@ impl EditorView {
             let travel = (m.track_height - m.thumb_height).max(1.0);
             let target_thumb_top = (local_y - m.thumb_height * 0.5).clamp(0.0, travel);
             let target_scroll_y = (target_thumb_top / travel) * m.max_scroll;
-            self.editor
-                .list
-                .set_offset_from_scrollbar(point(px(0.), -px(target_scroll_y)));
+            let offset = self.editor.list_offset_for_estimated_y(target_scroll_y);
+            self.editor.list.scroll_to(offset);
             target_scroll_y
         };
         self.editor.list.scrollbar_drag_started();
@@ -312,18 +353,72 @@ impl EditorView {
 
     pub fn handle_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if let Some(drag) = self.editor.scrollbar_drag {
-            let max_scroll = f32::from(self.editor.list.max_offset_for_scrollbar().height);
+            let viewport_h = f32::from(self.editor.list.viewport_bounds().size.height);
+            let max_scroll = self.editor.estimated_max_scroll(viewport_h);
             let travel = (drag.track_height - drag.thumb_height).max(1.0);
             let delta_y = f32::from(event.position.y - drag.start_mouse_y);
             let next_y = (drag.start_scroll_y + delta_y * (max_scroll / travel)).clamp(0.0, max_scroll);
-            self.editor
-                .list
-                .set_offset_from_scrollbar(point(px(0.), -px(next_y)));
+            let offset = self.editor.list_offset_for_estimated_y(next_y);
+            self.editor.list.scroll_to(offset);
             self.editor.scrollbar_hold_until = Some(Instant::now() + SCROLLBAR_HOLD);
             cx.notify();
             return;
         }
         table::handle_grid_mouse_move(self, event, cx);
+    }
+
+    /// 若本帧渲染收集到了新的待探测图片，仅触发一次 `window.defer` 调度。
+    pub(super) fn take_picture_probe_trigger(&self) -> bool {
+        if !self.pending_picture_probes.borrow().is_empty()
+            && !self.picture_probe_scheduled.replace(true)
+        {
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 排空渲染阶段收集的未缓存图片路径，在后台线程批量探测文件头尺寸。
+    pub(super) fn flush_picture_probes(&self, cx: &mut Context<Self>) {
+        self.picture_probe_scheduled.set(false);
+        let paths: Vec<PathBuf> = self.pending_picture_probes.borrow_mut().drain(..).collect();
+        if paths.is_empty() {
+            return;
+        }
+        cx.spawn(async move |weak, cx| {
+            let probed = cx
+                .background_executor()
+                .spawn(async move {
+                    paths
+                        .into_iter()
+                        .map(|path| {
+                            let size = image_size(&path);
+                            (path, size)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            _ = weak.update(cx, |this, cx| {
+                let mut sizes = this.picture_sizes.borrow_mut();
+                let mut probing = this.picture_probing.borrow_mut();
+                if sizes.len() + probed.len() > MAX_PICTURE_SIZE_CACHE {
+                    sizes.clear();
+                }
+                let mut changed = false;
+                for (path, size) in probed {
+                    probing.remove(&path);
+                    if sizes.insert(path, size) != Some(size) {
+                        changed = true;
+                    }
+                }
+                drop(sizes);
+                drop(probing);
+                if changed {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn handle_mouse_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -366,11 +461,12 @@ impl PictureHost for EditorView {
         if let Some(size) = self.picture_sizes.borrow().get(path).copied() {
             return size;
         }
-        let size = image_size(path);
-        self.picture_sizes
-            .borrow_mut()
-            .insert(path.to_path_buf(), size);
-        size
+        if self.picture_probing.borrow_mut().insert(path.to_path_buf()) {
+            self.pending_picture_probes
+                .borrow_mut()
+                .push(path.to_path_buf());
+        }
+        None
     }
 
     fn selected_picture(&self) -> Option<usize> {

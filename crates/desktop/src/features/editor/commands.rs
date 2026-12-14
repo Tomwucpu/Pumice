@@ -13,7 +13,7 @@ use super::{
     geometry::hit,
     layout,
     state::{
-        EditorState, MEASURE_ALL_LIMIT, SYNC_PARSE_LIMIT, ScrollAnim, code_block_body_lines,
+        EditorState, SYNC_PARSE_LIMIT, ScrollAnim, code_block_body_lines,
         code_block_copy_range, diff_block_splice, is_hidden_fence_line, top_aligned,
     },
 };
@@ -161,37 +161,22 @@ impl EditorView {
             let new_items = &self.editor.block_tree.items;
             let (old_splice, new_count) =
                 diff_block_splice(&old_items, new_items, &range, text.len());
-            let old_count = old_items.len();
-            if (old_count <= MEASURE_ALL_LIMIT) != (new_items.len() <= MEASURE_ALL_LIMIT) {
-                self.editor.list = EditorState::build_list(new_items.len(), cx);
-                let anchor_offset = if top_was_deleted {
-                    after.head
-                } else {
-                    prev_top_offset
-                };
+            self.editor.rebuild_est_offsets();
+            let top_in_splice = old_splice.contains(&prev_scroll.item_ix);
+            self.editor.list.splice(old_splice, new_count);
+            if top_was_deleted {
+                self.editor.list.scroll_to(top_aligned(self.editor.item_at(after.head)));
+            } else if top_in_splice {
                 self.editor.list.scroll_to(ListOffset {
-                    item_ix: self.editor.item_at(anchor_offset),
-                    offset_in_item: if top_was_deleted {
-                        px(0.)
-                    } else {
-                        prev_scroll.offset_in_item
-                    },
+                    item_ix: self.editor.item_at(prev_top_offset),
+                    offset_in_item: prev_scroll.offset_in_item,
                 });
-            } else {
-                let top_in_splice = old_splice.contains(&prev_scroll.item_ix);
-                self.editor.list.splice(old_splice, new_count);
-                if top_was_deleted {
-                    self.editor.list.scroll_to(top_aligned(self.editor.item_at(after.head)));
-                } else if top_in_splice {
-                    self.editor.list.scroll_to(ListOffset {
-                        item_ix: self.editor.item_at(prev_top_offset),
-                        offset_in_item: prev_scroll.offset_in_item,
-                    });
-                }
             }
             if reveal_after {
                 self.editor.pending_reveal = Some(after.head);
             }
+        } else {
+            self.editor.rebuild_est_offsets();
         }
         self.anchor_scroll_after_edit(before_pad, cx);
         self.schedule_parse(cx);
@@ -335,11 +320,11 @@ impl EditorView {
         if top {
             self.editor.place_caret(offset, false);
             let target_item = self.editor.item_at(offset);
-            let max_scroll = f32::from(self.editor.list.max_offset_for_scrollbar().height);
-            let start_y = -f32::from(self.editor.list.scroll_px_offset_for_scrollbar().y);
-            let can_smooth = self.editor.list_len() <= MEASURE_ALL_LIMIT && max_scroll > 1.0;
-            if can_smooth
-                && let Some(raw_target_y) = self.editor.item_scroll_top(target_item)
+            let viewport_h = f32::from(self.editor.list.viewport_bounds().size.height);
+            let max_scroll = self.editor.estimated_max_scroll(viewport_h);
+            let start_y = self.editor.estimated_scroll_y().clamp(0.0, max_scroll);
+            if max_scroll > 1.0
+                && let Some(raw_target_y) = self.editor.estimated_item_top(target_item)
             {
                 let target_y = raw_target_y.clamp(0.0, max_scroll);
                 if (target_y - start_y).abs() > 1.0 {
@@ -1503,6 +1488,7 @@ impl EditorView {
         let mut scroll = self.editor.list.logical_scroll_top();
         self.editor.source = !self.editor.source;
         self.normalize_live_caret();
+        self.editor.rebuild_est_offsets();
         self.editor.list = EditorState::build_list(self.editor.list_len(), cx);
         scroll.item_ix = self.editor.item_at(top);
         scroll.offset_in_item = px(0.);

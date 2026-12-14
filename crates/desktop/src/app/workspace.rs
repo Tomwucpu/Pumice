@@ -20,7 +20,7 @@ use super::{
     toast::ToastState,
 };
 use crate::features::{
-    editor::{EditorEvent, EditorView, count_selection_stats},
+    editor::{EditorEvent, EditorView, PrebuiltDocument, count_selection_stats},
     outline::{OutlineEvent, OutlineView},
     settings::{SettingsEvent, SettingsView},
     sidebar::{SidebarEvent, SidebarView},
@@ -201,6 +201,7 @@ impl Workspace {
                 this.editor.update(cx, |ed, cx| table::grid_commit(ed, window, cx));
                 let dirty = this.editor.read(cx).editor.doc.is_dirty();
                 if this.session.closing || !dirty {
+                    this.session.flush_settings();
                     return true;
                 }
                 this.visit(Destination::Close, window, cx);
@@ -232,6 +233,7 @@ impl Workspace {
                 .and_then(|store| store.draft().ok())
                 .flatten();
             if let Some(draft) = draft {
+                this.session.has_draft = true;
                 this.offer_recovery(draft, initial, window, cx);
             } else if let Some(path) = initial {
                 this.open(path, window, cx);
@@ -370,7 +372,10 @@ impl Workspace {
             Destination::OpenAt(path, offset) => self.open_at(path, Some(offset), window, cx),
             Destination::New => self.load(None, false, None, "", false, 0, window, cx),
             Destination::Close => {
-                self.session.discard_draft();
+                self.session.open_seq += 1;
+                self.session.open_task = None;
+                self.session.discard_draft(cx);
+                self.session.flush_settings();
                 self.session.closing = true;
                 window.remove_window();
             }
@@ -389,34 +394,109 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let path = std::path::absolute(&path).unwrap_or(path);
-        match read_document(&path) {
-            Ok(file) => {
-                if let Err(err) = self.session.add_recent(&path) {
-                    self.note(format!("无法保存设置：{err:#}"), cx);
-                }
-                self.load(
-                    Some(path.clone()),
-                    file.bom,
-                    Some(file.hash),
-                    &file.source,
-                    false,
-                    caret.unwrap_or(0),
-                    window,
-                    cx,
-                );
-                let has_root = self.sidebar.read(cx).state.root.is_some();
-                if !has_root {
-                    if let Some(parent) = path.parent() {
-                        self.sidebar
-                            .update(cx, |sb, cx| sb.mount_folder(parent.to_path_buf(), true, cx));
-                    }
-                } else {
-                    self.sidebar
-                        .update(cx, |sb, cx| sb.reveal_in_tree(&path, cx));
-                }
+        // 重复点击当前已打开且无未保存改动的文件时直接短路，避免无谓重读与重排。
+        if self.session.open_task.is_none()
+            && self.session.path.as_deref() == Some(path.as_path())
+            && !self.editor.read(cx).editor.doc.is_dirty()
+        {
+            if let Some(offset) = caret {
+                self.editor.update(cx, |ed, cx| ed.jump_top(offset, window, cx));
             }
-            Err(error) => self.note(format!("{error:#}"), cx),
+            return;
         }
+
+        // 递增打开序号实现 Latest-wins：快速连点时自动取消并丢弃前序未完成任务。
+        self.session.open_seq += 1;
+        let seq = self.session.open_seq;
+        let options = self.session.markdown_options();
+
+        // 点击瞬间立刻更新侧边栏高亮，编辑器在新文档就绪前保持旧画面不白屏。
+        let recent = self.session.settings.recent.clone();
+        self.sidebar
+            .update(cx, |sb, cx| sb.set_active_file(Some(path.clone()), recent, cx));
+
+        let read_path = path.clone();
+        self.session.open_task = Some(cx.spawn_in(window, async move |weak, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let file = read_document(&read_path)?;
+                    let prebuilt = PrebuiltDocument::build(&file.source, options);
+                    anyhow::Ok((file.bom, file.hash, prebuilt))
+                })
+                .await;
+            _ = weak.update_in(cx, |this, window, cx| {
+                if this.session.open_seq != seq {
+                    return;
+                }
+                this.session.open_task = None;
+                match loaded {
+                    Ok((bom, hash, prebuilt)) => {
+                        this.session.add_recent(&path, cx);
+                        this.apply_prebuilt_load(
+                            path.clone(),
+                            bom,
+                            hash,
+                            prebuilt,
+                            caret.unwrap_or(0),
+                            window,
+                            cx,
+                        );
+                        let has_root = this.sidebar.read(cx).state.root.is_some();
+                        if !has_root
+                            && let Some(parent) = path.parent()
+                        {
+                            this.sidebar.update(cx, |sb, cx| {
+                                sb.mount_folder(parent.to_path_buf(), true, cx)
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        let fallback_path = this.session.path.clone();
+                        let recent = this.session.settings.recent.clone();
+                        this.sidebar.update(cx, |sb, cx| {
+                            sb.set_active_file(fallback_path, recent, cx);
+                        });
+                        this.note(format!("{error:#}"), cx);
+                    }
+                }
+            });
+        }));
+    }
+
+    /// 将后台线程预构建完成的文档直接移交给编辑器，主线程零同步解析。
+    #[allow(clippy::too_many_arguments)]
+    fn apply_prebuilt_load(
+        &mut self,
+        path: PathBuf,
+        bom: bool,
+        hash: [u8; 32],
+        prebuilt: PrebuiltDocument,
+        caret: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session.discard_draft(cx);
+        self.session.path = Some(path.clone());
+        self.session.bom = bom;
+        self.session.hash = Some(hash);
+        self.session.conflict = false;
+        self.session.notice = None;
+        self.toast.clear();
+        self.session.pending.clear();
+
+        self.outline.update(cx, |o, cx| o.prepare_reset(cx));
+        self.find.reset(cx);
+        self.content_footer.close_word_count(cx);
+        let recent = self.session.settings.recent.clone();
+        self.sidebar
+            .update(cx, |sb, cx| sb.set_active_file(Some(path.clone()), recent, cx));
+        let pending = self.session.pending.clone();
+        self.editor.update(cx, |ed, cx| {
+            ed.load_prebuilt_document(Some(path), pending, prebuilt, caret, window, cx);
+        });
+        self.update_title(window);
+        cx.notify();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -431,8 +511,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.session.open_seq += 1;
+        self.session.open_task = None;
         if !recovered {
-            self.session.discard_draft();
+            self.session.discard_draft(cx);
         }
         self.session.path = path.clone();
         self.session.bom = bom;
@@ -543,10 +625,8 @@ impl Workspace {
                     ed.editor.doc.mark_saved();
                     ed.set_document_path(Some(target.clone()), cx);
                 });
-                self.session.discard_draft();
-                if let Err(err) = self.session.add_recent(&target) {
-                    self.note(format!("无法保存设置：{err:#}"), cx);
-                }
+                self.session.discard_draft(cx);
+                self.session.add_recent(&target, cx);
                 self.update_title(window);
                 self.session.notice = None;
                 let recent = self.session.settings.recent.clone();
@@ -604,7 +684,7 @@ impl Workspace {
                         .update(cx, |ed, cx| ed.set_pending_pictures(pending, cx));
                     this.session.check_disk(cx);
                 } else if answer == Some(1) {
-                    this.session.discard_draft();
+                    this.session.discard_draft(cx);
                     if let Some(path) = initial {
                         this.open(path, window, cx);
                     }

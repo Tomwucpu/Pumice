@@ -38,6 +38,11 @@ pub struct DocumentSession {
     pub notice: Option<String>,
     pub draft_timer: Option<Task<()>>,
     pub activation_check: Option<Task<()>>,
+    pub open_seq: u64,
+    pub open_task: Option<Task<()>>,
+    pub settings_dirty: bool,
+    pub settings_save_task: Option<Task<()>>,
+    pub has_draft: bool,
 }
 
 impl DocumentSession {
@@ -61,6 +66,11 @@ impl DocumentSession {
             notice: None,
             draft_timer: None,
             activation_check: None,
+            open_seq: 0,
+            open_task: None,
+            settings_dirty: false,
+            settings_save_task: None,
+            has_draft: false,
         }
     }
 
@@ -80,24 +90,66 @@ impl DocumentSession {
         }
     }
 
-    pub fn persist_settings(&self) -> Result<()> {
+    pub fn persist_settings(&mut self) -> Result<()> {
+        self.settings_save_task.take();
+        self.settings_dirty = false;
         if let Some(store) = &self.store {
             store.save_settings(&self.settings)?;
         }
         Ok(())
     }
 
-    pub fn add_recent(&mut self, path: &Path) -> Result<()> {
+    /// 500ms 防抖并在后台线程异步保存设置，避免切文件时在主线程触发 `sync_all()` 阻塞。
+    pub fn schedule_save_settings(&mut self, cx: &mut Context<Workspace>) {
+        self.settings_dirty = true;
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let snapshot = self.settings.clone();
+        self.settings_save_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let result = cx
+                .background_executor()
+                .spawn(async move { store.save_settings(&snapshot) })
+                .await;
+            _ = weak.update(cx, |this, cx| {
+                this.session.settings_save_task = None;
+                match result {
+                    Ok(()) => this.session.settings_dirty = false,
+                    Err(err) => this.note(format!("无法保存设置：{err:#}"), cx),
+                }
+            });
+        }));
+    }
+
+    /// 窗口退出前同步刷盘尚未落盘的防抖设置。
+    pub fn flush_settings(&mut self) {
+        if self.settings_dirty {
+            let _ = self.persist_settings();
+        }
+    }
+
+    pub fn add_recent(&mut self, path: &Path, cx: &mut Context<Workspace>) {
         self.settings.recent.retain(|item| item != path);
         self.settings.recent.insert(0, path.to_owned());
         self.settings.recent.truncate(10);
-        self.persist_settings()
+        self.schedule_save_settings(cx);
     }
 
-    pub fn discard_draft(&mut self) {
+    pub fn discard_draft(&mut self, cx: &mut Context<Workspace>) {
         self.draft_timer.take();
-        if let Some(store) = &self.store {
-            let _ = store.clear_draft();
+        if !self.has_draft {
+            return;
+        }
+        self.has_draft = false;
+        if let Some(store) = self.store.clone() {
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = store.clear_draft();
+                })
+                .detach();
         }
     }
 
@@ -119,7 +171,7 @@ impl DocumentSession {
                     )
                 };
                 if !dirty {
-                    _ = store.clear_draft();
+                    this.session.discard_draft(cx);
                     return;
                 }
                 let draft = Draft {
@@ -132,6 +184,8 @@ impl DocumentSession {
                 };
                 if let Err(error) = store.save_draft(&draft) {
                     this.note(format!("无法保存恢复草稿：{error:#}"), cx);
+                } else {
+                    this.session.has_draft = true;
                 }
             });
         }));

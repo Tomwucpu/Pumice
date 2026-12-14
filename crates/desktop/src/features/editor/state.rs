@@ -11,7 +11,7 @@ use std::{
 use gpui::*;
 use pumice_core::{
     BlockTree, CodeBlock, DocStats, Document, HighlightToken, Markdown, MarkdownOptions, Rows,
-    Selection, TopBlock, count_doc_stats, highlight_block, prefix_boundary,
+    Selection, TopBlock, TopBlockKind, count_doc_stats, highlight_block, prefix_boundary,
 };
 
 use super::{
@@ -25,9 +25,122 @@ use crate::{
 };
 
 pub const SYNC_PARSE_LIMIT: usize = 64 * 1024;
-pub const MEASURE_ALL_LIMIT: usize = 2000;
 pub const SCROLLBAR_HOLD: Duration = Duration::from_millis(1200);
 pub const SCROLLBAR_MIN_THUMB: f32 = 28.0;
+const EST_LIVE_LINE_H: f32 = 27.2;
+const EST_SOURCE_LINE_H: f32 = 24.0;
+const EST_BOTTOM_PAD: f32 = 64.0;
+
+/// 后台线程预构建完成的文档快照，供切文件时 O(1) 移交主线程，避免首帧同步解析。
+pub struct PrebuiltDocument {
+    pub doc: Document,
+    pub parsed: Markdown,
+    pub block_tree: BlockTree,
+    pub rows: Rows,
+    pub outline: Vec<OutlineEntry>,
+    pub stats: DocStats,
+}
+
+impl PrebuiltDocument {
+    /// 在后台线程一次性完成 Rope 构建、全量 Markdown 解析、大纲提取、字数统计、块树与行索引构建。
+    pub fn build(text: &str, options: MarkdownOptions) -> Self {
+        let doc = Document::new(text);
+        let parsed = Markdown::parse_with(text, options);
+        let outline = parsed
+            .headings
+            .iter()
+            .map(|heading| OutlineEntry {
+                level: heading.level,
+                title: heading.title.clone(),
+                start: heading.range.start,
+            })
+            .collect();
+        let stats = count_doc_stats(text, options);
+        let open_details = BTreeSet::new();
+        let block_tree = BlockTree::build_with_open_details(
+            text,
+            &parsed,
+            &pumice_core::blocks::BlockMetrics::default(),
+            &open_details,
+        );
+        let rows = Rows::new(&doc);
+        Self {
+            doc,
+            parsed,
+            block_tree,
+            rows,
+            outline,
+            stats,
+        }
+    }
+}
+
+/// 根据顶层块列表生成估算顶部像素前缀和（长度 `items.len() + 1`），用于零全量测量下的滚动条与跳转定位。
+pub(super) fn build_est_offsets_live(items: &[TopBlock]) -> Vec<f32> {
+    let mut offsets = Vec::with_capacity(items.len() + 1);
+    let mut acc = 0.0f32;
+    offsets.push(0.0);
+    for block in items {
+        let h = if block.kind == TopBlockKind::DetailsFooter {
+            0.0
+        } else {
+            let lines = (block.last_line.saturating_sub(block.first_line) + 1) as f32;
+            let body = match block.kind {
+                TopBlockKind::Heading(1) => lines * 44.0,
+                TopBlockKind::Heading(2) => lines * 36.0,
+                TopBlockKind::Heading(3) => lines * 31.0,
+                TopBlockKind::Heading(_) => lines * EST_LIVE_LINE_H,
+                TopBlockKind::Code | TopBlockKind::CodeChunk => lines * 22.0 + 18.0,
+                TopBlockKind::Table => lines * 34.0 + 12.0,
+                TopBlockKind::Rule => 24.0,
+                TopBlockKind::MathPlaceholder => 42.0,
+                _ => lines * EST_LIVE_LINE_H,
+            };
+            (block.gap_before + body).max(1.0)
+        };
+        acc += h;
+        offsets.push(acc);
+    }
+    offsets
+}
+
+/// 根据源码模式总显示行数生成估算顶部像素前缀和。
+pub(super) fn build_est_offsets_source(count: usize) -> Vec<f32> {
+    let mut offsets = Vec::with_capacity(count + 1);
+    for i in 0..=count {
+        offsets.push(i as f32 * EST_SOURCE_LINE_H);
+    }
+    offsets
+}
+
+/// 将列表逻辑滚动位置映射为估算像素坐标。
+pub(super) fn estimated_scroll_y_from(offsets: &[f32], scroll: ListOffset) -> f32 {
+    if offsets.len() <= 1 {
+        return 0.0;
+    }
+    let count = offsets.len() - 1;
+    let ix = scroll.item_ix.min(count - 1);
+    let item_h = (offsets[ix + 1] - offsets[ix]).max(0.0);
+    let in_item = f32::from(scroll.offset_in_item).clamp(0.0, item_h);
+    offsets[ix] + in_item
+}
+
+/// 将估算像素坐标二分映射为 `ListOffset`，支持在未全量测量时直接跳转/拖拽到文档任意位置。
+pub(super) fn list_offset_for_y(offsets: &[f32], y: f32) -> ListOffset {
+    if offsets.len() <= 1 {
+        return top_aligned(0);
+    }
+    let count = offsets.len() - 1;
+    let total = offsets[count];
+    let clamped = y.clamp(0.0, total);
+    let pos = offsets.partition_point(|&top| top <= clamped);
+    let item_ix = pos.saturating_sub(1).min(count - 1);
+    let offset_in_item = (clamped - offsets[item_ix]).max(0.0);
+    ListOffset {
+        item_ix,
+        offset_in_item: px(offset_in_item),
+    }
+}
 
 pub(super) struct Composition {
     pub original: Range<usize>,
@@ -327,6 +440,7 @@ pub struct EditorState {
     pub(super) scrollbar_opacity: Tween,
     pub(super) scrollbar_fade_task: Option<Task<()>>,
     pub(super) scrollbar_track_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(super) est_offsets: Vec<f32>,
 }
 
 impl EditorState {
@@ -370,16 +484,12 @@ impl EditorState {
             scrollbar_opacity: Tween::settled(0.0, anim::SCROLLBAR_OUT),
             scrollbar_fade_task: None,
             scrollbar_track_bounds: Rc::new(Cell::new(None)),
+            est_offsets: vec![0.0],
         }
     }
 
     pub(super) fn build_list(count: usize, cx: &mut Context<super::EditorView>) -> ListState {
         let list = ListState::new(count, ListAlignment::Top, px(160.));
-        let list = if count <= MEASURE_ALL_LIMIT {
-            list.measure_all()
-        } else {
-            list
-        };
         let weak = cx.weak_entity();
         list.set_scroll_handler(move |_, _, cx| {
             let _ = weak.update(cx, |ed, cx| {
@@ -387,6 +497,49 @@ impl EditorState {
             });
         });
         list
+    }
+
+    /// 重建估算高度前缀和，供悬浮滚动条与大纲平滑跳转在懒测量模式下使用。
+    pub(super) fn rebuild_est_offsets(&mut self) {
+        self.est_offsets = if self.source {
+            build_est_offsets_source(self.view_rows().count(self.view().0))
+        } else {
+            build_est_offsets_live(&self.tree().items)
+        };
+    }
+
+    pub(super) fn estimated_total_height(&self) -> f32 {
+        let base = self.est_offsets.last().copied().unwrap_or(0.0);
+        if base > 0.0 { base + EST_BOTTOM_PAD } else { 0.0 }
+    }
+
+    pub(super) fn estimated_max_scroll(&self, viewport_h: f32) -> f32 {
+        if self.list_len() == 0 || viewport_h <= 1.0 {
+            return 0.0;
+        }
+        let est_max = (self.estimated_total_height() - viewport_h).max(0.0);
+        let measured_max = f32::from(self.list.max_offset_for_scrollbar().height).max(0.0);
+        if est_max > 1.0 {
+            est_max.max(measured_max)
+        } else {
+            measured_max
+        }
+    }
+
+    pub(super) fn estimated_scroll_y(&self) -> f32 {
+        estimated_scroll_y_from(&self.est_offsets, self.list.logical_scroll_top())
+    }
+
+    pub(super) fn estimated_item_top(&self, item: usize) -> Option<f32> {
+        let count = self.est_offsets.len().saturating_sub(1);
+        if count == 0 || item >= count {
+            return None;
+        }
+        self.est_offsets.get(item).copied()
+    }
+
+    pub(super) fn list_offset_for_estimated_y(&self, y: f32) -> ListOffset {
+        list_offset_for_y(&self.est_offsets, y)
     }
 
     pub fn top_offset(&self) -> usize {
@@ -472,8 +625,40 @@ impl EditorState {
             &pumice_core::blocks::BlockMetrics::default(),
             &self.open_details,
         );
+        self.rebuild_est_offsets();
         self.reset_items();
         self.reveal(caret);
+    }
+
+    /// 直接移交后台线程预构建完成的文档模型，主线程零解析、零建树、零统计。
+    pub fn load_prebuilt(&mut self, prebuilt: PrebuiltDocument, caret: usize) {
+        self.expanded_inline = None;
+        self.frozen_inline = None;
+        self.text_drag = TextDrag::Idle;
+        self.open_details.clear();
+        self.doc = prebuilt.doc;
+        let caret = self.doc.floor_boundary(caret.min(self.doc.len()));
+        self.selection = Selection::caret(caret);
+        self.generation += 1;
+        self.parsed = prebuilt.parsed;
+        self.parsed_generation = self.generation;
+        self.parsed_revision = self.doc.revision();
+        self.parsing = false;
+        self.queued = None;
+        self.highlights.borrow_mut().clear();
+        self.shapes.borrow_mut().clear();
+        self.outline = prebuilt.outline;
+        self.hits.clear();
+        self.hit = None;
+        self.stats = prebuilt.stats;
+        self.composition = None;
+        self.task_anim = None;
+        self.pending_reveal = None;
+        self.scroll_anim = None;
+        self.scrollbar_drag = None;
+        self.rows = prebuilt.rows;
+        self.block_tree = prebuilt.block_tree;
+        self.rebuild_est_offsets();
     }
 
     pub fn clear_shape_cache(&self) {
@@ -562,19 +747,6 @@ impl EditorState {
         self.list.reset(self.list_len());
     }
 
-    /// 零副作用查询目标列表项顶部的像素滚动坐标（依赖全量测量，超大文档可能未测量）。
-    pub fn item_scroll_top(&self, item: usize) -> Option<f32> {
-        let count = self.list.item_count();
-        if count == 0 || item >= count {
-            return None;
-        }
-        let saved = self.list.logical_scroll_top();
-        self.list.scroll_to(top_aligned(item));
-        let y = -f32::from(self.list.scroll_px_offset_for_scrollbar().y);
-        self.list.scroll_to(saved);
-        Some(y.max(0.0))
-    }
-
     /// 在列表完成测量后检查目标偏移是否在当前视口内；若已在视野中则保持不动，仅在溢出时最小幅度揭示。
     pub fn ensure_offset_visible(&self, offset: usize) -> bool {
         let item = self.item_at(offset);
@@ -630,22 +802,7 @@ impl EditorState {
             return true;
         }
         if item > scroll_top.item_ix {
-            if self.list.item_count() <= MEASURE_ALL_LIMIT {
-                if let Some(target_top) = self.item_scroll_top(item) {
-                    let next_item_top = self
-                        .item_scroll_top(item + 1)
-                        .unwrap_or_else(|| target_top + f32::from(viewport.size.height).min(40.0));
-                    let view_h = f32::from(viewport.size.height);
-                    let cur_y = -f32::from(self.list.scroll_px_offset_for_scrollbar().y);
-                    if target_top >= cur_y && next_item_top <= cur_y + view_h {
-                        return false;
-                    }
-                    let goal = (next_item_top - view_h).max(0.0).min(target_top);
-                    self.list.set_offset_from_scrollbar(point(px(0.), -px(goal)));
-                    return true;
-                }
-            }
-            self.list.scroll_to(top_aligned(item));
+            self.list.scroll_to_reveal_item(item);
             return true;
         }
         false
@@ -1037,5 +1194,59 @@ mod tests {
         );
         assert_eq!(old_range, 1..2);
         assert!(new_count > 20);
+    }
+
+    #[test]
+    fn est_offsets_are_monotonic_and_round_trip_scroll_positions() {
+        use gpui::px;
+        use pumice_core::{BlockTree, Markdown};
+
+        // 空列表与源码模式边界
+        assert_eq!(super::build_est_offsets_live(&[]), vec![0.0]);
+        let empty_mapped = super::list_offset_for_y(&[0.0], 100.0);
+        assert_eq!(empty_mapped.item_ix, 0);
+        assert_eq!(empty_mapped.offset_in_item, px(0.));
+        let src_offsets = super::build_est_offsets_source(5);
+        assert_eq!(src_offsets.len(), 6);
+        assert_eq!(src_offsets[0], 0.0);
+        assert_eq!(src_offsets[5], 120.0);
+
+        // Live 模式包含标题、段落、代码块与表格
+        let md_src = "# 标题\n\n第一段\n\n```rust\nfn main() {}\n```\n\n| A | B |\n| - | - |\n| 1 | 2 |\n";
+        let md = Markdown::parse(md_src);
+        let tree = BlockTree::build(md_src, &md);
+        let offsets = super::build_est_offsets_live(&tree.items);
+        assert_eq!(offsets.len(), tree.items.len() + 1);
+        for w in offsets.windows(2) {
+            assert!(w[1] >= w[0]);
+        }
+
+        // 负值与超界值均安全钳制，中间值精确回映射
+        let neg_mapped = super::list_offset_for_y(&offsets, -20.0);
+        assert_eq!(neg_mapped.item_ix, 0);
+        assert_eq!(neg_mapped.offset_in_item, px(0.));
+        let mid_y = offsets[2] + 5.0;
+        let mapped = super::list_offset_for_y(&offsets, mid_y);
+        assert_eq!(mapped.item_ix, 2);
+        assert!((f32::from(mapped.offset_in_item) - 5.0).abs() < 1e-3);
+        let recovered = super::estimated_scroll_y_from(&offsets, mapped);
+        assert!((recovered - mid_y).abs() < 1e-3);
+
+        let end_mapped = super::list_offset_for_y(&offsets, *offsets.last().unwrap() + 500.0);
+        assert_eq!(end_mapped.item_ix, tree.items.len() - 1);
+    }
+
+    #[test]
+    fn prebuilt_document_matches_parsed_headings_and_stats() {
+        use pumice_core::MarkdownOptions;
+
+        let src = "# 一级标题\n\n正文内容 Hello World\n\n## 二级标题\n\n- 列表项\n";
+        let prebuilt = super::PrebuiltDocument::build(src, MarkdownOptions::default());
+        assert_eq!(prebuilt.doc.len(), src.len());
+        assert_eq!(prebuilt.outline.len(), 2);
+        assert_eq!(prebuilt.outline[0].title, "一级标题");
+        assert_eq!(prebuilt.outline[1].title, "二级标题");
+        assert!(!prebuilt.block_tree.items.is_empty());
+        assert!(prebuilt.stats.words > 0);
     }
 }
