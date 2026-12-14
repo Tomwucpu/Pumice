@@ -25,10 +25,11 @@ impl EditorView {
                         this.editor.doc.revision(),
                         this.editor.generation,
                         this.markdown_options,
+                        this.editor.open_details.clone(),
                     )
                 })
                 .ok();
-            let Some((snapshot, revision, generation, options)) = snapshot else {
+            let Some((snapshot, revision, generation, options, open_details)) = snapshot else {
                 return;
             };
             let parsed = cx
@@ -46,7 +47,12 @@ impl EditorView {
                         })
                         .collect::<Vec<_>>();
                     let stats = count_doc_stats(&text, options);
-                    let tree = BlockTree::build(&text, &markdown);
+                    let tree = BlockTree::build_with_open_details(
+                        &text,
+                        &markdown,
+                        &pumice_core::blocks::BlockMetrics::default(),
+                        &open_details,
+                    );
                     (markdown, outline, stats, tree)
                 })
                 .await;
@@ -98,7 +104,12 @@ impl EditorView {
             self.editor.stats = count_doc_stats(&text, options);
             let top = self.top_offset_helper();
             let mut scroll = self.editor.list.logical_scroll_top();
-            self.editor.block_tree = BlockTree::build(&text, &markdown);
+            self.editor.block_tree = BlockTree::build_with_open_details(
+                &text,
+                &markdown,
+                &pumice_core::blocks::BlockMetrics::default(),
+                &self.editor.open_details,
+            );
             self.editor.reset_items();
             scroll.item_ix = self.editor.item_at(top);
             self.editor.list.scroll_to(scroll);
@@ -209,5 +220,41 @@ impl EditorView {
             offset_in_item: px(offset),
         });
         cx.notify();
+    }
+
+    /// 切换详情块展开态后局部重算块树并通过 `diff_block_splice` 增量更新虚拟列表。
+    pub(super) fn rebuild_block_tree_after_details(
+        &mut self,
+        details_start: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editor.source {
+            return;
+        }
+        let old_items = std::mem::take(&mut self.editor.block_tree.items);
+        let text = self.editor.doc.snapshot().to_string();
+        self.editor.block_tree = BlockTree::build_with_open_details(
+            &text,
+            &self.editor.parsed,
+            &pumice_core::blocks::BlockMetrics::default(),
+            &self.editor.open_details,
+        );
+        let new_items = &self.editor.block_tree.items;
+        let anchor_range = details_start..details_start;
+        let (old_splice, new_count) =
+            super::state::diff_block_splice(&old_items, new_items, &anchor_range, 0);
+        if (old_items.len() <= super::state::MEASURE_ALL_LIMIT)
+            != (new_items.len() <= super::state::MEASURE_ALL_LIMIT)
+        {
+            let top = self.editor.top_offset();
+            let prev = self.editor.list.logical_scroll_top();
+            self.editor.list = super::state::EditorState::build_list(new_items.len(), cx);
+            self.editor.list.scroll_to(ListOffset {
+                item_ix: self.editor.item_at(top),
+                offset_in_item: prev.offset_in_item,
+            });
+        } else {
+            self.editor.list.splice(old_splice, new_count);
+        }
     }
 }

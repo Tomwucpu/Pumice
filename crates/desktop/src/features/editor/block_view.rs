@@ -16,12 +16,14 @@ impl EditorView {
         window: &mut Window,
         cx: &App,
     ) -> AnyElement {
+        let (doc, _) = self.editor.view();
         let mut body = div().flex().flex_col().w(width);
         let mut first_content = node.first_line;
         let mut end_content = node.last_line + 1;
         match node.kind {
-            K::Details => {
-                let (_, summary) = self.editor.view().0.line(node.first_line + 1);
+            K::DetailsFooter => return div().h_0().into_any_element(),
+            K::Details | K::DetailsHeader => {
+                let (_, summary) = doc.line(node.first_line + 1);
                 let label = summary
                     .trim()
                     .trim_start_matches("<summary>")
@@ -40,18 +42,24 @@ impl EditorView {
                             if !ed.editor.open_details.remove(&start) {
                                 ed.editor.open_details.insert(start);
                             }
+                            ed.rebuild_block_tree_after_details(start, cx);
                             cx.notify();
                         });
                     });
                 body = body.child(toggle);
-                if !expanded {
+                if node.kind == K::DetailsHeader || !expanded {
                     return body.pt(px(node.gap_before)).into_any_element();
                 }
                 first_content += 2;
                 end_content -= 1;
             }
-            K::Quote | K::Alert(_) => {
-                let color = if let K::Alert(a) = node.kind {
+            K::Quote | K::Alert(_) | K::QuoteChunk { .. } => {
+                let (alert, show_header) = match node.kind {
+                    K::Alert(a) => (Some(a), true),
+                    K::QuoteChunk { alert, first } => (alert, first),
+                    _ => (None, false),
+                };
+                let color = if let Some(a) = alert {
                     let (name, index) = match a {
                         AlertKind::Note => ("Note", 0),
                         AlertKind::Tip => ("Tip", 1),
@@ -60,12 +68,14 @@ impl EditorView {
                         AlertKind::Caution => ("Caution", 4),
                     };
                     let col = theme.markdown.alerts[index];
-                    body = body.child(
-                        div()
-                            .text_color(col)
-                            .font_weight(FontWeight::BOLD)
-                            .child(name),
-                    );
+                    if show_header {
+                        body = body.child(
+                            div()
+                                .text_color(col)
+                                .font_weight(FontWeight::BOLD)
+                                .child(name),
+                        );
+                    }
                     col
                 } else {
                     theme.borders.strong
@@ -79,7 +89,10 @@ impl EditorView {
                 if self
                     .editor
                     .view_syntax()
-                    .and_then(|m| m.code_block_at(node.range.start))
+                    .and_then(|m| {
+                        m.code_block_at(node.range.start)
+                            .or_else(|| m.code_block_at(doc.line_end(node.first_line)))
+                    })
                     .is_some_and(|c| c.language.as_deref() == Some("mermaid")) =>
             {
                 body = body.child(div().text_color(theme.accent.primary).child("Mermaid"));
@@ -123,7 +136,12 @@ impl EditorView {
         }
 
         let rows = self.editor.view_rows();
-        let inner = if matches!(node.kind, K::Quote | K::Alert(_)) {
+        let quoted = matches!(node.kind, K::Quote | K::Alert(_) | K::QuoteChunk { .. });
+        let first_of_quote = matches!(
+            node.kind,
+            K::Quote | K::Alert(_) | K::QuoteChunk { first: true, .. }
+        );
+        let inner = if quoted {
             (width - px(34.)).max(px(80.))
         } else if node.kind == K::FrontMatter {
             (width - px(32.)).max(px(1.))
@@ -135,7 +153,6 @@ impl EditorView {
             let (_, raw) = doc.line(line);
             raw.contains('>') && raw.chars().all(|c| c == '>' || c.is_whitespace())
         };
-        let quoted = matches!(node.kind, K::Quote | K::Alert(_));
         let editing_line = doc.line_at(selection.head);
         let visible_rows = rows.row(doc, node.range.start)
             ..rows.row(doc, node.range.end.saturating_sub(1).max(node.range.start)) + 1;
@@ -143,7 +160,11 @@ impl EditorView {
         let mut next = first_content;
         for child in &node.children {
             for line in next..child.first_line {
-                if quoted && line > node.first_line && line != editing_line && quote_separator(line) {
+                if quoted
+                    && (!first_of_quote || line > node.first_line)
+                    && line != editing_line
+                    && quote_separator(line)
+                {
                     continue;
                 }
                 for row in rows.first(line).max(visible_rows.start)

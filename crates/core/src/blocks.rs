@@ -1,7 +1,13 @@
 //! 以源文字节区间组织递归容器，顶层条目直接对应虚拟列表。
+use std::collections::BTreeSet;
+
 use crate::{BlockKind, Markdown, Span};
 /// 源码行与超长段落的分页共享字节步长，避免重复排版同一片文字。
 pub const ROW_CHUNK_BYTES: usize = 768;
+/// 单个列表分片最多保留的直接子项数。
+pub const LIST_CHUNK_ITEMS: usize = 64;
+/// 单个虚拟列表项允许的最大源文行数，超出时对列表、引用与展开详情块做递归拆分。
+pub const CONTAINER_CHUNK_LINES: usize = 64;
 /// 相邻段落之间的默认间距（Typora 默认主题为 0.8em）。
 pub const PARAGRAPH_GAP: f32 = 12.8;
 /// 列表项之间的默认垂直间距（对齐 Typora `li p { margin: 0.5rem 0; }`）。
@@ -60,6 +66,10 @@ pub enum TopBlockKind {
     List { ordered: bool },
     ListItem { ordered: bool },
     Quote,
+    QuoteChunk {
+        alert: Option<AlertKind>,
+        first: bool,
+    },
     Code,
     Table,
     Rule,
@@ -70,6 +80,8 @@ pub enum TopBlockKind {
     Toc,
     FootnoteDef,
     Details,
+    DetailsHeader,
+    DetailsFooter,
     ImageBlock,
     MathPlaceholder,
 }
@@ -155,6 +167,15 @@ impl BlockTree {
     }
 
     pub fn build_with_metrics(text: &str, md: &Markdown, metrics: &BlockMetrics) -> Self {
+        Self::build_with_open_details(text, md, metrics, &BTreeSet::new())
+    }
+
+    pub fn build_with_open_details(
+        text: &str,
+        md: &Markdown,
+        metrics: &BlockMetrics,
+        open_details: &BTreeSet<usize>,
+    ) -> Self {
         use TopBlockKind as K;
         let starts: Vec<_> = std::iter::once(0)
             .chain(text.match_indices('\n').map(|(p, _)| p + 1))
@@ -253,7 +274,7 @@ impl BlockTree {
         }
         let mut items = vec![];
         let mut next = 0;
-        for mut n in roots {
+        for n in roots {
             for i in next..n.first_line {
                 // 首尾分隔行已由块间距表示，无需额外的空节点。
                 let separator = (next > 0 && i == next)
@@ -263,43 +284,7 @@ impl BlockTree {
                 }
             }
             next = n.last_line + 1;
-            match n.kind {
-                K::List { ordered } if n.children.len() > 64 => {
-                    let children = std::mem::take(&mut n.children);
-                    let mut iter = children.into_iter().peekable();
-                    while iter.peek().is_some() {
-                        let children: Vec<_> = iter.by_ref().take(64).collect();
-                        let mut chunk = node(
-                            K::ListChunk { ordered },
-                            children[0].first_line,
-                            children.last().unwrap().last_line,
-                        );
-                        chunk.children = children;
-                        items.push(chunk);
-                    }
-                }
-                K::Code => {
-                    let code = md.code_block_at(n.range.start);
-                    let open = usize::from(code.is_some_and(|c| c.fenced));
-                    let close = usize::from(code.is_some_and(|c| c.close_line.is_some()));
-                    let begin = n.first_line + open;
-                    let end = (n.last_line + 1).saturating_sub(close);
-                    if end.saturating_sub(begin) <= 128 {
-                        items.push(n);
-                        continue;
-                    }
-                    for body in (begin..end).step_by(128) {
-                        let first = if body == begin { n.first_line } else { body };
-                        let last = if body + 128 >= end {
-                            n.last_line
-                        } else {
-                            body + 127
-                        };
-                        items.push(node(K::CodeChunk, first, last));
-                    }
-                }
-                _ => items.push(n),
-            }
+            items.push(n);
         }
         for i in next..starts.len() {
             // 文末首个空行是分隔符；全空文档保留首行供输入。
@@ -358,42 +343,374 @@ impl BlockTree {
                 gaps(&mut n.children, Some(n.kind), n.first_line, metrics);
             }
         }
-        // 压力样本可能把整份文档放在同一段内。每页最多放四个长行片段。
-        let mut pages = Vec::with_capacity(items.len());
-        for n in items {
-            if matches!(n.kind, K::Empty | K::Paragraph)
-                && n.children.is_empty()
-                && n.range.len() > ROW_CHUNK_BYTES * 4
-            {
+        // 先在完整语义树上计算节点间距，再做容器拆分与扁平化，避免拆散后丢失父子排版语义。
+        gaps(&mut items, None, 0, metrics);
+
+        struct BuildCtx<'a> {
+            text: &'a str,
+            md: &'a Markdown,
+            starts: &'a [usize],
+            open_details: &'a BTreeSet<usize>,
+        }
+        impl<'a> BuildCtx<'a> {
+            fn pos(&self, i: usize) -> usize {
+                self.starts.get(i).copied().unwrap_or(self.text.len())
+            }
+            fn line_node(&self, kind: TopBlockKind, first_line: usize, last_line: usize) -> TopBlock {
+                TopBlock {
+                    kind,
+                    first_line,
+                    last_line,
+                    range: self.pos(first_line)..self.pos(last_line + 1),
+                    gap_before: 0.,
+                    children: vec![],
+                }
+            }
+        }
+
+        fn span_lines(node: &TopBlock) -> usize {
+            node.last_line.saturating_sub(node.first_line) + 1
+        }
+
+        fn emit_gap_lines(
+            from: usize,
+            to: usize,
+            pending_gap: &mut Option<f32>,
+            ctx: &BuildCtx<'_>,
+            out: &mut Vec<TopBlock>,
+        ) {
+            for line in from..to {
+                let range = ctx.pos(line)..ctx.pos(line + 1);
+                let kind = if ctx.text.get(range.clone()).is_some_and(|s| s.trim().is_empty()) {
+                    TopBlockKind::Empty
+                } else {
+                    TopBlockKind::Paragraph
+                };
+                let mut block = ctx.line_node(kind, line, line);
+                block.range = range;
+                block.gap_before = pending_gap.take().unwrap_or(0.);
+                out.push(block);
+            }
+        }
+
+        fn emit_container_children(
+            parent: TopBlock,
+            inherited_gap: f32,
+            ctx: &BuildCtx<'_>,
+            out: &mut Vec<TopBlock>,
+        ) {
+            let parent_start = parent.range.start;
+            let parent_first = parent.first_line;
+            let parent_last = parent.last_line;
+            let mut next_line = parent_first;
+            let mut pending_gap = Some(inherited_gap);
+            for mut child in parent.children {
+                if next_line < child.first_line {
+                    emit_gap_lines(next_line, child.first_line, &mut pending_gap, ctx, out);
+                    next_line = child.first_line;
+                }
+                if child.first_line == parent_first
+                    && next_line == parent_first
+                    && child.range.start > parent_start
+                {
+                    child.range.start = parent_start;
+                }
+                let child_last = child.last_line;
+                let extra = pending_gap.take().unwrap_or(0.);
+                emit_node(child, extra, ctx, out);
+                next_line = next_line.max(child_last + 1);
+            }
+            if next_line <= parent_last {
+                emit_gap_lines(next_line, parent_last + 1, &mut pending_gap, ctx, out);
+            }
+        }
+
+        fn flush_list_batch(
+            ordered: bool,
+            batch: &mut Vec<TopBlock>,
+            batch_gap: &mut Option<f32>,
+            ctx: &BuildCtx<'_>,
+            out: &mut Vec<TopBlock>,
+        ) {
+            if batch.is_empty() {
+                return;
+            }
+            let children = std::mem::take(batch);
+            let first_line = children[0].first_line;
+            let last_line = children.last().unwrap().last_line;
+            let mut chunk = ctx.line_node(TopBlockKind::ListChunk { ordered }, first_line, last_line);
+            chunk.gap_before = batch_gap
+                .take()
+                .unwrap_or(0.)
+                .max(children[0].gap_before);
+            chunk.children = children;
+            chunk.children[0].gap_before = 0.;
+            out.push(chunk);
+        }
+
+        fn emit_code(mut n: TopBlock, effective_gap: f32, ctx: &BuildCtx<'_>, out: &mut Vec<TopBlock>) {
+            let code = ctx
+                .md
+                .code_block_at(n.range.start)
+                .or_else(|| ctx.md.code_block_at(ctx.pos(n.first_line + 1).saturating_sub(1)));
+            let open = usize::from(code.is_some_and(|c| c.fenced));
+            let close = usize::from(code.is_some_and(|c| c.close_line.is_some()));
+            let begin = n.first_line + open;
+            let end = (n.last_line + 1).saturating_sub(close);
+            if end.saturating_sub(begin) <= 128 {
+                n.gap_before = effective_gap;
+                out.push(n);
+                return;
+            }
+            for (ix, body) in (begin..end).step_by(128).enumerate() {
+                let first = if body == begin { n.first_line } else { body };
+                let last = if body + 128 >= end {
+                    n.last_line
+                } else {
+                    body + 127
+                };
+                let mut chunk = ctx.line_node(TopBlockKind::CodeChunk, first, last);
+                if ix == 0 {
+                    chunk.gap_before = effective_gap;
+                }
+                out.push(chunk);
+            }
+        }
+
+        fn emit_paragraph(mut n: TopBlock, effective_gap: f32, ctx: &BuildCtx<'_>, out: &mut Vec<TopBlock>) {
+            if n.children.is_empty() && n.range.len() > ROW_CHUNK_BYTES * 4 {
                 let mut start = n.range.start;
+                let mut first = true;
                 while start < n.range.end {
-                    let line = starts.partition_point(|p| *p <= start).saturating_sub(1);
-                    let next = pos(line + 1).min(n.range.end);
-                    let mut end = (pos(line)
-                        + ((start - pos(line)) / ROW_CHUNK_BYTES + 4) * ROW_CHUNK_BYTES)
+                    let line = ctx.starts.partition_point(|p| *p <= start).saturating_sub(1);
+                    let next = ctx.pos(line + 1).min(n.range.end);
+                    let mut end = (ctx.pos(line)
+                        + ((start - ctx.pos(line)) / ROW_CHUNK_BYTES + 4) * ROW_CHUNK_BYTES)
                         .min(next);
-                    while !text.is_char_boundary(end) {
+                    while !ctx.text.is_char_boundary(end) {
                         end -= 1;
                     }
-                    let mut page = node(n.kind, line, line);
+                    let mut page = ctx.line_node(n.kind, line, line);
                     page.range = start..end;
-                    pages.push(page);
+                    if first {
+                        page.gap_before = effective_gap;
+                        first = false;
+                    }
+                    out.push(page);
                     start = end;
                 }
             } else {
-                pages.push(n);
+                n.gap_before = effective_gap;
+                out.push(n);
             }
         }
-        let mut items = pages;
-        gaps(&mut items, None, 0, metrics);
+
+        fn emit_quote(mut n: TopBlock, effective_gap: f32, ctx: &BuildCtx<'_>, out: &mut Vec<TopBlock>) {
+            let alert = match n.kind {
+                TopBlockKind::Alert(a) => Some(a),
+                _ => None,
+            };
+            if span_lines(&n) <= CONTAINER_CHUNK_LINES {
+                n.gap_before = effective_gap;
+                out.push(n);
+                return;
+            }
+            let quote_first = n.first_line;
+            let quote_last = n.last_line;
+            let quote_start = n.range.start;
+            let quote_end = n.range.end;
+            // 把引用内可能超大的子块先拆平，再按行数上限聚合为连续 QuoteChunk，保持左边框无缝衔接。
+            let mut inner_flat = Vec::new();
+            let children = std::mem::take(&mut n.children);
+            for child in children {
+                let gap = child.gap_before;
+                emit_node(child, gap, ctx, &mut inner_flat);
+            }
+            let mut chunks: Vec<Vec<TopBlock>> = Vec::new();
+            let mut cur: Vec<TopBlock> = Vec::new();
+            let mut cur_first = quote_first;
+            for item in inner_flat {
+                let next_span = item.last_line.saturating_sub(cur_first) + 1;
+                if !cur.is_empty() && next_span > CONTAINER_CHUNK_LINES {
+                    cur_first = item.first_line;
+                    chunks.push(std::mem::take(&mut cur));
+                }
+                if cur.is_empty() {
+                    cur_first = item.first_line;
+                }
+                cur.push(item);
+            }
+            if !cur.is_empty() {
+                chunks.push(cur);
+            }
+            if chunks.is_empty() {
+                for first_line in (quote_first..=quote_last).step_by(CONTAINER_CHUNK_LINES) {
+                    let last_line = (first_line + CONTAINER_CHUNK_LINES - 1).min(quote_last);
+                    let first = first_line == quote_first;
+                    let mut chunk = ctx.line_node(
+                        TopBlockKind::QuoteChunk { alert, first },
+                        first_line,
+                        last_line,
+                    );
+                    if first {
+                        chunk.range.start = quote_start;
+                        chunk.gap_before = effective_gap;
+                    }
+                    if last_line == quote_last {
+                        chunk.range.end = quote_end;
+                    }
+                    out.push(chunk);
+                }
+                return;
+            }
+            let total = chunks.len();
+            let mut prev_end_line = quote_first;
+            for (ix, children) in chunks.into_iter().enumerate() {
+                let first = ix == 0;
+                let last = ix + 1 == total;
+                let first_line = if first { quote_first } else { prev_end_line };
+                let last_line = if last {
+                    quote_last
+                } else {
+                    children.last().unwrap().last_line
+                };
+                prev_end_line = last_line + 1;
+                let mut chunk = ctx.line_node(
+                    TopBlockKind::QuoteChunk { alert, first },
+                    first_line,
+                    last_line,
+                );
+                if first {
+                    chunk.range.start = quote_start;
+                    chunk.gap_before = effective_gap;
+                }
+                if last {
+                    chunk.range.end = quote_end;
+                }
+                chunk.children = children;
+                out.push(chunk);
+            }
+        }
+
+        fn emit_node(
+            mut n: TopBlock,
+            inherited_gap: f32,
+            ctx: &BuildCtx<'_>,
+            out: &mut Vec<TopBlock>,
+        ) {
+            use TopBlockKind as K;
+            let effective_gap = inherited_gap.max(n.gap_before);
+            let lines = span_lines(&n);
+            match n.kind {
+                K::List { ordered } | K::ListChunk { ordered } => {
+                    if n.children.is_empty()
+                        || (n.children.len() <= LIST_CHUNK_ITEMS && lines <= CONTAINER_CHUNK_LINES)
+                    {
+                        n.gap_before = effective_gap;
+                        out.push(n);
+                        return;
+                    }
+                    let children = std::mem::take(&mut n.children);
+                    let mut batch: Vec<TopBlock> = Vec::new();
+                    let mut batch_lines = 0usize;
+                    let mut batch_gap = Some(effective_gap);
+                    for item in children {
+                        let item_lines = span_lines(&item);
+                        if item_lines > CONTAINER_CHUNK_LINES {
+                            flush_list_batch(ordered, &mut batch, &mut batch_gap, ctx, out);
+                            batch_lines = 0;
+                            let item_gap = batch_gap.take().unwrap_or(0.).max(item.gap_before);
+                            emit_container_children(item, item_gap, ctx, out);
+                        } else {
+                            if !batch.is_empty()
+                                && (batch.len() >= LIST_CHUNK_ITEMS
+                                    || batch_lines + item_lines > CONTAINER_CHUNK_LINES)
+                            {
+                                flush_list_batch(ordered, &mut batch, &mut batch_gap, ctx, out);
+                                batch_lines = 0;
+                            }
+                            if batch.is_empty() && batch_gap.is_none() {
+                                batch_gap = Some(item.gap_before);
+                            }
+                            batch_lines += item_lines;
+                            batch.push(item);
+                        }
+                    }
+                    flush_list_batch(ordered, &mut batch, &mut batch_gap, ctx, out);
+                }
+                K::ListItem { .. } => {
+                    if n.children.is_empty() || lines <= CONTAINER_CHUNK_LINES {
+                        n.gap_before = effective_gap;
+                        out.push(n);
+                    } else {
+                        emit_container_children(n, effective_gap, ctx, out);
+                    }
+                }
+                K::Quote | K::Alert(_) => emit_quote(n, effective_gap, ctx, out),
+                K::Details => {
+                    if !ctx.open_details.contains(&n.range.start) || lines <= CONTAINER_CHUNK_LINES
+                    {
+                        n.gap_before = effective_gap;
+                        out.push(n);
+                        return;
+                    }
+                    let header_last = (n.first_line + 1).min(n.last_line);
+                    let mut header = ctx.line_node(K::DetailsHeader, n.first_line, header_last);
+                    header.range.start = n.range.start;
+                    header.gap_before = effective_gap;
+                    out.push(header);
+                    let body_first = n.first_line + 2;
+                    let closing_line = n.last_line;
+                    let closing_end = n.range.end;
+                    let mut next_line = body_first;
+                    for child in std::mem::take(&mut n.children) {
+                        if next_line < child.first_line {
+                            let mut none_gap = None;
+                            emit_gap_lines(next_line, child.first_line, &mut none_gap, ctx, out);
+                        }
+                        let child_last = child.last_line;
+                        emit_node(child, 0., ctx, out);
+                        next_line = next_line.max(child_last + 1);
+                    }
+                    if next_line < closing_line {
+                        let mut none_gap = None;
+                        emit_gap_lines(next_line, closing_line, &mut none_gap, ctx, out);
+                    }
+                    let mut footer = ctx.line_node(K::DetailsFooter, closing_line, closing_line);
+                    footer.range.end = closing_end;
+                    out.push(footer);
+                }
+                K::Code => emit_code(n, effective_gap, ctx, out),
+                K::Empty | K::Paragraph => emit_paragraph(n, effective_gap, ctx, out),
+                _ => {
+                    n.gap_before = effective_gap;
+                    out.push(n);
+                }
+            }
+        }
+
+        let ctx = BuildCtx {
+            text,
+            md,
+            starts: &starts,
+            open_details,
+        };
+        let mut flat = Vec::with_capacity(items.len());
+        for n in items {
+            let gap = n.gap_before;
+            emit_node(n, gap, &ctx, &mut flat);
+        }
+        let mut items = flat;
         for i in 1..items.len() {
             let (prev, cur) = items.split_at_mut(i);
             let p = &prev[i - 1];
             let n = &mut cur[0];
-            // 文末一个换行是段内续行，无需段前距。
+            // 文末一个换行是段内续行，无需段前距；连续同组切片无缝衔接。
             if (n.kind == K::Empty && n.range.is_empty() && n.first_line == p.last_line + 1)
                 || p.last_line == n.first_line
                 || (n.kind == K::CodeChunk && p.kind == n.kind && p.range.end == n.range.start)
+                || matches!(n.kind, K::QuoteChunk { first: false, .. })
+                || n.kind == K::DetailsFooter
             {
                 n.gap_before = 0.;
             } else if matches!(n.kind, K::ListChunk { .. })
@@ -431,6 +748,78 @@ mod tests {
         assert_eq!(t.items[1].children.len(), 64);
         assert_eq!(t.items[1].gap_before, 8.);
         assert_eq!(t.item_for_offset(64 * 6), 1);
+    }
+
+    #[test]
+    fn giant_single_list_item_is_flattened_for_virtual_list() {
+        let mut text = String::from("- <role>\n  intro\n\n");
+        for i in 0..40 {
+            text.push_str(&format!(
+                "  ## Section {i}\n\n  Paragraph {i}\n\n  - sub a\n  - sub b\n\n  ```css\n  .a {{ color: red; }}\n  ```\n\n"
+            ));
+        }
+        let tree = BlockTree::build(&text, &Markdown::parse(&text));
+        assert!(tree.items.len() > 80, "items={}", tree.items.len());
+        assert_eq!(tree.items[0].range.start, 0);
+        for pair in tree.items.windows(2) {
+            assert!(pair[0].range.start <= pair[1].range.start);
+            assert!(pair[0].last_line <= pair[1].first_line);
+        }
+        let mid = text.find("## Section 20").unwrap();
+        let idx = tree.item_for_offset(mid);
+        assert_eq!(tree.items[idx].kind, TopBlockKind::Heading(2));
+        assert!(tree.items[idx].gap_before >= 16.0);
+    }
+
+    #[test]
+    fn large_quote_and_expanded_details_and_nested_code_chunk() {
+        let mut quote = String::from("> [!NOTE]\n");
+        for i in 0..45 {
+            quote.push_str(&format!("> paragraph {i}\n>\n"));
+        }
+        let tq = BlockTree::build(&quote, &Markdown::parse(&quote));
+        assert!(tq.items.len() >= 2);
+        assert_eq!(
+            tq.items[0].kind,
+            TopBlockKind::QuoteChunk {
+                alert: Some(AlertKind::Note),
+                first: true
+            }
+        );
+        assert_eq!(
+            tq.items[1].kind,
+            TopBlockKind::QuoteChunk {
+                alert: Some(AlertKind::Note),
+                first: false
+            }
+        );
+        assert_eq!(tq.items[1].gap_before, 0.0);
+
+        let mut details = String::from("<details>\n<summary>展开</summary>\n\n");
+        for i in 0..40 {
+            details.push_str(&format!("段落 {i}\n\n"));
+        }
+        details.push_str("</details>");
+        let md_details = Markdown::parse(&details);
+        let collapsed = BlockTree::build(&details, &md_details);
+        assert_eq!(collapsed.items.len(), 1);
+        assert_eq!(collapsed.items[0].kind, TopBlockKind::Details);
+
+        let mut open = BTreeSet::new();
+        open.insert(0);
+        let expanded = BlockTree::build_with_open_details(
+            &details,
+            &md_details,
+            &BlockMetrics::default(),
+            &open,
+        );
+        assert!(expanded.items.len() > 20);
+        assert_eq!(expanded.items[0].kind, TopBlockKind::DetailsHeader);
+        assert_eq!(expanded.items.last().unwrap().kind, TopBlockKind::DetailsFooter);
+
+        let nested_code = format!("- title\n\n  ```rust\n{}  ```\n", "  let x = 1;\n".repeat(130));
+        let tc = BlockTree::build(&nested_code, &Markdown::parse(&nested_code));
+        assert!(tc.items.iter().filter(|n| n.kind == TopBlockKind::CodeChunk).count() >= 2);
     }
 
     #[test]

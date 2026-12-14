@@ -138,13 +138,12 @@ pub(super) fn inline_owner_revealed(
 pub(super) struct ShapeKey {
     pub revision: u64,
     pub generation: u64,
+    pub parsed_revision: u64,
+    pub parsed_generation: u64,
     pub width: u32,
-    pub anchor: usize,
-    pub head: usize,
+    pub end: usize,
+    pub row_hash: u64,
     pub source: bool,
-    pub hits: usize,
-    pub hit: Option<usize>,
-    pub editor_focused: bool,
     pub composing: bool,
     pub dark: bool,
 }
@@ -439,6 +438,7 @@ impl EditorState {
         if text.len() <= SYNC_PARSE_LIMIT {
             self.parsed = Markdown::parse_with(text, options);
             self.parsed_generation = self.generation;
+            self.parsed_revision = self.doc.revision();
         } else {
             let cut = prefix_boundary(text, SYNC_PARSE_LIMIT);
             if cut > 0 {
@@ -448,6 +448,7 @@ impl EditorState {
                 self.parsed = Markdown::default();
                 self.parsed_generation = u64::MAX;
             }
+            self.parsed_revision = u64::MAX;
         }
         self.highlights.borrow_mut().clear();
         self.shapes.borrow_mut().clear();
@@ -459,14 +460,18 @@ impl EditorState {
         } else {
             DocStats::default()
         };
-        self.parsed_revision = u64::MAX;
         self.composition = None;
         self.task_anim = None;
         self.pending_reveal = None;
         self.scroll_anim = None;
         self.scrollbar_drag = None;
         self.rows = Rows::new(&self.doc);
-        self.block_tree = BlockTree::build(text, &self.parsed);
+        self.block_tree = BlockTree::build_with_open_details(
+            text,
+            &self.parsed,
+            &pumice_core::blocks::BlockMetrics::default(),
+            &self.open_details,
+        );
         self.reset_items();
         self.reveal(caret);
     }
@@ -891,13 +896,12 @@ mod tests {
         let light = ShapeKey {
             revision: 1,
             generation: 0,
+            parsed_revision: 1,
+            parsed_generation: 0,
             width: 728.0_f32.to_bits(),
-            anchor: 0,
-            head: 0,
+            end: 16,
+            row_hash: 0,
             source: false,
-            hits: 0,
-            hit: None,
-            editor_focused: true,
             composing: false,
             dark: theme::light().dark,
         };
@@ -990,5 +994,48 @@ mod tests {
         let (yend, rend) = anim.sample(t0 + Duration::from_millis(240));
         assert_eq!(yend, 500.0);
         assert!(!rend);
+    }
+
+    #[test]
+    fn shape_key_and_details_toggle_splice_stay_local() {
+        use std::collections::BTreeSet;
+        use pumice_core::{BlockMetrics, BlockTree, Markdown};
+
+        let a = super::ShapeKey {
+            revision: 1,
+            generation: 2,
+            parsed_revision: 1,
+            parsed_generation: 2,
+            width: 800.0f32.to_bits(),
+            end: 42,
+            row_hash: 0x1234,
+            source: false,
+            composing: false,
+            dark: false,
+        };
+        let mut b = a;
+        assert_eq!(a, b);
+        b.row_hash = 0x5678;
+        assert_ne!(a, b);
+
+        let mut src = String::from("前段\n\n<details>\n<summary>标题</summary>\n\n");
+        let details_start = src.find("<details>").unwrap();
+        for i in 0..40 {
+            src.push_str(&format!("子段 {i}\n\n"));
+        }
+        src.push_str("</details>\n\n后段");
+        let md = Markdown::parse(&src);
+        let collapsed = BlockTree::build(&src, &md);
+        let mut open = BTreeSet::new();
+        open.insert(details_start);
+        let expanded = BlockTree::build_with_open_details(&src, &md, &BlockMetrics::default(), &open);
+        let (old_range, new_count) = super::diff_block_splice(
+            &collapsed.items,
+            &expanded.items,
+            &(details_start..details_start),
+            0,
+        );
+        assert_eq!(old_range, 1..2);
+        assert!(new_count > 20);
     }
 }

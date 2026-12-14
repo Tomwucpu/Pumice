@@ -150,8 +150,12 @@ impl EditorView {
             shifted.shift_edit(range.clone(), text.len(), first, last, 0);
             self.editor.block_tree = shifted;
         } else {
-            self.editor.block_tree =
-                BlockTree::build(&self.editor.doc.snapshot().to_string(), &self.editor.parsed);
+            self.editor.block_tree = BlockTree::build_with_open_details(
+                &self.editor.doc.snapshot().to_string(),
+                &self.editor.parsed,
+                &pumice_core::blocks::BlockMetrics::default(),
+                &self.editor.open_details,
+            );
         }
         if !self.editor.source {
             let new_items = &self.editor.block_tree.items;
@@ -1394,8 +1398,12 @@ impl EditorView {
                 self.editor.parsed_generation = self.editor.generation;
                 cx.emit(EditorEvent::OutlineChanged(outline));
             }
-            self.editor.block_tree =
-                BlockTree::build(&self.editor.doc.snapshot().to_string(), &self.editor.parsed);
+            self.editor.block_tree = BlockTree::build_with_open_details(
+                &self.editor.doc.snapshot().to_string(),
+                &self.editor.parsed,
+                &pumice_core::blocks::BlockMetrics::default(),
+                &self.editor.open_details,
+            );
             self.normalize_live_caret();
             self.editor.reset_items();
             scroll.item_ix = self.editor.item_at(anchor);

@@ -1,6 +1,13 @@
 //! 编辑器视图渲染：虚拟列表装配、行分片调度、代码块卡片与任务列表交互。
 
-use std::{cell::Cell, ops::Range, rc::Rc, time::Instant};
+use std::{
+    cell::Cell,
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
+    ops::Range,
+    rc::Rc,
+    time::Instant,
+};
 
 use gpui::{prelude::*, *};
 use pumice_core::{HighlightToken, Markdown, Style as MarkdownStyle, hits_in_row};
@@ -759,8 +766,36 @@ impl EditorView {
             width
         };
 
-        let (layout_obj, mut projection, bg_spans) =
-            self.shape_or_cached_row(start, text_width, editor_focused, theme.dark, projection, window);
+        let row_hash = {
+            let mut hasher = DefaultHasher::new();
+            for span_r in revealed
+                .iter()
+                .filter(|r| r.start < span.end && r.end > span.start)
+            {
+                span_r.start.hash(&mut hasher);
+                span_r.end.hash(&mut hasher);
+            }
+            0xffu8.hash(&mut hasher);
+            for hit in &row_hits {
+                hit.start.hash(&mut hasher);
+                hit.end.hash(&mut hasher);
+                (current.as_ref() == Some(hit)).hash(&mut hasher);
+            }
+            empty_placeholder.hash(&mut hasher);
+            task_hide.as_ref().map(|r| (r.start, r.end)).hash(&mut hasher);
+            task_strike_from.hash(&mut hasher);
+            hasher.finish()
+        };
+
+        let (layout_obj, mut projection, bg_spans) = self.shape_or_cached_row(
+            start,
+            span.end,
+            text_width,
+            row_hash,
+            theme.dark,
+            projection,
+            window,
+        );
 
         let block_picture_line = syntax_live
             .is_some_and(|s| s.is_block_picture_line(line_start, doc.line_end(line)))
@@ -1070,26 +1105,27 @@ impl EditorView {
             .unwrap_or_default()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn shape_or_cached_row(
         &self,
         start: usize,
+        end: usize,
         text_width: Pixels,
-        editor_focused: bool,
+        row_hash: u64,
         dark: bool,
         mut projection: Projection,
         window: &Window,
     ) -> (RowLayout, Projection, Vec<(Range<usize>, Hsla)>) {
-        let (doc, selection) = self.editor.view();
+        let (doc, _) = self.editor.view();
         let shape_key = ShapeKey {
             revision: doc.revision(),
             generation: self.editor.generation,
+            parsed_revision: self.editor.parsed_revision,
+            parsed_generation: self.editor.parsed_generation,
             width: f32::from(text_width).to_bits(),
-            anchor: selection.anchor,
-            head: selection.head,
+            end,
+            row_hash,
             source: self.editor.source,
-            hits: self.editor.hits.len(),
-            hit: self.editor.hit,
-            editor_focused,
             composing: self.editor.composition.is_some(),
             dark,
         };
@@ -1128,10 +1164,18 @@ impl EditorView {
                         .unwrap_or_default();
                     RowLayout::Wrapped(lines)
                 };
-                if self.editor.shapes.borrow().len() > 1024 {
-                    self.editor.shapes.borrow_mut().clear();
+                let mut shapes = self.editor.shapes.borrow_mut();
+                if shapes.len() > 2048 {
+                    let rev = shape_key.revision;
+                    let gen_id = shape_key.generation;
+                    shapes.retain(|_, entry| {
+                        entry.key.revision == rev && entry.key.generation == gen_id
+                    });
+                    if shapes.len() > 2048 {
+                        shapes.clear();
+                    }
                 }
-                self.editor.shapes.borrow_mut().insert(
+                shapes.insert(
                     start,
                     Rc::new(ShapeEntry {
                         key: shape_key,
