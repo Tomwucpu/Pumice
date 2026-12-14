@@ -34,7 +34,7 @@ use crate::ui::{
         SelectEnd, SelectHome, SelectLeft, SelectRight, SelectUp, SoftBreak, Start, Strike, Tab,
         Underline, Undo, Redo, UnorderedList, Up,
     },
-    anim, icons,
+    anim, capture_scroll_wheel, icons,
     theme::{ActiveTheme, Theme, fade, metrics, mix},
     tooltip_text,
 };
@@ -63,22 +63,59 @@ impl EditorView {
                 window.request_animation_frame();
             } else {
                 self.editor.scroll_anim = None;
-                let max_scroll = self.editor.estimated_max_scroll(viewport_h);
-                if scroll_anim.target_y < max_scroll - 0.5 {
-                    self.editor
-                        .list
-                        .scroll_to(top_aligned(scroll_anim.target_item));
+                if let Some(target_item) = scroll_anim.target_item {
+                    let max_scroll = self.editor.estimated_max_scroll(viewport_h);
+                    if scroll_anim.target_y < max_scroll - 0.5 {
+                        self.editor.list.scroll_to(top_aligned(target_item));
+                    } else {
+                        self.editor.list.scroll_to_reveal_item(target_item);
+                    }
                 } else {
-                    self.editor
-                        .list
-                        .scroll_to_reveal_item(scroll_anim.target_item);
+                    let offset = self.editor.list_offset_for_estimated_y(scroll_anim.target_y);
+                    self.editor.list.scroll_to(offset);
                 }
             }
+        }
+        if self.editor.wheel_scroll.is_active() {
+            let cur_top = self.editor.list.logical_scroll_top();
+            if let Some((prev_top, dir)) = self.editor.last_scroll_probe.take() {
+                let same_pos = cur_top.item_ix == prev_top.item_ix
+                    && (f32::from(cur_top.offset_in_item) - f32::from(prev_top.offset_in_item))
+                        .abs()
+                        < 0.05;
+                if same_pos && self.editor.wheel_scroll.direction() * dir > 0.0 {
+                    self.editor.wheel_scroll.cancel();
+                }
+            }
+            if let Some(step) = self.editor.wheel_scroll.step(now) {
+                self.editor.last_scroll_probe = Some((cur_top, step.signum()));
+                self.editor.list.scroll_by(px(step));
+                self.editor.scrollbar_hold_until = Some(now + SCROLLBAR_HOLD);
+            }
+            if self.editor.wheel_scroll.is_active() {
+                window.request_animation_frame();
+            } else {
+                self.editor.last_scroll_probe = None;
+            }
+        }
+        let top_offset = self.editor.top_offset();
+        let heading_ix = if self.editor.outline.is_empty() {
+            None
+        } else {
+            self.editor
+                .outline
+                .partition_point(|entry| entry.start <= top_offset)
+                .checked_sub(1)
+        };
+        if self.last_outline_sync != Some(heading_ix) {
+            self.last_outline_sync = Some(heading_ix);
+            cx.emit(EditorEvent::TopOffsetChanged(top_offset));
         }
         let max_scroll = self.editor.estimated_max_scroll(viewport_h);
         let keep_sb_lit = self.editor.scrollbar_hovered
             || self.editor.scrollbar_drag.is_some()
             || self.editor.scroll_anim.is_some()
+            || self.editor.wheel_scroll.is_active()
             || self
                 .editor
                 .scrollbar_hold_until
@@ -181,6 +218,15 @@ impl EditorView {
                 .size_full(),
             );
 
+        let wheel_weak = cx.weak_entity();
+        let wheel_capture = capture_scroll_wheel(move |event, _, cx| {
+            wheel_weak
+                .update(cx, |this, cx| this.handle_wheel_scroll(event, cx))
+                .unwrap_or(false)
+        })
+        .absolute()
+        .inset_0();
+
         let root = self.bind_editor_actions(root, cx);
         self.bind_editor_mouse(root, cx)
             .child(
@@ -243,6 +289,7 @@ impl EditorView {
                 })
                 .size_full(),
             )
+            .child(wheel_capture)
             .when(max_scroll > 1.0, |el| el.child(scrollbar))
             .child(
                 canvas(
@@ -378,7 +425,7 @@ impl EditorView {
         el.on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                this.editor.scroll_anim = None;
+                this.editor.cancel_scroll_animations();
                 let focused = this.editor.focus.is_focused(window);
                 let frozen = if this.editor.composition.is_some() {
                     None
@@ -596,7 +643,6 @@ impl EditorView {
             span = range;
         }
         let start = span.start;
-        let mut raw = doc.slice(span.clone());
         let grid_end = if row == rows.first(line) {
             doc.line_start(line + 1)
         } else {
@@ -625,13 +671,19 @@ impl EditorView {
         let (code_info, empty_placeholder) =
             self.build_code_row_info(row, line, line_start, syntax_live);
         if empty_placeholder {
-            raw.clear();
             span = start..start;
         }
 
         let editor_focused = self.editor.focus.is_focused(window);
-        let mut revealed =
-            self.resolve_revealed_spans(line, start, line_start, &raw, syntax_live, editor_focused);
+        let mut revealed = self.resolve_revealed_spans(
+            line,
+            start,
+            line_start,
+            &span,
+            empty_placeholder,
+            syntax_live,
+            editor_focused,
+        );
         let picture_edit = syntax_live.and_then(|m| {
             let selection_range = selection.range();
             m.pictures.iter().find(|p| {
@@ -676,11 +728,13 @@ impl EditorView {
                 .flat_map(|s| s.styles_in(start..task.range.start))
                 .find_map(|s| matches!(s.style, MarkdownStyle::Bullet).then_some(s.range.start));
             let prefix_start = bullet_start.unwrap_or(task.range.start);
-            let rel_end = task.range.end.saturating_sub(start).min(raw.len());
-            let trailing_space = raw[rel_end..]
-                .chars()
-                .next()
-                .is_some_and(|ch| ch == ' ' || ch == '\t');
+            let trailing_space = !empty_placeholder
+                && task.range.end < span.end
+                && doc
+                    .slice(task.range.end..(task.range.end + 1).min(span.end))
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch == ' ' || ch == '\t');
             let content_start = task.range.end + usize::from(trailing_space);
             (
                 bullet_start,
@@ -731,58 +785,8 @@ impl EditorView {
         };
         let (pad_top, pad_bottom) = code_row_padding(code_info.as_ref());
 
-        let row_hits: Vec<Range<usize>> = hits_in_row(&self.editor.hits, span.clone())
-            .cloned()
-            .collect();
         let current = self.editor.current_hit();
         let in_code = code_info.is_some() || (mode.is_source() && code_meta.is_some());
-        let code_tokens = if in_code && !raw.is_empty() {
-            self.extract_code_tokens(code_meta, line, line_start, start, raw.len())
-        } else {
-            Vec::new()
-        };
-        let projection_raw = if segmented { raw.as_str() } else { hanging_tail(&raw) };
-        let projection = Projection::new(
-            projection_raw,
-            start,
-            syntax,
-            &revealed,
-            marked,
-            mode,
-            in_code,
-            &code_tokens,
-            task_hide.as_ref(),
-            task_strike_from,
-            &theme,
-            &row_hits,
-            current.as_ref(),
-        );
-
-        let width = if segmented {
-            let natural = if projection.has_scaled_runs() {
-                shape_rich_row(&projection, px(100_000.), window)
-                    .iter()
-                    .flat_map(|sub| sub.chunks.iter())
-                    .map(|c| c.x_end)
-                    .max()
-                    .unwrap_or(px(0.))
-            } else {
-                window
-                    .text_system()
-                    .shape_line(
-                        projection.display.clone(),
-                        projection.font_size,
-                        &projection.runs,
-                        None,
-                    )
-                    .width
-            };
-            text_width = text_width.min(natural.ceil().max(px(1.)));
-            text_width + indent + gutter_w
-        } else {
-            width
-        };
-
         let row_hash = {
             let mut hasher = DefaultHasher::new();
             for span_r in revealed
@@ -793,7 +797,7 @@ impl EditorView {
                 span_r.end.hash(&mut hasher);
             }
             0xffu8.hash(&mut hasher);
-            for hit in &row_hits {
+            for hit in hits_in_row(&self.editor.hits, span.clone()) {
                 hit.start.hash(&mut hasher);
                 hit.end.hash(&mut hasher);
                 (current.as_ref() == Some(hit)).hash(&mut hasher);
@@ -804,37 +808,105 @@ impl EditorView {
             hasher.finish()
         };
 
-        let (layout_obj, mut projection, bg_spans) = self.shape_or_cached_row(
-            start,
-            span.end,
-            text_width,
+        let mut shape_key = ShapeKey {
+            revision: doc.revision(),
+            generation: self.editor.generation,
+            parsed_revision: self.editor.parsed_revision,
+            parsed_generation: self.editor.parsed_generation,
+            width: f32::from(text_width).to_bits(),
+            end: span.end,
             row_hash,
-            theme.dark,
-            projection,
-            window,
-        );
+            source: mode.is_source(),
+            in_code,
+            segmented,
+            composing: self.editor.composition.is_some(),
+            dark: theme.dark,
+        };
+
+        let cached = (!segmented && !shape_key.composing)
+            .then(|| {
+                self.editor
+                    .shapes
+                    .borrow()
+                    .get(&start)
+                    .filter(|entry| entry.key == shape_key)
+                    .cloned()
+            })
+            .flatten();
+
+        let (shape_entry, width) = if let Some(entry) = cached {
+            (entry, width)
+        } else {
+            let raw = if empty_placeholder {
+                String::new()
+            } else {
+                doc.slice(span.clone())
+            };
+            let row_hits: Vec<Range<usize>> = hits_in_row(&self.editor.hits, span.clone())
+                .cloned()
+                .collect();
+            let code_tokens = if in_code && !raw.is_empty() {
+                self.extract_code_tokens(code_meta, line, line_start, start, raw.len())
+            } else {
+                Vec::new()
+            };
+            let projection_raw = if segmented { raw.as_str() } else { hanging_tail(&raw) };
+            let projection = Projection::new(
+                projection_raw,
+                start,
+                syntax,
+                &revealed,
+                marked,
+                mode,
+                in_code,
+                &code_tokens,
+                task_hide.as_ref(),
+                task_strike_from,
+                &theme,
+                &row_hits,
+                current.as_ref(),
+            );
+            let final_width = if segmented {
+                let natural = if projection.has_scaled_runs() {
+                    shape_rich_row(&projection, px(100_000.), window)
+                        .iter()
+                        .flat_map(|sub| sub.chunks.iter())
+                        .map(|c| c.x_end)
+                        .max()
+                        .unwrap_or(px(0.))
+                } else {
+                    window
+                        .text_system()
+                        .shape_line(
+                            projection.display.clone(),
+                            projection.font_size,
+                            &projection.runs,
+                            None,
+                        )
+                        .width
+                };
+                text_width = text_width.min(natural.ceil().max(px(1.)));
+                shape_key.width = f32::from(text_width).to_bits();
+                text_width + indent + gutter_w
+            } else {
+                width
+            };
+            let entry = self.shape_or_cached_row(start, shape_key, text_width, projection, window);
+            (entry, final_width)
+        };
 
         let block_picture_line = syntax_live
             .is_some_and(|s| s.is_block_picture_line(line_start, doc.line_end(line)))
             && picture_edit.is_none();
+        let line_height = shape_entry.projection.line_height;
+        let font_size = shape_entry.projection.font_size;
         let height = if block_picture_line {
             px(0.)
         } else {
-            layout_obj.height(projection.line_height)
-        };
-        let line_height = projection.line_height;
-        let font_size = projection.font_size;
-        let rich_sublines = match &layout_obj {
-            RowLayout::Rich(sublines) => Some(sublines.clone()),
-            RowLayout::Wrapped(_) => None,
-        };
-        let runs_for_text = if rich_sublines.is_some() {
-            Vec::new()
-        } else {
-            std::mem::take(&mut projection.runs)
+            shape_entry.layout.height(line_height)
         };
 
-        let text_el = render_text_layer(rich_sublines, &projection.display, runs_for_text, line_height);
+        let text_el = render_text_layer(&shape_entry, line_height);
         let layouts = self.editor.layouts.clone();
         let focus = self.editor.focus.clone();
         let setext_line = syntax_live.is_some_and(|s| s.setext_underline(line_start));
@@ -846,11 +918,9 @@ impl EditorView {
         let bg_canvas = canvas(
             move |bounds, _, _| Geometry {
                 bounds,
-                layout: layout_obj,
-                projection,
+                shape: shape_entry,
                 line_height,
                 selection: theme.states.sel,
-                bg_spans,
             },
             move |bounds, geometry, window, _| {
                 if mode.is_source() && active && focus.is_focused(window) {
@@ -900,7 +970,7 @@ impl EditorView {
                 }
                 layouts
                     .borrow_mut()
-                    .insert(geometry.projection.source_start, geometry);
+                    .insert(geometry.projection().source_start, geometry);
             },
         )
         .absolute()
@@ -1043,12 +1113,14 @@ impl EditorView {
         (info, empty_placeholder)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_revealed_spans(
         &self,
         line: usize,
         start: usize,
         line_start: usize,
-        raw: &str,
+        span: &Range<usize>,
+        empty_placeholder: bool,
         syntax_live: Option<&Markdown>,
         editor_focused: bool,
     ) -> Vec<Range<usize>> {
@@ -1072,10 +1144,13 @@ impl EditorView {
             && frozen.is_none()
             && selection_range.is_empty()
             && start == line_start
+            && !empty_placeholder
             && doc.line_at(reveal_head) == line
-            && let Some(prefix) = syntax_live.and_then(|md| md.heading_prefix_range(start, raw))
         {
-            revealed.push(prefix);
+            let raw = doc.slice(span.clone());
+            if let Some(prefix) = syntax_live.and_then(|md| md.heading_prefix_range(start, &raw)) {
+                revealed.push(prefix);
+            }
         }
         if let Some(owner) = &self.editor.expanded_inline
             && inline_owner_revealed(owner, doc, selection)
@@ -1124,88 +1199,50 @@ impl EditorView {
             .unwrap_or_default()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn shape_or_cached_row(
         &self,
         start: usize,
-        end: usize,
+        shape_key: ShapeKey,
         text_width: Pixels,
-        row_hash: u64,
-        dark: bool,
         mut projection: Projection,
         window: &Window,
-    ) -> (RowLayout, Projection, Vec<(Range<usize>, Hsla)>) {
-        let (doc, _) = self.editor.view();
-        let shape_key = ShapeKey {
-            revision: doc.revision(),
-            generation: self.editor.generation,
-            parsed_revision: self.editor.parsed_revision,
-            parsed_generation: self.editor.parsed_generation,
-            width: f32::from(text_width).to_bits(),
-            end,
-            row_hash,
-            source: self.editor.source,
-            composing: self.editor.composition.is_some(),
-            dark,
+    ) -> Rc<ShapeEntry> {
+        let bg_spans = extract_bg_spans(&mut projection);
+        let layout = if projection.has_scaled_runs() {
+            RowLayout::Rich(shape_rich_row(&projection, text_width, window))
+        } else {
+            let lines = window
+                .text_system()
+                .shape_text(
+                    projection.display.clone(),
+                    projection.font_size,
+                    &projection.runs,
+                    Some(text_width),
+                    None,
+                )
+                .map(|lines| lines.into_iter().collect::<Vec<_>>())
+                .unwrap_or_default();
+            RowLayout::Wrapped(lines)
         };
-        let cached = self
-            .editor
-            .shapes
-            .borrow()
-            .get(&start)
-            .filter(|entry| {
-                !shape_key.composing
-                    && entry.key == shape_key
-                    && entry.projection.display == projection.display
-            })
-            .cloned();
-        match cached {
-            Some(entry) => (
-                entry.layout.clone(),
-                entry.projection.clone(),
-                entry.bg_spans.clone(),
-            ),
-            None => {
-                let bg_spans = extract_bg_spans(&mut projection);
-                let layout = if projection.has_scaled_runs() {
-                    RowLayout::Rich(shape_rich_row(&projection, text_width, window))
-                } else {
-                    let lines = window
-                        .text_system()
-                        .shape_text(
-                            projection.display.clone(),
-                            projection.font_size,
-                            &projection.runs,
-                            Some(text_width),
-                            None,
-                        )
-                        .map(|lines| lines.into_iter().collect::<Vec<_>>())
-                        .unwrap_or_default();
-                    RowLayout::Wrapped(lines)
-                };
-                let mut shapes = self.editor.shapes.borrow_mut();
+        let entry = Rc::new(ShapeEntry {
+            key: shape_key,
+            layout,
+            projection,
+            bg_spans,
+        });
+        if !shape_key.composing {
+            let mut shapes = self.editor.shapes.borrow_mut();
+            if shapes.len() > 2048 {
+                let rev = shape_key.revision;
+                let gen_id = shape_key.generation;
+                shapes.retain(|_, e| e.key.revision == rev && e.key.generation == gen_id);
                 if shapes.len() > 2048 {
-                    let rev = shape_key.revision;
-                    let gen_id = shape_key.generation;
-                    shapes.retain(|_, entry| {
-                        entry.key.revision == rev && entry.key.generation == gen_id
-                    });
-                    if shapes.len() > 2048 {
-                        shapes.clear();
-                    }
+                    shapes.clear();
                 }
-                shapes.insert(
-                    start,
-                    Rc::new(ShapeEntry {
-                        key: shape_key,
-                        layout: layout.clone(),
-                        projection: projection.clone(),
-                        bg_spans: bg_spans.clone(),
-                    }),
-                );
-                (layout, projection, bg_spans)
             }
+            shapes.insert(start, entry.clone());
         }
+        entry
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1545,16 +1582,15 @@ fn code_row_padding(code_info: Option<&CodeRowInfo>) -> (Pixels, Pixels) {
     }
 }
 
-fn render_text_layer(
-    rich_sublines: Option<Vec<super::projection::RichSubline>>,
-    display: &SharedString,
-    runs_for_text: Vec<TextRun>,
-    line_height: Pixels,
-) -> AnyElement {
-    if let Some(sublines) = rich_sublines {
+fn render_text_layer(shape: &Rc<ShapeEntry>, line_height: Pixels) -> AnyElement {
+    if matches!(shape.layout, RowLayout::Rich(_)) {
+        let shape = Rc::clone(shape);
         canvas(
             |_, _, _| (),
             move |bounds, _, window, cx| {
+                let RowLayout::Rich(sublines) = &shape.layout else {
+                    return;
+                };
                 for (sub_ix, sub) in sublines.iter().enumerate() {
                     let sub_y = bounds.top() + line_height * sub_ix as f32;
                     for chunk in &sub.chunks {
@@ -1571,8 +1607,8 @@ fn render_text_layer(
         .size_full()
         .into_any_element()
     } else {
-        StyledText::new(display.clone())
-            .with_runs(runs_for_text)
+        StyledText::new(shape.projection.display.clone())
+            .with_runs(shape.projection.runs.clone())
             .into_any_element()
     }
 }

@@ -56,6 +56,8 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("ctrl-z", Undo, Some("Editor")),
         KeyBinding::new("ctrl-y", Redo, Some("Editor")),
         KeyBinding::new("ctrl-shift-z", Redo, Some("Editor")),
+        KeyBinding::new("pageup", PageUp, None),
+        KeyBinding::new("pagedown", PageDown, None),
         KeyBinding::new("ctrl-/", ToggleSource, None),
         KeyBinding::new("ctrl-shift-l", ToggleSidebar, None),
         KeyBinding::new("ctrl-f", Find, None),

@@ -1,23 +1,38 @@
 //! 排版几何测量、点击命中反算、行内代码胶囊与选区绘制。
 
-use std::{collections::BTreeMap, ops::Range};
+use std::{collections::BTreeMap, ops::Range, rc::Rc};
 
 use gpui::*;
 use pumice_core::Selection;
 
-use super::projection::{Projection, RichSubline, RowLayout};
+use super::{
+    projection::{Projection, RichSubline, RowLayout},
+    state::ShapeEntry,
+};
 use crate::ui::theme::{Theme, fade, metrics};
 
 pub(crate) struct Geometry {
     pub bounds: Bounds<Pixels>,
-    pub layout: RowLayout,
-    pub projection: Projection,
+    pub shape: Rc<ShapeEntry>,
     pub line_height: Pixels,
     pub selection: Rgba,
-    pub bg_spans: Vec<(Range<usize>, Hsla)>,
 }
 
 impl Geometry {
+    #[inline]
+    fn layout(&self) -> &RowLayout {
+        &self.shape.layout
+    }
+
+    #[inline]
+    pub(crate) fn projection(&self) -> &Projection {
+        &self.shape.projection
+    }
+
+    #[inline]
+    fn bg_spans(&self) -> &[(Range<usize>, Hsla)] {
+        &self.shape.bg_spans
+    }
     fn rich_x_in_subline(sub: &RichSubline, display_pos: usize) -> Pixels {
         for chunk in &sub.chunks {
             if display_pos <= chunk.display_range.start {
@@ -32,7 +47,7 @@ impl Geometry {
     }
 
     fn for_each_display_span(&self, span: &Range<usize>, mut f: impl FnMut(Bounds<Pixels>)) {
-        match &self.layout {
+        match self.layout() {
             RowLayout::Wrapped(lines) => {
                 if lines.is_empty() {
                     return;
@@ -112,14 +127,15 @@ impl Geometry {
     }
 
     pub fn paint_code_pills(&self, theme: &Theme, window: &mut Window) {
-        if self.projection.code_spans().is_empty() && self.projection.key_spans.is_empty() {
+        let projection = self.projection();
+        if projection.code_spans().is_empty() && projection.key_spans.is_empty() {
             return;
         }
         let v_pad = (self.line_height * 0.12).clamp(px(2.5), px(4.));
         let h_pad = px(metrics::INLINE_CODE_PAD_X);
         let radius = Corners::all(px(3.));
 
-        for span in self.projection.code_spans() {
+        for span in projection.code_spans() {
             self.for_each_display_span(span, |rect| {
                 let pill = Bounds::new(
                     point(rect.left() - h_pad, rect.top() + v_pad),
@@ -138,7 +154,7 @@ impl Geometry {
                 ));
             });
         }
-        for span in &self.projection.key_spans {
+        for span in &projection.key_spans {
             self.for_each_display_span(span, |rect| {
                 let kbd_pad_x = px(4.5);
                 let kbd_v_pad = (self.line_height * 0.14).clamp(px(3.), px(4.5));
@@ -165,11 +181,11 @@ impl Geometry {
     }
 
     pub fn paint_bg_spans(&self, window: &mut Window) {
-        if self.bg_spans.is_empty() {
+        if self.bg_spans().is_empty() {
             return;
         }
         let v_pad = (self.line_height * 0.1).clamp(px(2.), px(3.));
-        for (span, color) in &self.bg_spans {
+        for (span, color) in self.bg_spans() {
             self.for_each_display_span(span, |rect| {
                 window.paint_quad(fill(
                     Bounds::new(
@@ -206,11 +222,12 @@ impl Geometry {
     }
 
     pub fn position(&self, source: usize) -> Option<Point<Pixels>> {
-        if self.projection.display.is_empty() {
+        let projection = self.projection();
+        if projection.display.is_empty() {
             return Some(self.bounds.origin);
         }
-        let display = self.projection.display_index(source);
-        match &self.layout {
+        let display = projection.display_index(source);
+        match self.layout() {
             RowLayout::Wrapped(lines) => {
                 let (index, within, top) =
                     Self::wrapped_line_at(lines, self.bounds.top(), self.line_height, display)?;
@@ -234,16 +251,17 @@ impl Geometry {
     }
 
     pub fn byte_at(&self, position: Point<Pixels>) -> usize {
+        let projection = self.projection();
         let local = position - self.bounds.origin;
         let max_y = (self.bounds.size.height - px(1.)).max(px(0.));
         let local = point(local.x, local.y.clamp(px(0.), max_y));
-        match &self.layout {
+        match self.layout() {
             RowLayout::Wrapped(lines) => {
                 let mut start = 0;
                 let mut y = px(0.);
                 let last = match lines.len().checked_sub(1) {
                     Some(last) => last,
-                    None => return self.projection.source_end,
+                    None => return projection.source_end,
                 };
                 for (index, line) in lines.iter().enumerate() {
                     let height = line.size(self.line_height).height;
@@ -254,23 +272,23 @@ impl Geometry {
                                 self.line_height,
                             )
                             .unwrap_or_else(|index| index);
-                        return self.projection.source_index(start + within);
+                        return projection.source_index(start + within);
                     }
                     y += height;
                     start += line.len();
                 }
-                self.projection.source_end
+                projection.source_end
             }
             RowLayout::Rich(sublines) => {
                 if sublines.is_empty() {
-                    return self.projection.source_end;
+                    return projection.source_end;
                 }
                 let lh = f32::from(self.line_height).max(1.);
                 let sub_ix = ((f32::from(local.y) / lh).floor() as usize)
                     .min(sublines.len().saturating_sub(1));
                 let sub = &sublines[sub_ix];
                 let Some(last_chunk) = sub.chunks.last() else {
-                    return self.projection.source_end;
+                    return projection.source_end;
                 };
                 let target_chunk = sub
                     .chunks
@@ -280,17 +298,17 @@ impl Geometry {
                 let within = target_chunk
                     .shaped
                     .closest_index_for_x((local.x - target_chunk.x_start).max(px(0.)));
-                self.projection
-                    .source_index(target_chunk.display_range.start + within)
+                projection.source_index(target_chunk.display_range.start + within)
             }
         }
     }
 
     pub fn paint_selection(&self, selection: Selection, window: &mut Window) {
+        let projection = self.projection();
         let range = selection.range();
         if range.is_empty()
-            || range.end <= self.projection.source_start
-            || range.start > self.projection.source_end
+            || range.end <= projection.source_start
+            || range.start > projection.source_end
         {
             return;
         }
@@ -339,10 +357,10 @@ pub(crate) fn hit(
     let first = layouts.values().next()?;
     let last = layouts.values().next_back()?;
     if point.y >= last.bounds.bottom() {
-        return Some(last.projection.source_end);
+        return Some(last.projection().source_end);
     }
     if point.y < first.bounds.top() {
-        return Some(first.projection.source_start);
+        return Some(first.projection().source_start);
     }
     let row = layouts.values().min_by_key(|row| {
         if point.y < row.bounds.top() {

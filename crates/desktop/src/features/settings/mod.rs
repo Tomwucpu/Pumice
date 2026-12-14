@@ -58,6 +58,8 @@ impl SettingsView {
         self.markdown = settings.markdown;
         self.ui.dropdown_open = None;
         self.ui.glob_modal = None;
+        self.ui.scroll.reset();
+        self.ui.glob_scroll.reset();
         let directory = self.images.directory.clone();
         self.path_field.update(cx, |field, cx| field.set(&directory, cx));
         self.generation += 1;
@@ -97,6 +99,18 @@ impl SettingsView {
         }
         self.try_close(cx)
     }
+
+    /// 触发设置页或规则弹窗整页平滑翻页。
+    pub fn page_scroll(&mut self, direction: f32, cx: &mut Context<Self>) {
+        let scrolled = if self.ui.glob_modal.is_some() {
+            self.ui.glob_scroll.page_scroll(direction)
+        } else {
+            self.ui.scroll.page_scroll(direction)
+        };
+        if scrolled {
+            cx.notify();
+        }
+    }
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -106,6 +120,8 @@ impl Render for SettingsView {
         if self.ui.advance_switches(Instant::now()) {
             window.request_animation_frame();
         }
+        self.ui.scroll.advance(window);
+        self.ui.glob_scroll.advance(window);
         let theme = *cx.theme();
         let section = self.ui.active_section;
         let entity = cx.entity();
@@ -123,6 +139,7 @@ impl Render for SettingsView {
                     nav_entity.update(cx, |this, cx| {
                         this.ui.active_section = target;
                         this.ui.dropdown_open = None;
+                        this.ui.scroll.reset();
                         cx.notify();
                     });
                 })
@@ -191,12 +208,23 @@ impl Render for SettingsView {
             .child(nav)
             .child(
                 div()
-                    .id("settings-scroll")
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .h_full()
-                    .overflow_y_scroll()
-                    .child(content),
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("settings-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .track_scroll(self.ui.scroll.handle())
+                            .child(content),
+                    )
+                    .child(self.ui.scroll.capture_wheel()),
             )
             .children(self.render_glob_modal(cx));
 

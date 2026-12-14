@@ -8,6 +8,7 @@ use pumice_storage::{SortBy, SortOrder, open_with_default_app, reveal_in_explore
 use super::{SidebarEvent, SidebarView, state::ContextTarget};
 use crate::ui::{
     Divider, IconButton, IconButtonSize, MenuItem, MenuSurface, attach_anchored_tooltip, icons,
+    smooth_scroll_box,
     theme::{ActiveTheme, metrics},
 };
 
@@ -332,7 +333,8 @@ impl SidebarView {
                 .flex_col()
                 .gap(px(1.))
                 .max_h(px(180.))
-                .overflow_y_scroll();
+                .overflow_y_scroll()
+                .track_scroll(self.state.footer_menu_scroll.handle());
 
             for (idx, (folder, is_current, pinned)) in locations.into_iter().take(8).enumerate() {
                 let label = folder
@@ -404,7 +406,7 @@ impl SidebarView {
                         .text_color(theme.text.muted)
                         .child("目录"),
                 )
-                .child(loc_list);
+                .child(smooth_scroll_box(loc_list, &self.state.footer_menu_scroll));
         }
 
         let trigger_bounds = self.state.footer_trigger_bounds.clone();

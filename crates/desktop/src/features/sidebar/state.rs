@@ -16,7 +16,7 @@ use pumice_storage::{
 };
 
 use crate::ui::{
-    Field,
+    Field, SmoothScrollHandle,
     anim::{self, ActiveAnimator, HoverAnimator},
     theme::{ActiveTheme, metrics},
 };
@@ -174,6 +174,8 @@ pub struct SidebarState {
     pub resizing: Option<(Pixels, f32)>,
     pub resize_hovered: bool,
     pub focus: FocusHandle,
+    pub scroll: SmoothScrollHandle,
+    pub footer_menu_scroll: SmoothScrollHandle,
     pub footer_anim: FooterAnimState,
     pub footer_trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub item_hover: HoverAnimator,
@@ -218,6 +220,8 @@ impl SidebarState {
             resizing: None,
             resize_hovered: false,
             focus: cx.focus_handle(),
+            scroll: SmoothScrollHandle::new(),
+            footer_menu_scroll: SmoothScrollHandle::new(),
             footer_anim: FooterAnimState::default(),
             footer_trigger_bounds: Rc::new(Cell::new(Bounds::default())),
             item_hover: HoverAnimator::default(),

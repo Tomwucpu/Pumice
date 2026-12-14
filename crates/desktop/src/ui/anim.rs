@@ -30,6 +30,8 @@ pub const REORDER: Duration = Duration::from_millis(200);
 pub const PULSE: Duration = Duration::from_secs(1);
 /// 大纲与锚点平滑跳转滚动。
 pub const SCROLL_JUMP: Duration = Duration::from_millis(240);
+/// 滚动条轨道点击平滑定位。
+pub const SCROLL_TRACK: Duration = Duration::from_millis(140);
 /// 编辑器浮动滚动条淡入。
 pub const SCROLLBAR_IN: Duration = Duration::from_millis(120);
 /// 编辑器浮动滚动条淡出。

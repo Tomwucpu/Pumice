@@ -21,7 +21,10 @@ use super::{
 };
 use crate::{
     features::outline::Entry as OutlineEntry,
-    ui::anim::{self, Tween},
+    ui::{
+        SmoothScroller,
+        anim::{self, Tween},
+    },
 };
 
 pub const SYNC_PARSE_LIMIT: usize = 64 * 1024;
@@ -248,7 +251,7 @@ pub(super) fn inline_owner_revealed(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ShapeKey {
+pub(crate) struct ShapeKey {
     pub revision: u64,
     pub generation: u64,
     pub parsed_revision: u64,
@@ -257,11 +260,13 @@ pub(super) struct ShapeKey {
     pub end: usize,
     pub row_hash: u64,
     pub source: bool,
+    pub in_code: bool,
+    pub segmented: bool,
     pub composing: bool,
     pub dark: bool,
 }
 
-pub(super) struct ShapeEntry {
+pub(crate) struct ShapeEntry {
     pub key: ShapeKey,
     pub layout: RowLayout,
     pub projection: super::projection::Projection,
@@ -290,7 +295,7 @@ pub(super) struct CodeRowInfo {
 pub(super) struct ScrollAnim {
     pub start_y: f32,
     pub target_y: f32,
-    pub target_item: usize,
+    pub target_item: Option<usize>,
     pub started: Instant,
     pub duration: Duration,
 }
@@ -434,6 +439,8 @@ pub struct EditorState {
     pub task_anim: Option<(usize, bool, u64)>,
     pub(super) pending_reveal: Option<usize>,
     pub(super) scroll_anim: Option<ScrollAnim>,
+    pub(super) wheel_scroll: SmoothScroller,
+    pub(super) last_scroll_probe: Option<(ListOffset, f32)>,
     pub(super) scrollbar_hovered: bool,
     pub(super) scrollbar_drag: Option<ScrollbarDrag>,
     pub(super) scrollbar_hold_until: Option<Instant>,
@@ -478,6 +485,8 @@ impl EditorState {
             task_anim: None,
             pending_reveal: None,
             scroll_anim: None,
+            wheel_scroll: SmoothScroller::default(),
+            last_scroll_probe: None,
             scrollbar_hovered: false,
             scrollbar_drag: None,
             scrollbar_hold_until: None,
@@ -489,7 +498,7 @@ impl EditorState {
     }
 
     pub(super) fn build_list(count: usize, cx: &mut Context<super::EditorView>) -> ListState {
-        let list = ListState::new(count, ListAlignment::Top, px(160.));
+        let list = ListState::new(count, ListAlignment::Top, px(360.));
         let weak = cx.weak_entity();
         list.set_scroll_handler(move |_, _, cx| {
             let _ = weak.update(cx, |ed, cx| {
@@ -497,6 +506,12 @@ impl EditorState {
             });
         });
         list
+    }
+
+    pub(super) fn cancel_scroll_animations(&mut self) {
+        self.scroll_anim = None;
+        self.wheel_scroll.cancel();
+        self.last_scroll_probe = None;
     }
 
     /// 重建估算高度前缀和，供悬浮滚动条与大纲平滑跳转在懒测量模式下使用。
@@ -616,7 +631,7 @@ impl EditorState {
         self.composition = None;
         self.task_anim = None;
         self.pending_reveal = None;
-        self.scroll_anim = None;
+        self.cancel_scroll_animations();
         self.scrollbar_drag = None;
         self.rows = Rows::new(&self.doc);
         self.block_tree = BlockTree::build_with_open_details(
@@ -654,7 +669,7 @@ impl EditorState {
         self.composition = None;
         self.task_anim = None;
         self.pending_reveal = None;
-        self.scroll_anim = None;
+        self.cancel_scroll_animations();
         self.scrollbar_drag = None;
         self.rows = prebuilt.rows;
         self.block_tree = prebuilt.block_tree;
@@ -1059,6 +1074,8 @@ mod tests {
             end: 16,
             row_hash: 0,
             source: false,
+            in_code: false,
+            segmented: false,
             composing: false,
             dark: theme::light().dark,
         };
@@ -1136,7 +1153,7 @@ mod tests {
         let anim = super::ScrollAnim {
             start_y: 100.0,
             target_y: 500.0,
-            target_item: 8,
+            target_item: Some(8),
             started: t0,
             duration: Duration::from_millis(240),
         };
@@ -1167,6 +1184,8 @@ mod tests {
             end: 42,
             row_hash: 0x1234,
             source: false,
+            in_code: false,
+            segmented: false,
             composing: false,
             dark: false,
         };

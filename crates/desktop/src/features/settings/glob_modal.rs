@@ -12,7 +12,8 @@ use super::{
 };
 use crate::ui::{
     Button, ButtonSize, ButtonVariant, Field, IconButton, IconButtonSize, Modal,
-    theme::ActiveTheme, icons,
+    icons, smooth_scroll_box,
+    theme::ActiveTheme,
 };
 
 impl SettingsView {
@@ -47,6 +48,7 @@ impl SettingsView {
             first.read(cx).focus().focus(window);
         }
         self.ui.dropdown_open = None;
+        self.ui.glob_scroll.reset();
         self.ui.glob_modal = Some(GlobModalState {
             target,
             fields,
@@ -110,6 +112,7 @@ impl SettingsView {
 
     pub(super) fn close_glob_modal(&mut self, cx: &mut Context<Self>) {
         self.ui.glob_modal = None;
+        self.ui.glob_scroll.reset();
         cx.notify();
     }
 
@@ -128,7 +131,8 @@ impl SettingsView {
             .flex_col()
             .gap(px(8.))
             .max_h(px(240.))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .track_scroll(self.ui.glob_scroll.handle());
         for (idx, field) in modal.fields.iter().enumerate() {
             let del_entity = entity.clone();
             rows = rows.child(
@@ -202,7 +206,7 @@ impl SettingsView {
             )
             .description("添加 glob 匹配规则以选择显示哪些文件。以 \"!\" 开头的规则表示排除。例如：*.csv 或 !**/draft-*.md")
             .child(info_box)
-            .child(rows)
+            .child(smooth_scroll_box(rows, &self.ui.glob_scroll))
             .child(add_btn)
             .error(modal.error.clone().map(Into::into))
             .into_any_element(),

@@ -63,6 +63,7 @@ impl EditorView {
                     let mut scroll = this.editor.list.logical_scroll_top();
                     this.editor.block_tree = parsed.3;
                     this.editor.rebuild_est_offsets();
+                    this.editor.last_scroll_probe = None;
                     this.editor.reset_items();
                     scroll.item_ix = this.editor.item_at(top);
                     this.editor.list.scroll_to(scroll);
@@ -71,6 +72,7 @@ impl EditorView {
                     this.editor.stats = parsed.2;
                     this.editor.parsed_revision = revision;
                     this.editor.parsed_generation = generation;
+                    this.last_outline_sync = None;
                     cx.emit(EditorEvent::OutlineChanged(parsed.1));
                     cx.notify();
                 } else {
@@ -112,12 +114,14 @@ impl EditorView {
                 &self.editor.open_details,
             );
             self.editor.rebuild_est_offsets();
+            self.editor.last_scroll_probe = None;
             self.editor.reset_items();
             scroll.item_ix = self.editor.item_at(top);
             self.editor.list.scroll_to(scroll);
             self.editor.parsed = markdown;
             self.editor.parsed_revision = self.editor.doc.revision();
             self.editor.parsed_generation = self.editor.generation;
+            self.last_outline_sync = None;
             cx.emit(EditorEvent::OutlineChanged(outline));
         } else {
             self.editor.parsed_revision = u64::MAX;

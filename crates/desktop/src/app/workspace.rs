@@ -28,8 +28,8 @@ use crate::features::{
 };
 use crate::ui::{
     actions::{
-        Dismiss, Find, InsertPicture, New, Open, OpenFolder, Palette, Save, SaveAs, SearchFiles,
-        ToggleSidebar, ToggleSource,
+        Dismiss, Find, InsertPicture, New, Open, OpenFolder, PageDown, PageUp, Palette, Save,
+        SaveAs, SearchFiles, ToggleSidebar, ToggleSource,
     },
     theme::{self, ActiveTheme, metrics},
 };
@@ -37,6 +37,8 @@ use crate::ui::{
 pub struct Workspace {
     pub editor: Entity<EditorView>,
     pub sidebar: Entity<SidebarView>,
+    editor_view: AnyView,
+    sidebar_view: AnyView,
     pub outline: Entity<OutlineView>,
     pub settings_view: Entity<SettingsView>,
     pub session: DocumentSession,
@@ -66,6 +68,8 @@ impl Workspace {
         });
         let editor = cx.new(|cx| EditorView::new(markdown_options, table_widths, window, cx));
         let settings_view = cx.new(|cx| SettingsView::new(&settings_snapshot, cx));
+        let editor_view = AnyView::from(editor.clone());
+        let sidebar_view = AnyView::from(sidebar.clone());
 
         let initial_sidebar_w = sidebar.read(cx).state.width;
         editor.update(cx, |ed, _| {
@@ -145,6 +149,10 @@ impl Workspace {
             cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
                 EditorEvent::OutlineChanged(entries) => {
                     this.outline.update(cx, |o, cx| o.sync(entries.clone(), cx));
+                }
+                EditorEvent::TopOffsetChanged(offset) => {
+                    this.outline
+                        .update(cx, |o, cx| o.set_active_offset(*offset, cx));
                 }
                 EditorEvent::DocEdited => {
                     this.session.schedule_draft(cx);
@@ -255,6 +263,8 @@ impl Workspace {
         let work = Self {
             editor,
             sidebar,
+            editor_view,
+            sidebar_view,
             outline,
             settings_view,
             session,
@@ -984,17 +994,34 @@ impl Workspace {
             ed.set_overlay_blocked(blocked, cx);
         });
     }
+
+    fn handle_page_scroll(&mut self, direction: f32, cx: &mut Context<Self>) {
+        if self.palette.open {
+            if self.palette.scroll.page_scroll(direction) {
+                cx.notify();
+            }
+            return;
+        }
+        if self.show_settings {
+            self.settings_view
+                .update(cx, |sv, cx| sv.page_scroll(direction, cx));
+            return;
+        }
+        if self.sidebar.read(cx).state.overlay_open() {
+            return;
+        }
+        self.editor
+            .update(cx, |ed, cx| ed.page_scroll(direction, cx));
+    }
 }
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.palette.open {
+            self.palette.scroll.advance(window);
+        }
         let theme = *cx.theme();
         let entity = cx.entity().clone();
-
-        // 同步大纲高亮到编辑器当前顶部可见字节偏移
-        let top_offset = self.editor.read(cx).editor.top_offset();
-        self.outline
-            .update(cx, |o, cx| o.set_active_offset(top_offset, cx));
 
         let (doc_dirty, stats, lines, selection_stats, source_mode) = {
             let ed = self.editor.read(cx);
@@ -1054,13 +1081,40 @@ impl Render for Workspace {
                 .child(self.settings_view.clone())
                 .into_any_element()
         } else {
+            let (can_cache_sidebar, sb_cache_w) = {
+                let sb = self.sidebar.read(cx);
+                let cacheable = !sb.is_width_animating()
+                    && sb.state.inline_edit.is_none()
+                    && !sb.state.search_open;
+                let w = if sb.visible { sb.state.width } else { 0.0 };
+                (cacheable, w)
+            };
+            let sidebar_el: AnyElement = if can_cache_sidebar {
+                self.sidebar_view
+                    .clone()
+                    .cached(
+                        StyleRefinement::default()
+                            .w(px(sb_cache_w))
+                            .h_full()
+                            .flex_shrink_0(),
+                    )
+                    .into_any_element()
+            } else {
+                self.sidebar.clone().into_any_element()
+            };
+            let editor_el = self.editor_view.clone().cached(
+                StyleRefinement::default()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full(),
+            );
             div()
                 .flex()
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                // 侧栏常驻渲染，折叠时由宽度动画收起到 0。
-                .child(self.sidebar.clone())
+                // 侧栏常驻渲染，空闲态使用 AnyView::cached 隔离编辑器滚动时的重复排布。
+                .child(sidebar_el)
                 .child(
                     div()
                         .relative()
@@ -1070,7 +1124,7 @@ impl Render for Workspace {
                         .min_w_0()
                         .min_h_0()
                         .h_full()
-                        .child(self.editor.clone())
+                        .child(editor_el)
                         .child(render_content_footer(
                             &footer_props,
                             &self.content_footer,
@@ -1141,6 +1195,12 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                 this.dismiss(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PageUp, _, cx| {
+                this.handle_page_scroll(-1.0, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PageDown, _, cx| {
+                this.handle_page_scroll(1.0, cx);
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 let mut resized = false;

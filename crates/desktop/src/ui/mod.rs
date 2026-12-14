@@ -18,6 +18,7 @@ pub mod resize_handle;
 pub mod section_header;
 pub mod segmented;
 pub mod setting_row;
+pub mod smooth_scroll;
 pub mod theme;
 pub mod tooltip;
 
@@ -33,4 +34,7 @@ pub use resize_handle::{DragGrip, GripOrientation, ResizeHandle};
 pub use section_header::{EmptyState, SectionHeader};
 pub use segmented::{SegmentedControl, SegmentedOption};
 pub use setting_row::{RadioRow, SelectRow, SettingCard, SettingPage, SwitchRow};
+pub use smooth_scroll::{
+    SmoothScrollHandle, SmoothScroller, WheelOutcome, capture_scroll_wheel, smooth_scroll_box,
+};
 pub use tooltip::{attach_anchored_tooltip, dismiss_tooltip, render_active_tooltip, tooltip_text};

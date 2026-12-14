@@ -13,6 +13,8 @@ actions!(
     [
         Up,
         Down,
+        PageUp,
+        PageDown,
         SelectUp,
         SelectDown,
         SelectHome,

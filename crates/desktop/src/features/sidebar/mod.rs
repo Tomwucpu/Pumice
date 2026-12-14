@@ -9,7 +9,10 @@ mod state;
 mod time;
 mod tree;
 
-use std::{path::PathBuf, time::Instant};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use gpui::{prelude::*, *};
 use pumice_storage::SidebarSettings;
@@ -20,6 +23,7 @@ use self::state::{ContextTarget, DraggedEntry};
 use super::outline::OutlineView;
 use crate::ui::{
     ResizeHandle, SegmentedControl, SegmentedOption, anim, icons,
+    actions::{PageDown, PageUp},
     theme::{ActiveTheme, metrics},
 };
 
@@ -47,6 +51,8 @@ pub struct SidebarView {
     pub tab_from: usize,
     pub generation: usize,
     pub modal_busy: bool,
+    width_anim_until: Option<Instant>,
+    _child_subs: [Subscription; 2],
 }
 
 impl EventEmitter<SidebarEvent> for SidebarView {}
@@ -60,6 +66,8 @@ impl SidebarView {
         cx: &mut Context<Self>,
     ) -> Self {
         let state = SidebarState::new(settings, cx);
+        let outline_sub = cx.observe(&outline, |_, _, cx| cx.notify());
+        let search_sub = cx.observe(&state.search_field, |_, _, cx| cx.notify());
 
         let mut view = Self {
             state,
@@ -72,6 +80,8 @@ impl SidebarView {
             tab_from: 0,
             generation: 0,
             modal_busy: false,
+            width_anim_until: None,
+            _child_subs: [outline_sub, search_sub],
         };
 
         if let Some(root) = settings.root_folder.clone()
@@ -102,12 +112,20 @@ impl SidebarView {
         cx.notify();
     }
 
+    pub fn is_width_animating(&self) -> bool {
+        self.width_anim_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
     pub fn toggle_visible(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
         self.visible = !self.visible;
+        self.width_anim_until = Some(Instant::now() + anim::SIDEBAR + Duration::from_millis(32));
         if !self.visible {
             self.state.hovered = false;
             self.state.clear_hover();
+            self.state.scroll.reset();
+            self.state.footer_menu_scroll.reset();
             self.close_context_menu(cx);
             self.set_footer_menu_open(false, cx);
             self.state.reset_footer_hidden();
@@ -150,6 +168,7 @@ impl SidebarView {
         }
         self.tab_from = usize::from(self.show_outline);
         self.show_outline = show_outline;
+        self.state.scroll.reset();
         if show_outline {
             self.state.clear_hover();
         } else {
@@ -228,12 +247,17 @@ impl Render for SidebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.theme();
         let now = Instant::now();
+        if self.width_anim_until.is_some_and(|until| now >= until) {
+            self.width_anim_until = None;
+        }
         let show = self.visible;
         let show_footer = show && !self.show_outline && !self.state.search_open;
         self.state.sync_footer_anim(show_footer, now);
         if self.state.advance_animations(self.active_path.as_deref(), now) {
             window.request_animation_frame();
         }
+        self.state.scroll.advance(window);
+        self.state.footer_menu_scroll.advance(window);
 
         let generation = self.generation;
         let width_val = self.state.width;
@@ -250,12 +274,14 @@ impl Render for SidebarView {
             self.render_files_panel(window, cx)
         };
 
-        let scroll = div()
+        let scroll_box = div()
             .id("sidebar-scroll")
             .track_focus(&self.state.focus)
             .flex_1()
             .min_h_0()
+            .w_full()
             .overflow_y_scroll()
+            .track_scroll(self.state.scroll.handle())
             .px(px(8.))
             .pb(px(if show_footer {
                 metrics::SIDEBAR_FOOTER_H + 8.
@@ -271,10 +297,29 @@ impl Render for SidebarView {
                     }
                 }),
             )
+            .on_action(cx.listener(|this, _: &PageUp, _, cx| {
+                if this.state.scroll.page_scroll(-1.0) {
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PageDown, _, cx| {
+                if this.state.scroll.page_scroll(1.0) {
+                    cx.notify();
+                }
+            }))
             .on_key_down(cx.listener(|this, event, window, cx| {
                 this.handle_key_down(event, window, cx);
             }))
             .child(body);
+
+        let scroll = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(scroll_box)
+            .child(self.state.scroll.capture_wheel());
 
         let inner = div()
             .id("sidebar-inner")

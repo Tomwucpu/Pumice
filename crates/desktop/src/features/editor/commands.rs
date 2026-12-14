@@ -72,7 +72,7 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         self.clear_composition(cx);
-        self.editor.scroll_anim = None;
+        self.editor.cancel_scroll_animations();
         cx.emit(EditorEvent::Interacted);
         self.editor.caret_on = true;
         let before = self.editor.selection;
@@ -341,24 +341,26 @@ impl EditorView {
             {
                 let target_y = raw_target_y.clamp(0.0, max_scroll);
                 if (target_y - start_y).abs() > 1.0 {
+                    self.editor.wheel_scroll.cancel();
+                    self.editor.last_scroll_probe = None;
                     self.editor.scroll_anim = Some(ScrollAnim {
                         start_y,
                         target_y,
-                        target_item,
+                        target_item: Some(target_item),
                         started: Instant::now(),
                         duration: anim::SCROLL_JUMP,
                     });
                     self.wake_scrollbar(cx);
                 } else {
-                    self.editor.scroll_anim = None;
+                    self.editor.cancel_scroll_animations();
                     self.editor.scroll_top_to(offset);
                 }
             } else {
-                self.editor.scroll_anim = None;
+                self.editor.cancel_scroll_animations();
                 self.editor.scroll_top_to(offset);
             }
         } else {
-            self.editor.scroll_anim = None;
+            self.editor.cancel_scroll_animations();
             self.editor.move_to(offset, false);
         }
         self.editor.focus.focus(window);
@@ -989,7 +991,7 @@ impl EditorView {
 
     pub(super) fn navigate(&mut self, kind: &str, select: bool, cx: &mut Context<Self>) {
         self.clear_composition(cx);
-        self.editor.scroll_anim = None;
+        self.editor.cancel_scroll_animations();
         let head = self.editor.selection.head;
         let range = self.editor.selection.range();
         let line = self.editor.doc.line_at(head);
@@ -1343,7 +1345,7 @@ impl EditorView {
 
     pub(super) fn edit_history(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_composition(cx);
-        self.editor.scroll_anim = None;
+        self.editor.cancel_scroll_animations();
         let mut scroll = self.editor.list.logical_scroll_top();
         let start = if self.editor.source {
             let row = scroll
@@ -1394,6 +1396,7 @@ impl EditorView {
                 self.editor.parsed = parsed;
                 self.editor.parsed_revision = self.editor.doc.revision();
                 self.editor.parsed_generation = self.editor.generation;
+                self.last_outline_sync = None;
                 cx.emit(EditorEvent::OutlineChanged(outline));
             }
             self.editor.block_tree = BlockTree::build_with_open_details(
@@ -1487,7 +1490,7 @@ impl EditorView {
         table::grid_leave(self, window, cx);
         code_block::cancel_lang_edit(self, window, cx);
         self.clear_composition(cx);
-        self.editor.scroll_anim = None;
+        self.editor.cancel_scroll_animations();
         self.editor.pending_reveal = None;
         let top = self.editor.top_offset();
         let anchor_y = self

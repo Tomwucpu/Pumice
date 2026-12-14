@@ -4,7 +4,7 @@ use gpui::{prelude::*, *};
 
 use super::Workspace;
 use crate::ui::{
-    Backdrop, EmptyState, Field, ListRow, anim, icons,
+    Backdrop, EmptyState, Field, ListRow, SmoothScrollHandle, anim, icons, smooth_scroll_box,
     theme::{ActiveTheme, fade, metrics},
 };
 
@@ -78,6 +78,7 @@ pub struct PaletteState {
     pub cursor: usize,
     pub gen_id: usize,
     pub field: Entity<Field>,
+    pub scroll: SmoothScrollHandle,
     _sub: Subscription,
 }
 
@@ -93,6 +94,7 @@ impl PaletteState {
             cursor: 0,
             gen_id: 0,
             field,
+            scroll: SmoothScrollHandle::new(),
             _sub: sub,
         }
     }
@@ -113,6 +115,7 @@ impl PaletteState {
         self.gen_id += 1;
         self.open = true;
         self.cursor = 0;
+        self.scroll.reset();
         self.field.update(cx, |f, cx| f.set("", cx));
         self.field.read(cx).focus().focus(window);
     }
@@ -122,6 +125,7 @@ impl PaletteState {
             return false;
         }
         self.open = false;
+        self.scroll.reset();
         self.field.update(cx, |f, cx| f.set("", cx));
         true
     }
@@ -150,6 +154,7 @@ impl PaletteState {
             .id("palette-list")
             .max_h(px(340.))
             .overflow_y_scroll()
+            .track_scroll(self.scroll.handle())
             .p(px(6.))
             .flex()
             .flex_col()
@@ -257,7 +262,7 @@ impl PaletteState {
                     .child(icons::icon(icons::SEARCH, 15., theme.text.muted))
                     .child(div().flex_1().min_w_0().child(self.field.clone())),
             )
-            .child(list);
+            .child(smooth_scroll_box(list, &self.scroll));
 
         let wrapped = anim::fade_slide_in(
             card,

@@ -7,7 +7,10 @@ use std::{
 
 use gpui::Entity;
 
-use crate::ui::{Field, anim::{self, Tween}};
+use crate::ui::{
+    Field, SmoothScrollHandle,
+    anim::{self, Tween},
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsSection {
@@ -34,6 +37,8 @@ pub struct SettingsUiState {
     pub active_section: SettingsSection,
     pub dropdown_open: Option<FilterTarget>,
     pub glob_modal: Option<GlobModalState>,
+    pub scroll: SmoothScrollHandle,
+    pub glob_scroll: SmoothScrollHandle,
     /// 开关的缓动进度；随 SettingsView 存活，切分组与重开设置页都不重置。
     switch_tweens: HashMap<&'static str, Tween>,
 }

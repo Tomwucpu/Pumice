@@ -28,12 +28,14 @@ use self::{
     code_block::{CodeBlockHost, CodeBlockState},
     picture::{EditorImageCache, PictureHost},
     projection::Projection,
-    state::{SCROLLBAR_HOLD, ScrollbarDrag, compute_scrollbar_metrics},
+    state::{SCROLLBAR_HOLD, ScrollAnim, ScrollbarDrag, compute_scrollbar_metrics},
 };
 use crate::features::{outline::Entry as OutlineEntry, table::{self, TableHost, TableState}};
 use crate::ui::{
+    WheelOutcome,
     anim::{self, HoverAnimator},
     caret::spawn_caret_blink,
+    smooth_scroll::PAGE_OMEGA,
     theme::{Theme, metrics},
 };
 
@@ -45,6 +47,7 @@ const MAX_PICTURE_SIZE_CACHE: usize = 256;
 #[derive(Clone, Debug)]
 pub enum EditorEvent {
     OutlineChanged(Vec<OutlineEntry>),
+    TopOffsetChanged(usize),
     DocEdited,
     Interacted,
     PasteImage(Vec<u8>),
@@ -69,6 +72,7 @@ pub struct EditorView {
     pending_picture_probes: RefCell<Vec<PathBuf>>,
     picture_probe_scheduled: std::cell::Cell<bool>,
     image_cache: Entity<EditorImageCache>,
+    pub(super) last_outline_sync: Option<Option<usize>>,
     hover: HoverAnimator,
     blink: Option<Task<()>>,
     _focus_subs: [Subscription; 2],
@@ -104,6 +108,7 @@ impl EditorView {
             pending_picture_probes: RefCell::new(Vec::new()),
             picture_probe_scheduled: std::cell::Cell::new(false),
             image_cache: EditorImageCache::new(cx),
+            last_outline_sync: None,
             hover: HoverAnimator::default(),
             blink: None,
             _focus_subs: [on_focus, on_blur],
@@ -133,6 +138,7 @@ impl EditorView {
         self.pending_pictures = pending_pictures;
         self.selected_picture = None;
         self.link_tip = None;
+        self.last_outline_sync = None;
         self.picture_sizes.borrow_mut().clear();
         self.picture_probing.borrow_mut().clear();
         self.pending_picture_probes.borrow_mut().clear();
@@ -185,6 +191,7 @@ impl EditorView {
         self.pending_pictures = pending_pictures;
         self.selected_picture = None;
         self.link_tip = None;
+        self.last_outline_sync = None;
         self.picture_sizes.borrow_mut().clear();
         self.picture_probing.borrow_mut().clear();
         self.pending_picture_probes.borrow_mut().clear();
@@ -313,7 +320,7 @@ impl EditorView {
             return;
         };
         cx.stop_propagation();
-        self.editor.scroll_anim = None;
+        self.editor.cancel_scroll_animations();
         let local_y = f32::from(event.position.y - track_bounds.top());
         let start_scroll_y = if local_y >= m.thumb_top && local_y <= m.thumb_top + m.thumb_height {
             m.scroll_y
@@ -321,9 +328,20 @@ impl EditorView {
             let travel = (m.track_height - m.thumb_height).max(1.0);
             let target_thumb_top = (local_y - m.thumb_height * 0.5).clamp(0.0, travel);
             let target_scroll_y = (target_thumb_top / travel) * m.max_scroll;
-            let offset = self.editor.list_offset_for_estimated_y(target_scroll_y);
-            self.editor.list.scroll_to(offset);
-            target_scroll_y
+            if (target_scroll_y - m.scroll_y).abs() > 1.0 {
+                self.editor.scroll_anim = Some(ScrollAnim {
+                    start_y: m.scroll_y,
+                    target_y: target_scroll_y,
+                    target_item: None,
+                    started: Instant::now(),
+                    duration: anim::SCROLL_TRACK,
+                });
+            } else {
+                let offset = self.editor.list_offset_for_estimated_y(target_scroll_y);
+                self.editor.list.scroll_to(offset);
+            }
+            self.wake_scrollbar(cx);
+            return;
         };
         self.editor.list.scrollbar_drag_started();
         self.editor.scrollbar_drag = Some(ScrollbarDrag {
@@ -335,8 +353,50 @@ impl EditorView {
         self.wake_scrollbar(cx);
     }
 
-    pub fn on_list_scrolled(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn handle_wheel_scroll(
+        &mut self,
+        event: &ScrollWheelEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.overlay_blocked {
+            return false;
+        }
+        let now = Instant::now();
+        match self.editor.wheel_scroll.ingest_wheel(event.delta, now) {
+            WheelOutcome::Ignore => false,
+            WheelOutcome::Direct(px_delta) => {
+                self.editor.scroll_anim = None;
+                self.editor.last_scroll_probe = None;
+                self.editor.list.scroll_by(px(px_delta));
+                self.wake_scrollbar(cx);
+                true
+            }
+            WheelOutcome::Smooth => {
+                self.editor.scroll_anim = None;
+                self.editor.last_scroll_probe = None;
+                self.wake_scrollbar(cx);
+                true
+            }
+        }
+    }
+
+    /// 触发编辑器整页平滑翻页（保持现有焦点与光标不变，支持文档未聚焦时阅读翻页）。
+    pub fn page_scroll(&mut self, direction: f32, cx: &mut Context<Self>) {
+        if self.overlay_blocked || direction.abs() <= 1e-4 {
+            return;
+        }
+        let viewport_h = f32::from(self.editor.list.viewport_bounds().size.height);
+        let dist = direction.signum() * (viewport_h * 0.85).max(120.0);
         self.editor.scroll_anim = None;
+        self.editor.last_scroll_probe = None;
+        self.editor
+            .wheel_scroll
+            .push_smooth(dist, PAGE_OMEGA, Instant::now());
+        self.wake_scrollbar(cx);
+    }
+
+    pub fn on_list_scrolled(&mut self, cx: &mut Context<Self>) {
+        self.editor.cancel_scroll_animations();
         self.wake_scrollbar(cx);
     }
 
@@ -363,6 +423,7 @@ impl EditorView {
 
     pub fn handle_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if let Some(drag) = self.editor.scrollbar_drag {
+            self.editor.cancel_scroll_animations();
             let viewport_h = f32::from(self.editor.list.viewport_bounds().size.height);
             let max_scroll = self.editor.estimated_max_scroll(viewport_h);
             let travel = (drag.track_height - drag.thumb_height).max(1.0);
