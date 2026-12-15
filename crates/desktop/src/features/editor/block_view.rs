@@ -88,7 +88,7 @@ impl EditorView {
             K::FootnoteDef => {
                 body = body.text_size(px(13.5)).text_color(theme.text.secondary);
             }
-            K::Code | K::CodeChunk
+            K::Code
                 if self
                     .editor
                     .view_syntax()
@@ -96,9 +96,33 @@ impl EditorView {
                         m.code_block_at(node.range.start)
                             .or_else(|| m.code_block_at(doc.line_end(node.first_line)))
                     })
-                    .is_some_and(|c| c.language.as_deref() == Some("mermaid")) =>
+                    .is_some_and(Self::is_mermaid_code_block) =>
             {
-                body = body.child(div().text_color(theme.accent.primary).child("Mermaid"));
+                let block = self
+                    .editor
+                    .view_syntax()
+                    .and_then(|m| {
+                        m.code_block_at(node.range.start)
+                            .or_else(|| m.code_block_at(doc.line_end(node.first_line)))
+                    })
+                    .unwrap();
+                let editing = self.editing_diagram(block, self.editor.focus.is_focused(window));
+                if !editing {
+                    return div()
+                        .flex()
+                        .pt(px(node.gap_before))
+                        .justify_center()
+                        .w_full()
+                        .child(self.render_mermaid_card(block, width, theme, entity, measure_only))
+                        .into_any_element();
+                }
+                preview = Some(self.render_mermaid_live_preview(
+                    block,
+                    width,
+                    theme,
+                    entity,
+                    measure_only,
+                ));
             }
             K::Toc => {
                 body = body

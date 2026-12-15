@@ -1,14 +1,7 @@
 //! 进程内 QuickJS 引擎运行内置模块化 MathJax 4.1.0（liteDOM + TeX + mhchem + SVG）。
 //! 不启动 WebView2，资源按需解压，空闲超时自动退出并释放全部 JS 堆与字体映射。
 
-use std::{
-    cell::RefCell,
-    io::Read,
-    path::PathBuf,
-    rc::Rc,
-    sync::mpsc,
-    time::Duration,
-};
+use std::{cell::RefCell, io::Read, rc::Rc, sync::mpsc, time::Duration};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use flate2::read::DeflateDecoder;
@@ -16,7 +9,10 @@ use pumice_core::MathKind;
 use rquickjs::{Context, Ctx, Exception, Function, Runtime};
 use serde::Deserialize;
 
-use super::{Key, Reply, WorkerReply, rasterize};
+use super::{
+    Key, Reply, WorkerReply, rasterize,
+    svg_raster::FontState,
+};
 
 const JS_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 const JS_STACK_LIMIT: usize = 6 * 1024 * 1024;
@@ -42,75 +38,6 @@ fn load_asset_script(name: &str) -> Result<String> {
 enum JsReply {
     Error { error: String },
     Formula(Reply),
-}
-
-struct FontState {
-    options: resvg::usvg::Options<'static>,
-    cjk_loaded: bool,
-    cjk_family: Option<String>,
-}
-
-impl FontState {
-    fn new() -> Self {
-        Self {
-            options: resvg::usvg::Options::default(),
-            cjk_loaded: false,
-            cjk_family: None,
-        }
-    }
-
-    /// 仅在 SVG 真正包含 `<text>` 节点时，按需通过 memmap 映射单个系统 CJK 字体，避免常驻内存拷贝。
-    fn ensure_cjk_font(&mut self) -> Option<&str> {
-        if !self.cjk_loaded {
-            self.cjk_loaded = true;
-            let db = self.options.fontdb_mut();
-            let mut loaded_any = false;
-            for candidate in system_cjk_font_candidates() {
-                if candidate.is_file() && db.load_font_file(&candidate).is_ok() {
-                    loaded_any = true;
-                    break;
-                }
-            }
-            if !loaded_any {
-                db.load_system_fonts();
-            }
-            let family = db
-                .faces()
-                .next()
-                .and_then(|face| face.families.first())
-                .map(|(name, _)| name.clone());
-            if let Some(family) = family {
-                self.options.font_family = family.clone();
-                self.cjk_family = Some(family);
-            }
-        }
-        self.cjk_family.as_deref()
-    }
-}
-
-fn system_cjk_font_candidates() -> Vec<PathBuf> {
-    #[cfg(windows)]
-    {
-        let root = std::env::var_os("WINDIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-            .join("Fonts");
-        ["msyh.ttc", "simhei.ttf", "simsun.ttc", "Deng.ttf", "segoeui.ttf"]
-            .into_iter()
-            .map(|name| root.join(name))
-            .collect()
-    }
-    #[cfg(not(windows))]
-    {
-        [
-            "/System/Library/Fonts/PingFang.ttc",
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-        ]
-        .into_iter()
-        .map(PathBuf::from)
-        .collect()
-    }
 }
 
 fn format_js_error(ctx: &Ctx<'_>, error: rquickjs::Error) -> anyhow::Error {

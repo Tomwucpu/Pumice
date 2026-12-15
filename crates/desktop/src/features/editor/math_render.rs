@@ -13,6 +13,8 @@ use gpui::{Pixels, RenderImage, px};
 use pumice_core::MathKind;
 use serde::Deserialize;
 
+use super::svg_raster::{self, RasterBounds};
+
 const MAX_CACHE: usize = 64;
 const DEADLINE: Duration = Duration::from_secs(15);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
@@ -310,32 +312,16 @@ pub(super) fn rasterize(
     let ascent = reply.ascent * unit;
     let descent = reply.descent * unit;
     let height = ascent + descent;
-    let scale = 2.0f32.min(4096.0 / width.max(height));
-    let w = (width * scale).ceil().max(1.0) as u32;
-    let h = (height * scale).ceil().max(1.0) as u32;
-    if w as u64 * h as u64 > 8_000_000 {
-        return Err("公式图像过大".to_owned());
-    }
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h).ok_or("无法分配公式图像")?;
-    let transform = resvg::tiny_skia::Transform::from_scale(
-        w as f32 / tree.size().width(),
-        h as f32 / tree.size().height(),
-    );
-    resvg::render(&tree, transform, &mut pixmap.as_mut());
-    let mut bytes = pixmap.take();
-    // GPUI 需要直通 alpha 的 BGRA 像素。
-    for pixel in bytes.chunks_exact_mut(4) {
-        let alpha = u32::from(pixel[3]);
-        if alpha > 0 {
-            for channel in &mut pixel[..3] {
-                *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+    let raster = svg_raster::rasterize_tree_to_render_image(&tree, width, height, RasterBounds::MATH)
+        .map_err(|error| {
+            if error == "图像尺寸超出限制" {
+                "公式图像过大".to_owned()
+            } else {
+                error
             }
-        }
-        pixel.swap(0, 2);
-    }
-    let image = image::RgbaImage::from_raw(w, h, bytes).ok_or("公式像素格式错误")?;
+        })?;
     Ok(FormulaImage {
-        image: Arc::new(RenderImage::new([image::Frame::new(image)])),
+        image: raster.image,
         width: px(width),
         ascent: px(ascent),
         descent: px(descent),

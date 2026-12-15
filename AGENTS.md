@@ -31,7 +31,7 @@ app/ ─▶ features/ ─▶ ui/ ─▶ {pumice-core, pumice-storage}
 
 ## Build & Verification
 
-Requires Windows 11 with Rust MSVC toolchain, Visual Studio C++ Build Tools, and Windows SDK (`fxc.exe` is required for release builds; set `GPUI_FXC_PATH` if not in `PATH`).
+Requires Windows 11 with Rust MSVC toolchain (>= 1.95, pinned in `rust-toolchain.toml`), Visual Studio C++ Build Tools, and Windows SDK (`fxc.exe` is required for release builds; set `GPUI_FXC_PATH` if not in `PATH`).
 
 ```powershell
 cargo test --workspace --locked

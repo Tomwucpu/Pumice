@@ -3,6 +3,8 @@
 mod block_view;
 pub mod code_block;
 mod commands;
+mod diagram_edit;
+mod diagram_render;
 mod geometry;
 mod input;
 mod math_edit;
@@ -13,6 +15,7 @@ pub mod picture;
 pub mod projection;
 mod render;
 mod state;
+mod svg_raster;
 
 use std::{
     cell::RefCell,
@@ -76,6 +79,11 @@ pub struct EditorView {
     math_watch: Option<Task<()>>,
     math_edit: Option<(pumice_core::MathKind, usize)>,
     math_press: Option<usize>,
+    diagram_renderer: diagram_render::DiagramRenderer,
+    diagram_watch: Option<Task<()>>,
+    diagram_edit: Option<usize>,
+    diagram_copied: Option<usize>,
+    diagram_copied_gen: u64,
     picture_sizes: RefCell<HashMap<PathBuf, Option<(u32, u32)>>>,
     picture_probing: RefCell<HashSet<PathBuf>>,
     pending_picture_probes: RefCell<Vec<PathBuf>>,
@@ -118,6 +126,11 @@ impl EditorView {
             math_watch: None,
             math_edit: None,
             math_press: None,
+            diagram_renderer: diagram_render::DiagramRenderer::default(),
+            diagram_watch: None,
+            diagram_edit: None,
+            diagram_copied: None,
+            diagram_copied_gen: 0,
             picture_sizes: RefCell::new(HashMap::new()),
             picture_probing: RefCell::new(HashSet::new()),
             pending_picture_probes: RefCell::new(Vec::new()),
@@ -157,6 +170,8 @@ impl EditorView {
         self.link_tip = None;
         self.math_edit = None;
         self.math_press = None;
+        self.diagram_edit = None;
+        self.diagram_copied = None;
         self.last_outline_sync = None;
         self.picture_sizes.borrow_mut().clear();
         self.picture_probing.borrow_mut().clear();
@@ -309,6 +324,15 @@ impl EditorView {
     pub fn stop_blink(&mut self, cx: &mut Context<Self>) {
         self.blink.take();
         self.editor.caret_on = true;
+        if !self.editor.source
+            && let Some(start) = self
+                .diagram_edit
+                .take()
+                .or_else(|| self.mermaid_block_at(self.editor.selection.head).map(|b| b.range.start))
+        {
+            self.relayout_diagrams([start], cx);
+            return;
+        }
         cx.notify();
     }
 
@@ -325,7 +349,20 @@ impl EditorView {
             self.clear_composition(cx);
             return true;
         }
-        self.editor.focus.is_focused(window) && self.close_or_complete_math(cx)
+        if self.editor.focus.is_focused(window) {
+            if self.close_or_complete_math(cx) {
+                return true;
+            }
+            if !self.editor.source
+                && let Some(start) = self
+                    .diagram_edit
+                    .or_else(|| self.mermaid_block_at(self.editor.selection.head).map(|b| b.range.start))
+            {
+                self.finish_diagram(start, cx);
+                return true;
+            }
+        }
+        false
     }
 
     pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
@@ -527,6 +564,7 @@ impl EditorView {
             return 0.0;
         };
         let syntax = self.editor.view_syntax();
+        let dark = self.editor.measured_dark.unwrap_or(false);
         layout::estimate_live_block_height(
             block,
             ix,
@@ -546,6 +584,7 @@ impl EditorView {
                 )
                 .1
             },
+            &|code, max_w| self.estimate_mermaid_card_height(code, max_w, dark),
         )
     }
 

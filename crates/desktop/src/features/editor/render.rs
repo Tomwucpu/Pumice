@@ -268,11 +268,18 @@ impl EditorView {
                     let ed = entity.read(cx);
                     let el = ed.build_list_item_element(row, width, theme, &entity, false, window, cx);
                     let watch_math = ed.math_renderer.pending() && ed.math_watch.is_none();
+                    let watch_diagrams = ed.diagram_renderer.pending() && ed.diagram_watch.is_none();
                     let probe_pictures = ed.take_picture_probe_trigger();
                     if watch_math {
                         let renderer_weak = list_weak.clone();
                         window.defer(cx, move |_, cx| {
                             let _ = renderer_weak.update(cx, |this, cx| this.watch_math(cx));
+                        });
+                    }
+                    if watch_diagrams {
+                        let diagram_weak = list_weak.clone();
+                        window.defer(cx, move |_, cx| {
+                            let _ = diagram_weak.update(cx, |this, cx| this.watch_diagrams(cx));
                         });
                     }
                     if probe_pictures {
@@ -601,6 +608,14 @@ impl EditorView {
                     .then(|| this.editor.layouts.borrow().values().find_map(|layout| layout.formula_at(event.position)))
                     .flatten();
                 this.math_edit = None;
+                let prev_diagram = (!this.editor.source)
+                    .then(|| {
+                        this.diagram_edit.take().or_else(|| {
+                            this.mermaid_block_at(this.editor.selection.head)
+                                .map(|b| b.range.start)
+                        })
+                    })
+                    .flatten();
                 table::grid_leave(this, window, cx);
                 code_block::commit_lang_edit(this, None, window, cx);
                 this.editor.preferred_x.set(None);
@@ -660,6 +675,18 @@ impl EditorView {
                 this.clear_composition(cx);
                 this.editor.text_drag = TextDrag::Pressed(event.position);
                 this.editor.focus.focus(window);
+                if let Some(prev) = prev_diagram {
+                    let cur = (!this.editor.source)
+                        .then(|| {
+                            this.mermaid_block_at(this.editor.selection.head)
+                                .map(|b| b.range.start)
+                        })
+                        .flatten();
+                    if cur != Some(prev) {
+                        this.relayout_diagrams([prev], cx);
+                        return;
+                    }
+                }
                 cx.notify();
             }),
         )

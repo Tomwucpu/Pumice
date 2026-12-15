@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 
 use pumice_core::{
-    BlockKind, Document, Markdown, Picture, PictureSizing, Style as MarkdownStyle, TopBlock,
-    blocks::{BlockMetrics, TopBlockKind, margins_for},
+    BlockKind, CodeBlock, Document, Markdown, Picture, PictureSizing, Style as MarkdownStyle,
+    TopBlock, blocks::{BlockMetrics, TopBlockKind, margins_for},
 };
 
 use crate::ui::theme::metrics;
@@ -291,7 +291,7 @@ pub fn estimate_wrapped_lines(text: &str, text_width: f32, font_size: f32, mono:
     (px_sum / avail).ceil().max(1.0)
 }
 
-/// 在实时模式下结合正文列宽与已知图片尺寸估算单个顶层块的像素高度。
+/// 在实时模式下结合正文列宽、已知图片尺寸与已缓存图表尺寸估算单个顶层块的像素高度。
 #[allow(clippy::too_many_arguments)]
 pub fn estimate_live_block_height(
     block: &TopBlock,
@@ -302,6 +302,7 @@ pub fn estimate_live_block_height(
     content_width: f32,
     open_details: &BTreeSet<usize>,
     picture_height: &dyn Fn(&Picture, f32) -> f32,
+    diagram_height: &dyn Fn(&CodeBlock, f32) -> Option<f32>,
 ) -> f32 {
     let top_pad = if index == 0 { metrics::DOC_PAD_TOP } else { 0.0 };
     let bottom_pad = if index + 1 == total_items {
@@ -330,6 +331,13 @@ pub fn estimate_live_block_height(
             lines.max(1) as f32 * 34.0 + 16.0
         }
         TopBlockKind::Code | TopBlockKind::CodeChunk => {
+            if let Some(code_block) = syntax.and_then(|s| {
+                s.code_block_at(block.range.start)
+                    .or_else(|| s.code_block_at(doc.line_end(block.first_line)))
+            }) && let Some(card_h) = diagram_height(code_block, content_width)
+            {
+                return top_pad + block.gap_before + card_h + bottom_pad;
+            }
             let mut lines_h = 0.0f32;
             let code_w = (content_width - 48.0).max(80.0);
             for line in block.first_line..=block.last_line {
@@ -548,6 +556,7 @@ mod tests {
             320.0,
             &open,
             &|_, _| 200.0,
+            &|_, _| None,
         );
         let wide = super::estimate_live_block_height(
             &tree.items[0],
@@ -558,6 +567,7 @@ mod tests {
             1100.0,
             &open,
             &|_, _| 200.0,
+            &|_, _| None,
         );
         assert!(narrow > wide);
 
@@ -570,6 +580,7 @@ mod tests {
             800.0,
             &open,
             &|_, _| 420.0,
+            &|_, _| None,
         );
         assert!(pic_h >= 420.0);
 

@@ -448,11 +448,17 @@ impl BlockTree {
                 .md
                 .code_block_at(n.range.start)
                 .or_else(|| ctx.md.code_block_at(ctx.pos(n.first_line + 1).saturating_sub(1)));
+            // Mermaid 图表需要按完整块统一渲染，不能按 128 行拆成多个 CodeChunk。
+            let is_mermaid = code.is_some_and(|c| {
+                c.language
+                    .as_deref()
+                    .is_some_and(|lang| lang.eq_ignore_ascii_case("mermaid"))
+            });
             let open = usize::from(code.is_some_and(|c| c.fenced));
             let close = usize::from(code.is_some_and(|c| c.close_line.is_some()));
             let begin = n.first_line + open;
             let end = (n.last_line + 1).saturating_sub(close);
-            if end.saturating_sub(begin) <= 128 {
+            if is_mermaid || end.saturating_sub(begin) <= 128 {
                 n.gap_before = effective_gap;
                 out.push(n);
                 return;
@@ -815,6 +821,14 @@ mod tests {
         let nested_code = format!("- title\n\n  ```rust\n{}  ```\n", "  let x = 1;\n".repeat(130));
         let tc = BlockTree::build(&nested_code, &Markdown::parse(&nested_code));
         assert!(tc.items.iter().filter(|n| n.kind == TopBlockKind::CodeChunk).count() >= 2);
+
+        let long_mermaid = format!(
+            "```mermaid\ngraph TD\n{}```",
+            "    A --> B\n".repeat(140)
+        );
+        let tm = BlockTree::build(&long_mermaid, &Markdown::parse(&long_mermaid));
+        assert_eq!(tm.items.len(), 1);
+        assert_eq!(tm.items[0].kind, TopBlockKind::Code);
     }
 
     #[test]

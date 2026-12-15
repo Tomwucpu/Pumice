@@ -9,6 +9,14 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
 rfd = { version = "0.17", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
+merman = { version = "0.12.4", default-features = false, features = [
+    "all-diagrams",
+    "svg",
+    "native-compact",
+    "layout-dagre",
+    "layout-cytoscape",
+    "layout-shoal",
+] }
 pumice-core = { path = "../core" }
 pumice-storage = { path = "../storage" }
 resvg = { version = "=0.45.1", default-features = false, features = ["text"] }

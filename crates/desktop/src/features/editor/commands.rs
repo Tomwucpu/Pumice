@@ -110,6 +110,15 @@ impl EditorView {
                 }
             })
             .collect();
+        self.diagram_edit = self.diagram_edit.and_then(|start| {
+            if start <= range.start {
+                Some(start)
+            } else if start >= range.end {
+                Some(start - range.len() + text.len())
+            } else {
+                None
+            }
+        });
         self.editor.doc.edit(range.clone(), text, before, after);
         if self.editor.parsed_generation == self.editor.generation {
             let line_delta = self.editor.doc.line_count() as isize - old_count as isize;
@@ -911,6 +920,10 @@ impl EditorView {
             self.finish_math_block(formula.range.start, cx);
             return;
         }
+        if let Some(block) = self.mermaid_block_at(head) {
+            self.finish_diagram(block.range.start, cx);
+            return;
+        }
         if let Some(block) = self.editor.parsed.front_matter.as_ref().filter(|r| r.contains(&head)) {
             let end = block.end;
             if end == self.editor.doc.len()
@@ -1196,7 +1209,27 @@ impl EditorView {
         } else {
             endpoint
         };
+        let prev_mermaid = (!self.editor.source)
+            .then(|| self.mermaid_block_at(head).map(|b| b.range.start))
+            .flatten();
         self.editor.move_to(endpoint, select);
+        let next_mermaid = (!self.editor.source)
+            .then(|| self.mermaid_block_at(endpoint).map(|b| b.range.start))
+            .flatten();
+        if prev_mermaid != next_mermaid {
+            let mut changed = Vec::new();
+            if let Some(s) = prev_mermaid {
+                if self.diagram_edit == Some(s) {
+                    self.diagram_edit = None;
+                }
+                changed.push(s);
+            }
+            if let Some(s) = next_mermaid {
+                changed.push(s);
+            }
+            self.relayout_diagrams(changed, cx);
+            return;
+        }
         cx.notify();
     }
 
@@ -1513,6 +1546,7 @@ impl EditorView {
     pub fn toggle_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.math_edit = None;
         self.math_press = None;
+        self.diagram_edit = None;
         table::grid_leave(self, window, cx);
         code_block::cancel_lang_edit(self, window, cx);
         self.clear_composition(cx);
