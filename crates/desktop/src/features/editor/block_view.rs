@@ -107,13 +107,21 @@ impl EditorView {
                     })
                     .unwrap();
                 let editing = self.editing_diagram(block, self.editor.focus.is_focused(window));
+                let scale_factor = window.scale_factor();
                 if !editing {
                     return div()
                         .flex()
                         .pt(px(node.gap_before))
                         .justify_center()
                         .w_full()
-                        .child(self.render_mermaid_card(block, width, theme, entity, measure_only))
+                        .child(self.render_mermaid_card(
+                            block,
+                            width,
+                            theme,
+                            entity,
+                            measure_only,
+                            scale_factor,
+                        ))
                         .into_any_element();
                 }
                 preview = Some(self.render_mermaid_live_preview(
@@ -122,6 +130,7 @@ impl EditorView {
                     theme,
                     entity,
                     measure_only,
+                    scale_factor,
                 ));
             }
             K::Toc => {

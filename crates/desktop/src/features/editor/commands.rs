@@ -119,6 +119,24 @@ impl EditorView {
                 None
             }
         });
+        {
+            let mut previews = self.diagram_previews.borrow_mut();
+            if !previews.is_empty() {
+                let shifted = std::mem::take(&mut *previews)
+                    .into_iter()
+                    .filter_map(|(start, state)| {
+                        if start <= range.start {
+                            Some((start, state))
+                        } else if start >= range.end {
+                            Some((start - range.len() + text.len(), state))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                *previews = shifted;
+            }
+        }
         self.editor.doc.edit(range.clone(), text, before, after);
         if self.editor.parsed_generation == self.editor.generation {
             let line_delta = self.editor.doc.line_count() as isize - old_count as isize;
@@ -1417,6 +1435,12 @@ impl EditorView {
             .iter()
             .map(|&pos| self.editor.doc.history_anchor(pos, redo))
             .collect();
+        let shifted_previews: Vec<_> = self
+            .diagram_previews
+            .borrow()
+            .iter()
+            .map(|(&pos, state)| (self.editor.doc.history_anchor(pos, redo), state.clone()))
+            .collect();
         let result = if redo {
             self.editor.doc.redo()
         } else {
@@ -1424,6 +1448,7 @@ impl EditorView {
         };
         if let Some(selection) = result {
             self.editor.open_details = detail_positions;
+            *self.diagram_previews.borrow_mut() = shifted_previews.into_iter().collect();
             table::clear_grid_selection(self);
             self.editor.task_anim = None;
             self.editor.focus.focus(window);

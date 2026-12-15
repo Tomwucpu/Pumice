@@ -9,3 +9,26 @@ edition = "2024"
 [profile.release]
 lto = "thin"
 strip = "debuginfo"
+
+# 加速 Debug 模式下图表、SVG 光栅化与公式引擎的纯 CPU 计算，避免开发态交互卡顿。
+[profile.dev.package]
+resvg = { opt-level = 2 }
+usvg = { opt-level = 2 }
+tiny-skia = { opt-level = 2 }
+tiny-skia-path = { opt-level = 2 }
+rustybuzz = { opt-level = 2 }
+ttf-parser = { opt-level = 2 }
+fontdb = { opt-level = 2 }
+roxmltree = { opt-level = 2 }
+kurbo = { opt-level = 2 }
+rquickjs = { opt-level = 2 }
+merman = { opt-level = 2 }
+merman-core = { opt-level = 2 }
+merman-model = { opt-level = 2 }
+merman-render = { opt-level = 2 }
+merman-render-core = { opt-level = 2 }
+merman-render-charts = { opt-level = 2 }
+merman-render-flow = { opt-level = 2 }
+merman-render-graph = { opt-level = 2 }
+merman-render-sequence = { opt-level = 2 }
+merman-render-structured = { opt-level = 2 }

@@ -1,15 +1,67 @@
 //! Mermaid 图表卡片交互与源码编辑实时预览。
 
-use std::time::Duration;
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 use gpui::{prelude::*, *};
 use pumice_core::{CodeBlock, Selection};
 
-use super::{EditorView, diagram_render::DiagramKey, state::code_block_copy_range};
+use super::{
+    EditorView,
+    diagram_render::{DiagramGraphic, DiagramKey},
+    diagram_vector,
+    state::code_block_copy_range,
+};
 use crate::ui::theme::{Theme, metrics};
 
 const CARD_PAD_X: f32 = 16.0;
 const CARD_PAD_Y: f32 = 14.0;
+const ERROR_GRACE_DELAY: Duration = Duration::from_millis(350);
+
+const MAX_RECENT_KEYS: usize = 16;
+
+/// 每个 Mermaid 代码块的编辑期保底预览状态（Stale-While-Revalidate）。
+#[derive(Clone, Default)]
+pub(super) struct BlockPreviewState {
+    pub last_good: Option<DiagramGraphic>,
+    pub last_good_key: Option<DiagramKey>,
+    pub recent_keys: VecDeque<DiagramKey>,
+    pub error: Option<(DiagramKey, String, Instant)>,
+}
+
+impl BlockPreviewState {
+    fn record_key(&mut self, key: &DiagramKey) {
+        if self.recent_keys.back() == Some(key) {
+            return;
+        }
+        if let Some(pos) = self.recent_keys.iter().position(|k| k == key) {
+            self.recent_keys.remove(pos);
+        }
+        if self.recent_keys.len() >= MAX_RECENT_KEYS {
+            self.recent_keys.pop_front();
+        }
+        self.recent_keys.push_back(key.clone());
+    }
+
+    /// 仅当新完成的结果在请求序列中不早于当前 `last_good_key` 时才晋升，避免乱序回退旧图。
+    fn promote_if_newer(&mut self, key: &DiagramKey, graphic: DiagramGraphic) -> bool {
+        let Some(new_idx) = self.recent_keys.iter().position(|k| k == key) else {
+            return false;
+        };
+        let old_idx = self
+            .last_good_key
+            .as_ref()
+            .and_then(|prev| self.recent_keys.iter().position(|k| k == prev));
+        if old_idx.is_some_and(|old| new_idx < old) {
+            return false;
+        }
+        self.last_good = Some(graphic);
+        self.last_good_key = Some(key.clone());
+        true
+    }
+}
 
 impl EditorView {
     pub(super) fn is_mermaid_code_block(block: &CodeBlock) -> bool {
@@ -65,7 +117,17 @@ impl EditorView {
             return None;
         }
         let key = self.mermaid_key(block, dark);
-        let (nat_w, nat_h) = self.diagram_renderer.size_hint(&key)?;
+        let (nat_w, nat_h) = self.diagram_renderer.size_hint(&key).or_else(|| {
+            self.diagram_previews
+                .borrow()
+                .get(&block.range.start)
+                .and_then(|state| {
+                    state
+                        .last_good
+                        .as_ref()
+                        .map(|g| (g.width(), g.height()))
+                })
+        })?;
         let (_, disp_h) = fit_diagram_size(nat_w, nat_h, content_width);
         Some(disp_h + CARD_PAD_Y * 2.0)
     }
@@ -142,16 +204,15 @@ impl EditorView {
         if self.diagram_watch.is_some() || !self.diagram_renderer.pending() {
             return;
         }
-        self.diagram_watch = Some(cx.spawn(async |weak, cx| {
+        let notify = self.diagram_renderer.notifier();
+        self.diagram_watch = Some(cx.spawn(async move |weak, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(24))
-                    .await;
-                let keep = weak
+                let notified = notify.notified();
+                let still_pending = weak
                     .update(cx, |this, cx| {
                         let changed = this.diagram_renderer.poll();
                         if !changed.is_empty() && !this.editor.source {
-                            let offsets = this.editor.view_syntax().map_or_else(Vec::new, |md| {
+                            let mut offsets = this.editor.view_syntax().map_or_else(Vec::new, |md| {
                                 let (doc, _) = this.editor.view();
                                 md.code_blocks
                                     .iter()
@@ -165,6 +226,19 @@ impl EditorView {
                                     .map(|block| block.range.start)
                                     .collect::<Vec<_>>()
                             });
+                            // 连续快速输入期间，刚完成的前序在途帧（key 可能已落后当前源码）也立即晋升为保底预览并刷新画面。
+                            {
+                                let mut previews = this.diagram_previews.borrow_mut();
+                                for (&block_start, state) in previews.iter_mut() {
+                                    for key in &changed {
+                                        if let Some(img) = this.diagram_renderer.peek_ok(key)
+                                            && state.promote_if_newer(key, img)
+                                        {
+                                            offsets.push(block_start);
+                                        }
+                                    }
+                                }
+                            }
                             this.relayout_diagrams(offsets, cx);
                         }
                         let pending = this.diagram_renderer.pending();
@@ -174,10 +248,46 @@ impl EditorView {
                         pending
                     })
                     .unwrap_or(false);
-                if !keep {
+                if !still_pending {
                     break;
                 }
+                notified.await;
             }
+        }));
+    }
+
+    pub(super) fn take_diagram_error_wake(&self) -> bool {
+        self.diagram_error_wake_pending.replace(false)
+    }
+
+    pub(super) fn schedule_diagram_error_wake(&mut self, cx: &mut Context<Self>) {
+        if self.diagram_error_timer.is_some() {
+            return;
+        }
+        let next_wait = {
+            let previews = self.diagram_previews.borrow();
+            previews
+                .values()
+                .filter_map(|state| {
+                    state
+                        .error
+                        .as_ref()
+                        .map(|(_, _, since)| ERROR_GRACE_DELAY.saturating_sub(since.elapsed()))
+                })
+                .filter(|wait| !wait.is_zero())
+                .min()
+        };
+        let Some(wait) = next_wait else {
+            return;
+        };
+        self.diagram_error_timer = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(wait + Duration::from_millis(8))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.diagram_error_timer = None;
+                cx.notify();
+            });
         }));
     }
 
@@ -215,7 +325,11 @@ impl EditorView {
         theme: Theme,
         entity: &Entity<Self>,
         measure_only: bool,
+        scale_factor: f32,
     ) -> AnyElement {
+        if !measure_only {
+            self.diagram_renderer.set_scale_factor(scale_factor);
+        }
         let block_start = block.range.start;
         let key = self.mermaid_key(block, theme.dark);
         let result = self.diagram_renderer.get(&key, !measure_only, false);
@@ -247,27 +361,35 @@ impl EditorView {
             },
         ));
 
-        let content: AnyElement = match result {
-            Some(Ok(img)) => {
-                let (disp_w, disp_h) = fit_diagram_size(img.width, img.height, f32::from(width));
-                let paint_img = img.image.clone();
-                let picture = canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        let _ = window.paint_image(bounds, Corners::default(), paint_img.clone(), 0, false);
-                    },
-                )
-                .w(px(disp_w))
-                .h(px(disp_h));
-
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_center()
-                    .items_start()
-                    .child(picture)
-                    .into_any_element()
+        let empty_source = key.source.trim().is_empty();
+        if empty_source && !measure_only {
+            self.diagram_previews.borrow_mut().remove(&block_start);
+        }
+        if !measure_only {
+            if let Some(Ok(ref img)) = result {
+                let mut previews = self.diagram_previews.borrow_mut();
+                let state = previews.entry(block_start).or_default();
+                state.record_key(&key);
+                state.last_good = Some(img.clone());
+                state.last_good_key = Some(key.clone());
+                state.error = None;
+            } else if let Some(Err(_)) = result
+                && let Some(state) = self.diagram_previews.borrow_mut().get_mut(&block_start)
+            {
+                state.error = None;
             }
+        }
+        let stale_good = if !empty_source && result.is_none() {
+            self.diagram_previews
+                .borrow()
+                .get(&block_start)
+                .and_then(|state| state.last_good.clone())
+        } else {
+            None
+        };
+
+        let content: AnyElement = match result {
+            Some(Ok(img)) => render_diagram_canvas(&img, f32::from(width)),
             Some(Err(err)) => diagram_status_box(
                 err,
                 true,
@@ -277,26 +399,30 @@ impl EditorView {
                 "编辑源码修复",
             ),
             None => {
-                let text = if key.source.trim().is_empty() {
-                    "空 Mermaid 图表（点击输入源码）"
+                if let Some(img) = stale_good {
+                    render_diagram_canvas(&img, f32::from(width))
                 } else {
-                    "正在渲染 Mermaid 图表…"
-                };
-                let hint_h = self
-                    .diagram_renderer
-                    .size_hint(&key)
-                    .map(|(w, h)| fit_diagram_size(w, h, f32::from(width)).1)
-                    .unwrap_or(68.0);
-                div()
-                    .w_full()
-                    .h(px(hint_h))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(metrics::BODY_SIZE * 0.85))
-                    .text_color(theme.text.secondary)
-                    .child(text)
-                    .into_any_element()
+                    let text = if empty_source {
+                        "空 Mermaid 图表（点击输入源码）"
+                    } else {
+                        "正在渲染 Mermaid 图表…"
+                    };
+                    let hint_h = self
+                        .diagram_renderer
+                        .size_hint(&key)
+                        .map(|(w, h)| fit_diagram_size(w, h, f32::from(width)).1)
+                        .unwrap_or(68.0);
+                    div()
+                        .w_full()
+                        .h(px(hint_h))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(metrics::BODY_SIZE * 0.85))
+                        .text_color(theme.text.secondary)
+                        .child(text)
+                        .into_any_element()
+                }
             }
         };
 
@@ -346,56 +472,136 @@ impl EditorView {
         theme: Theme,
         entity: &Entity<Self>,
         measure_only: bool,
+        scale_factor: f32,
     ) -> AnyElement {
+        if !measure_only {
+            self.diagram_renderer.set_scale_factor(scale_factor);
+        }
         let block_start = block.range.start;
         let key = self.mermaid_key(block, theme.dark);
         let result = self.diagram_renderer.get(&key, !measure_only, true);
         let finish_owner = entity.clone();
 
-        let body: AnyElement = match result {
-            Some(Ok(img)) => {
-                let (disp_w, disp_h) = fit_diagram_size(img.width, img.height, f32::from(width));
-                let paint_img = img.image.clone();
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        canvas(
-                            |_, _, _| (),
-                            move |bounds, _, window, _| {
-                                let _ = window.paint_image(
-                                    bounds,
-                                    Corners::default(),
-                                    paint_img.clone(),
-                                    0,
-                                    false,
-                                );
-                            },
-                        )
-                        .w(px(disp_w))
-                        .h(px(disp_h)),
-                    )
-                    .into_any_element()
+        let empty_source = key.source.trim().is_empty();
+        let (stale_good, compact_error): (Option<DiagramGraphic>, Option<String>) = if empty_source {
+            if !measure_only {
+                self.diagram_previews.borrow_mut().remove(&block_start);
             }
-            Some(Err(err)) => div()
-                .w_full()
-                .text_size(px(12.5))
-                .text_color(theme.accent.danger)
-                .child(err)
-                .into_any_element(),
-            None => div()
-                .w_full()
-                .flex()
-                .justify_center()
-                .text_size(px(12.5))
-                .text_color(theme.text.secondary)
-                .child(if key.source.trim().is_empty() {
-                    "输入 Mermaid 语法后自动实时预览"
+            (None, None)
+        } else {
+            match &result {
+                Some(Ok(img)) => {
+                    if !measure_only {
+                        let mut previews = self.diagram_previews.borrow_mut();
+                        let state = previews.entry(block_start).or_default();
+                        state.record_key(&key);
+                        state.last_good = Some(img.clone());
+                        state.last_good_key = Some(key.clone());
+                        state.error = None;
+                    }
+                    (None, None)
+                }
+                Some(Err(err)) => {
+                    let (last_good, show_error) = if measure_only {
+                        let previews = self.diagram_previews.borrow();
+                        let state = previews.get(&block_start);
+                        let show = state
+                            .and_then(|s| s.error.as_ref())
+                            .is_some_and(|(err_key, _, since)| {
+                                err_key == &key && since.elapsed() >= ERROR_GRACE_DELAY
+                            });
+                        (state.and_then(|s| s.last_good.clone()), show)
+                    } else {
+                        let mut previews = self.diagram_previews.borrow_mut();
+                        let state = previews.entry(block_start).or_default();
+                        state.record_key(&key);
+                        let since = match &state.error {
+                            Some((prev_key, _, since)) if prev_key == &key => *since,
+                            _ => {
+                                let now = Instant::now();
+                                state.error = Some((key.clone(), err.clone(), now));
+                                now
+                            }
+                        };
+                        let show = since.elapsed() >= ERROR_GRACE_DELAY;
+                        if !show {
+                            self.diagram_error_wake_pending.set(true);
+                        }
+                        (state.last_good.clone(), show)
+                    };
+                    (last_good, show_error.then(|| err.clone()))
+                }
+                None => {
+                    let last_good = if measure_only {
+                        self.diagram_previews
+                            .borrow()
+                            .get(&block_start)
+                            .and_then(|state| state.last_good.clone())
+                    } else {
+                        let mut previews = self.diagram_previews.borrow_mut();
+                        let state = previews.entry(block_start).or_default();
+                        state.record_key(&key);
+                        state.last_good.clone()
+                    };
+                    (last_good, None)
+                }
+            }
+        };
+
+        let body: AnyElement = match result {
+            Some(Ok(img)) => render_diagram_canvas(&img, f32::from(width)),
+            Some(Err(_)) => {
+                if let Some(img) = stale_good {
+                    let mut container = div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(render_diagram_canvas(&img, f32::from(width)));
+                    if let Some(err_msg) = compact_error {
+                        container = container.child(compact_error_strip(err_msg, theme));
+                    }
+                    container.into_any_element()
+                } else if let Some(err_msg) = compact_error {
+                    compact_error_strip(err_msg, theme)
                 } else {
-                    "正在更新 Mermaid 预览…"
-                })
-                .into_any_element(),
+                    div()
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .text_size(px(12.5))
+                        .text_color(theme.text.secondary)
+                        .child("正在更新 Mermaid 预览…")
+                        .into_any_element()
+                }
+            }
+            None => {
+                if let Some(img) = stale_good {
+                    render_diagram_canvas(&img, f32::from(width))
+                } else {
+                    let hint_h = self
+                        .diagram_renderer
+                        .size_hint(&key)
+                        .map(|(w, h)| fit_diagram_size(w, h, f32::from(width)).1);
+                    let placeholder = div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.5))
+                        .text_color(theme.text.secondary)
+                        .child(if empty_source {
+                            "输入 Mermaid 语法后自动实时预览"
+                        } else {
+                            "正在更新 Mermaid 预览…"
+                        });
+                    if let Some(h) = hint_h {
+                        placeholder.h(px(h)).into_any_element()
+                    } else {
+                        placeholder.into_any_element()
+                    }
+                }
+            }
         };
 
         div()
@@ -435,6 +641,53 @@ impl EditorView {
             .child(body)
             .into_any_element()
     }
+}
+
+fn render_diagram_canvas(graphic: &DiagramGraphic, avail_w: f32) -> AnyElement {
+    let (disp_w, disp_h) = fit_diagram_size(graphic.width(), graphic.height(), avail_w);
+    let paint_graphic = graphic.clone();
+    div()
+        .w_full()
+        .flex()
+        .justify_center()
+        .items_start()
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, cx| match &paint_graphic {
+                    DiagramGraphic::Vector(draw_list) => {
+                        diagram_vector::paint_draw_list(draw_list, bounds, window, cx);
+                    }
+                    DiagramGraphic::Raster(img) => {
+                        let _ = window.paint_image(
+                            bounds,
+                            Corners::default(),
+                            img.image.clone(),
+                            0,
+                            false,
+                        );
+                    }
+                },
+            )
+            .w(px(disp_w))
+            .h(px(disp_h)),
+        )
+        .into_any_element()
+}
+
+fn compact_error_strip(message: String, theme: Theme) -> AnyElement {
+    div()
+        .w_full()
+        .px(px(8.))
+        .py(px(5.))
+        .rounded(px(4.))
+        .bg(theme.surfaces.code_bg)
+        .border_1()
+        .border_color(theme.accent.danger)
+        .text_size(px(11.5))
+        .text_color(theme.accent.danger)
+        .child(message)
+        .into_any_element()
 }
 
 fn fit_diagram_size(natural_w: f32, natural_h: f32, avail_w: f32) -> (f32, f32) {

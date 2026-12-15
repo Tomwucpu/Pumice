@@ -269,6 +269,7 @@ impl EditorView {
                     let el = ed.build_list_item_element(row, width, theme, &entity, false, window, cx);
                     let watch_math = ed.math_renderer.pending() && ed.math_watch.is_none();
                     let watch_diagrams = ed.diagram_renderer.pending() && ed.diagram_watch.is_none();
+                    let wake_diagram_errors = ed.take_diagram_error_wake();
                     let probe_pictures = ed.take_picture_probe_trigger();
                     if watch_math {
                         let renderer_weak = list_weak.clone();
@@ -280,6 +281,13 @@ impl EditorView {
                         let diagram_weak = list_weak.clone();
                         window.defer(cx, move |_, cx| {
                             let _ = diagram_weak.update(cx, |this, cx| this.watch_diagrams(cx));
+                        });
+                    }
+                    if wake_diagram_errors {
+                        let error_weak = list_weak.clone();
+                        window.defer(cx, move |_, cx| {
+                            let _ = error_weak
+                                .update(cx, |this, cx| this.schedule_diagram_error_wake(cx));
                         });
                     }
                     if probe_pictures {

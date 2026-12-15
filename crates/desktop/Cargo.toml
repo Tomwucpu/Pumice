@@ -12,10 +12,9 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 merman = { version = "0.12.4", default-features = false, features = [
     "all-diagrams",
     "svg",
-    "native-compact",
+    "draw-list",
     "layout-dagre",
     "layout-cytoscape",
-    "layout-shoal",
 ] }
 pumice-core = { path = "../core" }
 pumice-storage = { path = "../storage" }

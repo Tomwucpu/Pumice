@@ -3132,12 +3132,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "merman-layout-shoal"
-version = "0.12.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "061aa0151ea96bb86904858327930de550ceef476a5b02838207e2de8ffae04a"
-
-[[package]]
 name = "merman-markup"
 version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3175,9 +3169,7 @@ checksum = "92d7a55ba8d6ae9cf7b690c542836559f130a09398b96384e398aa7f47d3cda2"
 dependencies = [
  "dugong",
  "indexmap",
- "kurbo 0.13.1",
  "manatee",
- "merman-layout-shoal",
  "merman-model",
  "merman-render-charts",
  "merman-render-core",
@@ -3231,7 +3223,6 @@ dependencies = [
  "kurbo 0.13.1",
  "manatee",
  "memchr",
- "merman-layout-shoal",
  "merman-markup",
  "merman-model",
  "merman-theme-contract",
@@ -3261,7 +3252,6 @@ dependencies = [
  "indexmap",
  "kurbo 0.13.1",
  "memchr",
- "merman-layout-shoal",
  "merman-markup",
  "merman-model",
  "merman-render-core",

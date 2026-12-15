@@ -5,6 +5,7 @@ pub mod code_block;
 mod commands;
 mod diagram_edit;
 mod diagram_render;
+mod diagram_vector;
 mod geometry;
 mod input;
 mod math_edit;
@@ -82,6 +83,9 @@ pub struct EditorView {
     diagram_renderer: diagram_render::DiagramRenderer,
     diagram_watch: Option<Task<()>>,
     diagram_edit: Option<usize>,
+    diagram_previews: RefCell<HashMap<usize, diagram_edit::BlockPreviewState>>,
+    diagram_error_wake_pending: std::cell::Cell<bool>,
+    diagram_error_timer: Option<Task<()>>,
     diagram_copied: Option<usize>,
     diagram_copied_gen: u64,
     picture_sizes: RefCell<HashMap<PathBuf, Option<(u32, u32)>>>,
@@ -129,6 +133,9 @@ impl EditorView {
             diagram_renderer: diagram_render::DiagramRenderer::default(),
             diagram_watch: None,
             diagram_edit: None,
+            diagram_previews: RefCell::new(HashMap::new()),
+            diagram_error_wake_pending: std::cell::Cell::new(false),
+            diagram_error_timer: None,
             diagram_copied: None,
             diagram_copied_gen: 0,
             picture_sizes: RefCell::new(HashMap::new()),
@@ -171,6 +178,9 @@ impl EditorView {
         self.math_edit = None;
         self.math_press = None;
         self.diagram_edit = None;
+        self.diagram_previews.borrow_mut().clear();
+        self.diagram_error_wake_pending.set(false);
+        self.diagram_error_timer = None;
         self.diagram_copied = None;
         self.last_outline_sync = None;
         self.picture_sizes.borrow_mut().clear();
@@ -237,6 +247,13 @@ impl EditorView {
         self.pending_pictures = pending_pictures;
         self.selected_picture = None;
         self.link_tip = None;
+        self.math_edit = None;
+        self.math_press = None;
+        self.diagram_edit = None;
+        self.diagram_previews.borrow_mut().clear();
+        self.diagram_error_wake_pending.set(false);
+        self.diagram_error_timer = None;
+        self.diagram_copied = None;
         self.last_outline_sync = None;
         self.picture_sizes.borrow_mut().clear();
         self.picture_probing.borrow_mut().clear();

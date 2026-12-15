@@ -19,11 +19,20 @@ impl RasterBounds {
         max_pixels: 8_000_000,
     };
 
-    pub const DIAGRAM: Self = Self {
-        target_scale: 2.0,
-        max_edge_px: 2048.0,
-        max_pixels: 4_194_304,
-    };
+    /// 按显示缩放率构建图表光栅化边界：始终不低于 `2.0x`，在高分屏上同步提升至最高 `3.0x`，确保不模糊。
+    pub fn diagram_for_dpi(scale_factor: f32) -> Self {
+        let dpi = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor
+        } else {
+            2.0
+        };
+        let target_scale = dpi.clamp(2.0, 3.0);
+        Self {
+            target_scale,
+            max_edge_px: (1536.0 * target_scale).min(4096.0),
+            max_pixels: 8_388_608,
+        }
+    }
 }
 
 /// 光栅化完成后的 GPUI 纹理图像及其像素内存占用。
@@ -158,10 +167,15 @@ fn render_tree_to_pixmap(
 fn unpremultiply_and_swap_bgra(bytes: &mut [u8]) {
     for pixel in bytes.chunks_exact_mut(4) {
         let alpha = u32::from(pixel[3]);
-        if alpha > 0 {
-            for channel in &mut pixel[..3] {
-                *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
-            }
+        if alpha == 0 {
+            continue;
+        }
+        if alpha == 255 {
+            pixel.swap(0, 2);
+            continue;
+        }
+        for channel in &mut pixel[..3] {
+            *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
         }
         pixel.swap(0, 2);
     }
@@ -180,8 +194,23 @@ mod tests {
         </svg>"##;
         fonts.ensure_cjk_font();
         let tree = resvg::usvg::Tree::from_str(svg, &fonts.options).expect("SVG parse");
-        let raster = rasterize_tree_to_render_image(&tree, 120.0, 40.0, RasterBounds::DIAGRAM)
+        let raster = rasterize_tree_to_render_image(&tree, 120.0, 40.0, RasterBounds::diagram_for_dpi(2.0))
             .expect("SVG rasterize");
         assert!(raster.byte_len > 0);
+        assert_eq!(raster.image.size(0).width.0, 240);
+        assert_eq!(raster.image.size(0).height.0, 80);
+
+        for (dpi, expected_w, expected_h) in [
+            (1.0_f32, 240, 80),
+            (1.5_f32, 240, 80),
+            (2.0_f32, 240, 80),
+            (2.5_f32, 300, 100),
+        ] {
+            let bounds = RasterBounds::diagram_for_dpi(dpi);
+            let out = rasterize_tree_to_render_image(&tree, 120.0, 40.0, bounds)
+                .expect("SVG rasterize for dpi");
+            assert_eq!(out.image.size(0).width.0, expected_w);
+            assert_eq!(out.image.size(0).height.0, expected_h);
+        }
     }
 }
