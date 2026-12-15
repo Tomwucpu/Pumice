@@ -199,26 +199,72 @@ impl EditorView {
                             ).into_any_element();
                         }
                         Some(Ok(image)) => {
-                            preview = Some(div().id(("math-preview", formula.range.start))
-                                .w(width).overflow_x_scroll()
-                                .child(div().w(image.width.max(width)).flex().justify_center()
-                                    .child(preview_image(image, width, false))).into_any_element());
+                            let avail = (width - px(32.)).max(px(1.));
+                            let image_width = image.width;
+                            let content = div()
+                                .id(("math-preview-content", formula.range.start))
+                                .w_full()
+                                .overflow_x_scroll()
+                                .child(
+                                    div()
+                                        .w(image_width.max(avail))
+                                        .flex()
+                                        .justify_center()
+                                        .child(preview_image(image, avail, false)),
+                                )
+                                .into_any_element();
+                            preview = Some(self.render_math_live_preview(
+                                formula.range.start,
+                                width,
+                                theme,
+                                content,
+                                entity,
+                            ));
                         }
-                        Some(Err(message)) => preview = Some(math_message(message, theme).into_any_element()),
-                        None => preview = Some(math_message(
-                            if key.tex.trim().is_empty() { "空公式块" } else { "正在排版…" }, theme,
-                        ).into_any_element()),
-                    }
-                    if editing {
-                        let entity = entity.clone();
-                        let start = formula.range.start;
-                        body = body.bg(theme.surfaces.code_bg).rounded(px(4.)).child(
-                            div().flex().justify_end().child(
-                                math_message("完成", theme).id(("finish-math", start)).px(px(8.)).cursor_pointer()
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .on_click(move |_, _, cx| entity.update(cx, |editor, cx| editor.finish_math_block(start, cx)))
-                            )
-                        );
+                        Some(Err(message)) if !editing => {
+                            return render_math_status(
+                                body,
+                                node.gap_before,
+                                formula.range.start,
+                                width,
+                                math_message(message, theme).into_any_element(),
+                                entity,
+                            );
+                        }
+                        Some(Err(message)) => {
+                            preview = Some(self.render_math_live_preview(
+                                formula.range.start,
+                                width,
+                                theme,
+                                math_message(message, theme).into_any_element(),
+                                entity,
+                            ));
+                        }
+                        None => {
+                            let message = if key.tex.trim().is_empty() {
+                                "空公式块"
+                            } else {
+                                "正在排版…"
+                            };
+                            if editing {
+                                preview = Some(self.render_math_live_preview(
+                                    formula.range.start,
+                                    width,
+                                    theme,
+                                    math_message(message, theme).into_any_element(),
+                                    entity,
+                                ));
+                            } else {
+                                return render_math_status(
+                                    body,
+                                    node.gap_before,
+                                    formula.range.start,
+                                    width,
+                                    math_message(message, theme).into_any_element(),
+                                    entity,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -385,4 +431,32 @@ impl EditorView {
             .child(body)
             .into_any_element()
     }
+}
+
+/// 非编辑态公式未就绪/出错/为空时显示可点击的状态提示，禁止落入普通源码行渲染。
+fn render_math_status(
+    body: Div,
+    gap_before: f32,
+    start: usize,
+    width: Pixels,
+    message: AnyElement,
+    entity: &Entity<EditorView>,
+) -> AnyElement {
+    let owner = entity.clone();
+    body.pt(px(gap_before))
+        .child(
+            div()
+                .id(("math-state", start))
+                .w(width)
+                .py(px(6.))
+                .flex()
+                .justify_center()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    owner.update(cx, |this, cx| this.open_math(start, window, cx));
+                })
+                .child(message),
+        )
+        .into_any_element()
 }

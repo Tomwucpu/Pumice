@@ -2,7 +2,7 @@
 
 use gpui::{
     AnyElement, App, Bounds, Edges, Element, ElementId, GlobalElementId, InspectorElementId,
-    IntoElement, LayoutId, Length, Pixels, Position, Size, Style, Window, point, px,
+    IntoElement, LayoutId, Length, Pixels, Point, Position, Size, Style, Window, point, px,
 };
 
 use crate::ui::theme::metrics;
@@ -30,6 +30,7 @@ pub struct DeferredPopoverPin {
     priority: usize,
     match_anchor_width: bool,
     anchor_height: Option<f32>,
+    fill_anchor: bool,
 }
 
 impl DeferredPopoverPin {
@@ -43,6 +44,7 @@ impl DeferredPopoverPin {
             priority: 2,
             match_anchor_width: false,
             anchor_height: None,
+            fill_anchor: false,
         }
     }
 
@@ -76,6 +78,12 @@ impl DeferredPopoverPin {
         self.anchor_height = Some(height);
         self
     }
+
+    /// 将锚点铺满最近的定位父容器，使浮层能同时使用锚点的上、下、左、右边界。
+    pub fn fill_anchor(mut self) -> Self {
+        self.fill_anchor = true;
+        self
+    }
 }
 
 impl Element for DeferredPopoverPin {
@@ -98,7 +106,22 @@ impl Element for DeferredPopoverPin {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let child_layout = self.child.as_mut().unwrap().request_layout(window, cx);
-        let style = if self.match_anchor_width {
+        let style = if self.fill_anchor {
+            Style {
+                position: Position::Absolute,
+                inset: Edges {
+                    top: px(0.).into(),
+                    bottom: px(0.).into(),
+                    left: px(0.).into(),
+                    right: px(0.).into(),
+                },
+                size: Size {
+                    width: Length::Auto,
+                    height: Length::Auto,
+                },
+                ..Style::default()
+            }
+        } else if self.match_anchor_width {
             Style {
                 position: Position::Absolute,
                 inset: Edges {
@@ -137,44 +160,15 @@ impl Element for DeferredPopoverPin {
         };
         let child_bounds = window.layout_bounds(*child_layout);
         let viewport = window.viewport_size();
-        let top_limit = px(metrics::TITLEBAR_H + 8.);
-        let bottom_limit = (viewport.height - px(self.bottom_margin)).max(top_limit);
-        let right_limit = (viewport.width - px(10.)).max(px(10.));
-        let gap = px(self.gap);
-
-        let mut desired_x = match self.align {
-            PopoverAlign::Start => bounds.origin.x,
-            PopoverAlign::End => (bounds.right() - child_bounds.size.width).max(px(8.)),
-        };
-        if desired_x + child_bounds.size.width > right_limit {
-            desired_x = (right_limit - child_bounds.size.width).max(px(8.));
-        }
-        if desired_x < px(8.) {
-            desired_x = px(8.);
-        }
-
-        let below_y = bounds.bottom() + gap;
-        let above_y = bounds.origin.y - child_bounds.size.height - gap;
-        let mut desired_y = match self.placement {
-            PopoverPlacement::Below => below_y,
-            PopoverPlacement::Above => above_y,
-            PopoverPlacement::AutoFlip => {
-                if below_y + child_bounds.size.height <= bottom_limit {
-                    below_y
-                } else {
-                    above_y
-                }
-            }
-        };
-
-        if desired_y < top_limit {
-            desired_y = top_limit;
-        }
-        if desired_y + child_bounds.size.height > bottom_limit {
-            desired_y = (bottom_limit - child_bounds.size.height).max(top_limit);
-        }
-
-        let offset = point(desired_x.round(), desired_y.round());
+        let offset = popover_origin(
+            bounds,
+            child_bounds.size,
+            viewport,
+            self.placement,
+            self.align,
+            self.gap,
+            self.bottom_margin,
+        );
         window.defer_draw(
             child,
             offset - child_bounds.origin + window.element_offset(),
@@ -200,5 +194,143 @@ impl IntoElement for DeferredPopoverPin {
 
     fn into_element(self) -> Self::Element {
         self
+    }
+}
+
+/// 根据锚点边界、浮层尺寸与视口计算浮层左上角坐标（右/下优先，自动翻转并夹紧到视口内）。
+pub(crate) fn popover_origin(
+    anchor: Bounds<Pixels>,
+    child_size: Size<Pixels>,
+    viewport: Size<Pixels>,
+    placement: PopoverPlacement,
+    align: PopoverAlign,
+    gap: f32,
+    bottom_margin: f32,
+) -> Point<Pixels> {
+    let top_limit = px(metrics::TITLEBAR_H + 8.);
+    let bottom_limit = (viewport.height - px(bottom_margin)).max(top_limit);
+    let right_limit = (viewport.width - px(10.)).max(px(10.));
+    let gap = px(gap);
+
+    let mut desired_x = match align {
+        PopoverAlign::Start => anchor.origin.x,
+        PopoverAlign::End => (anchor.right() - child_size.width).max(px(8.)),
+    };
+    if desired_x + child_size.width > right_limit {
+        desired_x = (right_limit - child_size.width).max(px(8.));
+    }
+    if desired_x < px(8.) {
+        desired_x = px(8.);
+    }
+
+    let below_y = anchor.bottom() + gap;
+    let above_y = anchor.origin.y - child_size.height - gap;
+    let mut desired_y = match placement {
+        PopoverPlacement::Below => below_y,
+        PopoverPlacement::Above => above_y,
+        PopoverPlacement::AutoFlip => {
+            if below_y + child_size.height <= bottom_limit {
+                below_y
+            } else {
+                above_y
+            }
+        }
+    };
+
+    if desired_y < top_limit {
+        desired_y = top_limit;
+    }
+    if desired_y + child_size.height > bottom_limit {
+        desired_y = (bottom_limit - child_size.height).max(top_limit);
+    }
+
+    point(desired_x.round(), desired_y.round())
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Bounds, point, px, size};
+
+    use super::{PopoverAlign, PopoverPlacement, popover_origin};
+
+    const VIEWPORT: gpui::Size<gpui::Pixels> = gpui::Size {
+        width: px(1000.),
+        height: px(720.),
+    };
+
+    fn anchor(x: f32, y: f32, w: f32, h: f32) -> Bounds<gpui::Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    #[test]
+    fn opens_below_and_right_aligned_to_anchor() {
+        let origin = popover_origin(
+            anchor(300., 100., 110., 24.),
+            size(px(136.), px(60.)),
+            VIEWPORT,
+            PopoverPlacement::AutoFlip,
+            PopoverAlign::End,
+            4.,
+            28.,
+        );
+        // 右边缘对齐输入框右侧，紧贴输入框下方 4px。
+        assert_eq!(origin, point(px(274.), px(128.)));
+    }
+
+    #[test]
+    fn clamps_to_right_viewport_edge() {
+        let anchor_bounds = anchor(960., 100., 110., 24.);
+        let origin = popover_origin(
+            anchor_bounds,
+            size(px(136.), px(60.)),
+            VIEWPORT,
+            PopoverPlacement::AutoFlip,
+            PopoverAlign::End,
+            4.,
+            28.,
+        );
+        assert!(origin.x >= px(8.));
+        assert!(origin.x + px(136.) <= px(990.));
+        assert_eq!(origin.x, px(854.));
+    }
+
+    #[test]
+    fn flips_above_when_below_has_no_room() {
+        let origin = popover_origin(
+            anchor(300., 660., 110., 24.),
+            size(px(136.), px(60.)),
+            VIEWPORT,
+            PopoverPlacement::AutoFlip,
+            PopoverAlign::End,
+            4.,
+            28.,
+        );
+        // 下方：688+4+60 > 692 放不下，翻到输入框上方。
+        assert_eq!(origin.y, px(596.));
+    }
+
+    #[test]
+    fn clamps_to_top_and_bottom_limits() {
+        let top = popover_origin(
+            anchor(300., 20., 110., 24.),
+            size(px(136.), px(60.)),
+            VIEWPORT,
+            PopoverPlacement::AutoFlip,
+            PopoverAlign::Start,
+            4.,
+            28.,
+        );
+        assert_eq!(top.y, px(48.));
+
+        let bottom = popover_origin(
+            anchor(300., 650., 110., 24.),
+            size(px(136.), px(60.)),
+            VIEWPORT,
+            PopoverPlacement::Below,
+            PopoverAlign::Start,
+            4.,
+            28.,
+        );
+        assert_eq!(bottom.y, px(632.));
     }
 }

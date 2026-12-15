@@ -7,6 +7,8 @@ use pumice_core::{MathKind, MathSpan, Selection};
 
 use super::{
     EditorView,
+    code_block,
+    layout,
     math_render::{FormulaImage, Key},
 };
 use crate::ui::theme::{Theme, metrics};
@@ -56,16 +58,41 @@ impl EditorView {
     }
 
     pub(super) fn editing_math(&self, formula: &MathSpan, focused: bool) -> bool {
+        if self.editor.source || self.math_press.is_some() {
+            return false;
+        }
         let (_, selection) = self.editor.view();
         let selection = selection.range();
-        focused
-            && self.math_press.is_none()
-            && selection.start >= formula.range.start
-            && selection.end <= formula.range.end
-            && (self.math_edit == Some((formula.kind, formula.range.start))
-                || (selection.is_empty()
-                    && selection.start > formula.range.start
-                    && selection.end < formula.range.end))
+        let overlaps =
+            selection.start <= formula.range.end && selection.end >= formula.range.start;
+        // 块级公式编辑态由显式退出控制（点击块外、Esc、完成），窗口失焦时保持源码面板布局。
+        if formula.kind == MathKind::Display
+            && self.math_edit == Some((MathKind::Display, formula.range.start))
+        {
+            return overlaps;
+        }
+        if !focused {
+            return false;
+        }
+        if self.math_edit == Some((formula.kind, formula.range.start)) {
+            // 行内公式源码选区变化不中断编辑。
+            return overlaps;
+        }
+        selection.is_empty()
+            && selection.start > formula.range.start
+            && selection.end < formula.range.end
+    }
+
+    /// 当前正在编辑的块级公式（用于渲染源码面板与高度估算）。
+    pub(super) fn editing_display_math(&self) -> Option<&MathSpan> {
+        if self.editor.source {
+            return None;
+        }
+        let (MathKind::Display, start) = self.math_edit? else {
+            return None;
+        };
+        self.math_by_start(start)
+            .filter(|formula| formula.kind == MathKind::Display)
     }
 
     pub(super) fn open_math(&mut self, start: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -184,8 +211,7 @@ impl EditorView {
         Some(target.unwrap_or(edge))
     }
 
-    pub(super) fn finish_math_block(&mut self, start: usize, cx: &mut Context<Self>) {
-        let Some(formula) = self.math_by_start(start) else {
+    pub(super) fn finish_math_block(&mut self, start: usize, cx: &mut Context<Self>) {        let Some(formula) = self.math_by_start(start) else {
             return;
         };
         let end = formula.range.end;
@@ -205,6 +231,14 @@ impl EditorView {
     pub(super) fn close_or_complete_math(&mut self, cx: &mut Context<Self>) -> bool {
         if self.editor.source {
             return false;
+        }
+        if let Some((MathKind::Display, start)) = self.math_edit
+            && self
+                .math_by_start(start)
+                .is_some_and(|formula| formula.kind == MathKind::Display)
+        {
+            self.finish_math_block(start, cx);
+            return true;
         }
         if let Some(empty) = self.empty_inline_math() {
             self.math_edit = None;
@@ -308,6 +342,117 @@ impl EditorView {
         }));
     }
 
+    pub(super) fn copy_math_source(&mut self, start: usize, cx: &mut Context<Self>) {
+        let Some(formula) = self.math_by_start(start).cloned() else {
+            return;
+        };
+        if formula.kind != MathKind::Display {
+            return;
+        }
+        let range = math_copy_range(&self.editor.doc, &formula);
+        code_block::copy_code_block(self, start, range, cx);
+    }
+
+    /// 估算块级公式（折叠态图片或编辑态源码面板+实时预览卡片）的像素高度。
+    pub(super) fn estimate_math_block_height(
+        &self,
+        formula: &MathSpan,
+        content_width: f32,
+        dark: bool,
+    ) -> Option<f32> {
+        if self.editor.source || formula.kind != MathKind::Display {
+            return None;
+        }
+        let key = self.math_key(formula, px(metrics::BODY_SIZE), dark);
+        if self.math_edit == Some((formula.kind, formula.range.start)) {
+            let image_h = match self.math_renderer.get(&key, false, true) {
+                Some(Ok(image)) => f32::from(image.ascent + image.descent),
+                _ => return None,
+            };
+            let doc = &self.editor.doc;
+            let mut source_h = if formula.content.is_empty() {
+                metrics::CODE_LINE_HEIGHT
+            } else {
+                let first = doc.line_at(formula.content.start);
+                let close_line = doc.line_at(formula.close.start);
+                let last = close_line.saturating_sub(1).max(first);
+                let total = last.saturating_sub(first) + 1;
+                let gutter = layout::code_gutter_width(total);
+                let code_w = (content_width - gutter - 48.0).max(80.0);
+                let mut h = 0.0f32;
+                for line in first..=last {
+                    let (_, raw) = doc.line(line);
+                    h += layout::estimate_wrapped_lines(
+                        &raw,
+                        code_w,
+                        metrics::CODE_FONT_SIZE,
+                        true,
+                    ) * metrics::CODE_LINE_HEIGHT;
+                }
+                h.max(metrics::CODE_LINE_HEIGHT)
+            };
+            source_h += metrics::CODE_PAD_TOP + metrics::CODE_PAD_BOTTOM;
+            // 预览卡片：上下内边距 + 标题行 + 间距 + 公式图高度。
+            let preview_h = 10.0 * 2.0 + 24.0 + 6.0 + image_h;
+            return Some(source_h + 6.0 + preview_h);
+        }
+        match self.math_renderer.get(&key, false, false) {
+            Some(Ok(image)) => Some(f32::from(image.ascent + image.descent)),
+            _ => None,
+        }
+    }
+
+    /// 编辑态公式的实时预览卡片：位于源码面板下方，点击卡片不退出源码编辑。
+    pub(super) fn render_math_live_preview(
+        &self,
+        start: usize,
+        width: Pixels,
+        theme: Theme,
+        content: AnyElement,
+        entity: &Entity<Self>,
+    ) -> AnyElement {
+        let finish_owner = entity.clone();
+        div()
+            .id(("math-live-preview", start))
+            .mt(px(6.))
+            .w(width)
+            .px(px(16.))
+            .py(px(10.))
+            .rounded(px(8.))
+            .bg(theme.surfaces.panel_bg)
+            .border_1()
+            .border_color(theme.borders.subtle)
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme.text.muted)
+                            .child("公式实时预览"),
+                    )
+                    .child(super::diagram_edit::action_chip(
+                        ("finish-math", start),
+                        "完成",
+                        theme,
+                        false,
+                        move |_, _, cx| {
+                            finish_owner.update(cx, |this, cx| {
+                                this.finish_math_block(start, cx);
+                            });
+                        },
+                    )),
+            )
+            .child(content)
+            .into_any_element()
+    }
+
     pub(super) fn relayout_math(
         &mut self,
         offsets: impl IntoIterator<Item = usize>,
@@ -337,6 +482,16 @@ impl EditorView {
         self.restore_viewport_anchor(anchor);
         cx.notify();
     }
+}
+
+/// 块级公式可复制正文范围（去掉末尾换行，保留全部源码空白）。
+pub(super) fn math_copy_range(
+    doc: &pumice_core::Document,
+    formula: &MathSpan,
+) -> Range<usize> {
+    let content = doc.slice(formula.content.clone());
+    let len = content.trim_end_matches(['\r', '\n']).len();
+    formula.content.start..formula.content.start + len
 }
 
 pub(super) fn preview_image(image: FormulaImage, width: Pixels, fit: bool) -> AnyElement {

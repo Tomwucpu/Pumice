@@ -267,8 +267,7 @@ pub fn render_lang_control<H: CodeBlockHost>(
     block_start: usize,
     info_span: Range<usize>,
     language: Option<&str>,
-    hovered: bool,
-    caret_inside: bool,
+    visible: bool,
     entity: &Entity<H>,
     cx: &App,
 ) -> AnyElement {
@@ -309,13 +308,6 @@ pub fn render_lang_control<H: CodeBlockHost>(
             .id(("code-lang-edit", block_start))
             .relative()
             .w(px(110.))
-            .px(px(6.))
-            .py(px(1.))
-            .rounded(px(5.))
-            .bg(theme.surfaces.window_bg)
-            .border_1()
-            .border_color(theme.accent.primary)
-            .shadow(theme.shadow_focus_ring())
             .key_context("Editor")
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_action({
@@ -353,22 +345,27 @@ pub fn render_lang_control<H: CodeBlockHost>(
             .on_action(move |_: &Dismiss, window, cx| {
                 owner.update(cx, |this, cx| cancel_lang_edit(this, window, cx));
             })
-            .child(field.clone())
+            .child(
+                div()
+                    .w_full()
+                    .px(px(6.))
+                    .py(px(1.))
+                    .rounded(px(5.))
+                    .bg(theme.surfaces.window_bg)
+                    .border_1()
+                    .border_color(theme.accent.primary)
+                    .shadow(theme.shadow_focus_ring())
+                    .child(field.clone()),
+            )
             .when(!suggestions.is_empty(), |el| {
                 el.child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .right_0()
-                        .size_0()
-                        .child(
-                            DeferredPopoverPin::new(menu)
-                                .placement(PopoverPlacement::AutoFlip)
-                                .align(PopoverAlign::End)
-                                .gap(4.)
-                                .bottom_margin(28.)
-                                .priority(1),
-                        ),
+                    DeferredPopoverPin::new(menu)
+                        .fill_anchor()
+                        .placement(PopoverPlacement::AutoFlip)
+                        .align(PopoverAlign::End)
+                        .gap(4.)
+                        .bottom_margin(28.)
+                        .priority(1),
                 )
             })
             .into_any_element();
@@ -379,15 +376,15 @@ pub fn render_lang_control<H: CodeBlockHost>(
         .map(|l| l.to_owned())
         .unwrap_or_else(|| "选择语言".to_owned());
     let has_lang = language.is_some_and(|l| !l.is_empty());
-    let visible = has_lang || hovered || caret_inside;
     let current = language.unwrap_or("").to_owned();
     let owner = entity.clone();
 
     div()
         .id(("code-lang-pill", block_start))
         .px(px(7.))
-        .py(px(1.))
+        .py(px(2.))
         .rounded(px(4.))
+        .bg(theme.surfaces.code_bg)
         .text_size(px(11.5))
         .font_family(MONO_FONT)
         .text_color(if has_lang {
@@ -406,6 +403,21 @@ pub fn render_lang_control<H: CodeBlockHost>(
                 start_lang_edit(this, block_start, span, &current, window, cx);
             });
         })
+        .child(label)
+        .into_any_element()
+}
+
+/// 只读语言标签（公式 LaTeX、mermaid），与可编辑语言胶囊保持一致的视觉。
+pub fn render_readonly_lang_label(label: &'static str, visible: bool, theme: crate::ui::theme::Theme) -> AnyElement {
+    div()
+        .px(px(7.))
+        .py(px(2.))
+        .rounded(px(4.))
+        .bg(theme.surfaces.code_bg)
+        .text_size(px(11.5))
+        .font_family(MONO_FONT)
+        .text_color(theme.text.secondary)
+        .when(!visible, |el| el.opacity(0.))
         .child(label)
         .into_any_element()
 }

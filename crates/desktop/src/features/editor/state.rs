@@ -10,8 +10,9 @@ use std::{
 
 use gpui::*;
 use pumice_core::{
-    BlockTree, CodeBlock, DocStats, Document, HighlightToken, Markdown, MarkdownOptions, Rows,
-    Selection, TopBlock, TopBlockKind, count_doc_stats, highlight_block, prefix_boundary,
+    BlockTree, CodeBlock, DocStats, Document, HighlightToken, Markdown, MarkdownOptions, MathKind,
+    MathSpan, Rows, Selection, TopBlock, TopBlockKind, count_doc_stats, highlight_block,
+    prefix_boundary,
 };
 
 use super::{
@@ -504,17 +505,24 @@ pub(super) struct CachedHighlight {
     pub lines: Rc<Vec<Vec<HighlightToken>>>,
 }
 
+/// 源码卡片行信息的语言标签：围栏代码块可编辑，mermaid / 公式只读。
+pub(super) enum SourceLabel {
+    Editable {
+        language: Option<String>,
+        info_span: Range<usize>,
+    },
+    ReadOnly(&'static str),
+}
+
 pub(super) struct CodeRowInfo {
     pub block_start: usize,
     pub fenced: bool,
-    pub language: Option<String>,
-    pub info_span: Range<usize>,
+    pub label: Option<SourceLabel>,
     pub copy_range: Range<usize>,
     pub first_of_code: bool,
     pub last_of_code: bool,
     pub gutter_w: Pixels,
     pub line_number: Option<usize>,
-    pub caret_inside: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1167,6 +1175,12 @@ pub(super) fn is_hidden_fence_line(doc: &Document, block: &CodeBlock, line: usiz
                 .is_some_and(|close| line == doc.line_at(close.start));
     }
     block.close_line.is_some() && line == open
+}
+
+/// 块级公式的 `$$` 定界行在源码面板中隐藏。
+pub(super) fn is_hidden_math_fence_line(doc: &Document, formula: &MathSpan, line: usize) -> bool {
+    formula.kind == MathKind::Display
+        && (line == doc.line_at(formula.open.start) || line == doc.line_at(formula.close.start))
 }
 
 #[cfg(test)]

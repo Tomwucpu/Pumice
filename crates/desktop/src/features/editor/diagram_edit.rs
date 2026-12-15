@@ -10,6 +10,7 @@ use pumice_core::{CodeBlock, Selection};
 
 use super::{
     EditorView,
+    code_block,
     diagram_render::{DiagramGraphic, DiagramKey},
     diagram_vector,
     state::code_block_copy_range,
@@ -345,6 +346,11 @@ impl EditorView {
             .when(!hovered && !copied, |el| el.opacity(0.));
 
         let src_copy = key.source.clone();
+        toolbar = toolbar.child(code_block::render_readonly_lang_label(
+            "mermaid",
+            hovered || copied,
+            theme,
+        ));
         toolbar = toolbar.child(action_chip(
             ("mermaid-copy-src", block_start),
             if copied { "已复制源码" } else { "源码" },
@@ -617,6 +623,7 @@ impl EditorView {
             .flex()
             .flex_col()
             .gap(px(6.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .flex()
@@ -734,7 +741,7 @@ fn diagram_status_box(
         .into_any_element()
 }
 
-fn action_chip(
+pub(super) fn action_chip(
     id: impl Into<ElementId>,
     label: &'static str,
     theme: Theme,

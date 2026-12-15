@@ -341,6 +341,7 @@ impl EditorView {
     pub fn stop_blink(&mut self, cx: &mut Context<Self>) {
         self.blink.take();
         self.editor.caret_on = true;
+        // 块级公式失焦后保留编辑布局与 math_edit，仅隐藏光标焦点；mermaid 仍在失焦时收起。
         if !self.editor.source
             && let Some(start) = self
                 .diagram_edit
@@ -602,6 +603,7 @@ impl EditorView {
                 .1
             },
             &|code, max_w| self.estimate_mermaid_card_height(code, max_w, dark),
+            &|formula, max_w| self.estimate_math_block_height(formula, max_w, dark),
         )
     }
 

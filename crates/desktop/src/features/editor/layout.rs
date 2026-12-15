@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 
 use pumice_core::{
-    BlockKind, CodeBlock, Document, Markdown, Picture, PictureSizing, Style as MarkdownStyle,
-    TopBlock, blocks::{BlockMetrics, TopBlockKind, margins_for},
+    BlockKind, CodeBlock, Document, Markdown, MathKind, MathSpan, Picture, PictureSizing,
+    Style as MarkdownStyle, TopBlock, blocks::{BlockMetrics, TopBlockKind, margins_for},
 };
 
 use crate::ui::theme::metrics;
@@ -76,6 +76,12 @@ pub fn shift_scroll(
 pub fn source_gutter_width(lines: usize) -> f32 {
     let digits = (lines.max(1) as f32).log10().floor() + 1.;
     (digits * SOURCE_GUTTER_DIGIT + 16.).max(SOURCE_GUTTER_MIN)
+}
+
+/// 代码/公式源码卡片的行号槽宽度（至少两位，与代码卡片保持一致）。
+pub fn code_gutter_width(total_lines: usize) -> f32 {
+    let digits = ((total_lines.max(1).ilog10() + 1).max(2)) as f32;
+    digits * 8. + metrics::CODE_GUTTER_PAD + 10.
 }
 
 /// 根据图片原始尺寸与容器可用宽度计算显示盒像素宽高。
@@ -211,11 +217,21 @@ fn is_hidden_table_continuation(syntax: &Markdown, doc: &Document, line: usize) 
     })
 }
 
+fn is_hidden_math_fence(doc: &Document, syntax: &Markdown, line: usize) -> bool {
+    syntax.math.iter().any(|formula| {
+        formula.kind == MathKind::Display
+            && super::state::is_hidden_math_fence_line(doc, formula, line)
+    })
+}
+
 pub fn is_live_hidden_line(syntax: Option<&Markdown>, doc: &Document, line: usize) -> bool {
     let Some(syntax) = syntax else {
         return false;
     };
-    if is_hidden_code_fence(doc, syntax, line) || is_hidden_table_continuation(syntax, doc, line) {
+    if is_hidden_code_fence(doc, syntax, line)
+        || is_hidden_math_fence(doc, syntax, line)
+        || is_hidden_table_continuation(syntax, doc, line)
+    {
         return true;
     }
     is_blank_line(doc, line) && classify_blank_line(doc, line) == BlankKind::ParagraphGap
@@ -303,6 +319,7 @@ pub fn estimate_live_block_height(
     open_details: &BTreeSet<usize>,
     picture_height: &dyn Fn(&Picture, f32) -> f32,
     diagram_height: &dyn Fn(&CodeBlock, f32) -> Option<f32>,
+    math_height: &dyn Fn(&MathSpan, f32) -> Option<f32>,
 ) -> f32 {
     let top_pad = if index == 0 { metrics::DOC_PAD_TOP } else { 0.0 };
     let bottom_pad = if index + 1 == total_items {
@@ -317,7 +334,17 @@ pub fn estimate_live_block_height(
         TopBlockKind::DetailsHeader => metrics::BODY_LINE,
         TopBlockKind::Details if !open_details.contains(&block.range.start) => metrics::BODY_LINE,
         TopBlockKind::Rule => metrics::BODY_LINE,
-        TopBlockKind::Math => metrics::BODY_LINE * 1.5,
+        TopBlockKind::Math => {
+            if let Some(formula) = syntax.and_then(|s| {
+                s.math.iter().find(|formula| {
+                    formula.kind == MathKind::Display && formula.range.start == block.range.start
+                })
+            }) && let Some(card_h) = math_height(formula, content_width)
+            {
+                return top_pad + block.gap_before + card_h + bottom_pad;
+            }
+            metrics::BODY_LINE * 1.5
+        }
         TopBlockKind::Toc => {
             let count = syntax.map_or(1, |s| s.headings.len().max(1)) as f32;
             20.0 + count * metrics::BODY_LINE
@@ -532,6 +559,49 @@ mod tests {
     #[test]
     fn gutter_width_grows_for_more_digits() {
         assert!(source_gutter_width(10_000) > source_gutter_width(10));
+        assert_eq!(super::code_gutter_width(1), super::code_gutter_width(9));
+        assert!(super::code_gutter_width(100) > super::code_gutter_width(9));
+    }
+
+    #[test]
+    fn live_hides_display_math_fences_but_keeps_content_visible() {
+        let src = "前\n\n$$\nx+y\n$$\n\n后\n\n$z$";
+        let doc = Document::new(src);
+        let md = Markdown::parse(src);
+        assert!(super::is_live_hidden_line(Some(&md), &doc, 2));
+        assert!(!super::is_live_hidden_line(Some(&md), &doc, 3));
+        assert!(super::is_live_hidden_line(Some(&md), &doc, 4));
+        assert!(!super::is_live_hidden_line(Some(&md), &doc, 6));
+        assert!(!super::is_live_hidden_line(Some(&md), &doc, 8));
+    }
+
+    #[test]
+    fn math_block_estimate_uses_math_height_callback() {
+        use std::collections::BTreeSet;
+        use pumice_core::BlockTree;
+
+        let src = "$$\nx^2\n$$";
+        let doc = Document::new(src);
+        let md = Markdown::parse(src);
+        let tree = BlockTree::build(src, &md);
+        let open = BTreeSet::new();
+        assert_eq!(tree.items.len(), 1);
+        let h = super::estimate_live_block_height(
+            &tree.items[0],
+            0,
+            1,
+            &doc,
+            Some(&md),
+            800.0,
+            &open,
+            &|_, _| 0.0,
+            &|_, _| None,
+            &|_, max_w| {
+                assert_eq!(max_w, 800.0);
+                Some(123.0)
+            },
+        );
+        assert!(h >= 123.0);
     }
 
     #[test]
@@ -557,6 +627,7 @@ mod tests {
             &open,
             &|_, _| 200.0,
             &|_, _| None,
+            &|_, _| None,
         );
         let wide = super::estimate_live_block_height(
             &tree.items[0],
@@ -567,6 +638,7 @@ mod tests {
             1100.0,
             &open,
             &|_, _| 200.0,
+            &|_, _| None,
             &|_, _| None,
         );
         assert!(narrow > wide);
@@ -580,6 +652,7 @@ mod tests {
             800.0,
             &open,
             &|_, _| 420.0,
+            &|_, _| None,
             &|_, _| None,
         );
         assert!(pic_h >= 420.0);

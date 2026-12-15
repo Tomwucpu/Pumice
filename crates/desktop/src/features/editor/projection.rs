@@ -573,10 +573,6 @@ impl Projection {
     }
 }
 
-pub(crate) fn hanging_tail(raw: &str) -> &str {
-    raw.trim_end_matches([' ', '\t'])
-}
-
 pub(crate) fn should_draw_heading_underline(
     heading: Option<u8>,
     last_row_of_line: bool,
@@ -916,7 +912,7 @@ mod tests {
     use gpui::{Hsla, px};
     use pumice_core::{Markdown, MarkdownOptions};
 
-    use super::{Projection, hanging_tail, should_draw_heading_underline};
+    use super::{Projection, should_draw_heading_underline};
     use crate::features::editor::layout::RenderMode;
     use crate::ui::theme::{self, metrics, mix};
 
@@ -998,23 +994,14 @@ mod tests {
     }
 
     #[test]
-    fn hanging_tail_drops_only_line_end_blanks() {
-        assert_eq!(hanging_tail("  - 缩进保留"), "  - 缩进保留");
-        assert_eq!(hanging_tail("22岁  1367@qq.com"), "22岁  1367@qq.com");
-        assert_eq!(hanging_tail("标题 \t \t "), "标题");
-        assert_eq!(hanging_tail(""), "");
-        assert_eq!(hanging_tail("   \t"), "");
-    }
-
-    #[test]
-    fn trailing_blanks_cannot_wrap_a_heading_mid_title() {
-        let text = format!("# 吴鸿荣{}", " ".repeat(68));
-        let visible = "# 吴鸿荣";
+    fn trailing_blanks_keep_width_and_source_mapping() {
+        let text = format!("# 吴鸿荣{}", " ".repeat(4));
+        let visible = format!("吴鸿荣{}", " ".repeat(4));
         let parsed = Markdown::parse(&text);
         let theme = theme::light();
         let project_row = |mode: RenderMode| {
             Projection::new(
-                hanging_tail(&text),
+                &text,
                 0,
                 Some(&parsed),
                 &[],
@@ -1031,13 +1018,16 @@ mod tests {
         };
 
         let live = project_row(RenderMode::Live);
-        assert_eq!(live.display.as_ref(), "吴鸿荣");
-        assert_eq!(live.source_end, visible.len());
+        assert_eq!(live.display.as_ref(), visible);
+        assert_eq!(live.source_end, text.len());
+        // 行尾空格应保留在显示文本中，光标落在空格之后映射到显示末尾。
         assert_eq!(live.display_index(text.len()), live.display.len());
+        assert!(live.display_index(text.len() - 1) < live.display_index(text.len()));
 
         let source = project_row(RenderMode::Source);
-        assert_eq!(source.display.as_ref(), visible);
-        assert_eq!(source.display_index(text.len()), visible.len());
+        assert_eq!(source.display.as_ref(), text);
+        assert_eq!(source.display_index(text.len()), text.len());
+        assert_eq!(source.source_index(text.len()), text.len());
     }
 
     #[test]

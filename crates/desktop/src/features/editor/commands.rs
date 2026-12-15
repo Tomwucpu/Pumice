@@ -14,7 +14,8 @@ use super::{
     layout,
     state::{
         EditorState, SYNC_PARSE_LIMIT, ScrollAnim, code_block_body_lines,
-        code_block_copy_range, diff_block_splice, is_hidden_fence_line, top_aligned,
+        code_block_copy_range, diff_block_splice, is_hidden_fence_line,
+        is_hidden_math_fence_line, top_aligned,
     },
 };
 use crate::features::{
@@ -218,6 +219,26 @@ impl EditorView {
 
     pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
         let range = self.editor.selection.range();
+        if !self.editor.source
+            && range.is_empty()
+            && !text.ends_with('\n')
+            && !text.ends_with('\r')
+            && let Some((pumice_core::MathKind::Display, start)) = self.math_edit
+            && let Some(formula) = self.math_by_start(start)
+            && formula.content.is_empty()
+            && range.start == formula.content.start
+        {
+            // 空公式块首字符输入补一个换行，避免内容紧贴闭合 $$ 破坏公式结构。
+            let nl = self.newline();
+            let inserted = format!("{text}{nl}");
+            self.replace_with_selection(
+                range.clone(),
+                &inserted,
+                Selection::caret(range.start + text.len()),
+                cx,
+            );
+            return;
+        }
         if !self.editor.source
             && range.is_empty()
             && !text.ends_with('\n')
@@ -462,6 +483,15 @@ impl EditorView {
             self.editor.move_to(next, false);
             return;
         }
+        // 块级公式的 $$ 定界行在实时预览中隐藏，光标落入时跳至正文首/末。
+        let editing_empty_math = self
+            .editing_display_math()
+            .is_some_and(|formula| formula.content.is_empty());
+        let math_fence = syntax
+            .math
+            .iter()
+            .find(|formula| is_hidden_math_fence_line(doc, formula, line))
+            .cloned();
         if let Some(block) = syntax.code_block_at(head)
             && block.fenced
             && is_hidden_fence_line(doc, block, line)
@@ -484,9 +514,36 @@ impl EditorView {
             }
         }
 
+        if let Some(formula) = math_fence
+            && !editing_empty_math
+        {
+            let open_line = doc.line_at(formula.open.start);
+            let close_line = doc.line_at(formula.close.start);
+            let next = if line == open_line {
+                if !formula.content.is_empty() {
+                    Some(formula.content.start)
+                } else {
+                    None
+                }
+            } else if !formula.content.is_empty() {
+                let first = doc.line_at(formula.content.start);
+                let last = close_line.saturating_sub(1).max(first);
+                Some(doc.line_end(last))
+            } else {
+                None
+            };
+            if let Some(next) = next
+                && self.editor.selection.range().is_empty()
+            {
+                self.editor.selection = Selection::caret(next);
+            } else if let Some(next) = next {
+                self.editor.selection.head = next;
+            }
+        }
+
         if self.editor.selection.range().is_empty() {
             let cur = self.editor.doc.line_at(self.editor.selection.head);
-            if self.is_live_hidden_line(cur) {
+            if !editing_empty_math && self.is_live_hidden_line(cur) {
                 if let Some(target) = self
                     .next_visible_line(cur, true)
                     .or_else(|| self.next_visible_line(cur, false))
@@ -1038,6 +1095,7 @@ impl EditorView {
         self.editor.cancel_scroll_animations();
         let head = self.editor.selection.head;
         let range = self.editor.selection.range();
+        let prev_math_edit = self.math_edit;
         let line = self.editor.doc.line_at(head);
         let start = self.editor.doc.line_start(line);
         let live_min = self.live_content_start(line);
@@ -1231,6 +1289,23 @@ impl EditorView {
             .then(|| self.mermaid_block_at(head).map(|b| b.range.start))
             .flatten();
         self.editor.move_to(endpoint, select);
+        if let Some((kind, start)) = prev_math_edit {
+            let still_editing = self.math_edit == Some((kind, start))
+                && self.math_by_start(start).is_some_and(|formula| {
+                    let selection = self.editor.selection.range();
+                    formula.kind == kind
+                        && selection.start <= formula.range.end
+                        && selection.end >= formula.range.start
+                });
+            if !still_editing {
+                if self.math_edit == Some((kind, start)) {
+                    self.math_edit = None;
+                }
+                if kind == pumice_core::MathKind::Display {
+                    self.relayout_math([start], cx);
+                }
+            }
+        }
         let next_mermaid = (!self.editor.source)
             .then(|| self.mermaid_block_at(endpoint).map(|b| b.range.start))
             .flatten();

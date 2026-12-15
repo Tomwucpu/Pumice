@@ -23,7 +23,8 @@ pub const FIND_H: f32 = 38.;
 pub const FIELD_H: f32 = 32.;
 pub const CODE_PAD_OUTER: f32 = 10.;
 pub const CODE_PAD_TOP: f32 = 10.;
-pub const CODE_PAD_BOTTOM: f32 = 28.;
+/// 语言标签已迁移到右上角悬浮工具条，底部留白与顶部保持一致。
+pub const CODE_PAD_BOTTOM: f32 = CODE_PAD_TOP;
 /// 代码块字号为正文的 0.9em。
 pub const CODE_FONT_SIZE: f32 = 14.4;
 pub const CODE_LINE_HEIGHT: f32 = 24.;
@@ -64,5 +65,6 @@ mod tests {
         assert!((ratio - 0.9).abs() < 0.01);
         assert!(CODE_LINE_HEIGHT >= CODE_FONT_SIZE * 1.5);
         assert!((3. ..=4.).contains(&INLINE_CODE_PAD_X));
+        assert_eq!(CODE_PAD_BOTTOM, CODE_PAD_TOP);
     }
 }
