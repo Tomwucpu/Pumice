@@ -20,6 +20,7 @@ impl EditorView {
     ) -> AnyElement {
         let (doc, _) = self.editor.view();
         let mut body = div().flex().flex_col().w(width);
+        let mut preview = None;
         let mut first_content = node.first_line;
         let mut end_content = node.last_line + 1;
         match node.kind {
@@ -129,12 +130,64 @@ impl EditorView {
                     .rounded(px(3.))
                     .p(px(16.));
             }
-            K::MathPlaceholder => {
-                body = body
-                    .bg(theme.surfaces.code_bg)
-                    .rounded(px(4.))
-                    .px(px(12.))
-                    .child(div().text_color(theme.text.muted).child("Math"));
+            K::Math => {
+                use super::math_edit::{math_message, preview_image};
+                if let Some(formula) = self.math_by_start(node.range.start) {
+                    let editing = self.editing_math(formula, self.editor.focus.is_focused(window));
+                    let key = self.math_key(formula, px(crate::ui::theme::metrics::BODY_SIZE), theme.dark);
+                    let result = self.math_renderer.get(&key, !measure_only, editing);
+                    match result {
+                        Some(Ok(image)) if !editing => {
+                            let start = formula.range.start;
+                            let range = formula.range.clone();
+                            let selection = self.editor.selection;
+                            let draw_selection = self.editor.focus.is_focused(window);
+                            let sel_color = theme.states.sel;
+                            let focused_hit = self.editor.current_hit().is_some_and(|hit| hit.start < range.end && range.start < hit.end);
+                            let layouts = self.editor.layouts.clone();
+                            let draw_image = image.clone();
+                            let height = image.ascent + image.descent;
+                            let w = image.width.max(width);
+                            let x = (w - image.width) / 2.;
+                            let content = canvas(
+                                |bounds, _, _| bounds,
+                                move |bounds, _, window, _| {
+                                    let bounds = Bounds::new(point(bounds.left() + x, bounds.top()), size(draw_image.width, height));
+                                    let shape = super::projection::display_formula_shape(range.clone(), draw_image.clone());
+                                    let geometry = super::geometry::Geometry { bounds, shape, line_height: height, selection: sel_color };
+                                    if focused_hit { window.paint_quad(fill(bounds, theme.markdown.mark_bg)); }
+                                    if draw_selection { geometry.paint_selection(selection, window); }
+                                    let _ = window.paint_image(bounds, Corners::default(), draw_image.image.clone(), 0, false);
+                                    layouts.borrow_mut().insert(start, geometry);
+                                },
+                            ).w(w).h(height);
+                            return body.pt(px(node.gap_before)).child(
+                                div().id(("math-block", start)).w(width).overflow_x_scroll().child(content),
+                            ).into_any_element();
+                        }
+                        Some(Ok(image)) => {
+                            preview = Some(div().id(("math-preview", formula.range.start))
+                                .w(width).overflow_x_scroll()
+                                .child(div().w(image.width.max(width)).flex().justify_center()
+                                    .child(preview_image(image, width, false))).into_any_element());
+                        }
+                        Some(Err(message)) => preview = Some(math_message(message, theme).into_any_element()),
+                        None => preview = Some(math_message(
+                            if key.tex.trim().is_empty() { "空公式块" } else { "正在排版…" }, theme,
+                        ).into_any_element()),
+                    }
+                    if editing {
+                        let entity = entity.clone();
+                        let start = formula.range.start;
+                        body = body.bg(theme.surfaces.code_bg).rounded(px(4.)).child(
+                            div().flex().justify_end().child(
+                                math_message("完成", theme).id(("finish-math", start)).px(px(8.)).cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(move |_, _, cx| entity.update(cx, |editor, cx| editor.finish_math_block(start, cx)))
+                            )
+                        );
+                    }
+                }
             }
             _ => {}
         }
@@ -290,6 +343,7 @@ impl EditorView {
             }
         }
 
+        if let Some(preview) = preview { body = body.child(preview); }
         div()
             .flex()
             .pt(px(node.gap_before))

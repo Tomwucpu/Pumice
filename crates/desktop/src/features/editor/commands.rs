@@ -479,7 +479,8 @@ impl EditorView {
     pub(super) fn handle_soft_break(&mut self, cx: &mut Context<Self>) {
         self.clear_composition(cx);
         let nl = self.newline();
-        if self.editor.source {
+        if self.editor.source || self.math_at(self.editor.selection.head)
+            .is_some_and(|formula| formula.kind == pumice_core::MathKind::Display) {
             self.insert(nl, cx);
             return;
         }
@@ -495,6 +496,7 @@ impl EditorView {
             self.insert(nl, cx);
             return;
         }
+        if self.handle_math_enter(cx) { return; }
         let current = self
             .editor
             .doc
@@ -903,6 +905,12 @@ impl EditorView {
             return;
         }
         let head = self.editor.selection.head;
+        if let Some(formula) = self.math_at(head)
+            && formula.kind == pumice_core::MathKind::Display
+        {
+            self.finish_math_block(formula.range.start, cx);
+            return;
+        }
         if let Some(block) = self.editor.parsed.front_matter.as_ref().filter(|r| r.contains(&head)) {
             let end = block.end;
             if end == self.editor.doc.len()
@@ -1005,7 +1013,12 @@ impl EditorView {
         if !matches!(kind, "up" | "down") {
             self.editor.preferred_x.set(None);
         }
-        let endpoint = match kind {
+        let math_exit = if !select && !self.editor.source && range.is_empty() {
+            self.math_navigation_exit(head, kind)
+        } else {
+            None
+        };
+        let endpoint = math_exit.unwrap_or_else(|| match kind {
             "left" if !select && !range.is_empty() => range.start,
             "right" if !select && !range.is_empty() => range.end,
             "left" => {
@@ -1098,7 +1111,7 @@ impl EditorView {
                 })
             }
             _ => head,
-        };
+        });
         let endpoint = if !self.editor.source
             && let Some(syntax) = self.editor.analysis()
         {
@@ -1498,6 +1511,8 @@ impl EditorView {
     }
 
     pub fn toggle_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.math_edit = None;
+        self.math_press = None;
         table::grid_leave(self, window, cx);
         code_block::cancel_lang_edit(self, window, cx);
         self.clear_composition(cx);

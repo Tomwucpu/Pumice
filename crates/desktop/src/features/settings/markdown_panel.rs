@@ -58,7 +58,7 @@ pub(super) fn render_markdown_panel(
         },
     );
 
-    let sub_entity = entity;
+    let sub_entity = entity.clone();
     let subscript_switch = SwitchRow::new(
         "md-subscript-switch",
         "下标（例：H~2~O）",
@@ -80,12 +80,28 @@ pub(super) fn render_markdown_panel(
         },
     );
 
+    let math_switch = SwitchRow::new(
+        "md-inline-math-switch",
+        "行内公式（例：$E = mc^2$）",
+        "使用美元定界符显示 LaTeX。独立成行的块公式始终可用。",
+        view.ui.switch_progress("md-inline-math-switch", md.enable_inline_math),
+        move |_, _, cx| {
+            entity.update(cx, |this, cx| {
+                this.ui.set_switch("md-inline-math-switch", md.enable_inline_math, Instant::now(), false);
+                this.markdown.enable_inline_math = !md.enable_inline_math;
+                cx.emit(SettingsEvent::MarkdownChanged(this.markdown));
+                cx.notify();
+            });
+        },
+    );
     let syntax_card = SettingCard::new()
         .child(highlight_switch)
         .child(Divider::horizontal().mx(8.))
         .child(superscript_switch)
         .child(Divider::horizontal().mx(8.))
-        .child(subscript_switch);
+        .child(subscript_switch)
+        .child(Divider::horizontal().mx(8.))
+        .child(math_switch);
 
     SettingPage::new()
         .title("Markdown 扩展语法")

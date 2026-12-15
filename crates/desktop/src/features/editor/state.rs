@@ -108,7 +108,7 @@ pub(super) fn build_est_heights_live(items: &[TopBlock]) -> Vec<f32> {
                 TopBlockKind::Code | TopBlockKind::CodeChunk => lines * 24.0 + 38.0,
                 TopBlockKind::Table => lines * 34.0 + 16.0,
                 TopBlockKind::Rule => EST_LIVE_LINE_H,
-                TopBlockKind::MathPlaceholder => 42.0,
+                TopBlockKind::Math => 42.0,
                 _ => lines * EST_LIVE_LINE_H,
             };
             (top_pad + block.gap_before + body + bottom_pad).max(1.0)
@@ -476,7 +476,7 @@ pub(super) fn inline_owner_revealed(
         .any(|offset| owner.start <= offset && offset < owner.end)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ShapeKey {
     pub revision: u64,
     pub generation: u64,

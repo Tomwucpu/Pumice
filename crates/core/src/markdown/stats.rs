@@ -207,10 +207,21 @@ pub fn extract_visible_text(
     }
 
     let options: Options = pulldown_options(markdown_options);
-    let parser = Parser::new_ext(&text[offset..], options);
+    let (masked, formulas) = super::math::prepare(text, offset, options, markdown_options.inline_math);
+    let parser = Parser::new_ext(&masked, options);
+    let mut formulas = formulas.iter().peekable();
     let mut in_image = 0usize;
 
-    for event in parser {
+    for (event, range) in parser.into_offset_iter() {
+        let range = offset + range.start..offset + range.end;
+        while let Some(formula) = formulas.peek().filter(|f| f.range.end <= range.start) {
+            if formula.kind == super::MathKind::Display {
+                need_sep = true;
+                push_visible_piece(&mut out, &mut need_sep, &text[formula.content.clone()]);
+                need_sep = true;
+            }
+            formulas.next();
+        }
         match event {
             Event::Start(Tag::Image { .. }) => {
                 in_image += 1;
@@ -236,10 +247,23 @@ pub fn extract_visible_text(
             ) => {
                 need_sep = true;
             }
-            Event::Text(value)
-            | Event::Code(value)
-            | Event::InlineMath(value)
-            | Event::DisplayMath(value) => {
+            Event::Text(value) => {
+                if in_image == 0 {
+                    if formulas.peek().is_some_and(|f| f.kind == super::MathKind::Inline && f.range.start < range.end) {
+                        let mut cursor = range.start;
+                        while let Some(formula) = formulas.peek().filter(|f| f.kind == super::MathKind::Inline && f.range.end <= range.end) {
+                            push_visible_piece(&mut out, &mut need_sep, &text[cursor..formula.range.start]);
+                            push_visible_piece(&mut out, &mut need_sep, &text[formula.content.clone()]);
+                            cursor = formula.range.end;
+                            formulas.next();
+                        }
+                        push_visible_piece(&mut out, &mut need_sep, &text[cursor..range.end]);
+                    } else {
+                        push_visible_piece(&mut out, &mut need_sep, value.as_ref());
+                    }
+                }
+            }
+            Event::Code(value) => {
                 if in_image == 0 {
                     push_visible_piece(&mut out, &mut need_sep, value.as_ref());
                 }
@@ -261,6 +285,10 @@ pub fn extract_visible_text(
         }
     }
 
+    for formula in formulas.filter(|f| f.kind == super::MathKind::Display) {
+        need_sep = true;
+        push_visible_piece(&mut out, &mut need_sep, &text[formula.content.clone()]);
+    }
     out
 }
 

@@ -52,15 +52,14 @@ fn enter_completes_structures() {
 #[test]
 fn html_math_and_alert_markers() {
     let text = "> [!TIP]\n> <kbd>K</kbd> 与 $x$";
-    let md = Markdown::parse(text);
+    let md = Markdown::parse_with(text, pumice_core::MarkdownOptions::all());
     assert!(
         md.markers
             .iter()
             .any(|m| m.block && &text[m.token.clone()] == "[!TIP]")
     );
-    for kind in [Style::Keyboard, Style::Math] {
-        assert!(md.inline_spans.iter().any(|s| s.kind == kind));
-    }
+    assert!(md.inline_spans.iter().any(|s| s.kind == Style::Keyboard));
+    assert!(md.math.iter().any(|formula| &text[formula.content.clone()] == "x"));
 }
 
 #[test]
@@ -125,7 +124,7 @@ fn block_tree_recognizes_cards_and_splits_fenced_code() {
     for (text, kind) in [
         ("[TOC]", TopBlockKind::Toc),
         ("> [!NOTE]\n> body", TopBlockKind::Alert(AlertKind::Note)),
-        ("$$\nx+1\n$$", TopBlockKind::MathPlaceholder),
+        ("$$\nx+1\n$$", TopBlockKind::Math),
         ("[^x]: note", TopBlockKind::FootnoteDef),
         ("![a](b)", TopBlockKind::ImageBlock),
     ] {

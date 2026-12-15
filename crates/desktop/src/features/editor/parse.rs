@@ -61,7 +61,10 @@ impl EditorView {
                 .await;
             let _ = entity.update(cx, |this, cx| {
                 this.editor.parsing = false;
-                if this.editor.doc.revision() == revision && this.editor.generation == generation {
+                if this.editor.doc.revision() == revision
+                    && this.editor.generation == generation
+                    && this.markdown_options == options
+                {
                     let anchor = this.capture_viewport_anchor();
                     this.editor.parsed = parsed.0;
                     this.editor.outline = parsed.1.clone();

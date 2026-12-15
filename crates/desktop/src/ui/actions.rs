@@ -48,6 +48,7 @@ actions!(
         Heading6,
         CopyPlain,
         InsertCodeFence,
+        InsertMathBlock,
         Undo,
         Redo,
         ToggleSource,

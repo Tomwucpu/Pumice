@@ -131,6 +131,11 @@ impl Markdown {
         if delta == 0 && removed == 0 {
             return;
         }
+        for formula in &mut self.math {
+            for span in [&mut formula.range, &mut formula.open, &mut formula.close, &mut formula.content] {
+                stretch_span(span, start, end, delta);
+            }
+        }
         for s in &mut self.inline_spans {
             for r in [&mut s.owner, &mut s.open, &mut s.close, &mut s.content] {
                 stretch_span(r, start, end, delta);
@@ -210,6 +215,12 @@ impl Markdown {
         updated_table: Option<Span>,
     ) {
         let delta = inserted_len as isize - (edit.end - edit.start) as isize;
+        self.math.retain_mut(|formula| {
+            patch_span(&mut formula.open, &edit, delta, false)
+                && patch_span(&mut formula.close, &edit, delta, false)
+                && patch_span(&mut formula.range, &edit, delta, true)
+                && patch_span(&mut formula.content, &edit, delta, true)
+        });
         self.inline_spans.retain_mut(|s| {
             let keep = patch_span(&mut s.open, &edit, delta, false)
                 && patch_span(&mut s.close, &edit, delta, false)
@@ -357,6 +368,14 @@ impl Markdown {
         let shift = range.start;
         let hit = |span: &Span| span.start < range.end && range.start < span.end;
 
+        self.math.retain(|formula| !hit(&formula.range));
+        self.math.extend(fresh.math.into_iter().map(|mut formula| {
+            for span in [&mut formula.range, &mut formula.open, &mut formula.close, &mut formula.content] {
+                shift_span(span, shift as isize);
+            }
+            formula
+        }));
+        self.math.sort_by_key(|formula| formula.range.start);
         self.inline_spans.retain(|s| !hit(&s.owner));
         self.inline_spans
             .extend(fresh.inline_spans.into_iter().map(|mut s| {

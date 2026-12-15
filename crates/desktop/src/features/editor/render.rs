@@ -29,7 +29,7 @@ use crate::ui::{
     actions::{
         Backspace, BackTab, Bold, ClearFormat, Copy, CopyPlain, Cut, Delete, DemoteHeading, Down,
         End, Enter, ExitCodeBlock, Finish, Heading1, Heading2, Heading3, Heading4, Heading5,
-        Heading6, Home, InlineCode, InsertCodeFence, InsertLink, InsertTable, Italic, Left,
+        Heading6, Home, InlineCode, InsertCodeFence, InsertLink, InsertMathBlock, InsertTable, Italic, Left,
         OrderedList, Paragraph, Paste, PromoteHeading, Quote, Right, SelectAll, SelectDown,
         SelectEnd, SelectHome, SelectLeft, SelectRight, SelectUp, SoftBreak, Start, Strike, Tab,
         Underline, Undo, Redo, UnorderedList, Up,
@@ -267,7 +267,15 @@ impl EditorView {
                     };
                     let ed = entity.read(cx);
                     let el = ed.build_list_item_element(row, width, theme, &entity, false, window, cx);
-                    if ed.take_picture_probe_trigger() {
+                    let watch_math = ed.math_renderer.pending() && ed.math_watch.is_none();
+                    let probe_pictures = ed.take_picture_probe_trigger();
+                    if watch_math {
+                        let renderer_weak = list_weak.clone();
+                        window.defer(cx, move |_, cx| {
+                            let _ = renderer_weak.update(cx, |this, cx| this.watch_math(cx));
+                        });
+                    }
+                    if probe_pictures {
                         let probe_weak = list_weak.clone();
                         window.defer(cx, move |_, cx| {
                             let _ = probe_weak.update(cx, |this, cx| {
@@ -553,6 +561,7 @@ impl EditorView {
                 this.apply_format(pumice_core::FormatCmd::Heading(6), cx)
             }))
             .on_action(cx.listener(|this, _: &CopyPlain, _, cx| this.copy_plain(cx)))
+            .on_action(cx.listener(|this, _: &InsertMathBlock, _, cx| this.insert_math_block(None, cx)))
             .on_action(cx.listener(|this, _: &InsertCodeFence, window, cx| {
                 this.insert_code_block(window, cx)
             }))
@@ -587,6 +596,11 @@ impl EditorView {
                 this.editor.expanded_inline = None;
                 this.selected_picture = None;
                 let offset = hit(&this.editor.layouts.borrow(), event.position, true);
+                this.math_press = (!this.editor.source && !event.modifiers.shift
+                    && !event.modifiers.control && !event.modifiers.platform)
+                    .then(|| this.editor.layouts.borrow().values().find_map(|layout| layout.formula_at(event.position)))
+                    .flatten();
+                this.math_edit = None;
                 table::grid_leave(this, window, cx);
                 code_block::commit_lang_edit(this, None, window, cx);
                 this.editor.preferred_x.set(None);
@@ -659,6 +673,7 @@ impl EditorView {
                 }
             }
             if this.editor.text_drag.should_extend(event.position) {
+                this.math_press = None;
                 let anchor = this.editor.selection.anchor;
                 let offset = table::hit_table_offset(this, event.position, anchor)
                     .or_else(|| hit(&this.editor.layouts.borrow(), event.position, true));
@@ -672,8 +687,11 @@ impl EditorView {
         }))
         .on_mouse_up(
             MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
+            cx.listener(|this, _, window, cx| {
                 this.editor.text_drag = TextDrag::Idle;
+                if let Some(start) = this.math_press.take() {
+                    this.open_math(start, window, cx);
+                }
                 if this.editor.frozen_inline.take().is_some() {
                     cx.notify();
                 }
@@ -683,6 +701,7 @@ impl EditorView {
             MouseButton::Left,
             cx.listener(|this, _, _, cx| {
                 this.editor.text_drag = TextDrag::Idle;
+                this.math_press = None;
                 if this.editor.frozen_inline.take().is_some() {
                     cx.notify();
                 }
@@ -939,6 +958,35 @@ impl EditorView {
 
         let current = self.editor.current_hit();
         let in_code = code_info.is_some() || (mode.is_source() && code_meta.is_some());
+        let mut math_images = Vec::new();
+        let mut math_previews = Vec::new();
+        if syntax_live.is_some() && self.markdown_options.inline_math && editor_focused
+            && let Some(empty) = self.empty_inline_math()
+            && span.start <= empty.start && empty.end <= span.end
+        {
+            math_previews.push((empty.start, Err("空行内公式".to_owned())));
+        }
+        if let Some(md) = syntax_live {
+            let em = heading.map_or(px(metrics::BODY_SIZE), |level| theme.heading(level).0);
+            let start_ix = md.math.partition_point(|formula| formula.range.start < span.start);
+            for formula in md.math[start_ix..].iter()
+                .take_while(|formula| formula.range.start < span.end)
+                .filter(|formula| formula.kind == pumice_core::MathKind::Inline && formula.range.end <= span.end)
+            {
+                let editing = self.editing_math(formula, editor_focused);
+                let key = self.math_key(formula, em * 0.95, theme.dark);
+                let result = self.math_renderer.get(&key, !measure_only, editing);
+                match result {
+                    Some(Ok(image)) if !editing => math_images.push((formula.range.clone(), image)),
+                    Some(Ok(image)) => math_previews.push((formula.range.start, Ok(image))),
+                    Some(Err(message)) => math_previews.push((formula.range.start, Err(message))),
+                    None if editing => math_previews.push((formula.range.start, Err(
+                        if key.tex.trim().is_empty() { "空行内公式" } else { "正在排版…" }.to_owned(),
+                    ))),
+                    None => {}
+                }
+            }
+        }
         let row_hash = {
             let mut hasher = DefaultHasher::new();
             for span_r in revealed
@@ -953,6 +1001,10 @@ impl EditorView {
                 hit.start.hash(&mut hasher);
                 hit.end.hash(&mut hasher);
                 (current.as_ref() == Some(hit)).hash(&mut hasher);
+            }
+            for (range, image) in &math_images {
+                range.hash(&mut hasher);
+                image.image.id.hash(&mut hasher);
             }
             empty_placeholder.hash(&mut hasher);
             task_hide.as_ref().map(|r| (r.start, r.end)).hash(&mut hasher);
@@ -1003,7 +1055,7 @@ impl EditorView {
                 Vec::new()
             };
             let projection_raw = if segmented { raw.as_str() } else { hanging_tail(&raw) };
-            let projection = Projection::new(
+            let mut projection = Projection::new(
                 projection_raw,
                 start,
                 syntax,
@@ -1018,8 +1070,14 @@ impl EditorView {
                 &row_hits,
                 current.as_ref(),
             );
+            for (range, image) in math_images {
+                let display = projection.display_index(range.start)..projection.display_index(range.end);
+                if !display.is_empty() {
+                    projection.formulas.push((display, image));
+                }
+            }
             let final_width = if segmented {
-                let natural = if projection.has_scaled_runs() {
+                let natural = if projection.has_scaled_runs() || !projection.formulas.is_empty() {
                     shape_rich_row(&projection, px(100_000.), window)
                         .iter()
                         .flat_map(|sub| sub.chunks.iter())
@@ -1219,6 +1277,19 @@ impl EditorView {
             );
         }
 
+        for (offset, preview) in math_previews {
+            use super::math_edit::{math_message, preview_image};
+            let child = match preview {
+                Ok(image) => preview_image(image, width, true),
+                Err(message) => math_message(message, theme).into_any_element(),
+            };
+            // 浮层位于公式所在行下方，预览本身不改变行高。
+            let preview = div().id(("inline-math-preview", offset)).occlude()
+                .bg(theme.surfaces.panel_bg).border_1().border_color(theme.borders.strong)
+                .rounded(px(4.)).px(px(8.)).py(px(4.)).child(child);
+            content = content.relative().child(div().absolute().top(height + pad_top)
+                .left(indent).child(deferred(preview).with_priority(1)));
+        }
         self.attach_link_tooltip(content, start, span, syntax_live, entity)
     }
 
@@ -1361,7 +1432,7 @@ impl EditorView {
         window: &Window,
     ) -> Rc<ShapeEntry> {
         let bg_spans = extract_bg_spans(&mut projection);
-        let layout = if projection.has_scaled_runs() {
+        let layout = if projection.has_scaled_runs() || !projection.formulas.is_empty() {
             RowLayout::Rich(shape_rich_row(&projection, text_width, window))
         } else {
             let lines = window
@@ -1745,16 +1816,22 @@ fn render_text_layer(shape: &Rc<ShapeEntry>, line_height: Pixels) -> AnyElement 
                 let RowLayout::Rich(sublines) = &shape.layout else {
                     return;
                 };
-                for (sub_ix, sub) in sublines.iter().enumerate() {
-                    let sub_y = bounds.top() + line_height * sub_ix as f32;
+                let mut sub_y = bounds.top();
+                for sub in sublines {
                     for chunk in &sub.chunks {
-                        _ = chunk.shaped.paint(
-                            point(bounds.left() + chunk.x_start, sub_y + chunk.y_offset),
-                            line_height,
-                            window,
-                            cx,
-                        );
+                        let origin = point(bounds.left() + chunk.x_start, sub_y + sub.extra_top + chunk.y_offset);
+                        if let Some(image) = &chunk.formula {
+                            let size = size(
+                                chunk.x_end - chunk.x_start,
+                                (image.ascent + image.descent) * chunk.formula_scale,
+                            );
+                            let _ = window.paint_image(Bounds::new(origin, size), Corners::default(),
+                                image.image.clone(), 0, false);
+                        } else if let Some(text) = &chunk.shaped {
+                            let _ = text.paint(origin, line_height, window, cx);
+                        }
                     }
+                    sub_y += sub.height(line_height);
                 }
             },
         )

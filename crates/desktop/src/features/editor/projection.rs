@@ -5,7 +5,7 @@ use std::ops::Range;
 use gpui::*;
 use pumice_core::{HighlightToken, Markdown, Style as MarkdownStyle, TokenKind};
 
-use super::layout::RenderMode;
+use super::{layout::RenderMode, math_render::FormulaImage};
 use crate::ui::theme::{Theme, metrics, mix};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -31,6 +31,7 @@ pub(crate) struct Projection {
     pub(crate) display: SharedString,
     pub(crate) runs: Vec<TextRun>,
     run_scales: Vec<RunScale>,
+    pub(super) formulas: Vec<(Range<usize>, FormulaImage)>,
     pub(crate) font_size: Pixels,
     pub(crate) line_height: Pixels,
 }
@@ -142,6 +143,7 @@ impl Projection {
             display: "".into(),
             runs: Vec::new(),
             run_scales: Vec::new(),
+            formulas: Vec::new(),
             font_size: px(metrics::BODY_SIZE),
             line_height: px(metrics::BODY_LINE),
         };
@@ -169,15 +171,7 @@ impl Projection {
         let mut last_code_source: Option<Range<usize>> = None;
         for pair in points.windows(2) {
             let range = pair[0]..pair[1];
-            let math_badge = hidden.iter().any(|mark| {
-                mark.token == range
-                    && mark.token.len() == 1
-                    && mark.token.start == mark.owner.start
-                    && styles.iter().any(|style| {
-                        style.style == MarkdownStyle::Math && style.range == mark.owner
-                    })
-            });
-            if !math_badge && hidden.iter().any(|mark| mark.token.contains(&range.start)) {
+            if hidden.iter().any(|mark| mark.token.contains(&range.start)) {
                 continue;
             }
             let Some(text) = raw.get(range.start - start..range.end - start) else {
@@ -201,7 +195,7 @@ impl Projection {
                 underline: None,
                 strikethrough: None,
             };
-            let mut display_text = if math_badge { "Math " } else { text };
+            let mut display_text = text;
             if !source
                 && let Some(replacement) = replacements.iter().find(|item| item.range == range)
             {
@@ -597,19 +591,69 @@ pub(crate) struct RichChunk {
     pub x_start: Pixels,
     pub x_end: Pixels,
     pub y_offset: Pixels,
-    pub shaped: ShapedLine,
+    pub shaped: Option<ShapedLine>,
+    pub(super) formula: Option<FormulaImage>,
+    pub formula_scale: f32,
 }
 
 #[derive(Clone)]
 pub(crate) struct RichSubline {
     pub display_range: Range<usize>,
     pub chunks: Vec<RichChunk>,
+    pub extra_top: Pixels,
+    pub extra_bottom: Pixels,
+}
+
+impl RichSubline {
+    pub fn height(&self, line_height: Pixels) -> Pixels {
+        line_height + self.extra_top + self.extra_bottom
+    }
 }
 
 #[derive(Clone)]
 pub(crate) enum RowLayout {
     Wrapped(Vec<WrappedLine>),
     Rich(Vec<RichSubline>),
+}
+
+/// 块公式作为一个原子加入命中和选区几何。
+pub(super) fn display_formula_shape(
+    source: Range<usize>,
+    image: FormulaImage,
+) -> std::rc::Rc<super::state::ShapeEntry> {
+    let height = image.ascent + image.descent;
+    let width = image.width;
+    std::rc::Rc::new(super::state::ShapeEntry {
+        key: super::state::ShapeKey::default(),
+        layout: RowLayout::Rich(vec![RichSubline {
+            display_range: 0..1,
+            extra_top: px(0.),
+            extra_bottom: px(0.),
+            chunks: vec![RichChunk {
+                display_range: 0..1,
+                x_start: px(0.),
+                x_end: width,
+                y_offset: px(0.),
+                shaped: None,
+                formula: Some(image),
+                formula_scale: 1.0,
+            }],
+        }]),
+        projection: Projection {
+            source_start: source.start,
+            source_end: source.end,
+            ranges: vec![(source, 0..1)],
+            code_spans: vec![],
+            key_spans: vec![],
+            display: " ".into(),
+            runs: vec![],
+            run_scales: vec![],
+            formulas: vec![],
+            font_size: height,
+            line_height: height,
+        },
+        bg_spans: vec![],
+    })
 }
 
 impl RowLayout {
@@ -624,7 +668,8 @@ impl RowLayout {
                         .fold(px(0.), |sum, line| sum + line.size(line_height).height)
                 }
             }
-            Self::Rich(sublines) => line_height * sublines.len().max(1) as f32,
+            Self::Rich(sublines) => sublines.iter().map(|sub| sub.height(line_height))
+                .fold(px(0.), |a, b| a + b).max(line_height),
         }
     }
 }
@@ -718,6 +763,31 @@ pub(crate) fn shape_rich_row(
         g_pos = g_end;
     }
 
+    // 用公式区间切开文字分组，使公式独立换行并基于实际图像尺寸排版。
+    let mut pieces = Vec::new();
+    let mut formula_ix = 0;
+    for (range, scale) in groups {
+        let mut start = range.start;
+        while let Some((formula, image)) = projection.formulas.get(formula_ix) {
+            if formula.start >= range.end { break; }
+            if start < formula.start {
+                pieces.push((start..formula.start, scale, None));
+            }
+            if range.end <= formula.end && start > formula.start {
+                start = formula.end;
+                if range.end == formula.end { formula_ix += 1; }
+                break;
+            }
+            if start <= formula.start {
+                pieces.push((formula.clone(), scale, Some(image.clone())));
+            }
+            start = formula.end;
+            if range.end < formula.end { break; }
+            formula_ix += 1;
+        }
+        if start < range.end { pieces.push((start..range.end, scale, None)); }
+    }
+
     let mut sublines = Vec::new();
     let mut cur_chunks: Vec<RichChunk> = Vec::new();
     let mut cur_x = px(0.);
@@ -725,14 +795,37 @@ pub(crate) fn shape_rich_row(
     let flush_subline = |sublines: &mut Vec<RichSubline>, chunks: &mut Vec<RichChunk>| {
         if let (Some(first), Some(last)) = (chunks.first(), chunks.last()) {
             let range = first.display_range.start..last.display_range.end;
+            let mut top = px(0.);
+            let mut bottom = px(0.);
+            for chunk in chunks.iter() {
+                if let Some(image) = &chunk.formula {
+                    top = top.max(image.ascent * chunk.formula_scale - norm_baseline);
+                    bottom = bottom.max(image.descent * chunk.formula_scale - (projection.line_height - norm_baseline));
+                }
+            }
             sublines.push(RichSubline {
-                display_range: range,
+                display_range: range, extra_top: top, extra_bottom: bottom,
                 chunks: std::mem::take(chunks),
             });
         }
     };
 
-    for (group_range, rs) in groups {
+    for (group_range, rs, formula) in pieces {
+        if let Some(image) = formula {
+            let scale = (text_width / image.width).min(1.0);
+            let width = image.width * scale;
+            if cur_x + width > text_width && !cur_chunks.is_empty() {
+                flush_subline(&mut sublines, &mut cur_chunks);
+                cur_x = px(0.);
+            }
+            cur_chunks.push(RichChunk {
+                display_range: group_range, x_start: cur_x, x_end: cur_x + width,
+                y_offset: norm_baseline - image.ascent * scale, shaped: None,
+                formula: Some(image), formula_scale: scale,
+            });
+            cur_x += width;
+            continue;
+        }
         let chunk_font_size = projection.font_size * rs.scale;
         let mut rem_start = group_range.start;
         let group_end = group_range.end;
@@ -755,7 +848,7 @@ pub(crate) fn shape_rich_row(
                     x_start: cur_x,
                     x_end,
                     y_offset,
-                    shaped,
+                    shaped: Some(shaped), formula: None, formula_scale: 1.0,
                 });
                 cur_x = x_end;
                 break;
@@ -805,7 +898,7 @@ pub(crate) fn shape_rich_row(
                 x_start: cur_x,
                 x_end,
                 y_offset: piece_y,
-                shaped: piece_shaped,
+                shaped: Some(piece_shaped), formula: None, formula_scale: 1.0,
             });
             flush_subline(&mut sublines, &mut cur_chunks);
             cur_x = px(0.);

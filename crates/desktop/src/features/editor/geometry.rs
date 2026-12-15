@@ -40,7 +40,10 @@ impl Geometry {
             }
             if display_pos <= chunk.display_range.end {
                 let local = display_pos - chunk.display_range.start;
-                return chunk.x_start + chunk.shaped.x_for_index(local);
+                return chunk.shaped.as_ref().map_or_else(
+                    || if local * 2 >= chunk.display_range.len() { chunk.x_end } else { chunk.x_start },
+                    |text| chunk.x_start + text.x_for_index(local),
+                );
             }
         }
         sub.chunks.last().map_or(px(0.), |c| c.x_end)
@@ -105,21 +108,30 @@ impl Geometry {
                 }
             }
             RowLayout::Rich(sublines) => {
-                for (sub_ix, sub) in sublines.iter().enumerate() {
+                let mut y = self.bounds.top();
+                for sub in sublines {
+                    let sub_y = y;
+                    let height = sub.height(self.line_height);
+                    y += height;
                     if span.end <= sub.display_range.start || span.start >= sub.display_range.end {
                         continue;
                     }
-                    let seg_start = span.start.max(sub.display_range.start);
-                    let seg_end = span.end.min(sub.display_range.end);
+                    let mut seg_start = span.start.max(sub.display_range.start);
+                    let mut seg_end = span.end.min(sub.display_range.end);
+                    for chunk in &sub.chunks {
+                        if chunk.formula.is_some() && chunk.display_range.start < seg_end && seg_start < chunk.display_range.end {
+                            seg_start = seg_start.min(chunk.display_range.start);
+                            seg_end = seg_end.max(chunk.display_range.end);
+                        }
+                    }
                     if seg_start >= seg_end {
                         continue;
                     }
-                    let sub_y = self.bounds.top() + self.line_height * sub_ix as f32;
                     let x0 = self.bounds.left() + Self::rich_x_in_subline(sub, seg_start);
                     let x1 = self.bounds.left() + Self::rich_x_in_subline(sub, seg_end);
                     f(Bounds::new(
                         point(x0, sub_y),
-                        size((x1 - x0).max(px(0.)), self.line_height),
+                        size((x1 - x0).max(px(0.)), height),
                     ));
                 }
             }
@@ -238,12 +250,13 @@ impl Geometry {
             }
             RowLayout::Rich(sublines) => {
                 let last = sublines.len().checked_sub(1)?;
+                let mut y = self.bounds.top();
                 for (sub_ix, sub) in sublines.iter().enumerate() {
                     if display < sub.display_range.end || sub_ix == last {
                         let x = Self::rich_x_in_subline(sub, display);
-                        let y = self.bounds.top() + self.line_height * sub_ix as f32;
-                        return Some(point(self.bounds.left() + x, y));
+                        return Some(point(self.bounds.left() + x, y + sub.extra_top));
                     }
+                    y += sub.height(self.line_height);
                 }
                 None
             }
@@ -283,10 +296,7 @@ impl Geometry {
                 if sublines.is_empty() {
                     return projection.source_end;
                 }
-                let lh = f32::from(self.line_height).max(1.);
-                let sub_ix = ((f32::from(local.y) / lh).floor() as usize)
-                    .min(sublines.len().saturating_sub(1));
-                let sub = &sublines[sub_ix];
+                let sub = self.rich_subline_at(sublines, local.y).unwrap();
                 let Some(last_chunk) = sub.chunks.last() else {
                     return projection.source_end;
                 };
@@ -295,12 +305,30 @@ impl Geometry {
                     .iter()
                     .find(|c| local.x <= c.x_end)
                     .unwrap_or(last_chunk);
-                let within = target_chunk
-                    .shaped
-                    .closest_index_for_x((local.x - target_chunk.x_start).max(px(0.)));
+                let within = target_chunk.shaped.as_ref().map_or_else(
+                    || if local.x >= (target_chunk.x_start + target_chunk.x_end) / 2. { target_chunk.display_range.len() } else { 0 },
+                    |text| text.closest_index_for_x((local.x - target_chunk.x_start).max(px(0.))),
+                );
                 projection.source_index(target_chunk.display_range.start + within)
             }
         }
+    }
+
+    fn rich_subline_at<'a>(&self, sublines: &'a [RichSubline], local_y: Pixels) -> Option<&'a RichSubline> {
+        let mut y = px(0.);
+        sublines.iter().find(|sub| {
+            y += sub.height(self.line_height);
+            local_y < y
+        }).or_else(|| sublines.last())
+    }
+
+    pub fn formula_at(&self, point: Point<Pixels>) -> Option<usize> {
+        if !self.bounds.contains(&point) { return None; }
+        let RowLayout::Rich(sublines) = self.layout() else { return None; };
+        let local = point - self.bounds.origin;
+        let sub = self.rich_subline_at(sublines, local.y)?;
+        sub.chunks.iter().find(|chunk| chunk.formula.is_some() && chunk.x_start <= local.x && local.x <= chunk.x_end)
+            .map(|chunk| self.projection().source_index(chunk.display_range.start))
     }
 
     pub fn paint_selection(&self, selection: Selection, window: &mut Window) {

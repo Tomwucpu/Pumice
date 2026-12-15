@@ -5,6 +5,8 @@ pub mod code_block;
 mod commands;
 mod geometry;
 mod input;
+mod math_edit;
+mod math_render;
 pub mod layout;
 mod parse;
 pub mod picture;
@@ -70,6 +72,10 @@ pub struct EditorView {
     pub overlay_blocked: bool,
     pub selected_picture: Option<usize>,
     pub link_tip: Option<SharedString>,
+    math_renderer: math_render::MathRenderer,
+    math_watch: Option<Task<()>>,
+    math_edit: Option<(pumice_core::MathKind, usize)>,
+    math_press: Option<usize>,
     picture_sizes: RefCell<HashMap<PathBuf, Option<(u32, u32)>>>,
     picture_probing: RefCell<HashSet<PathBuf>>,
     pending_picture_probes: RefCell<Vec<PathBuf>>,
@@ -108,6 +114,10 @@ impl EditorView {
             overlay_blocked: false,
             selected_picture: None,
             link_tip: None,
+            math_renderer: math_render::MathRenderer::default(),
+            math_watch: None,
+            math_edit: None,
+            math_press: None,
             picture_sizes: RefCell::new(HashMap::new()),
             picture_probing: RefCell::new(HashSet::new()),
             pending_picture_probes: RefCell::new(Vec::new()),
@@ -145,6 +155,8 @@ impl EditorView {
         self.pending_pictures = pending_pictures;
         self.selected_picture = None;
         self.link_tip = None;
+        self.math_edit = None;
+        self.math_press = None;
         self.last_outline_sync = None;
         self.picture_sizes.borrow_mut().clear();
         self.picture_probing.borrow_mut().clear();
@@ -313,7 +325,7 @@ impl EditorView {
             self.clear_composition(cx);
             return true;
         }
-        false
+        self.editor.focus.is_focused(window) && self.close_or_complete_math(cx)
     }
 
     pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {

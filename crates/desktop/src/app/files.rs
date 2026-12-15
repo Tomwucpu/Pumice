@@ -87,6 +87,7 @@ impl DocumentSession {
             highlight: self.settings.markdown.enable_highlight,
             superscript: self.settings.markdown.enable_superscript,
             subscript: self.settings.markdown.enable_subscript,
+            inline_math: self.settings.markdown.enable_inline_math,
         }
     }
 

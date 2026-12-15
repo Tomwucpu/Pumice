@@ -47,6 +47,7 @@ pub(super) fn build_skip_ranges(result: &Markdown) -> Vec<Span> {
             .filter(|style| matches!(style.style, Style::Code | Style::Link | Style::FrontMatter))
             .map(|style| style.range.clone()),
     );
+    skip.extend(result.math.iter().map(|formula| formula.range.clone()));
     merge_spans(skip)
 }
 

@@ -23,6 +23,7 @@ pub struct MarkdownSettings {
     pub enable_highlight: bool,
     pub enable_superscript: bool,
     pub enable_subscript: bool,
+    pub enable_inline_math: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -199,6 +200,7 @@ mod tests {
                 enable_highlight: true,
                 enable_superscript: true,
                 enable_subscript: false,
+                enable_inline_math: false,
             },
         };
         let json = serde_json::to_string(&original).unwrap();

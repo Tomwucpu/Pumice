@@ -157,6 +157,7 @@ pub enum BlockKind {
     ListItem { ordered: bool },
     Quote,
     Code,
+    Math,
     Table,
     Rule,
 }
@@ -182,11 +183,28 @@ pub struct InlineSpan {
     pub kind: Style,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MathKind {
+    Inline,
+    Display,
+}
+
+/// 公式和定界符均使用文档中的 UTF-8 字节区间。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MathSpan {
+    pub range: Span,
+    pub open: Span,
+    pub close: Span,
+    pub content: Span,
+    pub kind: MathKind,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MarkdownOptions {
     pub highlight: bool,
     pub superscript: bool,
     pub subscript: bool,
+    pub inline_math: bool,
 }
 
 impl MarkdownOptions {
@@ -195,12 +213,14 @@ impl MarkdownOptions {
             highlight: true,
             superscript: true,
             subscript: true,
+            inline_math: true,
         }
     }
 }
 
 #[derive(Default, Clone)]
 pub struct Markdown {
+    pub math: Vec<MathSpan>,
     pub inline_spans: Vec<InlineSpan>,
     pub empty_pairs: Vec<Span>,
     pub markers: Vec<Mark>,

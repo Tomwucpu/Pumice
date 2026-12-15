@@ -4,7 +4,7 @@ use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 use super::model::{
     Block, BlockKind, CodeBlock, Heading, InlineSpan, ItemMark, Link, Mark, Markdown,
-    MarkdownOptions, Picture, PictureSizing, Span, Style, Styled, Task,
+    MarkdownOptions, MathKind, Picture, PictureSizing, Span, Style, Styled, Task,
 };
 use super::scanners::{
     build_skip_ranges, scan_bare_urls, scan_emoji, scan_escapes, scan_highlights,
@@ -516,7 +516,6 @@ pub(super) fn pulldown_options(markdown_options: MarkdownOptions) -> Options {
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_STRIKETHROUGH
         // GFM 裸 URL 自动链接、脚注与按偏好开启的上下标。
-        | Options::ENABLE_MATH
         | Options::ENABLE_GFM
         | Options::ENABLE_FOOTNOTES;
     if markdown_options.superscript {
@@ -574,7 +573,14 @@ impl Markdown {
             result.front_matter = Some(block);
             push_block(&mut blocks, BlockKind::FrontMatter, 0, offset, &starts);
         }
-        let parser = Parser::new_ext(&text[offset..], options);
+        let (masked, math) = super::math::prepare(text, offset, options, markdown_options.inline_math);
+        result.math = math;
+        for formula in &result.math {
+            if formula.kind == MathKind::Display {
+                push_block(&mut blocks, BlockKind::Math, formula.range.start, formula.range.end, &starts);
+            }
+        }
+        let parser = Parser::new_ext(&masked, options);
         // 引用定义由解析器收集，不出现在普通事件流中。
         for (_, def) in parser.reference_definitions().iter() {
             push_block(
@@ -927,21 +933,25 @@ impl Markdown {
                     None
                 }
                 Event::Text(value) => {
-                    if literal {
-                        scan_emoji(source, range.start, &mut result);
-                    }
+                    let first_math = result.math.partition_point(|formula| formula.range.end <= range.start);
+                    let value = if result.math.get(first_math).is_some_and(|formula| formula.range.start < range.end) {
+                        source
+                    } else {
+                        if literal {
+                            scan_emoji(source, range.start, &mut result);
+                        }
+                        result.replacements.extend(text_replacements(text, &range, &value));
+                        value.as_ref()
+                    };
                     if let Some(heading) = &mut heading {
-                        heading.title.push_str(&value);
+                        heading.title.push_str(value);
                     }
                     if let Some(picture) = &mut picture {
-                        picture.alt.push_str(&value);
+                        picture.alt.push_str(value);
                     }
                     if let Some(link) = &mut link {
-                        link.label.push_str(&value);
+                        link.label.push_str(value);
                     }
-                    result
-                        .replacements
-                        .extend(text_replacements(text, &range, &value));
                     None
                 }
                 Event::HardBreak => {
@@ -1126,20 +1136,6 @@ impl Markdown {
                         });
                     }
                     continue;
-                }
-                Event::InlineMath(_) | Event::DisplayMath(_) => {
-                    let width = if source.starts_with("$$") { 2 } else { 1 };
-                    if range.len() >= 2 * width {
-                        add_marks(
-                            &mut result,
-                            &range,
-                            [
-                                range.start..range.start + width,
-                                range.end - width..range.end,
-                            ],
-                        );
-                    }
-                    Some(Style::Math)
                 }
                 Event::Rule if source.trim() == "****" => {
                     // 空加粗对与四星分割线有歧义，编辑器优先保留可编辑的标记。

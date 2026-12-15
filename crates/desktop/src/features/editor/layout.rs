@@ -158,6 +158,7 @@ pub fn block_spacing(kind: BlockKind) -> Spacing {
         BlockKind::List { ordered } => TopBlockKind::ListItem { ordered },
         BlockKind::ListItem { ordered } => TopBlockKind::ListItem { ordered },
         BlockKind::Code => TopBlockKind::Code,
+        BlockKind::Math => TopBlockKind::Math,
         BlockKind::Table => TopBlockKind::Table,
         BlockKind::Quote => TopBlockKind::Quote,
         BlockKind::Paragraph => TopBlockKind::Paragraph,
@@ -315,7 +316,7 @@ pub fn estimate_live_block_height(
         TopBlockKind::DetailsHeader => metrics::BODY_LINE,
         TopBlockKind::Details if !open_details.contains(&block.range.start) => metrics::BODY_LINE,
         TopBlockKind::Rule => metrics::BODY_LINE,
-        TopBlockKind::MathPlaceholder => metrics::BODY_LINE * 1.5,
+        TopBlockKind::Math => metrics::BODY_LINE * 1.5,
         TopBlockKind::Toc => {
             let count = syntax.map_or(1, |s| s.headings.len().max(1)) as f32;
             20.0 + count * metrics::BODY_LINE

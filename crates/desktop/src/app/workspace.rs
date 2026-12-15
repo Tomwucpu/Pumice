@@ -972,6 +972,12 @@ impl Workspace {
             Command::FrontMatter => {
                 self.editor.update(cx, |ed, cx| ed.insert_front_matter(window, cx));
             }
+            Command::MathBlock => {
+                self.editor.update(cx, |editor, cx| {
+                    editor.editor.focus.focus(window);
+                    editor.insert_math_block(None, cx);
+                });
+            }
             Command::CodeBlock => {
                 self.editor.update(cx, |ed, cx| ed.insert_code_block(window, cx));
             }

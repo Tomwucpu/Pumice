@@ -50,6 +50,7 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("ctrl-6", Heading6, Some("Editor")),
         KeyBinding::new("ctrl-shift-c", CopyPlain, Some("Editor")),
         KeyBinding::new("ctrl-shift-k", InsertCodeFence, Some("Editor")),
+        KeyBinding::new("ctrl-shift-m", InsertMathBlock, Some("Editor")),
         KeyBinding::new("ctrl-c", Copy, Some("Editor")),
         KeyBinding::new("ctrl-x", Cut, Some("Editor")),
         KeyBinding::new("ctrl-v", Paste, Some("Editor")),
