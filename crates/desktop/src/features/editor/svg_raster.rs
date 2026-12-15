@@ -13,14 +13,17 @@ pub(super) struct RasterBounds {
 }
 
 impl RasterBounds {
-    pub const MATH: Self = Self {
-        target_scale: 2.0,
-        max_edge_px: 4096.0,
-        max_pixels: 8_000_000,
-    };
-
     /// 按显示缩放率构建图表光栅化边界：始终不低于 `2.0x`，在高分屏上同步提升至最高 `3.0x`，确保不模糊。
     pub fn diagram_for_dpi(scale_factor: f32) -> Self {
+        Self::for_dpi(scale_factor, 8_388_608)
+    }
+
+    /// 按显示缩放率构建公式光栅化边界：与图表保持一致的 `2.0x`–`3.0x` DPI 自适应策略。
+    pub fn math_for_dpi(scale_factor: f32) -> Self {
+        Self::for_dpi(scale_factor, 8_000_000)
+    }
+
+    fn for_dpi(scale_factor: f32, max_pixels: u64) -> Self {
         let dpi = if scale_factor.is_finite() && scale_factor > 0.0 {
             scale_factor
         } else {
@@ -30,15 +33,17 @@ impl RasterBounds {
         Self {
             target_scale,
             max_edge_px: (1536.0 * target_scale).min(4096.0),
-            max_pixels: 8_388_608,
+            max_pixels,
         }
     }
 }
 
-/// 光栅化完成后的 GPUI 纹理图像及其像素内存占用。
+/// 光栅化完成后的 GPUI 纹理图像、像素内存占用与实际光栅倍率。
 pub(super) struct RasterizedImage {
     pub image: Arc<RenderImage>,
     pub byte_len: usize,
+    /// 实际像素倍率（`pixmap 宽 / 逻辑宽`），可能因尺寸/内存预算低于 `target_scale`。
+    pub scale: f32,
 }
 
 /// 字体映射状态：仅在首次遇到 `<text>` 节点时按需 memmap 单一系统 CJK 字体，避免常驻内存拷贝。
@@ -134,6 +139,7 @@ pub(super) fn rasterize_tree_to_render_image(
     Ok(RasterizedImage {
         image: Arc::new(RenderImage::new([image::Frame::new(image)])),
         byte_len,
+        scale: w as f32 / logical_w,
     })
 }
 
@@ -199,6 +205,7 @@ mod tests {
         assert!(raster.byte_len > 0);
         assert_eq!(raster.image.size(0).width.0, 240);
         assert_eq!(raster.image.size(0).height.0, 80);
+        assert!((raster.scale - 2.0).abs() < 0.01);
 
         for (dpi, expected_w, expected_h) in [
             (1.0_f32, 240, 80),
@@ -212,5 +219,15 @@ mod tests {
             assert_eq!(out.image.size(0).width.0, expected_w);
             assert_eq!(out.image.size(0).height.0, expected_h);
         }
+
+        // 公式采用与图表一致的 DPI 自适应策略，但保持原有像素预算上限。
+        assert_eq!(RasterBounds::math_for_dpi(1.0).target_scale, 2.0);
+        assert_eq!(RasterBounds::math_for_dpi(2.5).target_scale, 2.5);
+        assert_eq!(RasterBounds::math_for_dpi(4.0).target_scale, 3.0);
+        assert_eq!(RasterBounds::math_for_dpi(2.5).max_pixels, 8_000_000);
+        let hi = rasterize_tree_to_render_image(&tree, 120.0, 40.0, RasterBounds::math_for_dpi(2.5))
+            .expect("SVG rasterize for math dpi");
+        assert_eq!(hi.image.size(0).width.0, 300);
+        assert!((hi.scale - 2.5).abs() < 0.01);
     }
 }

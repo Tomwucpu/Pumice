@@ -1,7 +1,13 @@
 //! 进程内 QuickJS 引擎运行内置模块化 MathJax 4.1.0（liteDOM + TeX + mhchem + SVG）。
 //! 不启动 WebView2，资源按需解压，空闲超时自动退出并释放全部 JS 堆与字体映射。
 
-use std::{cell::RefCell, io::Read, rc::Rc, sync::mpsc, time::Duration};
+use std::{
+    cell::RefCell,
+    io::Read,
+    rc::Rc,
+    sync::{Arc, mpsc},
+    time::Duration,
+};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use flate2::read::DeflateDecoder;
@@ -10,9 +16,10 @@ use rquickjs::{Context, Ctx, Exception, Function, Runtime};
 use serde::Deserialize;
 
 use super::{
-    Key, Reply, WorkerReply, rasterize,
-    svg_raster::FontState,
+    Key, Reply, WorkerMessage, WorkerReply, rasterize,
+    svg_raster::{FontState, RasterBounds},
 };
+use crate::features::editor::live_render::{LiveMailbox, NextJob, RenderNotify};
 
 const JS_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 const JS_STACK_LIMIT: usize = 6 * 1024 * 1024;
@@ -61,8 +68,9 @@ fn drain_jobs(ctx: &Ctx<'_>) -> Result<()> {
 }
 
 pub(super) fn run(
-    input: mpsc::Receiver<Key>,
-    output: &mpsc::Sender<WorkerReply>,
+    mailbox: Arc<LiveMailbox<Key>>,
+    output: &mpsc::Sender<WorkerMessage>,
+    notify: RenderNotify,
     idle_timeout: Duration,
 ) -> Result<()> {
     let runtime = Runtime::new().context("无法初始化 QuickJS 运行时")?;
@@ -137,12 +145,17 @@ pub(super) fn run(
     let mut request_id: u64 = 0;
 
     loop {
-        let key = match input.recv_timeout(idle_timeout) {
-            Ok(key) => key,
-            // 空闲超时或通道关闭：直接退出线程，释放整个 QuickJS 堆与字体映射。
-            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
-                return Ok(());
-            }
+        let Some(next) = mailbox.recv_timeout(idle_timeout) else {
+            // 空闲超时或邮箱关闭：直接退出线程，释放整个 QuickJS 堆与字体映射。
+            return Ok(());
+        };
+        let (key, job_id, scale_factor) = match next {
+            NextJob::Live {
+                key,
+                job_id,
+                scale_factor,
+            } => (key, Some(job_id), scale_factor),
+            NextJob::Card { key, scale_factor } => (key, None, scale_factor),
         };
 
         request_id += 1;
@@ -178,7 +191,12 @@ pub(super) fn run(
                             .svg
                             .replace("font-family=\"Microsoft YaHei\"", &format!("font-family=\"{family}\""));
                     }
-                    rasterize(reply, &key, &fonts.options)
+                    rasterize(
+                        reply,
+                        &key,
+                        &fonts.options,
+                        RasterBounds::math_for_dpi(scale_factor),
+                    )
                 }
                 Ok(JsReply::Error { error }) => Err(error),
                 Err(error) => Err(format!("数学渲染响应格式错误：{error}")),
@@ -189,8 +207,17 @@ pub(super) fn run(
             runtime.run_gc();
         }
 
-        if output.send(Ok((key, rendered))).is_err() {
+        if output
+            .send(Ok(WorkerReply {
+                key,
+                job_id,
+                scale_factor,
+                result: rendered,
+            }))
+            .is_err()
+        {
             return Ok(());
         }
+        notify.wake();
     }
 }

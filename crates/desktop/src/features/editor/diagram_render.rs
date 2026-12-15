@@ -3,14 +3,7 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
-    future::Future,
-    pin::Pin,
-    sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
-    task::{Context as TaskContext, Poll, Waker},
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
@@ -26,13 +19,16 @@ use merman::{
 
 use super::{
     diagram_vector,
+    live_render::{
+        DEFAULT_DISPLAY_SCALE, LiveMailbox, NextJob, RenderNotify, SendResult,
+        normalize_display_scale,
+    },
     svg_raster::{self, FontState, RasterBounds},
 };
 
 const MAX_CACHE_ITEMS: usize = 48;
 const MAX_CACHE_BYTES: usize = 48 * 1024 * 1024;
 const MAX_SOURCE_BYTES: usize = 64 * 1024;
-const DEFAULT_DISPLAY_SCALE: f32 = 2.0;
 const DEADLINE: Duration = Duration::from_secs(15);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
@@ -96,63 +92,6 @@ enum Entry {
     Finished(RenderedDiagram),
 }
 
-/// 轻量级纯 `std` 异步唤醒器，供后台渲染线程在产出结果时立即唤醒 GPUI 任务。
-#[derive(Clone, Default)]
-pub(super) struct RenderNotify {
-    inner: Arc<NotifyInner>,
-}
-
-#[derive(Default)]
-struct NotifyInner {
-    pending: AtomicBool,
-    waker: Mutex<Option<Waker>>,
-}
-
-impl RenderNotify {
-    pub fn wake(&self) {
-        self.inner.pending.store(true, Ordering::Release);
-        if let Some(waker) = self
-            .inner
-            .waker
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take())
-        {
-            waker.wake();
-        }
-    }
-
-    pub fn notified(&self) -> Notified {
-        Notified {
-            notify: self.clone(),
-        }
-    }
-}
-
-pub(super) struct Notified {
-    notify: RenderNotify,
-}
-
-impl Future for Notified {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
-        if self.notify.inner.pending.swap(false, Ordering::AcqRel) {
-            return Poll::Ready(());
-        }
-        if let Ok(mut guard) = self.notify.inner.waker.lock() {
-            if self.notify.inner.pending.swap(false, Ordering::AcqRel) {
-                return Poll::Ready(());
-            }
-            match guard.as_mut() {
-                Some(existing) if existing.will_wake(cx.waker()) => {}
-                _ => *guard = Some(cx.waker().clone()),
-            }
-        }
-        Poll::Pending
-    }
-}
-
 #[derive(Default)]
 pub(super) struct DiagramRenderer {
     cache: RefCell<Cache>,
@@ -188,13 +127,6 @@ impl Default for Cache {
             max_bytes_override: None,
         }
     }
-}
-
-fn normalize_display_scale(scale_factor: f32) -> f32 {
-    if !scale_factor.is_finite() || scale_factor <= 0.0 {
-        return DEFAULT_DISPLAY_SCALE;
-    }
-    ((scale_factor.clamp(2.0, 3.0) * 4.0).ceil() / 4.0).clamp(2.0, 3.0)
 }
 
 impl DiagramRenderer {
@@ -501,36 +433,8 @@ enum WorkerReply {
 
 type WorkerMessage = Result<WorkerReply, String>;
 
-#[derive(Default)]
-struct SharedQueue {
-    live: Option<(DiagramKey, u64, f32)>,
-    cards: VecDeque<(DiagramKey, f32)>,
-    closed: bool,
-}
-
-enum SendResult {
-    Queued {
-        superseded: Option<(DiagramKey, u64)>,
-    },
-    Closed,
-}
-
-struct SharedMailbox {
-    queue: Mutex<SharedQueue>,
-    cvar: Condvar,
-}
-
-impl SharedMailbox {
-    fn new() -> Self {
-        Self {
-            queue: Mutex::new(SharedQueue::default()),
-            cvar: Condvar::new(),
-        }
-    }
-}
-
 struct Worker {
-    mailbox: Arc<SharedMailbox>,
+    mailbox: Arc<LiveMailbox<DiagramKey>>,
     replies: mpsc::Receiver<WorkerMessage>,
 }
 
@@ -540,7 +444,7 @@ impl Worker {
     }
 
     fn start_with_idle(idle_timeout: Duration, notify: RenderNotify) -> Self {
-        let mailbox = Arc::new(SharedMailbox::new());
+        let mailbox = Arc::new(LiveMailbox::new());
         let worker_mailbox = Arc::clone(&mailbox);
         let (output, replies) = mpsc::channel();
         let _ = std::thread::Builder::new()
@@ -552,46 +456,13 @@ impl Worker {
         Self { mailbox, replies }
     }
 
-    fn send(&self, key: DiagramKey, job_id: Option<u64>, scale_factor: f32) -> SendResult {
-        let Ok(mut guard) = self.mailbox.queue.lock() else {
-            return SendResult::Closed;
-        };
-        if guard.closed {
-            return SendResult::Closed;
-        }
-        let mut superseded = None;
-        if let Some(id) = job_id {
-            // 不打断正在执行的上一帧，让其完成并立刻刷新预览；仅合并等待槽位中尚未开始的旧输入。
-            if let Some((old_key, old_id, _)) = guard.live.take()
-                && old_key != key
-            {
-                superseded = Some((old_key, old_id));
-            }
-            guard.live = Some((key, id, scale_factor));
-        } else if let Some(existing) = guard.cards.iter_mut().find(|(k, _)| *k == key) {
-            existing.1 = existing.1.max(scale_factor);
-        } else {
-            guard.cards.push_back((key, scale_factor));
-        }
-        self.mailbox.cvar.notify_one();
-        SendResult::Queued { superseded }
+    fn send(&self, key: DiagramKey, job_id: Option<u64>, scale_factor: f32) -> SendResult<DiagramKey> {
+        self.mailbox.send(key, job_id, scale_factor)
     }
 }
 
-enum NextJob {
-    Live {
-        key: DiagramKey,
-        job_id: u64,
-        scale_factor: f32,
-    },
-    Card {
-        key: DiagramKey,
-        scale_factor: f32,
-    },
-}
-
 fn run_worker(
-    mailbox: Arc<SharedMailbox>,
+    mailbox: Arc<LiveMailbox<DiagramKey>>,
     output: &mpsc::Sender<WorkerMessage>,
     notify: RenderNotify,
     idle_timeout: Duration,
@@ -599,36 +470,8 @@ fn run_worker(
     let mut fonts = FontState::new();
     let mut session: Option<MermanSession> = None;
     loop {
-        let next = {
-            let Ok(mut guard) = mailbox.queue.lock() else {
-                return;
-            };
-            let wait_start = Instant::now();
-            loop {
-                if let Some((key, job_id, scale_factor)) = guard.live.take() {
-                    break NextJob::Live {
-                        key,
-                        job_id,
-                        scale_factor,
-                    };
-                }
-                if let Some((key, scale_factor)) = guard.cards.pop_front() {
-                    break NextJob::Card { key, scale_factor };
-                }
-                let remaining = idle_timeout.saturating_sub(wait_start.elapsed());
-                if remaining.is_zero() {
-                    guard.closed = true;
-                    return;
-                }
-                let Ok((next_guard, timeout)) = mailbox.cvar.wait_timeout(guard, remaining) else {
-                    return;
-                };
-                guard = next_guard;
-                if timeout.timed_out() && guard.live.is_none() && guard.cards.is_empty() {
-                    guard.closed = true;
-                    return;
-                }
-            }
+        let Some(next) = mailbox.recv_timeout(idle_timeout) else {
+            return;
         };
 
         let (key, live_job_id, scale_factor) = match next {
@@ -929,8 +772,13 @@ fn render_diagram_with_session(
 
 #[cfg(test)]
 mod tests {
+    use super::super::live_render::{DEFAULT_DISPLAY_SCALE, RenderNotify, SendResult};
     use super::*;
     use merman::theme::ThemeMode;
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        task::Context as TaskContext,
+    };
 
     fn render_sync(
         key: &DiagramKey,

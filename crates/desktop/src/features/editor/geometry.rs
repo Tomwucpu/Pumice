@@ -263,6 +263,12 @@ impl Geometry {
         }
     }
 
+    /// 给定源偏移在当前行排版中的局部 x（相对文本层左边缘），供行内公式浮层左对齐。
+    pub fn local_x_for_source(&self, source: usize) -> Option<Pixels> {
+        let position = self.position(source)?;
+        Some(position.x - self.bounds.left())
+    }
+
     pub fn byte_at(&self, position: Point<Pixels>) -> usize {
         let projection = self.projection();
         let local = position - self.bounds.origin;

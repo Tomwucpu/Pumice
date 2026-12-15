@@ -1,6 +1,9 @@
 //! 公式编辑复用文档选区、普通输入命令与撤销历史。
 
-use std::{ops::Range, time::Duration};
+use std::{
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 use gpui::{prelude::*, *};
 use pumice_core::{MathKind, MathSpan, Selection};
@@ -9,9 +12,13 @@ use super::{
     EditorView,
     code_block,
     layout,
-    math_render::{FormulaImage, Key},
+    math_render::{FormulaImage, Key, Rendered},
+    preview_state::{ERROR_GRACE_DELAY, PreviewState},
 };
 use crate::ui::theme::{Theme, metrics};
+
+/// 每个公式（块级与行内共用）的编辑期保底预览状态（Stale-While-Revalidate）。
+pub(super) type MathPreviewState = PreviewState<FormulaImage, Key>;
 
 impl EditorView {
     pub(super) fn math_key(&self, formula: &MathSpan, em: Pixels, dark: bool) -> Key {
@@ -58,21 +65,17 @@ impl EditorView {
     }
 
     pub(super) fn editing_math(&self, formula: &MathSpan, focused: bool) -> bool {
-        if self.editor.source || self.math_press.is_some() {
+        if self.editor.source || self.math_press.is_some() || !focused {
             return false;
         }
         let (_, selection) = self.editor.view();
         let selection = selection.range();
         let overlaps =
             selection.start <= formula.range.end && selection.end >= formula.range.start;
-        // 块级公式编辑态由显式退出控制（点击块外、Esc、完成），窗口失焦时保持源码面板布局。
-        if formula.kind == MathKind::Display
-            && self.math_edit == Some((MathKind::Display, formula.range.start))
-        {
-            return overlaps;
-        }
-        if !focused {
-            return false;
+        if formula.kind == MathKind::Display {
+            // 块级公式必须显式进入编辑（点击/回车/插入），避免失焦收起后重新聚焦自动展开；
+            // 失焦时由 `stop_blink` 统一收起并清除 `math_edit`。
+            return self.math_edit == Some((MathKind::Display, formula.range.start)) && overlaps;
         }
         if self.math_edit == Some((formula.kind, formula.range.start)) {
             // 行内公式源码选区变化不中断编辑。
@@ -303,17 +306,16 @@ impl EditorView {
         if self.math_watch.is_some() || !self.math_renderer.pending() {
             return;
         }
-        self.math_watch = Some(cx.spawn(async |weak, cx| {
+        let notify = self.math_renderer.notifier();
+        self.math_watch = Some(cx.spawn(async move |weak, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(24))
-                    .await;
-                let keep = weak
+                let notified = notify.notified();
+                let still_pending = weak
                     .update(cx, |this, cx| {
                         let changed = this.math_renderer.poll();
                         if !changed.is_empty() && !this.editor.source {
                             // 只刷新当前文档中仍使用该 TeX 内容的公式。
-                            let offsets = this.editor.view_syntax().map_or_else(Vec::new, |md| {
+                            let mut offsets = this.editor.view_syntax().map_or_else(Vec::new, |md| {
                                 let (doc, _) = this.editor.view();
                                 md.math
                                     .iter()
@@ -326,6 +328,19 @@ impl EditorView {
                                     .map(|formula| formula.range.start)
                                     .collect::<Vec<_>>()
                             });
+                            // 连续快速输入期间，刚完成的前序在途帧（key 可能已落后当前源码）也立即晋升为保底预览并刷新画面。
+                            {
+                                let mut previews = this.math_previews.borrow_mut();
+                                for (&start, state) in previews.iter_mut() {
+                                    for key in &changed {
+                                        if let Some(image) = this.math_renderer.peek_ok(key)
+                                            && state.promote_if_newer(key, image)
+                                        {
+                                            offsets.push(start);
+                                        }
+                                    }
+                                }
+                            }
                             this.relayout_math(offsets, cx);
                         }
                         let pending = this.math_renderer.pending();
@@ -335,11 +350,129 @@ impl EditorView {
                         pending
                     })
                     .unwrap_or(false);
-                if !keep {
+                if !still_pending {
                     break;
                 }
+                notified.await;
             }
         }));
+    }
+
+    /// 取走“需调度公式错误宽限唤醒”的一次性标记。
+    pub(super) fn take_math_error_wake(&self) -> bool {
+        self.math_error_wake_pending.replace(false)
+    }
+
+    pub(super) fn schedule_math_error_wake(&mut self, cx: &mut Context<Self>) {
+        if self.math_error_timer.is_some() {
+            return;
+        }
+        let next_wait = {
+            let previews = self.math_previews.borrow();
+            previews
+                .values()
+                .filter_map(|state| {
+                    state
+                        .error
+                        .as_ref()
+                        .map(|(_, _, since)| ERROR_GRACE_DELAY.saturating_sub(since.elapsed()))
+                })
+                .filter(|wait| !wait.is_zero())
+                .min()
+        };
+        let Some(wait) = next_wait else {
+            return;
+        };
+        self.math_error_timer = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(wait + Duration::from_millis(8))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.math_error_timer = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    /// 维护编辑态公式的保底预览状态并解析应展示的错误与保底图像。
+    ///
+    /// `result` 为当前输入的即时渲染结果；返回 `(last_good, 已过宽限的错误)`。
+    /// 测高路径（`measure_only`）只读取既有状态，不写回、不设置错误唤醒标记。
+    pub(super) fn math_preview_state(
+        &self,
+        start: usize,
+        key: &Key,
+        result: Option<&Rendered>,
+        measure_only: bool,
+    ) -> (Option<FormulaImage>, Option<String>) {
+        match result {
+            Some(Ok(_)) => {
+                if !measure_only {
+                    let mut previews = self.math_previews.borrow_mut();
+                    let state = previews.entry(start).or_default();
+                    state.record_key(key);
+                    if let Some(Ok(image)) = result {
+                        state.last_good = Some(image.clone());
+                        state.last_good_key = Some(key.clone());
+                    }
+                    state.error = None;
+                }
+                (None, None)
+            }
+            Some(Err(err)) => {
+                if measure_only {
+                    let previews = self.math_previews.borrow();
+                    let state = previews.get(&start);
+                    let show = state.and_then(|s| s.error.as_ref()).is_some_and(
+                        |(err_key, _, since)| {
+                            err_key == key && since.elapsed() >= ERROR_GRACE_DELAY
+                        },
+                    );
+                    (
+                        state.and_then(|s| s.last_good.clone()),
+                        show.then(|| err.clone()),
+                    )
+                } else {
+                    let mut previews = self.math_previews.borrow_mut();
+                    let state = previews.entry(start).or_default();
+                    state.record_key(key);
+                    let since = match &state.error {
+                        Some((prev_key, _, since)) if prev_key == key => *since,
+                        _ => {
+                            let now = Instant::now();
+                            state.error = Some((key.clone(), err.clone(), now));
+                            now
+                        }
+                    };
+                    let show = since.elapsed() >= ERROR_GRACE_DELAY;
+                    if !show {
+                        self.math_error_wake_pending.set(true);
+                    }
+                    (state.last_good.clone(), show.then(|| err.clone()))
+                }
+            }
+            None => {
+                if measure_only {
+                    let previews = self.math_previews.borrow();
+                    (
+                        previews.get(&start).and_then(|s| s.last_good.clone()),
+                        None,
+                    )
+                } else {
+                    let mut previews = self.math_previews.borrow_mut();
+                    let state = previews.entry(start).or_default();
+                    state.record_key(key);
+                    (state.last_good.clone(), None)
+                }
+            }
+        }
+    }
+
+    /// 编辑态首帧尚未就绪时的空白占位高度（命中缓存逻辑尺寸则沿用，否则为 0）。
+    pub(super) fn math_placeholder_height(&self, key: &Key) -> Pixels {
+        self.math_renderer
+            .size_hint(key)
+            .map_or(px(0.), |(_, h)| px(h))
     }
 
     pub(super) fn copy_math_source(&mut self, start: usize, cx: &mut Context<Self>) {
@@ -353,7 +486,7 @@ impl EditorView {
         code_block::copy_code_block(self, start, range, cx);
     }
 
-    /// 估算块级公式（折叠态图片或编辑态源码面板+实时预览卡片）的像素高度。
+    /// 估算块级公式（折叠态图片或编辑态源码面板+实时预览）的像素高度。
     pub(super) fn estimate_math_block_height(
         &self,
         formula: &MathSpan,
@@ -365,10 +498,14 @@ impl EditorView {
         }
         let key = self.math_key(formula, px(metrics::BODY_SIZE), dark);
         if self.math_edit == Some((formula.kind, formula.range.start)) {
-            let image_h = match self.math_renderer.get(&key, false, true) {
-                Some(Ok(image)) => f32::from(image.ascent + image.descent),
-                _ => return None,
-            };
+            let image_h = self
+                .math_previews
+                .borrow()
+                .get(&formula.range.start)
+                .and_then(|state| state.last_good.as_ref())
+                .map(|image| f32::from(image.ascent + image.descent))
+                .or_else(|| self.math_renderer.size_hint(&key).map(|(_, h)| h))
+                .unwrap_or(0.0);
             let doc = &self.editor.doc;
             let mut source_h = if formula.content.is_empty() {
                 metrics::CODE_LINE_HEIGHT
@@ -392,8 +529,8 @@ impl EditorView {
                 h.max(metrics::CODE_LINE_HEIGHT)
             };
             source_h += metrics::CODE_PAD_TOP + metrics::CODE_PAD_BOTTOM;
-            // 预览卡片：上下内边距 + 标题行 + 间距 + 公式图高度。
-            let preview_h = 10.0 * 2.0 + 24.0 + 6.0 + image_h;
+            // 无外壳实时预览：仅 6px 上间距与公式图高度（无图时为空占位 0 高）。
+            let preview_h = if image_h > 0.0 { 6.0 + image_h } else { 0.0 };
             return Some(source_h + 6.0 + preview_h);
         }
         match self.math_renderer.get(&key, false, false) {
@@ -402,53 +539,20 @@ impl EditorView {
         }
     }
 
-    /// 编辑态公式的实时预览卡片：位于源码面板下方，点击卡片不退出源码编辑。
+    /// 编辑态公式的实时预览：位于源码面板下方，无卡片外壳；点击预览不退出源码编辑。
     pub(super) fn render_math_live_preview(
         &self,
         start: usize,
         width: Pixels,
-        theme: Theme,
         content: AnyElement,
-        entity: &Entity<Self>,
     ) -> AnyElement {
-        let finish_owner = entity.clone();
         div()
             .id(("math-live-preview", start))
             .mt(px(6.))
             .w(width)
-            .px(px(16.))
-            .py(px(10.))
-            .rounded(px(8.))
-            .bg(theme.surfaces.panel_bg)
-            .border_1()
-            .border_color(theme.borders.subtle)
             .flex()
-            .flex_col()
-            .gap(px(6.))
+            .justify_center()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(theme.text.muted)
-                            .child("公式实时预览"),
-                    )
-                    .child(super::diagram_edit::action_chip(
-                        ("finish-math", start),
-                        "完成",
-                        theme,
-                        false,
-                        move |_, _, cx| {
-                            finish_owner.update(cx, |this, cx| {
-                                this.finish_math_block(start, cx);
-                            });
-                        },
-                    )),
-            )
             .child(content)
             .into_any_element()
     }
@@ -513,9 +617,13 @@ pub(super) fn preview_image(image: FormulaImage, width: Pixels, fit: bool) -> An
     .into_any_element()
 }
 
-pub(super) fn math_message(message: impl Into<SharedString>, theme: Theme) -> Div {
+pub(super) fn math_message(message: impl Into<SharedString>, theme: Theme, error: bool) -> Div {
     div()
         .text_size(px(metrics::BODY_SIZE * 0.8))
-        .text_color(theme.text.secondary)
+        .text_color(if error {
+            theme.accent.danger
+        } else {
+            theme.text.secondary
+        })
         .child(message.into())
 }

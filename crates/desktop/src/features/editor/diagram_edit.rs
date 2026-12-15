@@ -1,9 +1,6 @@
 //! Mermaid 图表卡片交互与源码编辑实时预览。
 
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use gpui::{prelude::*, *};
 use pumice_core::{CodeBlock, Selection};
@@ -13,56 +10,16 @@ use super::{
     code_block,
     diagram_render::{DiagramGraphic, DiagramKey},
     diagram_vector,
+    preview_state::{ERROR_GRACE_DELAY, PreviewState},
     state::code_block_copy_range,
 };
 use crate::ui::theme::{Theme, metrics};
 
 const CARD_PAD_X: f32 = 16.0;
 const CARD_PAD_Y: f32 = 14.0;
-const ERROR_GRACE_DELAY: Duration = Duration::from_millis(350);
-
-const MAX_RECENT_KEYS: usize = 16;
 
 /// 每个 Mermaid 代码块的编辑期保底预览状态（Stale-While-Revalidate）。
-#[derive(Clone, Default)]
-pub(super) struct BlockPreviewState {
-    pub last_good: Option<DiagramGraphic>,
-    pub last_good_key: Option<DiagramKey>,
-    pub recent_keys: VecDeque<DiagramKey>,
-    pub error: Option<(DiagramKey, String, Instant)>,
-}
-
-impl BlockPreviewState {
-    fn record_key(&mut self, key: &DiagramKey) {
-        if self.recent_keys.back() == Some(key) {
-            return;
-        }
-        if let Some(pos) = self.recent_keys.iter().position(|k| k == key) {
-            self.recent_keys.remove(pos);
-        }
-        if self.recent_keys.len() >= MAX_RECENT_KEYS {
-            self.recent_keys.pop_front();
-        }
-        self.recent_keys.push_back(key.clone());
-    }
-
-    /// 仅当新完成的结果在请求序列中不早于当前 `last_good_key` 时才晋升，避免乱序回退旧图。
-    fn promote_if_newer(&mut self, key: &DiagramKey, graphic: DiagramGraphic) -> bool {
-        let Some(new_idx) = self.recent_keys.iter().position(|k| k == key) else {
-            return false;
-        };
-        let old_idx = self
-            .last_good_key
-            .as_ref()
-            .and_then(|prev| self.recent_keys.iter().position(|k| k == prev));
-        if old_idx.is_some_and(|old| new_idx < old) {
-            return false;
-        }
-        self.last_good = Some(graphic);
-        self.last_good_key = Some(key.clone());
-        true
-    }
-}
+pub(super) type BlockPreviewState = PreviewState<DiagramGraphic, DiagramKey>;
 
 impl EditorView {
     pub(super) fn is_mermaid_code_block(block: &CodeBlock) -> bool {
@@ -102,9 +59,14 @@ impl EditorView {
         }
         let (_, selection) = self.editor.view();
         let range = selection.range();
+        // 闭合围栏之后（如越界退到 `range.end`）不再视为块内编辑。
+        let inside_end = block
+            .close_line
+            .as_ref()
+            .map_or(block.range.end, |close| close.start);
         focused
             && (self.diagram_edit == Some(block.range.start)
-                || (range.start >= block.range.start && range.end <= block.range.end))
+                || (range.start >= block.range.start && range.end <= inside_end))
     }
 
     pub(super) fn estimate_mermaid_card_height(
@@ -129,7 +91,8 @@ impl EditorView {
                         .map(|g| (g.width(), g.height()))
                 })
         })?;
-        let (_, disp_h) = fit_diagram_size(nat_w, nat_h, content_width);
+        let card_w = (content_width - CARD_PAD_X * 2.0).max(16.0);
+        let (_, disp_h) = fit_diagram_size(nat_w, nat_h, card_w);
         Some(disp_h + CARD_PAD_Y * 2.0)
     }
 
@@ -155,6 +118,54 @@ impl EditorView {
         self.editor.selection = Selection::caret(caret);
         self.editor.preferred_x.set(None);
         self.relayout_diagrams([block_start], cx);
+    }
+
+    /// 编辑态 Mermaid 块的方向键越界退出：上/左越过首行、下/右越过末行时收起编辑并返回目标光标位置。
+    pub(super) fn mermaid_navigation_exit(
+        &mut self,
+        head: usize,
+        direction: &str,
+    ) -> Option<usize> {
+        let block = self.mermaid_block_at(head)?.clone();
+        if !self.editing_diagram(&block, true) {
+            return None;
+        }
+        let doc = &self.editor.doc;
+        let row = doc.line_at(head);
+        let open = doc.line_at(block.open_line.start);
+        let close = block.close_line.as_ref().map(|c| doc.line_at(c.start));
+        let (first_body, last_body) = super::state::code_block_body_lines(doc, &block);
+        let first_visible = self.live_content_start(first_body);
+        let empty = block.content.is_empty();
+        let prev_line_end = || {
+            self.next_visible_line(open, false)
+                .map(|line| doc.line_end(line))
+                .unwrap_or(block.range.start)
+        };
+        let next_line_start = || {
+            close
+                .and_then(|close_line| self.next_visible_line(close_line, true))
+                .map(|line| self.live_content_start(line))
+                .unwrap_or(block.range.end)
+        };
+        let target = match direction {
+            "up" if row <= first_body => prev_line_end(),
+            "left" if row <= first_body && head <= first_visible => prev_line_end(),
+            "down" if row >= last_body => next_line_start(),
+            "right"
+                if row >= last_body
+                    && if empty {
+                        head >= doc.line_start(last_body)
+                    } else {
+                        head >= doc.line_end(last_body)
+                    } =>
+            {
+                next_line_start()
+            }
+            _ => return None,
+        };
+        self.diagram_edit = None;
+        Some(target)
     }
 
     pub(super) fn finish_diagram(&mut self, block_start: usize, cx: &mut Context<Self>) {
@@ -394,40 +405,34 @@ impl EditorView {
             None
         };
 
+        let card_content_w = (f32::from(width) - CARD_PAD_X * 2.0).max(16.0);
         let content: AnyElement = match result {
-            Some(Ok(img)) => render_diagram_canvas(&img, f32::from(width)),
-            Some(Err(err)) => diagram_status_box(
-                err,
-                true,
-                theme,
-                entity,
-                block_start,
-                "编辑源码修复",
-            ),
+            Some(Ok(img)) => render_diagram_canvas(&img, card_content_w),
+            Some(Err(err)) => diagram_error_text(err, theme),
             None => {
                 if let Some(img) = stale_good {
-                    render_diagram_canvas(&img, f32::from(width))
+                    render_diagram_canvas(&img, card_content_w)
                 } else {
-                    let text = if empty_source {
-                        "空 Mermaid 图表（点击输入源码）"
-                    } else {
-                        "正在渲染 Mermaid 图表…"
-                    };
                     let hint_h = self
                         .diagram_renderer
                         .size_hint(&key)
-                        .map(|(w, h)| fit_diagram_size(w, h, f32::from(width)).1)
+                        .map(|(w, h)| fit_diagram_size(w, h, card_content_w).1)
                         .unwrap_or(68.0);
-                    div()
-                        .w_full()
-                        .h(px(hint_h))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(metrics::BODY_SIZE * 0.85))
-                        .text_color(theme.text.secondary)
-                        .child(text)
-                        .into_any_element()
+                    if empty_source {
+                        div()
+                            .w_full()
+                            .h(px(hint_h))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(metrics::BODY_SIZE * 0.85))
+                            .text_color(theme.text.secondary)
+                            .child("空 Mermaid 图表（点击输入源码）")
+                            .into_any_element()
+                    } else {
+                        // 首次渲染中：不显示等待文案，仅按估算高度保留空白占位。
+                        div().w_full().h(px(hint_h)).into_any_element()
+                    }
                 }
             }
         };
@@ -476,7 +481,6 @@ impl EditorView {
         block: &CodeBlock,
         width: Pixels,
         theme: Theme,
-        entity: &Entity<Self>,
         measure_only: bool,
         scale_factor: f32,
     ) -> AnyElement {
@@ -486,7 +490,6 @@ impl EditorView {
         let block_start = block.range.start;
         let key = self.mermaid_key(block, theme.dark);
         let result = self.diagram_renderer.get(&key, !measure_only, true);
-        let finish_owner = entity.clone();
 
         let empty_source = key.source.trim().is_empty();
         let (stale_good, compact_error): (Option<DiagramGraphic>, Option<String>) = if empty_source {
@@ -556,55 +559,35 @@ impl EditorView {
 
         let body: AnyElement = match result {
             Some(Ok(img)) => render_diagram_canvas(&img, f32::from(width)),
-            Some(Err(_)) => {
+            Some(Err(_)) | None => {
                 if let Some(img) = stale_good {
                     let mut container = div()
                         .w_full()
                         .flex()
                         .flex_col()
+                        .items_center()
                         .gap(px(6.))
                         .child(render_diagram_canvas(&img, f32::from(width)));
                     if let Some(err_msg) = compact_error {
-                        container = container.child(compact_error_strip(err_msg, theme));
+                        container = container.child(diagram_error_text(err_msg, theme));
                     }
                     container.into_any_element()
                 } else if let Some(err_msg) = compact_error {
-                    compact_error_strip(err_msg, theme)
+                    diagram_error_text(err_msg, theme)
+                } else if empty_source {
+                    // 空源码编辑态不显示引导/等待文案。
+                    div().h_0().into_any_element()
                 } else {
-                    div()
-                        .w_full()
-                        .flex()
-                        .justify_center()
-                        .text_size(px(12.5))
-                        .text_color(theme.text.secondary)
-                        .child("正在更新 Mermaid 预览…")
-                        .into_any_element()
-                }
-            }
-            None => {
-                if let Some(img) = stale_good {
-                    render_diagram_canvas(&img, f32::from(width))
-                } else {
+                    // 首帧未就绪：不显示等待文案，仅按估算高度保留空白占位。
                     let hint_h = self
                         .diagram_renderer
                         .size_hint(&key)
-                        .map(|(w, h)| fit_diagram_size(w, h, f32::from(width)).1);
-                    let placeholder = div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(12.5))
-                        .text_color(theme.text.secondary)
-                        .child(if empty_source {
-                            "输入 Mermaid 语法后自动实时预览"
-                        } else {
-                            "正在更新 Mermaid 预览…"
-                        });
-                    if let Some(h) = hint_h {
-                        placeholder.h(px(h)).into_any_element()
+                        .map(|(w, h)| fit_diagram_size(w, h, f32::from(width)).1)
+                        .unwrap_or(0.0);
+                    if hint_h > 0.0 {
+                        div().w_full().h(px(hint_h)).into_any_element()
                     } else {
-                        placeholder.into_any_element()
+                        div().h_0().into_any_element()
                     }
                 }
             }
@@ -614,37 +597,11 @@ impl EditorView {
             .id(("mermaid-live-preview", block_start))
             .mt(px(6.))
             .w(width)
-            .px(px(CARD_PAD_X))
-            .py(px(10.))
-            .rounded(px(8.))
-            .bg(theme.surfaces.panel_bg)
-            .border_1()
-            .border_color(theme.borders.subtle)
             .flex()
             .flex_col()
+            .items_center()
             .gap(px(6.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(theme.text.muted)
-                            .child("Mermaid 实时预览"),
-                    )
-                    .child(action_chip(
-                        ("finish-mermaid", block_start),
-                        "完成",
-                        theme,
-                        false,
-                        move |_, _, cx| {
-                            finish_owner.update(cx, |this, cx| this.finish_diagram(block_start, cx));
-                        },
-                    )),
-            )
             .child(body)
             .into_any_element()
     }
@@ -682,63 +639,19 @@ fn render_diagram_canvas(graphic: &DiagramGraphic, avail_w: f32) -> AnyElement {
         .into_any_element()
 }
 
-fn compact_error_strip(message: String, theme: Theme) -> AnyElement {
+fn diagram_error_text(message: String, theme: Theme) -> AnyElement {
     div()
         .w_full()
-        .px(px(8.))
-        .py(px(5.))
-        .rounded(px(4.))
-        .bg(theme.surfaces.code_bg)
-        .border_1()
-        .border_color(theme.accent.danger)
-        .text_size(px(11.5))
+        .text_size(px(12.5))
         .text_color(theme.accent.danger)
         .child(message)
         .into_any_element()
 }
 
 fn fit_diagram_size(natural_w: f32, natural_h: f32, avail_w: f32) -> (f32, f32) {
-    let max_w = (avail_w - CARD_PAD_X * 2.0).max(64.0);
+    let max_w = avail_w.max(64.0);
     let scale = (max_w / natural_w.max(1.0)).min(1.0);
     ((natural_w * scale).max(16.0), (natural_h * scale).max(16.0))
-}
-
-fn diagram_status_box(
-    message: String,
-    is_error: bool,
-    theme: Theme,
-    entity: &Entity<EditorView>,
-    block_start: usize,
-    button_label: &'static str,
-) -> AnyElement {
-    let owner = entity.clone();
-    div()
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.))
-        .child(
-            div()
-                .flex_1()
-                .text_size(px(12.5))
-                .text_color(if is_error {
-                    theme.accent.danger
-                } else {
-                    theme.text.secondary
-                })
-                .child(message),
-        )
-        .child(action_chip(
-            ("mermaid-fix", block_start),
-            button_label,
-            theme,
-            false,
-            move |_, win, cx| {
-                owner.update(cx, |this, cx| this.open_diagram(block_start, win, cx));
-            },
-        ))
-        .into_any_element()
 }
 
 pub(super) fn action_chip(

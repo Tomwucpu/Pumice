@@ -128,7 +128,6 @@ impl EditorView {
                     block,
                     width,
                     theme,
-                    entity,
                     measure_only,
                     scale_factor,
                 ));
@@ -164,107 +163,19 @@ impl EditorView {
                     .p(px(16.));
             }
             K::Math => {
-                use super::math_edit::{math_message, preview_image};
-                if let Some(formula) = self.math_by_start(node.range.start) {
-                    let editing = self.editing_math(formula, self.editor.focus.is_focused(window));
-                    let key = self.math_key(formula, px(crate::ui::theme::metrics::BODY_SIZE), theme.dark);
-                    let result = self.math_renderer.get(&key, !measure_only, editing);
-                    match result {
-                        Some(Ok(image)) if !editing => {
-                            let start = formula.range.start;
-                            let range = formula.range.clone();
-                            let selection = self.editor.selection;
-                            let draw_selection = self.editor.focus.is_focused(window);
-                            let sel_color = theme.states.sel;
-                            let focused_hit = self.editor.current_hit().is_some_and(|hit| hit.start < range.end && range.start < hit.end);
-                            let layouts = self.editor.layouts.clone();
-                            let draw_image = image.clone();
-                            let height = image.ascent + image.descent;
-                            let w = image.width.max(width);
-                            let x = (w - image.width) / 2.;
-                            let content = canvas(
-                                |bounds, _, _| bounds,
-                                move |bounds, _, window, _| {
-                                    let bounds = Bounds::new(point(bounds.left() + x, bounds.top()), size(draw_image.width, height));
-                                    let shape = super::projection::display_formula_shape(range.clone(), draw_image.clone());
-                                    let geometry = super::geometry::Geometry { bounds, shape, line_height: height, selection: sel_color };
-                                    if focused_hit { window.paint_quad(fill(bounds, theme.markdown.mark_bg)); }
-                                    if draw_selection { geometry.paint_selection(selection, window); }
-                                    let _ = window.paint_image(bounds, Corners::default(), draw_image.image.clone(), 0, false);
-                                    layouts.borrow_mut().insert(start, geometry);
-                                },
-                            ).w(w).h(height);
-                            return body.pt(px(node.gap_before)).child(
-                                div().id(("math-block", start)).w(width).overflow_x_scroll().child(content),
-                            ).into_any_element();
-                        }
-                        Some(Ok(image)) => {
-                            let avail = (width - px(32.)).max(px(1.));
-                            let image_width = image.width;
-                            let content = div()
-                                .id(("math-preview-content", formula.range.start))
-                                .w_full()
-                                .overflow_x_scroll()
-                                .child(
-                                    div()
-                                        .w(image_width.max(avail))
-                                        .flex()
-                                        .justify_center()
-                                        .child(preview_image(image, avail, false)),
-                                )
-                                .into_any_element();
-                            preview = Some(self.render_math_live_preview(
-                                formula.range.start,
-                                width,
-                                theme,
-                                content,
-                                entity,
-                            ));
-                        }
-                        Some(Err(message)) if !editing => {
-                            return render_math_status(
-                                body,
-                                node.gap_before,
-                                formula.range.start,
-                                width,
-                                math_message(message, theme).into_any_element(),
-                                entity,
-                            );
-                        }
-                        Some(Err(message)) => {
-                            preview = Some(self.render_math_live_preview(
-                                formula.range.start,
-                                width,
-                                theme,
-                                math_message(message, theme).into_any_element(),
-                                entity,
-                            ));
-                        }
-                        None => {
-                            let message = if key.tex.trim().is_empty() {
-                                "空公式块"
-                            } else {
-                                "正在排版…"
-                            };
-                            if editing {
-                                preview = Some(self.render_math_live_preview(
-                                    formula.range.start,
-                                    width,
-                                    theme,
-                                    math_message(message, theme).into_any_element(),
-                                    entity,
-                                ));
-                            } else {
-                                return render_math_status(
-                                    body,
-                                    node.gap_before,
-                                    formula.range.start,
-                                    width,
-                                    math_message(message, theme).into_any_element(),
-                                    entity,
-                                );
-                            }
-                        }
+                // 抽出独立函数避免增大递归的 `render_block` 栈帧（嵌套列表等深递归场景）。
+                if let Some(rendered) = self.render_math_block(
+                    node.range.start,
+                    node.gap_before,
+                    width,
+                    theme,
+                    entity,
+                    measure_only,
+                    window,
+                ) {
+                    match rendered {
+                        MathBlockRender::Block(el) => return el,
+                        MathBlockRender::LivePreview(el) => preview = Some(el),
                     }
                 }
             }
@@ -431,6 +342,220 @@ impl EditorView {
             .child(body)
             .into_any_element()
     }
+    /// 块级公式渲染：折叠态图片/状态/占位，或编辑态源码面板下方的无外壳实时预览。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn render_math_block(
+        &self,
+        start: usize,
+        gap_before: f32,
+        width: Pixels,
+        theme: Theme,
+        entity: &Entity<Self>,
+        measure_only: bool,
+        window: &mut Window,
+    ) -> Option<MathBlockRender> {
+        use super::math_edit::{math_message, preview_image};
+        let formula = self.math_by_start(start)?;
+        if !measure_only {
+            self.math_renderer.set_scale_factor(window.scale_factor());
+        }
+        let editing = self.editing_math(formula, self.editor.focus.is_focused(window));
+        let key = self.math_key(formula, px(crate::ui::theme::metrics::BODY_SIZE), theme.dark);
+        let result = self.math_renderer.get(&key, !measure_only, editing);
+        let start = formula.range.start;
+        if !editing {
+            let body = div().flex().flex_col().w(width);
+            match result {
+                Some(Ok(image)) => {
+                    let range = formula.range.clone();
+                    let selection = self.editor.selection;
+                    let draw_selection = self.editor.focus.is_focused(window);
+                    let sel_color = theme.states.sel;
+                    let focused_hit = self
+                        .editor
+                        .current_hit()
+                        .is_some_and(|hit| hit.start < range.end && range.start < hit.end);
+                    let layouts = self.editor.layouts.clone();
+                    let draw_image = image.clone();
+                    let height = image.ascent + image.descent;
+                    let w = image.width.max(width);
+                    let x = (w - image.width) / 2.;
+                    let content = canvas(
+                        |bounds, _, _| bounds,
+                        move |bounds, _, window, _| {
+                            let bounds = Bounds::new(
+                                point(bounds.left() + x, bounds.top()),
+                                size(draw_image.width, height),
+                            );
+                            let shape = super::projection::display_formula_shape(
+                                range.clone(),
+                                draw_image.clone(),
+                            );
+                            let geometry = super::geometry::Geometry {
+                                bounds,
+                                shape,
+                                line_height: height,
+                                selection: sel_color,
+                            };
+                            if focused_hit {
+                                window.paint_quad(fill(bounds, theme.markdown.mark_bg));
+                            }
+                            if draw_selection {
+                                geometry.paint_selection(selection, window);
+                            }
+                            let _ = window.paint_image(
+                                bounds,
+                                Corners::default(),
+                                draw_image.image.clone(),
+                                0,
+                                false,
+                            );
+                            layouts.borrow_mut().insert(start, geometry);
+                        },
+                    )
+                    .w(w)
+                    .h(height);
+                    return Some(MathBlockRender::Block(
+                        body.pt(px(gap_before))
+                            .child(
+                                div()
+                                    .id(("math-block", start))
+                                    .w(width)
+                                    .overflow_x_scroll()
+                                    .child(content),
+                            )
+                            .into_any_element(),
+                    ));
+                }
+                Some(Err(message)) => {
+                    return Some(MathBlockRender::Block(render_math_status(
+                        body,
+                        gap_before,
+                        start,
+                        width,
+                        math_message(message, theme, true).into_any_element(),
+                        entity,
+                    )));
+                }
+                None => {
+                    if key.tex.trim().is_empty() {
+                        return Some(MathBlockRender::Block(render_math_status(
+                            body,
+                            gap_before,
+                            start,
+                            width,
+                            math_message("空公式块", theme, false).into_any_element(),
+                            entity,
+                        )));
+                    }
+                    // 首次渲染进行中：不显示等待文案，保留估算高度的空白占位避免下方内容跳动。
+                    let hint_h = self
+                        .math_renderer
+                        .size_hint(&key)
+                        .map_or(px(42.0), |(_, h)| px(h));
+                    return Some(MathBlockRender::Block(render_math_placeholder(
+                        body,
+                        gap_before,
+                        start,
+                        width,
+                        hint_h,
+                        entity,
+                    )));
+                }
+            }
+        }
+        // 编辑态：源码面板下方为无外壳实时预览（保底 last_good、错误 350ms 宽限、空白占位）。
+        let empty_source = key.tex.trim().is_empty();
+        let (mut last_good, mut error) = if empty_source {
+            if !measure_only {
+                self.math_previews.borrow_mut().remove(&start);
+            }
+            (None, None)
+        } else {
+            self.math_preview_state(start, &key, result.as_ref(), measure_only)
+        };
+        if let Some(Ok(image)) = &result {
+            last_good = Some(image.clone());
+            error = None;
+        }
+        let mut children: Vec<AnyElement> = Vec::new();
+        if let Some(image) = last_good {
+            let avail = width.max(px(1.));
+            let image_width = image.width;
+            children.push(
+                div()
+                    .id(("math-preview-content", start))
+                    .w_full()
+                    .overflow_x_scroll()
+                    .child(
+                        div()
+                            .w(image_width.max(avail))
+                            .flex()
+                            .justify_center()
+                            .child(preview_image(image, avail, false)),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if let Some(error) = error {
+            children.push(math_message(error, theme, true).into_any_element());
+        }
+        if children.is_empty() {
+            if empty_source {
+                children.push(math_message("空公式块", theme, false).into_any_element());
+            } else {
+                let h = self.math_placeholder_height(&key);
+                children.push(div().w_full().h(h).into_any_element());
+            }
+        }
+        let content = if children.len() == 1 {
+            children.pop().unwrap()
+        } else {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.))
+                .children(children)
+                .into_any_element()
+        };
+        Some(MathBlockRender::LivePreview(
+            self.render_math_live_preview(start, width, content),
+        ))
+    }
+}
+
+/// 块级公式的渲染输出：折叠态整块元素或编辑态附加在源码面板下方的实时预览。
+enum MathBlockRender {
+    Block(AnyElement),
+    LivePreview(AnyElement),
+}
+
+/// 非编辑态公式首次渲染中的无文字空白占位，保持估算高度且可点击进入编辑。
+fn render_math_placeholder(
+    body: Div,
+    gap_before: f32,
+    start: usize,
+    width: Pixels,
+    height: Pixels,
+    entity: &Entity<EditorView>,
+) -> AnyElement {
+    let owner = entity.clone();
+    body.pt(px(gap_before))
+        .child(
+            div()
+                .id(("math-state", start))
+                .w(width)
+                .h(height)
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    owner.update(cx, |this, cx| this.open_math(start, window, cx));
+                }),
+        )
+        .into_any_element()
 }
 
 /// 非编辑态公式未就绪/出错/为空时显示可点击的状态提示，禁止落入普通源码行渲染。

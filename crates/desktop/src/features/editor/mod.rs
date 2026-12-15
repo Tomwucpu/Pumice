@@ -8,11 +8,13 @@ mod diagram_render;
 mod diagram_vector;
 mod geometry;
 mod input;
+mod live_render;
 mod math_edit;
 mod math_render;
 pub mod layout;
 mod parse;
 pub mod picture;
+mod preview_state;
 pub mod projection;
 mod render;
 mod state;
@@ -80,6 +82,9 @@ pub struct EditorView {
     math_watch: Option<Task<()>>,
     math_edit: Option<(pumice_core::MathKind, usize)>,
     math_press: Option<usize>,
+    math_previews: RefCell<HashMap<usize, math_edit::MathPreviewState>>,
+    math_error_wake_pending: std::cell::Cell<bool>,
+    math_error_timer: Option<Task<()>>,
     diagram_renderer: diagram_render::DiagramRenderer,
     diagram_watch: Option<Task<()>>,
     diagram_edit: Option<usize>,
@@ -130,6 +135,9 @@ impl EditorView {
             math_watch: None,
             math_edit: None,
             math_press: None,
+            math_previews: RefCell::new(HashMap::new()),
+            math_error_wake_pending: std::cell::Cell::new(false),
+            math_error_timer: None,
             diagram_renderer: diagram_render::DiagramRenderer::default(),
             diagram_watch: None,
             diagram_edit: None,
@@ -177,6 +185,9 @@ impl EditorView {
         self.link_tip = None;
         self.math_edit = None;
         self.math_press = None;
+        self.math_previews.borrow_mut().clear();
+        self.math_error_wake_pending.set(false);
+        self.math_error_timer = None;
         self.diagram_edit = None;
         self.diagram_previews.borrow_mut().clear();
         self.diagram_error_wake_pending.set(false);
@@ -249,6 +260,9 @@ impl EditorView {
         self.link_tip = None;
         self.math_edit = None;
         self.math_press = None;
+        self.math_previews.borrow_mut().clear();
+        self.math_error_wake_pending.set(false);
+        self.math_error_timer = None;
         self.diagram_edit = None;
         self.diagram_previews.borrow_mut().clear();
         self.diagram_error_wake_pending.set(false);
@@ -341,17 +355,25 @@ impl EditorView {
     pub fn stop_blink(&mut self, cx: &mut Context<Self>) {
         self.blink.take();
         self.editor.caret_on = true;
-        // 块级公式失焦后保留编辑布局与 math_edit，仅隐藏光标焦点；mermaid 仍在失焦时收起。
-        if !self.editor.source
-            && let Some(start) = self
+        // 失焦统一收起公式与 Mermaid 的编辑态，折叠回渲染结果（与 Typora 一致）。
+        let mut relayout = false;
+        if !self.editor.source {
+            if let Some(start) = self
                 .diagram_edit
                 .take()
                 .or_else(|| self.mermaid_block_at(self.editor.selection.head).map(|b| b.range.start))
-        {
-            self.relayout_diagrams([start], cx);
-            return;
+            {
+                self.relayout_diagrams([start], cx);
+                relayout = true;
+            }
+            if let Some((_, start)) = self.math_edit.take() {
+                self.relayout_math([start], cx);
+                relayout = true;
+            }
         }
-        cx.notify();
+        if !relayout {
+            cx.notify();
+        }
     }
 
     pub fn handle_esc_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {

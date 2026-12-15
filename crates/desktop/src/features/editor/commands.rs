@@ -1107,7 +1107,12 @@ impl EditorView {
         } else {
             None
         };
-        let endpoint = math_exit.unwrap_or_else(|| match kind {
+        let mermaid_exit = if math_exit.is_none() && !select && !self.editor.source && range.is_empty() {
+            self.mermaid_navigation_exit(head, kind)
+        } else {
+            None
+        };
+        let endpoint = math_exit.or(mermaid_exit).unwrap_or_else(|| match kind {
             "left" if !select && !range.is_empty() => range.start,
             "right" if !select && !range.is_empty() => range.end,
             "left" => {
@@ -1516,6 +1521,12 @@ impl EditorView {
             .iter()
             .map(|(&pos, state)| (self.editor.doc.history_anchor(pos, redo), state.clone()))
             .collect();
+        let shifted_math_previews: Vec<_> = self
+            .math_previews
+            .borrow()
+            .iter()
+            .map(|(&pos, state)| (self.editor.doc.history_anchor(pos, redo), state.clone()))
+            .collect();
         let result = if redo {
             self.editor.doc.redo()
         } else {
@@ -1524,6 +1535,7 @@ impl EditorView {
         if let Some(selection) = result {
             self.editor.open_details = detail_positions;
             *self.diagram_previews.borrow_mut() = shifted_previews.into_iter().collect();
+            *self.math_previews.borrow_mut() = shifted_math_previews.into_iter().collect();
             table::clear_grid_selection(self);
             self.editor.task_anim = None;
             self.editor.focus.focus(window);

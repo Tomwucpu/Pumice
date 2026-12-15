@@ -39,6 +39,14 @@ use crate::ui::{
     tooltip_text,
 };
 
+/// 行内公式的浮动预览内容（实时渲染图像、错误文字或空块提示）。
+struct InlineMathPreview {
+    offset: usize,
+    image: Option<super::math_render::FormulaImage>,
+    error: Option<String>,
+    hint: Option<&'static str>,
+}
+
 impl EditorView {
     pub(super) fn render_editor_viewport(
         &mut self,
@@ -269,6 +277,7 @@ impl EditorView {
                     let el = ed.build_list_item_element(row, width, theme, &entity, false, window, cx);
                     let watch_math = ed.math_renderer.pending() && ed.math_watch.is_none();
                     let watch_diagrams = ed.diagram_renderer.pending() && ed.diagram_watch.is_none();
+                    let wake_math_errors = ed.take_math_error_wake();
                     let wake_diagram_errors = ed.take_diagram_error_wake();
                     let probe_pictures = ed.take_picture_probe_trigger();
                     if watch_math {
@@ -281,6 +290,13 @@ impl EditorView {
                         let diagram_weak = list_weak.clone();
                         window.defer(cx, move |_, cx| {
                             let _ = diagram_weak.update(cx, |this, cx| this.watch_diagrams(cx));
+                        });
+                    }
+                    if wake_math_errors {
+                        let error_weak = list_weak.clone();
+                        window.defer(cx, move |_, cx| {
+                            let _ = error_weak
+                                .update(cx, |this, cx| this.schedule_math_error_wake(cx));
                         });
                     }
                     if wake_diagram_errors {
@@ -885,6 +901,9 @@ impl EditorView {
         if let Some(table_el) = table::grid_for_row(self, row, start..grid_end, width, entity, cx) {
             return table_el;
         }
+        if !measure_only {
+            self.math_renderer.set_scale_factor(window.scale_factor());
+        }
 
         let active = rows.row(doc, selection.head) == row
             && (!segmented || (span.start <= selection.head && selection.head <= span.end));
@@ -1023,12 +1042,17 @@ impl EditorView {
         let current = self.editor.current_hit();
         let in_code = code_info.is_some() || (mode.is_source() && code_meta.is_some());
         let mut math_images = Vec::new();
-        let mut math_previews = Vec::new();
+        let mut math_previews: Vec<InlineMathPreview> = Vec::new();
         if syntax_live.is_some() && self.markdown_options.inline_math && editor_focused
             && let Some(empty) = self.empty_inline_math()
             && span.start <= empty.start && empty.end <= span.end
         {
-            math_previews.push((empty.start, Err("空行内公式".to_owned())));
+            math_previews.push(InlineMathPreview {
+                offset: empty.start,
+                image: None,
+                error: None,
+                hint: Some("空行内公式"),
+            });
         }
         if let Some(md) = syntax_live {
             let em = heading.map_or(px(metrics::BODY_SIZE), |level| theme.heading(level).0);
@@ -1040,14 +1064,48 @@ impl EditorView {
                 let editing = self.editing_math(formula, editor_focused);
                 let key = self.math_key(formula, em * 0.95, theme.dark);
                 let result = self.math_renderer.get(&key, !measure_only, editing);
-                match result {
-                    Some(Ok(image)) if !editing => math_images.push((formula.range.clone(), image)),
-                    Some(Ok(image)) => math_previews.push((formula.range.start, Ok(image))),
-                    Some(Err(message)) => math_previews.push((formula.range.start, Err(message))),
-                    None if editing => math_previews.push((formula.range.start, Err(
-                        if key.tex.trim().is_empty() { "空行内公式" } else { "正在排版…" }.to_owned(),
-                    ))),
-                    None => {}
+                let offset = formula.range.start;
+                if !editing {
+                    match result {
+                        Some(Ok(image)) => math_images.push((formula.range.clone(), image)),
+                        Some(Err(message)) => math_previews.push(InlineMathPreview {
+                            offset,
+                            image: None,
+                            error: Some(message),
+                            hint: None,
+                        }),
+                        None => {}
+                    }
+                    continue;
+                }
+                if math_previews.iter().any(|preview| preview.offset == offset) {
+                    continue;
+                }
+                if key.tex.trim().is_empty() {
+                    if !measure_only {
+                        self.math_previews.borrow_mut().remove(&offset);
+                    }
+                    math_previews.push(InlineMathPreview {
+                        offset,
+                        image: None,
+                        error: None,
+                        hint: Some("空行内公式"),
+                    });
+                    continue;
+                }
+                let (mut last_good, mut error) =
+                    self.math_preview_state(offset, &key, result.as_ref(), measure_only);
+                if let Some(Ok(image)) = &result {
+                    last_good = Some(image.clone());
+                    error = None;
+                }
+                if last_good.is_some() || error.is_some() {
+                    math_previews.push(InlineMathPreview {
+                        offset,
+                        image: last_good,
+                        error,
+                        hint: None,
+                    });
                 }
             }
         }
@@ -1180,6 +1238,7 @@ impl EditorView {
         };
 
         let text_el = render_text_layer(&shape_entry, line_height);
+        let preview_shape = shape_entry.clone();
         let layouts = self.editor.layouts.clone();
         let focus = self.editor.focus.clone();
         let setext_line = syntax_live.is_some_and(|s| s.setext_underline(line_start));
@@ -1340,18 +1399,53 @@ impl EditorView {
             );
         }
 
-        for (offset, preview) in math_previews {
-            use super::math_edit::{math_message, preview_image};
-            let child = match preview {
-                Ok(image) => preview_image(image, width, true),
-                Err(message) => math_message(message, theme).into_any_element(),
+        if !math_previews.is_empty() {
+            let preview_geometry = Geometry {
+                bounds: Bounds::new(point(px(0.), px(0.)), size(text_width, height)),
+                shape: preview_shape,
+                line_height,
+                selection: theme.states.sel,
             };
-            // 浮层位于公式所在行下方，预览本身不改变行高。
-            let preview = div().id(("inline-math-preview", offset)).occlude()
-                .bg(theme.surfaces.panel_bg).border_1().border_color(theme.borders.strong)
-                .rounded(px(4.)).px(px(8.)).py(px(4.)).child(child);
-            content = content.relative().child(div().absolute().top(height + pad_top)
-                .left(indent).child(deferred(preview).with_priority(1)));
+            let content_w = f32::from(width);
+            let fit_w = (width - px(18.)).max(px(1.));
+            for preview_item in math_previews {
+                use super::math_edit::{math_message, preview_image};
+                let InlineMathPreview {
+                    offset,
+                    image,
+                    error,
+                    hint,
+                } = preview_item;
+                let mut inner = div().flex().flex_col().items_center().gap(px(4.));
+                let mut image_box_w = None;
+                if let Some(image) = image {
+                    let img_w = f32::from(image.width)
+                        * (f32::from(fit_w) / f32::from(image.width)).min(1.0);
+                    image_box_w = Some(img_w + 18.0);
+                    inner = inner.child(preview_image(image, fit_w, true));
+                }
+                if let Some(error) = error {
+                    inner = inner.child(math_message(error, theme, true));
+                }
+                if let Some(hint) = hint {
+                    inner = inner.child(math_message(hint, theme, false));
+                }
+                // 浮层位于对应行内公式正下方：左边缘对齐公式起点，超出内容右边界时向左收拢。
+                let formula_x = preview_geometry
+                    .local_x_for_source(offset)
+                    .unwrap_or(px(0.));
+                let base_left = f32::from(indent) + f32::from(formula_x);
+                let left = match image_box_w {
+                    Some(box_w) => base_left.min((content_w - box_w).max(0.0)).max(0.0),
+                    None => base_left.min((content_w - 120.0).max(0.0)).max(0.0),
+                };
+                let max_w = (content_w - left).max(80.0);
+                let preview = div().id(("inline-math-preview", offset)).occlude()
+                    .bg(theme.surfaces.panel_bg).border_1().border_color(theme.borders.strong)
+                    .rounded(px(4.)).px(px(8.)).py(px(4.)).max_w(px(max_w)).child(inner);
+                content = content.relative().child(div().absolute().top(height + pad_top)
+                    .left(px(left)).child(deferred(preview).with_priority(1)));
+            }
         }
         self.attach_link_tooltip(content, start, span, syntax_live, entity)
     }
