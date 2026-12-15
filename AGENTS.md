@@ -33,7 +33,17 @@ app/ ─▶ features/ ─▶ ui/ ─▶ {pumice-core, pumice-storage}
 
 Requires Windows 11 with Rust MSVC toolchain (>= 1.95, pinned in `rust-toolchain.toml`), Visual Studio C++ Build Tools, and Windows SDK (`fxc.exe` is required for release builds; set `GPUI_FXC_PATH` if not in `PATH`).
 
+Do not run a full or release build after every edit; pick the cheapest check that fits the change:
+
+- **While editing**: rely on IDE / rust-analyzer diagnostics. Run `cargo check --locked -p <crate>` only to confirm a change compiles; it skips codegen and linking and is much cheaper than `cargo build`.
+- **After a logic change**: run targeted tests for the touched crate/module (e.g. `cargo test --locked -p pumice-core <filter>`). Reserve `cargo test --workspace --locked` for acceptance points, PR readiness, or when explicitly requested.
+- **When you need to run the app or validate linking / GPUI shader compilation**: `cargo build --locked -p pumice` (debug build). Use `--release` only for release or performance verification.
+- **Before handoff / acceptance**: `cargo test --workspace --locked`, and a release build only if packaging or performance matters.
+
+`cargo check` and `cargo test` verify types, borrowing, traits, macro expansion and test logic; `cargo build` adds codegen and linking but does not prove runtime behavior. Report only the checks that actually ran.
+
 ```powershell
+cargo check --locked -p pumice
 cargo test --workspace --locked
 cargo test --locked -p pumice-core
 cargo test --locked -p pumice-storage
