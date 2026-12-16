@@ -5,6 +5,7 @@ use pumice_core::{AlertKind, TopBlock, TopBlockKind as K};
 
 use super::{
     EditorView,
+    code_block,
     source_reveal::{RevealKind, RevealSnapshot},
 };
 use crate::ui::theme::{Theme, metrics};
@@ -373,7 +374,8 @@ impl EditorView {
         let block = self
             .html_block_by_start(node.range.start)
             .or_else(|| self.html_block_at(node.range.start))?;
-        let editing = self.editing_html(block, self.editor.focus.is_focused(window));
+        let focused = self.editor.focus.is_focused(window);
+        let editing = self.editing_html(block, focused);
         let reveal = self.source_reveal_snapshot(RevealKind::Html, block.range.start, editing);
         let Some(snap) = reveal else {
             return Some(
@@ -388,6 +390,7 @@ impl EditorView {
                         theme,
                         entity,
                         measure_only,
+                        focused,
                         cx,
                     ))
                     .into_any_element(),
@@ -400,6 +403,7 @@ impl EditorView {
             theme,
             entity,
             measure_only,
+            focused,
             snap.progress,
             !snap.target_open,
             cx,
@@ -568,6 +572,8 @@ impl EditorView {
         let result = self.math_renderer.get(&key, !measure_only, editing);
         let Some(snap) = reveal else {
             let body = div().flex().flex_col().w(width);
+            let hovered = self.hover.is_hovered(&format!("math:{start}"));
+            let copied = self.code_block.is_copied(start);
             match result {
                 Some(Ok(image)) => {
                     let range = formula.range.clone();
@@ -618,38 +624,47 @@ impl EditorView {
                     )
                     .w(w)
                     .h(height);
+                    let scroll = div()
+                        .id(("math-block", start))
+                        .w(width)
+                        .overflow_x_scroll()
+                        .child(content)
+                        .into_any_element();
                     return Some(MathBlockRender::Block(
                         body.pt(px(gap_before))
-                            .child(
-                                div()
-                                    .id(("math-block", start))
-                                    .w(width)
-                                    .overflow_x_scroll()
-                                    .child(content),
-                            )
+                            .child(wrap_math_preview_toolbar(
+                                start, width, hovered, copied, theme, entity, scroll,
+                            ))
                             .into_any_element(),
                     ));
                 }
                 Some(Err(message)) => {
-                    return Some(MathBlockRender::Block(render_math_status(
-                        body,
-                        gap_before,
+                    let status = render_math_status_inner(
                         start,
                         width,
                         math_message(message, theme, true).into_any_element(),
                         entity,
-                    )));
+                    );
+                    return Some(MathBlockRender::Block(
+                        body.pt(px(gap_before))
+                            .child(wrap_math_preview_toolbar(
+                                start, width, hovered, copied, theme, entity, status,
+                            ))
+                            .into_any_element(),
+                    ));
                 }
                 None => {
                     if key.tex.trim().is_empty() {
-                        return Some(MathBlockRender::Block(render_math_status(
-                            body,
-                            gap_before,
-                            start,
-                            width,
-                            math_message("空公式块", theme, false).into_any_element(),
-                            entity,
-                        )));
+                        return Some(MathBlockRender::Block(
+                            body.pt(px(gap_before))
+                                .child(render_math_status_inner(
+                                    start,
+                                    width,
+                                    math_message("空公式块", theme, false).into_any_element(),
+                                    entity,
+                                ))
+                                .into_any_element(),
+                        ));
                     }
                     // 首次渲染进行中：不显示等待文案，保留估算高度的空白占位避免下方内容跳动。
                     let hint_h = self
@@ -777,29 +792,76 @@ fn render_math_placeholder(
 }
 
 /// 非编辑态公式未就绪/出错/为空时显示可点击的状态提示，禁止落入普通源码行渲染。
-fn render_math_status(
-    body: Div,
-    gap_before: f32,
+fn render_math_status_inner(
     start: usize,
     width: Pixels,
     message: AnyElement,
     entity: &Entity<EditorView>,
 ) -> AnyElement {
     let owner = entity.clone();
-    body.pt(px(gap_before))
+    div()
+        .id(("math-state", start))
+        .w(width)
+        .py(px(6.))
+        .flex()
+        .justify_center()
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| {
+            owner.update(cx, |this, cx| this.open_math(start, window, cx));
+        })
+        .child(message)
+        .into_any_element()
+}
+
+/// 为折叠态块级公式包裹悬停感知与右上角统一悬浮工具条（不拦截本体鼠标按下以保留拖选）。
+fn wrap_math_preview_toolbar(
+    start: usize,
+    width: Pixels,
+    hovered: bool,
+    copied: bool,
+    theme: Theme,
+    entity: &Entity<EditorView>,
+    child: AnyElement,
+) -> AnyElement {
+    let visible = hovered || copied;
+    let hover_key: SharedString = format!("math:{start}").into();
+    let hover_owner = entity.clone();
+    let copy_owner = entity.clone();
+    let label = code_block::render_readonly_lang_label(
+        "LaTeX",
+        visible,
+        code_block::ToolbarSurface::FloatingPreview,
+        theme,
+    );
+    let toolbar = code_block::render_block_toolbar(
+        start,
+        Some(label),
+        copied,
+        visible,
+        code_block::ToolbarSurface::FloatingPreview,
+        move |_, _, cx| {
+            copy_owner.update(cx, |this, cx| {
+                this.copy_math_source(start, cx);
+            });
+        },
+    );
+    div()
+        .id(("math-card", start))
+        .relative()
+        .w(width)
+        .on_hover(move |&is_hovered, _, cx| {
+            hover_owner.update(cx, |this, cx| {
+                this.set_hover(hover_key.clone(), is_hovered, cx);
+            });
+        })
+        .child(child)
         .child(
             div()
-                .id(("math-state", start))
-                .w(width)
-                .py(px(6.))
-                .flex()
-                .justify_center()
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, window, cx| {
-                    owner.update(cx, |this, cx| this.open_math(start, window, cx));
-                })
-                .child(message),
+                .absolute()
+                .top(px(4.))
+                .right(px(4.))
+                .child(toolbar),
         )
         .into_any_element()
 }

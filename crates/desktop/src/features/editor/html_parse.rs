@@ -1,5 +1,7 @@
 //! 容错 HTML 片段解析器与内联 CSS 子集解析（支持 `#hex`、`rgb()`/`rgba()` 与常用排版样式）。
 
+use std::ops::Range;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct HtmlColor {
     pub r: u8,
@@ -77,8 +79,52 @@ pub(super) struct HtmlStyle {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(super) struct HtmlTextSpan {
+    pub local: Range<usize>,
+    pub source: Range<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct HtmlText {
+    pub text: String,
+    pub spans: Vec<HtmlTextSpan>,
+}
+
+impl HtmlText {
+    pub fn push_mapped(&mut self, s: &str, source: Range<usize>) {
+        if s.is_empty() {
+            return;
+        }
+        let local_start = self.text.len();
+        self.text.push_str(s);
+        let local_end = self.text.len();
+        if let Some(prev) = self.spans.last_mut()
+            && prev.local.end == local_start
+            && prev.source.end == source.start
+            && prev.local.len() == prev.source.len()
+            && (local_end - local_start) == source.len()
+        {
+            prev.local.end = local_end;
+            prev.source.end = source.end;
+        } else {
+            self.spans.push(HtmlTextSpan {
+                local: local_start..local_end,
+                source,
+            });
+        }
+    }
+
+    pub fn append(&mut self, other: HtmlText) {
+        for span in other.spans {
+            self.push_mapped(&other.text[span.local], span.source);
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct HtmlElement {
     pub tag: String,
+    pub source: Range<usize>,
     pub attrs: Vec<(String, String)>,
     pub style: HtmlStyle,
     pub children: Vec<HtmlNode>,
@@ -100,7 +146,7 @@ impl HtmlElement {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum HtmlNode {
     Element(HtmlElement),
-    Text(String),
+    Text(HtmlText),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -129,29 +175,42 @@ fn is_void_tag(tag: &str) -> bool {
 }
 
 pub(super) fn decode_html_entities(input: &str) -> String {
+    decode_html_entities_mapped(input, 0).text
+}
+
+pub(super) fn decode_html_entities_mapped(input: &str, base: usize) -> HtmlText {
+    let mut mapped = HtmlText {
+        text: String::with_capacity(input.len()),
+        spans: Vec::new(),
+    };
     if !input.contains('&') {
-        return input.to_owned();
+        mapped.push_mapped(input, base..base + input.len());
+        return mapped;
     }
-    let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while let Some(rel) = input[i..].find('&') {
         let amp = i + rel;
-        out.push_str(&input[i..amp]);
+        if amp > i {
+            mapped.push_mapped(&input[i..amp], base + i..base + amp);
+        }
         if let Some(semi_rel) = input[amp..].find(';')
             && semi_rel <= 16
         {
             let entity = &input[amp + 1..amp + semi_rel];
             if let Some(decoded) = decode_entity_name(entity) {
-                out.push_str(&decoded);
-                i = amp + semi_rel + 1;
+                let end = amp + semi_rel + 1;
+                mapped.push_mapped(&decoded, base + amp..base + end);
+                i = end;
                 continue;
             }
         }
-        out.push('&');
+        mapped.push_mapped("&", base + amp..base + amp + 1);
         i = amp + 1;
     }
-    out.push_str(&input[i..]);
-    out
+    if i < input.len() {
+        mapped.push_mapped(&input[i..], base + i..base + input.len());
+    }
+    mapped
 }
 
 fn decode_entity_name(entity: &str) -> Option<String> {
@@ -194,6 +253,7 @@ pub(super) fn parse_html_fragment(input: &str) -> Result<HtmlTree, String> {
     let bytes = input.as_bytes();
     let mut stack: Vec<HtmlElement> = vec![HtmlElement {
         tag: "__root__".into(),
+        source: 0..input.len(),
         attrs: Vec::new(),
         style: HtmlStyle::default(),
         children: Vec::new(),
@@ -201,12 +261,12 @@ pub(super) fn parse_html_fragment(input: &str) -> Result<HtmlTree, String> {
     let mut i = 0;
     while i < bytes.len() {
         let Some(rel) = input[i..].find('<') else {
-            let text = decode_html_entities(&input[i..]);
+            let text = decode_html_entities_mapped(&input[i..], i);
             push_text_node(&mut stack.last_mut().unwrap().children, text);
             break;
         };
         if rel > 0 {
-            let text = decode_html_entities(&input[i..i + rel]);
+            let text = decode_html_entities_mapped(&input[i..i + rel], i);
             push_text_node(&mut stack.last_mut().unwrap().children, text);
         }
         let tag_start = i + rel;
@@ -312,6 +372,7 @@ pub(super) fn parse_html_fragment(input: &str) -> Result<HtmlTree, String> {
 
         let elem = HtmlElement {
             tag: tag_name.clone(),
+            source: tag_start..i,
             attrs,
             style,
             children: Vec::new(),
@@ -332,12 +393,12 @@ pub(super) fn parse_html_fragment(input: &str) -> Result<HtmlTree, String> {
     })
 }
 
-fn push_text_node(children: &mut Vec<HtmlNode>, text: String) {
-    if text.is_empty() {
+fn push_text_node(children: &mut Vec<HtmlNode>, text: HtmlText) {
+    if text.text.is_empty() {
         return;
     }
     if let Some(HtmlNode::Text(prev)) = children.last_mut() {
-        prev.push_str(&text);
+        prev.append(text);
     } else {
         children.push(HtmlNode::Text(text));
     }
@@ -801,5 +862,36 @@ mod tests {
         assert_eq!(elements[2].tag, "iframe");
         assert_eq!(elements[2].style.width, Some(CssLength::Percent(100.0)));
         assert_eq!(elements[3].tag, "table");
+    }
+
+    #[test]
+    fn maps_text_and_entities_to_exact_source_ranges() {
+        let html = r#"<div><strong>测试</strong> &amp; <span>示例</span></div>"#;
+        let tree = parse_html_fragment(html).expect("应成功解析带实体与标签的 HTML");
+        let HtmlNode::Element(div_el) = &tree.nodes[0] else {
+            panic!("expected div");
+        };
+        let HtmlNode::Element(strong_el) = &div_el.children[0] else {
+            panic!("expected strong");
+        };
+        let HtmlNode::Text(strong_text) = &strong_el.children[0] else {
+            panic!("expected strong text");
+        };
+        assert_eq!(strong_text.text, "测试");
+        assert_eq!(
+            &html[strong_text.spans[0].source.clone()],
+            "测试"
+        );
+
+        let HtmlNode::Text(mid_text) = &div_el.children[1] else {
+            panic!("expected middle text");
+        };
+        assert_eq!(mid_text.text, " & ");
+        let amp_span = mid_text
+            .spans
+            .iter()
+            .find(|s| &mid_text.text[s.local.clone()] == "&")
+            .expect("应包含 & 实体映射");
+        assert_eq!(&html[amp_span.source.clone()], "&amp;");
     }
 }

@@ -1,13 +1,20 @@
 //! 原生 GPUI HTML 片段与多媒体卡片渲染器（无需内嵌浏览器）。
 
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+};
 
 use gpui::{prelude::*, *};
 use pumice_core::PictureSizing;
 
 use super::{
     EditorView,
-    html_parse::{CssLength, HtmlAlign, HtmlDisplay, HtmlElement, HtmlNode, HtmlStyle, HtmlTree},
+    html_parse::{
+        CssLength, HtmlAlign, HtmlDisplay, HtmlElement, HtmlNode, HtmlStyle, HtmlText,
+        HtmlTextSpan, HtmlTree,
+    },
     picture::{self, PictureHost},
 };
 use crate::ui::{
@@ -43,10 +50,11 @@ impl TextInherit {
         }
     }
 
-    fn merge(&self, style: &HtmlStyle) -> Self {
+    /// 块级容器继承：不传播容器 `background` 到后代 `TextRun`，避免与盒子背景二次叠加。
+    fn merge_block(&self, style: &HtmlStyle) -> Self {
         Self {
             color: style.color.map_or(self.color, |c| c.to_gpui().into()),
-            bg: style.background.map(|c| c.to_gpui().into()).or(self.bg),
+            bg: self.bg,
             font_size: style.font_size.unwrap_or(self.font_size),
             bold: style.bold.unwrap_or(self.bold),
             italic: style.italic.unwrap_or(self.italic),
@@ -56,7 +64,37 @@ impl TextInherit {
             align: style.text_align.or(self.align),
         }
     }
+
+    /// 行内元素继承：允许 `<span>` / `<mark>` / `<code>` 等行内样式叠加文本背景色。
+    fn merge_inline(&self, style: &HtmlStyle) -> Self {
+        Self {
+            bg: style.background.map(|c| c.to_gpui().into()).or(self.bg),
+            ..self.merge_block(style)
+        }
+    }
 }
+
+#[derive(Clone, Debug)]
+pub(super) enum HtmlSelectionSource {
+    None,
+    Drag {
+        anchor: (usize, usize),
+        head: (usize, usize),
+    },
+    SourceRel(Range<usize>),
+}
+
+#[derive(Clone)]
+pub(super) struct HtmlTextSegmentLayout {
+    pub bounds: Bounds<Pixels>,
+    pub lines: Vec<WrappedLine>,
+    pub line_height: Pixels,
+    pub align: TextAlign,
+    pub src_map: Vec<HtmlTextSpan>,
+    pub links: Vec<(Range<usize>, String)>,
+}
+
+pub(super) type HtmlBlockSegments = Rc<RefCell<Vec<HtmlTextSegmentLayout>>>;
 
 struct RenderCtx<'a> {
     editor: &'a EditorView,
@@ -66,6 +104,9 @@ struct RenderCtx<'a> {
     measure_only: bool,
     block_start: usize,
     next_id: usize,
+    next_seg: usize,
+    selection: HtmlSelectionSource,
+    layout_sink: HtmlBlockSegments,
     link_clicked: Rc<Cell<bool>>,
 }
 
@@ -74,9 +115,15 @@ impl<'a> RenderCtx<'a> {
         self.next_id += 1;
         self.block_start.wrapping_mul(131).wrapping_add(self.next_id)
     }
+
+    fn next_seg_ix(&mut self) -> usize {
+        let ix = self.next_seg;
+        self.next_seg += 1;
+        ix
+    }
 }
 
-/// 将解析后的 `HtmlTree` 渲染为原生 GPUI 元素；`link_clicked` 用于区分链接/按钮点击与源码编辑点击。
+/// 将解析后的 `HtmlTree` 渲染为原生 GPUI 元素，并收集可拖拽选区的文本段布局。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_html_tree(
     editor: &EditorView,
@@ -86,9 +133,11 @@ pub(super) fn render_html_tree(
     avail_w: f32,
     theme: Theme,
     measure_only: bool,
+    selection: HtmlSelectionSource,
     link_clicked: Rc<Cell<bool>>,
     cx: &App,
-) -> AnyElement {
+) -> (AnyElement, HtmlBlockSegments) {
+    let layout_sink = Rc::new(RefCell::new(Vec::new()));
     let mut ctx = RenderCtx {
         editor,
         entity,
@@ -97,17 +146,21 @@ pub(super) fn render_html_tree(
         measure_only,
         block_start,
         next_id: 0,
+        next_seg: 0,
+        selection,
+        layout_sink: layout_sink.clone(),
         link_clicked,
     };
     let inherit = TextInherit::root(theme);
     let children = render_node_list(&tree.nodes, inherit, &mut ctx, cx);
-    div()
+    let el = div()
         .w_full()
         .flex()
         .flex_col()
         .gap(px(6.))
         .children(children)
-        .into_any_element()
+        .into_any_element();
+    (el, layout_sink)
 }
 
 fn is_inline_element(el: &HtmlElement) -> bool {
@@ -139,7 +192,7 @@ fn is_inline_element(el: &HtmlElement) -> bool {
 }
 
 fn is_whitespace_text(node: &HtmlNode) -> bool {
-    matches!(node, HtmlNode::Text(t) if t.trim().is_empty())
+    matches!(node, HtmlNode::Text(t) if t.text.trim().is_empty())
 }
 
 fn render_node_list(
@@ -238,11 +291,29 @@ fn node_contains_tag(node: &HtmlNode, tag: &str) -> bool {
 struct InlineBuilder {
     text: String,
     runs: Vec<TextRun>,
-    links: Vec<(std::ops::Range<usize>, String)>,
+    links: Vec<(Range<usize>, String)>,
+    src_map: Vec<HtmlTextSpan>,
     theme: Theme,
 }
 
 impl InlineBuilder {
+    fn push_src_span(&mut self, local: Range<usize>, source: Range<usize>) {
+        if local.is_empty() {
+            return;
+        }
+        if let Some(prev) = self.src_map.last_mut()
+            && prev.local.end == local.start
+            && prev.source.end == source.start
+            && prev.local.len() == prev.source.len()
+            && local.len() == source.len()
+        {
+            prev.local.end = local.end;
+            prev.source.end = source.end;
+        } else {
+            self.src_map.push(HtmlTextSpan { local, source });
+        }
+    }
+
     fn push_str(&mut self, s: &str, style: TextInherit, href: Option<&str>) {
         if s.is_empty() {
             return;
@@ -255,7 +326,7 @@ impl InlineBuilder {
             color = self.theme.accent.primary.into();
             underline = true;
         }
-        let run = TextRun {
+        let mut run = TextRun {
             len: s.len(),
             font: font(if style.mono {
                 self.theme.mono()
@@ -274,7 +345,6 @@ impl InlineBuilder {
                 color: Some(color),
             }),
         };
-        let mut run = run;
         if style.bold {
             run.font.weight = FontWeight::BOLD;
         }
@@ -295,21 +365,58 @@ impl InlineBuilder {
         }
     }
 
+    fn collect_mapped_text(&mut self, html_text: &HtmlText, style: TextInherit, href: Option<&str>) {
+        let mut out = String::with_capacity(html_text.text.len());
+        let mut pending_spans: Vec<(Range<usize>, Range<usize>)> = Vec::new();
+        let mut prev_ws = self.text.is_empty() || self.text.ends_with([' ', '\n']);
+        for span in &html_text.spans {
+            let one_to_one = span.local.len() == span.source.len();
+            let slice = &html_text.text[span.local.clone()];
+            for (rel_idx, ch) in slice.char_indices() {
+                let ch_src = if one_to_one {
+                    let s = span.source.start + rel_idx;
+                    s..s + ch.len_utf8()
+                } else {
+                    span.source.clone()
+                };
+                if ch.is_ascii_whitespace() {
+                    if !prev_ws {
+                        let l0 = out.len();
+                        out.push(' ');
+                        pending_spans.push((l0..out.len(), ch_src));
+                        prev_ws = true;
+                    }
+                } else {
+                    let l0 = out.len();
+                    out.push(ch);
+                    pending_spans.push((l0..out.len(), ch_src));
+                    prev_ws = false;
+                }
+            }
+        }
+        let base = self.text.len();
+        self.push_str(&out, style, href);
+        for (local, source) in pending_spans {
+            self.push_src_span(base + local.start..base + local.end, source);
+        }
+    }
+
     fn collect(&mut self, node: &HtmlNode, inherit: TextInherit, href: Option<&str>) {
         match node {
-            HtmlNode::Text(raw) => {
-                let normalized = normalize_inline_ws(raw, self.text.is_empty() || self.text.ends_with([' ', '\n']));
-                self.push_str(&normalized, inherit, href);
+            HtmlNode::Text(html_text) => {
+                self.collect_mapped_text(html_text, inherit, href);
             }
             HtmlNode::Element(el) => {
                 if el.style.display == Some(HtmlDisplay::None) {
                     return;
                 }
                 if el.tag == "br" {
+                    let start = self.text.len();
                     self.push_str("\n", inherit, href);
+                    self.push_src_span(start..self.text.len(), el.source.clone());
                     return;
                 }
-                let mut next = inherit.merge(&el.style);
+                let mut next = inherit.merge_inline(&el.style);
                 let mut next_href = href;
                 match el.tag.as_str() {
                     "strong" | "b" => next.bold = true,
@@ -342,29 +449,47 @@ impl InlineBuilder {
                     }
                     _ => {}
                 }
-                for child in &el.children {
+        for child in &el.children {
                     self.collect(child, next, next_href);
                 }
             }
         }
     }
-}
 
-fn normalize_inline_ws(raw: &str, trim_leading: bool) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_ws = trim_leading;
-    for ch in raw.chars() {
-        if ch.is_ascii_whitespace() {
-            if !prev_ws {
-                out.push(' ');
-                prev_ws = true;
+    fn finish(&mut self) {
+        let trimmed_len = self.text.trim_end_matches(' ').len();
+        if trimmed_len < self.text.len() {
+            self.text.truncate(trimmed_len);
+            let mut used: usize = self.runs.iter().map(|r| r.len).sum();
+            while used > trimmed_len {
+                let Some(last) = self.runs.last_mut() else {
+                    break;
+                };
+                let excess = used - trimmed_len;
+                if last.len <= excess {
+                    used -= last.len;
+                    self.runs.pop();
+                } else {
+                    last.len -= excess;
+                    break;
+                }
             }
-        } else {
-            out.push(ch);
-            prev_ws = false;
+            self.links.retain_mut(|(r, _)| {
+                r.end = r.end.min(trimmed_len);
+                r.start < r.end
+            });
+            self.src_map.retain_mut(|s| {
+                if s.local.end > trimmed_len {
+                    let drop_bytes = s.local.end - trimmed_len;
+                    if s.local.len() == s.source.len() {
+                        s.source.end = s.source.end.saturating_sub(drop_bytes).max(s.source.start);
+                    }
+                    s.local.end = trimmed_len;
+                }
+                s.local.start < s.local.end
+            });
         }
     }
-    out
 }
 
 fn render_inline_text_group(
@@ -376,69 +501,474 @@ fn render_inline_text_group(
         text: String::new(),
         runs: Vec::new(),
         links: Vec::new(),
+        src_map: Vec::new(),
         theme: ctx.theme,
     };
     for node in nodes {
         builder.collect(node, inherit, None);
     }
-    let trimmed_len = builder.text.trim_end_matches(' ').len();
-    if trimmed_len < builder.text.len() {
-        builder.text.truncate(trimmed_len);
-        let mut used: usize = builder.runs.iter().map(|r| r.len).sum();
-        while used > trimmed_len {
-            let Some(last) = builder.runs.last_mut() else {
-                break;
-            };
-            let excess = used - trimmed_len;
-            if last.len <= excess {
-                used -= last.len;
-                builder.runs.pop();
-            } else {
-                last.len -= excess;
-                break;
-            }
-        }
-        builder.links.retain_mut(|(r, _)| {
-            r.end = r.end.min(trimmed_len);
-            r.start < r.end
-        });
-    }
+    builder.finish();
     if builder.text.is_empty() {
         return div().h_0().into_any_element();
     }
 
-    let styled = StyledText::new(builder.text).with_runs(builder.runs);
-    let seed = ctx.next_seed();
-    let content: AnyElement = if builder.links.is_empty() {
-        styled.into_any_element()
-    } else {
-        let ranges: Vec<_> = builder.links.iter().map(|(r, _)| r.clone()).collect();
-        let urls: Vec<_> = builder.links.iter().map(|(_, u)| u.clone()).collect();
-        let owner = ctx.entity.clone();
-        let clicked = ctx.link_clicked.clone();
-        InteractiveText::new(("html-links", seed), styled)
-            .on_click(ranges, move |ix, window, cx| {
-                if let Some(url) = urls.get(ix).cloned() {
-                    clicked.set(true);
-                    owner.update(cx, |this, cx| {
-                        open_html_link(this, &url, window, cx);
-                    });
-                }
-            })
-            .into_any_element()
+    let seg_ix = ctx.next_seg_ix();
+    let text_len = builder.text.len();
+    let active_selection = match &ctx.selection {
+        HtmlSelectionSource::None => None,
+        HtmlSelectionSource::Drag { anchor, head } => {
+            drag_range_for_segment(seg_ix, text_len, *anchor, *head)
+        }
+        HtmlSelectionSource::SourceRel(rel_range) => {
+            source_range_to_rendered(&builder.src_map, rel_range.clone())
+        }
+    };
+    let line_height = px((inherit.font_size * 1.55).max(20.0));
+    let align = match inherit.align {
+        Some(HtmlAlign::Center) => TextAlign::Center,
+        Some(HtmlAlign::Right) => TextAlign::Right,
+        _ => TextAlign::Left,
+    };
+    let selectable = SelectableHtmlText {
+        text: builder.text.into(),
+        runs: builder.runs,
+        font_size: px(inherit.font_size),
+        line_height,
+        align,
+        links: builder.links,
+        src_map: builder.src_map,
+        selection_color: ctx.theme.states.sel,
+        active_selection,
+        measure_only: ctx.measure_only,
+        layout_sink: ctx.layout_sink.clone(),
     };
 
     let mut wrap = div()
         .w_full()
+        .cursor(CursorStyle::IBeam)
         .text_size(px(inherit.font_size))
-        .line_height(px((inherit.font_size * 1.55).max(20.0)))
+        .line_height(line_height)
         .text_color(inherit.color);
     if inherit.align == Some(HtmlAlign::Center) {
         wrap = wrap.text_center();
     } else if inherit.align == Some(HtmlAlign::Right) {
         wrap = wrap.text_right();
     }
-    wrap.child(content).into_any_element()
+    wrap.child(selectable).into_any_element()
+}
+
+pub(super) fn drag_range_for_segment(
+    seg_ix: usize,
+    seg_len: usize,
+    anchor: (usize, usize),
+    head: (usize, usize),
+) -> Option<Range<usize>> {
+    let (start_pt, end_pt) = if anchor <= head {
+        (anchor, head)
+    } else {
+        (head, anchor)
+    };
+    if seg_ix < start_pt.0 || seg_ix > end_pt.0 {
+        return None;
+    }
+    let start = if seg_ix == start_pt.0 {
+        start_pt.1.min(seg_len)
+    } else {
+        0
+    };
+    let end = if seg_ix == end_pt.0 {
+        end_pt.1.min(seg_len)
+    } else {
+        seg_len
+    };
+    (start < end).then_some(start..end)
+}
+
+/// 将渲染文本偏移映射回相对 HTML 块起点的源码字节偏移。
+pub(super) fn rendered_to_source(src_map: &[HtmlTextSpan], offset: usize) -> Option<usize> {
+    let first = src_map.first()?;
+    if offset <= first.local.start {
+        return Some(first.source.start);
+    }
+    let last = src_map.last()?;
+    if offset >= last.local.end {
+        return Some(last.source.end);
+    }
+    for span in src_map {
+        if offset >= span.local.start && offset <= span.local.end {
+            if span.local.len() == span.source.len() {
+                return Some(span.source.start + (offset - span.local.start));
+            }
+            return Some(if offset - span.local.start <= span.local.end - offset {
+                span.source.start
+            } else {
+                span.source.end
+            });
+        }
+    }
+    Some(last.source.end)
+}
+
+/// 将相对 HTML 块起点的源码选区映射回渲染文本字节区间。
+pub(super) fn source_range_to_rendered(
+    src_map: &[HtmlTextSpan],
+    rel_range: Range<usize>,
+) -> Option<Range<usize>> {
+    if rel_range.is_empty() {
+        return None;
+    }
+    let mut min_r = usize::MAX;
+    let mut max_r = 0usize;
+    for span in src_map {
+        if span.source.end <= rel_range.start || span.source.start >= rel_range.end {
+            continue;
+        }
+        let (r_start, r_end) = if span.local.len() == span.source.len() {
+            let s = span.local.start + rel_range.start.saturating_sub(span.source.start);
+            let e = span.local.start + (rel_range.end.min(span.source.end) - span.source.start);
+            (s, e)
+        } else {
+            (span.local.start, span.local.end)
+        };
+        if r_start < r_end {
+            min_r = min_r.min(r_start);
+            max_r = max_r.max(r_end);
+        }
+    }
+    (min_r < max_r).then_some(min_r..max_r)
+}
+
+fn subline_align_x(align: TextAlign, bounds_w: Pixels, sub_w: Pixels) -> Pixels {
+    match align {
+        TextAlign::Center => (bounds_w - sub_w).max(px(0.)) * 0.5,
+        TextAlign::Right => (bounds_w - sub_w).max(px(0.)),
+        TextAlign::Left => px(0.),
+    }
+}
+
+fn for_each_wrapped_subline_span(
+    lines: &[WrappedLine],
+    bounds: Bounds<Pixels>,
+    line_height: Pixels,
+    align: TextAlign,
+    span: &Range<usize>,
+    mut f: impl FnMut(Bounds<Pixels>),
+) {
+    let mut line_start = 0usize;
+    let mut y = bounds.top();
+    for line in lines {
+        let unwrapped = &line.unwrapped_layout;
+        let line_len = line.len();
+        let line_end = line_start + line_len;
+        let wraps = line.wrap_boundaries();
+        let subline_count = wraps.len() + 1;
+        if span.end > line_start && span.start < line_end {
+            let local_start = span.start.saturating_sub(line_start);
+            let local_end = (span.end - line_start).min(line_len);
+            for sub_ix in 0..subline_count {
+                let (sub_start_ix, sub_start_x) = if sub_ix == 0 {
+                    (0, px(0.))
+                } else {
+                    let b = wraps[sub_ix - 1];
+                    let g = &unwrapped.runs[b.run_ix].glyphs[b.glyph_ix];
+                    (g.index, g.position.x)
+                };
+                let (sub_end_ix, sub_end_x) = if sub_ix < wraps.len() {
+                    let b = wraps[sub_ix];
+                    let g = &unwrapped.runs[b.run_ix].glyphs[b.glyph_ix];
+                    (g.index, g.position.x)
+                } else {
+                    (unwrapped.len, unwrapped.width)
+                };
+                let seg_start = local_start.max(sub_start_ix);
+                let seg_end = local_end.min(sub_end_ix);
+                if seg_start >= seg_end {
+                    continue;
+                }
+                let align_x = subline_align_x(align, bounds.size.width, sub_end_x - sub_start_x);
+                let sub_y = y + line_height * sub_ix as f32;
+                let x0 = bounds.left() + align_x + (unwrapped.x_for_index(seg_start) - sub_start_x);
+                let x1 = bounds.left()
+                    + align_x
+                    + if seg_end == sub_end_ix {
+                        sub_end_x - sub_start_x
+                    } else {
+                        unwrapped.x_for_index(seg_end) - sub_start_x
+                    };
+                f(Bounds::new(
+                    point(x0, sub_y),
+                    size((x1 - x0).max(px(1.)), line_height),
+                ));
+            }
+        }
+        y += line.size(line_height).height;
+        // 换行符 `\n` 占 1 字节但不在 `WrappedLine::len()` 计数内。
+        line_start = line_end + 1;
+    }
+}
+
+pub(super) fn hit_html_segment(
+    seg: &HtmlTextSegmentLayout,
+    position: Point<Pixels>,
+) -> (usize, Option<usize>) {
+    let mut line_start = 0usize;
+    let mut y = seg.bounds.top();
+    let Some(last_ix) = seg.lines.len().checked_sub(1) else {
+        return (0, rendered_to_source(&seg.src_map, 0));
+    };
+    let clamped_y = position
+        .y
+        .clamp(seg.bounds.top(), (seg.bounds.bottom() - px(1.)).max(seg.bounds.top()));
+    for (ix, line) in seg.lines.iter().enumerate() {
+        let h = line.size(seg.line_height).height;
+        if clamped_y < y + h || ix == last_ix {
+            let wraps = line.wrap_boundaries();
+            let subline_count = wraps.len() + 1;
+            let sub_ix = (((clamped_y - y) / seg.line_height).floor().max(0.) as usize)
+                .min(subline_count.saturating_sub(1));
+            let unwrapped = &line.unwrapped_layout;
+            let (sub_start_ix, sub_start_x) = if sub_ix == 0 {
+                (0, px(0.))
+            } else {
+                let b = wraps[sub_ix - 1];
+                let g = &unwrapped.runs[b.run_ix].glyphs[b.glyph_ix];
+                (g.index, g.position.x)
+            };
+            let (sub_end_ix, sub_end_x) = if sub_ix < wraps.len() {
+                let b = wraps[sub_ix];
+                let g = &unwrapped.runs[b.run_ix].glyphs[b.glyph_ix];
+                (g.index, g.position.x)
+            } else {
+                (unwrapped.len, unwrapped.width)
+            };
+            let align_x = subline_align_x(seg.align, seg.bounds.size.width, sub_end_x - sub_start_x);
+            let local_x = (position.x - seg.bounds.left() - align_x + sub_start_x)
+                .clamp(sub_start_x, sub_end_x);
+            let within = unwrapped
+                .closest_index_for_x(local_x)
+                .clamp(sub_start_ix, sub_end_ix);
+            let rendered_offset = line_start + within;
+            return (
+                rendered_offset,
+                rendered_to_source(&seg.src_map, rendered_offset),
+            );
+        }
+        y += h;
+        line_start += line.len() + 1;
+    }
+    (0, rendered_to_source(&seg.src_map, 0))
+}
+
+pub(super) fn hit_html_segments(
+    segments: &[HtmlTextSegmentLayout],
+    position: Point<Pixels>,
+    nearest: bool,
+) -> Option<(usize, usize, Option<usize>)> {
+    if segments.is_empty() {
+        return None;
+    }
+    if let Some((ix, seg)) = segments
+        .iter()
+        .enumerate()
+        .find(|(_, seg)| seg.bounds.contains(&position))
+    {
+        let (off, src) = hit_html_segment(seg, position);
+        return Some((ix, off, src));
+    }
+    if let Some((ix, seg)) = segments
+        .iter()
+        .enumerate()
+        .find(|(_, seg)| seg.bounds.top() <= position.y && position.y < seg.bounds.bottom())
+    {
+        let (off, src) = hit_html_segment(seg, position);
+        return Some((ix, off, src));
+    }
+    if !nearest {
+        return None;
+    }
+    let (ix, seg) = segments.iter().enumerate().min_by_key(|(_, seg)| {
+        if position.y < seg.bounds.top() {
+            seg.bounds.top() - position.y
+        } else {
+            position.y - seg.bounds.bottom()
+        }
+    })?;
+    let (off, src) = hit_html_segment(seg, position);
+    Some((ix, off, src))
+}
+
+pub(super) fn hit_html_link(
+    segments: &[HtmlTextSegmentLayout],
+    position: Point<Pixels>,
+) -> Option<String> {
+    let seg = segments.iter().find(|seg| seg.bounds.contains(&position))?;
+    if seg.links.is_empty() {
+        return None;
+    }
+    let (off, _) = hit_html_segment(seg, position);
+    seg.links
+        .iter()
+        .find(|(range, _)| range.contains(&off))
+        .map(|(_, url)| url.clone())
+}
+
+struct SelectableHtmlText {
+    text: SharedString,
+    runs: Vec<TextRun>,
+    font_size: Pixels,
+    line_height: Pixels,
+    align: TextAlign,
+    links: Vec<(Range<usize>, String)>,
+    src_map: Vec<HtmlTextSpan>,
+    selection_color: Rgba,
+    active_selection: Option<Range<usize>>,
+    measure_only: bool,
+    layout_sink: HtmlBlockSegments,
+}
+
+struct SelectableHtmlPrepaint {
+    lines: Vec<WrappedLine>,
+    link_hitboxes: Vec<Hitbox>,
+}
+
+impl Element for SelectableHtmlText {
+    type RequestLayoutState = Rc<RefCell<Option<Vec<WrappedLine>>>>;
+    type PrepaintState = SelectableHtmlPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        _: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let text = self.text.clone();
+        let runs = self.runs.clone();
+        let font_size = self.font_size;
+        let line_height = self.line_height;
+        let shaped_slot: Rc<RefCell<Option<Vec<WrappedLine>>>> = Rc::new(RefCell::new(None));
+        let shaped_measure = shaped_slot.clone();
+        let style = Style {
+            size: Size {
+                width: relative(1.).into(),
+                height: Length::Auto,
+            },
+            ..Style::default()
+        };
+        let layout_id = window.request_measured_layout(
+            style,
+            move |known_dimensions, available_space, window, _| {
+                let wrap_width = known_dimensions.width.or_else(|| match available_space.width {
+                    AvailableSpace::Definite(w) => Some(w),
+                    AvailableSpace::MinContent => Some(px(1.)),
+                    AvailableSpace::MaxContent => None,
+                });
+                let lines = window
+                    .text_system()
+                    .shape_text(text.clone(), font_size, &runs, wrap_width, None)
+                    .map(|lines| lines.into_iter().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                let mut max_w = px(0.);
+                let mut total_h = px(0.);
+                for line in &lines {
+                    let sz = line.size(line_height);
+                    max_w = max_w.max(sz.width);
+                    total_h += sz.height;
+                }
+                let width = wrap_width.unwrap_or(max_w);
+                *shaped_measure.borrow_mut() = Some(lines);
+                size(width, total_h.max(line_height))
+            },
+        );
+        (layout_id, shaped_slot)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        shaped_slot: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _: &mut App,
+    ) -> Self::PrepaintState {
+        let lines = shaped_slot.borrow_mut().take().unwrap_or_default();
+        let mut link_hitboxes = Vec::new();
+        if !self.measure_only {
+            for (range, _) in &self.links {
+                for_each_wrapped_subline_span(
+                    &lines,
+                    bounds,
+                    self.line_height,
+                    self.align,
+                    range,
+                    |rect| {
+                        link_hitboxes.push(window.insert_hitbox(rect, HitboxBehavior::Normal));
+                    },
+                );
+            }
+            self.layout_sink.borrow_mut().push(HtmlTextSegmentLayout {
+                bounds,
+                lines: lines.clone(),
+                line_height: self.line_height,
+                align: self.align,
+                src_map: self.src_map.clone(),
+                links: self.links.clone(),
+            });
+        }
+        SelectableHtmlPrepaint {
+            lines,
+            link_hitboxes,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for hitbox in &prepaint.link_hitboxes {
+            window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+        }
+        if let Some(sel) = &self.active_selection {
+            for_each_wrapped_subline_span(
+                &prepaint.lines,
+                bounds,
+                self.line_height,
+                self.align,
+                sel,
+                |rect| {
+                    window.paint_quad(fill(rect, self.selection_color));
+                },
+            );
+        }
+        let mut origin = bounds.origin;
+        for line in &prepaint.lines {
+            let _ = line.paint(origin, self.line_height, self.align, None, window, cx);
+            origin.y += line.size(self.line_height).height;
+        }
+    }
+}
+
+impl IntoElement for SelectableHtmlText {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
 }
 
 pub(super) fn open_html_link(
@@ -493,7 +1023,7 @@ fn render_block_element(
         _ => {}
     }
 
-    let mut next = inherit.merge(&el.style);
+    let mut next = inherit.merge_block(&el.style);
     let mut container = div().w_full().flex().flex_col();
 
     match el.tag.as_str() {
@@ -658,7 +1188,7 @@ fn render_html_list(
     ctx: &mut RenderCtx<'_>,
     cx: &App,
 ) -> AnyElement {
-    let next = inherit.merge(&el.style);
+    let next = inherit.merge_block(&el.style);
     let mut rows = Vec::new();
     let mut index = 1usize;
     for child in &el.children {
@@ -674,7 +1204,7 @@ fn render_html_list(
             "•".into()
         };
         index += 1;
-        let li_inherit = next.merge(&li.style);
+        let li_inherit = next.merge_block(&li.style);
         let li_children = render_node_list(&li.children, li_inherit, ctx, cx);
         rows.push(
             div()
@@ -745,7 +1275,7 @@ fn render_html_table(
                 continue;
             }
             let is_th = in_thead || cell.tag == "th";
-            let mut cell_inherit = inherit.merge(&cell.style);
+            let mut cell_inherit = inherit.merge_block(&cell.style);
             if is_th && cell.style.bold.is_none() {
                 cell_inherit.bold = true;
             }
@@ -1065,4 +1595,62 @@ fn render_media_shell(
     }
 
     card.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        HtmlNode, HtmlStyle, InlineBuilder, TextInherit, rendered_to_source,
+        source_range_to_rendered,
+    };
+    use crate::features::editor::html_parse::{HtmlColor, parse_html_fragment};
+    use crate::ui::theme::presets::dark;
+
+    #[test]
+    fn block_inherit_does_not_leak_background_to_text_runs() {
+        let theme = dark();
+        let root = TextInherit::root(theme);
+        let block_style = HtmlStyle {
+            background: Some(HtmlColor::rgba(52, 152, 219, 0.1)),
+            ..HtmlStyle::default()
+        };
+        let merged_block = root.merge_block(&block_style);
+        assert!(merged_block.bg.is_none());
+
+        let merged_inline = merged_block.merge_inline(&block_style);
+        assert!(merged_inline.bg.is_some());
+    }
+
+    #[test]
+    fn bidirectional_source_mapping_across_inline_tags_and_entities() {
+        let html = r#"<div style="background-color: rgba(52, 152, 219, 0.1);">
+  <strong>自定义 HTML 容器测试：</strong> Typora &amp; Rust
+</div>"#;
+        let tree = parse_html_fragment(html).expect("解析失败");
+        let HtmlNode::Element(div_el) = &tree.nodes[0] else {
+            panic!("expected div");
+        };
+        let mut builder = InlineBuilder {
+            text: String::new(),
+            runs: Vec::new(),
+            links: Vec::new(),
+            src_map: Vec::new(),
+            theme: dark(),
+        };
+        for child in &div_el.children {
+            builder.collect(child, TextInherit::root(dark()), None);
+        }
+        builder.finish();
+        assert_eq!(builder.text, "自定义 HTML 容器测试： Typora & Rust");
+        let sel_start = builder.text.find("容器").unwrap();
+        let sel_end = builder.text.find("Rust").unwrap() + "Rust".len();
+        let src_start = rendered_to_source(&builder.src_map, sel_start).unwrap();
+        let src_end = rendered_to_source(&builder.src_map, sel_end).unwrap();
+        assert_eq!(
+            &html[src_start..src_end],
+            "容器测试：</strong> Typora &amp; Rust"
+        );
+        let mapped_back = source_range_to_rendered(&builder.src_map, src_start..src_end).unwrap();
+        assert_eq!(mapped_back, sel_start..sel_end);
+    }
 }

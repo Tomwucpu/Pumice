@@ -12,9 +12,10 @@ use pumice_core::{HtmlBlock, Selection};
 use super::{
     EditorView,
     code_block,
-    diagram_edit::action_chip,
     html_parse::{HtmlTree, parse_html_fragment},
-    html_render::render_html_tree,
+    html_render::{
+        HtmlSelectionSource, hit_html_link, hit_html_segments, open_html_link, render_html_tree,
+    },
     layout,
     preview_state::{ERROR_GRACE_DELAY, PreviewState},
     source_reveal::{PREVIEW_GAP, RevealKind},
@@ -23,16 +24,32 @@ use crate::ui::theme::{Theme, metrics};
 
 pub(super) type HtmlPreviewState = PreviewState<HtmlTree, String>;
 
+const HTML_DRAG_THRESHOLD_PX: f32 = 4.0;
+
+#[derive(Clone, Debug)]
+pub(super) struct HtmlDragState {
+    pub block_start: usize,
+    pub press_pos: Point<Pixels>,
+    pub anchor_rendered: Option<(usize, usize)>,
+    pub head_rendered: Option<(usize, usize)>,
+    pub anchor_src: Option<usize>,
+    pub head_src: Option<usize>,
+    pub dragged: bool,
+    pub was_collapsed: bool,
+}
+
 impl EditorView {
     pub(super) fn html_block_at(&self, offset: usize) -> Option<&HtmlBlock> {
-        self.editor.view_syntax()?.html_block_at(offset)
+        let blocks = &self.editor.view_syntax()?.html_blocks;
+        html_block_at_caret(blocks, offset)
     }
 
     pub(super) fn html_block_by_start(&self, start: usize) -> Option<&HtmlBlock> {
         self.editor
             .view_syntax()?
-            .html_block_at(start)
-            .filter(|block| block.range.start == start)
+            .html_blocks
+            .iter()
+            .find(|block| block.range.start == start)
     }
 
     pub(super) fn editing_html(&self, block: &HtmlBlock, focused: bool) -> bool {
@@ -47,7 +64,7 @@ impl EditorView {
     }
 
     /// 判断指定源码行是否处于编辑态或展开/收起动画中的 HTML 源码区。
-    pub(super) fn html_source_at_line(&self, line: usize) -> Option<&HtmlBlock> {
+    pub(super) fn html_source_at_line(&self, line: usize, focused: bool) -> Option<&HtmlBlock> {
         if self.editor.source {
             return None;
         }
@@ -63,6 +80,7 @@ impl EditorView {
             })
         })?;
         let active = self.html_edit == Some(block.range.start)
+            || self.editing_html(block, focused)
             || self
                 .source_reveals
                 .borrow()
@@ -209,31 +227,6 @@ impl EditorView {
         }
     }
 
-    pub(super) fn copy_html_source(
-        &mut self,
-        block_start: usize,
-        source: String,
-        cx: &mut Context<Self>,
-    ) {
-        cx.write_to_clipboard(ClipboardItem::new_string(source));
-        self.html_copied_gen = self.html_copied_gen.wrapping_add(1);
-        let epoch = self.html_copied_gen;
-        self.html_copied = Some(block_start);
-        cx.notify();
-        cx.spawn(async move |weak, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(1400))
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                if this.html_copied_gen == epoch && this.html_copied == Some(block_start) {
-                    this.html_copied = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
     pub(super) fn schedule_html_error_wake(&mut self, cx: &mut Context<Self>) {
         if self.html_error_timer.is_some() {
             return;
@@ -269,6 +262,153 @@ impl EditorView {
         self.html_error_wake_pending.replace(false)
     }
 
+    fn hit_html_block_pos(
+        &self,
+        block_start: usize,
+        position: Point<Pixels>,
+        nearest: bool,
+    ) -> (Option<(usize, usize)>, Option<usize>) {
+        let Some(segments) = self.html_layouts.borrow().get(&block_start).cloned() else {
+            return (None, None);
+        };
+        let segs = segments.borrow();
+        let Some((seg_ix, off, rel_src)) = hit_html_segments(&segs, position, nearest) else {
+            return (None, None);
+        };
+        let doc_src = rel_src.map(|rel| {
+            self.editor
+                .doc
+                .floor_boundary((block_start + rel).min(self.editor.doc.len()))
+        });
+        (Some((seg_ix, off)), doc_src)
+    }
+
+    pub(super) fn begin_html_press(
+        &mut self,
+        block_start: usize,
+        position: Point<Pixels>,
+        was_collapsed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (anchor_rendered, anchor_src) = self.hit_html_block_pos(block_start, position, true);
+        self.html_drag = Some(HtmlDragState {
+            block_start,
+            press_pos: position,
+            anchor_rendered,
+            head_rendered: anchor_rendered,
+            anchor_src,
+            head_src: anchor_src,
+            dragged: false,
+            was_collapsed,
+        });
+        self.editor.focus.focus(window);
+        cx.notify();
+    }
+
+    pub(super) fn update_html_drag(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(mut drag) = self.html_drag.take() else {
+            return;
+        };
+        if !drag.dragged {
+            let delta = position - drag.press_pos;
+            if f32::from(delta.x).hypot(f32::from(delta.y)) < HTML_DRAG_THRESHOLD_PX {
+                self.html_drag = Some(drag);
+                return;
+            }
+            drag.dragged = true;
+        }
+        let (head_rendered, head_src) = self.hit_html_block_pos(drag.block_start, position, true);
+        if head_rendered.is_some() {
+            drag.head_rendered = head_rendered;
+        }
+        if head_src.is_some() {
+            drag.head_src = head_src;
+        }
+        if !drag.was_collapsed
+            && let (Some(a), Some(h)) = (drag.anchor_src, drag.head_src)
+        {
+            self.html_edit = Some(drag.block_start);
+            self.editor.selection = Selection { anchor: a, head: h };
+            self.editor.caret_on = true;
+        }
+        self.html_drag = Some(drag);
+        cx.notify();
+    }
+
+    pub(super) fn finish_html_drag(
+        &mut self,
+        position: Option<Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.html_drag.take() else {
+            return;
+        };
+        if !drag.dragged {
+            let link_url = position.and_then(|pos| {
+                self.html_layouts
+                    .borrow()
+                    .get(&drag.block_start)
+                    .and_then(|segments| hit_html_link(&segments.borrow(), pos))
+            });
+            if let Some(url) = link_url {
+                open_html_link(self, &url, window, cx);
+                return;
+            }
+            if drag.was_collapsed {
+                self.open_html(drag.block_start, window, cx);
+            } else if let Some(src) = drag.anchor_src {
+                self.html_edit = Some(drag.block_start);
+                self.editor.focus.focus(window);
+                self.editor.caret_on = true;
+                self.editor.selection = Selection::caret(src);
+                self.editor.preferred_x.set(None);
+                cx.notify();
+            }
+            return;
+        }
+        if let (Some(a), Some(h)) = (drag.anchor_src, drag.head_src)
+            && (a != h || drag.anchor_rendered != drag.head_rendered)
+        {
+            cx.emit(super::EditorEvent::Interacted);
+            self.math_edit = None;
+            self.diagram_edit = None;
+            self.emoji_edit = None;
+            self.html_edit = Some(drag.block_start);
+            self.editor.focus.focus(window);
+            self.editor.caret_on = true;
+            self.editor.selection = Selection {
+                anchor: self.editor.doc.floor_boundary(a),
+                head: self.editor.doc.floor_boundary(h),
+            };
+            self.editor.preferred_x.set(None);
+            self.sync_source_reveals_for(RevealKind::Html, Some(drag.block_start));
+        }
+        cx.notify();
+    }
+
+    fn html_selection_for(&self, block: &HtmlBlock, focused: bool) -> HtmlSelectionSource {
+        let block_start = block.range.start;
+        if let Some(drag) = &self.html_drag
+            && drag.block_start == block_start
+            && drag.dragged
+            && let (Some(anchor), Some(head)) = (drag.anchor_rendered, drag.head_rendered)
+        {
+            return HtmlSelectionSource::Drag { anchor, head };
+        }
+        if self.editing_html(block, focused) || self.html_edit == Some(block_start) {
+            let (_, selection) = self.editor.view();
+            let range = selection.range();
+            let start = range.start.max(block_start).saturating_sub(block_start);
+            let end = range.end.min(block.range.end).saturating_sub(block_start);
+            if start < end {
+                return HtmlSelectionSource::SourceRel(start..end);
+            }
+        }
+        HtmlSelectionSource::None
+    }
+
     pub(super) fn render_html_card(
         &self,
         block: &HtmlBlock,
@@ -276,6 +416,7 @@ impl EditorView {
         theme: Theme,
         entity: &Entity<Self>,
         measure_only: bool,
+        focused: bool,
         cx: &App,
     ) -> AnyElement {
         let block_start = block.range.start;
@@ -284,39 +425,34 @@ impl EditorView {
         let parsed = parse_html_fragment(&src);
         let hover_key: SharedString = format!("html:{block_start}").into();
         let hovered = self.hover.is_hovered(&hover_key);
-        let copied = self.html_copied == Some(block_start);
+        let copied = self.code_block.is_copied(block_start);
+        let toolbar_visible = hovered || copied;
 
-        let mut toolbar = div()
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .when(hovered || copied, |el| el.opacity(1.))
-            .when(!hovered && !copied, |el| el.opacity(0.));
-
-        toolbar = toolbar.child(code_block::render_readonly_lang_label(
+        let label = code_block::render_readonly_lang_label(
             "HTML",
-            hovered || copied,
+            toolbar_visible,
+            code_block::ToolbarSurface::FloatingPreview,
             theme,
-        ));
+        );
         let src_copy = src.clone();
-        toolbar = toolbar.child(action_chip(
-            ("html-copy-src", block_start),
-            if copied { "已复制源码" } else { "源码" },
-            theme,
+        let copy_owner = entity.clone();
+        let toolbar = code_block::render_block_toolbar(
+            block_start,
+            Some(label),
             copied,
-            {
-                let owner = entity.clone();
-                move |_, _, cx| {
-                    let text = src_copy.clone();
-                    owner.update(cx, |this, cx| {
-                        this.copy_html_source(block_start, text, cx);
-                    });
-                }
+            toolbar_visible,
+            code_block::ToolbarSurface::FloatingPreview,
+            move |_, _, cx| {
+                let text = src_copy.clone();
+                copy_owner.update(cx, |this, cx| {
+                    code_block::copy_code_text(this, block_start, text, cx);
+                });
             },
-        ));
+        );
 
         let link_clicked = Rc::new(Cell::new(false));
         let avail_w = f32::from(width).max(64.0);
+        let selection = self.html_selection_for(block, focused);
         let content = match parsed {
             Ok(tree) => {
                 if !measure_only {
@@ -327,7 +463,7 @@ impl EditorView {
                     state.last_good_key = Some(src.clone());
                     state.error = None;
                 }
-                render_html_tree(
+                let (el, layout_sink) = render_html_tree(
                     self,
                     entity,
                     &tree,
@@ -335,17 +471,26 @@ impl EditorView {
                     avail_w,
                     theme,
                     measure_only,
-                    link_clicked.clone(),
+                    selection,
+                    link_clicked,
                     cx,
-                )
+                );
+                if !measure_only {
+                    self.html_layouts.borrow_mut().insert(block_start, layout_sink);
+                }
+                el
             }
-            Err(err) => html_error_text(err, theme),
+            Err(err) => {
+                if !measure_only {
+                    self.html_layouts.borrow_mut().remove(&block_start);
+                }
+                html_error_text(err, theme)
+            }
         };
 
         let hover_owner = entity.clone();
         let hover_key_evt = hover_key.clone();
-        let click_owner = entity.clone();
-        let click_guard = link_clicked.clone();
+        let press_owner = entity.clone();
 
         div()
             .id(("html-card", block_start))
@@ -357,13 +502,10 @@ impl EditorView {
                     this.set_hover(hover_key_evt.clone(), is_hovered, cx);
                 });
             })
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(move |_, win, cx| {
-                if click_guard.replace(false) {
-                    return;
-                }
-                click_owner.update(cx, |this, cx| {
-                    this.open_html(block_start, win, cx);
+            .on_mouse_down(MouseButton::Left, move |event, win, cx| {
+                cx.stop_propagation();
+                press_owner.update(cx, |this, cx| {
+                    this.begin_html_press(block_start, event.position, true, win, cx);
                 });
             })
             .child(content)
@@ -385,6 +527,7 @@ impl EditorView {
         theme: Theme,
         entity: &Entity<Self>,
         measure_only: bool,
+        focused: bool,
         reveal_progress: f32,
         clickable_to_open: bool,
         cx: &App,
@@ -448,45 +591,62 @@ impl EditorView {
 
         let link_clicked = Rc::new(Cell::new(false));
         let avail_w = f32::from(width).max(64.0);
+        let selection = self.html_selection_for(block, focused);
         let body: AnyElement = match parsed {
-            Ok(tree) => render_html_tree(
-                self,
-                entity,
-                &tree,
-                block_start,
-                avail_w,
-                theme,
-                measure_only,
-                link_clicked.clone(),
-                cx,
-            ),
+            Ok(tree) => {
+                let (el, layout_sink) = render_html_tree(
+                    self,
+                    entity,
+                    &tree,
+                    block_start,
+                    avail_w,
+                    theme,
+                    measure_only,
+                    selection,
+                    link_clicked,
+                    cx,
+                );
+                if !measure_only {
+                    self.html_layouts.borrow_mut().insert(block_start, layout_sink);
+                }
+                el
+            }
             Err(_) => {
                 if let Some(tree) = stale_good {
-                    let mut container = div().w_full().flex().flex_col().gap(px(6.)).child(
-                        render_html_tree(
-                            self,
-                            entity,
-                            &tree,
-                            block_start,
-                            avail_w,
-                            theme,
-                            measure_only,
-                            link_clicked.clone(),
-                            cx,
-                        ),
+                    let (el, layout_sink) = render_html_tree(
+                        self,
+                        entity,
+                        &tree,
+                        block_start,
+                        avail_w,
+                        theme,
+                        measure_only,
+                        selection,
+                        link_clicked,
+                        cx,
                     );
+                    if !measure_only {
+                        self.html_layouts.borrow_mut().insert(block_start, layout_sink);
+                    }
+                    let mut container = div().w_full().flex().flex_col().gap(px(6.)).child(el);
                     if let Some(err_msg) = compact_error {
                         container = container.child(html_error_text(err_msg, theme));
                     }
                     container.into_any_element()
-                } else if let Some(err_msg) = compact_error {
-                    html_error_text(err_msg, theme)
                 } else {
-                    div().h_0().into_any_element()
+                    if !measure_only {
+                        self.html_layouts.borrow_mut().remove(&block_start);
+                    }
+                    if let Some(err_msg) = compact_error {
+                        html_error_text(err_msg, theme)
+                    } else {
+                        div().h_0().into_any_element()
+                    }
                 }
             }
         };
 
+        let press_owner = entity.clone();
         let mut container = div()
             .id(("html-live-preview", block_start))
             .mt(px(PREVIEW_GAP * reveal_progress))
@@ -494,22 +654,24 @@ impl EditorView {
             .flex()
             .flex_col()
             .gap(px(6.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, move |event, win, cx| {
+                cx.stop_propagation();
+                press_owner.update(cx, |this, cx| {
+                    this.begin_html_press(block_start, event.position, clickable_to_open, win, cx);
+                });
+            })
             .child(body);
         if clickable_to_open {
-            let click_owner = entity.clone();
-            let click_guard = link_clicked;
-            container = container.cursor_pointer().on_click(move |_, win, cx| {
-                if click_guard.replace(false) {
-                    return;
-                }
-                click_owner.update(cx, |this, cx| {
-                    this.open_html(block_start, win, cx);
-                });
-            });
+            container = container.cursor_pointer();
         }
         container.into_any_element()
     }
+}
+
+fn html_block_at_caret(blocks: &[HtmlBlock], offset: usize) -> Option<&HtmlBlock> {
+    let index = blocks.partition_point(|block| block.range.start <= offset);
+    let block = blocks.get(index.checked_sub(1)?)?;
+    (offset <= block.range.end).then_some(block)
 }
 
 fn html_error_text(message: String, theme: Theme) -> AnyElement {
@@ -519,4 +681,20 @@ fn html_error_text(message: String, theme: Theme) -> AnyElement {
         .text_color(theme.accent.danger)
         .child(message)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use pumice_core::HtmlBlock;
+
+    use super::html_block_at_caret;
+
+    #[test]
+    fn html_block_at_caret_includes_closing_tag_end() {
+        let block = HtmlBlock { range: 10..64 };
+        let blocks = [block.clone()];
+        assert_eq!(html_block_at_caret(&blocks, 10), Some(&block));
+        assert_eq!(html_block_at_caret(&blocks, 64), Some(&block));
+        assert_eq!(html_block_at_caret(&blocks, 65), None);
+    }
 }

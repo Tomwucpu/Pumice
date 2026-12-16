@@ -97,14 +97,12 @@ pub struct EditorView {
     diagram_previews: RefCell<HashMap<usize, diagram_edit::BlockPreviewState>>,
     diagram_error_wake_pending: std::cell::Cell<bool>,
     diagram_error_timer: Option<Task<()>>,
-    diagram_copied: Option<usize>,
-    diagram_copied_gen: u64,
     html_edit: Option<usize>,
     html_previews: RefCell<HashMap<usize, html_edit::HtmlPreviewState>>,
+    html_layouts: RefCell<HashMap<usize, html_render::HtmlBlockSegments>>,
+    html_drag: Option<html_edit::HtmlDragState>,
     html_error_wake_pending: std::cell::Cell<bool>,
     html_error_timer: Option<Task<()>>,
-    html_copied: Option<usize>,
-    html_copied_gen: u64,
     emoji_edit: Option<usize>,
     emoji_press: Option<Range<usize>>,
     emoji_suggest: emoji_suggest::EmojiSuggestState,
@@ -160,14 +158,12 @@ impl EditorView {
             diagram_previews: RefCell::new(HashMap::new()),
             diagram_error_wake_pending: std::cell::Cell::new(false),
             diagram_error_timer: None,
-            diagram_copied: None,
-            diagram_copied_gen: 0,
             html_edit: None,
             html_previews: RefCell::new(HashMap::new()),
+            html_layouts: RefCell::new(HashMap::new()),
+            html_drag: None,
             html_error_wake_pending: std::cell::Cell::new(false),
             html_error_timer: None,
-            html_copied: None,
-            html_copied_gen: 0,
             emoji_edit: None,
             emoji_press: None,
             emoji_suggest: emoji_suggest::EmojiSuggestState::default(),
@@ -218,12 +214,12 @@ impl EditorView {
         self.diagram_previews.borrow_mut().clear();
         self.diagram_error_wake_pending.set(false);
         self.diagram_error_timer = None;
-        self.diagram_copied = None;
         self.html_edit = None;
         self.html_previews.borrow_mut().clear();
+        self.html_layouts.borrow_mut().clear();
+        self.html_drag = None;
         self.html_error_wake_pending.set(false);
         self.html_error_timer = None;
-        self.html_copied = None;
         self.emoji_edit = None;
         self.emoji_press = None;
         self.emoji_suggest.clear();
@@ -238,6 +234,7 @@ impl EditorView {
         self.image_cache.update(cx, |cache, cx| cache.clear(window, cx));
         table::clear_grid_selection(self);
         self.code_block.reset();
+        self.code_block.clear_copied();
         self.editor.load(text, recovered, caret, self.markdown_options);
         self.editor.measured_width_bits = None;
         self.editor.measured_dark = None;
@@ -303,12 +300,12 @@ impl EditorView {
         self.diagram_previews.borrow_mut().clear();
         self.diagram_error_wake_pending.set(false);
         self.diagram_error_timer = None;
-        self.diagram_copied = None;
         self.html_edit = None;
         self.html_previews.borrow_mut().clear();
+        self.html_layouts.borrow_mut().clear();
+        self.html_drag = None;
         self.html_error_wake_pending.set(false);
         self.html_error_timer = None;
-        self.html_copied = None;
         self.emoji_edit = None;
         self.emoji_press = None;
         self.emoji_suggest.clear();
@@ -323,6 +320,7 @@ impl EditorView {
         self.image_cache.update(cx, |cache, cx| cache.clear(window, cx));
         table::clear_grid_selection(self);
         self.code_block.reset();
+        self.code_block.clear_copied();
         self.editor.load_prebuilt(prebuilt, caret);
         self.editor.measured_width_bits = None;
         self.editor.measured_dark = None;

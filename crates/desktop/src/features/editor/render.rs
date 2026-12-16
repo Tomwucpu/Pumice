@@ -810,21 +810,28 @@ impl EditorView {
                         this.sync_source_reveals_for(super::source_reveal::RevealKind::Mermaid, cur);
                     }
                 }
-                if let Some(prev) = prev_html {
-                    let cur = (!this.editor.source)
-                        .then(|| {
-                            this.html_block_at(this.editor.selection.head)
-                                .map(|b| b.range.start)
-                        })
-                        .flatten();
-                    if cur != Some(prev) {
-                        this.sync_source_reveals_for(super::source_reveal::RevealKind::Html, cur);
-                    }
+                let cur_html = (!this.editor.source)
+                    .then(|| {
+                        this.html_block_at(this.editor.selection.head)
+                            .map(|b| b.range.start)
+                    })
+                    .flatten();
+                this.html_edit = cur_html;
+                if prev_html != cur_html {
+                    this.sync_source_reveals_for(super::source_reveal::RevealKind::Html, cur_html);
                 }
                 cx.notify();
             }),
         )
-        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+            if this.html_drag.is_some() {
+                if event.pressed_button.is_none() {
+                    this.finish_html_drag(Some(event.position), window, cx);
+                } else {
+                    this.update_html_drag(event.position, cx);
+                }
+                return;
+            }
             if event.pressed_button.is_none()
                 && !matches!(this.editor.text_drag, TextDrag::Idle)
             {
@@ -849,7 +856,8 @@ impl EditorView {
         }))
         .on_mouse_up(
             MouseButton::Left,
-            cx.listener(|this, _, window, cx| {
+            cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                this.finish_html_drag(Some(event.position), window, cx);
                 this.editor.text_drag = TextDrag::Idle;
                 if let Some(start) = this.math_press.take() {
                     this.open_math(start, window, cx);
@@ -870,7 +878,8 @@ impl EditorView {
         )
         .on_mouse_up_out(
             MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
+            cx.listener(|this, _, window, cx| {
+                this.finish_html_drag(None, window, cx);
                 this.editor.text_drag = TextDrag::Idle;
                 this.math_press = None;
                 this.emoji_press = None;
@@ -1014,14 +1023,14 @@ impl EditorView {
             return div().h_0().into_any_element();
         }
 
+        let editor_focused = self.editor.focus.is_focused(window);
         let code_meta = syntax.and_then(|s| s.code_block_at(line_start));
         let (code_info, empty_placeholder) =
-            self.build_code_row_info(row, line, line_start, syntax_live);
+            self.build_code_row_info(row, line, line_start, syntax_live, editor_focused);
         if empty_placeholder {
             span = start..start;
         }
 
-        let editor_focused = self.editor.focus.is_focused(window);
         let mut revealed = self.resolve_revealed_spans(
             line,
             start,
@@ -1267,7 +1276,7 @@ impl EditorView {
             let code_tokens = if in_code && !raw.is_empty() {
                 self.extract_code_tokens(
                     code_meta,
-                    syntax_live.and_then(|_| self.html_source_at_line(line)),
+                    syntax_live.and_then(|_| self.html_source_at_line(line, editor_focused)),
                     line,
                     line_start,
                     start,
@@ -1619,6 +1628,7 @@ impl EditorView {
         line: usize,
         line_start: usize,
         syntax_live: Option<&Markdown>,
+        editor_focused: bool,
     ) -> (Option<CodeRowInfo>, bool) {
         let (doc, _) = self.editor.view();
         let rows = self.editor.view_rows();
@@ -1703,7 +1713,7 @@ impl EditorView {
                 })
             })
             .or_else(|| {
-                let html = self.html_source_at_line(line)?;
+                let html = self.html_source_at_line(line, editor_focused)?;
                 let first_line = doc.line_at(html.range.start);
                 let last_line =
                     doc.line_at(html.range.end.saturating_sub(1).max(html.range.start));
@@ -2020,29 +2030,25 @@ impl EditorView {
                     cx,
                 )),
                 Some(SourceLabel::ReadOnly(name)) => Some(
-                    code_block::render_readonly_lang_label(name, toolbar_visible, theme),
+                    code_block::render_readonly_lang_label(
+                        name,
+                        toolbar_visible,
+                        code_block::ToolbarSurface::InlineCard,
+                        theme,
+                    ),
                 ),
                 None => None,
             };
             let owner = entity.clone();
             let copy_range = info.copy_range.clone();
             let block_start = info.block_start;
-            let copy_button = div()
-                .id(("copy-block", block_start))
-                .px(px(7.))
-                .py(px(2.))
-                .rounded(px(4.))
-                .bg(theme.surfaces.code_bg)
-                .text_size(px(11.5))
-                .text_color(if is_copied {
-                    theme.accent.primary
-                } else {
-                    theme.text.muted
-                })
-                .cursor_pointer()
-                .hover(move |el| el.bg(theme.states.hover).text_color(theme.text.primary))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, _, cx| {
+            let toolbar = code_block::render_block_toolbar(
+                block_start,
+                label,
+                is_copied,
+                toolbar_visible,
+                code_block::ToolbarSurface::InlineCard,
+                move |_, _, cx| {
                     let text = copy_range.clone();
                     owner.update(cx, |this, cx| {
                         if this
@@ -2054,21 +2060,14 @@ impl EditorView {
                             code_block::copy_code_block(this, block_start, text, cx);
                         }
                     });
-                })
-                .child(if is_copied { "已复制" } else { "复制" });
+                },
+            );
             card_row = card_row.child(
                 div()
-                    .id(("source-toolbar", block_start))
                     .absolute()
                     .right(px(0.))
                     .top(px(5.))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .when(!toolbar_visible, |el| el.opacity(0.))
-                    .when_some(label, |el, label| el.child(label))
-                    .child(copy_button),
+                    .child(toolbar),
             );
         }
         card_row.into_any_element()

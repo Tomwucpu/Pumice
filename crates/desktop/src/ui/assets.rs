@@ -88,6 +88,7 @@ icons! {
     "icons/case-sensitive.svg" => "case-sensitive.svg",
     "icons/whole-word.svg" => "whole-word.svg",
     "icons/regex.svg" => "regex.svg",
+    "icons/copy.svg" => "copy.svg",
 }
 
 impl AssetSource for Assets {

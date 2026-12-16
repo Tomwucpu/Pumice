@@ -240,31 +240,6 @@ impl EditorView {
         }
     }
 
-    pub(super) fn copy_diagram_source(
-        &mut self,
-        block_start: usize,
-        source: String,
-        cx: &mut Context<Self>,
-    ) {
-        cx.write_to_clipboard(ClipboardItem::new_string(source));
-        self.diagram_copied_gen = self.diagram_copied_gen.wrapping_add(1);
-        let epoch = self.diagram_copied_gen;
-        self.diagram_copied = Some(block_start);
-        cx.notify();
-        cx.spawn(async move |weak, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(1400))
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                if this.diagram_copied_gen == epoch {
-                    this.diagram_copied = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
     pub(super) fn watch_diagrams(&mut self, cx: &mut Context<Self>) {
         if self.diagram_watch.is_some() || !self.diagram_renderer.pending() {
             return;
@@ -400,36 +375,30 @@ impl EditorView {
         let result = self.diagram_renderer.get(&key, !measure_only, false);
         let hover_key: SharedString = format!("mermaid:{block_start}").into();
         let hovered = self.hover.is_hovered(&hover_key);
-        let copied = self.diagram_copied == Some(block_start);
-
-        let mut toolbar = div()
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .when(hovered || copied, |el| el.opacity(1.))
-            .when(!hovered && !copied, |el| el.opacity(0.));
+        let copied = self.code_block.is_copied(block_start);
+        let toolbar_visible = hovered || copied;
 
         let src_copy = key.source.clone();
-        toolbar = toolbar.child(code_block::render_readonly_lang_label(
+        let label = code_block::render_readonly_lang_label(
             "mermaid",
-            hovered || copied,
+            toolbar_visible,
+            code_block::ToolbarSurface::FloatingPreview,
             theme,
-        ));
-        toolbar = toolbar.child(action_chip(
-            ("mermaid-copy-src", block_start),
-            if copied { "已复制源码" } else { "源码" },
-            theme,
+        );
+        let owner = entity.clone();
+        let toolbar = code_block::render_block_toolbar(
+            block_start,
+            Some(label),
             copied,
-            {
-                let owner = entity.clone();
-                move |_, _, cx| {
-                    let text = src_copy.clone();
-                    owner.update(cx, |this, cx| {
-                        this.copy_diagram_source(block_start, text, cx);
-                    });
-                }
+            toolbar_visible,
+            code_block::ToolbarSurface::FloatingPreview,
+            move |_, _, cx| {
+                let text = src_copy.clone();
+                owner.update(cx, |this, cx| {
+                    code_block::copy_code_text(this, block_start, text, cx);
+                });
             },
-        ));
+        );
 
         let empty_source = key.source.trim().is_empty();
         if empty_source && !measure_only {
@@ -714,33 +683,4 @@ fn fit_diagram_size(natural_w: f32, natural_h: f32, avail_w: f32) -> (f32, f32) 
     let max_w = avail_w.max(64.0);
     let scale = (max_w / natural_w.max(1.0)).min(1.0);
     ((natural_w * scale).max(16.0), (natural_h * scale).max(16.0))
-}
-
-pub(super) fn action_chip(
-    id: impl Into<ElementId>,
-    label: &'static str,
-    theme: Theme,
-    active: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    div()
-        .id(id)
-        .px(px(7.))
-        .py(px(2.))
-        .rounded(px(4.))
-        .bg(theme.surfaces.code_bg)
-        .border_1()
-        .border_color(theme.borders.subtle)
-        .text_size(px(11.5))
-        .text_color(if active {
-            theme.accent.primary
-        } else {
-            theme.text.muted
-        })
-        .cursor_pointer()
-        .hover(move |el| el.bg(theme.states.hover).text_color(theme.text.primary))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(on_click)
-        .child(label)
-        .into_any_element()
 }

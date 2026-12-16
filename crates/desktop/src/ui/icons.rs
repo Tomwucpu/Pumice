@@ -46,6 +46,7 @@ pub const SORT_CREATED: &str = "icons/sort-created.svg";
 pub const CASE_SENSITIVE: &str = "icons/case-sensitive.svg";
 pub const WHOLE_WORD: &str = "icons/whole-word.svg";
 pub const REGEX: &str = "icons/regex.svg";
+pub const COPY: &str = "icons/copy.svg";
 
 /// 单色描边图标元素。
 pub struct Icon {
