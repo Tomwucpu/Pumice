@@ -49,6 +49,7 @@ pub fn bind_submit_cancel<E: InteractiveElement>(
 
 pub struct Field {
     text: Document,
+    content_version: u64,
     selection: Selection,
     focus: FocusHandle,
     marked: Option<Range<usize>>,
@@ -83,6 +84,7 @@ impl Field {
     fn build(text: &str, mono: bool, cx: &mut Context<Self>) -> Self {
         Self {
             text: Document::new(text),
+            content_version: 0,
             selection: Selection::caret(text.len()),
             focus: cx.focus_handle(),
             marked: None,
@@ -197,7 +199,15 @@ impl Field {
         self.text.snapshot().to_string()
     }
 
+    /// 返回文本内容编辑版本号（仅在实际文本变更时递增，光标闪烁/选区变化不改变此值）。
+    pub fn content_version(&self) -> u64 {
+        self.content_version
+    }
+
     pub fn set(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.text() != text {
+            self.content_version = self.content_version.wrapping_add(1);
+        }
         self.text = Document::new(text);
         self.selection = Selection::caret(text.len());
         self.marked = None;
@@ -266,8 +276,12 @@ impl Field {
     }
 
     fn modify(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        let changed = !range.is_empty() || !text.is_empty();
         let after = Selection::caret(range.start + text.len());
         self.text.edit(range, text, self.selection, after);
+        if changed {
+            self.content_version = self.content_version.wrapping_add(1);
+        }
         self.selection = after;
         if self.blink_focused {
             self.restart_blink(cx);

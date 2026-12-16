@@ -328,5 +328,13 @@ mod tests {
 
         let mm = lang_suggestions_with_limit("mer", MAX_FENCE_SUGGESTIONS);
         assert_eq!(mm, vec!["mermaid"]);
+
+        // 精确匹配 `java` 必须排在 `javascript` 之前；常用别名 `js` 首位命中 `javascript`。
+        let java = lang_suggestions_with_limit("java", MAX_FENCE_SUGGESTIONS);
+        assert_eq!(java.first().copied(), Some("java"));
+        assert_eq!(java.get(1).copied(), Some("javascript"));
+
+        let js = lang_suggestions_with_limit("js", MAX_FENCE_SUGGESTIONS);
+        assert_eq!(js.first().copied(), Some("javascript"));
     }
 }

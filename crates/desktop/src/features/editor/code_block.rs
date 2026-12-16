@@ -50,12 +50,41 @@ pub const COMMON_LANGUAGES: &[&str] = &[
     "plain",
 ];
 
+/// 常用语言缩写/别名到规范语言名的映射表（供精确别名与别名前缀联想使用）。
+const LANGUAGE_ALIASES: &[(&str, &str)] = &[
+    ("js", "javascript"),
+    ("jsx", "javascript"),
+    ("ts", "typescript"),
+    ("tsx", "typescript"),
+    ("py", "python"),
+    ("rs", "rust"),
+    ("md", "markdown"),
+    ("yml", "yaml"),
+    ("ps1", "powershell"),
+    ("pwsh", "powershell"),
+    ("c++", "cpp"),
+    ("cc", "cpp"),
+    ("cxx", "cpp"),
+    ("c#", "csharp"),
+    ("cs", "csharp"),
+    ("kt", "kotlin"),
+    ("rb", "ruby"),
+    ("tex", "latex"),
+    ("gql", "graphql"),
+    ("docker", "dockerfile"),
+    ("txt", "plain"),
+    ("text", "plain"),
+    ("htm", "html"),
+];
+
 #[derive(Default)]
 pub struct CodeBlockState {
     pub editing_block: Option<usize>,
     pub info_span: Option<Range<usize>>,
     pub lang_field: Option<Entity<Field>>,
+    pub last_field_version: u64,
     pub suggest_index: usize,
+    pub suggest_navigated: bool,
     pub copied_block: Option<usize>,
     pub copied_gen: u64,
     pub copied_timer: Option<Task<()>>,
@@ -79,7 +108,9 @@ impl CodeBlockState {
         self.editing_block = None;
         self.info_span = None;
         self.lang_field = None;
+        self.last_field_version = 0;
         self.suggest_index = 0;
+        self.suggest_navigated = false;
         self._lang_sub = None;
     }
 
@@ -93,24 +124,63 @@ pub fn lang_suggestions(query: &str) -> Vec<&'static str> {
     lang_suggestions_with_limit(query, 6)
 }
 
-/// 按前缀优先 + 子串匹配返回围栏语言候选列表。
+/// 按 4 级确定性优先级返回语言候选列表（去重并截断至 `limit`）：
+/// 1. Tier 0：精确匹配规范名（如 `java` 必排在 `javascript` 之前）；
+/// 2. Tier 1：精确匹配常用别名（如 `js` → `javascript`、`c++` → `cpp`）；
+/// 3. Tier 2：前缀匹配规范名（优先长度更短更贴近输入，同长度保持常用度顺序）；
+/// 4. Tier 3：子串匹配规范名或别名前缀匹配（保持常用度顺序）。
 pub fn lang_suggestions_with_limit(query: &str, limit: usize) -> Vec<&'static str> {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
         return COMMON_LANGUAGES.iter().copied().take(limit).collect();
     }
-    let mut prefix = Vec::new();
-    let mut contains = Vec::new();
+    let mut result: Vec<&'static str> = Vec::new();
+    let mut push_unique = |lang: &'static str| {
+        if !result.contains(&lang) {
+            result.push(lang);
+        }
+    };
+
+    // Tier 0: 精确匹配规范名。
     for &lang in COMMON_LANGUAGES {
-        if lang.starts_with(&q) {
-            prefix.push(lang);
-        } else if lang.contains(&q) {
-            contains.push(lang);
+        if lang == q {
+            push_unique(lang);
         }
     }
-    prefix.extend(contains);
-    prefix.truncate(limit);
-    prefix
+
+    // Tier 1: 精确匹配常用别名。
+    for &(alias, canonical) in LANGUAGE_ALIASES {
+        if alias == q {
+            push_unique(canonical);
+        }
+    }
+
+    // Tier 2: 前缀匹配规范名，按长度升序（贴近输入长度）+ 原表常用度稳定排序。
+    let mut prefix: Vec<(usize, &'static str)> = COMMON_LANGUAGES
+        .iter()
+        .enumerate()
+        .filter(|(_, lang)| lang.starts_with(&q) && **lang != q)
+        .map(|(idx, &lang)| (idx, lang))
+        .collect();
+    prefix.sort_by_key(|&(idx, lang)| (lang.len(), idx));
+    for (_, lang) in prefix {
+        push_unique(lang);
+    }
+
+    // Tier 3: 规范名子串匹配或别名前缀匹配。
+    for &lang in COMMON_LANGUAGES {
+        if lang.contains(&q) {
+            push_unique(lang);
+        }
+    }
+    for &(alias, canonical) in LANGUAGE_ALIASES {
+        if alias.starts_with(&q) {
+            push_unique(canonical);
+        }
+    }
+
+    result.truncate(limit);
+    result
 }
 
 /// 代码块语言编辑与复制所需的宿主编辑器接口。
@@ -161,15 +231,25 @@ pub fn start_lang_edit<H: CodeBlockHost>(
         field.select_all(cx);
         field.focus().focus(window);
     });
-    let sub = cx.observe(&field, |this, _, cx| {
-        this.code_block_state_mut().suggest_index = 0;
-        cx.notify();
+    let initial_version = field.read(cx).content_version();
+    let sub = cx.observe(&field, |this, field, cx| {
+        let ver = field.read(cx).content_version();
+        let state = this.code_block_state_mut();
+        // 仅在文本内容真实变化时重置候选下标，避免 Field 光标闪烁（530ms）导致上下键切选回弹。
+        if state.last_field_version != ver {
+            state.last_field_version = ver;
+            state.suggest_index = 0;
+            state.suggest_navigated = false;
+            cx.notify();
+        }
     });
     let state = host.code_block_state_mut();
     state.editing_block = Some(block_start);
     state.info_span = Some(info_span);
     state.lang_field = Some(field);
+    state.last_field_version = initial_version;
     state.suggest_index = 0;
+    state.suggest_navigated = false;
     state._lang_sub = Some(sub);
     cx.notify();
 }
@@ -253,8 +333,10 @@ fn move_lang_suggestion<H: CodeBlockHost>(
         return;
     }
     let len = suggestions.len() as isize;
-    let next = (host.code_block_state().suggest_index as isize + delta).rem_euclid(len) as usize;
-    host.code_block_state_mut().suggest_index = next;
+    let state = host.code_block_state_mut();
+    let next = (state.suggest_index as isize + delta).rem_euclid(len) as usize;
+    state.suggest_index = next;
+    state.suggest_navigated = true;
     cx.notify();
 }
 
@@ -342,6 +424,7 @@ pub fn render_lang_control<H: CodeBlockHost>(
 
         let enter_suggestions = suggestions.clone();
         let tab_suggestions = suggestions.clone();
+        let navigated = state.suggest_navigated;
         return div()
             .id(("code-lang-edit", block_start))
             .relative()
@@ -363,7 +446,10 @@ pub fn render_lang_control<H: CodeBlockHost>(
             .on_action({
                 let owner = owner.clone();
                 move |_: &Enter, window, cx| {
-                    let chosen = enter_suggestions.get(active_idx).copied().filter(|_| !query.trim().is_empty());
+                    let chosen = enter_suggestions
+                        .get(active_idx)
+                        .copied()
+                        .filter(|_| !query.trim().is_empty() || navigated);
                     owner.update(cx, |this, cx| commit_lang_edit(this, chosen, window, cx));
                 }
             })
@@ -573,4 +659,74 @@ pub fn render_block_toolbar(
             on_copy,
         ))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{lang_suggestions, lang_suggestions_with_limit};
+
+    #[test]
+    fn exact_canonical_match_always_outranks_longer_prefixes() {
+        assert_eq!(lang_suggestions("java"), vec!["java", "javascript"]);
+        assert_eq!(lang_suggestions("JAVA"), vec!["java", "javascript"]);
+
+        let sh = lang_suggestions("sh");
+        assert_eq!(sh[0], "sh");
+        assert_eq!(sh[1], "shell");
+
+        let c = lang_suggestions("c");
+        assert_eq!(c[0], "c");
+        assert!(c.contains(&"cpp"));
+        assert!(c.contains(&"csharp"));
+
+        let r = lang_suggestions("r");
+        assert_eq!(r[0], "r");
+        assert_eq!(r[1], "rust");
+        assert_eq!(r[2], "ruby");
+    }
+
+    #[test]
+    fn aliases_and_prefix_length_ranking_match_typing_intent() {
+        for (query, expected_first) in [
+            ("js", "javascript"),
+            ("ts", "typescript"),
+            ("py", "python"),
+            ("rs", "rust"),
+            ("md", "markdown"),
+            ("yml", "yaml"),
+            ("c++", "cpp"),
+            ("c#", "csharp"),
+            ("cs", "csharp"),
+            ("kt", "kotlin"),
+            ("rb", "ruby"),
+            ("tex", "latex"),
+            ("gql", "graphql"),
+            ("ps1", "powershell"),
+            ("docker", "dockerfile"),
+            ("txt", "plain"),
+        ] {
+            let list = lang_suggestions_with_limit(query, 8);
+            assert_eq!(
+                list.first().copied(),
+                Some(expected_first),
+                "query={query}, got={list:?}"
+            );
+        }
+
+        // 前缀匹配优先更短的规范名；同长度保持 COMMON_LANGUAGES 常用度先后顺序。
+        assert_eq!(lang_suggestions("jav"), vec!["java", "javascript"]);
+        assert_eq!(lang_suggestions("javas"), vec!["javascript"]);
+        assert_eq!(lang_suggestions("ru"), vec!["rust", "ruby"]);
+    }
+
+    #[test]
+    fn unknown_language_returns_empty_and_results_are_unique() {
+        assert!(lang_suggestions("ziglang_unknown").is_empty());
+
+        let s = lang_suggestions_with_limit("s", 8);
+        let mut dedup = s.clone();
+        dedup.sort_unstable();
+        dedup.dedup();
+        assert_eq!(s.len(), dedup.len());
+    }
 }

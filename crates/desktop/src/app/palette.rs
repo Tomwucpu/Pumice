@@ -80,6 +80,7 @@ pub struct PaletteState {
     pub cursor: usize,
     pub gen_id: usize,
     pub field: Entity<Field>,
+    last_field_version: u64,
     pub scroll: SmoothScrollHandle,
     _sub: Subscription,
 }
@@ -87,15 +88,22 @@ pub struct PaletteState {
 impl PaletteState {
     pub fn new(cx: &mut Context<Workspace>) -> Self {
         let field = cx.new(|cx| Field::new("", cx).placeholder("输入命令…").plain().large());
-        let sub = cx.observe(&field, |this, _, cx| {
-            this.palette.cursor = 0;
-            cx.notify();
+        let initial_version = field.read(cx).content_version();
+        let sub = cx.observe(&field, |this, field, cx| {
+            let ver = field.read(cx).content_version();
+            // 仅在输入文本实际改变时重置选中条，避免 530ms 光标闪烁把方向键选中的命令弹回第 0 项。
+            if this.palette.last_field_version != ver {
+                this.palette.last_field_version = ver;
+                this.palette.cursor = 0;
+                cx.notify();
+            }
         });
         Self {
             open: false,
             cursor: 0,
             gen_id: 0,
             field,
+            last_field_version: initial_version,
             scroll: SmoothScrollHandle::new(),
             _sub: sub,
         }
@@ -119,6 +127,7 @@ impl PaletteState {
         self.cursor = 0;
         self.scroll.reset();
         self.field.update(cx, |f, cx| f.set("", cx));
+        self.last_field_version = self.field.read(cx).content_version();
         self.field.read(cx).focus().focus(window);
     }
 
