@@ -43,7 +43,7 @@ pub fn margins_for(kind: TopBlockKind, metrics: &BlockMetrics) -> (f32, f32) {
         Heading(_) | Rule => (metrics.heading, metrics.heading),
         // 对齐 Typora `li p { margin: 0.5rem 0; }`：列表项间距 8px。
         ListItem { .. } | FootnoteDef => (metrics.list_item, metrics.list_item),
-        Code | CodeChunk | Math => (metrics.code, metrics.code),
+        Code | CodeChunk | Math | Html => (metrics.code, metrics.code),
         Toc => (metrics.toc, metrics.toc),
         FrontMatter => (0., metrics.heading),
         // 可编辑空段沿用正文间距，输入首字时保持原位。
@@ -84,6 +84,7 @@ pub enum TopBlockKind {
     DetailsFooter,
     ImageBlock,
     Math,
+    Html,
 }
 #[derive(Debug, Clone)]
 pub struct TopBlock {
@@ -224,6 +225,7 @@ impl BlockTree {
                     K::FootnoteDef
                 }
                 BlockKind::Math => K::Math,
+                BlockKind::Html => K::Html,
                 BlockKind::Paragraph if md.is_block_picture_line(b.range.start, b.range.end) => {
                     K::ImageBlock
                 }

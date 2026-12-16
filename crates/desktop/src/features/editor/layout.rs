@@ -3,8 +3,9 @@
 use std::collections::BTreeSet;
 
 use pumice_core::{
-    BlockKind, CodeBlock, Document, Markdown, MathKind, MathSpan, Picture, PictureSizing,
-    Style as MarkdownStyle, TopBlock, blocks::{BlockMetrics, TopBlockKind, margins_for},
+    BlockKind, CodeBlock, Document, HtmlBlock, Markdown, MathKind, MathSpan, Picture,
+    PictureSizing, Style as MarkdownStyle, TopBlock,
+    blocks::{BlockMetrics, TopBlockKind, margins_for},
 };
 
 use crate::ui::theme::metrics;
@@ -165,6 +166,7 @@ pub fn block_spacing(kind: BlockKind) -> Spacing {
         BlockKind::ListItem { ordered } => TopBlockKind::ListItem { ordered },
         BlockKind::Code => TopBlockKind::Code,
         BlockKind::Math => TopBlockKind::Math,
+        BlockKind::Html => TopBlockKind::Html,
         BlockKind::Table => TopBlockKind::Table,
         BlockKind::Quote => TopBlockKind::Quote,
         BlockKind::Paragraph => TopBlockKind::Paragraph,
@@ -320,6 +322,7 @@ pub fn estimate_live_block_height(
     picture_height: &dyn Fn(&Picture, f32) -> f32,
     diagram_height: &dyn Fn(&CodeBlock, f32) -> Option<f32>,
     math_height: &dyn Fn(&MathSpan, f32) -> Option<f32>,
+    html_height: &dyn Fn(&HtmlBlock, f32) -> Option<f32>,
 ) -> f32 {
     let top_pad = if index == 0 { metrics::DOC_PAD_TOP } else { 0.0 };
     let bottom_pad = if index + 1 == total_items {
@@ -344,6 +347,14 @@ pub fn estimate_live_block_height(
                 return top_pad + block.gap_before + card_h + bottom_pad;
             }
             metrics::BODY_LINE * 1.5
+        }
+        TopBlockKind::Html => {
+            if let Some(html_block) = syntax.and_then(|s| s.html_block_at(block.range.start))
+                && let Some(card_h) = html_height(html_block, content_width)
+            {
+                return top_pad + block.gap_before + card_h + bottom_pad;
+            }
+            metrics::BODY_LINE * 2.0
         }
         TopBlockKind::Toc => {
             let count = syntax.map_or(1, |s| s.headings.len().max(1)) as f32;
@@ -600,6 +611,7 @@ mod tests {
                 assert_eq!(max_w, 800.0);
                 Some(123.0)
             },
+            &|_, _| None,
         );
         assert!(h >= 123.0);
     }
@@ -628,6 +640,7 @@ mod tests {
             &|_, _| 200.0,
             &|_, _| None,
             &|_, _| None,
+            &|_, _| None,
         );
         let wide = super::estimate_live_block_height(
             &tree.items[0],
@@ -638,6 +651,7 @@ mod tests {
             1100.0,
             &open,
             &|_, _| 200.0,
+            &|_, _| None,
             &|_, _| None,
             &|_, _| None,
         );
@@ -652,6 +666,7 @@ mod tests {
             800.0,
             &open,
             &|_, _| 420.0,
+            &|_, _| None,
             &|_, _| None,
             &|_, _| None,
         );

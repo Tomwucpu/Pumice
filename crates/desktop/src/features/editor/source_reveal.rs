@@ -22,6 +22,7 @@ pub(super) const PREVIEW_GAP: f32 = 6.0;
 pub(super) enum RevealKind {
     Math,
     Mermaid,
+    Html,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -246,5 +247,20 @@ mod tests {
 
         anim.clear();
         assert!(anim.snapshot(RevealKind::Math, 20).is_none());
+    }
+
+    #[test]
+    fn html_reveal_expands_and_collapses_like_math_and_mermaid() {
+        let t0 = Instant::now();
+        let mut anim = SourceRevealAnimator::default();
+        assert_eq!(anim.sync_active(RevealKind::Html, Some(12), t0), vec![12]);
+        let (running, dirty) = anim.advance(t0 + Duration::from_millis(80));
+        assert!(running);
+        assert_eq!(dirty, vec![12]);
+        assert!(anim.record_height(RevealKind::Html, 12, 72.0));
+        assert_eq!(anim.sync_active(RevealKind::Html, None, t0 + Duration::from_millis(80)), vec![12]);
+        let (running_done, _) = anim.advance(t0 + Duration::from_millis(80) + anim::FOLD + Duration::from_millis(20));
+        assert!(!running_done);
+        assert!(anim.snapshot(RevealKind::Html, 12).is_none());
     }
 }

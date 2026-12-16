@@ -32,6 +32,7 @@ pub(crate) struct Projection {
     pub(crate) runs: Vec<TextRun>,
     run_scales: Vec<RunScale>,
     pub(super) formulas: Vec<(Range<usize>, FormulaImage)>,
+    pub(crate) collapsed_emojis: Vec<(Range<usize>, Range<usize>)>,
     pub(crate) font_size: Pixels,
     pub(crate) line_height: Pixels,
 }
@@ -95,6 +96,11 @@ impl Projection {
             .flat_map(|syntax| syntax.replacements.iter())
             .filter(|item| item.range.end > start && item.range.start < span.end)
             .collect();
+        let emojis: Vec<&pumice_core::EmojiSpan> = syntax
+            .into_iter()
+            .flat_map(|syntax| syntax.emojis.iter())
+            .filter(|emoji| emoji.range.end > start && emoji.range.start < span.end)
+            .collect();
         let fence_line = syntax.is_some_and(|syntax| {
             syntax.code_blocks.iter().any(|block| {
                 block.open_line.start == start
@@ -125,6 +131,14 @@ impl Projection {
             points.push(item.range.start.clamp(span.start, span.end));
             points.push(item.range.end.clamp(span.start, span.end));
         }
+        for emoji in &emojis {
+            points.push(emoji.range.start.clamp(span.start, span.end));
+            points.push(emoji.range.end.clamp(span.start, span.end));
+            if !source && revealed.contains(&emoji.range) {
+                points.push((emoji.range.start + 1).clamp(span.start, span.end));
+                points.push(emoji.range.end.saturating_sub(1).clamp(span.start, span.end));
+            }
+        }
         if let Some(strike_from) = task_strike_from {
             points.push(strike_from.clamp(span.start, span.end));
         }
@@ -144,6 +158,7 @@ impl Projection {
             runs: Vec::new(),
             run_scales: Vec::new(),
             formulas: Vec::new(),
+            collapsed_emojis: Vec::new(),
             font_size: px(metrics::BODY_SIZE),
             line_height: px(metrics::BODY_LINE),
         };
@@ -196,10 +211,27 @@ impl Projection {
                 strikethrough: None,
             };
             let mut display_text = text;
+            let mut collapsed_emoji_source: Option<Range<usize>> = None;
+            let mut emoji_delimiter = false;
             if !source
                 && let Some(replacement) = replacements.iter().find(|item| item.range == range)
             {
                 display_text = replacement.text.as_str();
+            } else if !source
+                && let Some(emoji) = emojis
+                    .iter()
+                    .find(|emoji| emoji.range == range && !revealed.contains(&emoji.range))
+            {
+                display_text = emoji.glyph;
+                collapsed_emoji_source = Some(emoji.range.clone());
+            } else if !source
+                && emojis.iter().any(|emoji| {
+                    revealed.contains(&emoji.range)
+                        && (range == (emoji.range.start..emoji.range.start + 1)
+                            || range == (emoji.range.end.saturating_sub(1)..emoji.range.end))
+                })
+            {
+                emoji_delimiter = true;
             }
             if let Some(level) = header {
                 run.font.weight = theme.heading_weight(level);
@@ -335,6 +367,9 @@ impl Projection {
             {
                 underline.color = Some(run.color);
             }
+            if emoji_delimiter {
+                run.color = theme.text.muted.into();
+            }
             if source && (fence_line || marks.iter().any(|mark| mark.token.contains(&range.start)))
             {
                 run.color = theme.text.muted.into();
@@ -420,6 +455,11 @@ impl Projection {
                 } else {
                     result.key_spans.push(d_start..d_end);
                 }
+            }
+            if let Some(src) = collapsed_emoji_source
+                && d_start < d_end
+            {
+                result.collapsed_emojis.push((src, d_start..d_end));
             }
             result.ranges.push((range, d_start..d_end));
             display.push_str(display_text);
@@ -645,6 +685,7 @@ pub(super) fn display_formula_shape(
             runs: vec![],
             run_scales: vec![],
             formulas: vec![],
+            collapsed_emojis: vec![],
             font_size: height,
             line_height: height,
         },
@@ -1242,5 +1283,24 @@ mod tests {
             assert_eq!(bold_run.font.weight, gpui::FontWeight::BOLD);
             assert_eq!(bold_run.font.style, gpui::FontStyle::Italic);
         }
+    }
+
+    #[test]
+    fn emoji_collapses_by_default_and_expands_with_muted_colons_when_revealed() {
+        let text = "hello :smile: world";
+        let md = Markdown::parse(text);
+        let emoji_range = md.emojis[0].range.clone();
+        let theme = theme::light();
+        let muted: Hsla = theme.text.muted.into();
+
+        let collapsed = project(text, RenderMode::Live, &[]);
+        assert_eq!(collapsed.display.as_ref(), "hello 😄 world");
+        assert_eq!(collapsed.collapsed_emojis.len(), 1);
+
+        let expanded = project(text, RenderMode::Live, &[emoji_range]);
+        assert_eq!(expanded.display.as_ref(), "hello :smile: world");
+        assert!(expanded.collapsed_emojis.is_empty());
+        let runs = runs_of(&expanded);
+        assert!(runs.iter().any(|(s, c, _)| s == ":" && *c == muted));
     }
 }

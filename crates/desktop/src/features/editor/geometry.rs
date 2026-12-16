@@ -337,6 +337,26 @@ impl Geometry {
             .map(|chunk| self.projection().source_index(chunk.display_range.start))
     }
 
+    /// 命中折叠态 Emoji 显示字形的包围盒，返回对应 `:shortcode:` 源区间。
+    pub fn emoji_at(&self, point: Point<Pixels>) -> Option<Range<usize>> {
+        if !self.bounds.contains(&point) {
+            return None;
+        }
+        let projection = self.projection();
+        for (source_range, display_range) in &projection.collapsed_emojis {
+            let mut hit = false;
+            self.for_each_display_span(display_range, |rect| {
+                if rect.contains(&point) {
+                    hit = true;
+                }
+            });
+            if hit {
+                return Some(source_range.clone());
+            }
+        }
+        None
+    }
+
     pub fn paint_selection(&self, selection: Selection, window: &mut Window) {
         let projection = self.projection();
         let range = selection.range();

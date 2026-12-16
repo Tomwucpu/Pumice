@@ -3,7 +3,7 @@
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 use super::model::{
-    Block, BlockKind, CodeBlock, Heading, InlineSpan, ItemMark, Link, Mark, Markdown,
+    Block, BlockKind, CodeBlock, Heading, HtmlBlock, InlineSpan, ItemMark, Link, Mark, Markdown,
     MarkdownOptions, MathKind, Picture, PictureSizing, Span, Style, Styled, Task,
 };
 use super::scanners::{
@@ -464,6 +464,81 @@ fn find_html_img_tags(raw: &str) -> Vec<Span> {
     tags
 }
 
+/// 判断 HTML 片段除 `<img ...>` 与可选 `</img>` 外是否不包含其他可见内容或标签。
+fn is_pure_html_images(source: &str, tags: &[Span]) -> bool {
+    let mut pos = 0;
+    for tag in tags {
+        if !source[pos..tag.start].trim().is_empty() {
+            return false;
+        }
+        pos = tag.end;
+    }
+    let tail = source[pos..].trim();
+    tail.is_empty() || tail.eq_ignore_ascii_case("</img>")
+}
+
+/// 判断是否为 Markdown 跨空行折叠块（`<details>\n<summary>...</summary>` 或 `</details>`）外框行。
+fn is_details_markdown_wrapper(source: &str) -> bool {
+    let mut lines = source.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    if first.eq_ignore_ascii_case("</details>") {
+        return lines.next().is_none();
+    }
+    if first.eq_ignore_ascii_case("<details>") {
+        return match lines.next() {
+            None => true,
+            Some(second) => {
+                second.starts_with("<summary>")
+                    && second.ends_with("</summary>")
+                    && lines.next().is_none()
+            }
+        };
+    }
+    false
+}
+
+/// 判断单行段落源码是否为独立成块的 HTML 容器或多媒体标签（如 `<video ...></video>`）。
+fn is_standalone_block_html_paragraph(source: &str) -> bool {
+    let trimmed = source.trim();
+    if !trimmed.starts_with('<') || !trimmed.ends_with('>') || trimmed.starts_with("<!--") {
+        return false;
+    }
+    let after_lt = &trimmed[1..];
+    let name_len = after_lt
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        .count();
+    if name_len == 0 {
+        return false;
+    }
+    let Some(next) = after_lt.as_bytes().get(name_len).copied() else {
+        return false;
+    };
+    if !next.is_ascii_whitespace() && !matches!(next, b'>' | b'/') {
+        return false;
+    }
+    let tag = &after_lt[..name_len];
+    const BLOCK_OR_MEDIA_TAGS: &[&str] = &[
+        "video", "audio", "iframe", "embed", "object", "svg", "div", "section", "article",
+        "header", "footer", "main", "aside", "nav", "figure", "figcaption", "table", "center",
+        "blockquote", "form", "fieldset",
+    ];
+    if !BLOCK_OR_MEDIA_TAGS.iter().any(|t| tag.eq_ignore_ascii_case(t)) {
+        return false;
+    }
+    // 确认结尾为该标签的闭合标签或自闭合 `/>`，避免把段首偶发 `<video>` 误吞进整段。
+    if trimmed.ends_with("/>") && trimmed.rfind('<') == Some(0) {
+        return true;
+    }
+    let Some(close_start) = trimmed.rfind("</") else {
+        return false;
+    };
+    let close_inner = trimmed[close_start + 2..trimmed.len() - 1].trim();
+    close_inner.eq_ignore_ascii_case(tag)
+}
+
 /// 图片是否独占一行：整行去掉空白后就是图片语法本身。
 ///
 /// Typora 区分块级与行内图片：块级按正文宽度居中，行内随文字排版。
@@ -551,6 +626,8 @@ impl Markdown {
         let mut open: Vec<(BlockKind, usize)> = Vec::new();
         let mut lists: Vec<bool> = Vec::new();
         let mut html_stack = Vec::new();
+        let mut in_raw_html_block = false;
+        let mut in_raw_html_paragraph = false;
         // 单独识别文档头，使刚创建的空块和以空行起始的元数据也能编辑。
         let mut offset = 0;
         if document_start && let Some((body_start, close_start)) = front_matter_bounds(text) {
@@ -594,6 +671,12 @@ impl Markdown {
         let mut literal_run: Option<Span> = None;
         for (event, range) in parser.into_offset_iter() {
             let range = offset + range.start..offset + range.end;
+            if in_raw_html_paragraph {
+                if matches!(event, Event::End(TagEnd::Paragraph)) {
+                    in_raw_html_paragraph = false;
+                }
+                continue;
+            }
             // 只在连续的普通文本事件内补识别标签，代码、链接目标和块边界均隔开处理。
             let literal = matches!(&event, Event::Text(value) if text.get(range.clone()) == Some(value.as_ref()))
                 && !matches!(open.last(), Some((BlockKind::Code | BlockKind::FrontMatter, _)));
@@ -865,6 +948,24 @@ impl Markdown {
                     None
                 }
                 Event::Start(Tag::Paragraph) => {
+                    if is_standalone_block_html_paragraph(source) {
+                        let trimmed_end = range.start + source.trim_end_matches(['\r', '\n']).len();
+                        if trimmed_end > range.start {
+                            let html_range = range.start..trimmed_end;
+                            result.html_blocks.push(HtmlBlock {
+                                range: html_range.clone(),
+                            });
+                            push_block(
+                                &mut blocks,
+                                BlockKind::Html,
+                                html_range.start,
+                                html_range.end,
+                                &starts,
+                            );
+                            in_raw_html_paragraph = true;
+                        }
+                        continue;
+                    }
                     if source.trim().eq_ignore_ascii_case("[toc]") {
                         let pos = range.start + source.find('[').unwrap();
                         add_block_marks(&mut result, &range, [pos..pos + 5]);
@@ -1052,6 +1153,39 @@ impl Markdown {
                     }
                     continue;
                 }
+                Event::Start(Tag::HtmlBlock) => {
+                    let tags = find_html_img_tags(source);
+                    let comment_only = source.trim_start().starts_with("<!--")
+                        && source.trim_end_matches(['\r', '\n', ' ', '\t']).ends_with("-->");
+                    if !comment_only
+                        && !(!tags.is_empty() && is_pure_html_images(source, &tags))
+                        && !is_details_markdown_wrapper(source)
+                    {
+                        let trimmed_end = range.start + source.trim_end_matches(['\r', '\n']).len();
+                        if trimmed_end > range.start {
+                            let html_range = range.start..trimmed_end;
+                            result.html_blocks.push(HtmlBlock {
+                                range: html_range.clone(),
+                            });
+                            push_block(
+                                &mut blocks,
+                                BlockKind::Html,
+                                html_range.start,
+                                html_range.end,
+                                &starts,
+                            );
+                            in_raw_html_block = true;
+                        }
+                    }
+                    continue;
+                }
+                Event::End(TagEnd::HtmlBlock) => {
+                    in_raw_html_block = false;
+                    continue;
+                }
+                Event::Html(_) if in_raw_html_block => {
+                    continue;
+                }
                 Event::Html(_) | Event::InlineHtml(_)
                     if source.trim_start().starts_with("<!--") =>
                 {
@@ -1060,13 +1194,8 @@ impl Markdown {
                 }
                 Event::Html(_) => {
                     let tags = find_html_img_tags(source);
-                    if !tags.is_empty() {
-                        let standalone_single = tags.len() == 1 && {
-                            let tag_end = tags[0].end;
-                            let after = source[tag_end..].trim();
-                            source[..tags[0].start].trim().is_empty()
-                                && (after.is_empty() || after.eq_ignore_ascii_case("</img>"))
-                        };
+                    if !tags.is_empty() && is_pure_html_images(source, &tags) {
+                        let standalone_single = tags.len() == 1;
                         if standalone_single {
                             let tag_slice = &source[tags[0].clone()];
                             if let Some(parsed) = parse_html_img(tag_slice) {
@@ -1185,6 +1314,8 @@ impl Markdown {
         result.item_marks.sort_by_key(|mark| mark.item.start);
         result.links.sort_by_key(|link| link.range.start);
         result.replacements.sort_by_key(|item| item.range.start);
+        result.emojis.sort_by_key(|item| item.range.start);
+        result.html_blocks.sort_by_key(|b| b.range.start);
         result.tasks.sort_by_key(|task| task.range.start);
         result.markers.sort_by_key(|mark| mark.token.start);
         result.styles.sort_by_key(|item| item.range.start);

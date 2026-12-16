@@ -1,0 +1,522 @@
+//! 原始 HTML 与多媒体块交互及上方源码/下方实时渲染状态管理。
+
+use std::{
+    cell::Cell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+use gpui::{prelude::*, *};
+use pumice_core::{HtmlBlock, Selection};
+
+use super::{
+    EditorView,
+    code_block,
+    diagram_edit::action_chip,
+    html_parse::{HtmlTree, parse_html_fragment},
+    html_render::render_html_tree,
+    layout,
+    preview_state::{ERROR_GRACE_DELAY, PreviewState},
+    source_reveal::{PREVIEW_GAP, RevealKind},
+};
+use crate::ui::theme::{Theme, metrics};
+
+pub(super) type HtmlPreviewState = PreviewState<HtmlTree, String>;
+
+impl EditorView {
+    pub(super) fn html_block_at(&self, offset: usize) -> Option<&HtmlBlock> {
+        self.editor.view_syntax()?.html_block_at(offset)
+    }
+
+    pub(super) fn html_block_by_start(&self, start: usize) -> Option<&HtmlBlock> {
+        self.editor
+            .view_syntax()?
+            .html_block_at(start)
+            .filter(|block| block.range.start == start)
+    }
+
+    pub(super) fn editing_html(&self, block: &HtmlBlock, focused: bool) -> bool {
+        if self.editor.source {
+            return false;
+        }
+        let (_, selection) = self.editor.view();
+        let range = selection.range();
+        focused
+            && (self.html_edit == Some(block.range.start)
+                || (range.start >= block.range.start && range.end <= block.range.end))
+    }
+
+    /// 判断指定源码行是否处于编辑态或展开/收起动画中的 HTML 源码区。
+    pub(super) fn html_source_at_line(&self, line: usize) -> Option<&HtmlBlock> {
+        if self.editor.source {
+            return None;
+        }
+        let doc = &self.editor.doc;
+        let syntax = self.editor.view_syntax()?;
+        let line_start = doc.line_start(line);
+        let block = syntax.html_block_at(line_start).or_else(|| {
+            let line_end = doc.line_end(line);
+            syntax.html_blocks.iter().find(|b| {
+                let first = doc.line_at(b.range.start);
+                let last = doc.line_at(b.range.end.saturating_sub(1).max(b.range.start));
+                line >= first && line <= last && b.range.start < line_end
+            })
+        })?;
+        let active = self.html_edit == Some(block.range.start)
+            || self
+                .source_reveals
+                .borrow()
+                .snapshot(RevealKind::Html, block.range.start)
+                .is_some();
+        active.then_some(block)
+    }
+
+    /// 估算 HTML 源码块自身的自然像素高度（用于展开动画首帧与高度表估算）。
+    pub(super) fn estimate_html_source_height(
+        &self,
+        block: &HtmlBlock,
+        content_width: f32,
+    ) -> f32 {
+        let doc = &self.editor.doc;
+        let first = doc.line_at(block.range.start);
+        let last = doc.line_at(block.range.end.saturating_sub(1).max(block.range.start));
+        let total = last.saturating_sub(first) + 1;
+        let gutter = layout::code_gutter_width(total);
+        let code_w = (content_width - gutter - 48.0).max(80.0);
+        let mut lines_h = 0.0f32;
+        for line in first..=last {
+            let (_, raw) = doc.line(line);
+            lines_h += layout::estimate_wrapped_lines(&raw, code_w, metrics::CODE_FONT_SIZE, true)
+                * metrics::CODE_LINE_HEIGHT;
+        }
+        lines_h.max(metrics::CODE_LINE_HEIGHT) + metrics::CODE_PAD_TOP + metrics::CODE_PAD_BOTTOM
+    }
+
+    pub(super) fn estimate_html_block_height(
+        &self,
+        block: &HtmlBlock,
+        content_width: f32,
+    ) -> f32 {
+        let (doc, _) = self.editor.view();
+        let src = doc.slice(block.range.clone());
+        let line_count = src.lines().count().max(1) as f32;
+        let has_media = {
+            let lower = src.to_ascii_lowercase();
+            lower.contains("<video") || lower.contains("<audio") || lower.contains("<iframe")
+        };
+        let preview_h = if has_media {
+            88.0
+        } else {
+            (line_count * metrics::BODY_LINE).clamp(32.0, 260.0)
+        };
+
+        let snap = self
+            .source_reveals
+            .borrow()
+            .snapshot(RevealKind::Html, block.range.start);
+        if let Some(snap) = snap {
+            let source_h = snap
+                .measured_height
+                .unwrap_or_else(|| self.estimate_html_source_height(block, content_width));
+            return source_h * snap.progress + PREVIEW_GAP * snap.progress + preview_h;
+        }
+        if self.html_edit == Some(block.range.start) {
+            let source_h = self.estimate_html_source_height(block, content_width);
+            return source_h + PREVIEW_GAP + preview_h;
+        }
+        preview_h
+    }
+
+    pub(super) fn open_html(
+        &mut self,
+        block_start: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(block) = self.html_block_by_start(block_start).cloned() else {
+            return;
+        };
+        cx.emit(super::EditorEvent::Interacted);
+        self.math_edit = None;
+        self.diagram_edit = None;
+        self.emoji_edit = None;
+        self.html_edit = Some(block_start);
+        self.editor.focus.focus(window);
+        self.editor.caret_on = true;
+        let body = self.editor.doc.slice(block.range.clone());
+        let caret = block.range.start + body.trim_end_matches(['\r', '\n']).len();
+        self.editor.selection = Selection::caret(caret);
+        self.editor.preferred_x.set(None);
+        self.sync_source_reveals_for(RevealKind::Html, Some(block_start));
+        cx.notify();
+    }
+
+    /// 编辑态 HTML 块的方向键越界退出：上/左越过首行、下/右越过末行时收起编辑并返回目标光标位置。
+    pub(super) fn html_navigation_exit(
+        &mut self,
+        head: usize,
+        direction: &str,
+    ) -> Option<usize> {
+        let block = self.html_block_at(head)?.clone();
+        if !self.editing_html(&block, true) {
+            return None;
+        }
+        let doc = &self.editor.doc;
+        let row = doc.line_at(head);
+        let first_line = doc.line_at(block.range.start);
+        let last_line = doc.line_at(block.range.end.saturating_sub(1).max(block.range.start));
+        let first_visible = self.live_content_start(first_line);
+        let prev_line_end = || {
+            self.next_visible_line(first_line, false)
+                .map(|line| doc.line_end(line))
+                .unwrap_or(block.range.start)
+        };
+        let next_line_start = || {
+            self.next_visible_line(last_line, true)
+                .map(|line| self.live_content_start(line))
+                .unwrap_or(block.range.end)
+        };
+        let target = match direction {
+            "up" if row <= first_line => prev_line_end(),
+            "left" if row <= first_line && head <= first_visible => prev_line_end(),
+            "down" if row >= last_line => next_line_start(),
+            "right" if row >= last_line && head >= doc.line_end(last_line) => next_line_start(),
+            _ => return None,
+        };
+        self.html_edit = None;
+        Some(target)
+    }
+
+    pub(super) fn finish_html(&mut self, block_start: usize, cx: &mut Context<Self>) {
+        let Some(block) = self.html_block_by_start(block_start).cloned() else {
+            self.html_edit = None;
+            return;
+        };
+        self.html_edit = None;
+        self.sync_source_reveals_for(RevealKind::Html, None);
+        let end_line = self
+            .editor
+            .doc
+            .line_at(block.range.end.saturating_sub(1).max(block.range.start));
+        if end_line + 1 < self.editor.doc.line_count() {
+            let next = self.editor.doc.line_start(end_line + 1);
+            self.editor.move_to(next, false);
+            cx.notify();
+        } else {
+            let nl = self.newline();
+            let end = self.editor.doc.len();
+            self.replace_with_selection(end..end, nl, Selection::caret(end + nl.len()), cx);
+        }
+    }
+
+    pub(super) fn copy_html_source(
+        &mut self,
+        block_start: usize,
+        source: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(ClipboardItem::new_string(source));
+        self.html_copied_gen = self.html_copied_gen.wrapping_add(1);
+        let epoch = self.html_copied_gen;
+        self.html_copied = Some(block_start);
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1400))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.html_copied_gen == epoch && this.html_copied == Some(block_start) {
+                    this.html_copied = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn schedule_html_error_wake(&mut self, cx: &mut Context<Self>) {
+        if self.html_error_timer.is_some() {
+            return;
+        }
+        let next_wait = {
+            let previews = self.html_previews.borrow();
+            previews
+                .values()
+                .filter_map(|state| {
+                    state
+                        .error
+                        .as_ref()
+                        .map(|(_, _, since)| ERROR_GRACE_DELAY.saturating_sub(since.elapsed()))
+                })
+                .filter(|wait| !wait.is_zero())
+                .min()
+        };
+        let Some(wait) = next_wait else {
+            return;
+        };
+        self.html_error_timer = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(wait + Duration::from_millis(8))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.html_error_timer = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn take_html_error_wake(&self) -> bool {
+        self.html_error_wake_pending.replace(false)
+    }
+
+    pub(super) fn render_html_card(
+        &self,
+        block: &HtmlBlock,
+        width: Pixels,
+        theme: Theme,
+        entity: &Entity<Self>,
+        measure_only: bool,
+        cx: &App,
+    ) -> AnyElement {
+        let block_start = block.range.start;
+        let (doc, _) = self.editor.view();
+        let src = doc.slice(block.range.clone());
+        let parsed = parse_html_fragment(&src);
+        let hover_key: SharedString = format!("html:{block_start}").into();
+        let hovered = self.hover.is_hovered(&hover_key);
+        let copied = self.html_copied == Some(block_start);
+
+        let mut toolbar = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .when(hovered || copied, |el| el.opacity(1.))
+            .when(!hovered && !copied, |el| el.opacity(0.));
+
+        toolbar = toolbar.child(code_block::render_readonly_lang_label(
+            "HTML",
+            hovered || copied,
+            theme,
+        ));
+        let src_copy = src.clone();
+        toolbar = toolbar.child(action_chip(
+            ("html-copy-src", block_start),
+            if copied { "已复制源码" } else { "源码" },
+            theme,
+            copied,
+            {
+                let owner = entity.clone();
+                move |_, _, cx| {
+                    let text = src_copy.clone();
+                    owner.update(cx, |this, cx| {
+                        this.copy_html_source(block_start, text, cx);
+                    });
+                }
+            },
+        ));
+
+        let link_clicked = Rc::new(Cell::new(false));
+        let avail_w = f32::from(width).max(64.0);
+        let content = match parsed {
+            Ok(tree) => {
+                if !measure_only {
+                    let mut previews = self.html_previews.borrow_mut();
+                    let state = previews.entry(block_start).or_default();
+                    state.record_key(&src);
+                    state.last_good = Some(tree.clone());
+                    state.last_good_key = Some(src.clone());
+                    state.error = None;
+                }
+                render_html_tree(
+                    self,
+                    entity,
+                    &tree,
+                    block_start,
+                    avail_w,
+                    theme,
+                    measure_only,
+                    link_clicked.clone(),
+                    cx,
+                )
+            }
+            Err(err) => html_error_text(err, theme),
+        };
+
+        let hover_owner = entity.clone();
+        let hover_key_evt = hover_key.clone();
+        let click_owner = entity.clone();
+        let click_guard = link_clicked.clone();
+
+        div()
+            .id(("html-card", block_start))
+            .relative()
+            .w(width)
+            .cursor_pointer()
+            .on_hover(move |&is_hovered, _, cx| {
+                hover_owner.update(cx, |this, cx| {
+                    this.set_hover(hover_key_evt.clone(), is_hovered, cx);
+                });
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, win, cx| {
+                if click_guard.replace(false) {
+                    return;
+                }
+                click_owner.update(cx, |this, cx| {
+                    this.open_html(block_start, win, cx);
+                });
+            })
+            .child(content)
+            .child(
+                div()
+                    .absolute()
+                    .top(px(4.))
+                    .right(px(4.))
+                    .child(toolbar),
+            )
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_html_live_preview(
+        &self,
+        block: &HtmlBlock,
+        width: Pixels,
+        theme: Theme,
+        entity: &Entity<Self>,
+        measure_only: bool,
+        reveal_progress: f32,
+        clickable_to_open: bool,
+        cx: &App,
+    ) -> AnyElement {
+        let block_start = block.range.start;
+        let (doc, _) = self.editor.view();
+        let src = doc.slice(block.range.clone());
+        let empty_source = src.trim().is_empty();
+        let parsed = parse_html_fragment(&src);
+
+        let (stale_good, compact_error): (Option<HtmlTree>, Option<String>) = if empty_source {
+            if !measure_only {
+                self.html_previews.borrow_mut().remove(&block_start);
+            }
+            (None, None)
+        } else {
+            match &parsed {
+                Ok(tree) => {
+                    if !measure_only {
+                        let mut previews = self.html_previews.borrow_mut();
+                        let state = previews.entry(block_start).or_default();
+                        state.record_key(&src);
+                        state.last_good = Some(tree.clone());
+                        state.last_good_key = Some(src.clone());
+                        state.error = None;
+                    }
+                    (None, None)
+                }
+                Err(err) => {
+                    let (last_good, show_error) = if measure_only {
+                        let previews = self.html_previews.borrow();
+                        let state = previews.get(&block_start);
+                        let show = state
+                            .and_then(|s| s.error.as_ref())
+                            .is_some_and(|(err_key, _, since)| {
+                                err_key == &src && since.elapsed() >= ERROR_GRACE_DELAY
+                            });
+                        (state.and_then(|s| s.last_good.clone()), show)
+                    } else {
+                        let mut previews = self.html_previews.borrow_mut();
+                        let state = previews.entry(block_start).or_default();
+                        state.record_key(&src);
+                        let since = match &state.error {
+                            Some((prev_key, _, since)) if prev_key == &src => *since,
+                            _ => {
+                                let now = Instant::now();
+                                state.error = Some((src.clone(), err.clone(), now));
+                                now
+                            }
+                        };
+                        let show = since.elapsed() >= ERROR_GRACE_DELAY;
+                        if !show {
+                            self.html_error_wake_pending.set(true);
+                        }
+                        (state.last_good.clone(), show)
+                    };
+                    (last_good, show_error.then(|| err.clone()))
+                }
+            }
+        };
+
+        let link_clicked = Rc::new(Cell::new(false));
+        let avail_w = f32::from(width).max(64.0);
+        let body: AnyElement = match parsed {
+            Ok(tree) => render_html_tree(
+                self,
+                entity,
+                &tree,
+                block_start,
+                avail_w,
+                theme,
+                measure_only,
+                link_clicked.clone(),
+                cx,
+            ),
+            Err(_) => {
+                if let Some(tree) = stale_good {
+                    let mut container = div().w_full().flex().flex_col().gap(px(6.)).child(
+                        render_html_tree(
+                            self,
+                            entity,
+                            &tree,
+                            block_start,
+                            avail_w,
+                            theme,
+                            measure_only,
+                            link_clicked.clone(),
+                            cx,
+                        ),
+                    );
+                    if let Some(err_msg) = compact_error {
+                        container = container.child(html_error_text(err_msg, theme));
+                    }
+                    container.into_any_element()
+                } else if let Some(err_msg) = compact_error {
+                    html_error_text(err_msg, theme)
+                } else {
+                    div().h_0().into_any_element()
+                }
+            }
+        };
+
+        let mut container = div()
+            .id(("html-live-preview", block_start))
+            .mt(px(PREVIEW_GAP * reveal_progress))
+            .w(width)
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(body);
+        if clickable_to_open {
+            let click_owner = entity.clone();
+            let click_guard = link_clicked;
+            container = container.cursor_pointer().on_click(move |_, win, cx| {
+                if click_guard.replace(false) {
+                    return;
+                }
+                click_owner.update(cx, |this, cx| {
+                    this.open_html(block_start, win, cx);
+                });
+            });
+        }
+        container.into_any_element()
+    }
+}
+
+fn html_error_text(message: String, theme: Theme) -> AnyElement {
+    div()
+        .w_full()
+        .text_size(px(12.5))
+        .text_color(theme.accent.danger)
+        .child(message)
+        .into_any_element()
+}

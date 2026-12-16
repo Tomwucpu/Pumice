@@ -147,6 +147,17 @@ pub struct ItemMark {
     pub content: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmojiSpan {
+    pub range: Span,
+    pub glyph: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HtmlBlock {
+    pub range: Span,
+}
+
 /// 块级语义，供排版层计算段前/段后间距。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockKind {
@@ -158,6 +169,7 @@ pub enum BlockKind {
     Quote,
     Code,
     Math,
+    Html,
     Table,
     Rule,
 }
@@ -238,6 +250,10 @@ pub struct Markdown {
     pub item_marks: Vec<ItemMark>,
     /// 转义与 HTML 实体的显示替换，按起点有序。
     pub replacements: Vec<Replacement>,
+    /// 标准 `:shortcode:` Emoji 区间（光标进入时可内联展开编辑，离开时折叠为 `glyph`），按起点有序。
+    pub emojis: Vec<EmojiSpan>,
+    /// 块级原始 HTML（排除注释、独立 `<img>` 与 `<details>`），按起点有序。
+    pub html_blocks: Vec<HtmlBlock>,
     /// 块级模型：段落、标题、列表、引用、代码、表格、分割线、front matter。
     pub blocks: Vec<Block>,
     /// YAML front matter 的整块范围。

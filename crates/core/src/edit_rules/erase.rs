@@ -54,6 +54,16 @@ pub fn plan_erase(text: &str, sel: Selection, md: &Markdown, forward: bool) -> O
             }
         }
     }
+    // 贴近折叠态 Emoji 边界时将其视为整体字素删除。
+    if let Some(emoji) = md.emojis.iter().find(|e| {
+        if forward {
+            e.range.start == at
+        } else {
+            e.range.end == at
+        }
+    }) {
+        return Some(replace(emoji.range.clone(), ""));
+    }
     // 折叠边缘先删除内容中的一个完整字素，保留两端标记；
     // 若外层包含嵌套行内样式（如 `***abc***`），向内钻取到共享同侧边缘的真实正文容器。
     let boundary = md

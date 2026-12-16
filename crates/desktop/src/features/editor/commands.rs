@@ -147,9 +147,45 @@ impl EditorView {
                 None
             }
         });
+        self.emoji_edit = self.emoji_edit.and_then(|start| {
+            if start <= range.start {
+                Some(start)
+            } else if start >= range.end {
+                Some(start - range.len() + text.len())
+            } else {
+                None
+            }
+        });
+        self.html_edit = self.html_edit.and_then(|start| {
+            if start <= range.start {
+                Some(start)
+            } else if start >= range.end {
+                Some(start - range.len() + text.len())
+            } else {
+                None
+            }
+        });
         self.source_reveals
             .borrow_mut()
             .shift_edit(range.clone(), text.len());
+        {
+            let mut previews = self.html_previews.borrow_mut();
+            if !previews.is_empty() {
+                let shifted = std::mem::take(&mut *previews)
+                    .into_iter()
+                    .filter_map(|(start, state)| {
+                        if start <= range.start {
+                            Some((start, state))
+                        } else if start >= range.end {
+                            Some((start - range.len() + text.len(), state))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                *previews = shifted;
+            }
+        }
         {
             let mut previews = self.diagram_previews.borrow_mut();
             if !previews.is_empty() {
@@ -615,8 +651,12 @@ impl EditorView {
     pub(super) fn handle_soft_break(&mut self, cx: &mut Context<Self>) {
         self.clear_composition(cx);
         let nl = self.newline();
-        if self.editor.source || self.math_at(self.editor.selection.head)
-            .is_some_and(|formula| formula.kind == pumice_core::MathKind::Display) {
+        if self.editor.source
+            || self
+                .math_at(self.editor.selection.head)
+                .is_some_and(|formula| formula.kind == pumice_core::MathKind::Display)
+            || self.html_block_at(self.editor.selection.head).is_some()
+        {
             self.insert(nl, cx);
             return;
         }
@@ -627,12 +667,19 @@ impl EditorView {
 
     pub(super) fn handle_enter(&mut self, cx: &mut Context<Self>) {
         self.clear_composition(cx);
+        if self.commit_emoji_suggest(None, None, cx) {
+            return;
+        }
         let nl = self.newline();
         if self.editor.source {
             self.insert(nl, cx);
             return;
         }
         if self.handle_math_enter(cx) { return; }
+        if self.html_block_at(self.editor.selection.head).is_some() {
+            self.insert(nl, cx);
+            return;
+        }
         let current = self
             .editor
             .doc
@@ -856,6 +903,9 @@ impl EditorView {
         if self.editor.source {
             return;
         }
+        if !dedent && self.commit_emoji_suggest(None, None, cx) {
+            return;
+        }
         if !dedent && self.indent_code_block(false, cx) {
             return;
         }
@@ -1051,6 +1101,10 @@ impl EditorView {
             self.finish_diagram(block.range.start, cx);
             return;
         }
+        if let Some(block) = self.html_block_at(head) {
+            self.finish_html(block.range.start, cx);
+            return;
+        }
         if let Some(block) = self.editor.parsed.front_matter.as_ref().filter(|r| r.contains(&head)) {
             let end = block.end;
             if end == self.editor.doc.len()
@@ -1144,6 +1198,12 @@ impl EditorView {
 
     pub(super) fn navigate(&mut self, kind: &str, select: bool, cx: &mut Context<Self>) {
         self.clear_composition(cx);
+        if !select && matches!(kind, "up" | "down") {
+            let delta = if kind == "up" { -1 } else { 1 };
+            if self.move_emoji_suggest(delta, cx) {
+                return;
+            }
+        }
         self.editor.cancel_scroll_animations();
         let head = self.editor.selection.head;
         let range = self.editor.selection.range();
@@ -1164,7 +1224,17 @@ impl EditorView {
         } else {
             None
         };
-        let endpoint = math_exit.or(mermaid_exit).unwrap_or_else(|| match kind {
+        let html_exit = if math_exit.is_none()
+            && mermaid_exit.is_none()
+            && !select
+            && !self.editor.source
+            && range.is_empty()
+        {
+            self.html_navigation_exit(head, kind)
+        } else {
+            None
+        };
+        let endpoint = math_exit.or(mermaid_exit).or(html_exit).unwrap_or_else(|| match kind {
             "left" if !select && !range.is_empty() => range.start,
             "right" if !select && !range.is_empty() => range.end,
             "left" => {
@@ -1345,7 +1415,21 @@ impl EditorView {
         let prev_mermaid = (!self.editor.source)
             .then(|| self.mermaid_block_at(head).map(|b| b.range.start))
             .flatten();
+        let prev_html = (!self.editor.source)
+            .then(|| self.html_block_at(head).map(|b| b.range.start))
+            .flatten();
         self.editor.move_to(endpoint, select);
+        if let Some(emoji_start) = self.emoji_edit {
+            let keep = self.editor.view_syntax().is_some_and(|s| {
+                s.emojis
+                    .iter()
+                    .find(|e| e.range.start == emoji_start)
+                    .is_some_and(|e| e.range.start < endpoint && endpoint < e.range.end)
+            });
+            if !keep {
+                self.emoji_edit = None;
+            }
+        }
         if let Some((kind, start)) = prev_math_edit {
             let still_editing = self.math_edit == Some((kind, start))
                 && self.math_by_start(start).is_some_and(|formula| {
@@ -1373,6 +1457,17 @@ impl EditorView {
                 self.diagram_edit = None;
             }
             self.sync_source_reveals_for(super::source_reveal::RevealKind::Mermaid, next_mermaid);
+        }
+        let next_html = (!self.editor.source)
+            .then(|| self.html_block_at(endpoint).map(|b| b.range.start))
+            .flatten();
+        if prev_html != next_html {
+            if let Some(s) = prev_html
+                && self.html_edit == Some(s)
+            {
+                self.html_edit = None;
+            }
+            self.sync_source_reveals_for(super::source_reveal::RevealKind::Html, next_html);
         }
         cx.notify();
     }
@@ -1573,6 +1668,12 @@ impl EditorView {
             .iter()
             .map(|(&pos, state)| (self.editor.doc.history_anchor(pos, redo), state.clone()))
             .collect();
+        let shifted_html_previews: Vec<_> = self
+            .html_previews
+            .borrow()
+            .iter()
+            .map(|(&pos, state)| (self.editor.doc.history_anchor(pos, redo), state.clone()))
+            .collect();
         let result = if redo {
             self.editor.doc.redo()
         } else {
@@ -1582,6 +1683,7 @@ impl EditorView {
             self.editor.open_details = detail_positions;
             *self.diagram_previews.borrow_mut() = shifted_previews.into_iter().collect();
             *self.math_previews.borrow_mut() = shifted_math_previews.into_iter().collect();
+            *self.html_previews.borrow_mut() = shifted_html_previews.into_iter().collect();
             table::clear_grid_selection(self);
             self.editor.task_anim = None;
             self.editor.focus.focus(window);
@@ -1705,6 +1807,11 @@ impl EditorView {
         self.math_edit = None;
         self.math_press = None;
         self.diagram_edit = None;
+        self.html_edit = None;
+        self.emoji_edit = None;
+        self.emoji_press = None;
+        self.emoji_suggest.clear();
+        self.emoji_suggest.dismissed_colon = None;
         self.source_reveals.borrow_mut().clear();
         table::grid_leave(self, window, cx);
         code_block::cancel_lang_edit(self, window, cx);

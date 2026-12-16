@@ -1,19 +1,8 @@
 //! Markdown 行内局部扫描器：Emoji 短码、实体/转义、裸链、高亮、上下标与跳过区间合并。
 
-use super::model::{Link, Markdown, MarkdownOptions, Replacement, Span, Style, Styled};
+use super::emoji::{is_emoji_code_byte, lookup_emoji};
+use super::model::{EmojiSpan, Link, Markdown, MarkdownOptions, Replacement, Span, Style, Styled};
 use super::parse::add_marks;
-
-/// 样本涉及的短码和 Unicode 表情，供解析与编辑候选共用。
-pub const EMOJI_CODES: &[(&str, &str)] = &[
-    ("smile", "😄"),
-    ("rocket", "🚀"),
-    ("tada", "🎉"),
-    ("sparkles", "✨"),
-    ("white_check_mark", "✅"),
-    ("warning", "⚠️"),
-    ("bulb", "💡"),
-    ("book", "📖"),
-];
 
 /// 按起点排序并合并重叠或相邻的区间，避免短内层区间掩蔽长外层区间。
 pub(super) fn merge_spans(mut spans: Vec<Span>) -> Vec<Span> {
@@ -48,6 +37,7 @@ pub(super) fn build_skip_ranges(result: &Markdown) -> Vec<Span> {
             .map(|style| style.range.clone()),
     );
     skip.extend(result.math.iter().map(|formula| formula.range.clone()));
+    skip.extend(result.html_blocks.iter().map(|block| block.range.clone()));
     merge_spans(skip)
 }
 
@@ -57,7 +47,7 @@ pub(super) fn is_skipped(skip: &[Span], offset: usize) -> bool {
     index > 0 && offset < skip[index - 1].end
 }
 
-/// 只替换普通文本中的已知短码，保留原始字节供源码编辑与撤销使用。
+/// 只识别普通文本中的已知 `:shortcode:`，保留原始字节供内联展开、源码编辑与撤销使用。
 pub(super) fn scan_emoji(raw: &str, start: usize, result: &mut Markdown) {
     let mut cursor = 0;
     while let Some(open) = raw[cursor..].find(':') {
@@ -65,19 +55,19 @@ pub(super) fn scan_emoji(raw: &str, start: usize, result: &mut Markdown) {
         let tail = &raw[open + 1..];
         let len = tail
             .bytes()
-            .take_while(|b| b.is_ascii_lowercase() || *b == b'_')
+            .take_while(|b| is_emoji_code_byte(*b))
             .count();
         cursor = open + 1;
         if !tail[len..].starts_with(':') || len == 0 {
             continue;
         }
-        let Some(&(_, glyph)) = EMOJI_CODES.iter().find(|(name, _)| *name == &tail[..len]) else {
+        let Some(glyph) = lookup_emoji(&tail[..len]) else {
             continue;
         };
         cursor += len + 1;
-        result.replacements.push(Replacement {
+        result.emojis.push(EmojiSpan {
             range: start + open..start + cursor,
-            text: glyph.into(),
+            glyph,
         });
     }
 }
@@ -469,5 +459,49 @@ mod tests {
         assert!(!md.styles.iter().any(|s| s.style == Style::Highlight));
         assert_eq!(md.links.len(), 1);
         assert_eq!(md.links[0].target, "https://outer.test?q=a==b");
+    }
+
+    #[test]
+    fn emoji_spans_expand_only_strictly_inside_and_erase_atomically() {
+        let text = "hi :smile: :+1: :e-mail:";
+        let md = Markdown::parse(text);
+        assert_eq!(md.emojis.len(), 3);
+        assert_eq!(md.emojis[0].glyph, "😄");
+        assert_eq!(md.emojis[1].glyph, "👍");
+        assert_eq!(md.emojis[2].glyph, "📧");
+        // 左右边界不命中（自动折叠），严格内部命中。
+        let first = &md.emojis[0].range;
+        assert!(md.emoji_at(first.start).is_none());
+        assert!(md.emoji_at(first.end).is_none());
+        assert!(md.emoji_at(first.start + 1).is_some());
+        assert!(md.emoji_at(first.end - 1).is_some());
+
+        // 紧贴右侧按 Backspace 与左侧按 Delete 整体删除 Emoji。
+        let back = crate::plan_backspace(text, crate::Selection::caret(first.end), &md).unwrap();
+        assert_eq!(back.range, first.clone());
+        assert_eq!(back.replacement, "");
+        let fwd = crate::plan_delete(text, crate::Selection::caret(first.start), &md).unwrap();
+        assert_eq!(fwd.range, first.clone());
+        assert_eq!(fwd.replacement, "");
+    }
+
+    #[test]
+    fn html_blocks_preserve_details_comments_and_standalone_img() {
+        let text = "<!-- note -->\n\n<img src=\"a.png\" />\n\n<details>\n<summary>title</summary>\n\nbody\n\n</details>\n\n<div style=\"color: red;\"><strong>box</strong></div>\n\n<video src=\"v.mp4\"></video>\n";
+        let md = Markdown::parse(text);
+        assert_eq!(md.pictures.len(), 1);
+        assert_eq!(md.html_blocks.len(), 2);
+        assert!(text[md.html_blocks[0].range.clone()].starts_with("<div"));
+        assert!(text[md.html_blocks[1].range.clone()].starts_with("<video"));
+
+        let tree = crate::BlockTree::build(text, &md);
+        assert!(tree.items.iter().any(|n| n.kind == crate::TopBlockKind::Details));
+        assert_eq!(
+            tree.items
+                .iter()
+                .filter(|n| n.kind == crate::TopBlockKind::Html)
+                .count(),
+            2
+        );
     }
 }

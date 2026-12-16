@@ -6,7 +6,11 @@ mod commands;
 mod diagram_edit;
 mod diagram_render;
 mod diagram_vector;
+mod emoji_suggest;
 mod geometry;
+mod html_edit;
+mod html_parse;
+mod html_render;
 mod input;
 mod live_render;
 mod math_edit;
@@ -95,6 +99,15 @@ pub struct EditorView {
     diagram_error_timer: Option<Task<()>>,
     diagram_copied: Option<usize>,
     diagram_copied_gen: u64,
+    html_edit: Option<usize>,
+    html_previews: RefCell<HashMap<usize, html_edit::HtmlPreviewState>>,
+    html_error_wake_pending: std::cell::Cell<bool>,
+    html_error_timer: Option<Task<()>>,
+    html_copied: Option<usize>,
+    html_copied_gen: u64,
+    emoji_edit: Option<usize>,
+    emoji_press: Option<Range<usize>>,
+    emoji_suggest: emoji_suggest::EmojiSuggestState,
     source_reveals: Rc<RefCell<source_reveal::SourceRevealAnimator>>,
     picture_sizes: RefCell<HashMap<PathBuf, Option<(u32, u32)>>>,
     picture_probing: RefCell<HashSet<PathBuf>>,
@@ -149,6 +162,15 @@ impl EditorView {
             diagram_error_timer: None,
             diagram_copied: None,
             diagram_copied_gen: 0,
+            html_edit: None,
+            html_previews: RefCell::new(HashMap::new()),
+            html_error_wake_pending: std::cell::Cell::new(false),
+            html_error_timer: None,
+            html_copied: None,
+            html_copied_gen: 0,
+            emoji_edit: None,
+            emoji_press: None,
+            emoji_suggest: emoji_suggest::EmojiSuggestState::default(),
             source_reveals: Rc::new(RefCell::new(source_reveal::SourceRevealAnimator::default())),
             picture_sizes: RefCell::new(HashMap::new()),
             picture_probing: RefCell::new(HashSet::new()),
@@ -197,6 +219,15 @@ impl EditorView {
         self.diagram_error_wake_pending.set(false);
         self.diagram_error_timer = None;
         self.diagram_copied = None;
+        self.html_edit = None;
+        self.html_previews.borrow_mut().clear();
+        self.html_error_wake_pending.set(false);
+        self.html_error_timer = None;
+        self.html_copied = None;
+        self.emoji_edit = None;
+        self.emoji_press = None;
+        self.emoji_suggest.clear();
+        self.emoji_suggest.dismissed_colon = None;
         self.source_reveals.borrow_mut().clear();
         self.last_outline_sync = None;
         self.picture_sizes.borrow_mut().clear();
@@ -273,6 +304,15 @@ impl EditorView {
         self.diagram_error_wake_pending.set(false);
         self.diagram_error_timer = None;
         self.diagram_copied = None;
+        self.html_edit = None;
+        self.html_previews.borrow_mut().clear();
+        self.html_error_wake_pending.set(false);
+        self.html_error_timer = None;
+        self.html_copied = None;
+        self.emoji_edit = None;
+        self.emoji_press = None;
+        self.emoji_suggest.clear();
+        self.emoji_suggest.dismissed_colon = None;
         self.source_reveals.borrow_mut().clear();
         self.last_outline_sync = None;
         self.picture_sizes.borrow_mut().clear();
@@ -361,6 +401,10 @@ impl EditorView {
     pub fn stop_blink(&mut self, cx: &mut Context<Self>) {
         self.blink.take();
         self.editor.caret_on = true;
+        self.emoji_edit = None;
+        self.emoji_press = None;
+        self.emoji_suggest.clear();
+        self.emoji_suggest.dismissed_colon = None;
         // 失焦统一收起公式与 Mermaid 的编辑态，触发平滑收起动画并折叠回渲染结果。
         if !self.editor.source {
             let had_diagram = self
@@ -370,6 +414,14 @@ impl EditorView {
                 .is_some();
             if had_diagram {
                 self.sync_source_reveals_for(source_reveal::RevealKind::Mermaid, None);
+            }
+            let had_html = self
+                .html_edit
+                .take()
+                .or_else(|| self.html_block_at(self.editor.selection.head).map(|b| b.range.start))
+                .is_some();
+            if had_html {
+                self.sync_source_reveals_for(source_reveal::RevealKind::Html, None);
             }
             if let Some((kind, start)) = self.math_edit.take() {
                 if kind == pumice_core::MathKind::Display {
@@ -409,6 +461,22 @@ impl EditorView {
         let (_, selection) = self.editor.view();
         let block = self.mermaid_block_at(selection.head)?;
         self.editing_diagram(block, true).then_some(block.range.start)
+    }
+
+    /// 返回当前逻辑激活的 HTML 块起始偏移（仅实时模式且编辑器聚焦时有效）。
+    fn active_html_start(&self, focused: bool) -> Option<usize> {
+        if self.editor.source || !focused {
+            return None;
+        }
+        if let Some(start) = self.html_edit
+            && let Some(block) = self.html_block_by_start(start)
+            && self.editing_html(block, true)
+        {
+            return Some(block.range.start);
+        }
+        let (_, selection) = self.editor.view();
+        let block = self.html_block_at(selection.head)?;
+        self.editing_html(block, true).then_some(block.range.start)
     }
 
     /// 同步单类块的展开/收起目标态，供交互触发点在当帧即可建立动画起点。
@@ -489,6 +557,17 @@ impl EditorView {
             return true;
         }
         if self.editor.focus.is_focused(window) {
+            if self.dismiss_emoji_suggest(cx) {
+                return true;
+            }
+            if self.emoji_edit.take().is_some() {
+                let head = self.editor.selection.head;
+                if let Some(emoji) = self.editor.view_syntax().and_then(|s| s.emoji_at(head)) {
+                    self.editor.selection = Selection::caret(emoji.range.end);
+                }
+                cx.notify();
+                return true;
+            }
             if self.close_or_complete_math(cx) {
                 return true;
             }
@@ -498,6 +577,14 @@ impl EditorView {
                     .or_else(|| self.mermaid_block_at(self.editor.selection.head).map(|b| b.range.start))
             {
                 self.finish_diagram(start, cx);
+                return true;
+            }
+            if !self.editor.source
+                && let Some(start) = self
+                    .html_edit
+                    .or_else(|| self.html_block_at(self.editor.selection.head).map(|b| b.range.start))
+            {
+                self.finish_html(start, cx);
                 return true;
             }
         }
@@ -725,6 +812,7 @@ impl EditorView {
             },
             &|code, max_w| self.estimate_mermaid_card_height(code, max_w, dark),
             &|formula, max_w| self.estimate_math_block_height(formula, max_w, dark),
+            &|html, max_w| Some(self.estimate_html_block_height(html, max_w)),
         )
     }
 

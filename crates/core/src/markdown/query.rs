@@ -1,7 +1,8 @@
 //! Markdown 解析结果的只读查询与混合揭示规则。
 
 use super::model::{
-    Block, CodeBlock, InlineSpan, ItemMark, Link, Mark, Markdown, Replacement, Span, Styled,
+    Block, CodeBlock, EmojiSpan, HtmlBlock, InlineSpan, ItemMark, Link, Mark, Markdown,
+    Replacement, Span, Styled,
 };
 use crate::list::parse_prefix;
 
@@ -97,6 +98,22 @@ impl Markdown {
         self.replacements
             .get(index)
             .filter(|item| item.range.start == offset)
+    }
+
+    /// 光标严格落在 Emoji `:code:` 内部时命中（不含左右边界，保证边界自动折叠）。
+    pub fn emoji_at(&self, offset: usize) -> Option<&EmojiSpan> {
+        let index = self.emojis.partition_point(|e| e.range.start < offset);
+        let emoji = self.emojis.get(index.checked_sub(1)?)?;
+        (emoji.range.start < offset && offset < emoji.range.end).then_some(emoji)
+    }
+
+    /// 命中包含 `offset` 的原始 HTML 块。
+    pub fn html_block_at(&self, offset: usize) -> Option<&HtmlBlock> {
+        let index = self
+            .html_blocks
+            .partition_point(|block| block.range.start <= offset);
+        let block = self.html_blocks.get(index.checked_sub(1)?)?;
+        (offset < block.range.end).then_some(block)
     }
 
     /// 命中包含该偏移的列表项标记。

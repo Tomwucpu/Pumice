@@ -594,7 +594,7 @@ fn github_anchor_and_emoji_display_keep_source_offsets() {
     let text = "# 1. 标题 (Headings & TOC)\n\n正文 :rocket: `:smile:`\n\n```ts\n:tada:\n```";
     let parsed = Markdown::parse(text);
     assert_eq!(parsed.heading_anchor("1-标题-headings--toc"), Some(0));
-    let shown: Vec<_> = parsed.replacements.iter().map(|r| (&text[r.range.clone()], r.text.as_str())).collect();
+    let shown: Vec<_> = parsed.emojis.iter().map(|e| (&text[e.range.clone()], e.glyph)).collect();
     assert_eq!(shown, vec![(":rocket:", "🚀")]);
 }
 

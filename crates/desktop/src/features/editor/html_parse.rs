@@ -1,0 +1,805 @@
+//! 容错 HTML 片段解析器与内联 CSS 子集解析（支持 `#hex`、`rgb()`/`rgba()` 与常用排版样式）。
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct HtmlColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: f32,
+}
+
+impl HtmlColor {
+    pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Self {
+        Self { r, g, b, a }
+    }
+
+    pub fn to_gpui(self) -> gpui::Rgba {
+        gpui::Rgba {
+            r: self.r as f32 / 255.0,
+            g: self.g as f32 / 255.0,
+            b: self.b as f32 / 255.0,
+            a: self.a.clamp(0.0, 1.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum CssLength {
+    Px(f32),
+    Percent(f32),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct EdgeSizes {
+    pub top: Option<f32>,
+    pub right: Option<f32>,
+    pub bottom: Option<f32>,
+    pub left: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HtmlAlign {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HtmlDisplay {
+    None,
+    Block,
+    Inline,
+    Flex,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct HtmlStyle {
+    pub color: Option<HtmlColor>,
+    pub background: Option<HtmlColor>,
+    pub padding: EdgeSizes,
+    pub margin: EdgeSizes,
+    pub border_top: Option<(f32, Option<HtmlColor>)>,
+    pub border_right: Option<(f32, Option<HtmlColor>)>,
+    pub border_bottom: Option<(f32, Option<HtmlColor>)>,
+    pub border_left: Option<(f32, Option<HtmlColor>)>,
+    pub border_radius: Option<f32>,
+    pub font_size: Option<f32>,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub underline: Option<bool>,
+    pub strikethrough: Option<bool>,
+    pub text_align: Option<HtmlAlign>,
+    pub width: Option<CssLength>,
+    pub max_width: Option<CssLength>,
+    pub height: Option<f32>,
+    pub display: Option<HtmlDisplay>,
+    pub gap: Option<f32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct HtmlElement {
+    pub tag: String,
+    pub attrs: Vec<(String, String)>,
+    pub style: HtmlStyle,
+    pub children: Vec<HtmlNode>,
+}
+
+impl HtmlElement {
+    pub fn attr(&self, name: &str) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn has_attr(&self, name: &str) -> bool {
+        self.attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum HtmlNode {
+    Element(HtmlElement),
+    Text(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct HtmlTree {
+    pub nodes: Vec<HtmlNode>,
+}
+
+fn is_void_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+pub(super) fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while let Some(rel) = input[i..].find('&') {
+        let amp = i + rel;
+        out.push_str(&input[i..amp]);
+        if let Some(semi_rel) = input[amp..].find(';')
+            && semi_rel <= 16
+        {
+            let entity = &input[amp + 1..amp + semi_rel];
+            if let Some(decoded) = decode_entity_name(entity) {
+                out.push_str(&decoded);
+                i = amp + semi_rel + 1;
+                continue;
+            }
+        }
+        out.push('&');
+        i = amp + 1;
+    }
+    out.push_str(&input[i..]);
+    out
+}
+
+fn decode_entity_name(entity: &str) -> Option<String> {
+    let fixed = match entity {
+        "amp" => "&",
+        "lt" => "<",
+        "gt" => ">",
+        "quot" => "\"",
+        "apos" => "'",
+        "nbsp" => "\u{00A0}",
+        "ndash" => "–",
+        "mdash" => "—",
+        "copy" => "©",
+        "reg" => "®",
+        "trade" => "™",
+        "hellip" => "…",
+        _ => "",
+    };
+    if !fixed.is_empty() {
+        return Some(fixed.to_owned());
+    }
+    if let Some(hex) = entity
+        .strip_prefix("#x")
+        .or_else(|| entity.strip_prefix("#X"))
+    {
+        let code = u32::from_str_radix(hex, 16).ok()?;
+        return char::from_u32(code).map(|ch| ch.to_string());
+    }
+    if let Some(dec) = entity.strip_prefix('#') {
+        let code = dec.parse::<u32>().ok()?;
+        return char::from_u32(code).map(|ch| ch.to_string());
+    }
+    None
+}
+
+pub(super) fn parse_html_fragment(input: &str) -> Result<HtmlTree, String> {
+    if input.trim().is_empty() {
+        return Err("空 HTML 块".into());
+    }
+    let bytes = input.as_bytes();
+    let mut stack: Vec<HtmlElement> = vec![HtmlElement {
+        tag: "__root__".into(),
+        attrs: Vec::new(),
+        style: HtmlStyle::default(),
+        children: Vec::new(),
+    }];
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(rel) = input[i..].find('<') else {
+            let text = decode_html_entities(&input[i..]);
+            push_text_node(&mut stack.last_mut().unwrap().children, text);
+            break;
+        };
+        if rel > 0 {
+            let text = decode_html_entities(&input[i..i + rel]);
+            push_text_node(&mut stack.last_mut().unwrap().children, text);
+        }
+        let tag_start = i + rel;
+        let tail = &input[tag_start..];
+        if tail.starts_with("<!--") {
+            let Some(end_rel) = tail.find("-->") else {
+                return Err("HTML 注释未闭合".into());
+            };
+            i = tag_start + end_rel + 3;
+            continue;
+        }
+        if tail.starts_with("<!") {
+            let Some(end_rel) = find_tag_end(tail) else {
+                return Err("HTML 声明未闭合".into());
+            };
+            i = tag_start + end_rel + 1;
+            continue;
+        }
+        let Some(end_rel) = find_tag_end(tail) else {
+            return Err("HTML 标签未闭合（缺少 `>`）".into());
+        };
+        let raw_tag = &tail[1..end_rel];
+        i = tag_start + end_rel + 1;
+
+        let trimmed = raw_tag.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(close_name) = trimmed.strip_prefix('/') {
+            let close_tag = close_name
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !close_tag.is_empty()
+                && let Some(pos) = stack.iter().rposition(|el| el.tag == close_tag)
+                && pos > 0
+            {
+                while stack.len() > pos {
+                    let closed = stack.pop().unwrap();
+                    stack.last_mut().unwrap().children.push(HtmlNode::Element(closed));
+                }
+            }
+            continue;
+        }
+
+        let self_closing_slash = trimmed.ends_with('/');
+        let inner = if self_closing_slash {
+            trimmed[..trimmed.len() - 1].trim_end()
+        } else {
+            trimmed
+        };
+        let (tag_name, attrs) = parse_open_tag(inner);
+        if tag_name.is_empty() {
+            continue;
+        }
+
+        // `<script>` / `<style>` 原文在编辑器中不执行、不透出为正文文本。
+        if matches!(tag_name.as_str(), "script" | "style") && !self_closing_slash {
+            let close_needle = format!("</{tag_name}");
+            let lower_rest = input[i..].to_ascii_lowercase();
+            if let Some(rel_close) = lower_rest.find(&close_needle) {
+                let after = &input[i + rel_close + close_needle.len()..];
+                if let Some(gt) = after.find('>') {
+                    i = i + rel_close + close_needle.len() + gt + 1;
+                } else {
+                    return Err(format!("<{tag_name}> 标签未闭合"));
+                }
+            }
+            continue;
+        }
+
+        let mut style = HtmlStyle::default();
+        for (k, v) in &attrs {
+            match k.as_str() {
+                "style" => apply_inline_css(&mut style, v),
+                "align" => {
+                    style.text_align = match v.trim().to_ascii_lowercase().as_str() {
+                        "center" => Some(HtmlAlign::Center),
+                        "right" => Some(HtmlAlign::Right),
+                        "left" => Some(HtmlAlign::Left),
+                        _ => style.text_align,
+                    };
+                }
+                "width" => {
+                    if let Some(len) = parse_attr_length(v) {
+                        style.width = Some(len);
+                    }
+                }
+                "height" => {
+                    if let Some(CssLength::Px(h)) = parse_attr_length(v) {
+                        style.height = Some(h);
+                    }
+                }
+                "bgcolor" => {
+                    if let Some(c) = parse_css_color(v) {
+                        style.background = Some(c);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let elem = HtmlElement {
+            tag: tag_name.clone(),
+            attrs,
+            style,
+            children: Vec::new(),
+        };
+        if self_closing_slash || is_void_tag(&tag_name) {
+            stack.last_mut().unwrap().children.push(HtmlNode::Element(elem));
+        } else {
+            stack.push(elem);
+        }
+    }
+
+    while stack.len() > 1 {
+        let unclosed = stack.pop().unwrap();
+        stack.last_mut().unwrap().children.push(HtmlNode::Element(unclosed));
+    }
+    Ok(HtmlTree {
+        nodes: stack.pop().unwrap().children,
+    })
+}
+
+fn push_text_node(children: &mut Vec<HtmlNode>, text: String) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(HtmlNode::Text(prev)) = children.last_mut() {
+        prev.push_str(&text);
+    } else {
+        children.push(HtmlNode::Text(text));
+    }
+}
+
+fn find_tag_end(slice: &str) -> Option<usize> {
+    let bytes = slice.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (idx, &b) in bytes.iter().enumerate().skip(1) {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if matches!(b, b'"' | b'\'') {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn parse_open_tag(inner: &str) -> (String, Vec<(String, String)>) {
+    let bytes = inner.as_bytes();
+    let name_len = bytes
+        .iter()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(**b, b'-' | b'_'))
+        .count();
+    let tag_name = inner[..name_len].to_ascii_lowercase();
+    let mut attrs = Vec::new();
+    let mut i = name_len;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let key = inner[key_start..i].to_ascii_lowercase();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let val = if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let v_start = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                let raw = &inner[v_start..i];
+                if i < bytes.len() {
+                    i += 1;
+                }
+                decode_html_entities(raw)
+            } else {
+                let v_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                decode_html_entities(&inner[v_start..i])
+            };
+            if !key.is_empty() {
+                attrs.push((key, val));
+            }
+        } else if !key.is_empty() {
+            attrs.push((key, String::new()));
+        }
+    }
+    (tag_name, attrs)
+}
+
+fn apply_inline_css(style: &mut HtmlStyle, css: &str) {
+    for decl in css.split(';') {
+        let Some((raw_k, raw_v)) = decl.split_once(':') else {
+            continue;
+        };
+        let key = raw_k.trim().to_ascii_lowercase();
+        let val = raw_v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "color" => {
+                if let Some(c) = parse_css_color(val) {
+                    style.color = Some(c);
+                }
+            }
+            "background-color" | "background" => {
+                if let Some(c) = parse_css_color(val) {
+                    style.background = Some(c);
+                }
+            }
+            "padding" => apply_box_edges(&mut style.padding, val),
+            "padding-top" => style.padding.top = parse_px_value(val).or(style.padding.top),
+            "padding-right" => style.padding.right = parse_px_value(val).or(style.padding.right),
+            "padding-bottom" => style.padding.bottom = parse_px_value(val).or(style.padding.bottom),
+            "padding-left" => style.padding.left = parse_px_value(val).or(style.padding.left),
+            "margin" => apply_box_edges(&mut style.margin, val),
+            "margin-top" => style.margin.top = parse_px_value(val).or(style.margin.top),
+            "margin-right" => style.margin.right = parse_px_value(val).or(style.margin.right),
+            "margin-bottom" => style.margin.bottom = parse_px_value(val).or(style.margin.bottom),
+            "margin-left" => style.margin.left = parse_px_value(val).or(style.margin.left),
+            "border" => {
+                if let Some(b) = parse_border_value(val) {
+                    style.border_top = Some(b);
+                    style.border_right = Some(b);
+                    style.border_bottom = Some(b);
+                    style.border_left = Some(b);
+                }
+            }
+            "border-top" => style.border_top = parse_border_value(val).or(style.border_top),
+            "border-right" => style.border_right = parse_border_value(val).or(style.border_right),
+            "border-bottom" => {
+                style.border_bottom = parse_border_value(val).or(style.border_bottom)
+            }
+            "border-left" => style.border_left = parse_border_value(val).or(style.border_left),
+            "border-radius" => {
+                if let Some(r) = parse_px_value(val) {
+                    style.border_radius = Some(r);
+                }
+            }
+            "font-size" => {
+                if let Some(sz) = parse_px_value(val) {
+                    style.font_size = Some(sz);
+                }
+            }
+            "font-weight" => {
+                let lower = val.to_ascii_lowercase();
+                if lower == "bold" || lower == "bolder" || lower.parse::<u16>().is_ok_and(|w| w >= 600) {
+                    style.bold = Some(true);
+                } else if lower == "normal" || lower.parse::<u16>().is_ok_and(|w| w < 600) {
+                    style.bold = Some(false);
+                }
+            }
+            "font-style" => {
+                let lower = val.to_ascii_lowercase();
+                if matches!(lower.as_str(), "italic" | "oblique") {
+                    style.italic = Some(true);
+                } else if lower == "normal" {
+                    style.italic = Some(false);
+                }
+            }
+            "text-decoration" | "text-decoration-line" => {
+                let lower = val.to_ascii_lowercase();
+                if lower.contains("underline") {
+                    style.underline = Some(true);
+                }
+                if lower.contains("line-through") {
+                    style.strikethrough = Some(true);
+                }
+            }
+            "text-align" => {
+                style.text_align = match val.to_ascii_lowercase().as_str() {
+                    "center" => Some(HtmlAlign::Center),
+                    "right" | "end" => Some(HtmlAlign::Right),
+                    "left" | "start" => Some(HtmlAlign::Left),
+                    _ => style.text_align,
+                };
+            }
+            "width" => style.width = parse_css_length(val).or(style.width),
+            "max-width" => style.max_width = parse_css_length(val).or(style.max_width),
+            "height" => style.height = parse_px_value(val).or(style.height),
+            "gap" => style.gap = parse_px_value(val).or(style.gap),
+            "display" => {
+                style.display = match val.to_ascii_lowercase().as_str() {
+                    "none" => Some(HtmlDisplay::None),
+                    "block" => Some(HtmlDisplay::Block),
+                    "inline" | "inline-block" => Some(HtmlDisplay::Inline),
+                    "flex" => Some(HtmlDisplay::Flex),
+                    _ => style.display,
+                };
+            }
+            _ => {}
+        }
+    }
+}
+
+fn apply_box_edges(edges: &mut EdgeSizes, val: &str) {
+    let nums: Vec<f32> = val
+        .split_whitespace()
+        .filter_map(parse_px_value)
+        .collect();
+    match nums.as_slice() {
+        [all] => {
+            edges.top = Some(*all);
+            edges.right = Some(*all);
+            edges.bottom = Some(*all);
+            edges.left = Some(*all);
+        }
+        [v, h] => {
+            edges.top = Some(*v);
+            edges.bottom = Some(*v);
+            edges.right = Some(*h);
+            edges.left = Some(*h);
+        }
+        [t, h, b] => {
+            edges.top = Some(*t);
+            edges.right = Some(*h);
+            edges.left = Some(*h);
+            edges.bottom = Some(*b);
+        }
+        [t, r, b, l, ..] => {
+            edges.top = Some(*t);
+            edges.right = Some(*r);
+            edges.bottom = Some(*b);
+            edges.left = Some(*l);
+        }
+        _ => {}
+    }
+}
+
+fn parse_border_value(val: &str) -> Option<(f32, Option<HtmlColor>)> {
+    if val.eq_ignore_ascii_case("none") || val.trim() == "0" {
+        return Some((0.0, None));
+    }
+    let mut width = None;
+    let mut color = None;
+    // 先把 `rgb(...)` / `rgba(...)` 整体提取，避免内部空格被拆分。
+    let mut rest = val.to_owned();
+    if let Some(idx) = rest.to_ascii_lowercase().find("rgb")
+        && let Some(end) = rest[idx..].find(')')
+    {
+        let fn_str = &rest[idx..idx + end + 1];
+        color = parse_css_color(fn_str);
+        rest.replace_range(idx..idx + end + 1, " ");
+    }
+    for part in rest.split_whitespace() {
+        if width.is_none()
+            && let Some(w) = parse_px_value(part)
+        {
+            width = Some(w);
+        } else if color.is_none()
+            && let Some(c) = parse_css_color(part)
+        {
+            color = Some(c);
+        }
+    }
+    width.map(|w| (w, color))
+}
+
+fn parse_px_value(val: &str) -> Option<f32> {
+    let v = val.trim().to_ascii_lowercase();
+    if v == "0" {
+        return Some(0.0);
+    }
+    if let Some(num) = v.strip_suffix("px") {
+        return num.trim().parse::<f32>().ok().filter(|n| n.is_finite());
+    }
+    if let Some(num) = v.strip_suffix("rem").or_else(|| v.strip_suffix("em")) {
+        return num
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map(|n| n * 16.0);
+    }
+    None
+}
+
+fn parse_css_length(val: &str) -> Option<CssLength> {
+    let v = val.trim();
+    if let Some(pct) = v.strip_suffix('%') {
+        return pct
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .map(CssLength::Percent);
+    }
+    parse_px_value(v).map(CssLength::Px)
+}
+
+fn parse_attr_length(val: &str) -> Option<CssLength> {
+    let v = val.trim();
+    if let Some(len) = parse_css_length(v) {
+        return Some(len);
+    }
+    v.parse::<f32>()
+        .ok()
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .map(CssLength::Px)
+}
+
+pub(super) fn parse_css_color(val: &str) -> Option<HtmlColor> {
+    let v = val.trim();
+    if let Some(hex) = v.strip_prefix('#') {
+        let bytes = hex.as_bytes();
+        return match bytes.len() {
+            3 => {
+                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+                Some(HtmlColor::rgba(r, g, b, 1.0))
+            }
+            6 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                Some(HtmlColor::rgba(r, g, b, 1.0))
+            }
+            8 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                let a = u8::from_str_radix(&hex[6..8], 16).ok()? as f32 / 255.0;
+                Some(HtmlColor::rgba(r, g, b, a))
+            }
+            _ => None,
+        };
+    }
+    let lower = v.to_ascii_lowercase();
+    if let Some(inner) = lower
+        .strip_prefix("rgba(")
+        .or_else(|| lower.strip_prefix("rgb("))
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let normalized = inner.replace('/', ",");
+        let parts: Vec<&str> = if normalized.contains(',') {
+            normalized.split(',').map(str::trim).collect()
+        } else {
+            normalized.split_whitespace().collect()
+        };
+        if parts.len() >= 3 {
+            let r = parse_u8_channel(parts[0])?;
+            let g = parse_u8_channel(parts[1])?;
+            let b = parse_u8_channel(parts[2])?;
+            let a = if let Some(alpha) = parts.get(3) {
+                parse_alpha(alpha)?
+            } else {
+                1.0
+            };
+            return Some(HtmlColor::rgba(r, g, b, a));
+        }
+        return None;
+    }
+    named_css_color(&lower)
+}
+
+fn parse_u8_channel(part: &str) -> Option<u8> {
+    if let Some(pct) = part.strip_suffix('%') {
+        let p = pct.trim().parse::<f32>().ok()?;
+        return Some(((p / 100.0) * 255.0).round().clamp(0.0, 255.0) as u8);
+    }
+    part.trim()
+        .parse::<f32>()
+        .ok()
+        .map(|n| n.round().clamp(0.0, 255.0) as u8)
+}
+
+fn parse_alpha(part: &str) -> Option<f32> {
+    if let Some(pct) = part.strip_suffix('%') {
+        return pct
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .map(|p| (p / 100.0).clamp(0.0, 1.0));
+    }
+    part.trim().parse::<f32>().ok().map(|a| a.clamp(0.0, 1.0))
+}
+
+fn named_css_color(name: &str) -> Option<HtmlColor> {
+    let (r, g, b, a) = match name {
+        "transparent" => (0, 0, 0, 0.0),
+        "black" => (0, 0, 0, 1.0),
+        "white" => (255, 255, 255, 1.0),
+        "red" => (255, 0, 0, 1.0),
+        "green" => (0, 128, 0, 1.0),
+        "blue" => (0, 0, 255, 1.0),
+        "yellow" => (255, 255, 0, 1.0),
+        "orange" => (255, 165, 0, 1.0),
+        "purple" => (128, 0, 128, 1.0),
+        "pink" => (255, 192, 203, 1.0),
+        "cyan" | "aqua" => (0, 255, 255, 1.0),
+        "gray" | "grey" => (128, 128, 128, 1.0),
+        "lightgray" | "lightgrey" => (211, 211, 211, 1.0),
+        "darkgray" | "darkgrey" => (169, 169, 169, 1.0),
+        "silver" => (192, 192, 192, 1.0),
+        "navy" => (0, 0, 128, 1.0),
+        "teal" => (0, 128, 128, 1.0),
+        "maroon" => (128, 0, 0, 1.0),
+        "olive" => (128, 128, 0, 1.0),
+        "lime" => (0, 255, 0, 1.0),
+        _ => return None,
+    };
+    Some(HtmlColor::rgba(r, g, b, a))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_welcome_callout_box_with_rgba_and_border_left() {
+        let html = r#"<div style="padding: 12px 16px; border-left: 4px solid #3498db; background-color: rgba(52, 152, 219, 0.1); border-radius: 4px;">
+  <strong>自定义 HTML 容器测试：</strong> Typora 允许直接混写原生的 HTML 块级元素。
+</div>"#;
+        let tree = parse_html_fragment(html).expect("应成功解析欢迎页 HTML 卡片");
+        assert_eq!(tree.nodes.len(), 1);
+        let HtmlNode::Element(el) = &tree.nodes[0] else {
+            panic!("预期顶层 div 元素");
+        };
+        assert_eq!(el.tag, "div");
+        assert_eq!(el.style.padding.top, Some(12.0));
+        assert_eq!(el.style.padding.left, Some(16.0));
+        assert_eq!(
+            el.style.border_left,
+            Some((4.0, Some(HtmlColor::rgba(0x34, 0x98, 0xdb, 1.0))))
+        );
+        assert_eq!(
+            el.style.background,
+            Some(HtmlColor::rgba(52, 152, 219, 0.1))
+        );
+        assert_eq!(el.style.border_radius, Some(4.0));
+    }
+
+    #[test]
+    fn tolerates_void_tags_and_reports_unclosed_angle_bracket() {
+        let html = "<div>hello<br>world<img src=\"a.png\" width=\"120\"></div>";
+        let tree = parse_html_fragment(html).expect("应容错无斜杠 void 标签");
+        let HtmlNode::Element(el) = &tree.nodes[0] else {
+            panic!("expected div");
+        };
+        assert_eq!(el.children.len(), 4);
+
+        assert!(parse_html_fragment("<div style=\"color: red\"").is_err());
+    }
+
+    #[test]
+    fn parses_multimedia_and_table_and_link_attributes() {
+        let html = r#"
+<video poster="cover.png" width="640" height="360" controls muted>
+  <source src="demo.mp4" type="video/mp4">
+</video>
+<audio src="track.mp3" controls></audio>
+<iframe src="https://example.com/embed" title="示例嵌入" width="100%" height="300"></iframe>
+<table><tr><th>列</th></tr><tr><td><a href="https://example.com">链接</a></td></tr></table>
+"#;
+        let tree = parse_html_fragment(html).expect("应成功解析多媒体与表格 HTML");
+        let elements: Vec<&HtmlElement> = tree
+            .nodes
+            .iter()
+            .filter_map(|n| match n {
+                HtmlNode::Element(el) => Some(el),
+                HtmlNode::Text(_) => None,
+            })
+            .collect();
+        assert_eq!(elements.len(), 4);
+        assert_eq!(elements[0].tag, "video");
+        assert_eq!(elements[0].attr("poster"), Some("cover.png"));
+        assert!(elements[0].has_attr("controls"));
+        assert_eq!(elements[1].tag, "audio");
+        assert_eq!(elements[2].tag, "iframe");
+        assert_eq!(elements[2].style.width, Some(CssLength::Percent(100.0)));
+        assert_eq!(elements[3].tag, "table");
+    }
+}

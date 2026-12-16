@@ -1,8 +1,8 @@
 //! 组合态平移、即时局部修补、分块合并与任务状态同步。
 
 use super::model::{
-    Block, CodeBlock, Heading, ItemMark, Link, Mark, Markdown, MarkdownOptions, Picture,
-    Replacement, Span, Style, Styled, Task,
+    Block, CodeBlock, EmojiSpan, Heading, HtmlBlock, ItemMark, Link, Mark, Markdown,
+    MarkdownOptions, Picture, Replacement, Span, Style, Styled, Task,
 };
 use super::parse::prefix_ends;
 
@@ -186,6 +186,12 @@ impl Markdown {
         for item in &mut self.replacements {
             stretch_span(&mut item.range, start, end, delta);
         }
+        for emoji in &mut self.emojis {
+            stretch_span(&mut emoji.range, start, end, delta);
+        }
+        for block in &mut self.html_blocks {
+            stretch_span(&mut block.range, start, end, delta);
+        }
         for block in &mut self.blocks {
             stretch_span(&mut block.range, start, end, delta);
         }
@@ -286,6 +292,10 @@ impl Markdown {
         });
         self.replacements
             .retain_mut(|item| patch_span(&mut item.range, &edit, delta, false));
+        self.emojis
+            .retain_mut(|emoji| patch_span(&mut emoji.range, &edit, delta, false));
+        self.html_blocks
+            .retain_mut(|block| patch_span(&mut block.range, &edit, delta, true));
         self.tasks
             .retain_mut(|t| patch_span(&mut t.range, &edit, delta, false));
         self.code_blocks
@@ -452,6 +462,17 @@ impl Markdown {
                 range: item.range.start + shift..item.range.end + shift,
                 text: item.text,
             }));
+        self.emojis.retain(|item| !hit(&item.range));
+        self.emojis
+            .extend(fresh.emojis.into_iter().map(|item| EmojiSpan {
+                range: item.range.start + shift..item.range.end + shift,
+                glyph: item.glyph,
+            }));
+        self.html_blocks.retain(|item| !hit(&item.range));
+        self.html_blocks
+            .extend(fresh.html_blocks.into_iter().map(|item| HtmlBlock {
+                range: item.range.start + shift..item.range.end + shift,
+            }));
         self.code_blocks.retain(|item| !hit(&item.range));
         self.code_blocks
             .extend(fresh.code_blocks.into_iter().map(|item| CodeBlock {
@@ -524,6 +545,8 @@ impl Markdown {
         self.links.sort_by_key(|item| item.range.start);
         self.item_marks.sort_by_key(|item| item.item.start);
         self.replacements.sort_by_key(|item| item.range.start);
+        self.emojis.sort_by_key(|item| item.range.start);
+        self.html_blocks.sort_by_key(|b| b.range.start);
         self.code_blocks.sort_by_key(|b| b.range.start);
         self.quotes.sort_by_key(|q| q.start);
         self.items.sort_by_key(|i| i.start);

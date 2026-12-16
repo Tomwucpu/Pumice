@@ -146,6 +146,19 @@ impl EditorView {
                     return el;
                 }
             }
+            K::Html => {
+                if let Some(el) = self.render_html_top_block(
+                    node,
+                    width,
+                    theme,
+                    entity,
+                    measure_only,
+                    window,
+                    cx,
+                ) {
+                    return el;
+                }
+            }
             _ => {}
         }
 
@@ -226,52 +239,6 @@ impl EditorView {
                     window,
                     cx,
                 ));
-            }
-        }
-
-        if node.kind == K::Paragraph
-            && selection.anchor == selection.head
-            && (node.range.start..=node.range.end).contains(&selection.head)
-        {
-            let (start, line) = doc.line(editing_line);
-            if let Some(prefix) = line.get(..selection.head - start)
-                && let Some((before, query)) = prefix.rsplit_once(':')
-                && !query.is_empty()
-                && query.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-                && self.editor.view_syntax().is_some_and(|m| {
-                    !m.styles_in(selection.head - 1..selection.head)
-                        .any(|s| matches!(s.style, pumice_core::Style::Code | pumice_core::Style::Link))
-                })
-            {
-                let mut choices = div().flex().flex_wrap().gap(px(6.));
-                let mut found = false;
-                for &(name, glyph) in pumice_core::EMOJI_CODES
-                    .iter()
-                    .filter(|(name, _)| name.starts_with(query))
-                {
-                    let owner = entity.clone();
-                    let begin = start + before.len();
-                    let end = selection.head
-                        + usize::from(line[selection.head - start..].starts_with(':'));
-                    found = true;
-                    choices = choices.child(
-                        div()
-                            .id(name)
-                            .cursor_pointer()
-                            .text_color(theme.accent.primary)
-                            .child(format!("{glyph} :{name}:"))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |_, win, cx| {
-                                owner.update(cx, |ed, cx| {
-                                    ed.replace(begin..end, &format!(":{name}:"), cx);
-                                    ed.editor.focus.focus(win);
-                                });
-                            }),
-                    );
-                }
-                if found {
-                    body = body.child(choices);
-                }
             }
         }
 
@@ -388,6 +355,71 @@ impl EditorView {
             },
             preview,
         )
+    }
+
+    /// 独立渲染原始 HTML / 多媒体块：非编辑态直接渲染卡片，编辑态上方展开 HTML 源码、下方实时渲染。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn render_html_top_block(
+        &self,
+        node: &TopBlock,
+        width: Pixels,
+        theme: Theme,
+        entity: &Entity<Self>,
+        measure_only: bool,
+        window: &mut Window,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let block = self
+            .html_block_by_start(node.range.start)
+            .or_else(|| self.html_block_at(node.range.start))?;
+        let editing = self.editing_html(block, self.editor.focus.is_focused(window));
+        let reveal = self.source_reveal_snapshot(RevealKind::Html, block.range.start, editing);
+        let Some(snap) = reveal else {
+            return Some(
+                div()
+                    .flex()
+                    .pt(px(node.gap_before))
+                    .justify_center()
+                    .w_full()
+                    .child(self.render_html_card(
+                        block,
+                        width,
+                        theme,
+                        entity,
+                        measure_only,
+                        cx,
+                    ))
+                    .into_any_element(),
+            );
+        };
+        let fallback_height = self.estimate_html_source_height(block, f32::from(width));
+        let preview = self.render_html_live_preview(
+            block,
+            width,
+            theme,
+            entity,
+            measure_only,
+            snap.progress,
+            !snap.target_open,
+            cx,
+        );
+        Some(self.render_revealed_block(
+            node,
+            width,
+            theme,
+            entity,
+            measure_only,
+            window,
+            cx,
+            RevealWrap {
+                kind: RevealKind::Html,
+                start: block.range.start,
+                snap,
+                fallback_height,
+            },
+            preview,
+        ))
     }
 
     /// 独立渲染块级公式顶层块，避免增大递归 `render_block` 的调试栈帧。

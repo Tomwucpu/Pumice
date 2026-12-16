@@ -49,6 +49,12 @@ pub fn plain_text_slice(text: &str, md: &Markdown, r: Span) -> String {
             .filter(|v| v.range.start >= r.start && v.range.end <= r.end)
             .map(|v| (v.range.clone(), v.text.as_str())),
     );
+    edits.extend(
+        md.emojis
+            .iter()
+            .filter(|e| e.range.start >= r.start && e.range.end <= r.end)
+            .map(|e| (e.range.clone(), e.glyph)),
+    );
     edits.sort_by_key(|(s, v)| (s.start, std::cmp::Reverse(s.end), v.is_empty()));
     let mut pos = r.start;
     let mut output = String::new();

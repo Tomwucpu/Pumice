@@ -87,8 +87,10 @@ impl EditorView {
         let now = Instant::now();
         if !self.editor.source {
             let focused = self.editor.focus.is_focused(window);
+            self.sync_emoji_suggest(focused);
             let active_math = self.active_display_math_start(focused);
             let active_mermaid = self.active_mermaid_start(focused);
+            let active_html = self.active_html_start(focused);
             let (reveal_running, reveal_dirty) = {
                 let mut reveals = self.source_reveals.borrow_mut();
                 let mut dirty =
@@ -96,6 +98,11 @@ impl EditorView {
                 dirty.extend(reveals.sync_active(
                     super::source_reveal::RevealKind::Mermaid,
                     active_mermaid,
+                    now,
+                ));
+                dirty.extend(reveals.sync_active(
+                    super::source_reveal::RevealKind::Html,
+                    active_html,
                     now,
                 ));
                 let (running, stepped) = reveals.advance(now);
@@ -306,6 +313,7 @@ impl EditorView {
                     let watch_diagrams = ed.diagram_renderer.pending() && ed.diagram_watch.is_none();
                     let wake_math_errors = ed.take_math_error_wake();
                     let wake_diagram_errors = ed.take_diagram_error_wake();
+                    let wake_html_errors = ed.take_html_error_wake();
                     let probe_pictures = ed.take_picture_probe_trigger();
                     if watch_math {
                         let renderer_weak = list_weak.clone();
@@ -331,6 +339,13 @@ impl EditorView {
                         window.defer(cx, move |_, cx| {
                             let _ = error_weak
                                 .update(cx, |this, cx| this.schedule_diagram_error_wake(cx));
+                        });
+                    }
+                    if wake_html_errors {
+                        let error_weak = list_weak.clone();
+                        window.defer(cx, move |_, cx| {
+                            let _ = error_weak
+                                .update(cx, |this, cx| this.schedule_html_error_wake(cx));
                         });
                     }
                     if probe_pictures {
@@ -654,6 +669,23 @@ impl EditorView {
                 this.editor.expanded_inline = None;
                 this.selected_picture = None;
                 let offset = hit(&this.editor.layouts.borrow(), event.position, true);
+                this.emoji_press = (!this.editor.source && !event.modifiers.shift
+                    && !event.modifiers.control && !event.modifiers.platform)
+                    .then(|| this.editor.layouts.borrow().values().find_map(|layout| layout.emoji_at(event.position)))
+                    .flatten();
+                if this.emoji_press.is_none()
+                    && let Some(emoji_start) = this.emoji_edit
+                {
+                    let keep = offset.is_some_and(|at| {
+                        this.editor
+                            .view_syntax()
+                            .and_then(|s| s.emojis.iter().find(|e| e.range.start == emoji_start))
+                            .is_some_and(|e| e.range.start < at && at < e.range.end)
+                    });
+                    if !keep {
+                        this.emoji_edit = None;
+                    }
+                }
                 this.math_press = (!this.editor.source && !event.modifiers.shift
                     && !event.modifiers.control && !event.modifiers.platform)
                     .then(|| this.editor.layouts.borrow().values().find_map(|layout| layout.formula_at(event.position)))
@@ -688,6 +720,14 @@ impl EditorView {
                     .then(|| {
                         this.diagram_edit.take().or_else(|| {
                             this.mermaid_block_at(this.editor.selection.head)
+                                .map(|b| b.range.start)
+                        })
+                    })
+                    .flatten();
+                let prev_html = (!this.editor.source)
+                    .then(|| {
+                        this.html_edit.take().or_else(|| {
+                            this.html_block_at(this.editor.selection.head)
                                 .map(|b| b.range.start)
                         })
                     })
@@ -770,6 +810,17 @@ impl EditorView {
                         this.sync_source_reveals_for(super::source_reveal::RevealKind::Mermaid, cur);
                     }
                 }
+                if let Some(prev) = prev_html {
+                    let cur = (!this.editor.source)
+                        .then(|| {
+                            this.html_block_at(this.editor.selection.head)
+                                .map(|b| b.range.start)
+                        })
+                        .flatten();
+                    if cur != Some(prev) {
+                        this.sync_source_reveals_for(super::source_reveal::RevealKind::Html, cur);
+                    }
+                }
                 cx.notify();
             }),
         )
@@ -784,6 +835,7 @@ impl EditorView {
             }
             if this.editor.text_drag.should_extend(event.position) {
                 this.math_press = None;
+                this.emoji_press = None;
                 let anchor = this.editor.selection.anchor;
                 let offset = table::hit_table_offset(this, event.position, anchor)
                     .or_else(|| hit(&this.editor.layouts.borrow(), event.position, true));
@@ -801,6 +853,15 @@ impl EditorView {
                 this.editor.text_drag = TextDrag::Idle;
                 if let Some(start) = this.math_press.take() {
                     this.open_math(start, window, cx);
+                } else if let Some(range) = this.emoji_press.take() {
+                    this.emoji_edit = Some(range.start);
+                    this.editor.selection = pumice_core::Selection {
+                        anchor: range.start + 1,
+                        head: range.end.saturating_sub(1).max(range.start + 1),
+                    };
+                    this.editor.caret_on = true;
+                    this.editor.focus.focus(window);
+                    cx.notify();
                 }
                 if this.editor.frozen_inline.take().is_some() {
                     cx.notify();
@@ -812,6 +873,7 @@ impl EditorView {
             cx.listener(|this, _, _, cx| {
                 this.editor.text_drag = TextDrag::Idle;
                 this.math_press = None;
+                this.emoji_press = None;
                 if this.editor.frozen_inline.take().is_some() {
                     cx.notify();
                 }
@@ -1203,7 +1265,14 @@ impl EditorView {
                 .cloned()
                 .collect();
             let code_tokens = if in_code && !raw.is_empty() {
-                self.extract_code_tokens(code_meta, line, line_start, start, raw.len())
+                self.extract_code_tokens(
+                    code_meta,
+                    syntax_live.and_then(|_| self.html_source_at_line(line)),
+                    line,
+                    line_start,
+                    start,
+                    raw.len(),
+                )
             } else {
                 Vec::new()
             };
@@ -1428,7 +1497,20 @@ impl EditorView {
             );
         }
 
-        if !math_previews.is_empty() {
+        if !math_previews.is_empty()
+            || (self.emoji_suggest.is_open()
+                && self
+                    .emoji_suggest
+                    .active_colon
+                    .is_some_and(|c| span.start <= c && c <= span.end))
+            || syntax_live.is_some_and(|s| {
+                !self.emoji_suggest.is_open()
+                    && editor_focused
+                    && s.emojis
+                        .iter()
+                        .any(|e| e.range.start >= span.start && e.range.end <= span.end && revealed.contains(&e.range))
+            })
+        {
             let preview_geometry = Geometry {
                 bounds: Bounds::new(point(px(0.), px(0.)), size(text_width, height)),
                 shape: preview_shape,
@@ -1474,6 +1556,51 @@ impl EditorView {
                     .rounded(px(4.)).px(px(8.)).py(px(4.)).max_w(px(max_w)).child(inner);
                 content = content.relative().child(div().absolute().top(height + pad_top)
                     .left(px(left)).child(deferred(preview).with_priority(1)));
+            }
+            if self.emoji_suggest.is_open()
+                && let Some(colon) = self.emoji_suggest.active_colon
+                && span.start <= colon
+                && colon <= span.end
+            {
+                let colon_x = preview_geometry
+                    .local_x_for_source(colon)
+                    .unwrap_or(px(0.));
+                let base_left = f32::from(indent) + f32::from(colon_x);
+                let left = base_left.min((content_w - 244.0).max(0.0)).max(0.0);
+                content = content.relative().child(self.render_emoji_suggest_popover(
+                    colon,
+                    &self.emoji_suggest.items,
+                    self.emoji_suggest.selected,
+                    left,
+                    height + pad_top + px(2.0),
+                    theme,
+                    entity,
+                ));
+            } else if editor_focused
+                && let Some(syntax) = syntax_live
+            {
+                let doc_ref = &self.editor.doc;
+                for emoji in syntax
+                    .emojis
+                    .iter()
+                    .filter(|e| e.range.start >= span.start && e.range.end <= span.end && revealed.contains(&e.range))
+                {
+                    let emoji_x = preview_geometry
+                        .local_x_for_source(emoji.range.start)
+                        .unwrap_or(px(0.));
+                    let base_left = f32::from(indent) + f32::from(emoji_x);
+                    let left = base_left.min((content_w - 140.0).max(0.0)).max(0.0);
+                    let code = doc_ref.slice(emoji.range.clone());
+                    content = content.relative().child(Self::render_inline_emoji_preview(
+                        emoji.range.start,
+                        emoji.glyph,
+                        &code,
+                        left,
+                        height + pad_top + px(2.0),
+                        content_w,
+                        theme,
+                    ));
+                }
             }
         }
         self.attach_link_tooltip(content, start, span, syntax_live, entity)
@@ -1574,6 +1701,27 @@ impl EditorView {
                     gutter_w: px(layout::code_gutter_width(total_lines)),
                     line_number,
                 })
+            })
+            .or_else(|| {
+                let html = self.html_source_at_line(line)?;
+                let first_line = doc.line_at(html.range.start);
+                let last_line =
+                    doc.line_at(html.range.end.saturating_sub(1).max(html.range.start));
+                let first_row = rows.first(first_line);
+                let last_row = rows.first(last_line + 1).saturating_sub(1);
+                let total_lines = last_line.saturating_sub(first_line) + 1;
+                let line_number =
+                    (row == rows.first(line)).then(|| line.saturating_sub(first_line) + 1);
+                Some(CodeRowInfo {
+                    block_start: html.range.start,
+                    fenced: true,
+                    label: Some(SourceLabel::ReadOnly("HTML")),
+                    copy_range: html.range.clone(),
+                    first_of_code: row == first_row,
+                    last_of_code: row == last_row,
+                    gutter_w: px(layout::code_gutter_width(total_lines)),
+                    line_number,
+                })
             });
         (info, empty_placeholder)
     }
@@ -1623,45 +1771,91 @@ impl EditorView {
         {
             revealed.push(owner.clone());
         }
+        if editor_focused
+            && let Some(syntax) = syntax_live
+        {
+            if self.editor.composition.is_some() || selection_range.is_empty() {
+                if let Some(emoji) = syntax.emoji_at(reveal_head)
+                    && !revealed.contains(&emoji.range)
+                {
+                    revealed.push(emoji.range.clone());
+                }
+            } else if frozen.is_none() {
+                for emoji in &syntax.emojis {
+                    let interior = emoji.range.start + 1..emoji.range.end;
+                    if (self.emoji_edit == Some(emoji.range.start)
+                        && selection_range.start >= emoji.range.start
+                        && selection_range.end <= emoji.range.end)
+                        || interior.contains(&selection_range.start)
+                        || interior.contains(&selection_range.end)
+                    {
+                        if !revealed.contains(&emoji.range) {
+                            revealed.push(emoji.range.clone());
+                        }
+                    }
+                }
+            }
+        }
         revealed
     }
 
     fn extract_code_tokens(
         &self,
         code_meta: Option<&pumice_core::CodeBlock>,
+        html_meta: Option<&pumice_core::HtmlBlock>,
         line: usize,
         line_start: usize,
         start: usize,
         raw_len: usize,
     ) -> Vec<HighlightToken> {
         let (doc, _) = self.editor.view();
-        code_meta
-            .map(|block| {
-                let lines = self.editor.code_highlight(block);
-                let first = doc.line_at(block.content.start);
-                let shift = line_start as isize - start as isize;
-                lines
-                    .get(line.saturating_sub(first))
-                    .map(|tokens| {
-                        tokens
-                            .iter()
-                            .filter_map(|token| {
-                                let from = (token.range.start as isize + shift)
-                                    .clamp(0, raw_len as isize)
-                                    as usize;
-                                let to = (token.range.end as isize + shift)
-                                    .clamp(0, raw_len as isize)
-                                    as usize;
-                                (to > from).then(|| HighlightToken {
-                                    range: from..to,
-                                    kind: token.kind,
-                                })
+        if let Some(block) = code_meta {
+            let lines = self.editor.code_highlight(block);
+            let first = doc.line_at(block.content.start);
+            let shift = line_start as isize - start as isize;
+            return lines
+                .get(line.saturating_sub(first))
+                .map(|tokens| {
+                    tokens
+                        .iter()
+                        .filter_map(|token| {
+                            let from =
+                                (token.range.start as isize + shift).clamp(0, raw_len as isize) as usize;
+                            let to =
+                                (token.range.end as isize + shift).clamp(0, raw_len as isize) as usize;
+                            (to > from).then(|| HighlightToken {
+                                range: from..to,
+                                kind: token.kind,
                             })
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        if let Some(html) = html_meta {
+            let lines = pumice_core::highlight_block(Some("html"), &doc.slice(html.range.clone()));
+            let first = doc.line_at(html.range.start);
+            let shift = line_start as isize - start as isize;
+            return lines
+                .get(line.saturating_sub(first))
+                .map(|tokens| {
+                    tokens
+                        .iter()
+                        .filter_map(|token| {
+                            let from =
+                                (token.range.start as isize + shift).clamp(0, raw_len as isize) as usize;
+                            let to =
+                                (token.range.end as isize + shift).clamp(0, raw_len as isize) as usize;
+                            (to > from).then(|| HighlightToken {
+                                range: from..to,
+                                kind: token.kind,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        Vec::new()
     }
 
     fn shape_or_cached_row(
