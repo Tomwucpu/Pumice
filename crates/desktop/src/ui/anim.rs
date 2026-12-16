@@ -1,7 +1,7 @@
 //! 统一动画时长、缓动函数、可中断 `Tween`、`HoverAnimator`、`ActiveAnimator` 与入场辅助。
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -164,22 +164,41 @@ impl Tween {
     }
 }
 
-/// 按 key 独立管理的悬停动画器，旧项离开不会误清已进入的新项。
+/// 按 key 独立管理的悬停动画器，旧项离开不会误清已进入的新项，并支持同组多成员引用计数。
 #[derive(Clone, Debug, Default)]
 pub struct HoverAnimator {
     current: Option<SharedString>,
+    current_members: HashSet<usize>,
     tweens: HashMap<SharedString, Tween>,
 }
 
 impl HoverAnimator {
     pub fn set_hover(&mut self, key: SharedString, hovered: bool, now: Instant) -> bool {
+        self.set_hover_member(key, 0, hovered, now)
+    }
+
+    /// 按 `(分组键, 成员)` 更新悬停态；同组仍有其他成员处于悬停时，旧成员离开不会清空或触发重绘。
+    pub fn set_hover_member(
+        &mut self,
+        key: SharedString,
+        member: usize,
+        hovered: bool,
+        now: Instant,
+    ) -> bool {
         let prev = self.current.clone();
         if hovered {
             if self.current.as_ref() == Some(&key) {
+                self.current_members.insert(member);
                 return false;
             }
+            self.current_members.clear();
+            self.current_members.insert(member);
             self.current = Some(key);
         } else if self.current.as_ref() == Some(&key) {
+            self.current_members.remove(&member);
+            if !self.current_members.is_empty() {
+                return false;
+            }
             self.current = None;
         } else {
             return false;
@@ -201,6 +220,7 @@ impl HoverAnimator {
     }
 
     pub fn clear(&mut self, instant: bool, now: Instant) -> bool {
+        self.current_members.clear();
         let mut changed = self.current.take().is_some();
         if instant {
             if !self.tweens.is_empty() {
@@ -363,5 +383,22 @@ mod tests {
         let enter = (eased(HOVER).easing)(0.25);
         assert!(hide < enter * 0.5, "hide={hide}, enter={enter}");
         assert!(hide > 0.05, "hide={hide}");
+    }
+
+    #[test]
+    fn grouped_hover_keeps_active_while_any_member_remains_hovered() {
+        let t0 = Instant::now();
+        let mut hover = HoverAnimator::default();
+        assert!(hover.set_hover_member("code:10".into(), 1, true, t0));
+        assert!(hover.is_hovered("code:10"));
+
+        // 向上跨行：第 0 行先进入，第 1 行后离开，不应清空分组悬停态。
+        assert!(!hover.set_hover_member("code:10".into(), 0, true, t0));
+        assert!(!hover.set_hover_member("code:10".into(), 1, false, t0));
+        assert!(hover.is_hovered("code:10"));
+
+        // 最后一个成员离开后才清空。
+        assert!(hover.set_hover_member("code:10".into(), 0, false, t0));
+        assert!(!hover.is_hovered("code:10"));
     }
 }

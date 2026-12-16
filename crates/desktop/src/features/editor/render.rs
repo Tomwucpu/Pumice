@@ -1994,18 +1994,26 @@ impl EditorView {
 
         let hover_owner = entity.clone();
         let hover_key_evt = hover_key.clone();
+        let hover_hit = div()
+            .id(("code-hit", row))
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(-pad_outer)
+            .right(-pad_outer)
+            .on_hover(move |&is_hovered, _, cx| {
+                hover_owner.update(cx, |this, cx| {
+                    this.set_hover_member(hover_key_evt.clone(), row, is_hovered, cx);
+                });
+            });
         let mut card_row = div()
             .id(("code-row", row))
             .relative()
             .w(gutter_w + text_width)
             .pt(pad_top)
             .pb(pad_bottom)
-            .on_hover(move |&is_hovered, _, cx| {
-                hover_owner.update(cx, |this, cx| {
-                    this.set_hover(hover_key_evt.clone(), is_hovered, cx);
-                });
-            })
             .child(card_bg)
+            .child(hover_hit)
             .child(
                 div()
                     .flex()

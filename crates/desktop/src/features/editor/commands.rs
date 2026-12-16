@@ -1813,6 +1813,7 @@ impl EditorView {
         self.emoji_suggest.clear();
         self.emoji_suggest.dismissed_colon = None;
         self.source_reveals.borrow_mut().clear();
+        self.hover.clear(true, std::time::Instant::now());
         table::grid_leave(self, window, cx);
         code_block::cancel_lang_edit(self, window, cx);
         self.clear_composition(cx);

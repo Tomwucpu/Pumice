@@ -24,6 +24,7 @@ impl EditorView {
     ) -> AnyElement {
         let (doc, _) = self.editor.view();
         let mut body = div().flex().flex_col().w(width);
+        let mut code_hover: Option<(SharedString, usize)> = None;
         let mut first_content = node.first_line;
         let mut end_content = node.last_line + 1;
         match node.kind {
@@ -102,6 +103,16 @@ impl EditorView {
                     window,
                     cx,
                 );
+            }
+            K::Code | K::CodeChunk => {
+                if let Some(block) = self.editor.view_syntax().and_then(|m| {
+                    m.code_block_at(node.range.start)
+                        .or_else(|| m.code_block_at(doc.line_end(node.first_line)))
+                }) {
+                    let hover_key: SharedString = format!("code:{}", block.range.start).into();
+                    let member = (1usize << (usize::BITS - 2)) | node.range.start;
+                    code_hover = Some((hover_key, member));
+                }
             }
             K::Toc => {
                 body = body
@@ -268,12 +279,35 @@ impl EditorView {
             }
         }
 
+        let body_el: AnyElement = if let Some((hover_key, member)) = code_hover {
+            let hover_owner = entity.clone();
+            let pad = px(metrics::CODE_PAD_OUTER);
+            body.id(("code-block-hover", node.range.start))
+                .relative()
+                .on_hover(move |&is_hovered, _, cx| {
+                    hover_owner.update(cx, |this, cx| {
+                        this.set_hover_member(hover_key.clone(), member, is_hovered, cx);
+                    });
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(-pad)
+                        .right(-pad),
+                )
+                .into_any_element()
+        } else {
+            body.into_any_element()
+        };
+
         div()
             .flex()
             .pt(px(node.gap_before))
             .justify_center()
             .w_full()
-            .child(body)
+            .child(body_el)
             .into_any_element()
     }
 
@@ -483,7 +517,20 @@ impl EditorView {
         let rows = self.editor.view_rows();
         let visible_rows = rows.row(doc, node.range.start)
             ..rows.row(doc, node.range.end.saturating_sub(1).max(node.range.start)) + 1;
-        let mut source_col = div().relative().flex().flex_col().w(width).flex_shrink_0();
+        let hover_key: SharedString = format!("code:{}", wrap.start).into();
+        let hover_owner = entity.clone();
+        let mut source_col = div()
+            .id(("reveal-code-hover", wrap.start))
+            .relative()
+            .flex()
+            .flex_col()
+            .w(width)
+            .flex_shrink_0()
+            .on_hover(move |&is_hovered, _, cx| {
+                hover_owner.update(cx, |this, cx| {
+                    this.set_hover_member(hover_key.clone(), usize::MAX, is_hovered, cx);
+                });
+            });
         for line in node.first_line..node.last_line + 1 {
             for row in
                 rows.first(line).max(visible_rows.start)..rows.first(line + 1).min(visible_rows.end)

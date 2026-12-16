@@ -235,6 +235,7 @@ impl EditorView {
         table::clear_grid_selection(self);
         self.code_block.reset();
         self.code_block.clear_copied();
+        self.hover.clear(true, Instant::now());
         self.editor.load(text, recovered, caret, self.markdown_options);
         self.editor.measured_width_bits = None;
         self.editor.measured_dark = None;
@@ -321,6 +322,7 @@ impl EditorView {
         table::clear_grid_selection(self);
         self.code_block.reset();
         self.code_block.clear_copied();
+        self.hover.clear(true, Instant::now());
         self.editor.load_prebuilt(prebuilt, caret);
         self.editor.measured_width_bits = None;
         self.editor.measured_dark = None;
@@ -380,6 +382,18 @@ impl EditorView {
 
     pub fn set_hover(&mut self, key: SharedString, hovered: bool, cx: &mut Context<Self>) {
         if self.hover.set_hover(key, hovered, Instant::now()) {
+            cx.notify();
+        }
+    }
+
+    pub fn set_hover_member(
+        &mut self,
+        key: SharedString,
+        member: usize,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.hover.set_hover_member(key, member, hovered, Instant::now()) {
             cx.notify();
         }
     }
