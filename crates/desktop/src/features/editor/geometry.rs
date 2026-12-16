@@ -42,7 +42,7 @@ impl Geometry {
                 let local = display_pos - chunk.display_range.start;
                 return chunk.shaped.as_ref().map_or_else(
                     || if local * 2 >= chunk.display_range.len() { chunk.x_end } else { chunk.x_start },
-                    |text| chunk.x_start + text.x_for_index(local),
+                    |text| chunk.x_start + text.unwrapped_layout.x_for_index(local),
                 );
             }
         }
@@ -313,7 +313,7 @@ impl Geometry {
                     .unwrap_or(last_chunk);
                 let within = target_chunk.shaped.as_ref().map_or_else(
                     || if local.x >= (target_chunk.x_start + target_chunk.x_end) / 2. { target_chunk.display_range.len() } else { 0 },
-                    |text| text.closest_index_for_x((local.x - target_chunk.x_start).max(px(0.))),
+                    |text| text.unwrapped_layout.closest_index_for_x((local.x - target_chunk.x_start).max(px(0.))),
                 );
                 projection.source_index(target_chunk.display_range.start + within)
             }

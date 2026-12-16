@@ -587,7 +587,7 @@ pub(crate) struct RichChunk {
     pub x_start: Pixels,
     pub x_end: Pixels,
     pub y_offset: Pixels,
-    pub shaped: Option<ShapedLine>,
+    pub shaped: Option<WrappedLine>,
     pub(super) formula: Option<FormulaImage>,
     pub formula_scale: f32,
 }
@@ -703,6 +703,21 @@ fn slice_runs(run_offsets: &[(Range<usize>, &TextRun)], from: usize, to: usize) 
         }
     }
     out
+}
+
+/// 按单行无折行方式排版多样式文本，规避 `gpui::WindowTextSystem::shape_line`
+/// 在相邻 `TextRun` 装饰相同时跳过 `resolve_font` 导致字重/斜体切换丢失的问题。
+pub(crate) fn shape_unwrapped_line(
+    text_system: &WindowTextSystem,
+    text: SharedString,
+    font_size: Pixels,
+    runs: &[TextRun],
+) -> WrappedLine {
+    text_system
+        .shape_text(text, font_size, runs, None, None)
+        .ok()
+        .and_then(|mut lines| lines.drain(..).next())
+        .unwrap_or_default()
 }
 
 pub(crate) fn shape_rich_row(
@@ -828,17 +843,19 @@ pub(crate) fn shape_rich_row(
         while rem_start < group_end {
             let rem_runs = slice_runs(&run_offsets, rem_start, group_end);
             let slice = &display[rem_start..group_end];
-            let shaped = window.text_system().shape_line(
+            let shaped = shape_unwrapped_line(
+                window.text_system(),
                 SharedString::from(slice.to_owned()),
                 chunk_font_size,
                 &rem_runs,
-                None,
             );
+            let shaped_layout = &shaped.unwrapped_layout;
             let chunk_baseline =
-                (projection.line_height - shaped.ascent - shaped.descent) / 2. + shaped.ascent;
+                (projection.line_height - shaped_layout.ascent - shaped_layout.descent) / 2.
+                    + shaped_layout.ascent;
             let y_offset = norm_baseline - chunk_baseline + projection.font_size * rs.y_shift;
-            if cur_x + shaped.width <= text_width {
-                let x_end = cur_x + shaped.width;
+            if cur_x + shaped_layout.width <= text_width {
+                let x_end = cur_x + shaped_layout.width;
                 cur_chunks.push(RichChunk {
                     display_range: rem_start..group_end,
                     x_start: cur_x,
@@ -855,7 +872,7 @@ pub(crate) fn shape_rich_row(
             let mut prev_space = false;
             for (idx, ch) in slice.char_indices() {
                 let next_idx = idx + ch.len_utf8();
-                if shaped.x_for_index(next_idx) > avail {
+                if shaped_layout.x_for_index(next_idx) > avail {
                     break;
                 }
                 best_fit = next_idx;
@@ -878,17 +895,18 @@ pub(crate) fn shape_rich_row(
             }
             let piece_end = rem_start + split;
             let piece_runs = slice_runs(&run_offsets, rem_start, piece_end);
-            let piece_shaped = window.text_system().shape_line(
+            let piece_shaped = shape_unwrapped_line(
+                window.text_system(),
                 SharedString::from(display[rem_start..piece_end].to_owned()),
                 chunk_font_size,
                 &piece_runs,
-                None,
             );
+            let piece_layout = &piece_shaped.unwrapped_layout;
             let piece_baseline =
-                (projection.line_height - piece_shaped.ascent - piece_shaped.descent) / 2.
-                    + piece_shaped.ascent;
+                (projection.line_height - piece_layout.ascent - piece_layout.descent) / 2.
+                    + piece_layout.ascent;
             let piece_y = norm_baseline - piece_baseline + projection.font_size * rs.y_shift;
-            let x_end = cur_x + piece_shaped.width;
+            let x_end = cur_x + piece_layout.width;
             cur_chunks.push(RichChunk {
                 display_range: rem_start..piece_end,
                 x_start: cur_x,
@@ -1204,5 +1222,25 @@ mod tests {
         let code_bg: Hsla = mix(theme.markdown.inline_code_bg, theme.states.sel, 0.55).into();
         assert_eq!(projection.runs[0].background_color, Some(code_bg));
         assert_eq!(projection.runs[1].background_color, Some(sel_bg));
+    }
+
+    #[test]
+    fn nested_strong_inside_emphasis_with_inline_code_keeps_bold_when_unfocused() {
+        let text = "*(请确保在 **偏好设置 -> Markdown -> 图表** 中勾选了 `图表 (Sequence, Flowchart, Mermaid)`)*";
+        let em_only = [0..text.len()];
+
+        for revealed in [&[][..], &em_only[..]] {
+            let proj = project(text, RenderMode::Live, revealed);
+            assert!(proj.has_scaled_runs());
+            let mut offset = 0;
+            let bold_run = proj.runs.iter().find_map(|run| {
+                let slice = &proj.display[offset..offset + run.len];
+                offset += run.len;
+                (slice == "偏好设置 -> Markdown -> 图表").then_some(run)
+            });
+            let bold_run = bold_run.expect("应保留加粗文本分段");
+            assert_eq!(bold_run.font.weight, gpui::FontWeight::BOLD);
+            assert_eq!(bold_run.font.style, gpui::FontStyle::Italic);
+        }
     }
 }

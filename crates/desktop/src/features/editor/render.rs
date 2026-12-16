@@ -17,7 +17,10 @@ use super::{
     code_block,
     geometry::{Geometry, hit},
     layout, picture,
-    projection::{Projection, RowLayout, extract_bg_spans, shape_rich_row, should_draw_heading_underline},
+    projection::{
+        Projection, RowLayout, extract_bg_spans, shape_rich_row, shape_unwrapped_line,
+        should_draw_heading_underline,
+    },
     state::{
         CodeRowInfo, EditorState, MEASURE_FRAME_BUDGET, SCROLLBAR_HOLD, ShapeEntry, ShapeKey,
         SourceLabel, TextDrag, code_block_body_lines, code_block_copy_range, compute_scrollbar_metrics,
@@ -1234,15 +1237,13 @@ impl EditorView {
                         .max()
                         .unwrap_or(px(0.))
                 } else {
-                    window
-                        .text_system()
-                        .shape_line(
-                            projection.display.clone(),
-                            projection.font_size,
-                            &projection.runs,
-                            None,
-                        )
-                        .width
+                    shape_unwrapped_line(
+                        window.text_system(),
+                        projection.display.clone(),
+                        projection.font_size,
+                        &projection.runs,
+                    )
+                    .width()
                 };
                 text_width = text_width.min(natural.ceil().max(px(1.)));
                 shape_key.width = f32::from(text_width).to_bits();
@@ -2086,7 +2087,7 @@ fn render_text_layer(shape: &Rc<ShapeEntry>, line_height: Pixels) -> AnyElement 
                             let _ = window.paint_image(Bounds::new(origin, size), Corners::default(),
                                 image.image.clone(), 0, false);
                         } else if let Some(text) = &chunk.shaped {
-                            let _ = text.paint(origin, line_height, window, cx);
+                            let _ = text.paint(origin, line_height, TextAlign::default(), None, window, cx);
                         }
                     }
                     sub_y += sub.height(line_height);
