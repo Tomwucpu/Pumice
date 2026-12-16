@@ -156,7 +156,7 @@ impl EntityInputHandler for EditorView {
         });
         self.editor.reset_items();
         self.editor.list.scroll_to(scroll);
-        self.editor.reveal(selection.head);
+        self.editor.pending_reveal = Some(selection.head);
         cx.notify();
     }
 

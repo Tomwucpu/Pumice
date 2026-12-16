@@ -1121,6 +1121,26 @@ pub(super) fn top_aligned(item: usize) -> ListOffset {
     }
 }
 
+/// 计算 `ListState::splice` 后需要显式修正的视口顶部滚动偏移；仅在视口首行受影响时返回修正值。
+pub(super) fn spliced_top_scroll(
+    old_splice: &Range<usize>,
+    prev_scroll: ListOffset,
+    top_was_deleted: bool,
+    restored_top_item: usize,
+    after_head_item: usize,
+) -> Option<ListOffset> {
+    if top_was_deleted {
+        Some(top_aligned(after_head_item))
+    } else if old_splice.contains(&prev_scroll.item_ix) {
+        Some(ListOffset {
+            item_ix: restored_top_item,
+            offset_in_item: prev_scroll.offset_in_item,
+        })
+    } else {
+        None
+    }
+}
+
 pub(super) fn reveal_scroll(list: &ListState, item: usize) -> Option<ListOffset> {
     list.bounds_for_item(item)
         .is_none()
@@ -1619,5 +1639,65 @@ mod tests {
         assert_eq!(list.logical_scroll_top().item_ix, target_item);
         assert_eq!(list.logical_scroll_top().offset_in_item, px(0.));
         assert_eq!(selection, Selection { anchor: caret, head: caret + 3 });
+    }
+
+    #[test]
+    fn source_splice_preserves_scroll_instead_of_top_aligning_edited_row() {
+        use gpui::{ListAlignment, ListOffset, ListState, px};
+
+        let list = ListState::new(20, ListAlignment::Top, px(160.));
+        let prev_scroll = ListOffset {
+            item_ix: 3,
+            offset_in_item: px(8.),
+        };
+        list.scroll_to(prev_scroll);
+
+        // 编辑视口中部第 10 行：splice 后该行变为未测量，若同步调用 reveal_scroll 会误将第 10 行顶到视口顶部
+        let edited = 10..11;
+        list.splice(edited.clone(), 1);
+        assert_eq!(reveal_scroll(&list, 10).map(|top| top.item_ix), Some(10));
+        assert_eq!(
+            super::spliced_top_scroll(&edited, prev_scroll, false, 3, 10).map(|top| top.item_ix),
+            None
+        );
+        // 保持当前视口顶部第 3 行及其子行偏移不变
+        assert_eq!(list.logical_scroll_top().item_ix, 3);
+        assert_eq!(list.logical_scroll_top().offset_in_item, px(8.));
+
+        // 在第 3 行上方插入 2 行时，logical_scroll_top 自动顺移到第 5 行且子行偏移不丢失
+        let above = 1..2;
+        list.splice(above.clone(), 3);
+        assert_eq!(
+            super::spliced_top_scroll(&above, prev_scroll, false, 5, 1).map(|top| top.item_ix),
+            None
+        );
+        assert_eq!(list.logical_scroll_top().item_ix, 5);
+        assert_eq!(list.logical_scroll_top().offset_in_item, px(8.));
+    }
+
+    #[test]
+    fn spliced_top_scroll_restores_partial_top_row_or_tracks_deleted_top() {
+        use gpui::{ListAlignment, ListOffset, ListState, px};
+
+        let list = ListState::new(12, ListAlignment::Top, px(160.));
+        let prev_scroll = ListOffset {
+            item_ix: 4,
+            offset_in_item: px(12.),
+        };
+        list.scroll_to(prev_scroll);
+
+        // 编辑当前视口顶部所在的折行时，splice 会把 offset_in_item 清零，需恢复原偏移
+        let top_edit = 4..5;
+        list.splice(top_edit.clone(), 1);
+        assert_eq!(list.logical_scroll_top().offset_in_item, px(0.));
+        let restored = super::spliced_top_scroll(&top_edit, prev_scroll, false, 4, 4).unwrap();
+        list.scroll_to(restored);
+        assert_eq!(list.logical_scroll_top().item_ix, 4);
+        assert_eq!(list.logical_scroll_top().offset_in_item, px(12.));
+
+        // 若视口顶部所在行本身被删除合并到前一行，则对齐到新光标所在行
+        let deleted = super::spliced_top_scroll(&(3..5), prev_scroll, true, 3, 3).unwrap();
+        assert_eq!(deleted.item_ix, 3);
+        assert_eq!(deleted.offset_in_item, px(0.));
     }
 }

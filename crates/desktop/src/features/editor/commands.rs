@@ -15,7 +15,7 @@ use super::{
     state::{
         EditorState, SYNC_PARSE_LIMIT, ScrollAnim, code_block_body_lines,
         code_block_copy_range, diff_block_splice, is_hidden_fence_line,
-        is_hidden_math_fence_line, top_aligned,
+        is_hidden_math_fence_line, spliced_top_scroll,
     },
 };
 use crate::features::{
@@ -159,15 +159,14 @@ impl EditorView {
             .update(first, last + 1 - first, added, &self.editor.doc);
         if self.editor.source {
             let new_count = self.editor.rows.first(first + added) - first_row;
-            let width = self.fallback_content_width();
-            let new_estimates: Vec<f32> = (first_row..first_row + new_count)
-                .map(|ix| self.estimate_item_height(ix, width))
-                .collect();
-            self.editor.heights.splice(first_row..last_row, new_estimates);
-            self.editor.list.splice(first_row..last_row, new_count);
-        }
-        if reveal_after && self.editor.source {
-            self.editor.reveal(after.head);
+            self.splice_list_preserving_top(
+                first_row..last_row,
+                new_count,
+                top_was_deleted,
+                prev_scroll,
+                prev_top_offset,
+                after.head,
+            );
         }
         self.editor.shapes.borrow_mut().clear();
         self.sync_parse_after_edit(cx);
@@ -192,29 +191,52 @@ impl EditorView {
             let new_items = &self.editor.block_tree.items;
             let (old_splice, new_count) =
                 diff_block_splice(&old_items, new_items, &range, text.len());
-            let width = self.fallback_content_width();
-            let new_estimates: Vec<f32> = (old_splice.start..old_splice.start + new_count)
-                .map(|ix| self.estimate_item_height(ix, width))
-                .collect();
-            self.editor.heights.splice(old_splice.clone(), new_estimates);
-            let top_in_splice = old_splice.contains(&prev_scroll.item_ix);
-            self.editor.list.splice(old_splice, new_count);
-            if top_was_deleted {
-                self.editor.list.scroll_to(top_aligned(self.editor.item_at(after.head)));
-            } else if top_in_splice {
-                self.editor.list.scroll_to(ListOffset {
-                    item_ix: self.editor.item_at(prev_top_offset),
-                    offset_in_item: prev_scroll.offset_in_item,
-                });
-            }
-            if reveal_after {
-                self.editor.pending_reveal = Some(after.head);
-            }
+            self.splice_list_preserving_top(
+                old_splice,
+                new_count,
+                top_was_deleted,
+                prev_scroll,
+                prev_top_offset,
+                after.head,
+            );
+        }
+        if reveal_after {
+            self.editor.pending_reveal = Some(after.head);
         }
         self.anchor_scroll_after_edit(before_pad, cx);
         self.schedule_parse(cx);
         cx.emit(EditorEvent::DocEdited);
         cx.notify();
+    }
+
+    /// 增量更新高度表与虚拟列表，并在视口首行受影响时维持顶部滚动锚点。
+    fn splice_list_preserving_top(
+        &mut self,
+        old_splice: Range<usize>,
+        new_count: usize,
+        top_was_deleted: bool,
+        prev_scroll: ListOffset,
+        prev_top_offset: usize,
+        after_head: usize,
+    ) {
+        let width = self.fallback_content_width();
+        let new_estimates: Vec<f32> = (old_splice.start..old_splice.start + new_count)
+            .map(|ix| self.estimate_item_height(ix, width))
+            .collect();
+        self.editor.heights.splice(old_splice.clone(), new_estimates);
+        self.editor.list.splice(old_splice.clone(), new_count);
+        let restored_top_item = (!top_was_deleted && old_splice.contains(&prev_scroll.item_ix))
+            .then(|| self.editor.item_at(prev_top_offset))
+            .unwrap_or(prev_scroll.item_ix);
+        if let Some(scroll) = spliced_top_scroll(
+            &old_splice,
+            prev_scroll,
+            top_was_deleted,
+            restored_top_item,
+            self.editor.item_at(after_head),
+        ) {
+            self.editor.list.scroll_to(scroll);
+        }
     }
 
     pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
