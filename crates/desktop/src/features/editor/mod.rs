@@ -7,6 +7,7 @@ mod diagram_edit;
 mod diagram_render;
 mod diagram_vector;
 mod emoji_suggest;
+mod fence_suggest;
 mod geometry;
 mod html_edit;
 mod html_parse;
@@ -35,7 +36,7 @@ use std::{
 };
 
 use gpui::*;
-use pumice_core::{Markdown, MarkdownOptions, Selection};
+use pumice_core::{EditOptions, Markdown, MarkdownOptions, Selection};
 use pumice_storage::{PendingPicture, ResolvedPicture, image_size, resolve_picture_source};
 
 use self::{
@@ -77,6 +78,8 @@ pub struct EditorView {
     pub table: TableState,
     pub code_block: CodeBlockState,
     pub markdown_options: MarkdownOptions,
+    pub edit_options: EditOptions,
+    pub(super) editing_guard_line: Option<usize>,
     pub doc_path: Option<PathBuf>,
     pub pending_pictures: Vec<PendingPicture>,
     pub table_widths: BTreeMap<String, Vec<f32>>,
@@ -106,6 +109,7 @@ pub struct EditorView {
     emoji_edit: Option<usize>,
     emoji_press: Option<Range<usize>>,
     emoji_suggest: emoji_suggest::EmojiSuggestState,
+    fence_suggest: fence_suggest::FenceSuggestState,
     source_reveals: Rc<RefCell<source_reveal::SourceRevealAnimator>>,
     picture_sizes: RefCell<HashMap<PathBuf, Option<(u32, u32)>>>,
     picture_probing: RefCell<HashSet<PathBuf>>,
@@ -125,6 +129,7 @@ impl EventEmitter<EditorEvent> for EditorView {}
 impl EditorView {
     pub fn new(
         markdown_options: MarkdownOptions,
+        edit_options: EditOptions,
         table_widths: BTreeMap<String, Vec<f32>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -138,6 +143,8 @@ impl EditorView {
             table: TableState::default(),
             code_block: CodeBlockState::default(),
             markdown_options,
+            edit_options,
+            editing_guard_line: None,
             doc_path: None,
             pending_pictures: Vec::new(),
             table_widths,
@@ -167,6 +174,7 @@ impl EditorView {
             emoji_edit: None,
             emoji_press: None,
             emoji_suggest: emoji_suggest::EmojiSuggestState::default(),
+            fence_suggest: fence_suggest::FenceSuggestState::default(),
             source_reveals: Rc::new(RefCell::new(source_reveal::SourceRevealAnimator::default())),
             picture_sizes: RefCell::new(HashMap::new()),
             picture_probing: RefCell::new(HashSet::new()),
@@ -224,6 +232,9 @@ impl EditorView {
         self.emoji_press = None;
         self.emoji_suggest.clear();
         self.emoji_suggest.dismissed_colon = None;
+        self.fence_suggest.clear();
+        self.fence_suggest.dismissed_line = None;
+        self.editing_guard_line = None;
         self.source_reveals.borrow_mut().clear();
         self.last_outline_sync = None;
         self.picture_sizes.borrow_mut().clear();
@@ -311,6 +322,9 @@ impl EditorView {
         self.emoji_press = None;
         self.emoji_suggest.clear();
         self.emoji_suggest.dismissed_colon = None;
+        self.fence_suggest.clear();
+        self.fence_suggest.dismissed_line = None;
+        self.editing_guard_line = None;
         self.source_reveals.borrow_mut().clear();
         self.last_outline_sync = None;
         self.picture_sizes.borrow_mut().clear();
@@ -417,6 +431,13 @@ impl EditorView {
         self.emoji_press = None;
         self.emoji_suggest.clear();
         self.emoji_suggest.dismissed_colon = None;
+        self.fence_suggest.clear();
+        self.fence_suggest.dismissed_line = None;
+        if let Some(prev_guard) = self.editing_guard_line.take()
+            && !self.editor.source
+        {
+            self.reparse_after_guard_change(prev_guard, cx);
+        }
         // 失焦统一收起公式与 Mermaid 的编辑态，触发平滑收起动画并折叠回渲染结果。
         if !self.editor.source {
             let had_diagram = self
@@ -570,6 +591,9 @@ impl EditorView {
         }
         if self.editor.focus.is_focused(window) {
             if self.dismiss_emoji_suggest(cx) {
+                return true;
+            }
+            if self.dismiss_fence_suggest(cx) {
                 return true;
             }
             if self.emoji_edit.take().is_some() {

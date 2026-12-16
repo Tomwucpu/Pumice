@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use gpui::{Context, Task};
-use pumice_core::MarkdownOptions;
+use pumice_core::{EditOptions, MarkdownOptions};
 use pumice_storage::{
     Draft, PendingPicture, Settings, Store, disk_hash, original_reference, prepare_pictures, stage,
     write_document,
@@ -88,6 +88,15 @@ impl DocumentSession {
             superscript: self.settings.markdown.enable_superscript,
             subscript: self.settings.markdown.enable_subscript,
             inline_math: self.settings.markdown.enable_inline_math,
+        }
+    }
+
+    pub fn edit_options(&self) -> EditOptions {
+        EditOptions {
+            auto_pair_brackets: self.settings.markdown.auto_pair_brackets,
+            auto_pair_markdown: self.settings.markdown.auto_pair_markdown,
+            inline_math: self.settings.markdown.enable_inline_math,
+            remap_cjk_punctuation: self.settings.markdown.remap_cjk_punctuation,
         }
     }
 

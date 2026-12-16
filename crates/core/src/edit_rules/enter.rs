@@ -1,16 +1,100 @@
-//! 回车分块、自动闭合围栏/表格、列表续写与退出容器规则。
+//! 回车分块、原子锁定围栏/公式/YAML/分割线/TOC/表格、列表续写与退出容器规则。
 
-use super::{EditPlan, apply_renumber_tail, edit, replace};
+use super::{EditOptions, EditPlan, apply_renumber_tail, edit, replace};
 use crate::{Continuation, Markdown, Selection, continuation, dedent_line, indent_step, parse_prefix};
 
+/// 判断紧随当前行 `line_end` 之后的下一行是否存在非空内容（用于决定锁定块后是否补空行分隔）。
+fn next_line_is_non_empty(text: &str, line_end: usize) -> bool {
+    let rest = &text[line_end..];
+    let Some(after_nl) = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n')) else {
+        return false;
+    };
+    let next_end = after_nl.find('\n').unwrap_or(after_nl.len());
+    !after_nl[..next_end].trim().is_empty()
+}
+
+/// 判断整行（去掉首尾空白后）是否为 CommonMark 水平分割线（3+ 同款 `-`/`*`/`_`，中间允许空格/制表符）。
+fn is_ascii_hr_line(trimmed: &str) -> bool {
+    let Some(&first) = trimmed.as_bytes().first() else {
+        return false;
+    };
+    if !matches!(first, b'-' | b'*' | b'_') {
+        return false;
+    }
+    let mut count = 0usize;
+    for b in trimmed.bytes() {
+        if b == first {
+            count += 1;
+        } else if !matches!(b, b' ' | b'\t') {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+/// 判断是否为中文破折号组成的分割线/YAML 触发行（如 `———`、`——`）。
+fn is_cjk_dash_line(trimmed: &str, min_count: usize) -> bool {
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        if ch == '—' {
+            count += 1;
+        } else {
+            return false;
+        }
+    }
+    count >= min_count
+}
+
+/// 解析待提交的代码块围栏行（0–3 空格 + ≥3 个 `` ` `` / `~` / 中文 `·` + 可选语言 info）。
+fn parse_pending_fence_line<'a>(
+    line: &'a str,
+    remap_cjk: bool,
+) -> Option<(&'a str, char, usize, &'a str)> {
+    let lead = line.bytes().take_while(|&b| b == b' ').count();
+    if lead > 3 {
+        return None;
+    }
+    let rest = &line[lead..];
+    let ch = rest.chars().next()?;
+    let allowed = matches!(ch, '`' | '~') || (remap_cjk && ch == '·');
+    if !allowed {
+        return None;
+    }
+    let count = rest.chars().take_while(|&c| c == ch).count();
+    if count < 3 {
+        return None;
+    }
+    let info = &rest[count * ch.len_utf8()..];
+    if ch == '`' && info.contains('`') {
+        return None;
+    }
+    if ch == '·' && info.contains('·') {
+        return None;
+    }
+    Some((&line[..lead], ch, count, info.trim()))
+}
+
 pub fn plan_enter(text: &str, sel: Selection, md: &Markdown, soft: bool) -> EditPlan {
+    plan_enter_with(text, sel, md, soft, EditOptions::default())
+}
+
+/// 统一回车编辑规划：覆盖 FrontMatter、代码块缩进继承、围栏/公式/YAML/HR/TOC/表格锁定、列表与标题拆分。
+pub fn plan_enter_with(
+    text: &str,
+    sel: Selection,
+    md: &Markdown,
+    soft: bool,
+    opts: EditOptions,
+) -> EditPlan {
     let r = sel.range();
     let at = r.start;
     let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
     let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
     let line = text[start..end].trim_end_matches('\r');
+    let line_raw_end = start + line.len();
     let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    // 元数据保留当前缩进，列表和引用标记均按 YAML 原文处理。
+
+    // 1. YAML Front Matter 正文：保留当前缩进。
     if md.front_matter.as_ref().is_some_and(|block| block.contains(&at))
         && !md.front_matter_fence(start)
     {
@@ -20,70 +104,132 @@ pub fn plan_enter(text: &str, sel: Selection, md: &Markdown, soft: bool) -> Edit
             .collect();
         return replace(r, &format!("{nl}{indent}"));
     }
+
+    // 2. 已闭合代码块正文内部：继承前导缩进。
+    let in_closed_code = md
+        .code_block_at(at.saturating_sub(1))
+        .or_else(|| md.code_block_at(at))
+        .is_some_and(|b| {
+            (!b.fenced || b.close_line.is_some()) && b.content.start <= at && at <= b.content.end
+        });
+    if in_closed_code {
+        let indent: String = text[start..at]
+            .chars()
+            .take_while(|c| matches!(c, ' ' | '\t'))
+            .collect();
+        return replace(r, &format!("{nl}{indent}"));
+    }
+
+    // 3. 软换行（Shift+Enter）。
     if soft {
-        // 引用的软换行延续当前引用层级，代码正文中的大于号保持字面含义。
         if md.quote_depth(start) > 0
-            && md.code_block_at(at.saturating_sub(1)).is_none()
             && let Some(prefix) = parse_prefix(line)
         {
             return replace(r, &format!("{nl}{}", prefix.quote));
         }
         return replace(r, nl);
     }
+
+    // 4. 空选区行尾块级结构原子锁定（围栏代码块 / 数学块 / YAML / 分割线 / [TOC] / 表格）。
     let t = line.trim();
-    if at == start + line.len() && r.is_empty() {
-        let fence = t
-            .as_bytes()
-            .first()
-            .filter(|&&b| matches!(b, b'`' | b'~'))
-            .map_or(0, |&b| t.bytes().take_while(|&c| c == b).count());
-        let closing = if t == "---" && start == 0 || t == "$$" {
-            Some(t)
-        } else if fence >= 3
-            && md
-                .code_block_at(at.saturating_sub(1))
-                .is_some_and(|b| b.open_line.start == start && b.close_line.is_none())
+    if at == line_raw_end && r.is_empty() {
+        // (a) 围栏代码块锁定（```` ``` ```` / `~~~` / 中文 `···` + 可选语言名）。
+        if let Some((indent, ch, count, lang)) =
+            parse_pending_fence_line(line, opts.remap_cjk_punctuation)
         {
-            Some(&t[..fence])
-        } else {
-            None
-        };
-        if let Some(close) = closing {
-            return edit(r, format!("{nl}{nl}{close}"), at + nl.len());
+            let norm_ch = if ch == '·' { '`' } else { ch };
+            let fence: String = std::iter::repeat_n(norm_ch, count).collect();
+            let open = format!("{indent}{fence}{lang}");
+            let close = format!("{indent}{fence}");
+            let sep_after = if next_line_is_non_empty(text, end) {
+                nl
+            } else {
+                ""
+            };
+            let replacement = format!("{open}{nl}{indent}{nl}{close}{sep_after}");
+            let caret = start + open.len() + nl.len() + indent.len();
+            return edit(start..line_raw_end, replacement, caret);
         }
-    }
-    if md
-        .code_block_at(at.saturating_sub(1))
-        .is_some_and(|b| b.content.start <= at && at <= b.content.end)
-    {
-        return replace(r, nl);
-    }
-    if at == start + line.len()
-        && md.tables.iter().all(|v| !v.contains(&start))
-        && let Some(inner) = t.strip_prefix('|').and_then(|v| v.strip_suffix('|'))
-        && !inner.trim().is_empty()
-    {
-        let mut escaped = false;
-        let mut count = 1;
-        for ch in inner.chars() {
-            if ch == '|' && !escaped {
-                count += 1;
+
+        // (b) 块级数学公式 `$$` 锁定。
+        let lead = line.bytes().take_while(|&b| b == b' ').count();
+        if lead <= 3 && line[lead..].trim_end_matches([' ', '\t']) == "$$" {
+            let indent = &line[..lead];
+            let sep_after = if next_line_is_non_empty(text, end) {
+                nl
+            } else {
+                ""
+            };
+            let replacement = format!("{indent}$${nl}{indent}{nl}{indent}$${sep_after}");
+            let caret = start + indent.len() + 2 + nl.len() + indent.len();
+            return edit(start..line_raw_end, replacement, caret);
+        }
+
+        // (c) 首行 YAML Front Matter（`---` 或中文 `———` / `——`）。
+        if start == 0
+            && (t == "---" || (opts.remap_cjk_punctuation && is_cjk_dash_line(t, 2)))
+        {
+            let replacement = format!("---{nl}{nl}---");
+            return edit(start..line_raw_end, replacement, 3 + nl.len());
+        }
+
+        // (d) 非首行水平分割线（`---` / `***` / `___` 或中文 `———`）。
+        if start > 0 {
+            let prev_non_empty = text[..start]
+                .strip_suffix("\r\n")
+                .or_else(|| text[..start].strip_suffix('\n'))
+                .is_some_and(|before| {
+                    let prev_start = before.rfind('\n').map_or(0, |i| i + 1);
+                    !before[prev_start..].trim().is_empty()
+                });
+            if opts.remap_cjk_punctuation && !prev_non_empty && is_cjk_dash_line(t, 3) {
+                let replacement = format!("---{nl}{nl}");
+                let caret = start + replacement.len();
+                return edit(start..line_raw_end, replacement, caret);
             }
-            escaped = ch == '\\' && !escaped;
+            if is_ascii_hr_line(t) {
+                return replace(r, &format!("{nl}{nl}"));
+            }
         }
-        let rule = format!("|{}", " --- |".repeat(count));
-        return edit(
-            r,
-            format!("{nl}{rule}{nl}|{}", "  |".repeat(count)),
-            at + 2 * nl.len() + rule.len() + 2,
-        );
+
+        // (e) `[TOC]` / 中文 `【TOC】` 目录块锁定。
+        if t.eq_ignore_ascii_case("[toc]")
+            || (opts.remap_cjk_punctuation && t.eq_ignore_ascii_case("【toc】"))
+        {
+            let replacement = format!("[TOC]{nl}{nl}");
+            let caret = start + replacement.len();
+            return edit(start..line_raw_end, replacement, caret);
+        }
+
+        // (f) 单行管道表头 `| a | b |` + Enter 建表。
+        if md.tables.iter().all(|v| !v.contains(&start))
+            && let Some(inner) = t.strip_prefix('|').and_then(|v| v.strip_suffix('|'))
+            && !inner.trim().is_empty()
+        {
+            let mut escaped = false;
+            let mut count = 1;
+            for ch in inner.chars() {
+                if ch == '|' && !escaped {
+                    count += 1;
+                }
+                escaped = ch == '\\' && !escaped;
+            }
+            let rule = format!("|{}", " --- |".repeat(count));
+            return edit(
+                r,
+                format!("{nl}{rule}{nl}|{}", "  |".repeat(count)),
+                at + 2 * nl.len() + rule.len() + 2,
+            );
+        }
     }
+
+    // 5. 列表与引用续写 / 退出。
     if let Some(pre) = parse_prefix(line) {
         let content = &line[pre.content..];
         let task = content.starts_with("[ ] ")
             || content.starts_with("[x] ")
             || content.starts_with("[X] ");
-        if !pre.has_content || task && content[4..].trim().is_empty() {
+        if !pre.has_content || (task && content[4..].trim().is_empty()) {
             if let Some((p, n)) = dedent_line(line, start, indent_step(line)) {
                 return edit(p..p + n, "", at.saturating_sub(n));
             }
@@ -93,7 +239,7 @@ pub fn plan_enter(text: &str, sel: Selection, md: &Markdown, soft: bool) -> Edit
             {
                 let previous_start = before.rfind('\n').map_or(0, |i| i + 1);
                 if before[previous_start..].trim_end() == pre.quote.trim_end() {
-                    return replace(previous_start..start + line.len(), nl);
+                    return replace(previous_start..line_raw_end, nl);
                 }
             }
             let keep = if pre.marker.is_empty() {
@@ -101,7 +247,7 @@ pub fn plan_enter(text: &str, sel: Selection, md: &Markdown, soft: bool) -> Edit
             } else {
                 &pre.quote
             };
-            return replace(start..start + line.len(), keep);
+            return replace(start..line_raw_end, keep);
         }
         // 引用内另起一段时，空的引用标记行分隔前后两段。
         if pre.marker.is_empty() && !pre.quote.is_empty() {
@@ -112,10 +258,10 @@ pub fn plan_enter(text: &str, sel: Selection, md: &Markdown, soft: bool) -> Edit
         }
         if let Some(Continuation::Prefix(next)) = continuation(line) {
             let mut plan = replace(r, &format!("{nl}{next}{}", if task { "[ ] " } else { "" }));
-            if pre.ordered && plan.range.end <= start + line.len() {
+            if pre.ordered && plan.range.end <= line_raw_end {
                 apply_renumber_tail(
                     text,
-                    start + line.len(),
+                    line_raw_end,
                     &pre,
                     pre.number.unwrap_or(1).saturating_add(2),
                     &mut plan,
@@ -124,6 +270,8 @@ pub fn plan_enter(text: &str, sel: Selection, md: &Markdown, soft: bool) -> Edit
             return plan;
         }
     }
+
+    // 6. ATX 标题行首回车：在上方插入空段；行中或行尾回车：拆分为普通正文段落（不延续 `#`）。
     if at == md.live_content_start(start, line) && md.heading_prefix_range(start, line).is_some() {
         return edit(start..start, format!("{nl}{nl}"), start);
     }

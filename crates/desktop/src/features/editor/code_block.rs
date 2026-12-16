@@ -17,21 +17,36 @@ pub const COMMON_LANGUAGES: &[&str] = &[
     "rust",
     "python",
     "typescript",
-    "diff",
     "javascript",
+    "diff",
     "json",
     "toml",
     "yaml",
     "markdown",
     "bash",
+    "shell",
+    "sh",
     "powershell",
     "sql",
     "go",
     "c",
     "cpp",
+    "csharp",
     "java",
+    "kotlin",
+    "swift",
     "html",
     "css",
+    "xml",
+    "php",
+    "ruby",
+    "lua",
+    "r",
+    "mermaid",
+    "latex",
+    "dockerfile",
+    "graphql",
+    "ini",
     "plain",
 ];
 
@@ -75,9 +90,14 @@ impl CodeBlockState {
 }
 
 pub fn lang_suggestions(query: &str) -> Vec<&'static str> {
+    lang_suggestions_with_limit(query, 6)
+}
+
+/// 按前缀优先 + 子串匹配返回围栏语言候选列表。
+pub fn lang_suggestions_with_limit(query: &str, limit: usize) -> Vec<&'static str> {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
-        return COMMON_LANGUAGES.iter().copied().take(6).collect();
+        return COMMON_LANGUAGES.iter().copied().take(limit).collect();
     }
     let mut prefix = Vec::new();
     let mut contains = Vec::new();
@@ -89,7 +109,7 @@ pub fn lang_suggestions(query: &str) -> Vec<&'static str> {
         }
     }
     prefix.extend(contains);
-    prefix.truncate(6);
+    prefix.truncate(limit);
     prefix
 }
 

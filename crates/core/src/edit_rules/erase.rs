@@ -48,6 +48,10 @@ pub fn plan_erase(text: &str, sel: Selection, md: &Markdown, forward: bool) -> O
             ("（", "）"),
             ("【", "】"),
             ("「", "」"),
+            ("《", "》"),
+            ("“", "”"),
+            ("‘", "’"),
+            ("$", "$"),
         ] {
             if before.ends_with(left) && after.starts_with(right) {
                 return Some(replace(at - left.len()..at + right.len(), ""));
@@ -122,11 +126,33 @@ pub fn plan_erase(text: &str, sel: Selection, md: &Markdown, forward: bool) -> O
         p.expand_owner = Some(outer.owner.start..outer.owner.end - n);
         return Some(p);
     }
+    if forward {
+        if let Some(code) = md.code_blocks.iter().find(|b| {
+            b.fenced
+                && b.close_line.is_some()
+                && at >= b.content.start
+                && at <= b.content.end
+        }) {
+            let content = &text[code.content.clone()];
+            let content_end = code.content.start
+                + content
+                    .strip_suffix("\r\n")
+                    .or_else(|| content.strip_suffix('\n'))
+                    .unwrap_or(content)
+                    .len();
+            if at == content_end {
+                if content_end == code.content.start {
+                    return Some(replace(code.range.clone(), ""));
+                }
+                return Some(edit(at..at, "", at));
+            }
+        }
+    }
     if !forward {
         if let Some(code) = md
             .code_blocks
             .iter()
-            .find(|b| b.fenced && at == b.content.start)
+            .find(|b| b.fenced && b.close_line.is_some() && at == b.content.start)
         {
             if text[code.content.clone()]
                 .trim_end_matches(['\r', '\n'])

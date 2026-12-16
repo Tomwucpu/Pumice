@@ -2,7 +2,7 @@
 
 use super::model::{
     Block, CodeBlock, EmojiSpan, Heading, HtmlBlock, ItemMark, Link, Mark, Markdown,
-    MarkdownOptions, Picture, Replacement, Span, Style, Styled, Task,
+    MarkdownOptions, PendingFence, Picture, Replacement, Span, Style, Styled, Task,
 };
 use super::parse::prefix_ends;
 
@@ -164,6 +164,11 @@ impl Markdown {
                 stretch_span(close, start, end, delta);
             }
         }
+        for fence in &mut self.pending_fences {
+            stretch_span(&mut fence.line, start, end, delta);
+            stretch_span(&mut fence.fence, start, end, delta);
+            stretch_span(&mut fence.info, start, end, delta);
+        }
         for mark in &mut self.item_marks {
             stretch_span(&mut mark.item, start, end, delta);
             stretch_span(&mut mark.marker, start, end, delta);
@@ -300,6 +305,26 @@ impl Markdown {
             .retain_mut(|t| patch_span(&mut t.range, &edit, delta, false));
         self.code_blocks
             .retain_mut(|b| patch_code_block(b, &edit, delta));
+        self.pending_fences.retain_mut(|f| {
+            if f.line.end <= edit.start {
+                true
+            } else if f.line.start >= edit.end {
+                shift_span(&mut f.line, delta);
+                shift_span(&mut f.fence, delta);
+                shift_span(&mut f.info, delta);
+                true
+            } else if same_line && edit.start >= f.info.start && edit.end <= f.info.end {
+                let next_info_end = f.info.end as isize + delta;
+                if next_info_end < f.info.start as isize {
+                    return false;
+                }
+                f.info.end = next_info_end as usize;
+                f.line.end = (f.line.end as isize + delta).max(f.line.start as isize) as usize;
+                true
+            } else {
+                false
+            }
+        });
         self.quotes
             .retain_mut(|q| patch_span(q, &edit, delta, true));
         self.items
@@ -374,7 +399,7 @@ impl Markdown {
         if slice.is_empty() {
             return;
         }
-        let fresh = Self::parse_fragment(slice, range.start == 0, options);
+        let fresh = Self::parse_fragment(slice, range.start == 0, options, None);
         let shift = range.start;
         let hit = |span: &Span| span.start < range.end && range.start < span.end;
 
@@ -486,6 +511,14 @@ impl Markdown {
                     .close_line
                     .map(|span| span.start + shift..span.end + shift),
             }));
+        self.pending_fences.retain(|item| !hit(&item.line));
+        self.pending_fences
+            .extend(fresh.pending_fences.into_iter().map(|item| PendingFence {
+                line: item.line.start + shift..item.line.end + shift,
+                fence: item.fence.start + shift..item.fence.end + shift,
+                info: item.info.start + shift..item.info.end + shift,
+                fence_char: item.fence_char,
+            }));
         self.quotes.retain(|item| !hit(item));
         self.quotes.extend(
             fresh
@@ -548,6 +581,7 @@ impl Markdown {
         self.emojis.sort_by_key(|item| item.range.start);
         self.html_blocks.sort_by_key(|b| b.range.start);
         self.code_blocks.sort_by_key(|b| b.range.start);
+        self.pending_fences.sort_by_key(|f| f.line.start);
         self.quotes.sort_by_key(|q| q.start);
         self.items.sort_by_key(|i| i.start);
         self.tables.sort_by_key(|t| t.start);

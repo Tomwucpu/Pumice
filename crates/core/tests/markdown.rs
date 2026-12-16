@@ -135,11 +135,15 @@ fn empty_and_unclosed_code_blocks_report_accurate_spans() {
 
     let unclosed = "```py\nx = 1";
     let parsed_unclosed = Markdown::parse(unclosed);
-    assert_eq!(parsed_unclosed.code_blocks.len(), 1);
-    let u = &parsed_unclosed.code_blocks[0];
-    assert_eq!(u.language.as_deref(), Some("py"));
-    assert_eq!(&unclosed[u.content.clone()], "x = 1");
-    assert!(u.close_line.is_none());
+    // 孤立未闭合围栏不再吞并下文为代码块，而是记录在 pending_fences 中按普通文本保留。
+    assert!(parsed_unclosed.code_blocks.is_empty());
+    assert!(!parsed_unclosed.styles.iter().any(|s| s.style == pumice_core::Style::Code));
+    assert_eq!(parsed_unclosed.pending_fences.len(), 1);
+    let pf = &parsed_unclosed.pending_fences[0];
+    assert_eq!(&unclosed[pf.line.clone()], "```py");
+    assert_eq!(&unclosed[pf.fence.clone()], "```");
+    assert_eq!(&unclosed[pf.info.clone()], "py");
+    assert_eq!(pf.fence_char, '`');
 }
 
 #[test]

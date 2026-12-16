@@ -16,14 +16,40 @@ pub enum Appearance {
     Dark,
 }
 
-/// Typora 风格的 Markdown 扩展语法开关，默认全关以对齐 Typora 1.14.9。
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+fn default_true() -> bool {
+    true
+}
+
+/// Typora 风格的 Markdown 扩展语法与输入配对偏好，保持字段级向后兼容。
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct MarkdownSettings {
     pub enable_highlight: bool,
     pub enable_superscript: bool,
     pub enable_subscript: bool,
     pub enable_inline_math: bool,
+    /// 自动配对括号和引号（默认开，对齐 Typora 1.14.9）。
+    #[serde(default = "default_true")]
+    pub auto_pair_brackets: bool,
+    /// 自动配对 Markdown 行内符号（默认关，对齐 Typora 1.14.9）。
+    pub auto_pair_markdown: bool,
+    /// 中文全角标点兼容（默认开）。
+    #[serde(default = "default_true")]
+    pub remap_cjk_punctuation: bool,
+}
+
+impl Default for MarkdownSettings {
+    fn default() -> Self {
+        Self {
+            enable_highlight: false,
+            enable_superscript: false,
+            enable_subscript: false,
+            enable_inline_math: false,
+            auto_pair_brackets: true,
+            auto_pair_markdown: false,
+            remap_cjk_punctuation: true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -166,8 +192,22 @@ mod tests {
         assert_eq!(legacy.images, ImageSettings::default());
         assert_eq!(legacy.sidebar, SidebarSettings::default());
         assert_eq!(legacy.markdown, MarkdownSettings::default());
+        assert!(legacy.markdown.auto_pair_brackets);
+        assert!(!legacy.markdown.auto_pair_markdown);
+        assert!(legacy.markdown.remap_cjk_punctuation);
         assert!(legacy.recent.is_empty());
         assert!(legacy.table_widths.is_empty());
+
+        // 仅含旧版 markdown 字段的 settings.json 反序列化时，新字段应回退到默认值。
+        let partial_md: Settings = serde_json::from_str(
+            r#"{"markdown":{"enable_highlight":true,"enable_inline_math":true}}"#,
+        )
+        .unwrap();
+        assert!(partial_md.markdown.enable_highlight);
+        assert!(partial_md.markdown.enable_inline_math);
+        assert!(partial_md.markdown.auto_pair_brackets);
+        assert!(!partial_md.markdown.auto_pair_markdown);
+        assert!(partial_md.markdown.remap_cjk_punctuation);
     }
 
     #[test]
@@ -201,6 +241,9 @@ mod tests {
                 enable_superscript: true,
                 enable_subscript: false,
                 enable_inline_math: false,
+                auto_pair_brackets: false,
+                auto_pair_markdown: true,
+                remap_cjk_punctuation: false,
             },
         };
         let json = serde_json::to_string(&original).unwrap();

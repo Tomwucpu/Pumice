@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use gpui::*;
-use pumice_core::{BlockTree, Markdown, count_doc_stats};
+use pumice_core::{BlockTree, EditOptions, Markdown, count_doc_stats, needs_editing_line_guard};
 
 use super::{
     EditorEvent, EditorView, layout,
@@ -28,18 +28,23 @@ impl EditorView {
                         this.editor.doc.revision(),
                         this.editor.generation,
                         this.markdown_options,
+                        (!this.editor.source)
+                            .then_some(this.editing_guard_line)
+                            .flatten(),
                         this.editor.open_details.clone(),
                     )
                 })
                 .ok();
-            let Some((snapshot, revision, generation, options, open_details)) = snapshot else {
+            let Some((snapshot, revision, generation, options, guard_line, open_details)) =
+                snapshot
+            else {
                 return;
             };
             let parsed = cx
                 .background_executor()
                 .spawn(async move {
                     let text = snapshot.to_string();
-                    let markdown = Markdown::parse_with(&text, options);
+                    let markdown = Markdown::parse_live(&text, options, guard_line);
                     let outline = markdown
                         .headings
                         .iter()
@@ -61,9 +66,13 @@ impl EditorView {
                 .await;
             let _ = entity.update(cx, |this, cx| {
                 this.editor.parsing = false;
+                let current_guard = (!this.editor.source)
+                    .then_some(this.editing_guard_line)
+                    .flatten();
                 if this.editor.doc.revision() == revision
                     && this.editor.generation == generation
                     && this.markdown_options == options
+                    && current_guard == guard_line
                 {
                     let anchor = this.capture_viewport_anchor();
                     this.editor.parsed = parsed.0;
@@ -109,18 +118,28 @@ impl EditorView {
         }));
     }
 
-    /// 切换 Markdown 偏好开关后立即清理缓存并重解析当前文档。
+    /// 切换 Markdown 扩展语法或输入配对偏好：
+    /// 仅在扩展语法开关变化时才重解析文档；自动配对/中文标点偏好即时生效且零重解析开销。
     pub fn apply_markdown_settings(
         &mut self,
         options: pumice_core::MarkdownOptions,
+        edit_options: EditOptions,
         cx: &mut Context<Self>,
     ) {
+        self.edit_options = edit_options;
+        if self.markdown_options == options {
+            cx.notify();
+            return;
+        }
         self.markdown_options = options;
         self.editor.clear_shape_cache();
+        let guard_line = (!self.editor.source)
+            .then_some(self.editing_guard_line)
+            .flatten();
         let len = self.editor.doc.len();
         if len <= SYNC_PARSE_LIMIT {
             let text = self.editor.doc.snapshot().to_string();
-            let markdown = Markdown::parse_with(&text, options);
+            let markdown = Markdown::parse_live(&text, options, guard_line);
             let outline: Vec<OutlineEntry> = markdown
                 .headings
                 .iter()
@@ -160,15 +179,107 @@ impl EditorView {
         cx.notify();
     }
 
+    /// 计算当前光标所在行是否需要启用编辑行守护（未提交围栏 / 孤立 `$$` / Setext 候选行）。
+    pub(super) fn compute_editing_guard_line(&self) -> Option<usize> {
+        if self.editor.source || !self.editor.selection.range().is_empty() {
+            return None;
+        }
+        let doc = &self.editor.doc;
+        let line = doc.line_at(self.editor.selection.head);
+        let cur = doc.slice(doc.line_start(line)..doc.line_end(line));
+        let prev = line
+            .checked_sub(1)
+            .map(|p| doc.slice(doc.line_start(p)..doc.line_end(p)));
+        needs_editing_line_guard(prev.as_deref(), &cur).then_some(line)
+    }
+
+    /// 光标通过方向键或点击离开被守护编辑行时，清除守护并轻量同步收敛该行渲染。
+    pub(super) fn sync_editing_guard_on_cursor_move(&mut self, cx: &mut Context<Self>) {
+        let Some(guard_line) = self.editing_guard_line else {
+            return;
+        };
+        let cur_line = self.editor.doc.line_at(self.editor.selection.head);
+        if self.editor.source || cur_line != guard_line {
+            self.editing_guard_line = None;
+            if !self.editor.source {
+                self.reparse_after_guard_change(guard_line, cx);
+            }
+        }
+    }
+
+    /// 清除编辑行守护后增量重解析并 `diff_block_splice` 更新虚拟列表，保持视口稳定。
+    pub(super) fn reparse_after_guard_change(
+        &mut self,
+        prev_guard_line: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editor.parsed_generation != self.editor.generation {
+            return;
+        }
+        self.editor.clear_shape_cache();
+        let len = self.editor.doc.len();
+        if len > SYNC_PARSE_LIMIT {
+            self.editor.parsed_revision = u64::MAX;
+            self.schedule_parse(cx);
+            return;
+        }
+        let options = self.markdown_options;
+        let text = self.editor.doc.snapshot().to_string();
+        let markdown = Markdown::parse_live(&text, options, self.editing_guard_line);
+        let outline: Vec<OutlineEntry> = markdown
+            .headings
+            .iter()
+            .map(|heading| OutlineEntry {
+                level: heading.level,
+                title: heading.title.clone(),
+                start: heading.range.start,
+            })
+            .collect();
+        self.editor.outline = outline.clone();
+        self.editor.stats = count_doc_stats(&text, options);
+        self.editor.parsed = markdown;
+        self.editor.parsed_revision = self.editor.doc.revision();
+        let old_items = std::mem::take(&mut self.editor.block_tree.items);
+        self.editor.block_tree = BlockTree::build_with_open_details(
+            &text,
+            &self.editor.parsed,
+            &pumice_core::blocks::BlockMetrics::default(),
+            &self.editor.open_details,
+        );
+        let clamped_line = prev_guard_line.min(self.editor.doc.line_count().saturating_sub(1));
+        let guard_start = self
+            .editor
+            .doc
+            .line_start(clamped_line.saturating_sub(1));
+        let guard_end = self.editor.doc.line_end(clamped_line);
+        let (old_splice, new_count) = diff_block_splice(
+            &old_items,
+            &self.editor.block_tree.items,
+            &(guard_start..guard_end),
+            guard_end - guard_start,
+        );
+        let width = self.fallback_content_width();
+        let new_estimates: Vec<f32> = (old_splice.start..old_splice.start + new_count)
+            .map(|ix| self.estimate_item_height(ix, width))
+            .collect();
+        self.editor.heights.splice(old_splice.clone(), new_estimates);
+        self.editor.list.splice(old_splice, new_count);
+        cx.emit(EditorEvent::OutlineChanged(outline));
+        cx.notify();
+    }
+
     pub(super) fn sync_parse_after_edit(&mut self, cx: &mut Context<Self>) {
         if self.editor.parsed_generation != self.editor.generation {
             return;
         }
         let options = self.markdown_options;
+        let guard_line = (!self.editor.source)
+            .then_some(self.editing_guard_line)
+            .flatten();
         let len = self.editor.doc.len();
         if len <= SYNC_PARSE_LIMIT {
             let text = self.editor.doc.snapshot().to_string();
-            let markdown = Markdown::parse_with(&text, options);
+            let markdown = Markdown::parse_live(&text, options, guard_line);
             let outline: Vec<OutlineEntry> = markdown
                 .headings
                 .iter()

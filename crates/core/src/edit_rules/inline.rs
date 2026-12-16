@@ -1,28 +1,300 @@
-//! 字符输入配对、粘贴自动建链与纯文本切片提取。
+//! 字符输入语境配对、中文标点规范化、粘贴自动建链与纯文本切片提取。
 
-use super::{EditPlan, edit, replace, wrap};
+use super::{EditOptions, EditPlan, edit, replace, wrap};
 use crate::{Markdown, Selection, Span};
 
+/// 判断字符串末尾是否处于奇数个反斜杠转义后。
+fn is_escaped_end(before: &str) -> bool {
+    before
+        .bytes()
+        .rev()
+        .take_while(|&b| b == b'\\')
+        .count()
+        % 2
+        == 1
+}
+
+/// 括号自动配对允许的后继字符（空白、闭合括号、引号或常见标点）。
+fn allows_bracket_pair_after(after: &str) -> bool {
+    let Some(next) = after.chars().next() else {
+        return true;
+    };
+    next.is_whitespace()
+        || matches!(
+            next,
+            ')' | ']'
+                | '}'
+                | '）'
+                | '】'
+                | '」'
+                | '》'
+                | '>'
+                | '"'
+                | '\''
+                | '`'
+                | '$'
+                | '*'
+                | '_'
+                | '~'
+                | ','
+                | '.'
+                | ';'
+                | ':'
+                | '!'
+                | '?'
+                | '，'
+                | '。'
+                | '；'
+                | '：'
+                | '！'
+                | '？'
+                | '、'
+        )
+}
+
+/// 统计本行前文中未转义的同款引号个数（对单引号跳过词内撇号如 `don't`）。
+fn count_unclosed_quotes(before: &str, quote: char) -> usize {
+    let chars: Vec<char> = before.chars().collect();
+    let mut count = 0;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' {
+            i += 2;
+            continue;
+        }
+        if ch == quote {
+            if quote == '\'' {
+                let prev_alnum = i > 0 && chars[i - 1].is_ascii_alphanumeric();
+                let next_alnum = i + 1 < chars.len() && chars[i + 1].is_ascii_alphanumeric();
+                if prev_alnum && next_alnum {
+                    i += 1;
+                    continue;
+                }
+            }
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+/// 统计本行前文中未转义的 Markdown 符号个数（对 `_` 跳过词内下划线如 `a_b`）。
+fn count_unclosed_md_symbol(before: &str, sym: char) -> usize {
+    let chars: Vec<char> = before.chars().collect();
+    let mut count = 0;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' {
+            i += 2;
+            continue;
+        }
+        if ch == sym {
+            if sym == '_' {
+                let prev_alnum = i > 0 && chars[i - 1].is_ascii_alphanumeric();
+                let next_alnum = i + 1 < chars.len() && chars[i + 1].is_ascii_alphanumeric();
+                if prev_alnum && next_alnum {
+                    i += 1;
+                    continue;
+                }
+            }
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+/// 匹配空选区输入空格时的中文全角标点规范化（`》 ` → `> `、`- 【】 ` → `- [ ] `）。
+fn try_remap_cjk_space(line_before: &str, caret: usize) -> Option<EditPlan> {
+    // 1. 行首（含可选 0–3 空格与已有 `> ` 嵌套前缀）后紧跟 `》` / `〉` + 空格 → `> `。
+    let mut rest = line_before;
+    loop {
+        let lead = rest.bytes().take_while(|&b| b == b' ').count();
+        if lead > 3 {
+            break;
+        }
+        let trimmed = &rest[lead..];
+        if let Some(after_gt) = trimmed.strip_prefix("> ") {
+            rest = after_gt;
+            continue;
+        }
+        if let Some(after_gt) = trimmed.strip_prefix('>') {
+            rest = after_gt;
+            continue;
+        }
+        if matches!(trimmed, "》" | "〉") {
+            return Some(replace(caret - trimmed.len()..caret, "> "));
+        }
+        break;
+    }
+
+    // 2. 列表行首 `- 【】` / `- 【 】` / `- 【x】` / `- 【X】` + 空格 → `- [ ] ` / `- [x] `。
+    let mut scan = line_before;
+    // 允许嵌套在引用块内（如 `> - 【】`）。
+    loop {
+        let lead = scan.bytes().take_while(|&b| b == b' ').count();
+        let after_lead = &scan[lead..];
+        if let Some(after_gt) = after_lead.strip_prefix("> ") {
+            scan = after_gt;
+            continue;
+        }
+        if let Some(after_gt) = after_lead.strip_prefix('>') {
+            scan = after_gt;
+            continue;
+        }
+        break;
+    }
+    let after_indent = scan.trim_start_matches([' ', '\t']);
+    let after_bullet = after_indent
+        .strip_prefix("- ")
+        .or_else(|| after_indent.strip_prefix("* "))
+        .or_else(|| after_indent.strip_prefix("+ "))?;
+    let normalized = match after_bullet {
+        "【】" | "【 】" => "[ ] ",
+        "【x】" | "【X】" => "[x] ",
+        _ => return None,
+    };
+    Some(replace(caret - after_bullet.len()..caret, normalized))
+}
+
 pub fn plan_text_input(text: &str, sel: Selection, input: &str) -> EditPlan {
+    plan_text_input_with(text, sel, input, EditOptions::default(), false)
+}
+
+/// 语境感知的字符输入与自动配对（对齐 Typora 1.14.9 `module "61"`）。
+pub fn plan_text_input_with(
+    text: &str,
+    sel: Selection,
+    input: &str,
+    opts: EditOptions,
+    in_literal_block: bool,
+) -> EditPlan {
     let r = sel.range();
-    if r.is_empty()
-        && matches!(input, ")" | "]" | "}" | "）" | "】" | "」" | "\"" | "'")
-        && text[r.end..].starts_with(input)
+    let line_start = text[..r.start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = text[r.end..].find('\n').map_or(text.len(), |i| r.end + i);
+    let line_before = &text[line_start..r.start];
+    let line_after = text[r.end..line_end].trim_end_matches('\r');
+
+    // 1. 选区非空：包裹选区（括号/引号受 `auto_pair_brackets` 控制；Markdown 符号在非字面块内始终支持）。
+    if !r.is_empty() {
+        let close = match input {
+            "(" if opts.auto_pair_brackets => ")",
+            "[" if opts.auto_pair_brackets => "]",
+            "{" if opts.auto_pair_brackets => "}",
+            "\"" | "'" if opts.auto_pair_brackets => input,
+            "（" if opts.auto_pair_brackets => "）",
+            "【" if opts.auto_pair_brackets => "】",
+            "「" if opts.auto_pair_brackets => "」",
+            "《" if opts.auto_pair_brackets => "》",
+            "“" if opts.auto_pair_brackets => "”",
+            "‘" if opts.auto_pair_brackets => "’",
+            "*" | "_" | "~" | "=" | "^" | "`" if !in_literal_block => input,
+            "$" if !in_literal_block && opts.inline_math => "$",
+            _ => return replace(r, input),
+        };
+        return wrap(text, sel, r, input, close);
+    }
+
+    // 2. 空选区右符号跳过（括号/引号与已开启的 Markdown 符号）。
+    if opts.auto_pair_brackets
+        && matches!(
+            input,
+            ")" | "]" | "}" | "）" | "】" | "」" | "》" | "”" | "’" | "\"" | "'"
+        )
+        && line_after.starts_with(input)
     {
         return edit(r.clone(), "", r.end + input.len());
     }
-    let close = match input {
-        "(" => ")",
-        "[" => "]",
-        "{" => "}",
-        "（" => "）",
-        "【" => "】",
-        "「" => "」",
-        "\"" | "'" => input,
-        "*" | "_" | "~" | "=" | "^" | "`" if !r.is_empty() => input,
-        _ => return replace(r, input),
-    };
-    wrap(text, sel, r, input, close)
+    if opts.auto_pair_markdown
+        && !in_literal_block
+        && (matches!(input, "*" | "_" | "`") || (input == "$" && opts.inline_math))
+        && line_after.starts_with(input)
+    {
+        // `*|*` 再输 `*` 自动升级为 `**|**`（对齐 Typora `module "61":159`）。
+        if matches!(input, "*" | "_")
+            && line_before.ends_with(input)
+            && !line_after[input.len()..].starts_with(input)
+        {
+            return wrap(text, sel, r, input, input);
+        }
+        return edit(r.clone(), "", r.end + input.len());
+    }
+
+    // 3. 空选区中文全角标点实时规范化（按空格触发）。
+    if opts.remap_cjk_punctuation
+        && !in_literal_block
+        && input == " "
+        && let Some(plan) = try_remap_cjk_space(line_before, r.start)
+    {
+        return plan;
+    }
+
+    // 4. 空选区括号自动配对（带后继语境校验）。
+    if opts.auto_pair_brackets {
+        let bracket_close = match input {
+            "(" => Some(")"),
+            "[" => Some("]"),
+            "{" => Some("}"),
+            "（" => Some("）"),
+            "【" => Some("】"),
+            "「" => Some("」"),
+            "《" => Some("》"),
+            _ => None,
+        };
+        if let Some(close) = bracket_close {
+            if !is_escaped_end(line_before) && allows_bracket_pair_after(line_after) {
+                return wrap(text, sel, r, input, close);
+            }
+            return replace(r, input);
+        }
+
+        // 5. 空选区引号语境配对（`don'` 不误补，已存在未闭合引号不误补）。
+        if matches!(input, "\"" | "'") {
+            let quote = input.chars().next().unwrap();
+            let prev_char = line_before.chars().next_back();
+            let next_char = line_after.chars().next();
+            let blocked = is_escaped_end(line_before)
+                || prev_char == Some(quote)
+                || prev_char.is_some_and(|c| c.is_ascii_alphanumeric())
+                || next_char.is_some_and(|c| c.is_ascii_alphanumeric())
+                || count_unclosed_quotes(line_before, quote) % 2 == 1;
+            if !blocked {
+                return wrap(text, sel, r, input, input);
+            }
+            return replace(r, input);
+        }
+    }
+
+    // 6. 空选区 Markdown 符号自动配对（默认关，严格豁免第 3 个反引号）。
+    if opts.auto_pair_markdown
+        && !in_literal_block
+        && (matches!(input, "*" | "_" | "`") || (input == "$" && opts.inline_math))
+    {
+        let sym = input.chars().next().unwrap();
+        // 反引号三连豁免：已有连续 2 个反引号时绝不自动配对，保证第 3 个 `` ` `` 干净产出 ```` ``` ````。
+        if sym == '`' && line_before.ends_with("``") {
+            return replace(r, input);
+        }
+        // `$$` 块级公式输入时第二个 `$` 不误补。
+        if sym == '$' && line_before.ends_with('$') {
+            return replace(r, input);
+        }
+        let prev_char = line_before.chars().next_back();
+        let next_char = line_after.chars().next();
+        let blocked = is_escaped_end(line_before)
+            || (sym != '$' && prev_char == Some('$'))
+            || (sym == '_'
+                && (prev_char.is_some_and(|c| c.is_ascii_alphanumeric())
+                    || next_char.is_some_and(|c| c.is_ascii_alphanumeric())))
+            || count_unclosed_md_symbol(line_before, sym) % 2 == 1;
+        if !blocked {
+            return wrap(text, sel, r, input, input);
+        }
+    }
+
+    replace(r, input)
 }
 
 pub fn plan_paste(text: &str, sel: Selection, pasted: &str) -> EditPlan {

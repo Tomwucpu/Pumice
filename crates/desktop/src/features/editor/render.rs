@@ -88,6 +88,7 @@ impl EditorView {
         if !self.editor.source {
             let focused = self.editor.focus.is_focused(window);
             self.sync_emoji_suggest(focused);
+            self.sync_fence_suggest(focused);
             let active_math = self.active_display_math_start(focused);
             let active_mermaid = self.active_mermaid_start(focused);
             let active_html = self.active_html_start(focused);
@@ -787,6 +788,7 @@ impl EditorView {
                     }
                     this.editor.selection.head = offset;
                     this.normalize_live_caret();
+                    this.sync_editing_guard_on_cursor_move(cx);
                 }
                 this.clear_composition(cx);
                 this.editor.text_drag = TextDrag::Pressed(event.position);
@@ -1512,6 +1514,9 @@ impl EditorView {
                     .emoji_suggest
                     .active_colon
                     .is_some_and(|c| span.start <= c && c <= span.end))
+            || (self.fence_suggest.is_open()
+                && span.start <= self.fence_suggest.anchor_offset
+                && self.fence_suggest.anchor_offset <= span.end)
             || syntax_live.is_some_and(|s| {
                 !self.emoji_suggest.is_open()
                     && editor_focused
@@ -1580,6 +1585,25 @@ impl EditorView {
                     colon,
                     &self.emoji_suggest.items,
                     self.emoji_suggest.selected,
+                    left,
+                    height + pad_top + px(2.0),
+                    theme,
+                    entity,
+                ));
+            } else if self.fence_suggest.is_open()
+                && span.start <= self.fence_suggest.anchor_offset
+                && self.fence_suggest.anchor_offset <= span.end
+            {
+                let anchor = self.fence_suggest.anchor_offset;
+                let anchor_x = preview_geometry
+                    .local_x_for_source(anchor)
+                    .unwrap_or(px(0.));
+                let base_left = f32::from(indent) + f32::from(anchor_x);
+                let left = base_left.min((content_w - 200.0).max(0.0)).max(0.0);
+                content = content.relative().child(self.render_fence_suggest_popover(
+                    anchor,
+                    &self.fence_suggest.items,
+                    self.fence_suggest.selected,
                     left,
                     height + pad_top + px(2.0),
                     theme,
@@ -1766,13 +1790,36 @@ impl EditorView {
         if editor_focused
             && frozen.is_none()
             && selection_range.is_empty()
-            && start == line_start
             && !empty_placeholder
             && doc.line_at(reveal_head) == line
         {
-            let raw = doc.slice(span.clone());
-            if let Some(prefix) = syntax_live.and_then(|md| md.heading_prefix_range(start, &raw)) {
-                revealed.push(prefix);
+            if start == line_start {
+                let raw = doc.slice(span.clone());
+                if let Some(prefix) = syntax_live.and_then(|md| md.heading_prefix_range(start, &raw))
+                {
+                    revealed.push(prefix);
+                }
+            }
+            if let Some(md) = syntax_live {
+                // 分割线 `---`/`***`/`___` 编辑期间保留原文可见，按 Enter 或移开光标后渲染横线。
+                for style in md.styles_in(span.clone()) {
+                    if style.style == MarkdownStyle::Rule && !revealed.contains(&style.range) {
+                        revealed.push(style.range.clone());
+                    }
+                }
+                // `[TOC]` 编辑期间保留原文可见，按 Enter 或移开光标后渲染目录卡片。
+                let line_end = doc.line_end(line);
+                if doc
+                    .slice(line_start..line_end)
+                    .trim()
+                    .eq_ignore_ascii_case("[toc]")
+                {
+                    for mark in md.markers_in(line_start..line_end) {
+                        if mark.block && !revealed.contains(&mark.owner) {
+                            revealed.push(mark.owner.clone());
+                        }
+                    }
+                }
             }
         }
         if let Some(owner) = &self.editor.expanded_inline

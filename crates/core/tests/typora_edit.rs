@@ -238,3 +238,174 @@ fn inline_extended_formats_toggle_clear_and_erase_nested_boundaries() {
     bold_em.replace_range(p.range, &p.replacement);
     assert_eq!(bold_em, "***ab***");
 }
+
+#[test]
+fn unclosed_fences_never_swallow_following_content_or_existing_blocks() {
+    // 空文档、正文中间与已有代码块上方的孤立围栏均不产生 CodeBlock 与内联 Code 样式。
+    for text in ["```", "```rust", "~~~py", "···ts"] {
+        let md = Markdown::parse(text);
+        assert!(md.code_blocks.is_empty(), "不应生成代码块: {text}");
+        assert!(!md.styles.iter().any(|s| s.style == Style::Code), "不应触发 Code 样式: {text}");
+        assert_eq!(md.pending_fences.len(), 1, "应记录 pending_fence: {text}");
+    }
+
+    let middle = "前文\n\n```rust\n后文段落\n";
+    let md = Markdown::parse(middle);
+    assert!(md.code_blocks.is_empty());
+    assert_eq!(md.pending_fences.len(), 1);
+    assert_eq!(&middle[md.pending_fences[0].fence.clone()], "```");
+    assert_eq!(&middle[md.pending_fences[0].info.clone()], "rust");
+
+    // 在已有代码块上方新敲 ```（editing_line = Some(0)）绝不劫持下文代码块。
+    let above = "```\n\n```python\nprint(1)\n```\n";
+    let md = Markdown::parse_live(above, MarkdownOptions::default(), Some(0));
+    assert_eq!(md.pending_fences.len(), 1);
+    assert_eq!(&above[md.pending_fences[0].line.clone()], "```");
+    assert_eq!(md.code_blocks.len(), 1);
+    assert_eq!(md.code_blocks[0].language.as_deref(), Some("python"));
+    assert_eq!(&above[md.code_blocks[0].content.clone()], "print(1)\n");
+
+    // 行内三反引号代码 ```foo``` 不应被误判为待提交围栏。
+    let inline = "```foo```";
+    let md = Markdown::parse(inline);
+    assert!(md.pending_fences.is_empty());
+    assert!(md.styles.iter().any(|s| s.style == Style::Code));
+}
+
+#[test]
+fn editing_line_guard_prevents_premature_setext_and_math_hijack() {
+    // 段落下方正在输入 `-` / `--` / `---` / `===` 时不早产为 Setext 标题。
+    for underline in ["-", "--", "---", "==="] {
+        let text = format!("段落文字\n{underline}");
+        let live = Markdown::parse_live(&text, MarkdownOptions::default(), Some(1));
+        assert!(live.headings.is_empty(), "编辑期不应变 Setext: {underline}");
+        assert!(needs_editing_line_guard(Some("段落文字"), underline));
+    }
+    // 离开该行后，`--`/`---`/`===` 正常收敛为 Setext 标题，单字符 `-`/`=` 不误触。
+    assert_eq!(Markdown::parse("段落文字\n---").headings.len(), 1);
+    assert_eq!(Markdown::parse("段落文字\n===").headings.len(), 1);
+    assert!(Markdown::parse("段落文字\n-").headings.is_empty());
+    assert!(Markdown::parse("段落文字\n=").headings.is_empty());
+
+    // 已有公式块上方正在输入 `$$` 时不劫持下文公式。
+    let text = "$$\n\n$$\nx + 1\n$$\n";
+    let live = Markdown::parse_live(text, MarkdownOptions::all(), Some(0));
+    assert_eq!(live.math.len(), 1);
+    assert_eq!(&text[live.math[0].content.clone()], "x + 1\n");
+}
+
+#[test]
+fn enter_locks_fences_math_yaml_hr_toc_and_splits_heading() {
+    let apply = |s: &str, pos: usize| -> (String, usize) {
+        let md = Markdown::parse_live(s, MarkdownOptions::default(), Some(0));
+        let plan = plan_enter_with(s, Selection::caret(pos), &md, false, EditOptions::default());
+        let mut out = s.to_owned();
+        out.replace_range(plan.range, &plan.replacement);
+        (out, plan.selection.head)
+    };
+
+    // 围栏代码块锁定（含多余空格清理、~~~、中文 ··· 与下文隔行）。
+    let (out, caret) = apply("``` rust", 8);
+    assert_eq!(out, "```rust\n\n```");
+    assert_eq!(caret, "```rust\n".len());
+
+    let (out, caret) = apply("~~~py", 5);
+    assert_eq!(out, "~~~py\n\n~~~");
+    assert_eq!(caret, "~~~py\n".len());
+
+    let (out, caret) = apply("···rs", "···rs".len());
+    assert_eq!(out, "```rs\n\n```");
+    assert_eq!(caret, "```rs\n".len());
+
+    let (out, _) = apply("```rust\n下文", 7);
+    assert_eq!(out, "```rust\n\n```\n\n下文");
+
+    // 已有闭合代码块正文内回车继承缩进。
+    let code = "```rust\n    let x = 1;\n```";
+    let md_code = Markdown::parse(code);
+    let at = code.find("1;").unwrap() + 2;
+    let plan = plan_enter_with(code, Selection::caret(at), &md_code, false, EditOptions::default());
+    assert_eq!(plan.replacement, "\n    ");
+
+    // 首行中文 ——— 建 YAML，非首行 ——— / --- 变分割线并下起新段。
+    let (out, _) = apply("———", "———".len());
+    assert_eq!(out, "---\n\n---");
+    let (out, _) = apply("上文\n\n———", "上文\n\n———".len());
+    assert_eq!(out, "上文\n\n---\n\n");
+    let (out, _) = apply("上文\n\n---", "上文\n\n---".len());
+    assert_eq!(out, "上文\n\n---\n\n");
+
+    // [TOC] / 【TOC】 回车锁定。
+    let (out, _) = apply("[TOC]", 5);
+    assert_eq!(out, "[TOC]\n\n");
+    let (out, _) = apply("【TOC】", "【TOC】".len());
+    assert_eq!(out, "[TOC]\n\n");
+
+    // 标题行中回车拆分为普通正文段（不延续 `#`）。
+    let h = "## 标题前半后半";
+    let mid = "## 标题前半".len();
+    let (out, _) = apply(h, mid);
+    assert_eq!(out, "## 标题前半\n\n后半");
+}
+
+#[test]
+fn context_aware_auto_pairing_and_cjk_remap() {
+    let default_opts = EditOptions::default();
+    let apply_in = |s: &str, pos: usize, ch: &str, opts: EditOptions| -> (String, usize) {
+        let plan = plan_text_input_with(s, Selection::caret(pos), ch, opts, false);
+        let mut out = s.to_owned();
+        out.replace_range(plan.range, &plan.replacement);
+        (out, plan.selection.head)
+    };
+
+    // don' 不误补右单引号；单词前 `(` 不误补 `)`。
+    let (out, _) = apply_in("don", 3, "'", default_opts);
+    assert_eq!(out, "don'");
+    let (out, _) = apply_in("word", 0, "(", default_opts);
+    assert_eq!(out, "(word");
+    // 空白/标点前 `(` 正常配对，紧接 `)` 跳过。
+    let (out, caret) = apply_in("hello ", 6, "(", default_opts);
+    assert_eq!(out, "hello ()");
+    assert_eq!(caret, 7);
+    let (out, caret) = apply_in("()", 1, ")", default_opts);
+    assert_eq!(out, "()");
+    assert_eq!(caret, 2);
+
+    // 默认关闭 Markdown 自动配对：输入 `*` 或 `` ` `` 仅插入单字符。
+    let (out, _) = apply_in("", 0, "`", default_opts);
+    assert_eq!(out, "`");
+
+    // 开启 Markdown 自动配对：第 3 个反引号绝不补第 4 个；`*|*` 输入 `*` 升级为 `**|**`。
+    let md_opts = EditOptions {
+        auto_pair_markdown: true,
+        inline_math: true,
+        ..default_opts
+    };
+    let (s1, c1) = apply_in("", 0, "`", md_opts);
+    assert_eq!((s1.as_str(), c1), ("``", 1));
+    let (s2, c2) = apply_in(&s1, c1, "`", md_opts);
+    assert_eq!((s2.as_str(), c2), ("``", 2));
+    let (s3, c3) = apply_in(&s2, c2, "`", md_opts);
+    assert_eq!((s3.as_str(), c3), ("```", 3));
+
+    let (b1, bc1) = apply_in("", 0, "*", md_opts);
+    assert_eq!((b1.as_str(), bc1), ("**", 1));
+    let (b2, bc2) = apply_in(&b1, bc1, "*", md_opts);
+    assert_eq!((b2.as_str(), bc2), ("****", 2));
+
+    // 中文标点空格规范化与成对退格。
+    let (out, _) = apply_in("》", "》".len(), " ", default_opts);
+    assert_eq!(out, "> ");
+    let (out, _) = apply_in("- 【】", "- 【】".len(), " ", default_opts);
+    assert_eq!(out, "- [ ] ");
+    let (out, _) = apply_in("- 【x】", "- 【x】".len(), " ", default_opts);
+    assert_eq!(out, "- [x] ");
+
+    for pair in ["《》", "“”", "‘’", "$$"] {
+        let mid = pair.chars().next().unwrap().len_utf8();
+        let plan = plan_backspace(pair, Selection::caret(mid), &Markdown::parse(pair)).unwrap();
+        let mut out = pair.to_owned();
+        out.replace_range(plan.range, &plan.replacement);
+        assert_eq!(out, "", "成对退格应整体删除: {pair}");
+    }
+}

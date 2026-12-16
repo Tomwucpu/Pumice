@@ -101,11 +101,19 @@ impl Projection {
             .flat_map(|syntax| syntax.emojis.iter())
             .filter(|emoji| emoji.range.end > start && emoji.range.start < span.end)
             .collect();
+        let pending_fences: Vec<&pumice_core::PendingFence> = syntax
+            .into_iter()
+            .flat_map(|syntax| syntax.pending_fences.iter())
+            .filter(|pf| pf.line.end > start && pf.line.start < span.end)
+            .collect();
         let fence_line = syntax.is_some_and(|syntax| {
             syntax.code_blocks.iter().any(|block| {
                 block.open_line.start == start
                     || block.close_line.as_ref().is_some_and(|c| c.start == start)
-            })
+            }) || syntax
+                .pending_fences
+                .iter()
+                .any(|pf| pf.line.start == start)
         });
         let mut points = vec![span.start, span.end];
         for range in styles
@@ -138,6 +146,10 @@ impl Projection {
                 points.push((emoji.range.start + 1).clamp(span.start, span.end));
                 points.push(emoji.range.end.saturating_sub(1).clamp(span.start, span.end));
             }
+        }
+        for pf in &pending_fences {
+            points.push(pf.fence.start.clamp(span.start, span.end));
+            points.push(pf.fence.end.clamp(span.start, span.end));
         }
         if let Some(strike_from) = task_strike_from {
             points.push(strike_from.clamp(span.start, span.end));
@@ -368,6 +380,13 @@ impl Projection {
                 underline.color = Some(run.color);
             }
             if emoji_delimiter {
+                run.color = theme.text.muted.into();
+            }
+            if !source
+                && pending_fences
+                    .iter()
+                    .any(|pf| pf.fence.contains(&range.start))
+            {
                 run.color = theme.text.muted.into();
             }
             if source && (fence_line || marks.iter().any(|mark| mark.token.contains(&range.start)))
@@ -1227,6 +1246,22 @@ mod tests {
         assert!(inline.code_spans().is_empty());
         assert!(inline.runs.iter().any(|run| run.background_color == Some(code_bg)));
         assert_eq!(inline.display.as_ref(), "`code`");
+    }
+
+    #[test]
+    fn live_mode_keeps_pending_fence_visible_with_muted_delimiter_and_plain_lang() {
+        let theme = theme::light();
+        let dim: Hsla = theme.text.muted.into();
+        let primary: Hsla = theme.text.primary.into();
+
+        let proj = project("```rust", RenderMode::Live, &[]);
+        assert_eq!(proj.display.as_ref(), "```rust");
+        assert!(proj.code_spans().is_empty());
+        assert_eq!(proj.runs.len(), 2);
+        assert_eq!(proj.runs[0].len, 3);
+        assert_eq!(proj.runs[0].color, dim);
+        assert_eq!(proj.runs[1].len, 4);
+        assert_eq!(proj.runs[1].color, primary);
     }
 
     #[test]

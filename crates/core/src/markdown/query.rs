@@ -2,7 +2,7 @@
 
 use super::model::{
     Block, CodeBlock, EmojiSpan, HtmlBlock, InlineSpan, ItemMark, Link, Mark, Markdown,
-    Replacement, Span, Styled,
+    PendingFence, Replacement, Span, Styled,
 };
 use crate::list::parse_prefix;
 
@@ -55,6 +55,15 @@ impl Markdown {
             .partition_point(|block| block.range.start <= offset);
         let block = self.code_blocks.get(index.checked_sub(1)?)?;
         (offset < block.range.end).then_some(block)
+    }
+
+    /// 命中包含 `offset`（含行尾 `line.end`）的孤立/编辑期围栏行。
+    pub fn pending_fence_at(&self, offset: usize) -> Option<&PendingFence> {
+        let index = self
+            .pending_fences
+            .partition_point(|fence| fence.line.start <= offset);
+        let fence = self.pending_fences.get(index.checked_sub(1)?)?;
+        (offset <= fence.line.end).then_some(fence)
     }
 
     /// 引用块与列表项的嵌套层数，渲染层据此给出缩进。

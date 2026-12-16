@@ -608,13 +608,23 @@ impl Markdown {
     }
 
     pub fn parse_with(text: &str, options: MarkdownOptions) -> Self {
-        Self::parse_fragment(text, true, options)
+        Self::parse_live(text, options, None)
+    }
+
+    /// 带编辑行守护的 Live 解析：隔离孤立未闭合围栏，并在 `editing_line` 上阻止 Setext / `$$` 早产。
+    pub fn parse_live(
+        text: &str,
+        options: MarkdownOptions,
+        editing_line: Option<usize>,
+    ) -> Self {
+        Self::parse_fragment(text, true, options, editing_line)
     }
 
     pub(super) fn parse_fragment(
         text: &str,
         document_start: bool,
         markdown_options: MarkdownOptions,
+        editing_line: Option<usize>,
     ) -> Self {
         let mut result = Self::default();
         let options = pulldown_options(markdown_options);
@@ -650,7 +660,17 @@ impl Markdown {
             result.front_matter = Some(block);
             push_block(&mut blocks, BlockKind::FrontMatter, 0, offset, &starts);
         }
-        let (masked, math) = super::math::prepare(text, offset, options, markdown_options.inline_math);
+        let base_line = line_of(&starts, offset);
+        let guarded =
+            super::guard::prepare_fences_and_edit_line(text, offset, base_line, editing_line);
+        result.pending_fences = guarded.pending_fences;
+        let (masked, math) = super::math::prepare(
+            guarded.masked.as_ref(),
+            offset,
+            options,
+            markdown_options.inline_math,
+            guarded.skip_math_line,
+        );
         result.math = math;
         for formula in &result.math {
             if formula.kind == MathKind::Display {

@@ -115,27 +115,33 @@ impl EditorView {
                 }
             }
             K::Toc => {
-                body = body
-                    .bg(theme.surfaces.panel_bg)
-                    .rounded(px(6.))
-                    .px(px(16.))
-                    .py(px(10.));
-                for h in &self.editor.outline {
-                    let owner = entity.clone();
-                    let offset = h.start;
-                    body = body.child(
-                        div()
-                            .id(("toc-heading", offset))
-                            .pl(px((h.level.saturating_sub(1) as f32) * 14.))
-                            .text_color(theme.accent.primary)
-                            .cursor_pointer()
-                            .child(h.title.clone())
-                            .on_click(move |_, win, cx| {
-                                owner.update(cx, |ed, cx| {
-                                    ed.scroll_top_preserving_caret(offset, win, cx);
-                                });
-                            }),
-                    );
+                let (_, sel) = self.editor.view();
+                let editing_toc = self.editor.focus.is_focused(window)
+                    && sel.range().is_empty()
+                    && doc.line_at(sel.head) == node.first_line;
+                if !editing_toc {
+                    body = body
+                        .bg(theme.surfaces.panel_bg)
+                        .rounded(px(6.))
+                        .px(px(16.))
+                        .py(px(10.));
+                    for h in &self.editor.outline {
+                        let owner = entity.clone();
+                        let offset = h.start;
+                        body = body.child(
+                            div()
+                                .id(("toc-heading", offset))
+                                .pl(px((h.level.saturating_sub(1) as f32) * 14.))
+                                .text_color(theme.accent.primary)
+                                .cursor_pointer()
+                                .child(h.title.clone())
+                                .on_click(move |_, win, cx| {
+                                    owner.update(cx, |ed, cx| {
+                                        ed.scroll_top_preserving_caret(offset, win, cx);
+                                    });
+                                }),
+                        );
+                    }
                 }
             }
             K::FrontMatter => {

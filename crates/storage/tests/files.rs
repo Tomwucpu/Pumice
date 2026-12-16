@@ -100,6 +100,7 @@ fn settings_keep_table_widths_and_tolerate_missing_field() {
         enable_superscript: true,
         enable_subscript: false,
         enable_inline_math: true,
+        ..MarkdownSettings::default()
     };
     let custom_json = serde_json::to_string(&custom).unwrap();
     let restored_custom: Settings = serde_json::from_str(&custom_json).unwrap();

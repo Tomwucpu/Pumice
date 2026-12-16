@@ -57,6 +57,7 @@ impl Workspace {
         cx.set_global(resolved);
 
         let markdown_options = session.markdown_options();
+        let edit_options = session.edit_options();
         let table_widths = session.settings.table_widths.clone();
         let sidebar_settings = session.settings.sidebar.clone();
         let recent_files = session.settings.recent.clone();
@@ -66,7 +67,8 @@ impl Workspace {
         let sidebar = cx.new(|cx| {
             SidebarView::new(&sidebar_settings, &recent_files, outline.clone(), true, cx)
         });
-        let editor = cx.new(|cx| EditorView::new(markdown_options, table_widths, window, cx));
+        let editor =
+            cx.new(|cx| EditorView::new(markdown_options, edit_options, table_widths, window, cx));
         let settings_view = cx.new(|cx| SettingsView::new(&settings_snapshot, cx));
         let editor_view = AnyView::from(editor.clone());
         let sidebar_view = AnyView::from(sidebar.clone());
@@ -195,7 +197,9 @@ impl Workspace {
                 SettingsEvent::MarkdownChanged(md_cfg) => {
                     this.session.settings.markdown = md_cfg.clone();
                     let opts = this.session.markdown_options();
-                    this.editor.update(cx, |ed, cx| ed.apply_markdown_settings(opts, cx));
+                    let edit_opts = this.session.edit_options();
+                    this.editor
+                        .update(cx, |ed, cx| ed.apply_markdown_settings(opts, edit_opts, cx));
                     if let Err(err) = this.session.persist_settings() {
                         this.note(format!("无法保存设置：{err:#}"), cx);
                     }

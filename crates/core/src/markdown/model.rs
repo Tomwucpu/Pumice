@@ -133,6 +133,20 @@ pub struct CodeBlock {
     pub close_line: Option<Span>,
 }
 
+/// 孤立未闭合或编辑期被守护的围栏行（如 ```` ```rust ````、`~~~`、`···`），
+/// 渲染层据此做柔化灰显与语言联想，解析层确保其不吞并下文也不触发内联代码样式。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingFence {
+    /// 整行范围（不含行尾 `\r`/`\n`）。
+    pub line: Span,
+    /// 围栏定界符范围（如 ```` ``` ```` / `~~~` / `···`）。
+    pub fence: Span,
+    /// 围栏后的语言/信息区间（到行尾，不含 `\r`/`\n`）。
+    pub info: Span,
+    /// 围栏字符（`` '`' `` / `'~'` / `'·'`）。
+    pub fence_char: char,
+}
+
 /// 列表项的行首标记，渲染层据此画固定宽度的标记槽（`•` / `1.`）。
 #[derive(Clone, Debug)]
 pub struct ItemMark {
@@ -244,6 +258,8 @@ pub struct Markdown {
     pub tables: Vec<Span>,
     /// 代码块、引用块与列表项的整段范围，渲染层用它补块级留白与卡片。
     pub code_blocks: Vec<CodeBlock>,
+    /// 孤立未闭合或编辑期守护的围栏行，按行首偏移有序。
+    pub pending_fences: Vec<PendingFence>,
     pub quotes: Vec<Span>,
     pub items: Vec<Span>,
     /// 列表项的标记槽信息。

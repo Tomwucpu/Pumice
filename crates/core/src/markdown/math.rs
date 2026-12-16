@@ -7,13 +7,14 @@ use pulldown_cmark::{Event, Options, Parser, Tag};
 use super::{MathKind, MathSpan, Span, scanners::merge_spans};
 
 /// 掩码保持 UTF-8 字节偏移和行号。块公式充当空行，行内公式充当普通文本。
-pub(super) fn prepare(
-    text: &str,
+/// `guard_line` 为相对 `source` 的行号，若指定则跳过该行的 `$$` 围栏配对，防止编辑期劫持下文公式。
+pub(super) fn prepare<'a>(
+    source: &'a str,
     offset: usize,
     options: Options,
     inline: bool,
-) -> (Cow<'_, str>, Vec<MathSpan>) {
-    let source = &text[offset..];
+    guard_line: Option<usize>,
+) -> (Cow<'a, str>, Vec<MathSpan>) {
     if !source.contains('$') || (!inline && !source.contains("$$")) {
         return (Cow::Borrowed(source), Vec::new());
     }
@@ -51,12 +52,21 @@ pub(super) fn prepare(
     let mut math = Vec::new();
     let mut line_index = 0;
     while let Some(&(start, line)) = lines.get(line_index) {
+        if guard_line == Some(line_index) {
+            line_index += 1;
+            continue;
+        }
         if let Some(open) = fence(start, line) {
             if !excluded_at(open.start)
                 && let Some((relative, close)) = lines[line_index + 1..]
                     .iter()
                     .enumerate()
-                    .find_map(|(i, &(start, line))| fence(start, line).map(|range| (i, range)))
+                    .find_map(|(i, &(start, line))| {
+                        if guard_line == Some(line_index + 1 + i) {
+                            return None;
+                        }
+                        fence(start, line).map(|range| (i, range))
+                    })
             {
                 line_index += relative + 1;
                 let end =

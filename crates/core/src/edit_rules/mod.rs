@@ -5,12 +5,36 @@ mod erase;
 mod format;
 mod inline;
 
-pub use enter::plan_enter;
+pub use enter::{plan_enter, plan_enter_with};
 pub use erase::{plan_backspace, plan_delete, plan_erase};
 pub use format::{FormatCmd, plan_format};
-pub use inline::{plain_text_slice, plan_paste, plan_text_input};
+pub use inline::{plain_text_slice, plan_paste, plan_text_input, plan_text_input_with};
 
 use crate::{LinePrefix, Selection, Span, list::renumber_following};
+
+/// 编辑器输入与自动配对选项（对齐 Typora 1.14.9 默认策略）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditOptions {
+    /// 自动配对括号和引号（默认开，对齐 Typora `noPairingMatch: false`）。
+    pub auto_pair_brackets: bool,
+    /// 自动配对 Markdown 行内符号（默认关，对齐 Typora `autoPairExtendSymbol: false`）。
+    pub auto_pair_markdown: bool,
+    /// 联动行内公式开关（决定 `$` 是否参与选区包裹与 Markdown 自动配对）。
+    pub inline_math: bool,
+    /// 中文全角标点兼容（默认开，支持 `···`/`》`/`【】`/`【TOC】`/`———`）。
+    pub remap_cjk_punctuation: bool,
+}
+
+impl Default for EditOptions {
+    fn default() -> Self {
+        Self {
+            auto_pair_brackets: true,
+            auto_pair_markdown: false,
+            inline_math: false,
+            remap_cjk_punctuation: true,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct EditPlan {

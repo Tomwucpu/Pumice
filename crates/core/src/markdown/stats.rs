@@ -207,7 +207,14 @@ pub fn extract_visible_text(
     }
 
     let options: Options = pulldown_options(markdown_options);
-    let (masked, formulas) = super::math::prepare(text, offset, options, markdown_options.inline_math);
+    let guarded = super::guard::prepare_fences_and_edit_line(text, offset, 0, None);
+    let (masked, formulas) = super::math::prepare(
+        guarded.masked.as_ref(),
+        offset,
+        options,
+        markdown_options.inline_math,
+        None,
+    );
     let parser = Parser::new_ext(&masked, options);
     let mut formulas = formulas.iter().peekable();
     let mut in_image = 0usize;

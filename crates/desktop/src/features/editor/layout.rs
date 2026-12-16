@@ -204,12 +204,10 @@ pub fn classify_blank_line(doc: &Document, line: usize) -> BlankKind {
 }
 
 fn is_hidden_code_fence(doc: &Document, syntax: &Markdown, line: usize) -> bool {
-    let start = doc.line_start(line);
-    syntax.code_blocks.iter().any(|block| {
-        block.fenced
-            && (block.open_line.start == start
-                || block.close_line.as_ref().is_some_and(|c| c.start == start))
-    })
+    syntax
+        .code_blocks
+        .iter()
+        .any(|block| super::state::is_hidden_fence_line(doc, block, line))
 }
 
 fn is_hidden_table_continuation(syntax: &Markdown, doc: &Document, line: usize) -> bool {
@@ -233,6 +231,7 @@ pub fn is_live_hidden_line(syntax: Option<&Markdown>, doc: &Document, line: usiz
     if is_hidden_code_fence(doc, syntax, line)
         || is_hidden_math_fence(doc, syntax, line)
         || is_hidden_table_continuation(syntax, doc, line)
+        || syntax.setext_underline(doc.line_start(line))
     {
         return true;
     }
@@ -673,5 +672,39 @@ mod tests {
         assert!(pic_h >= 420.0);
 
         let _ = BlockMetrics::default();
+    }
+
+    #[test]
+    fn live_hidden_line_never_hides_unclosed_fence_or_guarded_setext() {
+        use super::is_live_hidden_line;
+        // 孤立未闭合围栏行绝不隐藏。
+        let pending = "```rust\n普通正文";
+        let doc = Document::new(pending);
+        let md = Markdown::parse_live(pending, pumice_core::MarkdownOptions::default(), Some(0));
+        assert!(!is_live_hidden_line(Some(&md), &doc, 0));
+        assert!(!is_live_hidden_line(Some(&md), &doc, 1));
+
+        // 已闭合非空代码块隐藏开/闭围栏行，正文行可见；空闭合代码块仅隐藏开围栏行。
+        let closed = "```rs\nlet x = 1;\n```\n";
+        let doc_c = Document::new(closed);
+        let md_c = Markdown::parse(closed);
+        assert!(is_live_hidden_line(Some(&md_c), &doc_c, 0));
+        assert!(!is_live_hidden_line(Some(&md_c), &doc_c, 1));
+        assert!(is_live_hidden_line(Some(&md_c), &doc_c, 2));
+
+        let empty_closed = "```\n```";
+        let doc_e = Document::new(empty_closed);
+        let md_e = Markdown::parse(empty_closed);
+        assert!(is_live_hidden_line(Some(&md_e), &doc_e, 0));
+        assert!(!is_live_hidden_line(Some(&md_e), &doc_e, 1));
+
+        // Setext 下划线行在编辑守护期间不归零高度，离开后正常隐藏。
+        let setext = "标题\n---";
+        let doc_s = Document::new(setext);
+        let md_guard =
+            Markdown::parse_live(setext, pumice_core::MarkdownOptions::default(), Some(1));
+        assert!(!is_live_hidden_line(Some(&md_guard), &doc_s, 1));
+        let md_final = Markdown::parse(setext);
+        assert!(is_live_hidden_line(Some(&md_final), &doc_s, 1));
     }
 }

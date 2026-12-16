@@ -4,8 +4,8 @@ use std::{ops::Range, time::Instant};
 
 use gpui::*;
 use pumice_core::{
-    BlockTree, CodeBlock, Continuation, Markdown, Rows, Selection, Style as MarkdownStyle,
-    continuation, dedent_line, indent_line, indent_step, parse_prefix, renumber,
+    BlockTree, Markdown, Rows, Selection, Style as MarkdownStyle, dedent_line, indent_line,
+    indent_step, parse_prefix,
 };
 
 use super::{
@@ -218,6 +218,7 @@ impl EditorView {
         self.editor.expanded_inline = None;
         self.editor.frozen_inline = None;
         self.editor.selection = after;
+        self.editing_guard_line = self.compute_editing_guard_line();
         let new_count = self.editor.doc.line_count();
         let added = new_count + last + 1 - first - old_count;
         self.editor
@@ -353,25 +354,44 @@ impl EditorView {
             return;
         }
         if !self.editor.source && text.chars().count() == 1 {
-            let raw = self.editor.doc.slice(range.clone());
-            let mut local = Selection {
-                anchor: self.editor.selection.anchor - range.start,
-                head: self.editor.selection.head - range.start,
+            let doc = &self.editor.doc;
+            let first_line = doc.line_at(range.start);
+            let last_line = doc.line_at(range.end);
+            let ctx_start = doc.line_start(first_line);
+            let ctx_end = doc.line_end(last_line);
+            let context = doc.slice(ctx_start..ctx_end);
+            let local = Selection {
+                anchor: self.editor.selection.anchor - ctx_start,
+                head: self.editor.selection.head - ctx_start,
             };
-            let mut context = raw;
-            if range.end < self.editor.doc.len() {
-                context.push_str(
-                    &self
-                        .editor
-                        .doc
-                        .slice(range.end..self.editor.doc.grapheme(range.end, true)),
-                );
-            }
-            let mut plan = pumice_core::plan_text_input(&context, local, text);
-            plan.range = range;
-            local.anchor = plan.selection.anchor + plan.range.start;
-            local.head = plan.selection.head + plan.range.start;
-            plan.selection = local;
+            let head = self.editor.selection.head;
+            let in_literal_block = self.editor.analysis().is_some_and(|syntax| {
+                syntax.code_block_at(head).is_some()
+                    || syntax.code_block_at(head.saturating_sub(1)).is_some()
+                    || syntax.front_matter.as_ref().is_some_and(|r| r.contains(&head))
+                    || syntax.html_block_at(head).is_some()
+                    || syntax
+                        .math
+                        .iter()
+                        .any(|f| f.range.start <= head && head <= f.range.end)
+                    || syntax.inline_spans.iter().any(|s| {
+                        s.kind == MarkdownStyle::Code
+                            && s.content.start <= head
+                            && head <= s.content.end
+                    })
+            });
+            let mut plan = pumice_core::plan_text_input_with(
+                &context,
+                local,
+                text,
+                self.edit_options,
+                in_literal_block,
+            );
+            plan.range = (plan.range.start + ctx_start)..(plan.range.end + ctx_start);
+            plan.selection = Selection {
+                anchor: plan.selection.anchor + ctx_start,
+                head: plan.selection.head + ctx_start,
+            };
             self.apply_plan(plan, cx);
         } else {
             self.replace(range, text, cx);
@@ -503,6 +523,9 @@ impl EditorView {
         } else {
             self.editor.cancel_scroll_animations();
             self.editor.move_to(offset, false);
+        }
+        if move_caret {
+            self.sync_editing_guard_on_cursor_move(cx);
         }
         self.editor.focus.focus(window);
         cx.notify();
@@ -661,7 +684,13 @@ impl EditorView {
             return;
         }
         let text = self.editor.doc.snapshot().to_string();
-        let plan = pumice_core::plan_enter(&text, self.editor.selection, &self.editor.parsed, true);
+        let plan = pumice_core::plan_enter_with(
+            &text,
+            self.editor.selection,
+            &self.editor.parsed,
+            true,
+            self.edit_options,
+        );
         self.apply_plan(plan, cx);
     }
 
@@ -670,233 +699,45 @@ impl EditorView {
         if self.commit_emoji_suggest(None, None, cx) {
             return;
         }
+        if self.commit_fence_suggest(None, true, None, cx) {
+            return;
+        }
         let nl = self.newline();
         if self.editor.source {
             self.insert(nl, cx);
             return;
         }
-        if self.handle_math_enter(cx) { return; }
+        if self.handle_math_enter(cx) {
+            return;
+        }
         if self.html_block_at(self.editor.selection.head).is_some() {
             self.insert(nl, cx);
             return;
         }
-        let current = self
-            .editor
-            .doc
-            .line(self.editor.doc.line_at(self.editor.selection.head))
-            .1;
-        let in_code = self
-            .editor
-            .parsed
-            .code_block_at(self.editor.selection.head.saturating_sub(1))
-            .is_some();
-        let fence =
-            current.trim_start().starts_with("```") || current.trim_start().starts_with("~~~");
-        if !in_code || fence {
-            let text = self.editor.doc.snapshot().to_string();
-            let plan =
-                pumice_core::plan_enter(&text, self.editor.selection, &self.editor.parsed, false);
-            self.apply_plan(plan, cx);
+        // 空闭合代码块占位行回车：插入换行并保持光标在代码正文首行。
+        let selection = self.editor.selection;
+        let head = selection.head;
+        if selection.range().is_empty()
+            && let Some(block) = self
+                .editor
+                .analysis()
+                .and_then(|syntax| syntax.code_block_at(head))
+            && block.fenced
+            && block.content.is_empty()
+            && block.close_line.as_ref().is_some_and(|c| head == c.start)
+        {
+            self.replace_with_selection(head..head, nl, Selection::caret(head), cx);
             return;
         }
-        let selection = self.editor.selection;
-        let range = selection.range();
-        let head = selection.head;
-        if range.is_empty()
-            && let Some(syntax) = self.editor.analysis()
-        {
-            if let Some(block) = syntax.code_block_at(head)
-                && block.fenced
-            {
-                let doc = &self.editor.doc;
-                let line = doc.line_at(head);
-                let line_start = doc.line_start(line);
-                if block.content.is_empty()
-                    && block.close_line.as_ref().is_some_and(|c| head == c.start)
-                {
-                    self.replace_with_selection(head..head, nl, Selection::caret(head), cx);
-                    return;
-                }
-                let prefix = doc.slice(line_start..head);
-                let indent: String = prefix
-                    .chars()
-                    .take_while(|ch| *ch == ' ' || *ch == '\t')
-                    .collect();
-                self.insert(&format!("{nl}{indent}"), cx);
-                return;
-            }
-            if syntax.code_block_at(head).is_none() {
-                let doc = &self.editor.doc;
-                let line = doc.line_at(head);
-                let line_start = doc.line_start(line);
-                let line_end = doc.line_end(line);
-                let task = syntax
-                    .tasks
-                    .get(syntax.tasks.partition_point(|t| t.range.end <= line_start))
-                    .filter(|t| t.range.start < line_end)
-                    .cloned();
-                if let Some(task) = task {
-                    let raw_line = doc.slice(line_start..line_end);
-                    let rel_task_start = task.range.start.saturating_sub(line_start);
-                    let rel_task_end = task
-                        .range
-                        .end
-                        .saturating_sub(line_start)
-                        .min(raw_line.len());
-                    let trailing_space = raw_line[rel_task_end..]
-                        .chars()
-                        .next()
-                        .is_some_and(|ch| ch == ' ' || ch == '\t');
-                    let content_start = task.range.end + usize::from(trailing_space);
-                    if head >= content_start {
-                        let before_box = &raw_line[..rel_task_start];
-                        let bullet_rel = syntax.styles_in(line_start..task.range.start).find_map(|s| {
-                            matches!(s.style, MarkdownStyle::Bullet)
-                                .then_some(s.range.start - line_start)
-                        });
-                        let body = &raw_line[(content_start - line_start)..];
-                        if body.trim().is_empty() {
-                            let keep = bullet_rel
-                                .map(|b| &raw_line[..b])
-                                .filter(|s| s.contains('>'))
-                                .unwrap_or("");
-                            let next_caret = line_start + keep.len();
-                            let keep = keep.to_owned();
-                            self.replace_with_selection(
-                                line_start..line_end,
-                                &keep,
-                                Selection::caret(next_caret),
-                                cx,
-                            );
-                            return;
-                        }
-                        let prefix = format!("{before_box}[ ] ");
-                        let snippet = format!("{nl}{prefix}");
-                        let caret = head + snippet.len();
-                        let new_line_start = head + nl.len();
-                        let new_bullet = bullet_rel.map(|b| new_line_start + b);
-                        let new_box_start = new_line_start + before_box.len();
-                        let new_box_range = new_box_start..(new_box_start + 3);
-                        self.replace_with_selection(
-                            head..head,
-                            &snippet,
-                            Selection::caret(caret),
-                            cx,
-                        );
-                        if self.editor.parsed_generation == self.editor.generation {
-                            self.editor
-                                .parsed
-                                .insert_task(new_bullet, &new_box_range, false);
-                        }
-                        return;
-                    }
-                }
-                if head == line_end {
-                    let raw_line = doc.slice(line_start..line_end);
-                    let trimmed = raw_line.trim_start_matches(' ');
-                    let lead = raw_line.len() - trimmed.len();
-                    if lead <= 3
-                        && let Some(fence_ch) = trimmed.as_bytes().first().copied()
-                        && matches!(fence_ch, b'`' | b'~')
-                    {
-                        let fence_len = trimmed.bytes().take_while(|ch| *ch == fence_ch).count();
-                        let info = &trimmed[fence_len..];
-                        if fence_len >= 3 && (fence_ch == b'~' || !info.contains('`')) {
-                            let indent = &raw_line[..lead];
-                            let fence = &trimmed[..fence_len];
-                            let snippet = format!("{nl}{indent}{nl}{indent}{fence}");
-                            let caret = head + nl.len() + lead;
-                            let language = info
-                                .split_whitespace()
-                                .next()
-                                .map(|w| w.trim_start_matches('{').trim_end_matches('}'))
-                                .filter(|w| !w.is_empty())
-                                .map(str::to_owned);
-                            let open_end = head;
-                            let info_start = line_start + lead + fence_len;
-                            let content_start = head + nl.len();
-                            let close_start = content_start + lead + nl.len();
-                            let close_end = close_start + lead + fence_len;
-                            self.replace_with_selection(
-                                head..head,
-                                &snippet,
-                                Selection::caret(caret),
-                                cx,
-                            );
-                            if self.editor.parsed_generation == self.editor.generation {
-                                self.editor
-                                    .parsed
-                                    .code_blocks
-                                    .retain(|b| b.range.start != line_start);
-                                let new_block = CodeBlock {
-                                    range: line_start..close_end,
-                                    fenced: true,
-                                    language,
-                                    open_line: line_start..open_end,
-                                    info_span: info_start..open_end,
-                                    content: content_start..close_start,
-                                    close_line: Some(close_start..close_end),
-                                };
-                                let pos = self
-                                    .editor
-                                    .parsed
-                                    .code_blocks
-                                    .partition_point(|b| b.range.start < new_block.range.start);
-                                self.editor.parsed.code_blocks.insert(pos, new_block);
-                            }
-                            return;
-                        }
-                    }
-                }
-            }
-        }
-        if range.is_empty() && !self.editor.source {
-            let doc = &self.editor.doc;
-            let line = doc.line_at(head);
-            let line_start = doc.line_start(line);
-            let line_end = doc.line_end(line);
-            let raw_line = doc.slice(line_start..line_end);
-            match continuation(&raw_line) {
-                Some(Continuation::Prefix(prefix)) => {
-                    let ordered = parse_prefix(&raw_line).is_some_and(|p| p.ordered);
-                    let snippet = format!("{nl}{prefix}");
-                    let caret = head + snippet.len();
-                    self.insert(&snippet, cx);
-                    if ordered && self.editor.doc.len() <= SYNC_PARSE_LIMIT {
-                        let text = self.editor.doc.snapshot().to_string();
-                        if let Some((span, rebuilt)) = renumber(&text, caret) {
-                            self.replace_with_selection(
-                                span,
-                                &rebuilt,
-                                Selection::caret(caret),
-                                cx,
-                            );
-                        }
-                    }
-                    return;
-                }
-                Some(Continuation::Exit(keep)) => {
-                    let caret = line_start + keep.len();
-                    self.replace_with_selection(
-                        line_start..line_end,
-                        &keep,
-                        Selection::caret(caret),
-                        cx,
-                    );
-                    return;
-                }
-                None => {}
-            }
-        }
-        let cur_line = self.editor.doc.line_at(head);
-        if range.is_empty()
-            && layout::is_blank_line(&self.editor.doc, cur_line)
-            && self.editor.doc.len() > 0
-        {
-            self.insert(nl, cx);
-        } else {
-            self.insert(&format!("{nl}{nl}"), cx);
-        }
+        let text = self.editor.doc.snapshot().to_string();
+        let plan = pumice_core::plan_enter_with(
+            &text,
+            self.editor.selection,
+            &self.editor.parsed,
+            false,
+            self.edit_options,
+        );
+        self.apply_plan(plan, cx);
     }
 
     pub(super) fn indent_list(&mut self, dedent: bool, cx: &mut Context<Self>) {
@@ -904,6 +745,9 @@ impl EditorView {
             return;
         }
         if !dedent && self.commit_emoji_suggest(None, None, cx) {
+            return;
+        }
+        if !dedent && self.commit_fence_suggest(None, false, None, cx) {
             return;
         }
         if !dedent && self.indent_code_block(false, cx) {
@@ -1203,6 +1047,9 @@ impl EditorView {
             if self.move_emoji_suggest(delta, cx) {
                 return;
             }
+            if self.move_fence_suggest(delta, cx) {
+                return;
+            }
         }
         self.editor.cancel_scroll_animations();
         let head = self.editor.selection.head;
@@ -1469,6 +1316,7 @@ impl EditorView {
             }
             self.sync_source_reveals_for(super::source_reveal::RevealKind::Html, next_html);
         }
+        self.sync_editing_guard_on_cursor_move(cx);
         cx.notify();
     }
 
@@ -1688,11 +1536,15 @@ impl EditorView {
             self.editor.task_anim = None;
             self.editor.focus.focus(window);
             self.editor.selection = selection;
+            self.editing_guard_line = self.compute_editing_guard_line();
             self.editor.caret_on = true;
             self.editor.rows = Rows::new(&self.editor.doc);
             if self.editor.doc.len() <= SYNC_PARSE_LIMIT {
                 let text = self.editor.doc.snapshot().to_string();
-                let parsed = Markdown::parse_with(&text, self.markdown_options);
+                let guard_line = (!self.editor.source)
+                    .then_some(self.editing_guard_line)
+                    .flatten();
+                let parsed = Markdown::parse_live(&text, self.markdown_options, guard_line);
                 let outline: Vec<_> = parsed
                     .headings
                     .iter()
@@ -1812,6 +1664,9 @@ impl EditorView {
         self.emoji_press = None;
         self.emoji_suggest.clear();
         self.emoji_suggest.dismissed_colon = None;
+        self.fence_suggest.clear();
+        self.fence_suggest.dismissed_line = None;
+        self.editing_guard_line = None;
         self.source_reveals.borrow_mut().clear();
         self.hover.clear(true, std::time::Instant::now());
         table::grid_leave(self, window, cx);
