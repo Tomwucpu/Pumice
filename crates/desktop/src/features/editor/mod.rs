@@ -17,6 +17,7 @@ pub mod picture;
 mod preview_state;
 pub mod projection;
 mod render;
+mod source_reveal;
 mod state;
 mod svg_raster;
 
@@ -25,6 +26,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
     path::{Path, PathBuf},
+    rc::Rc,
     time::Instant,
 };
 
@@ -93,6 +95,7 @@ pub struct EditorView {
     diagram_error_timer: Option<Task<()>>,
     diagram_copied: Option<usize>,
     diagram_copied_gen: u64,
+    source_reveals: Rc<RefCell<source_reveal::SourceRevealAnimator>>,
     picture_sizes: RefCell<HashMap<PathBuf, Option<(u32, u32)>>>,
     picture_probing: RefCell<HashSet<PathBuf>>,
     pending_picture_probes: RefCell<Vec<PathBuf>>,
@@ -146,6 +149,7 @@ impl EditorView {
             diagram_error_timer: None,
             diagram_copied: None,
             diagram_copied_gen: 0,
+            source_reveals: Rc::new(RefCell::new(source_reveal::SourceRevealAnimator::default())),
             picture_sizes: RefCell::new(HashMap::new()),
             picture_probing: RefCell::new(HashSet::new()),
             pending_picture_probes: RefCell::new(Vec::new()),
@@ -193,6 +197,7 @@ impl EditorView {
         self.diagram_error_wake_pending.set(false);
         self.diagram_error_timer = None;
         self.diagram_copied = None;
+        self.source_reveals.borrow_mut().clear();
         self.last_outline_sync = None;
         self.picture_sizes.borrow_mut().clear();
         self.picture_probing.borrow_mut().clear();
@@ -268,6 +273,7 @@ impl EditorView {
         self.diagram_error_wake_pending.set(false);
         self.diagram_error_timer = None;
         self.diagram_copied = None;
+        self.source_reveals.borrow_mut().clear();
         self.last_outline_sync = None;
         self.picture_sizes.borrow_mut().clear();
         self.picture_probing.borrow_mut().clear();
@@ -355,24 +361,117 @@ impl EditorView {
     pub fn stop_blink(&mut self, cx: &mut Context<Self>) {
         self.blink.take();
         self.editor.caret_on = true;
-        // 失焦统一收起公式与 Mermaid 的编辑态，折叠回渲染结果（与 Typora 一致）。
-        let mut relayout = false;
+        // 失焦统一收起公式与 Mermaid 的编辑态，触发平滑收起动画并折叠回渲染结果。
         if !self.editor.source {
-            if let Some(start) = self
+            let had_diagram = self
                 .diagram_edit
                 .take()
                 .or_else(|| self.mermaid_block_at(self.editor.selection.head).map(|b| b.range.start))
-            {
-                self.relayout_diagrams([start], cx);
-                relayout = true;
+                .is_some();
+            if had_diagram {
+                self.sync_source_reveals_for(source_reveal::RevealKind::Mermaid, None);
             }
-            if let Some((_, start)) = self.math_edit.take() {
-                self.relayout_math([start], cx);
-                relayout = true;
+            if let Some((kind, start)) = self.math_edit.take() {
+                if kind == pumice_core::MathKind::Display {
+                    self.sync_source_reveals_for(source_reveal::RevealKind::Math, None);
+                } else {
+                    self.relayout_math([start], cx);
+                    return;
+                }
             }
         }
-        if !relayout {
-            cx.notify();
+        cx.notify();
+    }
+
+    /// 返回当前逻辑激活的块级公式起始偏移（仅实时模式且编辑器聚焦时有效）。
+    fn active_display_math_start(&self, focused: bool) -> Option<usize> {
+        if self.editor.source || !focused {
+            return None;
+        }
+        let (pumice_core::MathKind::Display, start) = self.math_edit? else {
+            return None;
+        };
+        let formula = self.math_by_start(start)?;
+        self.editing_math(formula, true).then_some(formula.range.start)
+    }
+
+    /// 返回当前逻辑激活的 Mermaid 块起始偏移（仅实时模式且编辑器聚焦时有效）。
+    fn active_mermaid_start(&self, focused: bool) -> Option<usize> {
+        if self.editor.source || !focused {
+            return None;
+        }
+        if let Some(start) = self.diagram_edit
+            && let Some(block) = self.mermaid_block_by_start(start)
+            && self.editing_diagram(block, true)
+        {
+            return Some(block.range.start);
+        }
+        let (_, selection) = self.editor.view();
+        let block = self.mermaid_block_at(selection.head)?;
+        self.editing_diagram(block, true).then_some(block.range.start)
+    }
+
+    /// 同步单类块的展开/收起目标态，供交互触发点在当帧即可建立动画起点。
+    fn sync_source_reveals_for(
+        &self,
+        kind: source_reveal::RevealKind,
+        active: Option<usize>,
+    ) {
+        if self.editor.source {
+            return;
+        }
+        self.source_reveals
+            .borrow_mut()
+            .sync_active(kind, active, Instant::now());
+    }
+
+    /// 读取指定块的源码展开快照；若不在动画状态机中但正处于编辑态则返回稳态完全展开快照。
+    fn source_reveal_snapshot(
+        &self,
+        kind: source_reveal::RevealKind,
+        start: usize,
+        editing: bool,
+    ) -> Option<source_reveal::RevealSnapshot> {
+        if let Some(snap) = self.source_reveals.borrow().snapshot(kind, start) {
+            return Some(snap);
+        }
+        editing.then_some(source_reveal::RevealSnapshot {
+            progress: 1.0,
+            target_open: true,
+            running: false,
+            measured_height: None,
+        })
+    }
+
+    /// 动画帧内局部重排受影响的顶层列表项，同时保持视口顶部滚位不跳变。
+    fn relayout_source_reveals(&mut self, offsets: Vec<usize>) {
+        if offsets.is_empty() || self.editor.source {
+            return;
+        }
+        let prev_scroll = self.editor.list.logical_scroll_top();
+        let width = self.fallback_content_width();
+        let mut items: Vec<usize> = offsets
+            .into_iter()
+            .map(|offset| self.editor.item_at(offset))
+            .collect();
+        items.sort_unstable();
+        items.dedup();
+        let item_count = self.editor.list_len();
+        let mut spliced_top = false;
+        for ix in items.into_iter().filter(|&ix| ix < item_count) {
+            let estimate = self.estimate_item_height(ix, width);
+            self.editor.heights.invalidate(ix, Some(estimate));
+            self.editor.list.splice(ix..ix + 1, 1);
+            if ix == prev_scroll.item_ix {
+                spliced_top = true;
+            }
+        }
+        if spliced_top {
+            let max_h = self.editor.heights.height(prev_scroll.item_ix).unwrap_or(0.0);
+            self.editor.list.scroll_to(ListOffset {
+                item_ix: prev_scroll.item_ix,
+                offset_in_item: px(f32::from(prev_scroll.offset_in_item).clamp(0.0, max_h)),
+            });
         }
     }
 

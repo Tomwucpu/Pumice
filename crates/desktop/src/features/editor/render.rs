@@ -82,6 +82,30 @@ impl EditorView {
 
         let viewport_h = f32::from(self.editor.list.viewport_bounds().size.height);
         let now = Instant::now();
+        if !self.editor.source {
+            let focused = self.editor.focus.is_focused(window);
+            let active_math = self.active_display_math_start(focused);
+            let active_mermaid = self.active_mermaid_start(focused);
+            let (reveal_running, reveal_dirty) = {
+                let mut reveals = self.source_reveals.borrow_mut();
+                let mut dirty =
+                    reveals.sync_active(super::source_reveal::RevealKind::Math, active_math, now);
+                dirty.extend(reveals.sync_active(
+                    super::source_reveal::RevealKind::Mermaid,
+                    active_mermaid,
+                    now,
+                ));
+                let (running, stepped) = reveals.advance(now);
+                dirty.extend(stepped);
+                (running, dirty)
+            };
+            if !reveal_dirty.is_empty() {
+                self.relayout_source_reveals(reveal_dirty);
+            }
+            if reveal_running {
+                window.request_animation_frame();
+            }
+        }
         if let Some(scroll_anim) = self.editor.scroll_anim.clone() {
             let (cur_y, running) = scroll_anim.sample(now);
             let offset = self.editor.list_offset_for_estimated_y(cur_y);
@@ -725,7 +749,12 @@ impl EditorView {
                 this.editor.text_drag = TextDrag::Pressed(event.position);
                 this.editor.focus.focus(window);
                 if let Some(prev) = prev_math {
-                    this.relayout_math([prev], cx);
+                    let active_math = this
+                        .math_edit
+                        .filter(|(kind, _)| *kind == pumice_core::MathKind::Display)
+                        .map(|(_, start)| start);
+                    let _ = prev;
+                    this.sync_source_reveals_for(super::source_reveal::RevealKind::Math, active_math);
                 }
                 if let Some(prev) = prev_diagram {
                     let cur = (!this.editor.source)
@@ -735,8 +764,7 @@ impl EditorView {
                         })
                         .flatten();
                     if cur != Some(prev) {
-                        this.relayout_diagrams([prev], cx);
-                        return;
+                        this.sync_source_reveals_for(super::source_reveal::RevealKind::Mermaid, cur);
                     }
                 }
                 cx.notify();
@@ -1450,10 +1478,10 @@ impl EditorView {
         self.attach_link_tooltip(content, start, span, syntax_live, entity)
     }
 
-    /// 块级公式空正文时，在隐藏的闭合围栏行渲染一行可输入的空白源码行。
+    /// 块级公式空正文时，在隐藏的闭合围栏行渲染一行可输入的空白源码行（含收起动画期间）。
     fn editing_empty_math_line(&self, line: usize) -> bool {
         let doc = &self.editor.doc;
-        self.editing_display_math()
+        self.display_math_source_at_line(line)
             .is_some_and(|formula| formula.content.is_empty() && line == doc.line_at(formula.close.start))
     }
 
@@ -1506,7 +1534,7 @@ impl EditorView {
                 }
             })
             .or_else(|| {
-                let formula = self.editing_display_math()?;
+                let formula = self.display_math_source_at_line(line)?;
                 let close_line = doc.line_at(formula.close.start);
                 if formula.content.is_empty() {
                     if line != close_line {

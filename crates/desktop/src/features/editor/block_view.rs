@@ -3,8 +3,11 @@
 use gpui::{prelude::*, *};
 use pumice_core::{AlertKind, TopBlock, TopBlockKind as K};
 
-use super::EditorView;
-use crate::ui::theme::Theme;
+use super::{
+    EditorView,
+    source_reveal::{RevealKind, RevealSnapshot},
+};
+use crate::ui::theme::{Theme, metrics};
 
 impl EditorView {
     #[allow(clippy::too_many_arguments)]
@@ -20,7 +23,6 @@ impl EditorView {
     ) -> AnyElement {
         let (doc, _) = self.editor.view();
         let mut body = div().flex().flex_col().w(width);
-        let mut preview = None;
         let mut first_content = node.first_line;
         let mut end_content = node.last_line + 1;
         match node.kind {
@@ -88,49 +90,17 @@ impl EditorView {
             K::FootnoteDef => {
                 body = body.text_size(px(13.5)).text_color(theme.text.secondary);
             }
-            K::Code
-                if self
-                    .editor
-                    .view_syntax()
-                    .and_then(|m| {
-                        m.code_block_at(node.range.start)
-                            .or_else(|| m.code_block_at(doc.line_end(node.first_line)))
-                    })
-                    .is_some_and(Self::is_mermaid_code_block) =>
-            {
-                let block = self
-                    .editor
-                    .view_syntax()
-                    .and_then(|m| {
-                        m.code_block_at(node.range.start)
-                            .or_else(|| m.code_block_at(doc.line_end(node.first_line)))
-                    })
-                    .unwrap();
-                let editing = self.editing_diagram(block, self.editor.focus.is_focused(window));
-                let scale_factor = window.scale_factor();
-                if !editing {
-                    return div()
-                        .flex()
-                        .pt(px(node.gap_before))
-                        .justify_center()
-                        .w_full()
-                        .child(self.render_mermaid_card(
-                            block,
-                            width,
-                            theme,
-                            entity,
-                            measure_only,
-                            scale_factor,
-                        ))
-                        .into_any_element();
-                }
-                preview = Some(self.render_mermaid_live_preview(
-                    block,
+            K::Code if self.is_mermaid_top_block(node) => {
+                // 抽出独立函数避免增大递归的 `render_block` 栈帧（Windows 调试构建 1 MiB 栈限）。
+                return self.render_mermaid_block(
+                    node,
                     width,
                     theme,
+                    entity,
                     measure_only,
-                    scale_factor,
-                ));
+                    window,
+                    cx,
+                );
             }
             K::Toc => {
                 body = body
@@ -164,19 +134,16 @@ impl EditorView {
             }
             K::Math => {
                 // 抽出独立函数避免增大递归的 `render_block` 栈帧（嵌套列表等深递归场景）。
-                if let Some(rendered) = self.render_math_block(
-                    node.range.start,
-                    node.gap_before,
+                if let Some(el) = self.render_math_top_block(
+                    node,
                     width,
                     theme,
                     entity,
                     measure_only,
                     window,
+                    cx,
                 ) {
-                    match rendered {
-                        MathBlockRender::Block(el) => return el,
-                        MathBlockRender::LivePreview(el) => preview = Some(el),
-                    }
+                    return el;
                 }
             }
             _ => {}
@@ -333,7 +300,6 @@ impl EditorView {
             }
         }
 
-        if let Some(preview) = preview { body = body.child(preview); }
         div()
             .flex()
             .pt(px(node.gap_before))
@@ -342,6 +308,209 @@ impl EditorView {
             .child(body)
             .into_any_element()
     }
+
+    fn is_mermaid_top_block(&self, node: &TopBlock) -> bool {
+        let (doc, _) = self.editor.view();
+        self.editor
+            .view_syntax()
+            .and_then(|m| {
+                m.code_block_at(node.range.start)
+                    .or_else(|| m.code_block_at(doc.line_end(node.first_line)))
+            })
+            .is_some_and(Self::is_mermaid_code_block)
+    }
+
+    /// 独立渲染 Mermaid 顶层块，避免增大递归 `render_block` 的调试栈帧。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn render_mermaid_block(
+        &self,
+        node: &TopBlock,
+        width: Pixels,
+        theme: Theme,
+        entity: &Entity<Self>,
+        measure_only: bool,
+        window: &mut Window,
+        cx: &App,
+    ) -> AnyElement {
+        let (doc, _) = self.editor.view();
+        let block = self
+            .editor
+            .view_syntax()
+            .and_then(|m| {
+                m.code_block_at(node.range.start)
+                    .or_else(|| m.code_block_at(doc.line_end(node.first_line)))
+            })
+            .unwrap();
+        let editing = self.editing_diagram(block, self.editor.focus.is_focused(window));
+        let reveal = self.source_reveal_snapshot(RevealKind::Mermaid, block.range.start, editing);
+        let scale_factor = window.scale_factor();
+        let Some(snap) = reveal else {
+            return div()
+                .flex()
+                .pt(px(node.gap_before))
+                .justify_center()
+                .w_full()
+                .child(self.render_mermaid_card(
+                    block,
+                    width,
+                    theme,
+                    entity,
+                    measure_only,
+                    scale_factor,
+                ))
+                .into_any_element();
+        };
+        let fallback_height = self.estimate_mermaid_source_height(block, f32::from(width));
+        let preview = self.render_mermaid_live_preview(
+            block,
+            width,
+            theme,
+            entity,
+            measure_only,
+            scale_factor,
+            snap.progress,
+            !snap.target_open,
+        );
+        self.render_revealed_block(
+            node,
+            width,
+            theme,
+            entity,
+            measure_only,
+            window,
+            cx,
+            RevealWrap {
+                kind: RevealKind::Mermaid,
+                start: block.range.start,
+                snap,
+                fallback_height,
+            },
+            preview,
+        )
+    }
+
+    /// 独立渲染块级公式顶层块，避免增大递归 `render_block` 的调试栈帧。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn render_math_top_block(
+        &self,
+        node: &TopBlock,
+        width: Pixels,
+        theme: Theme,
+        entity: &Entity<Self>,
+        measure_only: bool,
+        window: &mut Window,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let rendered = self.render_math_block(
+            node.range.start,
+            node.gap_before,
+            width,
+            theme,
+            entity,
+            measure_only,
+            window,
+        )?;
+        match rendered {
+            MathBlockRender::Block(el) => Some(el),
+            MathBlockRender::LivePreview { el, wrap } => Some(self.render_revealed_block(
+                node,
+                width,
+                theme,
+                entity,
+                measure_only,
+                window,
+                cx,
+                wrap,
+                el,
+            )),
+        }
+    }
+
+    /// 组装带展开/收起动画裁切的源码列与下方实时预览区（独立栈帧，不参与 `render_block` 递归）。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn render_revealed_block(
+        &self,
+        node: &TopBlock,
+        width: Pixels,
+        theme: Theme,
+        entity: &Entity<Self>,
+        measure_only: bool,
+        window: &mut Window,
+        cx: &App,
+        wrap: RevealWrap,
+        preview: AnyElement,
+    ) -> AnyElement {
+        let (doc, _) = self.editor.view();
+        let rows = self.editor.view_rows();
+        let visible_rows = rows.row(doc, node.range.start)
+            ..rows.row(doc, node.range.end.saturating_sub(1).max(node.range.start)) + 1;
+        let mut source_col = div().relative().flex().flex_col().w(width).flex_shrink_0();
+        for line in node.first_line..node.last_line + 1 {
+            for row in
+                rows.first(line).max(visible_rows.start)..rows.first(line + 1).min(visible_rows.end)
+            {
+                source_col = source_col.child(self.editor_row(
+                    row,
+                    width,
+                    theme,
+                    entity,
+                    measure_only,
+                    window,
+                    cx,
+                ));
+            }
+        }
+        if !measure_only {
+            let reveals = self.source_reveals.clone();
+            let kind = wrap.kind;
+            let start = wrap.start;
+            source_col = source_col.child(
+                canvas(
+                    move |bounds, _, _| {
+                        reveals
+                            .borrow_mut()
+                            .record_height(kind, start, f32::from(bounds.size.height));
+                    },
+                    |_, (), _, _| (),
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+        let mut body = div().flex().flex_col().w(width);
+        if wrap.snap.running {
+            let full_h = wrap.snap.measured_height.unwrap_or(wrap.fallback_height);
+            let visible_h = (full_h * wrap.snap.progress).max(0.0);
+            let pad = px(metrics::CODE_PAD_OUTER);
+            // 裁切容器水平外延 CODE_PAD_OUTER，避免垂直折叠动画截断左右代码卡片边框与圆角。
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w(width + pad * 2.)
+                    .ml(-pad)
+                    .px(pad)
+                    .h(px(visible_h))
+                    .overflow_hidden()
+                    .opacity(wrap.snap.progress)
+                    .child(source_col),
+            );
+        } else {
+            body = body.child(source_col);
+        }
+        body = body.child(preview);
+        div()
+            .flex()
+            .pt(px(node.gap_before))
+            .justify_center()
+            .w_full()
+            .child(body)
+            .into_any_element()
+    }
+
     /// 块级公式渲染：折叠态图片/状态/占位，或编辑态源码面板下方的无外壳实时预览。
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -361,10 +530,11 @@ impl EditorView {
             self.math_renderer.set_scale_factor(window.scale_factor());
         }
         let editing = self.editing_math(formula, self.editor.focus.is_focused(window));
+        let start = formula.range.start;
+        let reveal = self.source_reveal_snapshot(RevealKind::Math, start, editing);
         let key = self.math_key(formula, px(crate::ui::theme::metrics::BODY_SIZE), theme.dark);
         let result = self.math_renderer.get(&key, !measure_only, editing);
-        let start = formula.range.start;
-        if !editing {
+        let Some(snap) = reveal else {
             let body = div().flex().flex_col().w(width);
             match result {
                 Some(Ok(image)) => {
@@ -464,7 +634,7 @@ impl EditorView {
                     )));
                 }
             }
-        }
+        };
         // 编辑态：源码面板下方为无外壳实时预览（保底 last_good、错误 350ms 宽限、空白占位）。
         let empty_source = key.tex.trim().is_empty();
         let (mut last_good, mut error) = if empty_source {
@@ -521,16 +691,32 @@ impl EditorView {
                 .children(children)
                 .into_any_element()
         };
-        Some(MathBlockRender::LivePreview(
-            self.render_math_live_preview(start, width, content),
-        ))
+        let fallback_height = self.estimate_math_source_height(formula, f32::from(width));
+        let reopen_owner = (!snap.target_open).then(|| entity.clone());
+        Some(MathBlockRender::LivePreview {
+            el: self.render_math_live_preview(start, width, content, snap.progress, reopen_owner),
+            wrap: RevealWrap {
+                kind: RevealKind::Math,
+                start,
+                snap,
+                fallback_height,
+            },
+        })
     }
 }
 
-/// 块级公式的渲染输出：折叠态整块元素或编辑态附加在源码面板下方的实时预览。
+/// 块级公式/Mermaid 源码展开/收起动画包裹参数。
+struct RevealWrap {
+    kind: RevealKind,
+    start: usize,
+    snap: RevealSnapshot,
+    fallback_height: f32,
+}
+
+/// 块级公式的渲染输出：折叠态整块元素或编辑/动画态附加在源码面板下方的实时预览。
 enum MathBlockRender {
     Block(AnyElement),
-    LivePreview(AnyElement),
+    LivePreview { el: AnyElement, wrap: RevealWrap },
 }
 
 /// 非编辑态公式首次渲染中的无文字空白占位，保持估算高度且可点击进入编辑。

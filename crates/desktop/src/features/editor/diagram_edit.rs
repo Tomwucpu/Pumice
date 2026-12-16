@@ -10,13 +10,12 @@ use super::{
     code_block,
     diagram_render::{DiagramGraphic, DiagramKey},
     diagram_vector,
+    layout,
     preview_state::{ERROR_GRACE_DELAY, PreviewState},
-    state::code_block_copy_range,
+    source_reveal::{PREVIEW_GAP, RevealKind},
+    state::{code_block_body_lines, code_block_copy_range},
 };
 use crate::ui::theme::{Theme, metrics};
-
-const CARD_PAD_X: f32 = 16.0;
-const CARD_PAD_Y: f32 = 14.0;
 
 /// 每个 Mermaid 代码块的编辑期保底预览状态（Stale-While-Revalidate）。
 pub(super) type BlockPreviewState = PreviewState<DiagramGraphic, DiagramKey>;
@@ -69,31 +68,82 @@ impl EditorView {
                 || (range.start >= block.range.start && range.end <= inside_end))
     }
 
+    /// 估算 Mermaid 源码块自身的自然像素高度（用于展开首帧与高度表估算）。
+    pub(super) fn estimate_mermaid_source_height(
+        &self,
+        block: &CodeBlock,
+        content_width: f32,
+    ) -> f32 {
+        let doc = &self.editor.doc;
+        let (first, last) = code_block_body_lines(doc, block);
+        let mut h = if block.content.is_empty() {
+            metrics::CODE_LINE_HEIGHT
+        } else {
+            let total = last.saturating_sub(first) + 1;
+            let gutter = layout::code_gutter_width(total);
+            let code_w = (content_width - gutter - 48.0).max(80.0);
+            let mut lines_h = 0.0f32;
+            for line in first..=last {
+                let (_, raw) = doc.line(line);
+                lines_h += layout::estimate_wrapped_lines(
+                    &raw,
+                    code_w,
+                    metrics::CODE_FONT_SIZE,
+                    true,
+                ) * metrics::CODE_LINE_HEIGHT;
+            }
+            lines_h.max(metrics::CODE_LINE_HEIGHT)
+        };
+        h += metrics::CODE_PAD_TOP + metrics::CODE_PAD_BOTTOM;
+        h
+    }
+
     pub(super) fn estimate_mermaid_card_height(
         &self,
         block: &CodeBlock,
         content_width: f32,
         dark: bool,
     ) -> Option<f32> {
-        let focused = false;
-        if self.editing_diagram(block, focused) || self.diagram_edit == Some(block.range.start) {
-            return None;
-        }
         let key = self.mermaid_key(block, dark);
-        let (nat_w, nat_h) = self.diagram_renderer.size_hint(&key).or_else(|| {
-            self.diagram_previews
-                .borrow()
-                .get(&block.range.start)
-                .and_then(|state| {
-                    state
-                        .last_good
-                        .as_ref()
-                        .map(|g| (g.width(), g.height()))
-                })
-        })?;
-        let card_w = (content_width - CARD_PAD_X * 2.0).max(16.0);
-        let (_, disp_h) = fit_diagram_size(nat_w, nat_h, card_w);
-        Some(disp_h + CARD_PAD_Y * 2.0)
+        let disp_h = self
+            .diagram_renderer
+            .size_hint(&key)
+            .or_else(|| {
+                self.diagram_previews
+                    .borrow()
+                    .get(&block.range.start)
+                    .and_then(|state| {
+                        state
+                            .last_good
+                            .as_ref()
+                            .map(|g| (g.width(), g.height()))
+                    })
+            })
+            .map(|(nat_w, nat_h)| fit_diagram_size(nat_w, nat_h, content_width).1);
+
+        let snap = self
+            .source_reveals
+            .borrow()
+            .snapshot(RevealKind::Mermaid, block.range.start);
+        if let Some(snap) = snap {
+            let source_h = snap
+                .measured_height
+                .unwrap_or_else(|| self.estimate_mermaid_source_height(block, content_width));
+            let preview_h = disp_h.unwrap_or(0.0);
+            let gap = if preview_h > 0.0 {
+                PREVIEW_GAP * snap.progress
+            } else {
+                0.0
+            };
+            return Some(source_h * snap.progress + gap + preview_h);
+        }
+        if self.diagram_edit == Some(block.range.start) {
+            let source_h = self.estimate_mermaid_source_height(block, content_width);
+            let preview_h = disp_h.unwrap_or(0.0);
+            let gap = if preview_h > 0.0 { PREVIEW_GAP } else { 0.0 };
+            return Some(source_h + gap + preview_h);
+        }
+        disp_h
     }
 
     pub(super) fn open_diagram(
@@ -106,6 +156,7 @@ impl EditorView {
             return;
         };
         cx.emit(super::EditorEvent::Interacted);
+        self.math_edit = None;
         self.diagram_edit = Some(block_start);
         self.editor.focus.focus(window);
         self.editor.caret_on = true;
@@ -117,7 +168,8 @@ impl EditorView {
         };
         self.editor.selection = Selection::caret(caret);
         self.editor.preferred_x.set(None);
-        self.relayout_diagrams([block_start], cx);
+        self.sync_source_reveals_for(RevealKind::Mermaid, Some(block_start));
+        cx.notify();
     }
 
     /// 编辑态 Mermaid 块的方向键越界退出：上/左越过首行、下/右越过末行时收起编辑并返回目标光标位置。
@@ -174,12 +226,13 @@ impl EditorView {
             return;
         };
         self.diagram_edit = None;
+        self.sync_source_reveals_for(RevealKind::Mermaid, None);
         let close_end = block.close_line.as_ref().map_or(block.range.end, |c| c.end);
         let close_line = self.editor.doc.line_at(close_end);
         if close_line + 1 < self.editor.doc.line_count() {
             let next = self.editor.doc.line_start(close_line + 1);
             self.editor.move_to(next, false);
-            self.relayout_diagrams([block_start], cx);
+            cx.notify();
         } else {
             let nl = self.newline();
             let end = self.editor.doc.len();
@@ -405,18 +458,18 @@ impl EditorView {
             None
         };
 
-        let card_content_w = (f32::from(width) - CARD_PAD_X * 2.0).max(16.0);
+        let avail_w = f32::from(width).max(16.0);
         let content: AnyElement = match result {
-            Some(Ok(img)) => render_diagram_canvas(&img, card_content_w),
+            Some(Ok(img)) => render_diagram_canvas(&img, avail_w),
             Some(Err(err)) => diagram_error_text(err, theme),
             None => {
                 if let Some(img) = stale_good {
-                    render_diagram_canvas(&img, card_content_w)
+                    render_diagram_canvas(&img, avail_w)
                 } else {
                     let hint_h = self
                         .diagram_renderer
                         .size_hint(&key)
-                        .map(|(w, h)| fit_diagram_size(w, h, card_content_w).1)
+                        .map(|(w, h)| fit_diagram_size(w, h, avail_w).1)
                         .unwrap_or(68.0);
                     if empty_source {
                         div()
@@ -441,19 +494,15 @@ impl EditorView {
         let hover_key_evt = hover_key.clone();
         let click_owner = entity.clone();
 
+        // 未点击态无边框、无背景、无卡片内边距，直接按正文宽度等比呈现；悬停右上角淡入源码工具条。
         div()
             .id(("mermaid-card", block_start))
             .relative()
             .w(width)
-            .px(px(CARD_PAD_X))
-            .py(px(CARD_PAD_Y))
-            .rounded(px(8.))
-            .bg(theme.surfaces.panel_bg)
-            .border_1()
-            .border_color(theme.borders.subtle)
             .flex()
             .flex_col()
             .items_center()
+            .cursor_pointer()
             .on_hover(move |&is_hovered, _, cx| {
                 hover_owner.update(cx, |this, cx| {
                     this.set_hover(hover_key_evt.clone(), is_hovered, cx);
@@ -469,20 +518,24 @@ impl EditorView {
             .child(
                 div()
                     .absolute()
-                    .top(px(8.))
-                    .right(px(8.))
+                    .top(px(4.))
+                    .right(px(4.))
                     .child(toolbar),
             )
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_mermaid_live_preview(
         &self,
         block: &CodeBlock,
         width: Pixels,
         theme: Theme,
+        entity: &Entity<Self>,
         measure_only: bool,
         scale_factor: f32,
+        reveal_progress: f32,
+        clickable_to_open: bool,
     ) -> AnyElement {
         if !measure_only {
             self.diagram_renderer.set_scale_factor(scale_factor);
@@ -593,17 +646,25 @@ impl EditorView {
             }
         };
 
-        div()
+        let mut container = div()
             .id(("mermaid-live-preview", block_start))
-            .mt(px(6.))
+            .mt(px(PREVIEW_GAP * reveal_progress))
             .w(width)
             .flex()
             .flex_col()
             .items_center()
             .gap(px(6.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(body)
-            .into_any_element()
+            .child(body);
+        if clickable_to_open {
+            let click_owner = entity.clone();
+            container = container.cursor_pointer().on_click(move |_, win, cx| {
+                click_owner.update(cx, |this, cx| {
+                    this.open_diagram(block_start, win, cx);
+                });
+            });
+        }
+        container.into_any_element()
     }
 }
 
@@ -634,7 +695,8 @@ fn render_diagram_canvas(graphic: &DiagramGraphic, avail_w: f32) -> AnyElement {
                 },
             )
             .w(px(disp_w))
-            .h(px(disp_h)),
+            .h(px(disp_h))
+            .flex_shrink_0(),
         )
         .into_any_element()
 }

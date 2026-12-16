@@ -111,6 +111,33 @@ impl EditorView {
                 }
             })
             .collect();
+        self.math_edit = self.math_edit.and_then(|(kind, start)| {
+            if start <= range.start {
+                Some((kind, start))
+            } else if start >= range.end {
+                Some((kind, start - range.len() + text.len()))
+            } else {
+                None
+            }
+        });
+        {
+            let mut previews = self.math_previews.borrow_mut();
+            if !previews.is_empty() {
+                let shifted = std::mem::take(&mut *previews)
+                    .into_iter()
+                    .filter_map(|(start, state)| {
+                        if start <= range.start {
+                            Some((start, state))
+                        } else if start >= range.end {
+                            Some((start - range.len() + text.len(), state))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                *previews = shifted;
+            }
+        }
         self.diagram_edit = self.diagram_edit.and_then(|start| {
             if start <= range.start {
                 Some(start)
@@ -120,6 +147,9 @@ impl EditorView {
                 None
             }
         });
+        self.source_reveals
+            .borrow_mut()
+            .shift_edit(range.clone(), text.len());
         {
             let mut previews = self.diagram_previews.borrow_mut();
             if !previews.is_empty() {
@@ -1329,7 +1359,7 @@ impl EditorView {
                     self.math_edit = None;
                 }
                 if kind == pumice_core::MathKind::Display {
-                    self.relayout_math([start], cx);
+                    self.sync_source_reveals_for(super::source_reveal::RevealKind::Math, None);
                 }
             }
         }
@@ -1337,18 +1367,12 @@ impl EditorView {
             .then(|| self.mermaid_block_at(endpoint).map(|b| b.range.start))
             .flatten();
         if prev_mermaid != next_mermaid {
-            let mut changed = Vec::new();
-            if let Some(s) = prev_mermaid {
-                if self.diagram_edit == Some(s) {
-                    self.diagram_edit = None;
-                }
-                changed.push(s);
+            if let Some(s) = prev_mermaid
+                && self.diagram_edit == Some(s)
+            {
+                self.diagram_edit = None;
             }
-            if let Some(s) = next_mermaid {
-                changed.push(s);
-            }
-            self.relayout_diagrams(changed, cx);
-            return;
+            self.sync_source_reveals_for(super::source_reveal::RevealKind::Mermaid, next_mermaid);
         }
         cx.notify();
     }
@@ -1681,6 +1705,7 @@ impl EditorView {
         self.math_edit = None;
         self.math_press = None;
         self.diagram_edit = None;
+        self.source_reveals.borrow_mut().clear();
         table::grid_leave(self, window, cx);
         code_block::cancel_lang_edit(self, window, cx);
         self.clear_composition(cx);

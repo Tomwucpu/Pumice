@@ -62,12 +62,9 @@ pub(super) fn paint_draw_list(
         vb_y: vb.y,
         scale,
         display_dpi,
+        // 保留页面背景色供边标签 cutouts 挖空连线，外层画布本身透明以融入编辑器背景。
         canvas_bg: vp.canvas,
     };
-
-    if let Some(bg) = vp.canvas {
-        window.paint_quad(fill(bounds, to_hsla(bg, 1.0)));
-    }
 
     for group in draw_list.groups() {
         let effects = group.effects.unwrap_or(DrawGroupEffects {

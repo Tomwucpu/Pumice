@@ -14,6 +14,7 @@ use super::{
     layout,
     math_render::{FormulaImage, Key, Rendered},
     preview_state::{ERROR_GRACE_DELAY, PreviewState},
+    source_reveal::{PREVIEW_GAP, RevealKind},
 };
 use crate::ui::theme::{Theme, metrics};
 
@@ -98,11 +99,81 @@ impl EditorView {
             .filter(|formula| formula.kind == MathKind::Display)
     }
 
+    /// 返回包含指定文档行且当前处于编辑态或源码展开/收起动画中的块级公式。
+    pub(super) fn display_math_source_at_line(&self, line: usize) -> Option<&MathSpan> {
+        if self.editor.source {
+            return None;
+        }
+        let doc = &self.editor.doc;
+        let line_matches = |formula: &MathSpan| -> bool {
+            if formula.kind != MathKind::Display {
+                return false;
+            }
+            let close_line = doc.line_at(formula.close.start);
+            if formula.content.is_empty() {
+                line == close_line
+            } else {
+                let first_body = doc.line_at(formula.content.start);
+                let last_body = close_line.saturating_sub(1).max(first_body);
+                line >= first_body && line <= last_body
+            }
+        };
+        if let Some(formula) = self.editing_display_math()
+            && line_matches(formula)
+        {
+            return Some(formula);
+        }
+        let reveals = self.source_reveals.borrow();
+        for start in reveals.visible_starts(RevealKind::Math) {
+            if let Some(formula) = self.math_by_start(start)
+                && line_matches(formula)
+            {
+                return Some(formula);
+            }
+        }
+        None
+    }
+
+    /// 估算块级公式源码面板自身的自然像素高度（用于展开首帧与高度表估算）。
+    pub(super) fn estimate_math_source_height(
+        &self,
+        formula: &MathSpan,
+        content_width: f32,
+    ) -> f32 {
+        let doc = &self.editor.doc;
+        let mut source_h = if formula.content.is_empty() {
+            metrics::CODE_LINE_HEIGHT
+        } else {
+            let first = doc.line_at(formula.content.start);
+            let close_line = doc.line_at(formula.close.start);
+            let last = close_line.saturating_sub(1).max(first);
+            let total = last.saturating_sub(first) + 1;
+            let gutter = layout::code_gutter_width(total);
+            let code_w = (content_width - gutter - 48.0).max(80.0);
+            let mut h = 0.0f32;
+            for line in first..=last {
+                let (_, raw) = doc.line(line);
+                h += layout::estimate_wrapped_lines(
+                    &raw,
+                    code_w,
+                    metrics::CODE_FONT_SIZE,
+                    true,
+                ) * metrics::CODE_LINE_HEIGHT;
+            }
+            h.max(metrics::CODE_LINE_HEIGHT)
+        };
+        source_h += metrics::CODE_PAD_TOP + metrics::CODE_PAD_BOTTOM;
+        source_h
+    }
+
     pub(super) fn open_math(&mut self, start: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(formula) = self.math_by_start(start).cloned() else {
             return;
         };
         self.math_edit = Some((formula.kind, start));
+        if formula.kind == MathKind::Display {
+            self.diagram_edit = None;
+        }
         self.editor.focus.focus(window);
         self.editor.caret_on = true;
         self.editor.selection = match formula.kind {
@@ -118,7 +189,12 @@ impl EditorView {
             }
         };
         self.editor.preferred_x.set(None);
-        self.relayout_math([start], cx);
+        if formula.kind == MathKind::Display {
+            self.sync_source_reveals_for(RevealKind::Math, Some(start));
+            cx.notify();
+        } else {
+            self.relayout_math([start], cx);
+        }
     }
 
     pub(crate) fn insert_math_block(
@@ -224,8 +300,10 @@ impl EditorView {
         self.math_edit = None;
         if close_line + 1 < doc.line_count() {
             self.editor.move_to(next, false);
-            self.relayout_math([start], cx);
+            self.sync_source_reveals_for(RevealKind::Math, None);
+            cx.notify();
         } else {
+            self.sync_source_reveals_for(RevealKind::Math, None);
             let nl = self.newline();
             self.replace_with_selection(end..end, nl, Selection::caret(end + nl.len()), cx);
         }
@@ -497,7 +575,12 @@ impl EditorView {
             return None;
         }
         let key = self.math_key(formula, px(metrics::BODY_SIZE), dark);
-        if self.math_edit == Some((formula.kind, formula.range.start)) {
+        let snap = self
+            .source_reveals
+            .borrow()
+            .snapshot(RevealKind::Math, formula.range.start);
+        if snap.is_some() || self.math_edit == Some((formula.kind, formula.range.start)) {
+            let progress = snap.map_or(1.0, |s| s.progress);
             let image_h = self
                 .math_previews
                 .borrow()
@@ -506,32 +589,16 @@ impl EditorView {
                 .map(|image| f32::from(image.ascent + image.descent))
                 .or_else(|| self.math_renderer.size_hint(&key).map(|(_, h)| h))
                 .unwrap_or(0.0);
-            let doc = &self.editor.doc;
-            let mut source_h = if formula.content.is_empty() {
-                metrics::CODE_LINE_HEIGHT
+            let source_h = snap
+                .and_then(|s| s.measured_height)
+                .unwrap_or_else(|| self.estimate_math_source_height(formula, content_width));
+            // 无外壳实时预览：仅按进度插值间距与公式图高度（无图时为空占位 0 高）。
+            let preview_h = if image_h > 0.0 {
+                PREVIEW_GAP * progress + image_h
             } else {
-                let first = doc.line_at(formula.content.start);
-                let close_line = doc.line_at(formula.close.start);
-                let last = close_line.saturating_sub(1).max(first);
-                let total = last.saturating_sub(first) + 1;
-                let gutter = layout::code_gutter_width(total);
-                let code_w = (content_width - gutter - 48.0).max(80.0);
-                let mut h = 0.0f32;
-                for line in first..=last {
-                    let (_, raw) = doc.line(line);
-                    h += layout::estimate_wrapped_lines(
-                        &raw,
-                        code_w,
-                        metrics::CODE_FONT_SIZE,
-                        true,
-                    ) * metrics::CODE_LINE_HEIGHT;
-                }
-                h.max(metrics::CODE_LINE_HEIGHT)
+                0.0
             };
-            source_h += metrics::CODE_PAD_TOP + metrics::CODE_PAD_BOTTOM;
-            // 无外壳实时预览：仅 6px 上间距与公式图高度（无图时为空占位 0 高）。
-            let preview_h = if image_h > 0.0 { 6.0 + image_h } else { 0.0 };
-            return Some(source_h + 6.0 + preview_h);
+            return Some(source_h * progress + preview_h);
         }
         match self.math_renderer.get(&key, false, false) {
             Some(Ok(image)) => Some(f32::from(image.ascent + image.descent)),
@@ -539,22 +606,31 @@ impl EditorView {
         }
     }
 
-    /// 编辑态公式的实时预览：位于源码面板下方，无卡片外壳；点击预览不退出源码编辑。
+    /// 编辑态公式的实时预览：位于源码面板下方，无卡片外壳；编辑中点击预览不退出源码编辑，收起动画中点击可重新展开。
     pub(super) fn render_math_live_preview(
         &self,
         start: usize,
         width: Pixels,
         content: AnyElement,
+        reveal_progress: f32,
+        reopen_owner: Option<Entity<Self>>,
     ) -> AnyElement {
-        div()
+        let mut container = div()
             .id(("math-live-preview", start))
-            .mt(px(6.))
+            .mt(px(PREVIEW_GAP * reveal_progress))
             .w(width)
             .flex()
             .justify_center()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(content)
-            .into_any_element()
+            .child(content);
+        if let Some(owner) = reopen_owner {
+            container = container.cursor_pointer().on_click(move |_, win, cx| {
+                owner.update(cx, |this, cx| {
+                    this.open_math(start, win, cx);
+                });
+            });
+        }
+        container.into_any_element()
     }
 
     pub(super) fn relayout_math(

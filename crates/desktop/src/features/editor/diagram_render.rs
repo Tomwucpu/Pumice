@@ -514,9 +514,9 @@ fn run_worker(
     }
 }
 
-/// 卡片背景底色（与 `ui/theme/presets.rs` 中 `panel_bg` 一致），使图表与编辑卡片自然融合。
-const LIGHT_CARD_BG: Color = Color::rgb(0xf8, 0xf9, 0xfc);
-const DARK_CARD_BG: Color = Color::rgb(0x1f, 0x22, 0x29);
+/// 页面底色（与 `ui/theme/presets.rs` 中 `window_bg` 一致），使图表无卡片外壳时与编辑区自然融合。
+const LIGHT_PAGE_BG: Color = Color::rgb(0xff, 0xff, 0xff);
+const DARK_PAGE_BG: Color = Color::rgb(0x18, 0x1b, 0x20);
 
 struct MermanSession {
     light: Renderer,
@@ -566,10 +566,10 @@ fn build_flat_studio_theme(appearance: Appearance) -> Result<ThemeSelection, Str
 }
 
 fn build_merman_renderer(dark: bool, compact_draw_list: bool) -> Result<Renderer, String> {
-    let (appearance, panel_bg) = if dark {
-        (Appearance::Dark, DARK_CARD_BG)
+    let (appearance, page_bg) = if dark {
+        (Appearance::Dark, DARK_PAGE_BG)
     } else {
-        (Appearance::Light, LIGHT_CARD_BG)
+        (Appearance::Light, LIGHT_PAGE_BG)
     };
     let theme = if compact_draw_list {
         // DrawList / NativeCompact 路径不支持 Studio 的软阴影 filter，保留 Studio 色板并将 elevation 设为 flat。
@@ -579,7 +579,7 @@ fn build_merman_renderer(dark: bool, compact_draw_list: bool) -> Result<Renderer
             .map_err(|err| format!("Mermaid 主题初始化失败：{err}"))?
     }
     .with_precedence(ThemePrecedence::Source)
-    .with_background(panel_bg);
+    .with_background(page_bg);
     // 启用公式标签文本回退与 resvg 安全管线（由 SvgPipeline::resvg_safe 自动将 <foreignObject> HTML 标签转为纯 SVG 文本，避免 htmlLabels:false 下非 HTML 分词吞掉裸 `>`）。
     let pipeline =
         SvgPipeline::resvg_safe().with_native_math_fallback(NativeMathFallbackPolicy::FallbackToSourceText);
@@ -603,7 +603,7 @@ fn build_merman_renderer(dark: bool, compact_draw_list: bool) -> Result<Renderer
         .with_site_config(site_config)
         .with_svg_pipeline(pipeline)
         .with_native_theme(theme)
-        .with_background(panel_bg)
+        .with_background(page_bg)
         .with_text_measurement_policy(TextMeasurementPolicy::deterministic())
         .build()
         .map_err(|err| format!("Mermaid 渲染器初始化失败：{err}"))
