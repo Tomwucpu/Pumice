@@ -479,6 +479,37 @@ impl EditorView {
         self.jump_with(offset, true, false, window, cx);
     }
 
+    /// 点击 `[TOC]` 卡片中的标题：若原光标恰在该 `[TOC]` 行上则同步迁出光标，避免聚焦后卡片塌缩为源码。
+    pub fn jump_from_toc(
+        &mut self,
+        toc_line: usize,
+        offset: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (doc, sel) = self.editor.view();
+        let move_caret = doc.line_at(sel.head) == toc_line;
+        self.jump_with(offset, true, move_caret, window, cx);
+    }
+
+    /// 点击 `[TOC]` 卡片非链接区域：定位光标到 `[TOC]` 行并聚焦以进入源码编辑态。
+    pub fn focus_toc_source(
+        &mut self,
+        offset: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let offset = self.editor.doc.floor_boundary(offset);
+        self.editor.cancel_scroll_animations();
+        table::grid_leave(self, window, cx);
+        self.clear_composition(cx);
+        self.selected_picture = None;
+        self.editor.place_caret(offset, false);
+        self.sync_editing_guard_on_cursor_move(cx);
+        self.editor.focus.focus(window);
+        cx.notify();
+    }
+
     fn jump_with(
         &mut self,
         offset: usize,
@@ -493,32 +524,32 @@ impl EditorView {
             if move_caret {
                 self.editor.place_caret(offset, false);
             }
+            self.sync_visible_heights();
             let target_item = self.editor.item_at(offset);
             let viewport_h = f32::from(self.editor.list.viewport_bounds().size.height);
             let max_scroll = self.editor.estimated_max_scroll(viewport_h);
             let start_y = self.editor.estimated_scroll_y().clamp(0.0, max_scroll);
-            if max_scroll > 1.0
-                && let Some(raw_target_y) = self.editor.estimated_item_top(target_item)
-            {
-                let target_y = raw_target_y.clamp(0.0, max_scroll);
-                if (target_y - start_y).abs() > 1.0 {
-                    self.editor.wheel_scroll.cancel();
-                    self.editor.last_scroll_probe = None;
-                    self.editor.scroll_anim = Some(ScrollAnim {
-                        start_y,
-                        target_y,
-                        target_item: Some(target_item),
-                        started: Instant::now(),
-                        duration: anim::SCROLL_JUMP,
-                    });
-                    self.wake_scrollbar(cx);
-                } else {
-                    self.editor.cancel_scroll_animations();
-                    self.editor.scroll_top_to(offset);
-                }
+            let target_y = (max_scroll > 1.0)
+                .then(|| self.editor.estimated_item_top(target_item))
+                .flatten()
+                .map(|y| y.clamp(0.0, max_scroll));
+            if let Some(target_y) = target_y.filter(|&y| (y - start_y).abs() > 1.0) {
+                self.editor.wheel_scroll.cancel();
+                self.editor.last_scroll_probe = None;
+                self.editor.scroll_anim = Some(ScrollAnim {
+                    start_y,
+                    target_y,
+                    target_item: Some(target_item),
+                    started: Instant::now(),
+                    duration: anim::SCROLL_JUMP,
+                });
+                self.wake_scrollbar(cx);
             } else {
                 self.editor.cancel_scroll_animations();
-                self.editor.scroll_top_to(offset);
+                let list_offset = self
+                    .editor
+                    .clamped_top_scroll_offset(target_item, viewport_h);
+                self.editor.list.scroll_to(list_offset);
             }
         } else {
             self.editor.cancel_scroll_animations();

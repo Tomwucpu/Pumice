@@ -24,7 +24,7 @@ use super::{
     state::{
         CodeRowInfo, EditorState, MEASURE_FRAME_BUDGET, SCROLLBAR_HOLD, ShapeEntry, ShapeKey,
         SourceLabel, TextDrag, code_block_body_lines, code_block_copy_range, compute_scrollbar_metrics,
-        drag_frozen, frozen_at_press, inline_owner_revealed, revealed_inline_at, top_aligned,
+        drag_frozen, frozen_at_press, inline_owner_revealed, revealed_inline_at,
     },
 };
 use crate::features::table;
@@ -118,7 +118,13 @@ impl EditorView {
             }
         }
         if let Some(scroll_anim) = self.editor.scroll_anim.clone() {
-            let (cur_y, running) = scroll_anim.sample(now);
+            let max_scroll = self.editor.estimated_max_scroll(viewport_h);
+            let live_target_y = scroll_anim
+                .target_item
+                .and_then(|item| self.editor.estimated_item_top(item))
+                .map(|y| y.clamp(0.0, max_scroll))
+                .unwrap_or(scroll_anim.target_y);
+            let (cur_y, running) = scroll_anim.sample_to(now, live_target_y);
             let offset = self.editor.list_offset_for_estimated_y(cur_y);
             self.editor.list.scroll_to(offset);
             self.editor.scrollbar_hold_until = Some(now + SCROLLBAR_HOLD);
@@ -127,16 +133,9 @@ impl EditorView {
             } else {
                 self.editor.scroll_anim = None;
                 if let Some(target_item) = scroll_anim.target_item {
-                    let target_y = self
-                        .editor
-                        .estimated_item_top(target_item)
-                        .unwrap_or(scroll_anim.target_y);
-                    let max_scroll = self.editor.estimated_max_scroll(viewport_h);
-                    if target_y < max_scroll - 0.5 {
-                        self.editor.list.scroll_to(top_aligned(target_item));
-                    } else {
-                        self.editor.list.scroll_to_reveal_item(target_item);
-                    }
+                    let final_offset =
+                        self.editor.clamped_top_scroll_offset(target_item, viewport_h);
+                    self.editor.list.scroll_to(final_offset);
                 } else {
                     let offset = self.editor.list_offset_for_estimated_y(scroll_anim.target_y);
                     self.editor.list.scroll_to(offset);

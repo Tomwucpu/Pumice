@@ -535,7 +535,7 @@ pub(super) struct ScrollAnim {
 }
 
 impl ScrollAnim {
-    pub fn sample(&self, now: Instant) -> (f32, bool) {
+    pub fn sample_to(&self, now: Instant, target_y: f32) -> (f32, bool) {
         let total = self.duration.as_secs_f32();
         let progress = if total <= f32::EPSILON {
             1.0
@@ -543,7 +543,7 @@ impl ScrollAnim {
             (now.saturating_duration_since(self.started).as_secs_f32() / total).clamp(0.0, 1.0)
         };
         let eased = anim::ease_out(progress);
-        let y = anim::lerp(self.start_y, self.target_y, eased);
+        let y = anim::lerp(self.start_y, target_y, eased);
         (y, progress < 1.0)
     }
 }
@@ -820,6 +820,15 @@ impl EditorState {
         self.heights.list_offset_for_y(y)
     }
 
+    pub(super) fn clamped_top_scroll_offset(
+        &self,
+        target_item: usize,
+        viewport_h: f32,
+    ) -> ListOffset {
+        let max_scroll = self.estimated_max_scroll(viewport_h);
+        clamped_top_scroll_offset(&self.heights, target_item, viewport_h, max_scroll)
+    }
+
     pub fn top_offset(&self) -> usize {
         let scroll = self.list.logical_scroll_top();
         let row = scroll.item_ix;
@@ -1094,10 +1103,6 @@ impl EditorState {
         }
     }
 
-    pub fn scroll_top_to(&self, offset: usize) {
-        self.list.scroll_to(top_aligned(self.item_at(offset)));
-    }
-
     pub fn move_to(&mut self, offset: usize, extend: bool) {
         self.place_caret(offset, extend);
         self.reveal(offset);
@@ -1118,6 +1123,25 @@ pub(super) fn top_aligned(item: usize) -> ListOffset {
     ListOffset {
         item_ix: item,
         offset_in_item: px(0.),
+    }
+}
+
+/// 计算目标条目顶对齐后的钳制滚动位置：短文档归零，文末区域钳制到 `max_scroll`。
+pub(super) fn clamped_top_scroll_offset(
+    heights: &HeightTable,
+    target_item: usize,
+    viewport_h: f32,
+    max_scroll: f32,
+) -> ListOffset {
+    if viewport_h <= 1.0 {
+        return top_aligned(target_item);
+    }
+    if max_scroll <= 1.0 {
+        return top_aligned(0);
+    }
+    match heights.item_top(target_item) {
+        Some(target_y) if target_y >= max_scroll - 0.5 => heights.list_offset_for_y(max_scroll),
+        _ => top_aligned(target_item),
     }
 }
 
@@ -1446,17 +1470,51 @@ mod tests {
             started: t0,
             duration: Duration::from_millis(240),
         };
-        let (y0, r0) = anim.sample(t0);
+        let (y0, r0) = anim.sample_to(t0, anim.target_y);
         assert_eq!(y0, 100.0);
         assert!(r0);
 
-        let (ymid, rmid) = anim.sample(t0 + Duration::from_millis(120));
+        let (ymid, rmid) = anim.sample_to(t0 + Duration::from_millis(120), anim.target_y);
         assert!(ymid > 300.0 && ymid < 500.0);
         assert!(rmid);
 
-        let (yend, rend) = anim.sample(t0 + Duration::from_millis(240));
+        let (yend, rend) = anim.sample_to(t0 + Duration::from_millis(240), anim.target_y);
         assert_eq!(yend, 500.0);
         assert!(!rend);
+
+        // 动态跟踪更新后的目标高度：中途顺滑趋近新目标，终点精确收敛。
+        let (ymid_live, rmid_live) = anim.sample_to(t0 + Duration::from_millis(120), 650.0);
+        assert!(ymid_live > ymid && ymid_live < 650.0);
+        assert!(rmid_live);
+
+        let (yend_live, rend_live) = anim.sample_to(t0 + Duration::from_millis(240), 650.0);
+        assert_eq!(yend_live, 650.0);
+        assert!(!rend_live);
+    }
+
+    #[test]
+    fn clamped_top_scroll_offset_guards_short_and_bottom_targets() {
+        let heights = super::HeightTable::from_estimates(vec![100.0, 100.0, 100.0, 100.0]);
+        let assert_offset = |actual: gpui::ListOffset, item_ix: usize, offset_px: f32| {
+            assert_eq!(actual.item_ix, item_ix);
+            assert_eq!(actual.offset_in_item, px(offset_px));
+        };
+
+        // 视口尚未完成首次排版时，仍保留目标项顶对齐。
+        let pre_layout = super::clamped_top_scroll_offset(&heights, 2, 0.0, 0.0);
+        assert_offset(pre_layout, 2, 0.0);
+
+        // 整篇文档不超过视口高度时归零，避免底部留出空白。
+        let short_doc = super::clamped_top_scroll_offset(&heights, 2, 500.0, 0.0);
+        assert_offset(short_doc, 0, 0.0);
+
+        // 目标位于可滚动区间内时顶对齐目标块。
+        let mid_target = super::clamped_top_scroll_offset(&heights, 1, 150.0, 250.0);
+        assert_offset(mid_target, 1, 0.0);
+
+        // 目标靠近末尾时钳制到 max_scroll（第 2 项偏移 50px，总顶高 250px）。
+        let bottom_target = super::clamped_top_scroll_offset(&heights, 3, 150.0, 250.0);
+        assert_offset(bottom_target, 2, 50.0);
     }
 
     #[test]

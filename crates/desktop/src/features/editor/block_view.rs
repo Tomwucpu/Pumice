@@ -120,28 +120,53 @@ impl EditorView {
                     && sel.range().is_empty()
                     && doc.line_at(sel.head) == node.first_line;
                 if !editing_toc {
+                    let card_owner = entity.clone();
+                    let toc_start = node.range.start;
+                    let toc_line = node.first_line;
                     body = body
                         .bg(theme.surfaces.panel_bg)
                         .rounded(px(6.))
                         .px(px(16.))
-                        .py(px(10.));
-                    for h in &self.editor.outline {
-                        let owner = entity.clone();
-                        let offset = h.start;
+                        .py(px(10.))
+                        .on_mouse_down(MouseButton::Left, move |_, win, cx| {
+                            cx.stop_propagation();
+                            card_owner.update(cx, |ed, cx| {
+                                ed.focus_toc_source(toc_start, win, cx);
+                            });
+                        });
+                    if self.editor.outline.is_empty() {
                         body = body.child(
                             div()
-                                .id(("toc-heading", offset))
-                                .pl(px((h.level.saturating_sub(1) as f32) * 14.))
-                                .text_color(theme.accent.primary)
-                                .cursor_pointer()
-                                .child(h.title.clone())
-                                .on_click(move |_, win, cx| {
-                                    owner.update(cx, |ed, cx| {
-                                        ed.scroll_top_preserving_caret(offset, win, cx);
-                                    });
-                                }),
+                                .line_height(px(metrics::BODY_LINE))
+                                .text_color(theme.text.muted)
+                                .child("暂无标题"),
                         );
+                    } else {
+                        for h in &self.editor.outline {
+                            let owner = entity.clone();
+                            let offset = h.start;
+                            let item_id: SharedString =
+                                format!("toc-{}-{offset}", node.range.start).into();
+                            body = body.child(
+                                div()
+                                    .id(item_id)
+                                    .pl(px((h.level.saturating_sub(1) as f32) * 14.))
+                                    .line_height(px(metrics::BODY_LINE))
+                                    .text_color(theme.accent.primary)
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(h.title.clone())
+                                    .on_click(move |_, win, cx| {
+                                        owner.update(cx, |ed, cx| {
+                                            ed.jump_from_toc(toc_line, offset, win, cx);
+                                        });
+                                    }),
+                            );
+                        }
                     }
+                    first_content = end_content;
                 }
             }
             K::FrontMatter => {
@@ -276,6 +301,7 @@ impl EditorView {
                             .id(("footnote-return", node.range.start))
                             .text_color(theme.accent.primary)
                             .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child("↩")
                             .on_click(move |_, win, cx| {
                                 owner.update(cx, |ed, cx| ed.jump(target, win, cx));
