@@ -30,7 +30,6 @@ pub enum Command {
     Theme,
     Settings,
     CloseWindow,
-    QuitApp,
     Picture,
     CodeBlock,
     MathBlock,
@@ -57,7 +56,6 @@ const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Theme, "切换外观", ""),
     (Command::Settings, "偏好设置…", "Ctrl+,"),
     (Command::CloseWindow, "关闭窗口", "Ctrl+W"),
-    (Command::QuitApp, "退出", "Alt+F4"),
     (Command::Picture, "插入图片…", "Ctrl+Shift+I"),
     (Command::FrontMatter, "插入 YAML 元数据块", ""),
     (Command::CodeBlock, "插入代码块", "Ctrl+Shift+K"),
@@ -221,10 +219,6 @@ impl PaletteState {
                             el.child(
                                 div()
                                     .flex_shrink_0()
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .bg(theme.surfaces.seg_bg)
                                     .text_size(px(11.))
                                     .font_family(theme.mono())
                                     .text_color(theme.text.muted)
@@ -331,7 +325,6 @@ fn command_icon(command: Command) -> &'static str {
         Command::Theme => icons::SUN,
         Command::Settings => icons::SETTINGS,
         Command::CloseWindow => icons::CLOSE,
-        Command::QuitApp => icons::LOG_OUT,
         Command::Picture => icons::FILE,
         Command::FrontMatter => icons::FILE,
         Command::CopyPlain => icons::FILE_LIST,

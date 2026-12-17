@@ -65,6 +65,15 @@ pub fn render_titlebar(
                 .gap(px(4.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
+                    IconButton::new("tb-sidebar", icons::SIDEBAR)
+                        .size(IconButtonSize::Lg)
+                        .active(props.sidebar_open && !props.show_settings)
+                        .tooltip("切换侧边栏 (Ctrl+Shift+L)")
+                        .on_click(move |_, window, cx| {
+                            owner_sidebar.update(cx, |this, cx| this.toggle_sidebar(window, cx));
+                        }),
+                )
+                .child(
                     div()
                         .relative()
                         .child(
@@ -87,15 +96,6 @@ pub fn render_titlebar(
                             .absolute()
                             .inset_0(),
                         ),
-                )
-                .child(
-                    IconButton::new("tb-sidebar", icons::SIDEBAR)
-                        .size(IconButtonSize::Lg)
-                        .active(props.sidebar_open && !props.show_settings)
-                        .tooltip("切换侧边栏 (Ctrl+Shift+L)")
-                        .on_click(move |_, window, cx| {
-                            owner_sidebar.update(cx, |this, cx| this.toggle_sidebar(window, cx));
-                        }),
                 ),
         )
         .child(

@@ -67,7 +67,6 @@ actions!(
         ToggleFileMenu,
         OpenSettings,
         CloseWindow,
-        QuitApp,
         Dismiss,
     ]
 );

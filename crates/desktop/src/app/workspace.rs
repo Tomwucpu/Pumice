@@ -38,7 +38,7 @@ use crate::features::{
 use crate::ui::{
     actions::{
         CloseWindow, Dismiss, Find, InsertPicture, New, NewWindow, Open, OpenFolder, OpenSettings,
-        PageDown, PageUp, Palette, QuickOpen, QuitApp, Save, SaveAs, SearchFiles, ToggleFileMenu,
+        PageDown, PageUp, Palette, QuickOpen, Save, SaveAs, SearchFiles, ToggleFileMenu,
         ToggleSidebar, ToggleSource,
     },
     theme::{self, ActiveTheme, metrics},
@@ -378,8 +378,18 @@ impl Workspace {
         self.toast.show(message, cx);
     }
 
+    /// 刷新当前窗口编辑器渲染缓存及侧栏、大纲、设置等缓存子视图以应用新主题。
+    pub fn refresh_theme_views(&mut self, cx: &mut Context<Self>) {
+        self.editor.update(cx, |ed, cx| ed.clear_render_cache(cx));
+        self.sidebar.update(cx, |_, cx| cx.notify());
+        self.outline.update(cx, |_, cx| cx.notify());
+        self.settings_view.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
     pub fn apply_theme(&mut self, next: theme::Theme, cx: &mut Context<Self>) {
-        AppHub::broadcast_theme(next, cx);
+        AppHub::broadcast_theme(Some(self.session.window_id), next, cx);
+        self.refresh_theme_views(cx);
     }
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
@@ -603,16 +613,6 @@ impl Workspace {
                 self.session.closing = true;
                 AppHub::unregister_window(self.session.window_id, cx);
                 window.remove_window();
-            }
-            Destination::Quit => {
-                self.session.open_seq += 1;
-                self.session.open_task = None;
-                self.session.discard_draft(cx);
-                self.session.flush_settings();
-                self.session.closing = true;
-                AppHub::flush_other_windows(self.session.window_id, cx);
-                AppHub::unregister_window(self.session.window_id, cx);
-                cx.quit();
             }
         }
     }
@@ -1706,7 +1706,6 @@ impl Workspace {
             Command::Theme => self.toggle_theme(cx),
             Command::Settings => self.open_settings(window, cx),
             Command::CloseWindow => self.visit(Destination::Close, window, cx),
-            Command::QuitApp => self.visit(Destination::Quit, window, cx),
             Command::Picture => self.import_picture(window, cx),
             Command::Format(fmt) => self.editor.update(cx, |ed, cx| ed.apply_format(fmt, cx)),
             Command::CopyPlain => self.editor.update(cx, |ed, cx| ed.copy_plain(cx)),
@@ -1977,9 +1976,6 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
                 this.visit(Destination::Close, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &QuitApp, window, cx| {
-                this.visit(Destination::Quit, window, cx);
             }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                 this.dismiss(window, cx);

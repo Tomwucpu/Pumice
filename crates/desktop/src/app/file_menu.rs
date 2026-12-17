@@ -1,4 +1,4 @@
-//! 主页标题栏「文件」下拉菜单（横线分组 + 快捷键胶囊 + 「打开最近文件」二级浮层）。
+//! 主页标题栏「文件」下拉菜单（横线分组 + 快捷键纯文本提示 + 「打开最近文件」二级浮层）。
 
 use std::{
     cell::Cell,
@@ -131,9 +131,8 @@ impl FileMenuState {
         // 组 4：偏好设置
         let e_settings = entity.clone();
 
-        // 组 5：关闭窗口 / 退出
+        // 组 5：关闭窗口
         let e_close_win = entity.clone();
-        let e_quit = entity.clone();
 
         let mut reload_item = MenuItem::new("fm-reload", "从磁盘重新加载")
             .leading_icon(icons::REFRESH)
@@ -157,7 +156,6 @@ impl FileMenuState {
                 MenuItem::new("fm-new", "新建")
                     .leading_icon(icons::PLUS)
                     .shortcut("Ctrl+N")
-                    .shortcut_pill(true)
                     .on_hover(close_recent_hover(entity.clone()))
                     .on_click(move |_, window, cx| {
                         e_new.update(cx, |this, cx| {
@@ -170,7 +168,6 @@ impl FileMenuState {
                 MenuItem::new("fm-new-window", "新建窗口")
                     .leading_icon(icons::NEW_WINDOW)
                     .shortcut("Ctrl+Shift+N")
-                    .shortcut_pill(true)
                     .on_hover(close_recent_hover(entity.clone()))
                     .on_click(move |_, _, cx| {
                         e_new_win.update(cx, |this, cx| {
@@ -183,7 +180,6 @@ impl FileMenuState {
                 MenuItem::new("fm-open", "打开…")
                     .leading_icon(icons::FOLDER_OPEN)
                     .shortcut("Ctrl+O")
-                    .shortcut_pill(true)
                     .on_hover(close_recent_hover(entity.clone()))
                     .on_click(move |_, window, cx| {
                         e_open.update(cx, |this, cx| {
@@ -196,7 +192,6 @@ impl FileMenuState {
                 MenuItem::new("fm-open-folder", "打开文件夹…")
                     .leading_icon(icons::FOLDER)
                     .shortcut("Ctrl+Shift+O")
-                    .shortcut_pill(true)
                     .on_hover(close_recent_hover(entity.clone()))
                     .on_click(move |_, window, cx| {
                         e_open_folder.update(cx, |this, cx| {
@@ -212,7 +207,6 @@ impl FileMenuState {
                 MenuItem::new("fm-quick-open", "快速打开…")
                     .leading_icon(icons::SEARCH)
                     .shortcut("Ctrl+P")
-                    .shortcut_pill(true)
                     .on_hover(close_recent_hover(entity.clone()))
                     .on_click(move |_, window, cx| {
                         e_quick.update(cx, |this, cx| {
@@ -249,7 +243,6 @@ impl FileMenuState {
                 MenuItem::new("fm-save", "保存")
                     .leading_icon(icons::SAVE)
                     .shortcut("Ctrl+S")
-                    .shortcut_pill(true)
                     .on_hover(close_recent_hover(entity.clone()))
                     .on_click(move |_, window, cx| {
                         e_save.update(cx, |this, cx| {
@@ -262,7 +255,6 @@ impl FileMenuState {
                 MenuItem::new("fm-save-as", "另存为…")
                     .leading_icon(icons::SAVE_AS)
                     .shortcut("Ctrl+Shift+S")
-                    .shortcut_pill(true)
                     .on_hover(close_recent_hover(entity.clone()))
                     .on_click(move |_, window, cx| {
                         e_save_as.update(cx, |this, cx| {
@@ -302,7 +294,6 @@ impl FileMenuState {
                 MenuItem::new("fm-settings", "偏好设置…")
                     .leading_icon(icons::SETTINGS)
                     .shortcut("Ctrl+,")
-                    .shortcut_pill(true)
                     .on_hover(close_recent_hover(entity.clone()))
                     .on_click(move |_, window, cx| {
                         e_settings.update(cx, |this, cx| {
@@ -316,26 +307,11 @@ impl FileMenuState {
                 MenuItem::new("fm-close-window", "关闭窗口")
                     .leading_icon(icons::CLOSE)
                     .shortcut("Ctrl+W")
-                    .shortcut_pill(true)
                     .on_hover(close_recent_hover(entity.clone()))
                     .on_click(move |_, window, cx| {
                         e_close_win.update(cx, |this, cx| {
                             this.close_file_menu(cx);
                             this.visit(Destination::Close, window, cx);
-                        });
-                    }),
-            )
-            .child(
-                MenuItem::new("fm-quit", "退出")
-                    .leading_icon(icons::LOG_OUT)
-                    .shortcut("Alt+F4")
-                    .shortcut_pill(true)
-                    .danger(true)
-                    .on_hover(close_recent_hover(entity.clone()))
-                    .on_click(move |_, window, cx| {
-                        e_quit.update(cx, |this, cx| {
-                            this.close_file_menu(cx);
-                            this.visit(Destination::Quit, window, cx);
                         });
                     }),
             );

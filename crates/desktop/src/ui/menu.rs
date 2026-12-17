@@ -9,7 +9,7 @@ use gpui::{
 use crate::ui::{
     icons,
     popover::{DeferredPopoverPin, PopoverPlacement},
-    theme::{ActiveTheme, fade, metrics},
+    theme::{ActiveTheme, metrics},
 };
 
 /// 全屏点击关闭遮罩（透明或半透明暗底）。
@@ -152,7 +152,7 @@ impl RenderOnce for MenuSurface {
     }
 }
 
-/// 统一菜单行（支持前导图标、选中勾选、快捷键/胶囊提示、状态圆点、尾部箭头与危险项样式）。
+/// 统一菜单行（支持前导图标、选中勾选、快捷键纯文本提示、状态圆点、尾部箭头与危险项样式）。
 #[derive(IntoElement)]
 pub struct MenuItem {
     id: ElementId,
@@ -162,7 +162,6 @@ pub struct MenuItem {
     badge_dot: Option<Rgba>,
     checkmark: Option<bool>,
     shortcut: Option<SharedString>,
-    shortcut_pill: bool,
     selected: bool,
     danger: bool,
     disabled: bool,
@@ -182,7 +181,6 @@ impl MenuItem {
             badge_dot: None,
             checkmark: None,
             shortcut: None,
-            shortcut_pill: false,
             selected: false,
             danger: false,
             disabled: false,
@@ -221,12 +219,6 @@ impl MenuItem {
         if !text.is_empty() {
             self.shortcut = Some(text);
         }
-        self
-    }
-
-    /// 将右侧快捷键渲染为与命令面板一致的浅底圆角等宽胶囊。
-    pub fn shortcut_pill(mut self, pill: bool) -> Self {
-        self.shortcut_pill = pill;
         self
     }
 
@@ -338,31 +330,14 @@ impl RenderOnce for MenuItem {
             el.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(color).flex_shrink_0())
         })
         .when_some(self.shortcut, |el, shortcut| {
-            if self.shortcut_pill {
-                el.child(
-                    div()
-                        .px(px(5.5))
-                        .py(px(1.))
-                        .rounded(px(4.))
-                        .bg(theme.surfaces.seg_bg)
-                        .border_1()
-                        .border_color(fade(theme.borders.subtle, 0.7))
-                        .text_size(px(10.5))
-                        .font_family(theme.mono())
-                        .text_color(theme.text.muted)
-                        .flex_shrink_0()
-                        .child(shortcut),
-                )
-            } else {
-                el.child(
-                    div()
-                        .text_size(px(11.))
-                        .font_family(theme.mono())
-                        .text_color(theme.text.muted)
-                        .flex_shrink_0()
-                        .child(shortcut),
-                )
-            }
+            el.child(
+                div()
+                    .text_size(px(11.))
+                    .font_family(theme.mono())
+                    .text_color(theme.text.muted)
+                    .flex_shrink_0()
+                    .child(shortcut),
+            )
         })
         .when_some(self.trailing_icon, |el, icon| {
             el.child(icons::icon(icon, 11., theme.text.muted))

@@ -75,7 +75,7 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("alt-f", ToggleFileMenu, None),
         KeyBinding::new("ctrl-,", OpenSettings, None),
         KeyBinding::new("ctrl-w", CloseWindow, None),
-        KeyBinding::new("alt-f4", QuitApp, None),
+        KeyBinding::new("alt-f4", CloseWindow, None),
         KeyBinding::new("escape", Dismiss, None),
     ]);
 }

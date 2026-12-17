@@ -22,7 +22,6 @@ pub enum Destination {
     Open(PathBuf),
     OpenAt(PathBuf, usize),
     Close,
-    Quit,
 }
 
 pub struct DocumentSession {

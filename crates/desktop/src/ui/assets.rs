@@ -95,7 +95,6 @@ icons! {
     "icons/save.svg" => "save.svg",
     "icons/save-as.svg" => "save-as.svg",
     "icons/rename.svg" => "rename.svg",
-    "icons/log-out.svg" => "log-out.svg",
 }
 
 impl AssetSource for Assets {

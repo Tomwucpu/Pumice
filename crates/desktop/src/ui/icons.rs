@@ -53,7 +53,6 @@ pub const HISTORY: &str = "icons/history.svg";
 pub const SAVE: &str = "icons/save.svg";
 pub const SAVE_AS: &str = "icons/save-as.svg";
 pub const RENAME: &str = "icons/rename.svg";
-pub const LOG_OUT: &str = "icons/log-out.svg";
 
 /// 单色描边图标元素。
 pub struct Icon {

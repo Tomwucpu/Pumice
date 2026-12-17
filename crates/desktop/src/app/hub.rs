@@ -112,29 +112,18 @@ impl AppHub {
         }
     }
 
-    /// 切换主题后同步更新全局主题、清空全部窗口渲染缓存并刷新窗口。
-    pub fn broadcast_theme(next: Theme, cx: &mut App) {
+    /// 切换主题后同步更新全局主题、清空其他窗口渲染缓存并刷新全部窗口。
+    pub fn broadcast_theme(source_id: Option<u64>, next: Theme, cx: &mut App) {
         cx.set_global(next);
         let targets = Self::live_windows(cx);
-        for (_, weak) in targets {
+        for (id, weak) in targets {
+            if source_id == Some(id) {
+                continue;
+            }
             _ = weak.update(cx, |ws, cx| {
-                ws.editor.update(cx, |ed, cx| ed.clear_render_cache(cx));
-                cx.notify();
+                ws.refresh_theme_views(cx);
             });
         }
         cx.refresh_windows();
-    }
-
-    /// 退出前确保其余所有活跃窗口挂起的防抖配置均已落盘。
-    pub fn flush_other_windows(source_id: u64, cx: &mut App) {
-        let targets = Self::live_windows(cx);
-        for (id, weak) in targets {
-            if id == source_id {
-                continue;
-            }
-            _ = weak.update(cx, |ws, _| {
-                ws.session.flush_settings();
-            });
-        }
     }
 }
