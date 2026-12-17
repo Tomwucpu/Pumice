@@ -1,15 +1,41 @@
-//! 外观主题设置项渲染（支持跟随系统、浅色与深色实时切换）。
+//! 外观设置项渲染：主题、字体大小、缩放、状态栏、字数统计与编辑器工具栏（6 卡片 Winc 风格）。
 
-use gpui::{AnyElement, Context, IntoElement};
-use pumice_storage::Appearance;
+use std::time::Instant;
 
-use super::{SettingsEvent, SettingsView, state::SettingsDropdown};
-use crate::ui::{DropdownOption, SelectRow};
+use gpui::{
+    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled, div,
+    px,
+};
+use pumice_storage::{
+    Appearance, DEFAULT_WORDS_PER_MINUTE, DEFAULT_ZOOM_FACTOR, MAX_CUSTOM_FONT_SIZE,
+    MIN_CUSTOM_FONT_SIZE, WPM_PRESETS, ZOOM_PRESETS,
+};
 
-pub(super) fn render_theme_appearance(
+use super::{SettingsEvent, SettingsView, catalog::SettingId, state::SettingsDropdown};
+use crate::ui::{
+    Button, ButtonSize, ButtonVariant, DropdownOption, SegmentedControl, SegmentedOption,
+    SelectRow, SwitchRow, bind_submit_cancel, menu::DropdownSelect, theme::ActiveTheme,
+};
+
+/// 根据 `SettingId` 渲染「外观」分组下的单项设置行。
+pub(super) fn render_appearance_item(
     view: &SettingsView,
+    id: SettingId,
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
+    match id {
+        SettingId::ThemeAppearance => render_theme_appearance(view, cx),
+        SettingId::FontSize => render_font_size(view, cx),
+        SettingId::ZoomLevel => render_zoom_level(view, cx),
+        SettingId::ZoomByMouse => render_zoom_by_mouse(view, cx),
+        SettingId::ShowStatusBar => render_show_status_bar(view, cx),
+        SettingId::ReadingSpeed => render_reading_speed(view, cx),
+        SettingId::ShowToolbar => render_show_toolbar(view, cx),
+        _ => div().into_any_element(),
+    }
+}
+
+fn render_theme_appearance(view: &SettingsView, cx: &mut Context<SettingsView>) -> AnyElement {
     let current = view.appearance;
     let entity = cx.entity();
 
@@ -50,6 +76,443 @@ pub(super) fn render_theme_appearance(
     )
     .detail("选择跟随系统外观，或手动固定为浅色、深色主题")
     .options(options)
+    .into_any_element()
+}
+
+fn render_font_size(view: &SettingsView, cx: &mut Context<SettingsView>) -> AnyElement {
+    let theme = *cx.theme();
+    let entity = cx.entity();
+    let use_custom = view.display.use_custom_font_size;
+    let current_px = view.display.effective_custom_font_size();
+    let active_idx = usize::from(use_custom);
+
+    let auto_entity = entity.clone();
+    let custom_entity = entity.clone();
+    let mode_control = div().w(px(196.)).flex_shrink_0().child(
+        SegmentedControl::new("appearance-font-size-mode", active_idx, 196.)
+            .option(SegmentedOption::new(
+                "font-mode-auto",
+                "自动（推荐）",
+                move |_, _, cx| {
+                    auto_entity.update(cx, |this, cx| {
+                        this.commit_pending_inputs_silent(cx);
+                        if this.display.use_custom_font_size {
+                            this.display.use_custom_font_size = false;
+                            cx.emit(SettingsEvent::DisplayChanged(this.display));
+                            cx.notify();
+                        }
+                    });
+                },
+            ))
+            .option(SegmentedOption::new(
+                "font-mode-custom",
+                "自定义",
+                move |_, window, cx| {
+                    custom_entity.update(cx, |this, cx| {
+                        this.commit_pending_inputs_silent(cx);
+                        if !this.display.use_custom_font_size {
+                            this.display.use_custom_font_size = true;
+                            let val = this.display.effective_custom_font_size().to_string();
+                            this.font_size_field.update(cx, |f, cx| {
+                                f.set(&val, cx);
+                                f.select_all(cx);
+                            });
+                            this.font_size_field.read(cx).focus().focus(window);
+                            cx.emit(SettingsEvent::DisplayChanged(this.display));
+                            cx.notify();
+                        }
+                    });
+                },
+            )),
+    );
+
+    let main_row = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(16.))
+        .px(px(16.))
+        .py(px(13.))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .line_height(px(19.))
+                        .text_color(theme.text.primary)
+                        .child("字体大小"),
+                )
+                .child(
+                    div()
+                        .mt(px(3.))
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(theme.text.muted)
+                        .child("自动使用默认 16 px 正文字号，或自定义 9–24 px 基准字号"),
+                ),
+        )
+        .child(mode_control);
+
+    if !use_custom {
+        return main_row.into_any_element();
+    }
+
+    let submit_entity = entity.clone();
+    let cancel_entity = entity.clone();
+    let dec_entity = entity.clone();
+    let inc_entity = entity;
+
+    let size_input = bind_submit_cancel(
+        div()
+            .w(px(62.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(view.font_size_field.clone()),
+        move |_, cx| {
+            submit_entity.update(cx, |this, cx| this.commit_custom_font_size(cx));
+        },
+        move |_, cx| {
+            cancel_entity.update(cx, |this, cx| {
+                let current = this.display.effective_custom_font_size().to_string();
+                this.font_size_field.update(cx, |f, cx| f.set(&current, cx));
+                cx.notify();
+            });
+        },
+    );
+
+    let sub_row = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .px(px(16.))
+        .pb(px(13.))
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(theme.text.muted)
+                .child("自定义基准字号（9–24 px，不影响图片与图表）"),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .flex_shrink_0()
+                .child(
+                    Button::new("font-size-dec", "−")
+                        .variant(ButtonVariant::Secondary)
+                        .size(ButtonSize::Sm)
+                        .disabled(current_px <= MIN_CUSTOM_FONT_SIZE)
+                        .on_click(move |_, _, cx| {
+                            dec_entity.update(cx, |this, cx| {
+                                let next = this
+                                    .display
+                                    .effective_custom_font_size()
+                                    .saturating_sub(1)
+                                    .max(MIN_CUSTOM_FONT_SIZE);
+                                this.display.custom_font_size = next;
+                                let text = next.to_string();
+                                this.font_size_field.update(cx, |f, cx| f.set(&text, cx));
+                                cx.emit(SettingsEvent::DisplayChanged(this.display));
+                                cx.notify();
+                            });
+                        }),
+                )
+                .child(size_input)
+                .child(
+                    Button::new("font-size-inc", "+")
+                        .variant(ButtonVariant::Secondary)
+                        .size(ButtonSize::Sm)
+                        .disabled(current_px >= MAX_CUSTOM_FONT_SIZE)
+                        .on_click(move |_, _, cx| {
+                            inc_entity.update(cx, |this, cx| {
+                                let next = this
+                                    .display
+                                    .effective_custom_font_size()
+                                    .saturating_add(1)
+                                    .min(MAX_CUSTOM_FONT_SIZE);
+                                this.display.custom_font_size = next;
+                                let text = next.to_string();
+                                this.font_size_field.update(cx, |f, cx| f.set(&text, cx));
+                                cx.emit(SettingsEvent::DisplayChanged(this.display));
+                                cx.notify();
+                            });
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme.text.muted)
+                        .child("px"),
+                ),
+        );
+
+    div()
+        .flex()
+        .flex_col()
+        .child(main_row)
+        .child(sub_row)
+        .into_any_element()
+}
+
+fn render_zoom_level(view: &SettingsView, cx: &mut Context<SettingsView>) -> AnyElement {
+    let entity = cx.entity();
+    let current = view.display.effective_zoom_factor();
+    let current_percent = view.display.zoom_percent();
+    let is_default = (current - DEFAULT_ZOOM_FACTOR).abs() < 0.005;
+
+    let options = ZOOM_PRESETS.iter().map(|&preset| {
+        let pct = (preset * 100.0).round() as u16;
+        let selected = (current - preset).abs() < 0.005;
+        let divider_before = pct == 100 || pct == 110;
+        let opt_entity = entity.clone();
+        DropdownOption::new(format!("{pct}%"), selected, move |_, _, cx| {
+            opt_entity.update(cx, |this, cx| {
+                this.display.zoom_factor = preset;
+                this.ui.dropdown_open = None;
+                cx.emit(SettingsEvent::DisplayChanged(this.display));
+                cx.notify();
+            });
+        })
+        .divider_before(divider_before)
+    });
+
+    let toggle_entity = entity.clone();
+    let reset_entity = entity.clone();
+    SelectRow::new(
+        "缩放级别",
+        "appearance-zoom-trigger",
+        "appearance-zoom-dropdown",
+        format!("{current_percent}%"),
+        view.ui.dropdown_open == Some(SettingsDropdown::Zoom),
+        move |_, _, cx| {
+            toggle_entity.update(cx, |this, cx| {
+                this.commit_pending_inputs_silent(cx);
+                this.ui.dropdown_open = (this.ui.dropdown_open != Some(SettingsDropdown::Zoom))
+                    .then_some(SettingsDropdown::Zoom);
+                cx.notify();
+            });
+        },
+    )
+    .detail("等比缩放编辑区排版、公式、图片与图表，标题栏与侧边栏保持原尺寸")
+    .trailing_action("appearance-zoom-reset", "重置", move |_, _, cx| {
+        reset_entity.update(cx, |this, cx| {
+            this.display.zoom_factor = DEFAULT_ZOOM_FACTOR;
+            this.ui.dropdown_open = None;
+            cx.emit(SettingsEvent::DisplayChanged(this.display));
+            cx.notify();
+        });
+    })
+    .trailing_action_disabled(is_default)
+    .options(options)
+    .into_any_element()
+}
+
+fn render_zoom_by_mouse(view: &SettingsView, cx: &mut Context<SettingsView>) -> AnyElement {
+    let on = view.display.zoom_by_mouse;
+    let entity = cx.entity();
+    SwitchRow::new(
+        "appearance-zoom-by-mouse-switch",
+        "按住 Ctrl 时使用鼠标滑轮缩放",
+        "在编辑区按住 Ctrl 键滚动鼠标滑轮可按预设档位步进缩放",
+        view.ui
+            .switch_progress("appearance-zoom-by-mouse-switch", on),
+        move |_, _, cx| {
+            entity.update(cx, |this, cx| {
+                this.ui.set_switch(
+                    "appearance-zoom-by-mouse-switch",
+                    on,
+                    Instant::now(),
+                    false,
+                );
+                this.display.zoom_by_mouse = !this.display.zoom_by_mouse;
+                cx.emit(SettingsEvent::DisplayChanged(this.display));
+                cx.notify();
+            });
+        },
+    )
+    .into_any_element()
+}
+
+fn render_show_status_bar(view: &SettingsView, cx: &mut Context<SettingsView>) -> AnyElement {
+    let on = view.display.show_status_bar;
+    let entity = cx.entity();
+    SwitchRow::new(
+        "appearance-show-status-bar-switch",
+        "显示状态栏",
+        "在编辑区底部显示源码切换、字数统计与阅读时间",
+        view.ui
+            .switch_progress("appearance-show-status-bar-switch", on),
+        move |_, _, cx| {
+            entity.update(cx, |this, cx| {
+                this.ui.set_switch(
+                    "appearance-show-status-bar-switch",
+                    on,
+                    Instant::now(),
+                    false,
+                );
+                this.display.show_status_bar = !this.display.show_status_bar;
+                cx.emit(SettingsEvent::DisplayChanged(this.display));
+                cx.notify();
+            });
+        },
+    )
+    .into_any_element()
+}
+
+fn render_reading_speed(view: &SettingsView, cx: &mut Context<SettingsView>) -> AnyElement {
+    let theme = *cx.theme();
+    let entity = cx.entity();
+    let current_wpm = view.display.effective_words_per_minute();
+    let is_default = current_wpm == DEFAULT_WORDS_PER_MINUTE;
+
+    let submit_entity = entity.clone();
+    let cancel_entity = entity.clone();
+    let reset_entity = entity.clone();
+    let toggle_entity = entity.clone();
+
+    let wpm_input = bind_submit_cancel(
+        div()
+            .w(px(64.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(view.wpm_field.clone()),
+        move |_, cx| {
+            submit_entity.update(cx, |this, cx| this.commit_reading_speed(cx));
+        },
+        move |_, cx| {
+            cancel_entity.update(cx, |this, cx| {
+                let current = this.display.effective_words_per_minute().to_string();
+                this.wpm_field.update(cx, |f, cx| f.set(&current, cx));
+                cx.notify();
+            });
+        },
+    );
+
+    let preset_options = WPM_PRESETS.iter().map(|&(wpm, label)| {
+        let opt_entity = entity.clone();
+        DropdownOption::new(label, current_wpm == wpm, move |_, _, cx| {
+            opt_entity.update(cx, |this, cx| {
+                this.display.words_per_minute = wpm;
+                this.ui.dropdown_open = None;
+                let text = wpm.to_string();
+                this.wpm_field.update(cx, |f, cx| f.set(&text, cx));
+                cx.emit(SettingsEvent::DisplayChanged(this.display));
+                cx.notify();
+            });
+        })
+    });
+
+    div()
+        .relative()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(16.))
+        .px(px(16.))
+        .py(px(13.))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .line_height(px(19.))
+                        .text_color(theme.text.primary)
+                        .child("阅读速度"),
+                )
+                .child(
+                    div()
+                        .mt(px(3.))
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(theme.text.muted)
+                        .child("用于估算底栏与字数统计浮层中的预计阅读时间（1–999 词每分钟）"),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .flex_shrink_0()
+                .child(wpm_input)
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme.text.muted)
+                        .child("词每分钟"),
+                )
+                .child(
+                    Button::new("appearance-wpm-reset", "重置")
+                        .variant(ButtonVariant::Secondary)
+                        .size(ButtonSize::Sm)
+                        .disabled(is_default)
+                        .on_click(move |_, _, cx| {
+                            reset_entity.update(cx, |this, cx| {
+                                this.display.words_per_minute = DEFAULT_WORDS_PER_MINUTE;
+                                let text = DEFAULT_WORDS_PER_MINUTE.to_string();
+                                this.wpm_field.update(cx, |f, cx| f.set(&text, cx));
+                                cx.emit(SettingsEvent::DisplayChanged(this.display));
+                                cx.notify();
+                            });
+                        }),
+                )
+                .child(
+                    DropdownSelect::new(
+                        "appearance-wpm-preset-trigger",
+                        "appearance-wpm-preset-dropdown",
+                        "预设",
+                        view.ui.dropdown_open == Some(SettingsDropdown::ReadingSpeedPresets),
+                        move |_, _, cx| {
+                            toggle_entity.update(cx, |this, cx| {
+                                this.commit_pending_inputs_silent(cx);
+                                this.ui.dropdown_open = (this.ui.dropdown_open
+                                    != Some(SettingsDropdown::ReadingSpeedPresets))
+                                .then_some(SettingsDropdown::ReadingSpeedPresets);
+                                cx.notify();
+                            });
+                        },
+                    )
+                    .inline()
+                    .options(preset_options),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_show_toolbar(view: &SettingsView, cx: &mut Context<SettingsView>) -> AnyElement {
+    let on = view.display.show_toolbar;
+    let entity = cx.entity();
+    SwitchRow::new(
+        "appearance-show-toolbar-switch",
+        "显示编辑器工具栏",
+        "在编辑区底部显示浮动胶囊格式工具栏，快速切换块样式与行内格式",
+        view.ui
+            .switch_progress("appearance-show-toolbar-switch", on),
+        move |_, _, cx| {
+            entity.update(cx, |this, cx| {
+                this.ui.set_switch(
+                    "appearance-show-toolbar-switch",
+                    on,
+                    Instant::now(),
+                    false,
+                );
+                this.display.show_toolbar = !this.display.show_toolbar;
+                cx.emit(SettingsEvent::DisplayChanged(this.display));
+                cx.notify();
+            });
+        },
+    )
     .into_any_element()
 }
 

@@ -7,7 +7,7 @@ use pumice_core::{Alignment, Markdown, Selection, Table};
 
 use super::{
     TableHost, actions, drag,
-    state::{CELL_PAD_X, CELL_PAD_Y, DragAxis, GRID_FONT_SIZE, GridSelection, ROW_LINE_H, SETTLE_DURATION},
+    state::{DragAxis, GridSelection, SETTLE_DURATION},
     toolbar,
 };
 use crate::ui::{
@@ -165,6 +165,10 @@ fn grid_view<H: TableHost>(
             .inset_0(),
         );
 
+    let scale = host.editor_scale();
+    let grid_font_size = scale.grid_font_size();
+    let row_line_h = scale.grid_row_line_h();
+    let cell_pad_y = scale.cell_pad_y();
     let owner_for_hover_clear = entity.clone();
     let mut scroll_box = div()
         .id(("table", start))
@@ -175,8 +179,8 @@ fn grid_view<H: TableHost>(
         .bg(theme.surfaces.window_bg)
         .overflow_x_scroll()
         .track_scroll(&scroll_handle)
-        .text_size(px(GRID_FONT_SIZE))
-        .line_height(px(ROW_LINE_H))
+        .text_size(px(grid_font_size))
+        .line_height(px(row_line_h))
         .cursor(CursorStyle::Arrow)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_hover(move |hovered, _, cx| {
@@ -361,7 +365,7 @@ fn grid_view<H: TableHost>(
                     div()
                         .w(cell_width)
                         .flex_shrink_0()
-                        .min_h(px(ROW_LINE_H + CELL_PAD_Y * 2.))
+                        .min_h(px(row_line_h + cell_pad_y * 2.))
                         .bg(theme.accent.soft)
                         .when(column > 0, |el| el.border_l_1().border_color(theme.borders.subtle))
                         .into_any_element()
@@ -403,7 +407,7 @@ fn grid_view<H: TableHost>(
                 let placeholder_h = drag_st
                     .slots
                     .get(row_index)
-                    .map_or(px(ROW_LINE_H + CELL_PAD_Y * 2.), |s| px(s.1));
+                    .map_or(px(row_line_h + cell_pad_y * 2.), |s| px(s.1));
                 div()
                     .w_full()
                     .h(placeholder_h)
@@ -545,6 +549,7 @@ fn grid_view<H: TableHost>(
             extra_last_w,
             scroll_x,
             drag_st,
+            scale,
             cx,
         ));
     }
@@ -623,6 +628,11 @@ fn render_cell<H: TableHost>(
         theme.text.secondary
     };
 
+    let scale = host.editor_scale();
+    let grid_font_size = scale.grid_font_size();
+    let row_line_h = scale.grid_row_line_h();
+    let cell_pad_x = scale.cell_pad_x();
+    let cell_pad_y = scale.cell_pad_y();
     let cell_key: SharedString =
         format!("cell:{start}:{}", row_index * columns.max(1) + column).into();
     let mut element = div()
@@ -630,10 +640,10 @@ fn render_cell<H: TableHost>(
         .relative()
         .w(cell_width)
         .flex_shrink_0()
-        .min_h(px(ROW_LINE_H + CELL_PAD_Y * 2.))
+        .min_h(px(row_line_h + cell_pad_y * 2.))
         .when(column > 0, |el| el.border_l_1().border_color(theme.borders.subtle))
-        .px(px(CELL_PAD_X))
-        .py(px(CELL_PAD_Y))
+        .px(px(cell_pad_x))
+        .py(px(cell_pad_y))
         .text_color(text_color)
         .cursor(CursorStyle::IBeam)
         .when(is_multi_selection, |el| el.bg(theme.states.selected))
@@ -735,9 +745,9 @@ fn render_cell<H: TableHost>(
                 host.project_cell_text(span.clone(), syntax, text_color, is_header, doc_sel, &theme);
             let mut box_el = div()
                 .w_full()
-                .min_h(px(ROW_LINE_H))
-                .line_height(px(ROW_LINE_H))
-                .text_size(px(GRID_FONT_SIZE))
+                .min_h(px(row_line_h))
+                .line_height(px(row_line_h))
+                .text_size(px(grid_font_size))
                 .when(alignment == Alignment::Center, |el| el.text_center())
                 .when(alignment == Alignment::Right, |el| el.text_right());
             if !display.is_empty() {
@@ -748,8 +758,8 @@ fn render_cell<H: TableHost>(
             let text = cell.replace("\\|", "|");
             div()
                 .w_full()
-                .min_h(px(ROW_LINE_H))
-                .line_height(px(ROW_LINE_H))
+                .min_h(px(row_line_h))
+                .line_height(px(row_line_h))
                 .flex()
                 .items_center()
                 .when(alignment == Alignment::Center, |el| el.justify_center())

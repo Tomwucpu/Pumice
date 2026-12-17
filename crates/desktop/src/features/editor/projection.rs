@@ -6,7 +6,7 @@ use gpui::*;
 use pumice_core::{HighlightToken, Markdown, Style as MarkdownStyle, TokenKind};
 
 use super::{layout::RenderMode, math_render::FormulaImage};
-use crate::ui::theme::{Theme, metrics, mix};
+use crate::ui::theme::{EditorScale, Theme, metrics, mix};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct RunScale {
@@ -51,6 +51,7 @@ impl Projection {
         task_hide: Option<&Range<usize>>,
         task_strike_from: Option<usize>,
         theme: &Theme,
+        scale: EditorScale,
         hits: &[Range<usize>],
         current: Option<&Range<usize>>,
     ) -> Self {
@@ -194,28 +195,28 @@ impl Projection {
             run_scales: Vec::new(),
             formulas: Vec::new(),
             collapsed_emojis: Vec::new(),
-            font_size: px(metrics::BODY_SIZE),
-            line_height: px(metrics::BODY_LINE),
+            font_size: px(scale.body_size()),
+            line_height: px(scale.body_line()),
         };
         let header = styles.iter().find_map(|style| match style.style {
             MarkdownStyle::Heading(level) => Some(level),
             _ => None,
         });
         if let Some(level) = header {
-            let (size, line) = theme.heading(level);
-            result.font_size = size;
-            result.line_height = line;
+            let (size, line) = scale.heading(level);
+            result.font_size = px(size);
+            result.line_height = px(line);
         }
         if in_code {
-            result.font_size = px(metrics::CODE_FONT_SIZE);
-            result.line_height = px(metrics::CODE_LINE_HEIGHT);
+            result.font_size = px(scale.code_font_size());
+            result.line_height = px(scale.code_line_height());
         }
         let front_matter = styles
             .iter()
             .any(|style| matches!(style.style, MarkdownStyle::FrontMatter));
         if front_matter {
-            result.font_size = px(13.6);
-            result.line_height = px(13.6 * 1.45);
+            result.font_size = px(13.6 * scale.text_scale);
+            result.line_height = px(13.6 * 1.45 * scale.text_scale);
         }
         let mut display = String::new();
         let mut last_code_source: Option<Range<usize>> = None;
@@ -1037,6 +1038,7 @@ mod tests {
             None,
             None,
             &theme,
+            super::EditorScale::default(),
             &[],
             None,
         )
@@ -1113,6 +1115,7 @@ mod tests {
                 None,
                 None,
                 &theme,
+                super::EditorScale::default(),
                 &[],
                 None,
             )

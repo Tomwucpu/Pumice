@@ -19,12 +19,140 @@ pub enum Appearance {
     Dark,
 }
 
+/// 自定义字号默认值与有效区间（px，对齐 Typora 9–24 px 约束）。
+pub const DEFAULT_CUSTOM_FONT_SIZE: u16 = 14;
+pub const MIN_CUSTOM_FONT_SIZE: u16 = 9;
+pub const MAX_CUSTOM_FONT_SIZE: u16 = 24;
+
+/// 编辑器缩放默认值与有效区间。
+pub const DEFAULT_ZOOM_FACTOR: f32 = 1.0;
+pub const MIN_ZOOM_FACTOR: f32 = 0.5;
+pub const MAX_ZOOM_FACTOR: f32 = 2.0;
+
+/// 字数统计阅读速度默认值与有效区间（词每分钟）。
+pub const DEFAULT_WORDS_PER_MINUTE: u16 = 382;
+pub const MIN_WORDS_PER_MINUTE: u16 = 1;
+pub const MAX_WORDS_PER_MINUTE: u16 = 999;
+
+/// 缩放档位预设（对齐 Typora 10 档缩放选项）。
+pub const ZOOM_PRESETS: &[f32] = &[0.5, 0.67, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+
+/// 阅读速度预设（对齐 Typora 慢/中/快 3 档预设）。
+pub const WPM_PRESETS: &[(u16, &str)] = &[
+    (120, "120 词每分钟（较慢）"),
+    (240, "240 词每分钟（中等）"),
+    (382, "382 词每分钟（较快）"),
+];
+
 fn default_true() -> bool {
     true
 }
 
+fn default_custom_font_size() -> u16 {
+    DEFAULT_CUSTOM_FONT_SIZE
+}
+
+fn default_zoom_factor() -> f32 {
+    DEFAULT_ZOOM_FACTOR
+}
+
+fn default_words_per_minute() -> u16 {
+    DEFAULT_WORDS_PER_MINUTE
+}
+
 fn default_extension() -> String {
     "md".into()
+}
+
+/// 外观扩展显示设置（字号、缩放、状态栏、阅读速度与编辑器工具栏），保持字段级向后兼容。
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct AppearanceSettings {
+    pub use_custom_font_size: bool,
+    #[serde(default = "default_custom_font_size")]
+    pub custom_font_size: u16,
+    #[serde(default = "default_zoom_factor")]
+    pub zoom_factor: f32,
+    pub zoom_by_mouse: bool,
+    #[serde(default = "default_true")]
+    pub show_status_bar: bool,
+    #[serde(default = "default_words_per_minute")]
+    pub words_per_minute: u16,
+    pub show_toolbar: bool,
+}
+
+impl Default for AppearanceSettings {
+    fn default() -> Self {
+        Self {
+            use_custom_font_size: false,
+            custom_font_size: DEFAULT_CUSTOM_FONT_SIZE,
+            zoom_factor: DEFAULT_ZOOM_FACTOR,
+            zoom_by_mouse: false,
+            show_status_bar: true,
+            words_per_minute: DEFAULT_WORDS_PER_MINUTE,
+            show_toolbar: false,
+        }
+    }
+}
+
+impl AppearanceSettings {
+    /// 返回裁剪后的自定义字号（9–24 px）。
+    pub fn effective_custom_font_size(&self) -> u16 {
+        self.custom_font_size
+            .clamp(MIN_CUSTOM_FONT_SIZE, MAX_CUSTOM_FONT_SIZE)
+    }
+
+    /// 返回编辑器基础正文字号（自动模式 16 px，自定义模式 9–24 px）。
+    pub fn effective_base_font_px(&self) -> f32 {
+        if self.use_custom_font_size {
+            self.effective_custom_font_size() as f32
+        } else {
+            16.0
+        }
+    }
+
+    /// 返回裁剪后的缩放倍率（0.5–2.0；非有限值回退 1.0）。
+    pub fn effective_zoom_factor(&self) -> f32 {
+        if self.zoom_factor.is_finite() {
+            self.zoom_factor.clamp(MIN_ZOOM_FACTOR, MAX_ZOOM_FACTOR)
+        } else {
+            DEFAULT_ZOOM_FACTOR
+        }
+    }
+
+    /// 返回裁剪后的阅读速度（1–999 词每分钟）。
+    pub fn effective_words_per_minute(&self) -> u16 {
+        self.words_per_minute
+            .clamp(MIN_WORDS_PER_MINUTE, MAX_WORDS_PER_MINUTE)
+    }
+
+    /// 返回当前缩放倍率对应的整数百分比（如 `125`）。
+    pub fn zoom_percent(&self) -> u16 {
+        (self.effective_zoom_factor() * 100.0).round() as u16
+    }
+
+    /// 按 `ZOOM_PRESETS` 档位步进缩放（`delta > 0` 放大，`delta < 0` 缩小）。
+    pub fn step_zoom(&self, delta: i32) -> f32 {
+        let cur = self.effective_zoom_factor();
+        if delta == 0 {
+            return cur;
+        }
+        const EPS: f32 = 0.005;
+        if delta > 0 {
+            let Some(first_gt) = ZOOM_PRESETS.iter().position(|&p| p > cur + EPS) else {
+                return *ZOOM_PRESETS.last().unwrap_or(&MAX_ZOOM_FACTOR);
+            };
+            let target = (first_gt + (delta as usize - 1)).min(ZOOM_PRESETS.len() - 1);
+            ZOOM_PRESETS[target]
+        } else {
+            let Some(last_lt) = ZOOM_PRESETS.iter().rposition(|&p| p < cur - EPS) else {
+                return ZOOM_PRESETS[0];
+            };
+            let steps = delta.unsigned_abs() as usize - 1;
+            let target = last_lt.saturating_sub(steps);
+            ZOOM_PRESETS[target]
+        }
+    }
 }
 
 /// 启动选项（严格对齐 Typora 1.14.9 `restoreWhenLaunch` 4 项）。
@@ -332,6 +460,9 @@ pub struct Settings {
     pub markdown: MarkdownSettings,
     /// 文件管理、启动行为、自动保存与窗口拖放设置。
     pub file: FileSettings,
+    /// 外观扩展显示设置（字号、缩放、状态栏、阅读速度与编辑器工具栏）。
+    #[serde(default)]
+    pub display: AppearanceSettings,
 }
 
 #[cfg(test)]
@@ -346,6 +477,14 @@ mod tests {
         assert_eq!(legacy.sidebar, SidebarSettings::default());
         assert_eq!(legacy.markdown, MarkdownSettings::default());
         assert_eq!(legacy.file, FileSettings::default());
+        assert_eq!(legacy.display, AppearanceSettings::default());
+        assert!(!legacy.display.use_custom_font_size);
+        assert_eq!(legacy.display.custom_font_size, DEFAULT_CUSTOM_FONT_SIZE);
+        assert_eq!(legacy.display.zoom_factor, DEFAULT_ZOOM_FACTOR);
+        assert!(!legacy.display.zoom_by_mouse);
+        assert!(legacy.display.show_status_bar);
+        assert_eq!(legacy.display.words_per_minute, DEFAULT_WORDS_PER_MINUTE);
+        assert!(!legacy.display.show_toolbar);
         assert!(legacy.file.outline_collapsible);
         assert!(legacy.file.remember_recent);
         assert_eq!(legacy.file.effective_extension(), "md");
@@ -420,6 +559,15 @@ mod tests {
                 last_opened_file: Some(PathBuf::from(r"C:\notes\a.md")),
                 has_launched: true,
             },
+            display: AppearanceSettings {
+                use_custom_font_size: true,
+                custom_font_size: 18,
+                zoom_factor: 1.25,
+                zoom_by_mouse: true,
+                show_status_bar: false,
+                words_per_minute: 240,
+                show_toolbar: true,
+            },
         };
         let json = serde_json::to_string(&original).unwrap();
         let restored: Settings = serde_json::from_str(&json).unwrap();
@@ -430,6 +578,7 @@ mod tests {
         assert_eq!(restored.sidebar, original.sidebar);
         assert_eq!(restored.markdown, original.markdown);
         assert_eq!(restored.file, original.file);
+        assert_eq!(restored.display, original.display);
         original.sidebar.view_mode = SidebarViewMode::Tree;
         assert_ne!(restored.sidebar, original.sidebar);
     }
@@ -467,5 +616,74 @@ mod tests {
         assert!(partial.file.outline_collapsible);
         assert!(partial.file.remember_recent);
         assert_eq!(partial.file.effective_extension(), "md");
+    }
+
+    #[test]
+    fn appearance_settings_defaults_clamp_and_step_zoom() {
+        // 部分字段反序列化时，缺失字段应回退到准确默认值。
+        let partial: Settings =
+            serde_json::from_str(r#"{"display":{"use_custom_font_size":true}}"#).unwrap();
+        assert!(partial.display.use_custom_font_size);
+        assert_eq!(partial.display.custom_font_size, 14);
+        assert_eq!(partial.display.zoom_factor, 1.0);
+        assert!(!partial.display.zoom_by_mouse);
+        assert!(partial.display.show_status_bar);
+        assert_eq!(partial.display.words_per_minute, 382);
+        assert!(!partial.display.show_toolbar);
+
+        // 越界值应被有效裁剪，非有限缩放值回退 1.0。
+        let clamped = AppearanceSettings {
+            use_custom_font_size: true,
+            custom_font_size: 3,
+            zoom_factor: f32::NAN,
+            zoom_by_mouse: false,
+            show_status_bar: true,
+            words_per_minute: 0,
+            show_toolbar: false,
+        };
+        assert_eq!(clamped.effective_custom_font_size(), 9);
+        assert_eq!(clamped.effective_base_font_px(), 9.0);
+        assert_eq!(clamped.effective_zoom_factor(), 1.0);
+        assert_eq!(clamped.zoom_percent(), 100);
+        assert_eq!(clamped.effective_words_per_minute(), 1);
+
+        let high = AppearanceSettings {
+            use_custom_font_size: true,
+            custom_font_size: 99,
+            zoom_factor: 5.0,
+            words_per_minute: 5000,
+            ..Default::default()
+        };
+        assert_eq!(high.effective_custom_font_size(), 24);
+        assert_eq!(high.effective_base_font_px(), 24.0);
+        assert_eq!(high.effective_zoom_factor(), 2.0);
+        assert_eq!(high.zoom_percent(), 200);
+        assert_eq!(high.effective_words_per_minute(), 999);
+
+        let auto_font = AppearanceSettings {
+            use_custom_font_size: false,
+            custom_font_size: 12,
+            ..Default::default()
+        };
+        assert_eq!(auto_font.effective_base_font_px(), 16.0);
+
+        // 缩放档位步进测试。
+        let mut s = AppearanceSettings::default();
+        assert_eq!(s.step_zoom(0), 1.0);
+        assert_eq!(s.step_zoom(1), 1.1);
+        assert_eq!(s.step_zoom(2), 1.25);
+        assert_eq!(s.step_zoom(-1), 0.9);
+        assert_eq!(s.step_zoom(-2), 0.8);
+
+        // 位于两档之间的自定义倍率，放大/缩小应吸附到相邻档位。
+        s.zoom_factor = 1.05;
+        assert_eq!(s.step_zoom(1), 1.1);
+        assert_eq!(s.step_zoom(-1), 1.0);
+
+        // 边界不越界。
+        s.zoom_factor = 2.0;
+        assert_eq!(s.step_zoom(1), 2.0);
+        s.zoom_factor = 0.5;
+        assert_eq!(s.step_zoom(-1), 0.5);
     }
 }

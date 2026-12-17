@@ -141,8 +141,10 @@ impl EditorView {
         content_width: f32,
     ) -> f32 {
         let doc = &self.editor.doc;
+        let code_font = self.scale.code_font_size();
+        let code_line = self.scale.code_line_height();
         let mut source_h = if formula.content.is_empty() {
-            metrics::CODE_LINE_HEIGHT
+            code_line
         } else {
             let first = doc.line_at(formula.content.start);
             let close_line = doc.line_at(formula.close.start);
@@ -156,11 +158,11 @@ impl EditorView {
                 h += layout::estimate_wrapped_lines(
                     &raw,
                     code_w,
-                    metrics::CODE_FONT_SIZE,
+                    code_font,
                     true,
-                ) * metrics::CODE_LINE_HEIGHT;
+                ) * code_line;
             }
-            h.max(metrics::CODE_LINE_HEIGHT)
+            h.max(code_line)
         };
         source_h += metrics::CODE_PAD_TOP + metrics::CODE_PAD_BOTTOM;
         source_h
@@ -574,7 +576,7 @@ impl EditorView {
         if self.editor.source || formula.kind != MathKind::Display {
             return None;
         }
-        let key = self.math_key(formula, px(metrics::BODY_SIZE), dark);
+        let key = self.math_key(formula, px(self.scale.body_size()), dark);
         let snap = self
             .source_reveals
             .borrow()

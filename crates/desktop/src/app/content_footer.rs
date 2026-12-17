@@ -15,8 +15,6 @@ use crate::ui::{
     theme::{ActiveTheme, fade, metrics},
 };
 
-const WORDS_PER_MINUTE: f32 = 382.0;
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WordCountMetric {
     #[default]
@@ -78,10 +76,12 @@ pub struct ContentFooterProps {
     pub saving: bool,
     pub conflict: bool,
     pub wide: bool,
+    pub words_per_minute: u16,
 }
 
-pub fn format_read_time(words: usize) -> String {
-    let minutes = (words as f32 / WORDS_PER_MINUTE).round() as usize;
+pub fn format_read_time(words: usize, words_per_minute: u16) -> String {
+    let wpm = words_per_minute.max(1) as f32;
+    let minutes = (words as f32 / wpm).round() as usize;
     if minutes == 0 {
         "≤ 1 分钟".to_string()
     } else {
@@ -94,6 +94,7 @@ pub fn format_footer_metric(
     stats: DocStats,
     lines: usize,
     selection: Option<SelectionStats>,
+    words_per_minute: u16,
 ) -> String {
     match metric {
         WordCountMetric::Words => match selection {
@@ -105,7 +106,7 @@ pub fn format_footer_metric(
             _ => format!("{} 字符", stats.chars),
         },
         WordCountMetric::Lines => format!("{lines} 行"),
-        WordCountMetric::ReadTime => format_read_time(stats.words),
+        WordCountMetric::ReadTime => format_read_time(stats.words, words_per_minute),
     }
 }
 
@@ -213,7 +214,13 @@ pub fn render_content_footer(
             )
         });
 
-    let wc_label = format_footer_metric(state.metric, props.stats, props.lines, props.selection);
+    let wc_label = format_footer_metric(
+        state.metric,
+        props.stats,
+        props.lines,
+        props.selection,
+        props.words_per_minute,
+    );
     let show_expand = state.hovered || state.word_count_open;
     let trigger_bounds = state.trigger_bounds.clone();
     let wc_btn = div()
@@ -312,7 +319,7 @@ pub fn render_word_count_popover(
     let rows: [(WordCountMetric, String, &'static str); 4] = [
         (
             WordCountMetric::ReadTime,
-            format_read_time(props.stats.words),
+            format_read_time(props.stats.words, props.words_per_minute),
             "阅读时间",
         ),
         (WordCountMetric::Lines, props.lines.to_string(), "行数"),
@@ -456,10 +463,14 @@ mod tests {
 
     #[test]
     fn read_time_formats_zero_under_one_and_rounded_minutes() {
-        assert_eq!(format_read_time(0), "≤ 1 分钟");
-        assert_eq!(format_read_time(120), "≤ 1 分钟");
-        assert_eq!(format_read_time(382), "1 分钟");
-        assert_eq!(format_read_time(764), "2 分钟");
+        assert_eq!(format_read_time(0, 382), "≤ 1 分钟");
+        assert_eq!(format_read_time(120, 382), "≤ 1 分钟");
+        assert_eq!(format_read_time(382, 382), "1 分钟");
+        assert_eq!(format_read_time(764, 382), "2 分钟");
+        // 自定义阅读速度实时影响估算结果。
+        assert_eq!(format_read_time(240, 120), "2 分钟");
+        assert_eq!(format_read_time(240, 240), "1 分钟");
+        assert_eq!(format_read_time(50, 0), "50 分钟");
     }
 
     #[test]
@@ -469,20 +480,24 @@ mod tests {
             chars: 260,
         };
         assert_eq!(
-            format_footer_metric(WordCountMetric::Words, stats, 12, None),
+            format_footer_metric(WordCountMetric::Words, stats, 12, None, 382),
             "120 词"
         );
         assert_eq!(
-            format_footer_metric(WordCountMetric::Chars, stats, 12, None),
+            format_footer_metric(WordCountMetric::Chars, stats, 12, None, 382),
             "260 字符"
         );
         assert_eq!(
-            format_footer_metric(WordCountMetric::Lines, stats, 12, None),
+            format_footer_metric(WordCountMetric::Lines, stats, 12, None, 382),
             "12 行"
         );
         assert_eq!(
-            format_footer_metric(WordCountMetric::ReadTime, stats, 12, None),
+            format_footer_metric(WordCountMetric::ReadTime, stats, 12, None, 382),
             "≤ 1 分钟"
+        );
+        assert_eq!(
+            format_footer_metric(WordCountMetric::ReadTime, stats, 12, None, 120),
+            "1 分钟"
         );
 
         let sel = Some(SelectionStats {
@@ -490,11 +505,11 @@ mod tests {
             chars: 32,
         });
         assert_eq!(
-            format_footer_metric(WordCountMetric::Words, stats, 12, sel),
+            format_footer_metric(WordCountMetric::Words, stats, 12, sel, 382),
             "15 / 120 词"
         );
         assert_eq!(
-            format_footer_metric(WordCountMetric::Chars, stats, 12, sel),
+            format_footer_metric(WordCountMetric::Chars, stats, 12, sel, 382),
             "32 / 260 字符"
         );
     }

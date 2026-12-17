@@ -99,6 +99,16 @@ icons! {
     "icons/save.svg" => "save.svg",
     "icons/save-as.svg" => "save-as.svg",
     "icons/rename.svg" => "rename.svg",
+    "icons/bold.svg" => "bold.svg",
+    "icons/italic.svg" => "italic.svg",
+    "icons/code.svg" => "code.svg",
+    "icons/link.svg" => "link.svg",
+    "icons/quote.svg" => "quote.svg",
+    "icons/list-bullet.svg" => "list-bullet.svg",
+    "icons/list-ordered.svg" => "list-ordered.svg",
+    "icons/list-check.svg" => "list-check.svg",
+    "icons/more-horizontal.svg" => "more-horizontal.svg",
+    "icons/paste.svg" => "paste.svg",
 }
 
 impl AssetSource for Assets {

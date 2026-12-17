@@ -68,11 +68,19 @@ impl EditorView {
                             .then_some(this.editing_guard_line)
                             .flatten(),
                         this.editor.open_details.clone(),
+                        this.scale.block_metrics(),
                     )
                 })
                 .ok();
-            let Some((snapshot, revision, generation, options, guard_line, open_details)) =
-                snapshot
+            let Some((
+                snapshot,
+                revision,
+                generation,
+                options,
+                guard_line,
+                open_details,
+                block_metrics,
+            )) = snapshot
             else {
                 return;
             };
@@ -94,7 +102,7 @@ impl EditorView {
                     let tree = BlockTree::build_with_open_details(
                         &text,
                         &markdown,
-                        &pumice_core::blocks::BlockMetrics::default(),
+                        &block_metrics,
                         &open_details,
                     );
                     (markdown, outline, stats, tree)
@@ -111,6 +119,18 @@ impl EditorView {
                     && current_guard == guard_line
                 {
                     let anchor = this.capture_viewport_anchor();
+                    let current_metrics = this.scale.block_metrics();
+                    let next_tree = if current_metrics == block_metrics {
+                        parsed.3
+                    } else {
+                        let text = this.editor.doc.snapshot().to_string();
+                        BlockTree::build_with_open_details(
+                            &text,
+                            &parsed.0,
+                            &current_metrics,
+                            &this.editor.open_details,
+                        )
+                    };
                     this.editor.parsed = parsed.0;
                     this.editor.outline = parsed.1.clone();
                     this.editor.stats = parsed.2;
@@ -118,7 +138,7 @@ impl EditorView {
                     this.editor.parsed_generation = generation;
                     this.last_outline_sync = None;
                     let old_items = std::mem::take(&mut this.editor.block_tree.items);
-                    this.editor.block_tree = parsed.3;
+                    this.editor.block_tree = next_tree;
                     if !this.editor.source {
                         let new_len = this.editor.block_tree.items.len();
                         let (old_splice, new_count) =
@@ -191,10 +211,11 @@ impl EditorView {
             self.editor.parsed = markdown;
             self.editor.parsed_revision = self.editor.doc.revision();
             self.editor.parsed_generation = self.editor.generation;
+            let block_metrics = self.scale.block_metrics();
             self.editor.block_tree = BlockTree::build_with_open_details(
                 &text,
                 &self.editor.parsed,
-                &pumice_core::blocks::BlockMetrics::default(),
+                &block_metrics,
                 &self.editor.open_details,
             );
             self.rebuild_height_table(self.fallback_content_width());
@@ -276,10 +297,11 @@ impl EditorView {
         self.editor.parsed = markdown;
         self.editor.parsed_revision = self.editor.doc.revision();
         let old_items = std::mem::take(&mut self.editor.block_tree.items);
+        let block_metrics = self.scale.block_metrics();
         self.editor.block_tree = BlockTree::build_with_open_details(
             &text,
             &self.editor.parsed,
-            &pumice_core::blocks::BlockMetrics::default(),
+            &block_metrics,
             &self.editor.open_details,
         );
         let clamped_line = prev_guard_line.min(self.editor.doc.line_count().saturating_sub(1));
@@ -412,10 +434,11 @@ impl EditorView {
         }
         let old_items = std::mem::take(&mut self.editor.block_tree.items);
         let text = self.editor.doc.snapshot().to_string();
+        let block_metrics = self.scale.block_metrics();
         self.editor.block_tree = BlockTree::build_with_open_details(
             &text,
             &self.editor.parsed,
-            &pumice_core::blocks::BlockMetrics::default(),
+            &block_metrics,
             &self.editor.open_details,
         );
         let new_items = &self.editor.block_tree.items;

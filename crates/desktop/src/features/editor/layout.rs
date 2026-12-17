@@ -8,12 +8,11 @@ use pumice_core::{
     blocks::{BlockMetrics, TopBlockKind, margins_for},
 };
 
-use crate::ui::theme::metrics;
+use crate::ui::theme::{EditorScale, metrics};
 
+#[cfg(test)]
 pub use pumice_core::blocks::PARAGRAPH_GAP;
 
-pub const LIST_INDENT: f32 = 30.;
-pub const LIST_SLOT_W: f32 = 30.;
 pub const PICTURE_MAX_H: f32 = 520.;
 pub const PICTURE_INLINE_H: f32 = 48.;
 pub const LIVE_BOTTOM_PAD: f32 = 100.;
@@ -93,19 +92,29 @@ pub fn picture_box(
     max_h: f32,
     inline: bool,
 ) -> (f32, f32) {
-    picture_box_sized(size, PictureSizing::default(), max_w, max_h, inline)
+    picture_box_sized(size, PictureSizing::default(), max_w, max_h, inline, 1.0)
 }
 
-/// 结合 HTML `<img>` 缩放属性（`zoom` / `width` / `height`）计算显示盒像素宽高。
+/// 结合 HTML `<img>` 缩放属性（`zoom` / `width` / `height`）与编辑器 `zoom_scale` 计算显示盒像素宽高。
 pub fn picture_box_sized(
     size: Option<(u32, u32)>,
     sizing: PictureSizing,
     max_w: f32,
     max_h: f32,
     inline: bool,
+    zoom_scale: f32,
 ) -> (f32, f32) {
+    let zoom_scale = if zoom_scale.is_finite() {
+        zoom_scale.max(0.25)
+    } else {
+        1.0
+    };
     let max_w = max_w.max(64.);
-    let max_h = if inline { PICTURE_INLINE_H } else { max_h.max(64.) };
+    let max_h = if inline {
+        PICTURE_INLINE_H * zoom_scale
+    } else {
+        (max_h * zoom_scale).max(64.)
+    };
     let ratio = match size {
         Some((w, h)) if w > 0 && h > 0 => Some(h as f32 / w as f32),
         _ => None,
@@ -142,6 +151,9 @@ pub fn picture_box_sized(
         h *= zoom;
     }
 
+    w *= zoom_scale;
+    h *= zoom_scale;
+
     if w > max_w {
         let scale = max_w / w;
         w *= scale;
@@ -155,9 +167,8 @@ pub fn picture_box_sized(
     (w.max(16.), h.max(16.))
 }
 
-/// 复用 `pumice_core::blocks::margins_for` 查询块级前后外边距。
-pub fn block_spacing(kind: BlockKind) -> Spacing {
-    let metrics = BlockMetrics::default();
+/// 复用 `pumice_core::blocks::margins_for` 查询块级前后外边距（使用自定义块度量）。
+pub fn block_spacing_with(kind: BlockKind, metrics: &BlockMetrics) -> Spacing {
     let top_kind = match kind {
         BlockKind::FrontMatter => TopBlockKind::FrontMatter,
         BlockKind::Heading(level) => TopBlockKind::Heading(level),
@@ -174,9 +185,15 @@ pub fn block_spacing(kind: BlockKind) -> Spacing {
     let (before, after) = match top_kind {
         // 桌面端 GFM 表格保留与代码块相当的上下留白，其余统一走 core `margins_for`。
         TopBlockKind::Table => (metrics.code, metrics.code),
-        other => margins_for(other, &metrics),
+        other => margins_for(other, metrics),
     };
     Spacing { before, after }
+}
+
+/// 复用 `pumice_core::blocks::margins_for` 查询块级前后外边距。
+#[cfg(test)]
+pub fn block_spacing(kind: BlockKind) -> Spacing {
+    block_spacing_with(kind, &BlockMetrics::default())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,8 +281,13 @@ fn prev_visible_line(syntax: Option<&Markdown>, doc: &Document, mut line: usize)
     None
 }
 
-/// 计算实时预览模式下当前可见行与上一个可见块之间的 CSS 式折叠段距。
-pub fn collapsed_gap_before(syntax: Option<&Markdown>, doc: &Document, line: usize) -> f32 {
+/// 计算实时预览模式下当前可见行与上一个可见块之间的 CSS 式折叠段距（使用缩放后块度量）。
+pub fn collapsed_gap_before_with(
+    syntax: Option<&Markdown>,
+    doc: &Document,
+    line: usize,
+    metrics: &BlockMetrics,
+) -> f32 {
     if is_live_hidden_line(syntax, doc, line) {
         return 0.;
     }
@@ -276,31 +298,29 @@ pub fn collapsed_gap_before(syntax: Option<&Markdown>, doc: &Document, line: usi
         return 0.;
     }
     let Some(syntax) = syntax else {
-        return PARAGRAPH_GAP;
+        return metrics.paragraph;
     };
-    let prev_after = block_spacing(
+    let prev_after = block_spacing_with(
         syntax
             .block_at(doc.line_start(prev))
             .map_or(BlockKind::Paragraph, |b| b.kind),
+        metrics,
     )
     .after;
-    let curr_before = block_spacing(
+    let curr_before = block_spacing_with(
         syntax
             .block_at(doc.line_start(line))
             .map_or(BlockKind::Paragraph, |b| b.kind),
+        metrics,
     )
     .before;
     prev_after.max(curr_before)
 }
 
-pub fn heading_metrics(level: u8) -> (f32, f32) {
-    match level {
-        1 => (36., 43.2),
-        2 => (28., 34.3),
-        3 => (24., 34.3),
-        4 => (20., 28.),
-        _ => (16., 22.4),
-    }
+/// 计算实时预览模式下当前可见行与上一个可见块之间的 CSS 式折叠段距。
+#[cfg(test)]
+pub fn collapsed_gap_before(syntax: Option<&Markdown>, doc: &Document, line: usize) -> f32 {
+    collapsed_gap_before_with(syntax, doc, line, &BlockMetrics::default())
 }
 
 /// 根据文本字符近似宽度与可用列宽估算自动换行后的视觉行数。
@@ -379,12 +399,19 @@ pub fn estimate_live_block_height(
     doc: &Document,
     syntax: Option<&Markdown>,
     content_width: f32,
+    scale: EditorScale,
     open_details: &BTreeSet<usize>,
     picture_height: &dyn Fn(&Picture, f32) -> f32,
     diagram_height: &dyn Fn(&CodeBlock, f32) -> Option<f32>,
     math_height: &dyn Fn(&MathSpan, f32) -> Option<f32>,
     html_height: &dyn Fn(&HtmlBlock, f32) -> Option<f32>,
 ) -> f32 {
+    let body_size = scale.body_size();
+    let body_line = scale.body_line();
+    let code_font = scale.code_font_size();
+    let code_line = scale.code_line_height();
+    let list_indent = scale.list_indent();
+
     let top_pad = if index == 0 { metrics::DOC_PAD_TOP } else { 0.0 };
     let bottom_pad = if index + 1 == total_items {
         LIVE_BOTTOM_PAD
@@ -395,9 +422,9 @@ pub fn estimate_live_block_height(
         return top_pad + bottom_pad;
     }
     let body = match block.kind {
-        TopBlockKind::DetailsHeader => metrics::BODY_LINE,
-        TopBlockKind::Details if !open_details.contains(&block.range.start) => metrics::BODY_LINE,
-        TopBlockKind::Rule => metrics::BODY_LINE,
+        TopBlockKind::DetailsHeader => body_line,
+        TopBlockKind::Details if !open_details.contains(&block.range.start) => body_line,
+        TopBlockKind::Rule => body_line,
         TopBlockKind::Math => {
             if let Some(formula) = syntax.and_then(|s| {
                 s.math.iter().find(|formula| {
@@ -407,7 +434,7 @@ pub fn estimate_live_block_height(
             {
                 return top_pad + block.gap_before + card_h + bottom_pad;
             }
-            metrics::BODY_LINE * 1.5
+            body_line * 1.5
         }
         TopBlockKind::Html => {
             if let Some(html_block) = syntax.and_then(|s| s.html_block_at(block.range.start))
@@ -415,19 +442,20 @@ pub fn estimate_live_block_height(
             {
                 return top_pad + block.gap_before + card_h + bottom_pad;
             }
-            metrics::BODY_LINE * 2.0
+            body_line * 2.0
         }
         TopBlockKind::Toc => {
             let count = syntax.map_or(1, |s| s.headings.len().max(1)) as f32;
-            20.0 + count * metrics::BODY_LINE
+            20.0 + count * body_line
         }
         TopBlockKind::FrontMatter => {
             let lines = (block.last_line.saturating_sub(block.first_line) + 1) as f32;
-            lines * (13.6 * 1.45) + 32.0
+            lines * (13.6 * 1.45 * scale.text_scale) + 32.0
         }
         TopBlockKind::Table => {
             let lines = (block.last_line.saturating_sub(block.first_line) + 1).saturating_sub(1);
-            lines.max(1) as f32 * 34.0 + 16.0
+            let row_h = scale.grid_row_line_h() + scale.cell_pad_y() * 2.0;
+            lines.max(1) as f32 * row_h + 16.0
         }
         TopBlockKind::Code | TopBlockKind::CodeChunk => {
             if let Some(code_block) = syntax.and_then(|s| {
@@ -449,23 +477,23 @@ pub fn estimate_live_block_height(
                     doc,
                     line_start..line_end,
                     code_w,
-                    metrics::CODE_FONT_SIZE,
+                    code_font,
                     true,
                 );
-                lines_h += visual * metrics::CODE_LINE_HEIGHT;
+                lines_h += visual * code_line;
             }
             let mermaid_extra = syntax
                 .and_then(|s| s.code_block_at(block.range.start))
                 .is_some_and(|c| c.language.as_deref() == Some("mermaid"));
-            lines_h.max(metrics::CODE_LINE_HEIGHT)
+            lines_h.max(code_line)
                 + metrics::CODE_PAD_TOP
                 + metrics::CODE_PAD_BOTTOM
-                + if mermaid_extra { metrics::BODY_LINE } else { 0.0 }
+                + if mermaid_extra { body_line } else { 0.0 }
         }
-        TopBlockKind::Empty if block.first_line == block.last_line => metrics::BODY_LINE,
+        TopBlockKind::Empty if block.first_line == block.last_line => body_line,
         TopBlockKind::Paragraph
             if block.first_line == block.last_line
-                && (block.range.len() as f32) * (metrics::BODY_SIZE * 0.60)
+                && (block.range.len() as f32) * (body_size * 0.60)
                     <= content_width.max(80.0)
                 && syntax.is_none_or(|s| {
                     s.pictures.is_empty()
@@ -476,12 +504,12 @@ pub fn estimate_live_block_height(
                         && s.math.is_empty()
                 }) =>
         {
-            metrics::BODY_LINE
+            body_line
         }
         _ => {
             let mut h = 0.0f32;
             let (first_line, end_line) = if block.kind == TopBlockKind::Details {
-                h += metrics::BODY_LINE;
+                h += body_line;
                 (
                     (block.first_line + 2).min(block.last_line + 1),
                     block.last_line,
@@ -502,7 +530,7 @@ pub fn estimate_live_block_height(
                 block.kind,
                 TopBlockKind::Alert(_) | TopBlockKind::QuoteChunk { alert: Some(_), first: true }
             ) {
-                h += metrics::BODY_LINE;
+                h += body_line;
             }
             let single_line_para =
                 block.kind == TopBlockKind::Paragraph && first_line + 1 == end_line;
@@ -518,7 +546,7 @@ pub fn estimate_live_block_height(
                 let indent = syntax
                     .filter(|s| !s.items.is_empty())
                     .map_or(0, |s| s.item_depth(line_start)) as f32
-                    * LIST_INDENT;
+                    * list_indent;
                 let line_w = (inner_w - indent).max(80.0);
                 if let Some(s) = syntax
                     && !s.pictures.is_empty()
@@ -536,17 +564,17 @@ pub fn estimate_live_block_height(
                     }
                 }
                 let (font_size, line_h) = if single_line_para {
-                    (metrics::BODY_SIZE, metrics::BODY_LINE)
+                    (body_size, body_line)
                 } else {
                     let line_end = doc.line_end(line);
                     syntax
                         .and_then(|s| {
                             s.styles_in(line_start..line_end).find_map(|st| match st.style {
-                                MarkdownStyle::Heading(level) => Some(heading_metrics(level)),
+                                MarkdownStyle::Heading(level) => Some(scale.heading(level)),
                                 _ => None,
                             })
                         })
-                        .unwrap_or((metrics::BODY_SIZE, metrics::BODY_LINE))
+                        .unwrap_or((body_size, body_line))
                 };
                 let visual = if (block.range.len() as f32) * (font_size * 0.60) <= line_w
                     && single_line_para
@@ -577,7 +605,7 @@ pub fn estimate_live_block_height(
                     }
                 }
             }
-            h.max(metrics::BODY_LINE)
+            h.max(body_line)
         }
     };
     (top_pad + block.gap_before + body + bottom_pad).max(1.0)
@@ -590,6 +618,7 @@ pub fn estimate_source_row_height(
     doc: &Document,
     span: &std::ops::Range<usize>,
     content_width: f32,
+    scale: EditorScale,
 ) -> f32 {
     let top_pad = if row == 0 { metrics::DOC_PAD_TOP } else { 0.0 };
     let bottom_pad = if row + 1 == total_rows {
@@ -600,8 +629,8 @@ pub fn estimate_source_row_height(
     let gutter_w = source_gutter_width(doc.line_count());
     let text_w = (content_width - gutter_w).max(64.0);
     let visual =
-        estimate_wrapped_lines_in_range(doc, span.clone(), text_w, metrics::BODY_SIZE, true);
-    top_pad + visual * metrics::BODY_LINE + bottom_pad
+        estimate_wrapped_lines_in_range(doc, span.clone(), text_w, scale.body_size(), true);
+    top_pad + visual * scale.body_line() + bottom_pad
 }
 
 #[cfg(test)]
@@ -654,6 +683,7 @@ mod tests {
             800.,
             520.,
             false,
+            1.0,
         );
         assert_eq!((w, h), (200., 60.));
 
@@ -667,8 +697,29 @@ mod tests {
             800.,
             520.,
             false,
+            1.0,
         );
         assert_eq!((w, h), (150., 75.));
+
+        // 编辑器 zoom_scale 放大图片并仍受列宽 max_w 限制。
+        let (w, h) = super::picture_box_sized(
+            Some((400, 200)),
+            PictureSizing::default(),
+            600.,
+            520.,
+            false,
+            1.5,
+        );
+        assert_eq!((w, h), (600., 300.));
+        let (w, h) = super::picture_box_sized(
+            Some((400, 200)),
+            PictureSizing::default(),
+            600.,
+            520.,
+            false,
+            2.0,
+        );
+        assert_eq!((w, h), (600., 300.));
     }
 
     #[test]
@@ -716,6 +767,7 @@ mod tests {
             &doc,
             Some(&md),
             800.0,
+            super::EditorScale::default(),
             &open,
             &|_, _| 0.0,
             &|_, _| None,
@@ -748,6 +800,7 @@ mod tests {
             &doc,
             Some(&md),
             320.0,
+            super::EditorScale::default(),
             &open,
             &|_, _| 200.0,
             &|_, _| None,
@@ -761,6 +814,7 @@ mod tests {
             &doc,
             Some(&md),
             1100.0,
+            super::EditorScale::default(),
             &open,
             &|_, _| 200.0,
             &|_, _| None,
@@ -776,6 +830,7 @@ mod tests {
             &doc,
             Some(&md),
             800.0,
+            super::EditorScale::default(),
             &open,
             &|_, _| 420.0,
             &|_, _| None,

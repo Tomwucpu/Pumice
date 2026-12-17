@@ -64,15 +64,21 @@ impl EditorView {
         self.editor.layouts.borrow_mut().clear();
 
         let width_bits = f32::from(width).to_bits();
+        let text_scale_bits = self.scale.text_scale.to_bits();
+        let zoom_bits = self.scale.zoom_scale.to_bits();
         let layout_changed = self.editor.measured_width_bits != Some(width_bits)
             || self.editor.measured_dark != Some(theme.dark)
-            || self.editor.measured_source != Some(self.editor.source);
+            || self.editor.measured_source != Some(self.editor.source)
+            || self.editor.measured_text_scale_bits != Some(text_scale_bits)
+            || self.editor.measured_zoom_bits != Some(zoom_bits);
         if layout_changed {
             let had_prev = self.editor.measured_width_bits.is_some();
             let anchor = had_prev.then(|| self.capture_viewport_anchor());
             self.editor.measured_width_bits = Some(width_bits);
             self.editor.measured_dark = Some(theme.dark);
             self.editor.measured_source = Some(self.editor.source);
+            self.editor.measured_text_scale_bits = Some(text_scale_bits);
+            self.editor.measured_zoom_bits = Some(zoom_bits);
             self.rebuild_height_table(f32::from(width));
             if had_prev && self.editor.is_tier1_full_measure() {
                 self.editor.list =
@@ -226,7 +232,7 @@ impl EditorView {
             .id("editor-scrollbar")
             .absolute()
             .top(px(6.))
-            .bottom(px(metrics::CONTENT_FOOTER_H + 8.))
+            .bottom(px(self.bottom_inset))
             .right(px(4.))
             .w(px(12.))
             .cursor(CursorStyle::Arrow)
@@ -1134,9 +1140,9 @@ impl EditorView {
         let slot = if checkbox || item_mark.is_none() {
             0.
         } else {
-            layout::LIST_SLOT_W
+            self.scale.list_slot_w()
         };
-        let indent = px(item_depth as f32 * layout::LIST_INDENT)
+        let indent = px(item_depth as f32 * self.scale.list_indent())
             .min((width - px(80.)).max(px(0.)));
         let gutter_w = if mode.is_source() {
             px(layout::source_gutter_width(doc.line_count()))
@@ -1148,7 +1154,8 @@ impl EditorView {
         let last_row_of_line = row == rows.first(line + 1).saturating_sub(1);
         let first_row_of_line = row == rows.first(line);
         let gap_before = if mode.is_source() && first_row_of_line {
-            layout::collapsed_gap_before(syntax_live, doc, line)
+            let block_metrics = self.scale.block_metrics();
+            layout::collapsed_gap_before_with(syntax_live, doc, line, &block_metrics)
         } else {
             0.
         };
@@ -1170,7 +1177,9 @@ impl EditorView {
             });
         }
         if let Some(md) = syntax_live {
-            let em = heading.map_or(px(metrics::BODY_SIZE), |level| theme.heading(level).0);
+            let em = heading.map_or(px(self.scale.body_size()), |level| {
+                px(self.scale.heading(level).0)
+            });
             let start_ix = md.math.partition_point(|formula| formula.range.start < span.start);
             for formula in md.math[start_ix..].iter()
                 .take_while(|formula| formula.range.start < span.end)
@@ -1255,6 +1264,7 @@ impl EditorView {
             parsed_revision: self.editor.parsed_revision,
             parsed_generation: self.editor.parsed_generation,
             width: f32::from(text_width).to_bits(),
+            text_scale_bits: self.scale.text_scale.to_bits(),
             end: span.end,
             row_hash,
             source: mode.is_source(),
@@ -1310,6 +1320,7 @@ impl EditorView {
                 task_hide.as_ref(),
                 task_strike_from,
                 &theme,
+                self.scale,
                 &row_hits,
                 current.as_ref(),
             );

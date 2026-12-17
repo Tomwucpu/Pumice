@@ -7,6 +7,12 @@ use super::state::SettingsSection;
 pub enum SettingId {
     // 外观
     ThemeAppearance,
+    FontSize,
+    ZoomLevel,
+    ZoomByMouse,
+    ShowStatusBar,
+    ReadingSpeed,
+    ShowToolbar,
     // 文件
     StartupAction,
     OutlineCollapsible,
@@ -78,6 +84,118 @@ pub const CATALOG: &[SettingMeta] = &[
             "亮色",
             "跟随系统",
             "夜间",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::FontSize,
+        section: SettingsSection::Appearance,
+        group: "字体大小",
+        title: "字体大小",
+        detail: "自动使用默认 16 px 正文字号，或自定义 9–24 px 基准字号",
+        keywords: &[
+            "font",
+            "fontsize",
+            "font size",
+            "size",
+            "px",
+            "字体",
+            "字号",
+            "大小",
+            "自定义",
+            "自动",
+            "推荐",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::ZoomLevel,
+        section: SettingsSection::Appearance,
+        group: "缩放",
+        title: "缩放级别",
+        detail: "等比缩放编辑区排版、公式、图片与图表，标题栏与侧边栏保持原尺寸",
+        keywords: &[
+            "zoom",
+            "scale",
+            "percent",
+            "reset",
+            "缩放",
+            "比例",
+            "放大",
+            "缩小",
+            "实际大小",
+            "重置",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::ZoomByMouse,
+        section: SettingsSection::Appearance,
+        group: "缩放",
+        title: "按住 Ctrl 时使用鼠标滑轮缩放",
+        detail: "在编辑区按住 Ctrl 键滚动鼠标滑轮可按预设档位步进缩放",
+        keywords: &[
+            "zoom",
+            "wheel",
+            "mouse",
+            "scroll",
+            "ctrl",
+            "缩放",
+            "鼠标",
+            "滑轮",
+            "滚轮",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::ShowStatusBar,
+        section: SettingsSection::Appearance,
+        group: "状态栏",
+        title: "显示状态栏",
+        detail: "在编辑区底部显示源码切换、字数统计与阅读时间",
+        keywords: &[
+            "status",
+            "statusbar",
+            "status bar",
+            "footer",
+            "bottom",
+            "状态栏",
+            "底栏",
+            "字数",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::ReadingSpeed,
+        section: SettingsSection::Appearance,
+        group: "字数统计",
+        title: "阅读速度",
+        detail: "用于估算底栏与字数统计浮层中的预计阅读时间（1–999 词每分钟）",
+        keywords: &[
+            "wpm",
+            "word",
+            "words",
+            "reading",
+            "speed",
+            "time",
+            "字数",
+            "统计",
+            "阅读速度",
+            "阅读时间",
+            "词每分钟",
+            "每分钟",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::ShowToolbar,
+        section: SettingsSection::Appearance,
+        group: "工具栏",
+        title: "显示编辑器工具栏",
+        detail: "在编辑区底部显示浮动胶囊格式工具栏，快速切换块样式与行内格式",
+        keywords: &[
+            "toolbar",
+            "editor toolbar",
+            "format",
+            "floating",
+            "工具栏",
+            "格式栏",
+            "浮动",
+            "胶囊",
         ],
     },
     // ── 文件 ──
@@ -468,6 +586,27 @@ mod tests {
             let groups = groups_for_section(section);
             assert!(!groups.is_empty(), "分组 {:?} 不能为空", section);
         }
-        assert_eq!(seen.len(), 25);
+        assert_eq!(seen.len(), 31);
+    }
+
+    #[test]
+    fn appearance_settings_searchable_by_chinese_and_english_keywords() {
+        let font = search_settings("字号");
+        assert_eq!(font[0].items, vec![SettingId::FontSize]);
+
+        let zoom = search_settings("zoom");
+        assert_eq!(
+            zoom[0].items,
+            vec![SettingId::ZoomLevel, SettingId::ZoomByMouse]
+        );
+
+        let status = search_settings("状态栏");
+        assert!(status.iter().any(|g| g.items.contains(&SettingId::ShowStatusBar)));
+
+        let wpm = search_settings("wpm");
+        assert_eq!(wpm[0].items, vec![SettingId::ReadingSpeed]);
+
+        let toolbar = search_settings("toolbar");
+        assert_eq!(toolbar[0].items, vec![SettingId::ShowToolbar]);
     }
 }

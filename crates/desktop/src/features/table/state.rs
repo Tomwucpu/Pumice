@@ -10,10 +10,6 @@ use gpui::*;
 
 use crate::ui::{Field, anim};
 
-pub const GRID_FONT_SIZE: f32 = 14.;
-pub const ROW_LINE_H: f32 = 22.4;
-pub const CELL_PAD_Y: f32 = 8.;
-pub const CELL_PAD_X: f32 = 12.;
 pub const SETTLE_DURATION: Duration = Duration::from_millis(160);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

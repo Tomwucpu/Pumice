@@ -68,5 +68,10 @@ actions!(
         OpenSettings,
         CloseWindow,
         Dismiss,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
+        ToggleStatusBar,
+        ToggleToolbar,
     ]
 );

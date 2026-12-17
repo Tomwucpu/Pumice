@@ -121,6 +121,7 @@ impl PrebuiltDocument {
                 &doc,
                 syntax,
                 initial_width,
+                crate::ui::theme::EditorScale::default(),
                 &open_details,
                 &|_, _| 200.0,
                 &|_, _| None,
@@ -574,6 +575,7 @@ pub(crate) struct ShapeKey {
     pub parsed_revision: u64,
     pub parsed_generation: u64,
     pub width: u32,
+    pub text_scale_bits: u32,
     pub end: usize,
     pub row_hash: u64,
     pub source: bool,
@@ -785,6 +787,8 @@ pub struct EditorState {
     pub(super) measured_width_bits: Option<u32>,
     pub(super) measured_dark: Option<bool>,
     pub(super) measured_source: Option<bool>,
+    pub(super) measured_text_scale_bits: Option<u32>,
+    pub(super) measured_zoom_bits: Option<u32>,
     pub(super) pending_anchor: Option<ViewportAnchor>,
 }
 
@@ -835,6 +839,8 @@ impl EditorState {
             measured_width_bits: None,
             measured_dark: None,
             measured_source: None,
+            measured_text_scale_bits: None,
+            measured_zoom_bits: None,
             pending_anchor: None,
         }
     }
@@ -945,7 +951,14 @@ impl EditorState {
         self.hit.and_then(|index| self.hits.get(index).cloned())
     }
 
-    pub fn load(&mut self, text: &str, recovered: bool, caret: usize, options: MarkdownOptions) {
+    pub fn load(
+        &mut self,
+        text: &str,
+        recovered: bool,
+        caret: usize,
+        options: MarkdownOptions,
+        metrics: &pumice_core::blocks::BlockMetrics,
+    ) {
         self.expanded_inline = None;
         self.frozen_inline = None;
         self.text_drag = TextDrag::Idle;
@@ -996,13 +1009,12 @@ impl EditorState {
         self.cancel_scroll_animations();
         self.scrollbar_drag = None;
         self.rows = Rows::new(&self.doc);
-        let metrics = pumice_core::blocks::BlockMetrics::default();
         self.block_tree = if text.len() <= FAST_OPEN_BYTES && self.doc.line_count() <= FAST_OPEN_LINES
         {
-            BlockTree::build_with_open_details(text, &self.parsed, &metrics, &self.open_details)
+            BlockTree::build_with_open_details(text, &self.parsed, metrics, &self.open_details)
         } else {
             let prefix = (self.parsed_generation == self.generation).then_some((&self.parsed, cut));
-            BlockTree::build_fast_plain(text, prefix, &metrics, &self.open_details)
+            BlockTree::build_fast_plain(text, prefix, metrics, &self.open_details)
         };
         self.reset_items();
         self.reveal(caret);
@@ -1483,6 +1495,7 @@ mod tests {
             parsed_revision: 1,
             parsed_generation: 0,
             width: 728.0_f32.to_bits(),
+            text_scale_bits: 1.0_f32.to_bits(),
             end: 16,
             row_hash: 0,
             source: false,
@@ -1627,6 +1640,7 @@ mod tests {
             parsed_revision: 1,
             parsed_generation: 2,
             width: 800.0f32.to_bits(),
+            text_scale_bits: 1.0f32.to_bits(),
             end: 42,
             row_hash: 0x1234,
             source: false,

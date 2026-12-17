@@ -49,6 +49,10 @@ impl SettingsWindow {
                     let next = theme::resolve_theme(*appearance, window);
                     AppHub::broadcast_theme(None, next, cx);
                 }
+                SettingsEvent::DisplayChanged(display) => {
+                    this.settings.display = *display;
+                    this.persist_and_broadcast(cx);
+                }
                 SettingsEvent::SidebarChanged(sidebar_cfg) => {
                     this.settings.sidebar = sidebar_cfg.clone();
                     this.persist_and_broadcast(cx);

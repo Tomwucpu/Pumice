@@ -19,7 +19,7 @@ use super::{
 };
 use crate::ui::{
     icons,
-    theme::{Theme, metrics},
+    theme::{EditorScale, Theme},
 };
 
 #[derive(Clone, Copy)]
@@ -36,11 +36,11 @@ struct TextInherit {
 }
 
 impl TextInherit {
-    fn root(theme: Theme) -> Self {
+    fn root(theme: Theme, scale: EditorScale) -> Self {
         Self {
             color: theme.text.primary.into(),
             bg: None,
-            font_size: metrics::BODY_SIZE,
+            font_size: scale.body_size(),
             bold: false,
             italic: false,
             underline: false,
@@ -151,7 +151,7 @@ pub(super) fn render_html_tree(
         layout_sink: layout_sink.clone(),
         link_clicked,
     };
-    let inherit = TextInherit::root(theme);
+    let inherit = TextInherit::root(theme, editor.scale);
     let children = render_node_list(&tree.nodes, inherit, &mut ctx, cx);
     let el = div()
         .w_full()
@@ -1029,9 +1029,9 @@ fn render_block_element(
     match el.tag.as_str() {
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
             let level = el.tag[1..].parse::<u8>().unwrap_or(3);
-            let (sz, _) = ctx.theme.heading(level);
+            let (sz, _) = ctx.editor.scale.heading(level);
             if el.style.font_size.is_none() {
-                next.font_size = f32::from(sz);
+                next.font_size = sz;
             }
             if el.style.bold.is_none() {
                 next.bold = true;
@@ -1057,7 +1057,7 @@ fn render_block_element(
         }
         "pre" => {
             next.mono = true;
-            next.font_size = metrics::CODE_FONT_SIZE;
+            next.font_size = ctx.editor.scale.code_font_size();
             container = container
                 .bg(ctx.theme.surfaces.code_bg)
                 .border_1()
@@ -1609,7 +1609,7 @@ mod tests {
     #[test]
     fn block_inherit_does_not_leak_background_to_text_runs() {
         let theme = dark();
-        let root = TextInherit::root(theme);
+        let root = TextInherit::root(theme, super::EditorScale::default());
         let block_style = HtmlStyle {
             background: Some(HtmlColor::rgba(52, 152, 219, 0.1)),
             ..HtmlStyle::default()
@@ -1638,7 +1638,11 @@ mod tests {
             theme: dark(),
         };
         for child in &div_el.children {
-            builder.collect(child, TextInherit::root(dark()), None);
+            builder.collect(
+                child,
+                TextInherit::root(dark(), super::EditorScale::default()),
+                None,
+            );
         }
         builder.finish();
         assert_eq!(builder.text, "自定义 HTML 容器测试： Typora & Rust");

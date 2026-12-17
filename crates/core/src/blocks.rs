@@ -35,6 +35,25 @@ impl Default for BlockMetrics {
     }
 }
 
+impl BlockMetrics {
+    /// 按文本缩放系数等比缩放全部垂直块间距，下限 0.25 避免间距塌缩。
+    pub fn scaled(scale: f32) -> Self {
+        let factor = if scale.is_finite() {
+            scale.max(0.25)
+        } else {
+            1.0
+        };
+        let base = Self::default();
+        Self {
+            heading: base.heading * factor,
+            paragraph: base.paragraph * factor,
+            list_item: base.list_item * factor,
+            code: base.code * factor,
+            toc: base.toc * factor,
+        }
+    }
+}
+
 /// 按块类型与度量配置返回 `(段前外边距, 段后外边距)`。
 pub fn margins_for(kind: TopBlockKind, metrics: &BlockMetrics) -> (f32, f32) {
     use TopBlockKind::*;
@@ -1074,6 +1093,21 @@ mod tests {
             margins_for(TopBlockKind::Empty, &BlockMetrics::default()),
             (PARAGRAPH_GAP, PARAGRAPH_GAP)
         );
+    }
+
+    #[test]
+    fn scaled_block_metrics_preserve_proportions_and_guard_bounds() {
+        let base = BlockMetrics::default();
+        let doubled = BlockMetrics::scaled(2.0);
+        assert_eq!(doubled.heading, base.heading * 2.0);
+        assert_eq!(doubled.paragraph, base.paragraph * 2.0);
+        assert_eq!(doubled.list_item, base.list_item * 2.0);
+        assert_eq!(doubled.code, base.code * 2.0);
+        assert_eq!(doubled.toc, base.toc * 2.0);
+
+        let tiny = BlockMetrics::scaled(0.0);
+        assert_eq!(tiny.heading, base.heading * 0.25);
+        assert_eq!(BlockMetrics::scaled(f32::NAN), base);
     }
 
     #[test]

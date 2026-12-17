@@ -5,11 +5,11 @@ use pumice_core::Table;
 
 use super::{
     TableHost, actions,
-    state::{CELL_PAD_X, CELL_PAD_Y, DragAxis, ReorderDrag, ROW_LINE_H},
+    state::{DragAxis, ReorderDrag},
 };
 use crate::ui::{
     DragGrip, GripOrientation,
-    theme::{ActiveTheme, fade},
+    theme::{ActiveTheme, EditorScale, fade},
 };
 
 pub fn row_drag_handle<H: TableHost>(
@@ -100,10 +100,14 @@ pub fn render_drag_preview(
     extra_last_w: Pixels,
     scroll_x: Pixels,
     drag: &ReorderDrag,
+    scale: EditorScale,
     cx: &App,
 ) -> AnyElement {
     let theme = *cx.theme();
     let delta = drag.delta_along_axis();
+    let row_line_h = scale.grid_row_line_h();
+    let cell_pad_x = scale.cell_pad_x();
+    let cell_pad_y = scale.cell_pad_y();
 
     match drag.axis {
         DragAxis::Row => {
@@ -135,8 +139,8 @@ pub fn render_drag_preview(
                     div()
                         .w(w)
                         .flex_shrink_0()
-                        .px(px(CELL_PAD_X))
-                        .py(px(CELL_PAD_Y))
+                        .px(px(cell_pad_x))
+                        .py(px(cell_pad_y))
                         .when(column > 0, |el| el.border_l_1().border_color(theme.borders.subtle))
                         .text_color(if row_idx == 0 || column == 0 {
                             theme.text.primary
@@ -158,7 +162,7 @@ pub fn render_drag_preview(
                 x_acc += *w;
             }
             let rel_left = x_acc + scroll_x + px(delta);
-            let total_h: f32 = table.rows.len() as f32 * (ROW_LINE_H + CELL_PAD_Y * 2.);
+            let total_h: f32 = table.rows.len() as f32 * (row_line_h + cell_pad_y * 2.);
 
             let mut preview = div()
                 .absolute()
@@ -183,9 +187,9 @@ pub fn render_drag_preview(
                 preview = preview.child(
                     div()
                         .w_full()
-                        .min_h(px(ROW_LINE_H + CELL_PAD_Y * 2.))
-                        .px(px(CELL_PAD_X))
-                        .py(px(CELL_PAD_Y))
+                        .min_h(px(row_line_h + cell_pad_y * 2.))
+                        .px(px(cell_pad_x))
+                        .py(px(cell_pad_y))
                         .when(r > 0, |el| el.border_t_1().border_color(theme.borders.subtle))
                         .when(r == 0, |el| {
                             el.bg(fade(theme.surfaces.head_bg, 0.95))

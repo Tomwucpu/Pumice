@@ -36,7 +36,10 @@ use std::{
 };
 
 use gpui::*;
-use pumice_core::{EditOptions, Markdown, MarkdownOptions, Selection};
+use pumice_core::{
+    AlertKind, BlockKind, BlockTree, EditOptions, Markdown, MarkdownOptions, MathKind, Selection,
+    Style as MarkdownStyle, parse_prefix,
+};
 use pumice_storage::{PendingPicture, ResolvedPicture, image_size, resolve_picture_source};
 
 use self::{
@@ -54,7 +57,7 @@ use crate::ui::{
     anim::{self, HoverAnimator},
     caret::spawn_caret_blink,
     smooth_scroll::PAGE_OMEGA,
-    theme::{ActiveTheme, Theme, metrics},
+    theme::{ActiveTheme, EditorScale, Theme, metrics},
 };
 
 pub use pumice_core::{DocStats, SelectionStats, count_selection_stats};
@@ -71,6 +74,74 @@ pub enum EditorEvent {
     PasteImage(Vec<u8>),
     TableWidthsChanged { key: String, widths: Vec<f32> },
     SourceToggled,
+    ZoomWheelStep(i32),
+}
+
+/// 编辑器工具栏所需的当前块语义种类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolbarBlockKind {
+    Paragraph,
+    Heading(u8),
+    Table,
+    Code,
+    Math,
+    Alert(AlertKind),
+    Rule,
+}
+
+impl ToolbarBlockKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Paragraph => "段落",
+            Self::Heading(1) => "1 级标题",
+            Self::Heading(2) => "2 级标题",
+            Self::Heading(3) => "3 级标题",
+            Self::Heading(4) => "4 级标题",
+            Self::Heading(5) => "5 级标题",
+            Self::Heading(_) => "6 级标题",
+            Self::Table => "表格",
+            Self::Code => "代码块",
+            Self::Math => "公式块",
+            Self::Alert(_) => "警告块",
+            Self::Rule => "分割线",
+        }
+    }
+}
+
+/// 编辑器工具栏所需的当前列表种类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolbarListKind {
+    Ordered,
+    Unordered,
+    Task,
+}
+
+/// 编辑器浮动工具栏只读状态快照（由当前选区与语法树 O(log N) 计算）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditorToolbarSnapshot {
+    pub block: ToolbarBlockKind,
+    pub bold: bool,
+    pub italic: bool,
+    pub code: bool,
+    pub link: bool,
+    pub quote: bool,
+    pub list: Option<ToolbarListKind>,
+    pub source: bool,
+}
+
+impl Default for EditorToolbarSnapshot {
+    fn default() -> Self {
+        Self {
+            block: ToolbarBlockKind::Paragraph,
+            bold: false,
+            italic: false,
+            code: false,
+            link: false,
+            quote: false,
+            list: None,
+            source: false,
+        }
+    }
 }
 
 pub struct EditorView {
@@ -84,6 +155,9 @@ pub struct EditorView {
     pub pending_pictures: Vec<PendingPicture>,
     pub table_widths: BTreeMap<String, Vec<f32>>,
     pub sidebar_reserved_w: f32,
+    pub scale: EditorScale,
+    pub zoom_by_mouse: bool,
+    pub bottom_inset: f32,
     pub overlay_blocked: bool,
     pub selected_picture: Option<usize>,
     pub link_tip: Option<SharedString>,
@@ -149,6 +223,9 @@ impl EditorView {
             pending_pictures: Vec::new(),
             table_widths,
             sidebar_reserved_w: 0.0,
+            scale: EditorScale::default(),
+            zoom_by_mouse: false,
+            bottom_inset: metrics::CONTENT_FOOTER_H + 8.0,
             overlay_blocked: false,
             selected_picture: None,
             link_tip: None,
@@ -247,10 +324,14 @@ impl EditorView {
         self.code_block.reset();
         self.code_block.clear_copied();
         self.hover.clear(true, Instant::now());
-        self.editor.load(text, recovered, caret, self.markdown_options);
+        let block_metrics = self.scale.block_metrics();
+        self.editor
+            .load(text, recovered, caret, self.markdown_options, &block_metrics);
         self.editor.measured_width_bits = None;
         self.editor.measured_dark = None;
         self.editor.measured_source = None;
+        self.editor.measured_text_scale_bits = None;
+        self.editor.measured_zoom_bits = None;
         self.editor.pending_anchor = None;
         self.editor.list = EditorState::build_list_mode(
             self.editor.list_len(),
@@ -340,9 +421,34 @@ impl EditorView {
         let parsed_complete = prebuilt.parsed_complete;
         let prebuilt_width = prebuilt.initial_width;
         self.editor.load_prebuilt(prebuilt, caret);
+        if self.scale != EditorScale::default() {
+            let block_metrics = self.scale.block_metrics();
+            let text = self.editor.doc.snapshot().to_string();
+            if self.editor.parsed_revision == self.editor.doc.revision() {
+                self.editor.block_tree = BlockTree::build_with_open_details(
+                    &text,
+                    &self.editor.parsed,
+                    &block_metrics,
+                    &self.editor.open_details,
+                );
+            } else {
+                let prefix = (self.editor.parsed_generation == self.editor.generation).then(|| {
+                    let cut = pumice_core::prefix_boundary(&text, state::SYNC_PARSE_LIMIT);
+                    (&self.editor.parsed, cut)
+                });
+                self.editor.block_tree = BlockTree::build_fast_plain(
+                    &text,
+                    prefix,
+                    &block_metrics,
+                    &self.editor.open_details,
+                );
+            }
+        }
         self.editor.measured_width_bits = None;
         self.editor.measured_dark = None;
         self.editor.measured_source = None;
+        self.editor.measured_text_scale_bits = None;
+        self.editor.measured_zoom_bits = None;
         self.editor.pending_anchor = None;
         self.editor.list = EditorState::build_list_mode(
             self.editor.list_len(),
@@ -351,6 +457,7 @@ impl EditorView {
         );
         let fallback_w = self.fallback_content_width();
         let can_reuse_heights = !self.editor.source
+            && self.scale == EditorScale::default()
             && (fallback_w - prebuilt_width).abs() < 0.5
             && self.editor.parsed.pictures.is_empty()
             && self.editor.parsed.math.is_empty()
@@ -364,6 +471,8 @@ impl EditorView {
             self.editor.measured_width_bits = Some(prebuilt_width.to_bits());
             self.editor.measured_dark = Some(cx.theme().dark);
             self.editor.measured_source = Some(false);
+            self.editor.measured_text_scale_bits = Some(self.scale.text_scale.to_bits());
+            self.editor.measured_zoom_bits = Some(self.scale.zoom_scale.to_bits());
         } else {
             self.rebuild_height_table(fallback_w);
         }
@@ -724,6 +833,187 @@ impl EditorView {
         self.wake_scrollbar(cx);
     }
 
+    /// 更新编辑区字号与缩放比例，重建块间距与缓存并通过视口锚点保持阅读位置稳定。
+    pub fn set_scale(&mut self, scale: EditorScale, cx: &mut Context<Self>) {
+        if self.scale == scale {
+            return;
+        }
+        let anchor = self.capture_viewport_anchor();
+        self.scale = scale;
+        let block_metrics = scale.block_metrics();
+        if !self.editor.source {
+            let text = self.editor.doc.snapshot().to_string();
+            if self.editor.is_large_plain_mode() || self.editor.parsed_revision != self.editor.doc.revision() {
+                let prefix = (self.editor.parsed_generation == self.editor.generation).then(|| {
+                    let cut = pumice_core::prefix_boundary(&text, state::SYNC_PARSE_LIMIT);
+                    (&self.editor.parsed, cut)
+                });
+                self.editor.block_tree = BlockTree::build_fast_plain(
+                    &text,
+                    prefix,
+                    &block_metrics,
+                    &self.editor.open_details,
+                );
+            } else {
+                self.editor.block_tree = BlockTree::build_with_open_details(
+                    &text,
+                    &self.editor.parsed,
+                    &block_metrics,
+                    &self.editor.open_details,
+                );
+            }
+        }
+        self.editor.clear_shape_cache();
+        self.picture_boxes.borrow_mut().clear();
+        self.html_layouts.borrow_mut().clear();
+        let width = self.fallback_content_width();
+        self.editor.measured_text_scale_bits = Some(scale.text_scale.to_bits());
+        self.editor.measured_zoom_bits = Some(scale.zoom_scale.to_bits());
+        self.rebuild_height_table(width);
+        self.editor.list = EditorState::build_list_mode(
+            self.editor.list_len(),
+            self.editor.is_tier1_full_measure(),
+            cx,
+        );
+        self.restore_viewport_anchor(anchor);
+        cx.notify();
+    }
+
+    pub fn set_zoom_by_mouse(&mut self, enabled: bool) {
+        self.zoom_by_mouse = enabled;
+    }
+
+    pub fn set_bottom_inset(&mut self, inset: f32, cx: &mut Context<Self>) {
+        if (self.bottom_inset - inset).abs() > 0.5 {
+            self.bottom_inset = inset;
+            cx.notify();
+        }
+    }
+
+    /// 供底部浮动工具栏读取当前光标处的块类型与行内/块级激活态。
+    pub fn toolbar_snapshot(&self) -> EditorToolbarSnapshot {
+        let (doc, sel) = self.editor.view();
+        let selected = sel.range();
+        let at = selected.start.min(doc.len());
+        let end = selected.end.min(doc.len());
+        let line = doc.line_at(at);
+        let line_start = doc.line_start(line);
+        let line_end = doc.line_end(line);
+        let line_text = doc.slice(line_start..line_end);
+
+        let mut snap = EditorToolbarSnapshot {
+            source: self.editor.source,
+            ..Default::default()
+        };
+
+        let syntax = self.editor.view_syntax();
+        if let Some(md) = syntax {
+            let check_inline = |kind: MarkdownStyle| -> bool {
+                md.inline_spans.iter().any(|s| {
+                    s.kind == kind && s.owner.start <= at && end <= s.owner.end
+                })
+            };
+            snap.bold = check_inline(MarkdownStyle::Strong);
+            snap.italic = check_inline(MarkdownStyle::Emphasis);
+            snap.code = check_inline(MarkdownStyle::Code);
+            snap.link = check_inline(MarkdownStyle::Link);
+
+            if md.code_block_at(at).is_some() {
+                snap.block = ToolbarBlockKind::Code;
+            } else if md.math.iter().any(|m| {
+                m.kind == MathKind::Display && m.range.start <= at && at <= m.range.end
+            }) {
+                snap.block = ToolbarBlockKind::Math;
+            } else if md
+                .tables
+                .iter()
+                .any(|t| t.start <= at && at <= t.end)
+            {
+                snap.block = ToolbarBlockKind::Table;
+            } else if let Some(h) = md
+                .headings
+                .iter()
+                .find(|h| h.range.start <= at && at <= h.range.end)
+            {
+                snap.block = ToolbarBlockKind::Heading(h.level);
+            } else if let Some(rule) = md
+                .blocks
+                .iter()
+                .find(|b| b.kind == BlockKind::Rule && b.range.start <= at && at <= b.range.end)
+            {
+                let _ = rule;
+                snap.block = ToolbarBlockKind::Rule;
+            }
+
+            // 检查是否处于引用块或 GFM Alert 警告块中。
+            if let Some(qb) = md
+                .blocks
+                .iter()
+                .find(|b| b.kind == BlockKind::Quote && b.range.start <= at && at <= b.range.end)
+            {
+                snap.quote = true;
+                let q_line = doc.line_at(qb.range.start);
+                let q_first = doc.slice(doc.line_start(q_line)..doc.line_end(q_line));
+                let trimmed = q_first.trim_start_matches('>').trim();
+                let alert = match trimmed {
+                    "[!NOTE]" => Some(AlertKind::Note),
+                    "[!TIP]" => Some(AlertKind::Tip),
+                    "[!IMPORTANT]" => Some(AlertKind::Important),
+                    "[!WARNING]" => Some(AlertKind::Warning),
+                    "[!CAUTION]" => Some(AlertKind::Caution),
+                    _ => None,
+                };
+                if let Some(kind) = alert
+                    && snap.block == ToolbarBlockKind::Paragraph
+                {
+                    snap.block = ToolbarBlockKind::Alert(kind);
+                }
+            }
+        } else {
+            // 源码模式或未完成解析时按行首语法兜底识别标题与引用。
+            let hashes = line_text.bytes().take_while(|&b| b == b'#').count();
+            if (1..=6).contains(&hashes) && line_text.as_bytes().get(hashes) == Some(&b' ') {
+                snap.block = ToolbarBlockKind::Heading(hashes as u8);
+            }
+        }
+
+        if let Some(pre) = parse_prefix(&line_text) {
+            if !pre.quote.is_empty() {
+                snap.quote = true;
+            }
+            if !pre.marker.is_empty() {
+                let body = &line_text[pre.content..];
+                let is_task = !pre.ordered
+                    && (body.starts_with("[ ] ")
+                        || body.starts_with("[x] ")
+                        || body.starts_with("[X] ")
+                        || matches!(body, "[ ]" | "[x]" | "[X]"));
+                snap.list = Some(if pre.ordered {
+                    ToolbarListKind::Ordered
+                } else if is_task {
+                    ToolbarListKind::Task
+                } else {
+                    ToolbarListKind::Unordered
+                });
+            }
+        }
+
+        snap
+    }
+
+    pub fn insert_math_block_cmd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.insert_math_block(None, cx);
+        self.editor.focus.focus(window);
+    }
+
+    pub fn copy_selection_cmd(&mut self, cx: &mut Context<Self>) {
+        self.clipboard_copy(false, cx);
+    }
+
+    pub fn paste_clipboard_cmd(&mut self, cx: &mut Context<Self>) {
+        self.clipboard_paste(cx);
+    }
+
     pub(super) fn handle_wheel_scroll(
         &mut self,
         event: &ScrollWheelEvent,
@@ -731,6 +1021,16 @@ impl EditorView {
     ) -> bool {
         if self.overlay_blocked {
             return false;
+        }
+        if self.zoom_by_mouse && event.modifiers.control {
+            let dy = match event.delta {
+                ScrollDelta::Lines(pt) => pt.y,
+                ScrollDelta::Pixels(pt) => f32::from(pt.y),
+            };
+            if dy.abs() > 1e-4 {
+                cx.emit(EditorEvent::ZoomWheelStep(if dy > 0.0 { 1 } else { -1 }));
+            }
+            return true;
         }
         let now = Instant::now();
         match self.editor.wheel_scroll.ingest_wheel(event.delta, now) {
@@ -841,7 +1141,14 @@ impl EditorView {
                 return 0.0;
             }
             let (_, span) = rows.range(doc, ix);
-            return layout::estimate_source_row_height(ix, total, doc, &span, content_width);
+            return layout::estimate_source_row_height(
+                ix,
+                total,
+                doc,
+                &span,
+                content_width,
+                self.scale,
+            );
         }
         let tree = self.editor.tree();
         let Some(block) = tree.items.get(ix) else {
@@ -856,6 +1163,7 @@ impl EditorView {
             doc,
             syntax,
             content_width,
+            self.scale,
             &self.editor.open_details,
             &|pic, max_w| {
                 let size = self.resolved_picture_size(&pic.target);
@@ -865,6 +1173,7 @@ impl EditorView {
                     max_w,
                     layout::PICTURE_MAX_H,
                     !pic.block,
+                    self.scale.zoom_scale,
                 )
                 .1
             },
@@ -1221,6 +1530,10 @@ impl PictureHost for EditorView {
         self.editor.view().0.slice(range)
     }
 
+    fn zoom_scale(&self) -> f32 {
+        self.scale.zoom_scale
+    }
+
     fn record_picture_box(&self, start: usize, w: f32, h: f32) {
         let mut boxes = self.picture_boxes.borrow_mut();
         if let Some((prev_w, prev_h)) = boxes.insert(start, (w, h))
@@ -1328,6 +1641,10 @@ impl TableHost for EditorView {
         self.editor.source
     }
 
+    fn editor_scale(&self) -> EditorScale {
+        self.scale
+    }
+
     fn overlay_blocked(&self) -> bool {
         self.overlay_blocked
     }
@@ -1351,7 +1668,8 @@ impl TableHost for EditorView {
     fn collapsed_gap_before(&self, row: usize) -> f32 {
         let (doc, _) = self.editor.view();
         let line = self.editor.view_rows().range(doc, row).0;
-        layout::collapsed_gap_before(self.editor.view_syntax(), doc, line)
+        let block_metrics = self.scale.block_metrics();
+        layout::collapsed_gap_before_with(self.editor.view_syntax(), doc, line, &block_metrics)
     }
 
     fn table_key(&self, start: usize) -> String {
@@ -1430,6 +1748,7 @@ impl TableHost for EditorView {
             None,
             None,
             theme,
+            self.scale,
             &[],
             None,
         );

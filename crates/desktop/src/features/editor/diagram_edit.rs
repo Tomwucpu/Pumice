@@ -76,8 +76,10 @@ impl EditorView {
     ) -> f32 {
         let doc = &self.editor.doc;
         let (first, last) = code_block_body_lines(doc, block);
+        let code_font = self.scale.code_font_size();
+        let code_line = self.scale.code_line_height();
         let mut h = if block.content.is_empty() {
-            metrics::CODE_LINE_HEIGHT
+            code_line
         } else {
             let total = last.saturating_sub(first) + 1;
             let gutter = layout::code_gutter_width(total);
@@ -88,11 +90,11 @@ impl EditorView {
                 lines_h += layout::estimate_wrapped_lines(
                     &raw,
                     code_w,
-                    metrics::CODE_FONT_SIZE,
+                    code_font,
                     true,
-                ) * metrics::CODE_LINE_HEIGHT;
+                ) * code_line;
             }
-            lines_h.max(metrics::CODE_LINE_HEIGHT)
+            lines_h.max(code_line)
         };
         h += metrics::CODE_PAD_TOP + metrics::CODE_PAD_BOTTOM;
         h
@@ -119,7 +121,9 @@ impl EditorView {
                             .map(|g| (g.width(), g.height()))
                     })
             })
-            .map(|(nat_w, nat_h)| fit_diagram_size(nat_w, nat_h, content_width).1);
+            .map(|(nat_w, nat_h)| {
+                fit_diagram_size(nat_w, nat_h, content_width, self.scale.zoom_scale).1
+            });
 
         let snap = self
             .source_reveals
@@ -428,17 +432,18 @@ impl EditorView {
         };
 
         let avail_w = f32::from(width).max(16.0);
+        let zoom_scale = self.scale.zoom_scale;
         let content: AnyElement = match result {
-            Some(Ok(img)) => render_diagram_canvas(&img, avail_w),
+            Some(Ok(img)) => render_diagram_canvas(&img, avail_w, zoom_scale),
             Some(Err(err)) => diagram_error_text(err, theme),
             None => {
                 if let Some(img) = stale_good {
-                    render_diagram_canvas(&img, avail_w)
+                    render_diagram_canvas(&img, avail_w, zoom_scale)
                 } else {
                     let hint_h = self
                         .diagram_renderer
                         .size_hint(&key)
-                        .map(|(w, h)| fit_diagram_size(w, h, avail_w).1)
+                        .map(|(w, h)| fit_diagram_size(w, h, avail_w, zoom_scale).1)
                         .unwrap_or(68.0);
                     if empty_source {
                         div()
@@ -447,7 +452,7 @@ impl EditorView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(metrics::BODY_SIZE * 0.85))
+                            .text_size(px(self.scale.body_size() * 0.85))
                             .text_color(theme.text.secondary)
                             .child("空 Mermaid 图表（点击输入源码）")
                             .into_any_element()
@@ -579,8 +584,9 @@ impl EditorView {
             }
         };
 
+        let zoom_scale = self.scale.zoom_scale;
         let body: AnyElement = match result {
-            Some(Ok(img)) => render_diagram_canvas(&img, f32::from(width)),
+            Some(Ok(img)) => render_diagram_canvas(&img, f32::from(width), zoom_scale),
             Some(Err(_)) | None => {
                 if let Some(img) = stale_good {
                     let mut container = div()
@@ -589,7 +595,7 @@ impl EditorView {
                         .flex_col()
                         .items_center()
                         .gap(px(6.))
-                        .child(render_diagram_canvas(&img, f32::from(width)));
+                        .child(render_diagram_canvas(&img, f32::from(width), zoom_scale));
                     if let Some(err_msg) = compact_error {
                         container = container.child(diagram_error_text(err_msg, theme));
                     }
@@ -604,7 +610,7 @@ impl EditorView {
                     let hint_h = self
                         .diagram_renderer
                         .size_hint(&key)
-                        .map(|(w, h)| fit_diagram_size(w, h, f32::from(width)).1)
+                        .map(|(w, h)| fit_diagram_size(w, h, f32::from(width), zoom_scale).1)
                         .unwrap_or(0.0);
                     if hint_h > 0.0 {
                         div().w_full().h(px(hint_h)).into_any_element()
@@ -637,8 +643,12 @@ impl EditorView {
     }
 }
 
-fn render_diagram_canvas(graphic: &DiagramGraphic, avail_w: f32) -> AnyElement {
-    let (disp_w, disp_h) = fit_diagram_size(graphic.width(), graphic.height(), avail_w);
+fn render_diagram_canvas(
+    graphic: &DiagramGraphic,
+    avail_w: f32,
+    zoom_scale: f32,
+) -> AnyElement {
+    let (disp_w, disp_h) = fit_diagram_size(graphic.width(), graphic.height(), avail_w, zoom_scale);
     let paint_graphic = graphic.clone();
     div()
         .w_full()
@@ -679,8 +689,15 @@ fn diagram_error_text(message: String, theme: Theme) -> AnyElement {
         .into_any_element()
 }
 
-fn fit_diagram_size(natural_w: f32, natural_h: f32, avail_w: f32) -> (f32, f32) {
+fn fit_diagram_size(natural_w: f32, natural_h: f32, avail_w: f32, zoom_scale: f32) -> (f32, f32) {
+    let zoom = if zoom_scale.is_finite() {
+        zoom_scale.max(0.25)
+    } else {
+        1.0
+    };
+    let scaled_w = natural_w.max(1.0) * zoom;
+    let scaled_h = natural_h.max(1.0) * zoom;
     let max_w = avail_w.max(64.0);
-    let scale = (max_w / natural_w.max(1.0)).min(1.0);
-    ((natural_w * scale).max(16.0), (natural_h * scale).max(16.0))
+    let fit = (max_w / scaled_w).min(1.0);
+    ((scaled_w * fit).max(16.0), (scaled_h * fit).max(16.0))
 }

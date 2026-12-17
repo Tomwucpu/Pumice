@@ -11,7 +11,7 @@ use std::ops::Range;
 use gpui::{Context, Rgba, SharedString, TextRun, Window};
 use pumice_core::Markdown;
 
-use crate::ui::theme::Theme;
+use crate::ui::theme::{EditorScale, Theme};
 
 pub use actions::{
     clear_grid_selection, grid_commit, grid_escape, grid_leave, grid_toggle_source,
@@ -25,6 +25,7 @@ pub trait TableHost: Sized + 'static {
     fn table_state(&self) -> &TableState;
     fn table_state_mut(&mut self) -> &mut TableState;
     fn editor_source(&self) -> bool;
+    fn editor_scale(&self) -> EditorScale;
     fn overlay_blocked(&self) -> bool;
     fn doc_len(&self) -> usize;
     fn doc_slice(&self, range: Range<usize>) -> String;

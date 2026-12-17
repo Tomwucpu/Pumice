@@ -31,6 +31,7 @@ pub trait PictureHost: Sized + 'static {
     fn picture_size(&self, path: &Path) -> Option<(u32, u32)>;
     fn selected_picture(&self) -> Option<usize>;
     fn slice_doc(&self, range: Range<usize>) -> String;
+    fn zoom_scale(&self) -> f32;
     fn record_picture_box(&self, start: usize, w: f32, h: f32);
     fn select_picture(
         &mut self,
@@ -364,7 +365,14 @@ pub fn render_embedded_picture<H: PictureHost>(
         Some(PictureCacheState::Ready(decoded)) => Some(decoded.logical_size),
         _ => probed_size,
     };
-    let (w, h) = layout::picture_box_sized(effective_size, sizing, max_width, max_height, inline);
+    let (w, h) = layout::picture_box_sized(
+        effective_size,
+        sizing,
+        max_width,
+        max_height,
+        inline,
+        host.zoom_scale(),
+    );
     let image = if measure_only {
         div().w(px(w)).h(px(h)).into_any_element()
     } else {

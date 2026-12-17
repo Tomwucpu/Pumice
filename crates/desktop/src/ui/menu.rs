@@ -356,6 +356,7 @@ impl RenderOnce for MenuItem {
 pub struct DropdownOption {
     pub label: SharedString,
     pub selected: bool,
+    pub divider_before: bool,
     pub on_select: Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
 }
 
@@ -368,8 +369,15 @@ impl DropdownOption {
         Self {
             label: label.into(),
             selected,
+            divider_before: false,
             on_select: Box::new(on_select),
         }
+    }
+
+    /// 在此选项上方绘制一条细分隔线（用于将预设选项分组，例如缩放 `100%` 上下）。
+    pub fn divider_before(mut self, divider: bool) -> Self {
+        self.divider_before = divider;
+        self
     }
 }
 
@@ -443,6 +451,15 @@ impl RenderOnce for DropdownSelect {
                 menu = menu.width(w);
             }
             for (idx, opt) in self.options.into_iter().enumerate() {
+                if opt.divider_before {
+                    menu = menu.child(
+                        div()
+                            .h(px(1.))
+                            .my(px(3.))
+                            .mx(px(4.))
+                            .bg(theme.borders.subtle),
+                    );
+                }
                 menu = menu.child(
                     MenuItem::new((self.menu_id.clone(), idx), opt.label)
                         .checkmark(opt.selected)

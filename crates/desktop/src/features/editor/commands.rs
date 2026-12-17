@@ -245,6 +245,7 @@ impl EditorView {
                 let byte_delta = text.len() as isize - range.len() as isize;
                 let line_delta = new_count as isize - old_count as isize;
                 let new_last = (last as isize + line_delta).max(first as isize) as usize;
+                let block_metrics = self.scale.block_metrics();
                 let (old_splice, spliced_count) = self.editor.block_tree.splice_plain_lines(
                     first,
                     last,
@@ -252,7 +253,7 @@ impl EditorView {
                     new_last,
                     byte_delta,
                     line_delta,
-                    &pumice_core::blocks::BlockMetrics::default(),
+                    &block_metrics,
                 );
                 self.splice_list_preserving_top(
                     old_splice,
@@ -274,10 +275,11 @@ impl EditorView {
                 shifted.shift_edit(range.clone(), text.len(), first, last, 0);
                 self.editor.block_tree = shifted;
             } else {
+                let block_metrics = self.scale.block_metrics();
                 self.editor.block_tree = BlockTree::build_with_open_details(
                     &self.editor.doc.snapshot().to_string(),
                     &self.editor.parsed,
-                    &pumice_core::blocks::BlockMetrics::default(),
+                    &block_metrics,
                     &self.editor.open_details,
                 );
             }
@@ -1598,7 +1600,7 @@ impl EditorView {
             self.editing_guard_line = self.compute_editing_guard_line();
             self.editor.caret_on = true;
             self.editor.rows = Rows::new(&self.editor.doc);
-            let metrics = pumice_core::blocks::BlockMetrics::default();
+            let metrics = self.scale.block_metrics();
             if self.editor.is_large_plain_mode() {
                 let text = self.editor.doc.snapshot().to_string();
                 let cut = pumice_core::prefix_boundary(&text, SYNC_PARSE_LIMIT);

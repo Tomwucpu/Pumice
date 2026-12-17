@@ -143,8 +143,9 @@ impl Geometry {
         if projection.code_spans().is_empty() && projection.key_spans.is_empty() {
             return;
         }
-        let v_pad = (self.line_height * 0.12).clamp(px(2.5), px(4.));
-        let h_pad = px(metrics::INLINE_CODE_PAD_X);
+        let v_pad = (self.line_height * 0.12).clamp(px(2.5), px(6.));
+        let text_scale = (f32::from(projection.font_size) / metrics::BODY_SIZE).max(0.5);
+        let h_pad = px(metrics::INLINE_CODE_PAD_X * text_scale);
         let radius = Corners::all(px(3.));
 
         for span in projection.code_spans() {

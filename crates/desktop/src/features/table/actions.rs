@@ -7,7 +7,7 @@ use pumice_core::{Alignment, Selection, Table};
 
 use super::{
     TableHost,
-    state::{Cell, DragAxis, GridSelection, ROW_LINE_H, ReorderDrag, SettleAnim, SlotAnim},
+    state::{Cell, DragAxis, GridSelection, ReorderDrag, SettleAnim, SlotAnim},
 };
 use crate::ui::{Field, theme::ActiveTheme};
 
@@ -368,10 +368,11 @@ pub fn grid_enter_at<H: TableHost>(
     let Some(value) = table.rows.get(cell.0).and_then(|row| row.get(cell.1)) else {
         return;
     };
+    let scale = host.editor_scale();
     let field = cx.new(|cx| {
         let mut f = Field::new(value, cx).inline_cell(
-            px(14.),
-            px(ROW_LINE_H),
+            px(scale.grid_font_size()),
+            px(scale.grid_row_line_h()),
             weight,
             color,
             alignment,

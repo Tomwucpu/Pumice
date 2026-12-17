@@ -36,6 +36,98 @@ pub const SUP_SUB_SCALE: f32 = 0.75;
 pub const INLINE_CODE_PAD_X: f32 = 3.;
 pub const CODE_GUTTER_PAD: f32 = 12.;
 
+/// 编辑器内容缩放参数：文字与排版随 `text_scale`（基础字号比例 × 缩放倍率），
+/// 图片与 Mermaid 图表仅随 `zoom_scale`（缩放倍率）缩放，不受「字体大小」影响。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EditorScale {
+    pub text_scale: f32,
+    pub zoom_scale: f32,
+}
+
+impl Default for EditorScale {
+    fn default() -> Self {
+        Self {
+            text_scale: 1.0,
+            zoom_scale: 1.0,
+        }
+    }
+}
+
+impl EditorScale {
+    pub fn from_settings(display: &pumice_storage::AppearanceSettings) -> Self {
+        let zoom_scale = display.effective_zoom_factor();
+        let text_scale = (display.effective_base_font_px() / BODY_SIZE) * zoom_scale;
+        Self {
+            text_scale,
+            zoom_scale,
+        }
+    }
+
+    pub fn body_size(self) -> f32 {
+        BODY_SIZE * self.text_scale
+    }
+
+    pub fn body_line(self) -> f32 {
+        BODY_LINE * self.text_scale
+    }
+
+    pub fn code_font_size(self) -> f32 {
+        CODE_FONT_SIZE * self.text_scale
+    }
+
+    pub fn code_line_height(self) -> f32 {
+        CODE_LINE_HEIGHT * self.text_scale
+    }
+
+    pub fn heading(self, level: u8) -> (f32, f32) {
+        let (size, line) = match level {
+            1 => (36.0, 43.2),
+            2 => (28.0, 34.3),
+            3 => (24.0, 34.3),
+            4 => (20.0, 28.0),
+            5 => (16.0, 22.4),
+            _ => (16.0, 22.4),
+        };
+        (size * self.text_scale, line * self.text_scale)
+    }
+
+    pub fn footnote_size(self) -> f32 {
+        13.5 * self.text_scale
+    }
+
+    pub fn list_indent(self) -> f32 {
+        30.0 * self.text_scale
+    }
+
+    pub fn list_slot_w(self) -> f32 {
+        30.0 * self.text_scale
+    }
+
+    pub fn inline_code_pad_x(self) -> f32 {
+        INLINE_CODE_PAD_X * self.text_scale
+    }
+
+    pub fn grid_font_size(self) -> f32 {
+        14.0 * self.text_scale
+    }
+
+    pub fn grid_row_line_h(self) -> f32 {
+        22.4 * self.text_scale
+    }
+
+    pub fn cell_pad_x(self) -> f32 {
+        12.0 * self.text_scale
+    }
+
+    pub fn cell_pad_y(self) -> f32 {
+        8.0 * self.text_scale
+    }
+
+    pub fn block_metrics(self) -> pumice_core::blocks::BlockMetrics {
+        pumice_core::blocks::BlockMetrics::scaled(self.text_scale)
+    }
+}
+
 /// 窗口宽度决定正文列宽，侧栏仍可进一步限制可用空间。
 pub fn doc_max_width(width: f32) -> f32 {
     if width >= 1800. {
@@ -66,5 +158,26 @@ mod tests {
         assert!(CODE_LINE_HEIGHT >= CODE_FONT_SIZE * 1.5);
         assert!((3. ..=4.).contains(&INLINE_CODE_PAD_X));
         assert_eq!(CODE_PAD_BOTTOM, CODE_PAD_TOP);
+    }
+
+    #[test]
+    fn editor_scale_composes_font_size_and_zoom_independently() {
+        let mut display = pumice_storage::AppearanceSettings::default();
+        let default_scale = EditorScale::from_settings(&display);
+        assert_eq!(default_scale, EditorScale::default());
+        assert_eq!(default_scale.body_size(), BODY_SIZE);
+        assert_eq!(default_scale.body_line(), BODY_LINE);
+        assert_eq!(default_scale.heading(1), (36.0, 43.2));
+
+        // 开启自定义字号 20px（1.25x）叠加 1.5x 缩放：文字 1.875x，媒体仅 1.5x。
+        display.use_custom_font_size = true;
+        display.custom_font_size = 20;
+        display.zoom_factor = 1.5;
+        let scaled = EditorScale::from_settings(&display);
+        assert!((scaled.text_scale - 1.875).abs() < 1e-4);
+        assert!((scaled.zoom_scale - 1.5).abs() < 1e-4);
+        assert!((scaled.body_size() - 30.0).abs() < 1e-3);
+        assert!((scaled.code_font_size() - CODE_FONT_SIZE * 1.875).abs() < 1e-3);
+        assert!((scaled.block_metrics().heading - 16.0 * 1.875).abs() < 1e-3);
     }
 }

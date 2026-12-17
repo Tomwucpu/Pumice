@@ -289,6 +289,7 @@ pub struct SelectRow {
         SharedString,
         Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
     )>,
+    trailing_action_disabled: bool,
 }
 
 impl SelectRow {
@@ -310,6 +311,7 @@ impl SelectRow {
             on_toggle: Box::new(on_toggle),
             options: Vec::new(),
             trailing_action: None,
+            trailing_action_disabled: false,
         }
     }
 
@@ -331,6 +333,11 @@ impl SelectRow {
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.trailing_action = Some((id.into(), label.into(), Box::new(on_click)));
+        self
+    }
+
+    pub fn trailing_action_disabled(mut self, disabled: bool) -> Self {
+        self.trailing_action_disabled = disabled;
         self
     }
 }
@@ -382,6 +389,7 @@ impl RenderOnce for SelectRow {
                             Button::new(id, label)
                                 .variant(ButtonVariant::Secondary)
                                 .size(ButtonSize::Sm)
+                                .disabled(self.trailing_action_disabled)
                                 .on_click(move |event, window, cx| handler(event, window, cx)),
                         )
                     })

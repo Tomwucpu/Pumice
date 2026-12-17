@@ -57,6 +57,16 @@ pub const HISTORY: &str = "icons/history.svg";
 pub const SAVE: &str = "icons/save.svg";
 pub const SAVE_AS: &str = "icons/save-as.svg";
 pub const RENAME: &str = "icons/rename.svg";
+pub const BOLD: &str = "icons/bold.svg";
+pub const ITALIC: &str = "icons/italic.svg";
+pub const CODE: &str = "icons/code.svg";
+pub const LINK: &str = "icons/link.svg";
+pub const QUOTE: &str = "icons/quote.svg";
+pub const LIST_BULLET: &str = "icons/list-bullet.svg";
+pub const LIST_ORDERED: &str = "icons/list-ordered.svg";
+pub const LIST_CHECK: &str = "icons/list-check.svg";
+pub const MORE_HORIZONTAL: &str = "icons/more-horizontal.svg";
+pub const PASTE: &str = "icons/paste.svg";
 
 /// 单色描边图标元素。
 pub struct Icon {

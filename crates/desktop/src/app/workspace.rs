@@ -8,8 +8,8 @@ use std::{
 use gpui::{prelude::*, *};
 use pumice_core::Selection;
 use pumice_storage::{
-    Appearance, Draft, DropFolderAction, DropMarkdownAction, DropOtherAction, SUPPORTED_EXTENSIONS,
-    Settings, StartupAction, read_document, rename_entry, reveal_in_explorer,
+    Appearance, DEFAULT_ZOOM_FACTOR, Draft, DropFolderAction, DropMarkdownAction, DropOtherAction,
+    SUPPORTED_EXTENSIONS, Settings, StartupAction, read_document, rename_entry, reveal_in_explorer,
 };
 
 use super::{
@@ -18,6 +18,7 @@ use super::{
         ContentFooterProps, ContentFooterState, render_content_footer, render_word_count_popover,
     },
     drop::{DroppedKind, classify_dropped_path, format_markdown_link, image_alt_text},
+    editor_toolbar::{EditorToolbarState, render_editor_toolbar},
     file_menu::FileMenuState,
     files::{Destination, DocumentSession},
     find_bar::FindBarState,
@@ -39,10 +40,10 @@ use crate::ui::{
     actions::{
         CloseWindow, Dismiss, Find, InsertPicture, New, NewWindow, Open, OpenFolder, OpenSettings,
         PageDown, PageUp, Palette, QuickOpen, Save, SaveAs, SearchFiles, ToggleFileMenu,
-        ToggleSidebar, ToggleSource,
+        ToggleSidebar, ToggleSource, ToggleStatusBar, ToggleToolbar, ZoomIn, ZoomOut, ZoomReset,
     },
     file_dialog,
-    theme::{self, ActiveTheme, metrics},
+    theme::{self, ActiveTheme, EditorScale, metrics},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,6 +69,7 @@ pub struct Workspace {
     pub rename_modal: RenameModalState,
     pub file_menu: FileMenuState,
     pub content_footer: ContentFooterState,
+    pub editor_toolbar: EditorToolbarState,
     pub toast: ToastState,
     selection_stats_cache: Option<SelectionStatsCache>,
     _subscriptions: Vec<Subscription>,
@@ -123,8 +125,18 @@ impl Workspace {
         let sidebar_view = AnyView::from(sidebar.clone());
 
         let initial_sidebar_w = sidebar.read(cx).state.width;
-        editor.update(cx, |ed, _| {
+        let initial_display = session.settings.display;
+        let initial_scale = EditorScale::from_settings(&initial_display);
+        let initial_bottom_inset = if initial_display.show_status_bar {
+            metrics::CONTENT_FOOTER_H + 8.0
+        } else {
+            8.0
+        };
+        editor.update(cx, |ed, cx| {
             ed.set_sidebar_reserved_width(initial_sidebar_w);
+            ed.set_scale(initial_scale, cx);
+            ed.set_zoom_by_mouse(initial_display.zoom_by_mouse);
+            ed.set_bottom_inset(initial_bottom_inset, cx);
         });
 
         let find = FindBarState::new(cx);
@@ -219,6 +231,18 @@ impl Workspace {
                     let _ = window;
                     cx.notify();
                 }
+                EditorEvent::ZoomWheelStep(dir) => {
+                    this.step_zoom(*dir, cx);
+                }
+            }),
+            cx.observe(&editor, |this, ed, cx| {
+                if this.session.settings.display.show_toolbar && !this.editor_toolbar.hint_mode {
+                    let snap = ed.read(cx).toolbar_snapshot();
+                    if this.editor_toolbar.last_snapshot != Some(snap) {
+                        this.editor_toolbar.last_snapshot = Some(snap);
+                        cx.notify();
+                    }
+                }
             }),
         ];
 
@@ -286,6 +310,7 @@ impl Workspace {
             rename_modal,
             file_menu,
             content_footer: ContentFooterState::default(),
+            editor_toolbar: EditorToolbarState::default(),
             toast: ToastState::default(),
             selection_stats_cache: None,
             _subscriptions: subscriptions,
@@ -337,7 +362,12 @@ impl Workspace {
 
     /// 接收来自其他窗口的配置广播，保持多窗口配置、历史与开关实时一致。
     pub fn apply_external_settings(&mut self, settings: Settings, cx: &mut Context<Self>) {
+        let prev_show_toolbar = self.session.settings.display.show_toolbar;
         self.session.settings = settings.clone();
+        if !prev_show_toolbar && settings.display.show_toolbar {
+            self.editor_toolbar.reset_hint_mode();
+        }
+        self.sync_display_settings(cx);
         self.outline.update(cx, |o, cx| {
             o.set_collapsible(settings.file.outline_collapsible, cx);
         });
@@ -362,6 +392,79 @@ impl Workspace {
             self.session.auto_save_timer.take();
         }
         cx.notify();
+    }
+
+    fn sync_display_settings(&mut self, cx: &mut Context<Self>) {
+        let display = self.session.settings.display;
+        let scale = EditorScale::from_settings(&display);
+        let bottom_inset = if display.show_status_bar {
+            metrics::CONTENT_FOOTER_H + 8.0
+        } else {
+            8.0
+        };
+        self.editor.update(cx, |ed, cx| {
+            ed.set_scale(scale, cx);
+            ed.set_zoom_by_mouse(display.zoom_by_mouse);
+            ed.set_bottom_inset(bottom_inset, cx);
+        });
+        if !display.show_status_bar {
+            self.content_footer.close_word_count(cx);
+        }
+        if !display.show_toolbar {
+            self.editor_toolbar.close_menus(cx);
+            self.editor_toolbar.reset_hint_mode();
+        }
+    }
+
+    fn apply_display_and_broadcast(&mut self, cx: &mut Context<Self>) {
+        self.sync_display_settings(cx);
+        if let Err(err) = self.session.persist_settings() {
+            self.note(format!("无法保存设置：{err:#}"), cx);
+        }
+        AppHub::broadcast_settings(self.session.window_id, self.session.settings.clone(), cx);
+        cx.notify();
+    }
+
+    pub fn step_zoom(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let next = self.session.settings.display.step_zoom(delta);
+        self.set_zoom_factor(next, cx);
+    }
+
+    pub fn reset_zoom(&mut self, cx: &mut Context<Self>) {
+        self.set_zoom_factor(DEFAULT_ZOOM_FACTOR, cx);
+    }
+
+    fn set_zoom_factor(&mut self, factor: f32, cx: &mut Context<Self>) {
+        self.session.settings.display.zoom_factor = factor;
+        let pct = self.session.settings.display.zoom_percent();
+        self.apply_display_and_broadcast(cx);
+        self.toast.show(format!("缩放：{pct}%"), cx);
+    }
+
+    pub fn toggle_status_bar(&mut self, cx: &mut Context<Self>) {
+        self.session.settings.display.show_status_bar =
+            !self.session.settings.display.show_status_bar;
+        self.apply_display_and_broadcast(cx);
+    }
+
+    pub fn toggle_toolbar(&mut self, cx: &mut Context<Self>) {
+        let next = !self.session.settings.display.show_toolbar;
+        self.session.settings.display.show_toolbar = next;
+        if next {
+            self.editor_toolbar.reset_hint_mode();
+        }
+        self.apply_display_and_broadcast(cx);
+    }
+
+    pub fn dismiss_toolbar_hint_and_hide(&mut self, cx: &mut Context<Self>) {
+        self.editor_toolbar.reset_hint_mode();
+        self.editor_toolbar.close_menus(cx);
+        if self.session.settings.display.show_toolbar {
+            self.session.settings.display.show_toolbar = false;
+            self.apply_display_and_broadcast(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     pub fn open_new_window(&mut self, cx: &mut Context<Self>) {
@@ -1277,7 +1380,7 @@ impl Workspace {
         }
     }
 
-    fn import_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn import_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.session.modal {
             return;
         }
@@ -1346,6 +1449,7 @@ impl Workspace {
         self.close_rename_modal(window, cx);
         self.close_palette(window, cx);
         self.content_footer.close_word_count(cx);
+        self.editor_toolbar.close_menus(cx);
         self.sidebar.update(cx, |sb, cx| sb.dismiss_menu(cx));
         self.session.flush_settings();
         AppHub::open_settings_window(Some(self.session.settings.clone()), cx);
@@ -1381,8 +1485,11 @@ impl Workspace {
             self.close_palette(window, cx);
             return;
         }
-        // 7. 内容区字数统计浮层
+        // 7. 内容区字数统计浮层 / 编辑器工具栏菜单
         if self.content_footer.close_word_count(cx) {
+            return;
+        }
+        if self.editor_toolbar.close_menus(cx) {
             return;
         }
         // 8. 查找条
@@ -1532,6 +1639,11 @@ impl Workspace {
             }
             Command::Source => self.toggle_source_mode(window, cx),
             Command::Sidebar => self.toggle_sidebar(window, cx),
+            Command::ToggleStatusBar => self.toggle_status_bar(cx),
+            Command::ToggleToolbar => self.toggle_toolbar(cx),
+            Command::ZoomIn => self.step_zoom(1, cx),
+            Command::ZoomOut => self.step_zoom(-1, cx),
+            Command::ZoomReset => self.reset_zoom(cx),
             Command::ToggleView => self.sidebar.update(cx, |sb, cx| sb.toggle_view_mode(cx)),
             Command::Theme => self.toggle_theme(cx),
             Command::Settings => self.open_settings(window, cx),
@@ -1685,6 +1797,8 @@ impl Render for Workspace {
             cx,
         );
 
+        let show_status_bar = self.session.settings.display.show_status_bar;
+        let show_toolbar = self.session.settings.display.show_toolbar;
         let footer_props = ContentFooterProps {
             stats,
             lines,
@@ -1694,7 +1808,13 @@ impl Render for Workspace {
             saving: self.session.saving,
             conflict: self.session.conflict,
             wide: content_w >= metrics::CONTENT_FOOTER_WIDE_W,
+            words_per_minute: self.session.settings.display.effective_words_per_minute(),
         };
+        let toolbar_snapshot = (show_toolbar && !self.editor_toolbar.hint_mode)
+            .then(|| self.editor.read(cx).toolbar_snapshot());
+        if let Some(snap) = toolbar_snapshot {
+            self.editor_toolbar.last_snapshot = Some(snap);
+        }
 
         let main_area: AnyElement = {
             let (can_cache_sidebar, sb_cache_w) = {
@@ -1741,21 +1861,33 @@ impl Render for Workspace {
                         .min_h_0()
                         .h_full()
                         .child(editor_el)
-                        .child(render_content_footer(
-                            &footer_props,
-                            &self.content_footer,
-                            &entity,
-                            cx,
-                        ))
-                        .when_some(
-                            render_word_count_popover(
+                        .when(show_status_bar, |el| {
+                            el.child(render_content_footer(
                                 &footer_props,
                                 &self.content_footer,
                                 &entity,
                                 cx,
-                            ),
-                            |el, popover| el.child(popover),
-                        ),
+                            ))
+                            .when_some(
+                                render_word_count_popover(
+                                    &footer_props,
+                                    &self.content_footer,
+                                    &entity,
+                                    cx,
+                                ),
+                                |el, popover| el.child(popover),
+                            )
+                        })
+                        .when(show_toolbar || self.editor_toolbar.hint_mode, |el| {
+                            el.child(render_editor_toolbar(
+                                toolbar_snapshot.unwrap_or_default(),
+                                &self.editor_toolbar,
+                                show_status_bar,
+                                content_w,
+                                &entity,
+                                cx,
+                            ))
+                        }),
                 )
                 .into_any_element()
         };
@@ -1815,6 +1947,21 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_settings(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
+                this.step_zoom(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
+                this.step_zoom(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| {
+                this.reset_zoom(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleStatusBar, _, cx| {
+                this.toggle_status_bar(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleToolbar, _, cx| {
+                this.toggle_toolbar(cx);
             }))
             .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
                 this.visit(Destination::Close, window, cx);
@@ -1888,7 +2035,7 @@ impl Render for Workspace {
         ) {
             root = root.child(file_menu_el);
         }
-        if let Some(toast_el) = self.toast.render(cx) {
+        if let Some(toast_el) = self.toast.render(show_status_bar, cx) {
             root = root.child(toast_el);
         }
         if window.is_window_active()

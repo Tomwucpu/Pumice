@@ -44,6 +44,8 @@ pub enum FilterTarget {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsDropdown {
     Appearance,
+    Zoom,
+    ReadingSpeedPresets,
     Startup,
     DefaultExt,
     DropFolder,

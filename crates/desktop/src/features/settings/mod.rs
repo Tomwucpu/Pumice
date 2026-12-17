@@ -17,8 +17,9 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use pumice_storage::{
-    Appearance, DefaultExtensionPreset, FileSettings, ImageMode, ImageSettings, MarkdownSettings,
-    Settings, SidebarSettings, normalize_default_extension,
+    Appearance, AppearanceSettings, DefaultExtensionPreset, FileSettings, ImageMode, ImageSettings,
+    MAX_CUSTOM_FONT_SIZE, MAX_WORDS_PER_MINUTE, MIN_CUSTOM_FONT_SIZE, MIN_WORDS_PER_MINUTE,
+    MarkdownSettings, Settings, SidebarSettings, normalize_default_extension,
 };
 
 use catalog::{SettingGroupSlice, SettingId, count_group_items, groups_for_section, search_settings};
@@ -34,6 +35,7 @@ use crate::ui::{
 pub enum SettingsEvent {
     Close,
     AppearanceChanged(Appearance),
+    DisplayChanged(AppearanceSettings),
     SidebarChanged(SidebarSettings),
     ImagesChanged(ImageSettings),
     MarkdownChanged(MarkdownSettings),
@@ -46,6 +48,7 @@ pub enum SettingsEvent {
 pub struct SettingsView {
     pub(super) ui: SettingsUiState,
     pub(super) appearance: Appearance,
+    pub(super) display: AppearanceSettings,
     pub(super) sidebar: SidebarSettings,
     pub(super) images: ImageSettings,
     pub(super) markdown: MarkdownSettings,
@@ -54,6 +57,8 @@ pub struct SettingsView {
     pub(super) search_field: Entity<Field>,
     pub(super) path_field: Entity<Field>,
     pub(super) ext_field: Entity<Field>,
+    pub(super) font_size_field: Entity<Field>,
+    pub(super) wpm_field: Entity<Field>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -85,6 +90,22 @@ impl SettingsView {
                 .placeholder("例如：md、markdown、rmd")
                 .compact()
         });
+        let font_size_field = cx.new(|cx| {
+            Field::new_mono(
+                &settings.display.effective_custom_font_size().to_string(),
+                cx,
+            )
+            .placeholder("9–24")
+            .compact()
+        });
+        let wpm_field = cx.new(|cx| {
+            Field::new_mono(
+                &settings.display.effective_words_per_minute().to_string(),
+                cx,
+            )
+            .placeholder("1–999")
+            .compact()
+        });
         let search_sub = cx.observe(&search_field, |this, field, cx| {
             let version = field.read(cx).content_version();
             if version != this.ui.last_search_version {
@@ -99,6 +120,7 @@ impl SettingsView {
         Self {
             ui,
             appearance: settings.appearance,
+            display: settings.display,
             sidebar: settings.sidebar.clone(),
             images: settings.images.clone(),
             markdown: settings.markdown,
@@ -107,6 +129,8 @@ impl SettingsView {
             search_field,
             path_field,
             ext_field,
+            font_size_field,
+            wpm_field,
             _subscriptions: vec![search_sub],
         }
     }
@@ -114,6 +138,7 @@ impl SettingsView {
     /// 供外部或跨窗口广播全量同步最新配置与历史状态。
     pub fn sync_all(&mut self, settings: &Settings, cx: &mut Context<Self>) {
         self.appearance = settings.appearance;
+        self.display = settings.display;
         self.sidebar = settings.sidebar.clone();
         self.images = settings.images.clone();
         self.markdown = settings.markdown;
@@ -126,6 +151,11 @@ impl SettingsView {
         self.path_field.update(cx, |field, cx| field.set(&directory, cx));
         let ext = self.file.effective_extension().to_owned();
         self.ext_field.update(cx, |field, cx| field.set(&ext, cx));
+        let font_px = self.display.effective_custom_font_size().to_string();
+        self.font_size_field
+            .update(cx, |field, cx| field.set(&font_px, cx));
+        let wpm = self.display.effective_words_per_minute().to_string();
+        self.wpm_field.update(cx, |field, cx| field.set(&wpm, cx));
         cx.notify();
     }
 
@@ -186,8 +216,50 @@ impl SettingsView {
         true
     }
 
-    /// 切组或失焦时静默提交未落盘的文本输入（扩展名与非空图片路径）。
+    /// 规范化并提交「自定义字体大小」（裁剪至 9–24 px）。
+    pub(super) fn commit_custom_font_size(&mut self, cx: &mut Context<Self>) {
+        let raw = self.font_size_field.read(cx).text();
+        let parsed = raw
+            .trim()
+            .parse::<u16>()
+            .map(|n| n.clamp(MIN_CUSTOM_FONT_SIZE, MAX_CUSTOM_FONT_SIZE))
+            .unwrap_or_else(|_| self.display.effective_custom_font_size());
+        let normalized = parsed.to_string();
+        if raw != normalized {
+            self.font_size_field
+                .update(cx, |field, cx| field.set(&normalized, cx));
+        }
+        if self.display.custom_font_size != parsed {
+            self.display.custom_font_size = parsed;
+            cx.emit(SettingsEvent::DisplayChanged(self.display));
+        }
+        cx.notify();
+    }
+
+    /// 规范化并提交「阅读速度」（裁剪至 1–999 词每分钟）。
+    pub(super) fn commit_reading_speed(&mut self, cx: &mut Context<Self>) {
+        let raw = self.wpm_field.read(cx).text();
+        let parsed = raw
+            .trim()
+            .parse::<u16>()
+            .map(|n| n.clamp(MIN_WORDS_PER_MINUTE, MAX_WORDS_PER_MINUTE))
+            .unwrap_or_else(|_| self.display.effective_words_per_minute());
+        let normalized = parsed.to_string();
+        if raw != normalized {
+            self.wpm_field
+                .update(cx, |field, cx| field.set(&normalized, cx));
+        }
+        if self.display.words_per_minute != parsed {
+            self.display.words_per_minute = parsed;
+            cx.emit(SettingsEvent::DisplayChanged(self.display));
+        }
+        cx.notify();
+    }
+
+    /// 切组或失焦时静默提交未落盘的文本输入（字号、阅读速度、扩展名与非空图片路径）。
     pub(super) fn commit_pending_inputs_silent(&mut self, cx: &mut Context<Self>) {
+        self.commit_custom_font_size(cx);
+        self.commit_reading_speed(cx);
         self.commit_custom_extension(cx);
         let _ = self.commit_custom_image_dir(false, cx);
     }
@@ -197,6 +269,8 @@ impl SettingsView {
         if !self.commit_custom_image_dir(true, cx) {
             return false;
         }
+        self.commit_custom_font_size(cx);
+        self.commit_reading_speed(cx);
         self.commit_custom_extension(cx);
         self.ui.dropdown_open = None;
         self.ui.glob_modal = None;
@@ -277,7 +351,13 @@ impl SettingsView {
     /// 统一单项设置渲染入口：供正常分组页与跨分组搜索结果页复用。
     fn render_setting_item(&self, id: SettingId, cx: &mut Context<Self>) -> AnyElement {
         match id {
-            SettingId::ThemeAppearance => appearance_panel::render_theme_appearance(self, cx),
+            SettingId::ThemeAppearance
+            | SettingId::FontSize
+            | SettingId::ZoomLevel
+            | SettingId::ZoomByMouse
+            | SettingId::ShowStatusBar
+            | SettingId::ReadingSpeed
+            | SettingId::ShowToolbar => appearance_panel::render_appearance_item(self, id, cx),
             SettingId::StartupAction
             | SettingId::OutlineCollapsible
             | SettingId::DefaultExtension

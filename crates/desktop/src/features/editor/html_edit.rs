@@ -101,13 +101,14 @@ impl EditorView {
         let total = last.saturating_sub(first) + 1;
         let gutter = layout::code_gutter_width(total);
         let code_w = (content_width - gutter - 48.0).max(80.0);
+        let code_font = self.scale.code_font_size();
+        let code_line = self.scale.code_line_height();
         let mut lines_h = 0.0f32;
         for line in first..=last {
             let (_, raw) = doc.line(line);
-            lines_h += layout::estimate_wrapped_lines(&raw, code_w, metrics::CODE_FONT_SIZE, true)
-                * metrics::CODE_LINE_HEIGHT;
+            lines_h += layout::estimate_wrapped_lines(&raw, code_w, code_font, true) * code_line;
         }
-        lines_h.max(metrics::CODE_LINE_HEIGHT) + metrics::CODE_PAD_TOP + metrics::CODE_PAD_BOTTOM
+        lines_h.max(code_line) + metrics::CODE_PAD_TOP + metrics::CODE_PAD_BOTTOM
     }
 
     pub(super) fn estimate_html_block_height(
@@ -123,9 +124,9 @@ impl EditorView {
             lower.contains("<video") || lower.contains("<audio") || lower.contains("<iframe")
         };
         let preview_h = if has_media {
-            88.0
+            88.0 * self.scale.zoom_scale
         } else {
-            (line_count * metrics::BODY_LINE).clamp(32.0, 260.0)
+            (line_count * self.scale.body_line()).clamp(32.0, 260.0 * self.scale.text_scale.max(1.0))
         };
 
         let snap = self

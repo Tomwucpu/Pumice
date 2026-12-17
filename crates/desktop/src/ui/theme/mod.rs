@@ -7,7 +7,7 @@ pub mod tokens;
 
 use gpui::{App, Context, FontWeight, Global, Hsla, Pixels, Rgba, px};
 
-pub use metrics::{MONO_FONT, UI_FONT};
+pub use metrics::{EditorScale, MONO_FONT, UI_FONT};
 pub use presets::{dark, light, resolve_theme};
 pub use tokens::*;
 

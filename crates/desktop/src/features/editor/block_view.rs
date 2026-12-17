@@ -90,7 +90,9 @@ impl EditorView {
                 body = body.border_l(px(4.)).border_color(color).px(px(15.));
             }
             K::FootnoteDef => {
-                body = body.text_size(px(13.5)).text_color(theme.text.secondary);
+                body = body
+                    .text_size(px(self.scale.footnote_size()))
+                    .text_color(theme.text.secondary);
             }
             K::Code if self.is_mermaid_top_block(node) => {
                 // 抽出独立函数避免增大递归的 `render_block` 栈帧（Windows 调试构建 1 MiB 栈限）。
@@ -137,7 +139,8 @@ impl EditorView {
                     if self.editor.outline.is_empty() {
                         body = body.child(
                             div()
-                                .line_height(px(metrics::BODY_LINE))
+                                .text_size(px(self.scale.body_size()))
+                                .line_height(px(self.scale.body_line()))
                                 .text_color(theme.text.muted)
                                 .child("暂无标题"),
                         );
@@ -150,8 +153,9 @@ impl EditorView {
                             body = body.child(
                                 div()
                                     .id(item_id)
-                                    .pl(px((h.level.saturating_sub(1) as f32) * 14.))
-                                    .line_height(px(metrics::BODY_LINE))
+                                    .pl(px((h.level.saturating_sub(1) as f32) * 14. * self.scale.text_scale))
+                                    .text_size(px(self.scale.body_size()))
+                                    .line_height(px(self.scale.body_line()))
                                     .text_color(theme.accent.primary)
                                     .cursor_pointer()
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -378,7 +382,7 @@ impl EditorView {
             .unwrap();
         let editing = self.editing_diagram(block, self.editor.focus.is_focused(window));
         let reveal = self.source_reveal_snapshot(RevealKind::Mermaid, block.range.start, editing);
-        let scale_factor = window.scale_factor();
+        let scale_factor = window.scale_factor() * self.scale.zoom_scale;
         let Some(snap) = reveal else {
             return div()
                 .flex()
@@ -647,7 +651,7 @@ impl EditorView {
         let editing = self.editing_math(formula, self.editor.focus.is_focused(window));
         let start = formula.range.start;
         let reveal = self.source_reveal_snapshot(RevealKind::Math, start, editing);
-        let key = self.math_key(formula, px(crate::ui::theme::metrics::BODY_SIZE), theme.dark);
+        let key = self.math_key(formula, px(self.scale.body_size()), theme.dark);
         let result = self.math_renderer.get(&key, !measure_only, editing);
         let Some(snap) = reveal else {
             let body = div().flex().flex_col().w(width);

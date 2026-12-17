@@ -78,13 +78,13 @@ impl ToastState {
         self._timer = None;
     }
 
-    pub fn render(&self, cx: &App) -> Option<AnyElement> {
+    pub fn render(&self, show_status_bar: bool, cx: &App) -> Option<AnyElement> {
         let message = self.message.as_ref()?;
-        Some(render_toast_pill(
-            message,
-            self.generation,
-            metrics::CONTENT_FOOTER_H + 14.,
-            cx,
-        ))
+        let bottom = if show_status_bar {
+            metrics::CONTENT_FOOTER_H + 14.
+        } else {
+            14.
+        };
+        Some(render_toast_pill(message, self.generation, bottom, cx))
     }
 }
