@@ -1335,6 +1335,8 @@ impl Markdown {
         result.links.sort_by_key(|link| link.range.start);
         result.replacements.sort_by_key(|item| item.range.start);
         result.emojis.sort_by_key(|item| item.range.start);
+        result.code_blocks.sort_by_key(|b| b.range.start);
+        result.tables.sort_by_key(|t| t.start);
         result.html_blocks.sort_by_key(|b| b.range.start);
         result.tasks.sort_by_key(|task| task.range.start);
         result.markers.sort_by_key(|mark| mark.token.start);

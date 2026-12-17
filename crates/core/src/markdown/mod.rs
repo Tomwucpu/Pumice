@@ -12,6 +12,9 @@ pub use emoji::{EMOJI_CODES, EMOJI_SEARCH_MAP, is_emoji_code_byte, lookup_emoji,
 pub use guard::needs_editing_line_guard;
 pub use model::*;
 pub use parse::{front_matter_bounds, prefix_boundary};
-pub use stats::{DocStats, SelectionStats, count_doc_stats, count_selection_stats};
+pub use stats::{
+    DocStats, SelectionStats, count_doc_stats, count_markdown_chars, count_plain_stats,
+    count_selection_stats,
+};
 mod guard;
 mod math;

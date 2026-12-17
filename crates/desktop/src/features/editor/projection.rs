@@ -82,7 +82,12 @@ impl Projection {
             .collect();
         let link_owners: Vec<Range<usize>> = syntax
             .into_iter()
-            .flat_map(|syntax| syntax.links.iter())
+            .flat_map(|syntax| {
+                let idx = syntax.links.partition_point(|link| link.range.end <= start);
+                syntax.links[idx..]
+                    .iter()
+                    .take_while(|link| link.range.start < span.end)
+            })
             .filter(|link| link.range.start < span.end && span.start < link.range.end)
             .map(|link| link.range.clone())
             .collect();
@@ -93,27 +98,45 @@ impl Projection {
             .collect();
         let replacements: Vec<&pumice_core::Replacement> = syntax
             .into_iter()
-            .flat_map(|syntax| syntax.replacements.iter())
+            .flat_map(|syntax| {
+                let idx = syntax
+                    .replacements
+                    .partition_point(|item| item.range.end <= start);
+                syntax.replacements[idx..]
+                    .iter()
+                    .take_while(|item| item.range.start < span.end)
+            })
             .filter(|item| item.range.end > start && item.range.start < span.end)
             .collect();
         let emojis: Vec<&pumice_core::EmojiSpan> = syntax
             .into_iter()
-            .flat_map(|syntax| syntax.emojis.iter())
+            .flat_map(|syntax| {
+                let idx = syntax.emojis.partition_point(|emoji| emoji.range.end <= start);
+                syntax.emojis[idx..]
+                    .iter()
+                    .take_while(|emoji| emoji.range.start < span.end)
+            })
             .filter(|emoji| emoji.range.end > start && emoji.range.start < span.end)
             .collect();
         let pending_fences: Vec<&pumice_core::PendingFence> = syntax
             .into_iter()
-            .flat_map(|syntax| syntax.pending_fences.iter())
+            .flat_map(|syntax| {
+                let idx = syntax
+                    .pending_fences
+                    .partition_point(|pf| pf.line.end <= start);
+                syntax.pending_fences[idx..]
+                    .iter()
+                    .take_while(|pf| pf.line.start < span.end)
+            })
             .filter(|pf| pf.line.end > start && pf.line.start < span.end)
             .collect();
         let fence_line = syntax.is_some_and(|syntax| {
-            syntax.code_blocks.iter().any(|block| {
+            syntax.code_block_at(start).is_some_and(|block| {
                 block.open_line.start == start
                     || block.close_line.as_ref().is_some_and(|c| c.start == start)
             }) || syntax
-                .pending_fences
-                .iter()
-                .any(|pf| pf.line.start == start)
+                .pending_fence_at(start)
+                .is_some_and(|pf| pf.line.start == start)
         });
         let mut points = vec![span.start, span.end];
         for range in styles

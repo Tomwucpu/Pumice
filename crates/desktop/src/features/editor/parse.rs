@@ -16,10 +16,46 @@ impl EditorView {
         if self.editor.parsing || self.editor.parsed_revision == self.editor.doc.revision() {
             return;
         }
+        let large_plain = self.editor.is_large_plain_mode();
         self.editor.queued = Some(cx.spawn(async move |entity, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(30))
                 .await;
+            if large_plain {
+                let snapshot = entity
+                    .update(cx, |this, _| {
+                        this.editor.parsing = true;
+                        (
+                            this.editor.doc.snapshot(),
+                            this.editor.doc.revision(),
+                            this.editor.generation,
+                        )
+                    })
+                    .ok();
+                let Some((snapshot, revision, generation)) = snapshot else {
+                    return;
+                };
+                let stats = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let text = snapshot.to_string();
+                        pumice_core::count_plain_stats(&text)
+                    })
+                    .await;
+                let _ = entity.update(cx, |this, cx| {
+                    this.editor.parsing = false;
+                    if this.editor.doc.revision() == revision
+                        && this.editor.generation == generation
+                    {
+                        this.editor.stats = stats;
+                        this.editor.parsed_revision = revision;
+                        cx.notify();
+                    } else {
+                        this.schedule_parse(cx);
+                    }
+                });
+                return;
+            }
             let snapshot = entity
                 .update(cx, |this, _| {
                     this.editor.parsing = true;

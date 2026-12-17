@@ -57,6 +57,23 @@ impl Markdown {
         (offset < block.range.end).then_some(block)
     }
 
+    /// 判断 `line_start` 是否落在某张 GFM 表格的首行之后（二分查找，O(log T)）。
+    pub fn is_table_continuation_at(&self, line_start: usize) -> bool {
+        let index = self.tables.partition_point(|table| table.start < line_start);
+        let Some(table) = index.checked_sub(1).and_then(|i| self.tables.get(i)) else {
+            return false;
+        };
+        line_start > table.start && line_start < table.end
+    }
+
+    /// 查找与 `[line_start, line_end]` 相交的公式，供隐藏 `$$` 围栏行做 O(log M) 判定。
+    pub fn math_overlapping(&self, line_start: usize, line_end: usize) -> Option<&super::model::MathSpan> {
+        let index = self.math.partition_point(|formula| formula.range.end <= line_start);
+        self.math
+            .get(index)
+            .filter(|formula| formula.range.start <= line_end)
+    }
+
     /// 命中包含 `offset`（含行尾 `line.end`）的孤立/编辑期围栏行。
     pub fn pending_fence_at(&self, offset: usize) -> Option<&PendingFence> {
         let index = self
@@ -179,6 +196,10 @@ impl Markdown {
         self.setext_lines
             .binary_search_by_key(&line_start, |line| line.start)
             .is_ok()
+    }
+
+    pub fn has_setext_lines(&self) -> bool {
+        !self.setext_lines.is_empty()
     }
 
     /// 该行是否为 front matter 的围栏行（渲染为零高度）。

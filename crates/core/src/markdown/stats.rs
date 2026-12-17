@@ -51,72 +51,77 @@ fn is_js_word_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
 }
 
-/// 按 Typora 1.14.9 `a(e)` 分词规则统计可见文本词数。
+/// 按 Typora 1.14.9 `a(e)` 分词规则单遍统计可见文本词数（零堆内存分配）。
 pub fn count_typora_words(text: &str) -> usize {
-    if text.trim().is_empty() {
-        return 0;
-    }
-
     let mut cjk_count = 0usize;
-    let mut normalized = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
+    let mut latin_count = 0usize;
+    let mut token_all_punct = true;
+    let mut token_segments = 0usize;
+    let mut in_segment = false;
 
+    let flush_token = |all_punct: &mut bool, segments: &mut usize, in_seg: &mut bool, out: &mut usize| {
+        if !*all_punct {
+            *out += *segments;
+        }
+        *all_punct = true;
+        *segments = 0;
+        *in_seg = false;
+    };
+
+    let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
         if is_typora_cjk(ch) {
             cjk_count += 1;
-            normalized.push(' ');
-        } else if (ch == '\'' || ch == '\u{2019}') && chars.peek().is_some_and(|&n| is_js_word_char(n))
+            flush_token(&mut token_all_punct, &mut token_segments, &mut in_segment, &mut latin_count);
+        } else if (ch == '\'' || ch == '\u{2019}')
+            && chars.peek().is_some_and(|&n| is_js_word_char(n))
         {
             while chars.peek().is_some_and(|&n| is_js_word_char(n)) {
                 chars.next();
             }
-            normalized.push('b');
-        } else {
-            normalized.push(ch);
-        }
-    }
-
-    // 清理被空白包围的纯标点片段（如 `---`、`+`、`->`），避免 `.split` 保留 `-` `.` `/` 后误计为词。
-    let mut cleaned = String::with_capacity(normalized.len());
-    let mut i = 0;
-    let bytes = normalized.as_bytes();
-    while i < bytes.len() {
-        let ch = normalized[i..].chars().next().unwrap();
-        if ch.is_whitespace() {
-            cleaned.push(ch);
-            i += ch.len_utf8();
-        } else {
-            let start = i;
-            while i < bytes.len() {
-                let next = normalized[i..].chars().next().unwrap();
-                if next.is_whitespace() {
-                    break;
-                }
-                i += next.len_utf8();
+            // `'word` 等同于非标点字符 `'b'`。
+            token_all_punct = false;
+            if !in_segment {
+                in_segment = true;
+                token_segments += 1;
             }
-            let token = &normalized[start..i];
-            if token.chars().all(is_typora_punct) {
-                cleaned.push(' ');
-            } else {
-                cleaned.push_str(token);
+        } else if ch.is_whitespace() {
+            flush_token(&mut token_all_punct, &mut token_segments, &mut in_segment, &mut latin_count);
+        } else {
+            if !is_typora_punct(ch) {
+                token_all_punct = false;
+            }
+            if is_typora_split_sep(ch) {
+                in_segment = false;
+            } else if !in_segment {
+                in_segment = true;
+                token_segments += 1;
             }
         }
     }
-
-    let latin_count = cleaned
-        .split(is_typora_split_sep)
-        .filter(|part| !part.is_empty())
-        .count();
+    flush_token(&mut token_all_punct, &mut token_segments, &mut in_segment, &mut latin_count);
 
     cjk_count + latin_count
 }
 
 /// 对齐 Typora `editor.getMarkdown().length`：统计完整 Markdown 原文的字符数（含 Front Matter 与 `\n`）。
 pub fn count_markdown_chars(text: &str) -> usize {
+    if text.is_ascii() {
+        let cr = text.as_bytes().iter().filter(|&&b| b == b'\r').count();
+        return text.len() - cr;
+    }
     text.chars()
         .filter(|&ch| ch != '\r')
         .map(char::len_utf16)
         .sum()
+}
+
+/// 大文档快速首开统计：直接按原文统计词数与字符数，不触发完整 Markdown 解析。
+pub fn count_plain_stats(text: &str) -> DocStats {
+    DocStats {
+        words: count_typora_words(text),
+        chars: count_markdown_chars(text),
+    }
 }
 
 fn push_visible_piece(out: &mut String, need_sep: &mut bool, piece: &str) {

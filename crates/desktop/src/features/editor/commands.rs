@@ -236,36 +236,64 @@ impl EditorView {
             );
         }
         self.editor.shapes.borrow_mut().clear();
-        self.sync_parse_after_edit(cx);
-        let old_items = if self.editor.source {
-            Vec::new()
-        } else {
-            std::mem::take(&mut self.editor.block_tree.items)
-        };
-        if self.editor.doc.len() > SYNC_PARSE_LIMIT && same_line {
-            let mut shifted = BlockTree { items: old_items.clone() };
-            shifted.shift_edit(range.clone(), text.len(), first, last, 0);
-            self.editor.block_tree = shifted;
-        } else {
-            self.editor.block_tree = BlockTree::build_with_open_details(
-                &self.editor.doc.snapshot().to_string(),
-                &self.editor.parsed,
-                &pumice_core::blocks::BlockMetrics::default(),
-                &self.editor.open_details,
-            );
+        let large_plain = self.editor.is_large_plain_mode();
+        if !large_plain {
+            self.sync_parse_after_edit(cx);
         }
-        if !self.editor.source {
-            let new_items = &self.editor.block_tree.items;
-            let (old_splice, new_count) =
-                diff_block_splice(&old_items, new_items, &range, text.len());
-            self.splice_list_preserving_top(
-                old_splice,
-                new_count,
-                top_was_deleted,
-                prev_scroll,
-                prev_top_offset,
-                after.head,
-            );
+        if large_plain {
+            if !self.editor.source {
+                let byte_delta = text.len() as isize - range.len() as isize;
+                let line_delta = new_count as isize - old_count as isize;
+                let new_last = (last as isize + line_delta).max(first as isize) as usize;
+                let (old_splice, spliced_count) = self.editor.block_tree.splice_plain_lines(
+                    first,
+                    last,
+                    &self.editor.doc,
+                    new_last,
+                    byte_delta,
+                    line_delta,
+                    &pumice_core::blocks::BlockMetrics::default(),
+                );
+                self.splice_list_preserving_top(
+                    old_splice,
+                    spliced_count,
+                    top_was_deleted,
+                    prev_scroll,
+                    prev_top_offset,
+                    after.head,
+                );
+            }
+        } else {
+            let old_items = if self.editor.source {
+                Vec::new()
+            } else {
+                std::mem::take(&mut self.editor.block_tree.items)
+            };
+            if self.editor.doc.len() > SYNC_PARSE_LIMIT && same_line {
+                let mut shifted = BlockTree { items: old_items.clone() };
+                shifted.shift_edit(range.clone(), text.len(), first, last, 0);
+                self.editor.block_tree = shifted;
+            } else {
+                self.editor.block_tree = BlockTree::build_with_open_details(
+                    &self.editor.doc.snapshot().to_string(),
+                    &self.editor.parsed,
+                    &pumice_core::blocks::BlockMetrics::default(),
+                    &self.editor.open_details,
+                );
+            }
+            if !self.editor.source {
+                let new_items = &self.editor.block_tree.items;
+                let (old_splice, new_count) =
+                    diff_block_splice(&old_items, new_items, &range, text.len());
+                self.splice_list_preserving_top(
+                    old_splice,
+                    new_count,
+                    top_was_deleted,
+                    prev_scroll,
+                    prev_top_offset,
+                    after.head,
+                );
+            }
         }
         if reveal_after {
             self.editor.pending_reveal = Some(after.head);
@@ -1570,35 +1598,57 @@ impl EditorView {
             self.editing_guard_line = self.compute_editing_guard_line();
             self.editor.caret_on = true;
             self.editor.rows = Rows::new(&self.editor.doc);
-            if self.editor.doc.len() <= SYNC_PARSE_LIMIT {
+            let metrics = pumice_core::blocks::BlockMetrics::default();
+            if self.editor.is_large_plain_mode() {
                 let text = self.editor.doc.snapshot().to_string();
-                let guard_line = (!self.editor.source)
-                    .then_some(self.editing_guard_line)
-                    .flatten();
-                let parsed = Markdown::parse_live(&text, self.markdown_options, guard_line);
-                let outline: Vec<_> = parsed
-                    .headings
-                    .iter()
-                    .map(|h| crate::features::outline::Entry {
-                        level: h.level,
-                        title: h.title.clone(),
-                        start: h.range.start,
-                    })
-                    .collect();
-                self.editor.outline = outline.clone();
-                self.editor.stats = pumice_core::count_doc_stats(&text, self.markdown_options);
-                self.editor.parsed = parsed;
-                self.editor.parsed_revision = self.editor.doc.revision();
-                self.editor.parsed_generation = self.editor.generation;
-                self.last_outline_sync = None;
-                cx.emit(EditorEvent::OutlineChanged(outline));
+                let cut = pumice_core::prefix_boundary(&text, SYNC_PARSE_LIMIT);
+                if cut > 0 {
+                    self.editor.parsed = Markdown::parse_with(&text[..cut], self.markdown_options);
+                    self.editor.parsed_generation = self.editor.generation;
+                    self.editor.block_tree = BlockTree::build_fast_plain(
+                        &text,
+                        Some((&self.editor.parsed, cut)),
+                        &metrics,
+                        &self.editor.open_details,
+                    );
+                } else {
+                    self.editor.parsed = Markdown::default();
+                    self.editor.parsed_generation = u64::MAX;
+                    self.editor.block_tree =
+                        BlockTree::build_fast_plain(&text, None, &metrics, &self.editor.open_details);
+                }
+                self.editor.parsed_revision = u64::MAX;
+            } else {
+                if self.editor.doc.len() <= SYNC_PARSE_LIMIT {
+                    let text = self.editor.doc.snapshot().to_string();
+                    let guard_line = (!self.editor.source)
+                        .then_some(self.editing_guard_line)
+                        .flatten();
+                    let parsed = Markdown::parse_live(&text, self.markdown_options, guard_line);
+                    let outline: Vec<_> = parsed
+                        .headings
+                        .iter()
+                        .map(|h| crate::features::outline::Entry {
+                            level: h.level,
+                            title: h.title.clone(),
+                            start: h.range.start,
+                        })
+                        .collect();
+                    self.editor.outline = outline.clone();
+                    self.editor.stats = pumice_core::count_doc_stats(&text, self.markdown_options);
+                    self.editor.parsed = parsed;
+                    self.editor.parsed_revision = self.editor.doc.revision();
+                    self.editor.parsed_generation = self.editor.generation;
+                    self.last_outline_sync = None;
+                    cx.emit(EditorEvent::OutlineChanged(outline));
+                }
+                self.editor.block_tree = BlockTree::build_with_open_details(
+                    &self.editor.doc.snapshot().to_string(),
+                    &self.editor.parsed,
+                    &metrics,
+                    &self.editor.open_details,
+                );
             }
-            self.editor.block_tree = BlockTree::build_with_open_details(
-                &self.editor.doc.snapshot().to_string(),
-                &self.editor.parsed,
-                &pumice_core::blocks::BlockMetrics::default(),
-                &self.editor.open_details,
-            );
             self.normalize_live_caret();
             self.rebuild_height_table(self.fallback_content_width());
             self.editor.list = EditorState::build_list_mode(

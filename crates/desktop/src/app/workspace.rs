@@ -29,7 +29,9 @@ use super::{
     toast::ToastState,
 };
 use crate::features::{
-    editor::{EditorEvent, EditorView, PrebuiltDocument, count_selection_stats},
+    editor::{
+        EditorEvent, EditorView, PrebuiltDocument, SelectionStats, count_selection_stats,
+    },
     outline::{OutlineEvent, OutlineView},
     settings::{SettingsEvent, SettingsView},
     sidebar::{SidebarEvent, SidebarView},
@@ -44,6 +46,16 @@ use crate::ui::{
     file_dialog,
     theme::{self, ActiveTheme, metrics},
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SelectionStatsCache {
+    generation: u64,
+    revision: u64,
+    selection: Selection,
+    source_mode: bool,
+    markdown_options: pumice_core::MarkdownOptions,
+    stats: Option<SelectionStats>,
+}
 
 pub struct Workspace {
     pub editor: Entity<EditorView>,
@@ -61,6 +73,7 @@ pub struct Workspace {
     pub content_footer: ContentFooterState,
     pub toast: ToastState,
     pub show_settings: bool,
+    selection_stats_cache: Option<SelectionStatsCache>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -363,6 +376,7 @@ impl Workspace {
             content_footer: ContentFooterState::default(),
             toast: ToastState::default(),
             show_settings: false,
+            selection_stats_cache: None,
             _subscriptions: subscriptions,
         };
         work.update_title(window);
@@ -1843,20 +1857,53 @@ impl Render for Workspace {
         let theme = *cx.theme();
         let entity = cx.entity().clone();
 
-        let (doc_dirty, stats, lines, selection_stats, source_mode) = {
+        let (doc_dirty, stats, lines, source_mode, sel_gen, sel_rev, selection, md_opts) = {
             let ed = self.editor.read(cx);
             (
                 ed.editor.doc.is_dirty(),
                 ed.editor.stats,
                 ed.editor.doc.line_count(),
-                count_selection_stats(
-                    &ed.editor.doc,
-                    ed.editor.selection,
-                    ed.editor.source,
-                    ed.markdown_options,
-                ),
                 ed.editor.source,
+                ed.editor.generation,
+                ed.editor.doc.revision(),
+                ed.editor.selection,
+                ed.markdown_options,
             )
+        };
+        let selection_stats = if selection.range().is_empty() {
+            self.selection_stats_cache = None;
+            None
+        } else if let Some(cached) = self.selection_stats_cache
+            && cached.generation == sel_gen
+            && cached.revision == sel_rev
+            && cached.selection == selection
+            && cached.source_mode == source_mode
+            && cached.markdown_options == md_opts
+        {
+            cached.stats
+        } else {
+            let computed = {
+                let ed = self.editor.read(cx);
+                let sel_range = selection.range();
+                if sel_range.len() > 256 * 1024 {
+                    let s = pumice_core::count_plain_stats(&ed.editor.doc.slice(sel_range));
+                    Some(SelectionStats {
+                        words: s.words,
+                        chars: s.chars,
+                    })
+                } else {
+                    count_selection_stats(&ed.editor.doc, selection, source_mode, md_opts)
+                }
+            };
+            self.selection_stats_cache = Some(SelectionStatsCache {
+                generation: sel_gen,
+                revision: sel_rev,
+                selection,
+                source_mode,
+                markdown_options: md_opts,
+                stats: computed,
+            });
+            computed
         };
         let sidebar_visible = self.sidebar.read(cx).visible;
         let sidebar_w = if sidebar_visible {

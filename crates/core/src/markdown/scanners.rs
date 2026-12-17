@@ -50,6 +50,9 @@ pub(super) fn is_skipped(skip: &[Span], offset: usize) -> bool {
 
 /// 只识别普通文本中的已知 `:shortcode:`，保留原始字节供内联展开、源码编辑与撤销使用。
 pub(super) fn scan_emoji(raw: &str, start: usize, result: &mut Markdown) {
+    if !raw.contains(':') {
+        return;
+    }
     let mut cursor = 0;
     while let Some(open) = raw[cursor..].find(':') {
         let open = cursor + open;
@@ -228,6 +231,9 @@ pub(super) fn scan_strong_labels(text: &str, run: Span, result: &mut Markdown) {
 /// GFM 风格的裸 URL 自动链接。pulldown-cmark 0.13 的 `ENABLE_GFM` 只作用于
 /// 引用标签（`> [!NOTE]`），不支持裸 URL，因此这里本地识别。
 pub(super) fn scan_bare_urls(text: &str, skip: &[Span], result: &mut Markdown) {
+    if !text.contains("http://") && !text.contains("https://") {
+        return;
+    }
     let mut push = |start: usize, end: usize| {
         let span = start..end;
         let target = text[span.clone()].to_owned();
@@ -285,26 +291,29 @@ pub(super) fn scan_bare_urls(text: &str, skip: &[Span], result: &mut Markdown) {
 /// 转义序列的显示替换。被转义的字符由 pulldown 拆成独立事件，反斜杠本身
 /// 不在任何事件里，只能按源文补扫。`\` + 反斜杠也算一对。
 pub(super) fn scan_escapes(text: &str, skip: &[Span], result: &mut Markdown) {
+    if !text.contains('\\') {
+        return;
+    }
+    // `text_replacements` 按事件顺序生成；对其按起点排序后即可用二分查重，避免大文件退化为 O(N^2)。
+    let pre_len = result.replacements.len();
+    result.replacements[..pre_len].sort_by_key(|item| item.range.start);
     let bytes = text.as_bytes();
     let mut i = 0;
     while i + 1 < bytes.len() {
-        // 补扫是顺序进行的，前面刚写入的替换也要挡住，避免 `\\` 被重复处理。
-        let covered = bytes[i] == b'\\'
-            && result
-                .replacements
-                .iter()
-                .any(|item| item.range.contains(&i));
-        if bytes[i] == b'\\'
-            && bytes[i + 1].is_ascii_punctuation()
-            && !is_skipped(skip, i)
-            && !covered
-        {
-            result.replacements.push(Replacement {
-                range: i..i + 2,
-                text: text[i + 1..].chars().next().unwrap().to_string(),
-            });
-            i += 2;
-            continue;
+        if bytes[i] == b'\\' && bytes[i + 1].is_ascii_punctuation() && !is_skipped(skip, i) {
+            let pre = &result.replacements[..pre_len];
+            let idx = pre.partition_point(|item| item.range.end <= i);
+            let covered = pre
+                .get(idx)
+                .is_some_and(|item| item.range.start <= i && i < item.range.end);
+            if !covered {
+                result.replacements.push(Replacement {
+                    range: i..i + 2,
+                    text: text[i + 1..].chars().next().unwrap().to_string(),
+                });
+                i += 2;
+                continue;
+            }
         }
         i += 1;
     }
@@ -313,6 +322,9 @@ pub(super) fn scan_escapes(text: &str, skip: &[Span], result: &mut Markdown) {
 /// 本地扫描 `==高亮==`。pulldown-cmark 没有这个扩展，跳过代码块、行内代码
 /// 与链接（URL 里可能出现 `==`），同一行内成对才生效。
 pub(super) fn scan_highlights(text: &str, skip: &[Span], result: &mut Markdown) {
+    if !text.contains("==") {
+        return;
+    }
     let bytes = text.as_bytes();
     let mut i = 0;
     while i + 1 < bytes.len() {
@@ -351,6 +363,11 @@ pub(super) fn scan_sup_sub(
     base_skip: &[Span],
     result: &mut Markdown,
 ) {
+    let has_sup = options.superscript && text.contains('^');
+    let has_sub = options.subscript && text.contains('~');
+    if !has_sup && !has_sub {
+        return;
+    }
     let mut skip = base_skip.to_vec();
     skip.extend(
         result

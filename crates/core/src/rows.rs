@@ -16,9 +16,36 @@ struct LongLine {
 
 impl Rows {
     pub fn new(doc: &Document) -> Self {
-        let mut rows = Self::default();
-        rows.update(0, 0, doc.line_count(), doc);
-        rows
+        let mut long = Vec::new();
+        let mut extra = 0usize;
+        // 单次顺序扫描所有行：绝大多数行字节数不超过 `CHUNK_BYTES`，无需触发随机行定位或换行修剪。
+        for (line, slice) in doc.rope().lines().enumerate() {
+            let raw_bytes = slice.len_bytes();
+            if raw_bytes <= CHUNK_BYTES {
+                continue;
+            }
+            let mut trimmed_bytes = raw_bytes;
+            for ch in slice.chars_at(slice.len_chars()).reversed() {
+                if matches!(
+                    ch,
+                    '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}' | '\u{000b}' | '\u{000c}'
+                ) {
+                    trimmed_bytes -= ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let count = trimmed_bytes.div_ceil(CHUNK_BYTES);
+            if count > 1 {
+                long.push(LongLine {
+                    line,
+                    extra_before: extra,
+                    count,
+                });
+                extra += count - 1;
+            }
+        }
+        Self { long }
     }
 
     pub fn update(&mut self, first: usize, old: usize, new: usize, doc: &Document) {
@@ -28,6 +55,9 @@ impl Rows {
             entry.line = entry.line - old + new;
         }
         let entries = (first..first + new).filter_map(|line| {
+            if doc.line_raw_bytes(line) <= CHUNK_BYTES {
+                return None;
+            }
             let length = doc.line_end(line) - doc.line_start(line);
             let count = length.div_ceil(CHUNK_BYTES);
             (count > 1).then_some(LongLine {

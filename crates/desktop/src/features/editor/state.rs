@@ -11,9 +11,11 @@ use std::{
 use gpui::*;
 use pumice_core::{
     BlockTree, CodeBlock, DocStats, Document, HighlightToken, Markdown, MarkdownOptions, MathKind,
-    MathSpan, Rows, Selection, TopBlock, TopBlockKind, count_doc_stats, highlight_block,
+    MathSpan, Rows, Selection, TopBlock, count_doc_stats, highlight_block,
     prefix_boundary,
 };
+#[cfg(test)]
+use pumice_core::TopBlockKind;
 
 use super::{
     geometry::Geometry,
@@ -29,12 +31,18 @@ use crate::{
 };
 
 pub const SYNC_PARSE_LIMIT: usize = 64 * 1024;
+pub const FAST_OPEN_BYTES: usize = 256 * 1024;
+pub const FAST_OPEN_LINES: usize = 4_000;
+pub const FULL_PARSE_MAX_BYTES: usize = 4 * 1024 * 1024;
+pub const FULL_PARSE_MAX_LINES: usize = 120_000;
 pub const MEASURE_ALL_MAX_ITEMS: usize = 1000;
 pub const MEASURE_ALL_MAX_BYTES: usize = 256 * 1024;
 pub const MEASURE_FRAME_BUDGET: Duration = Duration::from_millis(4);
 pub const SCROLLBAR_HOLD: Duration = Duration::from_millis(1200);
 pub const SCROLLBAR_MIN_THUMB: f32 = 28.0;
+#[cfg(test)]
 const EST_LIVE_LINE_H: f32 = 27.2;
+#[cfg(test)]
 const EST_SOURCE_LINE_H: f32 = 24.0;
 
 /// 后台线程预构建完成的文档快照，供切文件时 O(1) 移交主线程，避免首帧同步解析。
@@ -45,31 +53,83 @@ pub struct PrebuiltDocument {
     pub rows: Rows,
     pub outline: Vec<OutlineEntry>,
     pub stats: DocStats,
+    pub(super) heights: HeightTable,
+    pub(super) initial_width: f32,
+    pub parsed_complete: bool,
+    pub has_prefix_parse: bool,
 }
 
 impl PrebuiltDocument {
-    /// 在后台线程一次性完成 Rope 构建、全量 Markdown 解析、大纲提取、字数统计、块树与行索引构建。
+    /// 在后台线程构建文档模型：小文档全量解析；大文档走渐进式首开（仅解析首屏前缀并按 `\n` 快速建树），同时预计算初始高度表。
     pub fn build(text: &str, options: MarkdownOptions) -> Self {
         let doc = Document::new(text);
-        let parsed = Markdown::parse_with(text, options);
-        let outline = parsed
-            .headings
-            .iter()
-            .map(|heading| OutlineEntry {
-                level: heading.level,
-                title: heading.title.clone(),
-                start: heading.range.start,
-            })
-            .collect();
-        let stats = count_doc_stats(text, options);
-        let open_details = BTreeSet::new();
-        let block_tree = BlockTree::build_with_open_details(
-            text,
-            &parsed,
-            &pumice_core::blocks::BlockMetrics::default(),
-            &open_details,
-        );
         let rows = Rows::new(&doc);
+        let open_details = BTreeSet::new();
+        let metrics = pumice_core::blocks::BlockMetrics::default();
+        let is_small = text.len() <= FAST_OPEN_BYTES && doc.line_count() <= FAST_OPEN_LINES;
+        let (parsed, outline, stats, block_tree, parsed_complete, has_prefix_parse) = if is_small {
+            let parsed = Markdown::parse_with(text, options);
+            let outline = parsed
+                .headings
+                .iter()
+                .map(|heading| OutlineEntry {
+                    level: heading.level,
+                    title: heading.title.clone(),
+                    start: heading.range.start,
+                })
+                .collect();
+            let stats = count_doc_stats(text, options);
+            let block_tree =
+                BlockTree::build_with_open_details(text, &parsed, &metrics, &open_details);
+            (parsed, outline, stats, block_tree, true, true)
+        } else {
+            let cut = prefix_boundary(text, SYNC_PARSE_LIMIT);
+            let (parsed, outline, has_prefix_parse) = if cut > 0 {
+                let parsed = Markdown::parse_with(&text[..cut], options);
+                let outline = parsed
+                    .headings
+                    .iter()
+                    .map(|heading| OutlineEntry {
+                        level: heading.level,
+                        title: heading.title.clone(),
+                        start: heading.range.start,
+                    })
+                    .collect();
+                (parsed, outline, true)
+            } else {
+                (Markdown::default(), Vec::new(), false)
+            };
+            let prefix = has_prefix_parse.then_some((&parsed, cut));
+            let block_tree = BlockTree::build_fast_plain(text, prefix, &metrics, &open_details);
+            // 大文件首开先用 O(N) 字符计数占位，完整词数由后台任务补齐，不阻塞打开。
+            let stats = DocStats {
+                words: 0,
+                chars: pumice_core::count_markdown_chars(text),
+            };
+            (parsed, outline, stats, block_tree, false, has_prefix_parse)
+        };
+
+        let initial_width = 860.0 - crate::ui::theme::metrics::DOC_PAD_X * 2.0;
+        let syntax = has_prefix_parse.then_some(&parsed);
+        let len = block_tree.items.len();
+        let mut estimates = Vec::with_capacity(len);
+        for (ix, block) in block_tree.items.iter().enumerate() {
+            estimates.push(super::layout::estimate_live_block_height(
+                block,
+                ix,
+                len,
+                &doc,
+                syntax,
+                initial_width,
+                &open_details,
+                &|_, _| 200.0,
+                &|_, _| None,
+                &|_, _| None,
+                &|_, _| None,
+            ));
+        }
+        let heights = HeightTable::from_estimates(estimates);
+
         Self {
             doc,
             parsed,
@@ -77,11 +137,16 @@ impl PrebuiltDocument {
             rows,
             outline,
             stats,
+            heights,
+            initial_width,
+            parsed_complete,
+            has_prefix_parse,
         }
     }
 }
 
 /// 根据顶层块列表生成默认估算高度序列（无窗口宽度上下文时的基准回退）。
+#[cfg(test)]
 pub(super) fn build_est_heights_live(items: &[TopBlock]) -> Vec<f32> {
     let len = items.len();
     let mut heights = Vec::with_capacity(len);
@@ -120,6 +185,7 @@ pub(super) fn build_est_heights_live(items: &[TopBlock]) -> Vec<f32> {
 }
 
 /// 根据源码模式总显示行数生成默认估算高度序列。
+#[cfg(test)]
 pub(super) fn build_est_heights_source(count: usize) -> Vec<f32> {
     let mut heights = Vec::with_capacity(count);
     for i in 0..count {
@@ -298,8 +364,13 @@ impl HeightTable {
         self.rebuild_offsets_from(start);
     }
 
-    /// 优先从当前视口中心附近挑选待测条目，再顺序扫描全篇，直至全部分析完毕。
-    pub fn next_unmeasured_batch(&mut self, center: usize, max_count: usize) -> Vec<usize> {
+    /// 优先从当前视口中心附近挑选待测条目；当 `full_scan` 为真时顺序补全其余全篇条目。
+    pub fn next_unmeasured_batch_with_scope(
+        &mut self,
+        center: usize,
+        max_count: usize,
+        full_scan: bool,
+    ) -> Vec<usize> {
         let len = self.heights.len();
         if self.unmeasured_count == 0 || len == 0 || max_count == 0 {
             return Vec::new();
@@ -307,7 +378,8 @@ impl HeightTable {
         let target = max_count.min(self.unmeasured_count);
         let mut batch = Vec::with_capacity(target);
         let center = center.min(len - 1);
-        for d in 0..=48 {
+        let radius = 48usize;
+        for d in 0..=radius {
             if batch.len() >= target {
                 break;
             }
@@ -326,20 +398,38 @@ impl HeightTable {
                 batch.push(ix);
             }
         }
-        if batch.len() < target {
+        if full_scan && batch.len() < target {
+            let win_lo = center.saturating_sub(radius);
+            let win_hi = (center + radius).min(len - 1);
             let start = self.next_probe_cursor % len;
             for step in 0..len {
                 if batch.len() >= target {
                     break;
                 }
                 let ix = (start + step) % len;
-                if !self.measured[ix] && !batch.contains(&ix) {
+                if !(win_lo..=win_hi).contains(&ix) && !self.measured[ix] {
                     batch.push(ix);
                     self.next_probe_cursor = (ix + 1) % len;
                 }
             }
         }
         batch
+    }
+
+    pub fn has_unmeasured_near(&self, center: usize, radius: usize) -> bool {
+        let len = self.heights.len();
+        if self.unmeasured_count == 0 || len == 0 {
+            return false;
+        }
+        let center = center.min(len - 1);
+        let lo = center.saturating_sub(radius);
+        let hi = (center + radius).min(len - 1);
+        self.measured[lo..=hi].iter().any(|&m| !m)
+    }
+
+    #[cfg(test)]
+    pub fn next_unmeasured_batch(&mut self, center: usize, max_count: usize) -> Vec<usize> {
+        self.next_unmeasured_batch_with_scope(center, max_count, true)
     }
 }
 
@@ -749,6 +839,11 @@ impl EditorState {
         }
     }
 
+    /// 判断文档是否超出全量 Markdown 解析预算，需保持轻量纯文本增量模式以避免卡顿与高内存占用。
+    pub(super) fn is_large_plain_mode(&self) -> bool {
+        self.doc.len() > FULL_PARSE_MAX_BYTES || self.doc.line_count() > FULL_PARSE_MAX_LINES
+    }
+
     pub(super) fn is_tier1_full_measure(&self) -> bool {
         self.list_len() <= MEASURE_ALL_MAX_ITEMS && self.doc.len() <= MEASURE_ALL_MAX_BYTES
     }
@@ -779,16 +874,6 @@ impl EditorState {
         self.scroll_anim = None;
         self.wheel_scroll.cancel();
         self.last_scroll_probe = None;
-    }
-
-    /// 重建估算高度表（无窗口宽度上下文的基准路径），供悬浮滚动条与大纲平滑跳转使用。
-    pub(super) fn rebuild_est_offsets(&mut self) {
-        let estimates = if self.source {
-            build_est_heights_source(self.view_rows().count(self.view().0))
-        } else {
-            build_est_heights_live(&self.tree().items)
-        };
-        self.heights = HeightTable::from_estimates(estimates);
     }
 
     pub(super) fn estimated_total_height(&self) -> f32 {
@@ -875,10 +960,11 @@ impl EditorState {
         }
         self.selection = Selection::caret(caret);
         self.generation += 1;
-        if text.len() <= SYNC_PARSE_LIMIT {
+        let cut = if text.len() <= SYNC_PARSE_LIMIT {
             self.parsed = Markdown::parse_with(text, options);
             self.parsed_generation = self.generation;
             self.parsed_revision = self.doc.revision();
+            text.len()
         } else {
             let cut = prefix_boundary(text, SYNC_PARSE_LIMIT);
             if cut > 0 {
@@ -889,16 +975,20 @@ impl EditorState {
                 self.parsed_generation = u64::MAX;
             }
             self.parsed_revision = u64::MAX;
-        }
+            cut
+        };
         self.highlights.borrow_mut().clear();
         self.shapes.borrow_mut().clear();
         self.outline.clear();
         self.hits.clear();
         self.hit = None;
-        self.stats = if self.parsed_generation == self.generation {
+        self.stats = if self.parsed_revision == self.doc.revision() {
             count_doc_stats(text, options)
         } else {
-            DocStats::default()
+            DocStats {
+                words: 0,
+                chars: pumice_core::count_markdown_chars(text),
+            }
         };
         self.composition = None;
         self.task_anim = None;
@@ -906,13 +996,14 @@ impl EditorState {
         self.cancel_scroll_animations();
         self.scrollbar_drag = None;
         self.rows = Rows::new(&self.doc);
-        self.block_tree = BlockTree::build_with_open_details(
-            text,
-            &self.parsed,
-            &pumice_core::blocks::BlockMetrics::default(),
-            &self.open_details,
-        );
-        self.rebuild_est_offsets();
+        let metrics = pumice_core::blocks::BlockMetrics::default();
+        self.block_tree = if text.len() <= FAST_OPEN_BYTES && self.doc.line_count() <= FAST_OPEN_LINES
+        {
+            BlockTree::build_with_open_details(text, &self.parsed, &metrics, &self.open_details)
+        } else {
+            let prefix = (self.parsed_generation == self.generation).then_some((&self.parsed, cut));
+            BlockTree::build_fast_plain(text, prefix, &metrics, &self.open_details)
+        };
         self.reset_items();
         self.reveal(caret);
     }
@@ -928,8 +1019,16 @@ impl EditorState {
         self.selection = Selection::caret(caret);
         self.generation += 1;
         self.parsed = prebuilt.parsed;
-        self.parsed_generation = self.generation;
-        self.parsed_revision = self.doc.revision();
+        self.parsed_generation = if prebuilt.has_prefix_parse {
+            self.generation
+        } else {
+            u64::MAX
+        };
+        self.parsed_revision = if prebuilt.parsed_complete {
+            self.doc.revision()
+        } else {
+            u64::MAX
+        };
         self.parsing = false;
         self.queued = None;
         self.highlights.borrow_mut().clear();
@@ -945,7 +1044,7 @@ impl EditorState {
         self.scrollbar_drag = None;
         self.rows = prebuilt.rows;
         self.block_tree = prebuilt.block_tree;
-        self.rebuild_est_offsets();
+        self.heights = prebuilt.heights;
     }
 
     pub fn clear_shape_cache(&self) {
@@ -1757,5 +1856,28 @@ mod tests {
         let deleted = super::spliced_top_scroll(&(3..5), prev_scroll, true, 3, 3).unwrap();
         assert_eq!(deleted.item_ix, 3);
         assert_eq!(deleted.offset_in_item, px(0.));
+    }
+
+    #[test]
+    fn large_prebuilt_and_local_measurement_scope_stay_bounded() {
+        use pumice_core::MarkdownOptions;
+
+        let mut big = String::new();
+        for i in 0..5000 {
+            big.push_str(&format!("{i}\n"));
+        }
+        let prebuilt = super::PrebuiltDocument::build(&big, MarkdownOptions::default());
+        assert!(!prebuilt.parsed_complete);
+        assert_eq!(prebuilt.doc.line_count(), 5001);
+        assert_eq!(prebuilt.block_tree.items.len(), 5001);
+        assert_eq!(prebuilt.heights.len(), 5001);
+
+        let mut table = super::HeightTable::from_estimates(vec![24.0; 5000]);
+        let local = table.next_unmeasured_batch_with_scope(1000, 64, false);
+        assert!(!local.is_empty());
+        assert!(local.iter().all(|&ix| (952..=1048).contains(&ix)));
+        let updates: Vec<(usize, f32)> = local.iter().map(|&ix| (ix, 26.0)).collect();
+        table.set_measured_batch(&updates);
+        assert!(table.has_unmeasured_near(1000, 48));
     }
 }

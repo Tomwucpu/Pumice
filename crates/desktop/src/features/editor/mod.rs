@@ -54,7 +54,7 @@ use crate::ui::{
     anim::{self, HoverAnimator},
     caret::spawn_caret_blink,
     smooth_scroll::PAGE_OMEGA,
-    theme::{Theme, metrics},
+    theme::{ActiveTheme, Theme, metrics},
 };
 
 pub use pumice_core::{DocStats, SelectionStats, count_selection_stats};
@@ -337,6 +337,8 @@ impl EditorView {
         self.code_block.reset();
         self.code_block.clear_copied();
         self.hover.clear(true, Instant::now());
+        let parsed_complete = prebuilt.parsed_complete;
+        let prebuilt_width = prebuilt.initial_width;
         self.editor.load_prebuilt(prebuilt, caret);
         self.editor.measured_width_bits = None;
         self.editor.measured_dark = None;
@@ -347,9 +349,29 @@ impl EditorView {
             self.editor.is_tier1_full_measure(),
             cx,
         );
-        self.rebuild_height_table(self.fallback_content_width());
+        let fallback_w = self.fallback_content_width();
+        let can_reuse_heights = !self.editor.source
+            && (fallback_w - prebuilt_width).abs() < 0.5
+            && self.editor.parsed.pictures.is_empty()
+            && self.editor.parsed.math.is_empty()
+            && self.editor.parsed.html_blocks.is_empty()
+            && !self.editor.parsed.code_blocks.iter().any(|c| {
+                c.language
+                    .as_deref()
+                    .is_some_and(|l| l.eq_ignore_ascii_case("mermaid"))
+            });
+        if can_reuse_heights {
+            self.editor.measured_width_bits = Some(prebuilt_width.to_bits());
+            self.editor.measured_dark = Some(cx.theme().dark);
+            self.editor.measured_source = Some(false);
+        } else {
+            self.rebuild_height_table(fallback_w);
+        }
         self.editor.reveal(caret);
         self.spawn_all_picture_probes(cx);
+        if !parsed_complete {
+            self.schedule_parse(cx);
+        }
         let initial_outline = self.editor.outline.clone();
         cx.emit(EditorEvent::OutlineChanged(initial_outline));
         let table_focused = self

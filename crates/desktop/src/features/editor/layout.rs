@@ -186,8 +186,7 @@ pub enum BlankKind {
 }
 
 pub fn is_blank_line(doc: &Document, line: usize) -> bool {
-    let range = doc.line_start(line)..doc.line_end(line);
-    doc.slice(range).trim().is_empty()
+    doc.is_blank_line(line)
 }
 
 pub fn classify_blank_line(doc: &Document, line: usize) -> BlankKind {
@@ -204,35 +203,52 @@ pub fn classify_blank_line(doc: &Document, line: usize) -> BlankKind {
 }
 
 fn is_hidden_code_fence(doc: &Document, syntax: &Markdown, line: usize) -> bool {
+    if syntax.code_blocks.is_empty() {
+        return false;
+    }
+    let start = doc.line_start(line);
+    let probe = doc.line_end(line).saturating_sub(1).max(start);
     syntax
-        .code_blocks
-        .iter()
-        .any(|block| super::state::is_hidden_fence_line(doc, block, line))
+        .code_block_at(start)
+        .or_else(|| syntax.code_block_at(probe))
+        .is_some_and(|block| super::state::is_hidden_fence_line(doc, block, line))
 }
 
 fn is_hidden_table_continuation(syntax: &Markdown, doc: &Document, line: usize) -> bool {
-    let start = doc.line_start(line);
-    syntax.tables.iter().any(|table| {
-        start > table.start && start < table.end
-    })
+    if syntax.tables.is_empty() {
+        return false;
+    }
+    syntax.is_table_continuation_at(doc.line_start(line))
 }
 
 fn is_hidden_math_fence(doc: &Document, syntax: &Markdown, line: usize) -> bool {
-    syntax.math.iter().any(|formula| {
-        formula.kind == MathKind::Display
-            && super::state::is_hidden_math_fence_line(doc, formula, line)
-    })
+    if syntax.math.is_empty() {
+        return false;
+    }
+    let start = doc.line_start(line);
+    let end = doc.line_end(line);
+    syntax
+        .math_overlapping(start, end)
+        .is_some_and(|formula| {
+            formula.kind == MathKind::Display
+                && super::state::is_hidden_math_fence_line(doc, formula, line)
+        })
 }
 
 pub fn is_live_hidden_line(syntax: Option<&Markdown>, doc: &Document, line: usize) -> bool {
     let Some(syntax) = syntax else {
         return false;
     };
-    if is_hidden_code_fence(doc, syntax, line)
-        || is_hidden_math_fence(doc, syntax, line)
-        || is_hidden_table_continuation(syntax, doc, line)
-        || syntax.setext_underline(doc.line_start(line))
-    {
+    if !syntax.code_blocks.is_empty() && is_hidden_code_fence(doc, syntax, line) {
+        return true;
+    }
+    if !syntax.math.is_empty() && is_hidden_math_fence(doc, syntax, line) {
+        return true;
+    }
+    if !syntax.tables.is_empty() && is_hidden_table_continuation(syntax, doc, line) {
+        return true;
+    }
+    if syntax.has_setext_lines() && syntax.setext_underline(doc.line_start(line)) {
         return true;
     }
     is_blank_line(doc, line) && classify_blank_line(doc, line) == BlankKind::ParagraphGap
@@ -293,6 +309,9 @@ pub fn estimate_wrapped_lines(text: &str, text_width: f32, font_size: f32, mono:
         return 1.0;
     }
     let avail = text_width.max(32.0);
+    if (text.len() as f32) * (font_size * 0.60) <= avail {
+        return 1.0;
+    }
     let mut px_sum = 0.0f32;
     for ch in text.chars() {
         px_sum += if ch >= '\u{2E80}' {
@@ -304,6 +323,49 @@ pub fn estimate_wrapped_lines(text: &str, text_width: f32, font_size: f32, mono:
         } else {
             font_size * 0.56
         };
+    }
+    (px_sum / avail).ceil().max(1.0)
+}
+
+/// 零堆分配估算 Rope 字节区间自动换行后的视觉行数。
+pub fn estimate_wrapped_lines_in_range(
+    doc: &Document,
+    range: std::ops::Range<usize>,
+    text_width: f32,
+    font_size: f32,
+    mono: bool,
+) -> f32 {
+    let byte_len = range.end.saturating_sub(range.start);
+    if byte_len == 0 {
+        return 1.0;
+    }
+    let avail = text_width.max(32.0);
+    if (byte_len as f32) * (font_size * 0.60) <= avail {
+        return 1.0;
+    }
+    let mut px_sum = 0.0f32;
+    for chunk in doc.chunks_in(range) {
+        if chunk.is_ascii() {
+            if mono {
+                px_sum += chunk.len() as f32 * (font_size * 0.60);
+            } else {
+                let ws = chunk.bytes().filter(|b| b.is_ascii_whitespace()).count();
+                let non_ws = chunk.len() - ws;
+                px_sum += ws as f32 * (font_size * 0.35) + non_ws as f32 * (font_size * 0.56);
+            }
+        } else {
+            for ch in chunk.chars() {
+                px_sum += if ch >= '\u{2E80}' {
+                    font_size
+                } else if mono {
+                    font_size * 0.60
+                } else if ch.is_ascii_whitespace() {
+                    font_size * 0.35
+                } else {
+                    font_size * 0.56
+                };
+            }
+        }
     }
     (px_sum / avail).ceil().max(1.0)
 }
@@ -381,8 +443,15 @@ pub fn estimate_live_block_height(
                 if is_live_hidden_line(syntax, doc, line) {
                     continue;
                 }
-                let (_, raw) = doc.line(line);
-                let visual = estimate_wrapped_lines(&raw, code_w, metrics::CODE_FONT_SIZE, true);
+                let line_start = doc.line_start(line);
+                let line_end = doc.line_end(line);
+                let visual = estimate_wrapped_lines_in_range(
+                    doc,
+                    line_start..line_end,
+                    code_w,
+                    metrics::CODE_FONT_SIZE,
+                    true,
+                );
                 lines_h += visual * metrics::CODE_LINE_HEIGHT;
             }
             let mermaid_extra = syntax
@@ -392,6 +461,22 @@ pub fn estimate_live_block_height(
                 + metrics::CODE_PAD_TOP
                 + metrics::CODE_PAD_BOTTOM
                 + if mermaid_extra { metrics::BODY_LINE } else { 0.0 }
+        }
+        TopBlockKind::Empty if block.first_line == block.last_line => metrics::BODY_LINE,
+        TopBlockKind::Paragraph
+            if block.first_line == block.last_line
+                && (block.range.len() as f32) * (metrics::BODY_SIZE * 0.60)
+                    <= content_width.max(80.0)
+                && syntax.is_none_or(|s| {
+                    s.pictures.is_empty()
+                        && s.items.is_empty()
+                        && !s.has_setext_lines()
+                        && s.code_blocks.is_empty()
+                        && s.tables.is_empty()
+                        && s.math.is_empty()
+                }) =>
+        {
+            metrics::BODY_LINE
         }
         _ => {
             let mut h = 0.0f32;
@@ -419,41 +504,69 @@ pub fn estimate_live_block_height(
             ) {
                 h += metrics::BODY_LINE;
             }
+            let single_line_para =
+                block.kind == TopBlockKind::Paragraph && first_line + 1 == end_line;
             for line in first_line..end_line {
-                if is_live_hidden_line(syntax, doc, line) {
+                if !single_line_para && is_live_hidden_line(syntax, doc, line) {
                     continue;
                 }
-                let line_start = doc.line_start(line);
-                let line_end = doc.line_end(line);
+                let line_start = if single_line_para {
+                    block.range.start
+                } else {
+                    doc.line_start(line)
+                };
                 let indent = syntax
-                    .map_or(0, |s| s.item_depth(line_start))
-                    as f32
+                    .filter(|s| !s.items.is_empty())
+                    .map_or(0, |s| s.item_depth(line_start)) as f32
                     * LIST_INDENT;
                 let line_w = (inner_w - indent).max(80.0);
                 if let Some(s) = syntax
-                    && s.is_block_picture_line(line_start, line_end)
+                    && !s.pictures.is_empty()
                 {
-                    let idx = s.pictures.partition_point(|p| p.range.start < line_start);
-                    for pic in s.pictures[idx..]
-                        .iter()
-                        .take_while(|p| p.range.start < line_end)
-                    {
-                        h += picture_height(pic, line_w);
+                    let line_end = doc.line_end(line);
+                    if s.is_block_picture_line(line_start, line_end) {
+                        let idx = s.pictures.partition_point(|p| p.range.start < line_start);
+                        for pic in s.pictures[idx..]
+                            .iter()
+                            .take_while(|p| p.range.start < line_end)
+                        {
+                            h += picture_height(pic, line_w);
+                        }
+                        continue;
                     }
-                    continue;
                 }
-                let (font_size, line_h) = syntax
-                    .and_then(|s| {
-                        s.styles_in(line_start..line_end).find_map(|st| match st.style {
-                            MarkdownStyle::Heading(level) => Some(heading_metrics(level)),
-                            _ => None,
+                let (font_size, line_h) = if single_line_para {
+                    (metrics::BODY_SIZE, metrics::BODY_LINE)
+                } else {
+                    let line_end = doc.line_end(line);
+                    syntax
+                        .and_then(|s| {
+                            s.styles_in(line_start..line_end).find_map(|st| match st.style {
+                                MarkdownStyle::Heading(level) => Some(heading_metrics(level)),
+                                _ => None,
+                            })
                         })
-                    })
-                    .unwrap_or((metrics::BODY_SIZE, metrics::BODY_LINE));
-                let raw = doc.slice(line_start..line_end);
-                let visual = estimate_wrapped_lines(&raw, line_w, font_size, false);
+                        .unwrap_or((metrics::BODY_SIZE, metrics::BODY_LINE))
+                };
+                let visual = if (block.range.len() as f32) * (font_size * 0.60) <= line_w
+                    && single_line_para
+                {
+                    1.0
+                } else {
+                    let line_end = doc.line_end(line);
+                    estimate_wrapped_lines_in_range(
+                        doc,
+                        line_start..line_end,
+                        line_w,
+                        font_size,
+                        false,
+                    )
+                };
                 h += visual * line_h;
-                if let Some(s) = syntax {
+                if let Some(s) = syntax
+                    && !s.pictures.is_empty()
+                {
+                    let line_end = doc.line_end(line);
                     let idx = s.pictures.partition_point(|p| p.range.start < line_start);
                     for pic in s.pictures[idx..]
                         .iter()
@@ -486,8 +599,8 @@ pub fn estimate_source_row_height(
     };
     let gutter_w = source_gutter_width(doc.line_count());
     let text_w = (content_width - gutter_w).max(64.0);
-    let raw = doc.slice(span.clone());
-    let visual = estimate_wrapped_lines(&raw, text_w, metrics::BODY_SIZE, true);
+    let visual =
+        estimate_wrapped_lines_in_range(doc, span.clone(), text_w, metrics::BODY_SIZE, true);
     top_pad + visual * metrics::BODY_LINE + bottom_pad
 }
 

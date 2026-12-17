@@ -64,6 +64,15 @@ impl Document {
     pub fn snapshot(&self) -> Rope {
         self.text.clone()
     }
+    pub fn rope(&self) -> &Rope {
+        &self.text
+    }
+    pub fn chunks_in(&self, range: Range<usize>) -> impl Iterator<Item = &str> {
+        self.text.byte_slice(range).chunks()
+    }
+    pub fn line_raw_bytes(&self, line: usize) -> usize {
+        self.text.line(line).len_bytes()
+    }
     pub fn overlay(&self, range: Range<usize>, inserted: &str) -> Self {
         let mut display = Self {
             text: self.snapshot(),
@@ -102,19 +111,18 @@ impl Document {
 
     /// 行末字节位置（不含行尾换行符），供排版层按行切片。
     pub fn line_end(&self, line: usize) -> usize {
+        let start = self.text.line_to_byte(line);
         let slice = self.text.line(line);
-        let mut chars = slice.len_chars();
         let mut bytes = slice.len_bytes();
-        while chars > 0 {
-            let ch = slice.char(chars - 1);
+        // 从行尾游标逆向扫描（chunk 内顺序访问），避免反复调用 `slice.char()` 触发树节点查找。
+        for ch in slice.chars_at(slice.len_chars()).reversed() {
             if is_line_ending(ch) {
-                chars -= 1;
                 bytes -= ch.len_utf8();
             } else {
                 break;
             }
         }
-        self.line_start(line) + bytes
+        start + bytes
     }
 
     /// 逐块判断空行，超长段落在第一个非空白字处即可返回。

@@ -42,15 +42,17 @@ pub fn read_bytes(path: &Path) -> Result<Vec<u8>> {
 
 pub fn read_document(path: &Path) -> Result<FileText> {
     let bytes = read_bytes(path)?;
+    let hash = digest(&bytes);
     let bom = bytes.starts_with(b"\xef\xbb\xbf");
-    let source = std::str::from_utf8(if bom { &bytes[3..] } else { &bytes })
-        .context("文件不是有效的 UTF-8")?
-        .to_owned();
-    Ok(FileText {
-        source,
-        bom,
-        hash: digest(&bytes),
-    })
+    let source = if bom {
+        std::str::from_utf8(&bytes[3..])
+            .context("文件不是有效的 UTF-8")?
+            .to_owned()
+    } else {
+        // 无 BOM 时直接移交读取缓冲区的所有权，避免大文件二次整块拷贝。
+        String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("文件不是有效的 UTF-8"))?
+    };
+    Ok(FileText { source, bom, hash })
 }
 
 pub fn disk_hash(path: &Path) -> Result<Option<[u8; 32]>> {

@@ -725,6 +725,228 @@ impl BlockTree {
         }
         Self { items }
     }
+
+    /// 大文档快速首开建树：可选复用前缀已解析结果，其余部分仅按 `\n` 线性扫描切块（不经 `pulldown_cmark`）。
+    pub fn build_fast_plain(
+        text: &str,
+        prefix: Option<(&Markdown, usize)>,
+        metrics: &BlockMetrics,
+        open_details: &BTreeSet<usize>,
+    ) -> Self {
+        use TopBlockKind as K;
+
+        let mut items = Vec::new();
+        let (tail_start, mut line, mut pending_gap, mut in_paragraph) =
+            if let Some((md, cut)) = prefix.filter(|(_, c)| *c > 0 && *c <= text.len()) {
+                let mut prefix_tree =
+                    Self::build_with_open_details(&text[..cut], md, metrics, open_details);
+                let prefix_lines = text[..cut].bytes().filter(|&b| b == b'\n').count();
+                if prefix_tree.items.last().is_some_and(|b| {
+                    b.kind == K::Empty && b.range == (cut..cut) && b.first_line == prefix_lines
+                }) {
+                    prefix_tree.items.pop();
+                }
+                let gap = (!prefix_tree.items.is_empty()).then_some(metrics.paragraph);
+                items = prefix_tree.items;
+                (cut, prefix_lines, gap, false)
+            } else {
+                (0, 0, None, false)
+            };
+
+        if text.is_empty() {
+            items.push(TopBlock {
+                range: 0..0,
+                first_line: 0,
+                last_line: 0,
+                gap_before: 0.0,
+                kind: K::Empty,
+                children: Vec::new(),
+            });
+            return Self { items };
+        }
+
+        let mut pos = tail_start;
+        let mut iter = text[tail_start..].split_inclusive('\n').peekable();
+        while let Some(raw) = iter.next() {
+            let line_start = pos;
+            let line_end = pos + raw.len();
+            pos = line_end;
+            let is_blank = raw.trim().is_empty();
+            if is_blank {
+                let next_nonblank = iter.peek().is_some_and(|n| !n.trim().is_empty());
+                if in_paragraph && next_nonblank {
+                    in_paragraph = false;
+                    pending_gap = Some(pending_gap.unwrap_or(0.0).max(metrics.paragraph));
+                } else {
+                    in_paragraph = false;
+                    items.push(TopBlock {
+                        range: line_start..line_end,
+                        first_line: line,
+                        last_line: line,
+                        gap_before: pending_gap.take().unwrap_or(0.0),
+                        kind: K::Empty,
+                        children: Vec::new(),
+                    });
+                }
+            } else {
+                in_paragraph = true;
+                Self::push_plain_line_chunks(
+                    text,
+                    line,
+                    line_start..line_end,
+                    pending_gap.take().unwrap_or(0.0),
+                    &mut items,
+                );
+            }
+            line += 1;
+        }
+        if text.ends_with('\n') {
+            items.push(TopBlock {
+                range: text.len()..text.len(),
+                first_line: line,
+                last_line: line,
+                gap_before: 0.0,
+                kind: K::Empty,
+                children: Vec::new(),
+            });
+        }
+        Self { items }
+    }
+
+    fn push_plain_line_chunks(
+        text: &str,
+        line: usize,
+        span: Span,
+        first_gap: f32,
+        out: &mut Vec<TopBlock>,
+    ) {
+        let chunk_cap = ROW_CHUNK_BYTES * 4;
+        if span.len() <= chunk_cap {
+            out.push(TopBlock {
+                range: span,
+                first_line: line,
+                last_line: line,
+                gap_before: first_gap,
+                kind: TopBlockKind::Paragraph,
+                children: Vec::new(),
+            });
+            return;
+        }
+        let mut start = span.start;
+        let mut first = true;
+        while start < span.end {
+            let mut end = (start + chunk_cap).min(span.end);
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.push(TopBlock {
+                range: start..end,
+                first_line: line,
+                last_line: line,
+                gap_before: if first { first_gap } else { 0.0 },
+                kind: TopBlockKind::Paragraph,
+                children: Vec::new(),
+            });
+            first = false;
+            start = end;
+        }
+    }
+
+    /// 巨型文档行级增量更新：仅重建 `[first_line..=new_last_line]` 涉及的纯文本块，返回 `(旧替换区间, 新条目数)`，避免整篇重解析与克隆。
+    pub fn splice_plain_lines(
+        &mut self,
+        old_first_line: usize,
+        old_last_line: usize,
+        doc: &crate::Document,
+        new_last_line: usize,
+        byte_delta: isize,
+        line_delta: isize,
+        metrics: &BlockMetrics,
+    ) -> (Span, usize) {
+        let start_ix = self
+            .items
+            .partition_point(|b| b.last_line < old_first_line);
+        let mut end_ix = start_ix;
+        while end_ix < self.items.len() && self.items[end_ix].first_line <= old_last_line {
+            end_ix += 1;
+        }
+        // 尽量回退/覆盖同组首行前一个兄弟块，保证超长行分块完整。
+        let cover_first = self
+            .items
+            .get(start_ix)
+            .map_or(old_first_line, |b| b.first_line.min(old_first_line));
+        let cover_last = end_ix
+            .checked_sub(1)
+            .and_then(|i| self.items.get(i))
+            .map_or(new_last_line, |b| {
+                let shifted_last = b.last_line.saturating_add_signed(line_delta);
+                shifted_last.max(new_last_line)
+            });
+
+        let mut replacement = Vec::new();
+        let prev_nonempty = start_ix
+            .checked_sub(1)
+            .and_then(|i| self.items.get(i))
+            .is_some_and(|b| b.kind != TopBlockKind::Empty);
+        let mut pending_gap = None;
+        let doc_lines = doc.line_count();
+        for line in cover_first..=cover_last.min(doc_lines.saturating_sub(1)) {
+            let line_start = doc.line_start(line);
+            let line_end = if line + 1 < doc_lines {
+                doc.line_start(line + 1)
+            } else {
+                doc.len()
+            };
+            if line_start == line_end {
+                replacement.push(TopBlock {
+                    range: line_start..line_end,
+                    first_line: line,
+                    last_line: line,
+                    gap_before: 0.0,
+                    kind: TopBlockKind::Empty,
+                    children: Vec::new(),
+                });
+            } else if doc.is_blank_line(line) {
+                if line == cover_first && prev_nonempty {
+                    pending_gap = Some(metrics.paragraph);
+                } else {
+                    replacement.push(TopBlock {
+                        range: line_start..line_end,
+                        first_line: line,
+                        last_line: line,
+                        gap_before: pending_gap.take().unwrap_or(0.0),
+                        kind: TopBlockKind::Empty,
+                        children: Vec::new(),
+                    });
+                }
+            } else {
+                let text = doc.slice(line_start..line_end);
+                let gap = pending_gap.take().unwrap_or(0.0);
+                let base = replacement.len();
+                Self::push_plain_line_chunks(&text, line, 0..text.len(), gap, &mut replacement);
+                for item in &mut replacement[base..] {
+                    item.range.start += line_start;
+                    item.range.end += line_start;
+                }
+            }
+        }
+
+        fn shift_node(node: &mut TopBlock, byte_delta: isize, line_delta: isize) {
+            node.range.start = node.range.start.saturating_add_signed(byte_delta);
+            node.range.end = node.range.end.saturating_add_signed(byte_delta);
+            node.first_line = node.first_line.saturating_add_signed(line_delta);
+            node.last_line = node.last_line.saturating_add_signed(line_delta);
+            for child in &mut node.children {
+                shift_node(child, byte_delta, line_delta);
+            }
+        }
+        for tail in &mut self.items[end_ix..] {
+            shift_node(tail, byte_delta, line_delta);
+        }
+        let new_count = replacement.len();
+        self.items.splice(start_ix..end_ix, replacement);
+        (start_ix..end_ix, new_count)
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -852,5 +1074,45 @@ mod tests {
             margins_for(TopBlockKind::Empty, &BlockMetrics::default()),
             (PARAGRAPH_GAP, PARAGRAPH_GAP)
         );
+    }
+
+    #[test]
+    fn fast_plain_and_splice_plain_lines_preserve_offsets() {
+        let mut src = String::from("# 标题\n\n");
+        for i in 0..50 {
+            src.push_str(&format!("line {i}\n"));
+        }
+        src.push_str("\n\nlast line\n");
+        let cut = crate::prefix_boundary(&src, 32).max(0);
+        let prefix_md = (cut > 0).then(|| crate::Markdown::parse(&src[..cut]));
+        let prefix = prefix_md.as_ref().map(|md| (md, cut));
+        let metrics = BlockMetrics::default();
+        let mut tree = BlockTree::build_fast_plain(&src, prefix, &metrics, &BTreeSet::new());
+        assert!(!tree.items.is_empty());
+        assert_eq!(tree.items[0].range.start, 0);
+        assert_eq!(tree.items.last().unwrap().range.end, src.len());
+        for w in tree.items.windows(2) {
+            assert!(w[0].range.end <= w[1].range.start);
+            assert!(w[0].last_line <= w[1].first_line);
+        }
+
+        // 在第 10 行插入一行，仅局部重算受影响行并正确平移后续偏移。
+        let mut doc = crate::Document::new(&src);
+        let line10 = doc.line_start(10);
+        doc.edit(
+            line10..line10,
+            "inserted\n",
+            crate::Selection::caret(line10),
+            crate::Selection::caret(line10 + 9),
+        );
+        let (old_splice, new_count) =
+            tree.splice_plain_lines(10, 10, &doc, 11, 9, 1, &metrics);
+        assert_eq!(old_splice.len(), 1);
+        assert_eq!(new_count, 2);
+        assert_eq!(tree.items.last().unwrap().range.end, doc.len());
+        for w in tree.items.windows(2) {
+            assert!(w[0].range.end <= w[1].range.start);
+            assert!(w[0].last_line <= w[1].first_line);
+        }
     }
 }

@@ -385,7 +385,9 @@ impl EditorView {
                         }
                         let batch_cap = if is_tier1 { unmeasured } else { 64 };
                         let batch = entity.update(cx, |this, _| {
-                            this.editor.heights.next_unmeasured_batch(center, batch_cap)
+                            this.editor
+                                .heights
+                                .next_unmeasured_batch_with_scope(center, batch_cap, is_tier1)
                         });
                         if batch.is_empty() {
                             return;
@@ -423,7 +425,15 @@ impl EditorView {
                                 this.editor.heights.set_measured_batch(&measured);
                             });
                         }
-                        if entity.read(cx).editor.heights.unmeasured_count() > 0 {
+                        let need_more = {
+                            let ed = entity.read(cx);
+                            if is_tier1 {
+                                ed.editor.heights.unmeasured_count() > 0
+                            } else {
+                                ed.editor.heights.has_unmeasured_near(center, 48)
+                            }
+                        };
+                        if need_more {
                             window.request_animation_frame();
                         }
                     },
@@ -1043,15 +1053,17 @@ impl EditorView {
         );
         let picture_edit = syntax_live.and_then(|m| {
             let selection_range = selection.range();
-            m.pictures.iter().find(|p| {
-                p.block
-                    && p.range.start >= start
-                    && p.range.start < span.end
-                    && ((editor_focused && active && selection_range.is_empty())
-                        || (self.selected_picture == Some(p.range.start)
-                            && selection_range.start >= p.range.start
-                            && selection_range.end <= p.range.end))
-            })
+            let idx = m.pictures.partition_point(|p| p.range.start < start);
+            m.pictures[idx..]
+                .iter()
+                .take_while(|p| p.range.start < span.end)
+                .find(|p| {
+                    p.block
+                        && ((editor_focused && active && selection_range.is_empty())
+                            || (self.selected_picture == Some(p.range.start)
+                                && selection_range.start >= p.range.start
+                                && selection_range.end <= p.range.end))
+                })
         });
         if let Some(p) = picture_edit {
             revealed.push(p.range.clone());
@@ -1519,9 +1531,13 @@ impl EditorView {
             || syntax_live.is_some_and(|s| {
                 !self.emoji_suggest.is_open()
                     && editor_focused
-                    && s.emojis
-                        .iter()
-                        .any(|e| e.range.start >= span.start && e.range.end <= span.end && revealed.contains(&e.range))
+                    && {
+                        let idx = s.emojis.partition_point(|e| e.range.start < span.start);
+                        s.emojis[idx..]
+                            .iter()
+                            .take_while(|e| e.range.start < span.end)
+                            .any(|e| e.range.end <= span.end && revealed.contains(&e.range))
+                    }
             })
         {
             let preview_geometry = Geometry {
