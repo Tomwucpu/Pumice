@@ -11,10 +11,12 @@ pub mod hub;
 mod palette;
 mod quick_open;
 mod rename_modal;
+mod settings_window;
 mod titlebar;
 mod toast;
 mod welcome;
 pub mod workspace;
 
 pub use hub::{AppHub, WindowLaunch};
+pub use settings_window::SettingsWindow;
 pub use workspace::Workspace;

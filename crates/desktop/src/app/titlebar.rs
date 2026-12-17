@@ -16,7 +16,6 @@ pub struct TitlebarProps {
     pub file_menu_open: bool,
     pub file_menu_trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub sidebar_open: bool,
-    pub show_settings: bool,
     pub is_dark: bool,
     pub is_maximized: bool,
 }
@@ -33,9 +32,7 @@ pub fn render_titlebar(
     let owner_settings = entity.clone();
     let trigger_bounds = props.file_menu_trigger_bounds;
 
-    let title = if props.show_settings {
-        "设置".to_string()
-    } else if props.dirty {
+    let title = if props.dirty {
         format!("{} •", props.doc_name)
     } else {
         props.doc_name
@@ -67,7 +64,7 @@ pub fn render_titlebar(
                 .child(
                     IconButton::new("tb-sidebar", icons::SIDEBAR)
                         .size(IconButtonSize::Lg)
-                        .active(props.sidebar_open && !props.show_settings)
+                        .active(props.sidebar_open)
                         .tooltip("切换侧边栏 (Ctrl+Shift+L)")
                         .on_click(move |_, window, cx| {
                             owner_sidebar.update(cx, |this, cx| this.toggle_sidebar(window, cx));
@@ -144,10 +141,9 @@ pub fn render_titlebar(
                 .child(
                     IconButton::new("tb-settings", icons::SETTINGS)
                         .size(IconButtonSize::Lg)
-                        .active(props.show_settings)
-                        .tooltip("偏好设置")
+                        .tooltip("偏好设置 (Ctrl+,)")
                         .on_click(move |_, window, cx| {
-                            owner_settings.update(cx, |this, cx| this.toggle_settings(window, cx));
+                            owner_settings.update(cx, |this, cx| this.open_settings(window, cx));
                         }),
                 ),
         )

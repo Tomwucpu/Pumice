@@ -1,5 +1,7 @@
-//! 独立设置实体 `SettingsView` 与强类型事件 `SettingsEvent`。
+//! Winc 风格独立设置实体 `SettingsView` 与强类型事件 `SettingsEvent`。
 
+mod appearance_panel;
+pub mod catalog;
 mod file_panel;
 mod glob_modal;
 mod image_panel;
@@ -9,24 +11,29 @@ pub mod state;
 use std::time::Instant;
 
 use gpui::{
-    AppContext, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div,
+    AnyElement, AppContext, Context, CursorStyle, Entity, EventEmitter, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Subscription, Window, WindowControlArea, div,
     prelude::FluentBuilder as _, px,
 };
 use pumice_storage::{
-    DefaultExtensionPreset, FileSettings, ImageMode, ImageSettings, MarkdownSettings, Settings,
-    SidebarSettings, normalize_default_extension,
+    Appearance, DefaultExtensionPreset, FileSettings, ImageMode, ImageSettings, MarkdownSettings,
+    Settings, SidebarSettings, normalize_default_extension,
 };
 
+use catalog::{SettingGroupSlice, SettingId, count_group_items, groups_for_section, search_settings};
 use state::{SettingsSection, SettingsUiState};
 use crate::ui::{
-    Field, ListRow, SectionHeader, anim, file_dialog, icons,
-    theme::ActiveTheme,
+    Button, ButtonSize, ButtonVariant, Field, IconButton, IconButtonSize, SettingCard, SettingPage,
+    file_dialog, icons,
+    theme::{ActiveTheme, fade, mix},
+    toggle_window_maximize,
 };
 
 #[derive(Clone, Debug)]
 pub enum SettingsEvent {
     Close,
+    AppearanceChanged(Appearance),
     SidebarChanged(SidebarSettings),
     ImagesChanged(ImageSettings),
     MarkdownChanged(MarkdownSettings),
@@ -38,14 +45,16 @@ pub enum SettingsEvent {
 
 pub struct SettingsView {
     pub(super) ui: SettingsUiState,
+    pub(super) appearance: Appearance,
     pub(super) sidebar: SidebarSettings,
     pub(super) images: ImageSettings,
     pub(super) markdown: MarkdownSettings,
     pub(super) file: FileSettings,
     pub(super) has_history: bool,
+    pub(super) search_field: Entity<Field>,
     pub(super) path_field: Entity<Field>,
     pub(super) ext_field: Entity<Field>,
-    generation: usize,
+    _subscriptions: Vec<Subscription>,
 }
 
 fn has_any_history(settings: &Settings) -> bool {
@@ -54,51 +63,57 @@ fn has_any_history(settings: &Settings) -> bool {
         || !settings.sidebar.pinned_folders.is_empty()
 }
 
+fn section_icon(section: SettingsSection) -> &'static str {
+    match section {
+        SettingsSection::Appearance => icons::APPEARANCE,
+        SettingsSection::File => icons::FILE,
+        SettingsSection::Image => icons::IMAGE,
+        SettingsSection::Markdown => icons::MARKDOWN,
+    }
+}
+
 impl SettingsView {
     pub fn new(settings: &Settings, cx: &mut Context<Self>) -> Self {
-        let path_field = cx.new(|cx| Field::new_mono(&settings.images.directory, cx));
+        let search_field = cx.new(|cx| Field::new("", cx).placeholder("搜索设置").plain().compact());
+        let path_field = cx.new(|cx| {
+            Field::new_mono(&settings.images.directory, cx)
+                .placeholder("例如：./${filename}.assets")
+                .compact()
+        });
         let ext_field = cx.new(|cx| {
             Field::new_mono(settings.file.effective_extension(), cx)
                 .placeholder("例如：md、markdown、rmd")
                 .compact()
         });
+        let search_sub = cx.observe(&search_field, |this, field, cx| {
+            let version = field.read(cx).content_version();
+            if version != this.ui.last_search_version {
+                this.ui.last_search_version = version;
+                this.ui.dropdown_open = None;
+                this.ui.scroll.reset();
+            }
+            cx.notify();
+        });
         let mut ui = SettingsUiState::default();
         ui.custom_ext_editing = settings.file.extension_preset() == DefaultExtensionPreset::Custom;
         Self {
             ui,
+            appearance: settings.appearance,
             sidebar: settings.sidebar.clone(),
             images: settings.images.clone(),
             markdown: settings.markdown,
             file: settings.file.clone(),
             has_history: has_any_history(settings),
+            search_field,
             path_field,
             ext_field,
-            generation: 0,
+            _subscriptions: vec![search_sub],
         }
-    }
-
-    pub fn open(&mut self, settings: &Settings, cx: &mut Context<Self>) {
-        self.sidebar = settings.sidebar.clone();
-        self.images = settings.images.clone();
-        self.markdown = settings.markdown;
-        self.file = settings.file.clone();
-        self.has_history = has_any_history(settings);
-        self.ui.dropdown_open = None;
-        self.ui.glob_modal = None;
-        self.ui.custom_ext_editing =
-            self.file.extension_preset() == DefaultExtensionPreset::Custom;
-        self.ui.scroll.reset();
-        self.ui.glob_scroll.reset();
-        let directory = self.images.directory.clone();
-        self.path_field.update(cx, |field, cx| field.set(&directory, cx));
-        let ext = self.file.effective_extension().to_owned();
-        self.ext_field.update(cx, |field, cx| field.set(&ext, cx));
-        self.generation += 1;
-        cx.notify();
     }
 
     /// 供外部或跨窗口广播全量同步最新配置与历史状态。
     pub fn sync_all(&mut self, settings: &Settings, cx: &mut Context<Self>) {
+        self.appearance = settings.appearance;
         self.sidebar = settings.sidebar.clone();
         self.images = settings.images.clone();
         self.markdown = settings.markdown;
@@ -111,6 +126,25 @@ impl SettingsView {
         self.path_field.update(cx, |field, cx| field.set(&directory, cx));
         let ext = self.file.effective_extension().to_owned();
         self.ext_field.update(cx, |field, cx| field.set(&ext, cx));
+        cx.notify();
+    }
+
+    /// 聚焦左侧搜索框并全选现有关键词（用于 `Ctrl+F`）。
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_field.update(cx, |field, cx| field.select_all(cx));
+        self.search_field.read(cx).focus().focus(window);
+        cx.notify();
+    }
+
+    /// 清空搜索关键词并复位滚动位置。
+    pub fn clear_search(&mut self, cx: &mut Context<Self>) {
+        if self.search_field.read(cx).text().is_empty() {
+            return;
+        }
+        self.search_field.update(cx, |field, cx| field.set("", cx));
+        self.ui.last_search_version = self.search_field.read(cx).content_version();
+        self.ui.dropdown_open = None;
+        self.ui.scroll.reset();
         cx.notify();
     }
 
@@ -132,23 +166,53 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// 尝试提交图片路径与自定义扩展名并关闭设置页；路径不合法时发送提示并返回 `false`。
-    pub fn try_close(&mut self, cx: &mut Context<Self>) -> bool {
+    /// 提交自定义图片目录；当 `notify_empty` 为真且自定义路径为空时发出提示并返回 `false`。
+    pub(super) fn commit_custom_image_dir(
+        &mut self,
+        notify_empty: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let directory = self.path_field.read(cx).text().trim().to_owned();
         if self.images.mode == ImageMode::Custom && directory.is_empty() {
-            cx.emit(SettingsEvent::Notice("请输入自定义图片目录".into()));
+            if notify_empty {
+                cx.emit(SettingsEvent::Notice("请输入自定义图片目录".into()));
+            }
+            return false;
+        }
+        if self.images.directory != directory {
+            self.images.directory = directory;
+            cx.emit(SettingsEvent::ImagesChanged(self.images.clone()));
+        }
+        true
+    }
+
+    /// 切组或失焦时静默提交未落盘的文本输入（扩展名与非空图片路径）。
+    pub(super) fn commit_pending_inputs_silent(&mut self, cx: &mut Context<Self>) {
+        self.commit_custom_extension(cx);
+        let _ = self.commit_custom_image_dir(false, cx);
+    }
+
+    /// 关闭窗口前校验并提交全部输入；自定义图片目录为空时拦截关闭并提示。
+    pub fn validate_before_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.commit_custom_image_dir(true, cx) {
             return false;
         }
         self.commit_custom_extension(cx);
-        self.images.directory = directory;
         self.ui.dropdown_open = None;
         self.ui.glob_modal = None;
-        cx.emit(SettingsEvent::ImagesChanged(self.images.clone()));
+        true
+    }
+
+    /// 尝试提交配置并发出关闭事件。
+    pub fn try_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.validate_before_close(cx) {
+            return false;
+        }
         cx.emit(SettingsEvent::Close);
         true
     }
 
-    /// Esc 逐层关闭：Glob 弹窗 -> 下拉菜单 -> 尝试关闭设置页。
+    /// Esc 逐层关闭：Glob 弹窗 → 下拉菜单 → 清空非空搜索词 → 校验并关闭设置窗口。
     pub fn dismiss_overlay_or_close(&mut self, cx: &mut Context<Self>) -> bool {
         if self.ui.glob_modal.is_some() {
             self.close_glob_modal(cx);
@@ -157,6 +221,10 @@ impl SettingsView {
         if self.ui.dropdown_open.is_some() {
             self.ui.dropdown_open = None;
             cx.notify();
+            return true;
+        }
+        if !self.search_field.read(cx).text().is_empty() {
+            self.clear_search(cx);
             return true;
         }
         self.try_close(cx)
@@ -205,6 +273,98 @@ impl SettingsView {
         })
         .detach();
     }
+
+    /// 统一单项设置渲染入口：供正常分组页与跨分组搜索结果页复用。
+    fn render_setting_item(&self, id: SettingId, cx: &mut Context<Self>) -> AnyElement {
+        match id {
+            SettingId::ThemeAppearance => appearance_panel::render_theme_appearance(self, cx),
+            SettingId::StartupAction
+            | SettingId::OutlineCollapsible
+            | SettingId::DefaultExtension
+            | SettingId::AutoSave
+            | SettingId::AutoSaveOnSwitch
+            | SettingId::RecoverDrafts
+            | SettingId::RememberRecent
+            | SettingId::ClearHistory
+            | SettingId::DropFolder
+            | SettingId::DropMarkdown
+            | SettingId::DropOther
+            | SettingId::ShowHiddenFiles
+            | SettingId::TreeFilter
+            | SettingId::LibraryFilter => file_panel::render_file_item(self, id, cx),
+            SettingId::ImageSaveMode
+            | SettingId::ImageAllowTypora
+            | SettingId::ImagePastePng => image_panel::render_image_item(self, id, cx),
+            SettingId::MdHighlight
+            | SettingId::MdSuperscript
+            | SettingId::MdSubscript
+            | SettingId::MdInlineMath
+            | SettingId::MdAutoPairBrackets
+            | SettingId::MdAutoPairMarkdown
+            | SettingId::MdRemapCjkPunctuation => markdown_panel::render_markdown_item(self, id, cx),
+        }
+    }
+
+    fn render_group_cards(
+        &self,
+        groups: &[SettingGroupSlice],
+        include_section_prefix: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut page = SettingPage::new();
+        for group in groups {
+            let heading = if include_section_prefix {
+                format!("{} · {}", group.section.label(), group.group)
+            } else {
+                group.group.to_owned()
+            };
+            let rows: Vec<AnyElement> = group
+                .items
+                .iter()
+                .map(|&id| self.render_setting_item(id, cx))
+                .collect();
+            page = page.section(SettingCard::new().heading(heading).rows(rows));
+        }
+        page.into_any_element()
+    }
+
+    fn render_search_empty(&self, query: &str, cx: &mut Context<Self>) -> AnyElement {
+        let theme = *cx.theme();
+        let entity = cx.entity();
+        div()
+            .w_full()
+            .pt(px(88.))
+            .px(px(24.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(10.))
+            .child(icons::icon(icons::SEARCH, 26., fade(theme.text.muted, 0.7)))
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text.primary)
+                    .child(format!("未找到与「{query}」匹配的设置项")),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme.text.muted)
+                    .child("可尝试搜索中文关键词或英文别名（如 dark、glob、latex、自动保存）"),
+            )
+            .child(
+                div().pt(px(4.)).occlude().child(
+                    Button::new("settings-empty-clear", "清空搜索")
+                        .variant(ButtonVariant::Secondary)
+                        .size(ButtonSize::Sm)
+                        .on_click(move |_, _, cx| {
+                            entity.update(cx, |this, cx| this.clear_search(cx));
+                        }),
+                ),
+            )
+            .into_any_element()
+    }
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -219,70 +379,286 @@ impl Render for SettingsView {
         let theme = *cx.theme();
         let section = self.ui.active_section;
         let entity = cx.entity();
+        let raw_query = self.search_field.read(cx).text();
+        let trimmed_query = raw_query.trim().to_owned();
+        let searching = !trimmed_query.is_empty();
+        let search_focused = self.search_field.read(cx).focus().is_focused(window);
 
-        let nav_item = |target: SettingsSection, icon: &'static str, label: &'static str| {
-            let active = section == target;
+        let search_groups = if searching {
+            search_settings(&trimmed_query)
+        } else {
+            Vec::new()
+        };
+        let search_match_count = count_group_items(&search_groups);
+        let is_maximized = window.is_maximized();
+        // 非最大化时为窗口外缘留出 5px 原生缩放热区，避免 HTCAPTION 覆盖系统缩放边框。
+        let edge_inset = if is_maximized { 0. } else { 5. };
+
+        // 左侧搜索框（Winc 中性圆角搜索输入，occlude 隔离底层窗口拖拽热区）
+        let search_bg = mix(
+            theme.surfaces.panel_bg,
+            theme.text.primary,
+            if theme.dark { 0.06 } else { 0.045 },
+        );
+        let search_border = if search_focused {
+            fade(theme.accent.primary, 1.0)
+        } else {
+            fade(theme.borders.subtle, 0.9)
+        };
+        let clear_entity = entity.clone();
+        let search_box = div()
+            .w_full()
+            .h(px(30.))
+            .px(px(9.))
+            .rounded(px(7.))
+            .bg(search_bg)
+            .border_1()
+            .border_color(search_border)
+            .occlude()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(icons::icon(icons::SEARCH, 13., theme.text.muted))
+            .child(div().flex_1().min_w(px(0.)).child(self.search_field.clone()))
+            .when(!raw_query.is_empty(), |el| {
+                el.child(
+                    IconButton::new("settings-search-clear", icons::CLOSE)
+                        .size(IconButtonSize::Xs)
+                        .icon_size(10.)
+                        .tooltip("清空搜索 (Esc)")
+                        .on_click(move |_, _, cx| {
+                            clear_entity.update(cx, |this, cx| this.clear_search(cx));
+                        }),
+                )
+            });
+
+        // 左侧导航项（中性灰激活胶囊，无蓝色高亮；每项 occlude 隔离拖拽热区）
+        let nav_active_bg = mix(
+            theme.surfaces.panel_bg,
+            theme.text.primary,
+            if theme.dark { 0.10 } else { 0.08 },
+        );
+        let mut nav_list = div().mt(px(4.)).px(px(10.)).flex().flex_col().gap(px(2.));
+        for target in SettingsSection::ALL {
+            let active = !searching && section == target;
             let nav_entity = entity.clone();
-            ListRow::new(("settings-nav", target as usize))
-                .height(32.)
-                .padding(10., 0.)
-                .gap(8.)
-                .radius(6.)
-                .active(active)
-                .on_click(move |_, _, cx| {
-                    nav_entity.update(cx, |this, cx| {
-                        this.commit_custom_extension(cx);
-                        this.ui.active_section = target;
-                        this.ui.dropdown_open = None;
-                        this.ui.scroll.reset();
-                        cx.notify();
-                    });
-                })
-                .child(icons::icon(
-                    icon,
-                    14.,
-                    if active {
-                        theme.accent.primary
-                    } else {
-                        theme.text.muted
-                    },
-                ))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .when(active, |el| el.font_weight(FontWeight::SEMIBOLD))
-                        .text_color(if active {
+            nav_list = nav_list.child(
+                div()
+                    .id(("settings-nav", target as usize))
+                    .h(px(34.))
+                    .px(px(10.))
+                    .rounded(px(7.))
+                    .occlude()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .cursor(CursorStyle::PointingHand)
+                    .when(active, |el| el.bg(nav_active_bg))
+                    .when(!active, |el| {
+                        el.hover(move |style| {
+                            style.bg(theme.states.hover).text_color(theme.text.primary)
+                        })
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        nav_entity.update(cx, |this, cx| {
+                            this.commit_pending_inputs_silent(cx);
+                            if !this.search_field.read(cx).text().is_empty() {
+                                this.search_field.update(cx, |f, cx| f.set("", cx));
+                                this.ui.last_search_version =
+                                    this.search_field.read(cx).content_version();
+                            }
+                            this.ui.active_section = target;
+                            this.ui.dropdown_open = None;
+                            this.ui.scroll.reset();
+                            cx.notify();
+                        });
+                    })
+                    .child(icons::icon(
+                        section_icon(target),
+                        15.,
+                        if active {
                             theme.text.primary
                         } else {
-                            theme.text.secondary
-                        })
-                        .child(label),
-                )
-        };
+                            theme.text.muted
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .when(active, |el| el.font_weight(FontWeight::MEDIUM))
+                            .text_color(if active {
+                                theme.text.primary
+                            } else {
+                                theme.text.secondary
+                            })
+                            .child(target.label()),
+                    ),
+            );
+        }
 
-        let nav = div()
-            .w(px(184.))
+        let sidebar = div()
+            .w(px(220.))
             .flex_shrink_0()
             .h_full()
-            .p(px(14.))
             .bg(theme.surfaces.panel_bg)
             .border_r_1()
-            .border_color(theme.borders.subtle)
+            .border_color(fade(theme.borders.subtle, 0.85))
             .flex()
             .flex_col()
-            .gap(px(4.))
-            .child(SectionHeader::new("分组").px(10.).pt(0.))
-            .child(nav_item(SettingsSection::File, icons::FOLDER, "文件"))
-            .child(nav_item(SettingsSection::Image, icons::FILE, "图片"))
-            .child(nav_item(SettingsSection::Markdown, icons::MODE, "Markdown"));
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.commit_pending_inputs_silent(cx);
+                    if this.ui.dropdown_open.is_some() {
+                        this.ui.dropdown_open = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            // 侧栏顶部 44px 与右侧标题栏对齐，搜索框外围顶部留白可拖拽窗口。
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(44.))
+                    .flex_shrink_0()
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(edge_inset))
+                            .bottom_0()
+                            .left(px(edge_inset))
+                            .right_0()
+                            .window_control_area(WindowControlArea::Drag),
+                    )
+                    .child(search_box),
+            )
+            .child(nav_list);
 
-        let content = match section {
-            SettingsSection::File => file_panel::render_file_panel(self, cx),
-            SettingsSection::Image => image_panel::render_image_panel(self, cx),
-            SettingsSection::Markdown => markdown_panel::render_markdown_panel(self, cx),
+        // 右侧顶部栏：面包屑（设置 > 当前分组 / 搜索结果）+ 原生窗口控制按钮
+        let breadcrumb_title = if searching {
+            "搜索结果"
+        } else {
+            section.label()
+        };
+        let window_controls = {
+            let close_entity = entity.clone();
+            let min_btn = IconButton::new("settings-win-min", icons::MINIMIZE)
+                .window_control(WindowControlArea::Min)
+                .height(44.)
+                .tooltip("最小化")
+                .on_click(|_, window, cx| {
+                    cx.stop_propagation();
+                    window.minimize_window();
+                });
+            let max_btn = IconButton::new(
+                "settings-win-max",
+                if is_maximized {
+                    icons::RESTORE
+                } else {
+                    icons::MAXIMIZE
+                },
+            )
+            .window_control(WindowControlArea::Max)
+            .height(44.)
+            .tooltip(if is_maximized { "向下还原" } else { "最大化" })
+            .on_click(|_, window, cx| {
+                cx.stop_propagation();
+                toggle_window_maximize(window);
+            });
+            let close_btn = IconButton::new("settings-win-close", icons::CLOSE)
+                .danger(true)
+                .window_control(WindowControlArea::Close)
+                .height(44.)
+                .tooltip("关闭")
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    close_entity.update(cx, |this, cx| {
+                        let _ = this.try_close(cx);
+                    });
+                });
+
+            div()
+                .flex()
+                .items_start()
+                .flex_shrink_0()
+                .child(min_btn)
+                .child(max_btn)
+                .child(close_btn)
         };
 
-        let page = div()
+        let header = div()
+            .h(px(44.))
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .items_start()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.commit_pending_inputs_silent(cx);
+                    if this.ui.dropdown_open.is_some() {
+                        this.ui.dropdown_open = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .pt(px(edge_inset))
+                    .pb(px(edge_inset))
+                    .pl(px(24.))
+                    .pr(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(theme.text.muted)
+                            .child("设置"),
+                    )
+                    .child(icons::icon(icons::CHEVRON_RIGHT, 10., theme.text.muted))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text.primary)
+                            .child(breadcrumb_title),
+                    )
+                    .when(searching, |el| {
+                        el.child(
+                            div()
+                                .ml(px(2.))
+                                .text_size(px(11.5))
+                                .text_color(theme.text.muted)
+                                .child(format!("{search_match_count} 项")),
+                        )
+                    }),
+            )
+            .child(window_controls);
+
+        let content = if searching {
+            if search_groups.is_empty() {
+                self.render_search_empty(&trimmed_query, cx)
+            } else {
+                self.render_group_cards(&search_groups, true, cx)
+            }
+        } else {
+            let groups = groups_for_section(section);
+            self.render_group_cards(&groups, false, cx)
+        };
+
+        div()
             .id("settings-container")
             .relative()
             .flex_1()
@@ -291,39 +667,51 @@ impl Render for SettingsView {
             .flex()
             .bg(theme.surfaces.window_bg)
             .text_color(theme.text.primary)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.commit_custom_extension(cx);
-                    if this.ui.dropdown_open.is_some() {
-                        this.ui.dropdown_open = None;
-                        cx.notify();
-                    }
-                }),
-            )
-            .child(nav)
+            .child(sidebar)
             .child(
                 div()
                     .relative()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .h_full()
                     .flex()
                     .flex_col()
+                    .child(header)
                     .child(
                         div()
-                            .id("settings-scroll")
+                            .relative()
                             .flex_1()
+                            .min_w_0()
                             .min_h_0()
                             .w_full()
-                            .overflow_y_scroll()
-                            .track_scroll(self.ui.scroll.handle())
-                            .child(content),
-                    )
-                    .child(self.ui.scroll.capture_wheel()),
+                            .flex()
+                            .flex_col()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.commit_pending_inputs_silent(cx);
+                                    if this.ui.dropdown_open.is_some() {
+                                        this.ui.dropdown_open = None;
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-scroll")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .w_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(self.ui.scroll.handle())
+                                    .child(content),
+                            )
+                            .child(self.ui.scroll.capture_wheel())
+                            .child(self.ui.scroll.vertical_scrollbar("settings-scrollbar")),
+                    ),
             )
-            .children(self.render_glob_modal(cx));
-
-        anim::fade_slide_in(page, ("settings-page", self.generation), 8., anim::PAGE)
+            .children(self.render_glob_modal(cx))
     }
 }

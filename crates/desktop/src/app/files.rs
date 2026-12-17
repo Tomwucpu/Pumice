@@ -178,19 +178,6 @@ impl DocumentSession {
         AppHub::broadcast_settings(self.window_id, self.settings.clone(), cx);
     }
 
-    pub fn clear_history(&mut self, include_pinned: bool, cx: &mut Context<Workspace>) {
-        self.settings.recent.clear();
-        self.settings.sidebar.recent_folders.clear();
-        self.settings.file.last_opened_file = None;
-        if include_pinned {
-            self.settings.sidebar.pinned_folders.clear();
-        }
-        if let Err(err) = self.persist_settings() {
-            let _ = err;
-        }
-        AppHub::broadcast_settings(self.window_id, self.settings.clone(), cx);
-    }
-
     pub fn discard_draft(&mut self, cx: &mut Context<Workspace>) {
         self.draft_timer.take();
         self.auto_save_timer.take();

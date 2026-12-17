@@ -26,15 +26,15 @@ pub mod tooltip;
 pub use button::{Button, ButtonSize, ButtonVariant};
 pub use divider::Divider;
 pub use field::{Field, bind_submit_cancel};
-pub use icon_button::{IconButton, IconButtonSize};
+pub use icon_button::{IconButton, IconButtonSize, toggle_window_maximize};
 pub use list_row::{ListRow, SplitFilename};
 pub use menu::{Backdrop, DropdownOption, MenuItem, MenuSurface};
 pub use modal::Modal;
 pub use popover::{DeferredPopoverPin, PopoverAlign, PopoverPlacement};
 pub use resize_handle::{DragGrip, GripOrientation, ResizeHandle};
-pub use section_header::{EmptyState, SectionHeader};
+pub use section_header::EmptyState;
 pub use segmented::{SegmentedControl, SegmentedOption};
-pub use setting_row::{ActionRow, PathPickRow, RadioRow, SelectRow, SettingCard, SettingPage, SwitchRow};
+pub use setting_row::{ActionRow, PathPickRow, SelectRow, SettingCard, SettingPage, SwitchRow};
 pub use smooth_scroll::{
     SmoothScrollHandle, SmoothScroller, WheelOutcome, capture_scroll_wheel, smooth_scroll_box,
 };

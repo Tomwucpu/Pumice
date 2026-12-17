@@ -9,8 +9,7 @@ use gpui::{prelude::*, *};
 use pumice_core::Selection;
 use pumice_storage::{
     Appearance, Draft, DropFolderAction, DropMarkdownAction, DropOtherAction, SUPPORTED_EXTENSIONS,
-    Settings, StartupAction, open_folder_in_explorer, read_document, rename_entry,
-    reveal_in_explorer,
+    Settings, StartupAction, read_document, rename_entry, reveal_in_explorer,
 };
 
 use super::{
@@ -33,7 +32,6 @@ use crate::features::{
         EditorEvent, EditorView, PrebuiltDocument, SelectionStats, count_selection_stats,
     },
     outline::{OutlineEvent, OutlineView},
-    settings::{SettingsEvent, SettingsView},
     sidebar::{SidebarEvent, SidebarView},
     table,
 };
@@ -63,7 +61,6 @@ pub struct Workspace {
     editor_view: AnyView,
     sidebar_view: AnyView,
     pub outline: Entity<OutlineView>,
-    pub settings_view: Entity<SettingsView>,
     pub session: DocumentSession,
     pub find: FindBarState,
     pub palette: PaletteState,
@@ -72,7 +69,6 @@ pub struct Workspace {
     pub file_menu: FileMenuState,
     pub content_footer: ContentFooterState,
     pub toast: ToastState,
-    pub show_settings: bool,
     selection_stats_cache: Option<SelectionStatsCache>,
     _subscriptions: Vec<Subscription>,
 }
@@ -103,7 +99,6 @@ impl Workspace {
                 StartupAction::RestoreLastFolders | StartupAction::RestoreLastFilesAndFolders
             )
         );
-        let settings_snapshot = session.settings.clone();
 
         let outline = cx.new(|cx| {
             let mut view = OutlineView::new();
@@ -124,7 +119,6 @@ impl Workspace {
         });
         let editor =
             cx.new(|cx| EditorView::new(markdown_options, edit_options, table_widths, window, cx));
-        let settings_view = cx.new(|cx| SettingsView::new(&settings_snapshot, cx));
         let editor_view = AnyView::from(editor.clone());
         let sidebar_view = AnyView::from(sidebar.clone());
 
@@ -158,10 +152,6 @@ impl Workspace {
                 }
                 SidebarEvent::SettingsChanged(next_sidebar) => {
                     this.session.settings.sidebar = next_sidebar.clone();
-                    let snapshot = this.session.settings.clone();
-                    this.settings_view.update(cx, |sv, cx| {
-                        sv.sync_all(&snapshot, cx);
-                    });
                     if let Err(err) = this.session.persist_settings() {
                         this.note(format!("无法保存设置：{err:#}"), cx);
                     }
@@ -170,7 +160,7 @@ impl Workspace {
                         this.session.settings.clone(),
                         cx,
                     );
-                    let w = if this.sidebar.read(cx).visible && !this.show_settings {
+                    let w = if this.sidebar.read(cx).visible {
                         this.sidebar.read(cx).state.width
                     } else {
                         0.0
@@ -229,83 +219,6 @@ impl Workspace {
                     let _ = window;
                     cx.notify();
                 }
-            }),
-            cx.subscribe_in(&settings_view, window, |this, _, event, window, cx| match event {
-                SettingsEvent::Close => {
-                    this.close_settings(window, cx);
-                }
-                SettingsEvent::SidebarChanged(sidebar_cfg) => {
-                    this.session.settings.sidebar = sidebar_cfg.clone();
-                    this.sidebar.update(cx, |sb, cx| sb.sync_settings(sidebar_cfg, cx));
-                    if let Err(err) = this.session.persist_settings() {
-                        this.note(format!("无法保存设置：{err:#}"), cx);
-                    }
-                    AppHub::broadcast_settings(
-                        this.session.window_id,
-                        this.session.settings.clone(),
-                        cx,
-                    );
-                }
-                SettingsEvent::ImagesChanged(images_cfg) => {
-                    this.session.settings.images = images_cfg.clone();
-                    if let Err(err) = this.session.persist_settings() {
-                        this.note(format!("无法保存设置：{err:#}"), cx);
-                    }
-                    AppHub::broadcast_settings(
-                        this.session.window_id,
-                        this.session.settings.clone(),
-                        cx,
-                    );
-                }
-                SettingsEvent::MarkdownChanged(md_cfg) => {
-                    this.session.settings.markdown = *md_cfg;
-                    let opts = this.session.markdown_options();
-                    let edit_opts = this.session.edit_options();
-                    this.editor
-                        .update(cx, |ed, cx| ed.apply_markdown_settings(opts, edit_opts, cx));
-                    if let Err(err) = this.session.persist_settings() {
-                        this.note(format!("无法保存设置：{err:#}"), cx);
-                    }
-                    AppHub::broadcast_settings(
-                        this.session.window_id,
-                        this.session.settings.clone(),
-                        cx,
-                    );
-                }
-                SettingsEvent::FileChanged(file_cfg) => {
-                    this.session.settings.file = file_cfg.clone();
-                    this.outline
-                        .update(cx, |o, cx| o.set_collapsible(file_cfg.outline_collapsible, cx));
-                    this.sidebar.update(cx, |sb, cx| {
-                        sb.sync_file_settings(
-                            file_cfg.effective_extension().to_owned(),
-                            file_cfg.remember_recent,
-                            cx,
-                        );
-                    });
-                    if file_cfg.auto_save {
-                        if this.editor.read(cx).editor.doc.is_dirty() {
-                            this.session.schedule_auto_save(cx);
-                        }
-                    } else {
-                        this.session.auto_save_timer.take();
-                    }
-                    if let Err(err) = this.session.persist_settings() {
-                        this.note(format!("无法保存设置：{err:#}"), cx);
-                    }
-                    AppHub::broadcast_settings(
-                        this.session.window_id,
-                        this.session.settings.clone(),
-                        cx,
-                    );
-                }
-                SettingsEvent::OpenDraftsFolder => {
-                    this.open_drafts_folder(cx);
-                }
-                SettingsEvent::RequestClearHistory => {
-                    this.confirm_clear_history(window, cx);
-                }
-                SettingsEvent::Notice(msg) => this.note(msg.clone(), cx),
             }),
         ];
 
@@ -366,7 +279,6 @@ impl Workspace {
             editor_view,
             sidebar_view,
             outline,
-            settings_view,
             session,
             find,
             palette,
@@ -375,7 +287,6 @@ impl Workspace {
             file_menu,
             content_footer: ContentFooterState::default(),
             toast: ToastState::default(),
-            show_settings: false,
             selection_stats_cache: None,
             _subscriptions: subscriptions,
         };
@@ -398,7 +309,6 @@ impl Workspace {
         self.editor.update(cx, |ed, cx| ed.clear_render_cache(cx));
         self.sidebar.update(cx, |_, cx| cx.notify());
         self.outline.update(cx, |_, cx| cx.notify());
-        self.settings_view.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
 
@@ -444,8 +354,6 @@ impl Workspace {
         let edit_opts = self.session.edit_options();
         self.editor
             .update(cx, |ed, cx| ed.apply_markdown_settings(opts, edit_opts, cx));
-        self.settings_view
-            .update(cx, |sv, cx| sv.sync_all(&settings, cx));
         if settings.file.auto_save {
             if self.editor.read(cx).editor.doc.is_dirty() {
                 self.session.schedule_auto_save(cx);
@@ -540,23 +448,13 @@ impl Workspace {
         }
     }
 
-    pub fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show_settings {
-            self.close_settings(window, cx);
-            if !self.sidebar.read(cx).visible {
-                self.sidebar.update(cx, |s, cx| s.toggle_visible(cx));
-            }
-        } else {
-            self.sidebar.update(cx, |s, cx| s.toggle_visible(cx));
-        }
+    pub fn toggle_sidebar(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar.update(cx, |s, cx| s.toggle_visible(cx));
         self.sync_overlay_blocks(cx);
         cx.notify();
     }
 
     pub fn toggle_source_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show_settings {
-            self.close_settings(window, cx);
-        }
         self.editor.update(cx, |ed, cx| ed.toggle_source(window, cx));
     }
 
@@ -924,9 +822,6 @@ impl Workspace {
                 self.update_title(window);
                 self.session.notice = None;
                 let recent = self.session.settings.recent.clone();
-                let snapshot = self.session.settings.clone();
-                self.settings_view
-                    .update(cx, |sv, cx| sv.sync_all(&snapshot, cx));
                 self.sidebar.update(cx, |sb, cx| {
                     sb.set_active_file(Some(target.clone()), recent, cx);
                     if sb.state.root.as_ref().is_some_and(|root| target.starts_with(root)) {
@@ -1115,90 +1010,18 @@ impl Workspace {
         }
     }
 
-    pub fn open_drafts_folder(&mut self, cx: &mut Context<Self>) {
-        let Some(store) = &self.session.store else {
-            self.note("本地草稿目录不可用", cx);
-            return;
-        };
-        match store
-            .ensure_drafts_dir()
-            .and_then(|dir| open_folder_in_explorer(&dir))
-        {
-            Ok(()) => {}
-            Err(err) => self.note(format!("无法打开草稿目录：{err:#}"), cx),
-        }
-    }
-
-    pub fn confirm_clear_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.modal {
-            return;
-        }
-        self.session.modal = true;
-        let reply = window.prompt(
-            PromptLevel::Warning,
-            "清除历史文件记录",
-            Some("选择是否一并清除在侧边栏中固定的文件夹。"),
-            &[
-                "只清除历史文件和文件夹",
-                "清除历史和固定的文件和文件夹",
-                "取消",
-            ],
-            cx,
-        );
-        cx.spawn_in(window, async move |weak, cx| {
-            let answer = reply.await.ok();
-            _ = weak.update_in(cx, |this, _, cx| {
-                this.session.modal = false;
-                match answer {
-                    Some(0) => this.clear_history(false, cx),
-                    Some(1) => this.clear_history(true, cx),
-                    _ => {}
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub fn clear_history(&mut self, include_pinned: bool, cx: &mut Context<Self>) {
-        self.session.clear_history(include_pinned, cx);
-        let sidebar_cfg = self.session.settings.sidebar.clone();
-        let recent = self.session.settings.recent.clone();
-        let snapshot = self.session.settings.clone();
-        self.sidebar.update(cx, |sb, cx| {
-            sb.sync_settings(&sidebar_cfg, cx);
-            sb.sync_recent_files(recent, cx);
-        });
-        self.settings_view
-            .update(cx, |sv, cx| sv.sync_all(&snapshot, cx));
-        self.toast.show(
-            if include_pinned {
-                "已清除历史和固定记录"
-            } else {
-                "已清除历史文件和文件夹记录"
-            },
-            cx,
-        );
-        cx.notify();
-    }
-
     pub fn remove_recent_file(&mut self, path: &Path, cx: &mut Context<Self>) {
         self.session.remove_recent(path, cx);
         let recent = self.session.settings.recent.clone();
-        let snapshot = self.session.settings.clone();
         self.sidebar
             .update(cx, |sb, cx| sb.sync_recent_files(recent, cx));
-        self.settings_view
-            .update(cx, |sv, cx| sv.sync_all(&snapshot, cx));
         cx.notify();
     }
 
     pub fn clear_recent_files_only(&mut self, cx: &mut Context<Self>) {
         self.session.clear_recent_files_only(cx);
-        let snapshot = self.session.settings.clone();
         self.sidebar
             .update(cx, |sb, cx| sb.sync_recent_files(Vec::new(), cx));
-        self.settings_view
-            .update(cx, |sv, cx| sv.sync_all(&snapshot, cx));
         self.toast.show("已清除最近文件", cx);
         cx.notify();
     }
@@ -1225,9 +1048,6 @@ impl Workspace {
         self.close_file_menu(cx);
         self.close_palette(window, cx);
         self.content_footer.close_word_count(cx);
-        if self.show_settings {
-            self.close_settings(window, cx);
-        }
         let recent = self.session.settings.recent.clone();
         let root = self.sidebar.read(cx).current_root();
         let sidebar_cfg = self.session.settings.sidebar.clone();
@@ -1434,9 +1254,6 @@ impl Workspace {
         }
 
         if let Some(folder) = open_folder {
-            if self.show_settings {
-                self.close_settings(window, cx);
-            }
             if !self.sidebar.read(cx).visible {
                 self.sidebar.update(cx, |sb, cx| sb.toggle_visible(cx));
             }
@@ -1446,9 +1263,6 @@ impl Workspace {
         }
 
         if !snippets.is_empty() {
-            if self.show_settings {
-                self.close_settings(window, cx);
-            }
             let pending = self.session.pending.clone();
             let joined = snippets.join("\n");
             self.editor.update(cx, |ed, cx| {
@@ -1459,9 +1273,6 @@ impl Workspace {
         }
 
         if let Some(md_path) = open_markdown {
-            if self.show_settings {
-                self.close_settings(window, cx);
-            }
             self.visit(Destination::Open(md_path), window, cx);
         }
     }
@@ -1529,43 +1340,15 @@ impl Workspace {
     }
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show_settings {
-            return;
-        }
         self.editor.update(cx, |ed, cx| table::grid_commit(ed, window, cx));
         self.close_file_menu(cx);
         self.close_quick_open(window, cx);
         self.close_rename_modal(window, cx);
-        self.close_find(window, cx);
         self.close_palette(window, cx);
         self.content_footer.close_word_count(cx);
         self.sidebar.update(cx, |sb, cx| sb.dismiss_menu(cx));
-        let snapshot = self.session.settings.clone();
-        self.settings_view
-            .update(cx, |sv, cx| sv.open(&snapshot, cx));
-        self.show_settings = true;
-        self.sync_overlay_blocks(cx);
-        cx.notify();
-    }
-
-    pub fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.show_settings {
-            return;
-        }
-        self.show_settings = false;
-        self.sync_overlay_blocks(cx);
-        self.editor.read(cx).focus_view(window);
-        cx.notify();
-    }
-
-    pub fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show_settings {
-            if self.settings_view.update(cx, |sv, cx| sv.try_close(cx)) {
-                self.close_settings(window, cx);
-            }
-        } else {
-            self.open_settings(window, cx);
-        }
+        self.session.flush_settings();
+        AppHub::open_settings_window(Some(self.session.settings.clone()), cx);
     }
 
     pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1588,45 +1371,31 @@ impl Workspace {
         if self.sidebar.update(cx, |sb, cx| sb.dismiss_menu(cx)) {
             return;
         }
-        // 5. 设置页内的 glob 弹窗 / 下拉框，以及设置页本身
-        if self.show_settings {
-            if self
-                .settings_view
-                .update(cx, |sv, cx| sv.dismiss_overlay_or_close(cx))
-            {
-                return;
-            }
-        }
-        // 6. 侧栏行内新建/重命名
+        // 5. 侧栏行内新建/重命名
         if self.sidebar.update(cx, |sb, cx| sb.dismiss_inline_edit(cx)) {
             self.editor.read(cx).focus_view(window);
             return;
         }
-        // 7. 命令面板
+        // 6. 命令面板
         if self.palette.open {
             self.close_palette(window, cx);
             return;
         }
-        // 8. 内容区字数统计浮层
+        // 7. 内容区字数统计浮层
         if self.content_footer.close_word_count(cx) {
             return;
         }
-        // 9. 查找条
+        // 8. 查找条
         if self.find.open {
             self.close_find(window, cx);
             return;
         }
-        // 10. 侧栏跨文件搜索
+        // 9. 侧栏跨文件搜索
         if self.sidebar.update(cx, |sb, cx| sb.dismiss_search(cx)) {
             self.editor.read(cx).focus_view(window);
             return;
         }
-        // 11. 关闭设置页（若停留在子页且未被第 5 步关闭）
-        if self.show_settings && self.settings_view.update(cx, |sv, cx| sv.try_close(cx)) {
-            self.close_settings(window, cx);
-            return;
-        }
-        // 12. 编辑器内部层级（表格 / 代码块 / IME / 联想 / 实时块）
+        // 10. 编辑器内部层级（表格 / 代码块 / IME / 联想 / 实时块）
         self.editor.update(cx, |ed, cx| {
             let _ = ed.handle_esc_layer(window, cx);
         });
@@ -1697,9 +1466,6 @@ impl Workspace {
     }
 
     pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show_settings {
-            return;
-        }
         self.content_footer.close_word_count(cx);
         self.find.open(window, cx);
         self.refresh_find(false, false, cx);
@@ -1761,9 +1527,6 @@ impl Workspace {
             Command::RevealFile => self.reveal_current_file(cx),
             Command::Find => self.open_find(window, cx),
             Command::SearchFiles => {
-                if self.show_settings {
-                    self.close_settings(window, cx);
-                }
                 self.sidebar.update(cx, |sb, cx| sb.open_search(window, cx));
                 self.sync_overlay_blocks(cx);
             }
@@ -1796,13 +1559,12 @@ impl Workspace {
 
     fn sync_overlay_blocks(&mut self, cx: &mut Context<Self>) {
         let sb_visible = self.sidebar.read(cx).visible;
-        let sb_width = if sb_visible && !self.show_settings {
+        let sb_width = if sb_visible {
             self.sidebar.read(cx).state.width
         } else {
             0.0
         };
-        let blocked = self.show_settings
-            || self.palette.open
+        let blocked = self.palette.open
             || self.quick_open.open
             || self.rename_modal.open
             || self.file_menu.open;
@@ -1823,11 +1585,6 @@ impl Workspace {
             if self.palette.scroll.page_scroll(direction) {
                 cx.notify();
             }
-            return;
-        }
-        if self.show_settings {
-            self.settings_view
-                .update(cx, |sv, cx| sv.page_scroll(direction, cx));
             return;
         }
         if self.sidebar.read(cx).state.overlay_open() {
@@ -1921,7 +1678,6 @@ impl Render for Workspace {
                 file_menu_open: self.file_menu.open,
                 file_menu_trigger_bounds: self.file_menu.trigger_bounds.clone(),
                 sidebar_open: sidebar_visible,
-                show_settings: self.show_settings,
                 is_dark: theme.dark,
                 is_maximized: window.is_maximized(),
             },
@@ -1940,16 +1696,7 @@ impl Render for Workspace {
             wide: content_w >= metrics::CONTENT_FOOTER_WIDE_W,
         };
 
-        let main_area: AnyElement = if self.show_settings {
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .child(self.settings_view.clone())
-                .into_any_element()
-        } else {
+        let main_area: AnyElement = {
             let (can_cache_sidebar, sb_cache_w) = {
                 let sb = self.sidebar.read(cx);
                 let cacheable = !sb.is_width_animating()
@@ -2032,16 +1779,10 @@ impl Render for Workspace {
                 this.open_find(window, cx);
             }))
             .on_action(cx.listener(|this, _: &SearchFiles, window, cx| {
-                if this.show_settings {
-                    this.close_settings(window, cx);
-                }
                 this.sidebar.update(cx, |sb, cx| sb.open_search(window, cx));
                 this.sync_overlay_blocks(cx);
             }))
             .on_action(cx.listener(|this, _: &OpenFolder, window, cx| {
-                if this.show_settings {
-                    this.close_settings(window, cx);
-                }
                 this.sidebar
                     .update(cx, |sb, cx| sb.choose_folder_dialog(window, cx));
             }))
@@ -2073,7 +1814,7 @@ impl Render for Workspace {
                 this.toggle_file_menu(cx);
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
-                this.toggle_settings(window, cx);
+                this.open_settings(window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
                 this.visit(Destination::Close, window, cx);
@@ -2101,7 +1842,7 @@ impl Render for Workspace {
                     resized = sb.handle_resize_move(event, cx);
                 });
                 if resized {
-                    let w = if this.sidebar.read(cx).visible && !this.show_settings {
+                    let w = if this.sidebar.read(cx).visible {
                         this.sidebar.read(cx).state.width
                     } else {
                         0.0
@@ -2150,7 +1891,9 @@ impl Render for Workspace {
         if let Some(toast_el) = self.toast.render(cx) {
             root = root.child(toast_el);
         }
-        if let Some(tooltip_el) = crate::ui::render_active_tooltip(cx) {
+        if window.is_window_active()
+            && let Some(tooltip_el) = crate::ui::render_active_tooltip(cx)
+        {
             root = root.child(tooltip_el);
         }
 

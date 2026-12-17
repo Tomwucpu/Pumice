@@ -1,48 +1,43 @@
-//! 设置页通用布局与行组件（`SettingPage` / `SettingCard` / `SwitchRow` / `RadioRow` / `SelectRow`）。
+//! Winc 风格设置页通用布局与行组件（`SettingPage` / `SettingCard` / `SwitchRow` / `SelectRow` / `ActionRow` / `PathPickRow`）。
 
 use gpui::{
-    AnyElement, App, ClickEvent, CursorStyle, ElementId, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled,
-    Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, ClickEvent, CursorStyle, ElementId, InteractiveElement, IntoElement,
+    ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 
 use crate::ui::{
     anim,
-    button::{Button, ButtonVariant},
+    button::{Button, ButtonSize, ButtonVariant},
+    divider::Divider,
     menu::{DropdownOption, DropdownSelect},
     theme::{ActiveTheme, metrics, mix},
     tooltip::tooltip_text,
 };
 
-/// 设置子页居中容器（`max-w: 648px`）。
+/// 设置页内容列最大宽度（含左右各 24px 内边距，卡片净宽最大 632px）。
+const SETTING_PAGE_MAX_W: f32 = 680.;
+
+/// 设置内容流式滚动页容器（滚动区域通栏铺展，内容列受最大宽度约束并在宽屏/最大化时水平居中）。
 #[derive(IntoElement)]
 pub struct SettingPage {
-    title: Option<SharedString>,
-    intro: Option<SharedString>,
     sections: Vec<AnyElement>,
 }
 
 impl SettingPage {
     pub fn new() -> Self {
         Self {
-            title: None,
-            intro: None,
             sections: Vec::new(),
         }
     }
 
-    pub fn title(mut self, title: impl Into<SharedString>) -> Self {
-        self.title = Some(title.into());
-        self
-    }
-
-    pub fn intro(mut self, intro: impl Into<SharedString>) -> Self {
-        self.intro = Some(intro.into());
-        self
-    }
-
     pub fn section(mut self, section: impl IntoElement) -> Self {
         self.sections.push(section.into_any_element());
+        self
+    }
+
+    pub fn sections(mut self, sections: impl IntoIterator<Item = AnyElement>) -> Self {
+        self.sections.extend(sections);
         self
     }
 }
@@ -54,50 +49,27 @@ impl Default for SettingPage {
 }
 
 impl RenderOnce for SettingPage {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let theme = *cx.theme();
-        let has_header = self.title.is_some() || self.intro.is_some();
-
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         div()
-            .max_w(px(648.))
-            .mx_auto()
-            .px(px(32.))
-            .pt(px(40.))
-            .pb(px(72.))
+            .w_full()
             .flex()
-            .flex_col()
-            .gap(px(26.))
-            .when(has_header, |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .when_some(self.title, |el, title| {
-                            el.child(
-                                div()
-                                    .text_size(px(15.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text.primary)
-                                    .child(title),
-                            )
-                        })
-                        .when_some(self.intro, |el, intro| {
-                            el.child(
-                                div()
-                                    .text_size(px(13.))
-                                    .line_height(px(21.))
-                                    .text_color(theme.text.muted)
-                                    .child(intro),
-                            )
-                        }),
-                )
-            })
-            .children(self.sections)
+            .justify_center()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(SETTING_PAGE_MAX_W))
+                    .px(px(24.))
+                    .pt(px(8.))
+                    .pb(px(36.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(20.))
+                    .children(self.sections),
+            )
     }
 }
 
-/// 分组设置卡片，带标题、底部说明与圆角边框容器。
+/// 分组设置卡片：上方浅色分组标签 + 圆角卡片容器 + 行间 1px 内缩分割线。
 #[derive(IntoElement)]
 pub struct SettingCard {
     heading: Option<SharedString>,
@@ -129,8 +101,16 @@ impl SettingCard {
         self
     }
 
-    pub fn children(mut self, children: impl IntoIterator<Item = AnyElement>) -> Self {
-        self.children.extend(children);
+    /// 依次追加多个设置行，并在相邻行之间自动插入 `mx(16.)` 1px 水平细分隔线。
+    pub fn rows(mut self, rows: impl IntoIterator<Item = AnyElement>) -> Self {
+        let mut iter = rows.into_iter().peekable();
+        while let Some(row) = iter.next() {
+            if !self.children.is_empty() {
+                self.children
+                    .push(Divider::horizontal().mx(16.).into_any_element());
+            }
+            self.children.push(row);
+        }
         self
     }
 }
@@ -144,26 +124,30 @@ impl Default for SettingCard {
 impl RenderOnce for SettingCard {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = *cx.theme();
+        let card_bg = if theme.dark {
+            theme.surfaces.panel_bg
+        } else {
+            mix(theme.surfaces.window_bg, theme.text.primary, 0.042)
+        };
         let card = div()
+            .w_full()
             .flex()
             .flex_col()
-            .p(px(4.))
-            .bg(theme.surfaces.panel_bg)
-            .border_1()
-            .border_color(theme.borders.subtle)
+            .bg(card_bg)
             .rounded(px(10.))
+            .occlude()
             .children(self.children);
 
         div()
+            .w_full()
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(px(8.))
             .when_some(self.heading, |el, heading| {
                 el.child(
                     div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text.primary)
+                        .text_size(px(12.))
+                        .text_color(theme.text.muted)
                         .child(heading),
                 )
             })
@@ -171,8 +155,8 @@ impl RenderOnce for SettingCard {
             .when_some(self.footer, |el, footer| {
                 el.child(
                     div()
-                        .text_size(px(12.))
-                        .line_height(px(19.))
+                        .text_size(px(11.5))
+                        .line_height(px(17.))
                         .text_color(theme.text.muted)
                         .child(footer),
                 )
@@ -180,12 +164,12 @@ impl RenderOnce for SettingCard {
     }
 }
 
-/// 开关设置行（支持平滑 Tween 进度、说明文本与禁用态）。
+/// Winc 风格右置开关设置行（左侧标题与可选副说明，右侧垂直居中胶囊开关）。
 #[derive(IntoElement)]
 pub struct SwitchRow {
     id: ElementId,
     title: SharedString,
-    detail: SharedString,
+    detail: Option<SharedString>,
     progress: f32,
     disabled: bool,
     on_toggle: Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
@@ -199,10 +183,11 @@ impl SwitchRow {
         progress: f32,
         on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
+        let detail: SharedString = detail.into();
         Self {
             id: id.into(),
             title: title.into(),
-            detail: detail.into(),
+            detail: (!detail.is_empty()).then_some(detail),
             progress: progress.clamp(0., 1.),
             disabled: false,
             on_toggle: Box::new(on_toggle),
@@ -218,44 +203,52 @@ impl SwitchRow {
 impl RenderOnce for SwitchRow {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = *cx.theme();
-        let knob_left = anim::lerp(2., 16., self.progress);
-        let track_color = mix(theme.borders.strong, theme.accent.primary, self.progress);
+        let knob_left = anim::lerp(3., 19., self.progress);
+        let off_track = mix(
+            theme.surfaces.panel_bg,
+            theme.text.muted,
+            if theme.dark { 0.42 } else { 0.46 },
+        );
+        let track_color = mix(off_track, theme.accent.primary, self.progress);
 
         let track = div()
             .relative()
-            .w(px(34.))
-            .h(px(20.))
+            .w(px(38.))
+            .h(px(22.))
             .flex_shrink_0()
             .rounded_full()
             .bg(track_color)
             .child(
                 div()
                     .absolute()
-                    .top(px(2.))
+                    .top(px(3.))
                     .left(px(knob_left))
                     .w(px(16.))
                     .h(px(16.))
                     .rounded_full()
-                    .bg(theme.text.on_accent),
+                    .bg(theme.text.on_accent)
+                    .shadow(theme.shadow_thumb()),
             );
 
         let on_toggle = self.on_toggle;
         div()
             .id(self.id)
+            .w_full()
             .flex()
-            .items_start()
-            .gap(px(12.))
-            .p(px(12.))
-            .rounded(px(7.))
-            .when(self.disabled, |el| el.opacity(0.6).cursor_default())
+            .items_center()
+            .justify_between()
+            .gap(px(16.))
+            .px(px(16.))
+            .py(px(13.))
+            .when(self.disabled, |el| el.opacity(0.55).cursor_default())
             .when(!self.disabled, |el| {
                 el.cursor(CursorStyle::PointingHand)
-                    .hover(move |style| style.bg(theme.states.hover))
                     .on_click(move |event, window, cx| on_toggle(event, window, cx))
             })
-            .child(track)
             .child(
                 div()
+                    .flex_1()
+                    .min_w(px(0.))
                     .flex()
                     .flex_col()
                     .child(
@@ -265,116 +258,26 @@ impl RenderOnce for SwitchRow {
                             .text_color(theme.text.primary)
                             .child(self.title),
                     )
-                    .child(
-                        div()
-                            .mt(px(3.))
-                            .text_size(px(12.))
-                            .line_height(px(18.))
-                            .text_color(theme.text.muted)
-                            .child(self.detail),
-                    ),
-            )
-    }
-}
-
-/// 单选设置行。
-#[derive(IntoElement)]
-pub struct RadioRow {
-    id: ElementId,
-    title: SharedString,
-    detail: SharedString,
-    selected: bool,
-    on_select: Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
-}
-
-impl RadioRow {
-    pub fn new(
-        id: impl Into<ElementId>,
-        title: impl Into<SharedString>,
-        detail: impl Into<SharedString>,
-        selected: bool,
-        on_select: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        Self {
-            id: id.into(),
-            title: title.into(),
-            detail: detail.into(),
-            selected,
-            on_select: Box::new(on_select),
-        }
-    }
-}
-
-impl RenderOnce for RadioRow {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let theme = *cx.theme();
-        let on_select = self.on_select;
-        div()
-            .id(self.id)
-            .flex()
-            .gap(px(11.))
-            .p(px(12.))
-            .mb(px(1.))
-            .rounded(px(7.))
-            .cursor(CursorStyle::PointingHand)
-            .hover(move |style| style.bg(theme.states.hover))
-            .on_click(move |event, window, cx| on_select(event, window, cx))
-            .child(
-                div()
-                    .w(px(15.))
-                    .h(px(15.))
-                    .mt(px(1.))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(if self.selected {
-                        theme.accent.primary
-                    } else {
-                        theme.borders.strong
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(self.selected, |el| {
+                    .when_some(self.detail, |el, detail| {
                         el.child(
                             div()
-                                .w(px(7.))
-                                .h(px(7.))
-                                .rounded_full()
-                                .bg(theme.accent.primary),
+                                .mt(px(3.))
+                                .text_size(px(12.))
+                                .line_height(px(17.))
+                                .text_color(theme.text.muted)
+                                .child(detail),
                         )
                     }),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .line_height(px(19.))
-                            .text_color(theme.text.primary)
-                            .when(self.selected, |el| el.font_weight(FontWeight(550.)))
-                            .child(self.title),
-                    )
-                    .child(
-                        div()
-                            .mt(px(3.))
-                            .text_size(px(12.))
-                            .line_height(px(18.))
-                            .text_color(theme.text.muted)
-                            .child(self.detail),
-                    ),
-            )
+            .child(track)
     }
 }
 
-/// 下拉选择设置行，支持自定义左侧标签宽度、副说明与右侧可选配置按钮（如「配置…」）。
+/// Winc 风格右侧轻量下拉设置行（左标题 + 可选副说明，右无边框文本选择器 `当前值 ⇕` + 可选前置动作按钮）。
 #[derive(IntoElement)]
 pub struct SelectRow {
     label: SharedString,
     detail: Option<SharedString>,
-    label_width: f32,
     trigger_id: ElementId,
     menu_id: SharedString,
     current_label: SharedString,
@@ -400,7 +303,6 @@ impl SelectRow {
         Self {
             label: label.into(),
             detail: None,
-            label_width: 88.,
             trigger_id: trigger_id.into(),
             menu_id: menu_id.into(),
             current_label: current_label.into(),
@@ -411,13 +313,9 @@ impl SelectRow {
         }
     }
 
-    pub fn label_width(mut self, width: f32) -> Self {
-        self.label_width = width;
-        self
-    }
-
     pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
-        self.detail = Some(detail.into());
+        let detail: SharedString = detail.into();
+        self.detail = (!detail.is_empty()).then_some(detail);
         self
     }
 
@@ -440,62 +338,74 @@ impl SelectRow {
 impl RenderOnce for SelectRow {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = *cx.theme();
-        let row = div()
-            .relative()
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .child(
-                div()
-                    .w(px(self.label_width))
-                    .flex_shrink_0()
-                    .text_size(px(13.5))
-                    .text_color(theme.text.primary)
-                    .child(self.label),
-            )
-            .child(
-                DropdownSelect::new(
-                    self.trigger_id,
-                    self.menu_id,
-                    self.current_label,
-                    self.open,
-                    self.on_toggle,
-                )
-                .options(self.options),
-            )
-            .when_some(self.trailing_action, |el, (id, label, handler)| {
-                el.child(
-                    Button::new(id, label)
-                        .variant(ButtonVariant::Secondary)
-                        .on_click(move |event, window, cx| handler(event, window, cx)),
-                )
-            });
-
         div()
             .relative()
+            .w_full()
             .flex()
-            .flex_col()
-            .p(px(12.))
-            .child(row)
-            .when_some(self.detail, |el, detail| {
-                el.child(
-                    div()
-                        .mt(px(6.))
-                        .text_size(px(12.))
-                        .line_height(px(18.))
-                        .text_color(theme.text.muted)
-                        .child(detail),
-                )
-            })
+            .items_center()
+            .justify_between()
+            .gap(px(16.))
+            .px(px(16.))
+            .py(px(13.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .line_height(px(19.))
+                            .text_color(theme.text.primary)
+                            .child(self.label),
+                    )
+                    .when_some(self.detail, |el, detail| {
+                        el.child(
+                            div()
+                                .mt(px(3.))
+                                .text_size(px(12.))
+                                .line_height(px(17.))
+                                .text_color(theme.text.muted)
+                                .child(detail),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .flex_shrink_0()
+                    .when_some(self.trailing_action, |el, (id, label, handler)| {
+                        el.child(
+                            Button::new(id, label)
+                                .variant(ButtonVariant::Secondary)
+                                .size(ButtonSize::Sm)
+                                .on_click(move |event, window, cx| handler(event, window, cx)),
+                        )
+                    })
+                    .child(
+                        DropdownSelect::new(
+                            self.trigger_id,
+                            self.menu_id,
+                            self.current_label,
+                            self.open,
+                            self.on_toggle,
+                        )
+                        .inline()
+                        .options(self.options),
+                    ),
+            )
     }
 }
 
-/// 左标题 + 副说明 + 右侧对齐动作按钮的设置行（如「恢复未保存的草稿」「清除历史文件记录」）。
+/// 左标题 + 副说明 + 右侧紧凑动作按钮的设置行（如「恢复未保存的草稿」「清除历史文件记录」）。
 #[derive(IntoElement)]
 pub struct ActionRow {
     id: ElementId,
     title: SharedString,
-    detail: SharedString,
+    detail: Option<SharedString>,
     button_label: SharedString,
     variant: ButtonVariant,
     disabled: bool,
@@ -510,10 +420,11 @@ impl ActionRow {
         button_label: impl Into<SharedString>,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
+        let detail: SharedString = detail.into();
         Self {
             id: id.into(),
             title: title.into(),
-            detail: detail.into(),
+            detail: (!detail.is_empty()).then_some(detail),
             button_label: button_label.into(),
             variant: ButtonVariant::Secondary,
             disabled: false,
@@ -537,11 +448,13 @@ impl RenderOnce for ActionRow {
         let theme = *cx.theme();
         let on_click = self.on_click;
         div()
+            .w_full()
             .flex()
             .items_center()
             .justify_between()
             .gap(px(16.))
-            .p(px(12.))
+            .px(px(16.))
+            .py(px(13.))
             .child(
                 div()
                     .flex_1()
@@ -555,25 +468,28 @@ impl RenderOnce for ActionRow {
                             .text_color(theme.text.primary)
                             .child(self.title),
                     )
-                    .child(
-                        div()
-                            .mt(px(3.))
-                            .text_size(px(12.))
-                            .line_height(px(18.))
-                            .text_color(theme.text.muted)
-                            .child(self.detail),
-                    ),
+                    .when_some(self.detail, |el, detail| {
+                        el.child(
+                            div()
+                                .mt(px(3.))
+                                .text_size(px(12.))
+                                .line_height(px(17.))
+                                .text_color(theme.text.muted)
+                                .child(detail),
+                        )
+                    }),
             )
             .child(
                 Button::new(self.id, self.button_label)
                     .variant(self.variant)
+                    .size(ButtonSize::Sm)
                     .disabled(self.disabled)
                     .on_click(move |event, window, cx| on_click(event, window, cx)),
             )
     }
 }
 
-/// 紧凑只读路径框（悬停显示完整路径）+ 右侧文件夹选择按钮行。
+/// 紧凑只读路径框（悬停显示完整路径）+ 右侧文件夹选择按钮子行。
 #[derive(IntoElement)]
 pub struct PathPickRow {
     id: SharedString,
@@ -614,7 +530,7 @@ impl RenderOnce for PathPickRow {
             .id(box_id)
             .flex_1()
             .min_w(px(0.))
-            .h(px(metrics::FIELD_H))
+            .h(px(metrics::FIELD_H - 2.))
             .px(px(10.))
             .rounded(px(6.))
             .bg(theme.surfaces.window_bg)
@@ -633,15 +549,17 @@ impl RenderOnce for PathPickRow {
             .child(div().flex_1().min_w(px(0.)).truncate().child(display));
 
         div()
+            .w_full()
             .flex()
             .items_center()
             .gap(px(10.))
-            .px(px(12.))
-            .pb(px(12.))
+            .px(px(16.))
+            .pb(px(13.))
             .child(path_box)
             .child(
                 Button::new(self.id, self.button_label)
                     .variant(ButtonVariant::Secondary)
+                    .size(ButtonSize::Sm)
                     .on_click(move |event, window, cx| on_pick(event, window, cx)),
             )
     }

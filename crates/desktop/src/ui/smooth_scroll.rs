@@ -7,10 +7,15 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, Bounds, DispatchPhase, Element, GlobalElementId, Hitbox, HitboxBehavior,
-    InspectorElementId, IntoElement, ParentElement, Pixels, Refineable as _, ScrollDelta,
-    ScrollHandle, ScrollWheelEvent, Style, StyleRefinement, Styled, Window, div, point, px,
+    AnyElement, App, BorderStyle, Bounds, Corners, CursorStyle, DispatchPhase, Edges, Element,
+    ElementId, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    Refineable as _, ScrollDelta, ScrollHandle, ScrollWheelEvent, StatefulInteractiveElement,
+    Style, StyleRefinement, Styled, Window, canvas, div, point, prelude::FluentBuilder as _, px,
+    quad, size, transparent_black,
 };
+
+use super::theme::{ActiveTheme, fade};
 
 /// 离散鼠标滚轮每行滚动像素（Windows 默认 3 行 ≈ 96px，对齐主流浏览器单格步幅）。
 pub const WHEEL_LINE_PX: f32 = 32.0;
@@ -264,11 +269,84 @@ impl Element for CaptureScrollWheel {
     }
 }
 
-/// 供普通 `Div::overflow_y_scroll()` 容器使用的平滑滚动句柄，封装 `ScrollHandle` 与 `SmoothScroller`。
+/// 纵向滚动条滑块的最小高度（px）。
+pub const SCROLLBAR_MIN_THUMB: f32 = 28.0;
+
+/// 纵向滚动条滑块与轨道的实时几何参数。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollbarMetrics {
+    pub track_height: f32,
+    pub thumb_height: f32,
+    pub thumb_top: f32,
+    pub max_scroll: f32,
+    pub scroll_y: f32,
+}
+
+/// 根据视口高度、最大可滚动距离、当前滚动位置与轨道高度计算滚动条滑块几何参数。
+pub fn compute_scrollbar_metrics(
+    viewport_h: f32,
+    max_scroll: f32,
+    scroll_y: f32,
+    track_h: f32,
+) -> Option<ScrollbarMetrics> {
+    if !viewport_h.is_finite()
+        || !max_scroll.is_finite()
+        || !track_h.is_finite()
+        || viewport_h <= 1.0
+        || max_scroll <= 1.0
+        || track_h <= 1.0
+    {
+        return None;
+    }
+    let total_h = viewport_h + max_scroll;
+    let thumb_height =
+        ((viewport_h / total_h) * track_h).clamp(SCROLLBAR_MIN_THUMB.min(track_h), track_h);
+    let scroll_y = scroll_y.clamp(0.0, max_scroll);
+    let travel = (track_h - thumb_height).max(0.0);
+    let thumb_top = if max_scroll > 0.0 && travel > 0.0 {
+        (scroll_y / max_scroll) * travel
+    } else {
+        0.0
+    };
+    Some(ScrollbarMetrics {
+        track_height: track_h,
+        thumb_height,
+        thumb_top,
+        max_scroll,
+        scroll_y,
+    })
+}
+
+#[derive(Clone, Debug)]
+struct ScrollbarDrag {
+    start_mouse_y: Pixels,
+    start_scroll_y: f32,
+    track_height: f32,
+    thumb_height: f32,
+    max_scroll: f32,
+}
+
+#[derive(Debug, Default)]
+struct ScrollbarState {
+    hovered: bool,
+    drag: Option<ScrollbarDrag>,
+    track_bounds: Option<Bounds<Pixels>>,
+}
+
+impl ScrollbarDrag {
+    fn scroll_y_for_mouse(&self, mouse_y: Pixels) -> f32 {
+        let travel = (self.track_height - self.thumb_height).max(1.0);
+        let delta_y = f32::from(mouse_y - self.start_mouse_y);
+        (self.start_scroll_y + delta_y * (self.max_scroll / travel)).clamp(0.0, self.max_scroll)
+    }
+}
+
+/// 供普通 `Div::overflow_y_scroll()` 容器使用的平滑滚动句柄，封装 `ScrollHandle`、`SmoothScroller` 与滚动条拖拽状态。
 #[derive(Clone, Debug, Default)]
 pub struct SmoothScrollHandle {
     handle: ScrollHandle,
     scroller: Rc<RefCell<SmoothScroller>>,
+    scrollbar: Rc<RefCell<ScrollbarState>>,
 }
 
 impl SmoothScrollHandle {
@@ -279,6 +357,11 @@ impl SmoothScrollHandle {
     /// 供 `.track_scroll(...)` 绑定的底层 `ScrollHandle`。
     pub fn handle(&self) -> &ScrollHandle {
         &self.handle
+    }
+
+    /// 当前内容高度是否超过视口高度（存在可滚动余量）。
+    pub fn has_overflow(&self) -> bool {
+        self.handle.max_offset().height > px(1.0)
     }
 
     /// 将一个正值向下的像素步长钳位并应用到 `ScrollHandle`，返回是否实际产生位移。
@@ -293,6 +376,58 @@ impl SmoothScrollHandle {
             return false;
         }
         self.handle.set_offset(point(cur.x, next_y));
+        true
+    }
+
+    /// 读取当前视口高度、最大可滚动距离及当前滚动像素，并计算滚动条几何参数。
+    fn current_scrollbar_metrics(&self, track_h: f32) -> Option<ScrollbarMetrics> {
+        let viewport_h = f32::from(self.handle.bounds().size.height);
+        let max_scroll = f32::from(self.handle.max_offset().height).max(0.0);
+        let scroll_y = (-f32::from(self.handle.offset().y)).clamp(0.0, max_scroll);
+        compute_scrollbar_metrics(viewport_h, max_scroll, scroll_y, track_h)
+    }
+
+    fn set_scroll_y(&self, next_y: f32) {
+        let max_y = f32::from(self.handle.max_offset().height).max(0.0);
+        let clamped = next_y.clamp(0.0, max_y);
+        let cur = self.handle.offset();
+        self.handle.set_offset(point(cur.x, -px(clamped)));
+    }
+
+    fn handle_scrollbar_mouse_down(&self, event: &MouseDownEvent, window: &mut Window) -> bool {
+        let Some(track_bounds) = self.scrollbar.borrow().track_bounds else {
+            return false;
+        };
+        let Some(m) = self.current_scrollbar_metrics(f32::from(track_bounds.size.height)) else {
+            return false;
+        };
+        self.scroller.borrow_mut().cancel();
+        let local_y = f32::from(event.position.y - track_bounds.top());
+        if local_y >= m.thumb_top && local_y <= m.thumb_top + m.thumb_height {
+            self.scrollbar.borrow_mut().drag = Some(ScrollbarDrag {
+                start_mouse_y: event.position.y,
+                start_scroll_y: m.scroll_y,
+                track_height: m.track_height,
+                thumb_height: m.thumb_height,
+                max_scroll: m.max_scroll,
+            });
+            window.refresh();
+            return true;
+        }
+        // 点击轨道空白区时平滑跳转至对应位置（保持与翻页一致的阻尼曲线）。
+        let travel = (m.track_height - m.thumb_height).max(1.0);
+        let target_thumb_top = (local_y - m.thumb_height * 0.5).clamp(0.0, travel);
+        let target_scroll_y = (target_thumb_top / travel) * m.max_scroll;
+        let delta = target_scroll_y - m.scroll_y;
+        if delta.abs() > 1.0 {
+            self.scroller
+                .borrow_mut()
+                .push_smooth(delta, PAGE_OMEGA, Instant::now());
+            window.request_animation_frame();
+        } else {
+            self.set_scroll_y(target_scroll_y);
+        }
+        window.refresh();
         true
     }
 
@@ -327,9 +462,10 @@ impl SmoothScrollHandle {
         true
     }
 
-    /// 取消尚未完成的平滑滚动动画（如关闭/重开弹层时调用）。
+    /// 取消尚未完成的平滑滚动动画与拖拽态（如切换分组或关闭弹层时调用）。
     pub fn reset(&self) {
         self.scroller.borrow_mut().cancel();
+        self.scrollbar.borrow_mut().drag = None;
     }
 
     /// 生成覆盖容器视口的透明滚轮捕获层，配合外层 `.relative()` 包裹使用。
@@ -352,6 +488,106 @@ impl SmoothScrollHandle {
         .absolute()
         .inset_0()
         .into_any_element()
+    }
+
+    /// 生成贴附在可滚动容器右侧的浮动纵向滑动条（内容超出视口时可见，支持悬停高亮、轨道点击跳转与滑块拖拽）。
+    pub fn vertical_scrollbar(&self, id: impl Into<ElementId>) -> AnyElement {
+        let me_hover = self.clone();
+        let me_down = self.clone();
+        let me_paint = self.clone();
+
+        div()
+            .id(id)
+            .absolute()
+            .top(px(6.))
+            .bottom(px(8.))
+            .right(px(4.))
+            .w(px(12.))
+            .when(self.has_overflow(), |el| el.cursor(CursorStyle::Arrow))
+            .on_hover(move |&hovered, window, _| {
+                let mut sb = me_hover.scrollbar.borrow_mut();
+                if sb.hovered != hovered {
+                    sb.hovered = hovered;
+                    window.refresh();
+                }
+            })
+            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                if me_down.handle_scrollbar_mouse_down(event, window) {
+                    cx.stop_propagation();
+                }
+            })
+            .child(
+                canvas(
+                    {
+                        let scrollbar = self.scrollbar.clone();
+                        move |bounds, _, _| {
+                            scrollbar.borrow_mut().track_bounds = Some(bounds);
+                            bounds
+                        }
+                    },
+                    move |bounds, _, window, cx| {
+                        let is_dragging = me_paint.scrollbar.borrow().drag.is_some();
+                        if is_dragging {
+                            let current_view = window.current_view();
+                            let me_move = me_paint.clone();
+                            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                                if phase != DispatchPhase::Capture {
+                                    return;
+                                }
+                                let mut sb = me_move.scrollbar.borrow_mut();
+                                let Some(drag) = sb.drag.as_ref() else {
+                                    return;
+                                };
+                                if event.pressed_button != Some(MouseButton::Left) {
+                                    sb.drag = None;
+                                    cx.notify(current_view);
+                                    return;
+                                }
+                                let next_y = drag.scroll_y_for_mouse(event.position.y);
+                                drop(sb);
+                                me_move.set_scroll_y(next_y);
+                                cx.notify(current_view);
+                            });
+                            let me_up = me_paint.clone();
+                            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                                if phase == DispatchPhase::Capture
+                                    && event.button == MouseButton::Left
+                                    && me_up.scrollbar.borrow_mut().drag.take().is_some()
+                                {
+                                    cx.notify(current_view);
+                                    cx.stop_propagation();
+                                }
+                            });
+                        }
+
+                        let Some(m) =
+                            me_paint.current_scrollbar_metrics(f32::from(bounds.size.height))
+                        else {
+                            return;
+                        };
+                        let theme = *cx.theme();
+                        let active = {
+                            let sb = me_paint.scrollbar.borrow();
+                            sb.hovered || sb.drag.is_some()
+                        };
+                        let bar_w = if active { 7.0 } else { 5.0 };
+                        let x = bounds.right() - px(bar_w + 1.0);
+                        let y = bounds.top() + px(m.thumb_top);
+                        let alpha = if active { 0.56 } else { 0.34 };
+                        let color = fade(theme.text.muted, alpha);
+                        window.paint_quad(quad(
+                            Bounds::new(point(x, y), size(px(bar_w), px(m.thumb_height))),
+                            Corners::all(px(bar_w * 0.5)),
+                            color,
+                            Edges::default(),
+                            transparent_black(),
+                            BorderStyle::default(),
+                        ));
+                    },
+                )
+                .size_full(),
+            )
+            .into_any_element()
     }
 }
 
@@ -506,5 +742,29 @@ mod tests {
             (moved60 - moved120).abs() < 0.2,
             "60Hz={moved60}, 120Hz={moved120}"
         );
+    }
+
+    #[test]
+    fn scrollbar_metrics_and_drag_clamp_correctly() {
+        assert_eq!(compute_scrollbar_metrics(600., 0., 0., 560.), None);
+        assert_eq!(compute_scrollbar_metrics(600., 1., 0., 560.), None);
+
+        let mid = compute_scrollbar_metrics(600., 600., 300., 560.).unwrap();
+        assert!((mid.thumb_height - 280.).abs() < 0.01);
+        assert!((mid.thumb_top - 140.).abs() < 0.01);
+
+        let tiny = compute_scrollbar_metrics(500., 50_000., 50_000., 460.).unwrap();
+        assert_eq!(tiny.thumb_height, SCROLLBAR_MIN_THUMB);
+        assert!((tiny.thumb_top - (460. - SCROLLBAR_MIN_THUMB)).abs() < 0.01);
+
+        let drag = ScrollbarDrag {
+            start_mouse_y: px(100.),
+            start_scroll_y: 300.,
+            track_height: 560.,
+            thumb_height: 280.,
+            max_scroll: 600.,
+        };
+        assert!((drag.scroll_y_for_mouse(px(240.)) - 600.).abs() < 0.01);
+        assert!((drag.scroll_y_for_mouse(px(-200.))).abs() < 0.01);
     }
 }

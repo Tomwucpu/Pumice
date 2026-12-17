@@ -12,12 +12,26 @@ use crate::ui::{
     anim::{self, Tween},
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SettingsSection {
     #[default]
+    Appearance,
     File,
     Image,
     Markdown,
+}
+
+impl SettingsSection {
+    pub const ALL: [Self; 4] = [Self::Appearance, Self::File, Self::Image, Self::Markdown];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "外观",
+            Self::File => "文件",
+            Self::Image => "图片",
+            Self::Markdown => "Markdown",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +43,7 @@ pub enum FilterTarget {
 /// 设置页内所有下拉菜单的互斥标识，确保同一时刻最多展开一个浮层。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsDropdown {
+    Appearance,
     Startup,
     DefaultExt,
     DropFolder,
@@ -36,6 +51,7 @@ pub enum SettingsDropdown {
     DropOther,
     TreeFilter,
     LibraryFilter,
+    ImageMode,
 }
 
 pub struct GlobModalState {
@@ -51,6 +67,7 @@ pub struct SettingsUiState {
     pub custom_ext_editing: bool,
     pub glob_modal: Option<GlobModalState>,
     pub picking_startup_folder: bool,
+    pub last_search_version: u64,
     pub scroll: SmoothScrollHandle,
     pub glob_scroll: SmoothScrollHandle,
     /// 开关的缓动进度；随 SettingsView 存活，切分组与重开设置页都不重置。

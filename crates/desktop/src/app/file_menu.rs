@@ -196,9 +196,6 @@ impl FileMenuState {
                     .on_click(move |_, window, cx| {
                         e_open_folder.update(cx, |this, cx| {
                             this.close_file_menu(cx);
-                            if this.show_settings {
-                                this.close_settings(window, cx);
-                            }
                             this.sidebar
                                 .update(cx, |sb, cx| sb.choose_folder_dialog(window, cx));
                         });

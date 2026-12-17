@@ -12,6 +12,41 @@ use crate::ui::{
 
 const TOAST_MS: u64 = 2200;
 
+/// 渲染右下角轻提示胶囊（供主窗口与独立设置窗口共用）。
+pub fn render_toast_pill(
+    message: &str,
+    generation: usize,
+    bottom_offset: f32,
+    cx: &App,
+) -> AnyElement {
+    let theme = *cx.theme();
+    let pill = div()
+        .px(px(12.))
+        .py(px(7.))
+        .rounded(px(8.))
+        .bg(theme.overlay.tip_bg)
+        .text_color(theme.overlay.tip_fg)
+        .text_size(px(12.))
+        .shadow(theme.shadow_popover())
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .child(icons::icon(icons::CHECK, 13., theme.accent.primary))
+        .child(message.to_owned());
+
+    div()
+        .absolute()
+        .right(px(18.))
+        .bottom(px(bottom_offset))
+        .child(anim::fade_slide_in(
+            pill,
+            ("toast-anim", generation),
+            8.,
+            anim::OVERLAY,
+        ))
+        .into_any_element()
+}
+
 #[derive(Default)]
 pub struct ToastState {
     pub message: Option<String>,
@@ -45,33 +80,11 @@ impl ToastState {
 
     pub fn render(&self, cx: &App) -> Option<AnyElement> {
         let message = self.message.as_ref()?;
-        let theme = *cx.theme();
-        let pill = div()
-            .px(px(12.))
-            .py(px(7.))
-            .rounded(px(8.))
-            .bg(theme.overlay.tip_bg)
-            .text_color(theme.overlay.tip_fg)
-            .text_size(px(12.))
-            .shadow(theme.shadow_popover())
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .child(icons::icon(icons::CHECK, 13., theme.accent.primary))
-            .child(message.clone());
-
-        Some(
-            div()
-                .absolute()
-                .right(px(18.))
-                .bottom(px(metrics::CONTENT_FOOTER_H + 14.))
-                .child(anim::fade_slide_in(
-                    pill,
-                    ("toast-anim", self.generation),
-                    8.,
-                    anim::OVERLAY,
-                ))
-                .into_any_element(),
-        )
+        Some(render_toast_pill(
+            message,
+            self.generation,
+            metrics::CONTENT_FOOTER_H + 14.,
+            cx,
+        ))
     }
 }

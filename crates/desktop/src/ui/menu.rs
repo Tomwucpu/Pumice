@@ -8,7 +8,7 @@ use gpui::{
 
 use crate::ui::{
     icons,
-    popover::{DeferredPopoverPin, PopoverPlacement},
+    popover::{DeferredPopoverPin, PopoverAlign, PopoverPlacement},
     theme::{ActiveTheme, metrics},
 };
 
@@ -83,6 +83,7 @@ pub struct MenuSurface {
     padding: f32,
     radius: f32,
     width: Option<f32>,
+    min_width: Option<f32>,
     gap: f32,
     children: Vec<AnyElement>,
 }
@@ -94,6 +95,7 @@ impl MenuSurface {
             padding: 5.,
             radius: 8.,
             width: None,
+            min_width: None,
             gap: 0.,
             children: Vec::new(),
         }
@@ -101,6 +103,11 @@ impl MenuSurface {
 
     pub fn width(mut self, width: f32) -> Self {
         self.width = Some(width);
+        self
+    }
+
+    pub fn min_width(mut self, min_width: f32) -> Self {
+        self.min_width = Some(min_width);
         self
     }
 
@@ -136,6 +143,7 @@ impl RenderOnce for MenuSurface {
         div()
             .id(self.id)
             .when_some(self.width, |el, w| el.w(px(w)))
+            .when_some(self.min_width, |el, w| el.min_w(px(w)))
             .p(px(self.padding))
             .rounded(px(self.radius))
             .bg(theme.surfaces.window_bg)
@@ -372,6 +380,7 @@ pub struct DropdownSelect {
     menu_id: SharedString,
     current_label: SharedString,
     open: bool,
+    inline: bool,
     on_toggle: Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
     options: Vec<DropdownOption>,
 }
@@ -389,9 +398,16 @@ impl DropdownSelect {
             menu_id: menu_id.into(),
             current_label: current_label.into(),
             open,
+            inline: false,
             on_toggle: Box::new(on_toggle),
             options: Vec::new(),
         }
+    }
+
+    /// 轻量化无边框内联形态（右对齐文本 + 上下双箭头，弹层右对齐锚点）。
+    pub fn inline(mut self) -> Self {
+        self.inline = true;
+        self
     }
 
     pub fn options(mut self, options: impl IntoIterator<Item = DropdownOption>) -> Self {
@@ -400,14 +416,32 @@ impl DropdownSelect {
     }
 }
 
+/// 根据选项文案长度估算合适的下拉浮层宽度，避免短触发器导致菜单项截断。
+fn estimate_inline_menu_width(options: &[DropdownOption]) -> f32 {
+    let max_text_w = options
+        .iter()
+        .map(|opt| {
+            opt.label.chars().fold(0.0_f32, |acc, ch| {
+                acc + if ch.is_ascii() { 7.5 } else { 13.0 }
+            })
+        })
+        .fold(0.0_f32, f32::max);
+    (max_text_w + 54.0).clamp(156.0, 296.0)
+}
+
 impl RenderOnce for DropdownSelect {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = *cx.theme();
         let open = self.open;
+        let inline = self.inline;
         let on_toggle = self.on_toggle;
 
         let dropdown = open.then(|| {
-            let mut menu = MenuSurface::new(self.menu_id.clone()).padding(4.).radius(7.);
+            let inline_width = inline.then(|| estimate_inline_menu_width(&self.options));
+            let mut menu = MenuSurface::new(self.menu_id.clone()).padding(4.).radius(8.);
+            if let Some(w) = inline_width {
+                menu = menu.width(w);
+            }
             for (idx, opt) in self.options.into_iter().enumerate() {
                 menu = menu.child(
                     MenuItem::new((self.menu_id.clone(), idx), opt.label)
@@ -416,12 +450,65 @@ impl RenderOnce for DropdownSelect {
                         .on_click(opt.on_select),
                 );
             }
-            DeferredPopoverPin::new(menu)
-                .placement(PopoverPlacement::AutoFlip)
-                .gap(4.)
-                .bottom_margin(8.)
-                .match_anchor_width(metrics::FIELD_H)
+            if inline {
+                DeferredPopoverPin::new(menu)
+                    .placement(PopoverPlacement::AutoFlip)
+                    .align(PopoverAlign::End)
+                    .fill_anchor()
+                    .gap(4.)
+                    .bottom_margin(10.)
+            } else {
+                DeferredPopoverPin::new(menu)
+                    .placement(PopoverPlacement::AutoFlip)
+                    .gap(4.)
+                    .bottom_margin(8.)
+                    .match_anchor_width(metrics::FIELD_H)
+            }
         });
+
+        if inline {
+            return div()
+                .relative()
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .id(self.trigger_id)
+                        .h(px(28.))
+                        .px(px(8.))
+                        .max_w(px(220.))
+                        .rounded(px(6.))
+                        .when(open, |el| el.bg(theme.states.active))
+                        .hover(move |style| {
+                            style
+                                .bg(if open {
+                                    theme.states.active
+                                } else {
+                                    theme.states.hover
+                                })
+                                .text_color(theme.text.primary)
+                        })
+                        .cursor(CursorStyle::PointingHand)
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(px(13.))
+                        .text_color(if open {
+                            theme.text.primary
+                        } else {
+                            theme.text.secondary
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |event, window, cx| {
+                            cx.stop_propagation();
+                            on_toggle(event, window, cx);
+                        })
+                        .child(div().min_w_0().truncate().child(self.current_label))
+                        .child(icons::icon(icons::CHEVRONS_UP_DOWN, 12., theme.text.muted)),
+                )
+                .children(dropdown);
+        }
 
         div()
             .relative()

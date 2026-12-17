@@ -38,6 +38,7 @@ pub struct IconButton {
     id: ElementId,
     icon: &'static str,
     size: IconButtonSize,
+    box_height: Option<f32>,
     icon_size: Option<f32>,
     active: bool,
     danger: bool,
@@ -55,6 +56,7 @@ impl IconButton {
             id: id.into(),
             icon,
             size: IconButtonSize::Md,
+            box_height: None,
             icon_size: None,
             active: false,
             danger: false,
@@ -69,6 +71,11 @@ impl IconButton {
 
     pub fn size(mut self, size: IconButtonSize) -> Self {
         self.size = size;
+        self
+    }
+
+    pub fn height(mut self, height: f32) -> Self {
+        self.box_height = Some(height);
         self
     }
 
@@ -125,7 +132,8 @@ impl IconButton {
 impl RenderOnce for IconButton {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = *cx.theme();
-        let (w, h, default_icon, radius) = self.size.box_dims();
+        let (w, default_h, default_icon, radius) = self.size.box_dims();
+        let h = self.box_height.unwrap_or(default_h);
         let icon_sz = self.icon_size.unwrap_or(default_icon);
 
         let (base_fg, hover_fg, hover_bg, active_fg, active_bg) = if self.floating_dark {
@@ -202,4 +210,29 @@ impl RenderOnce for IconButton {
 
         el.child(icons::inherit(self.icon, icon_sz))
     }
+}
+
+/// 切换窗口最大化与向下还原状态（Windows 绕过 `gpui::Window::zoom_window` 无条件执行 `SW_MAXIMIZE` 的限制）。
+pub fn toggle_window_maximize(window: &mut Window) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(crate::ui::file_dialog::ParentHwnd(raw)) =
+            crate::ui::file_dialog::parent_hwnd(window)
+        {
+            use windows::Win32::{
+                Foundation::HWND,
+                UI::WindowsAndMessaging::{SW_MAXIMIZE, SW_NORMAL, ShowWindowAsync},
+            };
+            let cmd = if window.is_maximized() {
+                SW_NORMAL
+            } else {
+                SW_MAXIMIZE
+            };
+            unsafe {
+                let _ = ShowWindowAsync(HWND(raw as *mut _), cmd);
+            }
+            return;
+        }
+    }
+    window.zoom_window();
 }
