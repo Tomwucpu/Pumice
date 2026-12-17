@@ -199,7 +199,8 @@ impl FileMenuState {
                             if this.show_settings {
                                 this.close_settings(window, cx);
                             }
-                            this.sidebar.update(cx, |sb, cx| sb.choose_folder_dialog(cx));
+                            this.sidebar
+                                .update(cx, |sb, cx| sb.choose_folder_dialog(window, cx));
                         });
                     }),
             )

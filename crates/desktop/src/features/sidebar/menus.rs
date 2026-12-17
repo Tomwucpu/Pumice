@@ -244,9 +244,9 @@ impl SidebarView {
             .child(
                 MenuItem::new("footer-choose-folder", "打开文件夹…")
                     .leading_icon(icons::FOLDER_OPEN)
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         this.set_footer_menu_open(false, cx);
-                        this.choose_folder_dialog(cx);
+                        this.choose_folder_dialog(window, cx);
                     })),
             );
 

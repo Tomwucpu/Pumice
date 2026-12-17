@@ -86,14 +86,8 @@ pub(super) fn render_file_panel(
             folder_text,
             "尚未选择启动目录",
             "选择文件夹…",
-            move |_, _, cx| {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    pick_entity.update(cx, |this, cx| {
-                        this.file.startup_folder = Some(dir);
-                        cx.emit(SettingsEvent::FileChanged(this.file.clone()));
-                        cx.notify();
-                    });
-                }
+            move |_, window, cx| {
+                pick_entity.update(cx, |this, cx| this.choose_startup_folder(window, cx));
             },
         ));
     }

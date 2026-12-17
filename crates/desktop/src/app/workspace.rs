@@ -41,6 +41,7 @@ use crate::ui::{
         PageDown, PageUp, Palette, QuickOpen, Save, SaveAs, SearchFiles, ToggleFileMenu,
         ToggleSidebar, ToggleSource,
     },
+    file_dialog,
     theme::{self, ActiveTheme, metrics},
 };
 
@@ -549,13 +550,28 @@ impl Workspace {
         if self.session.modal {
             return;
         }
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Markdown 与文本文件", SUPPORTED_EXTENSIONS)
-            .add_filter("所有文件", &["*"])
-            .pick_file()
-        {
-            self.visit(Destination::Open(path), window, cx);
-        }
+        self.session.modal = true;
+        let parent = file_dialog::parent_hwnd(window);
+        let opts = file_dialog::OpenFileOptions {
+            title: Some("打开文件".to_owned()),
+            filters: vec![
+                file_dialog::FileFilter::new("Markdown 与文本文件", SUPPORTED_EXTENSIONS),
+                file_dialog::FileFilter::new("所有文件", &["*"]),
+            ],
+            directory: None,
+        };
+        cx.spawn_in(window, async move |weak, cx| {
+            let picked = file_dialog::pick_file(parent, opts);
+            _ = weak.update_in(cx, |this, window, cx| {
+                this.session.modal = false;
+                match picked {
+                    Ok(Some(path)) => this.visit(Destination::Open(path), window, cx),
+                    Ok(None) => {}
+                    Err(err) => this.note(format!("无法打开文件选择框：{err:#}"), cx),
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn visit(&mut self, next: Destination, window: &mut Window, cx: &mut Context<Self>) {
@@ -804,21 +820,38 @@ impl Workspace {
             .map(ToOwned::to_owned)
             .unwrap_or(fallback_name);
         let default_filter_label = format!("默认文件 (.{default_ext})");
-        let dialog = rfd::AsyncFileDialog::new()
-            .set_parent(window)
-            .add_filter(default_filter_label, &[default_ext.as_str()])
-            .add_filter("Markdown 与文本文件", SUPPORTED_EXTENSIONS)
-            .add_filter("所有文件", &["*"])
-            .set_file_name(file_name);
+        let parent = file_dialog::parent_hwnd(window);
+        let directory = self
+            .session
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        let opts = file_dialog::SaveFileOptions {
+            title: Some("另存为".to_owned()),
+            filters: vec![
+                file_dialog::FileFilter::new(default_filter_label, &[default_ext.as_str()]),
+                file_dialog::FileFilter::new("Markdown 与文本文件", SUPPORTED_EXTENSIONS),
+                file_dialog::FileFilter::new("所有文件", &["*"]),
+            ],
+            directory,
+            file_name: Some(file_name),
+            default_extension: Some(default_ext),
+        };
         cx.spawn_in(window, async move |weak, cx| {
-            let target = dialog.save_file().await;
+            let picked = file_dialog::save_file(parent, opts);
             _ = weak.update_in(cx, |this, window, cx| {
                 this.session.modal = false;
-                if let Some(target) = target
-                    && this.save_to(target.path().to_path_buf(), true, window, cx)
-                    && let Some(next) = next
-                {
-                    this.finish_visit(next, window, cx);
+                match picked {
+                    Ok(Some(target)) => {
+                        if this.save_to(target, true, window, cx)
+                            && let Some(next) = next
+                        {
+                            this.finish_visit(next, window, cx);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => this.note(format!("无法打开保存对话框：{err:#}"), cx),
                 }
             });
         })
@@ -1420,30 +1453,48 @@ impl Workspace {
     }
 
     fn import_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.modal {
+            return;
+        }
         self.editor.update(cx, |ed, cx| table::grid_leave(ed, window, cx));
-        let path = rfd::FileDialog::new()
-            .add_filter(
+        self.session.modal = true;
+        let parent = file_dialog::parent_hwnd(window);
+        let opts = file_dialog::OpenFileOptions {
+            title: Some("插入图片".to_owned()),
+            filters: vec![file_dialog::FileFilter::new(
                 "图片",
                 &["png", "jpg", "jpeg", "webp", "gif", "bmp", "tiff", "ico"],
-            )
-            .pick_file();
-        if let Some(path) = path {
-            let source = self.editor.read(cx).editor.doc.snapshot().to_string();
-            match self.session.prepare_picture_insert(&source, Some(path), None) {
-                Ok((target, warning)) => {
-                    let pending = self.session.pending.clone();
-                    self.editor.update(cx, |ed, cx| {
-                        ed.set_pending_pictures(pending, cx);
-                        ed.insert(&format!("![图片](<{target}>)"), cx);
-                    });
-                    if let Some(warning) = warning {
-                        self.note(warning, cx);
+            )],
+            directory: None,
+        };
+        cx.spawn_in(window, async move |weak, cx| {
+            let picked = file_dialog::pick_file(parent, opts);
+            _ = weak.update_in(cx, |this, window, cx| {
+                this.session.modal = false;
+                match picked {
+                    Ok(Some(path)) => {
+                        let source = this.editor.read(cx).editor.doc.snapshot().to_string();
+                        match this.session.prepare_picture_insert(&source, Some(path), None) {
+                            Ok((target, warning)) => {
+                                let pending = this.session.pending.clone();
+                                this.editor.update(cx, |ed, cx| {
+                                    ed.set_pending_pictures(pending, cx);
+                                    ed.insert(&format!("![图片](<{target}>)"), cx);
+                                });
+                                if let Some(warning) = warning {
+                                    this.note(warning, cx);
+                                }
+                            }
+                            Err(error) => this.note(format!("{error:#}"), cx),
+                        }
+                        this.editor.read(cx).focus_view(window);
                     }
+                    Ok(None) => {}
+                    Err(err) => this.note(format!("无法打开图片选择框：{err:#}"), cx),
                 }
-                Err(error) => self.note(format!("{error:#}"), cx),
-            }
-            self.editor.read(cx).focus_view(window);
-        }
+            });
+        })
+        .detach();
     }
 
     pub fn paste_image(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
@@ -1685,7 +1736,9 @@ impl Workspace {
             Command::New => self.visit(Destination::New, window, cx),
             Command::NewWindow => self.open_new_window(cx),
             Command::Open => self.open_dialog(window, cx),
-            Command::OpenFolder => self.sidebar.update(cx, |sb, cx| sb.choose_folder_dialog(cx)),
+            Command::OpenFolder => self
+                .sidebar
+                .update(cx, |sb, cx| sb.choose_folder_dialog(window, cx)),
             Command::QuickOpen => self.open_quick_open(window, cx),
             Command::Save => self.save(false, None, window, cx),
             Command::SaveAs => self.save(true, None, window, cx),
@@ -1942,7 +1995,8 @@ impl Render for Workspace {
                 if this.show_settings {
                     this.close_settings(window, cx);
                 }
-                this.sidebar.update(cx, |sb, cx| sb.choose_folder_dialog(cx));
+                this.sidebar
+                    .update(cx, |sb, cx| sb.choose_folder_dialog(window, cx));
             }))
             .on_action(cx.listener(|this, _: &Palette, window, cx| {
                 this.open_palette(window, cx);

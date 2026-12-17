@@ -19,7 +19,7 @@ use super::{
     SidebarEvent, SidebarView,
     state::{ContextMenuState, ContextTarget, DraggedEntry, InlineEdit, step_selection},
 };
-use crate::ui::{Field, theme::metrics};
+use crate::ui::{Field, file_dialog, theme::metrics};
 
 impl SidebarView {
     pub(super) fn set_item_hover(&mut self, key: SharedString, hovered: bool, cx: &mut Context<Self>) {
@@ -168,10 +168,30 @@ impl SidebarView {
         }
     }
 
-    pub fn choose_folder_dialog(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = rfd::FileDialog::new().pick_folder() {
-            self.mount_folder(path, true, cx);
+    pub fn choose_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_busy {
+            return;
         }
+        self.modal_busy = true;
+        let parent = file_dialog::parent_hwnd(window);
+        let opts = file_dialog::PickFolderOptions {
+            title: Some("打开文件夹".to_owned()),
+            directory: None,
+        };
+        cx.spawn_in(window, async move |weak, cx| {
+            let picked = file_dialog::pick_folder(parent, opts);
+            _ = weak.update_in(cx, |this, _, cx| {
+                this.modal_busy = false;
+                match picked {
+                    Ok(Some(path)) => this.mount_folder(path, true, cx),
+                    Ok(None) => {}
+                    Err(err) => {
+                        cx.emit(SidebarEvent::Notice(format!("无法打开文件夹选择框：{err:#}")));
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -606,7 +626,7 @@ impl SidebarView {
         cx: &mut Context<Self>,
     ) {
         let Some(root) = self.state.root.clone() else {
-            self.choose_folder_dialog(cx);
+            self.choose_folder_dialog(window, cx);
             return;
         };
         if self.settings.view_mode == SidebarViewMode::Library {

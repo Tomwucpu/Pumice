@@ -50,6 +50,7 @@ pub struct SettingsUiState {
     pub dropdown_open: Option<SettingsDropdown>,
     pub custom_ext_editing: bool,
     pub glob_modal: Option<GlobModalState>,
+    pub picking_startup_folder: bool,
     pub scroll: SmoothScrollHandle,
     pub glob_scroll: SmoothScrollHandle,
     /// 开关的缓动进度；随 SettingsView 存活，切分组与重开设置页都不重置。

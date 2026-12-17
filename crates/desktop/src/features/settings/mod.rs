@@ -20,7 +20,7 @@ use pumice_storage::{
 
 use state::{SettingsSection, SettingsUiState};
 use crate::ui::{
-    Field, ListRow, SectionHeader, anim, icons,
+    Field, ListRow, SectionHeader, anim, file_dialog, icons,
     theme::ActiveTheme,
 };
 
@@ -172,6 +172,38 @@ impl SettingsView {
         if scrolled {
             cx.notify();
         }
+    }
+
+    /// 延迟到主线程空闲周期弹出启动目录选择框，避免在 GPUI 借用栈中重入模态消息循环。
+    pub(super) fn choose_startup_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ui.picking_startup_folder {
+            return;
+        }
+        self.ui.picking_startup_folder = true;
+        let parent = file_dialog::parent_hwnd(window);
+        let directory = self.file.startup_folder.clone().filter(|dir| dir.exists());
+        let opts = file_dialog::PickFolderOptions {
+            title: Some("选择启动文件夹".to_owned()),
+            directory,
+        };
+        cx.spawn_in(window, async move |weak, cx| {
+            let picked = file_dialog::pick_folder(parent, opts);
+            _ = weak.update_in(cx, |this, _, cx| {
+                this.ui.picking_startup_folder = false;
+                match picked {
+                    Ok(Some(dir)) => {
+                        this.file.startup_folder = Some(dir);
+                        cx.emit(SettingsEvent::FileChanged(this.file.clone()));
+                        cx.notify();
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        cx.emit(SettingsEvent::Notice(format!("无法打开文件夹选择框：{err:#}")));
+                    }
+                }
+            });
+        })
+        .detach();
     }
 }
 

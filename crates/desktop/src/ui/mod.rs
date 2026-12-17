@@ -8,6 +8,7 @@ pub mod button;
 pub mod caret;
 pub mod divider;
 pub mod field;
+pub mod file_dialog;
 pub mod icon_button;
 pub mod icons;
 pub mod list_row;

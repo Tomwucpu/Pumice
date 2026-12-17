@@ -349,7 +349,7 @@ impl SidebarView {
             .on_hover(cx.listener(move |this, &hovered, _, cx| {
                 this.set_item_hover(open_key.clone(), hovered, cx);
             }))
-            .on_click(cx.listener(|this, _, _, cx| this.choose_folder_dialog(cx)))
+            .on_click(cx.listener(|this, _, window, cx| this.choose_folder_dialog(window, cx)))
             .child(icons::icon(icons::FOLDER_OPEN, 14., theme.accent.primary))
             .child("打开文件夹…");
         panel = panel.child(open_btn);
