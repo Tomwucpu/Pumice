@@ -2,7 +2,7 @@
 
 Pumice 是面向 Windows 11 的原生 Rust Markdown 编辑器。
 
-在 Windows 上安装 Rust MSVC 工具链、Visual Studio C++ 生成工具和 Windows SDK。Release 构建需要 SDK 中的 `fxc.exe`。若它不在 PATH，可把 `GPUI_FXC_PATH` 设为 SDK 的 x64 `fxc.exe` 完整路径。
+在 Windows 上安装 Rust MSVC 工具链、Visual Studio C++ 生成工具和 Windows SDK。Release 构建需要 SDK 中的 `fxc.exe`。若它不在 PATH，可把 `GPUI_FXC_PATH` 设为 SDK 的 x64 `fxc.exe` 完整路径，或直接运行 `.\scripts\build-release.ps1` 自动探测并构建。
 
 ```powershell
 cargo run --release -p pumice

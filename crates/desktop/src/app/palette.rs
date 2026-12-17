@@ -11,7 +11,10 @@ use crate::ui::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     Format(pumice_core::FormatCmd),
+    CopyMarkdown,
+    CopyHtml,
     CopyPlain,
+    PastePlain,
     New,
     NewWindow,
     Open,
@@ -70,7 +73,10 @@ const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::FrontMatter, "插入 YAML 元数据块", ""),
     (Command::CodeBlock, "插入代码块", "Ctrl+Shift+K"),
     (Command::MathBlock, "插入公式块", "Ctrl+Shift+M"),
-    (Command::CopyPlain, "复制纯文本", "Ctrl+Shift+C"),
+    (Command::CopyMarkdown, "复制为 Markdown", ""),
+    (Command::CopyHtml, "复制为 HTML 代码", ""),
+    (Command::CopyPlain, "复制为纯文本", "Ctrl+Shift+C"),
+    (Command::PastePlain, "粘贴为纯文本", ""),
     (Command::Format(pumice_core::FormatCmd::Bold), "粗体", "Ctrl+B"),
     (Command::Format(pumice_core::FormatCmd::Italic), "斜体", "Ctrl+I"),
     (Command::Format(pumice_core::FormatCmd::Underline), "下划线", "Ctrl+U"),
@@ -339,7 +345,8 @@ fn command_icon(command: Command) -> &'static str {
         Command::CloseWindow => icons::CLOSE,
         Command::Picture => icons::FILE,
         Command::FrontMatter => icons::FILE,
-        Command::CopyPlain => icons::FILE_LIST,
+        Command::CopyMarkdown | Command::CopyHtml | Command::CopyPlain => icons::COPY,
+        Command::PastePlain => icons::PASTE,
         Command::Format(_) => icons::MODE,
     }
 }

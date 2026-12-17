@@ -14,8 +14,9 @@ use pumice_core::Markdown;
 use crate::ui::theme::{EditorScale, Theme};
 
 pub use actions::{
-    clear_grid_selection, grid_commit, grid_escape, grid_leave, grid_toggle_source,
-    handle_grid_mouse_move, handle_grid_mouse_up,
+    TableCopyMode, clear_grid_selection, grid_apply_cell_format, grid_cell_inline_state,
+    grid_commit, grid_copy_as, grid_delete_table, grid_escape, grid_leave, grid_paste_text,
+    grid_toggle_source, handle_grid_mouse_move, handle_grid_mouse_up,
 };
 pub use render::{grid_for_row, hit_table_offset};
 pub use state::TableState;

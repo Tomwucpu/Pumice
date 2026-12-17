@@ -1,11 +1,11 @@
-//! 编辑器底部居中浮动胶囊工具栏（完整复刻 Typora 1.12+ 布局、上弹菜单、窄宽自适应折叠与隐藏提示态）。
+//! 编辑器底部居中浮动胶囊工具栏（完整对标 Typora 1.14.9 布局、上弹/二级菜单、上下文启用态、窄宽折叠与隐藏提示态）。
 
 use std::{cell::Cell, rc::Rc};
 
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, Entity, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Pixels, SharedString, StatefulInteractiveElement,
-    Styled, Window, canvas, div, prelude::FluentBuilder as _, px,
+    IntoElement, MouseButton, ParentElement, Pixels, Point, SharedString,
+    StatefulInteractiveElement, Styled, Window, canvas, div, prelude::FluentBuilder as _, px,
 };
 use pumice_core::{AlertKind, FormatCmd};
 
@@ -30,6 +30,7 @@ pub enum ToolbarMenu {
 pub enum ToolbarSubmenu {
     Alert,
     CollapsedList,
+    CopyPasteAs,
 }
 
 /// 可在窄窗时按优先级依次折叠进「更多（…）」菜单的工具栏按钮。
@@ -154,12 +155,16 @@ pub struct EditorToolbarState {
     pub open_submenu: Option<ToolbarSubmenu>,
     pub hint_mode: bool,
     pub bar_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub menu_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub submenu_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub menu_gen: usize,
     pub last_snapshot: Option<EditorToolbarSnapshot>,
 }
 
 impl EditorToolbarState {
     pub fn toggle_menu(&mut self, menu: ToolbarMenu, cx: &mut Context<Workspace>) {
+        self.menu_bounds.set(Bounds::default());
+        self.submenu_bounds.set(Bounds::default());
         if self.open_menu == Some(menu) {
             self.open_menu = None;
             self.open_submenu = None;
@@ -177,6 +182,8 @@ impl EditorToolbarState {
         }
         self.open_menu = None;
         self.open_submenu = None;
+        self.menu_bounds.set(Bounds::default());
+        self.submenu_bounds.set(Bounds::default());
         cx.notify();
         true
     }
@@ -184,6 +191,7 @@ impl EditorToolbarState {
     pub fn set_submenu(&mut self, submenu: Option<ToolbarSubmenu>, cx: &mut Context<Workspace>) {
         if self.open_submenu != submenu {
             self.open_submenu = submenu;
+            self.submenu_bounds.set(Bounds::default());
             cx.notify();
         }
     }
@@ -191,6 +199,8 @@ impl EditorToolbarState {
     pub fn enter_hint_mode(&mut self, cx: &mut Context<Workspace>) {
         self.open_menu = None;
         self.open_submenu = None;
+        self.menu_bounds.set(Bounds::default());
+        self.submenu_bounds.set(Bounds::default());
         self.hint_mode = true;
         cx.notify();
     }
@@ -206,13 +216,14 @@ pub fn render_editor_toolbar(
     show_status_bar: bool,
     content_w: f32,
     entity: &Entity<Workspace>,
+    window: &Window,
     cx: &mut App,
 ) -> AnyElement {
     let bottom = toolbar_bottom_offset(show_status_bar, content_w);
     let inner = if state.hint_mode {
         render_hidden_hint(entity, cx)
     } else {
-        render_capsule_bar(snapshot, state, content_w, entity, cx)
+        render_capsule_bar(snapshot, state, content_w, entity, window, cx)
     };
 
     div()
@@ -235,9 +246,9 @@ fn render_hidden_hint(entity: &Entity<Workspace>, cx: &mut App) -> AnyElement {
     div()
         .id("editor-toolbar-hidden-hint")
         .h(px(34.))
-        .pl(px(12.))
+        .pl(px(16.))
         .pr(px(6.))
-        .rounded(px(10.))
+        .rounded(px(18.))
         .bg(theme.surfaces.window_bg)
         .border_1()
         .border_color(theme.borders.subtle)
@@ -247,7 +258,7 @@ fn render_hidden_hint(entity: &Entity<Workspace>, cx: &mut App) -> AnyElement {
         .flex()
         .items_center()
         .gap(px(6.))
-        .text_size(px(12.))
+        .text_size(px(12.5))
         .text_color(theme.text.secondary)
         .child("工具栏已隐藏，可从")
         .child(
@@ -256,6 +267,7 @@ fn render_hidden_hint(entity: &Entity<Workspace>, cx: &mut App) -> AnyElement {
                 .px(px(4.))
                 .py(px(1.))
                 .rounded(px(4.))
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.accent.primary)
                 .cursor(CursorStyle::PointingHand)
                 .hover(move |s| s.bg(theme.states.hover))
@@ -273,7 +285,7 @@ fn render_hidden_hint(entity: &Entity<Workspace>, cx: &mut App) -> AnyElement {
             IconButton::new("toolbar-hint-close", icons::CLOSE)
                 .size(IconButtonSize::Xs)
                 .icon_size(11.)
-                .tooltip("关闭提示")
+                .tooltip("关闭")
                 .on_click(move |_, window, cx| {
                     owner_close.update(cx, |this, cx| {
                         this.dismiss_toolbar_hint_and_hide(cx);
@@ -289,6 +301,7 @@ fn render_capsule_bar(
     state: &EditorToolbarState,
     content_w: f32,
     entity: &Entity<Workspace>,
+    window: &Window,
     cx: &mut App,
 ) -> AnyElement {
     let theme = *cx.theme();
@@ -298,9 +311,9 @@ fn render_capsule_bar(
     let mut pill = div()
         .id("editor-toolbar-pill")
         .relative()
-        .h(px(36.))
+        .h(px(34.))
         .px(px(6.))
-        .rounded(px(10.))
+        .rounded(px(18.))
         .bg(theme.surfaces.window_bg)
         .border_1()
         .border_color(theme.borders.subtle)
@@ -325,20 +338,20 @@ fn render_capsule_bar(
     for (idx, entry) in layout.visible.iter().copied().enumerate() {
         match entry {
             BarEntry::BlockStyle => {
-                pill = pill.child(render_block_style_button(snapshot, state, entity, cx));
+                pill = pill.child(render_block_style_button(snapshot, state, entity, window, cx));
             }
             BarEntry::Divider => {
                 pill = pill.child(
                     div()
                         .id(("tb-sep", idx))
                         .w(px(1.))
-                        .h(px(16.))
-                        .mx(px(4.))
+                        .h(px(18.))
+                        .mx(px(3.))
                         .bg(fade(theme.borders.subtle, 0.9)),
                 );
             }
             BarEntry::Button(btn) => {
-                pill = pill.child(render_toolbar_button(btn, snapshot, state, entity, cx));
+                pill = pill.child(render_toolbar_button(btn, snapshot, state, entity, window, cx));
             }
             BarEntry::More => {
                 pill = pill.child(render_more_button(
@@ -346,6 +359,7 @@ fn render_capsule_bar(
                     state,
                     &layout.collapsed,
                     entity,
+                    window,
                     cx,
                 ));
             }
@@ -359,6 +373,7 @@ fn render_block_style_button(
     snapshot: EditorToolbarSnapshot,
     state: &EditorToolbarState,
     entity: &Entity<Workspace>,
+    window: &Window,
     cx: &mut App,
 ) -> AnyElement {
     let theme = *cx.theme();
@@ -369,13 +384,14 @@ fn render_block_style_button(
         .id("tb-block-style")
         .h(px(26.))
         .px(px(8.))
-        .min_w(px(84.))
-        .rounded(px(6.))
+        .min_w(px(62.))
+        .max_w(px(120.))
+        .rounded(px(7.))
         .cursor(CursorStyle::PointingHand)
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(6.))
+        .gap(px(4.))
         .text_size(px(12.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.text.primary)
@@ -388,18 +404,18 @@ fn render_block_style_button(
                 this.editor_toolbar.toggle_menu(ToolbarMenu::BlockStyle, cx);
             });
         })
-        .child(snapshot.block.label())
+        .child(div().truncate().child(snapshot.block.label()))
         .child(icons::icon(icons::CHEVRON_DOWN, 10., theme.text.muted));
 
     let trigger_el: AnyElement = if open {
         trigger.into_any_element()
     } else {
-        attach_anchored_tooltip(trigger, "tb-block-style".into(), "段落样式".into(), cx)
+        attach_anchored_tooltip(trigger, "tb-block-style".into(), "块样式".into(), cx)
             .into_any_element()
     };
 
     let popover = open.then(|| {
-        let menu = render_block_style_menu(snapshot, state, entity, cx);
+        let menu = render_block_style_menu(snapshot, state, entity, window);
         DeferredPopoverPin::new(menu)
             .placement(PopoverPlacement::Above)
             .align(PopoverAlign::Start)
@@ -416,11 +432,23 @@ fn render_block_style_button(
         .into_any_element()
 }
 
+fn is_button_disabled(btn: ToolbarButton, snapshot: EditorToolbarSnapshot) -> bool {
+    match btn {
+        ToolbarButton::Bold
+        | ToolbarButton::Italic
+        | ToolbarButton::Code
+        | ToolbarButton::Link => snapshot.inline_disabled,
+        ToolbarButton::Image => snapshot.inline_disabled,
+        ToolbarButton::Quote | ToolbarButton::List => snapshot.inline_disabled || snapshot.in_table,
+    }
+}
+
 fn render_toolbar_button(
     btn: ToolbarButton,
     snapshot: EditorToolbarSnapshot,
     state: &EditorToolbarState,
     entity: &Entity<Workspace>,
+    window: &Window,
     cx: &mut App,
 ) -> AnyElement {
     if btn == ToolbarButton::List {
@@ -428,50 +456,67 @@ fn render_toolbar_button(
     }
 
     let (id, icon_path, tip, active): (&'static str, &'static str, &'static str, bool) = match btn {
-        ToolbarButton::Bold => ("tb-bold", icons::BOLD, "加粗 (**text** · Ctrl+B)", snapshot.bold),
-        ToolbarButton::Italic => ("tb-italic", icons::ITALIC, "斜体 (*text* · Ctrl+I)", snapshot.italic),
-        ToolbarButton::Code => ("tb-code", icons::CODE, "行内代码 (`code` · Ctrl+Shift+`)", snapshot.code),
-        ToolbarButton::Link => ("tb-link", icons::LINK, "超链接 ([text](url) · Ctrl+K)", snapshot.link),
-        ToolbarButton::Image => ("tb-image", icons::IMAGE, "插入图像 (Ctrl+Shift+I)", false),
-        ToolbarButton::Quote => ("tb-quote", icons::QUOTE, "引用 (> · Ctrl+Shift+Q)", snapshot.quote),
+        ToolbarButton::Bold => ("tb-bold", icons::BOLD, "**加粗** (Ctrl+B)", snapshot.bold),
+        ToolbarButton::Italic => ("tb-italic", icons::ITALIC, "*斜体* (Ctrl+I)", snapshot.italic),
+        ToolbarButton::Code => ("tb-code", icons::CODE, "`代码` (Ctrl+Shift+`)", snapshot.code),
+        ToolbarButton::Link => ("tb-link", icons::LINK, "[超链接]() (Ctrl+K)", snapshot.link),
+        ToolbarButton::Image => ("tb-image", icons::IMAGE, "![图像]() (Ctrl+Shift+I)", false),
+        ToolbarButton::Quote => ("tb-quote", icons::QUOTE, "> 引用 (Ctrl+Shift+Q)", snapshot.quote),
         ToolbarButton::List => unreachable!(),
     };
 
+    let disabled = is_button_disabled(btn, snapshot);
     let theme = *cx.theme();
     let owner = entity.clone();
+    let _ = window;
     let button = div()
         .id(id)
         .w(px(28.))
         .h(px(26.))
-        .rounded(px(6.))
-        .cursor(CursorStyle::PointingHand)
+        .rounded(px(7.))
         .flex()
         .items_center()
         .justify_center()
-        .when(active, |el| {
-            el.bg(theme.states.selected).text_color(theme.accent.primary)
+        .when(disabled, |el| {
+            el.opacity(0.35)
+                .text_color(theme.text.muted)
+                .cursor_default()
         })
-        .when(!active, |el| {
-            el.text_color(theme.text.secondary)
-                .hover(move |s| s.bg(theme.states.hover).text_color(theme.text.primary))
-        })
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, window, cx| {
-            cx.stop_propagation();
-            owner.update(cx, |this, cx| {
-                this.editor_toolbar.close_menus(cx);
-                match btn {
-                    ToolbarButton::Bold => apply_editor_format(this, FormatCmd::Bold, window, cx),
-                    ToolbarButton::Italic => {
-                        apply_editor_format(this, FormatCmd::Italic, window, cx);
-                    }
-                    ToolbarButton::Code => apply_editor_format(this, FormatCmd::Code, window, cx),
-                    ToolbarButton::Link => apply_editor_format(this, FormatCmd::Link, window, cx),
-                    ToolbarButton::Image => this.import_picture(window, cx),
-                    ToolbarButton::Quote => apply_editor_format(this, FormatCmd::Quote, window, cx),
-                    ToolbarButton::List => {}
-                }
-            });
+        .when(!disabled, |el| {
+            el.cursor(CursorStyle::PointingHand)
+                .when(active, |el| {
+                    el.bg(theme.states.selected).text_color(theme.accent.primary)
+                })
+                .when(!active, |el| {
+                    el.text_color(theme.text.secondary)
+                        .hover(move |s| s.bg(theme.states.hover).text_color(theme.text.primary))
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    owner.update(cx, |this, cx| {
+                        this.editor_toolbar.close_menus(cx);
+                        match btn {
+                            ToolbarButton::Bold => {
+                                apply_editor_format(this, FormatCmd::Bold, window, cx)
+                            }
+                            ToolbarButton::Italic => {
+                                apply_editor_format(this, FormatCmd::Italic, window, cx);
+                            }
+                            ToolbarButton::Code => {
+                                apply_editor_format(this, FormatCmd::Code, window, cx)
+                            }
+                            ToolbarButton::Link => {
+                                apply_editor_format(this, FormatCmd::Link, window, cx)
+                            }
+                            ToolbarButton::Image => this.import_picture(window, cx),
+                            ToolbarButton::Quote => {
+                                apply_editor_format(this, FormatCmd::Quote, window, cx)
+                            }
+                            ToolbarButton::List => {}
+                        }
+                    });
+                })
         })
         .child(icons::inherit(icon_path, 14.));
 
@@ -485,8 +530,9 @@ fn render_list_button(
     cx: &mut App,
 ) -> AnyElement {
     let theme = *cx.theme();
-    let open = state.open_menu == Some(ToolbarMenu::List);
-    let active = snapshot.list.is_some() || open;
+    let disabled = is_button_disabled(ToolbarButton::List, snapshot);
+    let open = !disabled && state.open_menu == Some(ToolbarMenu::List);
+    let active = !disabled && (snapshot.list.is_some() || open);
     let icon_path = match snapshot.list {
         Some(ToolbarListKind::Ordered) => icons::LIST_ORDERED,
         Some(ToolbarListKind::Task) => icons::LIST_CHECK,
@@ -498,24 +544,31 @@ fn render_list_button(
         .id("tb-list")
         .h(px(26.))
         .px(px(6.))
-        .rounded(px(6.))
-        .cursor(CursorStyle::PointingHand)
+        .rounded(px(7.))
         .flex()
         .items_center()
         .gap(px(3.))
-        .when(active, |el| {
-            el.bg(theme.states.selected).text_color(theme.accent.primary)
+        .when(disabled, |el| {
+            el.opacity(0.35)
+                .text_color(theme.text.muted)
+                .cursor_default()
         })
-        .when(!active, |el| {
-            el.text_color(theme.text.secondary)
-                .hover(move |s| s.bg(theme.states.hover).text_color(theme.text.primary))
-        })
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, _, cx| {
-            cx.stop_propagation();
-            toggle_owner.update(cx, |this, cx| {
-                this.editor_toolbar.toggle_menu(ToolbarMenu::List, cx);
-            });
+        .when(!disabled, |el| {
+            el.cursor(CursorStyle::PointingHand)
+                .when(active, |el| {
+                    el.bg(theme.states.selected).text_color(theme.accent.primary)
+                })
+                .when(!active, |el| {
+                    el.text_color(theme.text.secondary)
+                        .hover(move |s| s.bg(theme.states.hover).text_color(theme.text.primary))
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    toggle_owner.update(cx, |this, cx| {
+                        this.editor_toolbar.toggle_menu(ToolbarMenu::List, cx);
+                    });
+                })
         })
         .child(icons::inherit(icon_path, 14.))
         .child(icons::icon(icons::CHEVRON_DOWN, 9., theme.text.muted));
@@ -523,11 +576,12 @@ fn render_list_button(
     let trigger_el: AnyElement = if open {
         trigger.into_any_element()
     } else {
-        attach_anchored_tooltip(trigger, "tb-list".into(), "列表".into(), cx).into_any_element()
+        attach_anchored_tooltip(trigger, "tb-list".into(), "列表样式／移除块".into(), cx)
+            .into_any_element()
     };
 
     let popover = open.then(|| {
-        let menu = render_list_menu(snapshot, state, entity, cx);
+        let menu = render_list_menu(snapshot, state, entity);
         DeferredPopoverPin::new(menu)
             .placement(PopoverPlacement::Above)
             .align(PopoverAlign::Start)
@@ -549,6 +603,7 @@ fn render_more_button(
     state: &EditorToolbarState,
     collapsed: &[ToolbarButton],
     entity: &Entity<Workspace>,
+    window: &Window,
     cx: &mut App,
 ) -> AnyElement {
     let theme = *cx.theme();
@@ -559,7 +614,7 @@ fn render_more_button(
         .id("tb-more")
         .w(px(28.))
         .h(px(26.))
-        .rounded(px(6.))
+        .rounded(px(7.))
         .cursor(CursorStyle::PointingHand)
         .flex()
         .items_center()
@@ -587,7 +642,7 @@ fn render_more_button(
     };
 
     let popover = open.then(|| {
-        let menu = render_more_menu(snapshot, state, collapsed, entity, cx);
+        let menu = render_more_menu(snapshot, state, collapsed, entity, window);
         DeferredPopoverPin::new(menu)
             .placement(PopoverPlacement::Above)
             .align(PopoverAlign::End)
@@ -604,24 +659,65 @@ fn render_more_button(
         .into_any_element()
 }
 
+fn non_empty_bounds_contains(bounds: Bounds<Pixels>, pos: Point<Pixels>) -> bool {
+    f32::from(bounds.size.width) > 0.0
+        && f32::from(bounds.size.height) > 0.0
+        && bounds.contains(&pos)
+}
+
+/// 仅当点击同时落于胶囊工具栏、主菜单与二级子菜单之外时才关闭菜单（保留无遮罩穿透点击正文与一步切换按钮手感）。
+fn should_dismiss_menu(
+    pos: Point<Pixels>,
+    bar_bounds: Bounds<Pixels>,
+    menu_bounds: Bounds<Pixels>,
+    submenu_bounds: Bounds<Pixels>,
+) -> bool {
+    !non_empty_bounds_contains(bar_bounds, pos)
+        && !non_empty_bounds_contains(menu_bounds, pos)
+        && !non_empty_bounds_contains(submenu_bounds, pos)
+}
+
 fn wrap_menu_with_dismiss(
     menu: MenuSurface,
+    menu_w: f32,
     state: &EditorToolbarState,
     anim_key: &'static str,
     entity: &Entity<Workspace>,
 ) -> AnyElement {
     let bar_bounds = state.bar_bounds.clone();
+    let menu_bounds = state.menu_bounds.clone();
+    let menu_bounds_write = state.menu_bounds.clone();
+    let submenu_bounds = state.submenu_bounds.clone();
     let owner_close = entity.clone();
     div()
+        .w(px(menu_w))
         .on_mouse_down_out(move |event, _, cx| {
-            if !bar_bounds.get().contains(&event.position) {
+            if should_dismiss_menu(
+                event.position,
+                bar_bounds.get(),
+                menu_bounds.get(),
+                submenu_bounds.get(),
+            ) {
                 owner_close.update(cx, |this, cx| {
                     this.editor_toolbar.close_menus(cx);
                 });
             }
         })
         .child(anim::fade_slide_in(
-            div().child(menu),
+            div()
+                .relative()
+                .w(px(menu_w))
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            menu_bounds_write.set(bounds);
+                        },
+                        |_, _, _, _| (),
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .child(menu),
             (anim_key, state.menu_gen),
             6.,
             anim::OVERLAY,
@@ -629,13 +725,52 @@ fn wrap_menu_with_dismiss(
         .into_any_element()
 }
 
+/// 判断二级子菜单向右展开是否会超出窗口右边界：
+/// 优先使用实测的 `menu_bounds.right()`，首帧未测量时按主菜单对齐方式回退估算。
+fn submenu_opens_left_from(
+    menu_bounds: Bounds<Pixels>,
+    bar_bounds: Bounds<Pixels>,
+    vp_w: f32,
+    align: PopoverAlign,
+    menu_w: f32,
+    sub_w: f32,
+) -> bool {
+    let menu_right = if f32::from(menu_bounds.size.width) > 0.0 {
+        f32::from(menu_bounds.right())
+    } else {
+        match align {
+            PopoverAlign::Start => f32::from(bar_bounds.left()) + menu_w,
+            PopoverAlign::End => f32::from(bar_bounds.right()).max(menu_w + 8.0),
+        }
+    };
+    menu_right + sub_w + 16.0 > vp_w
+}
+
+/// 判断二级子菜单向右展开是否会超出窗口右边界。
+fn submenu_opens_left(
+    state: &EditorToolbarState,
+    window: &Window,
+    align: PopoverAlign,
+    menu_w: f32,
+    sub_w: f32,
+) -> bool {
+    submenu_opens_left_from(
+        state.menu_bounds.get(),
+        state.bar_bounds.get(),
+        f32::from(window.viewport_size().width),
+        align,
+        menu_w,
+        sub_w,
+    )
+}
+
 fn render_block_style_menu(
     snapshot: EditorToolbarSnapshot,
     state: &EditorToolbarState,
     entity: &Entity<Workspace>,
-    _cx: &App,
+    window: &Window,
 ) -> AnyElement {
-    let mut menu = MenuSurface::new("tb-block-style-menu").width(210.).padding(5.);
+    let mut menu = MenuSurface::new("tb-block-style-menu").width(214.).padding(5.);
 
     let clear_sub = |entity: &Entity<Workspace>| {
         let owner = entity.clone();
@@ -646,15 +781,26 @@ fn render_block_style_menu(
         }
     };
 
+    let heading_labels = [
+        "一级标题",
+        "二级标题",
+        "三级标题",
+        "四级标题",
+        "五级标题",
+        "六级标题",
+    ];
+    let heading_disabled = snapshot.block_disabled;
+
     for level in 1..=6u8 {
         let active = snapshot.block == ToolbarBlockKind::Heading(level);
         let owner = entity.clone();
         let shortcut: SharedString = format!("Ctrl+{level}").into();
-        let label: SharedString = format!("{level} 级标题").into();
+        let label = heading_labels[(level - 1) as usize];
         menu = menu.child(
             MenuItem::new(("tb-heading", level as usize), label)
                 .checkmark(active)
                 .selected(active)
+                .disabled(heading_disabled)
                 .shortcut(shortcut)
                 .on_hover(clear_sub(entity))
                 .on_click(move |_, window, cx| {
@@ -674,10 +820,12 @@ fn render_block_style_menu(
     let para_active = snapshot.block == ToolbarBlockKind::Paragraph;
     let para_owner = entity.clone();
     menu = menu
+        .child(Divider::horizontal().my(3.))
         .child(
             MenuItem::new("tb-paragraph", "段落")
                 .checkmark(para_active)
                 .selected(para_active)
+                .disabled(snapshot.in_table)
                 .shortcut("Ctrl+0")
                 .on_hover(clear_sub(entity))
                 .on_click(move |_, window, cx| {
@@ -696,20 +844,24 @@ fn render_block_style_menu(
     let math_active = snapshot.block == ToolbarBlockKind::Math;
     let math_owner = entity.clone();
     let alert_active = matches!(snapshot.block, ToolbarBlockKind::Alert(_));
-    let alert_sub_open = state.open_submenu == Some(ToolbarSubmenu::Alert);
+    let alert_disabled = snapshot.inline_disabled || snapshot.in_table;
+    let alert_sub_open = !alert_disabled && state.open_submenu == Some(ToolbarSubmenu::Alert);
     let alert_hover_owner = entity.clone();
     let alert_click_owner = entity.clone();
     let rule_active = snapshot.block == ToolbarBlockKind::Rule;
+    let rule_disabled = snapshot.inline_disabled || snapshot.in_table;
     let rule_owner = entity.clone();
+    let open_left = submenu_opens_left(state, window, PopoverAlign::Start, 214., 168.);
 
     let alert_row = {
         let mut row = div().relative().child(
-            MenuItem::new("tb-alert-parent", "警告块")
+            MenuItem::new("tb-alert-parent", "警告框")
                 .checkmark(alert_active)
                 .selected(alert_active || alert_sub_open)
+                .disabled(alert_disabled)
                 .trailing_icon(icons::CHEVRON_RIGHT)
                 .on_hover(move |hovered, _, cx| {
-                    if *hovered {
+                    if *hovered && !alert_disabled {
                         alert_hover_owner.update(cx, |this, cx| {
                             this.editor_toolbar
                                 .set_submenu(Some(ToolbarSubmenu::Alert), cx);
@@ -717,21 +869,24 @@ fn render_block_style_menu(
                     }
                 })
                 .on_click(move |_, _, cx| {
-                    alert_click_owner.update(cx, |this, cx| {
-                        let next = (this.editor_toolbar.open_submenu != Some(ToolbarSubmenu::Alert))
+                    if !alert_disabled {
+                        alert_click_owner.update(cx, |this, cx| {
+                            let next = (this.editor_toolbar.open_submenu
+                                != Some(ToolbarSubmenu::Alert))
                             .then_some(ToolbarSubmenu::Alert);
-                        this.editor_toolbar.set_submenu(next, cx);
-                    });
+                            this.editor_toolbar.set_submenu(next, cx);
+                        });
+                    }
                 }),
         );
         if alert_sub_open {
-            let mut sub = MenuSurface::new("tb-alert-submenu").width(172.).padding(5.);
+            let mut sub = MenuSurface::new("tb-alert-submenu").width(164.).padding(5.);
             let kinds = [
-                (AlertKind::Note, "Note（提示）"),
-                (AlertKind::Tip, "Tip（技巧）"),
-                (AlertKind::Important, "Important（重要）"),
-                (AlertKind::Warning, "Warning（警告）"),
-                (AlertKind::Caution, "Caution（注意）"),
+                (AlertKind::Note, "提醒内容"),
+                (AlertKind::Tip, "建议内容"),
+                (AlertKind::Important, "重要内容"),
+                (AlertKind::Warning, "警告内容"),
+                (AlertKind::Caution, "注意内容"),
             ];
             for (idx, (kind, label)) in kinds.into_iter().enumerate() {
                 let checked = snapshot.block == ToolbarBlockKind::Alert(kind);
@@ -748,14 +903,24 @@ fn render_block_style_menu(
                         }),
                 );
             }
-            row = row.child(
-                div()
+            let submenu_bounds_write = state.submenu_bounds.clone();
+            let sub_wrap = div()
+                .absolute()
+                .bottom_0()
+                .when(open_left, |el| el.right_full().pr(px(6.)))
+                .when(!open_left, |el| el.left_full().pl(px(6.)))
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            submenu_bounds_write.set(bounds);
+                        },
+                        |_, _, _, _| (),
+                    )
                     .absolute()
-                    .left_full()
-                    .bottom_0()
-                    .pl(px(6.))
-                    .child(sub),
-            );
+                    .inset_0(),
+                )
+                .child(sub);
+            row = row.child(sub_wrap);
         }
         row
     };
@@ -770,7 +935,7 @@ fn render_block_style_menu(
                 .on_click(move |_, window, cx| {
                     table_owner.update(cx, |this, cx| {
                         this.editor_toolbar.close_menus(cx);
-                        apply_editor_format(this, FormatCmd::Table, window, cx);
+                        this.open_table_modal(window, cx);
                     });
                 }),
         )
@@ -778,13 +943,13 @@ fn render_block_style_menu(
             MenuItem::new("tb-code-block", "代码块")
                 .checkmark(code_active)
                 .selected(code_active)
+                .disabled(snapshot.in_table)
                 .shortcut("Ctrl+Shift+K")
                 .on_hover(clear_sub(entity))
                 .on_click(move |_, window, cx| {
                     code_owner.update(cx, |this, cx| {
                         this.editor_toolbar.close_menus(cx);
-                        this.editor
-                            .update(cx, |ed, cx| ed.insert_code_block(window, cx));
+                        apply_editor_format(this, FormatCmd::CodeFence, window, cx);
                     });
                 }),
         )
@@ -792,21 +957,22 @@ fn render_block_style_menu(
             MenuItem::new("tb-math-block", "公式块")
                 .checkmark(math_active)
                 .selected(math_active)
+                .disabled(snapshot.in_table)
                 .shortcut("Ctrl+Shift+M")
                 .on_hover(clear_sub(entity))
                 .on_click(move |_, window, cx| {
                     math_owner.update(cx, |this, cx| {
                         this.editor_toolbar.close_menus(cx);
-                        this.editor
-                            .update(cx, |ed, cx| ed.insert_math_block_cmd(window, cx));
+                        apply_editor_format(this, FormatCmd::MathBlock, window, cx);
                     });
                 }),
         )
         .child(alert_row)
         .child(
-            MenuItem::new("tb-hr", "分割线")
+            MenuItem::new("tb-hr", "水平分割线")
                 .checkmark(rule_active)
                 .selected(rule_active)
+                .disabled(rule_disabled)
                 .on_hover(clear_sub(entity))
                 .on_click(move |_, window, cx| {
                     rule_owner.update(cx, |this, cx| {
@@ -816,7 +982,7 @@ fn render_block_style_menu(
                 }),
         );
 
-    wrap_menu_with_dismiss(menu, state, "tb-block-menu-anim", entity)
+    wrap_menu_with_dismiss(menu, 214., state, "tb-block-menu-anim", entity)
 }
 
 fn render_list_menu_items(
@@ -824,6 +990,7 @@ fn render_list_menu_items(
     prefix: &'static str,
     entity: &Entity<Workspace>,
 ) -> Vec<AnyElement> {
+    let disabled = is_button_disabled(ToolbarButton::List, snapshot);
     let items = [
         (
             "ordered",
@@ -859,6 +1026,7 @@ fn render_list_menu_items(
             MenuItem::new(id, label)
                 .checkmark(active)
                 .selected(active)
+                .disabled(disabled)
                 .leading_icon(icon_path)
                 .shortcut(shortcut)
                 .on_click(move |_, window, cx| {
@@ -876,13 +1044,12 @@ fn render_list_menu(
     snapshot: EditorToolbarSnapshot,
     state: &EditorToolbarState,
     entity: &Entity<Workspace>,
-    _cx: &App,
 ) -> AnyElement {
     let menu = MenuSurface::new("tb-list-menu")
         .width(196.)
         .padding(5.)
         .children(render_list_menu_items(snapshot, "tb-list-opt", entity));
-    wrap_menu_with_dismiss(menu, state, "tb-list-menu-anim", entity)
+    wrap_menu_with_dismiss(menu, 196., state, "tb-list-menu-anim", entity)
 }
 
 fn render_more_menu(
@@ -890,9 +1057,10 @@ fn render_more_menu(
     state: &EditorToolbarState,
     collapsed: &[ToolbarButton],
     entity: &Entity<Workspace>,
-    _cx: &App,
+    window: &Window,
 ) -> AnyElement {
-    let mut menu = MenuSurface::new("tb-more-menu").width(224.).padding(5.);
+    let mut menu = MenuSurface::new("tb-more-menu").width(228.).padding(5.);
+    let open_left = submenu_opens_left(state, window, PopoverAlign::End, 228., 210.);
 
     let clear_sub = |entity: &Entity<Workspace>| {
         let owner = entity.clone();
@@ -915,6 +1083,7 @@ fn render_more_menu(
             ToolbarButton::List,
         ];
         for btn in ordered.into_iter().filter(|b| collapsed.contains(b)) {
+            let disabled = is_button_disabled(btn, snapshot);
             match btn {
                 ToolbarButton::Bold => {
                     let owner = entity.clone();
@@ -922,6 +1091,7 @@ fn render_more_menu(
                         MenuItem::new("tb-more-bold", "加粗")
                             .checkmark(snapshot.bold)
                             .selected(snapshot.bold)
+                            .disabled(disabled)
                             .leading_icon(icons::BOLD)
                             .shortcut("Ctrl+B")
                             .on_hover(clear_sub(entity))
@@ -939,6 +1109,7 @@ fn render_more_menu(
                         MenuItem::new("tb-more-italic", "斜体")
                             .checkmark(snapshot.italic)
                             .selected(snapshot.italic)
+                            .disabled(disabled)
                             .leading_icon(icons::ITALIC)
                             .shortcut("Ctrl+I")
                             .on_hover(clear_sub(entity))
@@ -953,9 +1124,10 @@ fn render_more_menu(
                 ToolbarButton::Code => {
                     let owner = entity.clone();
                     menu = menu.child(
-                        MenuItem::new("tb-more-code", "行内代码")
+                        MenuItem::new("tb-more-code", "代码")
                             .checkmark(snapshot.code)
                             .selected(snapshot.code)
+                            .disabled(disabled)
                             .leading_icon(icons::CODE)
                             .shortcut("Ctrl+Shift+`")
                             .on_hover(clear_sub(entity))
@@ -973,6 +1145,7 @@ fn render_more_menu(
                         MenuItem::new("tb-more-link", "超链接")
                             .checkmark(snapshot.link)
                             .selected(snapshot.link)
+                            .disabled(disabled)
                             .leading_icon(icons::LINK)
                             .shortcut("Ctrl+K")
                             .on_hover(clear_sub(entity))
@@ -987,8 +1160,9 @@ fn render_more_menu(
                 ToolbarButton::Image => {
                     let owner = entity.clone();
                     menu = menu.child(
-                        MenuItem::new("tb-more-image", "插入图像")
+                        MenuItem::new("tb-more-image", "图像")
                             .checkmark(false)
+                            .disabled(disabled)
                             .leading_icon(icons::IMAGE)
                             .shortcut("Ctrl+Shift+I")
                             .on_hover(clear_sub(entity))
@@ -1006,6 +1180,7 @@ fn render_more_menu(
                         MenuItem::new("tb-more-quote", "引用")
                             .checkmark(snapshot.quote)
                             .selected(snapshot.quote)
+                            .disabled(disabled)
                             .leading_icon(icons::QUOTE)
                             .shortcut("Ctrl+Shift+Q")
                             .on_hover(clear_sub(entity))
@@ -1018,18 +1193,20 @@ fn render_more_menu(
                     );
                 }
                 ToolbarButton::List => {
-                    let sub_open = state.open_submenu == Some(ToolbarSubmenu::CollapsedList);
-                    let list_active = snapshot.list.is_some();
+                    let sub_open = !disabled
+                        && state.open_submenu == Some(ToolbarSubmenu::CollapsedList);
+                    let list_active = !disabled && snapshot.list.is_some();
                     let hover_owner = entity.clone();
                     let click_owner = entity.clone();
                     let mut row = div().relative().child(
                         MenuItem::new("tb-more-list", "列表")
                             .checkmark(list_active)
                             .selected(list_active || sub_open)
+                            .disabled(disabled)
                             .leading_icon(icons::LIST_BULLET)
                             .trailing_icon(icons::CHEVRON_RIGHT)
                             .on_hover(move |hovered, _, cx| {
-                                if *hovered {
+                                if *hovered && !disabled {
                                     hover_owner.update(cx, |this, cx| {
                                         this.editor_toolbar
                                             .set_submenu(Some(ToolbarSubmenu::CollapsedList), cx);
@@ -1037,12 +1214,14 @@ fn render_more_menu(
                                 }
                             })
                             .on_click(move |_, _, cx| {
-                                click_owner.update(cx, |this, cx| {
-                                    let next = (this.editor_toolbar.open_submenu
-                                        != Some(ToolbarSubmenu::CollapsedList))
-                                    .then_some(ToolbarSubmenu::CollapsedList);
-                                    this.editor_toolbar.set_submenu(next, cx);
-                                });
+                                if !disabled {
+                                    click_owner.update(cx, |this, cx| {
+                                        let next = (this.editor_toolbar.open_submenu
+                                            != Some(ToolbarSubmenu::CollapsedList))
+                                        .then_some(ToolbarSubmenu::CollapsedList);
+                                        this.editor_toolbar.set_submenu(next, cx);
+                                    });
+                                }
                             }),
                     );
                     if sub_open {
@@ -1050,12 +1229,23 @@ fn render_more_menu(
                             .width(196.)
                             .padding(5.)
                             .children(render_list_menu_items(snapshot, "tb-sub-list", entity));
+                        let submenu_bounds_write = state.submenu_bounds.clone();
                         row = row.child(
                             div()
                                 .absolute()
-                                .right_full()
                                 .top_0()
-                                .pr(px(6.))
+                                .when(open_left, |el| el.right_full().pr(px(6.)))
+                                .when(!open_left, |el| el.left_full().pl(px(6.)))
+                                .child(
+                                    canvas(
+                                        move |bounds, _, _| {
+                                            submenu_bounds_write.set(bounds);
+                                        },
+                                        |_, _, _, _| (),
+                                    )
+                                    .absolute()
+                                    .inset_0(),
+                                )
                                 .child(sub),
                         );
                     }
@@ -1071,10 +1261,108 @@ fn render_more_menu(
     let para_after_owner = entity.clone();
     let copy_owner = entity.clone();
     let paste_owner = entity.clone();
-    let copy_plain_owner = entity.clone();
+    let copy_paste_hover_owner = entity.clone();
+    let copy_paste_click_owner = entity.clone();
     let clear_owner = entity.clone();
     let delete_owner = entity.clone();
     let hide_owner = entity.clone();
+
+    let copy_paste_sub_open = state.open_submenu == Some(ToolbarSubmenu::CopyPasteAs);
+    let copy_paste_row = {
+        let copy_md_owner = entity.clone();
+        let copy_html_owner = entity.clone();
+        let copy_plain_owner = entity.clone();
+        let paste_plain_owner = entity.clone();
+        let mut row = div().relative().child(
+            MenuItem::new("tb-more-copy-paste-as", "复制／粘贴为…")
+                .checkmark(false)
+                .selected(copy_paste_sub_open)
+                .trailing_icon(icons::CHEVRON_RIGHT)
+                .on_hover(move |hovered, _, cx| {
+                    if *hovered {
+                        copy_paste_hover_owner.update(cx, |this, cx| {
+                            this.editor_toolbar
+                                .set_submenu(Some(ToolbarSubmenu::CopyPasteAs), cx);
+                        });
+                    }
+                })
+                .on_click(move |_, _, cx| {
+                    copy_paste_click_owner.update(cx, |this, cx| {
+                        let next = (this.editor_toolbar.open_submenu
+                            != Some(ToolbarSubmenu::CopyPasteAs))
+                        .then_some(ToolbarSubmenu::CopyPasteAs);
+                        this.editor_toolbar.set_submenu(next, cx);
+                    });
+                }),
+        );
+        if copy_paste_sub_open {
+            let sub = MenuSurface::new("tb-copy-paste-as-submenu")
+                .width(210.)
+                .padding(5.)
+                .child(
+                    MenuItem::new("tb-sub-copy-md", "复制为 Markdown")
+                        .on_click(move |_, window, cx| {
+                            copy_md_owner.update(cx, |this, cx| {
+                                this.editor_toolbar.close_menus(cx);
+                                this.editor
+                                    .update(cx, |ed, cx| ed.copy_as_markdown_cmd(window, cx));
+                            });
+                        }),
+                )
+                .child(
+                    MenuItem::new("tb-sub-copy-html", "复制为 HTML 代码")
+                        .on_click(move |_, window, cx| {
+                            copy_html_owner.update(cx, |this, cx| {
+                                this.editor_toolbar.close_menus(cx);
+                                this.editor
+                                    .update(cx, |ed, cx| ed.copy_as_html_cmd(window, cx));
+                            });
+                        }),
+                )
+                .child(
+                    MenuItem::new("tb-sub-copy-plain", "复制为纯文本")
+                        .shortcut("Ctrl+Shift+C")
+                        .on_click(move |_, window, cx| {
+                            copy_plain_owner.update(cx, |this, cx| {
+                                this.editor_toolbar.close_menus(cx);
+                                this.editor
+                                    .update(cx, |ed, cx| ed.copy_plain_cmd(window, cx));
+                            });
+                        }),
+                )
+                .child(Divider::horizontal().my(3.))
+                .child(
+                    MenuItem::new("tb-sub-paste-plain", "粘贴为纯文本")
+                        .on_click(move |_, window, cx| {
+                            paste_plain_owner.update(cx, |this, cx| {
+                                this.editor_toolbar.close_menus(cx);
+                                this.editor
+                                    .update(cx, |ed, cx| ed.paste_as_plain_cmd(window, cx));
+                            });
+                        }),
+                );
+            let submenu_bounds_write = state.submenu_bounds.clone();
+            row = row.child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .when(open_left, |el| el.right_full().pr(px(6.)))
+                    .when(!open_left, |el| el.left_full().pl(px(6.)))
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                submenu_bounds_write.set(bounds);
+                            },
+                            |_, _, _, _| (),
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(sub),
+            );
+        }
+        row
+    };
 
     menu = menu
         .child(
@@ -1124,8 +1412,8 @@ fn render_more_menu(
                 .on_click(move |_, window, cx| {
                     copy_owner.update(cx, |this, cx| {
                         this.editor_toolbar.close_menus(cx);
-                        this.editor.update(cx, |ed, cx| ed.copy_selection_cmd(cx));
-                        this.editor.read(cx).focus_view(window);
+                        this.editor
+                            .update(cx, |ed, cx| ed.copy_selection_cmd(window, cx));
                     });
                 }),
         )
@@ -1138,28 +1426,16 @@ fn render_more_menu(
                 .on_click(move |_, window, cx| {
                     paste_owner.update(cx, |this, cx| {
                         this.editor_toolbar.close_menus(cx);
-                        this.editor.update(cx, |ed, cx| ed.paste_clipboard_cmd(cx));
-                        this.editor.read(cx).focus_view(window);
+                        this.editor
+                            .update(cx, |ed, cx| ed.paste_clipboard_cmd(window, cx));
                     });
                 }),
         )
-        .child(
-            MenuItem::new("tb-more-copy-plain", "复制为纯文本")
-                .checkmark(false)
-                .shortcut("Ctrl+Shift+C")
-                .on_hover(clear_sub(entity))
-                .on_click(move |_, window, cx| {
-                    copy_plain_owner.update(cx, |this, cx| {
-                        this.editor_toolbar.close_menus(cx);
-                        this.editor.update(cx, |ed, cx| ed.copy_plain(cx));
-                        this.editor.read(cx).focus_view(window);
-                    });
-                }),
-        )
-        .child(Divider::horizontal().my(3.))
+        .child(copy_paste_row)
         .child(
             MenuItem::new("tb-more-clear-format", "清除样式")
                 .checkmark(false)
+                .disabled(snapshot.inline_disabled)
                 .shortcut("Ctrl+\\")
                 .on_hover(clear_sub(entity))
                 .on_click(move |_, window, cx| {
@@ -1169,6 +1445,7 @@ fn render_more_menu(
                     });
                 }),
         )
+        .child(Divider::horizontal().my(3.))
         .child(
             MenuItem::new("tb-more-delete-block", "删除块")
                 .checkmark(false)
@@ -1194,7 +1471,7 @@ fn render_more_menu(
                 }),
         );
 
-    wrap_menu_with_dismiss(menu, state, "tb-more-menu-anim", entity)
+    wrap_menu_with_dismiss(menu, 228., state, "tb-more-menu-anim", entity)
 }
 
 fn apply_editor_format(
@@ -1203,8 +1480,8 @@ fn apply_editor_format(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    ws.editor.update(cx, |ed, cx| ed.apply_format(cmd, cx));
-    ws.editor.read(cx).focus_view(window);
+    ws.editor
+        .update(cx, |ed, cx| ed.apply_toolbar_format(cmd, window, cx));
 }
 
 #[cfg(test)]
@@ -1260,5 +1537,122 @@ mod tests {
         assert_eq!(toolbar_bottom_offset(true, 1000.0), 14.0);
         assert_eq!(toolbar_bottom_offset(true, 1200.0), 14.0);
         assert_eq!(toolbar_bottom_offset(true, 999.0), 40.0);
+    }
+
+    #[test]
+    fn context_disables_buttons_in_literal_blocks_and_tables() {
+        let normal = EditorToolbarSnapshot::default();
+        assert!(!is_button_disabled(ToolbarButton::Bold, normal));
+        assert!(!is_button_disabled(ToolbarButton::Quote, normal));
+        assert!(!is_button_disabled(ToolbarButton::List, normal));
+
+        let in_code = EditorToolbarSnapshot {
+            block: ToolbarBlockKind::Code,
+            inline_disabled: true,
+            block_disabled: true,
+            ..Default::default()
+        };
+        for btn in [
+            ToolbarButton::Bold,
+            ToolbarButton::Italic,
+            ToolbarButton::Code,
+            ToolbarButton::Link,
+            ToolbarButton::Image,
+            ToolbarButton::Quote,
+            ToolbarButton::List,
+        ] {
+            assert!(is_button_disabled(btn, in_code), "{btn:?} 在代码块内应禁用");
+        }
+
+        let in_table = EditorToolbarSnapshot {
+            block: ToolbarBlockKind::Table,
+            in_table: true,
+            block_disabled: true,
+            ..Default::default()
+        };
+        assert!(!is_button_disabled(ToolbarButton::Bold, in_table));
+        assert!(!is_button_disabled(ToolbarButton::Link, in_table));
+        assert!(is_button_disabled(ToolbarButton::Quote, in_table));
+        assert!(is_button_disabled(ToolbarButton::List, in_table));
+    }
+
+    #[test]
+    fn block_labels_match_typora_zh_hans() {
+        assert_eq!(ToolbarBlockKind::Heading(1).label(), "一级标题");
+        assert_eq!(ToolbarBlockKind::Heading(6).label(), "六级标题");
+        assert_eq!(ToolbarBlockKind::Alert(AlertKind::Note).label(), "提醒内容");
+        assert_eq!(ToolbarBlockKind::Alert(AlertKind::Warning).label(), "警告内容");
+        assert_eq!(ToolbarBlockKind::Rule.label(), "水平分割线");
+    }
+
+    #[test]
+    fn dismiss_hit_test_respects_bar_menu_and_submenu_bounds() {
+        use gpui::{point, size};
+
+        let bar = Bounds::new(point(px(300.), px(660.)), size(px(360.), px(34.)));
+        let menu = Bounds::new(point(px(300.), px(360.)), size(px(214.), px(292.)));
+        let submenu = Bounds::new(point(px(514.), px(480.)), size(px(170.), px(150.)));
+
+        // 点击工具栏、主菜单、二级子菜单内均不应触发外部关闭。
+        assert!(!should_dismiss_menu(point(px(450.), px(675.)), bar, menu, submenu));
+        assert!(!should_dismiss_menu(point(px(480.), px(420.)), bar, menu, submenu));
+        assert!(!should_dismiss_menu(point(px(560.), px(520.)), bar, menu, submenu));
+
+        // 点击三者之外的正文区域触发关闭。
+        assert!(should_dismiss_menu(point(px(120.), px(200.)), bar, menu, submenu));
+
+        // 清零后的默认空边界不应误判命中 (0, 0)。
+        assert!(should_dismiss_menu(
+            point(px(0.), px(0.)),
+            Bounds::default(),
+            Bounds::default(),
+            Bounds::default(),
+        ));
+    }
+
+    #[test]
+    fn submenu_direction_uses_measured_menu_right_and_align_fallback() {
+        use gpui::{point, size};
+
+        let bar = Bounds::new(point(px(360.), px(660.)), size(px(360.), px(34.)));
+        // 实测 menu_bounds 优先于 bar_bounds 估算。
+        let measured_near_right = Bounds::new(point(px(560.), px(360.)), size(px(228.), px(280.)));
+        assert!(submenu_opens_left_from(
+            measured_near_right,
+            bar,
+            900.0,
+            PopoverAlign::End,
+            228.0,
+            210.0,
+        ));
+        assert!(!submenu_opens_left_from(
+            measured_near_right,
+            bar,
+            1100.0,
+            PopoverAlign::End,
+            228.0,
+            210.0,
+        ));
+
+        // 首帧未测量时：End 对齐基于 bar.right()，Start 对齐基于 bar.left() + menu_w。
+        let empty = Bounds::default();
+        // bar.right() = 720, 720 + 210 + 16 = 946 > 900 -> 向左弹。
+        assert!(submenu_opens_left_from(
+            empty,
+            bar,
+            900.0,
+            PopoverAlign::End,
+            228.0,
+            210.0,
+        ));
+        // bar.left() + 214 = 574, 574 + 168 + 16 = 758 <= 900 -> 向右弹。
+        assert!(!submenu_opens_left_from(
+            empty,
+            bar,
+            900.0,
+            PopoverAlign::Start,
+            214.0,
+            168.0,
+        ));
     }
 }

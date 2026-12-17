@@ -3,7 +3,10 @@
 use std::ops::Range;
 
 use gpui::*;
-use pumice_core::{Alignment, Selection, Table};
+use pumice_core::{
+    Alignment, FormatCmd, Markdown, MarkdownOptions, Selection, Style as MarkdownStyle, Table,
+    markdown_to_html, plain_text_slice, plan_format,
+};
 
 use super::{
     TableHost,
@@ -578,24 +581,279 @@ pub fn grid_paste<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Cont
 }
 
 pub fn grid_copy<H: TableHost>(host: &H, cx: &mut Context<H>) {
-    let Some((selection, _, table)) = grid_data(host) else {
-        return;
+    let _ = grid_copy_as(host, TableCopyMode::Default, MarkdownOptions::default(), cx);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableCopyMode {
+    Default,
+    Markdown,
+    Html,
+    Plain,
+}
+
+fn is_inline_table_cmd(cmd: FormatCmd) -> bool {
+    matches!(
+        cmd,
+        FormatCmd::Bold
+            | FormatCmd::Italic
+            | FormatCmd::Underline
+            | FormatCmd::Code
+            | FormatCmd::Strike
+            | FormatCmd::Highlight
+            | FormatCmd::Superscript
+            | FormatCmd::Subscript
+            | FormatCmd::Link
+            | FormatCmd::ClearFormat
+    )
+}
+
+pub fn grid_cell_inline_state<H: TableHost>(
+    host: &H,
+    md_opts: MarkdownOptions,
+    cx: &App,
+) -> Option<(bool, bool, bool, bool)> {
+    if let Some(edit) = &host.table_state().edit {
+        let field = edit.read(cx);
+        let text = field.text();
+        let sel = field.selection().range();
+        let md = Markdown::parse_with(&text, md_opts);
+        let check = |kind: MarkdownStyle| {
+            md.inline_spans
+                .iter()
+                .any(|s| s.kind == kind && s.owner.start <= sel.start && sel.end <= s.owner.end)
+        };
+        return Some((
+            check(MarkdownStyle::Strong),
+            check(MarkdownStyle::Emphasis),
+            check(MarkdownStyle::Code),
+            check(MarkdownStyle::Link),
+        ));
+    }
+    let (selection, _, table) = grid_data(host)?;
+    let cell = table
+        .rows
+        .get(selection.head.0)
+        .and_then(|row| row.get(selection.head.1))?;
+    let md = Markdown::parse_with(cell, md_opts);
+    let len = cell.len();
+    let check = |kind: MarkdownStyle| {
+        !cell.is_empty()
+            && md
+                .inline_spans
+                .iter()
+                .any(|s| s.kind == kind && s.owner.start == 0 && s.owner.end == len)
+    };
+    Some((
+        check(MarkdownStyle::Strong),
+        check(MarkdownStyle::Emphasis),
+        check(MarkdownStyle::Code),
+        check(MarkdownStyle::Link),
+    ))
+}
+
+pub fn grid_apply_cell_format<H: TableHost>(
+    host: &mut H,
+    cmd: FormatCmd,
+    md_opts: MarkdownOptions,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) -> bool {
+    if !is_inline_table_cmd(cmd) {
+        return false;
+    }
+    if let Some(edit) = host.table_state().edit.clone() {
+        let (text, sel) = {
+            let field = edit.read(cx);
+            (field.text(), field.selection())
+        };
+        let md = Markdown::parse_with(&text, md_opts);
+        let plan = plan_format(&text, sel, &md, cmd);
+        if !plan.range.is_empty() || !plan.replacement.is_empty() || plan.selection != sel {
+            edit.update(cx, |field, cx| {
+                field.apply_edit_plan(plan.range, &plan.replacement, plan.selection, cx);
+            });
+        }
+        edit.read(cx).focus().focus(window);
+        cx.notify();
+        return true;
+    }
+    let Some((selection, _, _)) = grid_data(host) else {
+        return false;
     };
     let (a, b) = (selection.anchor, selection.head);
-    let mut text = String::new();
-    for i in a.0.min(b.0)..=a.0.max(b.0) {
-        if i != a.0.min(b.0) {
-            text.push('\n');
+    let r0 = a.0.min(b.0);
+    let r1 = a.0.max(b.0);
+    let c0 = a.1.min(b.1);
+    let c1 = a.1.max(b.1);
+    grid_change(host, window, cx, |table, _| {
+        for r in r0..=r1 {
+            let Some(row) = table.rows.get_mut(r) else {
+                break;
+            };
+            for c in c0..=c1 {
+                let Some(cell) = row.get_mut(c) else {
+                    break;
+                };
+                if cell.is_empty() && cmd == FormatCmd::ClearFormat {
+                    continue;
+                }
+                let md = Markdown::parse_with(cell, md_opts);
+                let sel = Selection {
+                    anchor: 0,
+                    head: cell.len(),
+                };
+                let plan = plan_format(cell, sel, &md, cmd);
+                if !plan.range.is_empty() || !plan.replacement.is_empty() {
+                    let mut next = cell.clone();
+                    next.replace_range(plan.range, &plan.replacement);
+                    *cell = Table::cell_text(&next);
+                }
+            }
         }
-        let Some(row) = table.rows.get(i) else {
-            break;
-        };
-        let Some(cells) = row.get(a.1.min(b.1)..=a.1.max(b.1)) else {
-            break;
-        };
-        text.push_str(&cells.join("\t"));
+    });
+    true
+}
+
+pub fn grid_copy_as<H: TableHost>(
+    host: &H,
+    mode: TableCopyMode,
+    md_opts: MarkdownOptions,
+    cx: &mut Context<H>,
+) -> bool {
+    if let Some(edit) = &host.table_state().edit {
+        let selected = edit.read(cx).selected_text();
+        if !selected.is_empty() {
+            let output = match mode {
+                TableCopyMode::Default | TableCopyMode::Markdown => selected,
+                TableCopyMode::Html => markdown_to_html(&selected, md_opts),
+                TableCopyMode::Plain => {
+                    let md = Markdown::parse_with(&selected, md_opts);
+                    plain_text_slice(&selected, &md, 0..selected.len())
+                }
+            };
+            cx.write_to_clipboard(ClipboardItem::new_string(output));
+            return true;
+        }
     }
-    cx.write_to_clipboard(ClipboardItem::new_string(text));
+
+    let Some((selection, _, table)) = grid_data(host) else {
+        return false;
+    };
+    let (a, b) = (selection.anchor, selection.head);
+    let r0 = a.0.min(b.0);
+    let r1 = a.0.max(b.0);
+    let c0 = a.1.min(b.1);
+    let c1 = a.1.max(b.1);
+    let single_cell = r0 == r1 && c0 == c1;
+
+    let output = match mode {
+        TableCopyMode::Default => {
+            let mut text = String::new();
+            for i in r0..=r1 {
+                if i != r0 {
+                    text.push('\n');
+                }
+                let Some(row) = table.rows.get(i) else {
+                    break;
+                };
+                let Some(cells) = row.get(c0..=c1) else {
+                    break;
+                };
+                text.push_str(&cells.join("\t"));
+            }
+            text
+        }
+        TableCopyMode::Markdown => {
+            if single_cell {
+                table.encode("\n")
+            } else {
+                let sub = Table {
+                    alignment: table.alignment[c0..=c1.min(table.alignment.len() - 1)].to_vec(),
+                    rows: table.rows[r0..=r1.min(table.rows.len() - 1)]
+                        .iter()
+                        .map(|r| r[c0..=c1.min(r.len() - 1)].to_vec())
+                        .collect(),
+                };
+                sub.encode("\n")
+            }
+        }
+        TableCopyMode::Html => {
+            let md_text = if single_cell {
+                table.encode("\n")
+            } else {
+                let sub = Table {
+                    alignment: table.alignment[c0..=c1.min(table.alignment.len() - 1)].to_vec(),
+                    rows: table.rows[r0..=r1.min(table.rows.len() - 1)]
+                        .iter()
+                        .map(|r| r[c0..=c1.min(r.len() - 1)].to_vec())
+                        .collect(),
+                };
+                sub.encode("\n")
+            };
+            markdown_to_html(&md_text, md_opts)
+        }
+        TableCopyMode::Plain => {
+            let mut text = String::new();
+            for i in r0..=r1 {
+                if i != r0 {
+                    text.push('\n');
+                }
+                let Some(row) = table.rows.get(i) else {
+                    break;
+                };
+                let Some(cells) = row.get(c0..=c1) else {
+                    break;
+                };
+                let plain_cells: Vec<String> = cells
+                    .iter()
+                    .map(|cell| {
+                        let md = Markdown::parse_with(cell, md_opts);
+                        plain_text_slice(cell, &md, 0..cell.len())
+                    })
+                    .collect();
+                text.push_str(&plain_cells.join("\t"));
+            }
+            text
+        }
+    };
+    cx.write_to_clipboard(ClipboardItem::new_string(output));
+    true
+}
+
+pub fn grid_paste_text<H: TableHost>(
+    host: &mut H,
+    plain: bool,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) -> bool {
+    if let Some(edit) = host.table_state().edit.clone() {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return true;
+        };
+        edit.update(cx, |field, cx| field.paste_text(&text, plain, cx));
+        edit.read(cx).focus().focus(window);
+        cx.notify();
+        return true;
+    }
+    if host.table_state().selected.is_some() {
+        if plain {
+            let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+                return true;
+            };
+            let cell_val = Table::cell_text(&text);
+            grid_change(host, window, cx, |table, selection| {
+                let (r, c) = selection.head;
+                if let Some(slot) = table.rows.get_mut(r).and_then(|row| row.get_mut(c)) {
+                    *slot = cell_val;
+                }
+            });
+        } else {
+            grid_paste(host, window, cx);
+        }
+        return true;
+    }
+    false
 }
 
 #[allow(dead_code)]

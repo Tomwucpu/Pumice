@@ -4,7 +4,8 @@
 //! 1. 孤立未闭合围栏行（```` ``` ```` / `~~~` / `···`）绝不吞并下文或触发内联代码样式；
 //! 2. 编辑行上的围栏行绝不劫持下文已有代码块；
 //! 3. 段落下方正在输入 `-` / `--` / `---` / `===` 时不早产 Setext 标题，且单字符 `-`/`=` 不误成 Setext；
-//! 4. 正在输入孤立 `$$` 时不劫持下文已有块级公式。
+//! 4. 正在输入孤立 `$$` 时不劫持下文已有块级公式；
+//! 5. 当前编辑行仅含空加粗占位 `****`（可带引用/列表前缀）时不早产为水平分割线。
 
 use std::borrow::Cow;
 
@@ -107,10 +108,30 @@ fn is_math_fence_line(body: &str) -> bool {
     indent <= 3 && body[indent..].trim_end_matches([' ', '\t']) == "$$"
 }
 
-/// 判断当前编辑行是否需要启用编辑行守护（待提交围栏、孤立 `$$` 或非空行下方 Setext 候选）。
+/// 判断该行是否为正在输入的空加粗编辑行（允许可选引用/列表前缀 + 0–3 空格 + `****` + 可选尾随空白）。
+/// 返回行内剥离引用/列表前缀后的正文起始偏移，便于仅掩码正文中的 `*` 而不破坏列表标记 `* `。
+fn empty_bold_content_offset(body: &str) -> Option<usize> {
+    let content_offset = crate::list::parse_prefix(body).map_or(0, |p| p.content);
+    let rest = &body[content_offset..];
+    let indent = rest.bytes().take_while(|&b| b == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    (rest[indent..].trim_end_matches([' ', '\t']) == "****").then_some(content_offset)
+}
+
+/// 判断该行是否为空加粗候选行（防止空行点击加粗插入 `****` 被早产为水平分割线）。
+fn is_empty_bold_candidate(body: &str) -> bool {
+    empty_bold_content_offset(body).is_some()
+}
+
+/// 判断当前编辑行是否需要启用编辑行守护（待提交围栏、孤立 `$$`、空加粗 `****` 或非空行下方 Setext 候选）。
 pub fn needs_editing_line_guard(prev_line: Option<&str>, current_line: &str) -> bool {
     let body = current_line.trim_end_matches(['\r', '\n']);
-    if parse_fence_candidate(0, 0, 0, body).is_some() || is_math_fence_line(body) {
+    if parse_fence_candidate(0, 0, 0, body).is_some()
+        || is_math_fence_line(body)
+        || is_empty_bold_candidate(body)
+    {
         return true;
     }
     if let Some(prev) = prev_line
@@ -230,7 +251,17 @@ pub(super) fn prepare_fences_and_edit_line<'a>(
         (!in_closed_code(rel_line) && is_math_fence_line(body)).then_some(rel_line)
     });
 
-    if mask_ranges.is_empty() && setext_mask_lines.is_empty() {
+    // 4. 空加粗编辑行 `****` 防早产为水平分割线（仅掩码正文区 `*`，保留前缀中的 `* ` 列表标记）。
+    let empty_bold_mask = editing_line.and_then(|edit_abs| {
+        let rel_line = edit_abs.checked_sub(base_line)?;
+        let &(_, body) = lines.get(rel_line)?;
+        if in_closed_code(rel_line) {
+            return None;
+        }
+        empty_bold_content_offset(body).map(|content_offset| (rel_line, content_offset))
+    });
+
+    if mask_ranges.is_empty() && setext_mask_lines.is_empty() && empty_bold_mask.is_none() {
         return GuardOutput {
             masked: Cow::Borrowed(source),
             pending_fences,
@@ -255,10 +286,89 @@ pub(super) fn prepare_fences_and_edit_line<'a>(
             }
         }
     }
+    if let Some((rel_line, content_offset)) = empty_bold_mask {
+        let (rel_start, body) = lines[rel_line];
+        for b in &mut bytes[rel_start + content_offset..rel_start + body.len()] {
+            if *b == b'*' {
+                *b = b'x';
+            }
+        }
+    }
 
     GuardOutput {
         masked: Cow::Owned(String::from_utf8(bytes).expect("围栏与编辑行掩码必须保留 UTF-8")),
         pending_fences,
         skip_math_line,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BlockKind, Markdown, MarkdownOptions, Style, is_in_literal_or_hr};
+
+    #[test]
+    fn empty_bold_guard_prevents_premature_rule_on_plain_quote_and_list_lines() {
+        assert!(needs_editing_line_guard(None, "****"));
+        assert!(needs_editing_line_guard(None, "  ****  "));
+        assert!(needs_editing_line_guard(None, "> ****"));
+        assert!(needs_editing_line_guard(None, "- ****"));
+        assert!(needs_editing_line_guard(None, "* ****"));
+        assert!(needs_editing_line_guard(None, "1. ****"));
+        assert!(!needs_editing_line_guard(None, "    ****"));
+        assert!(!needs_editing_line_guard(None, "**a**"));
+        assert!(!needs_editing_line_guard(None, "---"));
+
+        // 编辑行守护直接对正文区 `*` 做等长掩码，且保留列表/引用前缀（尤其是 `* `）。
+        assert_eq!(
+            prepare_fences_and_edit_line("****", 0, 0, Some(0)).masked.as_ref(),
+            "xxxx"
+        );
+        assert_eq!(
+            prepare_fences_and_edit_line("****", 0, 0, None).masked.as_ref(),
+            "****"
+        );
+        assert_eq!(
+            prepare_fences_and_edit_line("> ****", 0, 0, Some(0)).masked.as_ref(),
+            "> xxxx"
+        );
+        assert_eq!(
+            prepare_fences_and_edit_line("* ****", 0, 0, Some(0)).masked.as_ref(),
+            "* xxxx"
+        );
+        assert_eq!(
+            prepare_fences_and_edit_line("- ****", 0, 0, Some(0)).masked.as_ref(),
+            "- xxxx"
+        );
+
+        // 空行编辑态 `****` 不应早产为水平分割线，也不应触发工具栏禁用。
+        let guarded = Markdown::parse_live("****", MarkdownOptions::all(), Some(0));
+        assert!(
+            !guarded.blocks.iter().any(|b| b.kind == BlockKind::Rule),
+            "编辑行守护开启时 `****` 不应解析为水平分割线"
+        );
+        assert!(!is_in_literal_or_hr("****", &guarded, 2));
+
+        // 键入文字后正常解析为粗体。
+        let typed = Markdown::parse_live("**加粗**", MarkdownOptions::all(), Some(0));
+        assert!(
+            typed.inline_spans.iter().any(|s| s.kind == Style::Strong),
+            "键入正文后应正常解析为粗体"
+        );
+
+        // 引用行与列表行内输入 `****` 均不早产为水平分割线，且 `* ` 列表标记不被误掩码。
+        for sample in ["> ****", "- ****", "* ****", "1. ****"] {
+            let md = Markdown::parse_live(sample, MarkdownOptions::all(), Some(0));
+            assert!(
+                !md.blocks.iter().any(|b| b.kind == BlockKind::Rule),
+                "`{sample}` 在编辑行守护下不应产生水平分割线"
+            );
+            assert!(!is_in_literal_or_hr(sample, &md, sample.len() - 2));
+        }
+        let star_list = Markdown::parse_live("* ****", MarkdownOptions::all(), Some(0));
+        assert!(
+            !star_list.item_marks.is_empty(),
+            "`* ****` 的列表标记 `* ` 不应被空加粗掩码破坏"
+        );
     }
 }

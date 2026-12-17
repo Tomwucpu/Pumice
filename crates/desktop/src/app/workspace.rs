@@ -25,6 +25,7 @@ use super::{
     palette::{Command, PaletteState},
     quick_open::QuickOpenState,
     rename_modal::RenameModalState,
+    table_modal::InsertTableModalState,
     titlebar::{TitlebarProps, render_titlebar},
     toast::ToastState,
 };
@@ -67,6 +68,7 @@ pub struct Workspace {
     pub palette: PaletteState,
     pub quick_open: QuickOpenState,
     pub rename_modal: RenameModalState,
+    pub table_modal: InsertTableModalState,
     pub file_menu: FileMenuState,
     pub content_footer: ContentFooterState,
     pub editor_toolbar: EditorToolbarState,
@@ -143,6 +145,7 @@ impl Workspace {
         let palette = PaletteState::new(cx);
         let quick_open = QuickOpenState::new(cx);
         let rename_modal = RenameModalState::new(cx);
+        let table_modal = InsertTableModalState::new(cx);
         let file_menu = FileMenuState::default();
 
         let mut subscriptions = vec![
@@ -237,7 +240,7 @@ impl Workspace {
             }),
             cx.observe(&editor, |this, ed, cx| {
                 if this.session.settings.display.show_toolbar && !this.editor_toolbar.hint_mode {
-                    let snap = ed.read(cx).toolbar_snapshot();
+                    let snap = ed.read(cx).toolbar_snapshot(cx);
                     if this.editor_toolbar.last_snapshot != Some(snap) {
                         this.editor_toolbar.last_snapshot = Some(snap);
                         cx.notify();
@@ -308,6 +311,7 @@ impl Workspace {
             palette,
             quick_open,
             rename_modal,
+            table_modal,
             file_menu,
             content_footer: ContentFooterState::default(),
             editor_toolbar: EditorToolbarState::default(),
@@ -1221,6 +1225,44 @@ impl Workspace {
         }
     }
 
+    pub fn open_table_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::ui::dismiss_tooltip(cx);
+        self.close_file_menu(cx);
+        self.close_quick_open(window, cx);
+        self.close_rename_modal(window, cx);
+        self.close_palette(window, cx);
+        self.content_footer.close_word_count(cx);
+        self.editor_toolbar.close_menus(cx);
+        self.sidebar.update(cx, |sb, cx| sb.dismiss_menu(cx));
+        self.table_modal.open(window, cx);
+        self.sync_overlay_blocks(cx);
+        cx.notify();
+    }
+
+    pub fn close_table_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.table_modal.close(cx) {
+            self.sync_overlay_blocks(cx);
+            self.editor.read(cx).focus_view(window);
+            cx.notify();
+        }
+    }
+
+    pub fn confirm_table_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.table_modal.parse_dimensions(cx) {
+            Ok((rows, cols)) => {
+                self.table_modal.close(cx);
+                self.sync_overlay_blocks(cx);
+                self.editor
+                    .update(cx, |ed, cx| ed.insert_table_with_size_cmd(rows, cols, window, cx));
+                cx.notify();
+            }
+            Err(err) => {
+                self.table_modal.error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
     fn update_paths_after_rename(
         &mut self,
         from: &Path,
@@ -1447,6 +1489,7 @@ impl Workspace {
         self.close_file_menu(cx);
         self.close_quick_open(window, cx);
         self.close_rename_modal(window, cx);
+        self.close_table_modal(window, cx);
         self.close_palette(window, cx);
         self.content_footer.close_word_count(cx);
         self.editor_toolbar.close_menus(cx);
@@ -1461,9 +1504,13 @@ impl Workspace {
             self.close_file_menu(cx);
             return;
         }
-        // 2. 重命名当前文件模态框
+        // 2. 重命名当前文件 / 插入表格模态框
         if self.rename_modal.open {
             self.close_rename_modal(window, cx);
+            return;
+        }
+        if self.table_modal.open {
+            self.close_table_modal(window, cx);
             return;
         }
         // 3. 快速打开弹窗（Ctrl+P）
@@ -1649,19 +1696,31 @@ impl Workspace {
             Command::Settings => self.open_settings(window, cx),
             Command::CloseWindow => self.visit(Destination::Close, window, cx),
             Command::Picture => self.import_picture(window, cx),
-            Command::Format(fmt) => self.editor.update(cx, |ed, cx| ed.apply_format(fmt, cx)),
-            Command::CopyPlain => self.editor.update(cx, |ed, cx| ed.copy_plain(cx)),
+            Command::Format(fmt) => self
+                .editor
+                .update(cx, |ed, cx| ed.apply_toolbar_format(fmt, window, cx)),
+            Command::CopyMarkdown => self
+                .editor
+                .update(cx, |ed, cx| ed.copy_as_markdown_cmd(window, cx)),
+            Command::CopyHtml => self
+                .editor
+                .update(cx, |ed, cx| ed.copy_as_html_cmd(window, cx)),
+            Command::CopyPlain => self
+                .editor
+                .update(cx, |ed, cx| ed.copy_plain_cmd(window, cx)),
+            Command::PastePlain => self
+                .editor
+                .update(cx, |ed, cx| ed.paste_as_plain_cmd(window, cx)),
             Command::FrontMatter => {
                 self.editor.update(cx, |ed, cx| ed.insert_front_matter(window, cx));
             }
             Command::MathBlock => {
-                self.editor.update(cx, |editor, cx| {
-                    editor.editor.focus.focus(window);
-                    editor.insert_math_block(None, cx);
-                });
+                self.editor
+                    .update(cx, |ed, cx| ed.insert_math_block_cmd(window, cx));
             }
             Command::CodeBlock => {
-                self.editor.update(cx, |ed, cx| ed.insert_code_block(window, cx));
+                self.editor
+                    .update(cx, |ed, cx| ed.insert_code_block_cmd(window, cx));
             }
             Command::TableSource => {
                 self.editor.update(cx, |ed, cx| table::grid_toggle_source(ed, window, cx));
@@ -1679,6 +1738,7 @@ impl Workspace {
         let blocked = self.palette.open
             || self.quick_open.open
             || self.rename_modal.open
+            || self.table_modal.open
             || self.file_menu.open;
         self.editor.update(cx, |ed, cx| {
             ed.set_sidebar_reserved_width(sb_width);
@@ -1811,7 +1871,7 @@ impl Render for Workspace {
             words_per_minute: self.session.settings.display.effective_words_per_minute(),
         };
         let toolbar_snapshot = (show_toolbar && !self.editor_toolbar.hint_mode)
-            .then(|| self.editor.read(cx).toolbar_snapshot());
+            .then(|| self.editor.read(cx).toolbar_snapshot(cx));
         if let Some(snap) = toolbar_snapshot {
             self.editor_toolbar.last_snapshot = Some(snap);
         }
@@ -1885,6 +1945,7 @@ impl Render for Workspace {
                                 show_status_bar,
                                 content_w,
                                 &entity,
+                                window,
                                 cx,
                             ))
                         }),
@@ -2024,6 +2085,9 @@ impl Render for Workspace {
         }
         if let Some(rename_el) = self.rename_modal.render(&entity, cx) {
             root = root.child(rename_el);
+        }
+        if let Some(table_el) = self.table_modal.render(&entity, cx) {
+            root = root.child(table_el);
         }
         if let Some(file_menu_el) = self.file_menu.render(
             self.session.path.is_some(),

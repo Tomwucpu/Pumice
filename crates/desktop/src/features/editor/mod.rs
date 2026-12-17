@@ -93,17 +93,21 @@ impl ToolbarBlockKind {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Paragraph => "段落",
-            Self::Heading(1) => "1 级标题",
-            Self::Heading(2) => "2 级标题",
-            Self::Heading(3) => "3 级标题",
-            Self::Heading(4) => "4 级标题",
-            Self::Heading(5) => "5 级标题",
-            Self::Heading(_) => "6 级标题",
+            Self::Heading(1) => "一级标题",
+            Self::Heading(2) => "二级标题",
+            Self::Heading(3) => "三级标题",
+            Self::Heading(4) => "四级标题",
+            Self::Heading(5) => "五级标题",
+            Self::Heading(_) => "六级标题",
             Self::Table => "表格",
             Self::Code => "代码块",
             Self::Math => "公式块",
-            Self::Alert(_) => "警告块",
-            Self::Rule => "分割线",
+            Self::Alert(AlertKind::Note) => "提醒内容",
+            Self::Alert(AlertKind::Tip) => "建议内容",
+            Self::Alert(AlertKind::Important) => "重要内容",
+            Self::Alert(AlertKind::Warning) => "警告内容",
+            Self::Alert(AlertKind::Caution) => "注意内容",
+            Self::Rule => "水平分割线",
         }
     }
 }
@@ -127,6 +131,9 @@ pub struct EditorToolbarSnapshot {
     pub quote: bool,
     pub list: Option<ToolbarListKind>,
     pub source: bool,
+    pub in_table: bool,
+    pub inline_disabled: bool,
+    pub block_disabled: bool,
 }
 
 impl Default for EditorToolbarSnapshot {
@@ -140,6 +147,9 @@ impl Default for EditorToolbarSnapshot {
             quote: false,
             list: None,
             source: false,
+            in_table: false,
+            inline_disabled: false,
+            block_disabled: false,
         }
     }
 }
@@ -199,6 +209,42 @@ pub struct EditorView {
 }
 
 impl EventEmitter<EditorEvent> for EditorView {}
+
+/// O(log N) 零拷贝判断光标是否落在文档块级范围内，语义与 `pumice_core::span_contains_caret` 一致。
+fn doc_span_contains_caret(doc: &pumice_core::Document, span: &Range<usize>, at: usize) -> bool {
+    if span.is_empty() {
+        return at == span.start;
+    }
+    let ends_nl = span.end <= doc.len() && doc.rope().byte(span.end - 1) == b'\n';
+    if ends_nl {
+        span.start <= at && at < span.end
+    } else {
+        span.start <= at && at <= span.end
+    }
+}
+
+/// 零拷贝判断光标是否落在字面块（代码块、公式块、HTML 块、Front Matter）或水平分割线内。
+fn doc_is_in_literal_or_hr(doc: &pumice_core::Document, md: &Markdown, at: usize) -> bool {
+    md.code_blocks
+        .iter()
+        .any(|cb| doc_span_contains_caret(doc, &cb.range, at))
+        || md
+            .math
+            .iter()
+            .any(|m| m.kind == MathKind::Display && doc_span_contains_caret(doc, &m.range, at))
+        || md
+            .html_blocks
+            .iter()
+            .any(|hb| doc_span_contains_caret(doc, &hb.range, at))
+        || md
+            .front_matter
+            .as_ref()
+            .is_some_and(|r| doc_span_contains_caret(doc, r, at))
+        || md
+            .blocks
+            .iter()
+            .any(|b| b.kind == BlockKind::Rule && doc_span_contains_caret(doc, &b.range, at))
+}
 
 impl EditorView {
     pub fn new(
@@ -890,8 +936,8 @@ impl EditorView {
         }
     }
 
-    /// 供底部浮动工具栏读取当前光标处的块类型与行内/块级激活态。
-    pub fn toolbar_snapshot(&self) -> EditorToolbarSnapshot {
+    /// 供底部浮动工具栏读取当前光标处的块类型与行内/块级激活态（兼容实时/源码/表格态）。
+    pub fn toolbar_snapshot(&self, cx: &App) -> EditorToolbarSnapshot {
         let (doc, sel) = self.editor.view();
         let selected = sel.range();
         let at = selected.start.min(doc.len());
@@ -906,50 +952,79 @@ impl EditorView {
             ..Default::default()
         };
 
-        let syntax = self.editor.view_syntax();
-        if let Some(md) = syntax {
-            let check_inline = |kind: MarkdownStyle| -> bool {
-                md.inline_spans.iter().any(|s| {
-                    s.kind == kind && s.owner.start <= at && end <= s.owner.end
-                })
-            };
-            snap.bold = check_inline(MarkdownStyle::Strong);
-            snap.italic = check_inline(MarkdownStyle::Emphasis);
-            snap.code = check_inline(MarkdownStyle::Code);
-            snap.link = check_inline(MarkdownStyle::Link);
+        if !self.editor.source
+            && (self.table.selected.is_some() || self.table.edit.is_some())
+        {
+            snap.block = ToolbarBlockKind::Table;
+            snap.in_table = true;
+            snap.block_disabled = true;
+            if let Some((b, i, c, l)) =
+                table::grid_cell_inline_state(self, self.markdown_options, cx)
+            {
+                snap.bold = b;
+                snap.italic = i;
+                snap.code = c;
+                snap.link = l;
+            }
+            return snap;
+        }
 
-            if md.code_block_at(at).is_some() {
+        let syntax = self.editor.view_syntax();
+        let mut inside_literal_or_hr = false;
+        if let Some(md) = syntax {
+            let end_probe = if end > at { end - 1 } else { at };
+            inside_literal_or_hr = doc_is_in_literal_or_hr(doc, md, at)
+                || (end > at && doc_is_in_literal_or_hr(doc, md, end_probe));
+            if !inside_literal_or_hr {
+                let check_inline = |kind: MarkdownStyle| -> bool {
+                    md.inline_spans.iter().any(|s| {
+                        s.kind == kind && s.owner.start <= at && end <= s.owner.end
+                    })
+                };
+                snap.bold = check_inline(MarkdownStyle::Strong);
+                snap.italic = check_inline(MarkdownStyle::Emphasis);
+                snap.code = check_inline(MarkdownStyle::Code);
+                snap.link = check_inline(MarkdownStyle::Link);
+            }
+
+            if md
+                .code_blocks
+                .iter()
+                .any(|cb| doc_span_contains_caret(doc, &cb.range, at))
+            {
                 snap.block = ToolbarBlockKind::Code;
             } else if md.math.iter().any(|m| {
-                m.kind == MathKind::Display && m.range.start <= at && at <= m.range.end
+                m.kind == MathKind::Display && doc_span_contains_caret(doc, &m.range, at)
             }) {
                 snap.block = ToolbarBlockKind::Math;
             } else if md
                 .tables
                 .iter()
-                .any(|t| t.start <= at && at <= t.end)
+                .any(|t| doc_span_contains_caret(doc, t, at))
             {
                 snap.block = ToolbarBlockKind::Table;
+                snap.in_table = true;
+                snap.block_disabled = true;
             } else if let Some(h) = md
                 .headings
                 .iter()
-                .find(|h| h.range.start <= at && at <= h.range.end)
+                .find(|h| doc_span_contains_caret(doc, &h.range, at))
             {
                 snap.block = ToolbarBlockKind::Heading(h.level);
-            } else if let Some(rule) = md
+            } else if md
                 .blocks
                 .iter()
-                .find(|b| b.kind == BlockKind::Rule && b.range.start <= at && at <= b.range.end)
+                .any(|b| b.kind == BlockKind::Rule && doc_span_contains_caret(doc, &b.range, at))
             {
-                let _ = rule;
                 snap.block = ToolbarBlockKind::Rule;
             }
 
-            // 检查是否处于引用块或 GFM Alert 警告块中。
-            if let Some(qb) = md
-                .blocks
-                .iter()
-                .find(|b| b.kind == BlockKind::Quote && b.range.start <= at && at <= b.range.end)
+            // 仅在非字面块内检查引用块与 GFM Alert 警告块。
+            if !inside_literal_or_hr
+                && let Some(qb) = md
+                    .blocks
+                    .iter()
+                    .find(|b| b.kind == BlockKind::Quote && doc_span_contains_caret(doc, &b.range, at))
             {
                 snap.quote = true;
                 let q_line = doc.line_at(qb.range.start);
@@ -970,14 +1045,22 @@ impl EditorView {
                 }
             }
         } else {
-            // 源码模式或未完成解析时按行首语法兜底识别标题与引用。
+            // 超大文档兜底：按行首语法识别标题。
             let hashes = line_text.bytes().take_while(|&b| b == b'#').count();
             if (1..=6).contains(&hashes) && line_text.as_bytes().get(hashes) == Some(&b' ') {
                 snap.block = ToolbarBlockKind::Heading(hashes as u8);
             }
         }
 
-        if let Some(pre) = parse_prefix(&line_text) {
+        snap.inline_disabled = inside_literal_or_hr;
+        if inside_literal_or_hr {
+            snap.block_disabled = true;
+        }
+
+        if !inside_literal_or_hr
+            && !snap.in_table
+            && let Some(pre) = parse_prefix(&line_text)
+        {
             if !pre.quote.is_empty() {
                 snap.quote = true;
             }
@@ -1002,16 +1085,49 @@ impl EditorView {
     }
 
     pub fn insert_math_block_cmd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.insert_math_block(None, cx);
-        self.editor.focus.focus(window);
+        self.apply_toolbar_format(pumice_core::FormatCmd::MathBlock, window, cx);
     }
 
-    pub fn copy_selection_cmd(&mut self, cx: &mut Context<Self>) {
-        self.clipboard_copy(false, cx);
+    pub fn insert_code_block_cmd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_toolbar_format(pumice_core::FormatCmd::CodeFence, window, cx);
     }
 
-    pub fn paste_clipboard_cmd(&mut self, cx: &mut Context<Self>) {
-        self.clipboard_paste(cx);
+    pub fn insert_table_with_size_cmd(
+        &mut self,
+        rows: usize,
+        cols: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_toolbar_format(
+            pumice_core::FormatCmd::TableWithSize { rows, cols },
+            window,
+            cx,
+        );
+    }
+
+    pub fn copy_selection_cmd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.copy_with_mode(table::TableCopyMode::Default, window, cx);
+    }
+
+    pub fn copy_as_markdown_cmd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.copy_with_mode(table::TableCopyMode::Markdown, window, cx);
+    }
+
+    pub fn copy_as_html_cmd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.copy_with_mode(table::TableCopyMode::Html, window, cx);
+    }
+
+    pub fn copy_plain_cmd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.copy_with_mode(table::TableCopyMode::Plain, window, cx);
+    }
+
+    pub fn paste_clipboard_cmd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.paste_from_toolbar(false, window, cx);
+    }
+
+    pub fn paste_as_plain_cmd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.paste_from_toolbar(true, window, cx);
     }
 
     pub(super) fn handle_wheel_scroll(
@@ -1754,5 +1870,34 @@ impl TableHost for EditorView {
         );
         projection.apply_cell_styling(text_color, is_header, doc_sel, theme);
         (projection.display, projection.runs)
+    }
+}
+
+#[cfg(test)]
+mod toolbar_snapshot_tests {
+    use super::{doc_is_in_literal_or_hr, doc_span_contains_caret};
+    use pumice_core::{Document, Markdown, MarkdownOptions};
+
+    #[test]
+    fn doc_span_contains_caret_handles_multibyte_utf8_and_trailing_newline() {
+        // 含中文末尾无换行符：验证零拷贝字节访问不会在多字节字符边界 panic。
+        let text = "# 中文标题";
+        let doc = Document::new(text);
+        let md = Markdown::parse_with(text, MarkdownOptions::all());
+        assert!(doc_span_contains_caret(&doc, &md.headings[0].range, text.len()));
+
+        // 标题/分割线/公式块/表格后紧跟下一行行首不再 off-by-one。
+        let multi = "# 中文标题\n正文\n\n---\n下一行\n$$\nx+1\n$$\n公式后";
+        let doc = Document::new(multi);
+        let md = Markdown::parse_with(multi, MarkdownOptions::all());
+        let body_at = multi.find("正文").unwrap();
+        let after_rule = multi.find("下一行").unwrap();
+        let after_math = multi.find("公式后").unwrap();
+
+        assert!(!doc_span_contains_caret(&doc, &md.headings[0].range, body_at));
+        assert!(doc_is_in_literal_or_hr(&doc, &md, multi.find("---").unwrap() + 1));
+        assert!(!doc_is_in_literal_or_hr(&doc, &md, after_rule));
+        assert!(doc_is_in_literal_or_hr(&doc, &md, multi.find("x+1").unwrap()));
+        assert!(!doc_is_in_literal_or_hr(&doc, &md, after_math));
     }
 }

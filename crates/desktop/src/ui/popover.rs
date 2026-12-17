@@ -1,8 +1,9 @@
 //! 通用视口避让延迟浮层定位锚点（合并原 LangPopupPin / FloatingToolbarPin / SettingsDropdownPin）。
 
 use gpui::{
-    AnyElement, App, Bounds, Edges, Element, ElementId, GlobalElementId, InspectorElementId,
-    IntoElement, LayoutId, Length, Pixels, Point, Position, Size, Style, Window, point, px,
+    AnyElement, App, Bounds, Display, Edges, Element, ElementId, GlobalElementId,
+    InspectorElementId, IntoElement, LayoutId, Length, Pixels, Point, Position, Size, Style,
+    Window, point, px,
 };
 
 use crate::ui::theme::metrics;
@@ -142,7 +143,21 @@ impl Element for DeferredPopoverPin {
                 ..Style::default()
             }
         };
-        let layout_id = window.request_layout(style, [child_layout], cx);
+        let content_node = if self.fill_anchor {
+            // 脱离锚点窄宽约束，让浮层按自身固有内容尺寸布局，避免被窄触发按钮挤压宽度。
+            window.request_layout(
+                Style {
+                    position: Position::Absolute,
+                    display: Display::Flex,
+                    ..Style::default()
+                },
+                [child_layout],
+                cx,
+            )
+        } else {
+            child_layout
+        };
+        let layout_id = window.request_layout(style, [content_node], cx);
         (layout_id, child_layout)
     }
 
@@ -332,5 +347,21 @@ mod tests {
             28.,
         );
         assert_eq!(bottom.y, px(632.));
+    }
+
+    #[test]
+    fn end_aligned_wide_menu_on_narrow_anchor_aligns_right_edges() {
+        // 模拟底部工具栏 28px 宽「更多」按钮上弹 228px 宽右对齐菜单。
+        let origin = popover_origin(
+            anchor(620., 660., 28., 26.),
+            size(px(228.), px(280.)),
+            VIEWPORT,
+            PopoverPlacement::Above,
+            PopoverAlign::End,
+            8.,
+            8.,
+        );
+        // 右缘对齐 620 + 28 = 648，左缘 648 - 228 = 420；上弹 660 - 280 - 8 = 372。
+        assert_eq!(origin, point(px(420.), px(372.)));
     }
 }

@@ -13,6 +13,7 @@ mod palette;
 mod quick_open;
 mod rename_modal;
 mod settings_window;
+mod table_modal;
 mod titlebar;
 mod toast;
 mod welcome;

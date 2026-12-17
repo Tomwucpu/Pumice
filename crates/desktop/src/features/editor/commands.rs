@@ -1692,10 +1692,213 @@ impl EditorView {
 
     pub fn apply_format(&mut self, cmd: pumice_core::FormatCmd, cx: &mut Context<Self>) {
         let text = self.editor.doc.snapshot().to_string();
-        self.apply_plan(
-            pumice_core::plan_format(&text, self.editor.selection, &self.editor.parsed, cmd),
-            cx,
-        );
+        let owned_md;
+        let md = if self.editor.parsed_generation == self.editor.generation
+            && self.editor.parsed_revision == self.editor.doc.revision()
+        {
+            &self.editor.parsed
+        } else if text.len() <= SYNC_PARSE_LIMIT {
+            owned_md = Markdown::parse_with(&text, self.markdown_options);
+            &owned_md
+        } else {
+            &self.editor.parsed
+        };
+        let plan = pumice_core::plan_format(&text, self.editor.selection, md, cmd);
+        self.apply_plan(plan, cx);
+    }
+
+    pub fn apply_toolbar_format(
+        &mut self,
+        cmd: pumice_core::FormatCmd,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.editor.source
+            && (self.table.selected.is_some() || self.table.edit.is_some())
+        {
+            if cmd == pumice_core::FormatCmd::DeleteBlock {
+                let fallback = self
+                    .table
+                    .selected
+                    .map(|s| s.start..s.end)
+                    .unwrap_or(0..0);
+                table::grid_delete_table(self, fallback, window, cx);
+                return;
+            }
+            if matches!(
+                cmd,
+                pumice_core::FormatCmd::InsertParagraphBefore
+                    | pumice_core::FormatCmd::InsertParagraphAfter
+                    | pumice_core::FormatCmd::Table
+                    | pumice_core::FormatCmd::TableWithSize { .. }
+            ) {
+                let target_start = self
+                    .table
+                    .selected
+                    .map(|s| s.start)
+                    .unwrap_or(self.editor.selection.head);
+                table::grid_leave(self, window, cx);
+                self.editor.place_caret(target_start, false);
+                self.apply_format(cmd, cx);
+                self.editor.focus.focus(window);
+                return;
+            }
+            let _ = table::grid_apply_cell_format(self, cmd, self.markdown_options, window, cx);
+            return;
+        }
+
+        if self.code_block.is_editing() {
+            code_block::cancel_lang_edit(self, window, cx);
+        }
+        self.apply_format(cmd, cx);
+        if !self.editor.source {
+            let head = self.editor.selection.head;
+            if cmd == pumice_core::FormatCmd::MathBlock {
+                if let Some(formula) = self.math_at(head)
+                    && formula.kind == pumice_core::MathKind::Display
+                {
+                    let start = formula.range.start;
+                    self.math_edit = Some((pumice_core::MathKind::Display, start));
+                    self.sync_source_reveals_for(super::source_reveal::RevealKind::Math, Some(start));
+                } else {
+                    self.math_edit = None;
+                    self.sync_source_reveals_for(super::source_reveal::RevealKind::Math, None);
+                }
+            } else if matches!(
+                cmd,
+                pumice_core::FormatCmd::CodeFence
+                    | pumice_core::FormatCmd::Paragraph
+                    | pumice_core::FormatCmd::DeleteBlock
+            ) {
+                let still_in_display_math = self
+                    .math_at(head)
+                    .is_some_and(|f| f.kind == pumice_core::MathKind::Display);
+                if !still_in_display_math {
+                    self.math_edit = None;
+                    self.sync_source_reveals_for(super::source_reveal::RevealKind::Math, None);
+                }
+            }
+        }
+        self.editor.focus.focus(window);
+    }
+
+    fn fallback_block_copy_range(&self, text: &str, md: &Markdown, include_any_block: bool) -> Option<(Range<usize>, bool)> {
+        let at = self.editor.selection.head.min(text.len());
+        if let Some(rule) = md.blocks.iter().find(|b| {
+            b.kind == pumice_core::BlockKind::Rule
+                && pumice_core::span_contains_caret(text, &b.range, at)
+        }) {
+            return Some((rule.range.start..rule.range.end.min(text.len()), true));
+        }
+        if let Some(formula) = md.math.iter().find(|m| {
+            m.kind == pumice_core::MathKind::Display
+                && pumice_core::span_contains_caret(text, &m.range, at)
+        }) {
+            return Some((formula.range.clone(), false));
+        }
+        if let Some(tbl) = md
+            .tables
+            .iter()
+            .find(|t| pumice_core::span_contains_caret(text, t, at))
+        {
+            return Some((tbl.clone(), false));
+        }
+        if let Some(cb) = md
+            .code_blocks
+            .iter()
+            .find(|cb| pumice_core::span_contains_caret(text, &cb.range, at))
+        {
+            return Some((cb.range.clone(), false));
+        }
+        if include_any_block {
+            if let Some(block) = md
+                .blocks
+                .iter()
+                .filter(|b| pumice_core::span_contains_caret(text, &b.range, at))
+                .max_by_key(|b| b.range.len())
+            {
+                return Some((block.range.clone(), false));
+            }
+            let line = self.editor.doc.line_at(at);
+            let start = self.editor.doc.line_start(line);
+            let end = self.editor.doc.line_end(line);
+            if start < end {
+                return Some((start..end, false));
+            }
+        }
+        None
+    }
+
+    pub(super) fn copy_with_mode(
+        &mut self,
+        mode: table::TableCopyMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.editor.source
+            && (self.table.selected.is_some() || self.table.edit.is_some())
+            && table::grid_copy_as(self, mode, self.markdown_options, cx)
+        {
+            return;
+        }
+
+        let text = self.editor.doc.snapshot().to_string();
+        let owned_md;
+        let md = if self.editor.parsed_generation == self.editor.generation
+            && self.editor.parsed_revision == self.editor.doc.revision()
+        {
+            &self.editor.parsed
+        } else if text.len() <= SYNC_PARSE_LIMIT {
+            owned_md = Markdown::parse_with(&text, self.markdown_options);
+            &owned_md
+        } else {
+            &self.editor.parsed
+        };
+
+        let sel_range = self.editor.selection.range();
+        let (range, is_rule) = if !sel_range.is_empty() {
+            (sel_range, false)
+        } else if let Some(found) = self.fallback_block_copy_range(
+            &text,
+            md,
+            mode != table::TableCopyMode::Default,
+        ) {
+            found
+        } else {
+            self.editor.focus.focus(window);
+            return;
+        };
+
+        let output = match mode {
+            table::TableCopyMode::Default | table::TableCopyMode::Markdown => {
+                if is_rule {
+                    "---".to_owned()
+                } else {
+                    text[range].trim_end_matches(['\r', '\n']).to_owned()
+                }
+            }
+            table::TableCopyMode::Plain => {
+                if is_rule {
+                    String::new()
+                } else {
+                    pumice_core::plain_text_slice(&text, md, range)
+                        .trim_end_matches(['\r', '\n'])
+                        .to_owned()
+                }
+            }
+            table::TableCopyMode::Html => {
+                if is_rule {
+                    "<hr />".to_owned()
+                } else {
+                    pumice_core::slice_to_html(&text, range, self.markdown_options)
+                }
+            }
+        };
+
+        if !output.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(output));
+        }
+        self.editor.focus.focus(window);
     }
 
     pub fn copy_plain(&self, cx: &mut App) {
@@ -1708,6 +1911,28 @@ impl EditorView {
                 r,
             )));
         }
+    }
+
+    pub(super) fn paste_from_toolbar(
+        &mut self,
+        plain: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.editor.source
+            && (self.table.selected.is_some() || self.table.edit.is_some())
+            && table::grid_paste_text(self, plain, window, cx)
+        {
+            return;
+        }
+        if plain {
+            if let Some(text) = cx.read_from_clipboard().and_then(|data| data.text()) {
+                self.replace(self.editor.selection.range(), &text, cx);
+            }
+        } else {
+            self.clipboard_paste(cx);
+        }
+        self.editor.focus.focus(window);
     }
 
     pub(super) fn clipboard_paste(&mut self, cx: &mut Context<Self>) {

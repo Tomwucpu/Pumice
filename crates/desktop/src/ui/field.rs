@@ -195,6 +195,47 @@ impl Field {
         &self.focus
     }
 
+    pub fn selection(&self) -> Selection {
+        self.selection
+    }
+
+    pub fn selected_text(&self) -> String {
+        let range = self.selection.range();
+        self.text.slice(range)
+    }
+
+    pub fn apply_edit_plan(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        selection: Selection,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = !range.is_empty() || !replacement.is_empty();
+        self.text.edit(range, replacement, self.selection, selection);
+        if changed {
+            self.content_version = self.content_version.wrapping_add(1);
+        }
+        self.selection = selection;
+        if self.blink_focused {
+            self.restart_blink(cx);
+        } else {
+            self.caret_on = true;
+        }
+        cx.notify();
+    }
+
+    pub fn paste_text(&mut self, raw: &str, plain: bool, cx: &mut Context<Self>) {
+        let sanitized = raw.replace(['\r', '\n'], " ");
+        if plain {
+            self.modify(self.selection.range(), &sanitized, cx);
+        } else {
+            let text = self.text();
+            let plan = pumice_core::plan_paste(&text, self.selection, &sanitized);
+            self.apply_edit_plan(plan.range, &plan.replacement, plan.selection, cx);
+        }
+    }
+
     pub fn text(&self) -> String {
         self.text.snapshot().to_string()
     }
