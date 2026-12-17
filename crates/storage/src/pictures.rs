@@ -108,6 +108,15 @@ pub fn original_reference(path: &Path) -> Result<String> {
     Ok(url.into())
 }
 
+/// 生成指向本地文件或目录的 Markdown 链接目标：同盘且文档已保存时优先输出规范化相对路径，否则回退 `file://` URL。
+pub fn relative_markdown_link(document: Option<&Path>, target: &Path) -> Result<String> {
+    let Some(doc) = document else {
+        return original_reference(target);
+    };
+    let rel = reference(doc, target)?;
+    Ok(rel.strip_prefix("./../").map(|rest| format!("../{rest}")).unwrap_or(rel))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolvedPicture {
     Local(PathBuf),

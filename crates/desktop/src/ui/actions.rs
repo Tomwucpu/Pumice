@@ -62,6 +62,12 @@ actions!(
         SaveAs,
         Open,
         New,
+        NewWindow,
+        QuickOpen,
+        ToggleFileMenu,
+        OpenSettings,
+        CloseWindow,
+        QuitApp,
         Dismiss,
     ]
 );

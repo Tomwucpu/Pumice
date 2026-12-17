@@ -89,6 +89,13 @@ icons! {
     "icons/whole-word.svg" => "whole-word.svg",
     "icons/regex.svg" => "regex.svg",
     "icons/copy.svg" => "copy.svg",
+    "icons/menu.svg" => "menu.svg",
+    "icons/new-window.svg" => "new-window.svg",
+    "icons/history.svg" => "history.svg",
+    "icons/save.svg" => "save.svg",
+    "icons/save-as.svg" => "save-as.svg",
+    "icons/rename.svg" => "rename.svg",
+    "icons/log-out.svg" => "log-out.svg",
 }
 
 impl AssetSource for Assets {

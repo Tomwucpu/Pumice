@@ -70,6 +70,12 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("ctrl-shift-s", SaveAs, None),
         KeyBinding::new("ctrl-o", Open, None),
         KeyBinding::new("ctrl-n", New, None),
+        KeyBinding::new("ctrl-shift-n", NewWindow, None),
+        KeyBinding::new("ctrl-p", QuickOpen, None),
+        KeyBinding::new("alt-f", ToggleFileMenu, None),
+        KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new("ctrl-w", CloseWindow, None),
+        KeyBinding::new("alt-f4", QuitApp, None),
         KeyBinding::new("escape", Dismiss, None),
     ]);
 }

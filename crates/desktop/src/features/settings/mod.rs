@@ -13,7 +13,10 @@ use gpui::{
     MouseButton, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder as _, px,
 };
-use pumice_storage::{ImageMode, ImageSettings, MarkdownSettings, Settings, SidebarSettings};
+use pumice_storage::{
+    DefaultExtensionPreset, FileSettings, ImageMode, ImageSettings, MarkdownSettings, Settings,
+    SidebarSettings, normalize_default_extension,
+};
 
 use state::{SettingsSection, SettingsUiState};
 use crate::ui::{
@@ -27,6 +30,9 @@ pub enum SettingsEvent {
     SidebarChanged(SidebarSettings),
     ImagesChanged(ImageSettings),
     MarkdownChanged(MarkdownSettings),
+    FileChanged(FileSettings),
+    OpenDraftsFolder,
+    RequestClearHistory,
     Notice(String),
 }
 
@@ -35,19 +41,38 @@ pub struct SettingsView {
     pub(super) sidebar: SidebarSettings,
     pub(super) images: ImageSettings,
     pub(super) markdown: MarkdownSettings,
+    pub(super) file: FileSettings,
+    pub(super) has_history: bool,
     pub(super) path_field: Entity<Field>,
+    pub(super) ext_field: Entity<Field>,
     generation: usize,
+}
+
+fn has_any_history(settings: &Settings) -> bool {
+    !settings.recent.is_empty()
+        || !settings.sidebar.recent_folders.is_empty()
+        || !settings.sidebar.pinned_folders.is_empty()
 }
 
 impl SettingsView {
     pub fn new(settings: &Settings, cx: &mut Context<Self>) -> Self {
         let path_field = cx.new(|cx| Field::new_mono(&settings.images.directory, cx));
+        let ext_field = cx.new(|cx| {
+            Field::new_mono(settings.file.effective_extension(), cx)
+                .placeholder("例如：md、markdown、rmd")
+                .compact()
+        });
+        let mut ui = SettingsUiState::default();
+        ui.custom_ext_editing = settings.file.extension_preset() == DefaultExtensionPreset::Custom;
         Self {
-            ui: SettingsUiState::default(),
+            ui,
             sidebar: settings.sidebar.clone(),
             images: settings.images.clone(),
             markdown: settings.markdown,
+            file: settings.file.clone(),
+            has_history: has_any_history(settings),
             path_field,
+            ext_field,
             generation: 0,
         }
     }
@@ -56,28 +81,65 @@ impl SettingsView {
         self.sidebar = settings.sidebar.clone();
         self.images = settings.images.clone();
         self.markdown = settings.markdown;
+        self.file = settings.file.clone();
+        self.has_history = has_any_history(settings);
         self.ui.dropdown_open = None;
         self.ui.glob_modal = None;
+        self.ui.custom_ext_editing =
+            self.file.extension_preset() == DefaultExtensionPreset::Custom;
         self.ui.scroll.reset();
         self.ui.glob_scroll.reset();
         let directory = self.images.directory.clone();
         self.path_field.update(cx, |field, cx| field.set(&directory, cx));
+        let ext = self.file.effective_extension().to_owned();
+        self.ext_field.update(cx, |field, cx| field.set(&ext, cx));
         self.generation += 1;
         cx.notify();
     }
 
-    pub fn sync_sidebar(&mut self, sidebar: &SidebarSettings, cx: &mut Context<Self>) {
-        self.sidebar = sidebar.clone();
+    /// 供外部或跨窗口广播全量同步最新配置与历史状态。
+    pub fn sync_all(&mut self, settings: &Settings, cx: &mut Context<Self>) {
+        self.sidebar = settings.sidebar.clone();
+        self.images = settings.images.clone();
+        self.markdown = settings.markdown;
+        self.file = settings.file.clone();
+        self.has_history = has_any_history(settings);
+        self.ui.custom_ext_editing =
+            self.file.extension_preset() == DefaultExtensionPreset::Custom;
+        self.ui.reset_switches();
+        let directory = self.images.directory.clone();
+        self.path_field.update(cx, |field, cx| field.set(&directory, cx));
+        let ext = self.file.effective_extension().to_owned();
+        self.ext_field.update(cx, |field, cx| field.set(&ext, cx));
         cx.notify();
     }
 
-    /// 尝试提交图片路径并关闭设置页；路径不合法时发送提示并返回 `false`。
+    /// 规范化并提交「自定义」默认扩展名；仅在值变化时发出 `FileChanged`。
+    pub(super) fn commit_custom_extension(&mut self, cx: &mut Context<Self>) {
+        if !self.ui.custom_ext_editing {
+            return;
+        }
+        let raw = self.ext_field.read(cx).text();
+        let normalized = normalize_default_extension(&raw);
+        if raw != normalized {
+            let text = normalized.clone();
+            self.ext_field.update(cx, |field, cx| field.set(&text, cx));
+        }
+        if self.file.default_extension != normalized {
+            self.file.default_extension = normalized;
+            cx.emit(SettingsEvent::FileChanged(self.file.clone()));
+        }
+        cx.notify();
+    }
+
+    /// 尝试提交图片路径与自定义扩展名并关闭设置页；路径不合法时发送提示并返回 `false`。
     pub fn try_close(&mut self, cx: &mut Context<Self>) -> bool {
         let directory = self.path_field.read(cx).text().trim().to_owned();
         if self.images.mode == ImageMode::Custom && directory.is_empty() {
             cx.emit(SettingsEvent::Notice("请输入自定义图片目录".into()));
             return false;
         }
+        self.commit_custom_extension(cx);
         self.images.directory = directory;
         self.ui.dropdown_open = None;
         self.ui.glob_modal = None;
@@ -137,6 +199,7 @@ impl Render for SettingsView {
                 .active(active)
                 .on_click(move |_, _, cx| {
                     nav_entity.update(cx, |this, cx| {
+                        this.commit_custom_extension(cx);
                         this.ui.active_section = target;
                         this.ui.dropdown_open = None;
                         this.ui.scroll.reset();
@@ -199,6 +262,7 @@ impl Render for SettingsView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    this.commit_custom_extension(cx);
                     if this.ui.dropdown_open.is_some() {
                         this.ui.dropdown_open = None;
                         cx.notify();

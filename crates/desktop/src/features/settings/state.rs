@@ -26,6 +26,18 @@ pub enum FilterTarget {
     Library,
 }
 
+/// 设置页内所有下拉菜单的互斥标识，确保同一时刻最多展开一个浮层。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsDropdown {
+    Startup,
+    DefaultExt,
+    DropFolder,
+    DropMarkdown,
+    DropOther,
+    TreeFilter,
+    LibraryFilter,
+}
+
 pub struct GlobModalState {
     pub target: FilterTarget,
     pub fields: Vec<Entity<Field>>,
@@ -35,7 +47,8 @@ pub struct GlobModalState {
 #[derive(Default)]
 pub struct SettingsUiState {
     pub active_section: SettingsSection,
-    pub dropdown_open: Option<FilterTarget>,
+    pub dropdown_open: Option<SettingsDropdown>,
+    pub custom_ext_editing: bool,
     pub glob_modal: Option<GlobModalState>,
     pub scroll: SmoothScrollHandle,
     pub glob_scroll: SmoothScrollHandle,
@@ -61,6 +74,11 @@ impl SettingsUiState {
                 entry.insert(tween);
             }
         }
+    }
+
+    /// 跨窗口配置同步时清空缓存缓动，避免开关停留在旧窗口的中间态。
+    pub fn reset_switches(&mut self) {
+        self.switch_tweens.clear();
     }
 
     /// 推进全部开关缓动，返回是否仍有动画在跑。

@@ -59,9 +59,16 @@ pub fn validate_entry_name(name: &str) -> Result<String> {
 
 /// 在指定目录下创建新文件；若无扩展名默认补充 `.md`。
 pub fn create_file(dir: &Path, name: &str) -> Result<PathBuf> {
+    create_file_with_ext(dir, name, "md")
+}
+
+/// 在指定目录下创建新文件；若无扩展名则自动补充规范化后的 `.{default_ext}`。
+pub fn create_file_with_ext(dir: &Path, name: &str, default_ext: &str) -> Result<PathBuf> {
     let mut valid = validate_entry_name(name)?;
     if !valid.contains('.') {
-        valid.push_str(".md");
+        let ext = crate::normalize_default_extension(default_ext);
+        valid.push('.');
+        valid.push_str(&ext);
     }
     let target = dir.join(&valid);
     OpenOptions::new()
@@ -210,6 +217,21 @@ pub fn open_with_default_app(_path: &Path) -> Result<()> {
     bail!("当前平台不支持默认程序打开")
 }
 
+/// 在 Windows 资源管理器中直接打开指定文件夹（仅 Windows 平台可用）。
+#[cfg(windows)]
+pub fn open_folder_in_explorer(path: &Path) -> Result<()> {
+    Command::new("explorer.exe")
+        .arg(path)
+        .spawn()
+        .with_context(|| format!("无法打开文件夹 {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn open_folder_in_explorer(_path: &Path) -> Result<()> {
+    bail!("当前平台不支持打开文件夹")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,5 +248,18 @@ mod tests {
 
         let dir_first = next_available_copy_path(temp.path(), "folder.v1", true);
         assert_eq!(dir_first.file_name().unwrap(), "folder.v1 (copy)");
+    }
+
+    #[test]
+    fn create_file_with_ext_applies_default_or_preserves_explicit_ext() {
+        let temp = tempfile::tempdir().unwrap();
+        let a = create_file_with_ext(temp.path(), "日志", "markdown").unwrap();
+        assert_eq!(a.file_name().unwrap(), "日志.markdown");
+
+        let b = create_file_with_ext(temp.path(), "说明.txt", "markdown").unwrap();
+        assert_eq!(b.file_name().unwrap(), "说明.txt");
+
+        let c = create_file_with_ext(temp.path(), "回退", "   ").unwrap();
+        assert_eq!(c.file_name().unwrap(), "回退.md");
     }
 }

@@ -1,5 +1,7 @@
 //! 顶部窗口标题栏与文档快捷控制按钮。
 
+use std::{cell::Cell, rc::Rc};
+
 use gpui::{prelude::*, *};
 
 use super::Workspace;
@@ -11,6 +13,8 @@ use crate::ui::{
 pub struct TitlebarProps {
     pub doc_name: String,
     pub dirty: bool,
+    pub file_menu_open: bool,
+    pub file_menu_trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub sidebar_open: bool,
     pub show_settings: bool,
     pub is_dark: bool,
@@ -23,9 +27,11 @@ pub fn render_titlebar(
     cx: &App,
 ) -> AnyElement {
     let theme = *cx.theme();
+    let owner_file_menu = entity.clone();
     let owner_sidebar = entity.clone();
     let owner_theme = entity.clone();
     let owner_settings = entity.clone();
+    let trigger_bounds = props.file_menu_trigger_bounds;
 
     let title = if props.show_settings {
         "设置".to_string()
@@ -58,6 +64,30 @@ pub fn render_titlebar(
                 .items_center()
                 .gap(px(4.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .relative()
+                        .child(
+                            IconButton::new("tb-file-menu", icons::MENU)
+                                .size(IconButtonSize::Lg)
+                                .active(props.file_menu_open)
+                                .tooltip("文件菜单 (Alt+F)")
+                                .on_click(move |_, _, cx| {
+                                    owner_file_menu
+                                        .update(cx, |this, cx| this.toggle_file_menu(cx));
+                                }),
+                        )
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    trigger_bounds.set(bounds);
+                                },
+                                |_, _, _, _| (),
+                            )
+                            .absolute()
+                            .inset_0(),
+                        ),
+                )
                 .child(
                     IconButton::new("tb-sidebar", icons::SIDEBAR)
                         .size(IconButtonSize::Lg)

@@ -95,8 +95,13 @@ fn render_row(
     theme: Theme,
     cx: &mut Context<OutlineView>,
 ) -> AnyElement {
+    let collapsible = state.collapsible();
     let has_children = has_children(entries, index);
-    let indent = 2. + f32::from(entry.level.saturating_sub(1)) * 16.;
+    let indent = if collapsible {
+        2. + f32::from(entry.level.saturating_sub(1)) * 16.
+    } else {
+        6. + f32::from(entry.level.saturating_sub(1)) * 16.
+    };
     let (size, base_color, base_weight) = match entry.level {
         1 => (px(13.), theme.text.primary, FontWeight(550.)),
         2 => (px(12.5), theme.text.secondary, FontWeight::NORMAL),
@@ -116,17 +121,19 @@ fn render_row(
     };
     let offset = entry.start;
 
-    let toggle = if has_children {
-        render_fold_toggle(index, open, hover, fold_hover, theme, cx)
-    } else {
-        div().w(px(16.)).h(px(16.)).flex_shrink_0().into_any_element()
-    };
+    let toggle = collapsible.then(|| {
+        if has_children {
+            render_fold_toggle(index, open, hover, fold_hover, theme, cx)
+        } else {
+            div().w(px(16.)).h(px(16.)).flex_shrink_0().into_any_element()
+        }
+    });
 
     let entity = cx.entity();
     let hover_entity = entity.clone();
     let click_entity = entity;
 
-    ListRow::new(("outline", index))
+    let mut row = ListRow::new(("outline", index))
         .height(metrics::TOC_ROW_H)
         .pl(indent)
         .pr(6.)
@@ -148,20 +155,24 @@ fn render_row(
                 cx.emit(OutlineEvent::JumpTo(offset));
                 cx.notify();
             });
-        })
-        .child(toggle)
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .px(px(4.))
-                .truncate()
-                .text_size(size)
-                .font_weight(weight)
-                .text_color(text_color)
-                .child(entry.title.clone()),
-        )
-        .into_any_element()
+        });
+
+    if let Some(toggle) = toggle {
+        row = row.child(toggle);
+    }
+
+    row.child(
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .px(px(4.))
+            .truncate()
+            .text_size(size)
+            .font_weight(weight)
+            .text_color(text_color)
+            .child(entry.title.clone()),
+    )
+    .into_any_element()
 }
 
 fn render_fold_toggle(

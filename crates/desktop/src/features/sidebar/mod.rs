@@ -46,6 +46,8 @@ pub struct SidebarView {
     pub outline: Entity<OutlineView>,
     pub active_path: Option<PathBuf>,
     pub recent_files: Vec<PathBuf>,
+    pub default_extension: String,
+    pub remember_recent: bool,
     pub visible: bool,
     pub show_outline: bool,
     pub tab_from: usize,
@@ -61,6 +63,9 @@ impl SidebarView {
     pub fn new(
         settings: &SidebarSettings,
         recent_files: &[PathBuf],
+        default_extension: String,
+        remember_recent: bool,
+        auto_mount_root: bool,
         outline: Entity<OutlineView>,
         visible: bool,
         cx: &mut Context<Self>,
@@ -75,6 +80,8 @@ impl SidebarView {
             outline,
             active_path: None,
             recent_files: recent_files.to_vec(),
+            default_extension,
+            remember_recent,
             visible,
             show_outline: false,
             tab_from: 0,
@@ -84,7 +91,8 @@ impl SidebarView {
             _child_subs: [outline_sub, search_sub],
         };
 
-        if let Some(root) = settings.root_folder.clone()
+        if auto_mount_root
+            && let Some(root) = settings.root_folder.clone()
             && root.is_dir()
         {
             view.mount_folder(root, false, cx);
@@ -96,6 +104,29 @@ impl SidebarView {
         self.settings = settings.clone();
         self.refresh(cx);
         cx.notify();
+    }
+
+    /// 同步文件管理设置（默认扩展名与是否记录最近历史）。
+    pub fn sync_file_settings(
+        &mut self,
+        default_ext: String,
+        remember_recent: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.default_extension = default_ext;
+        self.remember_recent = remember_recent;
+        cx.notify();
+    }
+
+    /// 同步最近打开的文件列表（供删除单条或清空历史后刷新无文件夹视图）。
+    pub fn sync_recent_files(&mut self, recent_files: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.recent_files = recent_files;
+        cx.notify();
+    }
+
+    /// 返回当前已挂载的侧栏根目录（供快速打开扫描使用）。
+    pub fn current_root(&self) -> Option<PathBuf> {
+        self.state.root.clone()
     }
 
     pub fn set_active_file(

@@ -67,6 +67,13 @@ impl OutlineView {
         self.state.clear_hover();
         cx.notify();
     }
+
+    /// 切换是否允许折叠和展开大纲视图。
+    pub fn set_collapsible(&mut self, collapsible: bool, cx: &mut Context<Self>) {
+        self.state
+            .set_collapsible(collapsible, &self.entries, std::time::Instant::now());
+        cx.notify();
+    }
 }
 
 impl EventEmitter<OutlineEvent> for OutlineView {}

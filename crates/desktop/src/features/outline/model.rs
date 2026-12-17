@@ -60,6 +60,7 @@ impl NodeState {
 pub struct OutlineState {
     nodes: Vec<NodeState>,
     folded: BTreeSet<usize>,
+    collapsible: bool,
     selected: Option<usize>,
     hovered_row: Option<usize>,
     hovered_fold: Option<usize>,
@@ -79,12 +80,35 @@ impl OutlineState {
         Self {
             nodes: Vec::new(),
             folded: BTreeSet::new(),
+            collapsible: true,
             selected: None,
             hovered_row: None,
             hovered_fold: None,
             fold_pending: true,
             active_pending: true,
             last_entries: Vec::new(),
+        }
+    }
+
+    /// 当前是否允许折叠和展开大纲节点。
+    pub fn collapsible(&self) -> bool {
+        self.collapsible
+    }
+
+    /// 切换是否允许折叠大纲；关闭时立即全部展开并清除折叠态。
+    pub fn set_collapsible(&mut self, collapsible: bool, _entries: &[Entry], now: Instant) {
+        if self.collapsible == collapsible {
+            return;
+        }
+        self.collapsible = collapsible;
+        if !collapsible {
+            self.folded.clear();
+            self.hovered_fold = None;
+            for node in &mut self.nodes {
+                node.folded = false;
+                node.open.set_target(1.0, now, true);
+                node.fold_hover.set_target(0.0, now, true);
+            }
         }
     }
 
@@ -152,7 +176,11 @@ impl OutlineState {
         if self.fold_pending {
             self.fold_pending = false;
             self.active_pending = true;
-            self.folded = fold_all(entries);
+            self.folded = if self.collapsible {
+                fold_all(entries)
+            } else {
+                BTreeSet::new()
+            };
             self.nodes = (0..entries.len())
                 .map(|index| NodeState::new(self.folded.contains(&index)))
                 .collect();
@@ -192,7 +220,7 @@ impl OutlineState {
             let key = (entry.level, entry.title.clone(), *count);
             *count += 1;
 
-            let can_fold = has_children(entries, index);
+            let can_fold = self.collapsible && has_children(entries, index);
             let node = if let Some(&old_idx) = old_by_key.get(&key) {
                 old_to_new[old_idx] = Some(index);
                 let mut prev = self.nodes[old_idx].clone();
@@ -232,7 +260,7 @@ impl OutlineState {
     }
 
     fn set_folded(&mut self, entries: &[Entry], index: usize, folded: bool, now: Instant) {
-        if !has_children(entries, index) {
+        if !self.collapsible || !has_children(entries, index) {
             return;
         }
         let Some(node) = self.nodes.get_mut(index) else {
@@ -708,5 +736,38 @@ mod tests {
         state.expand(&entries, 4, t1);
         assert!(!state.is_folded(0));
         assert!(!state.is_animating());
+    }
+
+    #[test]
+    fn disabling_collapsible_expands_all_and_blocks_folding() {
+        let entries = sample();
+        let mut state = OutlineState::new();
+        let t0 = Instant::now();
+        state.sync(&entries);
+        assert!(state.is_folded(0));
+        assert!(state.is_folded(1));
+
+        state.set_collapsible(false, &entries, t0);
+        assert!(!state.collapsible());
+        assert!(!state.is_folded(0));
+        assert!(!state.is_folded(1));
+        assert_eq!(state.open_progress(0), 1.0);
+        assert_eq!(state.open_progress(1), 1.0);
+
+        // 禁用期间点击折叠无效。
+        state.toggle_fold(&entries, 0, t0);
+        assert!(!state.is_folded(0));
+
+        // 禁用期间切换新文档不默认折叠。
+        state.prepare_reset();
+        state.sync(&entries);
+        assert!(!state.is_folded(0));
+        assert!(!state.is_folded(1));
+
+        // 重新启用后可恢复折叠交互。
+        state.set_collapsible(true, &entries, t0);
+        assert!(state.collapsible());
+        state.toggle_fold(&entries, 0, t0);
+        assert!(state.is_folded(0));
     }
 }

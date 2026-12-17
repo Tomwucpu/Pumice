@@ -7,15 +7,24 @@ use std::{
 
 use gpui::{prelude::*, *};
 use pumice_core::Selection;
-use pumice_storage::{Appearance, Draft, SUPPORTED_EXTENSIONS, read_document};
+use pumice_storage::{
+    Appearance, Draft, DropFolderAction, DropMarkdownAction, DropOtherAction, SUPPORTED_EXTENSIONS,
+    Settings, StartupAction, open_folder_in_explorer, read_document, rename_entry,
+    reveal_in_explorer,
+};
 
 use super::{
+    AppHub, WindowLaunch,
     content_footer::{
         ContentFooterProps, ContentFooterState, render_content_footer, render_word_count_popover,
     },
+    drop::{DroppedKind, classify_dropped_path, format_markdown_link, image_alt_text},
+    file_menu::FileMenuState,
     files::{Destination, DocumentSession},
     find_bar::FindBarState,
     palette::{Command, PaletteState},
+    quick_open::QuickOpenState,
+    rename_modal::RenameModalState,
     titlebar::{TitlebarProps, render_titlebar},
     toast::ToastState,
 };
@@ -28,8 +37,9 @@ use crate::features::{
 };
 use crate::ui::{
     actions::{
-        Dismiss, Find, InsertPicture, New, Open, OpenFolder, PageDown, PageUp, Palette, Save,
-        SaveAs, SearchFiles, ToggleSidebar, ToggleSource,
+        CloseWindow, Dismiss, Find, InsertPicture, New, NewWindow, Open, OpenFolder, OpenSettings,
+        PageDown, PageUp, Palette, QuickOpen, QuitApp, Save, SaveAs, SearchFiles, ToggleFileMenu,
+        ToggleSidebar, ToggleSource,
     },
     theme::{self, ActiveTheme, metrics},
 };
@@ -44,6 +54,9 @@ pub struct Workspace {
     pub session: DocumentSession,
     pub find: FindBarState,
     pub palette: PaletteState,
+    pub quick_open: QuickOpenState,
+    pub rename_modal: RenameModalState,
+    pub file_menu: FileMenuState,
     pub content_footer: ContentFooterState,
     pub toast: ToastState,
     pub show_settings: bool,
@@ -51,8 +64,13 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn new(initial: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let session = DocumentSession::load_local();
+    pub fn new(
+        window_id: u64,
+        launch: WindowLaunch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let session = DocumentSession::load_local(window_id);
         let resolved = theme::resolve_theme(session.settings.appearance, window);
         cx.set_global(resolved);
 
@@ -61,11 +79,34 @@ impl Workspace {
         let table_widths = session.settings.table_widths.clone();
         let sidebar_settings = session.settings.sidebar.clone();
         let recent_files = session.settings.recent.clone();
+        let default_ext = session.settings.file.effective_extension().to_owned();
+        let remember_recent = session.settings.file.remember_recent;
+        let outline_collapsible = session.settings.file.outline_collapsible;
+        let auto_mount_root = matches!(
+            (&launch, session.settings.file.startup_action),
+            (
+                WindowLaunch::Primary { .. },
+                StartupAction::RestoreLastFolders | StartupAction::RestoreLastFilesAndFolders
+            )
+        );
         let settings_snapshot = session.settings.clone();
 
-        let outline = cx.new(|_| OutlineView::new());
+        let outline = cx.new(|cx| {
+            let mut view = OutlineView::new();
+            view.set_collapsible(outline_collapsible, cx);
+            view
+        });
         let sidebar = cx.new(|cx| {
-            SidebarView::new(&sidebar_settings, &recent_files, outline.clone(), true, cx)
+            SidebarView::new(
+                &sidebar_settings,
+                &recent_files,
+                default_ext,
+                remember_recent,
+                auto_mount_root,
+                outline.clone(),
+                true,
+                cx,
+            )
         });
         let editor =
             cx.new(|cx| EditorView::new(markdown_options, edit_options, table_widths, window, cx));
@@ -80,6 +121,9 @@ impl Workspace {
 
         let find = FindBarState::new(cx);
         let palette = PaletteState::new(cx);
+        let quick_open = QuickOpenState::new(cx);
+        let rename_modal = RenameModalState::new(cx);
+        let file_menu = FileMenuState::default();
 
         let mut subscriptions = vec![
             cx.subscribe_in(&outline, window, |this, _, event, window, cx| match event {
@@ -100,12 +144,18 @@ impl Workspace {
                 }
                 SidebarEvent::SettingsChanged(next_sidebar) => {
                     this.session.settings.sidebar = next_sidebar.clone();
+                    let snapshot = this.session.settings.clone();
                     this.settings_view.update(cx, |sv, cx| {
-                        sv.sync_sidebar(next_sidebar, cx);
+                        sv.sync_all(&snapshot, cx);
                     });
                     if let Err(err) = this.session.persist_settings() {
                         this.note(format!("无法保存设置：{err:#}"), cx);
                     }
+                    AppHub::broadcast_settings(
+                        this.session.window_id,
+                        this.session.settings.clone(),
+                        cx,
+                    );
                     let w = if this.sidebar.read(cx).visible && !this.show_settings {
                         this.sidebar.read(cx).state.width
                     } else {
@@ -114,24 +164,7 @@ impl Workspace {
                     this.editor.update(cx, |ed, _| ed.set_sidebar_reserved_width(w));
                 }
                 SidebarEvent::FileRenamed { from, to, is_dir } => {
-                    let updated = if let Some(current) = &this.session.path {
-                        if *is_dir {
-                            current.strip_prefix(from).ok().map(|rel| to.join(rel))
-                        } else if current == from {
-                            Some(to.clone())
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(next_path) = updated {
-                        this.session.path = Some(next_path.clone());
-                        this.editor.update(cx, |ed, cx| {
-                            ed.set_document_path(Some(next_path), cx);
-                        });
-                        this.update_title(window);
-                    }
+                    this.update_paths_after_rename(from, to, *is_dir, window, cx);
                 }
                 SidebarEvent::FileTrashed(trashed) => {
                     if this.session.path.as_ref().is_some_and(|p| p.starts_with(trashed)) {
@@ -158,6 +191,7 @@ impl Workspace {
                 }
                 EditorEvent::DocEdited => {
                     this.session.schedule_draft(cx);
+                    this.session.schedule_auto_save(cx);
                     this.refresh_find(false, false, cx);
                 }
                 EditorEvent::Interacted => {
@@ -171,6 +205,11 @@ impl Workspace {
                     if let Err(err) = this.session.persist_settings() {
                         this.note(format!("无法保存设置：{err:#}"), cx);
                     }
+                    AppHub::broadcast_settings(
+                        this.session.window_id,
+                        this.session.settings.clone(),
+                        cx,
+                    );
                 }
                 EditorEvent::SourceToggled => {
                     let _ = window;
@@ -187,15 +226,25 @@ impl Workspace {
                     if let Err(err) = this.session.persist_settings() {
                         this.note(format!("无法保存设置：{err:#}"), cx);
                     }
+                    AppHub::broadcast_settings(
+                        this.session.window_id,
+                        this.session.settings.clone(),
+                        cx,
+                    );
                 }
                 SettingsEvent::ImagesChanged(images_cfg) => {
                     this.session.settings.images = images_cfg.clone();
                     if let Err(err) = this.session.persist_settings() {
                         this.note(format!("无法保存设置：{err:#}"), cx);
                     }
+                    AppHub::broadcast_settings(
+                        this.session.window_id,
+                        this.session.settings.clone(),
+                        cx,
+                    );
                 }
                 SettingsEvent::MarkdownChanged(md_cfg) => {
-                    this.session.settings.markdown = md_cfg.clone();
+                    this.session.settings.markdown = *md_cfg;
                     let opts = this.session.markdown_options();
                     let edit_opts = this.session.edit_options();
                     this.editor
@@ -203,6 +252,44 @@ impl Workspace {
                     if let Err(err) = this.session.persist_settings() {
                         this.note(format!("无法保存设置：{err:#}"), cx);
                     }
+                    AppHub::broadcast_settings(
+                        this.session.window_id,
+                        this.session.settings.clone(),
+                        cx,
+                    );
+                }
+                SettingsEvent::FileChanged(file_cfg) => {
+                    this.session.settings.file = file_cfg.clone();
+                    this.outline
+                        .update(cx, |o, cx| o.set_collapsible(file_cfg.outline_collapsible, cx));
+                    this.sidebar.update(cx, |sb, cx| {
+                        sb.sync_file_settings(
+                            file_cfg.effective_extension().to_owned(),
+                            file_cfg.remember_recent,
+                            cx,
+                        );
+                    });
+                    if file_cfg.auto_save {
+                        if this.editor.read(cx).editor.doc.is_dirty() {
+                            this.session.schedule_auto_save(cx);
+                        }
+                    } else {
+                        this.session.auto_save_timer.take();
+                    }
+                    if let Err(err) = this.session.persist_settings() {
+                        this.note(format!("无法保存设置：{err:#}"), cx);
+                    }
+                    AppHub::broadcast_settings(
+                        this.session.window_id,
+                        this.session.settings.clone(),
+                        cx,
+                    );
+                }
+                SettingsEvent::OpenDraftsFolder => {
+                    this.open_drafts_folder(cx);
+                }
+                SettingsEvent::RequestClearHistory => {
+                    this.confirm_clear_history(window, cx);
                 }
                 SettingsEvent::Notice(msg) => this.note(msg.clone(), cx),
             }),
@@ -215,6 +302,7 @@ impl Workspace {
                 let dirty = this.editor.read(cx).editor.doc.is_dirty();
                 if this.session.closing || !dirty {
                     this.session.flush_settings();
+                    AppHub::unregister_window(this.session.window_id, cx);
                     return true;
                 }
                 this.visit(Destination::Close, window, cx);
@@ -238,29 +326,23 @@ impl Workspace {
             }
         }));
 
-        cx.on_next_frame(window, move |this, window, cx| {
-            let draft = this
-                .session
-                .store
-                .as_ref()
-                .and_then(|store| store.draft().ok())
-                .flatten();
-            if let Some(draft) = draft {
-                this.session.has_draft = true;
-                this.offer_recovery(draft, initial, window, cx);
-            } else if let Some(path) = initial {
-                this.open(path, window, cx);
-            } else {
-                this.load(
-                    None,
-                    false,
-                    None,
-                    super::welcome::SAMPLE,
-                    false,
-                    0,
-                    window,
-                    cx,
-                );
+        cx.on_next_frame(window, move |this, window, cx| match launch {
+            WindowLaunch::NewBlank => {
+                this.load(None, false, None, "", false, 0, window, cx);
+            }
+            WindowLaunch::Primary { initial } => {
+                let pending = this
+                    .session
+                    .store
+                    .as_ref()
+                    .and_then(|store| store.list_pending_drafts().ok())
+                    .unwrap_or_default();
+                if let Some((draft_path, draft)) = pending.into_iter().next() {
+                    this.session.has_draft = true;
+                    this.offer_recovery(draft_path, draft, initial, window, cx);
+                } else {
+                    this.run_primary_startup(initial, window, cx);
+                }
             }
         });
 
@@ -274,6 +356,9 @@ impl Workspace {
             session,
             find,
             palette,
+            quick_open,
+            rename_modal,
+            file_menu,
             content_footer: ContentFooterState::default(),
             toast: ToastState::default(),
             show_settings: false,
@@ -294,10 +379,7 @@ impl Workspace {
     }
 
     pub fn apply_theme(&mut self, next: theme::Theme, cx: &mut Context<Self>) {
-        cx.set_global(next);
-        self.editor.update(cx, |ed, cx| ed.clear_render_cache(cx));
-        cx.refresh_windows();
-        cx.notify();
+        AppHub::broadcast_theme(next, cx);
     }
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
@@ -310,11 +392,127 @@ impl Workspace {
         if let Err(err) = self.session.persist_settings() {
             self.note(format!("无法保存设置：{err:#}"), cx);
         }
+        AppHub::broadcast_settings(self.session.window_id, self.session.settings.clone(), cx);
         let resolved = match appearance {
             Appearance::Dark => theme::dark(),
             _ => theme::light(),
         };
         self.apply_theme(resolved, cx);
+    }
+
+    /// 接收来自其他窗口的配置广播，保持多窗口配置、历史与开关实时一致。
+    pub fn apply_external_settings(&mut self, settings: Settings, cx: &mut Context<Self>) {
+        self.session.settings = settings.clone();
+        self.outline.update(cx, |o, cx| {
+            o.set_collapsible(settings.file.outline_collapsible, cx);
+        });
+        self.sidebar.update(cx, |sb, cx| {
+            sb.sync_settings(&settings.sidebar, cx);
+            sb.sync_file_settings(
+                settings.file.effective_extension().to_owned(),
+                settings.file.remember_recent,
+                cx,
+            );
+            sb.sync_recent_files(settings.recent.clone(), cx);
+        });
+        let opts = self.session.markdown_options();
+        let edit_opts = self.session.edit_options();
+        self.editor
+            .update(cx, |ed, cx| ed.apply_markdown_settings(opts, edit_opts, cx));
+        self.settings_view
+            .update(cx, |sv, cx| sv.sync_all(&settings, cx));
+        if settings.file.auto_save {
+            if self.editor.read(cx).editor.doc.is_dirty() {
+                self.session.schedule_auto_save(cx);
+            }
+        } else {
+            self.session.auto_save_timer.take();
+        }
+        cx.notify();
+    }
+
+    pub fn open_new_window(&mut self, cx: &mut Context<Self>) {
+        self.session.flush_settings();
+        AppHub::open_workspace_window(WindowLaunch::NewBlank, cx);
+    }
+
+    /// 按 `StartupAction` 与命令行初始路径执行主窗口启动流。
+    fn run_primary_startup(
+        &mut self,
+        initial: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let first_launch = !self.session.settings.file.has_launched;
+        if first_launch {
+            self.session.settings.file.has_launched = true;
+            self.session.schedule_save_settings(cx);
+        }
+
+        if let Some(path) = initial {
+            if path.is_dir() {
+                self.sidebar
+                    .update(cx, |sb, cx| sb.mount_folder(path, true, cx));
+                self.load(None, false, None, "", false, 0, window, cx);
+            } else {
+                self.open(path, window, cx);
+            }
+            return;
+        }
+
+        match self.session.settings.file.startup_action {
+            StartupAction::NewFile => {
+                self.load(None, false, None, "", false, 0, window, cx);
+            }
+            StartupAction::RestoreLastFolders => {
+                self.load(None, false, None, "", false, 0, window, cx);
+            }
+            StartupAction::OpenCustomFolder => {
+                if let Some(folder) = self.session.settings.file.startup_folder.clone()
+                    && folder.is_dir()
+                {
+                    self.sidebar
+                        .update(cx, |sb, cx| sb.mount_folder(folder, false, cx));
+                }
+                self.load(None, false, None, "", false, 0, window, cx);
+            }
+            StartupAction::RestoreLastFilesAndFolders => {
+                let candidate = self
+                    .session
+                    .settings
+                    .file
+                    .last_opened_file
+                    .clone()
+                    .filter(|p| p.is_file())
+                    .or_else(|| {
+                        self.session
+                            .settings
+                            .recent
+                            .iter()
+                            .find(|p| p.is_file())
+                            .cloned()
+                    });
+                if let Some(path) = candidate {
+                    self.open(path, window, cx);
+                } else if first_launch
+                    && self.session.settings.recent.is_empty()
+                    && self.session.settings.sidebar.root_folder.is_none()
+                {
+                    self.load(
+                        None,
+                        false,
+                        None,
+                        super::welcome::SAMPLE,
+                        false,
+                        0,
+                        window,
+                        cx,
+                    );
+                } else {
+                    self.load(None, false, None, "", false, 0, window, cx);
+                }
+            }
+        }
     }
 
     pub fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -359,6 +557,17 @@ impl Workspace {
             self.finish_visit(next, window, cx);
             return;
         }
+        let auto_on_switch =
+            self.session.settings.file.auto_save || self.session.settings.file.auto_save_on_switch;
+        if auto_on_switch
+            && !self.session.conflict
+            && let Some(path) = self.session.path.clone()
+        {
+            if self.save_to(path, false, window, cx) {
+                self.finish_visit(next, window, cx);
+            }
+            return;
+        }
         self.session.modal = true;
         let reply = window.prompt(
             PromptLevel::Warning,
@@ -392,7 +601,18 @@ impl Workspace {
                 self.session.discard_draft(cx);
                 self.session.flush_settings();
                 self.session.closing = true;
+                AppHub::unregister_window(self.session.window_id, cx);
                 window.remove_window();
+            }
+            Destination::Quit => {
+                self.session.open_seq += 1;
+                self.session.open_task = None;
+                self.session.discard_draft(cx);
+                self.session.flush_settings();
+                self.session.closing = true;
+                AppHub::flush_other_windows(self.session.window_id, cx);
+                AppHub::unregister_window(self.session.window_id, cx);
+                cx.quit();
             }
         }
     }
@@ -565,7 +785,7 @@ impl Workspace {
         }
         self.editor.update(cx, |ed, cx| table::grid_commit(ed, window, cx));
         if !as_new && let Some(path) = self.session.path.clone() {
-            if self.save_to(path, window, cx)
+            if self.save_to(path, true, window, cx)
                 && let Some(next) = next
             {
                 self.finish_visit(next, window, cx);
@@ -573,23 +793,29 @@ impl Workspace {
             return;
         }
         self.session.modal = true;
+        let default_ext = self.session.settings.file.effective_extension().to_owned();
+        let fallback_name = format!("未命名.{default_ext}");
+        let file_name = self
+            .session
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(ToOwned::to_owned)
+            .unwrap_or(fallback_name);
+        let default_filter_label = format!("默认文件 (.{default_ext})");
         let dialog = rfd::AsyncFileDialog::new()
             .set_parent(window)
-            .add_filter("Markdown", &["md", "markdown"])
-            .set_file_name(
-                self.session
-                    .path
-                    .as_ref()
-                    .and_then(|p| p.file_name())
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("未命名.md"),
-            );
+            .add_filter(default_filter_label, &[default_ext.as_str()])
+            .add_filter("Markdown 与文本文件", SUPPORTED_EXTENSIONS)
+            .add_filter("所有文件", &["*"])
+            .set_file_name(file_name);
         cx.spawn_in(window, async move |weak, cx| {
             let target = dialog.save_file().await;
             _ = weak.update_in(cx, |this, window, cx| {
                 this.session.modal = false;
                 if let Some(target) = target
-                    && this.save_to(target.path().to_path_buf(), window, cx)
+                    && this.save_to(target.path().to_path_buf(), true, window, cx)
                     && let Some(next) = next
                 {
                     this.finish_visit(next, window, cx);
@@ -599,9 +825,15 @@ impl Workspace {
         .detach();
     }
 
-    fn save_to(&mut self, mut target: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn save_to(
+        &mut self,
+        mut target: PathBuf,
+        show_toast: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if target.extension().is_none() {
-            target.set_extension("md");
+            target.set_extension(self.session.settings.file.effective_extension());
         }
         self.session.saving = true;
         cx.notify();
@@ -645,6 +877,9 @@ impl Workspace {
                 self.update_title(window);
                 self.session.notice = None;
                 let recent = self.session.settings.recent.clone();
+                let snapshot = self.session.settings.clone();
+                self.settings_view
+                    .update(cx, |sv, cx| sv.sync_all(&snapshot, cx));
                 self.sidebar.update(cx, |sb, cx| {
                     sb.set_active_file(Some(target.clone()), recent, cx);
                     if sb.state.root.as_ref().is_some_and(|root| target.starts_with(root)) {
@@ -652,7 +887,9 @@ impl Workspace {
                         sb.reveal_in_tree(&target, cx);
                     }
                 });
-                self.toast.show("已保存", cx);
+                if show_toast {
+                    self.toast.show("已保存", cx);
+                }
                 true
             }
             Err(error) => {
@@ -663,8 +900,51 @@ impl Workspace {
         }
     }
 
+    /// 供 1.5s 防抖自动保存调用的静默写盘逻辑（无 toast 干扰，不修改焦点）。
+    pub fn silent_auto_save_to(&mut self, target: PathBuf, cx: &mut Context<Self>) {
+        self.session.saving = true;
+        cx.notify();
+        let current = self.editor.read(cx).editor.doc.snapshot().to_string();
+        let result = self.session.save_snapshot(&current, &target);
+
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(360))
+                .await;
+            _ = weak.update(cx, |this, cx| {
+                this.session.saving = false;
+                cx.notify();
+            });
+        })
+        .detach();
+
+        match result {
+            Ok((prepared, hash)) => {
+                if prepared != current {
+                    self.editor.update(cx, |ed, cx| {
+                        let len = ed.editor.doc.len();
+                        ed.replace(0..len, &prepared, cx);
+                    });
+                }
+                self.session.hash = Some(hash);
+                self.session.conflict = false;
+                self.editor.update(cx, |ed, cx| {
+                    ed.editor.doc.mark_saved();
+                    cx.notify();
+                });
+                self.session.discard_draft(cx);
+                cx.notify();
+            }
+            Err(error) => {
+                self.session.check_disk(cx);
+                self.note(format!("自动保存失败：{error:#}"), cx);
+            }
+        }
+    }
+
     fn offer_recovery(
         &mut self,
+        draft_path: PathBuf,
         draft: Draft,
         initial: Option<PathBuf>,
         window: &mut Window,
@@ -683,6 +963,9 @@ impl Workspace {
             _ = weak.update_in(cx, |this, window, cx| {
                 this.session.modal = false;
                 if answer == Some(0) {
+                    if let Some(store) = &this.session.store {
+                        let _ = store.remove_pending_draft(&draft_path);
+                    }
                     let pending = draft.pictures.clone();
                     this.load(
                         draft.path,
@@ -698,15 +981,442 @@ impl Workspace {
                     this.editor
                         .update(cx, |ed, cx| ed.set_pending_pictures(pending, cx));
                     this.session.check_disk(cx);
+                    this.session.schedule_draft(cx);
                 } else if answer == Some(1) {
-                    this.session.discard_draft(cx);
-                    if let Some(path) = initial {
-                        this.open(path, window, cx);
+                    if let Some(store) = &this.session.store {
+                        let _ = store.remove_pending_draft(&draft_path);
                     }
+                    this.session.discard_draft(cx);
+                    this.run_primary_startup(initial, window, cx);
+                } else {
+                    this.run_primary_startup(initial, window, cx);
                 }
             });
         })
         .detach();
+    }
+
+    pub fn reload_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.modal {
+            return;
+        }
+        let Some(path) = self.session.path.clone() else {
+            self.toast.show("当前文档尚未保存到磁盘", cx);
+            return;
+        };
+        if !self.editor.read(cx).editor.doc.is_dirty() {
+            self.force_reload_path(path, window, cx);
+            return;
+        }
+        self.session.modal = true;
+        let reply = window.prompt(
+            PromptLevel::Warning,
+            "从磁盘重新加载？",
+            Some("当前文档有未保存的修改，重新加载将放弃这些修改。"),
+            &["重新加载", "取消"],
+            cx,
+        );
+        cx.spawn_in(window, async move |weak, cx| {
+            let answer = reply.await.ok();
+            _ = weak.update_in(cx, |this, window, cx| {
+                this.session.modal = false;
+                if answer == Some(0) {
+                    this.force_reload_path(path, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn force_reload_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let options = self.session.markdown_options();
+        self.session.open_seq += 1;
+        let seq = self.session.open_seq;
+        let read_path = path.clone();
+        self.session.open_task = Some(cx.spawn_in(window, async move |weak, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let file = read_document(&read_path)?;
+                    let prebuilt = PrebuiltDocument::build(&file.source, options);
+                    anyhow::Ok((file.bom, file.hash, prebuilt))
+                })
+                .await;
+            _ = weak.update_in(cx, |this, window, cx| {
+                if this.session.open_seq != seq {
+                    return;
+                }
+                this.session.open_task = None;
+                match loaded {
+                    Ok((bom, hash, prebuilt)) => {
+                        this.apply_prebuilt_load(path, bom, hash, prebuilt, 0, window, cx);
+                        this.toast.show("已从磁盘重新加载", cx);
+                    }
+                    Err(err) => this.note(format!("重新加载失败：{err:#}"), cx),
+                }
+            });
+        }));
+    }
+
+    pub fn reveal_current_file(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.session.path.as_deref() else {
+            self.toast.show("当前文档尚未保存到磁盘", cx);
+            return;
+        };
+        if let Err(err) = reveal_in_explorer(path) {
+            self.note(format!("{err:#}"), cx);
+        }
+    }
+
+    pub fn open_drafts_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = &self.session.store else {
+            self.note("本地草稿目录不可用", cx);
+            return;
+        };
+        match store
+            .ensure_drafts_dir()
+            .and_then(|dir| open_folder_in_explorer(&dir))
+        {
+            Ok(()) => {}
+            Err(err) => self.note(format!("无法打开草稿目录：{err:#}"), cx),
+        }
+    }
+
+    pub fn confirm_clear_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.modal {
+            return;
+        }
+        self.session.modal = true;
+        let reply = window.prompt(
+            PromptLevel::Warning,
+            "清除历史文件记录",
+            Some("选择是否一并清除在侧边栏中固定的文件夹。"),
+            &[
+                "只清除历史文件和文件夹",
+                "清除历史和固定的文件和文件夹",
+                "取消",
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |weak, cx| {
+            let answer = reply.await.ok();
+            _ = weak.update_in(cx, |this, _, cx| {
+                this.session.modal = false;
+                match answer {
+                    Some(0) => this.clear_history(false, cx),
+                    Some(1) => this.clear_history(true, cx),
+                    _ => {}
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn clear_history(&mut self, include_pinned: bool, cx: &mut Context<Self>) {
+        self.session.clear_history(include_pinned, cx);
+        let sidebar_cfg = self.session.settings.sidebar.clone();
+        let recent = self.session.settings.recent.clone();
+        let snapshot = self.session.settings.clone();
+        self.sidebar.update(cx, |sb, cx| {
+            sb.sync_settings(&sidebar_cfg, cx);
+            sb.sync_recent_files(recent, cx);
+        });
+        self.settings_view
+            .update(cx, |sv, cx| sv.sync_all(&snapshot, cx));
+        self.toast.show(
+            if include_pinned {
+                "已清除历史和固定记录"
+            } else {
+                "已清除历史文件和文件夹记录"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn remove_recent_file(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.session.remove_recent(path, cx);
+        let recent = self.session.settings.recent.clone();
+        let snapshot = self.session.settings.clone();
+        self.sidebar
+            .update(cx, |sb, cx| sb.sync_recent_files(recent, cx));
+        self.settings_view
+            .update(cx, |sv, cx| sv.sync_all(&snapshot, cx));
+        cx.notify();
+    }
+
+    pub fn clear_recent_files_only(&mut self, cx: &mut Context<Self>) {
+        self.session.clear_recent_files_only(cx);
+        let snapshot = self.session.settings.clone();
+        self.sidebar
+            .update(cx, |sb, cx| sb.sync_recent_files(Vec::new(), cx));
+        self.settings_view
+            .update(cx, |sv, cx| sv.sync_all(&snapshot, cx));
+        self.toast.show("已清除最近文件", cx);
+        cx.notify();
+    }
+
+    pub fn toggle_file_menu(&mut self, cx: &mut Context<Self>) {
+        crate::ui::dismiss_tooltip(cx);
+        if !self.file_menu.open {
+            self.content_footer.close_word_count(cx);
+            self.sidebar.update(cx, |sb, cx| sb.dismiss_menu(cx));
+        }
+        self.file_menu.toggle();
+        self.sync_overlay_blocks(cx);
+        cx.notify();
+    }
+
+    pub fn close_file_menu(&mut self, cx: &mut Context<Self>) {
+        if self.file_menu.close() {
+            self.sync_overlay_blocks(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_file_menu(cx);
+        self.close_palette(window, cx);
+        self.content_footer.close_word_count(cx);
+        if self.show_settings {
+            self.close_settings(window, cx);
+        }
+        let recent = self.session.settings.recent.clone();
+        let root = self.sidebar.read(cx).current_root();
+        let sidebar_cfg = self.session.settings.sidebar.clone();
+        self.quick_open
+            .open(recent, root, sidebar_cfg, window, cx);
+        self.sync_overlay_blocks(cx);
+        cx.notify();
+    }
+
+    pub fn close_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quick_open.close(cx) {
+            self.sync_overlay_blocks(cx);
+            self.editor.read(cx).focus_view(window);
+            cx.notify();
+        }
+    }
+
+    pub fn open_from_quick_open(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_quick_open(window, cx);
+        self.visit(Destination::Open(path), window, cx);
+    }
+
+    pub fn open_rename_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.session.path.clone() else {
+            self.toast.show("请先保存文档后再重命名", cx);
+            return;
+        };
+        self.close_file_menu(cx);
+        self.close_palette(window, cx);
+        self.content_footer.close_word_count(cx);
+        self.rename_modal.open(path, window, cx);
+        self.sync_overlay_blocks(cx);
+        cx.notify();
+    }
+
+    pub fn close_rename_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rename_modal.close(cx) {
+            self.sync_overlay_blocks(cx);
+            self.editor.read(cx).focus_view(window);
+            cx.notify();
+        }
+    }
+
+    pub fn confirm_rename_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(old_path) = self.rename_modal.path.clone() else {
+            return;
+        };
+        let new_name = self.rename_modal.field.read(cx).text();
+        match rename_entry(&old_path, &new_name) {
+            Ok(new_path) => {
+                self.rename_modal.close(cx);
+                self.sync_overlay_blocks(cx);
+                self.update_paths_after_rename(&old_path, &new_path, false, window, cx);
+                self.sidebar.update(cx, |sb, cx| sb.refresh(cx));
+                self.toast.show("已重命名", cx);
+                self.editor.read(cx).focus_view(window);
+                cx.notify();
+            }
+            Err(err) => {
+                self.rename_modal.error = Some(format!("{err:#}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn update_paths_after_rename(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let remap = |p: &Path| -> Option<PathBuf> {
+            if is_dir {
+                p.strip_prefix(from).ok().map(|rel| to.join(rel))
+            } else if p == from {
+                Some(to.to_path_buf())
+            } else {
+                None
+            }
+        };
+
+        if let Some(current) = self.session.path.as_deref().and_then(remap) {
+            self.session.path = Some(current.clone());
+            self.editor
+                .update(cx, |ed, cx| ed.set_document_path(Some(current), cx));
+            self.update_title(window);
+        }
+
+        let mut settings_changed = false;
+        for item in &mut self.session.settings.recent {
+            if let Some(next) = remap(item) {
+                *item = next;
+                settings_changed = true;
+            }
+        }
+        if let Some(next) = self
+            .session
+            .settings
+            .file
+            .last_opened_file
+            .as_deref()
+            .and_then(remap)
+        {
+            self.session.settings.file.last_opened_file = Some(next);
+            settings_changed = true;
+        }
+        if settings_changed {
+            self.session.schedule_save_settings(cx);
+            AppHub::broadcast_settings(self.session.window_id, self.session.settings.clone(), cx);
+        }
+        let active = self.session.path.clone();
+        let recent = self.session.settings.recent.clone();
+        self.sidebar
+            .update(cx, |sb, cx| sb.set_active_file(active, recent, cx));
+    }
+
+    /// 处理外部系统拖入窗口的文件与文件夹（按 `FileSettings` 三项规则分别响应）。
+    fn handle_external_drop(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        self.close_file_menu(cx);
+
+        let folder_action = self.session.settings.file.drop_folder_action;
+        let md_action = self.session.settings.file.drop_markdown_action;
+        let other_action = self.session.settings.file.drop_other_action;
+
+        let mut open_folder: Option<PathBuf> = None;
+        let mut open_markdown: Option<PathBuf> = None;
+        let mut snippets: Vec<String> = Vec::new();
+        let doc_path = self.session.path.clone();
+
+        for path in paths {
+            match classify_dropped_path(path) {
+                DroppedKind::Folder => match folder_action {
+                    DropFolderAction::OpenInApp => {
+                        if open_folder.is_none() {
+                            open_folder = Some(path.clone());
+                        }
+                    }
+                    DropFolderAction::InsertFolderLink => {
+                        match format_markdown_link(doc_path.as_deref(), path) {
+                            Ok(link) => snippets.push(link),
+                            Err(err) => self.note(format!("{err:#}"), cx),
+                        }
+                    }
+                },
+                DroppedKind::Markdown => match md_action {
+                    DropMarkdownAction::OpenInApp => {
+                        if open_markdown.is_none() {
+                            open_markdown = Some(path.clone());
+                        }
+                    }
+                    DropMarkdownAction::InsertFileLink => {
+                        match format_markdown_link(doc_path.as_deref(), path) {
+                            Ok(link) => snippets.push(link),
+                            Err(err) => self.note(format!("{err:#}"), cx),
+                        }
+                    }
+                },
+                DroppedKind::Image => match other_action {
+                    DropOtherAction::InsertMediaOrLink => {
+                        let source = self.editor.read(cx).editor.doc.snapshot().to_string();
+                        match self
+                            .session
+                            .prepare_picture_insert(&source, Some(path.clone()), None)
+                        {
+                            Ok((target, warning)) => {
+                                let alt = image_alt_text(path);
+                                snippets.push(format!("![{alt}](<{target}>)"));
+                                if let Some(warning) = warning {
+                                    self.note(warning, cx);
+                                }
+                            }
+                            Err(err) => self.note(format!("{err:#}"), cx),
+                        }
+                    }
+                    DropOtherAction::InsertFileLink => {
+                        match format_markdown_link(doc_path.as_deref(), path) {
+                            Ok(link) => snippets.push(link),
+                            Err(err) => self.note(format!("{err:#}"), cx),
+                        }
+                    }
+                },
+                DroppedKind::OtherFile => {
+                    match format_markdown_link(doc_path.as_deref(), path) {
+                        Ok(link) => snippets.push(link),
+                        Err(err) => self.note(format!("{err:#}"), cx),
+                    }
+                }
+            }
+        }
+
+        if let Some(folder) = open_folder {
+            if self.show_settings {
+                self.close_settings(window, cx);
+            }
+            if !self.sidebar.read(cx).visible {
+                self.sidebar.update(cx, |sb, cx| sb.toggle_visible(cx));
+            }
+            self.sidebar
+                .update(cx, |sb, cx| sb.mount_folder(folder, true, cx));
+            self.sync_overlay_blocks(cx);
+        }
+
+        if !snippets.is_empty() {
+            if self.show_settings {
+                self.close_settings(window, cx);
+            }
+            let pending = self.session.pending.clone();
+            let joined = snippets.join("\n");
+            self.editor.update(cx, |ed, cx| {
+                ed.set_pending_pictures(pending, cx);
+                ed.insert(&joined, cx);
+            });
+            self.editor.read(cx).focus_view(window);
+        }
+
+        if let Some(md_path) = open_markdown {
+            if self.show_settings {
+                self.close_settings(window, cx);
+            }
+            self.visit(Destination::Open(md_path), window, cx);
+        }
     }
 
     fn import_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -758,6 +1468,9 @@ impl Workspace {
             return;
         }
         self.editor.update(cx, |ed, cx| table::grid_commit(ed, window, cx));
+        self.close_file_menu(cx);
+        self.close_quick_open(window, cx);
+        self.close_rename_modal(window, cx);
         self.close_find(window, cx);
         self.close_palette(window, cx);
         self.content_footer.close_word_count(cx);
@@ -791,11 +1504,26 @@ impl Workspace {
     }
 
     pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // 1-2. 侧栏上下文菜单与底部上拉菜单
+        // 1. 主页文件菜单（含「打开最近文件」二级子菜单）
+        if self.file_menu.open {
+            self.close_file_menu(cx);
+            return;
+        }
+        // 2. 重命名当前文件模态框
+        if self.rename_modal.open {
+            self.close_rename_modal(window, cx);
+            return;
+        }
+        // 3. 快速打开弹窗（Ctrl+P）
+        if self.quick_open.open {
+            self.close_quick_open(window, cx);
+            return;
+        }
+        // 4. 侧栏上下文菜单与底部上拉菜单
         if self.sidebar.update(cx, |sb, cx| sb.dismiss_menu(cx)) {
             return;
         }
-        // 3-4. 设置页内的 glob 弹窗 / 下拉框，以及设置页本身
+        // 5. 设置页内的 glob 弹窗 / 下拉框，以及设置页本身
         if self.show_settings {
             if self
                 .settings_view
@@ -804,36 +1532,36 @@ impl Workspace {
                 return;
             }
         }
-        // 5. 侧栏行内新建/重命名
+        // 6. 侧栏行内新建/重命名
         if self.sidebar.update(cx, |sb, cx| sb.dismiss_inline_edit(cx)) {
             self.editor.read(cx).focus_view(window);
             return;
         }
-        // 6. 命令面板
+        // 7. 命令面板
         if self.palette.open {
             self.close_palette(window, cx);
             return;
         }
-        // 7. 内容区字数统计浮层
+        // 8. 内容区字数统计浮层
         if self.content_footer.close_word_count(cx) {
             return;
         }
-        // 8. 查找条
+        // 9. 查找条
         if self.find.open {
             self.close_find(window, cx);
             return;
         }
-        // 8. 侧栏跨文件搜索
+        // 10. 侧栏跨文件搜索
         if self.sidebar.update(cx, |sb, cx| sb.dismiss_search(cx)) {
             self.editor.read(cx).focus_view(window);
             return;
         }
-        // 9. 关闭设置页（若停留在子页且未被第 3 步关闭）
+        // 11. 关闭设置页（若停留在子页且未被第 5 步关闭）
         if self.show_settings && self.settings_view.update(cx, |sv, cx| sv.try_close(cx)) {
             self.close_settings(window, cx);
             return;
         }
-        // 10-12. 表格选区/拖拽 -> 代码块语言编辑 -> IME 组合态
+        // 12. 编辑器内部层级（表格 / 代码块 / IME / 联想 / 实时块）
         self.editor.update(cx, |ed, cx| {
             let _ = ed.handle_esc_layer(window, cx);
         });
@@ -927,6 +1655,8 @@ impl Workspace {
     }
 
     pub fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_file_menu(cx);
+        self.close_quick_open(window, cx);
         self.content_footer.close_word_count(cx);
         self.palette.open(window, cx);
         self.sync_overlay_blocks(cx);
@@ -953,10 +1683,15 @@ impl Workspace {
         self.close_palette(window, cx);
         match cmd {
             Command::New => self.visit(Destination::New, window, cx),
+            Command::NewWindow => self.open_new_window(cx),
             Command::Open => self.open_dialog(window, cx),
             Command::OpenFolder => self.sidebar.update(cx, |sb, cx| sb.choose_folder_dialog(cx)),
+            Command::QuickOpen => self.open_quick_open(window, cx),
             Command::Save => self.save(false, None, window, cx),
             Command::SaveAs => self.save(true, None, window, cx),
+            Command::Rename => self.open_rename_modal(window, cx),
+            Command::ReloadFromDisk => self.reload_from_disk(window, cx),
+            Command::RevealFile => self.reveal_current_file(cx),
             Command::Find => self.open_find(window, cx),
             Command::SearchFiles => {
                 if self.show_settings {
@@ -970,6 +1705,8 @@ impl Workspace {
             Command::ToggleView => self.sidebar.update(cx, |sb, cx| sb.toggle_view_mode(cx)),
             Command::Theme => self.toggle_theme(cx),
             Command::Settings => self.open_settings(window, cx),
+            Command::CloseWindow => self.visit(Destination::Close, window, cx),
+            Command::QuitApp => self.visit(Destination::Quit, window, cx),
             Command::Picture => self.import_picture(window, cx),
             Command::Format(fmt) => self.editor.update(cx, |ed, cx| ed.apply_format(fmt, cx)),
             Command::CopyPlain => self.editor.update(cx, |ed, cx| ed.copy_plain(cx)),
@@ -998,7 +1735,11 @@ impl Workspace {
         } else {
             0.0
         };
-        let blocked = self.show_settings || self.palette.open;
+        let blocked = self.show_settings
+            || self.palette.open
+            || self.quick_open.open
+            || self.rename_modal.open
+            || self.file_menu.open;
         self.editor.update(cx, |ed, cx| {
             ed.set_sidebar_reserved_width(sb_width);
             ed.set_overlay_blocked(blocked, cx);
@@ -1006,6 +1747,12 @@ impl Workspace {
     }
 
     fn handle_page_scroll(&mut self, direction: f32, cx: &mut Context<Self>) {
+        if self.quick_open.open {
+            if self.quick_open.scroll.page_scroll(direction) {
+                cx.notify();
+            }
+            return;
+        }
         if self.palette.open {
             if self.palette.scroll.page_scroll(direction) {
                 cx.notify();
@@ -1038,6 +1785,9 @@ impl Render for Workspace {
         if self.palette.open {
             self.palette.scroll.advance(window);
         }
+        if self.quick_open.open {
+            self.quick_open.scroll.advance(window);
+        }
         let theme = *cx.theme();
         let entity = cx.entity().clone();
 
@@ -1069,6 +1819,8 @@ impl Render for Workspace {
             TitlebarProps {
                 doc_name: self.session.display_name(),
                 dirty: doc_dirty,
+                file_menu_open: self.file_menu.open,
+                file_menu_trigger_bounds: self.file_menu.trigger_bounds.clone(),
                 sidebar_open: sidebar_visible,
                 show_settings: self.show_settings,
                 is_dark: theme.dark,
@@ -1211,6 +1963,24 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &New, window, cx| {
                 this.visit(Destination::New, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &NewWindow, _, cx| {
+                this.open_new_window(cx);
+            }))
+            .on_action(cx.listener(|this, _: &QuickOpen, window, cx| {
+                this.open_quick_open(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleFileMenu, _, cx| {
+                this.toggle_file_menu(cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.toggle_settings(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
+                this.visit(Destination::Close, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &QuitApp, window, cx| {
+                this.visit(Destination::Quit, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                 this.dismiss(window, cx);
             }))
@@ -1219,6 +1989,14 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &PageDown, _, cx| {
                 this.handle_page_scroll(1.0, cx);
+            }))
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                style
+                    .border_2()
+                    .border_color(theme::fade(theme.accent.primary, 0.72))
+            })
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.handle_external_drop(paths.paths(), window, cx);
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 let mut resized = false;
@@ -1255,6 +2033,22 @@ impl Render for Workspace {
         }
         if let Some(palette_el) = self.palette.render(&entity, cx) {
             root = root.child(palette_el);
+        }
+        if let Some(quick_open_el) = self.quick_open.render(&entity, cx) {
+            root = root.child(quick_open_el);
+        }
+        if let Some(rename_el) = self.rename_modal.render(&entity, cx) {
+            root = root.child(rename_el);
+        }
+        if let Some(file_menu_el) = self.file_menu.render(
+            self.session.path.is_some(),
+            self.session.conflict,
+            &self.session.settings.recent,
+            window.viewport_size(),
+            &entity,
+            cx,
+        ) {
+            root = root.child(file_menu_el);
         }
         if let Some(toast_el) = self.toast.render(cx) {
             root = root.child(toast_el);

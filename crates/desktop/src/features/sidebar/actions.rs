@@ -9,11 +9,10 @@ use std::{
 
 use gpui::*;
 use pumice_storage::{
-    FileEntry, FileFilter, FolderWatcher, LIBRARY_OVERSIZE_LIMIT,
-    MAX_RECENT_FOLDERS, MoveConflict, SidebarViewMode, SortBy, SortOrder, create_file,
-    create_folder, duplicate_file, is_editable_text, list_folder, move_entry,
-    open_with_default_app, rename_entry, scan_library, search_folder, split_name_parts,
-    trash_entry,
+    FileEntry, FileFilter, FolderWatcher, LIBRARY_OVERSIZE_LIMIT, MAX_RECENT_FOLDERS, MoveConflict,
+    SidebarViewMode, SortBy, SortOrder, create_file_with_ext, create_folder, duplicate_file,
+    is_editable_text, list_folder, move_entry, open_with_default_app, rename_entry, scan_library,
+    search_folder, split_name_parts, trash_entry,
 };
 
 use super::{
@@ -114,6 +113,9 @@ impl SidebarView {
     }
 
     fn record_recent_folder(&mut self, path: &Path) {
+        if !self.remember_recent {
+            return;
+        }
         let recent = &mut self.settings.recent_folders;
         recent.retain(|p| p != path);
         recent.insert(0, path.to_owned());
@@ -619,9 +621,9 @@ impl SidebarView {
             self.expand_tree_folder(dir.clone(), root, cx);
         }
         let placeholder = if is_dir {
-            "新建文件夹名称…"
+            "新建文件夹名称…".to_owned()
         } else {
-            "新建文件名（默认 .md）…"
+            format!("新建文件名（默认 .{}）…", self.default_extension)
         };
         let field = cx.new(|cx| Field::new("", cx).placeholder(placeholder).compact());
         let focus = field.read(cx).focus().clone();
@@ -692,7 +694,7 @@ impl SidebarView {
                 let res = if is_dir {
                     create_folder(&dir, trimmed)
                 } else {
-                    create_file(&dir, trimmed)
+                    create_file_with_ext(&dir, trimmed, &self.default_extension)
                 };
                 match res {
                     Ok(created) => {

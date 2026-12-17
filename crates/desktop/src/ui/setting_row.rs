@@ -10,7 +10,8 @@ use crate::ui::{
     anim,
     button::{Button, ButtonVariant},
     menu::{DropdownOption, DropdownSelect},
-    theme::{ActiveTheme, mix},
+    theme::{ActiveTheme, metrics, mix},
+    tooltip::tooltip_text,
 };
 
 /// 设置子页居中容器（`max-w: 648px`）。
@@ -368,17 +369,23 @@ impl RenderOnce for RadioRow {
     }
 }
 
-/// 下拉选择设置行，支持右侧可选配置按钮（如「配置…」）。
+/// 下拉选择设置行，支持自定义左侧标签宽度、副说明与右侧可选配置按钮（如「配置…」）。
 #[derive(IntoElement)]
 pub struct SelectRow {
     label: SharedString,
+    detail: Option<SharedString>,
+    label_width: f32,
     trigger_id: ElementId,
     menu_id: SharedString,
     current_label: SharedString,
     open: bool,
     on_toggle: Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
     options: Vec<DropdownOption>,
-    trailing_action: Option<(ElementId, SharedString, Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>)>,
+    trailing_action: Option<(
+        ElementId,
+        SharedString,
+        Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+    )>,
 }
 
 impl SelectRow {
@@ -392,6 +399,8 @@ impl SelectRow {
     ) -> Self {
         Self {
             label: label.into(),
+            detail: None,
+            label_width: 88.,
             trigger_id: trigger_id.into(),
             menu_id: menu_id.into(),
             current_label: current_label.into(),
@@ -400,6 +409,16 @@ impl SelectRow {
             options: Vec::new(),
             trailing_action: None,
         }
+    }
+
+    pub fn label_width(mut self, width: f32) -> Self {
+        self.label_width = width;
+        self
+    }
+
+    pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
+        self.detail = Some(detail.into());
+        self
     }
 
     pub fn options(mut self, options: impl IntoIterator<Item = DropdownOption>) -> Self {
@@ -421,15 +440,14 @@ impl SelectRow {
 impl RenderOnce for SelectRow {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = *cx.theme();
-        div()
+        let row = div()
             .relative()
             .flex()
             .items_center()
             .gap(px(12.))
-            .p(px(12.))
             .child(
                 div()
-                    .w(px(88.))
+                    .w(px(self.label_width))
                     .flex_shrink_0()
                     .text_size(px(13.5))
                     .text_color(theme.text.primary)
@@ -451,6 +469,180 @@ impl RenderOnce for SelectRow {
                         .variant(ButtonVariant::Secondary)
                         .on_click(move |event, window, cx| handler(event, window, cx)),
                 )
+            });
+
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .p(px(12.))
+            .child(row)
+            .when_some(self.detail, |el, detail| {
+                el.child(
+                    div()
+                        .mt(px(6.))
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .text_color(theme.text.muted)
+                        .child(detail),
+                )
             })
+    }
+}
+
+/// 左标题 + 副说明 + 右侧对齐动作按钮的设置行（如「恢复未保存的草稿」「清除历史文件记录」）。
+#[derive(IntoElement)]
+pub struct ActionRow {
+    id: ElementId,
+    title: SharedString,
+    detail: SharedString,
+    button_label: SharedString,
+    variant: ButtonVariant,
+    disabled: bool,
+    on_click: Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+}
+
+impl ActionRow {
+    pub fn new(
+        id: impl Into<ElementId>,
+        title: impl Into<SharedString>,
+        detail: impl Into<SharedString>,
+        button_label: impl Into<SharedString>,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            detail: detail.into(),
+            button_label: button_label.into(),
+            variant: ButtonVariant::Secondary,
+            disabled: false,
+            on_click: Box::new(on_click),
+        }
+    }
+
+    pub fn variant(mut self, variant: ButtonVariant) -> Self {
+        self.variant = variant;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+}
+
+impl RenderOnce for ActionRow {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = *cx.theme();
+        let on_click = self.on_click;
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(16.))
+            .p(px(12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .line_height(px(19.))
+                            .text_color(theme.text.primary)
+                            .child(self.title),
+                    )
+                    .child(
+                        div()
+                            .mt(px(3.))
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(theme.text.muted)
+                            .child(self.detail),
+                    ),
+            )
+            .child(
+                Button::new(self.id, self.button_label)
+                    .variant(self.variant)
+                    .disabled(self.disabled)
+                    .on_click(move |event, window, cx| on_click(event, window, cx)),
+            )
+    }
+}
+
+/// 紧凑只读路径框（悬停显示完整路径）+ 右侧文件夹选择按钮行。
+#[derive(IntoElement)]
+pub struct PathPickRow {
+    id: SharedString,
+    path: Option<SharedString>,
+    placeholder: SharedString,
+    button_label: SharedString,
+    on_pick: Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+}
+
+impl PathPickRow {
+    pub fn new(
+        id: impl Into<SharedString>,
+        path: Option<SharedString>,
+        placeholder: impl Into<SharedString>,
+        button_label: impl Into<SharedString>,
+        on_pick: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            path,
+            placeholder: placeholder.into(),
+            button_label: button_label.into(),
+            on_pick: Box::new(on_pick),
+        }
+    }
+}
+
+impl RenderOnce for PathPickRow {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = *cx.theme();
+        let on_pick = self.on_pick;
+        let has_path = self.path.is_some();
+        let display = self.path.clone().unwrap_or(self.placeholder);
+        let tip_path = self.path;
+        let box_id: SharedString = format!("{}-box", self.id).into();
+
+        let path_box = div()
+            .id(box_id)
+            .flex_1()
+            .min_w(px(0.))
+            .h(px(metrics::FIELD_H))
+            .px(px(10.))
+            .rounded(px(6.))
+            .bg(theme.surfaces.window_bg)
+            .border_1()
+            .border_color(theme.borders.subtle)
+            .flex()
+            .items_center()
+            .font_family(theme.mono())
+            .text_size(px(12.))
+            .text_color(if has_path {
+                theme.text.primary
+            } else {
+                theme.text.muted
+            })
+            .when_some(tip_path, |el, full| el.tooltip(tooltip_text(full)))
+            .child(div().flex_1().min_w(px(0.)).truncate().child(display));
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(12.))
+            .pb(px(12.))
+            .child(path_box)
+            .child(
+                Button::new(self.id, self.button_label)
+                    .variant(ButtonVariant::Secondary)
+                    .on_click(move |event, window, cx| on_pick(event, window, cx)),
+            )
     }
 }

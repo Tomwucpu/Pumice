@@ -2,14 +2,14 @@
 
 use gpui::{
     AnyElement, App, ClickEvent, CursorStyle, ElementId, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled,
+    MouseButton, ParentElement, RenderOnce, Rgba, SharedString, StatefulInteractiveElement, Styled,
     Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::ui::{
     icons,
     popover::{DeferredPopoverPin, PopoverPlacement},
-    theme::{ActiveTheme, metrics},
+    theme::{ActiveTheme, fade, metrics},
 };
 
 /// 全屏点击关闭遮罩（透明或半透明暗底）。
@@ -152,20 +152,24 @@ impl RenderOnce for MenuSurface {
     }
 }
 
-/// 统一菜单行（支持前导图标、选中勾选、快捷键提示与危险项样式）。
+/// 统一菜单行（支持前导图标、选中勾选、快捷键/胶囊提示、状态圆点、尾部箭头与危险项样式）。
 #[derive(IntoElement)]
 pub struct MenuItem {
     id: ElementId,
     label: SharedString,
     leading_icon: Option<&'static str>,
+    trailing_icon: Option<&'static str>,
+    badge_dot: Option<Rgba>,
     checkmark: Option<bool>,
     shortcut: Option<SharedString>,
+    shortcut_pill: bool,
     selected: bool,
     danger: bool,
     disabled: bool,
     height: f32,
     mono: bool,
     on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
+    on_hover: Option<Box<dyn Fn(&bool, &mut Window, &mut App) + 'static>>,
 }
 
 impl MenuItem {
@@ -174,19 +178,35 @@ impl MenuItem {
             id: id.into(),
             label: label.into(),
             leading_icon: None,
+            trailing_icon: None,
+            badge_dot: None,
             checkmark: None,
             shortcut: None,
+            shortcut_pill: false,
             selected: false,
             danger: false,
             disabled: false,
             height: 28.,
             mono: false,
             on_click: None,
+            on_hover: None,
         }
     }
 
     pub fn leading_icon(mut self, icon: &'static str) -> Self {
         self.leading_icon = Some(icon);
+        self
+    }
+
+    /// 在行尾渲染小图标（常用于二级子菜单 `CHEVRON_RIGHT` 指示）。
+    pub fn trailing_icon(mut self, icon: &'static str) -> Self {
+        self.trailing_icon = Some(icon);
+        self
+    }
+
+    /// 在标题与快捷键之间渲染语义圆点（例如外部冲突提示）。
+    pub fn badge_dot(mut self, color: Rgba) -> Self {
+        self.badge_dot = Some(color);
         self
     }
 
@@ -201,6 +221,12 @@ impl MenuItem {
         if !text.is_empty() {
             self.shortcut = Some(text);
         }
+        self
+    }
+
+    /// 将右侧快捷键渲染为与命令面板一致的浅底圆角等宽胶囊。
+    pub fn shortcut_pill(mut self, pill: bool) -> Self {
+        self.shortcut_pill = pill;
         self
     }
 
@@ -234,6 +260,11 @@ impl MenuItem {
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_click = Some(Box::new(handler));
+        self
+    }
+
+    pub fn on_hover(mut self, handler: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self {
+        self.on_hover = Some(Box::new(handler));
         self
     }
 }
@@ -278,6 +309,10 @@ impl RenderOnce for MenuItem {
 
         el = el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
+        if let Some(on_hover) = self.on_hover {
+            el = el.on_hover(move |hovered, window, cx| on_hover(hovered, window, cx));
+        }
+
         if !self.disabled
             && let Some(on_click) = self.on_click
         {
@@ -299,14 +334,38 @@ impl RenderOnce for MenuItem {
             el.child(icons::inherit(icon, 13.))
         })
         .child(div().flex_1().min_w(px(0.)).truncate().child(self.label))
+        .when_some(self.badge_dot, |el, color| {
+            el.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(color).flex_shrink_0())
+        })
         .when_some(self.shortcut, |el, shortcut| {
-            el.child(
-                div()
-                    .text_size(px(11.))
-                    .font_family(theme.mono())
-                    .text_color(theme.text.muted)
-                    .child(shortcut),
-            )
+            if self.shortcut_pill {
+                el.child(
+                    div()
+                        .px(px(5.5))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(theme.surfaces.seg_bg)
+                        .border_1()
+                        .border_color(fade(theme.borders.subtle, 0.7))
+                        .text_size(px(10.5))
+                        .font_family(theme.mono())
+                        .text_color(theme.text.muted)
+                        .flex_shrink_0()
+                        .child(shortcut),
+                )
+            } else {
+                el.child(
+                    div()
+                        .text_size(px(11.))
+                        .font_family(theme.mono())
+                        .text_color(theme.text.muted)
+                        .flex_shrink_0()
+                        .child(shortcut),
+                )
+            }
+        })
+        .when_some(self.trailing_icon, |el, icon| {
+            el.child(icons::icon(icon, 11., theme.text.muted))
         })
     }
 }

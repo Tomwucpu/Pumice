@@ -10,11 +10,11 @@ use anyhow::{Context as _, Result};
 use gpui::{Context, Task};
 use pumice_core::{EditOptions, MarkdownOptions};
 use pumice_storage::{
-    Draft, PendingPicture, Settings, Store, disk_hash, original_reference, prepare_pictures, stage,
-    write_document,
+    Draft, MAX_RECENT_FILES, PendingPicture, Settings, Store, disk_hash, original_reference,
+    prepare_pictures, stage, write_document,
 };
 
-use super::Workspace;
+use super::{AppHub, Workspace};
 
 #[derive(Clone, Debug)]
 pub enum Destination {
@@ -22,9 +22,11 @@ pub enum Destination {
     Open(PathBuf),
     OpenAt(PathBuf, usize),
     Close,
+    Quit,
 }
 
 pub struct DocumentSession {
+    pub window_id: u64,
     pub store: Option<Store>,
     pub settings: Settings,
     pub path: Option<PathBuf>,
@@ -37,6 +39,8 @@ pub struct DocumentSession {
     pub saving: bool,
     pub notice: Option<String>,
     pub draft_timer: Option<Task<()>>,
+    pub draft_archive_name: Option<String>,
+    pub auto_save_timer: Option<Task<()>>,
     pub activation_check: Option<Task<()>>,
     pub open_seq: u64,
     pub open_task: Option<Task<()>>,
@@ -46,13 +50,15 @@ pub struct DocumentSession {
 }
 
 impl DocumentSession {
-    pub fn load_local() -> Self {
+    pub fn load_local(window_id: u64) -> Self {
         let store = Store::local().ok();
-        let settings = store
+        let mut settings = store
             .as_ref()
             .and_then(|s| s.settings().ok())
             .unwrap_or_default();
+        settings.recent.truncate(MAX_RECENT_FILES);
         Self {
+            window_id,
             store,
             settings,
             path: None,
@@ -65,6 +71,8 @@ impl DocumentSession {
             saving: false,
             notice: None,
             draft_timer: None,
+            draft_archive_name: None,
+            auto_save_timer: None,
             activation_check: None,
             open_seq: 0,
             open_task: None,
@@ -142,22 +150,61 @@ impl DocumentSession {
     }
 
     pub fn add_recent(&mut self, path: &Path, cx: &mut Context<Workspace>) {
+        if !self.settings.file.remember_recent {
+            return;
+        }
         self.settings.recent.retain(|item| item != path);
         self.settings.recent.insert(0, path.to_owned());
-        self.settings.recent.truncate(10);
+        self.settings.recent.truncate(MAX_RECENT_FILES);
+        self.settings.file.last_opened_file = Some(path.to_owned());
         self.schedule_save_settings(cx);
+        AppHub::broadcast_settings(self.window_id, self.settings.clone(), cx);
+    }
+
+    pub fn remove_recent(&mut self, path: &Path, cx: &mut Context<Workspace>) {
+        let before = self.settings.recent.len();
+        self.settings.recent.retain(|item| item != path);
+        if self.settings.recent.len() != before {
+            self.schedule_save_settings(cx);
+            AppHub::broadcast_settings(self.window_id, self.settings.clone(), cx);
+        }
+    }
+
+    pub fn clear_recent_files_only(&mut self, cx: &mut Context<Workspace>) {
+        if self.settings.recent.is_empty() {
+            return;
+        }
+        self.settings.recent.clear();
+        self.schedule_save_settings(cx);
+        AppHub::broadcast_settings(self.window_id, self.settings.clone(), cx);
+    }
+
+    pub fn clear_history(&mut self, include_pinned: bool, cx: &mut Context<Workspace>) {
+        self.settings.recent.clear();
+        self.settings.sidebar.recent_folders.clear();
+        self.settings.file.last_opened_file = None;
+        if include_pinned {
+            self.settings.sidebar.pinned_folders.clear();
+        }
+        if let Err(err) = self.persist_settings() {
+            let _ = err;
+        }
+        AppHub::broadcast_settings(self.window_id, self.settings.clone(), cx);
     }
 
     pub fn discard_draft(&mut self, cx: &mut Context<Workspace>) {
         self.draft_timer.take();
+        self.auto_save_timer.take();
+        self.draft_archive_name = None;
         if !self.has_draft {
             return;
         }
         self.has_draft = false;
+        let window_id = self.window_id;
         if let Some(store) = self.store.clone() {
             cx.background_executor()
                 .spawn(async move {
-                    let _ = store.clear_draft();
+                    let _ = store.clear_window_draft(window_id);
                 })
                 .detach();
         }
@@ -167,6 +214,7 @@ impl DocumentSession {
         let Some(store) = self.store.clone() else {
             return;
         };
+        let window_id = self.window_id;
         self.draft_timer = Some(cx.spawn(async move |weak, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(650))
@@ -184,18 +232,98 @@ impl DocumentSession {
                     this.session.discard_draft(cx);
                     return;
                 }
+                let archive_name = this
+                    .session
+                    .draft_archive_name
+                    .get_or_insert_with(|| {
+                        let stem = this
+                            .session
+                            .path
+                            .as_deref()
+                            .and_then(Path::file_stem)
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("未命名");
+                        let ext = this
+                            .session
+                            .path
+                            .as_deref()
+                            .and_then(Path::extension)
+                            .and_then(|s| s.to_str())
+                            .unwrap_or_else(|| this.session.settings.file.effective_extension());
+                        Store::format_draft_archive_name(stem, ext)
+                    })
+                    .clone();
+                let bom = this.session.bom;
                 let draft = Draft {
                     path: this.session.path.clone(),
-                    bom: this.session.bom,
+                    bom,
                     disk_hash: this.session.hash,
-                    source,
+                    source: source.clone(),
                     pictures: this.session.pending.clone(),
                     caret,
                 };
-                if let Err(error) = store.save_draft(&draft) {
+                if let Err(error) = store.save_window_draft(window_id, &draft) {
                     this.note(format!("无法保存恢复草稿：{error:#}"), cx);
                 } else {
                     this.session.has_draft = true;
+                    let bg_store = store.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = bg_store.write_draft_archive(&archive_name, &source, bom);
+                        })
+                        .detach();
+                }
+            });
+        }));
+    }
+
+    /// 开启「自动保存」时，对已绑定路径且无外部冲突的文档执行 1.5 秒防抖静默写盘（绝不覆盖外部修改）。
+    pub fn schedule_auto_save(&mut self, cx: &mut Context<Workspace>) {
+        self.auto_save_timer.take();
+        if !self.settings.file.auto_save || self.conflict {
+            return;
+        }
+        let Some(target) = self.path.clone() else {
+            return;
+        };
+        let expected = self.hash;
+        self.auto_save_timer = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
+            let check_path = target.clone();
+            let current_disk_hash = cx
+                .background_executor()
+                .spawn(async move { disk_hash(&check_path) })
+                .await;
+            _ = weak.update(cx, |this, cx| {
+                this.session.auto_save_timer = None;
+                if !this.session.settings.file.auto_save
+                    || this.session.modal
+                    || this.session.conflict
+                    || this.session.path.as_ref() != Some(&target)
+                    || this.session.hash != expected
+                {
+                    return;
+                }
+                if !this.editor.read(cx).editor.doc.is_dirty() {
+                    return;
+                }
+                match current_disk_hash {
+                    Ok(disk) if disk != expected => {
+                        this.session.conflict = true;
+                        this.note(
+                            "检测到磁盘文件已被外部修改，自动保存已暂停；请重新加载或另存为。",
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                    Ok(_) => {
+                        this.silent_auto_save_to(target, cx);
+                    }
+                    Err(err) => {
+                        this.note(format!("自动保存前检查磁盘失败：{err:#}"), cx);
+                    }
                 }
             });
         }));

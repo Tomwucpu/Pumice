@@ -33,7 +33,7 @@ pub use popover::{DeferredPopoverPin, PopoverAlign, PopoverPlacement};
 pub use resize_handle::{DragGrip, GripOrientation, ResizeHandle};
 pub use section_header::{EmptyState, SectionHeader};
 pub use segmented::{SegmentedControl, SegmentedOption};
-pub use setting_row::{RadioRow, SelectRow, SettingCard, SettingPage, SwitchRow};
+pub use setting_row::{ActionRow, PathPickRow, RadioRow, SelectRow, SettingCard, SettingPage, SwitchRow};
 pub use smooth_scroll::{
     SmoothScrollHandle, SmoothScroller, WheelOutcome, capture_scroll_wheel, smooth_scroll_box,
 };

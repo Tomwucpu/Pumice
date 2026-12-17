@@ -47,6 +47,13 @@ pub const CASE_SENSITIVE: &str = "icons/case-sensitive.svg";
 pub const WHOLE_WORD: &str = "icons/whole-word.svg";
 pub const REGEX: &str = "icons/regex.svg";
 pub const COPY: &str = "icons/copy.svg";
+pub const MENU: &str = "icons/menu.svg";
+pub const NEW_WINDOW: &str = "icons/new-window.svg";
+pub const HISTORY: &str = "icons/history.svg";
+pub const SAVE: &str = "icons/save.svg";
+pub const SAVE_AS: &str = "icons/save-as.svg";
+pub const RENAME: &str = "icons/rename.svg";
+pub const LOG_OUT: &str = "icons/log-out.svg";
 
 /// 单色描边图标元素。
 pub struct Icon {

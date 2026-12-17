@@ -1,14 +1,20 @@
 //! 桌面端应用根编排层：快捷键绑定、窗口外壳与子模块集合。
 
-mod content_footer;
 pub mod bindings;
+mod content_footer;
+mod drop;
+mod file_menu;
 mod files;
 mod find_bar;
 pub mod http;
+pub mod hub;
 mod palette;
+mod quick_open;
+mod rename_modal;
 mod titlebar;
 mod toast;
 mod welcome;
 pub mod workspace;
 
+pub use hub::{AppHub, WindowLaunch};
 pub use workspace::Workspace;
