@@ -13,7 +13,7 @@ use gpui::{prelude::*, *};
 use pumice_core::{HighlightToken, Markdown, Style as MarkdownStyle, hits_in_row};
 
 use super::{
-    EditorEvent, EditorView,
+    EditorEvent, EditorView, alert_meta,
     code_block, emoji_suggest,
     geometry::{Geometry, hit},
     layout, picture,
@@ -1039,7 +1039,11 @@ impl EditorView {
         }
 
         let editor_focused = self.editor.focus.is_focused(window);
-        let code_meta = syntax.and_then(|s| s.code_block_at(line_start));
+        let line_end = doc.line_end(line);
+        let code_meta = syntax.and_then(|s| {
+            s.code_block_at(line_start)
+                .or_else(|| s.code_block_at(line_end.saturating_sub(1).max(line_start)))
+        });
         let (code_info, empty_placeholder) =
             self.build_code_row_info(row, line, line_start, syntax_live, editor_focused);
         if empty_placeholder {
@@ -1086,10 +1090,8 @@ impl EditorView {
             }
         }
 
-        let (_, item_depth) = syntax_live.map_or((0, 0), |s| {
-            (s.quote_depth(line_start), s.item_depth(line_start))
-        });
-        let line_end = doc.line_end(line);
+        let line_text = doc.slice(line_start..line_end);
+        let item_depth = syntax_live.map_or(0, |s| s.item_depth_on_line(line_start, &line_text));
         let line_task = syntax_live.and_then(|s| {
             let index = s.tasks.partition_point(|task| task.range.end <= line_start);
             s.tasks.get(index).filter(|task| task.range.start < line_end)
@@ -1133,8 +1135,15 @@ impl EditorView {
         });
 
         let item_mark = syntax_live
-            .and_then(|s| s.item_mark_at(line_start))
+            .and_then(|s| s.item_mark_on_line(line_start, &line_text))
             .filter(|mark| mark.marker.start >= start && mark.marker.start < span.end);
+        let alert_line = (!segmented)
+            .then(|| {
+                syntax_live
+                    .and_then(|s| s.alert_on_line(line_start, line_end))
+                    .filter(|a| a.tag.start >= start && a.tag.end <= span.end)
+            })
+            .flatten();
         let slot = if checkbox || item_mark.is_none() {
             0.
         } else {
@@ -1147,7 +1156,12 @@ impl EditorView {
         } else {
             code_info.as_ref().map_or(px(0.), |info| info.gutter_w)
         };
-        let mut text_width = (width - indent - gutter_w).max(px(1.));
+        let text_width = (width - indent - gutter_w).max(px(1.));
+        let mut shape_width = if alert_line.is_some() {
+            (text_width - px(96. * self.scale.text_scale)).max(px(40.))
+        } else {
+            text_width
+        };
 
         let last_row_of_line = row == rows.first(line + 1).saturating_sub(1);
         let first_row_of_line = row == rows.first(line);
@@ -1261,7 +1275,7 @@ impl EditorView {
             generation: self.editor.generation,
             parsed_revision: self.editor.parsed_revision,
             parsed_generation: self.editor.parsed_generation,
-            width: f32::from(text_width).to_bits(),
+            width: f32::from(shape_width).to_bits(),
             text_scale_bits: self.scale.text_scale.to_bits(),
             end: span.end,
             row_hash,
@@ -1345,13 +1359,13 @@ impl EditorView {
                     )
                     .width()
                 };
-                text_width = text_width.min(natural.ceil().max(px(1.)));
-                shape_key.width = f32::from(text_width).to_bits();
-                text_width + indent + gutter_w
+                shape_width = shape_width.min(natural.ceil().max(px(1.)));
+                shape_key.width = f32::from(shape_width).to_bits();
+                shape_width + indent + gutter_w
             } else {
                 width
             };
-            let entry = self.shape_or_cached_row(start, shape_key, text_width, projection, window);
+            let entry = self.shape_or_cached_row(start, shape_key, shape_width, projection, window);
             (entry, final_width)
         };
 
@@ -1435,10 +1449,7 @@ impl EditorView {
             },
         )
         .absolute()
-        .top_0()
-        .left_0()
-        .w(text_width)
-        .h(height);
+        .inset_0();
 
         let caret_canvas = canvas(
             |_, _, _| (),
@@ -1464,10 +1475,49 @@ impl EditorView {
             render_list_bullet(item_mark, item_depth, slot, line_height, font_size, theme)
         });
 
+        let alert_badge = alert_line.map(|alert| {
+            let expanded = revealed.contains(&alert.tag);
+            let (label, icon_path, color_ix) = alert_meta(alert.kind);
+            let alert_color = theme.markdown.alerts[color_ix];
+            let badge_font = px(self.scale.body_size() * 0.9);
+            let icon_size = 14.4 * self.scale.text_scale;
+            let owner = entity.clone();
+            let tag_end = alert.tag.end;
+            div()
+                .id(("alert-badge", alert.tag.start))
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .gap(px(6. * self.scale.text_scale))
+                .pr(px(if expanded { 7. * self.scale.text_scale } else { 0. }))
+                .h(line_height)
+                .cursor_text()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    owner.update(cx, |this, cx| {
+                        this.clear_composition(cx);
+                        this.editor.selection = pumice_core::Selection::caret(tag_end);
+                        this.editor.caret_on = true;
+                        this.editor.focus.focus(window);
+                        cx.notify();
+                    });
+                })
+                .child(icons::icon(icon_path, icon_size, alert_color))
+                .child(
+                    div()
+                        .text_size(badge_font)
+                        .line_height(line_height)
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(alert_color)
+                        .child(label),
+                )
+        });
+
         let inner = div()
             .id(("row", span.start))
             .relative()
-            .w(text_width)
+            .when(alert_badge.is_none(), |el| el.w(text_width))
+            .when(alert_badge.is_some(), |el| el.flex_1().min_w(px(1.)))
             .h(height)
             .text_size(font_size)
             .line_height(line_height)
@@ -1485,13 +1535,24 @@ impl EditorView {
             let task_box = task_info.and_then(|(_, _, _, task_range, checked)| {
                 self.render_task_checkbox(task_range, checked, pad_top, line_height, theme, entity)
             });
+            let row_body = if let Some(badge) = alert_badge {
+                div()
+                    .flex()
+                    .items_center()
+                    .w(text_width)
+                    .child(badge)
+                    .child(inner)
+                    .into_any_element()
+            } else {
+                inner.into_any_element()
+            };
             div()
                 .relative()
                 .w(text_width)
                 .pt(pad_top)
                 .pb(pad_bottom)
                 .when_some(task_box, |el, bx| el.child(bx))
-                .child(inner)
+                .child(row_body)
                 .into_any_element()
         };
 
@@ -1847,8 +1908,13 @@ impl EditorView {
                 }
             }
             if let Some(md) = syntax_live {
-                // `[TOC]` 编辑期间保留原文可见，按 Enter 或移开光标后渲染目录卡片。
                 let line_end = doc.line_end(line);
+                if let Some(alert) = md.alert_on_line(line_start, line_end)
+                    && !revealed.contains(&alert.tag)
+                {
+                    revealed.push(alert.tag.clone());
+                }
+                // `[TOC]` 编辑期间保留原文可见，按 Enter 或移开光标后渲染目录卡片。
                 if doc
                     .slice(line_start..line_end)
                     .trim()

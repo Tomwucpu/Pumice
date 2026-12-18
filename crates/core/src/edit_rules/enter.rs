@@ -249,8 +249,12 @@ pub fn plan_enter_with(
             };
             return replace(start..line_raw_end, keep);
         }
-        // 引用内另起一段时，空的引用标记行分隔前后两段。
+        // 引用内另起一段时，空的引用标记行分隔前后两段；若为 GFM 警告框首行（`> [!NOTE]`），
+        // 对齐 Typora 直接续写下一行 `> `，不额外插入空 `>` 分隔行。
         if pre.marker.is_empty() && !pre.quote.is_empty() {
+            if md.alert_on_line(start, line_raw_end).is_some() {
+                return replace(r, &format!("{nl}{}", pre.quote));
+            }
             return replace(
                 r,
                 &format!("{nl}{}{nl}{}", pre.quote.trim_end(), pre.quote),

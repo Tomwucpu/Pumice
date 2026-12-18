@@ -67,6 +67,11 @@ pub const LIST_ORDERED: &str = "icons/list-ordered.svg";
 pub const LIST_CHECK: &str = "icons/list-check.svg";
 pub const MORE_HORIZONTAL: &str = "icons/more-horizontal.svg";
 pub const PASTE: &str = "icons/paste.svg";
+pub const ALERT_NOTE: &str = "icons/alert-note.svg";
+pub const ALERT_TIP: &str = "icons/alert-tip.svg";
+pub const ALERT_IMPORTANT: &str = "icons/alert-important.svg";
+pub const ALERT_WARNING: &str = "icons/alert-warning.svg";
+pub const ALERT_CAUTION: &str = "icons/alert-caution.svg";
 
 /// 单色描边图标元素。
 pub struct Icon {

@@ -223,22 +223,9 @@ impl BlockTree {
                 BlockKind::Code => K::Code,
                 BlockKind::Rule => K::Rule,
                 BlockKind::Table => K::Table,
-                BlockKind::Quote => {
-                    match raw
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .trim_start_matches('>')
-                        .trim()
-                    {
-                        "[!NOTE]" => K::Alert(AlertKind::Note),
-                        "[!TIP]" => K::Alert(AlertKind::Tip),
-                        "[!IMPORTANT]" => K::Alert(AlertKind::Important),
-                        "[!WARNING]" => K::Alert(AlertKind::Warning),
-                        "[!CAUTION]" => K::Alert(AlertKind::Caution),
-                        _ => K::Quote,
-                    }
-                }
+                BlockKind::Quote => md
+                    .alert_for_quote(b.range.start)
+                    .map_or(K::Quote, |a| K::Alert(a.kind)),
                 BlockKind::Paragraph if raw.eq_ignore_ascii_case("[toc]") => K::Toc,
                 BlockKind::Paragraph if raw.starts_with("[^") && raw.contains("]:") => {
                     K::FootnoteDef

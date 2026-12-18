@@ -521,17 +521,16 @@ pub fn estimate_live_block_height(
                 block.kind,
                 TopBlockKind::Quote | TopBlockKind::Alert(_) | TopBlockKind::QuoteChunk { .. }
             );
+            let q_depth = if quoted {
+                syntax.map_or(1, |s| s.quote_depth(block.range.start).max(1))
+            } else {
+                0
+            };
             let inner_w = if quoted {
-                (content_width - 34.0).max(80.0)
+                (content_width - 34.0 * q_depth as f32).max(80.0)
             } else {
                 content_width.max(80.0)
             };
-            if matches!(
-                block.kind,
-                TopBlockKind::Alert(_) | TopBlockKind::QuoteChunk { alert: Some(_), first: true }
-            ) {
-                h += body_line;
-            }
             let single_line_para =
                 block.kind == TopBlockKind::Paragraph && first_line + 1 == end_line;
             for line in first_line..end_line {
@@ -543,15 +542,24 @@ pub fn estimate_live_block_height(
                 } else {
                     doc.line_start(line)
                 };
+                let line_end = doc.line_end(line);
+                if quoted && line > first_line && line + 1 < end_line {
+                    let raw = doc.slice(line_start..line_end);
+                    if raw.contains('>') && raw.chars().all(|c| c == '>' || c.is_whitespace()) {
+                        continue;
+                    }
+                }
                 let indent = syntax
                     .filter(|s| !s.items.is_empty())
-                    .map_or(0, |s| s.item_depth(line_start)) as f32
+                    .map_or(0, |s| {
+                        let line_text = doc.slice(line_start..line_end);
+                        s.item_depth_on_line(line_start, &line_text)
+                    }) as f32
                     * list_indent;
                 let line_w = (inner_w - indent).max(80.0);
                 if let Some(s) = syntax
                     && !s.pictures.is_empty()
                 {
-                    let line_end = doc.line_end(line);
                     if s.is_block_picture_line(line_start, line_end) {
                         let idx = s.pictures.partition_point(|p| p.range.start < line_start);
                         for pic in s.pictures[idx..]
@@ -565,8 +573,9 @@ pub fn estimate_live_block_height(
                 }
                 let (font_size, line_h) = if single_line_para {
                     (body_size, body_line)
+                } else if syntax.is_some_and(|s| s.alert_on_line(line_start, line_end).is_some()) {
+                    (body_size * 0.9, body_line * 0.9)
                 } else {
-                    let line_end = doc.line_end(line);
                     syntax
                         .and_then(|s| {
                             s.styles_in(line_start..line_end).find_map(|st| match st.style {
@@ -874,5 +883,37 @@ mod tests {
         assert!(!is_live_hidden_line(Some(&md_guard), &doc_s, 1));
         let md_final = Markdown::parse(setext);
         assert!(is_live_hidden_line(Some(&md_final), &doc_s, 1));
+    }
+
+    #[test]
+    fn alert_block_estimate_does_not_add_extra_blank_row() {
+        use std::collections::BTreeSet;
+        use pumice_core::BlockTree;
+
+        let src = "> [!NOTE]\n> 正文";
+        let doc = Document::new(src);
+        let md = Markdown::parse(src);
+        let tree = BlockTree::build(src, &md);
+        let open = BTreeSet::new();
+        let scale = super::EditorScale::default();
+        let h = super::estimate_live_block_height(
+            &tree.items[0],
+            0,
+            1,
+            &doc,
+            Some(&md),
+            800.0,
+            scale,
+            &open,
+            &|_, _| 0.0,
+            &|_, _| None,
+            &|_, _| None,
+            &|_, _| None,
+        );
+        let expected = super::metrics::DOC_PAD_TOP
+            + scale.body_line() * 0.9
+            + scale.body_line()
+            + super::LIVE_BOTTOM_PAD;
+        assert!((h - expected).abs() < 0.1, "got {h}, expected {expected}");
     }
 }

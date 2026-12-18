@@ -109,6 +109,11 @@ icons! {
     "icons/list-check.svg" => "list-check.svg",
     "icons/more-horizontal.svg" => "more-horizontal.svg",
     "icons/paste.svg" => "paste.svg",
+    "icons/alert-note.svg" => "alert-note.svg",
+    "icons/alert-tip.svg" => "alert-tip.svg",
+    "icons/alert-important.svg" => "alert-important.svg",
+    "icons/alert-warning.svg" => "alert-warning.svg",
+    "icons/alert-caution.svg" => "alert-caution.svg",
 }
 
 impl AssetSource for Assets {

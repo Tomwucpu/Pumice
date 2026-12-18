@@ -845,3 +845,35 @@ fn html_img_tags_parse_block_inline_and_sizing() {
     let tree = pumice_core::BlockTree::build(text, &parsed);
     assert_eq!(tree.items[0].kind, pumice_core::TopBlockKind::ImageBlock);
 }
+
+#[test]
+fn nested_quote_strips_all_quote_markers_and_exposes_list_items() {
+    let text = "> 一级引用\n>\n> > 二级引用\n> >\n> > - 引用列表 1\n> >   - 嵌套子项\n> > 1. 有序项";
+    let parsed = Markdown::parse(text);
+
+    let list_line = "> > - 引用列表 1";
+    let list_start = text.find(list_line).unwrap();
+    let list_end = list_start + list_line.len();
+    let list_marks: Vec<_> = parsed
+        .markers_in(list_start..list_end)
+        .map(|m| &text[m.token.clone()])
+        .collect();
+    assert_eq!(list_marks, vec!["> ", "> ", "- "]);
+    assert_eq!(parsed.item_depth_on_line(list_start, list_line), 1);
+    assert!(parsed.item_mark_on_line(list_start, list_line).is_some());
+    assert_eq!(
+        &text[parsed.live_content_start(list_start, list_line)..list_end],
+        "引用列表 1"
+    );
+
+    let sub_line = "> >   - 嵌套子项";
+    let sub_start = text.find(sub_line).unwrap();
+    assert_eq!(parsed.item_depth_on_line(sub_start, sub_line), 2);
+    assert!(parsed.item_mark_on_line(sub_start, sub_line).is_some());
+
+    let ord_line = "> > 1. 有序项";
+    let ord_start = text.find(ord_line).unwrap();
+    let ord_mark = parsed.item_mark_on_line(ord_start, ord_line).unwrap();
+    assert!(ord_mark.ordered);
+    assert_eq!(ord_mark.number, Some(1));
+}

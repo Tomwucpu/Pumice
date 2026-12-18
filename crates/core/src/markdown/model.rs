@@ -2,6 +2,8 @@
 
 use std::ops::Range;
 
+use crate::blocks::AlertKind;
+
 pub type Span = Range<usize>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,6 +174,14 @@ pub struct HtmlBlock {
     pub range: Span,
 }
 
+/// GFM 警告框（`> [!NOTE]` 等）的引用块范围、首行标记区间与类型。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlertSpan {
+    pub quote: Span,
+    pub tag: Span,
+    pub kind: AlertKind,
+}
+
 /// 块级语义，供排版层计算段前/段后间距。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockKind {
@@ -261,6 +271,7 @@ pub struct Markdown {
     /// 孤立未闭合或编辑期守护的围栏行，按行首偏移有序。
     pub pending_fences: Vec<PendingFence>,
     pub quotes: Vec<Span>,
+    pub alerts: Vec<AlertSpan>,
     pub items: Vec<Span>,
     /// 列表项的标记槽信息。
     pub item_marks: Vec<ItemMark>,

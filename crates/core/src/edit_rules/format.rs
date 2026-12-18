@@ -48,13 +48,18 @@ fn alert_tag(kind: AlertKind) -> &'static str {
 }
 
 fn parse_alert_tag(trimmed: &str) -> Option<AlertKind> {
-    match trimmed {
-        "[!NOTE]" => Some(AlertKind::Note),
-        "[!TIP]" => Some(AlertKind::Tip),
-        "[!IMPORTANT]" => Some(AlertKind::Important),
-        "[!WARNING]" => Some(AlertKind::Warning),
-        "[!CAUTION]" => Some(AlertKind::Caution),
-        _ => None,
+    if trimmed.eq_ignore_ascii_case("[!NOTE]") {
+        Some(AlertKind::Note)
+    } else if trimmed.eq_ignore_ascii_case("[!TIP]") {
+        Some(AlertKind::Tip)
+    } else if trimmed.eq_ignore_ascii_case("[!IMPORTANT]") {
+        Some(AlertKind::Important)
+    } else if trimmed.eq_ignore_ascii_case("[!WARNING]") {
+        Some(AlertKind::Warning)
+    } else if trimmed.eq_ignore_ascii_case("[!CAUTION]") {
+        Some(AlertKind::Caution)
+    } else {
+        None
     }
 }
 

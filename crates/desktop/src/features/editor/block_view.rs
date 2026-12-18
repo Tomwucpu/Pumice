@@ -1,10 +1,10 @@
 //! 实时模式顶层块容器渲染（引用、警告块、折叠细节、目录、FrontMatter、脚注）。
 
 use gpui::{prelude::*, *};
-use pumice_core::{AlertKind, TopBlock, TopBlockKind as K};
+use pumice_core::{TopBlock, TopBlockKind as K};
 
 use super::{
-    EditorView,
+    EditorView, alert_meta,
     code_block,
     source_reveal::{RevealKind, RevealSnapshot},
 };
@@ -61,31 +61,14 @@ impl EditorView {
                 end_content -= 1;
             }
             K::Quote | K::Alert(_) | K::QuoteChunk { .. } => {
-                let (alert, show_header) = match node.kind {
-                    K::Alert(a) => (Some(a), true),
-                    K::QuoteChunk { alert, first } => (alert, first),
-                    _ => (None, false),
+                let alert = match node.kind {
+                    K::Alert(a) => Some(a),
+                    K::QuoteChunk { alert, .. } => alert,
+                    _ => None,
                 };
-                let color = if let Some(a) = alert {
-                    let (name, index) = match a {
-                        AlertKind::Note => ("Note", 0),
-                        AlertKind::Tip => ("Tip", 1),
-                        AlertKind::Important => ("Important", 2),
-                        AlertKind::Warning => ("Warning", 3),
-                        AlertKind::Caution => ("Caution", 4),
-                    };
-                    let col = theme.markdown.alerts[index];
-                    if show_header {
-                        body = body.child(
-                            div()
-                                .text_color(col)
-                                .font_weight(FontWeight::BOLD)
-                                .child(name),
-                        );
-                    }
-                    col
-                } else {
-                    theme.borders.strong
+                let color = match alert {
+                    Some(a) => theme.markdown.alerts[alert_meta(a).2],
+                    None => theme.borders.strong,
                 };
                 body = body.border_l(px(4.)).border_color(color).px(px(15.));
             }

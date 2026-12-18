@@ -1,11 +1,12 @@
 //! pulldown-cmark 事件翻译、front matter 边界、首屏切分与行内对索引构建。
 
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 use super::model::{
-    Block, BlockKind, CodeBlock, Heading, HtmlBlock, InlineSpan, ItemMark, Link, Mark, Markdown,
-    MarkdownOptions, MathKind, Picture, PictureSizing, Span, Style, Styled, Task,
+    AlertSpan, Block, BlockKind, CodeBlock, Heading, HtmlBlock, InlineSpan, ItemMark, Link, Mark,
+    Markdown, MarkdownOptions, MathKind, Picture, PictureSizing, Span, Style, Styled, Task,
 };
+use crate::blocks::AlertKind;
 use super::scanners::{
     build_skip_ranges, scan_bare_urls, scan_emoji, scan_escapes, scan_highlights,
     scan_strong_labels, scan_sup_sub, text_replacements,
@@ -84,6 +85,39 @@ fn paired(text: &str, range: &Span, count: usize, allowed: &[u8]) -> Option<[Spa
             range.end - count..range.end,
         ]
     })
+}
+
+fn map_block_quote_kind(kind: BlockQuoteKind) -> AlertKind {
+    match kind {
+        BlockQuoteKind::Note => AlertKind::Note,
+        BlockQuoteKind::Tip => AlertKind::Tip,
+        BlockQuoteKind::Important => AlertKind::Important,
+        BlockQuoteKind::Warning => AlertKind::Warning,
+        BlockQuoteKind::Caution => AlertKind::Caution,
+    }
+}
+
+/// 跳过行首前 `skip` 个引用标记 `>`（及其后单个空白），返回目标 `>` 标记在 `line` 内的字节区间。
+fn nth_quote_marker(line: &str, skip: usize) -> Option<(usize, usize)> {
+    let mut i = 0;
+    let bytes = line.as_bytes();
+    for n in 0..=skip {
+        while i < bytes.len() && bytes[i] == b' ' {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'>') {
+            return None;
+        }
+        let gt = i;
+        i += 1;
+        if matches!(bytes.get(i), Some(b' ' | b'\t')) {
+            i += 1;
+        }
+        if n == skip {
+            return Some((gt, i));
+        }
+    }
+    None
 }
 
 fn prefix_marker(text: &str, allowed: &str) -> usize {
@@ -869,29 +903,39 @@ impl Markdown {
                     None
                 }
                 Event::Start(Tag::BlockQuote(kind)) => {
-                    if kind.is_some()
-                        && let Some(pos) = source.find("[!")
-                        && let Some(end) = source[pos..].find(']')
-                    {
-                        add_block_marks(
-                            &mut result,
-                            &range,
-                            [range.start + pos..range.start + pos + end + 1],
-                        );
+                    let outer_quotes = open
+                        .iter()
+                        .filter(|(k, _)| *k == BlockKind::Quote)
+                        .count();
+                    if let Some(bq_kind) = kind {
+                        let first_line = source.split('\n').next().unwrap_or(source);
+                        if let Some(pos) = first_line.find("[!")
+                            && let Some(end_rel) = first_line[pos..].find(']')
+                        {
+                            let tag_span =
+                                (range.start + pos)..(range.start + pos + end_rel + 1);
+                            result.alerts.push(AlertSpan {
+                                quote: range.clone(),
+                                tag: tag_span.clone(),
+                                kind: map_block_quote_kind(bq_kind),
+                            });
+                            // 将 `[!KIND]` 作为行内可展开标记，光标进入或点击标题行时可原地修改类型。
+                            let owner = tag_span.clone();
+                            add_marks(&mut result, &owner, [tag_span]);
+                        }
                     }
                     open.push((BlockKind::Quote, range.start));
                     result.quotes.push(range.clone());
                     let mut start = range.start;
                     for line in source.split_inclusive('\n') {
-                        let trimmed = line.trim_start_matches(' ');
-                        let offset = start + line.len() - trimmed.len();
-                        if trimmed.starts_with('>') {
-                            let end =
-                                offset + 1 + usize::from(trimmed.as_bytes().get(1) == Some(&b' '));
+                        let at_line_start =
+                            start == 0 || text.as_bytes().get(start - 1) == Some(&b'\n');
+                        let skip = if at_line_start { outer_quotes } else { 0 };
+                        if let Some((gt, end)) = nth_quote_marker(line, skip) {
                             add_block_marks(
                                 &mut result,
                                 &(start..start + line.len()),
-                                [offset..end],
+                                [start + gt..start + end],
                             );
                         }
                         start += line.len();
@@ -1340,6 +1384,7 @@ impl Markdown {
         result.tasks.sort_by_key(|task| task.range.start);
         result.markers.sort_by_key(|mark| mark.token.start);
         result.styles.sort_by_key(|item| item.range.start);
+        result.alerts.sort_by_key(|a| a.quote.start);
         // 外层块在前，同一起点时较长者优先，便于按行回溯。
         blocks.sort_by(|a, b| {
             a.first_line

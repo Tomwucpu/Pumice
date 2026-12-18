@@ -56,6 +56,7 @@ use crate::ui::{
     WheelOutcome,
     anim::{self, HoverAnimator},
     caret::spawn_caret_blink,
+    icons,
     smooth_scroll::PAGE_OMEGA,
     theme::{ActiveTheme, EditorScale, Theme, metrics},
 };
@@ -151,6 +152,16 @@ impl Default for EditorToolbarSnapshot {
             inline_disabled: false,
             block_disabled: false,
         }
+    }
+}
+
+pub(super) fn alert_meta(kind: AlertKind) -> (&'static str, &'static str, usize) {
+    match kind {
+        AlertKind::Note => ("Note", icons::ALERT_NOTE, 0),
+        AlertKind::Tip => ("Tip", icons::ALERT_TIP, 1),
+        AlertKind::Important => ("Important", icons::ALERT_IMPORTANT, 2),
+        AlertKind::Warning => ("Warning", icons::ALERT_WARNING, 3),
+        AlertKind::Caution => ("Caution", icons::ALERT_CAUTION, 4),
     }
 }
 
@@ -1027,21 +1038,10 @@ impl EditorView {
                     .find(|b| b.kind == BlockKind::Quote && doc_span_contains_caret(doc, &b.range, at))
             {
                 snap.quote = true;
-                let q_line = doc.line_at(qb.range.start);
-                let q_first = doc.slice(doc.line_start(q_line)..doc.line_end(q_line));
-                let trimmed = q_first.trim_start_matches('>').trim();
-                let alert = match trimmed {
-                    "[!NOTE]" => Some(AlertKind::Note),
-                    "[!TIP]" => Some(AlertKind::Tip),
-                    "[!IMPORTANT]" => Some(AlertKind::Important),
-                    "[!WARNING]" => Some(AlertKind::Warning),
-                    "[!CAUTION]" => Some(AlertKind::Caution),
-                    _ => None,
-                };
-                if let Some(kind) = alert
+                if let Some(alert) = md.alert_for_quote(qb.range.start)
                     && snap.block == ToolbarBlockKind::Paragraph
                 {
-                    snap.block = ToolbarBlockKind::Alert(kind);
+                    snap.block = ToolbarBlockKind::Alert(alert.kind);
                 }
             }
         } else {

@@ -218,6 +218,14 @@ impl Projection {
             result.font_size = px(13.6 * scale.text_scale);
             result.line_height = px(13.6 * 1.45 * scale.text_scale);
         }
+        let alert_tag = (!source)
+            .then(|| syntax.and_then(|s| s.alert_on_line(span.start, span.end)))
+            .flatten()
+            .map(|a| a.tag.clone());
+        if alert_tag.is_some() {
+            result.font_size = px(scale.body_size() * 0.9);
+            result.line_height = px(scale.body_line() * 0.9);
+        }
         let mut display = String::new();
         let mut last_code_source: Option<Range<usize>> = None;
         for pair in points.windows(2) {
@@ -314,9 +322,7 @@ impl Projection {
                     MarkdownStyle::Emphasis => run.font.style = FontStyle::Italic,
                     MarkdownStyle::Code => {
                         run.font.family = theme.mono().into();
-                        if source {
-                            run.background_color = Some(theme.markdown.inline_code_bg.into());
-                        } else if !in_code {
+                        if !source && !in_code {
                             inline_code_source = Some(style.range.clone());
                             if header.is_none() {
                                 run_scale.scale = metrics::INLINE_CODE_SCALE;
@@ -394,6 +400,9 @@ impl Projection {
                 run.strikethrough = None;
                 run.color = theme.text.muted.into();
                 run.font.style = FontStyle::Normal;
+                if alert_tag.as_ref().is_some_and(|tag| tag.contains(&range.start)) {
+                    run.font.family = theme.mono().into();
+                }
                 run.underline = None;
                 run.background_color = None;
                 run_scale = RunScale::NORMAL;
@@ -1016,7 +1025,7 @@ mod tests {
 
     use super::{Projection, should_draw_heading_underline};
     use crate::features::editor::layout::RenderMode;
-    use crate::ui::theme::{self, metrics, mix};
+    use crate::ui::theme::{self, EditorScale, metrics, mix};
 
     fn project_with(
         text: &str,
@@ -1259,19 +1268,87 @@ mod tests {
     }
 
     #[test]
-    fn source_mode_dims_code_fences_and_highlights_inline_code() {
+    fn source_mode_dims_code_fences_and_clears_code_background() {
         let theme = theme::light();
         let dim: Hsla = theme.text.muted.into();
-        let code_bg: Hsla = theme.markdown.inline_code_bg.into();
 
         let fence = project("```rust", RenderMode::Source, &[]);
         assert_eq!(fence.display.as_ref(), "```rust");
         assert!(fence.runs.iter().all(|run| run.color == dim));
+        assert!(fence.runs.iter().all(|run| run.background_color.is_none()));
 
         let inline = project("`code`", RenderMode::Source, &[]);
         assert!(inline.code_spans().is_empty());
-        assert!(inline.runs.iter().any(|run| run.background_color == Some(code_bg)));
+        assert!(inline.runs.iter().all(|run| run.background_color.is_none()));
         assert_eq!(inline.display.as_ref(), "`code`");
+
+        let fenced = "```rust\nlet x = 1;\n```";
+        let md = Markdown::parse(fenced);
+        let body_start = fenced.find("let").unwrap();
+        let body_end = fenced.find("\n```").unwrap();
+        let body_proj = Projection::new(
+            &fenced[body_start..body_end],
+            body_start,
+            Some(&md),
+            &[],
+            None,
+            RenderMode::Source,
+            true,
+            &[],
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+        );
+        assert!(body_proj.runs.iter().all(|run| run.background_color.is_none()));
+    }
+
+    #[test]
+    fn live_alert_header_hides_tag_by_default_and_reveals_editable_tag_when_expanded() {
+        let text = "> [!NOTE]\n> 正文";
+        let md = Markdown::parse(text);
+        let line0_end = text.find('\n').unwrap();
+        let line0 = &text[..line0_end];
+        let theme = theme::light();
+
+        let collapsed = Projection::new(
+            line0,
+            0,
+            Some(&md),
+            &[],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+        );
+        assert_eq!(collapsed.display.as_ref(), "");
+        assert!((f32::from(collapsed.font_size) - 14.4).abs() < 0.01);
+
+        let expanded = Projection::new(
+            line0,
+            0,
+            Some(&md),
+            &[md.alerts[0].tag.clone()],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+        );
+        assert_eq!(expanded.display.as_ref(), "[!NOTE]");
     }
 
     #[test]

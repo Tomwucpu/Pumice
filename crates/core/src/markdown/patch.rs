@@ -1,7 +1,7 @@
 //! 组合态平移、即时局部修补、分块合并与任务状态同步。
 
 use super::model::{
-    Block, CodeBlock, EmojiSpan, Heading, HtmlBlock, ItemMark, Link, Mark, Markdown,
+    AlertSpan, Block, CodeBlock, EmojiSpan, Heading, HtmlBlock, ItemMark, Link, Mark, Markdown,
     MarkdownOptions, PendingFence, Picture, Replacement, Span, Style, Styled, Task,
 };
 use super::parse::prefix_ends;
@@ -200,6 +200,10 @@ impl Markdown {
         for block in &mut self.blocks {
             stretch_span(&mut block.range, start, end, delta);
         }
+        for alert in &mut self.alerts {
+            stretch_span(&mut alert.quote, start, end, delta);
+            stretch_span(&mut alert.tag, start, end, delta);
+        }
         for spans in [
             &mut self.empty_pairs,
             &mut self.quotes,
@@ -327,6 +331,10 @@ impl Markdown {
         });
         self.quotes
             .retain_mut(|q| patch_span(q, &edit, delta, true));
+        self.alerts.retain_mut(|a| {
+            patch_span(&mut a.quote, &edit, delta, true)
+                && patch_span(&mut a.tag, &edit, delta, false)
+        });
         self.items
             .retain_mut(|item| patch_span(item, &edit, delta, true));
 
@@ -526,6 +534,13 @@ impl Markdown {
                 .into_iter()
                 .map(|span| span.start + shift..span.end + shift),
         );
+        self.alerts.retain(|item| !hit(&item.quote));
+        self.alerts
+            .extend(fresh.alerts.into_iter().map(|item| AlertSpan {
+                quote: item.quote.start + shift..item.quote.end + shift,
+                tag: item.tag.start + shift..item.tag.end + shift,
+                kind: item.kind,
+            }));
         self.items.retain(|item| !hit(item));
         self.items.extend(
             fresh
@@ -583,6 +598,7 @@ impl Markdown {
         self.code_blocks.sort_by_key(|b| b.range.start);
         self.pending_fences.sort_by_key(|f| f.line.start);
         self.quotes.sort_by_key(|q| q.start);
+        self.alerts.sort_by_key(|a| a.quote.start);
         self.items.sort_by_key(|i| i.start);
         self.tables.sort_by_key(|t| t.start);
         self.setext_lines.sort_by_key(|item| item.start);

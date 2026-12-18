@@ -53,13 +53,27 @@ fn enter_completes_structures() {
 fn html_math_and_alert_markers() {
     let text = "> [!TIP]\n> <kbd>K</kbd> 与 $x$";
     let md = Markdown::parse_with(text, pumice_core::MarkdownOptions::all());
+    assert_eq!(md.alerts.len(), 1);
+    assert_eq!(md.alerts[0].kind, AlertKind::Tip);
+    assert_eq!(&text[md.alerts[0].tag.clone()], "[!TIP]");
     assert!(
         md.markers
             .iter()
-            .any(|m| m.block && &text[m.token.clone()] == "[!TIP]")
+            .any(|m| !m.block && &text[m.token.clone()] == "[!TIP]")
     );
+    assert_eq!(md.inline_owners_at(2), vec![md.alerts[0].tag.clone()]);
     assert!(md.inline_spans.iter().any(|s| s.kind == Style::Keyboard));
     assert!(md.math.iter().any(|formula| &text[formula.content.clone()] == "x"));
+
+    // 警告框首行按 Enter 直接续写下一行 `> `，不插空 `>` 分隔行；小写 `[!note]` 同样生效。
+    let alert_line = "> [!note]";
+    let enter_plan = plan_enter(
+        alert_line,
+        Selection::caret(alert_line.len()),
+        &Markdown::parse(alert_line),
+        false,
+    );
+    assert_eq!(enter_plan.replacement, "\n> ");
 }
 
 #[test]

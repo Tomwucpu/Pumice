@@ -1,7 +1,7 @@
 //! Markdown 解析结果的只读查询与混合揭示规则。
 
 use super::model::{
-    Block, CodeBlock, EmojiSpan, HtmlBlock, InlineSpan, ItemMark, Link, Mark, Markdown,
+    AlertSpan, Block, CodeBlock, EmojiSpan, HtmlBlock, InlineSpan, ItemMark, Link, Mark, Markdown,
     PendingFence, Replacement, Span, Styled,
 };
 use crate::list::parse_prefix;
@@ -90,6 +90,55 @@ impl Markdown {
 
     pub fn item_depth(&self, offset: usize) -> usize {
         nesting(&self.items, offset)
+    }
+
+    /// 跳过行首引用前缀（`> `）及列表缩进空白，返回用于探测列表层级与标记的字节偏移。
+    pub fn list_probe_offset(&self, line_start: usize, line_text: &str) -> usize {
+        let rel = match parse_prefix(line_text) {
+            Some(pre) => pre.quote.len() + pre.indent.len(),
+            None => line_text
+                .bytes()
+                .take_while(|b| matches!(b, b' ' | b'\t'))
+                .count(),
+        };
+        let max_off = line_text.len().saturating_sub(1);
+        line_start + rel.min(max_off)
+    }
+
+    /// 结合整行文本探测列表嵌套层数，兼容引用块内部的列表（`> - item` / `> > - item`）。
+    pub fn item_depth_on_line(&self, line_start: usize, line_text: &str) -> usize {
+        if self.items.is_empty() {
+            return 0;
+        }
+        self.item_depth(self.list_probe_offset(line_start, line_text))
+    }
+
+    /// 结合整行文本探测列表项行首标记，兼容引用块内部的列表。
+    pub fn item_mark_on_line(&self, line_start: usize, line_text: &str) -> Option<&ItemMark> {
+        if self.item_marks.is_empty() {
+            return None;
+        }
+        self.item_mark_at(self.list_probe_offset(line_start, line_text))
+    }
+
+    /// 按引用块起点查询对应的 GFM 警告框信息。
+    pub fn alert_for_quote(&self, quote_start: usize) -> Option<&AlertSpan> {
+        let index = self
+            .alerts
+            .partition_point(|a| a.quote.start < quote_start);
+        self.alerts
+            .get(index)
+            .filter(|a| a.quote.start == quote_start)
+    }
+
+    /// 查询首行 `[!KIND]` 标记落在 `[line_start, line_end]` 内的 GFM 警告框。
+    pub fn alert_on_line(&self, line_start: usize, line_end: usize) -> Option<&AlertSpan> {
+        let index = self
+            .alerts
+            .partition_point(|a| a.tag.end <= line_start);
+        self.alerts
+            .get(index)
+            .filter(|a| a.tag.start >= line_start && a.tag.end <= line_end)
     }
 
     /// 命中包含该源文行的块，由内向外返回（最多回溯 64 个）。
@@ -343,7 +392,7 @@ impl Markdown {
             pos = pos.max(line_start + quote_len);
         }
         if let Some(mark) = self
-            .item_mark_at(line_start)
+            .item_mark_on_line(line_start, line_text)
             .filter(|mark| mark.marker.start >= line_start && mark.marker.start < line_end)
         {
             pos = pos.max(mark.content.min(line_end));
