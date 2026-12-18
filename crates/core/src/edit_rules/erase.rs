@@ -3,6 +3,7 @@
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{EditPlan, apply_renumber_tail, edit, replace};
+use crate::list::trim_indent_step;
 use crate::{Markdown, Selection, dedent_line, indent_step, parse_prefix};
 
 pub fn plan_erase(text: &str, sel: Selection, md: &Markdown, forward: bool) -> Option<EditPlan> {
@@ -164,7 +165,22 @@ pub fn plan_erase(text: &str, sel: Selection, md: &Markdown, forward: bool) -> O
         }
         let start = before.rfind('\n').map_or(0, |i| i + 1);
         let line = text[start..].split('\n').next().unwrap_or("");
-        if let Some(p) = parse_prefix(line) {
+        let parsed_prefix = parse_prefix(line);
+        if parsed_prefix
+            .as_ref()
+            .is_none_or(|p| p.marker.is_empty())
+            && let Some(hide) = md.list_indent_hide_range(start, line)
+            && at == hide.end
+        {
+            let step = md
+                .item_mark_at(hide.end)
+                .map_or(2, |mark| mark.marker.len().max(2));
+            let removed = trim_indent_step(&text[hide.clone()], step);
+            if removed > 0 {
+                return Some(edit(hide.start..hide.start + removed, "", at - removed));
+            }
+        }
+        if let Some(p) = parsed_prefix {
             let body = &line[p.content..];
             if at == start + p.content + 4
                 && ["[ ] ", "[x] ", "[X] "]

@@ -144,22 +144,25 @@ pub fn indent_line(line: &str, line_start: usize, step: usize) -> Option<(usize,
     Some((line_start + prefix.quote.len(), " ".repeat(step)))
 }
 
+pub(crate) fn trim_indent_step(indent: &str, step: usize) -> usize {
+    if indent.starts_with('\t') {
+        1
+    } else {
+        indent
+            .bytes()
+            .take(step)
+            .take_while(|b| *b == b' ')
+            .count()
+    }
+}
+
 /// Shift+Tab：删除引用前缀之后最多 `step` 个前导空白，返回删除起点与长度。
 pub fn dedent_line(line: &str, line_start: usize, step: usize) -> Option<(usize, usize)> {
     let prefix = parse_prefix(line)?;
     if prefix.marker.is_empty() {
         return None;
     }
-    let removed = if prefix.indent.starts_with('\t') {
-        1
-    } else {
-        prefix
-            .indent
-            .bytes()
-            .take(step)
-            .take_while(|b| *b == b' ')
-            .count()
-    };
+    let removed = trim_indent_step(&prefix.indent, step);
     (removed > 0).then_some((line_start + prefix.quote.len(), removed))
 }
 

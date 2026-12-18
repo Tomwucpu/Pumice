@@ -52,6 +52,7 @@ impl Projection {
         in_code: bool,
         code_tokens: &[HighlightToken],
         task_hide: Option<&Range<usize>>,
+        list_indent_hide: Option<&Range<usize>>,
         task_strike_from: Option<usize>,
         theme: &Theme,
         scale: EditorScale,
@@ -170,6 +171,7 @@ impl Projection {
             .chain(hits.iter())
             .chain(marked)
             .chain(task_hide)
+            .chain(list_indent_hide)
         {
             points.push(range.start.clamp(span.start, span.end));
             points.push(range.end.clamp(span.start, span.end));
@@ -510,7 +512,9 @@ impl Projection {
                 run.underline = None;
                 run.strikethrough = None;
             }
-            if task_hide.is_some_and(|hide| hide.contains(&range.start)) {
+            if task_hide.is_some_and(|hide| hide.contains(&range.start))
+                || list_indent_hide.is_some_and(|hide| hide.contains(&range.start))
+            {
                 display_text = "";
             }
             if task_done_content && !display_text.is_empty() {
@@ -1353,6 +1357,7 @@ mod tests {
             &[],
             None,
             None,
+            None,
             &theme,
             super::EditorScale::default(),
             &[],
@@ -1428,6 +1433,7 @@ mod tests {
                 mode,
                 false,
                 &[],
+                None,
                 None,
                 None,
                 &theme,
@@ -1604,6 +1610,7 @@ mod tests {
             &[],
             None,
             None,
+            None,
             &theme,
             EditorScale::default(),
             &[],
@@ -1631,6 +1638,7 @@ mod tests {
             &[],
             None,
             None,
+            None,
             &theme,
             EditorScale::default(),
             &[],
@@ -1648,6 +1656,7 @@ mod tests {
             RenderMode::Live,
             false,
             &[],
+            None,
             None,
             None,
             &theme,
@@ -1775,6 +1784,7 @@ mod tests {
             &[],
             None,
             None,
+            None,
             &theme,
             EditorScale::default(),
             &[hit_range],
@@ -1828,6 +1838,7 @@ mod tests {
             &[],
             None,
             None,
+            None,
             &theme,
             EditorScale::default(),
             &[],
@@ -1850,6 +1861,7 @@ mod tests {
             RenderMode::Live,
             false,
             &[],
+            None,
             None,
             None,
             &theme,
@@ -1878,6 +1890,7 @@ mod tests {
             &[],
             None,
             None,
+            None,
             &theme,
             EditorScale::default(),
             &[],
@@ -1894,5 +1907,65 @@ mod tests {
         let def_runs = runs_of(&def_proj);
         assert!(def_runs.iter().any(|(s, c, _)| s == "[^" && *c == muted));
         assert!(def_runs.iter().any(|(s, c, _)| s == "]:" && *c == muted));
+    }
+
+    #[test]
+    fn live_mode_hides_list_indent_spaces_while_source_mode_keeps_them() {
+        let theme = theme::light();
+        let text = "1. 父项\n   1. 有序子项\n   - 无序子项\n   - [x] 任务子项\n     续行\n";
+        let md = Markdown::parse(text);
+
+        let project_line = |needle: &str, mode: RenderMode, task_hide: Option<Range<usize>>| {
+            let hit = text.find(needle).unwrap();
+            let ls = text[..hit].rfind('\n').map_or(0, |i| i + 1);
+            let le = text[ls..].find('\n').map_or(text.len(), |i| ls + i);
+            let hide = (!mode.is_source())
+                .then(|| md.list_indent_hide_range(ls, &text[ls..le]))
+                .flatten();
+            Projection::new(
+                &text[ls..le],
+                ls,
+                Some(&md),
+                &[],
+                None,
+                mode,
+                false,
+                &[],
+                task_hide.as_ref(),
+                hide.as_ref(),
+                None,
+                &theme,
+                EditorScale::default(),
+                &[],
+                None,
+            )
+        };
+
+        assert_eq!(
+            project_line("有序子项", RenderMode::Live, None).display.as_ref(),
+            "有序子项"
+        );
+        assert_eq!(
+            project_line("无序子项", RenderMode::Live, None).display.as_ref(),
+            "无序子项"
+        );
+        let task_hit = text.find("- [x] 任务子项").unwrap();
+        let task_hide = task_hit..task_hit + "- [x] ".len();
+        assert_eq!(
+            project_line("任务子项", RenderMode::Live, Some(task_hide))
+                .display
+                .as_ref(),
+            "任务子项"
+        );
+        assert_eq!(
+            project_line("续行", RenderMode::Live, None).display.as_ref(),
+            "续行"
+        );
+        assert_eq!(
+            project_line("有序子项", RenderMode::Source, None)
+                .display
+                .as_ref(),
+            "   1. 有序子项"
+        );
     }
 }

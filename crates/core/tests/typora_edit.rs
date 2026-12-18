@@ -423,3 +423,27 @@ fn context_aware_auto_pairing_and_cjk_remap() {
         assert_eq!(out, "", "成对退格应整体删除: {pair}");
     }
 }
+
+#[test]
+fn backspace_at_list_continuation_dedents_step_by_step() {
+    let mut text = "- 父项\n  - 子项\n    续行".to_owned();
+    let at = text.find("续行").unwrap();
+    let md = Markdown::parse(&text);
+    let plan = plan_backspace(&text, Selection::caret(at), &md).unwrap();
+    text.replace_range(plan.range, &plan.replacement);
+    assert_eq!(text, "- 父项\n  - 子项\n  续行");
+    assert_eq!(plan.selection.head, text.find("续行").unwrap());
+
+    let md2 = Markdown::parse(&text);
+    let plan2 = plan_backspace(&text, plan.selection, &md2).unwrap();
+    text.replace_range(plan2.range, &plan2.replacement);
+    assert_eq!(text, "- 父项\n  - 子项\n续行");
+    assert_eq!(plan2.selection.head, text.find("续行").unwrap());
+
+    let mut quoted = "> > - 项\n> >   续行".to_owned();
+    let q_at = quoted.find("续行").unwrap();
+    let q_md = Markdown::parse(&quoted);
+    let q_plan = plan_backspace(&quoted, Selection::caret(q_at), &q_md).unwrap();
+    quoted.replace_range(q_plan.range, &q_plan.replacement);
+    assert_eq!(quoted, "> > - 项\n> > 续行");
+}

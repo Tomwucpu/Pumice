@@ -909,3 +909,54 @@ fn nested_quote_strips_all_quote_markers_and_exposes_list_items() {
     assert!(ord_mark.ordered);
     assert_eq!(ord_mark.number, Some(1));
 }
+
+#[test]
+fn list_indent_hide_range_covers_sublists_and_continuations_but_not_code() {
+    let text = concat!(
+        "1. 父项\n",
+        "   1. 有序子项\n",
+        "   - 无序子项\n",
+        "   - [x] 任务子项\n",
+        "     续行正文\n",
+        "   ```rust\n",
+        "     let x = 1;\n",
+        "   ```\n",
+        "> > - 引用项\n",
+        "> >   - 引用子项\n",
+    );
+    let parsed = Markdown::parse(text);
+
+    let line_at = |needle: &str| {
+        let start = text.find(needle).unwrap();
+        let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = text[line_start..]
+            .find('\n')
+            .map_or(text.len(), |i| line_start + i);
+        (line_start, &text[line_start..line_end])
+    };
+
+    for (needle, expected_hide, expected_content) in [
+        ("1. 父项", None, "父项"),
+        ("1. 有序子项", Some("   "), "有序子项"),
+        ("- 无序子项", Some("   "), "无序子项"),
+        ("- [x] 任务子项", Some("   "), "任务子项"),
+        ("续行正文", Some("     "), "续行正文"),
+        ("- 引用子项", Some("  "), "引用子项"),
+    ] {
+        let (ls, lt) = line_at(needle);
+        assert_eq!(
+            parsed.list_indent_hide_range(ls, lt).map(|r| &text[r]),
+            expected_hide,
+            "{lt}"
+        );
+        assert_eq!(
+            &lt[parsed.live_content_start(ls, lt) - ls..],
+            expected_content,
+            "{lt}"
+        );
+    }
+
+    let (code_ls, code_lt) = line_at("let x = 1;");
+    assert_eq!(parsed.list_indent_hide_range(code_ls, code_lt), None);
+    assert_eq!(parsed.live_content_start(code_ls, code_lt), code_ls);
+}

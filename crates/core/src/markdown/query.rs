@@ -420,13 +420,40 @@ impl Markdown {
         })
     }
 
-    /// 实时模式下隐藏块级前缀（`> `、`- ` / `1. `、`- [ ] `、`# `）后的正文起始字节偏移。
+    /// 实时模式下若该行存在由渲染层缩进替代的列表行首缩进空白，返回其绝对字节区间。
+    pub fn list_indent_hide_range(&self, line_start: usize, line_text: &str) -> Option<Span> {
+        if self.code_block_at(line_start).is_some() || self.html_block_at(line_start).is_some() {
+            return None;
+        }
+        if self.item_depth_on_line(line_start, line_text) == 0 {
+            return None;
+        }
+        let (ws_start, ws_end) = match parse_prefix(line_text) {
+            Some(pre) => {
+                let start = line_start + pre.quote.len();
+                (start, start + pre.indent.len())
+            }
+            None => {
+                let len = line_text
+                    .bytes()
+                    .take_while(|b| matches!(b, b' ' | b'\t'))
+                    .count();
+                (line_start, line_start + len)
+            }
+        };
+        (ws_end > ws_start).then_some(ws_start..ws_end)
+    }
+
+    /// 实时模式下隐藏块级前缀（`> `、列表缩进、`- ` / `1. `、`- [ ] `、`# `）后的正文起始字节偏移。
     pub fn live_content_start(&self, line_start: usize, line_text: &str) -> usize {
         let line_end = line_start + line_text.len();
         let mut pos = line_start;
         if self.quote_depth(line_start) > 0 {
             let quote_len = parse_prefix(line_text).map_or(0, |p| p.quote.len());
             pos = pos.max(line_start + quote_len);
+        }
+        if let Some(hide) = self.list_indent_hide_range(line_start, line_text) {
+            pos = pos.max(hide.end.min(line_end));
         }
         if let Some(mark) = self
             .item_mark_on_line(line_start, line_text)

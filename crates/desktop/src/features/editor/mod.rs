@@ -1863,6 +1863,7 @@ impl TableHost for EditorView {
             &[],
             None,
             None,
+            None,
             theme,
             self.scale,
             &[],

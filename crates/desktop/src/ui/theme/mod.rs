@@ -5,7 +5,9 @@ pub mod presets;
 pub mod shadows;
 pub mod tokens;
 
-use gpui::{App, Context, FontWeight, Global, Hsla, Pixels, Rgba, px};
+use std::sync::Arc;
+
+use gpui::{App, Context, Font, FontFeatures, FontWeight, Global, Hsla, Pixels, Rgba, px};
 
 pub use metrics::{EditorScale, MONO_FONT, UI_FONT};
 pub use presets::{dark, light, resolve_theme};
@@ -56,6 +58,13 @@ impl Theme {
         MONO_FONT
     }
 
+    /// 返回开启 OpenType 等宽数字（`tnum`）的正文字体，用于列表序号纵向对齐。
+    pub fn tabular_font(&self) -> Font {
+        let mut f = gpui::font(UI_FONT);
+        f.features = FontFeatures(Arc::new(vec![("tnum".into(), 1)]));
+        f
+    }
+
     /// 标题字号与行高：六级递减，H4 起回落到接近正文的大小。
     pub fn heading(&self, level: u8) -> (Pixels, Pixels) {
         match level {
@@ -80,5 +89,17 @@ impl Theme {
         } else {
             self.text.primary
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tabular_font_uses_ui_font_with_tnum_enabled() {
+        let font = light().tabular_font();
+        assert_eq!(font.family.as_ref(), UI_FONT);
+        assert_eq!(font.features.tag_value_list(), [("tnum".to_string(), 1)]);
     }
 }

@@ -1231,6 +1231,10 @@ impl EditorView {
 
         let current = self.editor.current_hit();
         let in_code = code_info.is_some() || (mode.is_source() && code_meta.is_some());
+        let list_indent_hide = (!in_code && !empty_placeholder)
+            .then(|| syntax_live.and_then(|s| s.list_indent_hide_range(line_start, &line_text)))
+            .flatten()
+            .filter(|hide| hide.start >= start && hide.end <= span.end);
         let mut math_images = Vec::new();
         let mut math_previews: Vec<InlineMathPreview> = Vec::new();
         if syntax_live.is_some() && self.markdown_options.inline_math && editor_focused
@@ -1322,6 +1326,10 @@ impl EditorView {
             }
             empty_placeholder.hash(&mut hasher);
             task_hide.as_ref().map(|r| (r.start, r.end)).hash(&mut hasher);
+            list_indent_hide
+                .as_ref()
+                .map(|r| (r.start, r.end))
+                .hash(&mut hasher);
             task_strike_from.hash(&mut hasher);
             hasher.finish()
         };
@@ -1386,6 +1394,7 @@ impl EditorView {
                 in_code,
                 &code_tokens,
                 task_hide.as_ref(),
+                list_indent_hide.as_ref(),
                 task_strike_from,
                 &theme,
                 self.scale,
@@ -1443,6 +1452,10 @@ impl EditorView {
             shape_entry.layout.height(line_height)
         };
 
+        let bullet_top_offset = match &shape_entry.layout {
+            RowLayout::Rich(sublines) => sublines.first().map_or(px(0.), |sub| sub.extra_top),
+            RowLayout::Wrapped(_) => px(0.),
+        };
         let text_el = render_text_layer(&shape_entry, line_height);
         let preview_shape = shape_entry.clone();
         let layouts = self.editor.layouts.clone();
@@ -1535,7 +1548,15 @@ impl EditorView {
         .inset_0();
 
         let bullet = (slot > 0.).then(|| {
-            render_list_bullet(item_mark, item_depth, slot, line_height, font_size, theme)
+            render_list_bullet(
+                item_mark,
+                item_depth,
+                slot,
+                line_height,
+                font_size,
+                bullet_top_offset,
+                theme,
+            )
         });
 
         let alert_badge = alert_line.map(|alert| {
@@ -2696,6 +2717,7 @@ impl EditorView {
                     &[],
                     None,
                     None,
+                    None,
                     &theme,
                     tip_scale,
                     &[],
@@ -3097,24 +3119,28 @@ fn render_list_bullet(
     slot: f32,
     line_height: Pixels,
     font_size: Pixels,
+    top_offset: Pixels,
     theme: Theme,
 ) -> Div {
     let ordered = item_mark.is_some_and(|mark| mark.ordered);
     let container = div()
         .absolute()
         .left(px(-slot))
-        .top_0()
+        .top(top_offset)
         .w(px(slot))
         .h(line_height)
         .flex()
         .items_center()
         .justify_end()
-        .pr(px(if ordered { 7. } else { 10. }));
+        .pr(if ordered { font_size * 0.4 } else { px(10.) });
     if ordered {
         let mark = item_mark.unwrap();
         let label = format!("{}{}", mark.number.unwrap_or(1), mark.delimiter);
         container
+            .font(theme.tabular_font())
             .text_size(font_size)
+            .line_height(line_height)
+            .whitespace_nowrap()
             .text_color(theme.text.secondary)
             .child(label)
     } else {

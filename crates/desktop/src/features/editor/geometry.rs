@@ -636,6 +636,7 @@ mod tests {
             &[],
             None,
             None,
+            None,
             &theme,
             EditorScale::default(),
             &[],
