@@ -177,6 +177,7 @@ pub struct SidebarState {
     pub scroll: SmoothScrollHandle,
     pub footer_menu_scroll: SmoothScrollHandle,
     pub footer_anim: FooterAnimState,
+    pub sidebar_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub footer_trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub item_hover: HoverAnimator,
     pub overlay_hover: HoverAnimator,
@@ -223,6 +224,7 @@ impl SidebarState {
             scroll: SmoothScrollHandle::new(),
             footer_menu_scroll: SmoothScrollHandle::new(),
             footer_anim: FooterAnimState::default(),
+            sidebar_bounds: Rc::new(Cell::new(Bounds::default())),
             footer_trigger_bounds: Rc::new(Cell::new(Bounds::default())),
             item_hover: HoverAnimator::default(),
             overlay_hover: HoverAnimator::default(),
@@ -376,6 +378,12 @@ mod tests {
         anim_state.reset(false);
         anim_state.sync(false, false, t3);
         anim_state.sync(false, true, t3);
+        assert!(!anim_state.is_hiding(t3));
+
+        // 选完文件夹后鼠标仍在侧边栏内（reset 后 visible 保持 true）：不触发收起且保持展开
+        anim_state.sync(true, true, t3);
+        anim_state.reset(true);
+        anim_state.sync(true, true, t3);
         assert!(!anim_state.is_hiding(t3));
     }
 

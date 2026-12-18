@@ -609,6 +609,43 @@ pub(super) fn inline_owner_revealed(
         .any(|offset| owner.start <= offset && offset < owner.end)
 }
 
+/// 判断光标或选区是否仍停留/覆盖指定源码行，用于分割线在离开该行前保持源码态不闪烁。
+pub(super) fn line_has_caret_or_selection(
+    doc: &Document,
+    line: usize,
+    selection: Selection,
+    reveal_head: usize,
+) -> bool {
+    let range = selection.range();
+    if range.is_empty() {
+        return doc.line_at(reveal_head) == line;
+    }
+    let line_start = doc.line_start(line);
+    let line_end = doc.line_end(line);
+    doc.line_at(reveal_head) == line
+        || (range.start <= line_end && range.end > line_start)
+}
+
+/// 返回指定行内因光标/选区停留而保持原文可见的水平分割线区间。
+pub(super) fn revealed_rule_spans(
+    syntax: &Markdown,
+    doc: &Document,
+    line: usize,
+    span: &Range<usize>,
+    selection: Selection,
+    reveal_head: usize,
+    editor_focused: bool,
+) -> Vec<Range<usize>> {
+    if !editor_focused || !line_has_caret_or_selection(doc, line, selection, reveal_head) {
+        return Vec::new();
+    }
+    syntax
+        .styles_in(span.clone())
+        .filter(|style| style.style == pumice_core::Style::Rule)
+        .map(|style| style.range.clone())
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ShapeKey {
     pub revision: u64,
@@ -1387,7 +1424,7 @@ mod tests {
     use super::{
         ShapeKey, TextDrag, drag_frozen, emoji_click_selection, frozen_at_press,
         inline_owner_revealed, last_char_start, reveal_scroll, revealed_emojis_at,
-        revealed_inline_at, top_aligned,
+        revealed_inline_at, revealed_rule_spans, top_aligned,
     };
     use crate::ui::theme;
 
@@ -1717,6 +1754,65 @@ mod tests {
         assert!(frozen.contains(&bold));
         assert!(frozen.contains(&smile));
         assert_eq!(frozen.len(), 2);
+    }
+
+    #[test]
+    fn revealed_rule_spans_stays_revealed_until_caret_and_selection_leave_line() {
+        let text = "前文\n\n---\n\n后文";
+        let md = Markdown::parse(text);
+        let doc = Document::new(text);
+        let rule_start = text.find("---").unwrap();
+        let rule_end = rule_start + 3;
+        let line = doc.line_at(rule_start);
+        let span = rule_start..rule_end;
+
+        // 1. 光标落在该行（含按下/抬起全过程）即稳定保持 `---` 原文可见
+        for offset in rule_start..=rule_end {
+            assert_eq!(
+                revealed_rule_spans(&md, &doc, line, &span, Selection::caret(offset), offset, true),
+                vec![rule_start..rule_end + 1]
+            );
+        }
+
+        // 2. 双击或拖选覆盖该行时仍保持 `---` 原文，不闪烁折叠为横线
+        let selected = Selection {
+            anchor: rule_start,
+            head: rule_end,
+        };
+        assert_eq!(
+            revealed_rule_spans(&md, &doc, line, &span, selected, selected.head, true),
+            vec![rule_start..rule_end + 1]
+        );
+        let cross_line = Selection {
+            anchor: 0,
+            head: rule_start + 2,
+        };
+        assert_eq!(
+            revealed_rule_spans(&md, &doc, line, &span, cross_line, cross_line.head, true),
+            vec![rule_start..rule_end + 1]
+        );
+
+        // 3. 光标与选区离开该行，或编辑器失焦时，恢复为横线渲染
+        assert!(
+            revealed_rule_spans(&md, &doc, line, &span, Selection::caret(0), 0, true).is_empty()
+        );
+        let after = text.find("后文").unwrap();
+        assert!(
+            revealed_rule_spans(&md, &doc, line, &span, Selection::caret(after), after, true)
+                .is_empty()
+        );
+        assert!(
+            revealed_rule_spans(
+                &md,
+                &doc,
+                line,
+                &span,
+                Selection::caret(rule_start),
+                rule_start,
+                false
+            )
+            .is_empty()
+        );
     }
 
     #[test]

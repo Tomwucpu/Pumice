@@ -120,6 +120,69 @@ fn empty_bold_content_offset(body: &str) -> Option<usize> {
     (rest[indent..].trim_end_matches([' ', '\t']) == "****").then_some(content_offset)
 }
 
+/// 判断行首（剥离可选引用 `> ` 与已有带空白列表前缀后）是否为裸列表标记（无尾随空白的 `-`/`*`/`+`/`1.`/`1)`）。
+/// 返回需要替换为 `,` 以阻止早产为列表项的标记字节偏移。
+fn bare_list_marker_byte_offset(body: &str) -> Option<usize> {
+    let mut pos = 0usize;
+    loop {
+        let rest = &body[pos..];
+        let indent = rest.bytes().take_while(|&b| b == b' ').count();
+        if indent > 3 {
+            return None;
+        }
+        let after = &rest[indent..];
+        if let Some(after_gt) = after.strip_prefix('>') {
+            pos += indent + 1;
+            if after_gt.starts_with([' ', '\t']) {
+                pos += 1;
+            }
+            continue;
+        }
+        if let Some(first) = after.as_bytes().first().copied()
+            && matches!(first, b'-' | b'*' | b'+')
+            && after.as_bytes().get(1).is_some_and(|b| matches!(b, b' ' | b'\t'))
+        {
+            let ws = after[1..].bytes().take_while(|b| matches!(b, b' ' | b'\t')).count();
+            pos += indent + 1 + ws;
+            continue;
+        }
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if (1..=9).contains(&digits)
+            && after.as_bytes().get(digits).is_some_and(|b| matches!(b, b'.' | b')'))
+            && after
+                .as_bytes()
+                .get(digits + 1)
+                .is_some_and(|b| matches!(b, b' ' | b'\t'))
+        {
+            let ws = after[digits + 1..]
+                .bytes()
+                .take_while(|b| matches!(b, b' ' | b'\t'))
+                .count();
+            pos += indent + digits + 1 + ws;
+            continue;
+        }
+        break;
+    }
+
+    let rest = &body[pos..];
+    let indent = rest.bytes().take_while(|&b| b == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let tail = &rest[indent..];
+    if matches!(tail, "-" | "*" | "+") {
+        return Some(pos + indent);
+    }
+    let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+    if (1..=9).contains(&digits)
+        && tail.len() == digits + 1
+        && matches!(tail.as_bytes()[digits], b'.' | b')')
+    {
+        return Some(pos + indent + digits);
+    }
+    None
+}
+
 /// 判断该行是否为空加粗候选行（防止空行点击加粗插入 `****` 被早产为水平分割线）。
 fn is_empty_bold_candidate(body: &str) -> bool {
     empty_bold_content_offset(body).is_some()
@@ -261,7 +324,22 @@ pub(super) fn prepare_fences_and_edit_line<'a>(
         empty_bold_content_offset(body).map(|content_offset| (rel_line, content_offset))
     });
 
-    if mask_ranges.is_empty() && setext_mask_lines.is_empty() && empty_bold_mask.is_none() {
+    // 5. 行首裸列表标记防早产（无尾随空白的 `-` / `*` / `+` / `1.` / `1)` 不触发列表圆点/编号）。
+    let mut bare_list_masks: Vec<usize> = Vec::new();
+    for (rel_line, &(rel_start, body)) in lines.iter().enumerate() {
+        if in_closed_code(rel_line) || setext_mask_lines.contains(&rel_line) {
+            continue;
+        }
+        if let Some(local_byte) = bare_list_marker_byte_offset(body) {
+            bare_list_masks.push(rel_start + local_byte);
+        }
+    }
+
+    if mask_ranges.is_empty()
+        && setext_mask_lines.is_empty()
+        && empty_bold_mask.is_none()
+        && bare_list_masks.is_empty()
+    {
         return GuardOutput {
             masked: Cow::Borrowed(source),
             pending_fences,
@@ -293,6 +371,10 @@ pub(super) fn prepare_fences_and_edit_line<'a>(
                 *b = b'x';
             }
         }
+    }
+    for byte_offset in bare_list_masks {
+        // 用非列表标点 `,` 替换，避免统计字数时将孤立 `-` 误算作英文单词。
+        bytes[byte_offset] = b',';
     }
 
     GuardOutput {
@@ -370,5 +452,48 @@ mod tests {
             !star_list.item_marks.is_empty(),
             "`* ****` 的列表标记 `* ` 不应被空加粗掩码破坏"
         );
+    }
+
+    #[test]
+    fn bare_list_markers_without_whitespace_do_not_trigger_list_rendering() {
+        for bare in ["-", "  -", "*", "+", "1.", "1)", "> -", "-\n下文"] {
+            let md = Markdown::parse_live(bare, MarkdownOptions::all(), Some(0));
+            assert!(
+                md.item_marks.is_empty(),
+                "`{bare}` 无尾随空白不应生成列表标记"
+            );
+            assert!(
+                !md.styles.iter().any(|s| s.style == Style::Bullet),
+                "`{bare}` 无尾随空白不应生成圆点样式"
+            );
+            assert!(
+                !md.blocks
+                    .iter()
+                    .any(|b| matches!(b.kind, BlockKind::List { .. } | BlockKind::ListItem { .. })),
+                "`{bare}` 无尾随空白不应解析为列表块"
+            );
+
+            // 离开编辑行后同样不将裸符号渲染为列表圆点
+            let settled = Markdown::parse_live(bare, MarkdownOptions::all(), None);
+            assert!(settled.item_marks.is_empty());
+            assert!(!settled.styles.iter().any(|s| s.style == Style::Bullet));
+        }
+
+        // 嵌套列表内单独输入的 `-` 也不应提前变成第二级圆点
+        let nested = Markdown::parse_live("- -", MarkdownOptions::all(), Some(0));
+        assert_eq!(nested.item_marks.len(), 1);
+
+        // 带空格/制表符后立即正常解析为列表并渲染圆点/编号
+        for valid in ["- ", "-\t", "* ", "+ ", "1. ", "1) ", "> - "] {
+            let md = Markdown::parse_live(valid, MarkdownOptions::all(), Some(0));
+            assert_eq!(md.item_marks.len(), 1, "`{valid}` 应正常生成列表标记");
+        }
+
+        // `--` / `---` 不受裸列表掩码影响，且字数统计不把孤立 `-` 当作单词
+        let rule = Markdown::parse_live("---", MarkdownOptions::all(), Some(0));
+        assert!(rule.blocks.iter().any(|b| b.kind == BlockKind::Rule));
+        let stats = crate::count_doc_stats("-", MarkdownOptions::all());
+        assert_eq!(stats.words, 0);
+        assert_eq!(stats.chars, 1);
     }
 }

@@ -292,6 +292,7 @@ impl Render for SidebarView {
 
         let generation = self.generation;
         let width_val = self.state.width;
+        let sidebar_bounds = self.state.sidebar_bounds.clone();
         let footer_visible = self.state.footer_visible();
         let mount_footer = show_footer && (footer_visible || self.state.footer_hide_animating(now));
         let footer_gen = self.state.footer_anim.gen_id;
@@ -413,8 +414,16 @@ impl Render for SidebarView {
             } else {
                 transparent_black()
             })
-            .on_hover(cx.listener(|this, &hovered, _, cx| {
+            .on_hover(cx.listener(|this, &hovered, window, cx| {
                 if hovered && this.state.overlay_open() {
+                    return;
+                }
+                // 浮层（如底部上拉目录菜单）挂在 Workspace 顶层，鼠标移入浮层时会触发侧栏离开事件；
+                // 若指针仍在侧栏矩形内，保留悬停态以免切换目录后底栏闪烁收缩。
+                if !hovered
+                    && this.state.overlay_open()
+                    && this.state.sidebar_bounds.get().contains(&window.mouse_position())
+                {
                     return;
                 }
                 if this.state.hovered != hovered {
@@ -422,6 +431,16 @@ impl Render for SidebarView {
                     cx.notify();
                 }
             }))
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        sidebar_bounds.set(bounds);
+                    },
+                    |_, _, _, _| (),
+                )
+                .absolute()
+                .inset_0(),
+            )
             .child(content)
             .when(show, |el| {
                 el.child(

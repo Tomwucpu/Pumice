@@ -25,7 +25,7 @@ use super::{
         CodeRowInfo, EditorState, MEASURE_FRAME_BUDGET, SCROLLBAR_HOLD, ShapeEntry, ShapeKey,
         SourceLabel, TextDrag, code_block_body_lines, code_block_copy_range, compute_scrollbar_metrics,
         drag_frozen, emoji_click_selection, frozen_at_press, inline_owner_revealed,
-        revealed_emojis_at, revealed_inline_at,
+        revealed_emojis_at, revealed_inline_at, revealed_rule_spans,
     },
 };
 use crate::features::table;
@@ -1814,6 +1814,26 @@ impl EditorView {
             syntax_live.map_or_else(Vec::new, |s| revealed_inline_at(s, doc, selection, frozen))
         };
         if editor_focused
+            && !empty_placeholder
+            && let Some(md) = syntax_live
+        {
+            // 分割线 `---`/`***`/`___` 不受按下冻结快照或选区非空限制，只要光标/选区仍在该行就保持原文，
+            // 防止点击按下与抬起之间闪烁回横线；光标离开该行或失焦后才重新渲染为横线。
+            for range in revealed_rule_spans(
+                md,
+                doc,
+                line,
+                span,
+                selection,
+                reveal_head,
+                editor_focused,
+            ) {
+                if !revealed.contains(&range) {
+                    revealed.push(range);
+                }
+            }
+        }
+        if editor_focused
             && frozen.is_none()
             && selection_range.is_empty()
             && !empty_placeholder
@@ -1827,12 +1847,6 @@ impl EditorView {
                 }
             }
             if let Some(md) = syntax_live {
-                // 分割线 `---`/`***`/`___` 编辑期间保留原文可见，按 Enter 或移开光标后渲染横线。
-                for style in md.styles_in(span.clone()) {
-                    if style.style == MarkdownStyle::Rule && !revealed.contains(&style.range) {
-                        revealed.push(style.range.clone());
-                    }
-                }
                 // `[TOC]` 编辑期间保留原文可见，按 Enter 或移开光标后渲染目录卡片。
                 let line_end = doc.line_end(line);
                 if doc

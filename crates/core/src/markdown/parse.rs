@@ -922,22 +922,21 @@ impl Markdown {
                     ));
                     result.items.push(range.clone());
                     let prefix = prefix_marker(source, "-+*.");
-                    // 行内投影将无序列表标记显示为圆点，有序列表保留编号。
-                    if prefix == 1 && source.starts_with(['-', '+', '*']) {
-                        result.styles.push(Styled {
-                            range: range.start..range.start + 1,
-                            style: Style::Bullet,
-                        });
-                    }
-                    // 标记连同尾随空白一起隐藏，由固定宽度的标记槽接管；
-                    // owner 取标记本身，光标只有落进标记字节内才显示原文。
-                    if prefix > 0 {
-                        let trailing = usize::from(
-                            source[prefix..]
+                    let trailing = usize::from(
+                        prefix > 0
+                            && source[prefix..]
                                 .bytes()
                                 .next()
                                 .is_some_and(|b| matches!(b, b' ' | b'\t')),
-                        );
+                    );
+                    // 仅当标记后紧跟空白时才视为有效列表标记，裸 `-` / `*` / `+` / `1.` 不触发圆点渲染。
+                    if prefix > 0 && trailing > 0 {
+                        if prefix == 1 && source.starts_with(['-', '+', '*']) {
+                            result.styles.push(Styled {
+                                range: range.start..range.start + 1,
+                                style: Style::Bullet,
+                            });
+                        }
                         let marker = range.start..range.start + prefix + trailing;
                         let last = source.as_bytes()[prefix - 1];
                         let ordered = matches!(last, b'.' | b')');

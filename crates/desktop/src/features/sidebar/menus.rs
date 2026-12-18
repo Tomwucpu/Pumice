@@ -9,7 +9,7 @@ use super::{SidebarEvent, SidebarView, state::ContextTarget};
 use crate::ui::{
     Divider, IconButton, IconButtonSize, MenuItem, MenuSurface, attach_anchored_tooltip, icons,
     smooth_scroll_box,
-    theme::{ActiveTheme, metrics},
+    theme::{ActiveTheme, fade, metrics, mix},
 };
 
 impl SidebarView {
@@ -345,54 +345,141 @@ impl SidebarView {
                 let f_mount = folder.clone();
                 let f_pin = folder.clone();
                 let f_del = folder.clone();
+                let hover_key: SharedString = format!("footer-loc:{}", folder.display()).into();
+                let hover_key_ev = hover_key.clone();
+                let hover_t = self.state.overlay_hover.progress(&hover_key);
+
+                let label_color = if is_current {
+                    theme.text.primary
+                } else {
+                    mix(theme.text.secondary, theme.text.primary, hover_t)
+                };
 
                 let folder_tip_id = ElementId::from(("footer-folder-tip", idx));
-                let folder_wrap = attach_anchored_tooltip(
-                    div().id(folder_tip_id.clone()).flex_1().min_w_0(),
+                let folder_label = attach_anchored_tooltip(
+                    div()
+                        .id(folder_tip_id.clone())
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .child(label),
                     folder_tip_id,
                     path_tip,
                     cx,
-                )
-                .child(
-                    MenuItem::new(("footer-folder", idx), label)
-                        .checkmark(is_current)
-                        .selected(is_current)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_footer_menu_open(false, cx);
-                            this.mount_folder(f_mount.clone(), true, cx);
-                        })),
                 );
 
-                let row = div()
+                let mut row = div()
                     .id(("footer-loc-row", idx))
+                    .w_full()
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded(px(5.))
+                    .cursor(CursorStyle::PointingHand)
                     .flex()
                     .items_center()
-                    .gap(px(2.))
-                    .child(folder_wrap)
+                    .gap(px(6.))
+                    .text_size(px(12.5))
+                    .text_color(label_color)
+                    .when(is_current, |el| el.bg(theme.states.selected))
+                    .when(!is_current && hover_t > 0.01, |el| {
+                        el.bg(fade(theme.states.hover, hover_t))
+                    })
+                    .on_hover(cx.listener(move |this, &hovered, _, cx| {
+                        this.set_overlay_hover(hover_key_ev.clone(), hovered, cx);
+                    }))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.sync_hover_from_window(window);
+                        this.set_footer_menu_open(false, cx);
+                        this.mount_folder(f_mount.clone(), true, cx);
+                    }))
                     .child(
-                        IconButton::new(("footer-pin", idx), icons::PIN)
-                            .size(IconButtonSize::Xs)
-                            .icon_size(11.)
-                            .active(pinned)
-                            .stop_propagation()
-                            .tooltip(if pinned { "取消固定" } else { "固定" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_pin_folder(&f_pin, cx);
-                            })),
+                        div()
+                            .w(px(14.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .when(is_current, |slot| {
+                                slot.child(icons::icon(icons::CHECK, 11., theme.accent.primary))
+                            }),
                     )
-                    .when(!is_current, |el| {
-                        el.child(
-                            IconButton::new(("footer-rm", idx), icons::CLOSE)
-                                .size(IconButtonSize::Xs)
-                                .icon_size(10.)
-                                .danger(true)
-                                .stop_propagation()
-                                .tooltip("从列表中移除")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.remove_folder_from_list(&f_del, cx);
-                                })),
-                        )
-                    });
+                    .child(folder_label);
+
+                // 无外框纯图标操作：已置顶时常驻摆正的强调色图钉；未置顶仅悬停淡入倾斜图钉与移除图标。
+                if pinned || hover_t > 0.01 {
+                    let pin_id = ElementId::from(("footer-pin", idx));
+                    let pin_fg = if pinned {
+                        theme.accent.primary
+                    } else {
+                        theme.text.muted
+                    };
+                    let pin_hover_fg = if pinned {
+                        mix(theme.accent.primary, theme.text.primary, 0.25)
+                    } else {
+                        theme.text.primary
+                    };
+                    let pin_angle = if pinned {
+                        0.0
+                    } else {
+                        std::f32::consts::FRAC_PI_4
+                    };
+                    let pin_btn = attach_anchored_tooltip(
+                        div()
+                            .id(pin_id.clone())
+                            .w(px(20.))
+                            .h(px(20.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor(CursorStyle::PointingHand)
+                            .text_color(pin_fg)
+                            .when(!pinned, |el| el.opacity(hover_t))
+                            .hover(move |s| s.text_color(pin_hover_fg))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_pin_folder(&f_pin, cx);
+                            }))
+                            .child(
+                                icons::inherit(icons::PIN, 12.)
+                                    .with_rotation(Radians(pin_angle)),
+                            ),
+                        pin_id,
+                        if pinned { "取消固定" } else { "固定" }.into(),
+                        cx,
+                    );
+                    row = row.child(pin_btn);
+                }
+
+                if !is_current && hover_t > 0.01 {
+                    let rm_id = ElementId::from(("footer-rm", idx));
+                    let rm_btn = attach_anchored_tooltip(
+                        div()
+                            .id(rm_id.clone())
+                            .w(px(20.))
+                            .h(px(20.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor(CursorStyle::PointingHand)
+                            .text_color(theme.text.muted)
+                            .opacity(hover_t)
+                            .hover(move |s| s.text_color(theme.accent.danger))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.remove_folder_from_list(&f_del, cx);
+                            }))
+                            .child(icons::inherit(icons::CLOSE, 10.)),
+                        rm_id,
+                        "从列表中移除".into(),
+                        cx,
+                    );
+                    row = row.child(rm_btn);
+                }
+
                 loc_list = loc_list.child(row);
             }
 
@@ -417,9 +504,12 @@ impl SidebarView {
             .left(px(left))
             .bottom(px(bottom))
             .max_h(px((f32::from(viewport.height) - metrics::TITLEBAR_H - 64.0).max(200.0)))
-            .on_mouse_down_out(move |event, _, cx| {
+            .on_mouse_down_out(move |event, window, cx| {
                 if !trigger_bounds.get().contains(&event.position) {
-                    entity.update(cx, |this, cx| this.set_footer_menu_open(false, cx));
+                    entity.update(cx, |this, cx| {
+                        this.sync_hover_from_window(window);
+                        this.set_footer_menu_open(false, cx);
+                    });
                 }
             })
             .child(surface)

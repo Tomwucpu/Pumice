@@ -31,6 +31,26 @@ impl SidebarView {
         }
     }
 
+    pub(super) fn set_overlay_hover(
+        &mut self,
+        key: SharedString,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.overlay_hover.set_hover(key, hovered, Instant::now()) {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn sync_hover_from_window(&mut self, window: &Window) {
+        let bounds = self.state.sidebar_bounds.get();
+        let inside = self.visible
+            && bounds.size.width > px(0.)
+            && bounds.size.height > px(0.)
+            && bounds.contains(&window.mouse_position());
+        self.state.hovered = inside;
+    }
+
     fn clear_background_hovers(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
         self.state.item_hover.clear(true, now);
@@ -180,11 +200,12 @@ impl SidebarView {
         };
         cx.spawn_in(window, async move |weak, cx| {
             let picked = file_dialog::pick_folder(parent, opts);
-            _ = weak.update_in(cx, |this, _, cx| {
+            _ = weak.update_in(cx, |this, window, cx| {
                 this.modal_busy = false;
+                this.sync_hover_from_window(window);
                 match picked {
                     Ok(Some(path)) => this.mount_folder(path, true, cx),
-                    Ok(None) => {}
+                    Ok(None) => cx.notify(),
                     Err(err) => {
                         cx.emit(SidebarEvent::Notice(format!("无法打开文件夹选择框：{err:#}")));
                     }
