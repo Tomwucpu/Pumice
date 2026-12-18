@@ -1026,7 +1026,9 @@ impl EditorView {
         } else {
             span.end
         };
-        if let Some(table_el) = table::grid_for_row(self, row, start..grid_end, width, entity, window, cx) {
+        if let Some(table_el) =
+            table::grid_for_row(self, row, start..grid_end, width, entity, measure_only, window, cx)
+        {
             return table_el;
         }
         if !measure_only {

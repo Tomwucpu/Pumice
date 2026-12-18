@@ -108,27 +108,65 @@ pub fn start_reorder<H: TableHost>(
     cx: &mut Context<H>,
 ) {
     grid_commit(host, window, cx);
-    let Some(metrics) = host.table_state().metrics.borrow().get(&table).cloned() else {
+    let metrics = host.table_state().metrics.borrow().get(&table).cloned();
+    let fallback = host.table_state().layouts.borrow().get(&table).cloned();
+
+    let metrics_slots: Option<Vec<(f32, f32)>> = metrics.as_ref().and_then(|m| {
+        let s: Vec<(f32, f32)> = match axis {
+            DragAxis::Row => m
+                .rows
+                .iter()
+                .map(|b| (f32::from(b.top()), f32::from(b.size.height)))
+                .collect(),
+            DragAxis::Column => m
+                .cols
+                .iter()
+                .map(|b| (f32::from(b.left()), f32::from(b.size.width)))
+                .collect(),
+        };
+        let expected_len = fallback.as_ref().map(|f| match axis {
+            DragAxis::Row => f.row_count,
+            DragAxis::Column => f.col_widths.len(),
+        });
+        let len_ok = expected_len.is_none_or(|len| s.len() == len);
+        (!s.is_empty() && len_ok && s.iter().all(|(_, sz)| *sz > 0.5)).then_some(s)
+    });
+
+    let Some(slots) = metrics_slots.or_else(|| {
+        fallback.as_ref().map(|f| match axis {
+            DragAxis::Row => f.row_slots(),
+            DragAxis::Column => f.col_slots(),
+        })
+    }) else {
         return;
     };
-    let table_bounds = metrics.table_bounds.unwrap_or_default();
-    let slots: Vec<(f32, f32)> = match axis {
-        DragAxis::Row => metrics
-            .rows
-            .iter()
-            .map(|b| (f32::from(b.top()), f32::from(b.size.height)))
-            .collect(),
-        DragAxis::Column => metrics
-            .cols
-            .iter()
-            .map(|b| (f32::from(b.left()), f32::from(b.size.width)))
-            .collect(),
-    };
+
     if index >= slots.len() || slots.len() <= 1 {
         return;
     }
+
+    let row_heights: Vec<f32> = metrics
+        .as_ref()
+        .and_then(|m| {
+            let h: Vec<f32> = m.rows.iter().map(|b| f32::from(b.size.height)).collect();
+            let len_ok = fallback.as_ref().is_none_or(|f| h.len() == f.row_count);
+            (!h.is_empty() && len_ok && h.iter().all(|&v| v > 0.5)).then_some(h)
+        })
+        .or_else(|| fallback.as_ref().map(|f| f.row_heights()))
+        .unwrap_or_default();
+
+    let table_width = metrics
+        .as_ref()
+        .and_then(|m| m.table_bounds)
+        .map(|b| f32::from(b.size.width))
+        .filter(|&w| w > 1.0)
+        .or_else(|| fallback.map(|f| f.table_width))
+        .unwrap_or(200.0);
+
     let anims = vec![SlotAnim::at_rest(0.0); slots.len()];
     let state = host.table_state_mut();
+    state.hover_row_handle = None;
+    state.hover_col_handle = None;
     state.reorder = Some(ReorderDrag {
         table,
         axis,
@@ -137,8 +175,9 @@ pub fn start_reorder<H: TableHost>(
         start_pos: position,
         current_pos: position,
         slots,
+        row_heights,
         anims,
-        table_width: f32::from(table_bounds.size.width),
+        table_width,
     });
     state.settle = None;
     cx.notify();
@@ -153,6 +192,9 @@ pub fn handle_grid_mouse_move<H: TableHost>(
     if let Some(drag) = &mut state.reorder
         && event.pressed_button == Some(MouseButton::Left)
     {
+        if drag.current_pos == event.position {
+            return;
+        }
         drag.update_position(event.position);
         cx.notify();
     }
@@ -174,14 +216,14 @@ pub fn handle_grid_mouse_up<H: TableHost>(
             edit.update(cx, |field, _| field.end_drag());
         }
     }
-    if let Some(drag) = host.table_state_mut().reorder.take() {
+    if let Some(mut drag) = host.table_state_mut().reorder.take() {
         changed = true;
-        if drag.from != drag.target {
-            let residual = drag.residual_settle();
-            let start = drag.table;
-            let from = drag.from;
-            let target = drag.target;
-            let axis = drag.axis;
+        let offsets = drag.settle_offsets(std::time::Instant::now());
+        let start = drag.table;
+        let from = drag.from;
+        let target = drag.target;
+        let axis = drag.axis;
+        if from != target {
             let range_end = host
                 .view_syntax()
                 .and_then(|s| s.tables.iter().find(|t| t.start == start).map(|t| t.end))
@@ -225,14 +267,15 @@ pub fn handle_grid_mouse_up<H: TableHost>(
                     host.table_state_mut().toolbar_gen += 1;
                 }
             }
+        }
+        if !offsets.is_empty() {
             let state = host.table_state_mut();
             state.settle_epoch += 1;
             let epoch = state.settle_epoch;
             state.settle = Some(SettleAnim {
                 table: start,
                 axis,
-                index: target,
-                from_offset: residual,
+                offsets,
                 epoch,
             });
         }

@@ -16,41 +16,49 @@ pub fn row_drag_handle<H: TableHost>(
     table: usize,
     row_index: usize,
     top: Pixels,
+    row_height: Pixels,
     entity: &Entity<H>,
     cx: &App,
 ) -> AnyElement {
-    let theme = *cx.theme();
     let hovered = entity.read(cx).table_state().hover_row_handle == Some((table, row_index));
     let owner_hover = entity.clone();
     let owner_down = entity.clone();
+    let grip_id: SharedString = format!("row-grip:{table}:{row_index}").into();
+    let bridge_id: SharedString = format!("row-grip-bridge:{table}:{row_index}").into();
 
     div()
         .absolute()
-        .top(top - px(4.))
+        .top(top)
         .left(px(-20.))
-        .child(DragGrip::new(
-            ("row-grip", row_index),
-            ("row-grip-bridge", row_index),
-            ("row-grip-fade", row_index),
-            GripOrientation::Vertical,
-            hovered,
-            move |&is_hovered, _, cx| {
-                owner_hover.update(cx, |this, cx| {
-                    let next = is_hovered.then_some((table, row_index));
-                    if this.table_state().hover_row_handle != next {
-                        this.table_state_mut().hover_row_handle = next;
-                        cx.notify();
-                    }
-                });
-            },
-            move |event, window, cx| {
-                let pos = event.position;
-                owner_down.update(cx, |this, cx| {
-                    actions::start_reorder(this, table, DragAxis::Row, row_index, pos, window, cx);
-                });
-            },
-        ))
-        .when(false, move |el| el.bg(theme.accent.soft))
+        .child(
+            DragGrip::new(
+                grip_id,
+                bridge_id,
+                GripOrientation::Vertical,
+                hovered,
+                move |&is_hovered, _, cx| {
+                    owner_hover.update(cx, |this, cx| {
+                        let key = (table, row_index);
+                        if is_hovered {
+                            if this.table_state().hover_row_handle != Some(key) {
+                                this.table_state_mut().hover_row_handle = Some(key);
+                                cx.notify();
+                            }
+                        } else if this.table_state().hover_row_handle == Some(key) {
+                            this.table_state_mut().hover_row_handle = None;
+                            cx.notify();
+                        }
+                    });
+                },
+                move |event, window, cx| {
+                    let pos = event.position;
+                    owner_down.update(cx, |this, cx| {
+                        actions::start_reorder(this, table, DragAxis::Row, row_index, pos, window, cx);
+                    });
+                },
+            )
+            .bridge_span(f32::from(row_height)),
+        )
         .into_any_element()
 }
 
@@ -58,39 +66,49 @@ pub fn col_drag_handle<H: TableHost>(
     table: usize,
     column: usize,
     left: Pixels,
+    col_width: Pixels,
     entity: &Entity<H>,
     cx: &App,
 ) -> AnyElement {
     let hovered = entity.read(cx).table_state().hover_col_handle == Some((table, column));
     let owner_hover = entity.clone();
     let owner_down = entity.clone();
+    let grip_id: SharedString = format!("col-grip:{table}:{column}").into();
+    let bridge_id: SharedString = format!("col-grip-bridge:{table}:{column}").into();
 
     div()
         .absolute()
-        .top(px(-16.))
+        .top(px(-18.))
         .left(left)
-        .child(DragGrip::new(
-            ("col-grip", column),
-            ("col-grip-bridge", column),
-            ("col-grip-fade", column),
-            GripOrientation::Horizontal,
-            hovered,
-            move |&is_hovered, _, cx| {
-                owner_hover.update(cx, |this, cx| {
-                    let next = is_hovered.then_some((table, column));
-                    if this.table_state().hover_col_handle != next {
-                        this.table_state_mut().hover_col_handle = next;
-                        cx.notify();
-                    }
-                });
-            },
-            move |event, window, cx| {
-                let pos = event.position;
-                owner_down.update(cx, |this, cx| {
-                    actions::start_reorder(this, table, DragAxis::Column, column, pos, window, cx);
-                });
-            },
-        ))
+        .child(
+            DragGrip::new(
+                grip_id,
+                bridge_id,
+                GripOrientation::Horizontal,
+                hovered,
+                move |&is_hovered, _, cx| {
+                    owner_hover.update(cx, |this, cx| {
+                        let key = (table, column);
+                        if is_hovered {
+                            if this.table_state().hover_col_handle != Some(key) {
+                                this.table_state_mut().hover_col_handle = Some(key);
+                                cx.notify();
+                            }
+                        } else if this.table_state().hover_col_handle == Some(key) {
+                            this.table_state_mut().hover_col_handle = None;
+                            cx.notify();
+                        }
+                    });
+                },
+                move |event, window, cx| {
+                    let pos = event.position;
+                    owner_down.update(cx, |this, cx| {
+                        actions::start_reorder(this, table, DragAxis::Column, column, pos, window, cx);
+                    });
+                },
+            )
+            .bridge_span(f32::from(col_width)),
+        )
         .into_any_element()
 }
 
@@ -119,7 +137,7 @@ pub fn render_drag_preview(
             let mut preview = div()
                 .absolute()
                 .top(px(rel_top))
-                .left(px(0.))
+                .left(scroll_x)
                 .w(px(drag.table_width.max(200.)))
                 .min_h(px(slot_h))
                 .flex()
@@ -158,7 +176,12 @@ pub fn render_drag_preview(
                 x_acc += *w;
             }
             let rel_left = x_acc + scroll_x + px(delta);
-            let total_h: f32 = table.rows.len() as f32 * (row_line_h + cell_pad_y * 2.);
+            let default_row_h = row_line_h + cell_pad_y * 2.;
+            let total_h: f32 = if drag.row_heights.len() == table.rows.len() {
+                drag.row_heights.iter().sum()
+            } else {
+                table.rows.len() as f32 * default_row_h
+            };
 
             let mut preview = div()
                 .absolute()
@@ -176,6 +199,7 @@ pub fn render_drag_preview(
                 .cursor(CursorStyle::ClosedHand);
 
             for (r, row) in table.rows.iter().enumerate() {
+                let row_h = drag.row_heights.get(r).copied().unwrap_or(default_row_h);
                 let text = row
                     .get(col_idx)
                     .map(|s| s.replace("\\|", "|"))
@@ -183,7 +207,7 @@ pub fn render_drag_preview(
                 preview = preview.child(
                     div()
                         .w_full()
-                        .min_h(px(row_line_h + cell_pad_y * 2.))
+                        .h(px(row_h))
                         .px(px(cell_pad_x))
                         .py(px(cell_pad_y))
                         .when(r > 0, |el| el.border_t_1().border_color(theme.borders.subtle))

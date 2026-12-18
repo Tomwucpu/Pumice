@@ -7,7 +7,7 @@ use pumice_core::{Alignment, Selection, Table, allocate_column_widths};
 
 use super::{
     TableHost, actions, drag,
-    state::{DragAxis, GridSelection, SETTLE_DURATION},
+    state::{DragAxis, GridSelection, SETTLE_DURATION, TableLayoutFallback},
     toolbar,
 };
 use crate::ui::{
@@ -16,7 +16,7 @@ use crate::ui::{
         BackTab, Backspace, Copy, Delete, Down, Enter, ExitCodeBlock, Left, Paste, Right, Tab,
         TableDeleteRow, Up,
     },
-    theme::{ActiveTheme, Theme, UI_FONT, fade},
+    theme::{ActiveTheme, Theme, UI_FONT, fade, metrics},
 };
 
 const WRAP_MIN_EMS: f32 = 10.0;
@@ -146,12 +146,14 @@ pub fn hit_table_offset<H: TableHost>(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn grid_for_row<H: TableHost>(
     host: &H,
     row: usize,
     line: Range<usize>,
     width: Pixels,
     entity: &Entity<H>,
+    measure_only: bool,
     window: &mut Window,
     cx: &App,
 ) -> Option<AnyElement> {
@@ -178,7 +180,7 @@ pub fn grid_for_row<H: TableHost>(
         });
     let top_pad = host.collapsed_gap_before(row);
     Some(grid_view(
-        host, range, table, selected, width, top_pad, entity, window, cx,
+        host, range, table, selected, width, top_pad, entity, measure_only, window, cx,
     ))
 }
 
@@ -313,6 +315,7 @@ fn grid_view<H: TableHost>(
     width: Pixels,
     top_pad: f32,
     entity: &Entity<H>,
+    measure_only: bool,
     window: &mut Window,
     cx: &App,
 ) -> AnyElement {
@@ -383,6 +386,24 @@ fn grid_view<H: TableHost>(
 
     let active_reorder = grid.reorder.as_ref().filter(|drag| drag.table == start);
     let active_settle = grid.settle.as_ref().filter(|settle| settle.table == start);
+    let scale = host.editor_scale();
+    let grid_font_size = scale.grid_font_size();
+    let row_line_h = scale.grid_row_line_h();
+    let cell_pad_y = scale.cell_pad_y();
+    let default_row_h = row_line_h + cell_pad_y * 2.;
+
+    if !measure_only {
+        grid.layouts.borrow_mut().insert(
+            start,
+            TableLayoutFallback {
+                table_width: f32::from(total_inner_w.max(width - px(2.))),
+                scroll_x: f32::from(scroll_x),
+                default_row_h,
+                row_count,
+                col_widths: col_widths.iter().map(|w| f32::from(*w)).collect(),
+            },
+        );
+    }
 
     let metrics_ref = grid.metrics.clone();
     let mut table_rows_el = div()
@@ -390,25 +411,23 @@ fn grid_view<H: TableHost>(
         .w(total_inner_w.max(width - px(2.)))
         .flex()
         .flex_col()
-        .child(
-            canvas(
-                move |bounds, _, _| bounds,
-                move |bounds, _, _, _| {
-                    let mut map = metrics_ref.borrow_mut();
-                    let entry = map.entry(start).or_default();
-                    entry.table_bounds = Some(bounds);
-                    entry.rows.resize(row_count, Bounds::default());
-                    entry.cols.resize(columns, Bounds::default());
-                },
+        .when(!measure_only, |el| {
+            el.child(
+                canvas(
+                    move |bounds, _, _| {
+                        let mut map = metrics_ref.borrow_mut();
+                        let entry = map.entry(start).or_default();
+                        entry.table_bounds = Some(bounds);
+                        entry.rows.resize(row_count, Bounds::default());
+                        entry.cols.resize(columns, Bounds::default());
+                    },
+                    |_, (), _, _| (),
+                )
+                .absolute()
+                .inset_0(),
             )
-            .absolute()
-            .inset_0(),
-        );
+        });
 
-    let scale = host.editor_scale();
-    let grid_font_size = scale.grid_font_size();
-    let row_line_h = scale.grid_row_line_h();
-    let cell_pad_y = scale.cell_pad_y();
     let owner_for_hover_clear = entity.clone();
     let mut scroll_box = div()
         .id(("table", start))
@@ -527,8 +546,9 @@ fn grid_view<H: TableHost>(
         let is_last_row = row_index + 1 == row_count;
         let row_metrics_ref = grid.metrics.clone();
 
+        let row_key: SharedString = format!("grid-row:{start}:{row_index}").into();
         let mut row_el = div()
-            .id(("grid-row", row_index))
+            .id(row_key)
             .relative()
             .flex()
             .w_full()
@@ -547,21 +567,23 @@ fn grid_view<H: TableHost>(
                 })
                 .when(is_last_row, |el| el.rounded_b(px(7.)))
             })
-            .child(
-                canvas(
-                    move |bounds, _, _| bounds,
-                    move |bounds, _, _, _| {
-                        let mut map = row_metrics_ref.borrow_mut();
-                        let entry = map.entry(start).or_default();
-                        if entry.rows.len() <= row_index {
-                            entry.rows.resize(row_index + 1, Bounds::default());
-                        }
-                        entry.rows[row_index] = bounds;
-                    },
+            .when(!measure_only, |el| {
+                el.child(
+                    canvas(
+                        move |bounds, _, _| {
+                            let mut map = row_metrics_ref.borrow_mut();
+                            let entry = map.entry(start).or_default();
+                            if entry.rows.len() <= row_index {
+                                entry.rows.resize(row_index + 1, Bounds::default());
+                            }
+                            entry.rows[row_index] = bounds;
+                        },
+                        |_, (), _, _| (),
+                    )
+                    .absolute()
+                    .inset_0(),
                 )
-                .absolute()
-                .inset_0(),
-            );
+            });
 
         for (column, cell) in cells.iter().enumerate() {
             let cell_id = (row_index, column);
@@ -594,11 +616,10 @@ fn grid_view<H: TableHost>(
                 entity,
             );
 
-            if row_index == 0 {
+            if row_index == 0 && !measure_only {
                 cell_el = cell_el.child(
                     canvas(
-                        move |bounds, _, _| bounds,
-                        move |bounds, _, _, _| {
+                        move |bounds, _, _| {
                             let mut map = cell_metrics_ref.borrow_mut();
                             let entry = map.entry(start).or_default();
                             if entry.cols.len() <= column {
@@ -606,6 +627,7 @@ fn grid_view<H: TableHost>(
                             }
                             entry.cols[column] = bounds;
                         },
+                        |_, (), _, _| (),
                     )
                     .absolute()
                     .inset_0(),
@@ -616,10 +638,15 @@ fn grid_view<H: TableHost>(
                 && drag_st.axis == DragAxis::Column
             {
                 if is_dragged_col {
+                    let placeholder_h = drag_st
+                        .row_heights
+                        .get(row_index)
+                        .copied()
+                        .unwrap_or(default_row_h);
                     div()
                         .w(cell_width)
                         .flex_shrink_0()
-                        .min_h(px(row_line_h + cell_pad_y * 2.))
+                        .h(px(placeholder_h))
                         .bg(theme.accent.soft)
                         .when(column > 0, |el| el.border_l_1().border_color(theme.borders.subtle))
                         .into_any_element()
@@ -637,9 +664,8 @@ fn grid_view<H: TableHost>(
             } else if active_reorder.is_none()
                 && let Some(settle) = active_settle
                 && settle.axis == DragAxis::Column
-                && settle.index == column
+                && let Some(&from_x) = settle.offsets.get(&column)
             {
-                let from_x = settle.from_offset;
                 let settle_id: SharedString =
                     format!("col-settle:{start}:{row_index}:{column}:{}", settle.epoch).into();
                 cell_el
@@ -683,9 +709,8 @@ fn grid_view<H: TableHost>(
         } else if active_reorder.is_none()
             && let Some(settle) = active_settle
             && settle.axis == DragAxis::Row
-            && settle.index == row_index
+            && let Some(&from_y) = settle.offsets.get(&row_index)
         {
-            let from_y = settle.from_offset;
             let settle_id: SharedString =
                 format!("row-settle:{start}:{row_index}:{}", settle.epoch).into();
             row_el
@@ -698,6 +723,49 @@ fn grid_view<H: TableHost>(
         };
 
         table_rows_el = table_rows_el.child(rendered_row);
+    }
+
+    if let Some(drag_st) = active_reorder {
+        let first_slot_top = drag_st.slots.first().map_or(0.0, |s| s.0);
+        let first_slot_left = drag_st.slots.first().map_or(0.0, |s| s.0);
+        let (target_slot_start, target_slot_size) = drag_st.slots[drag_st.target];
+        let dragged_size = drag_st.slots[drag_st.from].1;
+        match drag_st.axis {
+            DragAxis::Row => {
+                let mut rel_top = target_slot_start - first_slot_top;
+                if drag_st.from < drag_st.target {
+                    rel_top += target_slot_size - dragged_size;
+                }
+                table_rows_el = table_rows_el.child(
+                    div()
+                        .absolute()
+                        .top(px(rel_top))
+                        .left_0()
+                        .right_0()
+                        .h(px(dragged_size))
+                        .bg(fade(theme.accent.primary, 0.08))
+                        .border_y_1()
+                        .border_color(fade(theme.accent.primary, 0.45)),
+                );
+            }
+            DragAxis::Column => {
+                let mut rel_left = target_slot_start - first_slot_left;
+                if drag_st.from < drag_st.target {
+                    rel_left += target_slot_size - dragged_size;
+                }
+                table_rows_el = table_rows_el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(rel_left))
+                        .w(px(dragged_size))
+                        .bg(fade(theme.accent.primary, 0.08))
+                        .border_x_1()
+                        .border_color(fade(theme.accent.primary, 0.45)),
+                );
+            }
+        }
     }
 
     scroll_box = scroll_box.child(table_rows_el);
@@ -743,47 +811,80 @@ fn grid_view<H: TableHost>(
         }
     }
 
+    let metrics_snapshot = grid.metrics.borrow().get(&start).cloned();
     if active_reorder.is_none() {
-        let metrics_snapshot = grid.metrics.borrow().get(&start).cloned();
-        if let Some(m) = metrics_snapshot
-            && let Some(table_bounds) = m.table_bounds
+        let active_row = grid
+            .hover_row_handle
+            .filter(|(t, _)| *t == start)
+            .map(|(_, r)| r)
+            .or_else(|| {
+                grid.hover_cell
+                    .filter(|(t, _, _)| *t == start)
+                    .map(|(_, r, _)| r)
+            })
+            .or_else(|| selected.map(|s| s.head.0));
+        if row_count > 1
+            && let Some(r) = active_row
+            && r < row_count
         {
-            let active_row = grid
-                .hover_cell
-                .filter(|(t, _, _)| *t == start)
-                .map(|(_, r, _)| r)
-                .or_else(|| grid.hover_row_handle.filter(|(t, _)| *t == start).map(|(_, r)| r));
-            if let Some(r) = active_row
-                && let Some(row_bounds) = m.rows.get(r)
-                && row_bounds.size.height > px(0.)
-            {
-                let top_rel = row_bounds.top() - table_bounds.top()
-                    + (row_bounds.size.height - px(22.)) * 0.5;
-                table_shell = table_shell.child(drag::row_drag_handle(start, r, top_rel, entity, cx));
-            }
+            let measured = metrics_snapshot.as_ref().and_then(|m| {
+                let tb = m.table_bounds?;
+                let rb = m.rows.get(r).copied().filter(|b| b.size.height > px(0.))?;
+                Some((rb.top() - tb.top() + px(1.), rb.size.height))
+            });
+            let (top_rel, row_h) = match measured {
+                Some(pair) => pair,
+                None => {
+                    if !measure_only {
+                        let next_entity = entity.clone();
+                        window.on_next_frame(move |_, cx| {
+                            let _ = next_entity.update(cx, |_, cx| cx.notify());
+                        });
+                    }
+                    (px(default_row_h * r as f32 + 1.), px(default_row_h))
+                }
+            };
+            table_shell = table_shell.child(drag::row_drag_handle(
+                start,
+                r,
+                top_rel,
+                row_h,
+                entity,
+                cx,
+            ));
+        }
 
-            let active_col = grid
-                .hover_cell
-                .filter(|(t, _, _)| *t == start)
-                .map(|(_, _, c)| c)
-                .or_else(|| grid.hover_col_handle.filter(|(t, _)| *t == start).map(|(_, c)| c));
-            if let Some(c) = active_col
-                && let Some(&col_w) = col_widths.get(c)
-            {
-                let mut col_x = px(0.);
-                for w in &col_widths[..c] {
-                    col_x += *w;
-                }
-                let center_x = col_x + scroll_x + col_w * 0.5;
-                if center_x >= px(8.) && center_x <= width - px(8.) {
-                    table_shell = table_shell.child(drag::col_drag_handle(
-                        start,
-                        c,
-                        center_x - px(13.),
-                        entity,
-                        cx,
-                    ));
-                }
+        let active_col = grid
+            .hover_col_handle
+            .filter(|(t, _)| *t == start)
+            .map(|(_, c)| c)
+            .or_else(|| {
+                grid.hover_cell
+                    .filter(|(t, _, _)| *t == start)
+                    .map(|(_, _, c)| c)
+            })
+            .or_else(|| selected.map(|s| s.head.1));
+        if columns > 1
+            && let Some(c) = active_col
+            && let Some(&col_w) = col_widths.get(c)
+        {
+            let mut col_x = px(0.);
+            for w in &col_widths[..c] {
+                col_x += *w;
+            }
+            let raw_left = col_x + scroll_x + px(1.);
+            let vis_left = raw_left.max(px(1.));
+            let vis_right = (raw_left + col_w).min((width - px(1.)).max(px(1.)));
+            let vis_w = vis_right - vis_left;
+            if vis_w >= px(16.) {
+                table_shell = table_shell.child(drag::col_drag_handle(
+                    start,
+                    c,
+                    vis_left,
+                    vis_w,
+                    entity,
+                    cx,
+                ));
             }
         }
     }
@@ -797,6 +898,54 @@ fn grid_view<H: TableHost>(
             scale,
             cx,
         ));
+        if !measure_only {
+            let owner_move = entity.clone();
+            let owner_up = entity.clone();
+            let owner_fallback_up = entity.clone();
+            table_shell = table_shell.child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, (), window, _| {
+                        let owner_m = owner_move.clone();
+                        let owner_f = owner_fallback_up.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Capture {
+                                return;
+                            }
+                            if event.pressed_button == Some(MouseButton::Left) {
+                                owner_m.update(cx, |this, cx| {
+                                    actions::handle_grid_mouse_move(this, event, cx);
+                                });
+                            } else {
+                                owner_f.update(cx, |this, cx| {
+                                    if this.table_state().reorder.is_some() {
+                                        actions::handle_grid_mouse_up(this, window, cx);
+                                    }
+                                });
+                            }
+                        });
+                        let owner_u = owner_up.clone();
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                                let handled = owner_u.update(cx, |this, cx| {
+                                    if this.table_state().reorder.is_some() {
+                                        actions::handle_grid_mouse_up(this, window, cx);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                                if handled {
+                                    cx.stop_propagation();
+                                }
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_0(),
+            );
+        }
     }
 
     if selected.is_some()
@@ -805,17 +954,25 @@ fn grid_view<H: TableHost>(
         && let Some(selection) = selected
         && let Some(bar) = toolbar::render_floating_toolbar(host, &range, &table, selection, entity, cx)
     {
+        let too_close_to_top = metrics_snapshot
+            .as_ref()
+            .and_then(|m| m.table_bounds)
+            .is_some_and(|b| f32::from(b.top()) < metrics::TITLEBAR_H + 8. + 34. + 26.);
+        let (placement, gap) = if too_close_to_top {
+            (PopoverPlacement::Below, 8.)
+        } else {
+            (PopoverPlacement::Above, 26.)
+        };
         table_shell = table_shell.child(
             div()
                 .absolute()
-                .top_0()
-                .left_0()
-                .size_0()
+                .inset_0()
                 .child(
                     DeferredPopoverPin::new(bar)
-                        .placement(PopoverPlacement::Above)
+                        .fill_anchor()
+                        .placement(placement)
                         .align(PopoverAlign::Start)
-                        .gap(6.)
+                        .gap(gap)
                         .priority(1),
                 ),
         );

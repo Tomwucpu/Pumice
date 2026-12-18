@@ -6,7 +6,7 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 
-use crate::ui::{anim, icons, theme::ActiveTheme};
+use crate::ui::{icons, theme::ActiveTheme};
 
 /// 垂直分割调宽拖拽条（5–8px 命中区 + 悬停/拖拽时显示 2px 强调线）。
 #[derive(IntoElement)]
@@ -98,8 +98,8 @@ pub enum GripOrientation {
 pub struct DragGrip {
     id: ElementId,
     bridge_id: ElementId,
-    anim_id: ElementId,
     orientation: GripOrientation,
+    bridge_span: Option<f32>,
     hovered: bool,
     on_hover: Box<dyn Fn(&bool, &mut Window, &mut App) + 'static>,
     on_mouse_down: Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>,
@@ -109,7 +109,6 @@ impl DragGrip {
     pub fn new(
         id: impl Into<ElementId>,
         bridge_id: impl Into<ElementId>,
-        anim_id: impl Into<ElementId>,
         orientation: GripOrientation,
         hovered: bool,
         on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
@@ -118,12 +117,17 @@ impl DragGrip {
         Self {
             id: id.into(),
             bridge_id: bridge_id.into(),
-            anim_id: anim_id.into(),
             orientation,
+            bridge_span: None,
             hovered,
             on_hover: Box::new(on_hover),
             on_mouse_down: Box::new(on_mouse_down),
         }
+    }
+
+    pub fn bridge_span(mut self, span: f32) -> Self {
+        self.bridge_span = Some(span);
+        self
     }
 }
 
@@ -131,8 +135,8 @@ impl RenderOnce for DragGrip {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = *cx.theme();
         let (pill_w, pill_h, icon) = match self.orientation {
-            GripOrientation::Vertical => (16., 22., icons::GRIP_VERTICAL),
-            GripOrientation::Horizontal => (26., 14., icons::GRIP_HORIZONTAL),
+            GripOrientation::Vertical => (18., 24., icons::GRIP_VERTICAL),
+            GripOrientation::Horizontal => (28., 16., icons::GRIP_HORIZONTAL),
         };
         let on_down = self.on_mouse_down;
         let on_hover = self.on_hover;
@@ -159,7 +163,7 @@ impl RenderOnce for DragGrip {
             .text_color(if self.hovered {
                 theme.accent.primary
             } else {
-                theme.text.muted
+                theme.text.secondary
             })
             .shadow(theme.shadow_card())
             .cursor(CursorStyle::OpenHand)
@@ -169,25 +173,23 @@ impl RenderOnce for DragGrip {
                 on_down(event, window, cx);
             });
 
-        let bridge = match self.orientation {
+        match self.orientation {
             GripOrientation::Vertical => div()
                 .id(self.bridge_id)
                 .w(px(24.))
-                .h(px(30.))
+                .h(px(self.bridge_span.unwrap_or(30.).max(30.)))
                 .flex()
                 .items_center()
                 .justify_start(),
             GripOrientation::Horizontal => div()
                 .id(self.bridge_id)
-                .w(px(26.))
-                .h(px(18.))
+                .w(px(self.bridge_span.unwrap_or(28.).max(28.)))
+                .h(px(22.))
                 .flex()
                 .items_start()
                 .justify_center(),
         }
         .on_hover(move |hovered, window, cx| on_hover(hovered, window, cx))
-        .child(pill);
-
-        anim::fade_in(bridge, self.anim_id, anim::HOVER)
+        .child(pill)
     }
 }

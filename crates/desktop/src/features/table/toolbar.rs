@@ -1,4 +1,4 @@
-//! 表格选中后浮出的对齐、行列增删与源码切换悬浮工具条。
+//! 表格选中后浮出的对齐、行列增删与删表悬浮工具条。
 
 use std::ops::Range;
 
@@ -121,12 +121,6 @@ pub fn render_floating_toolbar<H: TableHost>(
             actions::grid_remove_column,
         ))
         .child(Divider::vertical(14.).mx(2.).floating_dark())
-        .child(text_btn(
-            "grid-source",
-            "源码",
-            true,
-            actions::grid_toggle_source,
-        ))
         .child(delete_table_btn);
 
     let toolbar_gen = host.table_state().toolbar_gen;

@@ -61,6 +61,7 @@ pub struct ReorderDrag {
     pub start_pos: Point<Pixels>,
     pub current_pos: Point<Pixels>,
     pub slots: Vec<(f32, f32)>,
+    pub row_heights: Vec<f32>,
     pub anims: Vec<SlotAnim>,
     pub table_width: f32,
 }
@@ -121,13 +122,42 @@ impl ReorderDrag {
         }
         dragged_visual_start - target_start
     }
+
+    /// 计算松手瞬间（包括未跨位取消、拖动项落位与尚未完成让位的相邻项）各新下标的残余像素偏移。
+    pub fn settle_offsets(&mut self, now: Instant) -> HashMap<usize, f32> {
+        let mut offsets = HashMap::new();
+        let residual = self.residual_settle();
+        if residual.abs() > 0.5 {
+            offsets.insert(self.target, residual);
+        }
+        if self.from == self.target {
+            return offsets;
+        }
+        let dragged_size = self.slots[self.from].1;
+        for i in 0..self.slots.len() {
+            if i == self.from {
+                continue;
+            }
+            let cur = self.anims[i].current(now);
+            let (new_i, delta) = if self.from < self.target && i > self.from && i <= self.target {
+                (i - 1, cur + dragged_size)
+            } else if self.from > self.target && i >= self.target && i < self.from {
+                (i + 1, cur - dragged_size)
+            } else {
+                (i, cur)
+            };
+            if delta.abs() > 0.5 {
+                offsets.insert(new_i, delta);
+            }
+        }
+        offsets
+    }
 }
 
 pub struct SettleAnim {
     pub table: usize,
     pub axis: DragAxis,
-    pub index: usize,
-    pub from_offset: f32,
+    pub offsets: HashMap<usize, f32>,
     pub epoch: u64,
 }
 
@@ -136,6 +166,39 @@ pub struct TableMetrics {
     pub table_bounds: Option<Bounds<Pixels>>,
     pub rows: Vec<Bounds<Pixels>>,
     pub cols: Vec<Bounds<Pixels>>,
+}
+
+/// 渲染阶段同步记录的兜底几何参数，确保 `metrics` 尚未采样时仍可稳定计算拖拽槽位。
+#[derive(Clone, Default)]
+pub struct TableLayoutFallback {
+    pub table_width: f32,
+    pub scroll_x: f32,
+    pub default_row_h: f32,
+    pub row_count: usize,
+    pub col_widths: Vec<f32>,
+}
+
+impl TableLayoutFallback {
+    pub fn row_slots(&self) -> Vec<(f32, f32)> {
+        let h = self.default_row_h.max(24.0);
+        (0..self.row_count).map(|r| (r as f32 * h, h)).collect()
+    }
+
+    pub fn col_slots(&self) -> Vec<(f32, f32)> {
+        let mut x = self.scroll_x;
+        self.col_widths
+            .iter()
+            .map(|&w| {
+                let slot = (x, w.max(24.0));
+                x += w.max(24.0);
+                slot
+            })
+            .collect()
+    }
+
+    pub fn row_heights(&self) -> Vec<f32> {
+        vec![self.default_row_h.max(24.0); self.row_count]
+    }
 }
 
 pub type Cell = (usize, usize);
@@ -158,6 +221,7 @@ pub struct TableState {
     pub source_tables: HashSet<usize>,
     pub scrolls: RefCell<HashMap<usize, ScrollHandle>>,
     pub metrics: RefCell<HashMap<usize, TableMetrics>>,
+    pub layouts: RefCell<HashMap<usize, TableLayoutFallback>>,
     pub reorder: Option<ReorderDrag>,
     pub settle: Option<SettleAnim>,
     pub settle_epoch: u64,
@@ -189,12 +253,38 @@ mod tests {
             start_pos: point(px(10.), px(20.)),
             current_pos: point(px(10.), px(20.)),
             slots: vec![(0., 30.), (30., 30.), (60., 30.)],
+            row_heights: vec![30., 30., 30.],
             anims: vec![SlotAnim::at_rest(0.); 3],
             table_width: 200.,
         };
+        // 未跨过中点时松手，原位也应得到回弹残余偏移。
+        drag.update_position(point(px(10.), px(30.)));
+        assert_eq!(drag.target, 0);
+        let cancel_offsets = drag.settle_offsets(std::time::Instant::now());
+        assert!((cancel_offsets[&0] - 10.).abs() < 0.01);
+
+        // 跨过第 1 行中点后，target=1 且第 1 行开始让位动画。
         drag.update_position(point(px(10.), px(65.)));
         assert_eq!(drag.target, 1);
         assert!(drag.anims[1].to < 0.);
         assert!((drag.residual_settle() - 15.).abs() < 0.01);
+        let offsets = drag.settle_offsets(std::time::Instant::now());
+        assert!((offsets[&1] - 15.).abs() < 0.01);
+        // 刚刚重定向让位、尚未到达目标的相邻行（新下标 0）也应被纳入平滑落位。
+        assert!(offsets.contains_key(&0));
+    }
+
+    #[test]
+    fn layout_fallback_builds_valid_row_and_col_slots() {
+        let fb = super::TableLayoutFallback {
+            table_width: 300.,
+            scroll_x: -20.,
+            default_row_h: 36.,
+            row_count: 3,
+            col_widths: vec![100., 120., 140.],
+        };
+        assert_eq!(fb.row_slots(), vec![(0., 36.), (36., 36.), (72., 36.)]);
+        assert_eq!(fb.col_slots(), vec![(-20., 100.), (80., 120.), (200., 140.)]);
+        assert_eq!(fb.row_heights(), vec![36., 36., 36.]);
     }
 }
