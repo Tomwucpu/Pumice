@@ -28,6 +28,8 @@ pub(crate) struct Projection {
     ranges: Vec<(Range<usize>, Range<usize>)>,
     code_spans: Vec<Range<usize>>,
     pub(crate) key_spans: Vec<Range<usize>>,
+    bg_pill_spans: Vec<(Range<usize>, Hsla)>,
+    hit_spans: Vec<Range<usize>>,
     pub(crate) display: SharedString,
     pub(crate) runs: Vec<TextRun>,
     run_scales: Vec<RunScale>,
@@ -131,6 +133,23 @@ impl Projection {
             })
             .filter(|pf| pf.line.end > start && pf.line.start < span.end)
             .collect();
+        let inline_maths: Vec<&pumice_core::MathSpan> = (!source && !in_code)
+            .then(|| {
+                syntax.into_iter().flat_map(|syntax| {
+                    let idx = syntax.math.partition_point(|m| m.range.end <= start);
+                    syntax.math[idx..]
+                        .iter()
+                        .take_while(|m| m.range.start < span.end)
+                        .filter(|m| {
+                            m.kind == pumice_core::MathKind::Inline
+                                && m.range.end > start
+                                && m.range.start < span.end
+                        })
+                })
+            })
+            .into_iter()
+            .flatten()
+            .collect();
         let fence_line = syntax.is_some_and(|syntax| {
             syntax.code_block_at(start).is_some_and(|block| {
                 block.open_line.start == start
@@ -175,6 +194,12 @@ impl Projection {
             points.push(pf.fence.start.clamp(span.start, span.end));
             points.push(pf.fence.end.clamp(span.start, span.end));
         }
+        for math in &inline_maths {
+            points.push(math.open.start.clamp(span.start, span.end));
+            points.push(math.open.end.clamp(span.start, span.end));
+            points.push(math.close.start.clamp(span.start, span.end));
+            points.push(math.close.end.clamp(span.start, span.end));
+        }
         if let Some(strike_from) = task_strike_from {
             points.push(strike_from.clamp(span.start, span.end));
         }
@@ -190,6 +215,8 @@ impl Projection {
             ranges: Vec::new(),
             code_spans: Vec::new(),
             key_spans: Vec::new(),
+            bg_pill_spans: Vec::new(),
+            hit_spans: Vec::new(),
             display: "".into(),
             runs: Vec::new(),
             run_scales: Vec::new(),
@@ -311,7 +338,10 @@ impl Projection {
                         run.font.family = theme.mono().into();
                         if !source {
                             run.color = theme.markdown.kbd_fg.into();
-                            run_scale.scale = metrics::KBD_SCALE;
+                            run_scale = RunScale {
+                                scale: metrics::KBD_SCALE,
+                                y_shift: metrics::KBD_Y_SHIFT,
+                            };
                         }
                     }
                     MarkdownStyle::Math => {
@@ -405,7 +435,21 @@ impl Projection {
                 }
                 run.underline = None;
                 run.background_color = None;
+                inline_code_source = None;
                 run_scale = RunScale::NORMAL;
+            }
+            if let Some(math) = inline_maths
+                .iter()
+                .find(|m| m.range.contains(&range.start))
+            {
+                if math.open.contains(&range.start) || math.close.contains(&range.start) {
+                    run.color = theme.text.muted.into();
+                    run.background_color = None;
+                    run_scale = RunScale::NORMAL;
+                } else if math.content.contains(&range.start) {
+                    run.font.family = theme.mono().into();
+                    run.background_color = Some(theme.markdown.inline_code_bg.into());
+                }
             }
             if let Some(underline) = &mut run.underline
                 && underline.color.is_none()
@@ -461,6 +505,8 @@ impl Projection {
                     TokenKind::Tag => run.color = theme.syntax.tag.into(),
                 }
             }
+            let style_bg = (!source && !in_code).then_some(run.background_color).flatten();
+            let mut is_hit = false;
             if let Some(hit) = hits.iter().find(|hit| hit.contains(&range.start)) {
                 let color = if current == Some(hit) {
                     theme.states.find_current
@@ -468,6 +514,7 @@ impl Projection {
                     theme.states.find
                 };
                 run.background_color = Some(color.into());
+                is_hit = true;
             }
             if marked.is_some_and(|marked| marked.contains(&range.start)) {
                 run.underline = Some(UnderlineStyle {
@@ -479,9 +526,11 @@ impl Projection {
             run.len = display_text.len();
             let d_start = display.len();
             let d_end = d_start + run.len;
+            let mut in_code_pill = false;
             if run.len > 0
                 && let Some(src) = inline_code_source
             {
+                in_code_pill = true;
                 if last_code_source.as_ref() == Some(&src)
                     && let Some(last) = result.code_spans.last_mut()
                 {
@@ -493,6 +542,7 @@ impl Projection {
             } else if run.len > 0 {
                 last_code_source = None;
             }
+            let mut in_key_pill = false;
             if !source
                 && d_start < d_end
                 && styles
@@ -500,12 +550,36 @@ impl Projection {
                     .any(|s| s.style == MarkdownStyle::Keyboard && s.range.contains(&range.start))
                 && !marks.iter().any(|m| m.token.contains(&range.start))
             {
+                in_key_pill = true;
                 if let Some(last) = result.key_spans.last_mut()
                     && last.end == d_start
                 {
                     last.end = d_end;
                 } else {
                     result.key_spans.push(d_start..d_end);
+                }
+            }
+            if d_start < d_end
+                && !in_code_pill
+                && !in_key_pill
+                && let Some(bg) = style_bg
+            {
+                if let Some(last) = result.bg_pill_spans.last_mut()
+                    && last.0.end == d_start
+                    && last.1 == bg
+                {
+                    last.0.end = d_end;
+                } else {
+                    result.bg_pill_spans.push((d_start..d_end, bg));
+                }
+            }
+            if d_start < d_end && is_hit {
+                if let Some(last) = result.hit_spans.last_mut()
+                    && last.end == d_start
+                {
+                    last.end = d_end;
+                } else {
+                    result.hit_spans.push(d_start..d_end);
                 }
             }
             if let Some(src) = collapsed_emoji_source
@@ -526,8 +600,26 @@ impl Projection {
         &self.code_spans
     }
 
+    pub(crate) fn bg_pill_spans(&self) -> &[(Range<usize>, Hsla)] {
+        &self.bg_pill_spans
+    }
+
+    pub(super) fn attach_formula(&mut self, display: Range<usize>, image: FormulaImage) {
+        self.bg_pill_spans
+            .retain(|(r, _)| !(display.start < r.end && r.start < display.end));
+        self.formulas.push((display, image));
+    }
+
     pub(crate) fn has_scaled_runs(&self) -> bool {
         self.run_scales.iter().any(|s| *s != RunScale::NORMAL)
+    }
+
+    pub(crate) fn needs_rich_layout(&self) -> bool {
+        self.has_scaled_runs()
+            || !self.formulas.is_empty()
+            || !self.code_spans.is_empty()
+            || !self.key_spans.is_empty()
+            || !self.bg_pill_spans.is_empty()
     }
 
     pub(crate) fn apply_cell_styling(
@@ -733,6 +825,8 @@ pub(super) fn display_formula_shape(
             ranges: vec![(source, 0..1)],
             code_spans: vec![],
             key_spans: vec![],
+            bg_pill_spans: vec![],
+            hit_spans: vec![],
             display: " ".into(),
             runs: vec![],
             run_scales: vec![],
@@ -766,13 +860,11 @@ impl RowLayout {
 pub(crate) fn extract_bg_spans(projection: &mut Projection) -> Vec<(Range<usize>, Hsla)> {
     let mut bg_spans = Vec::new();
     let mut d_pos = 0;
-    let code_spans = &projection.code_spans;
-    let key_spans = &projection.key_spans;
+    let hit_spans = &projection.hit_spans;
     for run in &mut projection.runs {
         let d_end = d_pos + run.len;
         if let Some(bg) = run.background_color.take()
-            && !code_spans.iter().any(|c| c.start <= d_pos && d_end <= c.end)
-            && !key_spans.iter().any(|k| k.start <= d_pos && d_end <= k.end)
+            && hit_spans.iter().any(|h| h.start <= d_pos && d_end <= h.end)
         {
             bg_spans.push((d_pos..d_end, bg));
         }
@@ -811,6 +903,72 @@ pub(crate) fn shape_unwrapped_line(
         .ok()
         .and_then(|mut lines| lines.drain(..).next())
         .unwrap_or_default()
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct InlineInset {
+    outer_x: Pixels,
+    pad_x: Pixels,
+    has_left_edge: bool,
+    has_right_edge: bool,
+}
+
+fn inline_inset_for_piece(
+    projection: &Projection,
+    seg: &Range<usize>,
+    is_formula: bool,
+) -> InlineInset {
+    let font_scale = (f32::from(projection.font_size) / metrics::BODY_SIZE).max(0.5);
+    if is_formula
+        && let Some((owner, _)) = projection
+            .formulas
+            .iter()
+            .find(|(r, _)| r.start <= seg.start && seg.end <= r.end)
+    {
+        return InlineInset {
+            outer_x: px(metrics::INLINE_MATH_MARGIN_X * font_scale),
+            pad_x: px(0.),
+            has_left_edge: seg.start == owner.start,
+            has_right_edge: seg.end == owner.end,
+        };
+    }
+    if let Some(owner) = projection
+        .key_spans
+        .iter()
+        .find(|r| r.start <= seg.start && seg.end <= r.end)
+    {
+        return InlineInset {
+            outer_x: px(metrics::KBD_MARGIN_X * font_scale),
+            pad_x: px(metrics::KBD_PAD_X * font_scale),
+            has_left_edge: seg.start == owner.start,
+            has_right_edge: seg.end == owner.end,
+        };
+    }
+    if let Some(owner) = projection
+        .code_spans
+        .iter()
+        .find(|r| r.start <= seg.start && seg.end <= r.end)
+    {
+        return InlineInset {
+            outer_x: px(metrics::INLINE_CODE_MARGIN_X * font_scale),
+            pad_x: px(metrics::INLINE_CODE_PAD_X * font_scale),
+            has_left_edge: seg.start == owner.start,
+            has_right_edge: seg.end == owner.end,
+        };
+    }
+    if let Some((owner, _)) = projection
+        .bg_pill_spans
+        .iter()
+        .find(|(r, _)| r.start <= seg.start && seg.end <= r.end)
+    {
+        return InlineInset {
+            outer_x: px(metrics::INLINE_BG_MARGIN_X * font_scale),
+            pad_x: px(metrics::INLINE_BG_PAD_X * font_scale),
+            has_left_edge: seg.start == owner.start,
+            has_right_edge: seg.end == owner.end,
+        };
+    }
+    InlineInset::default()
 }
 
 pub(crate) fn shape_rich_row(
@@ -867,29 +1025,48 @@ pub(crate) fn shape_rich_row(
         g_pos = g_end;
     }
 
-    // 用公式区间切开文字分组，使公式独立换行并基于实际图像尺寸排版。
-    let mut pieces = Vec::new();
-    let mut formula_ix = 0;
-    for (range, scale) in groups {
-        let mut start = range.start;
-        while let Some((formula, image)) = projection.formulas.get(formula_ix) {
-            if formula.start >= range.end { break; }
-            if start < formula.start {
-                pieces.push((start..formula.start, scale, None));
-            }
-            if range.end <= formula.end && start > formula.start {
-                start = formula.end;
-                if range.end == formula.end { formula_ix += 1; }
-                break;
-            }
-            if start <= formula.start {
-                pieces.push((formula.clone(), scale, Some(image.clone())));
-            }
-            start = formula.end;
-            if range.end < formula.end { break; }
-            formula_ix += 1;
+    // 按公式与行内样式胶囊边界切分排版片段，为内边距与外边距预留精确布局宽度。
+    let mut cut_points = vec![0usize, display.len()];
+    for (range, _) in &groups {
+        cut_points.push(range.start);
+        cut_points.push(range.end);
+    }
+    for (formula, _) in &projection.formulas {
+        cut_points.push(formula.start.min(display.len()));
+        cut_points.push(formula.end.min(display.len()));
+    }
+    for span in &projection.code_spans {
+        cut_points.push(span.start.min(display.len()));
+        cut_points.push(span.end.min(display.len()));
+    }
+    for span in &projection.key_spans {
+        cut_points.push(span.start.min(display.len()));
+        cut_points.push(span.end.min(display.len()));
+    }
+    for (span, _) in &projection.bg_pill_spans {
+        cut_points.push(span.start.min(display.len()));
+        cut_points.push(span.end.min(display.len()));
+    }
+    cut_points.sort_unstable();
+    cut_points.dedup();
+
+    let mut pieces: Vec<(Range<usize>, RunScale, Option<FormulaImage>, InlineInset)> = Vec::new();
+    for pair in cut_points.windows(2) {
+        let seg = pair[0]..pair[1];
+        if seg.is_empty() {
+            continue;
         }
-        if start < range.end { pieces.push((start..range.end, scale, None)); }
+        let rs = groups
+            .iter()
+            .find(|(r, _)| r.start <= seg.start && seg.end <= r.end)
+            .map_or(RunScale::NORMAL, |(_, s)| *s);
+        let formula = projection
+            .formulas
+            .iter()
+            .find(|(r, _)| r.start <= seg.start && seg.end <= r.end)
+            .map(|(_, img)| img.clone());
+        let inset = inline_inset_for_piece(projection, &seg, formula.is_some());
+        pieces.push((seg, rs, formula, inset));
     }
 
     let mut sublines = Vec::new();
@@ -904,36 +1081,78 @@ pub(crate) fn shape_rich_row(
             for chunk in chunks.iter() {
                 if let Some(image) = &chunk.formula {
                     top = top.max(image.ascent * chunk.formula_scale - norm_baseline);
-                    bottom = bottom.max(image.descent * chunk.formula_scale - (projection.line_height - norm_baseline));
+                    bottom = bottom.max(
+                        image.descent * chunk.formula_scale
+                            - (projection.line_height - norm_baseline),
+                    );
                 }
             }
             sublines.push(RichSubline {
-                display_range: range, extra_top: top, extra_bottom: bottom,
+                display_range: range,
+                extra_top: top,
+                extra_bottom: bottom,
                 chunks: std::mem::take(chunks),
             });
         }
     };
 
-    for (group_range, rs, formula) in pieces {
+    for (group_range, rs, formula, inset) in pieces {
         if let Some(image) = formula {
-            let scale = (text_width / image.width).min(1.0);
-            let width = image.width * scale;
-            if cur_x + width > text_width && !cur_chunks.is_empty() {
+            if !cur_chunks.is_empty()
+                && cur_x + inset.outer_x + image.width.min(text_width) > text_width
+            {
                 flush_subline(&mut sublines, &mut cur_chunks);
                 cur_x = px(0.);
             }
+            let scale = (text_width / image.width).min(1.0);
+            let width = image.width * scale;
+            let left_gap = if inset.has_left_edge && !cur_chunks.is_empty() {
+                inset.outer_x
+            } else {
+                px(0.)
+            };
+            let x_start = cur_x + left_gap;
             cur_chunks.push(RichChunk {
-                display_range: group_range, x_start: cur_x, x_end: cur_x + width,
-                y_offset: norm_baseline - image.ascent * scale, shaped: None,
-                formula: Some(image), formula_scale: scale,
+                display_range: group_range,
+                x_start,
+                x_end: x_start + width,
+                y_offset: norm_baseline - image.ascent * scale,
+                shaped: None,
+                formula: Some(image),
+                formula_scale: scale,
             });
-            cur_x += width;
+            cur_x = x_start
+                + width
+                + if inset.has_right_edge {
+                    inset.outer_x
+                } else {
+                    px(0.)
+                };
             continue;
         }
         let chunk_font_size = projection.font_size * rs.scale;
         let mut rem_start = group_range.start;
         let group_end = group_range.end;
         while rem_start < group_end {
+            let at_piece_start = rem_start == group_range.start;
+            let left_pad = if (at_piece_start && inset.has_left_edge)
+                || (cur_chunks.is_empty() && inset.pad_x > px(0.))
+            {
+                inset.pad_x
+            } else {
+                px(0.)
+            };
+            let left_outer = if at_piece_start && inset.has_left_edge && !cur_chunks.is_empty() {
+                inset.outer_x
+            } else {
+                px(0.)
+            };
+            let left_gap = left_outer + left_pad;
+            if !cur_chunks.is_empty() && cur_x + left_gap >= text_width {
+                flush_subline(&mut sublines, &mut cur_chunks);
+                cur_x = px(0.);
+                continue;
+            }
             let rem_runs = slice_runs(&run_offsets, rem_start, group_end);
             let slice = &display[rem_start..group_end];
             let shaped = shape_unwrapped_line(
@@ -947,19 +1166,32 @@ pub(crate) fn shape_rich_row(
                 (projection.line_height - shaped_layout.ascent - shaped_layout.descent) / 2.
                     + shaped_layout.ascent;
             let y_offset = norm_baseline - chunk_baseline + projection.font_size * rs.y_shift;
-            if cur_x + shaped_layout.width <= text_width {
-                let x_end = cur_x + shaped_layout.width;
+            let right_pad = if inset.has_right_edge {
+                inset.pad_x
+            } else {
+                px(0.)
+            };
+            let right_outer = if inset.has_right_edge {
+                inset.outer_x
+            } else {
+                px(0.)
+            };
+            if cur_x + left_gap + shaped_layout.width + right_pad <= text_width {
+                let x_start = cur_x + left_gap;
+                let x_end = x_start + shaped_layout.width;
                 cur_chunks.push(RichChunk {
                     display_range: rem_start..group_end,
-                    x_start: cur_x,
+                    x_start,
                     x_end,
                     y_offset,
-                    shaped: Some(shaped), formula: None, formula_scale: 1.0,
+                    shaped: Some(shaped),
+                    formula: None,
+                    formula_scale: 1.0,
                 });
-                cur_x = x_end;
+                cur_x = x_end + right_pad + right_outer;
                 break;
             }
-            let avail = (text_width - cur_x).max(px(0.));
+            let avail = (text_width - cur_x - left_gap - inset.pad_x).max(px(0.));
             let mut best_fit = 0;
             let mut word_fit = 0;
             let mut prev_space = false;
@@ -999,13 +1231,16 @@ pub(crate) fn shape_rich_row(
                 (projection.line_height - piece_layout.ascent - piece_layout.descent) / 2.
                     + piece_layout.ascent;
             let piece_y = norm_baseline - piece_baseline + projection.font_size * rs.y_shift;
-            let x_end = cur_x + piece_layout.width;
+            let x_start = cur_x + left_gap;
+            let x_end = x_start + piece_layout.width;
             cur_chunks.push(RichChunk {
                 display_range: rem_start..piece_end,
-                x_start: cur_x,
+                x_start,
                 x_end,
                 y_offset: piece_y,
-                shaped: Some(piece_shaped), formula: None, formula_scale: 1.0,
+                shaped: Some(piece_shaped),
+                formula: None,
+                formula_scale: 1.0,
             });
             flush_subline(&mut sublines, &mut cur_chunks);
             cur_x = px(0.);
@@ -1440,5 +1675,66 @@ mod tests {
         assert!(expanded.collapsed_emojis.is_empty());
         let runs = runs_of(&expanded);
         assert!(runs.iter().any(|(s, c, _)| s == ":" && *c == muted));
+    }
+
+    #[test]
+    fn expanded_inline_code_and_pills_exclude_delimiters_and_separate_hits() {
+        let theme = theme::light();
+        let text = "前 `code` 中 <kbd>Ctrl</kbd> ==高亮== $x^2$ 后";
+        let md = Markdown::parse_with(text, MarkdownOptions::all());
+        let code_pos = text.find("code").unwrap();
+        let kbd_pos = text.find("Ctrl").unwrap();
+        let mark_pos = text.find("高亮").unwrap();
+        let math_pos = text.find("x^2").unwrap();
+        let mut revealed = md.inline_owners_at(code_pos);
+        revealed.extend(md.inline_owners_at(kbd_pos));
+        revealed.extend(md.inline_owners_at(mark_pos));
+        revealed.extend(md.inline_owners_at(math_pos));
+        let hit_range = text.find("中").unwrap()..text.find("中").unwrap() + "中".len();
+
+        let mut proj = Projection::new(
+            text,
+            0,
+            Some(&md),
+            &revealed,
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[hit_range],
+            None,
+        );
+
+        assert_eq!(proj.display.as_ref(), text);
+        assert_eq!(proj.code_spans().len(), 1);
+        let code_span = &proj.code_spans()[0];
+        assert_eq!(&proj.display[code_span.clone()], "code");
+
+        assert_eq!(proj.key_spans.len(), 1);
+        assert_eq!(&proj.display[proj.key_spans[0].clone()], "Ctrl");
+
+        // 高亮与展开态行内公式进入 bg_pill_spans，不含定界符，且不包含纯检索命中 `hit_spans`。
+        assert_eq!(proj.bg_pill_spans().len(), 2);
+        assert_eq!(&proj.display[proj.bg_pill_spans()[0].0.clone()], "高亮");
+        assert_eq!(&proj.display[proj.bg_pill_spans()[1].0.clone()], "x^2");
+
+        let extracted_hits = super::extract_bg_spans(&mut proj);
+        assert_eq!(extracted_hits.len(), 1);
+        assert_eq!(&proj.display[extracted_hits[0].0.clone()], "中");
+        assert!(proj.runs.iter().all(|r| r.background_color.is_none()));
+    }
+
+    #[test]
+    fn heading_inline_code_and_highlight_request_rich_layout() {
+        let code_heading = project("# `code`", RenderMode::Live, &[]);
+        assert!(code_heading.needs_rich_layout());
+
+        let highlight_para =
+            project_with("==重点==", RenderMode::Live, &[], MarkdownOptions::all());
+        assert!(highlight_para.needs_rich_layout());
     }
 }

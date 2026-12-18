@@ -41,12 +41,70 @@ impl Geometry {
             if display_pos <= chunk.display_range.end {
                 let local = display_pos - chunk.display_range.start;
                 return chunk.shaped.as_ref().map_or_else(
-                    || if local * 2 >= chunk.display_range.len() { chunk.x_end } else { chunk.x_start },
+                    || {
+                        if local * 2 >= chunk.display_range.len() {
+                            chunk.x_end
+                        } else {
+                            chunk.x_start
+                        }
+                    },
                     |text| chunk.x_start + text.unwrapped_layout.x_for_index(local),
                 );
             }
         }
         sub.chunks.last().map_or(px(0.), |c| c.x_end)
+    }
+
+    fn rich_span_x_range(
+        sub: &RichSubline,
+        seg_start: usize,
+        seg_end: usize,
+    ) -> (Pixels, Pixels) {
+        let x0 = sub
+            .chunks
+            .iter()
+            .find(|c| c.display_range.start <= seg_start && seg_start < c.display_range.end)
+            .map_or_else(
+                || Self::rich_x_in_subline(sub, seg_start),
+                |chunk| {
+                    let local = seg_start - chunk.display_range.start;
+                    chunk.shaped.as_ref().map_or(chunk.x_start, |text| {
+                        chunk.x_start + text.unwrapped_layout.x_for_index(local)
+                    })
+                },
+            );
+        let x1 = sub
+            .chunks
+            .iter()
+            .find(|c| c.display_range.start < seg_end && seg_end <= c.display_range.end)
+            .map_or_else(
+                || Self::rich_x_in_subline(sub, seg_end),
+                |chunk| {
+                    let local = seg_end - chunk.display_range.start;
+                    chunk.shaped.as_ref().map_or(chunk.x_end, |text| {
+                        chunk.x_start + text.unwrapped_layout.x_for_index(local)
+                    })
+                },
+            );
+        (x0, x1)
+    }
+
+    fn rich_caret_x(sub: &RichSubline, display_pos: usize, projection: &Projection) -> Pixels {
+        let starts_pill = projection
+            .code_spans()
+            .iter()
+            .chain(projection.key_spans.iter())
+            .chain(projection.bg_pill_spans().iter().map(|(r, _)| r))
+            .any(|r| r.start == display_pos);
+        if starts_pill
+            && let Some(chunk) = sub
+                .chunks
+                .iter()
+                .find(|c| c.display_range.start == display_pos)
+        {
+            return chunk.x_start;
+        }
+        Self::rich_x_in_subline(sub, display_pos)
     }
 
     fn for_each_display_span(&self, span: &Range<usize>, mut f: impl FnMut(Bounds<Pixels>)) {
@@ -118,20 +176,31 @@ impl Geometry {
                     }
                     let mut seg_start = span.start.max(sub.display_range.start);
                     let mut seg_end = span.end.min(sub.display_range.end);
+                    let mut has_formula = false;
                     for chunk in &sub.chunks {
-                        if chunk.formula.is_some() && chunk.display_range.start < seg_end && seg_start < chunk.display_range.end {
+                        if chunk.formula.is_some()
+                            && chunk.display_range.start < seg_end
+                            && seg_start < chunk.display_range.end
+                        {
                             seg_start = seg_start.min(chunk.display_range.start);
                             seg_end = seg_end.max(chunk.display_range.end);
+                            has_formula = true;
                         }
                     }
                     if seg_start >= seg_end {
                         continue;
                     }
-                    let x0 = self.bounds.left() + Self::rich_x_in_subline(sub, seg_start);
-                    let x1 = self.bounds.left() + Self::rich_x_in_subline(sub, seg_end);
+                    let (local_x0, local_x1) = Self::rich_span_x_range(sub, seg_start, seg_end);
+                    let x0 = self.bounds.left() + local_x0;
+                    let x1 = self.bounds.left() + local_x1;
+                    let (rect_top, rect_h) = if has_formula {
+                        (sub_y, height)
+                    } else {
+                        (sub_y + sub.extra_top, self.line_height)
+                    };
                     f(Bounds::new(
-                        point(x0, sub_y),
-                        size((x1 - x0).max(px(0.)), height),
+                        point(x0, rect_top),
+                        size((x1 - x0).max(px(0.)), rect_h),
                     ));
                 }
             }
@@ -140,11 +209,35 @@ impl Geometry {
 
     pub fn paint_code_pills(&self, theme: &Theme, window: &mut Window) {
         let projection = self.projection();
-        if projection.code_spans().is_empty() && projection.key_spans.is_empty() {
+        if projection.code_spans().is_empty()
+            && projection.key_spans.is_empty()
+            && projection.bg_pill_spans().is_empty()
+        {
             return;
         }
-        let v_pad = (self.line_height * 0.12).clamp(px(2.5), px(6.));
         let text_scale = (f32::from(projection.font_size) / metrics::BODY_SIZE).max(0.5);
+        let bg_pad_x = px(metrics::INLINE_BG_PAD_X * text_scale);
+        let bg_v_pad = (self.line_height * 0.1).clamp(px(2. * text_scale), px(3.5 * text_scale));
+        let bg_radius = Corners::all(px(2.5));
+        for (span, color) in projection.bg_pill_spans() {
+            self.for_each_display_span(span, |rect| {
+                window.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(rect.left() - bg_pad_x, rect.top() + bg_v_pad),
+                            size(
+                                (rect.size.width + bg_pad_x * 2.).max(px(4.)),
+                                (self.line_height - bg_v_pad * 2.).max(px(4.)),
+                            ),
+                        ),
+                        *color,
+                    )
+                    .corner_radii(bg_radius),
+                );
+            });
+        }
+
+        let v_pad = (self.line_height * 0.12).clamp(px(2.5 * text_scale), px(6. * text_scale));
         let h_pad = px(metrics::INLINE_CODE_PAD_X * text_scale);
         let radius = Corners::all(px(3.));
 
@@ -167,10 +260,12 @@ impl Geometry {
                 ));
             });
         }
+        let kbd_pad_x = px(metrics::KBD_PAD_X * text_scale);
+        let kbd_v_pad =
+            (self.line_height * 0.11).clamp(px(2.0 * text_scale), px(3.5 * text_scale));
+        let kbd_bottom = px(2.0 * text_scale).clamp(px(1.5), px(3.0));
         for span in &projection.key_spans {
             self.for_each_display_span(span, |rect| {
-                let kbd_pad_x = px(4.5);
-                let kbd_v_pad = (self.line_height * 0.14).clamp(px(3.), px(4.5));
                 let pill = Bounds::new(
                     point(rect.left() - kbd_pad_x, rect.top() + kbd_v_pad),
                     size(
@@ -183,7 +278,7 @@ impl Geometry {
                     radius,
                     theme.markdown.kbd_bg,
                     Edges {
-                        bottom: px(2.5),
+                        bottom: kbd_bottom,
                         ..Edges::all(px(1.))
                     },
                     theme.markdown.kbd_border,
@@ -254,7 +349,7 @@ impl Geometry {
                 let mut y = self.bounds.top();
                 for (sub_ix, sub) in sublines.iter().enumerate() {
                     if display < sub.display_range.end || sub_ix == last {
-                        let x = Self::rich_x_in_subline(sub, display);
+                        let x = Self::rich_caret_x(sub, display, projection);
                         return Some(point(self.bounds.left() + x, y + sub.extra_top));
                     }
                     y += sub.height(self.line_height);
@@ -425,4 +520,105 @@ pub(crate) fn hit(
         }
     })?;
     Some(row.byte_at(point))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use gpui::{Bounds, SharedString, point, px, size};
+    use pumice_core::{Markdown, MarkdownOptions};
+
+    use super::Geometry;
+    use crate::features::editor::{
+        layout::RenderMode,
+        projection::{Projection, RichChunk, RichSubline, RowLayout},
+        state::{ShapeEntry, ShapeKey},
+    };
+    use crate::ui::theme::{self, EditorScale};
+
+    #[test]
+    fn rich_span_bounds_respect_extra_top_and_pill_x_margins() {
+        let theme = theme::light();
+        let text = "`code` 后";
+        let md = Markdown::parse_with(text, MarkdownOptions::all());
+        let proj = Projection::new(
+            text,
+            0,
+            Some(&md),
+            &md.inline_owners_at(text.find('c').unwrap()),
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+        );
+        // 模拟：chunk 0 (`) [0..1] 位于 0..6，chunk 1 (code) [1..5] 预留外边距后位于 12.5..44.5。
+        let sub = RichSubline {
+            display_range: 0..proj.display.len(),
+            extra_top: px(8.),
+            extra_bottom: px(2.),
+            chunks: vec![
+                RichChunk {
+                    display_range: 0..1,
+                    x_start: px(0.),
+                    x_end: px(6.),
+                    y_offset: px(0.),
+                    shaped: None,
+                    formula: None,
+                    formula_scale: 1.0,
+                },
+                RichChunk {
+                    display_range: 1..5,
+                    x_start: px(12.5),
+                    x_end: px(44.5),
+                    y_offset: px(0.),
+                    shaped: None,
+                    formula: None,
+                    formula_scale: 1.0,
+                },
+                RichChunk {
+                    display_range: 5..proj.display.len(),
+                    x_start: px(51.),
+                    x_end: px(70.),
+                    y_offset: px(0.),
+                    shaped: None,
+                    formula: None,
+                    formula_scale: 1.0,
+                },
+            ],
+        };
+        let line_height = proj.line_height;
+        let shape = Rc::new(ShapeEntry {
+            key: ShapeKey::default(),
+            layout: RowLayout::Rich(vec![sub]),
+            projection: proj,
+            bg_spans: Vec::new(),
+        });
+        let geom = Geometry {
+            bounds: Bounds::new(point(px(10.), px(20.)), size(px(200.), line_height + px(10.))),
+            shape,
+            line_height,
+            selection: theme.states.sel,
+        };
+
+        let mut rects = Vec::new();
+        geom.for_each_display_span(&(1..5), |rect| rects.push(rect));
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].left(), px(22.5));
+        assert_eq!(rects[0].right(), px(54.5));
+        assert_eq!(rects[0].top(), px(28.));
+        assert_eq!(rects[0].size.height, line_height);
+
+        // 光标落在展开态 `code` 开头（display=1）时应落入胶囊内部起点 x=12.5，而非反引号末尾 x=6。
+        let caret = geom.position(1).unwrap();
+        assert_eq!(caret.x, px(22.5));
+        assert_eq!(caret.y, px(28.));
+        let _ = SharedString::from("");
+    }
 }

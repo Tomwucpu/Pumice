@@ -27,7 +27,7 @@ impl EditorView {
         Key {
             tex: doc.slice(formula.content.clone()),
             kind: formula.kind,
-            em: f32::from(em).round() as u16,
+            em_x10: (f32::from(em) * 10.0).round() as u16,
             dark,
         }
     }
@@ -576,7 +576,11 @@ impl EditorView {
         if self.editor.source || formula.kind != MathKind::Display {
             return None;
         }
-        let key = self.math_key(formula, px(self.scale.body_size()), dark);
+        let key = self.math_key(
+            formula,
+            px(self.scale.body_size() * metrics::MATH_DISPLAY_SCALE),
+            dark,
+        );
         let snap = self
             .source_reveals
             .borrow()

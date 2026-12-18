@@ -30,10 +30,20 @@ pub const CODE_FONT_SIZE: f32 = 14.4;
 pub const CODE_LINE_HEIGHT: f32 = 24.;
 /// 行内代码、键盘按键与上下标相对父文本的字号缩放比例（对齐 Typora CSS）。
 pub const INLINE_CODE_SCALE: f32 = 0.9;
-pub const KBD_SCALE: f32 = 0.8;
+pub const KBD_SCALE: f32 = 0.75;
+pub const KBD_Y_SHIFT: f32 = -0.03;
 pub const SUP_SUB_SCALE: f32 = 0.75;
-/// 行内代码胶囊的左右内边距。
-pub const INLINE_CODE_PAD_X: f32 = 3.;
+/// 行内代码、键盘按键、背景高亮与行内公式的左右内边距及外边距基准（px@16px）。
+pub const INLINE_CODE_PAD_X: f32 = 4.;
+pub const INLINE_CODE_MARGIN_X: f32 = 2.5;
+pub const KBD_PAD_X: f32 = 5.5;
+pub const KBD_MARGIN_X: f32 = 2.5;
+pub const INLINE_BG_PAD_X: f32 = 2.5;
+pub const INLINE_BG_MARGIN_X: f32 = 1.5;
+pub const INLINE_MATH_MARGIN_X: f32 = 2.0;
+/// 对齐 Typora 1.14.9（MathJax 4 `matchFontHeight` 匹配正文 x-height 与行内 `zoom: .95`）。
+pub const MATH_DISPLAY_SCALE: f32 = 1.20;
+pub const MATH_INLINE_SCALE: f32 = MATH_DISPLAY_SCALE * 0.95;
 pub const CODE_GUTTER_PAD: f32 = 12.;
 
 /// 编辑器内容缩放参数：文字与排版随 `text_scale`（基础字号比例 × 缩放倍率），
@@ -156,7 +166,9 @@ mod tests {
         let ratio = CODE_FONT_SIZE / BODY_SIZE;
         assert!((ratio - 0.9).abs() < 0.01);
         assert!(CODE_LINE_HEIGHT >= CODE_FONT_SIZE * 1.5);
-        assert!((3. ..=4.).contains(&INLINE_CODE_PAD_X));
+        assert!((3. ..=5.).contains(&INLINE_CODE_PAD_X));
+        assert!((MATH_DISPLAY_SCALE - 1.20).abs() < 1e-4);
+        assert!((MATH_INLINE_SCALE - 1.14).abs() < 1e-4);
         assert_eq!(CODE_PAD_BOTTOM, CODE_PAD_TOP);
     }
 

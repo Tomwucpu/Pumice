@@ -634,7 +634,11 @@ impl EditorView {
         let editing = self.editing_math(formula, self.editor.focus.is_focused(window));
         let start = formula.range.start;
         let reveal = self.source_reveal_snapshot(RevealKind::Math, start, editing);
-        let key = self.math_key(formula, px(self.scale.body_size()), theme.dark);
+        let key = self.math_key(
+            formula,
+            px(self.scale.body_size() * metrics::MATH_DISPLAY_SCALE),
+            theme.dark,
+        );
         let result = self.math_renderer.get(&key, !measure_only, editing);
         let Some(snap) = reveal else {
             let body = div().flex().flex_col().w(width);

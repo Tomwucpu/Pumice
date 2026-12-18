@@ -1198,7 +1198,7 @@ impl EditorView {
                 .filter(|formula| formula.kind == pumice_core::MathKind::Inline && formula.range.end <= span.end)
             {
                 let editing = self.editing_math(formula, editor_focused);
-                let key = self.math_key(formula, em * 0.95, theme.dark);
+                let key = self.math_key(formula, em * metrics::MATH_INLINE_SCALE, theme.dark);
                 let result = self.math_renderer.get(&key, !measure_only, editing);
                 let offset = formula.range.start;
                 if !editing {
@@ -1339,11 +1339,11 @@ impl EditorView {
             for (range, image) in math_images {
                 let display = projection.display_index(range.start)..projection.display_index(range.end);
                 if !display.is_empty() {
-                    projection.formulas.push((display, image));
+                    projection.attach_formula(display, image);
                 }
             }
             let final_width = if segmented {
-                let natural = if projection.has_scaled_runs() || !projection.formulas.is_empty() {
+                let mut natural = if projection.needs_rich_layout() {
                     shape_rich_row(&projection, px(100_000.), window)
                         .iter()
                         .flat_map(|sub| sub.chunks.iter())
@@ -1359,6 +1359,12 @@ impl EditorView {
                     )
                     .width()
                 };
+                if !projection.code_spans().is_empty()
+                    || !projection.key_spans.is_empty()
+                    || !projection.bg_pill_spans().is_empty()
+                {
+                    natural += px(8.);
+                }
                 shape_width = shape_width.min(natural.ceil().max(px(1.)));
                 shape_key.width = f32::from(shape_width).to_bits();
                 shape_width + indent + gutter_w
@@ -2022,7 +2028,7 @@ impl EditorView {
         window: &Window,
     ) -> Rc<ShapeEntry> {
         let bg_spans = extract_bg_spans(&mut projection);
-        let layout = if projection.has_scaled_runs() || !projection.formulas.is_empty() {
+        let layout = if projection.needs_rich_layout() {
             RowLayout::Rich(shape_rich_row(&projection, text_width, window))
         } else {
             let lines = window
@@ -2457,14 +2463,8 @@ fn render_list_bullet(
     font_size: Pixels,
     theme: Theme,
 ) -> Div {
-    let label = match item_mark {
-        Some(mark) if mark.ordered => {
-            format!("{}{}", mark.number.unwrap_or(1), mark.delimiter)
-        }
-        _ => ["•", "◦", "▪"][item_depth.saturating_sub(1) % 3].to_owned(),
-    };
     let ordered = item_mark.is_some_and(|mark| mark.ordered);
-    div()
+    let container = div()
         .absolute()
         .left(px(-slot))
         .top_0()
@@ -2473,10 +2473,35 @@ fn render_list_bullet(
         .flex()
         .items_center()
         .justify_end()
-        .pr(px(if ordered { 7. } else { 10. }))
-        .text_size(font_size)
-        .text_color(theme.text.secondary)
-        .child(label)
+        .pr(px(if ordered { 7. } else { 10. }));
+    if ordered {
+        let mark = item_mark.unwrap();
+        let label = format!("{}{}", mark.number.unwrap_or(1), mark.delimiter);
+        container
+            .text_size(font_size)
+            .text_color(theme.text.secondary)
+            .child(label)
+    } else {
+        let level = item_depth.saturating_sub(1) % 3;
+        let disc_size = (font_size * 0.42).round().max(px(5.));
+        let square_size = (font_size * 0.39).round().max(px(4.5));
+        let bullet = match level {
+            0 => div()
+                .size(disc_size)
+                .rounded_full()
+                .bg(theme.text.secondary),
+            1 => div()
+                .size(disc_size)
+                .rounded_full()
+                .border(px(1.25))
+                .border_color(theme.text.secondary),
+            _ => div()
+                .size(square_size)
+                .rounded(px(1.))
+                .bg(theme.text.secondary),
+        };
+        container.child(bullet)
+    }
 }
 
 fn render_source_row(

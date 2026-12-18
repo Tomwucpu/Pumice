@@ -30,7 +30,8 @@ const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 pub(super) struct Key {
     pub tex: String,
     pub kind: MathKind,
-    pub em: u16,
+    /// 以 0.1px 为单位的字号基准（例如 16.0px -> 160，19.2px -> 192）。
+    pub em_x10: u16,
     pub dark: bool,
 }
 
@@ -471,7 +472,7 @@ pub(super) fn rasterize(
     let ink = if key.dark { "#e8e8e8" } else { "#242424" };
     let svg = reply.svg.replace("currentColor", ink);
     let tree = resvg::usvg::Tree::from_str(&svg, options).map_err(|error| error.to_string())?;
-    let unit = key.em as f32 / 1000.0;
+    let unit = (key.em_x10 as f32 / 10.0) / 1000.0;
     let width = reply.width * unit;
     let ascent = reply.ascent * unit;
     let descent = reply.descent * unit;
@@ -569,7 +570,7 @@ a_{m1} & a_{m2} & \cdots & a_{mn}
             let key = Key {
                 tex: tex.to_owned(),
                 kind,
-                em: 16,
+                em_x10: 160,
                 dark: false,
             };
             let reply = render_sync(&worker, &key);
@@ -606,7 +607,7 @@ a_{m1} & a_{m2} & \cdots & a_{mn}
         let dynamic = Key {
             tex: r"\mathbb{R} + \mathcal{F} + \mathfrak{g}".into(),
             kind: MathKind::Inline,
-            em: 16,
+            em_x10: 160,
             dark: true,
         };
         let reply = render_sync(&worker, &dynamic);
@@ -620,7 +621,7 @@ a_{m1} & a_{m2} & \cdots & a_{mn}
         let invalid = Key {
             tex: r"\undefinedPumiceTest{x}".into(),
             kind: MathKind::Inline,
-            em: 16,
+            em_x10: 160,
             dark: false,
         };
         let reply = render_sync(&worker, &invalid);
@@ -633,7 +634,7 @@ a_{m1} & a_{m2} & \cdots & a_{mn}
         let key = Key {
             tex: "x^2".into(),
             kind: MathKind::Inline,
-            em: 16,
+            em_x10: 160,
             dark: false,
         };
         let reply = render_sync(&worker, &key);
@@ -685,7 +686,7 @@ a_{m1} & a_{m2} & \cdots & a_{mn}
         let key = Key {
             tex: r"E = mc^2".into(),
             kind: MathKind::Inline,
-            em: 16,
+            em_x10: 160,
             dark: false,
         };
         assert!(renderer.get(&key, true, true).is_none());
@@ -707,7 +708,7 @@ a_{m1} & a_{m2} & \cdots & a_{mn}
             .map(|i| Key {
                 tex: format!("x^{i} + y^{i}"),
                 kind: MathKind::Inline,
-                em: 16,
+                em_x10: 160,
                 dark: false,
             })
             .collect();
@@ -745,7 +746,7 @@ a_{m1} & a_{m2} & \cdots & a_{mn}
         let key = Key {
             tex: r"\int_0^1 x^2 \, dx = \frac{1}{3}".into(),
             kind: MathKind::Display,
-            em: 16,
+            em_x10: 160,
             dark: false,
         };
         assert!(renderer.get(&key, true, true).is_none());
@@ -772,7 +773,7 @@ a_{m1} & a_{m2} & \cdots & a_{mn}
         let make = |tex: &str| Key {
             tex: tex.to_owned(),
             kind: MathKind::Display,
-            em: 16,
+            em_x10: 160,
             dark: false,
         };
         let k1 = make(r"\frac{a}{b}");

@@ -1198,14 +1198,35 @@ fn render_html_list(
         if li.tag != "li" {
             continue;
         }
-        let marker = if ordered {
-            format!("{index}.")
-        } else {
-            "•".into()
-        };
-        index += 1;
         let li_inherit = next.merge_block(&li.style);
         let li_children = render_node_list(&li.children, li_inherit, ctx, cx);
+        let marker_el = if ordered {
+            div()
+                .w(px(20.))
+                .flex_shrink_0()
+                .text_size(px(li_inherit.font_size))
+                .text_color(ctx.theme.text.secondary)
+                .child(format!("{index}."))
+                .into_any_element()
+        } else {
+            let bullet_size = px((li_inherit.font_size * 0.42).round().max(5.));
+            let line_h = px((li_inherit.font_size * 1.55).max(20.));
+            div()
+                .w(px(20.))
+                .h(line_h)
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .size(bullet_size)
+                        .rounded_full()
+                        .bg(ctx.theme.text.secondary),
+                )
+                .into_any_element()
+        };
+        index += 1;
         rows.push(
             div()
                 .w_full()
@@ -1213,14 +1234,7 @@ fn render_html_list(
                 .items_start()
                 .gap(px(8.))
                 .pl(px(8.))
-                .child(
-                    div()
-                        .w(px(20.))
-                        .flex_shrink_0()
-                        .text_size(px(li_inherit.font_size))
-                        .text_color(ctx.theme.text.secondary)
-                        .child(marker),
-                )
+                .child(marker_el)
                 .child(div().flex_1().flex().flex_col().gap(px(2.)).children(li_children))
                 .into_any_element(),
         );
