@@ -451,8 +451,7 @@ pub struct Settings {
     pub images: ImageSettings,
     pub recent: Vec<PathBuf>,
     pub appearance: Appearance,
-    /// 表格列宽，键为「文档路径#表格序号」，值为每列宽度（px）。
-    /// 表格在源文中的偏移会随编辑漂移，所以键用路径加序号而不是偏移。
+    /// 遗留表格列宽设置（已改用内容自适应列宽，仅保留字段以兼容旧版 `settings.json` 反序列化）。
     pub table_widths: BTreeMap<String, Vec<f32>>,
     /// 左侧边栏视图、根目录、排序与过滤设置。
     pub sidebar: SidebarSettings,

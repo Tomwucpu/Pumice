@@ -25,6 +25,7 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("enter", Enter, Some("Editor")),
         KeyBinding::new("shift-enter", SoftBreak, Some("Editor")),
         KeyBinding::new("ctrl-enter", ExitCodeBlock, Some("Editor")),
+        KeyBinding::new("ctrl-shift-backspace", TableDeleteRow, Some("Editor")),
         KeyBinding::new("tab", Tab, Some("Editor")),
         KeyBinding::new("shift-tab", BackTab, Some("Editor")),
         KeyBinding::new("ctrl-a", SelectAll, Some("Editor")),

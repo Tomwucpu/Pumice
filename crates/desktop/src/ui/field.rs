@@ -332,8 +332,17 @@ impl Field {
         cx.notify();
     }
 
-    fn move_by(&mut self, forward: bool, extend: bool, cx: &mut Context<Self>) {
+    /// 移动光标或选区；内联模式下在纯光标且已贴边时返回 `false` 以便交由外层容器处理跨格导航。
+    fn move_by(&mut self, forward: bool, extend: bool, cx: &mut Context<Self>) -> bool {
         let range = self.selection.range();
+        if self.inline
+            && !extend
+            && range.is_empty()
+            && ((!forward && self.selection.head == 0)
+                || (forward && self.selection.head >= self.text.len()))
+        {
+            return false;
+        }
         let index = if !extend && !range.is_empty() {
             if forward { range.end } else { range.start }
         } else {
@@ -349,6 +358,7 @@ impl Field {
             self.caret_on = true;
         }
         cx.notify();
+        true
     }
 
     fn delete(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -496,10 +506,22 @@ impl Render for Field {
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| this.dragging = false),
             )
-            .on_action(cx.listener(|this, _: &Left, _, cx| this.move_by(false, false, cx)))
-            .on_action(cx.listener(|this, _: &Right, _, cx| this.move_by(true, false, cx)))
-            .on_action(cx.listener(|this, _: &SelectLeft, _, cx| this.move_by(false, true, cx)))
-            .on_action(cx.listener(|this, _: &SelectRight, _, cx| this.move_by(true, true, cx)))
+            .on_action(cx.listener(|this, _: &Left, _, cx| {
+                if !this.move_by(false, false, cx) {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Right, _, cx| {
+                if !this.move_by(true, false, cx) {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectLeft, _, cx| {
+                let _ = this.move_by(false, true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectRight, _, cx| {
+                let _ = this.move_by(true, true, cx);
+            }))
             .on_action(cx.listener(|this, _: &Home, _, cx| {
                 this.selection = Selection::caret(0);
                 if this.blink_focused {

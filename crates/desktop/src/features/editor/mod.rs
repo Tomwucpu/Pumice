@@ -28,7 +28,7 @@ mod svg_raster;
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
@@ -73,7 +73,6 @@ pub enum EditorEvent {
     DocEdited,
     Interacted,
     PasteImage(Vec<u8>),
-    TableWidthsChanged { key: String, widths: Vec<f32> },
     SourceToggled,
     ZoomWheelStep(i32),
 }
@@ -174,7 +173,6 @@ pub struct EditorView {
     pub(super) editing_guard_line: Option<usize>,
     pub doc_path: Option<PathBuf>,
     pub pending_pictures: Vec<PendingPicture>,
-    pub table_widths: BTreeMap<String, Vec<f32>>,
     pub sidebar_reserved_w: f32,
     pub scale: EditorScale,
     pub zoom_by_mouse: bool,
@@ -261,7 +259,6 @@ impl EditorView {
     pub fn new(
         markdown_options: MarkdownOptions,
         edit_options: EditOptions,
-        table_widths: BTreeMap<String, Vec<f32>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -278,7 +275,6 @@ impl EditorView {
             editing_guard_line: None,
             doc_path: None,
             pending_pictures: Vec::new(),
-            table_widths,
             sidebar_reserved_w: 0.0,
             scale: EditorScale::default(),
             zoom_by_mouse: false,
@@ -1787,40 +1783,6 @@ impl TableHost for EditorView {
         let line = self.editor.view_rows().range(doc, row).0;
         let block_metrics = self.scale.block_metrics();
         layout::collapsed_gap_before_with(self.editor.view_syntax(), doc, line, &block_metrics)
-    }
-
-    fn table_key(&self, start: usize) -> String {
-        let index = self
-            .editor
-            .analysis()
-            .and_then(|syntax| syntax.tables.iter().position(|table| table.start == start))
-            .unwrap_or(0);
-        let path = self
-            .doc_path
-            .as_deref()
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        format!("{path}#{index}")
-    }
-
-    fn saved_table_widths(&self, key: &str) -> Option<&Vec<f32>> {
-        self.table_widths.get(key)
-    }
-
-    fn save_table_widths(&mut self, start: usize, cx: &mut Context<Self>) {
-        let Some(widths) = self.table.widths.get(&start) else {
-            return;
-        };
-        let key = self.table_key(start);
-        let values: Vec<f32> = widths.iter().map(|w| f32::from(*w)).collect();
-        if self.table_widths.get(&key) == Some(&values) {
-            return;
-        }
-        self.table_widths.insert(key.clone(), values.clone());
-        cx.emit(EditorEvent::TableWidthsChanged {
-            key,
-            widths: values,
-        });
     }
 
     fn replace_table(&mut self, range: Range<usize>, encoded: &str, cx: &mut Context<Self>) {

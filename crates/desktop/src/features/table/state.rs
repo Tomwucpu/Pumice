@@ -1,4 +1,4 @@
-//! 表格状态模型：选区、行列指标、列宽、重排拖拽补间与落位过渡。
+//! 表格状态模型：选区、行列指标、重排拖拽补间与落位过渡。
 
 use std::{
     cell::RefCell,
@@ -156,9 +156,6 @@ pub struct TableState {
     pub edit: Option<Entity<Field>>,
     pub edit_cell: Option<Cell>,
     pub source_tables: HashSet<usize>,
-    pub widths: HashMap<usize, Vec<Pixels>>,
-    pub resize: Option<(usize, usize, Pixels, Pixels)>,
-    pub hover_resize: Option<(usize, usize)>,
     pub scrolls: RefCell<HashMap<usize, ScrollHandle>>,
     pub metrics: RefCell<HashMap<usize, TableMetrics>>,
     pub reorder: Option<ReorderDrag>,

@@ -15,8 +15,9 @@ use crate::ui::theme::{EditorScale, Theme};
 
 pub use actions::{
     TableCopyMode, clear_grid_selection, grid_apply_cell_format, grid_cell_inline_state,
-    grid_commit, grid_copy_as, grid_delete_table, grid_escape, grid_leave, grid_paste_text,
-    grid_toggle_source, handle_grid_mouse_move, handle_grid_mouse_up,
+    grid_commit, grid_copy_as, grid_delete_table, grid_escape, grid_insert_row_below, grid_leave,
+    grid_paste_text, grid_remove_row_shortcut, grid_toggle_source, handle_grid_mouse_move,
+    handle_grid_mouse_up,
 };
 pub use render::{grid_for_row, hit_table_offset};
 pub use state::TableState;
@@ -33,9 +34,6 @@ pub trait TableHost: Sized + 'static {
     fn view_syntax(&self) -> Option<&Markdown>;
     fn doc_selection_range(&self) -> Range<usize>;
     fn collapsed_gap_before(&self, line: usize) -> f32;
-    fn table_key(&self, start: usize) -> String;
-    fn saved_table_widths(&self, key: &str) -> Option<&Vec<f32>>;
-    fn save_table_widths(&mut self, start: usize, cx: &mut Context<Self>);
     fn replace_table(&mut self, range: Range<usize>, encoded: &str, cx: &mut Context<Self>);
     fn delete_table_range(&mut self, range: Range<usize>, cx: &mut Context<Self>);
     fn set_caret(&mut self, offset: usize);

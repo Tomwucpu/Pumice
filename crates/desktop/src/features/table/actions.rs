@@ -1,4 +1,4 @@
-//! 表格单元格选区编辑、行列增删、键盘导航与列宽拖拽提交逻辑。
+//! 表格单元格选区编辑、行列增删、键盘导航与拖拽重排提交逻辑。
 
 use std::ops::Range;
 
@@ -56,43 +56,20 @@ pub fn grid_remove_row<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut
 }
 
 pub fn grid_insert_column<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
-    let start = host.table_state().selected.map(|s| s.start);
-    let insert_at = host.table_state().selected.map(|s| s.head.1 + 1);
     grid_change(host, window, cx, |table, selection| {
         let pos = table.insert_column(selection.head.1 + 1);
         selection.head.1 = pos;
         selection.anchor = selection.head;
     });
-    if let (Some(start), Some(pos)) = (start, insert_at)
-        && let Some(widths) = host.table_state_mut().widths.get_mut(&start)
-    {
-        let insert_idx = pos.min(widths.len());
-        let copied = widths
-            .get(insert_idx.saturating_sub(1))
-            .copied()
-            .unwrap_or(px(140.));
-        widths.insert(insert_idx, copied);
-    }
 }
 
 pub fn grid_remove_column<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
-    let start = host.table_state().selected.map(|s| s.start);
-    let remove_at = host.table_state().selected.map(|s| s.head.1);
-    let mut removed = false;
     grid_change(host, window, cx, |table, selection| {
         if table.remove_column(selection.head.1) {
-            removed = true;
             selection.head.1 = selection.head.1.min(table.alignment.len() - 1);
             selection.anchor = selection.head;
         }
     });
-    if removed
-        && let (Some(start), Some(idx)) = (start, remove_at)
-        && let Some(widths) = host.table_state_mut().widths.get_mut(&start)
-        && idx < widths.len()
-    {
-        widths.remove(idx);
-    }
 }
 
 pub fn grid_delete_table<H: TableHost>(
@@ -106,16 +83,13 @@ pub fn grid_delete_table<H: TableHost>(
         .selected
         .map(|s| s.start..s.end)
         .unwrap_or(fallback_range);
-    let start = range.start;
     {
         let state = host.table_state_mut();
         state.edit = None;
         state.edit_cell = None;
         state.selected = None;
         state.dragging = false;
-        state.resize = None;
         state.reorder = None;
-        state.widths.remove(&start);
     }
     if range.end <= host.doc_len() {
         host.delete_table_range(range, cx);
@@ -176,16 +150,6 @@ pub fn handle_grid_mouse_move<H: TableHost>(
     cx: &mut Context<H>,
 ) {
     let state = host.table_state_mut();
-    if let Some((start, column, x, width)) = state.resize {
-        if event.pressed_button == Some(MouseButton::Left) {
-            let widths = state.widths.entry(start).or_default();
-            widths.resize(widths.len().max(column + 1), px(128.));
-            widths[column] = (width + event.position.x - x).clamp(px(64.), px(480.));
-            cx.notify();
-        } else {
-            state.resize = None;
-        }
-    }
     if let Some(drag) = &mut state.reorder
         && event.pressed_button == Some(MouseButton::Left)
     {
@@ -209,10 +173,6 @@ pub fn handle_grid_mouse_up<H: TableHost>(
         if let Some(edit) = &state.edit {
             edit.update(cx, |field, _| field.end_drag());
         }
-    }
-    if let Some((start, _, _, _)) = host.table_state_mut().resize.take() {
-        changed = true;
-        host.save_table_widths(start, cx);
     }
     if let Some(drag) = host.table_state_mut().reorder.take() {
         changed = true;
@@ -261,14 +221,6 @@ pub fn handle_grid_mouse_up<H: TableHost>(
                     }
                     selection.anchor = selection.head;
                 });
-                if axis == DragAxis::Column
-                    && let Some(widths) = host.table_state_mut().widths.get_mut(&start)
-                    && from < widths.len()
-                    && target < widths.len()
-                {
-                    let w = widths.remove(from);
-                    widths.insert(target, w);
-                }
                 if prev_selected.is_none() {
                     host.table_state_mut().toolbar_gen += 1;
                 }
@@ -362,7 +314,39 @@ pub fn grid_enter_at<H: TableHost>(
     window: &mut Window,
     cx: &mut Context<H>,
 ) {
-    if host.table_state().edit.is_some() && host.table_state().edit_cell == Some(cell) {
+    enter_cell_impl(
+        host,
+        cell,
+        weight,
+        color,
+        alignment,
+        click_at,
+        select_all,
+        false,
+        None,
+        window,
+        cx,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enter_cell_impl<H: TableHost>(
+    host: &mut H,
+    cell: Cell,
+    weight: FontWeight,
+    color: Rgba,
+    alignment: Alignment,
+    click_at: Option<Point<Pixels>>,
+    select_all: bool,
+    caret_start: bool,
+    initial_override: Option<String>,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) {
+    if initial_override.is_none()
+        && host.table_state().edit.is_some()
+        && host.table_state().edit_cell == Some(cell)
+    {
         return;
     }
     let Some((_, _, table)) = grid_data(host) else {
@@ -371,18 +355,21 @@ pub fn grid_enter_at<H: TableHost>(
     let Some(value) = table.rows.get(cell.0).and_then(|row| row.get(cell.1)) else {
         return;
     };
+    let initial = initial_override.unwrap_or_else(|| value.clone());
     let scale = host.editor_scale();
     let field = cx.new(|cx| {
-        let mut f = Field::new(value, cx).inline_cell(
+        let mut f = Field::new(&initial, cx).inline_cell(
             px(scale.grid_font_size()),
             px(scale.grid_row_line_h()),
             weight,
             color,
             alignment,
-            if select_all { None } else { click_at },
+            if select_all || caret_start { None } else { click_at },
         );
         if select_all {
             f.select_all(cx);
+        } else if caret_start {
+            f.select_range(0..0, cx);
         }
         f
     });
@@ -393,16 +380,8 @@ pub fn grid_enter_at<H: TableHost>(
     cx.notify();
 }
 
-pub fn grid_enter<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
-    if host.table_state().edit.is_some() {
-        grid_commit(host, window, cx);
-        return;
-    }
-    let Some((selected, _, table)) = grid_data(host) else {
-        return;
-    };
+fn cell_style(cell: Cell, alignment: Alignment, cx: &App) -> (FontWeight, Rgba, Alignment) {
     let theme = *cx.theme();
-    let cell = selected.head;
     let weight = if cell.0 == 0 {
         FontWeight::BOLD
     } else {
@@ -413,13 +392,131 @@ pub fn grid_enter<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Cont
     } else {
         theme.text.secondary
     };
+    (weight, color, alignment)
+}
+
+fn enter_selected_cell<H: TableHost>(
+    host: &mut H,
+    select_all: bool,
+    caret_start: bool,
+    initial_override: Option<String>,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) {
+    let Some((selected, _, table)) = grid_data(host) else {
+        return;
+    };
+    let cell = selected.head;
     let alignment = table.alignment.get(cell.1).copied().unwrap_or(Alignment::None);
-    grid_enter_at(host, cell, weight, color, alignment, None, false, window, cx);
+    let (weight, color, alignment) = cell_style(cell, alignment, cx);
+    enter_cell_impl(
+        host,
+        cell,
+        weight,
+        color,
+        alignment,
+        None,
+        select_all,
+        caret_start,
+        initial_override,
+        window,
+        cx,
+    );
+}
+
+pub fn grid_enter_down<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
+    grid_commit(host, window, cx);
+    let Some((mut selection, _, table)) = grid_data(host) else {
+        return;
+    };
+    if selection.head.0 + 1 >= table.rows.len() {
+        grid_change(host, window, cx, |t, sel| {
+            let col = sel.head.1;
+            let pos = t.insert_row(t.rows.len());
+            sel.head = (pos, col);
+            sel.anchor = sel.head;
+        });
+    } else {
+        selection.head.0 += 1;
+        selection.anchor = selection.head;
+        host.table_state_mut().selected = Some(selection);
+    }
+    enter_selected_cell(host, true, false, None, window, cx);
+}
+
+pub fn grid_insert_row_below<H: TableHost>(
+    host: &mut H,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) {
+    grid_change(host, window, cx, |table, selection| {
+        let col = selection.head.1;
+        let pos = table.insert_row(selection.head.0 + 1);
+        selection.head = (pos, col);
+        selection.anchor = selection.head;
+    });
+    enter_selected_cell(host, true, false, None, window, cx);
+}
+
+pub fn grid_remove_row_shortcut<H: TableHost>(
+    host: &mut H,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) {
+    let was_editing = host.table_state().edit.is_some();
+    if host
+        .table_state()
+        .selected
+        .is_some_and(|selection| selection.head.0 == 0)
+    {
+        return;
+    }
+    let mut removed = false;
+    grid_change(host, window, cx, |table, selection| {
+        if selection.head.0 > 0 && table.remove_row(selection.head.0) {
+            removed = true;
+            selection.head.0 = selection.head.0.min(table.rows.len().saturating_sub(1));
+            selection.anchor = selection.head;
+        }
+    });
+    if removed && was_editing {
+        enter_selected_cell(host, true, false, None, window, cx);
+    }
+}
+
+pub fn grid_clear_selected<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
+    grid_change(host, window, cx, |table, sel| {
+        for row in sel.anchor.0.min(sel.head.0)..=sel.anchor.0.max(sel.head.0) {
+            for col in sel.anchor.1.min(sel.head.1)..=sel.anchor.1.max(sel.head.1) {
+                if let Some(cell) = table.rows.get_mut(row).and_then(|r| r.get_mut(col)) {
+                    cell.clear();
+                }
+            }
+        }
+    });
+}
+
+pub fn grid_enter_with_text<H: TableHost>(
+    host: &mut H,
+    text: &str,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) {
+    let sanitized: String = text
+        .chars()
+        .filter(|&ch| ch != '\r' && ch != '\n')
+        .map(|ch| if ch == '|' { ' ' } else { ch })
+        .collect();
+    let Some(mut selection) = host.table_state().selected else {
+        return;
+    };
+    selection.anchor = selection.head;
+    host.table_state_mut().selected = Some(selection);
+    enter_selected_cell(host, false, false, Some(sanitized), window, cx);
 }
 
 pub fn grid_escape<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
     if host.table_state_mut().reorder.take().is_some() {
-        host.table_state_mut().resize = None;
         cx.notify();
         return;
     }
@@ -432,9 +529,7 @@ pub fn grid_escape<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Con
         host.table_state_mut().selected.take();
         host.focus_editor(window);
     }
-    let state = host.table_state_mut();
-    state.resize = None;
-    state.dragging = false;
+    host.table_state_mut().dragging = false;
     cx.notify();
 }
 
@@ -464,7 +559,6 @@ pub fn clear_grid_selection<H: TableHost>(host: &mut H) {
     state.edit = None;
     state.edit_cell = None;
     state.dragging = false;
-    state.resize = None;
     state.reorder = None;
 }
 
@@ -517,16 +611,54 @@ pub fn grid_tab<H: TableHost>(
         return;
     };
     let columns = table.alignment.len();
+    let total = table.rows.len() * columns;
     let index = selection.head.0 * columns + selection.head.1;
-    let next = if backward {
-        index.saturating_sub(1)
+    if !backward && index + 1 >= total {
+        grid_change(host, window, cx, |t, sel| {
+            let pos = t.insert_row(t.rows.len());
+            sel.head = (pos, 0);
+            sel.anchor = sel.head;
+        });
     } else {
-        (index + 1).min(table.rows.len() * columns - 1)
+        let next = if backward {
+            index.saturating_sub(1)
+        } else {
+            index + 1
+        };
+        selection.head = (next / columns, next % columns);
+        selection.anchor = selection.head;
+        host.table_state_mut().selected = Some(selection);
+    }
+    enter_selected_cell(host, true, false, None, window, cx);
+}
+
+pub fn grid_step_horizontal<H: TableHost>(
+    host: &mut H,
+    forward: bool,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) {
+    let was_editing = host.table_state().edit.is_some();
+    if !was_editing {
+        grid_arrow(host, 0, if forward { 1 } else { -1 }, window, cx);
+        return;
+    }
+    grid_commit(host, window, cx);
+    let Some((mut selection, _, table)) = grid_data(host) else {
+        return;
+    };
+    let columns = table.alignment.len();
+    let total = table.rows.len() * columns;
+    let index = selection.head.0 * columns + selection.head.1;
+    let next = if forward {
+        (index + 1).min(total.saturating_sub(1))
+    } else {
+        index.saturating_sub(1)
     };
     selection.head = (next / columns, next % columns);
     selection.anchor = selection.head;
     host.table_state_mut().selected = Some(selection);
-    grid_enter(host, window, cx);
+    enter_selected_cell(host, false, forward, None, window, cx);
 }
 
 pub fn grid_arrow<H: TableHost>(
@@ -551,7 +683,7 @@ pub fn grid_arrow<H: TableHost>(
     selection.anchor = selection.head;
     host.table_state_mut().selected = Some(selection);
     if was_editing {
-        grid_enter(host, window, cx);
+        enter_selected_cell(host, true, false, None, window, cx);
     } else {
         cx.notify();
     }

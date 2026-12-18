@@ -310,6 +310,47 @@ pub fn plan_paste(text: &str, sel: Selection, pasted: &str) -> EditPlan {
     replace(r, pasted)
 }
 
+/// 在常规粘贴基础上，若光标处于正文上下文且剪贴板为制表符分隔的多行多列数据，自动转换为 GFM 表格。
+pub fn plan_paste_in_prose(text: &str, sel: Selection, pasted: &str, in_prose: bool) -> EditPlan {
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    if in_prose
+        && sel.range().is_empty()
+        && let Some(table_md) = crate::Table::from_tsv(pasted, nl)
+    {
+        let at = sel.head.min(text.len());
+        let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+        let line_end_trimmed = text[line_start..line_end]
+            .strip_suffix('\r')
+            .map_or(line_end, |s| line_start + s.len());
+        let before = &text[line_start..at];
+        let after = &text[at..line_end_trimmed];
+        let blank_above = line_start == 0 || {
+            let prev_end = text[..line_start - 1]
+                .strip_suffix('\r')
+                .map_or(line_start - 1, |s| s.len());
+            let prev_start = text[..prev_end].rfind('\n').map_or(0, |i| i + 1);
+            text[prev_start..prev_end].trim().is_empty()
+        };
+        let lead = if !before.trim().is_empty() {
+            format!("{nl}{nl}")
+        } else if !blank_above {
+            nl.to_owned()
+        } else {
+            String::new()
+        };
+        let tail = if after.trim().is_empty() {
+            String::new()
+        } else {
+            format!("{nl}{nl}")
+        };
+        let replacement = format!("{lead}{table_md}{tail}");
+        let caret = at + lead.len() + table_md.len();
+        return super::edit(at..at, replacement, caret);
+    }
+    plan_paste(text, sel, pasted)
+}
+
 pub fn plain_text_slice(text: &str, md: &Markdown, r: Span) -> String {
     let mut edits: Vec<_> = md
         .markers_in(r.clone())
@@ -339,4 +380,23 @@ pub fn plain_text_slice(text: &str, md: &Markdown, r: Span) -> String {
     }
     output.push_str(&text[pos..r.end]);
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plan_paste_in_prose;
+    use crate::Selection;
+
+    #[test]
+    fn plan_paste_in_prose_converts_tsv_between_paragraphs() {
+        let doc = "前文内容后文内容";
+        let at = "前文内容".len();
+        let plan = plan_paste_in_prose(doc, Selection::caret(at), "列1\t列2\n值1\t值2", true);
+        assert_eq!(
+            plan.replacement,
+            "\n\n| 列1 | 列2 |\n| --- | --- |\n| 值1 | 值2 |\n\n"
+        );
+        let non_prose = plan_paste_in_prose(doc, Selection::caret(at), "列1\t列2\n值1\t值2", false);
+        assert_eq!(non_prose.replacement, "列1\t列2\n值1\t值2");
+    }
 }

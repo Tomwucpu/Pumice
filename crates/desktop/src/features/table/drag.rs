@@ -97,7 +97,6 @@ pub fn col_drag_handle<H: TableHost>(
 pub fn render_drag_preview(
     table: &Table,
     col_widths: &[Pixels],
-    extra_last_w: Pixels,
     scroll_x: Pixels,
     drag: &ReorderDrag,
     scale: EditorScale,
@@ -116,7 +115,6 @@ pub fn render_drag_preview(
             let (orig_top, slot_h) = drag.slots[row_idx];
             let first_slot_top = drag.slots[0].0;
             let rel_top = (orig_top - first_slot_top) + delta;
-            let columns = table.alignment.len();
 
             let mut preview = div()
                 .absolute()
@@ -133,8 +131,7 @@ pub fn render_drag_preview(
                 .cursor(CursorStyle::ClosedHand);
 
             for (column, cell) in cells.iter().enumerate() {
-                let is_last = column + 1 == columns;
-                let w = col_widths[column] + if is_last { extra_last_w } else { px(0.) };
+                let w = col_widths.get(column).copied().unwrap_or(px(120.));
                 preview = preview.child(
                     div()
                         .w(w)
@@ -155,8 +152,7 @@ pub fn render_drag_preview(
         }
         DragAxis::Column => {
             let col_idx = drag.from;
-            let columns = table.alignment.len();
-            let col_w = col_widths[col_idx] + if col_idx + 1 == columns { extra_last_w } else { px(0.) };
+            let col_w = col_widths.get(col_idx).copied().unwrap_or(px(120.));
             let mut x_acc = px(0.);
             for w in &col_widths[..col_idx] {
                 x_acc += *w;

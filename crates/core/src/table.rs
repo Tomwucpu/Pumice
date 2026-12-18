@@ -196,6 +196,95 @@ impl Table {
         }
         encoded
     }
+
+    /// 将制表符分隔的多行文本转换为 GFM 表格源码（首行作为表头）；不满足表格特征时返回 `None`。
+    ///
+    /// 要求至少 2 行、至少 2 列、每行列数一致且表头不含空白单元格（排除缩进代码片段）。
+    pub fn from_tsv(text: &str, newline: &str) -> Option<String> {
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            return None;
+        }
+        let rows: Vec<Vec<&str>> = trimmed
+            .lines()
+            .map(|line| line.trim_end_matches('\r').split('\t').collect())
+            .collect();
+        let cols = rows.first()?.len();
+        if rows.len() < 2 || cols < 2 || rows.iter().any(|row| row.len() != cols) {
+            return None;
+        }
+        if rows[0].iter().any(|cell| cell.trim().is_empty()) {
+            return None;
+        }
+        let table = Self {
+            alignment: vec![Alignment::None; cols],
+            rows: rows
+                .into_iter()
+                .map(|row| row.into_iter().map(Self::cell_text).collect())
+                .collect(),
+        };
+        let mut encoded = table.encode(newline);
+        if encoded.ends_with(newline) {
+            encoded.truncate(encoded.len() - newline.len());
+        }
+        Some(encoded)
+    }
+}
+
+/// 根据各列最小折行宽度 `min` 与自然单行宽度 `max`，在可用容器宽度 `available` 内分配列宽。
+///
+/// - 窄表（`sum(max) <= available`）：按 `max` 比例分配多余空间以撑满 `available`；
+/// - 中等表格（`sum(min) < available < sum(max)`）：先保底 `min`，剩余空间按水桶分配，已达 `max` 的列停止增长；
+/// - 宽表（`sum(min) >= available`）：保留 `min` 宽度，由外层容器提供横向滚动。
+pub fn allocate_column_widths(min: &[f32], max: &[f32], available: f32) -> Vec<f32> {
+    let cols = min.len().min(max.len());
+    if cols == 0 {
+        return Vec::new();
+    }
+    let available = available.max(0.0);
+    let lows: Vec<f32> = min[..cols].iter().map(|v| v.max(0.0)).collect();
+    let highs: Vec<f32> = lows
+        .iter()
+        .zip(&max[..cols])
+        .map(|(lo, hi)| hi.max(*lo))
+        .collect();
+
+    let sum_max: f32 = highs.iter().sum();
+    if sum_max <= available {
+        let extra = available - sum_max;
+        if extra <= 0.0 {
+            return highs;
+        }
+        if sum_max > 0.0 {
+            return highs
+                .iter()
+                .map(|hi| hi + extra * (*hi / sum_max))
+                .collect();
+        }
+        let even = available / cols as f32;
+        return vec![even; cols];
+    }
+
+    let sum_min: f32 = lows.iter().sum();
+    if sum_min >= available {
+        return lows;
+    }
+
+    let mut room = available - sum_min;
+    let mut grow: Vec<f32> = lows.iter().zip(&highs).map(|(lo, hi)| hi - lo).collect();
+    grow.sort_unstable_by(f32::total_cmp);
+    let mut share = 0.0;
+    for (i, &extra) in grow.iter().enumerate() {
+        share = room / (grow.len() - i) as f32;
+        if share <= extra {
+            break;
+        }
+        room -= extra;
+    }
+    lows.iter()
+        .zip(&highs)
+        .map(|(lo, hi)| (lo + share).min(*hi))
+        .collect()
 }
 
 fn append_row<'a>(text: &mut String, cells: impl Iterator<Item = &'a str>, newline: &str) {
@@ -227,7 +316,7 @@ fn physical_rows_fit(source: &str, columns: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::Table;
+    use super::{Table, allocate_column_widths};
 
     #[test]
     fn cell_spans_match_trimmed_cells_and_pad_missing_columns() {
@@ -239,5 +328,36 @@ mod tests {
         assert_eq!(&src[spans[0][1].clone()], "源码模式");
         assert_eq!(&src[spans[1][0].clone()], "P2");
         assert_eq!(&src[spans[1][1].clone()], "");
+    }
+
+    #[test]
+    fn allocate_column_widths_handles_narrow_medium_and_wide_tables() {
+        // 窄表：按 max 比例撑满 available。
+        let narrow = allocate_column_widths(&[40.0, 40.0], &[60.0, 140.0], 400.0);
+        assert!((narrow[0] - 120.0).abs() < 0.01);
+        assert!((narrow[1] - 280.0).abs() < 0.01);
+        assert!((narrow.iter().sum::<f32>() - 400.0).abs() < 0.01);
+
+        // 中等表格：先保底 min，余量按水桶分配；达 max 的列不继续增长。
+        let mid = allocate_column_widths(&[80.0, 80.0], &[100.0, 300.0], 260.0);
+        assert!((mid[0] - 100.0).abs() < 0.01);
+        assert!((mid[1] - 160.0).abs() < 0.01);
+
+        // 超宽表格：保留 min 宽度，由容器横向滚动。
+        let wide = allocate_column_widths(&[180.0, 180.0], &[220.0, 260.0], 300.0);
+        assert_eq!(wide, vec![180.0, 180.0]);
+    }
+
+    #[test]
+    fn from_tsv_converts_valid_table_and_rejects_invalid_inputs() {
+        let tsv = "姓名\t年龄\r\n张三\t18|20\r\n";
+        let md = Table::from_tsv(tsv, "\n").unwrap();
+        assert_eq!(md, "| 姓名 | 年龄 |\n| --- | --- |\n| 张三 | 18\\|20 |");
+
+        // 单行、单列、列数不等、表头含空单元格均不转为表格。
+        assert!(Table::from_tsv("A\tB", "\n").is_none());
+        assert!(Table::from_tsv("A\nB", "\n").is_none());
+        assert!(Table::from_tsv("A\tB\n1", "\n").is_none());
+        assert!(Table::from_tsv("\tB\n1\t2", "\n").is_none());
     }
 }

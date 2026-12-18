@@ -337,6 +337,9 @@ impl EditorView {
     }
 
     pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
+        if !self.editor.source && self.table.selected.is_some() && self.table.edit.is_none() {
+            return;
+        }
         let range = self.editor.selection.range();
         if !self.editor.source
             && range.is_empty()
@@ -372,6 +375,27 @@ impl EditorView {
                 .close_line
                 .as_ref()
                 .is_some_and(|close| range.start == close.start)
+        {
+            let nl = self.newline();
+            let inserted = format!("{text}{nl}");
+            self.replace_with_selection(
+                range.clone(),
+                &inserted,
+                Selection::caret(range.start + text.len()),
+                cx,
+            );
+            return;
+        }
+        if !self.editor.source
+            && range.is_empty()
+            && !text.ends_with('\n')
+            && !text.ends_with('\r')
+            && let Some(syntax) = self.editor.analysis()
+            && syntax.front_matter_body().is_some_and(|body| body.is_empty())
+            && let line = self.editor.doc.line_at(range.start)
+            && line > 0
+            && syntax.front_matter_fence(self.editor.doc.line_start(line))
+            && range.start == self.editor.doc.line_start(line)
         {
             let nl = self.newline();
             let inserted = format!("{text}{nl}");
@@ -1170,13 +1194,15 @@ impl EditorView {
             }
             "end" => {
                 if !self.editor.source
-                    && let Some(block) = self
-                        .editor
-                        .analysis()
-                        .and_then(|syntax| syntax.code_block_at(head))
-                    && block.fenced
-                    && block.content.is_empty()
-                    && block.close_line.as_ref().is_some_and(|c| head == c.start)
+                    && let Some(syntax) = self.editor.analysis()
+                    && ((syntax.code_block_at(head).is_some_and(|block| {
+                        block.fenced
+                            && block.content.is_empty()
+                            && block.close_line.as_ref().is_some_and(|c| head == c.start)
+                    })) || (syntax.front_matter_body().is_some_and(|b| b.is_empty())
+                        && line > 0
+                        && syntax.front_matter_fence(start)
+                        && head == start))
                 {
                     start
                 } else {
@@ -1304,7 +1330,11 @@ impl EditorView {
             } else if self.is_live_hidden_line(landed_line) {
                 let forward = matches!(kind, "right" | "down" | "start");
                 self.next_visible_line(landed_line, forward)
-                    .or_else(|| self.next_visible_line(landed_line, !forward))
+                    .or_else(|| {
+                        (!matches!(kind, "left" | "right" | "up" | "down"))
+                            .then(|| self.next_visible_line(landed_line, !forward))
+                            .flatten()
+                    })
                     .map_or(head, |target| {
                         if matches!(kind, "left" | "finish") {
                             doc.line_end(target)
@@ -1499,6 +1529,20 @@ impl EditorView {
                         );
                         return;
                     }
+                }
+                if range.start == line_start
+                    && line >= 1
+                    && self
+                        .editor
+                        .analysis()
+                        .is_some_and(|s| s.front_matter_fence(doc.line_start(line - 1)))
+                {
+                    if let Some(prev) = self.next_visible_line(line, false) {
+                        self.editor.selection = Selection::caret(doc.line_end(prev));
+                        self.editor.caret_on = true;
+                        cx.notify();
+                    }
+                    return;
                 }
                 if range.start == line_start
                     && line >= 2
@@ -1955,8 +1999,21 @@ impl EditorView {
                     return;
                 }
                 let doc = self.editor.doc.snapshot().to_string();
+                let at = self.editor.selection.head.min(doc.len());
+                let line_start = doc[..at].rfind('\n').map_or(0, |i| i + 1);
+                let in_inline_code = doc[line_start..at].matches('`').count() % 2 == 1;
+                let in_table = self
+                    .editor
+                    .parsed
+                    .tables
+                    .iter()
+                    .any(|t| pumice_core::span_contains_caret(&doc, t, at));
+                let in_prose = !self.editor.source
+                    && !in_inline_code
+                    && !in_table
+                    && !pumice_core::is_in_literal_or_hr(&doc, &self.editor.parsed, at);
                 self.apply_plan(
-                    pumice_core::plan_paste(&doc, self.editor.selection, &text),
+                    pumice_core::plan_paste_in_prose(&doc, self.editor.selection, &text, in_prose),
                     cx,
                 );
             }

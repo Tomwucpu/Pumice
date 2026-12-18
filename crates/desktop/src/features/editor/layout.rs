@@ -252,10 +252,34 @@ fn is_hidden_math_fence(doc: &Document, syntax: &Markdown, line: usize) -> bool 
         })
 }
 
+fn is_in_front_matter(doc: &Document, syntax: &Markdown, line: usize) -> bool {
+    syntax
+        .front_matter
+        .as_ref()
+        .is_some_and(|block| block.contains(&doc.line_start(line)))
+}
+
+pub(super) fn is_hidden_front_matter_fence(
+    doc: &Document,
+    syntax: &Markdown,
+    line: usize,
+) -> bool {
+    if syntax.front_matter.is_none() || !syntax.front_matter_fence(doc.line_start(line)) {
+        return false;
+    }
+    match syntax.front_matter_body() {
+        Some(body) if !body.is_empty() => true,
+        _ => line == 0,
+    }
+}
+
 pub fn is_live_hidden_line(syntax: Option<&Markdown>, doc: &Document, line: usize) -> bool {
     let Some(syntax) = syntax else {
         return false;
     };
+    if syntax.front_matter.is_some() && is_hidden_front_matter_fence(doc, syntax, line) {
+        return true;
+    }
     if !syntax.code_blocks.is_empty() && is_hidden_code_fence(doc, syntax, line) {
         return true;
     }
@@ -268,7 +292,9 @@ pub fn is_live_hidden_line(syntax: Option<&Markdown>, doc: &Document, line: usiz
     if syntax.has_setext_lines() && syntax.setext_underline(doc.line_start(line)) {
         return true;
     }
-    is_blank_line(doc, line) && classify_blank_line(doc, line) == BlankKind::ParagraphGap
+    !is_in_front_matter(doc, syntax, line)
+        && is_blank_line(doc, line)
+        && classify_blank_line(doc, line) == BlankKind::ParagraphGap
 }
 
 fn prev_visible_line(syntax: Option<&Markdown>, doc: &Document, mut line: usize) -> Option<usize> {
@@ -449,8 +475,26 @@ pub fn estimate_live_block_height(
             20.0 + count * body_line
         }
         TopBlockKind::FrontMatter => {
-            let lines = (block.last_line.saturating_sub(block.first_line) + 1) as f32;
-            lines * (13.6 * 1.45 * scale.text_scale) + 32.0
+            let fm_font = 13.6 * scale.text_scale;
+            let fm_line = 13.6 * 1.45 * scale.text_scale;
+            let fm_pad = 16.0 * scale.text_scale;
+            let fm_w = (content_width - fm_pad * 2.0).max(1.0);
+            let mut visual_lines = 0.0f32;
+            for line in block.first_line..=block.last_line {
+                if is_live_hidden_line(syntax, doc, line) {
+                    continue;
+                }
+                let line_start = doc.line_start(line);
+                let line_end = doc.line_end(line);
+                visual_lines += estimate_wrapped_lines_in_range(
+                    doc,
+                    line_start..line_end,
+                    fm_w,
+                    fm_font,
+                    true,
+                );
+            }
+            visual_lines.max(1.0) * fm_line + fm_pad * 2.0
         }
         TopBlockKind::Table => {
             let lines = (block.last_line.saturating_sub(block.first_line) + 1).saturating_sub(1);
@@ -883,6 +927,29 @@ mod tests {
         assert!(!is_live_hidden_line(Some(&md_guard), &doc_s, 1));
         let md_final = Markdown::parse(setext);
         assert!(is_live_hidden_line(Some(&md_final), &doc_s, 1));
+
+        // Front Matter 在实时模式下隐藏上下 --- 围栏行，且保留内部空行与空块可编辑行。
+        let fm = "---\ntitle: demo\n\nauthor: pumice\n---\n";
+        let doc_fm = Document::new(fm);
+        let md_fm = Markdown::parse(fm);
+        assert!(is_live_hidden_line(Some(&md_fm), &doc_fm, 0));
+        assert!(!is_live_hidden_line(Some(&md_fm), &doc_fm, 1));
+        assert!(!is_live_hidden_line(Some(&md_fm), &doc_fm, 2));
+        assert!(!is_live_hidden_line(Some(&md_fm), &doc_fm, 3));
+        assert!(is_live_hidden_line(Some(&md_fm), &doc_fm, 4));
+
+        let fm_blank = "---\n\n---";
+        let doc_fb = Document::new(fm_blank);
+        let md_fb = Markdown::parse(fm_blank);
+        assert!(is_live_hidden_line(Some(&md_fb), &doc_fb, 0));
+        assert!(!is_live_hidden_line(Some(&md_fb), &doc_fb, 1));
+        assert!(is_live_hidden_line(Some(&md_fb), &doc_fb, 2));
+
+        let fm_empty = "---\n---";
+        let doc_fe = Document::new(fm_empty);
+        let md_fe = Markdown::parse(fm_empty);
+        assert!(is_live_hidden_line(Some(&md_fe), &doc_fe, 0));
+        assert!(!is_live_hidden_line(Some(&md_fe), &doc_fe, 1));
     }
 
     #[test]

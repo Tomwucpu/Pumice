@@ -24,6 +24,7 @@ actions!(
         Enter,
         SoftBreak,
         ExitCodeBlock,
+        TableDeleteRow,
         Tab,
         BackTab,
         Bold,

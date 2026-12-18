@@ -8,7 +8,9 @@ mod inline;
 pub use enter::{plan_enter, plan_enter_with};
 pub use erase::{plan_backspace, plan_delete, plan_erase};
 pub use format::{FormatCmd, is_in_literal_or_hr, plan_format, span_contains_caret};
-pub use inline::{plain_text_slice, plan_paste, plan_text_input, plan_text_input_with};
+pub use inline::{
+    plain_text_slice, plan_paste, plan_paste_in_prose, plan_text_input, plan_text_input_with,
+};
 
 use crate::{LinePrefix, Selection, Span, list::renumber_following};
 

@@ -157,10 +157,30 @@ impl EditorView {
                 }
             }
             K::FrontMatter => {
+                let pad = px(16. * self.scale.text_scale);
+                let fm_empty = self
+                    .editor
+                    .view_syntax()
+                    .and_then(|s| s.front_matter_body())
+                    .is_some_and(|b| doc.slice(b).trim_matches(['\r', '\n']).is_empty());
                 body = body
+                    .relative()
                     .bg(theme.surfaces.metadata_bg)
                     .rounded(px(3.))
-                    .p(px(16.));
+                    .p(pad);
+                if fm_empty {
+                    body = body.child(
+                        div()
+                            .absolute()
+                            .top(pad)
+                            .left(pad)
+                            .text_size(px(13.6 * self.scale.text_scale))
+                            .line_height(px(13.6 * 1.45 * self.scale.text_scale))
+                            .font_family(theme.mono())
+                            .text_color(theme.text.muted)
+                            .child("输入 YAML Front Matter"),
+                    );
+                }
             }
             K::Math => {
                 // 抽出独立函数避免增大递归的 `render_block` 栈帧（嵌套列表等深递归场景）。
@@ -201,7 +221,7 @@ impl EditorView {
         let inner = if quoted {
             (width - px(34.)).max(px(80.))
         } else if node.kind == K::FrontMatter {
-            (width - px(32.)).max(px(1.))
+            (width - px(32. * self.scale.text_scale)).max(px(1.))
         } else {
             width
         };

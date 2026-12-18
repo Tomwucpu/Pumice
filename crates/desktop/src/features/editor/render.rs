@@ -36,7 +36,7 @@ use crate::ui::{
         Heading6, Home, InlineCode, InsertCodeFence, InsertLink, InsertMathBlock, InsertTable, Italic, Left,
         OrderedList, Paragraph, Paste, PromoteHeading, Quote, Right, SelectAll, SelectDown,
         SelectEnd, SelectHome, SelectLeft, SelectRight, SelectUp, SoftBreak, Start, Strike, Tab,
-        Underline, Undo, Redo, UnorderedList, Up,
+        TableDeleteRow, Underline, Undo, Redo, UnorderedList, Up,
     },
     anim, capture_scroll_wheel, icons,
     theme::{ActiveTheme, Theme, fade, metrics, mix},
@@ -583,7 +583,18 @@ impl EditorView {
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all_smart(cx)))
             .on_action(cx.listener(|this, _: &Enter, _, cx| this.handle_enter(cx)))
             .on_action(cx.listener(|this, _: &SoftBreak, _, cx| this.handle_soft_break(cx)))
-            .on_action(cx.listener(|this, _: &ExitCodeBlock, _, cx| this.exit_code_block(cx)))
+            .on_action(cx.listener(|this, _: &ExitCodeBlock, window, cx| {
+                if !this.editor.source && this.table.selected.is_some() {
+                    table::grid_insert_row_below(this, window, cx);
+                } else {
+                    this.exit_code_block(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TableDeleteRow, window, cx| {
+                if !this.editor.source && this.table.selected.is_some() {
+                    table::grid_remove_row_shortcut(this, window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &Tab, _, cx| this.indent_list(false, cx)))
             .on_action(cx.listener(|this, _: &BackTab, _, cx| {
                 if !this.indent_code_block(true, cx) {
@@ -1015,7 +1026,7 @@ impl EditorView {
         } else {
             span.end
         };
-        if let Some(table_el) = table::grid_for_row(self, row, start..grid_end, width, entity, cx) {
+        if let Some(table_el) = table::grid_for_row(self, row, start..grid_end, width, entity, window, cx) {
             return table_el;
         }
         if !measure_only {
@@ -1044,8 +1055,16 @@ impl EditorView {
             s.code_block_at(line_start)
                 .or_else(|| s.code_block_at(line_end.saturating_sub(1).max(line_start)))
         });
-        let (code_info, empty_placeholder) =
+        let (code_info, mut empty_placeholder) =
             self.build_code_row_info(row, line, line_start, syntax_live, editor_focused);
+        if !empty_placeholder
+            && let Some(md) = syntax_live
+            && md.front_matter_body().is_some_and(|b| b.is_empty())
+            && line > 0
+            && md.front_matter_fence(line_start)
+        {
+            empty_placeholder = true;
+        }
         if empty_placeholder {
             span = start..start;
         }

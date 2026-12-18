@@ -1,9 +1,9 @@
-//! 表格网格渲染、自适应列宽、列宽拖拽调节竖线与单元格投影绘制。
+//! 表格网格渲染、自适应列宽、横向溢出渐隐与单元格投影绘制。
 
 use std::ops::Range;
 
 use gpui::{prelude::*, *};
-use pumice_core::{Alignment, Markdown, Selection, Table};
+use pumice_core::{Alignment, Selection, Table, allocate_column_widths};
 
 use super::{
     TableHost, actions, drag,
@@ -12,9 +12,90 @@ use super::{
 };
 use crate::ui::{
     DeferredPopoverPin, PopoverAlign, PopoverPlacement, anim,
-    actions::{BackTab, Copy, Delete, Down, Enter, Left, Paste, Right, Tab, Up},
-    theme::{ActiveTheme, Theme, fade},
+    actions::{
+        BackTab, Backspace, Copy, Delete, Down, Enter, ExitCodeBlock, Left, Paste, Right, Tab,
+        TableDeleteRow, Up,
+    },
+    theme::{ActiveTheme, Theme, UI_FONT, fade},
 };
+
+const WRAP_MIN_EMS: f32 = 10.0;
+const OVERFLOW_FADE_W: f32 = 24.0;
+
+struct ProjectedCell {
+    display: SharedString,
+    runs: Vec<TextRun>,
+}
+
+fn is_cjk_breakable(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0xAC00..=0xD7AF
+            | 0x20000..=0x2A6DF
+    )
+}
+
+fn max_unbreakable_atom_width(
+    display: &str,
+    font_size: f32,
+    is_header: bool,
+    color: Rgba,
+    window: &mut Window,
+) -> f32 {
+    if display.is_empty() {
+        return 0.0;
+    }
+    let mut font_desc = font(UI_FONT);
+    if is_header {
+        font_desc.weight = FontWeight::BOLD;
+    }
+    let mut max_w: f32 = 0.0;
+    let mut token_start: Option<usize> = None;
+    let mut saw_cjk = false;
+
+    let measure_piece = |piece: &str, window: &mut Window| -> f32 {
+        if piece.is_empty() {
+            return 0.0;
+        }
+        let run = TextRun {
+            len: piece.len(),
+            font: font_desc.clone(),
+            color: color.into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        f32::from(
+            window
+                .text_system()
+                .shape_line(SharedString::from(piece.to_owned()), px(font_size), &[run], None)
+                .width,
+        )
+    };
+
+    for (idx, ch) in display.char_indices() {
+        if ch.is_whitespace() || is_cjk_breakable(ch) {
+            if let Some(start) = token_start.take() {
+                max_w = max_w.max(measure_piece(&display[start..idx], window));
+            }
+            if is_cjk_breakable(ch) && !saw_cjk {
+                let end = idx + ch.len_utf8();
+                max_w = max_w.max(measure_piece(&display[idx..end], window));
+                saw_cjk = true;
+            }
+        } else if token_start.is_none() {
+            token_start = Some(idx);
+        }
+    }
+    if let Some(start) = token_start {
+        max_w = max_w.max(measure_piece(&display[start..], window));
+    }
+    max_w
+}
 
 pub fn hit_table_offset<H: TableHost>(
     host: &H,
@@ -71,6 +152,7 @@ pub fn grid_for_row<H: TableHost>(
     line: Range<usize>,
     width: Pixels,
     entity: &Entity<H>,
+    window: &mut Window,
     cx: &App,
 ) -> Option<AnyElement> {
     if host.editor_source() {
@@ -95,26 +177,134 @@ pub fn grid_for_row<H: TableHost>(
             selection
         });
     let top_pad = host.collapsed_gap_before(row);
-    Some(grid_view(host, range, table, selected, width, top_pad, entity, cx))
+    Some(grid_view(
+        host, range, table, selected, width, top_pad, entity, window, cx,
+    ))
 }
 
-fn grid_col_widths<H: TableHost>(host: &H, start: usize, columns: usize, width: Pixels) -> Vec<Pixels> {
-    let default_w = ((width - px(2.)) / columns.max(1) as f32).clamp(px(110.), px(230.));
-    let key = host.table_key(start);
-    let saved = host.saved_table_widths(&key);
-    let session = &host.table_state().widths;
-    (0..columns)
-        .map(|col| {
-            session
-                .get(&start)
-                .and_then(|widths| widths.get(col))
-                .copied()
-                .or_else(|| saved.and_then(|widths| widths.get(col)).map(|w| px(*w)))
-                .unwrap_or(default_w)
-        })
+#[allow(clippy::too_many_arguments)]
+fn measure_col_widths<H: TableHost>(
+    host: &H,
+    table: &Table,
+    projected: &[Vec<Option<ProjectedCell>>],
+    selected: Option<GridSelection>,
+    available_width: Pixels,
+    theme: Theme,
+    window: &mut Window,
+    cx: &App,
+) -> Vec<Pixels> {
+    let columns = table.alignment.len();
+    if columns == 0 {
+        return Vec::new();
+    }
+    let scale = host.editor_scale();
+    let font_size = scale.grid_font_size();
+    let padding = scale.cell_pad_x() * 2.0;
+    let mut min_w = vec![padding; columns];
+    let mut max_w = vec![padding; columns];
+    let grid = host.table_state();
+
+    for (row_index, row) in table.rows.iter().enumerate() {
+        let is_header = row_index == 0;
+        for (col, cell) in row.iter().enumerate() {
+            if col >= columns {
+                break;
+            }
+            let text_color = if is_header || col == 0 {
+                theme.text.primary
+            } else {
+                theme.text.secondary
+            };
+            let is_editing_here = selected.is_some()
+                && grid.edit.is_some()
+                && grid.edit_cell == Some((row_index, col));
+
+            let (line_w, atom_w) = if is_editing_here && let Some(field) = &grid.edit {
+                let raw = field.read(cx).text();
+                if raw.is_empty() {
+                    (0.0, 0.0)
+                } else {
+                    let mut font_desc = font(UI_FONT);
+                    if is_header {
+                        font_desc.weight = FontWeight::BOLD;
+                    }
+                    let run = TextRun {
+                        len: raw.len(),
+                        font: font_desc,
+                        color: text_color.into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let lw = f32::from(
+                        window
+                            .text_system()
+                            .shape_line(SharedString::from(raw.clone()), px(font_size), &[run], None)
+                            .width,
+                    );
+                    let aw = max_unbreakable_atom_width(&raw, font_size, is_header, text_color, window);
+                    (lw, aw)
+                }
+            } else if let Some(Some(proj)) = projected.get(row_index).and_then(|r| r.get(col)) {
+                if proj.display.is_empty() {
+                    (0.0, 0.0)
+                } else {
+                    let lw = f32::from(
+                        window
+                            .text_system()
+                            .shape_line(proj.display.clone(), px(font_size), &proj.runs, None)
+                            .width,
+                    );
+                    let aw = max_unbreakable_atom_width(
+                        &proj.display,
+                        font_size,
+                        is_header,
+                        text_color,
+                        window,
+                    );
+                    (lw, aw)
+                }
+            } else {
+                let plain = cell.replace("\\|", "|");
+                if plain.is_empty() {
+                    (0.0, 0.0)
+                } else {
+                    let mut font_desc = font(UI_FONT);
+                    if is_header {
+                        font_desc.weight = FontWeight::BOLD;
+                    }
+                    let run = TextRun {
+                        len: plain.len(),
+                        font: font_desc,
+                        color: text_color.into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let lw = f32::from(
+                        window
+                            .text_system()
+                            .shape_line(SharedString::from(plain.clone()), px(font_size), &[run], None)
+                            .width,
+                    );
+                    let aw = max_unbreakable_atom_width(&plain, font_size, is_header, text_color, window);
+                    (lw, aw)
+                }
+            };
+
+            let floor = (font_size * WRAP_MIN_EMS).max(atom_w).min(line_w);
+            min_w[col] = min_w[col].max(floor + padding);
+            max_w[col] = max_w[col].max(line_w + padding);
+        }
+    }
+
+    allocate_column_widths(&min_w, &max_w, f32::from(available_width))
+        .into_iter()
+        .map(px)
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn grid_view<H: TableHost>(
     host: &H,
     range: Range<usize>,
@@ -123,6 +313,7 @@ fn grid_view<H: TableHost>(
     width: Pixels,
     top_pad: f32,
     entity: &Entity<H>,
+    window: &mut Window,
     cx: &App,
 ) -> AnyElement {
     let start = range.start;
@@ -130,7 +321,56 @@ fn grid_view<H: TableHost>(
     let grid = host.table_state();
     let columns = table.alignment.len();
     let row_count = table.rows.len();
-    let col_widths = grid_col_widths(host, start, columns, width);
+    let min_table_w = (width - px(2.)).max(px(0.));
+
+    let syntax = host.view_syntax();
+    let doc_sel = (!host.editor_source())
+        .then(|| host.doc_selection_range())
+        .filter(|sel| !sel.is_empty() && sel.start < range.end && range.start < sel.end);
+    let cell_spans = Table::cell_spans(&host.doc_slice(range.clone()));
+    let projected: Vec<Vec<Option<ProjectedCell>>> = table
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(row_index, cells)| {
+            let is_header = row_index == 0;
+            cells
+                .iter()
+                .enumerate()
+                .map(|(column, _)| {
+                    let text_color = if is_header || column == 0 {
+                        theme.text.primary
+                    } else {
+                        theme.text.secondary
+                    };
+                    let span = cell_spans
+                        .get(row_index)
+                        .and_then(|row| row.get(column))
+                        .map(|s| (range.start + s.start)..(range.start + s.end))?;
+                    let (display, runs) = host.project_cell_text(
+                        span,
+                        syntax,
+                        text_color,
+                        is_header,
+                        doc_sel.as_ref(),
+                        &theme,
+                    );
+                    Some(ProjectedCell { display, runs })
+                })
+                .collect()
+        })
+        .collect();
+
+    let col_widths = measure_col_widths(
+        host,
+        &table,
+        &projected,
+        selected,
+        min_table_w,
+        theme,
+        window,
+        cx,
+    );
     let total_inner_w = col_widths.iter().copied().fold(px(0.), |acc, w| acc + w);
 
     let scroll_handle = grid
@@ -201,10 +441,23 @@ fn grid_view<H: TableHost>(
     }
     if selected.is_some() {
         let owner = entity.clone();
+        let can_type_into_cell = grid.edit.is_none();
         scroll_box = scroll_box
             .on_action({
                 let o = owner.clone();
-                move |_: &Enter, window, cx| o.update(cx, |this, cx| actions::grid_enter(this, window, cx))
+                move |_: &Enter, window, cx| o.update(cx, |this, cx| actions::grid_enter_down(this, window, cx))
+            })
+            .on_action({
+                let o = owner.clone();
+                move |_: &ExitCodeBlock, window, cx| {
+                    o.update(cx, |this, cx| actions::grid_insert_row_below(this, window, cx))
+                }
+            })
+            .on_action({
+                let o = owner.clone();
+                move |_: &TableDeleteRow, window, cx| {
+                    o.update(cx, |this, cx| actions::grid_remove_row_shortcut(this, window, cx))
+                }
             })
             .on_action({
                 let o = owner.clone();
@@ -224,11 +477,11 @@ fn grid_view<H: TableHost>(
             })
             .on_action({
                 let o = owner.clone();
-                move |_: &Left, window, cx| o.update(cx, |this, cx| actions::grid_arrow(this, 0, -1, window, cx))
+                move |_: &Left, window, cx| o.update(cx, |this, cx| actions::grid_step_horizontal(this, false, window, cx))
             })
             .on_action({
                 let o = owner.clone();
-                move |_: &Right, window, cx| o.update(cx, |this, cx| actions::grid_arrow(this, 0, 1, window, cx))
+                move |_: &Right, window, cx| o.update(cx, |this, cx| actions::grid_step_horizontal(this, true, window, cx))
             })
             .on_action({
                 let o = owner.clone();
@@ -241,28 +494,32 @@ fn grid_view<H: TableHost>(
             .on_action({
                 let o = owner.clone();
                 move |_: &Delete, window, cx| {
-                    o.update(cx, |this, cx| {
-                        actions::grid_change(this, window, cx, |t, sel| {
-                            for row in sel.anchor.0.min(sel.head.0)..=sel.anchor.0.max(sel.head.0) {
-                                for col in sel.anchor.1.min(sel.head.1)..=sel.anchor.1.max(sel.head.1) {
-                                    if let Some(cell) = t.rows.get_mut(row).and_then(|r| r.get_mut(col)) {
-                                        cell.clear();
-                                    }
-                                }
-                            }
-                        });
-                    });
+                    o.update(cx, |this, cx| actions::grid_clear_selected(this, window, cx))
+                }
+            })
+            .on_action({
+                let o = owner.clone();
+                move |_: &Backspace, window, cx| {
+                    o.update(cx, |this, cx| actions::grid_clear_selected(this, window, cx))
                 }
             });
+        if can_type_into_cell {
+            let o = owner.clone();
+            scroll_box = scroll_box.on_key_down(move |event: &KeyDownEvent, window, cx| {
+                let mods = event.keystroke.modifiers;
+                if mods.control || mods.alt || mods.platform {
+                    return;
+                }
+                if let Some(ch) = event.keystroke.key_char.as_deref()
+                    && !ch.is_empty()
+                    && !ch.chars().any(char::is_control)
+                {
+                    cx.stop_propagation();
+                    o.update(cx, |this, cx| actions::grid_enter_with_text(this, ch, window, cx));
+                }
+            });
+        }
     }
-
-    let min_table_w = width - px(2.);
-    let extra_last_w = (min_table_w - total_inner_w).max(px(0.));
-    let syntax = host.view_syntax();
-    let doc_sel = (!host.editor_source())
-        .then(|| host.doc_selection_range())
-        .filter(|sel| !sel.is_empty() && sel.start < range.end && range.start < sel.end);
-    let cell_spans = Table::cell_spans(&host.doc_slice(range.clone()));
 
     for (row_index, cells) in table.rows.iter().enumerate() {
         let is_dragged_row =
@@ -309,25 +566,22 @@ fn grid_view<H: TableHost>(
         for (column, cell) in cells.iter().enumerate() {
             let cell_id = (row_index, column);
             let is_last_col = column + 1 == columns;
-            let base_w = col_widths[column];
-            let cell_width = if is_last_col { base_w + extra_last_w } else { base_w };
+            let cell_width = col_widths.get(column).copied().unwrap_or(px(120.));
             let alignment = table.alignment.get(column).copied().unwrap_or(Alignment::None);
             let is_dragged_col =
                 active_reorder.is_some_and(|d| d.axis == DragAxis::Column && d.from == column);
             let cell_metrics_ref = grid.metrics.clone();
 
-            let cell_span = cell_spans
+            let proj_cell = projected
                 .get(row_index)
                 .and_then(|row| row.get(column))
-                .map(|span| (range.start + span.start)..(range.start + span.end));
+                .and_then(|item| item.as_ref());
             let mut cell_el = render_cell(
                 host,
                 &range,
                 cell_id,
                 cell,
-                cell_span.as_ref(),
-                syntax,
-                doc_sel.as_ref(),
+                proj_cell,
                 cell_width,
                 columns,
                 alignment,
@@ -446,57 +700,50 @@ fn grid_view<H: TableHost>(
         table_rows_el = table_rows_el.child(rendered_row);
     }
 
-    if active_reorder.is_none() {
-        let mut x_acc = px(0.);
-        for (column, &col_w) in col_widths.iter().enumerate() {
-            let is_last_col = column + 1 == columns;
-            x_acc += if is_last_col { col_w + extra_last_w } else { col_w };
-            let hovered_line = grid.hover_resize == Some((start, column))
-                || grid.resize.is_some_and(|(t, c, _, _)| t == start && c == column);
-            let owner_down = entity.clone();
-            let owner_hover = entity.clone();
-            let resize_id: SharedString = format!("col-resize:{start}:{column}").into();
-            table_rows_el = table_rows_el.child(
+    scroll_box = scroll_box.child(table_rows_el);
+    let mut table_shell = div().relative().w(width).child(scroll_box);
+
+    if total_inner_w > min_table_w + px(0.5) {
+        let scrolled = f32::from(-scroll_x).max(0.0);
+        let max_scroll = f32::from(total_inner_w - min_table_w).max(0.0);
+        let left_alpha = (scrolled / OVERFLOW_FADE_W).clamp(0.0, 1.0);
+        let right_alpha = ((max_scroll - scrolled) / OVERFLOW_FADE_W).clamp(0.0, 1.0);
+        let edge_bg = theme.surfaces.window_bg;
+        if left_alpha > 0.01 {
+            table_shell = table_shell.child(
                 div()
-                    .id(resize_id)
                     .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(x_acc - px(4.))
-                    .w(px(8.))
-                    .flex()
-                    .justify_center()
-                    .cursor(CursorStyle::ResizeLeftRight)
-                    .on_hover(move |hovered, _, cx| {
-                        owner_hover.update(cx, |this, cx| {
-                            let next = hovered.then_some((start, column));
-                            if this.table_state().hover_resize != next {
-                                this.table_state_mut().hover_resize = next;
-                                cx.notify();
-                            }
-                        });
-                    })
-                    .on_mouse_down(MouseButton::Left, move |event, _, cx| {
-                        cx.stop_propagation();
-                        owner_down.update(cx, |this, cx| {
-                            this.table_state_mut().resize = Some((start, column, event.position.x, col_w));
-                            cx.notify();
-                        });
-                    })
-                    .child(
-                        div()
-                            .w(px(2.))
-                            .h_full()
-                            .when(hovered_line, |el| el.bg(theme.accent.primary)),
-                    ),
+                    .top(px(1.))
+                    .bottom(px(1.))
+                    .left(px(1.))
+                    .w(px(OVERFLOW_FADE_W))
+                    .rounded_l(px(7.))
+                    .bg(linear_gradient(
+                        90.,
+                        linear_color_stop(fade(edge_bg, left_alpha), 0.),
+                        linear_color_stop(fade(edge_bg, 0.), 1.),
+                    )),
+            );
+        }
+        if right_alpha > 0.01 {
+            table_shell = table_shell.child(
+                div()
+                    .absolute()
+                    .top(px(1.))
+                    .bottom(px(1.))
+                    .right(px(1.))
+                    .w(px(OVERFLOW_FADE_W))
+                    .rounded_r(px(7.))
+                    .bg(linear_gradient(
+                        270.,
+                        linear_color_stop(fade(edge_bg, right_alpha), 0.),
+                        linear_color_stop(fade(edge_bg, 0.), 1.),
+                    )),
             );
         }
     }
 
-    scroll_box = scroll_box.child(table_rows_el);
-    let mut table_shell = div().relative().w(width).child(scroll_box);
-
-    if active_reorder.is_none() && grid.resize.is_none() {
+    if active_reorder.is_none() {
         let metrics_snapshot = grid.metrics.borrow().get(&start).cloned();
         if let Some(m) = metrics_snapshot
             && let Some(table_bounds) = m.table_bounds
@@ -527,8 +774,7 @@ fn grid_view<H: TableHost>(
                 for w in &col_widths[..c] {
                     col_x += *w;
                 }
-                let actual_w = if c + 1 == columns { col_w + extra_last_w } else { col_w };
-                let center_x = col_x + scroll_x + actual_w * 0.5;
+                let center_x = col_x + scroll_x + col_w * 0.5;
                 if center_x >= px(8.) && center_x <= width - px(8.) {
                     table_shell = table_shell.child(drag::col_drag_handle(
                         start,
@@ -546,7 +792,6 @@ fn grid_view<H: TableHost>(
         table_shell = table_shell.child(drag::render_drag_preview(
             &table,
             &col_widths,
-            extra_last_w,
             scroll_x,
             drag_st,
             scale,
@@ -592,9 +837,7 @@ fn render_cell<H: TableHost>(
     range: &Range<usize>,
     cell_id: (usize, usize),
     cell: &str,
-    cell_span: Option<&Range<usize>>,
-    syntax: Option<&Markdown>,
-    doc_sel: Option<&Range<usize>>,
+    projected: Option<&ProjectedCell>,
     cell_width: Pixels,
     columns: usize,
     alignment: Alignment,
@@ -725,6 +968,9 @@ fn render_cell<H: TableHost>(
                 }
                 if this.table_state().edit.is_some() {
                     actions::grid_commit(this, window, cx);
+                    if let Some(focus) = &this.table_state().focus {
+                        focus.focus(window);
+                    }
                 }
                 this.table_state_mut().dragging = true;
                 if let Some(selected) = &mut this.table_state_mut().selected
@@ -740,9 +986,7 @@ fn render_cell<H: TableHost>(
     if is_editing_here && let Some(field) = &grid.edit {
         element = element.child(field.clone());
     } else if !is_dragged_col {
-        let aligned = if let Some(span) = cell_span {
-            let (display, runs) =
-                host.project_cell_text(span.clone(), syntax, text_color, is_header, doc_sel, &theme);
+        let aligned = if let Some(proj) = projected {
             let mut box_el = div()
                 .w_full()
                 .min_h(px(row_line_h))
@@ -750,8 +994,8 @@ fn render_cell<H: TableHost>(
                 .text_size(px(grid_font_size))
                 .when(alignment == Alignment::Center, |el| el.text_center())
                 .when(alignment == Alignment::Right, |el| el.text_right());
-            if !display.is_empty() {
-                box_el = box_el.child(StyledText::new(display).with_runs(runs));
+            if !proj.display.is_empty() {
+                box_el = box_el.child(StyledText::new(proj.display.clone()).with_runs(proj.runs.clone()));
             }
             box_el
         } else {

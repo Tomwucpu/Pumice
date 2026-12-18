@@ -90,7 +90,6 @@ impl Workspace {
 
         let markdown_options = session.markdown_options();
         let edit_options = session.edit_options();
-        let table_widths = session.settings.table_widths.clone();
         let sidebar_settings = session.settings.sidebar.clone();
         let recent_files = session.settings.recent.clone();
         let default_ext = session.settings.file.effective_extension().to_owned();
@@ -122,7 +121,7 @@ impl Workspace {
             )
         });
         let editor =
-            cx.new(|cx| EditorView::new(markdown_options, edit_options, table_widths, window, cx));
+            cx.new(|cx| EditorView::new(markdown_options, edit_options, window, cx));
         let editor_view = AnyView::from(editor.clone());
         let sidebar_view = AnyView::from(sidebar.clone());
 
@@ -218,17 +217,6 @@ impl Workspace {
                 }
                 EditorEvent::PasteImage(bytes) => {
                     this.paste_image(bytes.clone(), cx);
-                }
-                EditorEvent::TableWidthsChanged { key, widths } => {
-                    this.session.settings.table_widths.insert(key.clone(), widths.clone());
-                    if let Err(err) = this.session.persist_settings() {
-                        this.note(format!("无法保存设置：{err:#}"), cx);
-                    }
-                    AppHub::broadcast_settings(
-                        this.session.window_id,
-                        this.session.settings.clone(),
-                        cx,
-                    );
                 }
                 EditorEvent::SourceToggled => {
                     let _ = window;
