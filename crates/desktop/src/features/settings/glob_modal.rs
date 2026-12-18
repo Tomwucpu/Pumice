@@ -1,8 +1,9 @@
 //! 自定义 Glob 规则弹窗（基于 `ui::Modal`）。
 
 use gpui::{
-    AnyElement, AppContext, Context, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, AppContext, Context, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use pumice_storage::validate_glob_patterns;
 
@@ -11,9 +12,9 @@ use super::{
     state::{FilterTarget, GlobModalState},
 };
 use crate::ui::{
-    Button, ButtonSize, ButtonVariant, Field, IconButton, IconButtonSize, Modal,
-    icons, smooth_scroll_box,
-    theme::ActiveTheme,
+    Button, ButtonSize, ButtonVariant, Field, IconButton, IconButtonSize, Modal, icons,
+    smooth_scroll_box,
+    theme::{ActiveTheme, fade},
 };
 
 impl SettingsView {
@@ -119,76 +120,283 @@ impl SettingsView {
     pub(super) fn render_glob_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let modal = self.ui.glob_modal.as_ref()?;
         let theme = *cx.theme();
-        let title = match modal.target {
-            FilterTarget::Tree => "文件树 — 自定义规则",
-            FilterTarget::Library => "文件库 — 自定义规则",
+        let (title, header_icon) = match modal.target {
+            FilterTarget::Tree => ("文件树 — 自定义规则", icons::FILE_TREE),
+            FilterTarget::Library => ("文件库 — 自定义规则", icons::FILE_LIST),
         };
         let entity = cx.entity();
-
-        let mut rows = div()
-            .id("glob-rules-list")
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .max_h(px(240.))
-            .overflow_y_scroll()
-            .track_scroll(self.ui.glob_scroll.handle());
-        for (idx, field) in modal.fields.iter().enumerate() {
-            let del_entity = entity.clone();
-            rows = rows.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(div().flex_1().min_w(px(0.)).child(field.clone()))
-                    .child(
-                        IconButton::new(("glob-del", idx), icons::TRASH)
-                            .size(IconButtonSize::Md)
-                            .icon_size(13.)
-                            .danger(true)
-                            .on_click(move |_, _, cx| {
-                                del_entity.update(cx, |this, cx| {
-                                    this.remove_glob_rule_row(idx, cx);
-                                });
-                            }),
-                    ),
-            );
-        }
+        let rule_count = modal.fields.len();
+        let focus_handles: Vec<FocusHandle> = modal
+            .fields
+            .iter()
+            .map(|f| f.read(cx).focus().clone())
+            .collect();
 
         let info_box = div()
-            .p(px(10.))
-            .rounded(px(6.))
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(8.))
             .bg(theme.surfaces.panel_bg)
             .border_1()
             .border_color(theme.borders.subtle)
             .flex()
-            .flex_col()
-            .gap(px(2.))
+            .items_start()
+            .gap(px(10.))
             .child(
                 div()
-                    .text_size(px(12.5))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme.text.primary)
-                    .child("Markdown 和文本文件"),
+                    .w(px(28.))
+                    .h(px(28.))
+                    .mt(px(1.))
+                    .flex_shrink_0()
+                    .rounded(px(6.))
+                    .bg(theme.accent.soft)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icons::icon(icons::FILE, 14., theme.accent.primary)),
             )
             .child(
                 div()
-                    .text_size(px(11.5))
-                    .text_color(theme.text.muted)
-                    .child("默认已包含。若要排除某些格式，请使用 \"!\" 规则。"),
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text.primary)
+                                    .child("Markdown 和纯文本文件"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(999.))
+                                    .bg(theme.accent.soft)
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.accent.primary)
+                                    .child("默认已包含"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(16.5))
+                            .text_color(theme.text.muted)
+                            .child("基础格式默认可见；自定义规则用于追加额外类型或排除指定路径。"),
+                    ),
             );
 
+        let mut list_content = div()
+            .id("glob-rules-list")
+            .p(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(7.))
+            .max_h(px(228.))
+            .overflow_y_scroll()
+            .track_scroll(self.ui.glob_scroll.handle());
+
+        if modal.fields.is_empty() {
+            list_content = list_content.child(
+                div()
+                    .py(px(22.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text.secondary)
+                            .child("暂无自定义规则"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme.text.muted)
+                            .child("点击下方「添加规则」新增包含或排除模式"),
+                    ),
+            );
+        } else {
+            for (idx, field) in modal.fields.iter().enumerate() {
+                let raw = field.read(cx).text();
+                let trimmed = raw.trim_start();
+                let (badge_label, badge_fg, badge_bg, badge_border): (
+                    &'static str,
+                    _,
+                    Hsla,
+                    Hsla,
+                ) = if trimmed.starts_with('!') {
+                    (
+                        "排除",
+                        theme.accent.danger,
+                        fade(theme.accent.danger, 0.11),
+                        fade(theme.accent.danger, 0.28),
+                    )
+                } else if !trimmed.is_empty() {
+                    (
+                        "包含",
+                        theme.accent.primary,
+                        theme.accent.soft.into(),
+                        fade(theme.accent.primary, 0.24),
+                    )
+                } else {
+                    (
+                        "待填",
+                        theme.text.muted,
+                        theme.states.hover.into(),
+                        theme.borders.subtle.into(),
+                    )
+                };
+
+                let del_entity = entity.clone();
+                list_content = list_content.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .w(px(38.))
+                                .h(px(22.))
+                                .flex_shrink_0()
+                                .rounded(px(5.))
+                                .bg(badge_bg)
+                                .border_1()
+                                .border_color(badge_border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(badge_fg)
+                                .child(badge_label),
+                        )
+                        .child(div().flex_1().min_w(px(0.)).child(field.clone()))
+                        .child(
+                            IconButton::new(("glob-del", idx), icons::TRASH)
+                                .size(IconButtonSize::Sm)
+                                .icon_size(13.)
+                                .danger(true)
+                                .tooltip("删除此规则")
+                                .on_click(move |_, _, cx| {
+                                    del_entity.update(cx, |this, cx| {
+                                        this.remove_glob_rule_row(idx, cx);
+                                    });
+                                }),
+                        ),
+                );
+            }
+        }
+
         let add_entity = entity.clone();
-        let add_btn = div().flex().child(
-            Button::new("glob-add-rule", "+ 添加规则")
-                .variant(ButtonVariant::Ghost)
-                .size(ButtonSize::Sm)
-                .on_click(move |_, window, cx| {
-                    add_entity.update(cx, |this, cx| {
-                        this.add_glob_rule_row(window, cx);
-                    });
-                }),
-        );
+        let rules_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(7.))
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "tab" && !focus_handles.is_empty() {
+                    let cur = focus_handles.iter().position(|h| h.is_focused(window));
+                    let next = match (cur, event.keystroke.modifiers.shift) {
+                        (Some(i), false) => (i + 1) % focus_handles.len(),
+                        (Some(i), true) => (i + focus_handles.len() - 1) % focus_handles.len(),
+                        (None, false) => 0,
+                        (None, true) => focus_handles.len() - 1,
+                    };
+                    focus_handles[next].focus(window);
+                    cx.stop_propagation();
+                }
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text.secondary)
+                                    .child("自定义规则"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(999.))
+                                    .bg(theme.states.hover)
+                                    .text_size(px(11.))
+                                    .text_color(theme.text.muted)
+                                    .child(format!("{rule_count} 条")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme.text.muted)
+                            .child("以 ! 开头表示排除"),
+                    ),
+            )
+            .child(
+                div()
+                    .rounded(px(8.))
+                    .bg(theme.surfaces.panel_bg)
+                    .border_1()
+                    .border_color(theme.borders.subtle)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(smooth_scroll_box(list_content, &self.ui.glob_scroll))
+                    .child(
+                        div()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .bg(theme.surfaces.window_bg)
+                            .border_t_1()
+                            .border_color(theme.borders.subtle)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                Button::new("glob-add-rule", "添加规则")
+                                    .leading_icon(icons::PLUS)
+                                    .icon_size(11.5)
+                                    .variant(ButtonVariant::Soft)
+                                    .size(ButtonSize::Sm)
+                                    .on_click(move |_, window, cx| {
+                                        add_entity.update(cx, |this, cx| {
+                                            this.add_glob_rule_row(window, cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_family(theme.mono())
+                                    .text_color(theme.text.muted)
+                                    .when(rule_count > 0, |el| el.child("*.csv · !**/draft-*.md"))
+                                    .when(rule_count == 0, |el| el.child("支持 * / ** / ? 通配符")),
+                            ),
+                    ),
+            );
 
         let cancel_entity = entity.clone();
         let confirm_entity = entity;
@@ -204,10 +412,13 @@ impl SettingsView {
                     confirm_entity.update(cx, |this, cx| this.save_glob_modal(cx));
                 },
             )
-            .description("添加 glob 匹配规则以选择显示哪些文件。以 \"!\" 开头的规则表示排除。例如：*.csv 或 !**/draft-*.md")
+            .width(500.)
+            .header_icon(header_icon)
+            .description("配置 glob 匹配模式控制展示范围；空白行将在保存时自动忽略。")
+            .footer_hint("Enter 保存 · Esc 取消")
+            .labels("取消", "保存规则")
             .child(info_box)
-            .child(smooth_scroll_box(rows, &self.ui.glob_scroll))
-            .child(add_btn)
+            .child(rules_section)
             .error(modal.error.clone().map(Into::into))
             .into_any_element(),
         )

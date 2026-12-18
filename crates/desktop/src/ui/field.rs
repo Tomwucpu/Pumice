@@ -170,6 +170,12 @@ impl Field {
         self
     }
 
+    /// 居中对齐单行文本（用于数值步进框等窄输入场景）。
+    pub fn centered(mut self) -> Self {
+        self.alignment = Alignment::Center;
+        self
+    }
+
     pub fn select_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
         let start = self.text.floor_boundary(range.start.min(self.text.len()));
         let end = self

@@ -2074,7 +2074,7 @@ impl Render for Workspace {
         if let Some(rename_el) = self.rename_modal.render(&entity, cx) {
             root = root.child(rename_el);
         }
-        if let Some(table_el) = self.table_modal.render(&entity, cx) {
+        if let Some(table_el) = self.table_modal.render(&entity, window, cx) {
             root = root.child(table_el);
         }
         if let Some(file_menu_el) = self.file_menu.render(
