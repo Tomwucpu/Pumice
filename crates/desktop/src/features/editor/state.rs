@@ -511,12 +511,18 @@ pub(super) fn frozen_at_press(
     focused: bool,
 ) -> Vec<Range<usize>> {
     let mut frozen = revealed_inline_at(syntax, doc, selection, None);
-    if focused
-        && selection.range().is_empty()
-        && let Some(prefix) = heading_prefix_at(syntax, doc, selection.head)
-        && !frozen.contains(&prefix)
-    {
-        frozen.push(prefix);
+    if focused {
+        for emoji in revealed_emojis_at(syntax, doc, selection) {
+            if !frozen.contains(&emoji) {
+                frozen.push(emoji);
+            }
+        }
+        if selection.range().is_empty()
+            && let Some(prefix) = heading_prefix_at(syntax, doc, selection.head)
+            && !frozen.contains(&prefix)
+        {
+            frozen.push(prefix);
+        }
     }
     frozen
 }
@@ -532,6 +538,41 @@ pub(super) fn heading_prefix_at(
     syntax.heading_prefix_range(start, &text)
 }
 
+/// 单击折叠 Emoji 字形后的选区：光标落在起始冒号之后（严格内部），只放置光标、不选中短码文本。
+pub(super) fn emoji_click_selection(range: &Range<usize>) -> Selection {
+    Selection::caret(range.start + 1)
+}
+
+/// 由选区推导应展开的 Emoji 源区间（与 `Projection` 的 `revealed` 键一致）。
+///
+/// 空选区时与 `emoji_at` 一致，光标须严格落在 `:code:` 内部（边界折叠）；
+/// 非空选区与 `inline_owner_revealed` 对称，只看首/末字符起点是否命中
+/// `[start, end)`（含两端冒号），被选区完整包住的中间 Emoji 不展开。
+pub(super) fn revealed_emojis_at(
+    syntax: &Markdown,
+    doc: &Document,
+    selection: Selection,
+) -> Vec<Range<usize>> {
+    let range = selection.range();
+    if range.is_empty() {
+        return syntax
+            .emoji_at(selection.head)
+            .map(|emoji| vec![emoji.range.clone()])
+            .unwrap_or_default();
+    }
+    let last = last_char_start(doc, range.end, range.start);
+    syntax
+        .emojis
+        .iter()
+        .filter(|emoji| {
+            let touched = |offset: usize| emoji.range.start <= offset && offset < emoji.range.end;
+            touched(range.start) || touched(last)
+        })
+        .map(|emoji| emoji.range.clone())
+        .collect()
+}
+
+/// 冻结快照可能同时包含普通内联 owner 与 Emoji 源区间，存在时原样返回。
 pub(super) fn revealed_inline_at(
     syntax: &Markdown,
     doc: &Document,
@@ -1344,8 +1385,9 @@ mod tests {
     use pumice_core::{Document, Markdown, Selection};
 
     use super::{
-        ShapeKey, TextDrag, drag_frozen, frozen_at_press, inline_owner_revealed, last_char_start,
-        reveal_scroll, revealed_inline_at, top_aligned,
+        ShapeKey, TextDrag, drag_frozen, emoji_click_selection, frozen_at_press,
+        inline_owner_revealed, last_char_start, reveal_scroll, revealed_emojis_at,
+        revealed_inline_at, top_aligned,
     };
     use crate::ui::theme;
 
@@ -1485,6 +1527,196 @@ mod tests {
         assert!(drag_frozen(&TextDrag::Idle, Some(&frozen)).is_none());
         assert_eq!(drag_frozen(&pressed, Some(&frozen)), Some(&frozen[..]));
         assert_eq!(drag_frozen(&TextDrag::Selecting, Some(&frozen)), Some(&frozen[..]));
+    }
+
+    #[test]
+    fn emoji_click_selection_selects_nothing_and_expands() {
+        let text = "前 :smile: 后";
+        let md = Markdown::parse(text);
+        let doc = Document::new(text);
+        assert_eq!(md.emojis.len(), 1);
+        let smile = md.emojis[0].range.clone();
+
+        let sel = emoji_click_selection(&smile);
+        assert_eq!(sel.anchor, smile.start + 1);
+        assert_eq!(sel.head, smile.start + 1);
+        assert!(sel.range().is_empty());
+        assert!(md.emoji_at(sel.head).is_some());
+        assert_eq!(revealed_emojis_at(&md, &doc, sel), vec![smile.clone()]);
+        assert_eq!(frozen_at_press(&md, &doc, sel, true), vec![smile]);
+    }
+
+    #[test]
+    fn revealed_emojis_at_expands_caret_only_strictly_inside() {
+        let text = "嗨 :smile: 走";
+        let md = Markdown::parse(text);
+        let doc = Document::new(text);
+        let smile = md.emojis[0].range.clone();
+
+        assert!(revealed_emojis_at(&md, &doc, Selection::caret(smile.start)).is_empty());
+        assert_eq!(
+            revealed_emojis_at(&md, &doc, Selection::caret(smile.start + 1)),
+            vec![smile.clone()]
+        );
+        assert_eq!(
+            revealed_emojis_at(&md, &doc, Selection::caret(smile.end - 1)),
+            vec![smile.clone()]
+        );
+        assert!(revealed_emojis_at(&md, &doc, Selection::caret(smile.end)).is_empty());
+        assert!(revealed_emojis_at(&md, &doc, Selection::caret(0)).is_empty());
+    }
+
+    #[test]
+    fn revealed_emojis_at_uses_colon_inclusive_endpoints() {
+        let text = "嗨 :smile: 走";
+        let md = Markdown::parse(text);
+        let doc = Document::new(text);
+        let smile = md.emojis[0].range.clone();
+
+        let full = Selection {
+            anchor: smile.start,
+            head: smile.end,
+        };
+        assert_eq!(revealed_emojis_at(&md, &doc, full), vec![smile.clone()]);
+        let reversed = Selection {
+            anchor: smile.end,
+            head: smile.start,
+        };
+        assert_eq!(revealed_emojis_at(&md, &doc, reversed), vec![smile.clone()]);
+        let crosses_opening_colon = Selection {
+            anchor: smile.start - 1,
+            head: smile.start + 1,
+        };
+        assert_eq!(
+            revealed_emojis_at(&md, &doc, crosses_opening_colon),
+            vec![smile.clone()]
+        );
+        let starts_inside = Selection {
+            anchor: smile.start + 3,
+            head: smile.end,
+        };
+        assert_eq!(
+            revealed_emojis_at(&md, &doc, starts_inside),
+            vec![smile.clone()]
+        );
+        let ends_on_closing_colon = Selection {
+            anchor: 0,
+            head: smile.end,
+        };
+        assert_eq!(
+            revealed_emojis_at(&md, &doc, ends_on_closing_colon),
+            vec![smile.clone()]
+        );
+        let ends_before_emoji = Selection {
+            anchor: 0,
+            head: smile.start,
+        };
+        assert!(revealed_emojis_at(&md, &doc, ends_before_emoji).is_empty());
+        let starts_after_emoji = Selection {
+            anchor: smile.end,
+            head: smile.end + 1,
+        };
+        assert!(revealed_emojis_at(&md, &doc, starts_after_emoji).is_empty());
+    }
+
+    #[test]
+    fn revealed_emojis_at_ignores_fully_covered_middle_emoji() {
+        let text = "a :smile: b :heart: c";
+        let md = Markdown::parse(text);
+        let doc = Document::new(text);
+        assert_eq!(md.emojis.len(), 2);
+        let all = Selection {
+            anchor: 0,
+            head: text.len(),
+        };
+        assert!(revealed_emojis_at(&md, &doc, all).is_empty());
+
+        let text = ":joy: a :smile: b :heart:";
+        let md = Markdown::parse(text);
+        let doc = Document::new(text);
+        assert_eq!(md.emojis.len(), 3);
+        let all = Selection {
+            anchor: 0,
+            head: text.len(),
+        };
+        assert_eq!(
+            revealed_emojis_at(&md, &doc, all),
+            vec![md.emojis[0].range.clone(), md.emojis[2].range.clone()]
+        );
+
+        let text = "a :smile:\nb";
+        let md = Markdown::parse(text);
+        let doc = Document::new(text);
+        let all = Selection {
+            anchor: 0,
+            head: text.len(),
+        };
+        assert!(revealed_emojis_at(&md, &doc, all).is_empty());
+    }
+
+    #[test]
+    fn revealed_emojis_at_handles_document_edge_emoji() {
+        let text = ":smile:";
+        let md = Markdown::parse(text);
+        let doc = Document::new(text);
+        let smile = md.emojis[0].range.clone();
+
+        assert!(revealed_emojis_at(&md, &doc, Selection::caret(0)).is_empty());
+        assert_eq!(
+            revealed_emojis_at(&md, &doc, Selection::caret(1)),
+            vec![smile.clone()]
+        );
+        assert!(revealed_emojis_at(&md, &doc, Selection::caret(text.len())).is_empty());
+        let all = Selection {
+            anchor: 0,
+            head: text.len(),
+        };
+        assert_eq!(revealed_emojis_at(&md, &doc, all), vec![smile.clone()]);
+        let reversed = Selection {
+            anchor: text.len(),
+            head: 0,
+        };
+        assert_eq!(revealed_emojis_at(&md, &doc, reversed), vec![smile]);
+    }
+
+    #[test]
+    fn frozen_at_press_keeps_revealed_emoji() {
+        let text = "前 :smile: 后";
+        let md = Markdown::parse(text);
+        let doc = Document::new(text);
+        let smile = md.emojis[0].range.clone();
+
+        assert_eq!(
+            frozen_at_press(&md, &doc, Selection::caret(smile.start + 1), true),
+            vec![smile.clone()]
+        );
+        assert!(frozen_at_press(&md, &doc, Selection::caret(smile.start + 1), false).is_empty());
+        let full = Selection {
+            anchor: smile.start,
+            head: smile.end,
+        };
+        assert!(frozen_at_press(&md, &doc, full, true).contains(&smile));
+        let all = Selection {
+            anchor: 0,
+            head: text.len(),
+        };
+        assert!(frozen_at_press(&md, &doc, all, true).is_empty());
+        assert!(frozen_at_press(&md, &doc, Selection::caret(0), true).is_empty());
+    }
+
+    #[test]
+    fn frozen_at_press_keeps_inline_and_emoji_together() {
+        let text = "**:smile:**";
+        let md = Markdown::parse(text);
+        let doc = Document::new(text);
+        assert_eq!(md.emojis.len(), 1);
+        let smile = md.emojis[0].range.clone();
+        let bold = 0..text.len();
+
+        let frozen = frozen_at_press(&md, &doc, Selection::caret(smile.start + 1), true);
+        assert!(frozen.contains(&bold));
+        assert!(frozen.contains(&smile));
+        assert_eq!(frozen.len(), 2);
     }
 
     #[test]

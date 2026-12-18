@@ -7,13 +7,19 @@ use pumice_core::{Selection, Style as MarkdownStyle, is_emoji_code_byte, search_
 
 use super::EditorView;
 use crate::ui::{
-    MenuItem, MenuSurface,
+    DeferredPopoverPin, MenuItem, MenuSurface, PopoverAlign, PopoverPlacement, SmoothScrollHandle,
+    smooth_scroll_box,
     theme::{Theme, metrics},
 };
 
 const MAX_EMOJI_SUGGESTIONS: usize = 24;
 const POPOVER_MAX_HEIGHT: f32 = 236.0;
-const POPOVER_WIDTH: f32 = 244.0;
+const POPOVER_MIN_WIDTH: f32 = 200.0;
+const POPOVER_MAX_WIDTH: f32 = 380.0;
+const POPOVER_ITEM_HEIGHT: f32 = 26.0;
+const POPOVER_ITEM_GAP: f32 = 2.0;
+const POPOVER_MENU_PADDING: f32 = 5.0;
+const POPOVER_SCROLLBAR_RESERVE: f32 = 16.0;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct EmojiSuggestState {
@@ -23,6 +29,7 @@ pub(super) struct EmojiSuggestState {
     pub items: Vec<(&'static str, &'static str)>,
     pub selected: usize,
     pub dismissed_colon: Option<usize>,
+    pub scroll: SmoothScrollHandle,
 }
 
 impl EmojiSuggestState {
@@ -36,7 +43,92 @@ impl EmojiSuggestState {
         self.query.clear();
         self.items.clear();
         self.selected = 0;
+        self.reset_scroll();
     }
+
+    pub(super) fn reset_scroll(&self) {
+        self.scroll.reset();
+        let handle = self.scroll.handle();
+        if handle.offset() != point(px(0.), px(0.)) {
+            handle.set_offset(point(px(0.), px(0.)));
+        }
+    }
+
+    pub(super) fn ensure_selected_visible(&self) {
+        if self.items.is_empty() {
+            return;
+        }
+        let handle = self.scroll.handle();
+        let viewport_h = f32::from(handle.bounds().size.height);
+        let max_scroll = f32::from(handle.max_offset().height);
+        let current = (-f32::from(handle.offset().y)).clamp(0.0, max_scroll.max(0.0));
+        let Some(next) =
+            scrolled_offset_for_selection(self.selected, current, viewport_h, max_scroll)
+        else {
+            return;
+        };
+        self.scroll.reset();
+        handle.set_offset(point(handle.offset().x, -px(next)));
+    }
+}
+
+/// 计算使选中项完整落入视口所需的目标滚动距离；已在视口内或无溢出时返回 `None`。
+fn scrolled_offset_for_selection(
+    selected: usize,
+    current_scroll: f32,
+    viewport_h: f32,
+    max_scroll: f32,
+) -> Option<f32> {
+    if viewport_h <= 0.0 || max_scroll <= 0.5 {
+        return None;
+    }
+    let top = POPOVER_MENU_PADDING
+        + selected as f32 * (POPOVER_ITEM_HEIGHT + POPOVER_ITEM_GAP);
+    let bottom = top + POPOVER_ITEM_HEIGHT;
+    let current = current_scroll.clamp(0.0, max_scroll);
+    let next = if top < current {
+        top
+    } else if bottom > current + viewport_h {
+        bottom - viewport_h
+    } else {
+        return None;
+    };
+    let next = next.clamp(0.0, max_scroll);
+    ((next - current).abs() > 0.01).then_some(next)
+}
+
+/// 当前候选数量是否超出浮层最大高度（需要启用滚动与滚动条预留）。
+pub(super) fn emoji_popover_scrolls(item_count: usize) -> bool {
+    if item_count == 0 {
+        return false;
+    }
+    let content_h = item_count as f32 * POPOVER_ITEM_HEIGHT
+        + item_count.saturating_sub(1) as f32 * POPOVER_ITEM_GAP
+        + POPOVER_MENU_PADDING * 2.0;
+    content_h > POPOVER_MAX_HEIGHT + 0.5
+}
+
+fn estimate_emoji_label_width(name: &str) -> f32 {
+    const GLYPH_W: f32 = 18.0;
+    const SPACES_W: f32 = 15.0;
+    const ASCII_W: f32 = 7.5;
+    const ITEM_H_PADDING: f32 = 16.0;
+    GLYPH_W + SPACES_W + (name.len() + 2) as f32 * ASCII_W + ITEM_H_PADDING
+}
+
+/// 按当前候选估算浮层总宽（含行内边距、菜单内边距与滚动条预留），clamp 到 [200, 380]。
+pub(super) fn emoji_popover_width(items: &[(&'static str, &'static str)]) -> f32 {
+    let label_w = items
+        .iter()
+        .map(|&(name, _)| estimate_emoji_label_width(name))
+        .fold(0.0_f32, f32::max);
+    let reserve = if emoji_popover_scrolls(items.len()) {
+        POPOVER_SCROLLBAR_RESERVE
+    } else {
+        0.0
+    };
+    (label_w + POPOVER_MENU_PADDING * 2.0 + reserve)
+        .clamp(POPOVER_MIN_WIDTH, POPOVER_MAX_WIDTH)
 }
 
 pub(super) struct EmojiMatch {
@@ -161,6 +253,7 @@ impl EditorView {
                 .min(self.emoji_suggest.items.len().saturating_sub(1));
         } else {
             self.emoji_suggest.selected = 0;
+            self.emoji_suggest.reset_scroll();
         }
         true
     }
@@ -172,6 +265,7 @@ impl EditorView {
         let len = self.emoji_suggest.items.len() as isize;
         let next = (self.emoji_suggest.selected as isize + delta).rem_euclid(len) as usize;
         self.emoji_suggest.selected = next;
+        self.emoji_suggest.ensure_selected_visible();
         cx.notify();
         true
     }
@@ -212,27 +306,32 @@ impl EditorView {
         true
     }
 
-    /// 渲染锚定于 `:query` 冒号起点的 Typora 风格浮动候选弹层。
+    /// 渲染锚定于所属文本块的 Typora 风格浮动候选弹层（复用菜单原语 + 视口避让 + 平滑滚动）。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_emoji_suggest_popover(
         &self,
         colon_offset: usize,
         items: &[(&'static str, &'static str)],
         selected: usize,
         left: f32,
-        top: Pixels,
+        anchor_top: Pixels,
+        anchor_height: Pixels,
         theme: Theme,
         entity: &Entity<Self>,
     ) -> AnyElement {
         let _ = theme;
-        let mut menu = MenuSurface::new(("emoji-suggest", colon_offset))
-            .width(POPOVER_WIDTH)
-            .gap(2.0);
+        let scrolls = emoji_popover_scrolls(items.len());
+        let width = emoji_popover_width(items);
+        let mut rows = div().flex().flex_col().gap(px(POPOVER_ITEM_GAP));
+        if scrolls {
+            rows = rows.pr(px(POPOVER_SCROLLBAR_RESERVE));
+        }
         for (idx, &(name, glyph)) in items.iter().enumerate() {
             let owner = entity.clone();
-            menu = menu.child(
+            rows = rows.child(
                 MenuItem::new(("emoji-suggest-item", idx), format!("{glyph}  :{name}:"))
                     .mono()
-                    .height(26.0)
+                    .height(POPOVER_ITEM_HEIGHT)
                     .selected(idx == selected)
                     .on_click(move |_, window, cx| {
                         owner.update(cx, |this, cx| {
@@ -242,20 +341,47 @@ impl EditorView {
             );
         }
 
-        let popover = div()
+        let menu = MenuSurface::new(("emoji-suggest", colon_offset))
+            .width(width)
+            .padding(POPOVER_MENU_PADDING)
+            .child(rows);
+
+        let scroll_area = div()
             .id(("emoji-suggest-scroll", colon_offset))
-            .occlude()
+            .w_full()
             .max_h(px(POPOVER_MAX_HEIGHT))
             .overflow_y_scroll()
-            .rounded(px(8.))
+            .track_scroll(self.emoji_suggest.scroll.handle())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(menu);
 
+        let popover = div()
+            .id(("emoji-suggest-popover", colon_offset))
+            .relative()
+            .w(px(width))
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(smooth_scroll_box(scroll_area, &self.emoji_suggest.scroll))
+            .child(
+                self.emoji_suggest
+                    .scroll
+                    .vertical_scrollbar(("emoji-suggest-scrollbar", colon_offset)),
+            );
+
         div()
             .absolute()
-            .top(top)
+            .top(anchor_top)
             .left(px(left))
-            .child(deferred(popover).with_priority(2))
+            .w(px(1.))
+            .h(anchor_height)
+            .child(
+                DeferredPopoverPin::new(popover)
+                    .fill_anchor()
+                    .placement(PopoverPlacement::AutoFlip)
+                    .align(PopoverAlign::Start)
+                    .gap(2.)
+                    .bottom_margin(28.),
+            )
             .into_any_element()
     }
 
@@ -297,5 +423,58 @@ impl EditorView {
             .left(px(left))
             .child(deferred(preview).with_priority(1))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        POPOVER_MAX_HEIGHT, POPOVER_MAX_WIDTH, POPOVER_MIN_WIDTH, emoji_popover_scrolls,
+        emoji_popover_width, scrolled_offset_for_selection,
+    };
+
+    #[test]
+    fn emoji_popover_width_clamps_and_adapts_to_longest_shortcode() {
+        let short = emoji_popover_width(&[("smile", "😄"), ("heart", "❤️")]);
+        assert_eq!(short, POPOVER_MIN_WIDTH);
+
+        let long_name = "south_georgia_south_sandwich_islands";
+        let long = emoji_popover_width(&[(long_name, "🇬🇸")]);
+        assert!(long > POPOVER_MIN_WIDTH);
+        assert!(long <= POPOVER_MAX_WIDTH);
+
+        let mid = emoji_popover_width(&[("raised_hand_with_fingers_splayed", "🖐️")]);
+        assert!(mid > short);
+        assert!(long > mid);
+    }
+
+    #[test]
+    fn emoji_popover_scrolls_only_when_candidates_exceed_max_height() {
+        assert!(!emoji_popover_scrolls(0));
+        // 8 项：8*26 + 7*2 + 10 = 232px ≤ 236px。
+        assert!(!emoji_popover_scrolls(8));
+        // 9 项：9*26 + 8*2 + 10 = 260px > 236px。
+        assert!(emoji_popover_scrolls(9));
+        let overflow_width = emoji_popover_width(&[("smile", "😄"); 9]);
+        assert_eq!(overflow_width, POPOVER_MIN_WIDTH);
+    }
+
+    #[test]
+    fn scrolled_offset_keeps_selected_item_visible() {
+        let max_scroll = 680.0 - POPOVER_MAX_HEIGHT;
+        assert_eq!(
+            scrolled_offset_for_selection(0, 0.0, POPOVER_MAX_HEIGHT, max_scroll),
+            None
+        );
+        let expected = 5.0 + 10.0 * 28.0 + 26.0 - POPOVER_MAX_HEIGHT;
+        assert_eq!(
+            scrolled_offset_for_selection(10, 0.0, POPOVER_MAX_HEIGHT, max_scroll),
+            Some(expected)
+        );
+        assert_eq!(
+            scrolled_offset_for_selection(0, 75.0, POPOVER_MAX_HEIGHT, max_scroll),
+            Some(5.0)
+        );
+        assert_eq!(scrolled_offset_for_selection(10, 0.0, 400.0, 0.0), None);
     }
 }

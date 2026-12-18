@@ -1599,6 +1599,7 @@ impl Render for EditorView {
         if self.hover.advance(Instant::now()) {
             window.request_animation_frame();
         }
+        self.emoji_suggest.scroll.advance(window);
         let vp_w = window.viewport_size().width;
         let width = (vp_w - px(self.sidebar_reserved_w) - px(metrics::DOC_PAD_X * 2.))
             .max(px(200.))

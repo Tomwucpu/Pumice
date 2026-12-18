@@ -14,7 +14,7 @@ use pumice_core::{HighlightToken, Markdown, Style as MarkdownStyle, hits_in_row}
 
 use super::{
     EditorEvent, EditorView,
-    code_block,
+    code_block, emoji_suggest,
     geometry::{Geometry, hit},
     layout, picture,
     projection::{
@@ -24,7 +24,8 @@ use super::{
     state::{
         CodeRowInfo, EditorState, MEASURE_FRAME_BUDGET, SCROLLBAR_HOLD, ShapeEntry, ShapeKey,
         SourceLabel, TextDrag, code_block_body_lines, code_block_copy_range, compute_scrollbar_metrics,
-        drag_frozen, frozen_at_press, inline_owner_revealed, revealed_inline_at,
+        drag_frozen, emoji_click_selection, frozen_at_press, inline_owner_revealed,
+        revealed_emojis_at, revealed_inline_at,
     },
 };
 use crate::features::table;
@@ -880,10 +881,7 @@ impl EditorView {
                     this.open_math(start, window, cx);
                 } else if let Some(range) = this.emoji_press.take() {
                     this.emoji_edit = Some(range.start);
-                    this.editor.selection = pumice_core::Selection {
-                        anchor: range.start + 1,
-                        head: range.end.saturating_sub(1).max(range.start + 1),
-                    };
+                    this.editor.selection = emoji_click_selection(&range);
                     this.editor.caret_on = true;
                     this.editor.focus.focus(window);
                     cx.notify();
@@ -1605,14 +1603,16 @@ impl EditorView {
                 let colon_x = preview_geometry
                     .local_x_for_source(colon)
                     .unwrap_or(px(0.));
+                let popover_w = emoji_suggest::emoji_popover_width(&self.emoji_suggest.items);
                 let base_left = f32::from(indent) + f32::from(colon_x);
-                let left = base_left.min((content_w - 244.0).max(0.0)).max(0.0);
+                let left = base_left.min((content_w - popover_w).max(0.0)).max(0.0);
                 content = content.relative().child(self.render_emoji_suggest_popover(
                     colon,
                     &self.emoji_suggest.items,
                     self.emoji_suggest.selected,
                     left,
-                    height + pad_top + px(2.0),
+                    pad_top,
+                    height,
                     theme,
                     entity,
                 ));
@@ -1864,17 +1864,9 @@ impl EditorView {
                     revealed.push(emoji.range.clone());
                 }
             } else if frozen.is_none() {
-                for emoji in &syntax.emojis {
-                    let interior = emoji.range.start + 1..emoji.range.end;
-                    if (self.emoji_edit == Some(emoji.range.start)
-                        && selection_range.start >= emoji.range.start
-                        && selection_range.end <= emoji.range.end)
-                        || interior.contains(&selection_range.start)
-                        || interior.contains(&selection_range.end)
-                    {
-                        if !revealed.contains(&emoji.range) {
-                            revealed.push(emoji.range.clone());
-                        }
+                for range in revealed_emojis_at(syntax, doc, selection) {
+                    if !revealed.contains(&range) {
+                        revealed.push(range);
                     }
                 }
             }
