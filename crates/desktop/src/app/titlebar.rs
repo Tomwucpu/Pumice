@@ -6,9 +6,19 @@ use gpui::{prelude::*, *};
 
 use super::Workspace;
 use crate::ui::{
-    IconButton, IconButtonSize, icons,
+    IconButton, IconButtonSize, anim, icons,
     theme::{ActiveTheme, fade, metrics},
 };
+
+const LEFT_CONTROLS_W: f32 = 10.0 + 28.0 + 4.0 + 28.0;
+const TITLE_OFFSET_AFTER_SIDEBAR: f32 = 14.0;
+const TITLE_GAP_AFTER_ICONS: f32 = 10.0;
+
+/// 根据当前侧边栏实时宽度计算左侧按钮与文档标题之间的占位宽度，
+/// 展开时将标题对齐到内容区左侧，收缩时紧靠左侧图标且不发生重叠。
+pub fn title_spacer_width(sidebar_w: f32) -> f32 {
+    (sidebar_w + TITLE_OFFSET_AFTER_SIDEBAR - LEFT_CONTROLS_W).max(TITLE_GAP_AFTER_ICONS)
+}
 
 pub struct TitlebarProps {
     pub doc_name: String,
@@ -16,6 +26,8 @@ pub struct TitlebarProps {
     pub file_menu_open: bool,
     pub file_menu_trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub sidebar_open: bool,
+    pub sidebar_width: f32,
+    pub sidebar_generation: usize,
     pub is_dark: bool,
     pub is_maximized: bool,
 }
@@ -95,6 +107,30 @@ pub fn render_titlebar(
                         ),
                 ),
         )
+        .child({
+            let sidebar_open = props.sidebar_open;
+            let sidebar_width = props.sidebar_width;
+            let generation = props.sidebar_generation;
+            div()
+                .id("tb-title-spacer")
+                .h_full()
+                .flex_shrink_0()
+                .window_control_area(WindowControlArea::Drag)
+                .with_animation(
+                    ("tb-title-spacer", generation),
+                    anim::eased(anim::SIDEBAR),
+                    move |el, delta| {
+                        let current_w = if generation == 0 {
+                            if sidebar_open { sidebar_width } else { 0.0 }
+                        } else if sidebar_open {
+                            anim::lerp(0.0, sidebar_width, delta)
+                        } else {
+                            anim::lerp(sidebar_width, 0.0, delta)
+                        };
+                        el.w(px(title_spacer_width(current_w)))
+                    },
+                )
+        })
         .child(
             div()
                 .flex_1()
@@ -102,12 +138,12 @@ pub fn render_titlebar(
                 .min_w_0()
                 .flex()
                 .items_center()
-                .justify_center()
-                .px(px(12.))
+                .justify_start()
+                .pr(px(12.))
                 .window_control_area(WindowControlArea::Drag)
                 .child(
                     div()
-                        .max_w(px(360.))
+                        .max_w_full()
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
@@ -194,4 +230,20 @@ pub fn render_titlebar(
                 .child(close_btn)
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LEFT_CONTROLS_W, TITLE_OFFSET_AFTER_SIDEBAR, title_spacer_width};
+
+    #[test]
+    fn title_spacer_tracks_sidebar_and_clamps_near_left_icons() {
+        assert_eq!(title_spacer_width(0.0), 10.0);
+        assert_eq!(title_spacer_width(40.0), 10.0);
+        assert_eq!(title_spacer_width(268.0), 212.0);
+        assert_eq!(
+            LEFT_CONTROLS_W + title_spacer_width(268.0),
+            268.0 + TITLE_OFFSET_AFTER_SIDEBAR
+        );
+    }
 }

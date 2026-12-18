@@ -226,6 +226,7 @@ impl BlockTree {
                 BlockKind::Quote => md
                     .alert_for_quote(b.range.start)
                     .map_or(K::Quote, |a| K::Alert(a.kind)),
+                BlockKind::FootnoteDef => K::FootnoteDef,
                 BlockKind::Paragraph if raw.eq_ignore_ascii_case("[toc]") => K::Toc,
                 BlockKind::Paragraph if raw.starts_with("[^") && raw.contains("]:") => {
                     K::FootnoteDef

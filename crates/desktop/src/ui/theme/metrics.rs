@@ -33,6 +33,11 @@ pub const INLINE_CODE_SCALE: f32 = 0.9;
 pub const KBD_SCALE: f32 = 0.75;
 pub const KBD_Y_SHIFT: f32 = -0.03;
 pub const SUP_SUB_SCALE: f32 = 0.75;
+/// 脚注引用上标胶囊尺寸与间距（对齐 Typora `sup.md-footnote`）。
+pub const FOOTNOTE_REF_SCALE: f32 = 0.75;
+pub const FOOTNOTE_REF_Y_SHIFT: f32 = -0.35;
+pub const FOOTNOTE_REF_PAD_X: f32 = 4.0;
+pub const FOOTNOTE_REF_MARGIN_X: f32 = 2.0;
 /// 行内代码、键盘按键、背景高亮与行内公式的左右内边距及外边距基准（px@16px）。
 pub const INLINE_CODE_PAD_X: f32 = 4.;
 pub const INLINE_CODE_MARGIN_X: f32 = 2.5;

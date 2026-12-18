@@ -292,32 +292,6 @@ impl EditorView {
             }
         }
 
-        if node.kind == K::FootnoteDef {
-            let (_, line) = doc.line(node.first_line);
-            if let Some((label, _)) = line.trim_start().split_once("]:")
-                && let Some(syntax) = self.editor.view_syntax()
-            {
-                let reference = format!("{label}]");
-                if let Some(span) = syntax.styles.iter().find(|s| {
-                    s.style == pumice_core::Style::Footnote && doc.slice(s.range.clone()) == reference
-                }) {
-                    let owner = entity.clone();
-                    let target = span.range.start;
-                    body = body.child(
-                        div()
-                            .id(("footnote-return", node.range.start))
-                            .text_color(theme.accent.primary)
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child("↩")
-                            .on_click(move |_, win, cx| {
-                                owner.update(cx, |ed, cx| ed.jump(target, win, cx));
-                            }),
-                    );
-                }
-            }
-        }
-
         let body_el: AnyElement = if let Some((hover_key, member)) = code_hover {
             let hover_owner = entity.clone();
             let pad = px(metrics::CODE_PAD_OUTER);

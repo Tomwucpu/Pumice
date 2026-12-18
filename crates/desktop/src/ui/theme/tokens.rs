@@ -75,6 +75,8 @@ pub struct MarkdownTokens {
     pub kbd_bg: Rgba,
     pub kbd_fg: Rgba,
     pub kbd_border: Rgba,
+    pub footnote_bg: Rgba,
+    pub footnote_fg: Rgba,
 }
 
 #[derive(Clone, Copy, Debug)]

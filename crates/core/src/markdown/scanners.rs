@@ -1,7 +1,10 @@
 //! Markdown 行内局部扫描器：Emoji 短码、实体/转义、裸链、高亮、上下标与跳过区间合并。
 
 use super::emoji::{is_emoji_code_byte, lookup_emoji};
-use super::model::{EmojiSpan, Link, Markdown, MarkdownOptions, Replacement, Span, Style, Styled};
+use super::model::{
+    EmojiSpan, FootnoteRefSpan, Link, Markdown, MarkdownOptions, Replacement, Span, Style, Styled,
+    normalize_footnote_key,
+};
 use super::parse::add_marks;
 
 /// 按起点排序并合并重叠或相邻的区间，避免短内层区间掩蔽长外层区间。
@@ -356,6 +359,88 @@ pub(super) fn scan_highlights(text: &str, skip: &[Span], result: &mut Markdown) 
     }
 }
 
+/// 补扫未被 pulldown-cmark 识别的悬空脚注引用 `[^label]`（无对应定义时仍按 Typora 渲染为上标胶囊并提示创建）。
+pub(super) fn scan_undefined_footnotes(
+    text: &str,
+    base_skip: &[Span],
+    result: &mut Markdown,
+) {
+    if !text.contains("[^") {
+        return;
+    }
+    let mut skip = base_skip.to_vec();
+    skip.extend(result.footnote_refs.iter().map(|r| r.range.clone()));
+    skip.extend(
+        result
+            .footnote_defs
+            .iter()
+            .map(|d| d.open.start..d.close.end),
+    );
+    skip.extend(
+        result
+            .styles
+            .iter()
+            .filter(|s| matches!(s.style, Style::Math | Style::Footnote))
+            .map(|s| s.range.clone()),
+    );
+    let skip = merge_spans(skip);
+
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        if bytes[i] == b'[' && bytes[i + 1] == b'^' && !is_skipped(&skip, i) {
+            let escaped = text[..i]
+                .bytes()
+                .rev()
+                .take_while(|&b| b == b'\\')
+                .count()
+                % 2
+                == 1;
+            if !escaped {
+                let mut j = i + 2;
+                let mut valid = true;
+                while j < bytes.len() {
+                    let b = bytes[j];
+                    if b == b'\n' || b == b'\r' || b == b'[' {
+                        valid = false;
+                        break;
+                    }
+                    if b == b']' {
+                        break;
+                    }
+                    if is_skipped(&skip, j) {
+                        valid = false;
+                        break;
+                    }
+                    j += 1;
+                }
+                if valid && j > i + 2 && j < bytes.len() && bytes[j] == b']' && bytes.get(j + 1) != Some(&b':') {
+                    let range = i..j + 1;
+                    let open = i..i + 2;
+                    let label = i + 2..j;
+                    let close = j..j + 1;
+                    let key = normalize_footnote_key(&text[label.clone()]);
+                    add_marks(result, &range, [open.clone(), close.clone()]);
+                    result.styles.push(Styled {
+                        range: range.clone(),
+                        style: Style::Footnote,
+                    });
+                    result.footnote_refs.push(FootnoteRefSpan {
+                        range,
+                        open,
+                        label,
+                        close,
+                        key,
+                    });
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
 /// 扫描词内上标 `X^2^` 与下标 `H~2~O`（pulldown-cmark 受 CommonMark 侧翼限制无法识别词内 `^`/`~`）。
 pub(super) fn scan_sup_sub(
     text: &str,
@@ -376,10 +461,16 @@ pub(super) fn scan_sup_sub(
             .filter(|style| {
                 matches!(
                     style.style,
-                    Style::Math | Style::Strike | Style::Superscript | Style::Subscript
+                    Style::Math | Style::Strike | Style::Superscript | Style::Subscript | Style::Footnote
                 )
             })
             .map(|style| style.range.clone()),
+    );
+    skip.extend(
+        result
+            .footnote_defs
+            .iter()
+            .map(|def| def.open.start..def.close.end),
     );
     skip.extend(result.markers.iter().map(|mark| mark.token.clone()));
     let skip = merge_spans(skip);

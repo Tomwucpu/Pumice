@@ -3,13 +3,14 @@
 use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 use super::model::{
-    AlertSpan, Block, BlockKind, CodeBlock, Heading, HtmlBlock, InlineSpan, ItemMark, Link, Mark,
-    Markdown, MarkdownOptions, MathKind, Picture, PictureSizing, Span, Style, Styled, Task,
+    AlertSpan, Block, BlockKind, CodeBlock, FootnoteDefSpan, FootnoteRefSpan, Heading, HtmlBlock,
+    InlineSpan, ItemMark, Link, Mark, Markdown, MarkdownOptions, MathKind, Picture,
+    PictureSizing, Span, Style, Styled, Task, normalize_footnote_key,
 };
 use crate::blocks::AlertKind;
 use super::scanners::{
     build_skip_ranges, scan_bare_urls, scan_emoji, scan_escapes, scan_highlights,
-    scan_strong_labels, scan_sup_sub, text_replacements,
+    scan_strong_labels, scan_sup_sub, scan_undefined_footnotes, text_replacements,
 };
 
 fn push_marks(
@@ -620,6 +621,34 @@ pub(super) fn link_label_end(source: &str) -> Option<usize> {
     None
 }
 
+/// 解析脚注定义首行 `[^label]: content` 的起止标记与正文区间。
+fn parse_footnote_def_header(
+    text: &str,
+    start: usize,
+    end: usize,
+) -> Option<(Span, Span, Span, Span)> {
+    let raw = text.get(start..end)?;
+    let first_line_len = raw.find('\n').unwrap_or(raw.len());
+    let first_line = raw[..first_line_len].trim_end_matches('\r');
+    let lead = first_line.bytes().take_while(|&b| b == b' ').count();
+    if lead > 3 || !first_line[lead..].starts_with("[^") {
+        return None;
+    }
+    let after_open = lead + 2;
+    let colon_rel = first_line[after_open..].find("]:")?;
+    let colon_start = after_open + colon_rel;
+    let open = start + lead..start + after_open;
+    let label = start + after_open..start + colon_start;
+    let close = start + colon_start..start + colon_start + 2;
+    let trimmed_end = start + raw.trim_end_matches(['\r', '\n']).len();
+    let after_colon = start + colon_start + 2;
+    let ws = text
+        .get(after_colon..trimmed_end)
+        .map_or(0, |s| s.bytes().take_while(|&b| matches!(b, b' ' | b'\t')).count());
+    let content_start = (after_colon + ws).min(trimmed_end);
+    Some((open, label, close, content_start..trimmed_end))
+}
+
 pub(super) fn pulldown_options(markdown_options: MarkdownOptions) -> Options {
     let mut options = Options::ENABLE_TABLES
         | Options::ENABLE_TASKLISTS
@@ -672,6 +701,8 @@ impl Markdown {
         let mut html_stack = Vec::new();
         let mut in_raw_html_block = false;
         let mut in_raw_html_paragraph = false;
+        // 跟踪正在解析的脚注定义（首行号、首段消耗状态），对齐 Typora 单块模型。
+        let mut active_fn_def: Option<(usize, usize, Option<usize>)> = None;
         // 单独识别文档头，使刚创建的空块和以空行起始的元数据也能编辑。
         let mut offset = 0;
         if document_start && let Some((body_start, close_start)) = front_matter_bounds(text) {
@@ -1003,14 +1034,54 @@ impl Markdown {
                     None
                 }
                 Event::Start(Tag::FootnoteDefinition(_)) => {
-                    open.push((BlockKind::Paragraph, range.start));
+                    if let Some((open_span, label_span, close_span, content_span)) =
+                        parse_footnote_def_header(text, range.start, range.end)
+                    {
+                        let key = normalize_footnote_key(&text[label_span.clone()]);
+                        result.footnote_defs.push(FootnoteDefSpan {
+                            range: range.start..content_span.end.max(close_span.end),
+                            open: open_span,
+                            label: label_span,
+                            close: close_span,
+                            content: content_span,
+                            key,
+                        });
+                    }
+                    let def_line = line_of(&starts, range.start);
+                    active_fn_def = Some((range.start, def_line, None));
+                    open.push((BlockKind::FootnoteDef, range.start));
                     None
                 }
                 Event::End(TagEnd::FootnoteDefinition) => {
-                    close_block(&mut open, &mut blocks, range.end, &starts);
+                    if let Some((_, _, first_para_end)) = active_fn_def.take() {
+                        if first_para_end.is_none() {
+                            close_block(&mut open, &mut blocks, range.end, &starts);
+                        }
+                    } else {
+                        close_block(&mut open, &mut blocks, range.end, &starts);
+                    }
                     None
                 }
                 Event::Start(Tag::Paragraph) => {
+                    if let Some((def_start, def_line, ref mut first_para_end)) = active_fn_def
+                        && first_para_end.is_none()
+                        && line_of(&starts, range.start) == def_line
+                    {
+                        // 脚注首段复用外层 FootnoteDef 块，不再生成重复 Paragraph。
+                        *first_para_end = Some(0);
+                        if let Some(def) = result
+                            .footnote_defs
+                            .iter_mut()
+                            .rev()
+                            .find(|d| d.range.start == def_start)
+                        {
+                            let trimmed_end =
+                                range.start + source.trim_end_matches(['\r', '\n']).len();
+                            def.range.end = trimmed_end.max(def.close.end);
+                            def.content.end = trimmed_end.max(def.content.start);
+                        }
+                        continue;
+                    }
                     if is_standalone_block_html_paragraph(source) {
                         let trimmed_end = range.start + source.trim_end_matches(['\r', '\n']).len();
                         if trimmed_end > range.start {
@@ -1037,6 +1108,13 @@ impl Markdown {
                     None
                 }
                 Event::End(TagEnd::Paragraph) => {
+                    if let Some((_, _, ref mut first_para_end)) = active_fn_def
+                        && *first_para_end == Some(0)
+                    {
+                        *first_para_end = Some(range.end);
+                        close_block(&mut open, &mut blocks, range.end, &starts);
+                        continue;
+                    }
                     close_block(&mut open, &mut blocks, range.end, &starts);
                     None
                 }
@@ -1126,12 +1204,19 @@ impl Markdown {
                     None
                 }
                 Event::FootnoteReference(_) => {
-                    if source.starts_with("[^") && source.ends_with(']') {
-                        add_marks(
-                            &mut result,
-                            &range,
-                            [range.start..range.start + 2, range.end - 1..range.end],
-                        );
+                    if source.starts_with("[^") && source.ends_with(']') && source.len() >= 3 {
+                        let open_span = range.start..range.start + 2;
+                        let label_span = range.start + 2..range.end - 1;
+                        let close_span = range.end - 1..range.end;
+                        let key = normalize_footnote_key(&text[label_span.clone()]);
+                        add_marks(&mut result, &range, [open_span.clone(), close_span.clone()]);
+                        result.footnote_refs.push(FootnoteRefSpan {
+                            range: range.clone(),
+                            open: open_span,
+                            label: label_span,
+                            close: close_span,
+                            key,
+                        });
                     }
                     Some(Style::Footnote)
                 }
@@ -1364,6 +1449,7 @@ impl Markdown {
         }
 
         let skip = build_skip_ranges(&result);
+        scan_undefined_footnotes(text, &skip, &mut result);
         if markdown_options.highlight {
             scan_highlights(text, &skip, &mut result);
         }
@@ -1373,9 +1459,34 @@ impl Markdown {
         scan_escapes(text, &skip, &mut result);
         scan_bare_urls(text, &skip, &mut result);
 
+        // 兜底识别未被 pulldown-cmark 归为 FootnoteDefinition 的空标签脚注定义（如 `[^]: 内容`）。
+        for block in &mut blocks {
+            if block.kind == BlockKind::Paragraph
+                && !result
+                    .footnote_defs
+                    .iter()
+                    .any(|d| d.range.start == block.range.start)
+                && let Some((open_span, label_span, close_span, content_span)) =
+                    parse_footnote_def_header(text, block.range.start, block.range.end)
+            {
+                block.kind = BlockKind::FootnoteDef;
+                let key = normalize_footnote_key(&text[label_span.clone()]);
+                result.footnote_defs.push(FootnoteDefSpan {
+                    range: block.range.start..content_span.end.max(close_span.end),
+                    open: open_span,
+                    label: label_span,
+                    close: close_span,
+                    content: content_span,
+                    key,
+                });
+            }
+        }
+
         result.pictures.sort_by_key(|item| item.range.start);
         result.item_marks.sort_by_key(|mark| mark.item.start);
         result.links.sort_by_key(|link| link.range.start);
+        result.footnote_defs.sort_by_key(|def| def.range.start);
+        result.footnote_refs.sort_by_key(|r| r.range.start);
         result.replacements.sort_by_key(|item| item.range.start);
         result.emojis.sort_by_key(|item| item.range.start);
         result.code_blocks.sort_by_key(|b| b.range.start);

@@ -66,6 +66,22 @@ pub use state::{EditorState, PrebuiltDocument};
 
 const MAX_PICTURE_SIZE_CACHE: usize = 2048;
 
+#[derive(Clone)]
+pub(super) struct FootnoteTipState {
+    pub ref_range: Range<usize>,
+    pub raw_label: String,
+    pub key: String,
+    pub anchor: Bounds<Pixels>,
+    pub hovered_ref: bool,
+    pub hovered_card: bool,
+    pub text: Rc<RefCell<SharedString>>,
+    pub layout: Rc<RefCell<Option<TextLayout>>>,
+    pub selection: Option<Range<usize>>,
+    pub dragging: bool,
+    pub drag_anchor: usize,
+    pub focus: FocusHandle,
+}
+
 #[derive(Clone, Debug)]
 pub enum EditorEvent {
     OutlineChanged(Vec<OutlineEntry>),
@@ -180,6 +196,8 @@ pub struct EditorView {
     pub overlay_blocked: bool,
     pub selected_picture: Option<usize>,
     pub link_tip: Option<SharedString>,
+    pub(super) footnote_tip: Option<FootnoteTipState>,
+    pub(super) footnote_tip_timer: Option<Task<()>>,
     math_renderer: math_render::MathRenderer,
     math_watch: Option<Task<()>>,
     math_edit: Option<(pumice_core::MathKind, usize)>,
@@ -282,6 +300,8 @@ impl EditorView {
             overlay_blocked: false,
             selected_picture: None,
             link_tip: None,
+            footnote_tip: None,
+            footnote_tip_timer: None,
             math_renderer: math_render::MathRenderer::default(),
             math_watch: None,
             math_edit: None,
@@ -343,6 +363,8 @@ impl EditorView {
         self.pending_pictures = pending_pictures;
         self.selected_picture = None;
         self.link_tip = None;
+        self.footnote_tip = None;
+        self.footnote_tip_timer = None;
         self.math_edit = None;
         self.math_press = None;
         self.math_previews.borrow_mut().clear();
@@ -437,6 +459,8 @@ impl EditorView {
         self.pending_pictures = pending_pictures;
         self.selected_picture = None;
         self.link_tip = None;
+        self.footnote_tip = None;
+        self.footnote_tip_timer = None;
         self.math_edit = None;
         self.math_press = None;
         self.math_previews.borrow_mut().clear();
@@ -761,6 +785,17 @@ impl EditorView {
     }
 
     pub fn handle_esc_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.footnote_tip.is_some() {
+            let refocus = self
+                .footnote_tip
+                .as_ref()
+                .is_some_and(|tip| tip.focus.is_focused(window));
+            self.clear_footnote_tip(cx);
+            if refocus {
+                self.editor.focus.focus(window);
+            }
+            return true;
+        }
         if self.table.is_active() {
             table::grid_escape(self, window, cx);
             return true;
@@ -863,6 +898,7 @@ impl EditorView {
                     start_y: m.scroll_y,
                     target_y: target_scroll_y,
                     target_item: None,
+                    target_bias_y: 0.0,
                     started: Instant::now(),
                     duration: anim::SCROLL_TRACK,
                 });
@@ -1148,6 +1184,7 @@ impl EditorView {
         match self.editor.wheel_scroll.ingest_wheel(event.delta, now) {
             WheelOutcome::Ignore => false,
             WheelOutcome::Direct(px_delta) => {
+                self.clear_footnote_tip(cx);
                 self.editor.scroll_anim = None;
                 self.editor.last_scroll_probe = None;
                 self.scroll_by_stable(px_delta);

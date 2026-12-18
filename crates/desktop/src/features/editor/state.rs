@@ -700,6 +700,7 @@ pub(super) struct ScrollAnim {
     pub start_y: f32,
     pub target_y: f32,
     pub target_item: Option<usize>,
+    pub target_bias_y: f32,
     pub started: Instant,
     pub duration: Duration,
 }
@@ -1907,6 +1908,7 @@ mod tests {
             start_y: 100.0,
             target_y: 500.0,
             target_item: Some(8),
+            target_bias_y: 0.0,
             started: t0,
             duration: Duration::from_millis(240),
         };

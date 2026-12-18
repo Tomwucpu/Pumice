@@ -94,6 +94,7 @@ impl Geometry {
             .code_spans()
             .iter()
             .chain(projection.key_spans.iter())
+            .chain(projection.footnote_spans.iter())
             .chain(projection.bg_pill_spans().iter().map(|(r, _)| r))
             .any(|r| r.start == display_pos);
         if starts_pill
@@ -207,10 +208,77 @@ impl Geometry {
         }
     }
 
+    /// 计算源偏移区间在当前行中对应的屏幕矩形列表（供悬浮卡片锚定使用）。
+    pub fn source_span_bounds(&self, source_span: &Range<usize>) -> Option<Bounds<Pixels>> {
+        let projection = self.projection();
+        let d_start = projection.display_index(source_span.start);
+        let d_end = projection.display_index(source_span.end);
+        if d_start >= d_end {
+            return None;
+        }
+        let mut union: Option<Bounds<Pixels>> = None;
+        self.for_each_display_span(&(d_start..d_end), |rect| {
+            union = Some(match union {
+                Some(acc) => acc.union(&rect),
+                None => rect,
+            });
+        });
+        union
+    }
+
+    /// 遍历上标脚注胶囊的精确包围盒（对齐 Typora `sup.md-footnote` 紧凑上标胶囊）。
+    fn for_each_footnote_pill_rect(&self, span: &Range<usize>, mut f: impl FnMut(Bounds<Pixels>)) {
+        let RowLayout::Rich(sublines) = self.layout() else {
+            self.for_each_display_span(span, f);
+            return;
+        };
+        let mut y = self.bounds.top();
+        for sub in sublines {
+            let sub_y = y;
+            let height = sub.height(self.line_height);
+            y += height;
+            if span.end <= sub.display_range.start || span.start >= sub.display_range.end {
+                continue;
+            }
+            let seg_start = span.start.max(sub.display_range.start);
+            let seg_end = span.end.min(sub.display_range.end);
+            if seg_start >= seg_end {
+                continue;
+            }
+            let (local_x0, local_x1) = Self::rich_span_x_range(sub, seg_start, seg_end);
+            let mut min_top: Option<Pixels> = None;
+            let mut max_bottom: Option<Pixels> = None;
+            for chunk in &sub.chunks {
+                if chunk.display_range.end <= seg_start || chunk.display_range.start >= seg_end {
+                    continue;
+                }
+                if let Some(shaped) = &chunk.shaped {
+                    let layout = &shaped.unwrapped_layout;
+                    let glyph_top = sub_y
+                        + sub.extra_top
+                        + chunk.y_offset
+                        + (self.line_height - layout.ascent - layout.descent) * 0.5;
+                    let glyph_bottom = glyph_top + layout.ascent + layout.descent;
+                    min_top = Some(min_top.map_or(glyph_top, |t| t.min(glyph_top)));
+                    max_bottom = Some(max_bottom.map_or(glyph_bottom, |b| b.max(glyph_bottom)));
+                }
+            }
+            let (top, h) = match (min_top, max_bottom) {
+                (Some(t), Some(b)) => (t, (b - t).max(px(4.))),
+                _ => (sub_y + sub.extra_top, self.line_height),
+            };
+            f(Bounds::new(
+                point(self.bounds.left() + local_x0, top),
+                size((local_x1 - local_x0).max(px(2.)), h),
+            ));
+        }
+    }
+
     pub fn paint_code_pills(&self, theme: &Theme, window: &mut Window) {
         let projection = self.projection();
         if projection.code_spans().is_empty()
             && projection.key_spans.is_empty()
+            && projection.footnote_spans.is_empty()
             && projection.bg_pill_spans().is_empty()
         {
             return;
@@ -284,6 +352,21 @@ impl Geometry {
                     theme.markdown.kbd_border,
                     BorderStyle::default(),
                 ));
+            });
+        }
+        let fn_pad_x = px(metrics::FOOTNOTE_REF_PAD_X * text_scale);
+        let fn_pad_y = px(2.0 * text_scale).clamp(px(1.5), px(3.0));
+        let fn_radius = Corners::all(px(4.));
+        for span in &projection.footnote_spans {
+            self.for_each_footnote_pill_rect(span, |rect| {
+                let pill = Bounds::new(
+                    point(rect.left() - fn_pad_x, rect.top() - fn_pad_y),
+                    size(
+                        (rect.size.width + fn_pad_x * 2.).max(px(6.)),
+                        (rect.size.height + fn_pad_y * 2.).max(px(6.)),
+                    ),
+                );
+                window.paint_quad(fill(pill, theme.markdown.footnote_bg).corner_radii(fn_radius));
             });
         }
     }

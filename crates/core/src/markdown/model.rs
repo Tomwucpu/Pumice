@@ -182,12 +182,39 @@ pub struct AlertSpan {
     pub kind: AlertKind,
 }
 
+/// 规范化脚注标签键（对齐 Typora：去除首尾空白并转小写）。
+pub fn normalize_footnote_key(label: &str) -> String {
+    label.trim().to_lowercase()
+}
+
+/// 脚注定义 `[^label]: content` 的结构化区间。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FootnoteDefSpan {
+    pub range: Span,
+    pub open: Span,
+    pub label: Span,
+    pub close: Span,
+    pub content: Span,
+    pub key: String,
+}
+
+/// 脚注引用 `[^label]` 的结构化区间。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FootnoteRefSpan {
+    pub range: Span,
+    pub open: Span,
+    pub label: Span,
+    pub close: Span,
+    pub key: String,
+}
+
 /// 块级语义，供排版层计算段前/段后间距。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockKind {
     FrontMatter,
     Heading(u8),
     Paragraph,
+    FootnoteDef,
     List { ordered: bool },
     ListItem { ordered: bool },
     Quote,
@@ -265,6 +292,8 @@ pub struct Markdown {
     pub pictures: Vec<Picture>,
     pub tasks: Vec<Task>,
     pub links: Vec<Link>,
+    pub footnote_defs: Vec<FootnoteDefSpan>,
+    pub footnote_refs: Vec<FootnoteRefSpan>,
     pub tables: Vec<Span>,
     /// 代码块、引用块与列表项的整段范围，渲染层用它补块级留白与卡片。
     pub code_blocks: Vec<CodeBlock>,

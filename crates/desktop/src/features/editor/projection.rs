@@ -28,6 +28,7 @@ pub(crate) struct Projection {
     ranges: Vec<(Range<usize>, Range<usize>)>,
     code_spans: Vec<Range<usize>>,
     pub(crate) key_spans: Vec<Range<usize>>,
+    pub(crate) footnote_spans: Vec<Range<usize>>,
     bg_pill_spans: Vec<(Range<usize>, Hsla)>,
     hit_spans: Vec<Range<usize>>,
     pub(crate) display: SharedString,
@@ -150,6 +151,9 @@ impl Projection {
             .into_iter()
             .flatten()
             .collect();
+        let footnote_def = (!source && !in_code)
+            .then(|| syntax.and_then(|s| s.footnote_def_at(start)))
+            .flatten();
         let fence_line = syntax.is_some_and(|syntax| {
             syntax.code_block_at(start).is_some_and(|block| {
                 block.open_line.start == start
@@ -200,6 +204,12 @@ impl Projection {
             points.push(math.close.start.clamp(span.start, span.end));
             points.push(math.close.end.clamp(span.start, span.end));
         }
+        if let Some(def) = footnote_def {
+            for r in [&def.open, &def.label, &def.close, &def.content] {
+                points.push(r.start.clamp(span.start, span.end));
+                points.push(r.end.clamp(span.start, span.end));
+            }
+        }
         if let Some(strike_from) = task_strike_from {
             points.push(strike_from.clamp(span.start, span.end));
         }
@@ -215,6 +225,7 @@ impl Projection {
             ranges: Vec::new(),
             code_spans: Vec::new(),
             key_spans: Vec::new(),
+            footnote_spans: Vec::new(),
             bg_pill_spans: Vec::new(),
             hit_spans: Vec::new(),
             display: "".into(),
@@ -253,8 +264,14 @@ impl Projection {
             result.font_size = px(scale.body_size() * 0.9);
             result.line_height = px(scale.body_line() * 0.9);
         }
+        if footnote_def.is_some() {
+            let fn_size = scale.footnote_size();
+            result.font_size = px(fn_size);
+            result.line_height = px(fn_size * 1.45);
+        }
         let mut display = String::new();
         let mut last_code_source: Option<Range<usize>> = None;
+        let mut last_footnote_source: Option<Range<usize>> = None;
         for pair in points.windows(2) {
             let range = pair[0]..pair[1];
             if hidden.iter().any(|mark| mark.token.contains(&range.start)) {
@@ -266,6 +283,8 @@ impl Projection {
             let task_done_content = task_strike_from.is_some_and(|from| range.start >= from);
             let base_color = if task_done_content {
                 theme.text.muted
+            } else if footnote_def.is_some() {
+                theme.text.secondary
             } else {
                 theme.text.primary
             };
@@ -311,9 +330,18 @@ impl Projection {
                 }
             }
             let mut inline_code_source: Option<Range<usize>> = None;
+            let mut footnote_ref_source: Option<Range<usize>> = None;
             let mut explicit_color = false;
             let mut explicit_bg = false;
             let mut run_scale = RunScale::NORMAL;
+            if let Some(def) = footnote_def {
+                if def.open.contains(&range.start) || def.close.contains(&range.start) {
+                    run.color = theme.text.muted.into();
+                    run.font.weight = FontWeight::NORMAL;
+                } else if def.label.contains(&range.start) {
+                    run.font.weight = FontWeight::BOLD;
+                }
+            }
             for style in styles
                 .iter()
                 .filter(|style| style.range.contains(&range.start))
@@ -394,8 +422,15 @@ impl Projection {
                         }
                     }
                     MarkdownStyle::Footnote => {
-                        if !source && !task_done_content {
-                            run.color = theme.accent.primary.into();
+                        if !source && !in_code {
+                            footnote_ref_source = Some(style.range.clone());
+                            run_scale = RunScale {
+                                scale: metrics::FOOTNOTE_REF_SCALE,
+                                y_shift: metrics::FOOTNOTE_REF_Y_SHIFT,
+                            };
+                            if !task_done_content {
+                                run.color = theme.markdown.footnote_fg.into();
+                            }
                         }
                     }
                     MarkdownStyle::Superscript => {
@@ -436,7 +471,9 @@ impl Projection {
                 run.underline = None;
                 run.background_color = None;
                 inline_code_source = None;
-                run_scale = RunScale::NORMAL;
+                if footnote_ref_source.is_none() {
+                    run_scale = RunScale::NORMAL;
+                }
             }
             if let Some(math) = inline_maths
                 .iter()
@@ -559,9 +596,26 @@ impl Projection {
                     result.key_spans.push(d_start..d_end);
                 }
             }
+            let mut in_footnote_pill = false;
+            if run.len > 0
+                && let Some(src) = footnote_ref_source
+            {
+                in_footnote_pill = true;
+                if last_footnote_source.as_ref() == Some(&src)
+                    && let Some(last) = result.footnote_spans.last_mut()
+                {
+                    last.end = d_end;
+                } else {
+                    result.footnote_spans.push(d_start..d_end);
+                }
+                last_footnote_source = Some(src);
+            } else if run.len > 0 {
+                last_footnote_source = None;
+            }
             if d_start < d_end
                 && !in_code_pill
                 && !in_key_pill
+                && !in_footnote_pill
                 && let Some(bg) = style_bg
             {
                 if let Some(last) = result.bg_pill_spans.last_mut()
@@ -619,6 +673,7 @@ impl Projection {
             || !self.formulas.is_empty()
             || !self.code_spans.is_empty()
             || !self.key_spans.is_empty()
+            || !self.footnote_spans.is_empty()
             || !self.bg_pill_spans.is_empty()
     }
 
@@ -825,6 +880,7 @@ pub(super) fn display_formula_shape(
             ranges: vec![(source, 0..1)],
             code_spans: vec![],
             key_spans: vec![],
+            footnote_spans: vec![],
             bg_pill_spans: vec![],
             hit_spans: vec![],
             display: " ".into(),
@@ -956,6 +1012,18 @@ fn inline_inset_for_piece(
             has_right_edge: seg.end == owner.end,
         };
     }
+    if let Some(owner) = projection
+        .footnote_spans
+        .iter()
+        .find(|r| r.start <= seg.start && seg.end <= r.end)
+    {
+        return InlineInset {
+            outer_x: px(metrics::FOOTNOTE_REF_MARGIN_X * font_scale),
+            pad_x: px(metrics::FOOTNOTE_REF_PAD_X * font_scale),
+            has_left_edge: seg.start == owner.start,
+            has_right_edge: seg.end == owner.end,
+        };
+    }
     if let Some((owner, _)) = projection
         .bg_pill_spans
         .iter()
@@ -1040,6 +1108,10 @@ pub(crate) fn shape_rich_row(
         cut_points.push(span.end.min(display.len()));
     }
     for span in &projection.key_spans {
+        cut_points.push(span.start.min(display.len()));
+        cut_points.push(span.end.min(display.len()));
+    }
+    for span in &projection.footnote_spans {
         cut_points.push(span.start.min(display.len()));
         cut_points.push(span.end.min(display.len()));
     }
@@ -1736,5 +1808,91 @@ mod tests {
         let highlight_para =
             project_with("==重点==", RenderMode::Live, &[], MarkdownOptions::all());
         assert!(highlight_para.needs_rich_layout());
+    }
+
+    #[test]
+    fn footnote_ref_pill_and_definition_align_with_typora() {
+        let theme = theme::light();
+        let text = "正文[^1]结尾\n\n[^1]: 说明内容";
+        let md = Markdown::parse_with(text, MarkdownOptions::all());
+
+        // 脚注引用收起态：隐藏 `[^` 与 `]`，仅标签进入上标胶囊。
+        let collapsed = Projection::new(
+            "正文[^1]结尾",
+            0,
+            Some(&md),
+            &[],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+        );
+        assert_eq!(collapsed.display.as_ref(), "正文1结尾");
+        assert!(collapsed.needs_rich_layout());
+        assert_eq!(collapsed.footnote_spans.len(), 1);
+        assert_eq!(&collapsed.display[collapsed.footnote_spans[0].clone()], "1");
+
+        // 脚注引用展开态：展开 `[^` 与 `]` 且整段保持上标胶囊与弱化标记色。
+        let fn_pos = text.find("[^1]").unwrap() + 2;
+        let revealed = md.inline_owners_at(fn_pos);
+        let expanded = Projection::new(
+            "正文[^1]结尾",
+            0,
+            Some(&md),
+            &revealed,
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+        );
+        assert_eq!(expanded.display.as_ref(), "正文[^1]结尾");
+        assert_eq!(expanded.footnote_spans.len(), 1);
+        assert_eq!(&expanded.display[expanded.footnote_spans[0].clone()], "[^1]");
+        let muted: Hsla = theme.text.muted.into();
+        let exp_runs = runs_of(&expanded);
+        assert!(exp_runs.iter().any(|(s, c, _)| s == "[^" && *c == muted));
+        assert!(exp_runs.iter().any(|(s, c, _)| s == "]" && *c == muted));
+
+        // 脚注定义：`[^` 与 `]:` 呈弱化色，标签加粗，整体使用脚注字号。
+        let def_start = text.find("[^1]:").unwrap();
+        let def_proj = Projection::new(
+            &text[def_start..],
+            def_start,
+            Some(&md),
+            &[],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+        );
+        assert_eq!(def_proj.font_size, px(EditorScale::default().footnote_size()));
+        let mut off = 0;
+        let label_run = def_proj.runs.iter().find(|r| {
+            let s = &def_proj.display[off..off + r.len];
+            off += r.len;
+            s == "1"
+        });
+        assert_eq!(label_run.unwrap().font.weight, gpui::FontWeight::BOLD);
+        let def_runs = runs_of(&def_proj);
+        assert!(def_runs.iter().any(|(s, c, _)| s == "[^" && *c == muted));
+        assert!(def_runs.iter().any(|(s, c, _)| s == "]:" && *c == muted));
     }
 }

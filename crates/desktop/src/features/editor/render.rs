@@ -129,7 +129,7 @@ impl EditorView {
             let live_target_y = scroll_anim
                 .target_item
                 .and_then(|item| self.editor.estimated_item_top(item))
-                .map(|y| y.clamp(0.0, max_scroll))
+                .map(|y| (y + scroll_anim.target_bias_y).clamp(0.0, max_scroll))
                 .unwrap_or(scroll_anim.target_y);
             let (cur_y, running) = scroll_anim.sample_to(now, live_target_y);
             let offset = self.editor.list_offset_for_estimated_y(cur_y);
@@ -139,12 +139,14 @@ impl EditorView {
                 window.request_animation_frame();
             } else {
                 self.editor.scroll_anim = None;
-                if let Some(target_item) = scroll_anim.target_item {
+                if let Some(target_item) = scroll_anim.target_item
+                    && scroll_anim.target_bias_y.abs() <= 0.5
+                {
                     let final_offset =
                         self.editor.clamped_top_scroll_offset(target_item, viewport_h);
                     self.editor.list.scroll_to(final_offset);
                 } else {
-                    let offset = self.editor.list_offset_for_estimated_y(scroll_anim.target_y);
+                    let offset = self.editor.list_offset_for_estimated_y(live_target_y);
                     self.editor.list.scroll_to(offset);
                 }
             }
@@ -222,7 +224,15 @@ impl EditorView {
             .size_full()
             .overflow_hidden()
             .bg(theme.surfaces.window_bg)
-            .cursor(CursorStyle::IBeam);
+            .cursor(
+                if !self.editor.source
+                    && self.footnote_tip.as_ref().is_some_and(|t| t.hovered_ref)
+                {
+                    CursorStyle::PointingHand
+                } else {
+                    CursorStyle::IBeam
+                },
+            );
 
         let track_bounds_cell = self.editor.scrollbar_track_bounds.clone();
         let sb_opacity = self.editor.scrollbar_opacity.value();
@@ -307,6 +317,7 @@ impl EditorView {
 
         let measure_weak = cx.weak_entity();
         let list_weak = weak.clone();
+        let entity = cx.entity();
         let root = self.bind_editor_actions(root, cx);
         self.bind_editor_mouse(root, cx)
             .child(
@@ -505,6 +516,9 @@ impl EditorView {
                 .absolute()
                 .size_0(),
             )
+            .when_some(self.render_footnote_tooltip(theme, &entity), |el, card| {
+                el.child(card)
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -765,27 +779,11 @@ impl EditorView {
                 this.editor.preferred_x.set(None);
 
                 if event.modifiers.platform || event.modifiers.control {
-                    let target = offset.and_then(|at| {
-                        let reference = this.editor.parsed.styles_in(at..at + 1).find(|s| {
-                            s.style == MarkdownStyle::Footnote && s.range.contains(&at)
-                        })?;
-                        let label = this.editor.doc.slice(reference.range.clone()) + ":";
-                        this.editor
-                            .parsed
-                            .blocks
-                            .iter()
-                            .find(|b| {
-                                this.editor.doc.slice(
-                                    b.range.start
-                                        ..this.editor.doc.floor_boundary(
-                                            (b.range.start + label.len()).min(b.range.end),
-                                        ),
-                                ) == label
-                            })
-                            .map(|def| def.range.start)
-                    });
-                    if let Some(target) = target {
-                        this.jump(target, window, cx);
+                    if let Some(at) = offset
+                        && let Some(fref) = this.editor.parsed.footnote_ref_at(at).cloned()
+                    {
+                        let anchor = this.footnote_ref_bounds(&fref.range);
+                        this.jump_to_footnote_def(fref, anchor, window, cx);
                         return;
                     }
                     if let Some(target) = offset
@@ -807,6 +805,8 @@ impl EditorView {
                         return;
                     }
                 }
+
+                this.clear_footnote_tip(cx);
 
                 if let Some(offset) = offset.filter(|offset| *offset <= this.editor.doc.len()) {
                     let offset = this.editor.doc.floor_boundary(offset);
@@ -869,6 +869,36 @@ impl EditorView {
                     cx.notify();
                 }
             }
+            if this
+                .footnote_tip
+                .as_ref()
+                .is_some_and(|tip| tip.dragging)
+            {
+                if event.pressed_button.is_none() {
+                    if let Some(tip) = this.footnote_tip.as_mut() {
+                        tip.dragging = false;
+                    }
+                    cx.notify();
+                } else if let Some(tip) = this.footnote_tip.as_mut()
+                    && let Some(layout) = tip.layout.borrow().as_ref()
+                {
+                    let ix = match layout.index_for_position(event.position) {
+                        Ok(i) | Err(i) => i,
+                    };
+                    let text = tip.text.borrow();
+                    let ix = ix.min(text.len());
+                    let (a, b) = if tip.drag_anchor <= ix {
+                        (tip.drag_anchor, ix)
+                    } else {
+                        (ix, tip.drag_anchor)
+                    };
+                    if tip.selection != Some(a..b) {
+                        tip.selection = Some(a..b);
+                        cx.notify();
+                    }
+                }
+                return;
+            }
             if this.editor.text_drag.should_extend(event.position) {
                 this.math_press = None;
                 this.emoji_press = None;
@@ -881,6 +911,11 @@ impl EditorView {
                     this.editor.caret_on = true;
                     cx.notify();
                 }
+            } else if event.pressed_button.is_none()
+                && !this.editor.source
+                && !this.overlay_blocked
+            {
+                this.update_footnote_hover(event.position, window, cx);
             }
         }))
         .on_mouse_up(
@@ -1382,6 +1417,7 @@ impl EditorView {
                 };
                 if !projection.code_spans().is_empty()
                     || !projection.key_spans.is_empty()
+                    || !projection.footnote_spans.is_empty()
                     || !projection.bg_pill_spans().is_empty()
                 {
                     natural += px(8.);
@@ -1540,17 +1576,114 @@ impl EditorView {
                 )
         });
 
+        let mut footnote_placeholder: Option<(Point<Pixels>, SharedString)> = None;
+        let mut footnote_returns: Option<(Point<Pixels>, Vec<usize>)> = None;
+        let mut extra_footnote_h = px(0.);
+        if !mode.is_source()
+            && !empty_placeholder
+            && let Some(def) = syntax_live.and_then(|s| s.footnote_def_at(start))
+        {
+            let fn_geo = Geometry {
+                bounds: Bounds::new(point(px(0.), px(0.)), size(text_width, height)),
+                shape: preview_shape.clone(),
+                line_height,
+                selection: theme.states.sel,
+            };
+            if def.content.is_empty()
+                && self.editor.composition.is_none()
+                && span.start <= def.content.start
+                && def.content.start <= span.end
+            {
+                let pos = fn_geo
+                    .position(def.content.start)
+                    .unwrap_or_else(|| point(px(0.), (height - line_height).max(px(0.))));
+                footnote_placeholder = Some((pos, "输入脚注描述".into()));
+            }
+            if span.start <= def.range.end
+                && def.range.end <= span.end
+                && let Some(syntax) = syntax_live
+            {
+                let refs: Vec<usize> = syntax
+                    .footnote_refs_for(&def.key)
+                    .map(|r| r.range.start)
+                    .collect();
+                if !refs.is_empty() {
+                    let end_pt = fn_geo
+                        .position(span.end)
+                        .unwrap_or_else(|| point(px(0.), (height - line_height).max(px(0.))));
+                    let placeholder_reserve = if footnote_placeholder.is_some() {
+                        92.0 * self.scale.text_scale
+                    } else {
+                        6.0 * self.scale.text_scale
+                    };
+                    let returns_w = refs.len() as f32 * 18.0 * self.scale.text_scale;
+                    let same_line_x = f32::from(end_pt.x) + placeholder_reserve;
+                    let pos = if same_line_x + returns_w <= f32::from(text_width) {
+                        point(px(same_line_x), end_pt.y)
+                    } else {
+                        extra_footnote_h = line_height;
+                        point(px(0.), end_pt.y + line_height)
+                    };
+                    footnote_returns = Some((pos, refs));
+                }
+            }
+        }
+
         let inner = div()
             .id(("row", span.start))
             .relative()
             .when(alert_badge.is_none(), |el| el.w(text_width))
             .when(alert_badge.is_some(), |el| el.flex_1().min_w(px(1.)))
-            .h(height)
+            .h(height + extra_footnote_h)
             .text_size(font_size)
             .line_height(line_height)
             .child(bg_canvas)
             .child(text_el)
             .when_some(bullet, |el, b| el.child(b))
+            .when_some(footnote_placeholder, |el, (pos, label)| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left(pos.x + px(4. * self.scale.text_scale))
+                        .top(pos.y)
+                        .h(line_height)
+                        .flex()
+                        .items_center()
+                        .text_size(font_size)
+                        .line_height(line_height)
+                        .text_color(theme.text.muted)
+                        .child(label),
+                )
+            })
+            .when_some(footnote_returns, |el, (pos, refs)| {
+                let mut row_el = div()
+                    .absolute()
+                    .left(pos.x)
+                    .top(pos.y)
+                    .h(line_height)
+                    .flex()
+                    .items_center()
+                    .gap(px(4. * self.scale.text_scale));
+                for (idx, target) in refs.into_iter().enumerate() {
+                    let owner = entity.clone();
+                    row_el = row_el.child(
+                        div()
+                            .id(SharedString::from(format!("fn-ret-{}-{idx}", span.start)))
+                            .font_family(theme.mono())
+                            .text_size(font_size)
+                            .line_height(line_height)
+                            .text_color(theme.accent.primary)
+                            .cursor_pointer()
+                            .hover(|s| s.underline())
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, win, cx| {
+                                owner.update(cx, |ed, cx| ed.jump(target, win, cx));
+                            })
+                            .child("↩"),
+                    );
+                }
+                el.child(row_el)
+            })
             .child(caret_canvas);
 
         let stack = if let Some(info) = code_info {
@@ -2414,6 +2547,488 @@ impl EditorView {
         }
         content.into_any_element()
     }
+
+    fn update_footnote_hover(
+        &mut self,
+        pos: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let hovered = (!self.editor.source && !self.overlay_blocked)
+            .then(|| {
+                let layouts = self.editor.layouts.borrow();
+                let row = layouts.values().find(|g| g.bounds.contains(&pos))?;
+                let offset = row.byte_at(pos);
+                let syntax = self.editor.view_syntax()?;
+                let fref = syntax.footnote_ref_at(offset)?.clone();
+                let anchor = row.source_span_bounds(&fref.range)?;
+                anchor.contains(&pos).then_some((fref, anchor))
+            })
+            .flatten();
+
+        if let Some((fref, anchor)) = hovered {
+            let sel = self.editor.selection.range();
+            let caret_inside = self.editor.focus.is_focused(window)
+                && ((sel.is_empty() && fref.range.start <= sel.start && sel.start <= fref.range.end)
+                    || (!sel.is_empty() && sel.start < fref.range.end && fref.range.start < sel.end));
+            if caret_inside {
+                self.clear_footnote_tip(cx);
+                return;
+            }
+            self.footnote_tip_timer.take();
+            let raw_label = self.editor.doc.slice(fref.label.clone());
+            let unchanged = self.footnote_tip.as_ref().is_some_and(|tip| {
+                tip.ref_range == fref.range
+                    && tip.raw_label == raw_label
+                    && tip.hovered_ref
+                    && (f32::from(tip.anchor.origin.x) - f32::from(anchor.origin.x)).abs() < 0.5
+                    && (f32::from(tip.anchor.origin.y) - f32::from(anchor.origin.y)).abs() < 0.5
+            });
+            if !unchanged {
+                let prev = self
+                    .footnote_tip
+                    .as_ref()
+                    .filter(|tip| tip.ref_range == fref.range && tip.raw_label == raw_label);
+                let (hovered_card, selection, dragging, drag_anchor, focus, text, layout) =
+                    if let Some(p) = prev {
+                        (
+                            p.hovered_card,
+                            p.selection.clone(),
+                            p.dragging,
+                            p.drag_anchor,
+                            p.focus.clone(),
+                            p.text.clone(),
+                            p.layout.clone(),
+                        )
+                    } else {
+                        (
+                            false,
+                            None,
+                            false,
+                            0,
+                            cx.focus_handle(),
+                            Rc::new(std::cell::RefCell::new(SharedString::default())),
+                            Rc::new(std::cell::RefCell::new(None)),
+                        )
+                    };
+                self.footnote_tip = Some(super::FootnoteTipState {
+                    ref_range: fref.range,
+                    raw_label,
+                    key: fref.key,
+                    anchor,
+                    hovered_ref: true,
+                    hovered_card,
+                    text,
+                    layout,
+                    selection,
+                    dragging,
+                    drag_anchor,
+                    focus,
+                });
+                cx.notify();
+            }
+        } else if let Some(tip) = self.footnote_tip.as_mut()
+            && tip.hovered_ref
+        {
+            tip.hovered_ref = false;
+            let should_hide = !tip.hovered_card
+                && !tip.dragging
+                && tip.selection.as_ref().is_none_or(|r| r.is_empty());
+            if should_hide {
+                self.schedule_footnote_tip_hide(cx);
+            }
+        }
+    }
+
+    fn render_footnote_tooltip(
+        &self,
+        theme: Theme,
+        entity: &Entity<Self>,
+    ) -> Option<AnyElement> {
+        if self.editor.source || self.overlay_blocked {
+            return None;
+        }
+        let tip = self.footnote_tip.as_ref()?;
+        let vp = self.editor.list.viewport_bounds();
+        if vp.size.width <= px(0.) || vp.size.height <= px(0.) {
+            return None;
+        }
+        let max_w = (f32::from(vp.size.width) - 24.0).clamp(180.0, 380.0);
+        let local_left = (f32::from(tip.anchor.left() - vp.left()) - 8.0)
+            .clamp(12.0, (f32::from(vp.size.width) - max_w - 12.0).max(12.0));
+        let local_top = f32::from(tip.anchor.top() - vp.top());
+        let local_bottom = f32::from(tip.anchor.bottom() - vp.top());
+        let place_above = local_bottom + 110.0 > f32::from(vp.size.height) && local_top > 90.0;
+
+        let syntax = self.editor.view_syntax();
+        let def = syntax.and_then(|s| s.footnote_def_by_key(&tip.key));
+        let sel_bg: Hsla = theme.states.sel.into();
+
+        let (display_text, runs, links, trailing_action): (
+            SharedString,
+            Vec<TextRun>,
+            Vec<(Range<usize>, String)>,
+            Option<AnyElement>,
+        ) = if let Some(def) = def {
+            if def.content.is_empty() {
+                let text: SharedString = "（脚注内容为空）".into();
+                let run = TextRun {
+                    len: text.len(),
+                    font: font(theme.font()),
+                    color: theme.text.muted.into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                (text, vec![run], Vec::new(), None)
+            } else {
+                let raw = self.editor.doc.slice(def.content.clone());
+                let mut tip_scale = self.scale;
+                tip_scale.text_scale *= 13.0 / metrics::BODY_SIZE;
+                let mut proj = Projection::new(
+                    raw.as_str(),
+                    def.content.start,
+                    syntax,
+                    &[],
+                    None,
+                    super::layout::RenderMode::Live,
+                    false,
+                    &[],
+                    None,
+                    None,
+                    &theme,
+                    tip_scale,
+                    &[],
+                    None,
+                );
+                proj.apply_cell_styling(theme.text.primary, false, None, &theme);
+                let links: Vec<(Range<usize>, String)> = syntax
+                    .map(|s| {
+                        s.links
+                            .iter()
+                            .filter(|l| {
+                                l.range.start < def.content.end && def.content.start < l.range.end
+                            })
+                            .filter_map(|l| {
+                                let d0 = proj.display_index(l.range.start.max(def.content.start));
+                                let d1 = proj.display_index(l.range.end.min(def.content.end));
+                                (d0 < d1).then(|| (d0..d1, l.target.clone()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (proj.display, proj.runs, links, None)
+            }
+        } else {
+            let label = tip.raw_label.clone();
+            let text: SharedString = format!("未找到脚注 [^{label}] 的定义，").into();
+            let run = TextRun {
+                len: text.len(),
+                font: font(theme.font()),
+                color: theme.text.secondary.into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let owner = entity.clone();
+            let create_btn = div()
+                .id("fn-tip-create-def")
+                .text_color(theme.accent.primary)
+                .cursor_pointer()
+                .hover(|s| s.underline())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    let label = label.clone();
+                    owner.update(cx, |ed, cx| {
+                        ed.insert_missing_footnote_def(&label, window, cx);
+                    });
+                })
+                .child("点击添加定义")
+                .into_any_element();
+            (text, vec![run], Vec::new(), Some(create_btn))
+        };
+
+        *tip.text.borrow_mut() = display_text.clone();
+        let active_sel = tip
+            .selection
+            .clone()
+            .filter(|r| r.start < r.end && r.end <= display_text.len());
+        let styled_runs = apply_selection_to_runs(runs, active_sel, sel_bg);
+        let styled = StyledText::new(display_text.clone()).with_runs(styled_runs);
+        let text_layout = styled.layout().clone();
+        *tip.layout.borrow_mut() = Some(text_layout.clone());
+
+        let down_layout = text_layout.clone();
+        let down_owner = entity.clone();
+        let down_focus = tip.focus.clone();
+        let move_layout = text_layout;
+        let move_owner = entity.clone();
+        let up_owner = entity.clone();
+        let up_links = links;
+        let up_out_owner = entity.clone();
+
+        let selectable_text = div()
+            .id("footnote-tooltip-text")
+            .text_size(px(if def.is_some() { 13.0 } else { 12.5 }))
+            .line_height(px(if def.is_some() { 19.0 } else { 18.0 }))
+            .text_color(theme.text.primary)
+            .cursor(CursorStyle::IBeam)
+            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                cx.stop_propagation();
+                down_focus.focus(window);
+                let ix = match down_layout.index_for_position(event.position) {
+                    Ok(i) | Err(i) => i,
+                };
+                down_owner.update(cx, |ed, cx| {
+                    if let Some(tip) = ed.footnote_tip.as_mut() {
+                        let text = tip.text.borrow();
+                        let ix = ix.min(text.len());
+                        if event.click_count >= 3 {
+                            tip.selection = Some(0..text.len());
+                            tip.dragging = false;
+                        } else if event.click_count == 2 {
+                            tip.selection = Some(word_bounds_at(&text, ix));
+                            tip.dragging = false;
+                        } else {
+                            tip.drag_anchor = ix;
+                            tip.selection = Some(ix..ix);
+                            tip.dragging = true;
+                        }
+                        cx.notify();
+                    }
+                });
+            })
+            .on_mouse_move(move |event, _, cx| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    return;
+                }
+                let ix = match move_layout.index_for_position(event.position) {
+                    Ok(i) | Err(i) => i,
+                };
+                move_owner.update(cx, |ed, cx| {
+                    if let Some(tip) = ed.footnote_tip.as_mut()
+                        && tip.dragging
+                    {
+                        let text = tip.text.borrow();
+                        let ix = ix.min(text.len());
+                        let (a, b) = if tip.drag_anchor <= ix {
+                            (tip.drag_anchor, ix)
+                        } else {
+                            (ix, tip.drag_anchor)
+                        };
+                        if tip.selection != Some(a..b) {
+                            tip.selection = Some(a..b);
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .on_mouse_up(MouseButton::Left, move |event, window, cx| {
+                cx.stop_propagation();
+                let links = up_links.clone();
+                up_owner.update(cx, |ed, cx| {
+                    let clicked_at = ed.footnote_tip.as_mut().and_then(|tip| {
+                        let was_dragging = tip.dragging;
+                        tip.dragging = false;
+                        (was_dragging && event.click_count == 1)
+                            .then(|| {
+                                tip.selection
+                                    .as_ref()
+                                    .filter(|r| r.start == r.end)
+                                    .map(|r| r.start)
+                            })
+                            .flatten()
+                    });
+                    if let Some(ix) = clicked_at
+                        && let Some((_, target)) =
+                            links.iter().find(|(range, _)| range.contains(&ix))
+                    {
+                        if let Some(fragment) = target.strip_prefix('#') {
+                            if let Some(pos) = ed.editor.parsed.heading_anchor(fragment) {
+                                ed.clear_footnote_tip(cx);
+                                ed.jump_top(pos, window, cx);
+                            }
+                        } else {
+                            cx.open_url(target);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                up_out_owner.update(cx, |ed, cx| {
+                    if let Some(tip) = ed.footnote_tip.as_mut()
+                        && tip.dragging
+                    {
+                        tip.dragging = false;
+                        cx.notify();
+                    }
+                });
+            })
+            .child(styled);
+
+        let card_body: AnyElement = if let Some(action_el) = trailing_action {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_x(px(4.))
+                .text_size(px(12.5))
+                .line_height(px(18.0))
+                .child(icons::icon(
+                    icons::ALERT_WARNING,
+                    14.,
+                    theme.markdown.alerts[3],
+                ))
+                .child(selectable_text)
+                .child(action_el)
+                .into_any_element()
+        } else {
+            selectable_text.into_any_element()
+        };
+
+        let hover_owner = entity.clone();
+        let copy_owner = entity.clone();
+        let select_all_owner = entity.clone();
+        let mut wrap = div()
+            .id("footnote-tooltip-wrap")
+            .occlude()
+            .absolute()
+            .left(px(local_left))
+            .max_w(px(max_w));
+        if place_above {
+            wrap = wrap.bottom(px((f32::from(vp.size.height) - local_top + 6.0).max(8.0)));
+        } else {
+            wrap = wrap.top(px((local_bottom + 6.0).max(8.0)));
+        }
+        Some(
+            wrap.child(
+                div()
+                    .id("footnote-tooltip-card")
+                    .key_context("Editor")
+                    .track_focus(&tip.focus)
+                    .bg(theme.surfaces.panel_bg)
+                    .border_1()
+                    .border_color(theme.borders.strong)
+                    .rounded(px(6.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .shadow(theme.shadow_popover())
+                    .on_action(move |_: &Copy, _, cx| {
+                        copy_owner.update(cx, |ed, cx| {
+                            if let Some(tip) = ed.footnote_tip.as_ref()
+                                && let Some(sel) = tip.selection.as_ref()
+                                && sel.start < sel.end
+                            {
+                                let text = tip.text.borrow();
+                                if let Some(slice) = text.get(sel.clone()) {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        slice.to_string(),
+                                    ));
+                                }
+                            }
+                        });
+                    })
+                    .on_action(move |_: &SelectAll, _, cx| {
+                        select_all_owner.update(cx, |ed, cx| {
+                            if let Some(tip) = ed.footnote_tip.as_mut() {
+                                let len = tip.text.borrow().len();
+                                tip.selection = Some(0..len);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .on_hover(move |&hovered, _, cx| {
+                        hover_owner.update(cx, |ed, cx| {
+                            if let Some(t) = ed.footnote_tip.as_mut() {
+                                t.hovered_card = hovered;
+                                if hovered {
+                                    ed.footnote_tip_timer.take();
+                                } else if !t.hovered_ref
+                                    && !t.dragging
+                                    && t.selection.as_ref().is_none_or(|r| r.is_empty())
+                                {
+                                    ed.schedule_footnote_tip_hide(cx);
+                                }
+                            }
+                        });
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(card_body),
+            )
+            .into_any_element(),
+        )
+    }
+}
+
+fn apply_selection_to_runs(
+    runs: Vec<TextRun>,
+    selection: Option<Range<usize>>,
+    sel_bg: Hsla,
+) -> Vec<TextRun> {
+    let Some(sel) = selection.filter(|r| r.start < r.end) else {
+        return runs;
+    };
+    let mut out = Vec::with_capacity(runs.len() + 2);
+    let mut pos = 0;
+    for run in runs {
+        let r_start = pos;
+        let r_end = pos + run.len;
+        pos = r_end;
+        if run.len == 0 {
+            continue;
+        }
+        if r_end <= sel.start || r_start >= sel.end {
+            out.push(run);
+            continue;
+        }
+        if r_start < sel.start {
+            let mut before = run.clone();
+            before.len = sel.start - r_start;
+            out.push(before);
+        }
+        let s0 = r_start.max(sel.start);
+        let s1 = r_end.min(sel.end);
+        if s0 < s1 {
+            let mut mid = run.clone();
+            mid.len = s1 - s0;
+            mid.background_color = Some(match run.background_color {
+                Some(bg) => bg.blend(sel_bg.opacity(0.65)),
+                None => sel_bg,
+            });
+            out.push(mid);
+        }
+        if sel.end < r_end {
+            let mut after = run;
+            after.len = r_end - sel.end;
+            out.push(after);
+        }
+    }
+    out
+}
+
+fn word_bounds_at(text: &str, offset: usize) -> Range<usize> {
+    let offset = offset.min(text.len());
+    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let mut start = offset;
+    for (idx, ch) in text[..offset].char_indices().rev() {
+        if !is_word(ch) {
+            break;
+        }
+        start = idx;
+    }
+    let mut end = offset;
+    for (idx, ch) in text[offset..].char_indices() {
+        if !is_word(ch) {
+            break;
+        }
+        end = offset + idx + ch.len_utf8();
+    }
+    if start == end && offset < text.len() {
+        let ch = text[offset..].chars().next().unwrap();
+        return offset..offset + ch.len_utf8();
+    }
+    start..end
 }
 
 fn code_row_padding(code_info: Option<&CodeRowInfo>) -> (Pixels, Pixels) {
@@ -2559,3 +3174,38 @@ fn render_source_row(
 
 #[allow(dead_code)]
 fn _use_instant(_: Instant) {}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Hsla, TextRun, font, hsla};
+
+    use super::{apply_selection_to_runs, word_bounds_at};
+
+    #[test]
+    fn apply_selection_to_runs_splits_and_highlights_selected_slice() {
+        let sel: Hsla = hsla(0.6, 0.7, 0.5, 0.35);
+        let run = TextRun {
+            len: 10,
+            font: font("Segoe UI"),
+            color: hsla(0., 0., 0.1, 1.),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let split = apply_selection_to_runs(vec![run], Some(2..7), sel);
+        assert_eq!(split.len(), 3);
+        assert_eq!(split[0].len, 2);
+        assert_eq!(split[0].background_color, None);
+        assert_eq!(split[1].len, 5);
+        assert_eq!(split[1].background_color, Some(sel));
+        assert_eq!(split[2].len, 3);
+        assert_eq!(split[2].background_color, None);
+    }
+
+    #[test]
+    fn word_bounds_at_selects_word_or_single_non_word_char() {
+        assert_eq!(word_bounds_at("hello world", 1), 0..5);
+        assert_eq!(word_bounds_at("foo_bar baz", 4), 0..7);
+        assert_eq!(word_bounds_at("a,  b", 2), 2..3);
+    }
+}

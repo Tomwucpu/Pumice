@@ -123,6 +123,8 @@ pub fn light() -> Theme {
             kbd_bg: rgb(0xffffff),
             kbd_fg: rgb(0x242729),
             kbd_border: rgb(0xadb3b9),
+            footnote_bg: rgba(0xe8ecf3cc),
+            footnote_fg: rgb(0x4b5360),
         },
         overlay: OverlayTokens {
             tip_bg: rgb(0x262c38),
@@ -215,6 +217,8 @@ pub fn dark() -> Theme {
             kbd_bg: rgb(0x2f353f),
             kbd_fg: rgb(0xf0f2f5),
             kbd_border: rgb(0x525a67),
+            footnote_bg: rgb(0x454d5c),
+            footnote_fg: rgb(0xd8dde6),
         },
         overlay: OverlayTokens {
             tip_bg: rgb(0xeef1f7),

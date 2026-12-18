@@ -402,6 +402,38 @@ fn footnotes_superscript_and_subscript_produce_marks() {
 }
 
 #[test]
+fn footnote_defs_and_refs_support_case_insensitive_empty_and_multiref() {
+    let text = "首处[^Note]与次处[^note]以及缺失[^Missing]\n\n[^NOTE]: *斜体*说明\n\n[^empty]: \n\n[^]: 匿名\n";
+    let parsed = Markdown::parse_with(text, pumice_core::MarkdownOptions::all());
+    assert_eq!(parsed.footnote_refs.len(), 3);
+    assert_eq!(parsed.footnote_refs[0].key, "note");
+    assert_eq!(parsed.footnote_refs[1].key, "note");
+    assert_eq!(parsed.footnote_refs[2].key, "missing");
+    assert_eq!(parsed.footnote_refs_for("note").count(), 2);
+
+    let def_note = parsed.footnote_def_by_key("note").expect("NOTE 定义应匹配小写键");
+    assert_eq!(&text[def_note.open.clone()], "[^");
+    assert_eq!(&text[def_note.label.clone()], "NOTE");
+    assert_eq!(&text[def_note.close.clone()], "]:");
+    assert_eq!(&text[def_note.content.clone()], "*斜体*说明");
+
+    let def_empty = parsed.footnote_def_by_key("empty").expect("空脚注定义应被解析");
+    assert_eq!(&text[def_empty.label.clone()], "empty");
+    assert!(def_empty.content.is_empty());
+
+    let def_anon = parsed.footnote_def_by_key("").expect("空标签脚注定义应被兜底解析");
+    assert_eq!(&text[def_anon.content.clone()], "匿名");
+
+    let tree = pumice_core::BlockTree::build(text, &parsed);
+    let def_count = tree
+        .items
+        .iter()
+        .filter(|b| b.kind == pumice_core::TopBlockKind::FootnoteDef)
+        .count();
+    assert_eq!(def_count, 3);
+}
+
+#[test]
 fn highlight_scans_pairs_but_skips_code() {
     let text = "==重点== 与 `a == b` 与代码\n\n```rust\nlet x = a == b;\n```\n";
     assert!(!Markdown::parse(text)

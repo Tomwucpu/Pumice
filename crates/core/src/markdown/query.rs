@@ -1,8 +1,9 @@
 //! Markdown 解析结果的只读查询与混合揭示规则。
 
 use super::model::{
-    AlertSpan, Block, CodeBlock, EmojiSpan, HtmlBlock, InlineSpan, ItemMark, Link, Mark, Markdown,
-    PendingFence, Replacement, Span, Styled,
+    AlertSpan, Block, CodeBlock, EmojiSpan, FootnoteDefSpan, FootnoteRefSpan, HtmlBlock,
+    InlineSpan, ItemMark, Link, Mark, Markdown, PendingFence, Replacement, Span, Styled,
+    normalize_footnote_key,
 };
 use crate::list::parse_prefix;
 
@@ -238,6 +239,42 @@ impl Markdown {
             .iter()
             .rev()
             .find(|link| offset < link.range.end)
+    }
+
+    /// 命中包含该偏移的脚注引用 `[^label]`（半开区间 `[start, end)`，亦兼容末尾命中）。
+    pub fn footnote_ref_at(&self, offset: usize) -> Option<&FootnoteRefSpan> {
+        let index = self
+            .footnote_refs
+            .partition_point(|r| r.range.start <= offset);
+        self.footnote_refs[..index]
+            .iter()
+            .rev()
+            .find(|r| r.range.start <= offset && offset < r.range.end)
+    }
+
+    /// 按归一化标签键查找脚注定义（取首个匹配，对齐 Typora）。
+    pub fn footnote_def_by_key(&self, key: &str) -> Option<&FootnoteDefSpan> {
+        let norm = normalize_footnote_key(key);
+        self.footnote_defs.iter().find(|def| def.key == norm)
+    }
+
+    /// 命中包含该偏移的脚注定义块。
+    pub fn footnote_def_at(&self, offset: usize) -> Option<&FootnoteDefSpan> {
+        let index = self
+            .footnote_defs
+            .partition_point(|def| def.range.start <= offset);
+        self.footnote_defs[..index]
+            .iter()
+            .rev()
+            .find(|def| def.range.start <= offset && offset <= def.range.end)
+    }
+
+    /// 枚举文档中所有与归一化标签键匹配的脚注引用（按出现顺序）。
+    pub fn footnote_refs_for<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> impl Iterator<Item = &'a FootnoteRefSpan> {
+        self.footnote_refs.iter().filter(move |r| r.key == key)
     }
 
     /// 该行是否为 Setext 标题的下划线行（渲染为零高度）。

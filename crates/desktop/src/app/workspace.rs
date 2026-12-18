@@ -1822,12 +1822,11 @@ impl Render for Workspace {
             });
             computed
         };
-        let sidebar_visible = self.sidebar.read(cx).visible;
-        let sidebar_w = if sidebar_visible {
-            self.sidebar.read(cx).state.width
-        } else {
-            0.0
-        };
+        let sb = self.sidebar.read(cx);
+        let sidebar_visible = sb.visible;
+        let sidebar_raw_w = sb.state.width;
+        let sidebar_generation = sb.generation;
+        let sidebar_w = if sidebar_visible { sidebar_raw_w } else { 0.0 };
         let content_w = (f32::from(window.viewport_size().width) - sidebar_w).max(0.0);
         let sidebar_overlay = self.sidebar.update(cx, |sb, cx| sb.render_overlays(window, cx));
 
@@ -1838,6 +1837,8 @@ impl Render for Workspace {
                 file_menu_open: self.file_menu.open,
                 file_menu_trigger_bounds: self.file_menu.trigger_bounds.clone(),
                 sidebar_open: sidebar_visible,
+                sidebar_width: sidebar_raw_w,
+                sidebar_generation,
                 is_dark: theme.dark,
                 is_maximized: window.is_maximized(),
             },

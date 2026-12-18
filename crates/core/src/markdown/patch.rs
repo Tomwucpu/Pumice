@@ -1,8 +1,9 @@
 //! 组合态平移、即时局部修补、分块合并与任务状态同步。
 
 use super::model::{
-    AlertSpan, Block, CodeBlock, EmojiSpan, Heading, HtmlBlock, ItemMark, Link, Mark, Markdown,
-    MarkdownOptions, PendingFence, Picture, Replacement, Span, Style, Styled, Task,
+    AlertSpan, Block, CodeBlock, EmojiSpan, FootnoteDefSpan, FootnoteRefSpan, Heading, HtmlBlock,
+    ItemMark, Link, Mark, Markdown, MarkdownOptions, PendingFence, Picture, Replacement, Span,
+    Style, Styled, Task,
 };
 use super::parse::prefix_ends;
 
@@ -185,6 +186,27 @@ impl Markdown {
         for link in &mut self.links {
             stretch_span(&mut link.range, start, end, delta);
         }
+        for def in &mut self.footnote_defs {
+            for r in [
+                &mut def.range,
+                &mut def.open,
+                &mut def.label,
+                &mut def.close,
+                &mut def.content,
+            ] {
+                stretch_span(r, start, end, delta);
+            }
+        }
+        for fref in &mut self.footnote_refs {
+            for r in [
+                &mut fref.range,
+                &mut fref.open,
+                &mut fref.label,
+                &mut fref.close,
+            ] {
+                stretch_span(r, start, end, delta);
+            }
+        }
         for task in &mut self.tasks {
             stretch_span(&mut task.range, start, end, delta);
         }
@@ -292,6 +314,60 @@ impl Markdown {
             .retain_mut(|p| patch_span(&mut p.range, &edit, delta, false));
         self.links
             .retain_mut(|l| patch_span(&mut l.range, &edit, delta, same_line));
+        self.footnote_defs.retain_mut(|def| {
+            if def.range.end <= edit.start {
+                true
+            } else if def.range.start >= edit.end {
+                for r in [
+                    &mut def.range,
+                    &mut def.open,
+                    &mut def.label,
+                    &mut def.close,
+                    &mut def.content,
+                ] {
+                    shift_span(r, delta);
+                }
+                true
+            } else if same_line && edit.start >= def.content.start && edit.end <= def.range.end {
+                let next_content_end = (def.content.end as isize + delta)
+                    .max(def.content.start as isize) as usize;
+                let next_range_end =
+                    (def.range.end as isize + delta).max(def.range.start as isize) as usize;
+                def.content.end = next_content_end;
+                def.range.end = next_range_end;
+                true
+            } else {
+                false
+            }
+        });
+        self.footnote_refs.retain_mut(|fref| {
+            if fref.range.end <= edit.start {
+                true
+            } else if fref.range.start >= edit.end {
+                for r in [
+                    &mut fref.range,
+                    &mut fref.open,
+                    &mut fref.label,
+                    &mut fref.close,
+                ] {
+                    shift_span(r, delta);
+                }
+                true
+            } else if same_line && edit.start >= fref.label.start && edit.end <= fref.label.end {
+                let next_label_end = (fref.label.end as isize + delta)
+                    .max(fref.label.start as isize) as usize;
+                if next_label_end <= fref.label.start {
+                    return false;
+                }
+                fref.label.end = next_label_end;
+                shift_span(&mut fref.close, delta);
+                fref.range.end =
+                    (fref.range.end as isize + delta).max(fref.range.start as isize) as usize;
+                true
+            } else {
+                false
+            }
+        });
         self.item_marks.retain_mut(|mark| {
             // 标记本身被编辑过就整条失效，等后台重解析重新给出槽位。
             let marker = patch_span(&mut mark.marker, &edit, delta, false);
@@ -478,6 +554,25 @@ impl Markdown {
             target: item.target,
             label: item.label,
         }));
+        self.footnote_defs.retain(|item| !hit(&item.range));
+        self.footnote_defs
+            .extend(fresh.footnote_defs.into_iter().map(|item| FootnoteDefSpan {
+                range: item.range.start + shift..item.range.end + shift,
+                open: item.open.start + shift..item.open.end + shift,
+                label: item.label.start + shift..item.label.end + shift,
+                close: item.close.start + shift..item.close.end + shift,
+                content: item.content.start + shift..item.content.end + shift,
+                key: item.key,
+            }));
+        self.footnote_refs.retain(|item| !hit(&item.range));
+        self.footnote_refs
+            .extend(fresh.footnote_refs.into_iter().map(|item| FootnoteRefSpan {
+                range: item.range.start + shift..item.range.end + shift,
+                open: item.open.start + shift..item.open.end + shift,
+                label: item.label.start + shift..item.label.end + shift,
+                close: item.close.start + shift..item.close.end + shift,
+                key: item.key,
+            }));
         self.item_marks
             .retain(|item| !(hit(&item.item) || hit(&item.marker)));
         self.item_marks
@@ -591,6 +686,8 @@ impl Markdown {
         self.pictures.sort_by_key(|item| item.range.start);
         self.tasks.sort_by_key(|item| item.range.start);
         self.links.sort_by_key(|item| item.range.start);
+        self.footnote_defs.sort_by_key(|item| item.range.start);
+        self.footnote_refs.sort_by_key(|item| item.range.start);
         self.item_marks.sort_by_key(|item| item.item.start);
         self.replacements.sort_by_key(|item| item.range.start);
         self.emojis.sort_by_key(|item| item.range.start);
