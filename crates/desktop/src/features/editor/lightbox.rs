@@ -13,6 +13,7 @@ use std::{
 
 use gpui::{prelude::*, *};
 use merman::DrawList;
+use pumice_core::Alignment;
 
 use super::{
     EditorView,
@@ -22,8 +23,9 @@ use super::{
     svg_raster::{self, FontState, RasterizedRegion},
 };
 use crate::ui::{
-    actions::{LightboxClose, LightboxFit, LightboxZoomIn, LightboxZoomOut},
-    anim,
+    Field, IconButton, IconButtonSize,
+    actions::{Dismiss, LightboxClose, LightboxFit, LightboxZoomIn, LightboxZoomOut},
+    anim, attach_anchored_tooltip, bind_submit_cancel, icons,
     theme::{ActiveTheme, fade, metrics},
 };
 
@@ -241,6 +243,80 @@ fn quantize_vector_zoom(zoom: f32) -> f32 {
     2.0_f32.powf(step).clamp(MIN_ZOOM, MAX_ZOOM)
 }
 
+/// 过滤倍率输入：仅保留 ASCII 数字且最多 4 位。
+fn sanitize_zoom_input(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| ch.is_ascii_digit())
+        .take(4)
+        .collect()
+}
+
+/// 解析整数百分比文本：空串或含非数字返回 `None`，否则钳制到 10%–1600% 并换算为倍率。
+fn parse_zoom_percent(text: &str) -> Option<f32> {
+    if text.is_empty() || !text.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    let pct = text.parse::<u32>().ok()?;
+    Some(pct.clamp(10, 1600) as f32 / 100.0)
+}
+
+/// 按目标倍率判断缩小/放大按钮是否禁用（缩小, 放大）。
+fn zoom_disabled(target_zoom: f32) -> (bool, bool) {
+    (
+        target_zoom <= MIN_ZOOM + 1e-4,
+        target_zoom >= MAX_ZOOM - 1e-4,
+    )
+}
+
+/// 倍率对应的整数百分比文本（不含 `%`）。
+fn zoom_target_text(zoom: f32) -> String {
+    format!("{}", (zoom * 100.0).round() as i32)
+}
+
+/// 居中动画模式下某一时刻的偏移插值：起点偏移平滑过渡到 `zoom` 对应的居中偏移。
+fn centered_anim_offset(
+    from_offset: Point<f32>,
+    content: Size<f32>,
+    viewport: Size<f32>,
+    zoom: f32,
+    eased: f32,
+) -> Point<f32> {
+    let target = centered_offset(content, viewport, zoom);
+    Point {
+        x: anim::lerp(from_offset.x, target.x, eased),
+        y: anim::lerp(from_offset.y, target.y, eased),
+    }
+}
+
+/// 计算缩放动画一帧的倍率与偏移：锚点模式保持指针下逻辑点不动，居中模式倍率与偏移同步插值。
+fn zoom_anim_step(
+    anim_state: &ZoomAnim,
+    prev_zoom: f32,
+    prev_offset: Point<f32>,
+    content: Size<f32>,
+    viewport: Size<f32>,
+    eased: f32,
+) -> (f32, Point<f32>) {
+    let next_zoom = anim::lerp(anim_state.from, anim_state.to, eased);
+    let raw_offset = match anim_state.anchor {
+        Some(anchor) => zoom_at(anchor, prev_zoom, next_zoom, prev_offset),
+        None => centered_anim_offset(
+            anim_state.from_offset,
+            content,
+            viewport,
+            next_zoom,
+            eased,
+        ),
+    };
+    let clamped = clamp_offset(
+        raw_offset,
+        scaled_size(content, next_zoom),
+        viewport,
+        MAX_OFFSET_OUT,
+    );
+    (next_zoom, clamped)
+}
+
 fn bounds_contains(outer: Bounds<f32>, inner: Bounds<f32>) -> bool {
     outer.origin.x <= inner.origin.x + 0.01
         && outer.origin.y <= inner.origin.y + 0.01
@@ -253,6 +329,8 @@ struct ZoomAnim {
     started: Instant,
     from: f32,
     to: f32,
+    /// 动画起点偏移，供居中模式平滑平移。
+    from_offset: Point<f32>,
     /// `Some` 表示以该视口局部坐标点为锚点；`None` 表示目标始终居中。
     anchor: Option<Point<f32>>,
 }
@@ -263,6 +341,15 @@ struct DragState {
     samples: VecDeque<(Instant, Point<f32>)>,
     moved: bool,
     pressed_on_content: bool,
+    /// 提交输入启动的动画需保留到真正越过拖动阈值时才停止。
+    defer_motion_stop: bool,
+}
+
+/// 内联倍率编辑态：持有输入框与过滤/失焦订阅，退出编辑时一并释放。
+struct ZoomEdit {
+    field: Entity<Field>,
+    _filter_sub: Subscription,
+    _blur_sub: Subscription,
 }
 
 struct InertiaState {
@@ -341,6 +428,8 @@ pub(super) struct Lightbox {
     zoom: f32,
     offset: Point<f32>,
     zoom_anim: Option<ZoomAnim>,
+    zoom_anim_eased: f32,
+    zoom_edit: Option<ZoomEdit>,
     drag: Option<DragState>,
     inertia: Option<InertiaState>,
     settle_seq: u64,
@@ -387,6 +476,8 @@ impl Lightbox {
             zoom: 1.0,
             offset: Point { x: 0.0, y: 0.0 },
             zoom_anim: None,
+            zoom_anim_eased: 0.0,
+            zoom_edit: None,
             drag: None,
             inertia: None,
             settle_seq: 0,
@@ -467,7 +558,13 @@ impl Lightbox {
             let content = self.content.logical_size();
             let raw_offset = match anim.anchor {
                 Some(anchor) => zoom_at(anchor, self.zoom, qz, self.offset),
-                None => centered_offset(content, self.viewport, qz),
+                None => centered_anim_offset(
+                    anim.from_offset,
+                    content,
+                    self.viewport,
+                    qz,
+                    self.zoom_anim_eased,
+                ),
             };
             let clamped = clamp_offset(
                 raw_offset,
@@ -493,22 +590,12 @@ impl Lightbox {
             let progress = (now.saturating_duration_since(anim.started).as_secs_f32() / total)
                 .clamp(0.0, 1.0);
             let eased = anim::ease_out(progress);
-            let prev_zoom = self.zoom;
-            let next_zoom = anim::lerp(anim.from, anim.to, eased);
+            self.zoom_anim_eased = eased;
+            let content = self.content.logical_size();
+            let (next_zoom, next_offset) =
+                zoom_anim_step(&anim, self.zoom, self.offset, content, self.viewport, eased);
             self.zoom = next_zoom;
-            match anim.anchor {
-                Some(anchor) => {
-                    self.offset = zoom_at(anchor, prev_zoom, next_zoom, self.offset);
-                }
-                None => {
-                    self.offset = centered_offset(
-                        self.content.logical_size(),
-                        self.viewport,
-                        next_zoom,
-                    );
-                }
-            }
-            self.offset = self.clamped_offset(self.offset, next_zoom);
+            self.offset = next_offset;
             if progress >= 1.0 {
                 self.zoom = anim.to;
                 self.offset = self.clamped_offset(self.offset, self.zoom);
@@ -588,46 +675,26 @@ impl Lightbox {
         self.schedule_settle(cx);
     }
 
-    fn animate_zoom_to(
+    fn viewport_center(&self) -> Point<f32> {
+        Point {
+            x: self.viewport.width * 0.5,
+            y: self.viewport.height * 0.5,
+        }
+    }
+
+    fn start_zoom_anim(
         &mut self,
         target: f32,
         anchor: Option<Point<f32>>,
         cx: &mut Context<Self>,
     ) {
-        if !self.initialized {
-            return;
-        }
-        let target = target.clamp(MIN_ZOOM, MAX_ZOOM);
-        if (target - self.zoom_target()).abs() < 1e-4 {
-            if anchor.is_none() {
-                let content = self.content.logical_size();
-                let centered = centered_offset(content, self.viewport, target);
-                let clamped = clamp_offset(
-                    centered,
-                    scaled_size(content, target),
-                    self.viewport,
-                    MAX_OFFSET_OUT,
-                );
-                if (clamped.x - self.offset.x).abs() > 0.01
-                    || (clamped.y - self.offset.y).abs() > 0.01
-                {
-                    self.zoom = target;
-                    self.zoom_anim = None;
-                    self.inertia = None;
-                    self.offset = clamped;
-                    self.bump_generation();
-                    self.invalidate_settle();
-                    self.schedule_settle(cx);
-                    cx.notify();
-                }
-            }
-            return;
-        }
         self.inertia = None;
+        self.zoom_anim_eased = 0.0;
         self.zoom_anim = Some(ZoomAnim {
             started: Instant::now(),
             from: self.zoom,
             to: target,
+            from_offset: self.offset,
             anchor,
         });
         self.bump_generation();
@@ -635,11 +702,42 @@ impl Lightbox {
         cx.notify();
     }
 
-    fn zoom_step(&mut self, factor: f32, cx: &mut Context<Self>) {
-        let anchor = Point {
-            x: self.viewport.width * 0.5,
-            y: self.viewport.height * 0.5,
+    /// 播放缩放/居中动画；返回是否实际启动了动画。
+    fn animate_zoom_to(
+        &mut self,
+        target: f32,
+        anchor: Option<Point<f32>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.initialized {
+            return false;
+        }
+        let target = target.clamp(MIN_ZOOM, MAX_ZOOM);
+        let same_zoom = (target - self.zoom_target()).abs() < 1e-4;
+        let should_start = match anchor {
+            Some(_) => !same_zoom,
+            None => {
+                let content = self.content.logical_size();
+                let centered = clamp_offset(
+                    centered_offset(content, self.viewport, target),
+                    scaled_size(content, target),
+                    self.viewport,
+                    MAX_OFFSET_OUT,
+                );
+                let same_offset = (centered.x - self.offset.x).abs() <= 0.01
+                    && (centered.y - self.offset.y).abs() <= 0.01;
+                !(same_zoom && same_offset)
+            }
         };
+        if should_start {
+            self.start_zoom_anim(target, anchor, cx);
+        }
+        self.sync_zoom_edit_target(cx);
+        should_start
+    }
+
+    fn zoom_step(&mut self, factor: f32, cx: &mut Context<Self>) {
+        let anchor = self.viewport_center();
         let target = self.zoom_target() * factor;
         self.animate_zoom_to(target, Some(anchor), cx);
     }
@@ -652,9 +750,7 @@ impl Lightbox {
 
     fn toggle_zoom_at(&mut self, anchor: Point<f32>, cx: &mut Context<Self>) {
         let fit = fit_zoom(self.content.logical_size(), self.viewport, FIT_PADDING);
-        let target = if (self.zoom_target() - fit).abs() < DOUBLE_CLICK_EPSILON
-            || (self.zoom - fit).abs() < DOUBLE_CLICK_EPSILON
-        {
+        let target = if (self.zoom_target() - fit).abs() < DOUBLE_CLICK_EPSILON {
             1.0
         } else {
             fit
@@ -671,6 +767,7 @@ impl Lightbox {
         let target = target.clamp(MIN_ZOOM, MAX_ZOOM);
         let old = self.zoom;
         if (target - old).abs() < 1e-5 {
+            self.sync_zoom_edit_target(cx);
             return;
         }
         self.zoom = target;
@@ -678,7 +775,94 @@ impl Lightbox {
         self.bump_generation();
         self.invalidate_settle();
         self.schedule_settle(cx);
+        self.sync_zoom_edit_target(cx);
         cx.notify();
+    }
+
+    fn begin_zoom_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.zoom_edit.is_some() {
+            return;
+        }
+        let theme = *cx.theme();
+        let initial = zoom_target_text(self.zoom_target());
+        let field = cx.new(|cx| {
+            Field::new_mono(&initial, cx).inline_cell(
+                px(12.),
+                px(22.),
+                FontWeight::NORMAL,
+                theme.overlay.floating_bar_fg,
+                Alignment::Center,
+                None,
+            )
+        });
+        let filter_sub = cx.observe(&field, |_this, field, cx| {
+            let raw = field.read(cx).text();
+            let cleaned = sanitize_zoom_input(&raw);
+            if cleaned != raw {
+                field.update(cx, |field, cx| field.set(&cleaned, cx));
+            }
+        });
+        let field_focus = field.read(cx).focus().clone();
+        let blur_sub = cx.on_blur(&field_focus, window, |this, window, cx| {
+            if this.zoom_edit.is_some() {
+                this.commit_zoom_edit(false, window, cx);
+            }
+        });
+        field.update(cx, |field, cx| field.select_all(cx));
+        self.zoom_edit = Some(ZoomEdit {
+            field,
+            _filter_sub: filter_sub,
+            _blur_sub: blur_sub,
+        });
+        if let Some(edit) = &self.zoom_edit {
+            edit.field.read(cx).focus().focus(window);
+        }
+        cx.notify();
+    }
+
+    /// 提交内联编辑：有效输入以视口中心为锚点动画缩放，空/非法输入恢复原倍率；返回是否启动了动画。
+    fn commit_zoom_edit(
+        &mut self,
+        refocus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(edit) = self.zoom_edit.take() else {
+            return false;
+        };
+        let text = edit.field.read(cx).text();
+        // 先释放输入框与订阅，避免回焦/失焦触发重入。
+        drop(edit);
+        let anchor = self.viewport_center();
+        let started = match parse_zoom_percent(&text) {
+            Some(target) => self.animate_zoom_to(target, Some(anchor), cx),
+            None => false,
+        };
+        if refocus {
+            self.focus.focus(window);
+        }
+        cx.notify();
+        started
+    }
+
+    /// 取消内联编辑：丢弃未提交输入并把焦点交还灯箱根。
+    fn cancel_zoom_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.zoom_edit.take().is_none() {
+            return;
+        }
+        self.focus.focus(window);
+        cx.notify();
+    }
+
+    /// 编辑态下把目标倍率（取整后的整数百分比）同步到输入框，文本未变化时不写入。
+    fn sync_zoom_edit_target(&mut self, cx: &mut Context<Self>) {
+        let Some(field) = self.zoom_edit.as_ref().map(|edit| edit.field.clone()) else {
+            return;
+        };
+        let text = zoom_target_text(self.zoom_target());
+        if field.read(cx).text() != text {
+            field.update(cx, |field, cx| field.set(&text, cx));
+        }
     }
 
     fn on_wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
@@ -711,20 +895,39 @@ impl Lightbox {
         }
     }
 
-    fn on_mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.initialized {
             return;
         }
         let local = self.local_point(event.position);
         let inside = self.content_hit(local);
+        let was_editing = self.zoom_edit.is_some();
+        let mut defer_motion_stop = false;
+        if was_editing {
+            // 编辑中点击画布/遮罩：先按 Enter 规则提交，再执行点击原本动作。
+            defer_motion_stop = self.commit_zoom_edit(true, window, cx);
+            self.focus.focus(window);
+        }
         if event.click_count >= 2 {
-            self.stop_motion();
-            if inside {
+            if was_editing && inside {
+                // 保留提交后的 zoom_target 参与 100% / fit 判定，由切换动画替换当前动画。
                 self.toggle_zoom_at(local, cx);
+            } else {
+                self.stop_motion();
+                if inside {
+                    self.toggle_zoom_at(local, cx);
+                }
             }
             return;
         }
-        self.stop_motion();
+        if !defer_motion_stop {
+            self.stop_motion();
+        }
         self.bump_generation();
         self.invalidate_settle();
         let now = Instant::now();
@@ -736,6 +939,7 @@ impl Lightbox {
             samples,
             moved: false,
             pressed_on_content: inside,
+            defer_motion_stop,
         });
         cx.notify();
     }
@@ -751,7 +955,23 @@ impl Lightbox {
         };
         if !drag.moved && delta.x.hypot(delta.y) >= DRAG_THRESHOLD {
             drag.moved = true;
+            if drag.defer_motion_stop {
+                // 真正进入拖动时才停止提交触发的动画，并以当前偏移为新基准避免跳动。
+                drag.defer_motion_stop = false;
+                self.stop_motion();
+                drag.start_offset = self.offset;
+                drag.start_pointer = local;
+                drag.samples.clear();
+            }
         }
+        if drag.defer_motion_stop {
+            self.drag = Some(drag);
+            return;
+        }
+        let delta = Point {
+            x: local.x - drag.start_pointer.x,
+            y: local.y - drag.start_pointer.y,
+        };
         let raw = Point {
             x: drag.start_offset.x + delta.x,
             y: drag.start_offset.y + delta.y,
@@ -1055,6 +1275,8 @@ impl Lightbox {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 关闭时直接丢弃未提交的编辑输入。
+        self.zoom_edit = None;
         let drops = self.take_all_images();
         self.generation = self.generation.wrapping_add(1).max(1);
         self.generation_shared
@@ -1119,55 +1341,6 @@ fn paint_content(
     });
 }
 
-/// 底部居中工具条上的小按钮。
-#[derive(IntoElement)]
-struct LightboxBarButton {
-    id: &'static str,
-    label: SharedString,
-    on_click: Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
-}
-
-impl LightboxBarButton {
-    fn new(
-        id: &'static str,
-        label: impl Into<SharedString>,
-        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        Self {
-            id,
-            label: label.into(),
-            on_click: Box::new(on_click),
-        }
-    }
-}
-
-impl RenderOnce for LightboxBarButton {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let theme = *cx.theme();
-        let fg = theme.overlay.floating_bar_fg;
-        let hover = theme.overlay.floating_bar_hover;
-        let on_click = self.on_click;
-        div()
-            .id(self.id)
-            .h(px(22.))
-            .px(px(8.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(4.))
-            .text_size(px(12.))
-            .text_color(fg)
-            .cursor_pointer()
-            .hover(move |el| el.bg(hover))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(move |event, window, cx| {
-                cx.stop_propagation();
-                on_click(event, window, cx);
-            })
-            .child(self.label)
-    }
-}
-
 impl Render for Lightbox {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.scale_factor = window.scale_factor();
@@ -1225,16 +1398,87 @@ impl Render for Lightbox {
         .absolute()
         .inset_0();
 
-        let zoom_label: SharedString = format!("{}%", (self.zoom * 100.0).round() as i32).into();
+        let editing = self.zoom_edit.is_some();
+        let (zoom_out_disabled, zoom_in_disabled) = zoom_disabled(self.zoom_target());
         let ov = &theme.overlay;
+        let percent_control: AnyElement = if let Some(edit) = &self.zoom_edit {
+            let field = edit.field.clone();
+            let focused = field.read(cx).focus().is_focused(window);
+            let border = if focused {
+                theme.accent.primary
+            } else {
+                theme.borders.strong
+            };
+            let entity_enter = cx.entity();
+            let entity_esc = cx.entity();
+            let field_box = bind_submit_cancel(
+                div()
+                    .w(px(52.))
+                    .h(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .bg(ov.floating_bar_hover)
+                    .border_1()
+                    .border_color(border)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(div().w(px(32.)).child(field)),
+                move |window, cx| {
+                    entity_enter.update(cx, |this, cx| {
+                        this.commit_zoom_edit(true, window, cx);
+                    });
+                },
+                move |window, cx| {
+                    entity_esc.update(cx, |this, cx| {
+                        this.cancel_zoom_edit(window, cx);
+                    });
+                },
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(ov.floating_bar_fg_muted)
+                    .child("%"),
+            );
+            field_box.into_any_element()
+        } else {
+            let label: SharedString = format!("{}%", zoom_target_text(self.zoom_target())).into();
+            let hover_bg = ov.floating_bar_hover;
+            let el = div()
+                .id("lightbox-zoom-percent")
+                .w(px(52.))
+                .h(px(22.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(transparent_black())
+                .text_size(px(12.))
+                .text_color(ov.floating_bar_fg)
+                .cursor_pointer()
+                .hover(move |el| el.bg(hover_bg))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.begin_zoom_edit(window, cx);
+                }))
+                .child(label);
+            attach_anchored_tooltip(
+                el,
+                "lightbox-zoom-percent".into(),
+                "点击编辑倍率".into(),
+                cx,
+            )
+            .into_any_element()
+        };
         let bar = div()
             .id("lightbox-toolbar")
             .absolute()
-            .left_0()
-            .right_0()
-            .bottom(px(16.))
+            .top(px(16.))
+            .right(px(16.))
             .flex()
-            .justify_center()
+            .justify_end()
             .child(
                 div()
                     .id("lightbox-toolbar-surface")
@@ -1248,50 +1492,67 @@ impl Render for Lightbox {
                     .border_color(ov.floating_bar_border)
                     .shadow(theme.shadow_floating_bar())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(LightboxBarButton::new(
-                        "lightbox-zoom-out",
-                        "−",
-                        cx.listener(|this, _: &ClickEvent, _window, cx| {
-                            this.zoom_step(1.0 / BUTTON_ZOOM_FACTOR, cx);
-                        }),
-                    ))
                     .child(
-                        div()
-                            .min_w(px(52.))
-                            .h(px(22.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(12.))
-                            .text_color(ov.floating_bar_fg)
-                            .child(zoom_label),
+                        IconButton::new("lightbox-fit", icons::FIT)
+                            .floating_dark()
+                            .size(IconButtonSize::Sm)
+                            .height(22.)
+                            .icon_size(12.5)
+                            .stop_propagation()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                this.fit_window(cx);
+                            }))
+                            .tooltip("适应窗口 (0)"),
                     )
-                    .child(LightboxBarButton::new(
-                        "lightbox-zoom-in",
-                        "+",
-                        cx.listener(|this, _: &ClickEvent, _window, cx| {
-                            this.zoom_step(BUTTON_ZOOM_FACTOR, cx);
-                        }),
-                    ))
-                    .child(LightboxBarButton::new(
-                        "lightbox-fit",
-                        "适应",
-                        cx.listener(|this, _: &ClickEvent, _window, cx| {
-                            this.fit_window(cx);
-                        }),
-                    ))
-                    .child(LightboxBarButton::new(
-                        "lightbox-close",
-                        "关闭",
-                        cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.close(window, cx);
-                        }),
-                    )),
+                    .child(
+                        IconButton::new("lightbox-zoom-out", icons::MINUS)
+                            .floating_dark()
+                            .size(IconButtonSize::Sm)
+                            .height(22.)
+                            .icon_size(12.5)
+                            .stop_propagation()
+                            .disabled(zoom_out_disabled)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                this.zoom_step(1.0 / BUTTON_ZOOM_FACTOR, cx);
+                            }))
+                            .tooltip("缩小 (-)"),
+                    )
+                    .child(percent_control)
+                    .child(
+                        IconButton::new("lightbox-zoom-in", icons::PLUS)
+                            .floating_dark()
+                            .size(IconButtonSize::Sm)
+                            .height(22.)
+                            .icon_size(12.5)
+                            .stop_propagation()
+                            .disabled(zoom_in_disabled)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                this.zoom_step(BUTTON_ZOOM_FACTOR, cx);
+                            }))
+                            .tooltip("放大 (+)"),
+                    )
+                    .child(
+                        IconButton::new("lightbox-close", icons::CLOSE)
+                            .floating_dark()
+                            .size(IconButtonSize::Sm)
+                            .height(22.)
+                            .icon_size(12.5)
+                            .stop_propagation()
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.close(window, cx);
+                            }))
+                            .tooltip("关闭 (Esc)"),
+                    ),
             );
 
+        let key_context: &'static str = if editing {
+            "LightboxEditing"
+        } else {
+            "Lightbox"
+        };
         div()
             .id("lightbox")
-            .key_context("Lightbox")
+            .key_context(key_context)
             .track_focus(&self.focus)
             .absolute()
             .inset_0()
@@ -1299,9 +1560,21 @@ impl Render for Lightbox {
             .overflow_hidden()
             .cursor(CursorStyle::Arrow)
             .bg(fade(theme.surfaces.window_bg, 0.94))
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+                if this.zoom_edit.is_some() {
+                    cx.stop_propagation();
+                    this.cancel_zoom_edit(window, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_action(cx.listener(|this, _: &LightboxClose, window, cx| {
                 cx.stop_propagation();
-                this.close(window, cx);
+                if this.zoom_edit.is_some() {
+                    this.cancel_zoom_edit(window, cx);
+                } else {
+                    this.close(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &LightboxZoomIn, _window, cx| {
                 cx.stop_propagation();
@@ -1317,8 +1590,8 @@ impl Render for Lightbox {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
-                    this.on_mouse_down(event, cx);
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.on_mouse_down(event, window, cx);
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
@@ -1463,7 +1736,14 @@ impl EditorView {
 
 #[cfg(test)]
 mod tests {
-    use super::{MIN_ZOOM, clamp_offset, fit_zoom, inertia_step, visible_region, zoom_at};
+    use std::time::Instant;
+
+    use super::{
+        MAX_ZOOM, MIN_ZOOM, ZoomAnim, centered_anim_offset, centered_offset, clamp_offset,
+        fit_zoom, inertia_step, parse_zoom_percent, quantize_vector_zoom, sanitize_zoom_input,
+        visible_region, zoom_anim_step, zoom_at, zoom_disabled,
+    };
+    use crate::ui::anim;
     use gpui::{point, size};
 
     #[test]
@@ -1590,5 +1870,161 @@ mod tests {
         assert!(total.x > 0.0 && total.y < 0.0);
         assert_eq!(velocity, point(0.0_f32, 0.0_f32));
         assert!(elapsed <= 0.4, "惯性应在约 300ms 内停止，实际 {elapsed}s");
+    }
+
+    #[test]
+    fn parse_zoom_percent_clamps_and_rejects_invalid() {
+        assert_eq!(parse_zoom_percent("100"), Some(1.0));
+        assert_eq!(parse_zoom_percent("10"), Some(0.1));
+        assert_eq!(parse_zoom_percent("1600"), Some(16.0));
+        assert_eq!(parse_zoom_percent("5"), Some(0.1));
+        assert_eq!(parse_zoom_percent("9999"), Some(16.0));
+        assert_eq!(parse_zoom_percent(""), None);
+        assert_eq!(parse_zoom_percent("12a"), None);
+        assert_eq!(parse_zoom_percent(" 100"), None);
+        assert_eq!(parse_zoom_percent("+100"), None);
+        assert_eq!(parse_zoom_percent("-100"), None);
+    }
+
+    #[test]
+    fn sanitize_zoom_input_keeps_ascii_digits_and_caps_at_four() {
+        assert_eq!(sanitize_zoom_input("12a-+3.5"), "1235");
+        assert_eq!(sanitize_zoom_input("123456"), "1234");
+        assert_eq!(sanitize_zoom_input("abc"), "");
+        assert_eq!(sanitize_zoom_input("0"), "0");
+        assert_eq!(sanitize_zoom_input("１２３"), "");
+    }
+
+    #[test]
+    fn zoom_disabled_marks_min_and_max_boundaries() {
+        assert_eq!(zoom_disabled(MIN_ZOOM), (true, false));
+        assert_eq!(zoom_disabled(MAX_ZOOM), (false, true));
+        assert_eq!(zoom_disabled(MIN_ZOOM + 5e-5), (true, false));
+        assert_eq!(zoom_disabled(MAX_ZOOM - 5e-5), (false, true));
+        assert_eq!(zoom_disabled(MIN_ZOOM + 0.01), (false, false));
+        assert_eq!(zoom_disabled(MAX_ZOOM - 0.01), (false, false));
+        assert_eq!(zoom_disabled(1.0), (false, false));
+    }
+
+    #[test]
+    fn centered_zoom_anim_pans_smoothly_when_zoom_unchanged() {
+        let content = size(400.0_f32, 300.0_f32);
+        let viewport = size(1000.0_f32, 800.0_f32);
+        let zoom = 1.0_f32;
+        let start = point(100.0_f32, 100.0_f32);
+        let anim_state = ZoomAnim {
+            started: Instant::now(),
+            from: zoom,
+            to: zoom,
+            from_offset: start,
+            anchor: None,
+        };
+        let target = centered_offset(content, viewport, zoom);
+
+        // 进度 0：保持起点偏移与倍率。
+        let (z0, o0) = zoom_anim_step(
+            &anim_state,
+            zoom,
+            start,
+            content,
+            viewport,
+            anim::ease_out(0.0),
+        );
+        assert!((z0 - zoom).abs() < 1e-6);
+        assert!((o0.x - start.x).abs() < 1e-3 && (o0.y - start.y).abs() < 1e-3);
+
+        // 中间帧：倍率不变，偏移单调逼近居中位置。
+        let mut prev_x = start.x;
+        let mut prev_y = start.y;
+        for step in 1..=5 {
+            let eased = anim::ease_out(step as f32 / 6.0);
+            let (z, o) = zoom_anim_step(&anim_state, zoom, start, content, viewport, eased);
+            assert!((z - zoom).abs() < 1e-6);
+            assert!(o.x > prev_x && o.x < target.x, "x={} prev={prev_x}", o.x);
+            assert!(o.y > prev_y && o.y < target.y, "y={} prev={prev_y}", o.y);
+            prev_x = o.x;
+            prev_y = o.y;
+        }
+
+        // 结束帧：倍率不变且精确居中。
+        let (z1, o1) = zoom_anim_step(
+            &anim_state,
+            zoom,
+            start,
+            content,
+            viewport,
+            anim::ease_out(1.0),
+        );
+        assert!((z1 - zoom).abs() < 1e-6);
+        assert!((o1.x - target.x).abs() < 1e-3, "x={} target={}", o1.x, target.x);
+        assert!((o1.y - target.y).abs() < 1e-3, "y={} target={}", o1.y, target.y);
+    }
+
+    #[test]
+    fn centered_zoom_anim_interpolates_zoom_and_offset_together() {
+        let content = size(400.0_f32, 300.0_f32);
+        let viewport = size(1000.0_f32, 800.0_f32);
+        let start = point(100.0_f32, 100.0_f32);
+        let anim_state = ZoomAnim {
+            started: Instant::now(),
+            from: 1.0,
+            to: 2.0,
+            from_offset: start,
+            anchor: None,
+        };
+        let eased = anim::ease_out(0.5);
+        let (z, o) = zoom_anim_step(&anim_state, 1.0, start, content, viewport, eased);
+        assert!((z - anim::lerp(1.0, 2.0, eased)).abs() < 1e-5);
+        let expected = centered_anim_offset(start, content, viewport, z, eased);
+        let clamped = clamp_offset(
+            expected,
+            size(content.width * z, content.height * z),
+            viewport,
+            super::MAX_OFFSET_OUT,
+        );
+        assert!((o.x - clamped.x).abs() < 1e-4);
+        assert!((o.y - clamped.y).abs() < 1e-4);
+    }
+
+    #[test]
+    fn centered_vector_draw_uses_same_interpolated_offset() {
+        let content = size(400.0_f32, 300.0_f32);
+        let viewport = size(1000.0_f32, 800.0_f32);
+        let from_offset = point(120.0_f32, 90.0_f32);
+        let anim_state = ZoomAnim {
+            started: Instant::now(),
+            from: 1.0,
+            to: 16.0,
+            from_offset,
+            anchor: None,
+        };
+        let qz = quantize_vector_zoom(1.42);
+        let target = centered_offset(content, viewport, qz);
+        for progress in [0.0_f32, 0.25, 0.7, 1.0] {
+            let eased = anim::ease_out(progress);
+            let offset = centered_anim_offset(from_offset, content, viewport, qz, eased);
+            assert!(
+                (offset.x - anim::lerp(from_offset.x, target.x, eased)).abs() < 1e-4
+            );
+            assert!(
+                (offset.y - anim::lerp(from_offset.y, target.y, eased)).abs() < 1e-4
+            );
+        }
+        // 结束帧精确落在量化倍率的居中偏移上。
+        let end = centered_anim_offset(from_offset, content, viewport, qz, 1.0);
+        assert!((end.x - target.x).abs() < 1e-4);
+        assert!((end.y - target.y).abs() < 1e-4);
+        // 与精确动画步进使用同一进度时，偏移方向一致且终点不跳回起点。
+        let (_, exact_end) = zoom_anim_step(
+            &anim_state,
+            anim_state.from,
+            from_offset,
+            content,
+            viewport,
+            1.0,
+        );
+        let exact_target = centered_offset(content, viewport, anim_state.to);
+        assert!((exact_end.x - exact_target.x).abs() < 1e-3);
+        assert!((exact_end.y - exact_target.y).abs() < 1e-3);
     }
 }

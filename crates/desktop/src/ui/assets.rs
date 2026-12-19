@@ -77,6 +77,8 @@ icons! {
     "icons/grip-vertical.svg" => "grip-vertical.svg",
     "icons/grip-horizontal.svg" => "grip-horizontal.svg",
     "icons/plus.svg" => "plus.svg",
+    "icons/minus.svg" => "minus.svg",
+    "icons/fit.svg" => "fit.svg",
     "icons/more-vertical.svg" => "more-vertical.svg",
     "icons/file-tree.svg" => "file-tree.svg",
     "icons/file-list.svg" => "file-list.svg",
