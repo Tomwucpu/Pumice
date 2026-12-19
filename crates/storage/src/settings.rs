@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const DEFAULT_IMAGE_DIRECTORY: &str = "./${filename}.assets";
+pub(crate) const DEFAULT_ASSETS_DIRECTORY: &str = "./assets";
 
 /// 最近打开文件列表保留上限（对齐 Typora 1.14.9 菜单体验与方案约定）。
 pub const MAX_RECENT_FILES: usize = 8;
@@ -336,6 +337,7 @@ pub enum ImageMode {
     #[default]
     PerDocument,
     SameDirectory,
+    AssetsFolder,
     Custom,
     Reference,
 }
@@ -346,6 +348,19 @@ pub struct ImageSettings {
     pub mode: ImageMode,
     pub directory: String,
     pub allow_typora: bool,
+    /// 对本地位置的图片应用上述保存规则（默认开启，对齐 Typora 1.14.9）。
+    #[serde(default = "default_true")]
+    pub apply_to_local: bool,
+    /// 对网络位置的图片应用上述保存规则（默认关闭，对齐 Typora 1.14.9）。
+    pub apply_to_web: bool,
+    /// 优先使用相对路径（默认开启，对齐 Typora 1.14.9）。
+    #[serde(default = "default_true")]
+    pub prefer_relative_path: bool,
+    /// 为相对路径添加 `./` 前缀（默认开启，对齐 Typora 1.14.9；依赖 `prefer_relative_path`）。
+    #[serde(default = "default_true")]
+    pub add_dot_slash: bool,
+    /// 插入时自动转义图片 URL（默认关闭，对齐 Typora 1.14.9）。
+    pub auto_escape_url: bool,
 }
 
 impl Default for ImageSettings {
@@ -354,6 +369,11 @@ impl Default for ImageSettings {
             mode: ImageMode::PerDocument,
             directory: DEFAULT_IMAGE_DIRECTORY.into(),
             allow_typora: false,
+            apply_to_local: true,
+            apply_to_web: false,
+            prefer_relative_path: true,
+            add_dot_slash: true,
+            auto_escape_url: false,
         }
     }
 }
@@ -507,15 +527,33 @@ mod tests {
         assert!(partial_md.markdown.auto_pair_brackets);
         assert!(!partial_md.markdown.auto_pair_markdown);
         assert!(partial_md.markdown.remap_cjk_punctuation);
+        // 仅含旧版 images 字段的 settings.json 反序列化时，新字段应回退到对齐 Typora 的默认值。
+        let partial_img: Settings = serde_json::from_str(
+            r#"{"images":{"mode":"Custom","directory":"./img","allow_typora":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(partial_img.images.mode, ImageMode::Custom);
+        assert_eq!(partial_img.images.directory, "./img");
+        assert!(partial_img.images.allow_typora);
+        assert!(partial_img.images.apply_to_local);
+        assert!(!partial_img.images.apply_to_web);
+        assert!(partial_img.images.prefer_relative_path);
+        assert!(partial_img.images.add_dot_slash);
+        assert!(!partial_img.images.auto_escape_url);
     }
 
     #[test]
     fn settings_round_trips_full_payload() {
         let mut original = Settings {
             images: ImageSettings {
-                mode: ImageMode::Custom,
+                mode: ImageMode::AssetsFolder,
                 directory: "./assets/${filename}".into(),
                 allow_typora: true,
+                apply_to_local: false,
+                apply_to_web: true,
+                prefer_relative_path: false,
+                add_dot_slash: false,
+                auto_escape_url: true,
             },
             recent: vec![PathBuf::from(r"C:\notes\a.md")],
             appearance: Appearance::Light,

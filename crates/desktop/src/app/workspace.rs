@@ -9,7 +9,8 @@ use gpui::{prelude::*, *};
 use pumice_core::Selection;
 use pumice_storage::{
     Appearance, DEFAULT_ZOOM_FACTOR, Draft, DropFolderAction, DropMarkdownAction, DropOtherAction,
-    SUPPORTED_EXTENSIONS, Settings, StartupAction, read_document, rename_entry, reveal_in_explorer,
+    SUPPORTED_EXTENSIONS, Settings, StartupAction, format_image_markdown_destination,
+    read_document, rename_entry, reveal_in_explorer,
 };
 
 use super::{
@@ -217,6 +218,9 @@ impl Workspace {
                 }
                 EditorEvent::PasteImage(bytes) => {
                     this.paste_image(bytes.clone(), cx);
+                }
+                EditorEvent::WebImagesPasted(urls) => {
+                    this.download_web_images(urls.clone(), cx);
                 }
                 EditorEvent::SourceToggled => {
                     let _ = window;
@@ -1360,10 +1364,15 @@ impl Workspace {
                             .session
                             .prepare_picture_insert(&source, Some(path.clone()), None)
                         {
-                            Ok((target, warning)) => {
+                            Ok(prepared) => {
                                 let alt = image_alt_text(path);
-                                snippets.push(format!("![{alt}](<{target}>)"));
-                                if let Some(warning) = warning {
+                                let dest = if prepared.is_pending {
+                                    format!("<{}>", prepared.target)
+                                } else {
+                                    format_image_markdown_destination(&prepared.target)
+                                };
+                                snippets.push(format!("![{alt}]({dest})"));
+                                if let Some(warning) = prepared.warning {
                                     self.note(warning, cx);
                                 }
                             }
@@ -1433,13 +1442,18 @@ impl Workspace {
                     Ok(Some(path)) => {
                         let source = this.editor.read(cx).editor.doc.snapshot().to_string();
                         match this.session.prepare_picture_insert(&source, Some(path), None) {
-                            Ok((target, warning)) => {
+                            Ok(prepared) => {
                                 let pending = this.session.pending.clone();
+                                let dest = if prepared.is_pending {
+                                    format!("<{}>", prepared.target)
+                                } else {
+                                    format_image_markdown_destination(&prepared.target)
+                                };
                                 this.editor.update(cx, |ed, cx| {
                                     ed.set_pending_pictures(pending, cx);
-                                    ed.insert(&format!("![图片](<{target}>)"), cx);
+                                    ed.insert(&format!("![图片]({dest})"), cx);
                                 });
-                                if let Some(warning) = warning {
+                                if let Some(warning) = prepared.warning {
                                     this.note(warning, cx);
                                 }
                             }
@@ -1458,18 +1472,94 @@ impl Workspace {
     pub fn paste_image(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         let source = self.editor.read(cx).editor.doc.snapshot().to_string();
         match self.session.prepare_picture_insert(&source, None, Some(bytes)) {
-            Ok((target, warning)) => {
+            Ok(prepared) => {
                 let pending = self.session.pending.clone();
+                let dest = if prepared.is_pending {
+                    format!("<{}>", prepared.target)
+                } else {
+                    format_image_markdown_destination(&prepared.target)
+                };
                 self.editor.update(cx, |ed, cx| {
                     ed.set_pending_pictures(pending, cx);
-                    ed.insert(&format!("![图片](<{target}>)"), cx);
+                    ed.insert(&format!("![图片]({dest})"), cx);
                 });
-                if let Some(warning) = warning {
+                if let Some(warning) = prepared.warning {
                     self.note(warning, cx);
                 }
             }
             Err(error) => self.note(format!("{error:#}"), cx),
         }
+    }
+
+    /// 根据「对网络位置的图片应用上述规则」异步下载粘贴文本中的远程图片并替换链接。
+    fn download_web_images(&mut self, urls: Vec<String>, cx: &mut Context<Self>) {
+        if urls.is_empty() {
+            return;
+        }
+        let source = self.editor.read(cx).editor.doc.snapshot().to_string();
+        let (Some(directory), warning) = self.session.settings.images.directory_for_web(&source)
+        else {
+            return;
+        };
+        if let Some(warning) = warning {
+            self.note(warning, cx);
+        }
+        let generation = self.editor.read(cx).editor.generation;
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |weak, cx| {
+            let results = bg
+                .spawn(async move {
+                    urls.into_iter()
+                        .map(|orig| {
+                            let fetch_url = if orig.starts_with("//") {
+                                format!("https:{orig}")
+                            } else {
+                                orig.clone()
+                            };
+                            let fetched = super::http::fetch_remote_image(&fetch_url);
+                            (orig, fetched)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            _ = weak.update(cx, |this, cx| {
+                // 异步过期守卫：文档已切换时不再写入旧文档的远程图片替换。
+                if this.editor.read(cx).editor.generation != generation {
+                    return;
+                }
+                let mut replacements = Vec::new();
+                let mut failed = 0usize;
+                for (orig, fetched) in results {
+                    match fetched {
+                        Ok(img) => {
+                            match this.session.stage_image_bytes(
+                                &img.bytes,
+                                img.extension,
+                                directory.clone(),
+                            ) {
+                                Ok(target) => replacements.push((orig, target)),
+                                Err(_) => failed += 1,
+                            }
+                        }
+                        Err(_) => failed += 1,
+                    }
+                }
+                if !replacements.is_empty() {
+                    let pending = this.session.pending.clone();
+                    this.editor.update(cx, |ed, cx| {
+                        ed.set_pending_pictures(pending, cx);
+                        ed.replace_picture_targets(&replacements, cx);
+                    });
+                }
+                if failed > 0 {
+                    this.note(
+                        format!("{failed} 张网络图片下载失败，已保留原链接"),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {

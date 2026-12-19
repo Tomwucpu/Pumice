@@ -348,6 +348,45 @@ impl SettingsView {
         .detach();
     }
 
+    /// 延迟到主线程空闲周期弹出自定义图片目录选择框，避免在 GPUI 借用栈中重入模态消息循环。
+    pub(super) fn choose_custom_image_folder(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ui.picking_image_folder {
+            return;
+        }
+        self.ui.picking_image_folder = true;
+        let parent = file_dialog::parent_hwnd(window);
+        let candidate = std::path::PathBuf::from(&self.images.directory);
+        let directory = candidate.is_dir().then_some(candidate);
+        let opts = file_dialog::PickFolderOptions {
+            title: Some("选择自定义图片文件夹".to_owned()),
+            directory,
+        };
+        cx.spawn_in(window, async move |weak, cx| {
+            let picked = file_dialog::pick_folder(parent, opts);
+            _ = weak.update_in(cx, |this, _, cx| {
+                this.ui.picking_image_folder = false;
+                match picked {
+                    Ok(Some(dir)) => {
+                        let text = dir.to_string_lossy().into_owned();
+                        this.images.directory = text.clone();
+                        this.path_field.update(cx, |field, cx| field.set(&text, cx));
+                        cx.emit(SettingsEvent::ImagesChanged(this.images.clone()));
+                        cx.notify();
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        cx.emit(SettingsEvent::Notice(format!("无法打开文件夹选择框：{err:#}")));
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     /// 统一单项设置渲染入口：供正常分组页与跨分组搜索结果页复用。
     fn render_setting_item(&self, id: SettingId, cx: &mut Context<Self>) -> AnyElement {
         match id {
@@ -373,8 +412,12 @@ impl SettingsView {
             | SettingId::TreeFilter
             | SettingId::LibraryFilter => file_panel::render_file_item(self, id, cx),
             SettingId::ImageSaveMode
+            | SettingId::ImageApplyToLocal
+            | SettingId::ImageApplyToWeb
             | SettingId::ImageAllowTypora
-            | SettingId::ImagePastePng => image_panel::render_image_item(self, id, cx),
+            | SettingId::ImagePreferRelative
+            | SettingId::ImageAddDotSlash
+            | SettingId::ImageAutoEscapeUrl => image_panel::render_image_item(self, id, cx),
             SettingId::MdHighlight
             | SettingId::MdSuperscript
             | SettingId::MdSubscript

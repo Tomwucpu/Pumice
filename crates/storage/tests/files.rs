@@ -168,3 +168,123 @@ fn typora_picture_source_resolves_local_remote_and_data_uris() {
         })
     );
 }
+
+#[test]
+fn image_rules_respect_assets_folder_local_and_web_toggles() {
+    let source = "---\ntypora-copy-images-to: './custom'\n---\n";
+    let mut settings = ImageSettings {
+        mode: ImageMode::AssetsFolder,
+        ..ImageSettings::default()
+    };
+    assert_eq!(
+        settings.directory_for(source, false),
+        (Some("./assets".to_owned()), None)
+    );
+    assert_eq!(settings.directory_for_web(source), (None, None));
+
+    // 关闭本地规则后，即使开启 YAML 目录覆盖，本地图片也不再复制；剪贴板位图仍落盘。
+    settings.allow_typora = true;
+    settings.apply_to_local = false;
+    assert_eq!(settings.directory_for(source, false), (None, None));
+    assert_eq!(
+        settings.directory_for(source, true),
+        (Some("./custom".to_owned()), None)
+    );
+
+    // 开启网络规则后，网络图片按当前规则或 YAML 覆盖确定目录。
+    settings.apply_to_web = true;
+    assert_eq!(
+        settings.directory_for_web(source),
+        (Some("./custom".to_owned()), None)
+    );
+    settings.allow_typora = false;
+    assert_eq!(
+        settings.directory_for_web(source),
+        (Some("./assets".to_owned()), None)
+    );
+    settings.mode = ImageMode::Reference;
+    assert_eq!(settings.directory_for_web(source), (None, None));
+}
+
+#[test]
+fn format_image_reference_follows_syntax_preferences() {
+    let temp = tempfile::tempdir().unwrap();
+    let doc = temp.path().join("docs").join("笔记.md");
+    let child = temp.path().join("docs").join("note.assets").join("图 1 (a).png");
+    let parent = temp.path().join("shared").join("cover.png");
+
+    // 默认：相对路径 + ./ + 不转义（需要时以 <...> 包裹）
+    let mut s = ImageSettings::default();
+    let rel_child = format_image_reference(Some(&doc), &child, &s).unwrap();
+    assert_eq!(rel_child, "./note.assets/图 1 (a).png");
+    assert_eq!(
+        format_image_markdown_destination(&rel_child),
+        "<./note.assets/图 1 (a).png>"
+    );
+
+    // 上级路径不加 ./ 前缀
+    let rel_parent = format_image_reference(Some(&doc), &parent, &s).unwrap();
+    assert_eq!(rel_parent, "../shared/cover.png");
+    assert_eq!(
+        format_image_markdown_destination(&rel_parent),
+        "../shared/cover.png"
+    );
+
+    // 关闭 ./ 前缀
+    s.add_dot_slash = false;
+    assert_eq!(
+        format_image_reference(Some(&doc), &child, &s).unwrap(),
+        "note.assets/图 1 (a).png"
+    );
+
+    // 开启自动转义 URL（无需尖括号）
+    s.add_dot_slash = true;
+    s.auto_escape_url = true;
+    let escaped = format_image_reference(Some(&doc), &child, &s).unwrap();
+    assert_eq!(escaped, "./note.assets/%E5%9B%BE%201%20%28a%29.png");
+    assert_eq!(format_image_markdown_destination(&escaped), escaped);
+
+    // 关闭相对路径优先 → 回退 file:/// URL
+    s.prefer_relative_path = false;
+    let abs = format_image_reference(Some(&doc), &child, &s).unwrap();
+    assert!(abs.starts_with("file:///"));
+}
+
+#[test]
+fn prepare_pictures_strips_or_keeps_angles_per_escape_setting() {
+    let temp = tempfile::tempdir().unwrap();
+    let staged_path = temp.path().join("staged.png");
+    let bytes = b"img-data";
+    fs::write(&staged_path, bytes).unwrap();
+    let hash: String = digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let pending = PendingPicture {
+        name: format!("pumice-{hash}.png"),
+        staged_path,
+        directory: "./${filename}.assets".to_owned(),
+    };
+    let source = format!("![图](<{}>)", pending.target());
+    let path = temp.path().join("中文 (笔记).md");
+
+    // 关闭转义且目录含空格与括号 → 保留 <...>
+    let unescaped = ImageSettings::default();
+    let out1 = prepare_pictures(&source, None, &path, &[pending.clone()], &unescaped).unwrap();
+    assert_eq!(
+        out1,
+        format!("![图](<./中文 (笔记).assets/{}>)", pending.name)
+    );
+
+    // 开启转义且关闭 ./ 前缀 → 剥离 <...> 并 percent-encode
+    let escaped = ImageSettings {
+        add_dot_slash: false,
+        auto_escape_url: true,
+        ..ImageSettings::default()
+    };
+    let out2 = prepare_pictures(&source, None, &path, &[pending.clone()], &escaped).unwrap();
+    assert_eq!(
+        out2,
+        format!(
+            "![图](%E4%B8%AD%E6%96%87%20%28%E7%AC%94%E8%AE%B0%29.assets/{})",
+            pending.name
+        )
+    );
+}

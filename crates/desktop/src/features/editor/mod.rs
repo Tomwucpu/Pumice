@@ -89,6 +89,7 @@ pub enum EditorEvent {
     DocEdited,
     Interacted,
     PasteImage(Vec<u8>),
+    WebImagesPasted(Vec<String>),
     SourceToggled,
     ZoomWheelStep(i32),
 }

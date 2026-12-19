@@ -10,9 +10,16 @@ use anyhow::{Context as _, Result};
 use gpui::{Context, Task};
 use pumice_core::{EditOptions, MarkdownOptions};
 use pumice_storage::{
-    Draft, MAX_RECENT_FILES, PendingPicture, Settings, Store, disk_hash, original_reference,
+    Draft, MAX_RECENT_FILES, PendingPicture, Settings, Store, disk_hash, format_image_reference,
     prepare_pictures, stage, write_document,
 };
+
+/// 单次图片插入预处理结果。
+pub struct PreparedPicture {
+    pub target: String,
+    pub is_pending: bool,
+    pub warning: Option<String>,
+}
 
 use super::{AppHub, Workspace};
 
@@ -367,10 +374,17 @@ impl DocumentSession {
         source: &str,
         path: Option<PathBuf>,
         bytes: Option<Vec<u8>>,
-    ) -> Result<(String, Option<String>)> {
+    ) -> Result<PreparedPicture> {
         let (directory, warning) = self.settings.images.directory_for(source, path.is_none());
-        let target = match directory {
-            None => original_reference(path.as_deref().context("缺少原图路径")?)?,
+        let (target, is_pending) = match directory {
+            None => {
+                let target = format_image_reference(
+                    self.path.as_deref(),
+                    path.as_deref().context("缺少原图路径")?,
+                    &self.settings.images,
+                )?;
+                (target, false)
+            }
             Some(directory) => {
                 let (image, extension) = if let Some(path) = &path {
                     (
@@ -385,19 +399,34 @@ impl DocumentSession {
                     decoded.write_to(&mut encoded, image::ImageFormat::Png)?;
                     (encoded.into_inner(), "png")
                 };
-                let picture = stage(
-                    self.store.as_ref().context("本地图片暂存目录不可用")?,
-                    &image,
-                    extension,
-                    directory,
-                )?;
-                let target = picture.target();
-                if !self.pending.iter().any(|item| item.target() == target) {
-                    self.pending.push(picture);
-                }
-                target
+                let target = self.stage_image_bytes(&image, extension, directory)?;
+                (target, true)
             }
         };
-        Ok((target, warning))
+        Ok(PreparedPicture {
+            target,
+            is_pending,
+            warning,
+        })
+    }
+
+    /// 暂存图片字节（供剪贴板、本地文件与网络图片下载复用）并返回 pending 目标标识。
+    pub fn stage_image_bytes(
+        &mut self,
+        bytes: &[u8],
+        extension: &str,
+        directory: String,
+    ) -> Result<String> {
+        let picture = stage(
+            self.store.as_ref().context("本地图片暂存目录不可用")?,
+            bytes,
+            extension,
+            directory,
+        )?;
+        let target = picture.target();
+        if !self.pending.iter().any(|item| item.target() == target) {
+            self.pending.push(picture);
+        }
+        Ok(target)
     }
 }

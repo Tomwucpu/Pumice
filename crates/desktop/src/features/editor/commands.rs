@@ -2180,12 +2180,91 @@ impl EditorView {
                     && !in_inline_code
                     && !in_table
                     && !pumice_core::is_in_literal_or_hr(&doc, &self.editor.parsed, at);
+                let skip_web = in_inline_code
+                    || pumice_core::is_in_literal_or_hr(&doc, &self.editor.parsed, at);
                 self.apply_plan(
                     pumice_core::plan_paste_in_prose(&doc, self.editor.selection, &text, in_prose),
                     cx,
                 );
+                if !skip_web {
+                    let web_urls = extract_remote_image_targets(&text);
+                    if !web_urls.is_empty() {
+                        cx.emit(EditorEvent::WebImagesPasted(web_urls));
+                    }
+                }
             }
         }
+    }
+
+    /// 将文档中匹配到的远程图片 URL 替换为本地暂存目标（单次 `replace_with`，保留选区与撤销栈）。
+    pub fn replace_picture_targets(
+        &mut self,
+        replacements: &[(String, String)],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if replacements.is_empty() {
+            return false;
+        }
+        let doc = self.editor.doc.snapshot().to_string();
+        let pictures = pumice_core::Markdown::parse(&doc).pictures;
+        let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+        for pic in &pictures {
+            let Some((_, pending_target)) =
+                replacements.iter().find(|(orig, _)| orig == &pic.target)
+            else {
+                continue;
+            };
+            let current = &doc[pic.range.clone()];
+            if let Some((start_rel, end_rel)) =
+                pumice_storage::inline_destination_span(current, &pic.target)
+            {
+                let start = pic.range.start + start_rel;
+                let end = pic.range.start + end_rel;
+                edits.push((start..end, format!("<{pending_target}>")));
+            } else {
+                let alt = pic.alt.replace('\\', "\\\\").replace(']', "\\]");
+                edits.push((pic.range.clone(), format!("![{alt}](<{pending_target}>)")));
+            }
+        }
+        if edits.is_empty() {
+            return false;
+        }
+        edits.sort_by_key(|(range, _)| range.start);
+        let span_start = edits[0].0.start;
+        let span_end = edits.iter().map(|(r, _)| r.end).max().unwrap_or(span_start);
+        let mut patched = doc[span_start..span_end].to_owned();
+        for (range, text) in edits.iter().rev() {
+            let rel_start = range.start - span_start;
+            let rel_end = range.end - span_start;
+            patched.replace_range(rel_start..rel_end, text);
+        }
+        let sel = self.editor.selection;
+        let adjust = |pos: usize| -> usize {
+            let mut delta: isize = 0;
+            for (range, text) in &edits {
+                if range.end <= pos {
+                    delta += text.len() as isize - range.len() as isize;
+                } else if range.start < pos {
+                    return (range.start as isize + delta + text.len() as isize).max(0) as usize;
+                } else {
+                    break;
+                }
+            }
+            (pos as isize + delta).max(0) as usize
+        };
+        let next_sel = Selection {
+            anchor: adjust(sel.anchor),
+            head: adjust(sel.head),
+        };
+        self.replace_with(
+            span_start..span_end,
+            &patched,
+            None,
+            Some(next_sel),
+            false,
+            cx,
+        );
+        true
     }
 
     pub fn toggle_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2262,5 +2341,51 @@ impl EditorView {
             }
             cx.notify();
         }
+    }
+}
+
+fn is_remote_image_target(target: &str) -> bool {
+    let trimmed = target.trim();
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        return true;
+    }
+    if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        return true;
+    }
+    trimmed.starts_with("//") && !trimmed.starts_with(r"\\")
+}
+
+fn extract_remote_image_targets(text: &str) -> Vec<String> {
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("http://") && !lower.contains("https://") && !text.contains("//") {
+        return Vec::new();
+    }
+    let mut urls: Vec<String> = Vec::new();
+    for pic in pumice_core::Markdown::parse(text).pictures {
+        if is_remote_image_target(&pic.target) && !urls.contains(&pic.target) {
+            urls.push(pic.target);
+        }
+    }
+    urls
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_remote_image_targets;
+
+    #[test]
+    fn extracts_deduplicated_remote_image_targets_only() {
+        let sample = "![a](https://example.com/1.png) ![b](http://example.com/2.jpg) \
+                      ![dup](https://example.com/1.png) ![local](./a.png) \
+                      ![proto](//cdn.example.com/3.webp) ![data](data:image/png;base64,AA==) \
+                      `![code](https://example.com/skip.png)`";
+        assert_eq!(
+            extract_remote_image_targets(sample),
+            vec![
+                "https://example.com/1.png",
+                "http://example.com/2.jpg",
+                "//cdn.example.com/3.webp",
+            ]
+        );
     }
 }

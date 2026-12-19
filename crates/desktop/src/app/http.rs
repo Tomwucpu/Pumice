@@ -26,8 +26,15 @@ const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
 const WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS: u32 = 2;
 const WINHTTP_OPTION_DECOMPRESSION: u32 = 118;
 const WINHTTP_DECOMPRESSION_FLAG_ALL: u32 = 0x0000_0003;
+const WINHTTP_QUERY_CONTENT_TYPE: u32 = 1;
 const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
 const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+
+/// 下载成功的远程图片数据及识别出的扩展名。
+pub struct FetchedImage {
+    pub bytes: Vec<u8>,
+    pub extension: &'static str,
+}
 
 #[link(name = "winhttp")]
 unsafe extern "system" {
@@ -219,12 +226,36 @@ impl HttpClient for WinHttpClient {
     }
 }
 
+/// 下载单个远程 `http(s)` 图片并校验响应状态与图片格式。
+pub fn fetch_remote_image(uri: &str) -> Result<FetchedImage> {
+    let (status, content_type, bytes) = execute_winhttp_raw(uri, "GET", "Pumice/0.1", true)?;
+    if !status.is_success() {
+        bail!("远程图片返回 HTTP {}", status.as_u16());
+    }
+    let extension = detect_image_extension(&bytes, content_type.as_deref(), uri)
+        .context("远程资源不是受支持的图片格式")?;
+    Ok(FetchedImage { bytes, extension })
+}
+
 fn execute_winhttp(
     uri: &str,
     method: &str,
     user_agent: &str,
     follow_redirects: bool,
 ) -> Result<Response<AsyncBody>> {
+    let (status, _, body) = execute_winhttp_raw(uri, method, user_agent, follow_redirects)?;
+    http::Response::builder()
+        .status(status)
+        .body(AsyncBody::from(body))
+        .context("构造 HTTP 响应失败")
+}
+
+fn execute_winhttp_raw(
+    uri: &str,
+    method: &str,
+    user_agent: &str,
+    follow_redirects: bool,
+) -> Result<(StatusCode, Option<String>, Vec<u8>)> {
     let url = Url::parse(uri).with_context(|| format!("无效的图片 URL：{uri}"))?;
     let is_https = match url.scheme() {
         "https" => true,
@@ -337,6 +368,27 @@ fn execute_winhttp(
         return Err(std::io::Error::last_os_error()).context("WinHTTP 读取状态码失败");
     }
 
+    let mut content_type_buf = [0u16; 256];
+    let mut content_type_bytes = (content_type_buf.len() * size_of::<u16>()) as u32;
+    let content_type = if unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_CONTENT_TYPE,
+            ptr::null(),
+            content_type_buf.as_mut_ptr().cast(),
+            &raw mut content_type_bytes,
+            ptr::null_mut(),
+        )
+    } != 0
+    {
+        let units = (content_type_bytes as usize) / size_of::<u16>();
+        let text = String::from_utf16_lossy(&content_type_buf[..units.min(content_type_buf.len())]);
+        let trimmed = text.trim_end_matches('\0').trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    } else {
+        None
+    };
+
     let mut body = Vec::new();
     loop {
         let mut avail: u32 = 0;
@@ -372,8 +424,171 @@ fn execute_winhttp(
 
     let status = StatusCode::from_u16(status_code as u16)
         .map_err(|err| anyhow!("无效 HTTP 状态码 {status_code}: {err}"))?;
-    http::Response::builder()
-        .status(status)
-        .body(AsyncBody::from(body))
-        .context("构造 HTTP 响应失败")
+    Ok((status, content_type, body))
+}
+
+/// 依次依据文件魔数、`Content-Type` 响应头与 URL 扩展名识别受支持的图片扩展名。
+fn detect_image_extension(
+    bytes: &[u8],
+    content_type: Option<&str>,
+    url: &str,
+) -> Option<&'static str> {
+    if let Some(ext) = extension_from_magic(bytes) {
+        return Some(ext);
+    }
+    if let Some(ct) = content_type {
+        let mime = ct
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if let Some(ext) = extension_from_mime(&mime) {
+            return Some(ext);
+        }
+        // 明确返回 HTML / JSON / 纯文本错误页时，不再按 URL 扩展名误判为图片。
+        if mime.starts_with("text/") || mime == "application/json" {
+            return None;
+        }
+    }
+    extension_from_url(url)
+}
+
+fn extension_from_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("jpg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    if bytes.starts_with(b"BM") && bytes.len() >= 14 {
+        return Some("bmp");
+    }
+    if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
+        return Some("tif");
+    }
+    if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) && bytes.len() >= 6 {
+        return Some("ico");
+    }
+    if bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && matches!(&bytes[8..12], b"avif" | b"avis")
+    {
+        return Some("avif");
+    }
+    let head_len = bytes.len().min(512);
+    if let Ok(head) = std::str::from_utf8(&bytes[..head_len]) {
+        let trimmed = head.trim_start_matches('\u{feff}').trim_start();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("<svg")
+            || (lower.starts_with("<?xml") && lower.contains("<svg"))
+        {
+            return Some("svg");
+        }
+    }
+    None
+}
+
+fn extension_from_mime(mime: &str) -> Option<&'static str> {
+    match mime {
+        "image/png" => Some("png"),
+        "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/gif" => Some("gif"),
+        "image/webp" => Some("webp"),
+        "image/bmp" | "image/x-ms-bmp" => Some("bmp"),
+        "image/tiff" => Some("tif"),
+        "image/x-icon" | "image/vnd.microsoft.icon" => Some("ico"),
+        "image/avif" => Some("avif"),
+        "image/svg+xml" => Some("svg"),
+        _ => None,
+    }
+}
+
+fn extension_from_url(url: &str) -> Option<&'static str> {
+    let parsed = Url::parse(url).ok()?;
+    let last = parsed.path().rsplit('/').next()?;
+    let ext = last.rsplit_once('.')?.1.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("png"),
+        "jpg" | "jpeg" => Some("jpg"),
+        "gif" => Some("gif"),
+        "webp" => Some("webp"),
+        "bmp" => Some("bmp"),
+        "tif" | "tiff" => Some("tif"),
+        "ico" => Some("ico"),
+        "avif" => Some("avif"),
+        "svg" => Some("svg"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_image_extension_from_magic_mime_and_url() {
+        assert_eq!(
+            detect_image_extension(
+                &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0],
+                Some("application/octet-stream"),
+                "https://example.com/file"
+            ),
+            Some("png")
+        );
+        assert_eq!(
+            detect_image_extension(
+                b"\xFF\xD8\xFF\xE0data",
+                None,
+                "https://example.com/photo.png"
+            ),
+            Some("jpg")
+        );
+        assert_eq!(
+            detect_image_extension(
+                b"RIFF\x00\x00\x00\x00WEBP",
+                None,
+                "https://example.com/pic"
+            ),
+            Some("webp")
+        );
+        assert_eq!(
+            detect_image_extension(
+                b"  <svg xmlns='http://www.w3.org/2000/svg'></svg>",
+                Some("text/plain"),
+                "https://example.com/icon"
+            ),
+            Some("svg")
+        );
+        assert_eq!(
+            detect_image_extension(
+                b"<html>404</html>",
+                Some("text/html; charset=utf-8"),
+                "https://example.com/missing.png"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_image_extension(
+                b"opaque-bytes",
+                Some("image/jpeg; charset=binary"),
+                "https://example.com/a"
+            ),
+            Some("jpg")
+        );
+        assert_eq!(
+            detect_image_extension(
+                b"opaque-bytes",
+                None,
+                "https://example.com/a.JPEG?w=100"
+            ),
+            Some("jpg")
+        );
+    }
 }

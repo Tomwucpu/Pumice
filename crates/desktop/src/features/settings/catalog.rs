@@ -28,10 +28,14 @@ pub enum SettingId {
     ShowHiddenFiles,
     TreeFilter,
     LibraryFilter,
-    // 图片
+    // 图像
     ImageSaveMode,
+    ImageApplyToLocal,
+    ImageApplyToWeb,
     ImageAllowTypora,
-    ImagePastePng,
+    ImagePreferRelative,
+    ImageAddDotSlash,
+    ImageAutoEscapeUrl,
     // Markdown
     MdHighlight,
     MdSuperscript,
@@ -331,12 +335,12 @@ pub const CATALOG: &[SettingMeta] = &[
         detail: "控制侧边栏文件库视图中扫描与展示的文件范围",
         keywords: &["library", "filter", "glob", "sidebar", "过滤", "规则", "自定义"],
     },
-    // ── 图片 ──
+    // ── 图像 ──
     SettingMeta {
         id: SettingId::ImageSaveMode,
         section: SettingsSection::Image,
-        group: "保存位置",
-        title: "图片保存位置",
+        group: "插入图片时…",
+        title: "插入图片时…",
         detail: "插入或粘贴图片时的默认落盘位置，支持 ${filename} 变量",
         keywords: &[
             "image",
@@ -345,29 +349,64 @@ pub const CATALOG: &[SettingMeta] = &[
             "path",
             "directory",
             "filename",
-            "每篇文档的资源目录",
-            "与文档同目录",
+            "无特殊操作",
+            "当前文件夹",
+            "复制图片到",
+            "指定路径",
             "自定义目录",
-            "引用原图",
-            "本地",
+            "保存位置",
+            "图像",
+            "图片",
             "路径",
         ],
     },
     SettingMeta {
+        id: SettingId::ImageApplyToLocal,
+        section: SettingsSection::Image,
+        group: "插入图片时…",
+        title: "对本地位置的图片应用上述规则",
+        detail: "关闭后，插入或拖入本地图片时直接引用原图，不执行复制",
+        keywords: &["local", "image", "copy", "move", "本地", "原图", "复制", "规则"],
+    },
+    SettingMeta {
+        id: SettingId::ImageApplyToWeb,
+        section: SettingsSection::Image,
+        group: "插入图片时…",
+        title: "对网络位置的图片应用上述规则",
+        detail: "粘贴含 http(s):// 图片链接的文本时异步下载到本地规则目录，失败则保留原链接",
+        keywords: &["web", "online", "remote", "http", "https", "download", "网络", "下载", "转存"],
+    },
+    SettingMeta {
         id: SettingId::ImageAllowTypora,
         section: SettingsSection::Image,
-        group: "文档覆盖",
-        title: "允许文档指定图片目录",
+        group: "插入图片时…",
+        title: "允许文档 YAML 指定图片目录",
         detail: "读取文档头部 YAML 中的 typora-copy-images-to 本地相对路径",
         keywords: &["typora", "yaml", "frontmatter", "copy-images-to", "图片目录", "覆盖"],
     },
     SettingMeta {
-        id: SettingId::ImagePastePng,
+        id: SettingId::ImagePreferRelative,
         section: SettingsSection::Image,
-        group: "剪贴板",
-        title: "粘贴时自动保存为 PNG",
-        detail: "从剪贴板读取位图，按当前规则写入资源目录（此行为始终开启）",
-        keywords: &["paste", "clipboard", "png", "screenshot", "剪贴板", "粘贴", "截图"],
+        group: "图片语法偏好",
+        title: "优先使用相对路径",
+        detail: "已保存且同盘符的文档优先输出相对路径；关闭或跨盘符时回退 file:/// 路径",
+        keywords: &["relative", "path", "syntax", "相对路径", "绝对路径", "语法", "偏好"],
+    },
+    SettingMeta {
+        id: SettingId::ImageAddDotSlash,
+        section: SettingsSection::Image,
+        group: "图片语法偏好",
+        title: "为相对路径添加 ./",
+        detail: "开启时使用 ./assets/image.png 而非 assets/image.png（上级 ../ 路径不受影响）",
+        keywords: &["dot", "slash", "./", "prefix", "relative", "相对路径", "前缀"],
+    },
+    SettingMeta {
+        id: SettingId::ImageAutoEscapeUrl,
+        section: SettingsSection::Image,
+        group: "图片语法偏好",
+        title: "插入时自动转义图片 URL",
+        detail: "开启时对空格、中文与括号执行百分号编码；关闭时保留可读文本，必要时以 <...> 包裹",
+        keywords: &["escape", "encode", "url", "percent", "space", "转义", "编码", "空格", "兼容"],
     },
     // ── Markdown ──
     SettingMeta {
@@ -516,7 +555,7 @@ mod tests {
     #[test]
     fn matches_chinese_substrings_and_aggregates_by_group() {
         let groups = search_settings("自动保存");
-        assert_eq!(groups.len(), 2);
+        assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].section, SettingsSection::File);
         assert_eq!(groups[0].group, "保存与恢复");
         assert_eq!(
@@ -527,9 +566,6 @@ mod tests {
                 SettingId::RecoverDrafts,
             ]
         );
-        assert_eq!(groups[1].section, SettingsSection::Image);
-        assert_eq!(groups[1].group, "剪贴板");
-        assert_eq!(groups[1].items, vec![SettingId::ImagePastePng]);
     }
 
     #[test]
@@ -586,7 +622,44 @@ mod tests {
             let groups = groups_for_section(section);
             assert!(!groups.is_empty(), "分组 {:?} 不能为空", section);
         }
-        assert_eq!(seen.len(), 31);
+        assert_eq!(seen.len(), 35);
+    }
+
+    #[test]
+    fn image_settings_match_typora_groups_and_keywords() {
+        let groups = groups_for_section(SettingsSection::Image);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].group, "插入图片时…");
+        assert_eq!(
+            groups[0].items,
+            vec![
+                SettingId::ImageSaveMode,
+                SettingId::ImageApplyToLocal,
+                SettingId::ImageApplyToWeb,
+                SettingId::ImageAllowTypora,
+            ]
+        );
+        assert_eq!(groups[1].group, "图片语法偏好");
+        assert_eq!(
+            groups[1].items,
+            vec![
+                SettingId::ImagePreferRelative,
+                SettingId::ImageAddDotSlash,
+                SettingId::ImageAutoEscapeUrl,
+            ]
+        );
+
+        let web = search_settings("网络");
+        assert_eq!(web[0].items, vec![SettingId::ImageApplyToWeb]);
+
+        let rel = search_settings("相对路径");
+        assert!(rel.iter().any(|g| {
+            g.items.contains(&SettingId::ImagePreferRelative)
+                && g.items.contains(&SettingId::ImageAddDotSlash)
+        }));
+
+        let escape = search_settings("escape");
+        assert_eq!(escape[0].items, vec![SettingId::ImageAutoEscapeUrl]);
     }
 
     #[test]

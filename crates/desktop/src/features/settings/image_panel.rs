@@ -1,4 +1,4 @@
-//! 图片存储与粘贴设置项渲染（统一采用 Winc 右侧轻量下拉与开关样式）。
+//! 图像插入规则与图片语法偏好设置项渲染（对齐 Typora 1.14.9，采用 Winc 卡片风格）。
 
 use std::time::Instant;
 
@@ -8,12 +8,15 @@ use gpui::{
 };
 use pumice_storage::ImageMode;
 
-use super::{
-    SettingsEvent, SettingsView, catalog::SettingId, state::SettingsDropdown,
+use super::{SettingsEvent, SettingsView, catalog::SettingId, state::SettingsDropdown};
+use crate::ui::{
+    Button, ButtonSize, ButtonVariant, DropdownOption, SelectRow, SwitchRow, bind_submit_cancel,
+    theme::ActiveTheme,
 };
-use crate::ui::{DropdownOption, SelectRow, SwitchRow, bind_submit_cancel, theme::ActiveTheme};
 
-/// 根据 `SettingId` 渲染「图片」分组下的单项设置行。
+const DEFAULT_CUSTOM_IMAGE_DIR: &str = "./${filename}";
+
+/// 根据 `SettingId` 渲染「图像」分组下的单项设置行。
 pub(super) fn render_image_item(
     view: &SettingsView,
     id: SettingId,
@@ -21,8 +24,12 @@ pub(super) fn render_image_item(
 ) -> AnyElement {
     match id {
         SettingId::ImageSaveMode => render_image_save_mode(view, cx),
+        SettingId::ImageApplyToLocal => render_apply_to_local(view, cx),
+        SettingId::ImageApplyToWeb => render_apply_to_web(view, cx),
         SettingId::ImageAllowTypora => render_allow_typora(view, cx),
-        SettingId::ImagePastePng => render_paste_png(),
+        SettingId::ImagePreferRelative => render_prefer_relative(view, cx),
+        SettingId::ImageAddDotSlash => render_add_dot_slash(view, cx),
+        SettingId::ImageAutoEscapeUrl => render_auto_escape_url(view, cx),
         _ => div().into_any_element(),
     }
 }
@@ -32,11 +39,16 @@ fn render_image_save_mode(view: &SettingsView, cx: &mut Context<SettingsView>) -
     let entity = cx.entity();
     let mode = view.images.mode;
 
+    // 选项顺序对齐 Typora 1.14.9（不含无图床后端的「上传图片」）。
     let options = [
-        (ImageMode::PerDocument, "每篇文档的资源目录"),
-        (ImageMode::SameDirectory, "与文档同目录"),
-        (ImageMode::Custom, "自定义目录"),
-        (ImageMode::Reference, "引用原图"),
+        (ImageMode::Reference, "无特殊操作"),
+        (ImageMode::SameDirectory, "复制图片到当前文件夹（./）"),
+        (ImageMode::AssetsFolder, "复制图片到 ./assets 文件夹"),
+        (
+            ImageMode::PerDocument,
+            "复制图片到 ./${filename}.assets 文件夹",
+        ),
+        (ImageMode::Custom, "复制到指定路径"),
     ]
     .into_iter()
     .map(|(choice, label)| {
@@ -47,6 +59,9 @@ fn render_image_save_mode(view: &SettingsView, cx: &mut Context<SettingsView>) -
                 this.ui.dropdown_open = None;
                 if choice == ImageMode::Custom {
                     this.path_field.read(cx).focus().focus(window);
+                    if !this.images.directory.trim().is_empty() {
+                        cx.emit(SettingsEvent::ImagesChanged(this.images.clone()));
+                    }
                 } else {
                     cx.emit(SettingsEvent::ImagesChanged(this.images.clone()));
                 }
@@ -57,7 +72,7 @@ fn render_image_save_mode(view: &SettingsView, cx: &mut Context<SettingsView>) -
 
     let toggle_entity = entity.clone();
     let row = SelectRow::new(
-        "图片保存位置",
+        "插入图片时…",
         "image-mode-trigger",
         "image-mode-dropdown",
         image_mode_label(mode),
@@ -80,7 +95,10 @@ fn render_image_save_mode(view: &SettingsView, cx: &mut Context<SettingsView>) -
     }
 
     let submit_entity = entity.clone();
-    let cancel_entity = entity;
+    let cancel_entity = entity.clone();
+    let pick_entity = entity.clone();
+    let reset_entity = entity;
+
     let path_input = bind_submit_cancel(
         div()
             .flex_1()
@@ -101,6 +119,26 @@ fn render_image_save_mode(view: &SettingsView, cx: &mut Context<SettingsView>) -
         },
     );
 
+    let pick_btn = Button::new("image-dir-pick", "选择文件夹")
+        .variant(ButtonVariant::Secondary)
+        .size(ButtonSize::Sm)
+        .on_click(move |_, window, cx| {
+            pick_entity.update(cx, |this, cx| this.choose_custom_image_folder(window, cx));
+        });
+
+    let reset_btn = Button::new("image-dir-reset", "重置")
+        .variant(ButtonVariant::Secondary)
+        .size(ButtonSize::Sm)
+        .on_click(move |_, _, cx| {
+            reset_entity.update(cx, |this, cx| {
+                this.images.directory = DEFAULT_CUSTOM_IMAGE_DIR.into();
+                this.path_field
+                    .update(cx, |field, cx| field.set(DEFAULT_CUSTOM_IMAGE_DIR, cx));
+                cx.emit(SettingsEvent::ImagesChanged(this.images.clone()));
+                cx.notify();
+            });
+        });
+
     div()
         .flex()
         .flex_col()
@@ -116,25 +154,72 @@ fn render_image_save_mode(view: &SettingsView, cx: &mut Context<SettingsView>) -
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(12.))
-                                .text_color(theme.text.secondary)
-                                .child("自定义目录"),
-                        )
-                        .child(path_input),
+                        .gap(px(8.))
+                        .child(path_input)
+                        .child(pick_btn)
+                        .child(reset_btn),
                 )
                 .child(
                     div()
                         .text_size(px(11.5))
                         .line_height(px(17.))
                         .text_color(theme.text.muted)
-                        .child("支持 ${filename} 变量；绝对路径或相对文档路径，跨盘保存自动改写为文件 URI"),
+                        .child("请输入相对路径（以 ./ 或 ../ 开头）或绝对路径（${filename} 表示当前文件名）"),
                 ),
         )
         .into_any_element()
+}
+
+fn render_apply_to_local(view: &SettingsView, cx: &mut Context<SettingsView>) -> AnyElement {
+    let apply_to_local = view.images.apply_to_local;
+    let entity = cx.entity();
+    SwitchRow::new(
+        "image-apply-local-switch",
+        "对本地位置的图片应用上述规则",
+        "关闭后，插入或拖入本地图片时直接引用原图，不执行复制",
+        view.ui
+            .switch_progress("image-apply-local-switch", apply_to_local),
+        move |_, _, cx| {
+            entity.update(cx, |this, cx| {
+                this.ui.set_switch(
+                    "image-apply-local-switch",
+                    apply_to_local,
+                    Instant::now(),
+                    false,
+                );
+                this.images.apply_to_local = !this.images.apply_to_local;
+                cx.emit(SettingsEvent::ImagesChanged(this.images.clone()));
+                cx.notify();
+            });
+        },
+    )
+    .into_any_element()
+}
+
+fn render_apply_to_web(view: &SettingsView, cx: &mut Context<SettingsView>) -> AnyElement {
+    let apply_to_web = view.images.apply_to_web;
+    let entity = cx.entity();
+    SwitchRow::new(
+        "image-apply-web-switch",
+        "对网络位置的图片应用上述规则",
+        "粘贴含 http(s):// 图片链接的文本时异步下载到本地规则目录，失败则保留原链接",
+        view.ui
+            .switch_progress("image-apply-web-switch", apply_to_web),
+        move |_, _, cx| {
+            entity.update(cx, |this, cx| {
+                this.ui.set_switch(
+                    "image-apply-web-switch",
+                    apply_to_web,
+                    Instant::now(),
+                    false,
+                );
+                this.images.apply_to_web = !this.images.apply_to_web;
+                cx.emit(SettingsEvent::ImagesChanged(this.images.clone()));
+                cx.notify();
+            });
+        },
+    )
+    .into_any_element()
 }
 
 fn render_allow_typora(view: &SettingsView, cx: &mut Context<SettingsView>) -> AnyElement {
@@ -142,7 +227,7 @@ fn render_allow_typora(view: &SettingsView, cx: &mut Context<SettingsView>) -> A
     let entity = cx.entity();
     SwitchRow::new(
         "typora-switch",
-        "允许文档指定图片目录",
+        "允许文档 YAML 指定图片目录",
         "读取文档头部 YAML 中的 typora-copy-images-to 本地相对路径",
         view.ui.switch_progress("typora-switch", allow_typora),
         move |_, _, cx| {
@@ -158,32 +243,102 @@ fn render_allow_typora(view: &SettingsView, cx: &mut Context<SettingsView>) -> A
     .into_any_element()
 }
 
-fn render_paste_png() -> AnyElement {
+fn render_prefer_relative(view: &SettingsView, cx: &mut Context<SettingsView>) -> AnyElement {
+    let prefer_relative = view.images.prefer_relative_path;
+    let entity = cx.entity();
     SwitchRow::new(
-        "paste-switch",
-        "粘贴时自动保存为 PNG",
-        "从剪贴板读取位图，按当前规则写入资源目录（此行为始终开启）",
-        1.0,
-        |_, _, _| {},
+        "image-prefer-relative-switch",
+        "优先使用相对路径",
+        "已保存且同盘符的文档优先输出相对路径；关闭或跨盘符时回退 file:/// 路径",
+        view.ui
+            .switch_progress("image-prefer-relative-switch", prefer_relative),
+        move |_, _, cx| {
+            entity.update(cx, |this, cx| {
+                this.ui.set_switch(
+                    "image-prefer-relative-switch",
+                    prefer_relative,
+                    Instant::now(),
+                    false,
+                );
+                this.images.prefer_relative_path = !this.images.prefer_relative_path;
+                cx.emit(SettingsEvent::ImagesChanged(this.images.clone()));
+                cx.notify();
+            });
+        },
     )
-    .disabled(true)
+    .into_any_element()
+}
+
+fn render_add_dot_slash(view: &SettingsView, cx: &mut Context<SettingsView>) -> AnyElement {
+    let add_dot_slash = view.images.add_dot_slash;
+    let disabled = !view.images.prefer_relative_path;
+    let entity = cx.entity();
+    SwitchRow::new(
+        "image-dot-slash-switch",
+        "为相对路径添加 ./",
+        "开启时使用 ./assets/image.png 而非 assets/image.png（上级 ../ 路径不受影响）",
+        view.ui
+            .switch_progress("image-dot-slash-switch", add_dot_slash),
+        move |_, _, cx| {
+            entity.update(cx, |this, cx| {
+                this.ui.set_switch(
+                    "image-dot-slash-switch",
+                    add_dot_slash,
+                    Instant::now(),
+                    false,
+                );
+                this.images.add_dot_slash = !this.images.add_dot_slash;
+                cx.emit(SettingsEvent::ImagesChanged(this.images.clone()));
+                cx.notify();
+            });
+        },
+    )
+    .disabled(disabled)
+    .into_any_element()
+}
+
+fn render_auto_escape_url(view: &SettingsView, cx: &mut Context<SettingsView>) -> AnyElement {
+    let auto_escape = view.images.auto_escape_url;
+    let entity = cx.entity();
+    SwitchRow::new(
+        "image-auto-escape-switch",
+        "插入时自动转义图片 URL",
+        "开启时对空格、中文与括号执行百分号编码；关闭时保留可读文本，必要时以 <...> 包裹",
+        view.ui
+            .switch_progress("image-auto-escape-switch", auto_escape),
+        move |_, _, cx| {
+            entity.update(cx, |this, cx| {
+                this.ui.set_switch(
+                    "image-auto-escape-switch",
+                    auto_escape,
+                    Instant::now(),
+                    false,
+                );
+                this.images.auto_escape_url = !this.images.auto_escape_url;
+                cx.emit(SettingsEvent::ImagesChanged(this.images.clone()));
+                cx.notify();
+            });
+        },
+    )
     .into_any_element()
 }
 
 fn image_mode_label(mode: ImageMode) -> &'static str {
     match mode {
-        ImageMode::PerDocument => "每篇文档的资源目录",
-        ImageMode::SameDirectory => "与文档同目录",
-        ImageMode::Custom => "自定义目录",
-        ImageMode::Reference => "引用原图",
+        ImageMode::Reference => "无特殊操作",
+        ImageMode::SameDirectory => "复制图片到当前文件夹（./）",
+        ImageMode::AssetsFolder => "复制图片到 ./assets 文件夹",
+        ImageMode::PerDocument => "复制图片到 ./${filename}.assets 文件夹",
+        ImageMode::Custom => "复制到指定路径",
     }
 }
 
 fn image_mode_detail(mode: ImageMode) -> &'static str {
     match mode {
-        ImageMode::PerDocument => "复制到 ./${filename}.assets/，与文稿同名同目录；支持跨盘 URI 改写",
+        ImageMode::Reference => "插入本地图片时不复制原图；粘贴剪贴板位图仍会写入默认资源目录",
         ImageMode::SameDirectory => "图片直接保存在当前 Markdown 文档所在目录旁边",
+        ImageMode::AssetsFolder => "将图片集中保存到文档同级的 ./assets 目录",
+        ImageMode::PerDocument => "复制到 ./${filename}.assets，与文稿同名同目录",
         ImageMode::Custom => "按下方自定义绝对路径或相对文档路径落盘，支持 ${filename} 变量",
-        ImageMode::Reference => "导入时不复制原图，直接引用本地文件路径",
     }
 }

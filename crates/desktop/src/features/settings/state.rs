@@ -28,7 +28,7 @@ impl SettingsSection {
         match self {
             Self::Appearance => "外观",
             Self::File => "文件",
-            Self::Image => "图片",
+            Self::Image => "图像",
             Self::Markdown => "Markdown",
         }
     }
@@ -69,6 +69,7 @@ pub struct SettingsUiState {
     pub custom_ext_editing: bool,
     pub glob_modal: Option<GlobModalState>,
     pub picking_startup_folder: bool,
+    pub picking_image_folder: bool,
     pub last_search_version: u64,
     pub scroll: SmoothScrollHandle,
     pub glob_scroll: SmoothScrollHandle,

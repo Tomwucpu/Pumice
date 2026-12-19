@@ -20,6 +20,7 @@ pub mod section_header;
 pub mod segmented;
 pub mod setting_row;
 pub mod smooth_scroll;
+pub mod switch;
 pub mod theme;
 pub mod tooltip;
 
@@ -38,4 +39,5 @@ pub use setting_row::{ActionRow, PathPickRow, SelectRow, SettingCard, SettingPag
 pub use smooth_scroll::{
     SmoothScrollHandle, SmoothScroller, WheelOutcome, capture_scroll_wheel, smooth_scroll_box,
 };
+pub use switch::ToggleSwitch;
 pub use tooltip::{attach_anchored_tooltip, dismiss_tooltip, render_active_tooltip, tooltip_text};

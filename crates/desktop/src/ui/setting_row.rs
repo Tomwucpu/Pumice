@@ -1,13 +1,13 @@
 //! Winc 风格设置页通用布局与行组件（`SettingPage` / `SettingCard` / `SwitchRow` / `SelectRow` / `ActionRow` / `PathPickRow`）。
 
 use gpui::{
-    AnyElement, App, ClickEvent, CursorStyle, ElementId, InteractiveElement, IntoElement,
-    ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    AnyElement, App, ClickEvent, ElementId, InteractiveElement, IntoElement, ParentElement,
+    RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder as _, px,
 };
 
 use crate::ui::{
-    anim,
+    ToggleSwitch,
     button::{Button, ButtonSize, ButtonVariant},
     divider::Divider,
     menu::{DropdownOption, DropdownSelect},
@@ -164,7 +164,7 @@ impl RenderOnce for SettingCard {
     }
 }
 
-/// Winc 风格右置开关设置行（左侧标题与可选副说明，右侧垂直居中胶囊开关）。
+/// Winc 风格右置开关设置行（左侧纯展示标题与可选副说明，右侧独立 `ToggleSwitch`；仅点击开关本体可切换）。
 #[derive(IntoElement)]
 pub struct SwitchRow {
     id: ElementId,
@@ -203,36 +203,10 @@ impl SwitchRow {
 impl RenderOnce for SwitchRow {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = *cx.theme();
-        let knob_left = anim::lerp(3., 19., self.progress);
-        let off_track = mix(
-            theme.surfaces.panel_bg,
-            theme.text.muted,
-            if theme.dark { 0.42 } else { 0.46 },
-        );
-        let track_color = mix(off_track, theme.accent.primary, self.progress);
+        let toggle = ToggleSwitch::new(self.id, self.progress, self.on_toggle)
+            .disabled(self.disabled);
 
-        let track = div()
-            .relative()
-            .w(px(38.))
-            .h(px(22.))
-            .flex_shrink_0()
-            .rounded_full()
-            .bg(track_color)
-            .child(
-                div()
-                    .absolute()
-                    .top(px(3.))
-                    .left(px(knob_left))
-                    .w(px(16.))
-                    .h(px(16.))
-                    .rounded_full()
-                    .bg(theme.text.on_accent)
-                    .shadow(theme.shadow_thumb()),
-            );
-
-        let on_toggle = self.on_toggle;
         div()
-            .id(self.id)
             .w_full()
             .flex()
             .items_center()
@@ -240,17 +214,13 @@ impl RenderOnce for SwitchRow {
             .gap(px(16.))
             .px(px(16.))
             .py(px(13.))
-            .when(self.disabled, |el| el.opacity(0.55).cursor_default())
-            .when(!self.disabled, |el| {
-                el.cursor(CursorStyle::PointingHand)
-                    .on_click(move |event, window, cx| on_toggle(event, window, cx))
-            })
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.))
                     .flex()
                     .flex_col()
+                    .when(self.disabled, |el| el.opacity(0.55))
                     .child(
                         div()
                             .text_size(px(13.5))
@@ -269,7 +239,7 @@ impl RenderOnce for SwitchRow {
                         )
                     }),
             )
-            .child(track)
+            .child(toggle)
     }
 }
 

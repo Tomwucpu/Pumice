@@ -11,7 +11,10 @@ use url::Url;
 
 use crate::{
     Store, digest,
-    settings::{DEFAULT_IMAGE_DIRECTORY as DEFAULT_DIRECTORY, ImageMode, ImageSettings},
+    settings::{
+        DEFAULT_ASSETS_DIRECTORY, DEFAULT_IMAGE_DIRECTORY as DEFAULT_DIRECTORY, ImageMode,
+        ImageSettings,
+    },
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -40,6 +43,25 @@ impl ImageSettings {
         source: &str,
         from_clipboard: bool,
     ) -> (Option<String>, Option<String>) {
+        if !from_clipboard && !self.apply_to_local {
+            return (None, None);
+        }
+        self.resolve_directory(source, from_clipboard)
+    }
+
+    /// 判定网络位置图片（如粘贴含 `http(s)://` 图片链接的文本）应落盘的目标目录。
+    pub fn directory_for_web(&self, source: &str) -> (Option<String>, Option<String>) {
+        if !self.apply_to_web {
+            return (None, None);
+        }
+        self.resolve_directory(source, false)
+    }
+
+    fn resolve_directory(
+        &self,
+        source: &str,
+        from_clipboard: bool,
+    ) -> (Option<String>, Option<String>) {
         if self.allow_typora {
             match typora_directory(source) {
                 Ok(Some(path)) => return (Some(path), None),
@@ -53,6 +75,7 @@ impl ImageSettings {
     fn global_directory(&self, from_clipboard: bool) -> Option<String> {
         match self.mode {
             ImageMode::SameDirectory => Some(".".into()),
+            ImageMode::AssetsFolder => Some(DEFAULT_ASSETS_DIRECTORY.into()),
             ImageMode::Custom => Some(self.directory.clone()),
             ImageMode::Reference if !from_clipboard => None,
             _ => Some(DEFAULT_DIRECTORY.into()),
@@ -413,8 +436,7 @@ pub fn picture_path(
     }
 }
 
-fn reference(document: &Path, target: &Path) -> Result<String> {
-    let absolute = original_reference(target)?;
+fn relative_path_segments(document: &Path, target: &Path) -> Result<Option<Vec<String>>> {
     let base = document.parent().context("文档缺少父目录")?;
     let base_path = clean_path(base);
     let target_path = clean_path(target);
@@ -428,7 +450,7 @@ fn reference(document: &Path, target: &Path) -> Result<String> {
     let mut base = base_path.components().peekable();
     let mut target = target_path.components().peekable();
     if !matches!((base.peek(), target.peek()), (Some(a), Some(b)) if same_root(*a, *b)) {
-        return Ok(absolute);
+        return Ok(None);
     }
     while matches!((base.peek(), target.peek()), (Some(a), Some(b)) if same_root(*a, *b)) {
         base.next();
@@ -436,14 +458,84 @@ fn reference(document: &Path, target: &Path) -> Result<String> {
     }
     let mut segments = Vec::new();
     segments.extend(base.map(|_| "..".to_owned()));
-    for part in target {
-        let value = part.as_os_str().to_string_lossy();
-        let mut url = Url::parse("file:///").unwrap();
-        url.path_segments_mut().unwrap().clear().push(&value);
-        // 圆括号在 Markdown 链接中有语法含义，须保留对应的编码。
-        segments.push(url.path()[1..].replace('(', "%28").replace(')', "%29"));
+    segments.extend(target.map(|part| part.as_os_str().to_string_lossy().into_owned()));
+    Ok(Some(segments))
+}
+
+fn encode_segment(segment: &str) -> String {
+    if segment == ".." || segment == "." {
+        return segment.to_owned();
     }
-    Ok(format!("./{}", segments.join("/")))
+    let mut url = Url::parse("file:///").unwrap();
+    url.path_segments_mut().unwrap().clear().push(segment);
+    // 圆括号在 Markdown 链接中有语法含义，须保留对应的编码。
+    url.path()[1..].replace('(', "%28").replace(')', "%29")
+}
+
+fn reference(document: &Path, target: &Path) -> Result<String> {
+    let Some(segments) = relative_path_segments(document, target)? else {
+        return original_reference(target);
+    };
+    let encoded: Vec<String> = segments.iter().map(|s| encode_segment(s)).collect();
+    Ok(format!("./{}", encoded.join("/")))
+}
+
+/// 按用户的「图片语法偏好」格式化本地图片引用路径（仅用于图片，不影响普通文件链接）。
+pub fn format_image_reference(
+    document: Option<&Path>,
+    target: &Path,
+    settings: &ImageSettings,
+) -> Result<String> {
+    if !settings.prefer_relative_path {
+        return original_reference(target);
+    }
+    let Some(doc) = document else {
+        return original_reference(target);
+    };
+    let Some(segments) = relative_path_segments(doc, target)? else {
+        return original_reference(target);
+    };
+    if segments.is_empty() {
+        return original_reference(target);
+    }
+    let mapped: Vec<String> = if settings.auto_escape_url {
+        segments.iter().map(|s| encode_segment(s)).collect()
+    } else {
+        segments
+    };
+    let joined = mapped.join("/");
+    if settings.add_dot_slash && !joined.starts_with("../") && joined != ".." {
+        Ok(format!("./{joined}"))
+    } else {
+        Ok(joined)
+    }
+}
+
+/// 判断图片 URL / 路径在 CommonMark 行内语法中是否需要以 `<...>` 包裹。
+pub fn image_destination_needs_angles(dest: &str) -> bool {
+    dest.is_empty()
+        || dest.chars().any(|ch| {
+            ch.is_ascii_whitespace()
+                || ch.is_ascii_control()
+                || matches!(ch, '(' | ')' | '<' | '>' | '\\')
+        })
+}
+
+/// 将图片目标地址格式化为行内 Markdown 目标片段（仅在需要时加 `<...>`）。
+pub fn format_image_markdown_destination(dest: &str) -> String {
+    if !image_destination_needs_angles(dest) {
+        return dest.to_owned();
+    }
+    let mut escaped = String::with_capacity(dest.len() + 2);
+    escaped.push('<');
+    for ch in dest.chars() {
+        if matches!(ch, '<' | '>' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped.push('>');
+    escaped
 }
 
 fn clean_path(path: &Path) -> PathBuf {
@@ -565,20 +657,23 @@ pub fn prepare_pictures(
         };
         let target = destination(to, &directory)?.join(name);
         write_picture(&target, &bytes)?;
-        let replacement = reference(to, &target)?;
+        let replacement = format_image_reference(Some(to), &target, settings)?;
+        let formatted = format_image_markdown_destination(&replacement);
         let current = &source[picture.range.clone()];
-        if let Some(offset) = inline_destination(current, &picture.target) {
-            let start = picture.range.start + offset;
-            output.replace_range(start..start + picture.target.len(), &replacement);
+        if let Some((start_rel, end_rel)) = inline_destination_span(current, &picture.target) {
+            let start = picture.range.start + start_rel;
+            let end = picture.range.start + end_rel;
+            output.replace_range(start..end, &formatted);
         } else {
             let alt = picture.alt.replace('\\', "\\\\").replace(']', "\\]");
-            output.replace_range(picture.range.clone(), &format!("![{alt}](<{replacement}>)"));
+            output.replace_range(picture.range.clone(), &format!("![{alt}]({formatted})"));
         }
     }
     Ok(output)
 }
 
-fn inline_destination(source: &str, target: &str) -> Option<usize> {
+/// 在行内图片源码片段 `![alt](dest ...)` 中定位目标地址（含可选外层 `<...>`）的字节区间。
+pub fn inline_destination_span(source: &str, target: &str) -> Option<(usize, usize)> {
     let mut depth = 0;
     let mut escaped = false;
     for (index, ch) in source.char_indices().skip(1) {
@@ -598,10 +693,24 @@ fn inline_destination(source: &str, target: &str) -> Option<usize> {
                     continue;
                 }
                 let after = source.get(index + 1..)?.strip_prefix('(')?.trim_start();
-                let destination = after.strip_prefix('<').unwrap_or(after);
-                return destination
-                    .starts_with(target)
-                    .then_some(source.len() - destination.len());
+                if let Some(inner) = after.strip_prefix('<') {
+                    if inner.starts_with(target) {
+                        let start = source.len() - after.len();
+                        let rest = inner.get(target.len()..)?;
+                        let end = if rest.starts_with('>') {
+                            start + 1 + target.len() + 1
+                        } else {
+                            start + 1 + target.len()
+                        };
+                        return Some((start, end));
+                    }
+                    return None;
+                }
+                if after.starts_with(target) {
+                    let start = source.len() - after.len();
+                    return Some((start, start + target.len()));
+                }
+                return None;
             }
             _ => {}
         }

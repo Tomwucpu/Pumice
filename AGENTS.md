@@ -28,6 +28,7 @@ app/ ─▶ features/ ─▶ ui/ ─▶ {pumice-core, pumice-storage}
 - **Focus & Esc Chain**: Opening or switching documents leaves the editor unfocused (caret hidden) until clicked. `Workspace::dismiss` (`app/workspace.rs`) closes overlays in strict priority order (file menu → rename / insert-table modal → quick open → sidebar menus → inline rename/create → palette → content-footer word-count popover / editor toolbar menus → find bar → sidebar search → table/code-block/IME → emoji/fence suggest → emoji/math/diagram/HTML edit). The standalone `SettingsWindow` (`app/settings_window.rs`) runs its own Esc chain (glob modal → dropdown → clear search → validate & close window).
 - **Persistence Compatibility**: Keep field-level `serde` backward compatibility on `settings.json` and `draft.json` (`#[serde(default)]` for new fields).
 - **Spacing Single Source**: Editor vertical block spacing in `features/editor/layout.rs` must reuse `pumice_core::blocks::{BlockMetrics, PARAGRAPH_GAP, LIST_ITEM_GAP, margins_for}`.
+- **Toggle Hit Target**: Boolean switches must use `ui::ToggleSwitch` (composed inside non-interactive `ui::SwitchRow`). Never bind `on_click` or `PointingHand` to an enclosing setting row/card; only clicking the `38×22px` switch capsule toggles state.
 
 ## Build & Verification
 
