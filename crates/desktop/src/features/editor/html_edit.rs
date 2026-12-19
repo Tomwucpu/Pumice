@@ -443,6 +443,7 @@ impl EditorView {
             copied,
             toolbar_visible,
             code_block::ToolbarSurface::FloatingPreview,
+            None,
             move |_, _, cx| {
                 let text = src_copy.clone();
                 copy_owner.update(cx, |this, cx| {

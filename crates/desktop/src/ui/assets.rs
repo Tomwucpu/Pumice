@@ -93,6 +93,7 @@ icons! {
     "icons/whole-word.svg" => "whole-word.svg",
     "icons/regex.svg" => "regex.svg",
     "icons/copy.svg" => "copy.svg",
+    "icons/maximize-2.svg" => "maximize-2.svg",
     "icons/menu.svg" => "menu.svg",
     "icons/new-window.svg" => "new-window.svg",
     "icons/history.svg" => "history.svg",

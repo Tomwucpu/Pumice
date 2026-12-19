@@ -74,5 +74,9 @@ actions!(
         ZoomReset,
         ToggleStatusBar,
         ToggleToolbar,
+        LightboxClose,
+        LightboxZoomIn,
+        LightboxZoomOut,
+        LightboxFit,
     ]
 );

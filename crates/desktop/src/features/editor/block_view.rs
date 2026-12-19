@@ -697,7 +697,7 @@ impl EditorView {
                     return Some(MathBlockRender::Block(
                         body.pt(px(gap_before))
                             .child(wrap_math_preview_toolbar(
-                                start, width, hovered, copied, theme, entity, scroll,
+                                start, width, hovered, copied, true, theme, entity, scroll,
                             ))
                             .into_any_element(),
                     ));
@@ -712,7 +712,7 @@ impl EditorView {
                     return Some(MathBlockRender::Block(
                         body.pt(px(gap_before))
                             .child(wrap_math_preview_toolbar(
-                                start, width, hovered, copied, theme, entity, status,
+                                start, width, hovered, copied, false, theme, entity, status,
                             ))
                             .into_any_element(),
                     ));
@@ -879,11 +879,13 @@ fn render_math_status_inner(
 }
 
 /// 为折叠态块级公式包裹悬停感知与右上角统一悬浮工具条（不拦截本体鼠标按下以保留拖选）。
+#[allow(clippy::too_many_arguments)]
 fn wrap_math_preview_toolbar(
     start: usize,
     width: Pixels,
     hovered: bool,
     copied: bool,
+    previewable: bool,
     theme: Theme,
     entity: &Entity<EditorView>,
     child: AnyElement,
@@ -892,18 +894,27 @@ fn wrap_math_preview_toolbar(
     let hover_key: SharedString = format!("math:{start}").into();
     let hover_owner = entity.clone();
     let copy_owner = entity.clone();
+    let preview_owner = entity.clone();
     let label = code_block::render_readonly_lang_label(
         "LaTeX",
         visible,
         code_block::ToolbarSurface::FloatingPreview,
         theme,
     );
+    let on_preview = previewable.then(|| {
+        Box::new(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+            preview_owner.update(cx, |this, cx| {
+                this.open_math_lightbox(start, window, cx);
+            });
+        }) as Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>
+    });
     let toolbar = code_block::render_block_toolbar(
         start,
         Some(label),
         copied,
         visible,
         code_block::ToolbarSurface::FloatingPreview,
+        on_preview,
         move |_, _, cx| {
             copy_owner.update(cx, |this, cx| {
                 this.copy_math_source(start, cx);

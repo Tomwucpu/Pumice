@@ -38,6 +38,8 @@ pub(super) struct Key {
 #[derive(Clone)]
 pub(super) struct FormulaImage {
     pub image: Arc<RenderImage>,
+    /// 替换 `currentColor` 后的最终 SVG 文本，供灯箱高倍率重新光栅化。
+    pub svg: Arc<str>,
     pub width: Pixels,
     pub ascent: Pixels,
     pub descent: Pixels,
@@ -470,8 +472,9 @@ pub(super) fn rasterize(
         }
     }
     let ink = if key.dark { "#e8e8e8" } else { "#242424" };
-    let svg = reply.svg.replace("currentColor", ink);
-    let tree = resvg::usvg::Tree::from_str(&svg, options).map_err(|error| error.to_string())?;
+    let svg: Arc<str> = Arc::from(reply.svg.replace("currentColor", ink));
+    let tree = resvg::usvg::Tree::from_str(svg.as_ref(), options)
+        .map_err(|error| error.to_string())?;
     let unit = (key.em_x10 as f32 / 10.0) / 1000.0;
     let width = reply.width * unit;
     let ascent = reply.ascent * unit;
@@ -488,6 +491,7 @@ pub(super) fn rasterize(
     )?;
     Ok(FormulaImage {
         image: raster.image,
+        svg,
         width: px(width),
         ascent: px(ascent),
         descent: px(descent),

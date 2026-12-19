@@ -51,6 +51,7 @@ pub const CASE_SENSITIVE: &str = "icons/case-sensitive.svg";
 pub const WHOLE_WORD: &str = "icons/whole-word.svg";
 pub const REGEX: &str = "icons/regex.svg";
 pub const COPY: &str = "icons/copy.svg";
+pub const PREVIEW: &str = "icons/maximize-2.svg";
 pub const MENU: &str = "icons/menu.svg";
 pub const NEW_WINDOW: &str = "icons/new-window.svg";
 pub const HISTORY: &str = "icons/history.svg";

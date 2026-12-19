@@ -635,6 +635,59 @@ impl RenderOnce for BlockCopyButton {
     }
 }
 
+/// 块级预览右上角图标预览按钮，样式与复制按钮一致，悬停提示“预览”。
+#[derive(IntoElement)]
+pub struct BlockPreviewButton {
+    id: ElementId,
+    surface: ToolbarSurface,
+    on_click: Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+}
+
+impl BlockPreviewButton {
+    pub fn new(
+        id: impl Into<ElementId>,
+        surface: ToolbarSurface,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            surface,
+            on_click: Box::new(on_click),
+        }
+    }
+}
+
+impl RenderOnce for BlockPreviewButton {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = *cx.theme();
+        let tip_id = self.id.clone();
+        let tip_text: SharedString = "预览".into();
+        let mut el = div()
+            .id(self.id)
+            .w(px(22.))
+            .h(px(22.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.))
+            .bg(theme.surfaces.code_bg)
+            .when(self.surface == ToolbarSurface::FloatingPreview, |el| {
+                el.border_1().border_color(theme.borders.subtle)
+            })
+            .text_color(theme.text.muted)
+            .cursor_pointer()
+            .hover(move |el| el.bg(theme.states.hover).text_color(theme.text.primary));
+        el = attach_anchored_tooltip(el, tip_id, tip_text, cx);
+        let on_click = self.on_click;
+        el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |event, window, cx| {
+                cx.stop_propagation();
+                on_click(event, window, cx);
+            })
+            .child(icons::inherit(icons::PREVIEW, 13.))
+    }
+}
+
 /// 组装代码块 / 公式 / Mermaid / HTML 共享的右上角工具条。
 pub fn render_block_toolbar(
     block_start: usize,
@@ -642,6 +695,7 @@ pub fn render_block_toolbar(
     copied: bool,
     visible: bool,
     surface: ToolbarSurface,
+    on_preview: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
     on_copy: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     div()
@@ -652,6 +706,13 @@ pub fn render_block_toolbar(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .when(!visible, |el| el.opacity(0.))
         .when_some(label, |el, label| el.child(label))
+        .when_some(on_preview, |el, on_preview| {
+            el.child(BlockPreviewButton::new(
+                ("preview-block", block_start),
+                surface,
+                on_preview,
+            ))
+        })
         .child(BlockCopyButton::new(
             ("copy-block", block_start),
             copied,

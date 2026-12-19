@@ -13,6 +13,7 @@ mod html_edit;
 mod html_parse;
 mod html_render;
 mod input;
+mod lightbox;
 mod live_render;
 mod math_edit;
 mod math_render;
@@ -44,6 +45,7 @@ use pumice_storage::{PendingPicture, ResolvedPicture, image_size, resolve_pictur
 
 use self::{
     code_block::{CodeBlockHost, CodeBlockState},
+    lightbox::Lightbox,
     picture::{EditorImageCache, PictureHost},
     projection::Projection,
     state::{
@@ -199,14 +201,14 @@ pub struct EditorView {
     pub link_tip: Option<SharedString>,
     pub(super) footnote_tip: Option<FootnoteTipState>,
     pub(super) footnote_tip_timer: Option<Task<()>>,
-    math_renderer: math_render::MathRenderer,
+    math_renderer: Rc<math_render::MathRenderer>,
     math_watch: Option<Task<()>>,
     math_edit: Option<(pumice_core::MathKind, usize)>,
     math_press: Option<usize>,
     math_previews: RefCell<HashMap<usize, math_edit::MathPreviewState>>,
     math_error_wake_pending: std::cell::Cell<bool>,
     math_error_timer: Option<Task<()>>,
-    diagram_renderer: diagram_render::DiagramRenderer,
+    diagram_renderer: Rc<diagram_render::DiagramRenderer>,
     diagram_watch: Option<Task<()>>,
     diagram_edit: Option<usize>,
     diagram_previews: RefCell<HashMap<usize, diagram_edit::BlockPreviewState>>,
@@ -230,6 +232,7 @@ pub struct EditorView {
     picture_boxes: RefCell<HashMap<usize, (f32, f32)>>,
     pending_picture_relayouts: RefCell<Vec<usize>>,
     image_cache: Entity<EditorImageCache>,
+    lightbox: Option<Entity<Lightbox>>,
     pub(super) last_outline_sync: Option<Option<usize>>,
     hover: HoverAnimator,
     blink: Option<Task<()>>,
@@ -303,14 +306,14 @@ impl EditorView {
             link_tip: None,
             footnote_tip: None,
             footnote_tip_timer: None,
-            math_renderer: math_render::MathRenderer::default(),
+            math_renderer: Rc::new(math_render::MathRenderer::default()),
             math_watch: None,
             math_edit: None,
             math_press: None,
             math_previews: RefCell::new(HashMap::new()),
             math_error_wake_pending: std::cell::Cell::new(false),
             math_error_timer: None,
-            diagram_renderer: diagram_render::DiagramRenderer::default(),
+            diagram_renderer: Rc::new(diagram_render::DiagramRenderer::default()),
             diagram_watch: None,
             diagram_edit: None,
             diagram_previews: RefCell::new(HashMap::new()),
@@ -334,6 +337,7 @@ impl EditorView {
             picture_boxes: RefCell::new(HashMap::new()),
             pending_picture_relayouts: RefCell::new(Vec::new()),
             image_cache: EditorImageCache::new(cx),
+            lightbox: None,
             last_outline_sync: None,
             hover: HoverAnimator::default(),
             blink: None,
@@ -360,6 +364,7 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_lightbox(window, cx);
         self.doc_path = path;
         self.pending_pictures = pending_pictures;
         self.selected_picture = None;
@@ -456,6 +461,7 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_lightbox(window, cx);
         self.doc_path = path;
         self.pending_pictures = pending_pictures;
         self.selected_picture = None;
@@ -786,6 +792,10 @@ impl EditorView {
     }
 
     pub fn handle_esc_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.lightbox.is_some() {
+            self.close_lightbox(window, cx);
+            return true;
+        }
         if self.footnote_tip.is_some() {
             let refocus = self
                 .footnote_tip
@@ -1638,7 +1648,24 @@ impl Render for EditorView {
         let width = (vp_w - px(self.sidebar_reserved_w) - px(metrics::DOC_PAD_X * 2.))
             .max(px(200.))
             .min(px(metrics::doc_max_width(f32::from(vp_w)) - metrics::DOC_PAD_X * 2.));
-        self.render_editor_viewport(width, window, cx)
+        if self.lightbox.is_some() {
+            let dark = cx.theme().dark;
+            self.sync_lightbox_theme(dark, cx);
+            self.watch_math(cx);
+            self.watch_diagrams(cx);
+        }
+        let lightbox = self.lightbox.clone();
+        let viewport = self.render_editor_viewport(width, window, cx);
+        let root = div()
+            .relative()
+            .size_full()
+            .flex_1()
+            .min_h_0()
+            .child(viewport);
+        match lightbox {
+            Some(lightbox) => root.child(lightbox),
+            None => root,
+        }
     }
 }
 

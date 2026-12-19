@@ -42,8 +42,11 @@ pub(super) struct DiagramKey {
 #[derive(Clone)]
 pub(super) struct DiagramImage {
     pub image: Arc<RenderImage>,
+    /// 光栅化所用的 SVG 文本，供灯箱在高倍率下按可见区域重新光栅化。
+    pub svg: Arc<str>,
     pub width: f32,
     pub height: f32,
+    /// 像素字节数与 SVG 文本长度之和，计入 LRU 预算。
     pub byte_len: usize,
     pub raster_scale: f32,
 }
@@ -735,14 +738,14 @@ fn render_diagram_with_session(
     if control.is_cancelled() {
         return RenderOutcome::Cancelled;
     }
-    let svg = output.svg();
+    let svg: Arc<str> = Arc::from(output.svg());
     if svg.len() > 4_000_000 {
         return RenderOutcome::Finished(Err("Mermaid SVG 输出过大".to_owned()));
     }
     if !source.is_ascii() || svg.contains("<text") {
         fonts.ensure_cjk_font();
     }
-    let tree = match resvg::usvg::Tree::from_str(svg, &fonts.options) {
+    let tree = match resvg::usvg::Tree::from_str(svg.as_ref(), &fonts.options) {
         Ok(tree) => tree,
         Err(err) => return RenderOutcome::Finished(Err(format!("SVG 解析失败：{err}"))),
     };
@@ -761,11 +764,13 @@ fn render_diagram_with_session(
         Ok(raster) => raster,
         Err(err) => return RenderOutcome::Finished(Err(err)),
     };
+    let byte_len = raster.byte_len.saturating_add(svg.len());
     RenderOutcome::Finished(Ok(DiagramGraphic::Raster(DiagramImage {
         image: raster.image,
+        svg,
         width,
         height,
-        byte_len: raster.byte_len,
+        byte_len,
         raster_scale: bounds.target_scale,
     })))
 }

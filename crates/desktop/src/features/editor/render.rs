@@ -2382,6 +2382,7 @@ impl EditorView {
                 is_copied,
                 toolbar_visible,
                 code_block::ToolbarSurface::InlineCard,
+                None,
                 move |_, _, cx| {
                     let text = copy_range.clone();
                     owner.update(cx, |this, cx| {

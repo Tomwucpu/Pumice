@@ -81,5 +81,11 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("ctrl-w", CloseWindow, None),
         KeyBinding::new("alt-f4", CloseWindow, None),
         KeyBinding::new("escape", Dismiss, None),
+        KeyBinding::new("escape", LightboxClose, Some("Lightbox")),
+        KeyBinding::new("=", LightboxZoomIn, Some("Lightbox")),
+        KeyBinding::new("shift-=", LightboxZoomIn, Some("Lightbox")),
+        KeyBinding::new("+", LightboxZoomIn, Some("Lightbox")),
+        KeyBinding::new("-", LightboxZoomOut, Some("Lightbox")),
+        KeyBinding::new("0", LightboxFit, Some("Lightbox")),
     ]);
 }

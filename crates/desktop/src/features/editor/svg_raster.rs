@@ -2,7 +2,7 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-use gpui::RenderImage;
+use gpui::{Bounds, RenderImage, Size};
 
 /// 单次 SVG 光栅化的尺寸与内存预算约束。
 #[derive(Clone, Copy, Debug)]
@@ -43,6 +43,13 @@ pub(super) struct RasterizedImage {
     pub image: Arc<RenderImage>,
     pub byte_len: usize,
     /// 实际像素倍率（`pixmap 宽 / 逻辑宽`），可能因尺寸/内存预算低于 `target_scale`。
+    pub scale: f32,
+}
+
+/// 按可见区域光栅化后的标清贴片结果。
+pub(super) struct RasterizedRegion {
+    pub image: Arc<RenderImage>,
+    /// 实际像素倍率（输出像素 / 逻辑像素），可能因像素预算被等比降低。
     pub scale: f32,
 }
 
@@ -143,6 +150,76 @@ pub(super) fn rasterize_tree_to_render_image(
     })
 }
 
+/// 按逻辑坐标区域 `region` 与目标像素倍率 `scale` 光栅化 SVG 的局部贴片。
+///
+/// 输出像素数超过 `max_pixels` 时等比降低倍率，保证单次贴片内存受控。
+pub(super) fn rasterize_region(
+    tree: &resvg::usvg::Tree,
+    region: Bounds<f32>,
+    logical: Size<f32>,
+    scale: f32,
+    max_pixels: u64,
+) -> Result<RasterizedRegion, String> {
+    let tree_size = tree.size();
+    if !tree_size.width().is_finite()
+        || !tree_size.height().is_finite()
+        || tree_size.width() <= 0.0
+        || tree_size.height() <= 0.0
+        || !logical.width.is_finite()
+        || !logical.height.is_finite()
+        || logical.width <= 0.0
+        || logical.height <= 0.0
+        || !region.origin.x.is_finite()
+        || !region.origin.y.is_finite()
+        || !region.size.width.is_finite()
+        || !region.size.height.is_finite()
+        || region.size.width <= 0.0
+        || region.size.height <= 0.0
+        || !scale.is_finite()
+        || scale <= 0.0
+    {
+        return Err("SVG 区域尺寸无效".to_owned());
+    }
+    let max_pixels = max_pixels.max(1);
+    let mut out_scale = scale;
+    let raw_pixels = f64::from(region.size.width)
+        * f64::from(region.size.height)
+        * f64::from(out_scale)
+        * f64::from(out_scale);
+    if raw_pixels > max_pixels as f64 {
+        out_scale *= (max_pixels as f64 / raw_pixels).sqrt() as f32;
+    }
+    let mut w = (region.size.width * out_scale).ceil().max(1.0) as u32;
+    let mut h = (region.size.height * out_scale).ceil().max(1.0) as u32;
+    // 向上取整后仍可能略微超出预算，按比例回退直至满足硬性上限。
+    let mut guard = 0;
+    while u64::from(w) * u64::from(h) > max_pixels && guard < 64 {
+        out_scale *= 0.98;
+        w = (region.size.width * out_scale).ceil().max(1.0) as u32;
+        h = (region.size.height * out_scale).ceil().max(1.0) as u32;
+        guard += 1;
+    }
+    if u64::from(w) * u64::from(h) > max_pixels {
+        return Err("区域图像尺寸超出限制".to_owned());
+    }
+    let sx = out_scale * logical.width / tree_size.width();
+    let sy = out_scale * logical.height / tree_size.height();
+    // 逻辑坐标 -> tree 坐标后再平移，保证局部贴片与整图坐标系严格一致。
+    let tree_region_x = region.origin.x * tree_size.width() / logical.width;
+    let tree_region_y = region.origin.y * tree_size.height() / logical.height;
+    let transform =
+        resvg::tiny_skia::Transform::from_scale(sx, sy).pre_translate(-tree_region_x, -tree_region_y);
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h).ok_or("无法分配图像缓冲区")?;
+    resvg::render(tree, transform, &mut pixmap.as_mut());
+    let mut bytes = pixmap.take();
+    unpremultiply_and_swap_bgra(&mut bytes);
+    let image = image::RgbaImage::from_raw(w, h, bytes).ok_or("图像像素格式错误")?;
+    Ok(RasterizedRegion {
+        image: Arc::new(RenderImage::new([image::Frame::new(image)])),
+        scale: out_scale,
+    })
+}
+
 fn render_tree_to_pixmap(
     tree: &resvg::usvg::Tree,
     logical_w: f32,
@@ -229,5 +306,80 @@ mod tests {
             .expect("SVG rasterize for math dpi");
         assert_eq!(hi.image.size(0).width.0, 300);
         assert!((hi.scale - 2.5).abs() < 0.01);
+    }
+
+    fn parse_color_svg() -> (FontState, resvg::usvg::Tree) {
+        let fonts = FontState::new();
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">
+            <rect x="0" y="0" width="50" height="100" fill="#ff0000"/>
+            <rect x="50" y="0" width="50" height="100" fill="#0000ff"/>
+        </svg>"##;
+        let tree = resvg::usvg::Tree::from_str(svg, &fonts.options).expect("SVG parse");
+        (fonts, tree)
+    }
+
+    #[test]
+    fn rasterize_region_maps_offsets_and_colors_correctly() {
+        let (_fonts, tree) = parse_color_svg();
+        let logical = gpui::size(100.0, 100.0);
+        let region = Bounds::new(gpui::point(50.0, 0.0), gpui::size(50.0, 100.0));
+        let out = rasterize_region(&tree, region, logical, 2.0, 10_000_000).expect("region raster");
+        let dims = out.image.size(0);
+        assert_eq!(dims.width.0, 100);
+        assert_eq!(dims.height.0, 200);
+        assert!((out.scale - 2.0).abs() < 1e-3);
+        let bytes = out.image.as_bytes(0).expect("bytes");
+        // 仅包含右半部分蓝色区域：GPUI 纹理为 BGRA，蓝色像素为 [255, 0, 0, 255]。
+        let left = &bytes[0..4];
+        assert_eq!(left[0], 255);
+        assert_eq!(left[1], 0);
+        assert_eq!(left[2], 0);
+        assert_eq!(left[3], 255);
+        assert!(bytes.chunks_exact(4).all(|pixel| pixel[0] == 255 && pixel[1] == 0 && pixel[2] == 0));
+
+        // 左半部分红色区域应映射为 [0, 0, 255, 255]。
+        let left_region = Bounds::new(gpui::point(0.0, 0.0), gpui::size(50.0, 100.0));
+        let out_red = rasterize_region(&tree, left_region, logical, 1.0, 10_000_000).expect("red raster");
+        let red_bytes = out_red.image.as_bytes(0).expect("bytes");
+        let red = &red_bytes[0..4];
+        assert_eq!(red[0], 0);
+        assert_eq!(red[1], 0);
+        assert_eq!(red[2], 255);
+        assert_eq!(red[3], 255);
+    }
+
+    #[test]
+    fn rasterize_region_respects_pixel_budget_including_16x_extreme() {
+        let (_fonts, tree) = parse_color_svg();
+        let logical = gpui::size(100.0, 100.0);
+        let full = Bounds::new(gpui::point(0.0, 0.0), gpui::size(100.0, 100.0));
+
+        // 无预算压力时 16x 应输出 1600×1600。
+        let exact = rasterize_region(&tree, full, logical, 16.0, 4_000_000).expect("16x raster");
+        assert_eq!(exact.image.size(0).width.0, 1600);
+        assert_eq!(exact.image.size(0).height.0, 1600);
+
+        // 预算受限时（含 16x 极端倍率）输出像素数不得超过预算，且长宽比保持。
+        for (scale, budget) in [(16.0_f32, 500_000_u64), (16.0, 100_000), (3.5, 12_000)] {
+            let out = rasterize_region(&tree, full, logical, scale, budget).expect("budget raster");
+            let dims = out.image.size(0);
+            let pixels = dims.width.0.max(0) as u64 * dims.height.0.max(0) as u64;
+            assert!(
+                pixels <= budget,
+                "scale={scale}, budget={budget}, got={}x{}={pixels}",
+                dims.width.0,
+                dims.height.0
+            );
+            assert!(out.scale > 0.0 && out.scale <= scale + 1e-4);
+            assert!(dims.width.0.abs_diff(dims.height.0) <= 1);
+        }
+
+        // 预算降低后区域偏移仍正确：局部右半部分整片为蓝色。
+        let right = Bounds::new(gpui::point(50.0, 0.0), gpui::size(50.0, 100.0));
+        let out = rasterize_region(&tree, right, logical, 16.0, 80_000).expect("budget region");
+        let dims = out.image.size(0);
+        assert!((dims.width.0.max(0) as u64) * (dims.height.0.max(0) as u64) <= 80_000);
+        let bytes = out.image.as_bytes(0).expect("bytes");
+        assert!(bytes.chunks_exact(4).all(|pixel| pixel[3] == 255 && pixel[0] > 200 && pixel[2] < 30));
     }
 }

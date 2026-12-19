@@ -285,6 +285,9 @@ impl EditorView {
                             }
                             this.relayout_diagrams(offsets, cx);
                         }
+                        if !changed.is_empty() {
+                            this.refresh_lightbox(cx);
+                        }
                         let pending = this.diagram_renderer.pending();
                         if !pending {
                             this.diagram_watch = None;
@@ -390,12 +393,22 @@ impl EditorView {
             theme,
         );
         let owner = entity.clone();
+        let preview_owner = entity.clone();
+        let previewable = matches!(result, Some(Ok(_)));
+        let on_preview = previewable.then(|| {
+            Box::new(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                preview_owner.update(cx, |this, cx| {
+                    this.open_diagram_lightbox(block_start, window, cx);
+                });
+            }) as Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>
+        });
         let toolbar = code_block::render_block_toolbar(
             block_start,
             Some(label),
             copied,
             toolbar_visible,
             code_block::ToolbarSurface::FloatingPreview,
+            on_preview,
             move |_, _, cx| {
                 let text = src_copy.clone();
                 owner.update(cx, |this, cx| {

@@ -423,6 +423,9 @@ impl EditorView {
                             }
                             this.relayout_math(offsets, cx);
                         }
+                        if !changed.is_empty() {
+                            this.refresh_lightbox(cx);
+                        }
                         let pending = this.math_renderer.pending();
                         if !pending {
                             this.math_watch = None;
