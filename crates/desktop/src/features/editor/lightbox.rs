@@ -1647,8 +1647,8 @@ impl EditorView {
             )
         });
         let focus = lightbox.read(cx).focus.clone();
-        focus.focus(window);
         self.lightbox = Some(lightbox);
+        focus.focus(window);
         cx.notify();
     }
 

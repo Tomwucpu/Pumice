@@ -615,7 +615,52 @@ impl EditorView {
         }
     }
 
+    /// 折叠卡片与实时预览共用的公式右上角工具条（LaTeX 标签 + 灯箱预览 + 复制）。
+    pub(super) fn math_preview_toolbar(
+        &self,
+        start: usize,
+        previewable: bool,
+        theme: Theme,
+        entity: &Entity<Self>,
+        scope: code_block::ToolbarScope,
+    ) -> AnyElement {
+        let hover_key: SharedString = format!("math:{start}").into();
+        let hovered = self.hover.is_hovered(&hover_key);
+        let copied = self.code_block.is_copied(start);
+        let visible = hovered || copied;
+        let label = code_block::render_readonly_lang_label(
+            "LaTeX",
+            visible,
+            code_block::ToolbarSurface::FloatingPreview,
+            theme,
+        );
+        let preview_owner = entity.clone();
+        let on_preview = previewable.then(|| {
+            Box::new(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                preview_owner.update(cx, |this, cx| {
+                    this.open_math_lightbox(start, window, cx);
+                });
+            }) as Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>
+        });
+        let copy_owner = entity.clone();
+        code_block::render_block_toolbar(
+            start,
+            scope,
+            Some(label),
+            copied,
+            visible,
+            code_block::ToolbarSurface::FloatingPreview,
+            on_preview,
+            move |_, _, cx| {
+                copy_owner.update(cx, |this, cx| {
+                    this.copy_math_source(start, cx);
+                });
+            },
+        )
+    }
+
     /// 编辑态公式的实时预览：位于源码面板下方，无卡片外壳；编辑中点击预览不退出源码编辑，收起动画中点击可重新展开。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_math_live_preview(
         &self,
         start: usize,
@@ -623,6 +668,10 @@ impl EditorView {
         content: AnyElement,
         reveal_progress: f32,
         reopen_owner: Option<Entity<Self>>,
+        show_toolbar: bool,
+        previewable: bool,
+        theme: Theme,
+        entity: &Entity<Self>,
     ) -> AnyElement {
         let mut container = div()
             .id(("math-live-preview", start))
@@ -632,6 +681,21 @@ impl EditorView {
             .justify_center()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(content);
+        if show_toolbar {
+            let toolbar = self.math_preview_toolbar(
+                start,
+                previewable,
+                theme,
+                entity,
+                code_block::ToolbarScope::LivePreview,
+            );
+            container = self.attach_preview_hover_toolbar(
+                container,
+                format!("math:{start}").into(),
+                entity,
+                toolbar,
+            );
+        }
         if let Some(owner) = reopen_owner {
             container = container.cursor_pointer().on_click(move |_, win, cx| {
                 owner.update(cx, |this, cx| {

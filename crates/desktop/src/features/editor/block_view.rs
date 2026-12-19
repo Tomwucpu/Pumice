@@ -636,8 +636,6 @@ impl EditorView {
         let result = self.math_renderer.get(&key, !measure_only, editing);
         let Some(snap) = reveal else {
             let body = div().flex().flex_col().w(width);
-            let hovered = self.hover.is_hovered(&format!("math:{start}"));
-            let copied = self.code_block.is_copied(start);
             match result {
                 Some(Ok(image)) => {
                     let range = formula.range.clone();
@@ -696,8 +694,8 @@ impl EditorView {
                         .into_any_element();
                     return Some(MathBlockRender::Block(
                         body.pt(px(gap_before))
-                            .child(wrap_math_preview_toolbar(
-                                start, width, hovered, copied, true, theme, entity, scroll,
+                            .child(self.wrap_math_preview_toolbar(
+                                start, width, true, theme, entity, scroll,
                             ))
                             .into_any_element(),
                     ));
@@ -711,8 +709,8 @@ impl EditorView {
                     );
                     return Some(MathBlockRender::Block(
                         body.pt(px(gap_before))
-                            .child(wrap_math_preview_toolbar(
-                                start, width, hovered, copied, false, theme, entity, status,
+                            .child(self.wrap_math_preview_toolbar(
+                                start, width, false, theme, entity, status,
                             ))
                             .into_any_element(),
                     ));
@@ -802,10 +800,21 @@ impl EditorView {
                 .children(children)
                 .into_any_element()
         };
+        let previewable = matches!(result, Some(Ok(_)));
         let fallback_height = self.estimate_math_source_height(formula, f32::from(width));
         let reopen_owner = (!snap.target_open).then(|| entity.clone());
         Some(MathBlockRender::LivePreview {
-            el: self.render_math_live_preview(start, width, content, snap.progress, reopen_owner),
+            el: self.render_math_live_preview(
+                start,
+                width,
+                content,
+                snap.progress,
+                reopen_owner,
+                !empty_source,
+                previewable,
+                theme,
+                entity,
+            ),
             wrap: RevealWrap {
                 kind: RevealKind::Math,
                 start,
@@ -878,65 +887,50 @@ fn render_math_status_inner(
         .into_any_element()
 }
 
-/// 为折叠态块级公式包裹悬停感知与右上角统一悬浮工具条（不拦截本体鼠标按下以保留拖选）。
-#[allow(clippy::too_many_arguments)]
-fn wrap_math_preview_toolbar(
-    start: usize,
-    width: Pixels,
-    hovered: bool,
-    copied: bool,
-    previewable: bool,
-    theme: Theme,
-    entity: &Entity<EditorView>,
-    child: AnyElement,
-) -> AnyElement {
-    let visible = hovered || copied;
-    let hover_key: SharedString = format!("math:{start}").into();
-    let hover_owner = entity.clone();
-    let copy_owner = entity.clone();
-    let preview_owner = entity.clone();
-    let label = code_block::render_readonly_lang_label(
-        "LaTeX",
-        visible,
-        code_block::ToolbarSurface::FloatingPreview,
-        theme,
-    );
-    let on_preview = previewable.then(|| {
-        Box::new(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-            preview_owner.update(cx, |this, cx| {
-                this.open_math_lightbox(start, window, cx);
-            });
-        }) as Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>
-    });
-    let toolbar = code_block::render_block_toolbar(
-        start,
-        Some(label),
-        copied,
-        visible,
-        code_block::ToolbarSurface::FloatingPreview,
-        on_preview,
-        move |_, _, cx| {
-            copy_owner.update(cx, |this, cx| {
-                this.copy_math_source(start, cx);
-            });
-        },
-    );
-    div()
-        .id(("math-card", start))
-        .relative()
-        .w(width)
-        .on_hover(move |&is_hovered, _, cx| {
-            hover_owner.update(cx, |this, cx| {
-                this.set_hover(hover_key.clone(), is_hovered, cx);
-            });
-        })
-        .child(child)
-        .child(
-            div()
-                .absolute()
-                .top(px(4.))
-                .right(px(4.))
-                .child(toolbar),
+impl EditorView {
+    /// 为预览容器附加悬停感知与右上角悬浮工具条槽位，统一折叠卡片与实时预览的交互接线。
+    pub(super) fn attach_preview_hover_toolbar(
+        &self,
+        container: Stateful<Div>,
+        hover_key: SharedString,
+        entity: &Entity<Self>,
+        toolbar: AnyElement,
+    ) -> Stateful<Div> {
+        let hover_owner = entity.clone();
+        container
+            .relative()
+            .on_hover(move |&is_hovered, _, cx| {
+                hover_owner.update(cx, |this, cx| {
+                    this.set_hover(hover_key.clone(), is_hovered, cx);
+                });
+            })
+            .child(code_block::floating_preview_toolbar_slot(toolbar))
+    }
+
+    /// 为折叠态块级公式包裹悬停感知与右上角统一悬浮工具条（不拦截本体鼠标按下以保留拖选）。
+    fn wrap_math_preview_toolbar(
+        &self,
+        start: usize,
+        width: Pixels,
+        previewable: bool,
+        theme: Theme,
+        entity: &Entity<Self>,
+        child: AnyElement,
+    ) -> AnyElement {
+        let toolbar = self.math_preview_toolbar(
+            start,
+            previewable,
+            theme,
+            entity,
+            code_block::ToolbarScope::Card,
+        );
+        let container = div().id(("math-card", start)).w(width).child(child);
+        self.attach_preview_hover_toolbar(
+            container,
+            format!("math:{start}").into(),
+            entity,
+            toolbar,
         )
         .into_any_element()
+    }
 }

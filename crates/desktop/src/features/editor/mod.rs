@@ -653,8 +653,9 @@ impl EditorView {
         {
             self.reparse_after_guard_change(prev_guard, cx);
         }
-        // 失焦统一收起公式与 Mermaid 的编辑态，触发平滑收起动画并折叠回渲染结果。
-        if !self.editor.source {
+        // 失焦统一收起公式与 Mermaid 的编辑态，触发平滑收起动画并折叠回渲染结果；
+        // 灯箱打开导致的失焦需保留编辑态与源码展开，关闭灯箱后可继续编辑。
+        if !self.editor.source && self.lightbox.is_none() {
             let had_diagram = self
                 .diagram_edit
                 .take()

@@ -16,7 +16,7 @@ use std::{
 use crate::ui::anim::{self, Tween};
 
 /// 展开源码区与下方渲染预览之间的稳态垂直间距（px）。
-pub(super) const PREVIEW_GAP: f32 = 6.0;
+pub(super) const PREVIEW_GAP: f32 = 12.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum RevealKind {

@@ -439,6 +439,7 @@ impl EditorView {
         let copy_owner = entity.clone();
         let toolbar = code_block::render_block_toolbar(
             block_start,
+            code_block::ToolbarScope::Card,
             Some(label),
             copied,
             toolbar_visible,
@@ -490,34 +491,20 @@ impl EditorView {
             }
         };
 
-        let hover_owner = entity.clone();
-        let hover_key_evt = hover_key.clone();
         let press_owner = entity.clone();
 
-        div()
+        let card = div()
             .id(("html-card", block_start))
-            .relative()
             .w(width)
             .cursor_pointer()
-            .on_hover(move |&is_hovered, _, cx| {
-                hover_owner.update(cx, |this, cx| {
-                    this.set_hover(hover_key_evt.clone(), is_hovered, cx);
-                });
-            })
             .on_mouse_down(MouseButton::Left, move |event, win, cx| {
                 cx.stop_propagation();
                 press_owner.update(cx, |this, cx| {
                     this.begin_html_press(block_start, event.position, true, win, cx);
                 });
             })
-            .child(content)
-            .child(
-                div()
-                    .absolute()
-                    .top(px(4.))
-                    .right(px(4.))
-                    .child(toolbar),
-            )
+            .child(content);
+        self.attach_preview_hover_toolbar(card, hover_key, entity, toolbar)
             .into_any_element()
     }
 

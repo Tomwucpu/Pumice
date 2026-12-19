@@ -96,9 +96,10 @@ impl EditorView {
             let focused = self.editor.focus.is_focused(window);
             self.sync_emoji_suggest(focused);
             self.sync_fence_suggest(focused);
-            let active_math = self.active_display_math_start(focused);
-            let active_mermaid = self.active_mermaid_start(focused);
-            let active_html = self.active_html_start(focused);
+            let editing_focus = focused || self.lightbox.is_some();
+            let active_math = self.active_display_math_start(editing_focus);
+            let active_mermaid = self.active_mermaid_start(editing_focus);
+            let active_html = self.active_html_start(editing_focus);
             let (reveal_running, reveal_dirty) = {
                 let mut reveals = self.source_reveals.borrow_mut();
                 let mut dirty =
@@ -2378,6 +2379,7 @@ impl EditorView {
             let block_start = info.block_start;
             let toolbar = code_block::render_block_toolbar(
                 block_start,
+                code_block::ToolbarScope::Card,
                 label,
                 is_copied,
                 toolbar_visible,

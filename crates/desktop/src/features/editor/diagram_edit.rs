@@ -365,6 +365,51 @@ impl EditorView {
         cx.notify();
     }
 
+    /// 折叠卡片与实时预览共用的 Mermaid 右上角工具条（mermaid 标签 + 灯箱预览 + 复制）。
+    pub(super) fn mermaid_preview_toolbar(
+        &self,
+        block_start: usize,
+        source: String,
+        previewable: bool,
+        theme: Theme,
+        entity: &Entity<Self>,
+        scope: code_block::ToolbarScope,
+    ) -> AnyElement {
+        let hover_key: SharedString = format!("mermaid:{block_start}").into();
+        let hovered = self.hover.is_hovered(&hover_key);
+        let copied = self.code_block.is_copied(block_start);
+        let visible = hovered || copied;
+        let label = code_block::render_readonly_lang_label(
+            "mermaid",
+            visible,
+            code_block::ToolbarSurface::FloatingPreview,
+            theme,
+        );
+        let preview_owner = entity.clone();
+        let on_preview = previewable.then(|| {
+            Box::new(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                preview_owner.update(cx, |this, cx| {
+                    this.open_diagram_lightbox(block_start, window, cx);
+                });
+            }) as Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>
+        });
+        let copy_owner = entity.clone();
+        code_block::render_block_toolbar(
+            block_start,
+            scope,
+            Some(label),
+            copied,
+            visible,
+            code_block::ToolbarSurface::FloatingPreview,
+            on_preview,
+            move |_, _, cx| {
+                copy_owner.update(cx, |this, cx| {
+                    code_block::copy_code_text(this, block_start, source.clone(), cx);
+                });
+            },
+        )
+    }
+
     pub(super) fn render_mermaid_card(
         &self,
         block: &CodeBlock,
@@ -380,41 +425,13 @@ impl EditorView {
         let block_start = block.range.start;
         let key = self.mermaid_key(block, theme.dark);
         let result = self.diagram_renderer.get(&key, !measure_only, false);
-        let hover_key: SharedString = format!("mermaid:{block_start}").into();
-        let hovered = self.hover.is_hovered(&hover_key);
-        let copied = self.code_block.is_copied(block_start);
-        let toolbar_visible = hovered || copied;
-
-        let src_copy = key.source.clone();
-        let label = code_block::render_readonly_lang_label(
-            "mermaid",
-            toolbar_visible,
-            code_block::ToolbarSurface::FloatingPreview,
-            theme,
-        );
-        let owner = entity.clone();
-        let preview_owner = entity.clone();
-        let previewable = matches!(result, Some(Ok(_)));
-        let on_preview = previewable.then(|| {
-            Box::new(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                preview_owner.update(cx, |this, cx| {
-                    this.open_diagram_lightbox(block_start, window, cx);
-                });
-            }) as Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>
-        });
-        let toolbar = code_block::render_block_toolbar(
+        let toolbar = self.mermaid_preview_toolbar(
             block_start,
-            Some(label),
-            copied,
-            toolbar_visible,
-            code_block::ToolbarSurface::FloatingPreview,
-            on_preview,
-            move |_, _, cx| {
-                let text = src_copy.clone();
-                owner.update(cx, |this, cx| {
-                    code_block::copy_code_text(this, block_start, text, cx);
-                });
-            },
+            key.source.clone(),
+            matches!(result, Some(Ok(_))),
+            theme,
+            entity,
+            code_block::ToolbarScope::Card,
         );
 
         let empty_source = key.source.trim().is_empty();
@@ -477,39 +494,30 @@ impl EditorView {
             }
         };
 
-        let hover_owner = entity.clone();
-        let hover_key_evt = hover_key.clone();
         let click_owner = entity.clone();
 
         // 未点击态无边框、无背景、无卡片内边距，直接按正文宽度等比呈现；悬停右上角淡入源码工具条。
-        div()
+        let card = div()
             .id(("mermaid-card", block_start))
-            .relative()
             .w(width)
             .flex()
             .flex_col()
             .items_center()
             .cursor_pointer()
-            .on_hover(move |&is_hovered, _, cx| {
-                hover_owner.update(cx, |this, cx| {
-                    this.set_hover(hover_key_evt.clone(), is_hovered, cx);
-                });
-            })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, win, cx| {
                 click_owner.update(cx, |this, cx| {
                     this.open_diagram(block_start, win, cx);
                 });
             })
-            .child(content)
-            .child(
-                div()
-                    .absolute()
-                    .top(px(4.))
-                    .right(px(4.))
-                    .child(toolbar),
-            )
-            .into_any_element()
+            .child(content);
+        self.attach_preview_hover_toolbar(
+            card,
+            format!("mermaid:{block_start}").into(),
+            entity,
+            toolbar,
+        )
+        .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -530,6 +538,7 @@ impl EditorView {
         let block_start = block.range.start;
         let key = self.mermaid_key(block, theme.dark);
         let result = self.diagram_renderer.get(&key, !measure_only, true);
+        let previewable = matches!(result, Some(Ok(_)));
 
         let empty_source = key.source.trim().is_empty();
         let (stale_good, compact_error): (Option<DiagramGraphic>, Option<String>) = if empty_source {
@@ -644,6 +653,22 @@ impl EditorView {
             .gap(px(6.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(body);
+        if !empty_source {
+            let toolbar = self.mermaid_preview_toolbar(
+                block_start,
+                key.source.clone(),
+                previewable,
+                theme,
+                entity,
+                code_block::ToolbarScope::LivePreview,
+            );
+            container = self.attach_preview_hover_toolbar(
+                container,
+                format!("mermaid:{block_start}").into(),
+                entity,
+                toolbar,
+            );
+        }
         if clickable_to_open {
             let click_owner = entity.clone();
             container = container.cursor_pointer().on_click(move |_, win, cx| {

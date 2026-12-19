@@ -542,6 +542,33 @@ pub enum ToolbarSurface {
     FloatingPreview,
 }
 
+/// 工具条 ElementId 作用域：卡片侧沿用既有 id，实时预览侧使用独立前缀避免同块 id 冲突。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolbarScope {
+    Card,
+    LivePreview,
+}
+
+impl ToolbarScope {
+    fn id(self, block_start: usize, card: &'static str, live: &'static str) -> ElementId {
+        let prefix = match self {
+            Self::Card => card,
+            Self::LivePreview => live,
+        };
+        (prefix, block_start).into()
+    }
+}
+
+/// 预览卡片右上角悬浮工具条槽位（top/right 4px）。
+pub fn floating_preview_toolbar_slot(toolbar: AnyElement) -> AnyElement {
+    div()
+        .absolute()
+        .top(px(4.))
+        .right(px(4.))
+        .child(toolbar)
+        .into_any_element()
+}
+
 /// 只读语言/类型标签（公式 LaTeX、mermaid、HTML），与可编辑语言胶囊保持一致的尺寸与表面风格。
 pub fn render_readonly_lang_label(
     label: &'static str,
@@ -689,8 +716,10 @@ impl RenderOnce for BlockPreviewButton {
 }
 
 /// 组装代码块 / 公式 / Mermaid / HTML 共享的右上角工具条。
+#[allow(clippy::too_many_arguments)]
 pub fn render_block_toolbar(
     block_start: usize,
+    scope: ToolbarScope,
     label: Option<AnyElement>,
     copied: bool,
     visible: bool,
@@ -699,7 +728,7 @@ pub fn render_block_toolbar(
     on_copy: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     div()
-        .id(("source-toolbar", block_start))
+        .id(scope.id(block_start, "source-toolbar", "live-source-toolbar"))
         .flex()
         .items_center()
         .gap(px(4.))
@@ -708,13 +737,13 @@ pub fn render_block_toolbar(
         .when_some(label, |el, label| el.child(label))
         .when_some(on_preview, |el, on_preview| {
             el.child(BlockPreviewButton::new(
-                ("preview-block", block_start),
+                scope.id(block_start, "preview-block", "live-preview-block"),
                 surface,
                 on_preview,
             ))
         })
         .child(BlockCopyButton::new(
-            ("copy-block", block_start),
+            scope.id(block_start, "copy-block", "live-copy-block"),
             copied,
             surface,
             on_copy,
