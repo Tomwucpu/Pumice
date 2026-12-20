@@ -468,7 +468,7 @@ fn find_html_img_tags(raw: &str) -> Vec<Span> {
             break;
         }
         let is_img = tail.len() >= 4
-            && tail[1..4].eq_ignore_ascii_case("img")
+            && tail.as_bytes()[1..4].eq_ignore_ascii_case(b"img")
             && tail
                 .as_bytes()
                 .get(4)
@@ -1597,5 +1597,25 @@ impl Markdown {
             &mut self.inline_owners,
             &mut self.inline_owner_ends,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_html_img_tags_handles_multibyte_after_short_tag() {
+        let html = "<p>折叠面板内部内容</p>\n<img src=\"a.png\" alt=\"图\" />\n<b>粗体</b>";
+        let tags = find_html_img_tags(html);
+        assert_eq!(tags.len(), 1);
+        assert_eq!(&html[tags[0].clone()], "<img src=\"a.png\" alt=\"图\" />");
+    }
+
+    #[test]
+    fn parse_html_block_with_multibyte_short_tag_does_not_panic() {
+        let md = "<details>\n<summary>标题</summary>\n<p>折叠面板内部内容</p>\n</details>\n";
+        let parsed = Markdown::parse(md);
+        assert!(!parsed.html_blocks.is_empty());
     }
 }
