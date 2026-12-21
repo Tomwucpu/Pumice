@@ -1809,6 +1809,8 @@ impl CodeBlockHost for EditorView {
 }
 
 impl TableHost for EditorView {
+    type CodeCellProjection = Projection;
+
     fn table_state(&self) -> &TableState {
         &self.table
     }
@@ -1880,7 +1882,7 @@ impl TableHost for EditorView {
         is_header: bool,
         doc_sel: Option<&Range<usize>>,
         theme: &Theme,
-    ) -> table::ProjectedCell {
+    ) -> table::ProjectedCell<Self::CodeCellProjection> {
         let raw = self.editor.view().0.slice(span.clone());
         let mut projection = Projection::new(
             &raw,
@@ -1900,12 +1902,42 @@ impl TableHost for EditorView {
             None,
         );
         let selection = projection.apply_cell_styling(text_color, is_header, doc_sel, theme);
-        table::ProjectedCell {
-            code_spans: projection.code_spans().to_vec(),
-            display: projection.display,
-            runs: projection.runs,
-            selection,
+        if projection.code_spans().is_empty() {
+            table::ProjectedCell {
+                display: projection.display,
+                runs: projection.runs,
+                code: None,
+                selection,
+            }
+        } else {
+            projection.use_table_typography(self.scale);
+            table::ProjectedCell {
+                display: projection.display.clone(),
+                runs: Vec::new(),
+                code: Some(projection),
+                selection,
+            }
         }
+    }
+
+    fn code_cell_width(&self, cell: &Projection, window: &Window) -> Pixels {
+        projection::shape_rich_row(cell, Pixels::MAX, window)
+            .iter()
+            .map(projection::RichSubline::width)
+            .max()
+            .unwrap_or(px(0.))
+    }
+
+    fn render_code_cell(
+        &self,
+        cell: &Projection,
+        selection: Option<Range<usize>>,
+        width: Pixels,
+        alignment: pumice_core::Alignment,
+        theme: Theme,
+        window: &Window,
+    ) -> AnyElement {
+        render::render_code_cell(cell, selection, width, alignment, theme, window)
     }
 }
 

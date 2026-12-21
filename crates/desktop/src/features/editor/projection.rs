@@ -22,6 +22,11 @@ impl RunScale {
         scale: 1.0,
         y_shift: 0.0,
     };
+
+    const INLINE_CODE: Self = Self {
+        scale: metrics::INLINE_CODE_SCALE,
+        y_shift: 0.0,
+    };
 }
 
 #[derive(Clone)]
@@ -32,7 +37,7 @@ struct ProjectedRange {
 }
 
 #[derive(Clone)]
-pub(crate) struct Projection {
+pub struct Projection {
     pub(crate) source_start: usize,
     pub(crate) source_end: usize,
     ranges: Vec<ProjectedRange>,
@@ -414,7 +419,7 @@ impl Projection {
                         if !source && !in_code {
                             inline_code_source = Some(style.range.clone());
                             if header.is_none() {
-                                run_scale.scale = metrics::INLINE_CODE_SCALE;
+                                run_scale.scale = RunScale::INLINE_CODE.scale;
                             }
                         }
                     }
@@ -746,6 +751,7 @@ impl Projection {
             });
 
         let mut styled_runs = Vec::with_capacity(self.runs.len());
+        self.run_scales.clear();
         let mut offset = 0;
         for mut run in std::mem::take(&mut self.runs) {
             let r_start = offset;
@@ -807,10 +813,24 @@ impl Projection {
                     (false, false) => {}
                 }
                 styled_runs.push(sub);
+                self.run_scales.push(if is_code {
+                    RunScale::INLINE_CODE
+                } else {
+                    RunScale::NORMAL
+                });
             }
         }
         self.runs = styled_runs;
         sel_display
+    }
+
+    pub(super) fn use_table_typography(&mut self, scale: EditorScale) {
+        self.font_size = px(scale.grid_font_size());
+        self.line_height = px(scale.grid_row_line_h());
+        // 单元格沿用原有的非代码样式，只对代码启用正文的富文本胶囊排版。
+        self.key_spans.clear();
+        self.footnote_spans.clear();
+        self.bg_pill_spans.clear();
     }
 
     pub(crate) fn display_index(&self, source: usize) -> usize {
@@ -899,12 +919,19 @@ pub(crate) struct RichSubline {
     pub chunks: Vec<RichChunk>,
     pub extra_top: Pixels,
     pub extra_bottom: Pixels,
-    pub code_pills: Vec<Bounds<Pixels>>,
+    pub code_pills: Vec<(Range<usize>, Bounds<Pixels>)>,
 }
 
 impl RichSubline {
     pub fn height(&self, line_height: Pixels) -> Pixels {
         line_height + self.extra_top + self.extra_bottom
+    }
+
+    pub fn width(&self) -> Pixels {
+        let text_right = self.chunks.last().map_or(px(0.), |chunk| chunk.x_end);
+        self.code_pills
+            .last()
+            .map_or(text_right, |(_, pill)| text_right.max(pill.right()))
     }
 }
 
@@ -1076,7 +1103,7 @@ fn inline_inset_for_piece(
     {
         return InlineInset {
             outer_x: px(metrics::INLINE_CODE_MARGIN_X * font_scale),
-            pad_x: px(metrics::INLINE_CODE_PAD_X * font_scale),
+            pad_x: inline_code::padding_x(projection.font_size),
             has_left_edge: seg.start == owner.start,
             has_right_edge: seg.end == owner.end,
         };
@@ -1219,7 +1246,7 @@ pub(crate) fn shape_rich_row(
             let range = first.display_range.start..last.display_range.end;
             let mut top = px(0.);
             let mut bottom = px(0.);
-            let mut code_pills = Vec::<Bounds<Pixels>>::new();
+            let mut code_pills = Vec::<(Range<usize>, Bounds<Pixels>)>::new();
             let mut last_code = None;
             for chunk in chunks.iter() {
                 if let Some(image) = &chunk.formula {
@@ -1254,13 +1281,21 @@ pub(crate) fn shape_rich_row(
                         size(chunk.x_end - chunk.x_start, vertical.bottom - vertical.top),
                     );
                     // 一个代码片段可包含多个排版块，每个折行只绘制一个背景。
-                    if last_code == Some(code_index) && let Some(last) = code_pills.last_mut() {
+                    if last_code == Some(code_index)
+                        && let Some((range, last)) = code_pills.last_mut()
+                    {
+                        range.end = chunk.display_range.end;
                         *last = last.union(&rect);
                     } else {
-                        code_pills.push(rect);
+                        code_pills.push((chunk.display_range.clone(), rect));
                     }
                     last_code = Some(code_index);
                 }
+            }
+            let padding = inline_code::padding_x(projection.font_size);
+            for (_, rect) in &mut code_pills {
+                rect.origin.x -= padding;
+                rect.size.width = (rect.size.width + padding * 2.).max(px(6.));
             }
             sublines.push(RichSubline {
                 display_range: range,
@@ -1950,6 +1985,22 @@ mod tests {
         assert_eq!(projection.code_spans(), &[0..6]);
         assert_eq!(projection.runs[0].background_color, None);
         assert_eq!(projection.runs[1].background_color, Some(sel_bg));
+    }
+
+    #[test]
+    fn table_selection_preserves_inline_code_scale_across_split_runs() {
+        let theme = theme::dark();
+        let text = "`代码gyp` 后";
+        let mut projection = project(text, RenderMode::Live, &[]);
+        let selection = 1..1 + "代码".len();
+        projection.apply_cell_styling(theme.text.secondary, true, Some(&selection), &theme);
+
+        // 选区拆分中文与拉丁字符后，整段代码仍应采用正文的字号比例。
+        assert_eq!(projection.runs.len(), projection.run_scales.len());
+        assert_eq!(projection.runs[0].len, "代码".len());
+        assert_eq!(projection.run_scales[0].scale, metrics::INLINE_CODE_SCALE);
+        assert_eq!(projection.run_scales[1].scale, metrics::INLINE_CODE_SCALE);
+        assert_eq!(projection.run_scales[2].scale, 1.);
     }
 
     #[test]

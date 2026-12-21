@@ -16,8 +16,8 @@ use crate::ui::{
         BackTab, Backspace, Copy, Delete, Down, Enter, ExitCodeBlock, Left, Paste, Right, Tab,
         TableDeleteRow, Up,
     },
-    inline_code::{self, CodeText, CodeTextStyle},
-    theme::{ActiveTheme, Theme, UI_FONT, fade, metrics, mix},
+    inline_code,
+    theme::{ActiveTheme, Theme, UI_FONT, fade, metrics},
 };
 
 const WRAP_MIN_EMS: f32 = 10.0;
@@ -184,7 +184,7 @@ pub fn grid_for_row<H: TableHost>(
 fn measure_col_widths<H: TableHost>(
     host: &H,
     table: &Table,
-    projected: &[Vec<Option<ProjectedCell>>],
+    projected: &[Vec<Option<ProjectedCell<H::CodeCellProjection>>>],
     selected: Option<GridSelection>,
     available_width: Pixels,
     theme: Theme,
@@ -216,6 +216,7 @@ fn measure_col_widths<H: TableHost>(
             let is_editing_here = selected.is_some()
                 && grid.edit.is_some()
                 && grid.edit_cell == Some((row_index, col));
+            let padding = padding + if col == 0 { 0. } else { 1. };
 
             let (line_w, atom_w) = if is_editing_here && let Some(field) = &grid.edit {
                 let raw = field.read(cx).text();
@@ -244,7 +245,17 @@ fn measure_col_widths<H: TableHost>(
                     (lw, aw)
                 }
             } else if let Some(Some(proj)) = projected.get(row_index).and_then(|r| r.get(col)) {
-                if proj.display.is_empty() {
+                if let Some(code) = &proj.code {
+                    let lw = f32::from(host.code_cell_width(code, window));
+                    let aw = max_unbreakable_atom_width(
+                        &proj.display,
+                        font_size,
+                        is_header,
+                        text_color,
+                        window,
+                    ) + f32::from(inline_code::padding_x(px(font_size))) * 2.;
+                    (lw, aw)
+                } else if proj.display.is_empty() {
                     (0.0, 0.0)
                 } else {
                     let lw = f32::from(
@@ -327,7 +338,7 @@ fn grid_view<H: TableHost>(
         .then(|| host.doc_selection_range())
         .filter(|sel| !sel.is_empty() && sel.start < range.end && range.start < sel.end);
     let cell_spans = Table::cell_spans(&host.doc_slice(range.clone()));
-    let projected: Vec<Vec<Option<ProjectedCell>>> = table
+    let projected: Vec<Vec<Option<ProjectedCell<H::CodeCellProjection>>>> = table
         .rows
         .iter()
         .enumerate()
@@ -609,6 +620,7 @@ fn grid_view<H: TableHost>(
                 is_last_col,
                 theme,
                 entity,
+                window,
             );
 
             if row_index == 0 && !measure_only {
@@ -989,7 +1001,7 @@ fn render_cell<H: TableHost>(
     range: &Range<usize>,
     cell_id: (usize, usize),
     cell: &str,
-    projected: Option<&ProjectedCell>,
+    projected: Option<&ProjectedCell<H::CodeCellProjection>>,
     cell_width: Pixels,
     columns: usize,
     alignment: Alignment,
@@ -1000,6 +1012,7 @@ fn render_cell<H: TableHost>(
     is_last_col: bool,
     theme: Theme,
     entity: &Entity<H>,
+    window: &Window,
 ) -> Stateful<Div> {
     let start = range.start;
     let (row_index, column) = cell_id;
@@ -1146,31 +1159,17 @@ fn render_cell<H: TableHost>(
                 .text_size(px(grid_font_size))
                 .when(alignment == Alignment::Center, |el| el.text_center())
                 .when(alignment == Alignment::Right, |el| el.text_right());
-            if !proj.code_spans.is_empty() {
-                box_el = box_el.child(CodeText {
-                    text: proj.display.clone(),
-                    runs: proj.runs.clone(),
-                    code_spans: proj.code_spans.clone(),
-                    selection: proj.selection.clone(),
-                    style: CodeTextStyle {
-                        font_size: px(grid_font_size),
-                        line_height: px(row_line_h),
-                        padding: inline_code::padding_y(scale.text_scale),
-                        align: match alignment {
-                            Alignment::Center => TextAlign::Center,
-                            Alignment::Right => TextAlign::Right,
-                            _ => TextAlign::Left,
-                        },
-                        background: theme.markdown.inline_code_bg.into(),
-                        selected_background: mix(
-                            theme.markdown.inline_code_bg,
-                            theme.states.sel,
-                            0.55,
-                        )
-                        .into(),
-                    },
-                    layout_sink: None,
-                });
+            if let Some(code) = &proj.code {
+                let border = px(if column == 0 { 0. } else { 1. });
+                let width = (cell_width - px(cell_pad_x * 2.) - border).max(px(1.));
+                box_el = box_el.child(host.render_code_cell(
+                    code,
+                    proj.selection.clone(),
+                    width,
+                    alignment,
+                    theme,
+                    window,
+                ));
             } else if !proj.display.is_empty() {
                 box_el = box_el.child(StyledText::new(proj.display.clone()).with_runs(proj.runs.clone()));
             }

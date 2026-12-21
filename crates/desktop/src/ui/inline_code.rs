@@ -4,6 +4,13 @@ use std::{cell::RefCell, ops::Range, rc::Rc};
 
 use gpui::*;
 
+use super::theme::metrics;
+
+pub(crate) fn padding_x(font_size: Pixels) -> Pixels {
+    let scale = (f32::from(font_size) / metrics::BODY_SIZE).max(0.5);
+    px(metrics::INLINE_CODE_PAD_X * scale)
+}
+
 pub(crate) fn padding_y(text_scale: f32) -> Pixels {
     px(2. * text_scale)
 }

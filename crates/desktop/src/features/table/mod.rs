@@ -8,8 +8,8 @@ mod toolbar;
 
 use std::ops::Range;
 
-use gpui::{Context, Rgba, SharedString, TextRun, Window};
-use pumice_core::Markdown;
+use gpui::{AnyElement, Context, Pixels, Rgba, SharedString, TextRun, Window};
+use pumice_core::{Alignment, Markdown};
 
 use crate::ui::theme::{EditorScale, Theme};
 
@@ -22,15 +22,17 @@ pub use actions::{
 pub use render::{grid_for_row, hit_table_offset};
 pub use state::TableState;
 
-pub struct ProjectedCell {
+pub struct ProjectedCell<C> {
     pub(crate) display: SharedString,
     pub(crate) runs: Vec<TextRun>,
-    pub(crate) code_spans: Vec<Range<usize>>,
+    pub(crate) code: Option<C>,
     pub(crate) selection: Option<Range<usize>>,
 }
 
 /// 表格渲染与编辑对宿主编辑器的最小依赖契约。
 pub trait TableHost: Sized + 'static {
+    type CodeCellProjection;
+
     fn table_state(&self) -> &TableState;
     fn table_state_mut(&mut self) -> &mut TableState;
     fn editor_source(&self) -> bool;
@@ -54,5 +56,15 @@ pub trait TableHost: Sized + 'static {
         is_header: bool,
         doc_sel: Option<&Range<usize>>,
         theme: &Theme,
-    ) -> ProjectedCell;
+    ) -> ProjectedCell<Self::CodeCellProjection>;
+    fn code_cell_width(&self, cell: &Self::CodeCellProjection, window: &Window) -> Pixels;
+    fn render_code_cell(
+        &self,
+        cell: &Self::CodeCellProjection,
+        selection: Option<Range<usize>>,
+        width: Pixels,
+        alignment: Alignment,
+        theme: Theme,
+        window: &Window,
+    ) -> AnyElement;
 }

@@ -305,7 +305,6 @@ impl Geometry {
             });
         }
 
-        let h_pad = px(metrics::INLINE_CODE_PAD_X * text_scale);
         let radius = Corners::all(px(3.));
 
         if !projection.code_spans().is_empty()
@@ -313,23 +312,13 @@ impl Geometry {
         {
             let mut top = self.bounds.top();
             for sub in sublines {
-                for rect in &sub.code_pills {
-                    let pill = Bounds::new(
-                        point(
-                            self.bounds.left() + rect.left() - h_pad,
-                            top + sub.extra_top + rect.top(),
-                        ),
-                        size((rect.size.width + h_pad * 2.).max(px(6.)), rect.size.height),
-                    );
-                    window.paint_quad(quad(
-                        pill,
-                        radius,
-                        theme.markdown.inline_code_bg,
-                        Edges::all(px(1.)),
-                        fade(theme.markdown.inline_code_border, 0.5),
-                        BorderStyle::default(),
-                    ));
-                }
+                Self::paint_subline_code_pills(
+                    sub,
+                    point(self.bounds.left(), top),
+                    None,
+                    theme,
+                    window,
+                );
                 top += sub.height(self.line_height);
             }
         }
@@ -373,6 +362,68 @@ impl Geometry {
                 );
                 window.paint_quad(fill(pill, theme.markdown.footnote_bg).corner_radii(fn_radius));
             });
+        }
+    }
+
+    pub(super) fn paint_subline_code_pills(
+        sub: &RichSubline,
+        origin: Point<Pixels>,
+        selection: Option<(&Range<usize>, Hsla)>,
+        theme: &Theme,
+        window: &mut Window,
+    ) {
+        let radius = Corners::all(px(3.));
+        let border = fade(theme.markdown.inline_code_border, 0.5);
+        for (range, rect) in &sub.code_pills {
+            let pill = Bounds::new(
+                origin + rect.origin + point(px(0.), sub.extra_top),
+                rect.size,
+            );
+            let mut background: Hsla = theme.markdown.inline_code_bg.into();
+            if let Some((selection, color)) = selection
+                && range.start < selection.end
+                && selection.start < range.end
+            {
+                let start = range.start.max(selection.start);
+                let end = range.end.min(selection.end);
+                if start == range.start && end == range.end {
+                    background = color;
+                } else {
+                    let (text_left, text_right) = Self::rich_span_x_range(sub, start, end);
+                    let left = if start == range.start {
+                        pill.left()
+                    } else {
+                        origin.x + text_left
+                    };
+                    let right = if end == range.end {
+                        pill.right()
+                    } else {
+                        origin.x + text_right
+                    };
+                    if left < right {
+                        // 局部选区复用整个胶囊的轮廓，内部颜色交界保持平直。
+                        window.paint_quad(fill(pill, background).corner_radii(radius));
+                        let mask = ContentMask {
+                            bounds: Bounds::new(
+                                point(left, pill.top()),
+                                size(right - left, pill.size.height),
+                            ),
+                        };
+                        window.with_content_mask(Some(mask), |window| {
+                            window.paint_quad(fill(pill, color).corner_radii(radius));
+                        });
+                        background = transparent_black();
+                    }
+                }
+            }
+            window.paint_quad(quad(
+                pill,
+                radius,
+                background,
+                Edges::all(px(1.)),
+                border,
+                BorderStyle::default(),
+            ));
         }
     }
 

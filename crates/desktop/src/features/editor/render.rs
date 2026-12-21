@@ -18,7 +18,7 @@ use super::{
     geometry::{Geometry, hit},
     layout, picture,
     projection::{
-        Projection, RowLayout, extract_bg_spans, shape_rich_row, shape_unwrapped_line,
+        Projection, RichSubline, RowLayout, extract_bg_spans, shape_rich_row, shape_unwrapped_line,
         should_draw_heading_underline,
     },
     state::{
@@ -3128,6 +3128,77 @@ fn code_row_padding(code_info: Option<&CodeRowInfo>) -> (Pixels, Pixels) {
     }
 }
 
+pub(super) fn render_code_cell(
+    projection: &Projection,
+    selection: Option<Range<usize>>,
+    width: Pixels,
+    alignment: pumice_core::Alignment,
+    theme: Theme,
+    window: &Window,
+) -> AnyElement {
+    let sublines = shape_rich_row(projection, width, window);
+    let line_height = projection.line_height;
+    let height = sublines
+        .iter()
+        .fold(px(0.), |total, sub| total + sub.height(line_height));
+    let selected_bg = mix(theme.markdown.inline_code_bg, theme.states.sel, 0.55).into();
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, cx| {
+            let mut y = bounds.top();
+            for sub in &sublines {
+                // 对齐对象包含代码左右内边距，文字与胶囊一起移动。
+                let remaining = (bounds.size.width - sub.width()).max(px(0.));
+                let indent = match alignment {
+                    pumice_core::Alignment::Center => remaining.half(),
+                    pumice_core::Alignment::Right => remaining,
+                    _ => px(0.),
+                };
+                let origin = point(bounds.left() + indent, y);
+                let selection = selection.as_ref().map(|range| (range, selected_bg));
+                Geometry::paint_subline_code_pills(sub, origin, selection, &theme, window);
+                paint_rich_subline_text(sub, origin, line_height, true, window, cx);
+                y += sub.height(line_height);
+            }
+        },
+    )
+    .w_full()
+    .h(height)
+    .into_any_element()
+}
+
+fn paint_rich_subline_text(
+    sub: &RichSubline,
+    origin: Point<Pixels>,
+    line_height: Pixels,
+    paint_background: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    for chunk in &sub.chunks {
+        let origin = origin + point(chunk.x_start, sub.extra_top + chunk.y_offset);
+        if let Some(image) = &chunk.formula {
+            let size = size(
+                chunk.x_end - chunk.x_start,
+                (image.ascent + image.descent) * chunk.formula_scale,
+            );
+            let _ = window.paint_image(
+                Bounds::new(origin, size),
+                Corners::default(),
+                image.image.clone(),
+                0,
+                false,
+            );
+        } else if let Some(text) = &chunk.shaped {
+            if paint_background {
+                let _ =
+                    text.paint_background(origin, line_height, TextAlign::Left, None, window, cx);
+            }
+            let _ = text.paint(origin, line_height, TextAlign::Left, None, window, cx);
+        }
+    }
+}
+
 fn render_text_layer(shape: &Rc<ShapeEntry>, line_height: Pixels) -> AnyElement {
     if matches!(shape.layout, RowLayout::Rich(_)) {
         let shape = Rc::clone(shape);
@@ -3139,19 +3210,14 @@ fn render_text_layer(shape: &Rc<ShapeEntry>, line_height: Pixels) -> AnyElement 
                 };
                 let mut sub_y = bounds.top();
                 for sub in sublines {
-                    for chunk in &sub.chunks {
-                        let origin = point(bounds.left() + chunk.x_start, sub_y + sub.extra_top + chunk.y_offset);
-                        if let Some(image) = &chunk.formula {
-                            let size = size(
-                                chunk.x_end - chunk.x_start,
-                                (image.ascent + image.descent) * chunk.formula_scale,
-                            );
-                            let _ = window.paint_image(Bounds::new(origin, size), Corners::default(),
-                                image.image.clone(), 0, false);
-                        } else if let Some(text) = &chunk.shaped {
-                            let _ = text.paint(origin, line_height, TextAlign::default(), None, window, cx);
-                        }
-                    }
+                    paint_rich_subline_text(
+                        sub,
+                        point(bounds.left(), sub_y),
+                        line_height,
+                        false,
+                        window,
+                        cx,
+                    );
                     sub_y += sub.height(line_height);
                 }
             },
