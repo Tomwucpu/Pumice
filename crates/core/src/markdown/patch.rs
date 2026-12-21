@@ -137,6 +137,28 @@ impl Markdown {
                 stretch_span(span, start, end, delta);
             }
         }
+        for entry in &mut self.math_index.blocks {
+            let mut span = entry.start..entry.end;
+            stretch_span(&mut span, start, end, delta);
+            entry.start = span.start;
+            entry.end = span.end;
+            stretch_span(&mut entry.content, start, end, delta);
+        }
+        for label in &mut self.math_index.labels {
+            if label.block_start >= end {
+                label.block_start = (label.block_start as isize + delta) as usize;
+            } else if label.block_start > start {
+                label.block_start = start;
+            }
+        }
+        for def in &mut self.math_index.macro_defs {
+            if def.block_start >= end {
+                def.block_start = (def.block_start as isize + delta) as usize;
+            } else if def.block_start > start {
+                def.block_start = start;
+            }
+            stretch_span(&mut def.range, start, end, delta);
+        }
         for s in &mut self.inline_spans {
             for r in [&mut s.owner, &mut s.open, &mut s.close, &mut s.content] {
                 stretch_span(r, start, end, delta);
@@ -257,6 +279,23 @@ impl Markdown {
                 && patch_span(&mut formula.close, &edit, delta, false)
                 && patch_span(&mut formula.range, &edit, delta, true)
                 && patch_span(&mut formula.content, &edit, delta, true)
+        });
+        self.math_index.blocks.retain_mut(|entry| {
+            let mut span = entry.start..entry.end;
+            let keep = patch_span(&mut span, &edit, delta, true)
+                && patch_span(&mut entry.content, &edit, delta, true);
+            if keep {
+                entry.start = span.start;
+                entry.end = span.end;
+            }
+            keep
+        });
+        for label in &mut self.math_index.labels {
+            label.block_start = shift_bound(label.block_start, &edit, delta);
+        }
+        self.math_index.macro_defs.retain_mut(|def| {
+            def.block_start = shift_bound(def.block_start, &edit, delta);
+            patch_span(&mut def.range, &edit, delta, false)
         });
         self.inline_spans.retain_mut(|s| {
             let keep = patch_span(&mut s.open, &edit, delta, false)
@@ -495,6 +534,41 @@ impl Markdown {
             formula
         }));
         self.math.sort_by_key(|formula| formula.range.start);
+        self.math_index
+            .blocks
+            .retain(|entry| !(entry.start < range.end && range.start < entry.end));
+        self.math_index
+            .blocks
+            .extend(fresh.math_index.blocks.into_iter().map(|mut entry| {
+                entry.start += shift;
+                entry.end += shift;
+                shift_span(&mut entry.content, shift as isize);
+                entry
+            }));
+        self.math_index.blocks.sort_by_key(|entry| entry.start);
+        self.math_index
+            .labels
+            .retain(|entry| !(entry.block_start >= range.start && entry.block_start < range.end));
+        self.math_index
+            .labels
+            .extend(fresh.math_index.labels.into_iter().map(|mut entry| {
+                entry.block_start += shift;
+                entry
+            }));
+        self.math_index.labels.sort_by_key(|entry| entry.block_start);
+        self.math_index
+            .macro_defs
+            .retain(|def| !hit(&def.range));
+        self.math_index
+            .macro_defs
+            .extend(fresh.math_index.macro_defs.into_iter().map(|mut def| {
+                def.block_start += shift;
+                shift_span(&mut def.range, shift as isize);
+                def
+            }));
+        self.math_index
+            .macro_defs
+            .sort_by_key(|def| (def.block_start, def.range.start));
         self.inline_spans.retain(|s| !hit(&s.owner));
         self.inline_spans
             .extend(fresh.inline_spans.into_iter().map(|mut s| {

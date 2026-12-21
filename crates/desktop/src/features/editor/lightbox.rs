@@ -83,12 +83,59 @@ impl LightboxContent {
     }
 
     fn from_formula(image: FormulaImage) -> Self {
+        let body_w = f32::from(image.width).max(1.0);
+        let body_a = f32::from(image.ascent).max(0.0);
+        let body_d = f32::from(image.descent).max(0.0);
+        let body_h = (body_a + body_d).max(1.0);
+        let Some(tag) = image.tag_image else {
+            return Self::Raster {
+                image: image.image,
+                svg: image.svg,
+                logical_w: body_w,
+                logical_h: body_h,
+                base_scale: image.raster_scale,
+            };
+        };
+
+        let gap = 24.0_f32;
+        let tag_w = f32::from(tag.width).max(1.0);
+        let tag_a = f32::from(tag.ascent).max(0.0);
+        let tag_d = f32::from(tag.descent).max(0.0);
+        let tag_h = (tag_a + tag_d).max(1.0);
+        let max_a = body_a.max(tag_a);
+        let max_d = body_d.max(tag_d);
+        let total_w = body_w + gap + tag_w;
+        let total_h = (max_a + max_d).max(1.0);
+        let body_y = max_a - body_a;
+        let tag_y = max_a - tag_a;
+
+        // 拼接主公式与编号为单一组合 SVG（前缀隔离编号 defs ID，避免重名冲突）。
+        let body_nested = rewrite_svg_root_box(&image.svg, 0.0, body_y, body_w, body_h);
+        let tag_prefixed = tag
+            .svg
+            .replace("id=\"MJX-", "id=\"TAG-MJX-")
+            .replace("href=\"#MJX-", "href=\"#TAG-MJX-");
+        let tag_nested = rewrite_svg_root_box(&tag_prefixed, body_w + gap, tag_y, tag_w, tag_h);
+        let combined_svg: Arc<str> = Arc::from(format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"{total_w}\" height=\"{total_h}\" viewBox=\"0 0 {total_w} {total_h}\">{body_nested}{tag_nested}</svg>"
+        ));
+
+        let scale = image.raster_scale.min(tag.raster_scale).max(1.0);
+        let combined_image = compose_tagged_render_image(
+            &image.image,
+            &tag.image,
+            body_y,
+            tag_y,
+            gap,
+            scale,
+        )
+        .unwrap_or(image.image);
         Self::Raster {
-            image: image.image,
-            svg: image.svg,
-            logical_w: f32::from(image.width).max(1.0),
-            logical_h: f32::from(image.ascent + image.descent).max(1.0),
-            base_scale: image.raster_scale,
+            image: combined_image,
+            svg: combined_svg,
+            logical_w: total_w,
+            logical_h: total_h,
+            base_scale: scale,
         }
     }
 
@@ -104,6 +151,97 @@ impl LightboxContent {
             },
         }
     }
+}
+
+/// 改写内嵌 `<svg>` 根标签的 `x`/`y`/`width`/`height`，保留原 `viewBox` 供组合 SVG 高清重光栅化。
+fn rewrite_svg_root_box(svg: &str, x: f32, y: f32, w: f32, h: f32) -> String {
+    let Some(start) = svg.find("<svg") else {
+        return svg.to_owned();
+    };
+    let Some(rel_end) = svg[start..].find('>') else {
+        return svg.to_owned();
+    };
+    let end = start + rel_end;
+    let open_tag = &svg[start..end];
+    let mut kept = String::with_capacity(open_tag.len() + 64);
+    kept.push_str("<svg");
+    let mut rest = &open_tag[4..];
+    while !rest.is_empty() {
+        let trimmed = rest.trim_start();
+        if trimmed.is_empty() {
+            break;
+        }
+        let Some(eq) = trimmed.find('=') else {
+            break;
+        };
+        let name = trimmed[..eq].trim();
+        let after_eq = trimmed[eq + 1..].trim_start();
+        let Some(quote) = after_eq.as_bytes().first().copied().filter(|b| matches!(b, b'"' | b'\'')) else {
+            break;
+        };
+        let val_start = 1;
+        let Some(val_end_rel) = after_eq[val_start..].find(quote as char) else {
+            break;
+        };
+        let attr_end = val_start + val_end_rel + 1;
+        if !matches!(name, "x" | "y" | "width" | "height") {
+            kept.push(' ');
+            kept.push_str(name);
+            kept.push('=');
+            kept.push_str(&after_eq[..attr_end]);
+        }
+        rest = &after_eq[attr_end..];
+    }
+    kept.push_str(&format!(" x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\""));
+    let mut out = String::with_capacity(svg.len() + 64);
+    out.push_str(&svg[..start]);
+    out.push_str(&kept);
+    out.push_str(&svg[end..]);
+    out
+}
+
+/// 将已光栅化的主公式与编号位图横向合成为一张灯箱初帧图像（均已为 BGRA 字节排布）。
+fn compose_tagged_render_image(
+    body: &RenderImage,
+    tag: &RenderImage,
+    body_y: f32,
+    tag_y: f32,
+    gap: f32,
+    scale: f32,
+) -> Option<Arc<RenderImage>> {
+    let body_bytes = body.as_bytes(0)?;
+    let tag_bytes = tag.as_bytes(0)?;
+    let bw = u32::try_from(body.size(0).width.0).ok()?;
+    let bh = u32::try_from(body.size(0).height.0).ok()?;
+    let tw = u32::try_from(tag.size(0).width.0).ok()?;
+    let th = u32::try_from(tag.size(0).height.0).ok()?;
+    if bw == 0 || bh == 0 || tw == 0 || th == 0 {
+        return None;
+    }
+    let gap_px = (gap * scale).round().max(1.0) as u32;
+    let body_dy = (body_y * scale).round().max(0.0) as u32;
+    let tag_dy = (tag_y * scale).round().max(0.0) as u32;
+    let out_w = bw.checked_add(gap_px)?.checked_add(tw)?;
+    let out_h = body_dy.checked_add(bh)?.max(tag_dy.checked_add(th)?).max(1);
+    if u64::from(out_w) * u64::from(out_h) > 16_000_000 {
+        return None;
+    }
+    let mut out = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+    let blit = |dst: &mut [u8], src: &[u8], sw: u32, sh: u32, dx: u32, dy: u32| {
+        let row_bytes = (sw as usize) * 4;
+        for row in 0..sh {
+            let src_off = (row as usize) * row_bytes;
+            let dst_off = (((dy + row) as usize) * (out_w as usize) + (dx as usize)) * 4;
+            if src_off + row_bytes <= src.len() && dst_off + row_bytes <= dst.len() {
+                dst[dst_off..dst_off + row_bytes]
+                    .copy_from_slice(&src[src_off..src_off + row_bytes]);
+            }
+        }
+    };
+    blit(&mut out, body_bytes, bw, bh, 0, body_dy);
+    blit(&mut out, tag_bytes, tw, th, bw + gap_px, tag_dy);
+    let rgba = image::RgbaImage::from_raw(out_w, out_h, out)?;
+    Some(Arc::new(RenderImage::new([image::Frame::new(rgba)])))
 }
 
 /// 灯箱内容来源键，用于切换明暗主题时从对应渲染器重新取图。
@@ -1658,7 +1796,7 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(formula) = self.math_by_start(start).cloned() else {
+        let Some(formula) = self.math_by_start(start) else {
             return;
         };
         let dark = cx.theme().dark;
@@ -1670,6 +1808,9 @@ impl EditorView {
         let Some(image) = self.math_renderer.peek_ok(&key) else {
             return;
         };
+        if image.empty_macro {
+            return;
+        }
         self.present_lightbox(
             LightboxContent::from_formula(image),
             LightboxSource::Math(key),
@@ -2026,5 +2167,35 @@ mod tests {
         let exact_target = centered_offset(content, viewport, anim_state.to);
         assert!((exact_end.x - exact_target.x).abs() < 1e-3);
         assert!((exact_end.y - exact_target.y).abs() < 1e-3);
+    }
+
+    #[test]
+    fn tagged_formula_lightbox_composes_valid_svg_and_bitmap() {
+        use std::sync::Arc;
+        let body_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 40" width="100" height="40"><defs><path id="MJX-1" d="M0 0h10v10H0z"/></defs><rect x="0" y="0" width="100" height="40" fill="#111111"/></svg>"##;
+        let tag_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 30 40" width="30" height="40"><defs><path id="MJX-1" d="M0 0h5v5H0z"/></defs><rect x="0" y="0" width="30" height="40" fill="#222222"/></svg>"##;
+        let body_nested = super::rewrite_svg_root_box(body_svg, 0.0, 0.0, 100.0, 40.0);
+        let tag_prefixed = tag_svg
+            .replace("id=\"MJX-", "id=\"TAG-MJX-")
+            .replace("href=\"#MJX-", "href=\"#TAG-MJX-");
+        let tag_nested = super::rewrite_svg_root_box(&tag_prefixed, 124.0, 0.0, 30.0, 40.0);
+        let combined = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"154\" height=\"40\" viewBox=\"0 0 154 40\">{body_nested}{tag_nested}</svg>"
+        );
+        let tree = resvg::usvg::Tree::from_str(&combined, &resvg::usvg::Options::default())
+            .expect("组合带编号 SVG 应能被 usvg 解析");
+        assert!((tree.size().width() - 154.0).abs() < 0.1);
+        assert!((tree.size().height() - 40.0).abs() < 0.1);
+
+        let body_img = Arc::new(gpui::RenderImage::new([image::Frame::new(
+            image::RgbaImage::from_pixel(20, 10, image::Rgba([0, 0, 255, 255])),
+        )]));
+        let tag_img = Arc::new(gpui::RenderImage::new([image::Frame::new(
+            image::RgbaImage::from_pixel(8, 10, image::Rgba([255, 0, 0, 255])),
+        )]));
+        let merged = super::compose_tagged_render_image(&body_img, &tag_img, 0.0, 0.0, 4.0, 2.0)
+            .expect("位图合成应成功");
+        assert_eq!(merged.size(0).width.0, 20 + 8 + 8);
+        assert_eq!(merged.size(0).height.0, 10);
     }
 }

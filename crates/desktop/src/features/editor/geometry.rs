@@ -572,6 +572,55 @@ impl Geometry {
             .map(|chunk| self.projection().source_index(chunk.display_range.start))
     }
 
+    /// 命中公式内 `\eqref` / `\ref` 交叉引用热区，返回对应的目标标签名。
+    pub fn eq_link_at(&self, point: Point<Pixels>) -> Option<String> {
+        if !self.bounds.contains(&point) {
+            return None;
+        }
+        let RowLayout::Rich(sublines) = self.layout() else {
+            return None;
+        };
+        let mut sub_y = self.bounds.top();
+        for sub in sublines {
+            let sub_h = sub.height(self.line_height);
+            if point.y >= sub_y && point.y < sub_y + sub_h {
+                for chunk in &sub.chunks {
+                    let Some(image) = &chunk.formula else {
+                        continue;
+                    };
+                    if image.eq_links.is_empty() {
+                        continue;
+                    }
+                    let origin = gpui::point(
+                        self.bounds.left() + chunk.x_start,
+                        sub_y + sub.extra_top + chunk.y_offset,
+                    );
+                    let w = chunk.x_end - chunk.x_start;
+                    let h = (image.ascent + image.descent) * chunk.formula_scale;
+                    if w <= px(0.) || h <= px(0.) {
+                        continue;
+                    }
+                    let rect = Bounds::new(origin, size(w, h));
+                    if !rect.contains(&point) {
+                        continue;
+                    }
+                    let nx = f32::from(point.x - rect.left()) / f32::from(w);
+                    let ny = f32::from(point.y - rect.top()) / f32::from(h);
+                    if let Some(link) = image.eq_links.iter().find(|link| {
+                        nx >= link.x
+                            && nx <= link.x + link.w
+                            && ny >= link.y
+                            && ny <= link.y + link.h
+                    }) {
+                        return Some(link.label.clone());
+                    }
+                }
+            }
+            sub_y += sub_h;
+        }
+        None
+    }
+
     /// 命中折叠态 Emoji 显示字形的包围盒，返回对应 `:shortcode:` 源区间。
     pub fn emoji_at(&self, point: Point<Pixels>) -> Option<Range<usize>> {
         if !self.bounds.contains(&point) {

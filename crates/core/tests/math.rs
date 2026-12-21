@@ -1,4 +1,7 @@
-use pumice_core::{BlockTree, Markdown, MarkdownOptions, MathKind, Style, TopBlockKind};
+use pumice_core::{
+    BlockTree, Markdown, MarkdownOptions, MathAutoNumbering, MathDelimiter, MathKind, Style,
+    TopBlockKind, count_doc_stats, markdown_to_html, needs_editing_line_guard,
+};
 
 fn with_inline() -> MarkdownOptions {
     MarkdownOptions {
@@ -15,14 +18,18 @@ fn formulas_keep_byte_ranges_and_display_blocks_when_inline_is_disabled() {
     let formulas: Vec<_> = md
         .math
         .iter()
-        .map(|f| (f.kind, &source[f.content.clone()]))
+        .map(|f| (f.kind, f.delimiter, &source[f.content.clone()]))
         .collect();
     assert_eq!(
         formulas,
         vec![
-            (MathKind::Inline, "E = mc^2"),
-            (MathKind::Inline, "A = \\pi r^2"),
-            (MathKind::Display, "\\ce{2H2 + O2 ->[点燃] 2H2O}\r\n"),
+            (MathKind::Inline, MathDelimiter::Dollar, "E = mc^2"),
+            (MathKind::Inline, MathDelimiter::DoubleDollar, "A = \\pi r^2"),
+            (
+                MathKind::Display,
+                MathDelimiter::DoubleDollar,
+                "\\ce{2H2 + O2 ->[点燃] 2H2O}\r\n"
+            ),
         ]
     );
     assert_eq!(Markdown::parse(source).math.len(), 1);
@@ -60,4 +67,245 @@ fn checks_escapes_currency_markdown_and_code() {
             .iter()
             .any(|style| style.style == Style::Emphasis)
     );
+}
+
+#[test]
+fn latex_paren_and_bracket_delimiters_match_typora_1_14_9() {
+    let source = "\
+- 美元符号定界符：质能方程 $E = mc^2$，求根 $x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}$。
+- LaTeX 定界符：欧拉恒等式 \\(e^{i\\pi} + 1 = 0\\)，集合关系 \\(A \\cap B \\subseteq A \\cup B\\)。
+- 货币符号防误触：价格从 \\$19.99 涨到 \\$29.99；转义 \\\\(not_math\\\\) 与 `$a$`、`\\(b\\)`。
+
+\\[
+\\int_{-\\infty}^{+\\infty} e^{-x^2} \\, dx = \\sqrt{\\pi}
+\\]
+
+\\[ a_1 + a_2 = b \\]
+";
+    let md = Markdown::parse_with(source, with_inline());
+    let extracted: Vec<_> = md
+        .math
+        .iter()
+        .map(|f| (f.kind, f.delimiter, &source[f.content.clone()]))
+        .collect();
+    assert_eq!(
+        extracted,
+        vec![
+            (MathKind::Inline, MathDelimiter::Dollar, "E = mc^2"),
+            (
+                MathKind::Inline,
+                MathDelimiter::Dollar,
+                "x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}"
+            ),
+            (MathKind::Inline, MathDelimiter::Paren, "e^{i\\pi} + 1 = 0"),
+            (
+                MathKind::Inline,
+                MathDelimiter::Paren,
+                "A \\cap B \\subseteq A \\cup B"
+            ),
+            (
+                MathKind::Display,
+                MathDelimiter::Bracket,
+                "\\int_{-\\infty}^{+\\infty} e^{-x^2} \\, dx = \\sqrt{\\pi}\n"
+            ),
+            (MathKind::Display, MathDelimiter::Bracket, " a_1 + a_2 = b "),
+        ]
+    );
+    // 禁用行内公式时，\(...\) 不解析，但多行/单行 \[...\] 仍解析为块级公式。
+    let off = Markdown::parse_with(source, MarkdownOptions::default());
+    assert_eq!(off.math.len(), 2);
+    assert!(off.math.iter().all(|f| f.kind == MathKind::Display && f.delimiter == MathDelimiter::Bracket));
+    // 公式内的下划线不应触发 Markdown 斜体样式。
+    assert!(
+        !md.styles.iter().any(|s| s.style == Style::Emphasis),
+        "公式内下划线不应泄露为普通强调"
+    );
+}
+
+#[test]
+fn guard_prevents_editing_open_bracket_from_hijacking_next_display_math() {
+    assert!(needs_editing_line_guard(None, "\\["));
+    assert!(needs_editing_line_guard(None, "  \\[  "));
+    assert!(!needs_editing_line_guard(None, "\\[ x \\]"));
+
+    let source = "\\[\n正文\n\\[\nx^2\n\\]\n";
+    let guarded = Markdown::parse_live(source, with_inline(), Some(0));
+    assert_eq!(guarded.math.len(), 1);
+    assert_eq!(&source[guarded.math[0].content.clone()], "x^2\n");
+    assert_eq!(guarded.math[0].delimiter, MathDelimiter::Bracket);
+}
+
+#[test]
+fn math_code_fence_is_atomic_block_while_latex_and_tex_stay_regular_code() {
+    let mut big_math = String::from("```MATH\n");
+    for i in 0..160 {
+        big_math.push_str(&format!("x_{i} = {i} \\\\\n"));
+    }
+    big_math.push_str("```\n\n```latex\n\\section{Hi}\n```\n\n```tex\n\\alpha\n```\n");
+
+    let md = Markdown::parse_with(&big_math, with_inline());
+    assert_eq!(md.code_blocks.len(), 3);
+    assert!(md.code_blocks[0].is_math_fence());
+    assert!(!md.code_blocks[1].is_math_fence());
+    assert!(!md.code_blocks[2].is_math_fence());
+
+    let tree = BlockTree::build(&big_math, &md);
+    // 160 行 math 围栏不得拆分为 CodeChunk。
+    assert_eq!(
+        tree.items
+            .iter()
+            .filter(|b| b.kind == TopBlockKind::CodeChunk)
+            .count(),
+        0
+    );
+    assert_eq!(md.math_index.blocks.len(), 1);
+    assert_eq!(md.math_index.blocks[0].delimiter, MathDelimiter::Fence);
+}
+
+#[test]
+fn doc_index_tracks_manual_tags_ams_and_all_numbering_and_labels() {
+    let source = "\
+$$
+\\sum_{n=1}^{\\infty} \\frac{1}{n^2} = \\frac{\\pi^2}{6} \\label{eq:basel} \\tag{1}
+$$
+
+\\[
+\\begin{align}
+a &= b \\label{eq:a} \\\\
+c &= d \\nonumber \\\\
+e &= f \\label{eq:e}
+\\end{align}
+\\]
+
+```math
+x^2 + y^2 = z^2 \\label{eq:pyth}
+```
+";
+
+    // 1. None 模式：仅手动 \tag 生效
+    let none = Markdown::parse_with(source, with_inline());
+    assert_eq!(none.math_index.blocks.len(), 3);
+    assert_eq!(none.math_index.label_entry("eq:basel").unwrap().tag, "1");
+    assert!(none.math_index.label_entry("eq:a").is_none());
+    assert!(none.math_index.label_entry("eq:pyth").is_none());
+
+    // 2. AMS 模式：align 编号 1、2（跳过 \nonumber），普通 ```math 块不编号
+    let ams_opts = MarkdownOptions {
+        inline_math: true,
+        auto_numbering: MathAutoNumbering::Ams,
+        ..MarkdownOptions::default()
+    };
+    let ams = Markdown::parse_with(source, ams_opts);
+    assert_eq!(ams.math_index.blocks[0].eq_seed, 0);
+    assert_eq!(ams.math_index.blocks[1].eq_seed, 0);
+    assert_eq!(ams.math_index.blocks[1].eq_count, 2);
+    assert_eq!(ams.math_index.blocks[2].eq_seed, 2);
+    assert_eq!(ams.math_index.blocks[2].eq_count, 0);
+    assert_eq!(ams.math_index.label_entry("eq:basel").unwrap().tag, "1");
+    assert_eq!(ams.math_index.label_entry("eq:a").unwrap().tag, "1");
+    assert_eq!(ams.math_index.label_entry("eq:e").unwrap().tag, "2");
+    assert!(ams.math_index.label_entry("eq:pyth").is_none());
+
+    // 3. All 模式：align 消耗 1、2，后续 ```math 消耗 3
+    let all_opts = MarkdownOptions {
+        inline_math: true,
+        auto_numbering: MathAutoNumbering::All,
+        ..MarkdownOptions::default()
+    };
+    let all = Markdown::parse_with(source, all_opts);
+    assert_eq!(all.math_index.blocks[0].eq_count, 0); // 手动 \tag 不消耗自动计数
+    assert_eq!(all.math_index.blocks[1].eq_seed, 0);
+    assert_eq!(all.math_index.blocks[1].eq_count, 2);
+    assert_eq!(all.math_index.blocks[2].eq_seed, 2);
+    assert_eq!(all.math_index.blocks[2].eq_count, 1);
+    assert_eq!(all.math_index.label_entry("eq:pyth").unwrap().tag, "3");
+    assert_eq!(
+        all.math_index.label_entry("eq:pyth").unwrap().block_start,
+        all.math_index.blocks[2].start
+    );
+}
+
+#[test]
+fn doc_index_collects_top_level_macros_in_order_and_skips_begingroup_and_comments() {
+    let source = "\
+$$
+% \\newcommand{\\commented}{0}
+\\newcommand{\\vecA}[1]{\\mathbf{#1}}
+\\DeclareMathOperator*{\\argmax}{arg\\,max}
+$$
+
+$$
+\\begingroup
+\\newcommand{\\localOnly}[1]{\\boldsymbol{#1}}
+\\localOnly{v}
+\\endgroup
+$$
+
+\\[
+\\def\\vecB#1{\\vec{#1}}
+\\vecA{x} + \\vecB{y}
+\\]
+
+末尾行内 $\\vecA{z}$。
+";
+    let md = Markdown::parse_with(source, with_inline());
+    assert_eq!(md.math_index.macro_defs.len(), 3);
+
+    // 第一个块之前无前置宏
+    let b0 = md.math_index.blocks[0].start;
+    let b1 = md.math_index.blocks[1].start;
+    let b2 = md.math_index.blocks[2].start;
+    let inline_start = md.math.last().unwrap().range.start;
+
+    assert!(md.math_index.preamble_before(source, b0).is_none());
+
+    let p1 = md.math_index.preamble_before(source, b1).unwrap();
+    assert!(p1.contains("\\newcommand{\\vecA}[1]{\\mathbf{#1}}"));
+    assert!(p1.contains("\\DeclareMathOperator*{\\argmax}{arg\\,max}"));
+    assert!(!p1.contains("commented"));
+    assert!(!p1.contains("localOnly"));
+
+    // begingroup 内定义不透传给 b2
+    let p2 = md.math_index.preamble_before(source, b2).unwrap();
+    assert!(!p2.contains("localOnly"));
+    assert!(!p2.contains("\\def\\vecB"));
+
+    // 行内公式可看到 b0 和 b2 的全部顶层宏，仍看不到 localOnly
+    let p_end = md.math_index.preamble_before(source, inline_start).unwrap();
+    assert!(p_end.contains("\\vecA"));
+    assert!(p_end.contains("\\def\\vecB#1{\\vec{#1}}"));
+    assert!(!p_end.contains("localOnly"));
+}
+
+#[test]
+fn html_export_and_stats_handle_latex_delimiters_and_math_fence() {
+    let source = "\
+公式 \\(a_1 + b_1\\) 与 $x < y$。
+
+\\[
+\\int_0^1 x^2 \\, dx
+\\]
+
+```math
+E = mc^2
+```
+";
+    let html = markdown_to_html(source, with_inline());
+    assert!(html.contains("$a_1 + b_1$"), "行内 \\(...\\) 应完整导出：{html}");
+    assert!(html.contains("$x &lt; y$"), "行内公式内 < 应转义：{html}");
+    assert!(!html.contains("<em>"), "行内公式下划线不应被导出为斜体：{html}");
+    assert!(html.contains("<p>$$\\int_0^1 x^2 \\, dx$$</p>"), "块级 \\[...\\] 导出失败：{html}");
+    assert!(html.contains("<p>$$E = mc^2$$</p>"), "```math 围栏应导出为块级公式：{html}");
+
+    // 统计对比：` ```math ` 与 `$$` 应得到相同词数（不把 `math` 语言标记计入词数）。
+    let fenced = "```math\nE = mc^2\n```\n";
+    let dollar = "$$\nE = mc^2\n$$\n";
+    assert_eq!(
+        count_doc_stats(fenced, with_inline()).words,
+        count_doc_stats(dollar, with_inline()).words
+    );
+    // 统计应正确识别 \(...\)，不遗漏或误拆分。
+    let paren_stats = count_doc_stats("欧拉 \\(e^{i\\pi} + 1 = 0\\)", with_inline());
+    let dollar_stats = count_doc_stats("欧拉 $e^{i\\pi} + 1 = 0$", with_inline());
+    assert_eq!(paren_stats.words, dollar_stats.words);
 }

@@ -93,6 +93,17 @@ fn settings_keep_table_widths_and_tolerate_missing_field() {
     assert!(!legacy.markdown.enable_highlight);
     assert!(!legacy.markdown.enable_superscript);
     assert!(!legacy.markdown.enable_subscript);
+    assert!(legacy.markdown.enable_inline_math);
+    assert_eq!(
+        legacy.markdown.auto_numbering_for_math,
+        pumice_storage::MathAutoNumbering::None
+    );
+    assert!(!legacy.markdown.allow_physics_conflict);
+
+    // 既有显式关闭的行内公式配置不得被默认值覆盖。
+    let legacy_inline_off: Settings =
+        serde_json::from_str("{\"markdown\":{\"enable_inline_math\":false}}").unwrap();
+    assert!(!legacy_inline_off.markdown.enable_inline_math);
 
     let mut custom = Settings::default();
     custom.markdown = MarkdownSettings {
@@ -100,6 +111,8 @@ fn settings_keep_table_widths_and_tolerate_missing_field() {
         enable_superscript: true,
         enable_subscript: false,
         enable_inline_math: true,
+        auto_numbering_for_math: pumice_storage::MathAutoNumbering::All,
+        allow_physics_conflict: true,
         ..MarkdownSettings::default()
     };
     let custom_json = serde_json::to_string(&custom).unwrap();

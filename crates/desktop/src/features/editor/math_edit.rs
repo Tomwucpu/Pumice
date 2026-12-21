@@ -2,17 +2,18 @@
 
 use std::{
     ops::Range,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use gpui::{prelude::*, *};
-use pumice_core::{MathKind, MathSpan, Selection};
+use pumice_core::{CodeBlock, MathDelimiter, MathDocIndex, MathKind, MathSpan, Selection};
 
 use super::{
     EditorView,
     code_block,
     layout,
-    math_render::{FormulaImage, Key, Rendered},
+    math_render::{FormulaImage, Key, MathTagsMode, Rendered, TagImage},
     preview_state::{ERROR_GRACE_DELAY, PreviewState},
     source_reveal::{PREVIEW_GAP, RevealKind},
 };
@@ -21,31 +22,127 @@ use crate::ui::theme::{Theme, metrics};
 /// 每个公式（块级与行内共用）的编辑期保底预览状态（Stale-While-Revalidate）。
 pub(super) type MathPreviewState = PreviewState<FormulaImage, Key>;
 
+/// 块级公式主体与右对齐编号之间的最小间距与右侧留白。
+pub(super) const MATH_TAG_GAP: f32 = 16.0;
+pub(super) const MATH_TAG_RIGHT_PAD: f32 = 4.0;
+
+/// 将 ` ```math ` 围栏代码块适配为统一的 `MathSpan`，复用编辑、渲染与灯箱逻辑。
+pub(super) fn math_span_from_fence(block: &CodeBlock) -> MathSpan {
+    MathSpan {
+        range: block.range.clone(),
+        open: block.open_line.clone(),
+        close: block
+            .close_line
+            .clone()
+            .unwrap_or(block.range.end..block.range.end),
+        content: block.content.clone(),
+        kind: MathKind::Display,
+        delimiter: MathDelimiter::Fence,
+    }
+}
+
+/// 计算公式（含可选编号）的联合纵向高度（按基线对齐）。
+pub(super) fn formula_display_height(image: &FormulaImage) -> Pixels {
+    let body_h = image.ascent + image.descent;
+    if let Some(tag) = &image.tag_image {
+        let max_ascent = image.ascent.max(tag.ascent);
+        let max_descent = image.descent.max(tag.descent);
+        (max_ascent + max_descent).max(body_h)
+    } else {
+        body_h
+    }
+}
+
+fn tex_uses_eq_ref(tex: &str) -> bool {
+    tex.contains("\\eqref") || tex.contains("\\ref")
+}
+
 impl EditorView {
     pub(super) fn math_key(&self, formula: &MathSpan, em: Pixels, dark: bool) -> Key {
         let (doc, _) = self.editor.view();
-        Key {
-            tex: doc.slice(formula.content.clone()),
-            kind: formula.kind,
-            em_x10: (f32::from(em) * 10.0).round() as u16,
+        let tex = doc.slice(formula.content.clone());
+        let syntax = self.editor.view_syntax();
+        let tags_mode = MathTagsMode::from(self.markdown_options.auto_numbering);
+        let physics = self.markdown_options.allow_physics_conflict;
+        let eq_seed = if formula.kind == MathKind::Display {
+            syntax.map_or(0, |md| md.math_index.eq_seed_for(formula.range.start))
+        } else {
+            0
+        };
+        let macro_preamble = syntax.and_then(|md| {
+            let mut out = String::new();
+            for def in &md.math_index.macro_defs {
+                if def.block_start >= formula.range.start {
+                    break;
+                }
+                if def.range.end <= doc.len() {
+                    let piece = doc.slice(def.range.clone());
+                    let trimmed = piece.trim();
+                    if !trimmed.is_empty() {
+                        if !out.is_empty() {
+                            out.push('\n');
+                        }
+                        out.push_str(trimmed);
+                    }
+                }
+            }
+            (!out.is_empty()).then(|| Arc::<str>::from(out))
+        });
+        let needs_labels = tex_uses_eq_ref(&tex)
+            || macro_preamble
+                .as_deref()
+                .is_some_and(tex_uses_eq_ref);
+        let known_labels = if needs_labels {
+            syntax.and_then(|md| {
+                let list = md.math_index.known_labels();
+                (!list.is_empty()).then(|| Arc::<[(String, String)]>::from(list))
+            })
+        } else {
+            None
+        };
+        Key::with_context(
+            tex,
+            formula.kind,
+            (f32::from(em) * 10.0).round() as u16,
             dark,
-        }
+            tags_mode,
+            physics,
+            eq_seed,
+            macro_preamble,
+            known_labels,
+        )
     }
 
-    pub(super) fn math_by_start(&self, start: usize) -> Option<&MathSpan> {
-        let formulas = &self.editor.view_syntax()?.math;
-        formulas
+    pub(super) fn math_by_start(&self, start: usize) -> Option<MathSpan> {
+        let syntax = self.editor.view_syntax()?;
+        if let Ok(i) = syntax
+            .math
             .binary_search_by_key(&start, |formula| formula.range.start)
-            .ok()
-            .map(|i| &formulas[i])
+        {
+            return Some(syntax.math[i].clone());
+        }
+        syntax
+            .code_block_at(start)
+            .filter(|block| block.is_math_fence() && block.range.start == start)
+            .map(math_span_from_fence)
     }
 
-    pub(super) fn math_at(&self, offset: usize) -> Option<&MathSpan> {
-        let formulas = &self.editor.view_syntax()?.math;
-        let i = formulas.partition_point(|formula| formula.range.start <= offset);
-        formulas
-            .get(i.checked_sub(1)?)
+    pub(super) fn math_at(&self, offset: usize) -> Option<MathSpan> {
+        let syntax = self.editor.view_syntax()?;
+        let i = syntax
+            .math
+            .partition_point(|formula| formula.range.start <= offset);
+        if let Some(formula) = i
+            .checked_sub(1)
+            .and_then(|idx| syntax.math.get(idx))
             .filter(|formula| offset <= formula.range.end)
+        {
+            return Some(formula.clone());
+        }
+        syntax
+            .code_block_at(offset)
+            .filter(|block| block.is_math_fence())
+            .map(math_span_from_fence)
     }
 
     pub(super) fn empty_inline_math(&self) -> Option<Range<usize>> {
@@ -88,7 +185,7 @@ impl EditorView {
     }
 
     /// 当前正在编辑的块级公式（用于渲染源码面板与高度估算）。
-    pub(super) fn editing_display_math(&self) -> Option<&MathSpan> {
+    pub(super) fn editing_display_math(&self) -> Option<MathSpan> {
         if self.editor.source {
             return None;
         }
@@ -100,7 +197,7 @@ impl EditorView {
     }
 
     /// 返回包含指定文档行且当前处于编辑态或源码展开/收起动画中的块级公式。
-    pub(super) fn display_math_source_at_line(&self, line: usize) -> Option<&MathSpan> {
+    pub(super) fn display_math_source_at_line(&self, line: usize) -> Option<MathSpan> {
         if self.editor.source {
             return None;
         }
@@ -109,7 +206,11 @@ impl EditorView {
             if formula.kind != MathKind::Display {
                 return false;
             }
+            let open_line = doc.line_at(formula.open.start);
             let close_line = doc.line_at(formula.close.start);
+            if open_line == close_line {
+                return line == open_line;
+            }
             if formula.content.is_empty() {
                 line == close_line
             } else {
@@ -119,14 +220,14 @@ impl EditorView {
             }
         };
         if let Some(formula) = self.editing_display_math()
-            && line_matches(formula)
+            && line_matches(&formula)
         {
             return Some(formula);
         }
         let reveals = self.source_reveals.borrow();
         for start in reveals.visible_starts(RevealKind::Math) {
             if let Some(formula) = self.math_by_start(start)
-                && line_matches(formula)
+                && line_matches(&formula)
             {
                 return Some(formula);
             }
@@ -143,11 +244,18 @@ impl EditorView {
         let doc = &self.editor.doc;
         let code_font = self.scale.code_font_size();
         let code_line = self.scale.code_line_height();
-        let mut source_h = if formula.content.is_empty() {
+        let open_line = doc.line_at(formula.open.start);
+        let close_line = doc.line_at(formula.close.start);
+        let mut source_h = if open_line == close_line {
+            let gutter = layout::code_gutter_width(1);
+            let code_w = (content_width - gutter - 48.0).max(80.0);
+            let (_, raw) = doc.line(open_line);
+            (layout::estimate_wrapped_lines(&raw, code_w, code_font, true) * code_line)
+                .max(code_line)
+        } else if formula.content.is_empty() {
             code_line
         } else {
             let first = doc.line_at(formula.content.start);
-            let close_line = doc.line_at(formula.close.start);
             let last = close_line.saturating_sub(1).max(first);
             let total = last.saturating_sub(first) + 1;
             let gutter = layout::code_gutter_width(total);
@@ -155,12 +263,7 @@ impl EditorView {
             let mut h = 0.0f32;
             for line in first..=last {
                 let (_, raw) = doc.line(line);
-                h += layout::estimate_wrapped_lines(
-                    &raw,
-                    code_w,
-                    code_font,
-                    true,
-                ) * code_line;
+                h += layout::estimate_wrapped_lines(&raw, code_w, code_font, true) * code_line;
             }
             h.max(code_line)
         };
@@ -169,7 +272,7 @@ impl EditorView {
     }
 
     pub(super) fn open_math(&mut self, start: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(formula) = self.math_by_start(start).cloned() else {
+        let Some(formula) = self.math_by_start(start) else {
             return;
         };
         self.math_edit = Some((formula.kind, start));
@@ -204,6 +307,16 @@ impl EditorView {
         fence: Option<Range<usize>>,
         cx: &mut Context<Self>,
     ) {
+        self.insert_math_block_with_delim(fence, "$$", "$$", cx);
+    }
+
+    fn insert_math_block_with_delim(
+        &mut self,
+        fence: Option<Range<usize>>,
+        open: &str,
+        close: &str,
+        cx: &mut Context<Self>,
+    ) {
         let doc = &self.editor.doc;
         let range = fence
             .clone()
@@ -220,8 +333,8 @@ impl EditorView {
         let prefix = if at_line_start { "" } else { nl };
         let suffix = if at_line_end { "" } else { nl };
         let start = range.start + prefix.len();
-        let head = start + 2 + nl.len() + body.len();
-        let text = [prefix, "$$", nl, &body, nl, "$$", suffix].concat();
+        let head = start + open.len() + nl.len() + body.len();
+        let text = [prefix, open, nl, &body, nl, close, suffix].concat();
         self.math_edit = Some((MathKind::Display, start));
         self.replace_with_selection(range, &text, Selection::caret(head), cx);
     }
@@ -231,7 +344,14 @@ impl EditorView {
         if let Some(formula) = self.math_at(head)
             && formula.kind == MathKind::Display
         {
-            if head < formula.content.start || head >= formula.close.start {
+            let doc = &self.editor.doc;
+            let single_line = doc.line_at(formula.open.start) == doc.line_at(formula.close.start);
+            let outside_body = if single_line {
+                head < formula.content.start || head > formula.close.start
+            } else {
+                head < formula.content.start || head >= formula.close.start
+            };
+            if outside_body {
                 let target = formula.content.start;
                 self.math_edit = Some((MathKind::Display, formula.range.start));
                 self.editor.move_to(target, false);
@@ -247,15 +367,24 @@ impl EditorView {
         let end = doc.line_end(line);
         if self.editor.selection.range().is_empty()
             && head == end
-            && doc.slice(start..end).trim() == "$$"
             && self
                 .editor
                 .parsed
                 .code_block_at(head.saturating_sub(1))
                 .is_none()
         {
-            self.insert_math_block(Some(start..end), cx);
-            return true;
+            let line_text = doc.slice(start..end);
+            match line_text.trim() {
+                "$$" => {
+                    self.insert_math_block_with_delim(Some(start..end), "$$", "$$", cx);
+                    return true;
+                }
+                "\\[" => {
+                    self.insert_math_block_with_delim(Some(start..end), "\\[", "\\]", cx);
+                    return true;
+                }
+                _ => {}
+            }
         }
         false
     }
@@ -269,19 +398,33 @@ impl EditorView {
         let row = doc.line_at(head);
         let open = doc.line_at(formula.open.start);
         let close = doc.line_at(formula.close.start);
-        let last_body = close.saturating_sub(1).max(open);
-        let target = match direction {
-            "up" if row <= open + 1 => open.checked_sub(1).map(|line| doc.line_end(line)),
-            "left" if head <= formula.content.start => {
-                open.checked_sub(1).map(|line| doc.line_end(line))
+        let target = if open == close {
+            match direction {
+                "up" => open.checked_sub(1).map(|line| doc.line_end(line)),
+                "left" if head <= formula.range.start => {
+                    open.checked_sub(1).map(|line| doc.line_end(line))
+                }
+                "down" => (close + 1 < doc.line_count()).then(|| doc.line_start(close + 1)),
+                "right" if head >= formula.range.end => {
+                    (close + 1 < doc.line_count()).then(|| doc.line_start(close + 1))
+                }
+                _ => return None,
             }
-            "down" if row >= last_body => {
-                (close + 1 < doc.line_count()).then(|| doc.line_start(close + 1))
+        } else {
+            let last_body = close.saturating_sub(1).max(open);
+            match direction {
+                "up" if row <= open + 1 => open.checked_sub(1).map(|line| doc.line_end(line)),
+                "left" if head <= formula.content.start => {
+                    open.checked_sub(1).map(|line| doc.line_end(line))
+                }
+                "down" if row >= last_body => {
+                    (close + 1 < doc.line_count()).then(|| doc.line_start(close + 1))
+                }
+                "right" if head >= doc.line_end(last_body) => {
+                    (close + 1 < doc.line_count()).then(|| doc.line_start(close + 1))
+                }
+                _ => return None,
             }
-            "right" if head >= doc.line_end(last_body) => {
-                (close + 1 < doc.line_count()).then(|| doc.line_start(close + 1))
-            }
-            _ => return None,
         };
         let edge = if direction == "up" || direction == "left" {
             formula.range.start
@@ -292,7 +435,8 @@ impl EditorView {
         Some(target.unwrap_or(edge))
     }
 
-    pub(super) fn finish_math_block(&mut self, start: usize, cx: &mut Context<Self>) {        let Some(formula) = self.math_by_start(start) else {
+    pub(super) fn finish_math_block(&mut self, start: usize, cx: &mut Context<Self>) {
+        let Some(formula) = self.math_by_start(start) else {
             return;
         };
         let end = formula.range.end;
@@ -394,10 +538,11 @@ impl EditorView {
                     .update(cx, |this, cx| {
                         let changed = this.math_renderer.poll();
                         if !changed.is_empty() && !this.editor.source {
-                            // 只刷新当前文档中仍使用该 TeX 内容的公式。
+                            // 只刷新当前文档中仍使用该 TeX 内容的公式（涵盖 `$`/`$$`/`\(`/`\[`/` ```math `）。
                             let mut offsets = this.editor.view_syntax().map_or_else(Vec::new, |md| {
                                 let (doc, _) = this.editor.view();
-                                md.math
+                                let mut out: Vec<usize> = md
+                                    .math
                                     .iter()
                                     .filter(|formula| {
                                         changed.iter().any(|key| {
@@ -406,7 +551,16 @@ impl EditorView {
                                         })
                                     })
                                     .map(|formula| formula.range.start)
-                                    .collect::<Vec<_>>()
+                                    .collect();
+                                for block in md.code_blocks.iter().filter(|b| b.is_math_fence()) {
+                                    if changed.iter().any(|key| {
+                                        key.kind == MathKind::Display
+                                            && doc.slice(block.content.clone()) == key.tex
+                                    }) {
+                                        out.push(block.range.start);
+                                    }
+                                }
+                                out
                             });
                             // 连续快速输入期间，刚完成的前序在途帧（key 可能已落后当前源码）也立即晋升为保底预览并刷新画面。
                             {
@@ -439,6 +593,84 @@ impl EditorView {
                 notified.await;
             }
         }));
+    }
+
+    /// 文档级 `\label` / 自动编号 / 顶层宏索引变化时，仅联动刷新受影响的公式与交叉引用。
+    pub(super) fn relayout_math_for_index_change(
+        &mut self,
+        prev: &MathDocIndex,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editor.source {
+            return;
+        }
+        let next = &self.editor.parsed.math_index;
+        if prev == next {
+            return;
+        }
+        let labels_changed = prev.labels != next.labels;
+        let macros_changed = prev.macro_defs != next.macro_defs;
+        let blocks_changed = prev.blocks != next.blocks;
+
+        let earliest_macro_change = if macros_changed {
+            let mut idx = 0;
+            while idx < prev.macro_defs.len()
+                && idx < next.macro_defs.len()
+                && prev.macro_defs[idx] == next.macro_defs[idx]
+            {
+                idx += 1;
+            }
+            let a = prev.macro_defs.get(idx).map(|d| d.block_start);
+            let b = next.macro_defs.get(idx).map(|d| d.block_start);
+            match (a, b) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (x, y) => x.or(y),
+            }
+        } else {
+            None
+        };
+
+        let mut offsets = Vec::new();
+        let doc = &self.editor.doc;
+        if blocks_changed {
+            for entry in &next.blocks {
+                let prev_seed = prev.eq_seed_for(entry.start);
+                if prev_seed != entry.eq_seed {
+                    offsets.push(entry.start);
+                }
+            }
+        }
+        if labels_changed || earliest_macro_change.is_some() {
+            for formula in &self.editor.parsed.math {
+                let after_macro = earliest_macro_change
+                    .is_some_and(|cut| formula.range.start > cut);
+                let has_ref = labels_changed
+                    && formula.content.end <= doc.len()
+                    && tex_uses_eq_ref(&doc.slice(formula.content.clone()));
+                if after_macro || has_ref {
+                    offsets.push(formula.range.start);
+                }
+            }
+            for block in self
+                .editor
+                .parsed
+                .code_blocks
+                .iter()
+                .filter(|b| b.is_math_fence())
+            {
+                let after_macro = earliest_macro_change
+                    .is_some_and(|cut| block.range.start > cut);
+                let has_ref = labels_changed
+                    && block.content.end <= doc.len()
+                    && tex_uses_eq_ref(&doc.slice(block.content.clone()));
+                if after_macro || has_ref {
+                    offsets.push(block.range.start);
+                }
+            }
+        }
+        if !offsets.is_empty() {
+            self.relayout_math(offsets, cx);
+        }
     }
 
     /// 取走“需调度公式错误宽限唤醒”的一次性标记。
@@ -559,7 +791,7 @@ impl EditorView {
     }
 
     pub(super) fn copy_math_source(&mut self, start: usize, cx: &mut Context<Self>) {
-        let Some(formula) = self.math_by_start(start).cloned() else {
+        let Some(formula) = self.math_by_start(start) else {
             return;
         };
         if formula.kind != MathKind::Display {
@@ -595,7 +827,13 @@ impl EditorView {
                 .borrow()
                 .get(&formula.range.start)
                 .and_then(|state| state.last_good.as_ref())
-                .map(|image| f32::from(image.ascent + image.descent))
+                .map(|image| {
+                    if image.empty_macro {
+                        self.scale.body_line()
+                    } else {
+                        f32::from(formula_display_height(image))
+                    }
+                })
                 .or_else(|| self.math_renderer.size_hint(&key).map(|(_, h)| h))
                 .unwrap_or(0.0);
             let source_h = snap
@@ -610,7 +848,13 @@ impl EditorView {
             return Some(source_h * progress + preview_h);
         }
         match self.math_renderer.get(&key, false, false) {
-            Some(Ok(image)) => Some(f32::from(image.ascent + image.descent)),
+            Some(Ok(image)) => {
+                if image.empty_macro {
+                    Some(self.scale.body_line())
+                } else {
+                    Some(f32::from(formula_display_height(&image)))
+                }
+            }
             _ => None,
         }
     }
@@ -762,6 +1006,25 @@ pub(super) fn preview_image(image: FormulaImage, width: Pixels, fit: bool) -> An
     )
     .w(image.width * scale)
     .h(height)
+    .flex_shrink_0()
+    .into_any_element()
+}
+
+pub(super) fn preview_tag_image(tag: TagImage, row_height: Pixels, y_offset: Pixels) -> AnyElement {
+    let tag_h = tag.ascent + tag.descent;
+    let tag_w = tag.width;
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let rect = Bounds::new(
+                point(bounds.left(), bounds.top() + y_offset),
+                size(tag_w, tag_h),
+            );
+            let _ = window.paint_image(rect, Corners::default(), tag.image.clone(), 0, false);
+        },
+    )
+    .w(tag_w)
+    .h(row_height)
     .flex_shrink_0()
     .into_any_element()
 }

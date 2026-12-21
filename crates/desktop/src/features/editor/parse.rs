@@ -131,6 +131,7 @@ impl EditorView {
                             &this.editor.open_details,
                         )
                     };
+                    let prev_math_index = this.editor.parsed.math_index.clone();
                     this.editor.parsed = parsed.0;
                     this.editor.outline = parsed.1.clone();
                     this.editor.stats = parsed.2;
@@ -164,6 +165,7 @@ impl EditorView {
                     }
                     this.editor.last_scroll_probe = None;
                     this.restore_viewport_anchor(anchor);
+                    this.relayout_math_for_index_change(&prev_math_index, cx);
                     this.spawn_all_picture_probes(cx);
                     cx.emit(EditorEvent::OutlineChanged(parsed.1));
                     cx.notify();
@@ -294,6 +296,7 @@ impl EditorView {
             .collect();
         self.editor.outline = outline.clone();
         self.editor.stats = count_doc_stats(&text, options);
+        let prev_math_index = self.editor.parsed.math_index.clone();
         self.editor.parsed = markdown;
         self.editor.parsed_revision = self.editor.doc.revision();
         let old_items = std::mem::take(&mut self.editor.block_tree.items);
@@ -322,6 +325,7 @@ impl EditorView {
             .collect();
         self.editor.heights.splice(old_splice.clone(), new_estimates);
         self.editor.list.splice(old_splice, new_count);
+        self.relayout_math_for_index_change(&prev_math_index, cx);
         cx.emit(EditorEvent::OutlineChanged(outline));
         cx.notify();
     }
@@ -349,8 +353,10 @@ impl EditorView {
                 .collect();
             self.editor.outline = outline.clone();
             self.editor.stats = count_doc_stats(&text, options);
+            let prev_math_index = self.editor.parsed.math_index.clone();
             self.editor.parsed = markdown;
             self.editor.parsed_revision = self.editor.doc.revision();
+            self.relayout_math_for_index_change(&prev_math_index, cx);
             cx.emit(EditorEvent::OutlineChanged(outline));
             return;
         }

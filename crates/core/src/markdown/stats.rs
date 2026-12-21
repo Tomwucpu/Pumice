@@ -242,7 +242,14 @@ pub fn extract_visible_text(
                 in_image = in_image.saturating_sub(1);
             }
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(lang))) => {
-                if !lang.is_empty() {
+                let first_token = lang
+                    .split_whitespace()
+                    .next()
+                    .map(|w| w.trim_start_matches('{').trim_end_matches('}'));
+                // ` ```math ` 作为块级公式处理，语言标签不计入可见词数，正文公式内容按常规文本统计。
+                if !lang.is_empty()
+                    && !first_token.is_some_and(|w| w.eq_ignore_ascii_case("math"))
+                {
                     push_visible_piece(&mut out, &mut need_sep, lang.as_ref());
                     need_sep = true;
                 }

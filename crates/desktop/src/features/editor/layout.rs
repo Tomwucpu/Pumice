@@ -796,14 +796,21 @@ mod tests {
 
     #[test]
     fn live_hides_display_math_fences_but_keeps_content_visible() {
-        let src = "前\n\n$$\nx+y\n$$\n\n后\n\n$z$";
+        let src = "前\n\n$$\nx+y\n$$\n\n\\[\na+b\n\\]\n\n\\[ c+d \\]\n\n后\n\n$z$";
         let doc = Document::new(src);
         let md = Markdown::parse(src);
+        // 多行 $$ 定界行隐藏，正文可见
         assert!(super::is_live_hidden_line(Some(&md), &doc, 2));
         assert!(!super::is_live_hidden_line(Some(&md), &doc, 3));
         assert!(super::is_live_hidden_line(Some(&md), &doc, 4));
-        assert!(!super::is_live_hidden_line(Some(&md), &doc, 6));
-        assert!(!super::is_live_hidden_line(Some(&md), &doc, 8));
+        // 多行 \[...\] 定界行隐藏，正文可见
+        assert!(super::is_live_hidden_line(Some(&md), &doc, 6));
+        assert!(!super::is_live_hidden_line(Some(&md), &doc, 7));
+        assert!(super::is_live_hidden_line(Some(&md), &doc, 8));
+        // 单行 \[ c+d \] 不得隐藏整行
+        assert!(!super::is_live_hidden_line(Some(&md), &doc, 10));
+        assert!(!super::is_live_hidden_line(Some(&md), &doc, 12));
+        assert!(!super::is_live_hidden_line(Some(&md), &doc, 14));
     }
 
     #[test]

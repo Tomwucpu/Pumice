@@ -422,6 +422,8 @@ impl SettingsView {
             | SettingId::MdSuperscript
             | SettingId::MdSubscript
             | SettingId::MdInlineMath
+            | SettingId::MdMathAutoNumbering
+            | SettingId::MdPhysicsPackage
             | SettingId::MdAutoPairBrackets
             | SettingId::MdAutoPairMarkdown
             | SettingId::MdRemapCjkPunctuation => markdown_panel::render_markdown_item(self, id, cx),

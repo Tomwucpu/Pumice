@@ -2,10 +2,11 @@
 
 use std::time::Instant;
 
-use gpui::{AnyElement, Context, IntoElement, div};
+use gpui::{AnyElement, Context, IntoElement, ParentElement, Styled, div, px};
+use pumice_storage::MathAutoNumbering;
 
 use super::{SettingsEvent, SettingsView, catalog::SettingId};
-use crate::ui::SwitchRow;
+use crate::ui::{SegmentedControl, SegmentedOption, SwitchRow, theme::ActiveTheme};
 
 /// 根据 `SettingId` 渲染「Markdown」分组下的单项设置行。
 pub(super) fn render_markdown_item(
@@ -85,8 +86,8 @@ pub(super) fn render_markdown_item(
 
         SettingId::MdInlineMath => SwitchRow::new(
             "md-inline-math-switch",
-            "行内公式（例：$E = mc^2$）",
-            "使用美元定界符显示 LaTeX；独立成行的块公式始终可用",
+            "行内公式（$...$ 与 \\(...\\)）",
+            "使用 $...$ 或 \\(...\\) 渲染行内 LaTeX；块级 $$、\\[...\\] 与 ```math 始终可用",
             view.ui
                 .switch_progress("md-inline-math-switch", md.enable_inline_math),
             move |_, _, cx| {
@@ -98,6 +99,30 @@ pub(super) fn render_markdown_item(
                         false,
                     );
                     this.markdown.enable_inline_math = !this.markdown.enable_inline_math;
+                    cx.emit(SettingsEvent::MarkdownChanged(this.markdown));
+                    cx.notify();
+                });
+            },
+        )
+        .into_any_element(),
+
+        SettingId::MdMathAutoNumbering => render_math_auto_numbering(md.auto_numbering_for_math, cx),
+
+        SettingId::MdPhysicsPackage => SwitchRow::new(
+            "md-physics-package-switch",
+            "启用 physics 宏包（可能覆盖标准命令）",
+            "启用 MathJax physics 扩展（如 \\dv、\\bra、\\ket），可能覆盖标准 \\div、\\Re 等命令",
+            view.ui
+                .switch_progress("md-physics-package-switch", md.allow_physics_conflict),
+            move |_, _, cx| {
+                entity.update(cx, |this, cx| {
+                    this.ui.set_switch(
+                        "md-physics-package-switch",
+                        md.allow_physics_conflict,
+                        Instant::now(),
+                        false,
+                    );
+                    this.markdown.allow_physics_conflict = !this.markdown.allow_physics_conflict;
                     cx.emit(SettingsEvent::MarkdownChanged(this.markdown));
                     cx.notify();
                 });
@@ -173,4 +198,68 @@ pub(super) fn render_markdown_item(
 
         _ => div().into_any_element(),
     }
+}
+
+fn render_math_auto_numbering(
+    current: MathAutoNumbering,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let theme = *cx.theme();
+    let entity = cx.entity();
+    let active_idx = match current {
+        MathAutoNumbering::None => 0,
+        MathAutoNumbering::Ams => 1,
+        MathAutoNumbering::All => 2,
+    };
+
+    let mut seg = SegmentedControl::new("md-math-auto-numbering", active_idx, 264.);
+    for (id, label, target) in [
+        ("md-math-num-none", "关闭", MathAutoNumbering::None),
+        ("md-math-num-ams", "AMS 环境", MathAutoNumbering::Ams),
+        ("md-math-num-all", "全部块级公式", MathAutoNumbering::All),
+    ] {
+        let opt_entity = entity.clone();
+        seg = seg.option(SegmentedOption::new(id, label, move |_, _, cx| {
+            opt_entity.update(cx, |this, cx| {
+                if this.markdown.auto_numbering_for_math != target {
+                    this.markdown.auto_numbering_for_math = target;
+                    cx.emit(SettingsEvent::MarkdownChanged(this.markdown));
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(16.))
+        .px(px(16.))
+        .py(px(13.))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .line_height(px(19.))
+                        .text_color(theme.text.primary)
+                        .child("公式自动编号"),
+                )
+                .child(
+                    div()
+                        .mt(px(3.))
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(theme.text.muted)
+                        .child("控制块级公式自动编号方式（手动 \\tag{...} 在任意模式下均可用）"),
+                ),
+        )
+        .child(div().w(px(264.)).flex_shrink_0().child(seg))
+        .into_any_element()
 }

@@ -1441,10 +1441,17 @@ pub(super) fn is_hidden_fence_line(doc: &Document, block: &CodeBlock, line: usiz
     block.close_line.is_some() && line == open
 }
 
-/// 块级公式的 `$$` 定界行在源码面板中隐藏。
+/// 多行块级公式的 `$$` / `\[` / `\]` 定界行在源码面板中隐藏；独立单行 `\[ ... \]` 保留可见以便编辑。
 pub(super) fn is_hidden_math_fence_line(doc: &Document, formula: &MathSpan, line: usize) -> bool {
-    formula.kind == MathKind::Display
-        && (line == doc.line_at(formula.open.start) || line == doc.line_at(formula.close.start))
+    if formula.kind != MathKind::Display {
+        return false;
+    }
+    let open_line = doc.line_at(formula.open.start);
+    let close_line = doc.line_at(formula.close.start);
+    if open_line == close_line {
+        return false;
+    }
+    line == open_line || line == close_line
 }
 
 #[cfg(test)]

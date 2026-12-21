@@ -694,7 +694,8 @@ impl EditorView {
             return None;
         };
         let formula = self.math_by_start(start)?;
-        self.editing_math(formula, true).then_some(formula.range.start)
+        self.editing_math(&formula, true)
+            .then_some(formula.range.start)
     }
 
     /// 返回当前逻辑激活的 Mermaid 块起始偏移（仅实时模式且编辑器聚焦时有效）。
@@ -1339,7 +1340,14 @@ impl EditorView {
                 )
                 .1
             },
-            &|code, max_w| self.estimate_mermaid_card_height(code, max_w, dark),
+            &|code, max_w| {
+                if code.is_math_fence() {
+                    let span = math_edit::math_span_from_fence(code);
+                    self.estimate_math_block_height(&span, max_w, dark)
+                } else {
+                    self.estimate_mermaid_card_height(code, max_w, dark)
+                }
+            },
             &|formula, max_w| self.estimate_math_block_height(formula, max_w, dark),
             &|html, max_w| Some(self.estimate_html_block_height(html, max_w)),
         )

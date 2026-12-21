@@ -1509,6 +1509,12 @@ impl Markdown {
         });
         result.blocks = blocks;
         result.setext_lines.sort_by_key(|line| line.start);
+        result.math_index = super::math::build_doc_index(
+            text,
+            &result.math,
+            &result.code_blocks,
+            markdown_options.auto_numbering,
+        );
         result.scan_inline_pairs(text);
         result.rebuild_indices();
         result
@@ -1547,7 +1553,7 @@ impl Markdown {
                     "<s>" | "<del>" => Style::Strike,
                     "<sup>" => Style::Superscript,
                     "<sub>" => Style::Subscript,
-                    "$" | "$$" => Style::Math,
+                    "$" | "$$" | "\\(" => Style::Math,
                     "[" | "<" => Style::Link,
                     "[^" => Style::Footnote,
                     _ => Style::Code,

@@ -5,7 +5,8 @@ mod engine;
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
-    sync::{Arc, mpsc},
+    hash::{Hash, Hasher},
+    sync::{Arc, OnceLock, mpsc},
     time::{Duration, Instant},
 };
 
@@ -26,25 +27,228 @@ const DEADLINE: Duration = Duration::from_secs(15);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// 必须与 `assets/math/worker.js` 中的 `UNDEFINED_SENTINEL` 一致。
+const UNDEFINED_SENTINEL_LOWER: &str = "#fe0102";
+const UNDEFINED_SENTINEL_UPPER: &str = "#FE0102";
+
+/// 自动编号策略（与 MathJax `tex.tags` 一一对应）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) enum MathTagsMode {
+    #[default]
+    None,
+    Ams,
+    All,
+}
+
+impl MathTagsMode {
+    pub(super) fn as_js(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Ams => "ams",
+            Self::All => "all",
+        }
+    }
+}
+
+impl From<pumice_core::MathAutoNumbering> for MathTagsMode {
+    fn from(value: pumice_core::MathAutoNumbering) -> Self {
+        match value {
+            pumice_core::MathAutoNumbering::None => Self::None,
+            pumice_core::MathAutoNumbering::Ams => Self::Ams,
+            pumice_core::MathAutoNumbering::All => Self::All,
+        }
+    }
+}
+
+fn fnv1a_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    hash
+}
+
+pub(super) fn hash_preamble(preamble: Option<&str>) -> u64 {
+    let Some(text) = preamble.filter(|s| !s.is_empty()) else {
+        return 0;
+    };
+    fnv1a_bytes(0xcbf2_9ce4_8422_2325, text.as_bytes())
+}
+
+pub(super) fn hash_labels(labels: Option<&[(String, String)]>) -> u64 {
+    let Some(items) = labels.filter(|s| !s.is_empty()) else {
+        return 0;
+    };
+    let mut hash = 0xcbf2_9ce4_8422_2325;
+    for (label, tag) in items {
+        hash = fnv1a_bytes(hash, label.as_bytes());
+        hash = fnv1a_bytes(hash, &[0]);
+        hash = fnv1a_bytes(hash, tag.as_bytes());
+        hash = fnv1a_bytes(hash, &[0xff]);
+    }
+    hash
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct Key {
     pub tex: String,
     pub kind: MathKind,
     /// 以 0.1px 为单位的字号基准（例如 16.0px -> 160，19.2px -> 192）。
     pub em_x10: u16,
     pub dark: bool,
+    pub tags_mode: MathTagsMode,
+    pub physics: bool,
+    /// 文档前序自动编号起始值（传给 `tags.reset(eq_seed)`）。
+    pub eq_seed: u32,
+    /// 顶层前置宏文本的轻量摘要，参与缓存键比较。
+    pub macro_hash: u64,
+    /// 已知 `\label -> tag` 表的轻量摘要，参与缓存键比较。
+    pub labels_hash: u64,
+    /// 按文档顺序收集的顶层宏定义前缀（不直接逐字节参与哈希以保持查找 O(1)）。
+    pub macro_preamble: Option<Arc<str>>,
+    /// 当前公式可见的文档级 `(label, tag)` 列表。
+    pub known_labels: Option<Arc<[(String, String)]>>,
+}
+
+impl Key {
+    #[cfg(test)]
+    pub(super) fn simple(tex: String, kind: MathKind, em_x10: u16, dark: bool) -> Self {
+        Self {
+            tex,
+            kind,
+            em_x10,
+            dark,
+            tags_mode: MathTagsMode::None,
+            physics: false,
+            eq_seed: 0,
+            macro_hash: 0,
+            labels_hash: 0,
+            macro_preamble: None,
+            known_labels: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn with_context(
+        tex: String,
+        kind: MathKind,
+        em_x10: u16,
+        dark: bool,
+        tags_mode: MathTagsMode,
+        physics: bool,
+        eq_seed: u32,
+        macro_preamble: Option<Arc<str>>,
+        known_labels: Option<Arc<[(String, String)]>>,
+    ) -> Self {
+        let macro_hash = hash_preamble(macro_preamble.as_deref());
+        let labels_hash = hash_labels(known_labels.as_deref());
+        Self {
+            tex,
+            kind,
+            em_x10,
+            dark,
+            tags_mode,
+            physics,
+            eq_seed,
+            macro_hash,
+            labels_hash,
+            macro_preamble,
+            known_labels,
+        }
+    }
+}
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        self.tex == other.tex
+            && self.kind == other.kind
+            && self.em_x10 == other.em_x10
+            && self.dark == other.dark
+            && self.tags_mode == other.tags_mode
+            && self.physics == other.physics
+            && self.eq_seed == other.eq_seed
+            && self.macro_hash == other.macro_hash
+            && self.labels_hash == other.labels_hash
+    }
+}
+
+impl Eq for Key {}
+
+impl Hash for Key {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.tex.hash(state);
+        self.kind.hash(state);
+        self.em_x10.hash(state);
+        self.dark.hash(state);
+        self.tags_mode.hash(state);
+        self.physics.hash(state);
+        self.eq_seed.hash(state);
+        self.macro_hash.hash(state);
+        self.labels_hash.hash(state);
+    }
+}
+
+/// 编号 `<svg>` 的光栅化结果与布局尺寸。
+#[derive(Clone)]
+pub(super) struct TagImage {
+    pub image: Arc<RenderImage>,
+    pub svg: Arc<str>,
+    pub width: Pixels,
+    pub ascent: Pixels,
+    pub descent: Pixels,
+    pub raster_scale: f32,
+}
+
+/// 归一化到 `[0, 1]` 公式矩形内的交叉引用点击热区。
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(super) struct EqLink {
+    pub label: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
 }
 
 #[derive(Clone)]
 pub(super) struct FormulaImage {
     pub image: Arc<RenderImage>,
-    /// 替换 `currentColor` 后的最终 SVG 文本，供灯箱高倍率重新光栅化。
+    /// 替换 `currentColor` 与未知命令告警色后的最终 SVG 文本，供灯箱高倍率重新光栅化。
     pub svg: Arc<str>,
     pub width: Pixels,
     pub ascent: Pixels,
     pub descent: Pixels,
     /// 位图实际光栅倍率，用于判断是否需要随更高 DPI 重绘。
     pub raster_scale: f32,
+    /// 可选的右对齐公式编号图像（手动 `\tag` 或自动编号）。
+    pub tag_image: Option<TagImage>,
+    /// 行内 `\eqref` / `\ref` 的归一化点击热区列表。
+    pub eq_links: Arc<[EqLink]>,
+    /// 纯宏定义块（无报错、无可见字形，含宏定义命令）。
+    pub empty_macro: bool,
+}
+
+impl FormulaImage {
+    pub(super) fn empty_macro() -> Self {
+        static BLANK: OnceLock<Arc<RenderImage>> = OnceLock::new();
+        let image = BLANK
+            .get_or_init(|| {
+                let raw = image::RgbaImage::from_raw(1, 1, vec![0, 0, 0, 0])
+                    .expect("1x1 透明占位图初始化失败");
+                Arc::new(RenderImage::new([image::Frame::new(raw)]))
+            })
+            .clone();
+        Self {
+            image,
+            svg: Arc::from(""),
+            width: px(0.),
+            ascent: px(0.),
+            descent: px(0.),
+            raster_scale: 1.0,
+            tag_image: None,
+            eq_links: Arc::from([]),
+            empty_macro: true,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -55,6 +259,18 @@ pub(super) struct Reply {
     pub descent: f32,
     #[serde(default)]
     pub has_text: bool,
+    #[serde(default)]
+    pub tag_svg: Option<String>,
+    #[serde(default)]
+    pub tag_width: f32,
+    #[serde(default)]
+    pub tag_ascent: f32,
+    #[serde(default)]
+    pub tag_descent: f32,
+    #[serde(default)]
+    pub tag_has_text: bool,
+    #[serde(default)]
+    pub eq_links: Vec<EqLink>,
 }
 
 pub(super) type Rendered = Result<FormulaImage, String>;
@@ -112,7 +328,9 @@ impl MathRenderer {
             .values
             .iter()
             .filter_map(|(key, entry)| match entry {
-                Entry::Finished(Ok(image)) if image.raster_scale + 0.01 < target => {
+                Entry::Finished(Ok(image))
+                    if !image.empty_macro && image.raster_scale + 0.01 < target =>
+                {
                     Some(key.clone())
                 }
                 _ => None,
@@ -221,7 +439,8 @@ impl MathRenderer {
                     let stale_raster = matches!(
                         &result,
                         Ok(image)
-                            if image.raster_scale + 0.01 < cache.display_scale
+                            if !image.empty_macro
+                                && image.raster_scale + 0.01 < cache.display_scale
                                 && scale_factor + 0.01 < cache.display_scale
                     );
                     if stale_raster {
@@ -423,24 +642,39 @@ impl Worker {
     }
 }
 
-pub(super) fn rasterize(
-    reply: Reply,
+fn danger_hex(dark: bool) -> String {
+    use crate::ui::theme::presets::{ThemeId, preset};
+    let color = preset(if dark { ThemeId::Dark } else { ThemeId::Light })
+        .accent
+        .danger;
+    let r = (color.r * 255.0).round().clamp(0.0, 255.0) as u8;
+    let g = (color.g * 255.0).round().clamp(0.0, 255.0) as u8;
+    let b = (color.b * 255.0).round().clamp(0.0, 255.0) as u8;
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+fn rasterize_svg_xml(
+    svg_raw: &str,
+    raw_width: f32,
+    raw_ascent: f32,
+    raw_descent: f32,
     key: &Key,
     options: &resvg::usvg::Options<'_>,
     bounds: RasterBounds,
-) -> Rendered {
-    if ![reply.width, reply.ascent, reply.descent]
+    #[cfg_attr(not(test), allow(unused_variables))] check_cjk_label: bool,
+) -> Result<(Arc<RenderImage>, Arc<str>, Pixels, Pixels, Pixels, f32), String> {
+    if ![raw_width, raw_ascent, raw_descent]
         .into_iter()
         .all(f32::is_finite)
-        || reply.width <= 0.0
-        || reply.ascent + reply.descent <= 0.0
-        || reply.svg.len() > 1_500_000
+        || raw_width <= 0.0
+        || raw_ascent + raw_descent <= 0.0
+        || svg_raw.len() > 1_500_000
     {
         return Err("公式尺寸超出范围".to_owned());
     }
-    let xml = roxmltree::Document::parse(&reply.svg).map_err(|error| error.to_string())?;
+    let xml = roxmltree::Document::parse(svg_raw).map_err(|error| error.to_string())?;
     #[cfg(test)]
-    if key.tex.contains("点燃") {
+    if check_cjk_label && key.tex.contains("点燃") {
         let label = xml
             .descendants()
             .filter_map(|node| node.text().filter(|_| node.has_tag_name("text")))
@@ -472,13 +706,18 @@ pub(super) fn rasterize(
         }
     }
     let ink = if key.dark { "#e8e8e8" } else { "#242424" };
-    let svg: Arc<str> = Arc::from(reply.svg.replace("currentColor", ink));
-    let tree = resvg::usvg::Tree::from_str(svg.as_ref(), options)
-        .map_err(|error| error.to_string())?;
+    let danger = danger_hex(key.dark);
+    let svg_text = svg_raw
+        .replace("currentColor", ink)
+        .replace(UNDEFINED_SENTINEL_LOWER, &danger)
+        .replace(UNDEFINED_SENTINEL_UPPER, &danger);
+    let svg: Arc<str> = Arc::from(svg_text);
+    let tree =
+        resvg::usvg::Tree::from_str(svg.as_ref(), options).map_err(|error| error.to_string())?;
     let unit = (key.em_x10 as f32 / 10.0) / 1000.0;
-    let width = reply.width * unit;
-    let ascent = reply.ascent * unit;
-    let descent = reply.descent * unit;
+    let width = raw_width * unit;
+    let ascent = raw_ascent * unit;
+    let descent = raw_descent * unit;
     let height = ascent + descent;
     let raster = svg_raster::rasterize_tree_to_render_image(&tree, width, height, bounds).map_err(
         |error| {
@@ -489,13 +728,80 @@ pub(super) fn rasterize(
             }
         },
     )?;
-    Ok(FormulaImage {
-        image: raster.image,
+    Ok((
+        raster.image,
         svg,
-        width: px(width),
-        ascent: px(ascent),
-        descent: px(descent),
-        raster_scale: raster.scale,
+        px(width),
+        px(ascent),
+        px(descent),
+        raster.scale,
+    ))
+}
+
+pub(super) fn rasterize(
+    reply: Reply,
+    key: &Key,
+    options: &resvg::usvg::Options<'_>,
+    bounds: RasterBounds,
+) -> Rendered {
+    let (image, svg, width, ascent, descent, raster_scale) = rasterize_svg_xml(
+        &reply.svg,
+        reply.width,
+        reply.ascent,
+        reply.descent,
+        key,
+        options,
+        bounds,
+        true,
+    )?;
+
+    let tag_image = if let Some(tag_svg) = reply.tag_svg.as_deref()
+        && reply.tag_width > 0.0
+        && reply.tag_ascent + reply.tag_descent > 0.0
+    {
+        let (t_img, t_svg, t_w, t_a, t_d, t_scale) = rasterize_svg_xml(
+            tag_svg,
+            reply.tag_width,
+            reply.tag_ascent,
+            reply.tag_descent,
+            key,
+            options,
+            bounds,
+            false,
+        )?;
+        Some(TagImage {
+            image: t_img,
+            svg: t_svg,
+            width: t_w,
+            ascent: t_a,
+            descent: t_d,
+            raster_scale: t_scale,
+        })
+    } else {
+        None
+    };
+
+    let eq_links: Arc<[EqLink]> = reply
+        .eq_links
+        .into_iter()
+        .filter(|link| {
+            !link.label.is_empty()
+                && [link.x, link.y, link.w, link.h].into_iter().all(f32::is_finite)
+                && link.w > 0.0
+                && link.h > 0.0
+        })
+        .collect();
+
+    Ok(FormulaImage {
+        image,
+        svg,
+        width,
+        ascent,
+        descent,
+        raster_scale,
+        tag_image,
+        eq_links,
+        empty_macro: false,
     })
 }
 
@@ -571,12 +877,7 @@ a_{m1} & a_{m2} & \cdots & a_{mn}
         let output = std::env::var_os("PUMICE_MATH_TEST_IMAGES");
         for (index, (kind, tex)) in cases.into_iter().enumerate() {
             let start = Instant::now();
-            let key = Key {
-                tex: tex.to_owned(),
-                kind,
-                em_x10: 160,
-                dark: false,
-            };
+            let key = Key::simple(tex.to_owned(), kind, 160, false);
             let reply = render_sync(&worker, &key);
             assert_eq!(reply.key, key);
             let image = reply.result.unwrap_or_else(|error| panic!("{tex}: {error}"));
@@ -607,13 +908,13 @@ a_{m1} & a_{m2} & \cdots & a_{mn}
                 start.elapsed()
             );
         }
-        // 验证按需动态字形加载与非法命令诊断
-        let dynamic = Key {
-            tex: r"\mathbb{R} + \mathcal{F} + \mathfrak{g}".into(),
-            kind: MathKind::Inline,
-            em_x10: 160,
-            dark: true,
-        };
+        // 验证按需动态字形加载与非法语法诊断
+        let dynamic = Key::simple(
+            r"\mathbb{R} + \mathcal{F} + \mathfrak{g}".into(),
+            MathKind::Inline,
+            160,
+            true,
+        );
         let reply = render_sync(&worker, &dynamic);
         assert_eq!(reply.key, dynamic);
         assert!(
@@ -622,25 +923,289 @@ a_{m1} & a_{m2} & \cdots & a_{mn}
             reply.result.err()
         );
 
-        let invalid = Key {
-            tex: r"\undefinedPumiceTest{x}".into(),
-            kind: MathKind::Inline,
-            em_x10: 160,
-            dark: false,
-        };
-        let reply = render_sync(&worker, &invalid);
-        assert!(reply.result.is_err(), "非法命令应返回诊断");
+        // 语法结构错误仍应返回诊断错误
+        let syntax_err = Key::simple(r"\frac{1}{".into(), MathKind::Inline, 160, false);
+        let reply = render_sync(&worker, &syntax_err);
+        assert!(reply.result.is_err(), "语法错误应返回诊断");
+
+        // 未知命令走 noundefined 局部告警色渲染，不整条报错
+        let undef = Key::simple(
+            r"x + \undefinedPumiceTest{y}".into(),
+            MathKind::Inline,
+            160,
+            false,
+        );
+        let reply = render_sync(&worker, &undef);
+        let undef_img = reply
+            .result
+            .unwrap_or_else(|e| panic!("noundefined 应局部标红而非整条失败：{e}"));
+        let danger = danger_hex(false);
+        assert!(
+            undef_img.svg.contains(&danger),
+            "未知命令应映射为主题告警色 {danger}：{}",
+            &undef_img.svg[..undef_img.svg.len().min(300)]
+        );
+        assert!(!undef_img.svg.contains(UNDEFINED_SENTINEL_LOWER));
+    }
+
+    #[test]
+    fn quickjs_renders_typora_1_14_9_section_9_and_extended_features() {
+        let worker = Worker::start(RenderNotify::default());
+
+        // 1. 9.1 行内公式与 9.2 矩阵/定积分/分段函数(含 x < 0)/化学平衡(含 <=>)/begingroup+\mathbb{1}
+        let cases = [
+            (MathKind::Inline, r"x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}"),
+            (MathKind::Inline, r"e^{i\pi} + 1 = 0"),
+            (MathKind::Inline, r"A \cap B \subseteq A \cup B"),
+            (
+                MathKind::Display,
+                r"\mathbf{V}_1 \times \mathbf{V}_2 = \begin{vmatrix}
+\mathbf{i} & \mathbf{j} & \mathbf{k} \\
+\frac{\partial X}{\partial u} & \frac{\partial Y}{\partial u} & 0 \\
+\frac{\partial X}{\partial v} & \frac{\partial Y}{\partial v} & 0
+\end{vmatrix}",
+            ),
+            (
+                MathKind::Display,
+                r"\int_{-\infty}^{+\infty} e^{-x^2} \, dx = \sqrt{\pi}",
+            ),
+            (
+                MathKind::Display,
+                r"\begin{aligned}
+f(x) &= \begin{cases}
+x^2, & x \ge 0 \\
+-x^2, & x < 0
+\end{cases} \\
+\nabla \cdot \mathbf{E} &= \frac{\rho}{\varepsilon_0}
+\end{aligned}",
+            ),
+            (
+                MathKind::Display,
+                r"\begingroup
+\newcommand{\myvec}[1]{\boldsymbol{#1}}
+\myvec{v} \in \mathbb{R}^n, \quad \text{指标向量：}\mathbb{1}_{A}(x)
+\endgroup",
+            ),
+            (MathKind::Display, r"\ce{2H2 + O2 ->[\text{点燃}] 2H2O}"),
+            (
+                MathKind::Display,
+                r"\ce{CO2 + C <=> 2CO} \qquad \ce{SO4^2- + Ba^2+ -> BaSO4 v}",
+            ),
+            (MathKind::Display, r"\cancel{x} + \braket{\psi|\phi} + \xleftarrow{a} + \textcolor{blue}{z}"),
+            (MathKind::Inline, r"\R \cup \C \rarr \infin"),
+            (MathKind::Display, r"\xymatrix{ A \ar[r]^f & B }"),
+        ];
+        for (kind, tex) in cases {
+            let key = Key::simple(tex.to_owned(), kind, 160, false);
+            let img = render_sync(&worker, &key)
+                .result
+                .unwrap_or_else(|e| panic!("{tex} 渲染失败：{e}"));
+            assert!(!img.empty_macro, "{tex} 不应被识别为空宏");
+            assert!(
+                f32::from(img.width) > 10.0 && f32::from(img.ascent + img.descent) > 5.0,
+                "{tex} 尺寸异常：{} × {}",
+                f32::from(img.width),
+                f32::from(img.ascent + img.descent)
+            );
+            assert!(!img.svg.contains(&danger_hex(false)), "{tex} 不应包含未定义命令");
+        }
+
+        // 2. \tag{1} + \label{eq:basel} 拆分为主公式 + 右对齐编号
+        let tagged = Key::simple(
+            r"\sum_{n=1}^{\infty} \frac{1}{n^2} = \frac{\pi^2}{6} \label{eq:basel} \tag{1}".into(),
+            MathKind::Display,
+            160,
+            false,
+        );
+        let tagged_img = render_sync(&worker, &tagged)
+            .result
+            .unwrap_or_else(|e| panic!("带 tag 公式失败：{e}"));
+        assert!(f32::from(tagged_img.width) > 40.0);
+        let tag = tagged_img
+            .tag_image
+            .as_ref()
+            .expect("带 \\tag 公式应拆分出 tag_image");
+        assert!(f32::from(tag.width) > 8.0 && f32::from(tag.ascent + tag.descent) > 8.0);
+        assert!(
+            !tag.svg.contains("<text"),
+            "纯数字 \\tag(1) 应使用 NewCM 矢量路径而非系统文本回退：{}",
+            &tag.svg[..tag.svg.len().min(300)]
+        );
+        assert!(
+            tag.image.as_bytes(0).unwrap().chunks_exact(4).any(|p| p[3] != 0),
+            "编号位图应包含可见像素"
+        );
+
+        // flalign / multline 宽度应受 containerWidth 约束，不超出光栅预算
+        for (env_name, env_tex) in [
+            ("flalign", r"\begin{flalign} a &= b & c &= d \tag{3} \end{flalign}"),
+            ("multline", r"\begin{multline} a + b + c + d \\ + e + f + g \tag{4} \end{multline}"),
+        ] {
+            let env_key = Key::with_context(
+                env_tex.to_owned(),
+                MathKind::Display,
+                160,
+                false,
+                MathTagsMode::Ams,
+                false,
+                0,
+                None,
+                None,
+            );
+            let env_img = render_sync(&worker, &env_key)
+                .result
+                .unwrap_or_else(|e| panic!("{env_name} 渲染失败：{e}"));
+            assert!(
+                f32::from(env_img.width) < 1000.0,
+                "{env_name} 宽度过大：{}",
+                f32::from(env_img.width)
+            );
+            assert!(env_img.tag_image.is_some(), "{env_name} 应拆分出 tag_image");
+        }
+
+        // 3. \eqref{eq:basel} 提取点击热区并剥离 <a>，悬空 \eqref{missing} 显示 (???) 且不整条失败
+        let labels: Arc<[(String, String)]> =
+            Arc::from(vec![("eq:basel".to_owned(), "1".to_owned())]);
+        let eqref = Key::with_context(
+            r"\eqref{eq:basel}".into(),
+            MathKind::Inline,
+            160,
+            false,
+            MathTagsMode::Ams,
+            false,
+            0,
+            None,
+            Some(labels),
+        );
+        let eqref_img = render_sync(&worker, &eqref)
+            .result
+            .unwrap_or_else(|e| panic!("\\eqref 失败：{e}"));
+        assert_eq!(eqref_img.eq_links.len(), 1);
+        assert_eq!(eqref_img.eq_links[0].label, "eq:basel");
+        assert!(eqref_img.eq_links[0].w > 0.5 && eqref_img.eq_links[0].h > 0.5);
+
+        let missing_ref = Key::simple(r"\eqref{missing}".into(), MathKind::Inline, 160, false);
+        let missing_img = render_sync(&worker, &missing_ref)
+            .result
+            .unwrap_or_else(|e| panic!("悬空 \\eqref 应显示 (???) 而非失败：{e}"));
+        assert!(missing_img.eq_links.is_empty());
+
+        // 4. 纯宏定义块返回 empty_macro = true
+        let macro_only = Key::simple(r"\newcommand{\foo}{x}".into(), MathKind::Display, 160, false);
+        let macro_img = render_sync(&worker, &macro_only)
+            .result
+            .unwrap_or_else(|e| panic!("纯宏定义块不应报错：{e}"));
+        assert!(macro_img.empty_macro, "纯宏定义块应标记 empty_macro");
+
+        // 5. 递归宏炸弹被 maxBuffer 拦截并安全报错
+        let bomb = Key::simple(r"\def\a{\a}\a".into(), MathKind::Inline, 160, false);
+        assert!(render_sync(&worker, &bomb).result.is_err(), "递归宏应被拦截报错");
+
+        // 6. begingroup 局部宏不泄漏到下一个公式
+        let leak_check = Key::simple(r"\myvec{v}".into(), MathKind::Inline, 160, false);
+        let leak_img = render_sync(&worker, &leak_check)
+            .result
+            .unwrap_or_else(|e| panic!("局部宏泄漏检测失败：{e}"));
+        assert!(
+            leak_img.svg.contains(&danger_hex(false)),
+            "\\begingroup 内的 \\myvec 不应泄漏到后续独立公式"
+        );
+
+        // 7. 顶层宏 preamble 透传有效，且损坏的 preamble 不连带破坏后续公式
+        let preamble: Arc<str> = Arc::from(r"\newcommand{\pumiceVec}[1]{\mathbf{#1}}");
+        let with_macro = Key::with_context(
+            r"\pumiceVec{F} = m\pumiceVec{a}".into(),
+            MathKind::Display,
+            160,
+            false,
+            MathTagsMode::None,
+            false,
+            0,
+            Some(preamble),
+            None,
+        );
+        let with_macro_img = render_sync(&worker, &with_macro)
+            .result
+            .unwrap_or_else(|e| panic!("前置宏透传失败：{e}"));
+        assert!(!with_macro_img.svg.contains(&danger_hex(false)));
+
+        let bad_preamble: Arc<str> = Arc::from(r"\newcommand{\broken{");
+        let with_bad_macro = Key::with_context(
+            r"x + 1".into(),
+            MathKind::Inline,
+            160,
+            false,
+            MathTagsMode::None,
+            false,
+            0,
+            Some(bad_preamble),
+            None,
+        );
+        assert!(render_sync(&worker, &with_bad_macro).result.is_ok());
+
+        // 8. 自动编号模式 (ams / all) 与 physics 开关
+        let ams_eq = Key::with_context(
+            r"\begin{equation} a^2 + b^2 = c^2 \end{equation}".into(),
+            MathKind::Display,
+            160,
+            false,
+            MathTagsMode::Ams,
+            false,
+            2,
+            None,
+            None,
+        );
+        let ams_img = render_sync(&worker, &ams_eq)
+            .result
+            .unwrap_or_else(|e| panic!("AMS 自动编号失败：{e}"));
+        assert!(ams_img.tag_image.is_some(), "AMS equation 应生成编号图像");
+
+        let all_eq = Key::with_context(
+            r"x^2 + y^2 = z^2".into(),
+            MathKind::Display,
+            160,
+            false,
+            MathTagsMode::All,
+            false,
+            0,
+            None,
+            None,
+        );
+        let all_img = render_sync(&worker, &all_eq)
+            .result
+            .unwrap_or_else(|e| panic!("ALL 自动编号失败：{e}"));
+        assert!(all_img.tag_image.is_some(), "All 模式普通块公式应生成编号图像");
+
+        let phys_off = Key::simple(r"\dv{f}{x}".into(), MathKind::Inline, 160, false);
+        let phys_off_img = render_sync(&worker, &phys_off).result.unwrap();
+        assert!(
+            phys_off_img.svg.contains(&danger_hex(false)),
+            "physics 关闭时 \\dv 应为未定义命令"
+        );
+        let phys_on = Key::with_context(
+            r"\dv{f}{x}".into(),
+            MathKind::Inline,
+            160,
+            false,
+            MathTagsMode::None,
+            true,
+            0,
+            None,
+            None,
+        );
+        let phys_on_img = render_sync(&worker, &phys_on)
+            .result
+            .unwrap_or_else(|e| panic!("physics 开启失败：{e}"));
+        assert!(
+            !phys_on_img.svg.contains(&danger_hex(false)),
+            "physics 开启时 \\dv 应正常渲染"
+        );
     }
 
     #[test]
     fn worker_exits_cleanly_on_idle_timeout_and_renderer_restarts() {
         let worker = Worker::start_with_idle(Duration::from_millis(80), RenderNotify::default());
-        let key = Key {
-            tex: "x^2".into(),
-            kind: MathKind::Inline,
-            em_x10: 160,
-            dark: false,
-        };
+        let key = Key::simple("x^2".into(), MathKind::Inline, 160, false);
         let reply = render_sync(&worker, &key);
         assert!(reply.result.is_ok());
 
@@ -650,10 +1215,21 @@ a_{m1} & a_{m2} & \cdots & a_{mn}
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
 
-        // 通过 MathRenderer 验证断开后可透明重启并完成后续公式渲染。
+        // 通过 MathRenderer 验证断开后可透明重启并保持前置宏透传与编号一致。
         let renderer = MathRenderer::default();
         renderer.cache.borrow_mut().worker = Some(worker);
-        assert!(renderer.get(&key, true, false).is_none());
+        let macro_key = Key::with_context(
+            r"\myR + 1".into(),
+            MathKind::Display,
+            160,
+            false,
+            MathTagsMode::All,
+            false,
+            4,
+            Some(Arc::from(r"\newcommand{\myR}{\mathbb{R}}")),
+            None,
+        );
+        assert!(renderer.get(&macro_key, true, false).is_none());
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(15) {
             if !renderer.poll().is_empty() {
@@ -661,10 +1237,15 @@ a_{m1} & a_{m2} & \cdots & a_{mn}
             }
             std::thread::sleep(Duration::from_millis(15));
         }
-        assert!(
-            matches!(renderer.get(&key, true, false), Some(Ok(_))),
-            "空闲退出后的渲染器应自动重启并产出结果"
-        );
+        let img = match renderer.get(&macro_key, true, false) {
+            Some(Ok(img)) => img,
+            other => panic!(
+                "空闲退出后的渲染器应自动重启并产出带宏与编号的结果：{:?}",
+                other.map(|r| r.map(|_| "ok"))
+            ),
+        };
+        assert!(!img.svg.contains(&danger_hex(false)));
+        assert!(img.tag_image.is_some());
     }
 
     #[test]
@@ -687,12 +1268,7 @@ a_{m1} & a_{m2} & \cdots & a_{mn}
         let mut cx = TaskContext::from_waker(&waker);
         assert!(fut.as_mut().poll(&mut cx).is_pending());
 
-        let key = Key {
-            tex: r"E = mc^2".into(),
-            kind: MathKind::Inline,
-            em_x10: 160,
-            dark: false,
-        };
+        let key = Key::simple(r"E = mc^2".into(), MathKind::Inline, 160, false);
         assert!(renderer.get(&key, true, true).is_none());
 
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -709,12 +1285,7 @@ a_{m1} & a_{m2} & \cdots & a_{mn}
     fn live_edit_submits_immediately_and_coalesces_backtracked_edits() {
         let renderer = MathRenderer::default();
         let keys: Vec<Key> = (0..6)
-            .map(|i| Key {
-                tex: format!("x^{i} + y^{i}"),
-                kind: MathKind::Inline,
-                em_x10: 160,
-                dark: false,
-            })
+            .map(|i| Key::simple(format!("x^{i} + y^{i}"), MathKind::Inline, 160, false))
             .collect();
 
         // 0ms 立即派发：editing = true 直接入队，无需等待防抖。
@@ -747,12 +1318,12 @@ a_{m1} & a_{m2} & \cdots & a_{mn}
     fn live_raster_preview_keeps_full_dpi_and_rescales_on_higher_dpi() {
         let renderer = MathRenderer::default();
         renderer.set_scale_factor(1.5);
-        let key = Key {
-            tex: r"\int_0^1 x^2 \, dx = \frac{1}{3}".into(),
-            kind: MathKind::Display,
-            em_x10: 160,
-            dark: false,
-        };
+        let key = Key::simple(
+            r"\int_0^1 x^2 \, dx = \frac{1}{3}".into(),
+            MathKind::Display,
+            160,
+            false,
+        );
         assert!(renderer.get(&key, true, true).is_none());
         let first = match wait_until_rendered(&renderer, &key, true) {
             Ok(image) => image,
@@ -774,12 +1345,7 @@ a_{m1} & a_{m2} & \cdots & a_{mn}
     #[test]
     fn continuous_typing_completes_in_flight_frame_without_starvation() {
         let renderer = MathRenderer::default();
-        let make = |tex: &str| Key {
-            tex: tex.to_owned(),
-            kind: MathKind::Display,
-            em_x10: 160,
-            dark: false,
-        };
+        let make = |tex: &str| Key::simple(tex.to_owned(), MathKind::Display, 160, false);
         let k1 = make(r"\frac{a}{b}");
         let k2 = make(r"\frac{a+b}{c}");
         let k3 = make(r"\frac{a+b+c}{d}");
@@ -814,5 +1380,142 @@ a_{m1} & a_{m2} & \cdots & a_{mn}
         assert!(renderer.peek_ok(&k1).is_some());
         assert!(renderer.peek_ok(&k3).is_some());
         assert!(renderer.size_hint(&k1).is_some());
+    }
+
+    #[test]
+    fn end_to_end_parses_and_renders_typora_section_9_document() {
+        let section_9 = r##"## 9. 数学公式（MathJax v4）
+
+> Typora 1.12 起支持 `\(...\)` 与 `\[...\]` 定界符；1.13 / 1.14.9 升级至 **MathJax v4**，默认支持 `\\` 换行并内置 `begingroup`、`bboldx` 等宏包。
+
+### 9.1 行内公式（`$...$` 与 `\(...\)`）
+
+- 美元符号定界符：质能方程 $E = mc^2$，二次方程求根公式 $x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}$。
+- LaTeX 定界符（Typora 1.12+）：欧拉恒等式 \(e^{i\pi} + 1 = 0\)，集合关系 \(A \cap B \subseteq A \cup B\)。
+- 货币符号防误触测试：价格从 \$19.99 涨到 \$29.99（不应解析为公式）。
+
+### 9.2 块级公式（`$$...$$` 与 `\[...\]`）
+
+**1. 矩阵与行列式（`$$...$$`）**
+
+$$
+\mathbf{V}_1 \times \mathbf{V}_2 = \begin{vmatrix}
+\mathbf{i} & \mathbf{j} & \mathbf{k} \\
+\frac{\partial X}{\partial u} & \frac{\partial Y}{\partial u} & 0 \\
+\frac{\partial X}{\partial v} & \frac{\partial Y}{\partial v} & 0
+\end{vmatrix}
+$$
+
+**2. LaTeX 块级定界符（`\[...\]`，Typora 1.12+）**
+
+\[
+\int_{-\infty}^{+\infty} e^{-x^2} \, dx = \sqrt{\pi}
+\]
+
+**3. MathJax v4 默认换行 `\\`、多行对齐与分段函数**
+
+$$
+\begin{aligned}
+f(x) &= \begin{cases}
+x^2, & x \ge 0 \\
+-x^2, & x < 0
+\end{cases} \\
+\nabla \cdot \mathbf{E} &= \frac{\rho}{\varepsilon_0}
+\end{aligned}
+$$
+
+**4. 公式编号与交叉引用（`\tag` / `\label` / `\eqref`）**
+
+$$
+\sum_{n=1}^{\infty} \frac{1}{n^2} = \frac{\pi^2}{6} \label{eq:basel} \tag{1}
+$$
+
+引用上方巴塞尔问题公式：见公式 $\eqref{eq:basel}$。
+
+**5. MathJax v4 新增宏包测试（`bboldx` 与 `begingroup`）**
+
+$$
+\begingroup
+\newcommand{\myvec}[1]{\boldsymbol{#1}}
+\myvec{v} \in \mathbb{R}^n, \quad \text{指标向量：}\mathbb{1}_{A}(x)
+\endgroup
+$$
+
+**6. 化学方程式（`mhchem` 扩展）**
+
+$$
+\ce{2H2 + O2 ->[\text{点燃}] 2H2O}
+$$
+
+$$
+\ce{CO2 + C <=> 2CO} \qquad \ce{SO4^2- + Ba^2+ -> BaSO4 v}
+$$
+"##;
+
+        let md = pumice_core::Markdown::parse_with(
+            section_9,
+            pumice_core::MarkdownOptions::all(),
+        );
+        // 9.1 含 4 个行内公式，9.2 含 7 个块级公式与 1 个行内 \eqref 公式，共 12 个公式（不含 $19.99 / $29.99）。
+        assert_eq!(md.math.len(), 12);
+        assert_eq!(md.math_index.blocks.len(), 7);
+        let basel_entry = md
+            .math_index
+            .label_entry("eq:basel")
+            .expect("应注册 eq:basel 标签");
+        assert_eq!(basel_entry.tag, "1");
+
+        let worker = Worker::start(RenderNotify::default());
+        let known_labels: Arc<[(String, String)]> =
+            Arc::from(md.math_index.known_labels());
+        let danger = danger_hex(false);
+        let mut saw_tagged = false;
+        let mut saw_eqref_link = false;
+
+        for formula in &md.math {
+            let tex = section_9[formula.content.clone()].to_owned();
+            let preamble = md
+                .math_index
+                .preamble_before(section_9, formula.range.start)
+                .map(Arc::<str>::from);
+            let eq_seed = if formula.kind == MathKind::Display {
+                md.math_index.eq_seed_for(formula.range.start)
+            } else {
+                0
+            };
+            let labels = (tex.contains("\\eqref") || tex.contains("\\ref"))
+                .then(|| Arc::clone(&known_labels));
+            let key = Key::with_context(
+                tex.clone(),
+                formula.kind,
+                160,
+                false,
+                MathTagsMode::None,
+                false,
+                eq_seed,
+                preamble,
+                labels,
+            );
+            let img = render_sync(&worker, &key)
+                .result
+                .unwrap_or_else(|err| panic!("第 9 节公式渲染失败 `{tex}`：{err}"));
+            assert!(!img.empty_macro);
+            assert!(
+                !img.svg.contains(&danger),
+                "第 9 节公式不应包含未定义命令 `{tex}`"
+            );
+            assert!(f32::from(img.width) > 8.0 && f32::from(img.ascent + img.descent) > 5.0);
+            if tex.contains("\\tag{1}") {
+                assert!(img.tag_image.is_some(), "巴塞尔公式应产出右对齐编号图");
+                saw_tagged = true;
+            }
+            if tex.contains("\\eqref{eq:basel}") {
+                assert_eq!(img.eq_links.len(), 1);
+                assert_eq!(img.eq_links[0].label, "eq:basel");
+                saw_eqref_link = true;
+            }
+        }
+        assert!(saw_tagged, "应验证到带 \\tag(1) 的巴塞尔公式");
+        assert!(saw_eqref_link, "应验证到 \\eqref{{eq:basel}} 的点击热区");
     }
 }

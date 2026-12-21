@@ -300,6 +300,39 @@ impl FileSettings {
     }
 }
 
+/// 块级公式自动编号策略（对标 Typora 1.14.9：`none` / `ams` / `all`）。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MathAutoNumbering {
+    /// 关闭自动编号（手动 `\tag{...}` 仍可用）。
+    #[default]
+    None,
+    /// 仅 AMS 编号环境自动编号。
+    Ams,
+    /// 全部块级公式自动编号。
+    All,
+}
+
+impl From<MathAutoNumbering> for pumice_core::MathAutoNumbering {
+    fn from(value: MathAutoNumbering) -> Self {
+        match value {
+            MathAutoNumbering::None => Self::None,
+            MathAutoNumbering::Ams => Self::Ams,
+            MathAutoNumbering::All => Self::All,
+        }
+    }
+}
+
+impl From<pumice_core::MathAutoNumbering> for MathAutoNumbering {
+    fn from(value: pumice_core::MathAutoNumbering) -> Self {
+        match value {
+            pumice_core::MathAutoNumbering::None => Self::None,
+            pumice_core::MathAutoNumbering::Ams => Self::Ams,
+            pumice_core::MathAutoNumbering::All => Self::All,
+        }
+    }
+}
+
 /// Typora 风格的 Markdown 扩展语法与输入配对偏好，保持字段级向后兼容。
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
@@ -307,7 +340,15 @@ pub struct MarkdownSettings {
     pub enable_highlight: bool,
     pub enable_superscript: bool,
     pub enable_subscript: bool,
+    /// 行内公式开关（默认开启，对齐 Typora 1.14.9；已有显式 `false` 配置予以保留）。
+    #[serde(default = "default_true")]
     pub enable_inline_math: bool,
+    /// 块级公式自动编号模式（默认关闭，对齐 Typora 1.14.9）。
+    #[serde(default)]
+    pub auto_numbering_for_math: MathAutoNumbering,
+    /// 启用 MathJax `physics` 宏包（默认关闭，对齐 Typora `allowPhysicsConflict`）。
+    #[serde(default)]
+    pub allow_physics_conflict: bool,
     /// 自动配对括号和引号（默认开，对齐 Typora 1.14.9）。
     #[serde(default = "default_true")]
     pub auto_pair_brackets: bool,
@@ -324,7 +365,9 @@ impl Default for MarkdownSettings {
             enable_highlight: false,
             enable_superscript: false,
             enable_subscript: false,
-            enable_inline_math: false,
+            enable_inline_math: true,
+            auto_numbering_for_math: MathAutoNumbering::None,
+            allow_physics_conflict: false,
             auto_pair_brackets: true,
             auto_pair_markdown: false,
             remap_cjk_punctuation: true,
@@ -511,22 +554,45 @@ mod tests {
             legacy.file.startup_action,
             StartupAction::RestoreLastFilesAndFolders
         );
+        assert!(legacy.markdown.enable_inline_math);
+        assert_eq!(
+            legacy.markdown.auto_numbering_for_math,
+            MathAutoNumbering::None
+        );
+        assert!(!legacy.markdown.allow_physics_conflict);
         assert!(legacy.markdown.auto_pair_brackets);
         assert!(!legacy.markdown.auto_pair_markdown);
         assert!(legacy.markdown.remap_cjk_punctuation);
         assert!(legacy.recent.is_empty());
         assert!(legacy.table_widths.is_empty());
 
-        // 仅含旧版 markdown 字段的 settings.json 反序列化时，新字段应回退到默认值。
+        // 仅含旧版 markdown 字段的 settings.json 反序列化时，缺省 enable_inline_math 迁移为 true，
+        // 显式写入 false 则予以保留，新字段回退到默认值。
         let partial_md: Settings = serde_json::from_str(
-            r#"{"markdown":{"enable_highlight":true,"enable_inline_math":true}}"#,
+            r#"{"markdown":{"enable_highlight":true}}"#,
         )
         .unwrap();
         assert!(partial_md.markdown.enable_highlight);
         assert!(partial_md.markdown.enable_inline_math);
+        assert_eq!(
+            partial_md.markdown.auto_numbering_for_math,
+            MathAutoNumbering::None
+        );
+        assert!(!partial_md.markdown.allow_physics_conflict);
         assert!(partial_md.markdown.auto_pair_brackets);
         assert!(!partial_md.markdown.auto_pair_markdown);
         assert!(partial_md.markdown.remap_cjk_punctuation);
+
+        let explicit_off: Settings = serde_json::from_str(
+            r#"{"markdown":{"enable_inline_math":false,"auto_numbering_for_math":"all","allow_physics_conflict":true}}"#,
+        )
+        .unwrap();
+        assert!(!explicit_off.markdown.enable_inline_math);
+        assert_eq!(
+            explicit_off.markdown.auto_numbering_for_math,
+            MathAutoNumbering::All
+        );
+        assert!(explicit_off.markdown.allow_physics_conflict);
         // 仅含旧版 images 字段的 settings.json 反序列化时，新字段应回退到对齐 Typora 的默认值。
         let partial_img: Settings = serde_json::from_str(
             r#"{"images":{"mode":"Custom","directory":"./img","allow_typora":true}}"#,
@@ -578,6 +644,8 @@ mod tests {
                 enable_superscript: true,
                 enable_subscript: false,
                 enable_inline_math: false,
+                auto_numbering_for_math: MathAutoNumbering::Ams,
+                allow_physics_conflict: true,
                 auto_pair_brackets: false,
                 auto_pair_markdown: true,
                 remap_cjk_punctuation: false,

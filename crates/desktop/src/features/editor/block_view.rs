@@ -89,6 +89,19 @@ impl EditorView {
                     cx,
                 );
             }
+            K::Code if self.is_math_top_block(node) => {
+                if let Some(el) = self.render_math_top_block(
+                    node,
+                    width,
+                    theme,
+                    entity,
+                    measure_only,
+                    window,
+                    cx,
+                ) {
+                    return el;
+                }
+            }
             K::Code | K::CodeChunk => {
                 if let Some(block) = self.editor.view_syntax().and_then(|m| {
                     m.code_block_at(node.range.start)
@@ -333,6 +346,17 @@ impl EditorView {
                     .or_else(|| m.code_block_at(doc.line_end(node.first_line)))
             })
             .is_some_and(Self::is_mermaid_code_block)
+    }
+
+    fn is_math_top_block(&self, node: &TopBlock) -> bool {
+        let (doc, _) = self.editor.view();
+        self.editor
+            .view_syntax()
+            .and_then(|m| {
+                m.code_block_at(node.range.start)
+                    .or_else(|| m.code_block_at(doc.line_end(node.first_line)))
+            })
+            .is_some_and(|block| block.is_math_fence())
     }
 
     /// 独立渲染 Mermaid 顶层块，避免增大递归 `render_block` 的调试栈帧。
@@ -620,16 +644,19 @@ impl EditorView {
         measure_only: bool,
         window: &mut Window,
     ) -> Option<MathBlockRender> {
-        use super::math_edit::{math_message, preview_image};
+        use super::math_edit::{
+            MATH_TAG_GAP, MATH_TAG_RIGHT_PAD, formula_display_height, math_message, preview_image,
+            preview_tag_image,
+        };
         let formula = self.math_by_start(start)?;
         if !measure_only {
             self.math_renderer.set_scale_factor(window.scale_factor());
         }
-        let editing = self.editing_math(formula, self.editor.focus.is_focused(window));
+        let editing = self.editing_math(&formula, self.editor.focus.is_focused(window));
         let start = formula.range.start;
         let reveal = self.source_reveal_snapshot(RevealKind::Math, start, editing);
         let key = self.math_key(
-            formula,
+            &formula,
             px(self.scale.body_size() * metrics::MATH_DISPLAY_SCALE),
             theme.dark,
         );
@@ -637,6 +664,21 @@ impl EditorView {
         let Some(snap) = reveal else {
             let body = div().flex().flex_col().w(width);
             match result {
+                Some(Ok(image)) if image.empty_macro => {
+                    let status = render_math_status_inner(
+                        start,
+                        width,
+                        math_message("宏定义", theme, false).into_any_element(),
+                        entity,
+                    );
+                    return Some(MathBlockRender::Block(
+                        body.pt(px(gap_before))
+                            .child(self.wrap_math_preview_toolbar(
+                                start, width, false, theme, entity, status,
+                            ))
+                            .into_any_element(),
+                    ));
+                }
                 Some(Ok(image)) => {
                     let range = formula.range.clone();
                     let selection = self.editor.selection;
@@ -647,55 +689,179 @@ impl EditorView {
                         .current_hit()
                         .is_some_and(|hit| hit.start < range.end && range.start < hit.end);
                     let layouts = self.editor.layouts.clone();
-                    let draw_image = image.clone();
-                    let height = image.ascent + image.descent;
-                    let w = image.width.max(width);
-                    let x = (w - image.width) / 2.;
-                    let content = canvas(
-                        |bounds, _, _| bounds,
-                        move |bounds, _, window, _| {
-                            let bounds = Bounds::new(
-                                point(bounds.left() + x, bounds.top()),
-                                size(draw_image.width, height),
-                            );
-                            let shape = super::projection::display_formula_shape(
-                                range.clone(),
-                                draw_image.clone(),
-                            );
-                            let geometry = super::geometry::Geometry {
-                                bounds,
-                                shape,
-                                line_height: height,
-                                selection: sel_color,
-                            };
-                            if focused_hit {
-                                window.paint_quad(fill(bounds, theme.markdown.mark_bg));
-                            }
-                            if draw_selection {
-                                geometry.paint_selection(selection, window);
-                            }
-                            let _ = window.paint_image(
-                                bounds,
-                                Corners::default(),
-                                draw_image.image.clone(),
-                                0,
-                                false,
-                            );
-                            layouts.borrow_mut().insert(start, geometry);
-                        },
-                    )
-                    .w(w)
-                    .h(height);
-                    let scroll = div()
-                        .id(("math-block", start))
-                        .w(width)
-                        .overflow_x_scroll()
-                        .child(content)
-                        .into_any_element();
+                    let row_h = formula_display_height(&image);
+                    let body_h = image.ascent + image.descent;
+                    let el = if let Some(tag) = image.tag_image.clone() {
+                        let max_ascent = image.ascent.max(tag.ascent);
+                        let body_y = max_ascent - image.ascent;
+                        let tag_y = max_ascent - tag.ascent;
+                        let tag_h = tag.ascent + tag.descent;
+                        let tag_slot = tag.width + px(MATH_TAG_GAP + MATH_TAG_RIGHT_PAD);
+                        if image.width + tag_slot * 2. <= width {
+                            // 宽裕宽度：公式按整行全宽居中，编号贴右对齐（对齐 Typora）。
+                            let draw_image = image.clone();
+                            let body_x = (width - draw_image.width) / 2.;
+                            let tag_x = width - tag.width - px(MATH_TAG_RIGHT_PAD);
+                            canvas(
+                                |bounds, _, _| bounds,
+                                move |bounds, _, window, _| {
+                                    let body_bounds = Bounds::new(
+                                        point(bounds.left() + body_x, bounds.top() + body_y),
+                                        size(draw_image.width, body_h),
+                                    );
+                                    let shape = super::projection::display_formula_shape(
+                                        range.clone(),
+                                        draw_image.clone(),
+                                    );
+                                    let geometry = super::geometry::Geometry {
+                                        bounds: body_bounds,
+                                        shape,
+                                        line_height: body_h,
+                                        selection: sel_color,
+                                    };
+                                    if focused_hit {
+                                        window.paint_quad(fill(body_bounds, theme.markdown.mark_bg));
+                                    }
+                                    if draw_selection {
+                                        geometry.paint_selection(selection, window);
+                                    }
+                                    let _ = window.paint_image(
+                                        body_bounds,
+                                        Corners::default(),
+                                        draw_image.image.clone(),
+                                        0,
+                                        false,
+                                    );
+                                    let tag_bounds = Bounds::new(
+                                        point(bounds.left() + tag_x, bounds.top() + tag_y),
+                                        size(tag.width, tag_h),
+                                    );
+                                    let _ = window.paint_image(
+                                        tag_bounds,
+                                        Corners::default(),
+                                        tag.image.clone(),
+                                        0,
+                                        false,
+                                    );
+                                    layouts.borrow_mut().insert(start, geometry);
+                                },
+                            )
+                            .w(width)
+                            .h(row_h)
+                            .into_any_element()
+                        } else {
+                            // 窄窗口：左侧公式可横向滚动，右侧编号固定不重叠。
+                            let avail_body = (width - tag_slot).max(px(40.));
+                            let draw_image = image.clone();
+                            let w = draw_image.width.max(avail_body);
+                            let x = (w - draw_image.width) / 2.;
+                            let body_canvas = canvas(
+                                |bounds, _, _| bounds,
+                                move |bounds, _, window, _| {
+                                    let body_bounds = Bounds::new(
+                                        point(bounds.left() + x, bounds.top() + body_y),
+                                        size(draw_image.width, body_h),
+                                    );
+                                    let shape = super::projection::display_formula_shape(
+                                        range.clone(),
+                                        draw_image.clone(),
+                                    );
+                                    let geometry = super::geometry::Geometry {
+                                        bounds: body_bounds,
+                                        shape,
+                                        line_height: body_h,
+                                        selection: sel_color,
+                                    };
+                                    if focused_hit {
+                                        window.paint_quad(fill(body_bounds, theme.markdown.mark_bg));
+                                    }
+                                    if draw_selection {
+                                        geometry.paint_selection(selection, window);
+                                    }
+                                    let _ = window.paint_image(
+                                        body_bounds,
+                                        Corners::default(),
+                                        draw_image.image.clone(),
+                                        0,
+                                        false,
+                                    );
+                                    layouts.borrow_mut().insert(start, geometry);
+                                },
+                            )
+                            .w(w)
+                            .h(row_h);
+                            div()
+                                .w(width)
+                                .h(row_h)
+                                .flex()
+                                .items_start()
+                                .child(
+                                    div()
+                                        .id(("math-block", start))
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .overflow_x_scroll()
+                                        .child(body_canvas),
+                                )
+                                .child(
+                                    div()
+                                        .ml(px(MATH_TAG_GAP))
+                                        .pr(px(MATH_TAG_RIGHT_PAD))
+                                        .flex_shrink_0()
+                                        .child(preview_tag_image(tag, row_h, tag_y)),
+                                )
+                                .into_any_element()
+                        }
+                    } else {
+                        let draw_image = image.clone();
+                        let w = image.width.max(width);
+                        let x = (w - image.width) / 2.;
+                        let content = canvas(
+                            |bounds, _, _| bounds,
+                            move |bounds, _, window, _| {
+                                let bounds = Bounds::new(
+                                    point(bounds.left() + x, bounds.top()),
+                                    size(draw_image.width, body_h),
+                                );
+                                let shape = super::projection::display_formula_shape(
+                                    range.clone(),
+                                    draw_image.clone(),
+                                );
+                                let geometry = super::geometry::Geometry {
+                                    bounds,
+                                    shape,
+                                    line_height: body_h,
+                                    selection: sel_color,
+                                };
+                                if focused_hit {
+                                    window.paint_quad(fill(bounds, theme.markdown.mark_bg));
+                                }
+                                if draw_selection {
+                                    geometry.paint_selection(selection, window);
+                                }
+                                let _ = window.paint_image(
+                                    bounds,
+                                    Corners::default(),
+                                    draw_image.image.clone(),
+                                    0,
+                                    false,
+                                );
+                                layouts.borrow_mut().insert(start, geometry);
+                            },
+                        )
+                        .w(w)
+                        .h(body_h);
+                        div()
+                            .id(("math-block", start))
+                            .w(width)
+                            .overflow_x_scroll()
+                            .child(content)
+                            .into_any_element()
+                    };
                     return Some(MathBlockRender::Block(
                         body.pt(px(gap_before))
                             .child(self.wrap_math_preview_toolbar(
-                                start, width, true, theme, entity, scroll,
+                                start, width, true, theme, entity, el,
                             ))
                             .into_any_element(),
                     ));
@@ -760,22 +926,90 @@ impl EditorView {
         }
         let mut children: Vec<AnyElement> = Vec::new();
         if let Some(image) = last_good {
-            let avail = width.max(px(1.));
-            let image_width = image.width;
-            children.push(
-                div()
-                    .id(("math-preview-content", start))
-                    .w_full()
-                    .overflow_x_scroll()
-                    .child(
+            if image.empty_macro {
+                children.push(math_message("宏定义", theme, false).into_any_element());
+            } else {
+                let avail = width.max(px(1.));
+                if let Some(tag) = image.tag_image.clone() {
+                    let row_h = formula_display_height(&image);
+                    let max_ascent = image.ascent.max(tag.ascent);
+                    let body_y = max_ascent - image.ascent;
+                    let tag_y = max_ascent - tag.ascent;
+                    let tag_slot = tag.width + px(MATH_TAG_GAP + MATH_TAG_RIGHT_PAD);
+                    if image.width + tag_slot * 2. <= avail {
+                        let body_el = preview_image(image, avail, false);
+                        let tag_el = preview_tag_image(tag, row_h, tag_y);
+                        children.push(
+                            div()
+                                .relative()
+                                .w(avail)
+                                .h(row_h)
+                                .flex()
+                                .justify_center()
+                                .child(div().pt(body_y).child(body_el))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top(px(0.))
+                                        .right(px(MATH_TAG_RIGHT_PAD))
+                                        .child(tag_el),
+                                )
+                                .into_any_element(),
+                        );
+                    } else {
+                        let avail_body = (avail - tag_slot).max(px(40.));
+                        let image_width = image.width;
+                        let body_el = preview_image(image, avail_body, false);
+                        let tag_el = preview_tag_image(tag, row_h, tag_y);
+                        children.push(
+                            div()
+                                .w(avail)
+                                .h(row_h)
+                                .flex()
+                                .items_start()
+                                .child(
+                                    div()
+                                        .id(("math-preview-content", start))
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .overflow_x_scroll()
+                                        .child(
+                                            div()
+                                                .w(image_width.max(avail_body))
+                                                .pt(body_y)
+                                                .flex()
+                                                .justify_center()
+                                                .child(body_el),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .ml(px(MATH_TAG_GAP))
+                                        .pr(px(MATH_TAG_RIGHT_PAD))
+                                        .flex_shrink_0()
+                                        .child(tag_el),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                } else {
+                    let image_width = image.width;
+                    children.push(
                         div()
-                            .w(image_width.max(avail))
-                            .flex()
-                            .justify_center()
-                            .child(preview_image(image, avail, false)),
-                    )
-                    .into_any_element(),
-            );
+                            .id(("math-preview-content", start))
+                            .w_full()
+                            .overflow_x_scroll()
+                            .child(
+                                div()
+                                    .w(image_width.max(avail))
+                                    .flex()
+                                    .justify_center()
+                                    .child(preview_image(image, avail, false)),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
         }
         if let Some(error) = error {
             children.push(math_message(error, theme, true).into_any_element());
@@ -800,8 +1034,8 @@ impl EditorView {
                 .children(children)
                 .into_any_element()
         };
-        let previewable = matches!(result, Some(Ok(_)));
-        let fallback_height = self.estimate_math_source_height(formula, f32::from(width));
+        let previewable = matches!(&result, Some(Ok(img)) if !img.empty_macro);
+        let fallback_height = self.estimate_math_source_height(&formula, f32::from(width));
         let reopen_owner = (!snap.target_open).then(|| entity.clone());
         Some(MathBlockRender::LivePreview {
             el: self.render_math_live_preview(

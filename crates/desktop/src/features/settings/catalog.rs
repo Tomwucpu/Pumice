@@ -41,6 +41,8 @@ pub enum SettingId {
     MdSuperscript,
     MdSubscript,
     MdInlineMath,
+    MdMathAutoNumbering,
+    MdPhysicsPackage,
     MdAutoPairBrackets,
     MdAutoPairMarkdown,
     MdRemapCjkPunctuation,
@@ -437,9 +439,33 @@ pub const CATALOG: &[SettingMeta] = &[
         id: SettingId::MdInlineMath,
         section: SettingsSection::Markdown,
         group: "扩展语法",
-        title: "行内公式（例：$E = mc^2$）",
-        detail: "使用美元定界符显示 LaTeX；独立成行的块公式始终可用",
-        keywords: &["math", "latex", "formula", "inline", "$", "公式", "数学", "行内"],
+        title: "行内公式（$...$ 与 \\(...\\)）",
+        detail: "使用 $...$ 或 \\(...\\) 渲染行内 LaTeX；块级 $$、\\[...\\] 与 ```math 始终可用",
+        keywords: &[
+            "math", "latex", "formula", "inline", "$", "\\(", "公式", "数学", "行内",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::MdMathAutoNumbering,
+        section: SettingsSection::Markdown,
+        group: "扩展语法",
+        title: "公式自动编号",
+        detail: "控制块级公式自动编号方式（手动 \\tag{...} 在任意模式下均可用）",
+        keywords: &[
+            "math", "equation", "number", "numbering", "ams", "tag", "label", "eqref",
+            "formula", "公式", "数学", "编号", "自动编号", "交叉引用",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::MdPhysicsPackage,
+        section: SettingsSection::Markdown,
+        group: "扩展语法",
+        title: "启用 physics 宏包（可能覆盖标准命令）",
+        detail: "启用 MathJax physics 扩展（如 \\dv、\\bra、\\ket），可能覆盖标准 \\div、\\Re 等命令",
+        keywords: &[
+            "math", "physics", "latex", "macro", "dv", "bra", "ket", "公式", "数学", "物理",
+            "宏包",
+        ],
     },
     SettingMeta {
         id: SettingId::MdAutoPairBrackets,
@@ -575,8 +601,19 @@ mod tests {
         assert_eq!(dark[0].items, vec![SettingId::ThemeAppearance]);
 
         let latex = search_settings("LaTeX");
-        assert_eq!(count_group_items(&latex), 1);
-        assert_eq!(latex[0].items, vec![SettingId::MdInlineMath]);
+        assert_eq!(count_group_items(&latex), 2);
+        assert_eq!(
+            latex[0].items,
+            vec![SettingId::MdInlineMath, SettingId::MdPhysicsPackage]
+        );
+
+        let eqref = search_settings("eqref");
+        assert_eq!(count_group_items(&eqref), 1);
+        assert_eq!(eqref[0].items, vec![SettingId::MdMathAutoNumbering]);
+
+        let physics = search_settings("physics");
+        assert_eq!(count_group_items(&physics), 1);
+        assert_eq!(physics[0].items, vec![SettingId::MdPhysicsPackage]);
 
         let glob = search_settings("glob");
         assert_eq!(count_group_items(&glob), 2);
@@ -622,7 +659,7 @@ mod tests {
             let groups = groups_for_section(section);
             assert!(!groups.is_empty(), "分组 {:?} 不能为空", section);
         }
-        assert_eq!(seen.len(), 35);
+        assert_eq!(seen.len(), 37);
     }
 
     #[test]

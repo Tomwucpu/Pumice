@@ -349,6 +349,9 @@ impl EditorView {
             && !text.ends_with('\r')
             && let Some((pumice_core::MathKind::Display, start)) = self.math_edit
             && let Some(formula) = self.math_by_start(start)
+            && formula.delimiter != pumice_core::MathDelimiter::Fence
+            && self.editor.doc.line_at(formula.open.start)
+                != self.editor.doc.line_at(formula.close.start)
             && formula.content.is_empty()
             && range.start == formula.content.start
         {

@@ -795,6 +795,27 @@ impl EditorView {
                 this.editor.preferred_x.set(None);
 
                 if event.modifiers.platform || event.modifiers.control {
+                    let eq_label = (!this.editor.source)
+                        .then(|| {
+                            this.editor
+                                .layouts
+                                .borrow()
+                                .values()
+                                .find_map(|layout| layout.eq_link_at(event.position))
+                        })
+                        .flatten();
+                    if let Some(label) = eq_label {
+                        if let Some(target) = this
+                            .editor
+                            .view_syntax()
+                            .and_then(|syntax| syntax.math_index.label_entry(&label))
+                            .map(|entry| entry.block_start)
+                        {
+                            this.jump_top(target, window, cx);
+                        }
+                        this.editor.focus.focus(window);
+                        return;
+                    }
                     if let Some(at) = offset
                         && let Some(fref) = this.editor.parsed.footnote_ref_at(at).cloned()
                     {
@@ -1960,6 +1981,8 @@ impl EditorView {
                     None
                 } else if Self::is_mermaid_code_block(block) {
                     Some(SourceLabel::ReadOnly("mermaid"))
+                } else if block.is_math_fence() {
+                    Some(SourceLabel::ReadOnly("LaTeX"))
                 } else {
                     Some(SourceLabel::Editable {
                         language: block.language.clone(),
@@ -1979,7 +2002,22 @@ impl EditorView {
             })
             .or_else(|| {
                 let formula = self.display_math_source_at_line(line)?;
+                let open_line = doc.line_at(formula.open.start);
                 let close_line = doc.line_at(formula.close.start);
+                if open_line == close_line {
+                    let first_body_row = rows.first(open_line);
+                    let last_body_row = rows.first(open_line + 1).saturating_sub(1);
+                    return Some(CodeRowInfo {
+                        block_start: formula.range.start,
+                        fenced: true,
+                        label: Some(SourceLabel::ReadOnly("LaTeX")),
+                        copy_range: super::math_edit::math_copy_range(doc, &formula),
+                        first_of_code: row == first_body_row,
+                        last_of_code: row == last_body_row,
+                        gutter_w: px(layout::code_gutter_width(1)),
+                        line_number: (row == rows.first(line)).then_some(1),
+                    });
+                }
                 if formula.content.is_empty() {
                     if line != close_line {
                         return None;
@@ -2011,7 +2049,7 @@ impl EditorView {
                     block_start: formula.range.start,
                     fenced: true,
                     label: Some(SourceLabel::ReadOnly("LaTeX")),
-                    copy_range: super::math_edit::math_copy_range(doc, formula),
+                    copy_range: super::math_edit::math_copy_range(doc, &formula),
                     first_of_code: row == first_body_row,
                     last_of_code: row == last_body_row,
                     gutter_w: px(layout::code_gutter_width(total_lines)),

@@ -5,7 +5,7 @@ use pulldown_cmark::{
 };
 
 use super::emoji::{is_emoji_code_byte, lookup_emoji};
-use super::model::{Markdown, MarkdownOptions, MathKind, Span};
+use super::model::{MarkdownOptions, MathKind, Span};
 use super::parse::{front_matter_bounds, pulldown_options};
 
 fn escape_html_text(out: &mut String, text: &str) {
@@ -116,57 +116,38 @@ pub fn markdown_to_html(source: &str, options: MarkdownOptions) -> String {
         body = &source[after..];
     }
 
-    let md = Markdown::parse_with(body, options);
-    let mut display_math_ranges: Vec<(usize, usize, String)> = md
-        .math
-        .iter()
-        .filter(|m| m.kind == MathKind::Display)
-        .map(|m| {
-            (
-                m.range.start,
-                m.range.end,
-                body.get(m.content.clone())
-                    .unwrap_or("")
-                    .trim_matches(['\r', '\n'])
-                    .to_owned(),
-            )
-        })
-        .collect();
-    display_math_ranges.sort_by_key(|(s, _, _)| *s);
-
     let parser_opts: Options = pulldown_options(options);
+    let guarded = super::guard::prepare_fences_and_edit_line(body, 0, 0, None);
+    let (masked, formulas) = super::math::prepare(
+        guarded.masked.as_ref(),
+        0,
+        parser_opts,
+        options.inline_math,
+        None,
+    );
+
     let mut out = String::with_capacity(body.len() * 2);
     let mut in_code_block = false;
+    let mut in_math_fence = false;
+    let mut math_fence_buf = String::new();
     let mut in_image = false;
     let mut table_aligns: Vec<Alignment> = Vec::new();
     let mut table_head = false;
     let mut table_col = 0usize;
-    let mut cursor_math = 0usize;
-    let mut skip_until = 0usize;
+    let mut formulas_iter = formulas.iter().peekable();
 
-    for (event, range) in Parser::new_ext(body, parser_opts).into_offset_iter() {
-        while cursor_math < display_math_ranges.len()
-            && display_math_ranges[cursor_math].1 <= range.start
-        {
-            let (_, _, ref tex) = display_math_ranges[cursor_math];
-            out.push_str("<p>$$");
-            escape_html_text(&mut out, tex);
-            out.push_str("$$</p>\n");
-            cursor_math += 1;
-        }
-        if range.start < skip_until {
-            continue;
-        }
-        if cursor_math < display_math_ranges.len() {
-            let (ms, me, ref tex) = display_math_ranges[cursor_math];
-            if range.start >= ms && range.end <= me {
+    for (event, range) in Parser::new_ext(&masked, parser_opts).into_offset_iter() {
+        while let Some(formula) = formulas_iter.peek().filter(|f| f.range.end <= range.start) {
+            if formula.kind == MathKind::Display {
+                let tex = body
+                    .get(formula.content.clone())
+                    .unwrap_or("")
+                    .trim_matches(['\r', '\n']);
                 out.push_str("<p>$$");
                 escape_html_text(&mut out, tex);
                 out.push_str("$$</p>\n");
-                skip_until = me;
-                cursor_math += 1;
-                continue;
             }
+            formulas_iter.next();
         }
 
         match event {
@@ -187,15 +168,29 @@ pub fn markdown_to_html(source: &str, options: MarkdownOptions) -> String {
                     }
                 }
                 Tag::CodeBlock(kind) => {
-                    in_code_block = true;
-                    match kind {
-                        CodeBlockKind::Fenced(lang) if !lang.trim().is_empty() => {
-                            let lang = lang.split_whitespace().next().unwrap_or("");
-                            out.push_str("<pre><code class=\"language-");
-                            escape_html_attr(&mut out, lang);
-                            out.push_str("\">");
+                    let math_fence = matches!(
+                        &kind,
+                        CodeBlockKind::Fenced(lang)
+                            if lang
+                                .split_whitespace()
+                                .next()
+                                .map(|w| w.trim_start_matches('{').trim_end_matches('}'))
+                                .is_some_and(|w| w.eq_ignore_ascii_case("math"))
+                    );
+                    if math_fence {
+                        in_math_fence = true;
+                        math_fence_buf.clear();
+                    } else {
+                        in_code_block = true;
+                        match kind {
+                            CodeBlockKind::Fenced(lang) if !lang.trim().is_empty() => {
+                                let lang = lang.split_whitespace().next().unwrap_or("");
+                                out.push_str("<pre><code class=\"language-");
+                                escape_html_attr(&mut out, lang);
+                                out.push_str("\">");
+                            }
+                            _ => out.push_str("<pre><code>"),
                         }
-                        _ => out.push_str("<pre><code>"),
                     }
                 }
                 Tag::List(Some(1)) => out.push_str("<ol>\n"),
@@ -270,8 +265,17 @@ pub fn markdown_to_html(source: &str, options: MarkdownOptions) -> String {
                 }
                 TagEnd::BlockQuote(_) => out.push_str("</blockquote>\n"),
                 TagEnd::CodeBlock => {
-                    in_code_block = false;
-                    out.push_str("</code></pre>\n");
+                    if in_math_fence {
+                        in_math_fence = false;
+                        let tex = math_fence_buf.trim_matches(['\r', '\n']);
+                        out.push_str("<p>$$");
+                        escape_html_text(&mut out, tex);
+                        out.push_str("$$</p>\n");
+                        math_fence_buf.clear();
+                    } else {
+                        in_code_block = false;
+                        out.push_str("</code></pre>\n");
+                    }
                 }
                 TagEnd::List(true) => out.push_str("</ol>\n"),
                 TagEnd::List(false) => out.push_str("</ul>\n"),
@@ -299,8 +303,37 @@ pub fn markdown_to_html(source: &str, options: MarkdownOptions) -> String {
                 TagEnd::HtmlBlock | TagEnd::DefinitionList | TagEnd::DefinitionListTitle | TagEnd::DefinitionListDefinition | TagEnd::MetadataBlock(_) => {}
             },
             Event::Text(text) => {
-                if in_image {
+                if in_math_fence {
+                    math_fence_buf.push_str(&text);
+                } else if in_image {
                     escape_html_attr(&mut out, &text);
+                } else if !in_code_block
+                    && formulas_iter
+                        .peek()
+                        .is_some_and(|f| f.kind == MathKind::Inline && f.range.start < range.end)
+                {
+                    let mut cursor = range.start;
+                    while let Some(formula) = formulas_iter
+                        .peek()
+                        .filter(|f| f.kind == MathKind::Inline && f.range.end <= range.end)
+                    {
+                        if cursor < formula.range.start {
+                            push_enhanced_text(
+                                &mut out,
+                                &body[cursor..formula.range.start],
+                                options,
+                                false,
+                            );
+                        }
+                        out.push('$');
+                        escape_html_text(&mut out, &body[formula.content.clone()]);
+                        out.push('$');
+                        cursor = formula.range.end;
+                        formulas_iter.next();
+                    }
+                    if cursor < range.end {
+                        push_enhanced_text(&mut out, &body[cursor..range.end], options, false);
+                    }
                 } else {
                     push_enhanced_text(&mut out, &text, options, in_code_block);
                 }
@@ -341,12 +374,14 @@ pub fn markdown_to_html(source: &str, options: MarkdownOptions) -> String {
         }
     }
 
-    while cursor_math < display_math_ranges.len() {
-        let (_, _, ref tex) = display_math_ranges[cursor_math];
+    for formula in formulas_iter.filter(|f| f.kind == MathKind::Display) {
+        let tex = body
+            .get(formula.content.clone())
+            .unwrap_or("")
+            .trim_matches(['\r', '\n']);
         out.push_str("<p>$$");
         escape_html_text(&mut out, tex);
         out.push_str("$$</p>\n");
-        cursor_math += 1;
     }
 
     out.trim_end_matches('\n').to_owned()

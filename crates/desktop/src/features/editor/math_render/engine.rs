@@ -1,4 +1,4 @@
-//! 进程内 QuickJS 引擎运行内置模块化 MathJax 4.1.0（liteDOM + TeX + mhchem + SVG）。
+//! 进程内 QuickJS 引擎运行内置 MathJax 4.1.0（tex-svg-full + liteDOM + 按需 xypic + 动态 NewCM）。
 //! 不启动 WebView2，资源按需解压，空闲超时自动退出并释放全部 JS 堆与字体映射。
 
 use std::{
@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use flate2::read::DeflateDecoder;
 use pumice_core::MathKind;
-use rquickjs::{Context, Ctx, Exception, Function, Runtime};
+use rquickjs::{Array, Context, Ctx, Exception, Function, Object, Runtime};
 use serde::Deserialize;
 
 use super::{
@@ -44,6 +44,7 @@ fn load_asset_script(name: &str) -> Result<String> {
 #[serde(untagged)]
 enum JsReply {
     Error { error: String },
+    EmptyMacro { empty_macro: bool },
     Formula(Reply),
 }
 
@@ -65,6 +66,39 @@ fn format_js_error(ctx: &Ctx<'_>, error: rquickjs::Error) -> anyhow::Error {
 fn drain_jobs(ctx: &Ctx<'_>) -> Result<()> {
     ctx.drain_jobs()
         .map_err(|error| anyhow!("JS 微任务执行失败：{error}"))
+}
+
+fn build_render_options<'js>(ctx: &Ctx<'js>, key: &Key) -> Result<Object<'js>> {
+    let opts = Object::new(ctx.clone()).map_err(|error| format_js_error(ctx, error))?;
+    opts.set("tagsMode", key.tags_mode.as_js())
+        .map_err(|error| format_js_error(ctx, error))?;
+    opts.set("enablePhysics", key.physics)
+        .map_err(|error| format_js_error(ctx, error))?;
+    opts.set("equationStart", key.eq_seed)
+        .map_err(|error| format_js_error(ctx, error))?;
+    if let Some(preamble) = &key.macro_preamble
+        && !preamble.is_empty()
+    {
+        opts.set("macroPreamble", preamble.as_ref())
+            .map_err(|error| format_js_error(ctx, error))?;
+    }
+    if let Some(labels) = &key.known_labels
+        && !labels.is_empty()
+    {
+        let arr = Array::new(ctx.clone()).map_err(|error| format_js_error(ctx, error))?;
+        for (idx, (label, tag)) in labels.iter().enumerate() {
+            let pair = Array::new(ctx.clone()).map_err(|error| format_js_error(ctx, error))?;
+            pair.set(0, label.as_str())
+                .map_err(|error| format_js_error(ctx, error))?;
+            pair.set(1, tag.as_str())
+                .map_err(|error| format_js_error(ctx, error))?;
+            arr.set(idx, pair)
+                .map_err(|error| format_js_error(ctx, error))?;
+        }
+        opts.set("knownLabels", arr)
+            .map_err(|error| format_js_error(ctx, error))?;
+    }
+    Ok(opts)
 }
 
 pub(super) fn run(
@@ -127,8 +161,8 @@ pub(super) fn run(
         let worker_js = load_asset_script("worker.js")?;
         ctx.eval::<(), _>(worker_js)
             .map_err(|error| format_js_error(&ctx, error))?;
-        let startup_js = load_asset_script("mathjax/startup.js")?;
-        ctx.eval::<(), _>(startup_js)
+        let mathjax_js = load_asset_script("mathjax/tex-svg-full.js")?;
+        ctx.eval::<(), _>(mathjax_js)
             .map_err(|error| format_js_error(&ctx, error))?;
         drain_jobs(&ctx)?;
         Ok(())
@@ -167,8 +201,9 @@ pub(super) fn run(
                 .globals()
                 .get("__pumiceRender")
                 .map_err(|error| format_js_error(&ctx, error))?;
+            let opts = build_render_options(&ctx, &key)?;
             render
-                .call::<_, ()>((request_id, key.tex.as_str(), display))
+                .call::<_, ()>((request_id, key.tex.as_str(), display, opts))
                 .map_err(|error| format_js_error(&ctx, error))?;
             drain_jobs(&ctx)?;
             Ok(())
@@ -183,13 +218,26 @@ pub(super) fn run(
             Err("公式 SVG 响应超过大小限制".to_owned())
         } else {
             match serde_json::from_str::<JsReply>(&payload) {
+                Ok(JsReply::EmptyMacro { empty_macro: true }) => {
+                    Ok(super::FormulaImage::empty_macro())
+                }
+                Ok(JsReply::EmptyMacro { empty_macro: false }) => Err("公式为空".to_owned()),
                 Ok(JsReply::Formula(mut reply)) => {
-                    if reply.has_text
+                    if (reply.has_text || reply.tag_has_text)
                         && let Some(family) = fonts.ensure_cjk_font()
                     {
-                        reply.svg = reply
-                            .svg
-                            .replace("font-family=\"Microsoft YaHei\"", &format!("font-family=\"{family}\""));
+                        let target = format!("font-family=\"{family}\"");
+                        if reply.has_text {
+                            reply.svg = reply
+                                .svg
+                                .replace("font-family=\"Microsoft YaHei\"", &target);
+                        }
+                        if reply.tag_has_text
+                            && let Some(tag_svg) = &mut reply.tag_svg
+                        {
+                            *tag_svg =
+                                tag_svg.replace("font-family=\"Microsoft YaHei\"", &target);
+                        }
                     }
                     rasterize(
                         reply,

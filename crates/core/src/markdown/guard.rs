@@ -102,10 +102,10 @@ fn parse_setext_candidate(body: &str) -> Option<(u8, usize)> {
     }
 }
 
-/// 判断该行是否为独占 `$$` 行（行首 0–3 空格 + `$$` + 可选尾随空白）。
+/// 判断该行是否为独占 `$$` 或 `\[` 围栏行（行首 0–3 空格 + 定界符 + 可选尾随空白）。
 fn is_math_fence_line(body: &str) -> bool {
     let indent = body.bytes().take_while(|&b| b == b' ').count();
-    indent <= 3 && body[indent..].trim_end_matches([' ', '\t']) == "$$"
+    indent <= 3 && matches!(body[indent..].trim_end_matches([' ', '\t']), "$$" | "\\[")
 }
 
 /// 判断该行是否为正在输入的空加粗编辑行（允许可选引用/列表前缀 + 0–3 空格 + `****` + 可选尾随空白）。

@@ -134,6 +134,17 @@ pub struct CodeBlock {
     pub close_line: Option<Span>,
 }
 
+impl CodeBlock {
+    /// 是否为 Typora 风格的 ` ```math ` 块级公式围栏（仅匹配 `math`，大小写不敏感）。
+    pub fn is_math_fence(&self) -> bool {
+        self.fenced
+            && self
+                .language
+                .as_deref()
+                .is_some_and(|lang| lang.eq_ignore_ascii_case("math"))
+    }
+}
+
 /// 孤立未闭合或编辑期被守护的围栏行（如 ```` ```rust ````、`~~~`、`···`），
 /// 渲染层据此做柔化灰显与语言联想，解析层确保其不吞并下文也不触发内联代码样式。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -251,6 +262,25 @@ pub enum MathKind {
     Display,
 }
 
+/// 公式定界符类型，用于在编辑与保存时严格保留原文定界符。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MathDelimiter {
+    Dollar,
+    DoubleDollar,
+    Paren,
+    Bracket,
+    Fence,
+}
+
+/// 公式自动编号策略（对标 Typora 1.14.9：`none` / `ams` / `all`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MathAutoNumbering {
+    #[default]
+    None,
+    Ams,
+    All,
+}
+
 /// 公式和定界符均使用文档中的 UTF-8 字节区间。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MathSpan {
@@ -259,6 +289,91 @@ pub struct MathSpan {
     pub close: Span,
     pub content: Span,
     pub kind: MathKind,
+    pub delimiter: MathDelimiter,
+}
+
+/// 文档级块公式索引条目（统一覆盖 `$$`、`\[...\]` 与 ```` ```math ```` 围栏，按文档顺序排列）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MathBlockEntry {
+    pub start: usize,
+    pub end: usize,
+    pub content: Span,
+    pub delimiter: MathDelimiter,
+    /// 进入该块前的自动编号计数（供 MathJax `tags.reset(eq_seed)`）。
+    pub eq_seed: u32,
+    /// 该块自身消耗的自动编号个数。
+    pub eq_count: u32,
+}
+
+/// 文档级 `\label{...}` 注册条目。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MathLabelEntry {
+    pub label: String,
+    pub block_start: usize,
+    pub tag: String,
+}
+
+/// 文档级顶层宏定义区间（严格跳过 `\begingroup...\endgroup` 内部与 `%` 注释）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacroDefSpan {
+    pub block_start: usize,
+    pub range: Span,
+}
+
+/// 文档级数学索引：有序块公式表、编号种子、`\label` 注册表与顶层宏定义表。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MathDocIndex {
+    pub blocks: Vec<MathBlockEntry>,
+    pub labels: Vec<MathLabelEntry>,
+    pub macro_defs: Vec<MacroDefSpan>,
+}
+
+impl MathDocIndex {
+    /// 查询指定块起点对应的自动编号起始计数。
+    pub fn eq_seed_for(&self, block_start: usize) -> u32 {
+        self.blocks
+            .binary_search_by_key(&block_start, |entry| entry.start)
+            .ok()
+            .map_or(0, |ix| self.blocks[ix].eq_seed)
+    }
+
+    /// 按标签名查找注册条目（重名标签遵循 MathJax 后定义覆盖前定义）。
+    pub fn label_entry(&self, label: &str) -> Option<&MathLabelEntry> {
+        self.labels.iter().rev().find(|entry| entry.label == label)
+    }
+
+    /// 导出当前文档全部有效 `(label, tag)` 列表（去重并保留最后一次定义）。
+    pub fn known_labels(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::with_capacity(self.labels.len());
+        for entry in &self.labels {
+            if let Some(existing) = out.iter_mut().find(|(k, _)| k == &entry.label) {
+                existing.1.clone_from(&entry.tag);
+            } else {
+                out.push((entry.label.clone(), entry.tag.clone()));
+            }
+        }
+        out
+    }
+
+    /// 按文档出现顺序收集位于 `offset` 之前的全部顶层宏定义并拼接为前置 preamble。
+    pub fn preamble_before(&self, text: &str, offset: usize) -> Option<String> {
+        let mut out = String::new();
+        for def in &self.macro_defs {
+            if def.block_start >= offset {
+                break;
+            }
+            if let Some(slice) = text.get(def.range.clone()) {
+                let trimmed = slice.trim();
+                if !trimmed.is_empty() {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(trimmed);
+                }
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -267,6 +382,8 @@ pub struct MarkdownOptions {
     pub superscript: bool,
     pub subscript: bool,
     pub inline_math: bool,
+    pub auto_numbering: MathAutoNumbering,
+    pub allow_physics_conflict: bool,
 }
 
 impl MarkdownOptions {
@@ -276,6 +393,8 @@ impl MarkdownOptions {
             superscript: true,
             subscript: true,
             inline_math: true,
+            auto_numbering: MathAutoNumbering::None,
+            allow_physics_conflict: false,
         }
     }
 }
@@ -283,6 +402,8 @@ impl MarkdownOptions {
 #[derive(Default, Clone)]
 pub struct Markdown {
     pub math: Vec<MathSpan>,
+    /// 文档级公式编号、`\label` 注册表与顶层宏定义索引。
+    pub math_index: MathDocIndex,
     pub inline_spans: Vec<InlineSpan>,
     pub empty_pairs: Vec<Span>,
     pub markers: Vec<Mark>,

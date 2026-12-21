@@ -1,13 +1,17 @@
-//! 识别 Typora 的美元定界符，并为常规 Markdown 解析隔离 TeX。
+//! 识别 Typora 1.14.9 的数学定界符（`$...$`、`$$...$$`、`\(...\)`、`\[...\]`），
+//! 为常规 Markdown 解析隔离 TeX，并构建文档级公式编号、`\label` 注册表与顶层宏索引。
 
 use std::borrow::Cow;
 
 use pulldown_cmark::{Event, Options, Parser, Tag};
 
-use super::{MathKind, MathSpan, Span, scanners::merge_spans};
+use super::{
+    CodeBlock, MacroDefSpan, MathAutoNumbering, MathBlockEntry, MathDelimiter, MathDocIndex,
+    MathKind, MathLabelEntry, MathSpan, Span, scanners::merge_spans,
+};
 
 /// 掩码保持 UTF-8 字节偏移和行号。块公式充当空行，行内公式充当普通文本。
-/// `guard_line` 为相对 `source` 的行号，若指定则跳过该行的 `$$` 围栏配对，防止编辑期劫持下文公式。
+/// `guard_line` 为相对 `source` 的行号，若指定则跳过该行的 `$$` / `\[` 围栏配对，防止编辑期劫持下文公式。
 pub(super) fn prepare<'a>(
     source: &'a str,
     offset: usize,
@@ -15,7 +19,9 @@ pub(super) fn prepare<'a>(
     inline: bool,
     guard_line: Option<usize>,
 ) -> (Cow<'a, str>, Vec<MathSpan>) {
-    if !source.contains('$') || (!inline && !source.contains("$$")) {
+    let has_display_candidate = source.contains("$$") || source.contains("\\[");
+    let has_inline_candidate = inline && (source.contains('$') || source.contains("\\("));
+    if !has_display_candidate && !has_inline_candidate {
         return (Cow::Borrowed(source), Vec::new());
     }
 
@@ -56,7 +62,7 @@ pub(super) fn prepare<'a>(
             line_index += 1;
             continue;
         }
-        if let Some(open) = fence(start, line) {
+        if let Some(open) = dollar_fence(start, line) {
             if !excluded_at(open.start)
                 && let Some((relative, close)) = lines[line_index + 1..]
                     .iter()
@@ -65,7 +71,9 @@ pub(super) fn prepare<'a>(
                         if guard_line == Some(line_index + 1 + i) {
                             return None;
                         }
-                        fence(start, line).map(|range| (i, range))
+                        dollar_fence(start, line)
+                            .filter(|r| !excluded_at(r.start))
+                            .map(|range| (i, range))
                     })
             {
                 line_index += relative + 1;
@@ -77,9 +85,47 @@ pub(super) fn prepare<'a>(
                     open,
                     close,
                     kind: MathKind::Display,
+                    delimiter: MathDelimiter::DoubleDollar,
                 });
             }
-        } else if inline && line.contains('$') {
+        } else if let Some(open) = bracket_open_fence(start, line) {
+            if !excluded_at(open.start)
+                && let Some((relative, close)) = lines[line_index + 1..]
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, &(start, line))| {
+                        if guard_line == Some(line_index + 1 + i) {
+                            return None;
+                        }
+                        bracket_close_fence(start, line)
+                            .filter(|r| !excluded_at(r.start))
+                            .map(|range| (i, range))
+                    })
+            {
+                line_index += relative + 1;
+                let end =
+                    lines[line_index].0 + lines[line_index].1.trim_end_matches(['\r', '\n']).len();
+                math.push(MathSpan {
+                    range: start..end,
+                    content: start + line.len()..lines[line_index].0,
+                    open,
+                    close,
+                    kind: MathKind::Display,
+                    delimiter: MathDelimiter::Bracket,
+                });
+            }
+        } else if let Some((open, content, close, end)) = single_line_bracket_block(start, line) {
+            if !excluded_at(open.start) && !excluded_at(close.start) {
+                math.push(MathSpan {
+                    range: start..end,
+                    content,
+                    open,
+                    close,
+                    kind: MathKind::Display,
+                    delimiter: MathDelimiter::Bracket,
+                });
+            }
+        } else if inline && (line.contains('$') || line.contains("\\(")) {
             scan_inline(line, start, &excluded, &mut math);
         }
         line_index += 1;
@@ -114,75 +160,868 @@ pub(super) fn prepare<'a>(
     )
 }
 
-fn fence(start: usize, line: &str) -> Option<Span> {
+fn dollar_fence(start: usize, line: &str) -> Option<Span> {
     let prefix = line.bytes().take_while(|byte| *byte == b' ').count();
     (prefix <= 3 && line[prefix..].trim_end_matches([' ', '\t', '\r', '\n']) == "$$")
         .then_some(start + prefix..start + prefix + 2)
 }
 
+fn bracket_open_fence(start: usize, line: &str) -> Option<Span> {
+    let prefix = line.bytes().take_while(|byte| *byte == b' ').count();
+    (prefix <= 3 && line[prefix..].trim_end_matches([' ', '\t', '\r', '\n']) == "\\[")
+        .then_some(start + prefix..start + prefix + 2)
+}
+
+fn bracket_close_fence(start: usize, line: &str) -> Option<Span> {
+    let prefix = line.bytes().take_while(|byte| *byte == b' ').count();
+    (prefix <= 3 && line[prefix..].trim_end_matches([' ', '\t', '\r', '\n']) == "\\]")
+        .then_some(start + prefix..start + prefix + 2)
+}
+
+fn preceding_backslashes(s: &str, pos: usize) -> usize {
+    s[..pos]
+        .bytes()
+        .rev()
+        .take_while(|&byte| byte == b'\\')
+        .count()
+}
+
+/// 识别独立单行 `\[ ... \]` 块级公式（行首 0–3 空格，闭合 `\]` 后仅允许空白，中间无提前闭合的 `\]`）。
+fn single_line_bracket_block(start: usize, line: &str) -> Option<(Span, Span, Span, usize)> {
+    let body = line.trim_end_matches(['\r', '\n']);
+    let prefix = body.bytes().take_while(|byte| *byte == b' ').count();
+    if prefix > 3 {
+        return None;
+    }
+    let trimmed = body[prefix..].trim_end_matches([' ', '\t']);
+    if trimmed.len() < 4 || !trimmed.starts_with("\\[") || !trimmed.ends_with("\\]") {
+        return None;
+    }
+    // 查找从 `\[` 之后第一个未转义的 `\]`，确保整行仅此一处闭合。
+    let mut search = 2;
+    while let Some(rel) = trimmed[search..].find("\\]") {
+        let close_pos = search + rel;
+        if preceding_backslashes(trimmed, close_pos).is_multiple_of(2) {
+            if close_pos + 2 != trimmed.len() {
+                return None;
+            }
+            let open = start + prefix..start + prefix + 2;
+            let close = start + prefix + close_pos..start + prefix + close_pos + 2;
+            let content = open.end..close.start;
+            return Some((open, content, close, start + body.len()));
+        }
+        search = close_pos + 2;
+    }
+    None
+}
+
+fn is_excluded(excluded: &[Span], token: &Span) -> bool {
+    let idx = excluded.partition_point(|span| span.end <= token.start);
+    excluded
+        .get(idx)
+        .is_some_and(|span| span.start < token.end)
+}
+
+fn has_excluded_between(excluded: &[Span], start: usize, end: usize) -> bool {
+    let idx = excluded.partition_point(|span| span.end <= start);
+    excluded.get(idx).is_some_and(|span| span.start < end)
+}
+
+fn find_closing_dollar(
+    line: &str,
+    start: usize,
+    from: usize,
+    width: usize,
+    excluded: &[Span],
+) -> Option<Span> {
+    let mut cursor = from;
+    while let Some(rel) = line[cursor..].find('$') {
+        let left = cursor + rel;
+        let close_width = line[left..]
+            .bytes()
+            .take_while(|byte| *byte == b'$')
+            .count();
+        cursor = left + close_width;
+        if close_width > 2 || !preceding_backslashes(line, left).is_multiple_of(2) {
+            continue;
+        }
+        let token = start + left..start + cursor;
+        if is_excluded(excluded, &token) || has_excluded_between(excluded, start + from, token.start)
+        {
+            return None;
+        }
+        if close_width != width {
+            continue;
+        }
+        let valid_close = from < left
+            && line[..left]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| !ch.is_whitespace())
+            && (width == 2 || !line.as_bytes().get(cursor).is_some_and(u8::is_ascii_digit));
+        if valid_close {
+            return Some(token);
+        }
+        // 未转义的同宽度 `$` 不能合法出现在公式内部，终止前瞻以便外层将其作为新起点重试。
+        return None;
+    }
+    None
+}
+
+fn find_closing_paren(line: &str, start: usize, from: usize, excluded: &[Span]) -> Option<Span> {
+    let mut cursor = from;
+    while let Some(rel) = line[cursor..].find("\\)") {
+        let left = cursor + rel;
+        cursor = left + 2;
+        if !preceding_backslashes(line, left).is_multiple_of(2) {
+            continue;
+        }
+        let token = start + left..start + cursor;
+        if is_excluded(excluded, &token) || has_excluded_between(excluded, start + from, token.start)
+        {
+            return None;
+        }
+        if from < left {
+            return Some(token);
+        }
+        return None;
+    }
+    None
+}
+
 fn scan_inline(line: &str, start: usize, excluded: &[Span], math: &mut Vec<MathSpan>) {
-    let mut open: Option<Span> = None;
     let mut cursor = 0;
-    while let Some(next) = line[cursor..].find('$') {
-        let left = cursor + next;
+    while cursor < line.len() {
+        let next_dollar = line[cursor..].find('$').map(|i| cursor + i);
+        let next_paren = line[cursor..].find("\\(").map(|i| cursor + i);
+        let (left, is_paren) = match (next_dollar, next_paren) {
+            (Some(d), Some(p)) => {
+                if d <= p {
+                    (d, false)
+                } else {
+                    (p, true)
+                }
+            }
+            (Some(d), None) => (d, false),
+            (None, Some(p)) => (p, true),
+            (None, None) => break,
+        };
+
+        if is_paren {
+            let after = left + 2;
+            if !preceding_backslashes(line, left).is_multiple_of(2) {
+                cursor = after;
+                continue;
+            }
+            let open = start + left..start + after;
+            if is_excluded(excluded, &open) {
+                cursor = after;
+                continue;
+            }
+            if let Some(close) = find_closing_paren(line, start, after, excluded) {
+                math.push(MathSpan {
+                    range: open.start..close.end,
+                    content: open.end..close.start,
+                    open,
+                    close: close.clone(),
+                    kind: MathKind::Inline,
+                    delimiter: MathDelimiter::Paren,
+                });
+                cursor = close.end - start;
+            } else {
+                cursor = after;
+            }
+            continue;
+        }
+
         let width = line[left..]
             .bytes()
             .take_while(|byte| *byte == b'$')
             .count();
-        cursor = left + width;
-        if width > 2
-            || line[..left]
-                .bytes()
-                .rev()
-                .take_while(|byte| *byte == b'\\')
-                .count()
-                % 2
-                == 1
-        {
+        let after = left + width;
+        if width > 2 || !preceding_backslashes(line, left).is_multiple_of(2) {
+            cursor = after;
             continue;
         }
-        let token = start + left..start + cursor;
-        let excluded_at = excluded.partition_point(|span| span.end <= token.start);
-        if excluded
-            .get(excluded_at)
-            .is_some_and(|span| span.start < token.end)
+        let open = start + left..start + after;
+        if is_excluded(excluded, &open)
+            || !line[after..]
+                .chars()
+                .next()
+                .is_some_and(|ch| !ch.is_whitespace())
         {
-            open = None;
+            cursor = after;
             continue;
         }
-        if let Some(first) = open.take() {
-            let excluded_between = excluded.partition_point(|span| span.end <= first.end);
-            if first.len() == width
-                && first.end < token.start
-                && excluded
-                    .get(excluded_between)
-                    .is_none_or(|span| span.start >= token.start)
-                && line[..left]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|ch| !ch.is_whitespace())
-                && (width == 2 || !line.as_bytes().get(cursor).is_some_and(u8::is_ascii_digit))
+        if let Some(close) = find_closing_dollar(line, start, after, width, excluded) {
+            math.push(MathSpan {
+                range: open.start..close.end,
+                content: open.end..close.start,
+                open,
+                close: close.clone(),
+                kind: MathKind::Inline,
+                delimiter: if width == 1 {
+                    MathDelimiter::Dollar
+                } else {
+                    MathDelimiter::DoubleDollar
+                },
+            });
+            cursor = close.end - start;
+        } else {
+            cursor = after;
+        }
+    }
+}
+
+// ── 文档级公式编号、`\label` 注册表与顶层宏索引构建 ────────────────────────────
+
+const SINGLE_AMS_ENVS: &[&str] = &["equation", "multline"];
+const MULTI_ROW_AMS_ENVS: &[&str] = &["align", "gather", "flalign", "alignat", "eqnarray"];
+const UNNUMBERED_AMS_ENVS: &[&str] = &[
+    "equation*",
+    "multline*",
+    "align*",
+    "gather*",
+    "flalign*",
+    "alignat*",
+    "eqnarray*",
+];
+
+/// 为解析完成的文档构建 `MathDocIndex`（统一按文档顺序遍历块公式与行内公式）。
+pub(super) fn build_doc_index(
+    text: &str,
+    math: &[MathSpan],
+    code_blocks: &[CodeBlock],
+    auto_numbering: MathAutoNumbering,
+) -> MathDocIndex {
+    // 1. 收集全部块级公式（`$$`、`\[...\]`、` ```math `）并按文档起点排序。
+    let mut blocks: Vec<MathBlockEntry> = math
+        .iter()
+        .filter(|m| m.kind == MathKind::Display)
+        .map(|m| MathBlockEntry {
+            start: m.range.start,
+            end: m.range.end,
+            content: m.content.clone(),
+            delimiter: m.delimiter,
+            eq_seed: 0,
+            eq_count: 0,
+        })
+        .collect();
+    for block in code_blocks.iter().filter(|b| b.is_math_fence()) {
+        blocks.push(MathBlockEntry {
+            start: block.range.start,
+            end: block.range.end,
+            content: block.content.clone(),
+            delimiter: MathDelimiter::Fence,
+            eq_seed: 0,
+            eq_count: 0,
+        });
+    }
+    blocks.sort_by_key(|b| b.start);
+
+    let mut labels = Vec::new();
+    let mut counter: u32 = 0;
+
+    for entry in &mut blocks {
+        entry.eq_seed = counter;
+        let tex = text.get(entry.content.clone()).unwrap_or("");
+        let stripped = strip_tex_comments(tex);
+        index_block_equations(&stripped, entry.start, auto_numbering, &mut counter, &mut labels);
+        entry.eq_count = counter.saturating_sub(entry.eq_seed);
+    }
+
+    // 2. 收集全部公式（含块级、行内与 ` ```math `）中的顶层宏定义并按出现位置排序。
+    let mut all_sources: Vec<(usize, Span)> = math
+        .iter()
+        .map(|m| (m.range.start, m.content.clone()))
+        .collect();
+    for block in code_blocks.iter().filter(|b| b.is_math_fence()) {
+        all_sources.push((block.range.start, block.content.clone()));
+    }
+    all_sources.sort_by_key(|(start, _)| *start);
+
+    let mut macro_defs = Vec::new();
+    for (block_start, content) in all_sources {
+        let Some(tex) = text.get(content.clone()) else {
+            continue;
+        };
+        collect_top_level_macros(tex, content.start, block_start, &mut macro_defs);
+    }
+
+    MathDocIndex {
+        blocks,
+        labels,
+        macro_defs,
+    }
+}
+
+/// 剥离 TeX 中的 `%` 行注释（保留 `\%`），便于编号与 `\label` 扫描。
+fn strip_tex_comments(tex: &str) -> String {
+    let mut out = String::with_capacity(tex.len());
+    let mut in_comment = false;
+    let bytes = tex.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_comment {
+            if b == b'\n' {
+                in_comment = false;
+                out.push('\n');
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'%' && preceding_backslashes(tex, i).is_multiple_of(2) {
+            in_comment = true;
+            i += 1;
+            continue;
+        }
+        let ch = tex[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// 跳过空白并返回从 `pos` 开始的平衡 `{...}` 内容区间（返回 `(inner_span, next_pos)`）。
+fn read_braced_arg(s: &str, mut pos: usize) -> Option<(Span, usize)> {
+    let bytes = s.as_bytes();
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if bytes.get(pos) != Some(&b'{') {
+        return None;
+    }
+    let inner_start = pos + 1;
+    let mut depth = 1usize;
+    pos += 1;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b == b'\\' {
+            pos += 1;
+            if pos < bytes.len() {
+                let ch = s[pos..].chars().next().unwrap();
+                pos += ch.len_utf8();
+            }
+            continue;
+        }
+        if b == b'{' {
+            depth += 1;
+        } else if b == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some((inner_start..pos, pos + 1));
+            }
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn read_bracket_arg(s: &str, mut pos: usize) -> Option<(Span, usize)> {
+    let bytes = s.as_bytes();
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if bytes.get(pos) != Some(&b'[') {
+        return None;
+    }
+    let inner_start = pos + 1;
+    let mut depth = 1usize;
+    let mut brace_depth = 0usize;
+    pos += 1;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b == b'\\' {
+            pos += 1;
+            if pos < bytes.len() {
+                let ch = s[pos..].chars().next().unwrap();
+                pos += ch.len_utf8();
+            }
+            continue;
+        }
+        match b {
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'[' if brace_depth == 0 => depth += 1,
+            b']' if brace_depth == 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((inner_start..pos, pos + 1));
+                }
+            }
+            _ => {}
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn read_cs_name(s: &str, slash_pos: usize) -> (&str, usize) {
+    let bytes = s.as_bytes();
+    let start = slash_pos + 1;
+    if start >= bytes.len() {
+        return ("", start);
+    }
+    if bytes[start].is_ascii_alphabetic() {
+        let mut end = start + 1;
+        while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+            end += 1;
+        }
+        (&s[start..end], end)
+    } else {
+        let ch = s[start..].chars().next().unwrap();
+        let end = start + ch.len_utf8();
+        (&s[start..end], end)
+    }
+}
+
+struct RowMeta {
+    tag: Option<String>,
+    nonumber: bool,
+    labels: Vec<String>,
+}
+
+fn parse_row_meta(segment: &str) -> RowMeta {
+    let mut tag = None;
+    let mut nonumber = false;
+    let mut labels = Vec::new();
+    let bytes = segment.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            let (name, mut next) = read_cs_name(segment, i);
+            match name {
+                "tag" => {
+                    if bytes.get(next) == Some(&b'*') {
+                        next += 1;
+                    }
+                    if let Some((inner, after)) = read_braced_arg(segment, next) {
+                        let value = segment[inner].trim();
+                        if !value.is_empty() {
+                            tag = Some(value.to_owned());
+                        }
+                        i = after;
+                        continue;
+                    }
+                }
+                "label" => {
+                    if let Some((inner, after)) = read_braced_arg(segment, next) {
+                        let value = segment[inner].trim();
+                        if !value.is_empty() {
+                            labels.push(value.to_owned());
+                        }
+                        i = after;
+                        continue;
+                    }
+                }
+                "nonumber" | "notag" => {
+                    nonumber = true;
+                }
+                _ => {}
+            }
+            i = next;
+            continue;
+        }
+        i += 1;
+    }
+    RowMeta {
+        tag,
+        nonumber,
+        labels,
+    }
+}
+
+/// 在多行 AMS 环境体内按顶层 `\\` 拆分行（忽略嵌套 `{...}` 与内层 `\begin...\end` 中的 `\\`）。
+fn split_top_level_rows(body: &str) -> Vec<&str> {
+    let mut rows = Vec::new();
+    let mut row_start = 0usize;
+    let mut env_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            let (name, next) = read_cs_name(body, i);
+            match name {
+                "begin" => {
+                    if let Some((_, after)) = read_braced_arg(body, next) {
+                        env_depth += 1;
+                        i = after;
+                        continue;
+                    }
+                }
+                "end" => {
+                    if let Some((_, after)) = read_braced_arg(body, next) {
+                        env_depth = env_depth.saturating_sub(1);
+                        i = after;
+                        continue;
+                    }
+                }
+                "\\" if env_depth == 0 && brace_depth == 0 => {
+                    rows.push(&body[row_start..i]);
+                    let mut after = next;
+                    if bytes.get(after) == Some(&b'*') {
+                        after += 1;
+                    }
+                    if let Some((_, opt_end)) = read_bracket_arg(body, after) {
+                        after = opt_end;
+                    }
+                    row_start = after;
+                    i = after;
+                    continue;
+                }
+                _ => {}
+            }
+            i = next;
+            continue;
+        }
+        match b {
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = &body[row_start..];
+    if !tail.trim().is_empty() || rows.is_empty() {
+        rows.push(tail);
+    }
+    rows
+}
+
+/// 在 `tex` 中查找外层 AMS 环境（支持按顺序出现多个），返回 `(env_name, inner_body)`。
+fn find_top_ams_envs(tex: &str) -> Vec<(&str, &str)> {
+    let mut envs = Vec::new();
+    let bytes = tex.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            let (name, next) = read_cs_name(tex, i);
+            if name == "begin"
+                && let Some((env_span, body_start)) = read_braced_arg(tex, next)
             {
-                math.push(MathSpan {
-                    range: first.start..token.end,
-                    content: first.end..token.start,
-                    open: first,
-                    close: token,
-                    kind: MathKind::Inline,
-                });
-                continue;
+                let env_name = tex[env_span].trim();
+                let is_ams = SINGLE_AMS_ENVS.contains(&env_name)
+                    || MULTI_ROW_AMS_ENVS.contains(&env_name)
+                    || UNNUMBERED_AMS_ENVS.contains(&env_name);
+                if is_ams {
+                    // 寻找配对的 `\end{env_name}`
+                    let mut depth = 1usize;
+                    let mut scan = body_start;
+                    let mut body_end = tex.len();
+                    let mut env_after = tex.len();
+                    while scan < bytes.len() {
+                        if bytes[scan] == b'\\' {
+                            let (cs, after_cs) = read_cs_name(tex, scan);
+                            if (cs == "begin" || cs == "end")
+                                && let Some((inner, end_pos)) = read_braced_arg(tex, after_cs)
+                                && tex[inner].trim() == env_name
+                            {
+                                if cs == "begin" {
+                                    depth += 1;
+                                } else {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        body_end = scan;
+                                        env_after = end_pos;
+                                        break;
+                                    }
+                                }
+                                scan = end_pos;
+                                continue;
+                            }
+                            scan = after_cs;
+                            continue;
+                        }
+                        scan += 1;
+                    }
+                    envs.push((env_name, &tex[body_start..body_end]));
+                    i = env_after;
+                    continue;
+                }
             }
-            if first.len() != width {
-                open = Some(first);
-                continue;
+            i = next;
+            continue;
+        }
+        i += 1;
+    }
+    envs
+}
+
+fn index_block_equations(
+    stripped: &str,
+    block_start: usize,
+    auto_numbering: MathAutoNumbering,
+    counter: &mut u32,
+    labels: &mut Vec<MathLabelEntry>,
+) {
+    let ams_envs = find_top_ams_envs(stripped);
+    if !ams_envs.is_empty() {
+        for (env_name, body) in ams_envs {
+            let is_single = SINGLE_AMS_ENVS.contains(&env_name);
+            let is_multi = MULTI_ROW_AMS_ENVS.contains(&env_name);
+            let auto_env = auto_numbering != MathAutoNumbering::None && (is_single || is_multi);
+            if is_multi {
+                for row in split_top_level_rows(body) {
+                    let meta = parse_row_meta(row);
+                    let resolved = if let Some(explicit) = meta.tag {
+                        Some(explicit)
+                    } else if auto_env && !meta.nonumber {
+                        *counter += 1;
+                        Some(counter.to_string())
+                    } else {
+                        None
+                    };
+                    if let Some(tag) = resolved {
+                        for label in meta.labels {
+                            labels.push(MathLabelEntry {
+                                label,
+                                block_start,
+                                tag: tag.clone(),
+                            });
+                        }
+                    }
+                }
+            } else {
+                let meta = parse_row_meta(body);
+                let resolved = if let Some(explicit) = meta.tag {
+                    Some(explicit)
+                } else if auto_env && !meta.nonumber {
+                    *counter += 1;
+                    Some(counter.to_string())
+                } else {
+                    None
+                };
+                if let Some(tag) = resolved {
+                    for label in meta.labels {
+                        labels.push(MathLabelEntry {
+                            label,
+                            block_start,
+                            tag: tag.clone(),
+                        });
+                    }
+                }
             }
         }
-        if line[cursor..]
-            .chars()
-            .next()
-            .is_some_and(|ch| !ch.is_whitespace())
-        {
-            open = Some(token);
+        return;
+    }
+
+    // 非 AMS 环境：手动 `\tag` 在任意模式均有效；`All` 模式下对非空非 `\nonumber` 块自动编号。
+    let meta = parse_row_meta(stripped);
+    let resolved = if let Some(explicit) = meta.tag {
+        Some(explicit)
+    } else if auto_numbering == MathAutoNumbering::All
+        && !meta.nonumber
+        && !stripped.trim().is_empty()
+    {
+        *counter += 1;
+        Some(counter.to_string())
+    } else {
+        None
+    };
+    if let Some(tag) = resolved {
+        for label in meta.labels {
+            labels.push(MathLabelEntry {
+                label,
+                block_start,
+                tag: tag.clone(),
+            });
         }
+    }
+}
+
+/// 解析从 `slash_pos` 开始的单个顶层宏定义，返回其结束位置（相对 `tex`）。
+fn parse_macro_def_end(tex: &str, slash_pos: usize, name: &str, after_name: usize) -> Option<usize> {
+    let bytes = tex.as_bytes();
+    let skip_ws = |mut p: usize| -> usize {
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        p
+    };
+    let mut pos = after_name;
+
+    match name {
+        "newcommand" | "renewcommand" | "providecommand" => {
+            pos = skip_ws(pos);
+            if bytes.get(pos) == Some(&b'*') {
+                pos += 1;
+            }
+            pos = skip_ws(pos);
+            if bytes.get(pos) == Some(&b'{') {
+                let (_, after) = read_braced_arg(tex, pos)?;
+                pos = after;
+            } else if bytes.get(pos) == Some(&b'\\') {
+                let (_, after) = read_cs_name(tex, pos);
+                pos = after;
+            } else {
+                return None;
+            }
+            if let Some((_, after)) = read_bracket_arg(tex, pos) {
+                pos = after;
+                if let Some((_, after_def)) = read_bracket_arg(tex, pos) {
+                    pos = after_def;
+                }
+            }
+            let (_, end) = read_braced_arg(tex, pos)?;
+            Some(end)
+        }
+        "newenvironment" | "renewenvironment" => {
+            pos = skip_ws(pos);
+            if bytes.get(pos) == Some(&b'*') {
+                pos += 1;
+            }
+            let (_, after_env) = read_braced_arg(tex, pos)?;
+            pos = after_env;
+            if let Some((_, after)) = read_bracket_arg(tex, pos) {
+                pos = after;
+                if let Some((_, after_def)) = read_bracket_arg(tex, pos) {
+                    pos = after_def;
+                }
+            }
+            let (_, after_begin) = read_braced_arg(tex, pos)?;
+            let (_, end) = read_braced_arg(tex, after_begin)?;
+            Some(end)
+        }
+        "DeclareMathOperator" => {
+            pos = skip_ws(pos);
+            if bytes.get(pos) == Some(&b'*') {
+                pos += 1;
+            }
+            pos = skip_ws(pos);
+            if bytes.get(pos) == Some(&b'{') {
+                let (_, after) = read_braced_arg(tex, pos)?;
+                pos = after;
+            } else if bytes.get(pos) == Some(&b'\\') {
+                let (_, after) = read_cs_name(tex, pos);
+                pos = after;
+            } else {
+                return None;
+            }
+            let (_, end) = read_braced_arg(tex, pos)?;
+            Some(end)
+        }
+        "def" | "gdef" | "edef" | "xdef" => {
+            pos = skip_ws(pos);
+            if bytes.get(pos) != Some(&b'\\') {
+                return None;
+            }
+            let (_, after_cmd) = read_cs_name(tex, pos);
+            pos = after_cmd;
+            // 扫描参数模板直到 `{`（忽略注释行）。
+            while pos < bytes.len() && bytes[pos] != b'{' {
+                if bytes[pos] == b'%' && preceding_backslashes(tex, pos).is_multiple_of(2) {
+                    while pos < bytes.len() && bytes[pos] != b'\n' {
+                        pos += 1;
+                    }
+                    continue;
+                }
+                if bytes[pos] == b'\\' {
+                    let (_, after) = read_cs_name(tex, pos);
+                    pos = after;
+                    continue;
+                }
+                pos += 1;
+            }
+            let (_, end) = read_braced_arg(tex, pos)?;
+            Some(end)
+        }
+        "let" => {
+            pos = skip_ws(pos);
+            if bytes.get(pos) != Some(&b'\\') {
+                return None;
+            }
+            let (_, after_cmd) = read_cs_name(tex, pos);
+            pos = skip_ws(after_cmd);
+            if bytes.get(pos) == Some(&b'=') {
+                pos = skip_ws(pos + 1);
+            }
+            if pos >= bytes.len() {
+                return None;
+            }
+            if bytes[pos] == b'\\' {
+                let (_, end) = read_cs_name(tex, pos);
+                Some(end)
+            } else {
+                let ch = tex[pos..].chars().next()?;
+                Some(pos + ch.len_utf8())
+            }
+        }
+        _ => {
+            let _ = slash_pos;
+            None
+        }
+    }
+}
+
+/// 扫描单个公式源码中的顶层宏定义（严格跳过 `\begingroup...\endgroup` 内部与 `%` 注释）。
+fn collect_top_level_macros(
+    tex: &str,
+    content_offset: usize,
+    block_start: usize,
+    out: &mut Vec<MacroDefSpan>,
+) {
+    let bytes = tex.as_bytes();
+    let mut i = 0;
+    let mut in_comment = false;
+    let mut group_depth = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_comment {
+            if b == b'\n' {
+                in_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'%' && preceding_backslashes(tex, i).is_multiple_of(2) {
+            in_comment = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            let (name, next) = read_cs_name(tex, i);
+            match name {
+                "begingroup" => {
+                    group_depth += 1;
+                    i = next;
+                    continue;
+                }
+                "endgroup" => {
+                    group_depth = group_depth.saturating_sub(1);
+                    i = next;
+                    continue;
+                }
+                "newcommand"
+                | "renewcommand"
+                | "providecommand"
+                | "newenvironment"
+                | "renewenvironment"
+                | "DeclareMathOperator"
+                | "def"
+                | "gdef"
+                | "edef"
+                | "xdef"
+                | "let"
+                    if group_depth == 0 =>
+                {
+                    if let Some(end) = parse_macro_def_end(tex, i, name, next) {
+                        out.push(MacroDefSpan {
+                            block_start,
+                            range: (content_offset + i)..(content_offset + end),
+                        });
+                        i = end;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            i = next;
+            continue;
+        }
+        i += 1;
     }
 }

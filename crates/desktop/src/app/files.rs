@@ -102,6 +102,8 @@ impl DocumentSession {
             superscript: self.settings.markdown.enable_superscript,
             subscript: self.settings.markdown.enable_subscript,
             inline_math: self.settings.markdown.enable_inline_math,
+            auto_numbering: self.settings.markdown.auto_numbering_for_math.into(),
+            allow_physics_conflict: self.settings.markdown.allow_physics_conflict,
         }
     }
 
