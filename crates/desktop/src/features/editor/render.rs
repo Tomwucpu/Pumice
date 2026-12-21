@@ -10,7 +10,7 @@ use std::{
 };
 
 use gpui::{prelude::*, *};
-use pumice_core::{HighlightToken, Markdown, Style as MarkdownStyle, hits_in_row};
+use pumice_core::{HighlightToken, Markdown, Selection, Style as MarkdownStyle, hits_in_row};
 
 use super::{
     EditorEvent, EditorView, alert_meta,
@@ -25,7 +25,7 @@ use super::{
         CodeRowInfo, EditorState, MEASURE_FRAME_BUDGET, SCROLLBAR_HOLD, ShapeEntry, ShapeKey,
         SourceLabel, TextDrag, code_block_body_lines, code_block_copy_range, compute_scrollbar_metrics,
         drag_frozen, emoji_click_selection, frozen_at_press, inline_owner_revealed,
-        revealed_emojis_at, revealed_inline_at, revealed_rule_spans,
+        revealed_emojis_at, revealed_inline_at, revealed_replacements_at, revealed_rule_spans,
     },
 };
 use crate::features::table;
@@ -712,7 +712,21 @@ impl EditorView {
                 this.editor.caret_on = true;
                 this.editor.expanded_inline = None;
                 this.selected_picture = None;
-                let offset = hit(&this.editor.layouts.borrow(), event.position, true);
+                let mut offset = hit(&this.editor.layouts.borrow(), event.position, true);
+                if !this.editor.source
+                    && !event.modifiers.shift
+                    && !event.modifiers.control
+                    && !event.modifiers.platform
+                    && let Some(at) = offset
+                    && let Some(range) = this
+                        .editor
+                        .layouts
+                        .borrow()
+                        .values()
+                        .find_map(|layout| layout.replacement_at(event.position))
+                {
+                    offset = Some(at.clamp(range.start, range.end));
+                }
                 this.emoji_press = (!this.editor.source && !event.modifiers.shift
                     && !event.modifiers.control && !event.modifiers.platform)
                     .then(|| this.editor.layouts.borrow().values().find_map(|layout| layout.emoji_at(event.position)))
@@ -2045,7 +2059,7 @@ impl EditorView {
             Some(ime) => ime.original.start,
             None => selection.head,
         };
-        let frozen = if self.editor.composition.is_some() {
+        let frozen = if self.editor.composition.is_some() || !editor_focused {
             None
         } else {
             drag_frozen(&self.editor.text_drag, self.editor.frozen_inline.as_deref())
@@ -2118,6 +2132,18 @@ impl EditorView {
         if editor_focused
             && let Some(syntax) = syntax_live
         {
+            if frozen.is_none() {
+                let replacement_selection = if self.editor.composition.is_some() {
+                    Selection::caret(reveal_head)
+                } else {
+                    selection
+                };
+                for range in revealed_replacements_at(syntax, doc, replacement_selection) {
+                    if !revealed.contains(&range) {
+                        revealed.push(range);
+                    }
+                }
+            }
             if self.editor.composition.is_some() || selection_range.is_empty() {
                 if let Some(emoji) = syntax.emoji_at(reveal_head)
                     && !revealed.contains(&emoji.range)

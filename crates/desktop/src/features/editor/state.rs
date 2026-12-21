@@ -512,6 +512,11 @@ pub(super) fn frozen_at_press(
 ) -> Vec<Range<usize>> {
     let mut frozen = revealed_inline_at(syntax, doc, selection, None);
     if focused {
+        for range in revealed_replacements_at(syntax, doc, selection) {
+            if !frozen.contains(&range) {
+                frozen.push(range);
+            }
+        }
         for emoji in revealed_emojis_at(syntax, doc, selection) {
             if !frozen.contains(&emoji) {
                 frozen.push(emoji);
@@ -572,7 +577,32 @@ pub(super) fn revealed_emojis_at(
         .collect()
 }
 
-/// 冻结快照可能同时包含普通内联 owner 与 Emoji 源区间，存在时原样返回。
+/// 光标包含两端边界，非空选区只检查首末字素的起点，避免展开选区中间的标记。
+pub(super) fn revealed_replacements_at(
+    syntax: &Markdown,
+    doc: &Document,
+    selection: Selection,
+) -> Vec<Range<usize>> {
+    let range = selection.range();
+    if range.is_empty() {
+        return syntax
+            .replacements_at(selection.head, true)
+            .map(|item| item.range.clone())
+            .collect();
+    }
+    let last = last_char_start(doc, range.end, range.start);
+    let mut revealed = Vec::new();
+    for offset in [range.start, last] {
+        for item in syntax.replacements_at(offset, false) {
+            if !revealed.contains(&item.range) {
+                revealed.push(item.range.clone());
+            }
+        }
+    }
+    revealed
+}
+
+/// 冻结快照可能同时包含普通内联 owner、Emoji 与转义／实体的源区间，存在时原样返回。
 pub(super) fn revealed_inline_at(
     syntax: &Markdown,
     doc: &Document,
@@ -1425,9 +1455,42 @@ mod tests {
     use super::{
         ShapeKey, TextDrag, drag_frozen, emoji_click_selection, frozen_at_press,
         inline_owner_revealed, last_char_start, reveal_scroll, revealed_emojis_at,
-        revealed_inline_at, revealed_rule_spans, top_aligned,
+        revealed_inline_at, revealed_replacements_at, revealed_rule_spans, top_aligned,
     };
     use crate::ui::theme;
+
+    #[test]
+    fn replacement_reveal_uses_caret_boundaries_selection_ends_and_drag_snapshot() {
+        let text = "前 \\*&copy;&#20013; 后";
+        let doc = Document::new(text);
+        let md = Markdown::parse(text);
+        let escape = md.replacements[0].range.clone();
+        let named = md.replacements[1].range.clone();
+        let number = md.replacements[2].range.clone();
+        let caret = |offset| revealed_replacements_at(&md, &doc, Selection::caret(offset));
+        assert_eq!(caret(escape.start), vec![escape.clone()]);
+        assert_eq!(caret(named.start), vec![escape.clone(), named.clone()]);
+        assert_eq!(caret(named.start + 1), vec![named.clone()]);
+        assert_eq!(caret(number.end), vec![number.clone()]);
+        assert!(caret(number.end + 1).is_empty());
+
+        let selection = Selection {
+            anchor: number.end,
+            head: escape.start,
+        };
+        assert_eq!(
+            revealed_replacements_at(&md, &doc, selection),
+            vec![escape, number]
+        );
+        let before = Selection::caret(named.start + 1);
+        let frozen = frozen_at_press(&md, &doc, before, true);
+        assert_eq!(frozen, vec![named]);
+        assert_eq!(
+            revealed_inline_at(&md, &doc, selection, Some(&frozen)),
+            frozen
+        );
+        assert!(frozen_at_press(&md, &doc, before, false).is_empty());
+    }
 
     #[test]
     fn marker_reflow_does_not_start_a_text_drag() {

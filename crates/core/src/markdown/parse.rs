@@ -10,7 +10,7 @@ use super::model::{
 use crate::blocks::AlertKind;
 use super::scanners::{
     build_skip_ranges, scan_bare_urls, scan_emoji, scan_escapes, scan_highlights,
-    scan_strong_labels, scan_sup_sub, scan_undefined_footnotes, text_replacements,
+    scan_strong_labels, scan_sup_sub, scan_undefined_footnotes, text_replacement,
 };
 
 fn push_marks(
@@ -1182,7 +1182,12 @@ impl Markdown {
                         if literal {
                             scan_emoji(source, range.start, &mut result);
                         }
-                        result.replacements.extend(text_replacements(text, &range, &value));
+                        let previous_end = result.replacements.last().map_or(0, |item| item.range.end);
+                        if let Some(replacement) =
+                            text_replacement(text, range.clone(), &value, previous_end)
+                        {
+                            result.replacements.push(replacement);
+                        }
                         value.as_ref()
                     };
                     if let Some(heading) = &mut heading {

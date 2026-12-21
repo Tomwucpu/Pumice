@@ -526,19 +526,28 @@ impl Geometry {
         if !self.bounds.contains(&point) {
             return None;
         }
-        let projection = self.projection();
-        for (source_range, display_range) in &projection.collapsed_emojis {
-            let mut hit = false;
-            self.for_each_display_span(display_range, |rect| {
-                if rect.contains(&point) {
-                    hit = true;
-                }
-            });
-            if hit {
-                return Some(source_range.clone());
-            }
+        self.projection()
+            .collapsed_emojis
+            .iter()
+            .find(|(_, display)| self.display_span_contains(display, point))
+            .map(|(source, _)| source.clone())
+    }
+
+    /// 点击折叠字形时用它自己的源区间，避免右半边跳过紧随其后的隐藏定界符。
+    pub(super) fn replacement_at(&self, point: Point<Pixels>) -> Option<Range<usize>> {
+        if !self.bounds.contains(&point) {
+            return None;
         }
-        None
+        self.projection()
+            .collapsed_replacements()
+            .find(|(_, display)| self.display_span_contains(display, point))
+            .map(|(source, _)| source.clone())
+    }
+
+    fn display_span_contains(&self, display: &Range<usize>, point: Point<Pixels>) -> bool {
+        let mut hit = false;
+        self.for_each_display_span(display, |rect| hit |= rect.contains(&point));
+        hit
     }
 
     pub fn paint_selection(&self, selection: Selection, window: &mut Window) {
@@ -624,6 +633,66 @@ mod tests {
         state::{ShapeEntry, ShapeKey},
     };
     use crate::ui::theme::{self, EditorScale};
+
+    #[test]
+    fn click_inside_collapsed_entity_can_stop_before_hidden_closing_marker() {
+        let theme = theme::light();
+        let text = "**&copy;**";
+        let md = Markdown::parse(text);
+        let projection = Projection::new(
+            text,
+            0,
+            Some(&md),
+            &[],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+        );
+        assert_eq!(projection.display.as_ref(), "©");
+        let line_height = projection.line_height;
+        let displayed = 0..projection.display.len();
+        let geometry = Geometry {
+            bounds: Bounds::new(point(px(0.), px(0.)), size(px(80.), line_height)),
+            shape: Rc::new(ShapeEntry {
+                key: ShapeKey::default(),
+                layout: RowLayout::Rich(vec![RichSubline {
+                    display_range: displayed.clone(),
+                    extra_top: px(0.),
+                    extra_bottom: px(0.),
+                    code_pills: Vec::new(),
+                    chunks: vec![RichChunk {
+                        display_range: displayed,
+                        x_start: px(0.),
+                        x_end: px(16.),
+                        y_offset: px(0.),
+                        shaped: None,
+                        formula: None,
+                        formula_scale: 1.0,
+                    }],
+                }]),
+                projection,
+                bg_spans: Vec::new(),
+            }),
+            line_height,
+            selection: theme.states.sel,
+        };
+
+        // 字形右半边的一般命中会跳过隐藏的 **，单击时应取实体自己的右边界。
+        let point = point(px(12.), px(6.));
+        let hit_byte = geometry.byte_at(point);
+        assert_eq!(hit_byte, text.len());
+        let range = geometry.replacement_at(point).unwrap();
+        assert_eq!(range, 2..8);
+        assert_eq!(hit_byte.clamp(range.start, range.end), 8);
+    }
 
     #[test]
     fn rich_span_bounds_respect_extra_top_and_pill_x_margins() {

@@ -25,10 +25,17 @@ impl RunScale {
 }
 
 #[derive(Clone)]
+struct ProjectedRange {
+    source: Range<usize>,
+    display: Range<usize>,
+    collapsed_replacement: bool,
+}
+
+#[derive(Clone)]
 pub(crate) struct Projection {
     pub(crate) source_start: usize,
     pub(crate) source_end: usize,
-    ranges: Vec<(Range<usize>, Range<usize>)>,
+    ranges: Vec<ProjectedRange>,
     code_spans: Vec<Range<usize>>,
     pub(crate) key_spans: Vec<Range<usize>>,
     pub(crate) footnote_spans: Vec<Range<usize>>,
@@ -252,6 +259,12 @@ impl Projection {
             result.font_size = px(size);
             result.line_height = px(line);
         }
+        // GPUI 按排版字号定位删除线，但线宽需要按标题与正文的字号比例设置。
+        let strike_thickness = match header {
+            Some(level) if !source => px(scale.heading(level).0 / scale.body_size()),
+            _ => px(1.),
+        };
+        let alert_syntax = syntax.filter(|syntax| !source && !syntax.alerts.is_empty());
         if in_code {
             result.font_size = px(scale.code_font_size());
             result.line_height = px(scale.code_line_height());
@@ -310,9 +323,10 @@ impl Projection {
             let mut display_text = text;
             let mut collapsed_emoji_source: Option<Range<usize>> = None;
             let mut emoji_delimiter = false;
-            if !source
-                && let Some(replacement) = replacements.iter().find(|item| item.range == range)
-            {
+            let replacement = (!source && !in_code && !revealed.contains(&range))
+                .then(|| replacements.iter().find(|item| item.range == range))
+                .flatten();
+            if let Some(replacement) = replacement {
                 display_text = replacement.text.as_str();
             } else if !source
                 && let Some(emoji) = emojis
@@ -341,6 +355,16 @@ impl Projection {
             let mut explicit_color = false;
             let mut explicit_bg = false;
             let mut run_scale = RunScale::NORMAL;
+            // Alert 正文沿用段落色。嵌套引用以覆盖这段文字的最内层引用为准。
+            let alert_body = alert_syntax.is_some_and(|syntax| {
+                styles
+                    .iter()
+                    .filter(|style| {
+                        style.style == MarkdownStyle::Quote && style.range.contains(&range.start)
+                    })
+                    .min_by_key(|style| style.range.len())
+                    .is_some_and(|quote| syntax.alert_for_quote(quote.range.start).is_some())
+            });
             if let Some(def) = footnote_def {
                 if def.open.contains(&range.start) || def.close.contains(&range.start) {
                     run.color = theme.text.muted.into();
@@ -356,7 +380,7 @@ impl Projection {
                 match style.style {
                     MarkdownStyle::Underline => {
                         run.underline = Some(UnderlineStyle {
-                            thickness: px(1.),
+                            thickness: px(if source { 1. } else { 1.5 }),
                             color: None,
                             wavy: false,
                         })
@@ -398,7 +422,8 @@ impl Projection {
                         if !task_done_content {
                             run.color = theme.accent.primary.into();
                         }
-                        if !source {
+                        // 显式下划线与链接叠加时，沿用显式线宽和链接的前景色。
+                        if !source && run.underline.is_none() {
                             run.underline = Some(UnderlineStyle {
                                 color: None,
                                 thickness: px(1.),
@@ -409,10 +434,13 @@ impl Projection {
                     MarkdownStyle::Strike => {
                         run.strikethrough = Some(StrikethroughStyle {
                             color: None,
-                            thickness: px(1.),
+                            thickness: strike_thickness,
                         })
                     }
-                    MarkdownStyle::Quote | MarkdownStyle::Rule if !task_done_content => {
+                    MarkdownStyle::Quote if !task_done_content && !alert_body => {
+                        run.color = theme.text.secondary.into();
+                    }
+                    MarkdownStyle::Rule if !task_done_content => {
                         run.color = theme.text.secondary.into();
                     }
                     MarkdownStyle::Bullet => {}
@@ -650,7 +678,11 @@ impl Projection {
             {
                 result.collapsed_emojis.push((src, d_start..d_end));
             }
-            result.ranges.push((range, d_start..d_end));
+            result.ranges.push(ProjectedRange {
+                source: range,
+                display: d_start..d_end,
+                collapsed_replacement: replacement.is_some() && d_start < d_end,
+            });
             display.push_str(display_text);
             result.runs.push(run);
             result.run_scales.push(run_scale);
@@ -782,12 +814,18 @@ impl Projection {
     }
 
     pub(crate) fn display_index(&self, source: usize) -> usize {
-        for (range, display) in &self.ranges {
+        for entry in &self.ranges {
+            let ProjectedRange {
+                source: range,
+                display,
+                collapsed_replacement,
+            } = entry;
             if source <= range.start {
                 return display.start;
             }
             if source <= range.end {
-                if range.len() == display.len()
+                if !collapsed_replacement
+                    && range.len() == display.len()
                     && self
                         .display
                         .is_char_boundary(display.start + source - range.start)
@@ -805,9 +843,18 @@ impl Projection {
     }
 
     pub(crate) fn source_index(&self, display: usize) -> usize {
-        for (range, visible) in &self.ranges {
+        for entry in &self.ranges {
+            let ProjectedRange {
+                source: range,
+                display: visible,
+                collapsed_replacement,
+            } = entry;
             if display < visible.end {
-                return if range.len() == visible.len() && self.display.is_char_boundary(display) {
+                // 实体即使解码后的字节数相等，折叠态也只映射到原文边界。
+                return if !collapsed_replacement
+                    && range.len() == visible.len()
+                    && self.display.is_char_boundary(display)
+                {
                     range.start + display.saturating_sub(visible.start)
                 } else {
                     range.start
@@ -815,6 +862,15 @@ impl Projection {
             }
         }
         self.source_end
+    }
+
+    pub(super) fn collapsed_replacements(
+        &self,
+    ) -> impl Iterator<Item = (&Range<usize>, &Range<usize>)> {
+        self.ranges
+            .iter()
+            .filter(|entry| entry.collapsed_replacement)
+            .map(|entry| (&entry.source, &entry.display))
     }
 }
 
@@ -885,7 +941,11 @@ pub(super) fn display_formula_shape(
         projection: Projection {
             source_start: source.start,
             source_end: source.end,
-            ranges: vec![(source, 0..1)],
+            ranges: vec![ProjectedRange {
+                source,
+                display: 0..1,
+                collapsed_replacement: false,
+            }],
             code_spans: vec![],
             key_spans: vec![],
             footnote_spans: vec![],
@@ -1548,6 +1608,137 @@ mod tests {
 
         let source = project_with(text, RenderMode::Source, &[], MarkdownOptions::all());
         assert_eq!(source.display.as_ref(), text);
+    }
+
+    #[test]
+    fn replacement_projection_expands_in_place_and_maps_utf8_boundaries() {
+        let text = "前\\*&copy;&#20013;&#x1F680;&NotEqualTilde;&caps;后";
+        let md = Markdown::parse(text);
+        let raw_ranges: Vec<_> = md
+            .replacements
+            .iter()
+            .map(|item| item.range.clone())
+            .collect();
+        let collapsed = project(text, RenderMode::Live, &[]);
+        assert_eq!(collapsed.display.as_ref(), "前*©中🚀≂\u{0338}∩\u{fe00}后");
+        assert_eq!(collapsed.collapsed_replacements().count(), raw_ranges.len());
+
+        // &caps; 的原文和两个 Unicode 码点都占六字节，折叠时仍应作为一个标记命中。
+        let (caps, displayed) = collapsed.collapsed_replacements().last().unwrap();
+        assert_eq!(caps.len(), displayed.len());
+        assert_eq!(collapsed.display_index(caps.start + 3), displayed.start);
+        assert_eq!(collapsed.source_index(displayed.start + 3), caps.start);
+        assert_eq!(collapsed.source_index(displayed.end), caps.end);
+
+        for mode in [RenderMode::Live, RenderMode::Source] {
+            let expanded = project(text, mode, &raw_ranges);
+            assert_eq!(expanded.display.as_ref(), text);
+            assert_eq!(expanded.collapsed_replacements().count(), 0);
+            for (index, _) in text.char_indices() {
+                assert_eq!(expanded.display_index(index), index);
+                assert_eq!(expanded.source_index(index), index);
+            }
+        }
+        let one = project(text, RenderMode::Live, &raw_ranges[1..2]);
+        assert_eq!(one.display.as_ref(), "前*&copy;中🚀≂\u{0338}∩\u{fe00}后");
+    }
+
+    #[test]
+    fn alert_text_matches_paragraph_in_light_and_dark_themes() {
+        let text = concat!(
+            "> [!NOTE]\n> 正文 [链接](https://example.com) ==高亮==\n\n",
+            "> [!TIP]\n> 正文\n\n> [!IMPORTANT]\n> 正文\n\n",
+            "> [!WARNING]\n> 正文\n>\n> > 引用\n\n> [!CAUTION]\n> 正文\n\n",
+            "> 引用\n>\n> > [!NOTE]\n> > 正文",
+        );
+        let md = Markdown::parse_with(text, MarkdownOptions::all());
+        assert_eq!(md.alerts.len(), 6);
+        for theme in [theme::light(), theme::dark()] {
+            let mut offset = 0;
+            let mut body_count = 0;
+            let mut quote_count = 0;
+            for line in text.split_inclusive('\n') {
+                let projected = Projection::new(
+                    line.trim_end_matches('\n'),
+                    offset,
+                    Some(&md),
+                    &[],
+                    None,
+                    RenderMode::Live,
+                    false,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    &theme,
+                    EditorScale::default(),
+                    &[],
+                    None,
+                );
+                offset += line.len();
+                for (part, color, _) in runs_of(&projected) {
+                    match part.trim() {
+                        "正文" => {
+                            assert_eq!(color, Hsla::from(theme.text.primary));
+                            body_count += 1;
+                        }
+                        "引用" => {
+                            assert_eq!(color, Hsla::from(theme.text.secondary));
+                            quote_count += 1;
+                        }
+                        "链接" => assert_eq!(color, Hsla::from(theme.accent.primary)),
+                        "高亮" => assert_eq!(color, Hsla::from(theme.markdown.mark_fg)),
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!((body_count, quote_count), (6, 2));
+        }
+    }
+
+    #[test]
+    fn heading_strikethrough_uses_heading_weight_and_scales_its_stroke() {
+        let scale = EditorScale::default();
+        let theme = theme::light();
+        for level in 1..=6 {
+            let hashes = "#".repeat(level as usize);
+            let live = project(
+                &format!("{hashes} 标题 ~~甲~~ <del>乙</del>"),
+                RenderMode::Live,
+                &[],
+            );
+            let (size, _) = scale.heading(level);
+            assert_eq!(live.display.as_ref(), "标题 甲 乙");
+            assert_eq!(live.font_size, px(size));
+            let strokes: Vec<_> = live
+                .runs
+                .iter()
+                .filter_map(|run| {
+                    run.strikethrough
+                        .as_ref()
+                        .map(|strike| (run.font.weight, strike.thickness))
+                })
+                .collect();
+            let expected = (theme.heading_weight(level), px(size / scale.body_size()));
+            assert_eq!(strokes, vec![expected; 2]);
+        }
+    }
+
+    #[test]
+    fn explicit_underline_keeps_its_thickness_on_a_link() {
+        let theme = theme::light();
+        for (text, thickness, color) in [
+            ("<u>文字</u>", 1.5, theme.text.primary),
+            ("<u>[文字](https://example.com)</u>", 1.5, theme.accent.primary),
+            ("[<u>文字</u>](https://example.com)", 1.5, theme.accent.primary),
+            ("[文字](https://example.com)", 1., theme.accent.primary),
+        ] {
+            let live = project(text, RenderMode::Live, &[]);
+            assert_eq!(live.display.as_ref(), "文字");
+            let underline = live.runs[0].underline.as_ref().unwrap();
+            assert_eq!(underline.thickness, px(thickness));
+            assert_eq!(underline.color, Some(Hsla::from(color)));
+        }
     }
 
     #[test]

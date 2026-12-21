@@ -79,118 +79,37 @@ pub(super) fn scan_emoji(raw: &str, start: usize, result: &mut Markdown) {
     }
 }
 
-/// 把 `Event::Text` 的解码文本与源文逐字符对齐，为转义与实体生成替换映射。
-///
-/// 对齐一旦失败（解码文本与源文长度/内容不一致）就放弃整段，宁可显示原样
-/// 也不能错位替换。逐字符校验保证替换只发生在「源文 token 与解码字符一一对应」的地方。
-pub(super) fn text_replacements(source: &str, range: &Span, decoded: &str) -> Vec<Replacement> {
-    let mut result = Vec::new();
-    let Some(slice) = source.get(range.clone()) else {
-        return result;
-    };
-    let bytes = slice.as_bytes();
-    let mut si = 0;
-    let mut di = 0;
-    while si < bytes.len() && di < decoded.len() {
-        let b = bytes[si];
-        if b == b'\\' && bytes.get(si + 1).is_some_and(u8::is_ascii_punctuation) {
-            let escaped = slice[si + 1..].chars().next();
-            let shown = decoded[di..].chars().next();
-            if escaped.is_some() && escaped == shown {
-                let ch = escaped.unwrap();
-                result.push(Replacement {
-                    range: range.start + si..range.start + si + 2,
-                    text: ch.to_string(),
-                });
-                si += 2;
-                di += ch.len_utf8();
-                continue;
-            }
-        }
-        if b == b'&'
-            && let Some(semi) = slice[si..].find(';')
-            && semi <= 32
-            && !slice[si + 1..si + semi]
-                .bytes()
-                .any(|c| c.is_ascii_whitespace())
-        {
-            let token = &slice[si..si + semi + 1];
-            let shown = decoded[di..].chars().next();
-            if shown.is_some() && decode_entity(token) == shown {
-                let ch = shown.unwrap();
-                result.push(Replacement {
-                    range: range.start + si..range.start + si + semi + 1,
-                    text: ch.to_string(),
-                });
-                si += semi + 1;
-                di += ch.len_utf8();
-                continue;
-            }
-        }
-        // 逐字符对齐校验：不一致说明有未覆盖的解码规则，放弃整段。
-        let raw = slice[si..].chars().next();
-        let shown = decoded[di..].chars().next();
-        if raw.is_none() || shown.is_none() || raw != shown {
-            result.clear();
-            return result;
-        }
-        si += raw.unwrap().len_utf8();
-        di += shown.unwrap().len_utf8();
+/// pulldown-cmark 为每个已识别的实体单独发出带源区间的文本事件，直接保留其完整解码结果。
+pub(super) fn text_replacement(
+    text: &str,
+    range: Span,
+    decoded: &str,
+    previous_end: usize,
+) -> Option<Replacement> {
+    let source = text.get(range.clone())?;
+    if let Some(ch) = source.bytes().next()
+        && ch.is_ascii_punctuation()
+        && decoded.as_bytes().first() == Some(&ch)
+        && let Some(prefix) = text.as_bytes().get(previous_end..range.start)
+        && prefix.iter().rev().take_while(|&&byte| byte == b'\\').count() % 2 == 1
+    {
+        // 转义事件从标点开始，反斜杠落在事件区间外；链接标签也走这条路径。
+        // 从上一个已消费的标记末尾倒查，避免连续反斜杠导致重复扫描。
+        return Some(Replacement {
+            range: range.start - 1..range.start + 1,
+            text: char::from(ch).to_string(),
+        });
     }
-    result
-}
-
-/// 最小 HTML 实体表：覆盖技术写作常见符号，其余交给「显示原样」。
-fn decode_entity(token: &str) -> Option<char> {
-    let body = token.strip_prefix('&')?.strip_suffix(';')?;
-    if let Some(number) = body.strip_prefix('#') {
-        let value = if let Some(hex) = number.strip_prefix(['x', 'X']) {
-            u32::from_str_radix(hex, 16).ok()?
-        } else {
-            number.parse::<u32>().ok()?
-        };
-        return char::from_u32(value);
-    }
-    Some(match body {
-        "amp" => '&',
-        "lt" => '<',
-        "gt" => '>',
-        "quot" => '"',
-        "apos" => '\'',
-        "nbsp" => '\u{a0}',
-        "hellip" => '…',
-        "mdash" => '—',
-        "ndash" => '–',
-        "lsquo" => '‘',
-        "rsquo" => '’',
-        "ldquo" => '“',
-        "rdquo" => '”',
-        "laquo" => '«',
-        "raquo" => '»',
-        "copy" => '©',
-        "reg" => '®',
-        "trade" => '™',
-        "times" => '×',
-        "divide" => '÷',
-        "plusmn" => '±',
-        "deg" => '°',
-        "middot" => '·',
-        "bull" => '•',
-        "sect" => '§',
-        "para" => '¶',
-        "euro" => '€',
-        "pound" => '£',
-        "yen" => '¥',
-        "cent" => '¢',
-        "larr" => '←',
-        "rarr" => '→',
-        "uarr" => '↑',
-        "darr" => '↓',
-        "le" => '≤',
-        "ge" => '≥',
-        "ne" => '≠',
-        "infin" => '∞',
-        _ => return None,
+    let entity = source
+        .strip_prefix('&')
+        .and_then(|body| body.strip_suffix(';'))
+        .map(|body| body.strip_prefix('#').unwrap_or(body))
+        .is_some_and(|body| !body.is_empty() && body.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+    let escaped = matches!(source.as_bytes(), [b'\\', ch] if ch.is_ascii_punctuation())
+        && source.get(1..) == Some(decoded);
+    (source != decoded && (entity || escaped)).then(|| Replacement {
+        range,
+        text: decoded.to_owned(),
     })
 }
 
@@ -297,7 +216,7 @@ pub(super) fn scan_escapes(text: &str, skip: &[Span], result: &mut Markdown) {
     if !text.contains('\\') {
         return;
     }
-    // `text_replacements` 按事件顺序生成；对其按起点排序后即可用二分查重，避免大文件退化为 O(N^2)。
+    // 事件与上下标扫描的替换按起点排序后即可用二分查重，避免大文件退化为 O(N^2)。
     let pre_len = result.replacements.len();
     result.replacements[..pre_len].sort_by_key(|item| item.range.start);
     let bytes = text.as_bytes();

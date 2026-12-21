@@ -176,6 +176,20 @@ impl Markdown {
             .filter(|item| item.range.start == offset)
     }
 
+    /// 查询光标或选区端点命中的替换。光标可同时命中相邻标记的公共边界。
+    pub fn replacements_at(
+        &self,
+        offset: usize,
+        inclusive_end: bool,
+    ) -> impl Iterator<Item = &Replacement> {
+        let first = self.replacements.partition_point(|item| {
+            item.range.end < offset || (!inclusive_end && item.range.end == offset)
+        });
+        self.replacements[first..]
+            .iter()
+            .take_while(move |item| item.range.start <= offset)
+    }
+
     /// 光标严格落在 Emoji `:code:` 内部时命中（不含左右边界，保证边界自动折叠）。
     pub fn emoji_at(&self, offset: usize) -> Option<&EmojiSpan> {
         let index = self.emojis.partition_point(|e| e.range.start < offset);

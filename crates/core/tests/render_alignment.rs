@@ -1,4 +1,4 @@
-use pumice_core::{BlockKind, Markdown, Style, prefix_boundary};
+use pumice_core::{BlockKind, Document, Markdown, Selection, Style, prefix_boundary};
 
 #[test]
 fn front_matter_is_a_block_instead_of_rule_and_setext() {
@@ -307,27 +307,62 @@ fn item_marks_survive_inline_patch_and_drop_on_marker_edit() {
 
 #[test]
 fn escapes_and_entities_map_to_decoded_text() {
-    let text = "转义 \\* 与实体 &amp; &copy; &#x41;\n";
+    let text = concat!(
+        "转义 \\* 与实体 &amp;&copy; &#20013; &#x1F680; &CounterClockwiseContourIntegral; &NotEqualTilde;\n",
+        "原样 `\\* &amp;` &notAnEntity; \\&copy; 硬换行\\\n下一行\n",
+        r"[\\\* &copy;](https://example.com/a\_b)",
+        "\n",
+    );
     let parsed = Markdown::parse(text);
-    let map: Vec<(String, String)> = parsed
+    let map: Vec<(&str, &str)> = parsed
         .replacements
         .iter()
-        .map(|item| (text[item.range.clone()].to_owned(), item.text.clone()))
+        .map(|item| (&text[item.range.clone()], item.text.as_str()))
         .collect();
     assert_eq!(
         map,
         vec![
-            ("\\*".to_owned(), "*".to_owned()),
-            ("&amp;".to_owned(), "&".to_owned()),
-            ("&copy;".to_owned(), "©".to_owned()),
-            ("&#x41;".to_owned(), "A".to_owned()),
+            ("\\*", "*"),
+            ("&amp;", "&"),
+            ("&copy;", "©"),
+            ("&#20013;", "中"),
+            ("&#x1F680;", "🚀"),
+            ("&CounterClockwiseContourIntegral;", "∳"),
+            ("&NotEqualTilde;", "≂\u{0338}"),
+            ("\\&", "&"),
+            (r"\\", r"\"),
+            ("\\*", "*"),
+            ("&copy;", "©"),
         ]
     );
-    // 每条替换都能在解码文本里找到对应字符。
-    for (token, shown) in &map {
-        assert_ne!(*token, *shown);
-        assert!(text.contains(token.as_str()));
-    }
+}
+
+#[test]
+fn edit_and_undo_refresh_entity_projection_at_the_same_source_boundary() {
+    let text = "前\n\n含 &copy; 的段落\n\n后 &amp;";
+    let mut doc = Document::new(text);
+    let mut parsed = Markdown::parse(text);
+    let row = doc.line_start(2);
+    let start = text.find("copy").unwrap();
+    let caret = Selection::caret(start);
+
+    doc.edit(start..start + 4, "NotEqualTilde", caret, caret);
+    parsed.patch(start..start + 4, "NotEqualTilde".len(), false, 2, None);
+    let block = row..doc.line_start(4);
+    parsed.merge_block(&doc.slice(block.clone()), block, 2);
+    assert_eq!(parsed.replacement_at(start - 1).unwrap().text, "≂\u{0338}");
+    assert_eq!(parsed.replacements[1].text, "&");
+
+    assert_eq!(doc.undo(), Some(caret));
+    parsed.patch(start..start + "NotEqualTilde".len(), 4, false, 2, None);
+    let block = row..doc.line_start(4);
+    parsed.merge_block(&doc.slice(block.clone()), block, 2);
+    assert_eq!(doc.slice(0..doc.len()), text);
+    assert_eq!(parsed.replacement_at(start - 1).unwrap().text, "©");
+    assert_eq!(
+        parsed.replacements[1].range.start,
+        text.find("&amp;").unwrap()
+    );
 }
 
 #[test]
