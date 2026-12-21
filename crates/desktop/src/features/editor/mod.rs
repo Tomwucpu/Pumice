@@ -59,6 +59,7 @@ use crate::ui::{
     anim::{self, HoverAnimator},
     caret::spawn_caret_blink,
     icons,
+    inline_code::CodeTextLayout,
     smooth_scroll::PAGE_OMEGA,
     theme::{ActiveTheme, EditorScale, Theme, metrics},
 };
@@ -77,7 +78,7 @@ pub(super) struct FootnoteTipState {
     pub hovered_ref: bool,
     pub hovered_card: bool,
     pub text: Rc<RefCell<SharedString>>,
-    pub layout: Rc<RefCell<Option<TextLayout>>>,
+    pub layout: Rc<RefCell<Option<CodeTextLayout>>>,
     pub selection: Option<Range<usize>>,
     pub dragging: bool,
     pub drag_anchor: usize,
@@ -1879,7 +1880,7 @@ impl TableHost for EditorView {
         is_header: bool,
         doc_sel: Option<&Range<usize>>,
         theme: &Theme,
-    ) -> (SharedString, Vec<TextRun>) {
+    ) -> table::ProjectedCell {
         let raw = self.editor.view().0.slice(span.clone());
         let mut projection = Projection::new(
             &raw,
@@ -1898,8 +1899,13 @@ impl TableHost for EditorView {
             &[],
             None,
         );
-        projection.apply_cell_styling(text_color, is_header, doc_sel, theme);
-        (projection.display, projection.runs)
+        let selection = projection.apply_cell_styling(text_color, is_header, doc_sel, theme);
+        table::ProjectedCell {
+            code_spans: projection.code_spans().to_vec(),
+            display: projection.display,
+            runs: projection.runs,
+            selection,
+        }
     }
 }
 

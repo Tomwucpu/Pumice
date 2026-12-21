@@ -305,28 +305,33 @@ impl Geometry {
             });
         }
 
-        let v_pad = (self.line_height * 0.12).clamp(px(2.5 * text_scale), px(6. * text_scale));
         let h_pad = px(metrics::INLINE_CODE_PAD_X * text_scale);
         let radius = Corners::all(px(3.));
 
-        for span in projection.code_spans() {
-            self.for_each_display_span(span, |rect| {
-                let pill = Bounds::new(
-                    point(rect.left() - h_pad, rect.top() + v_pad),
-                    size(
-                        (rect.size.width + h_pad * 2.).max(px(6.)),
-                        (self.line_height - v_pad * 2.).max(px(4.)),
-                    ),
-                );
-                window.paint_quad(quad(
-                    pill,
-                    radius,
-                    theme.markdown.inline_code_bg,
-                    Edges::all(px(1.)),
-                    fade(theme.markdown.inline_code_border, 0.5),
-                    BorderStyle::default(),
-                ));
-            });
+        if !projection.code_spans().is_empty()
+            && let RowLayout::Rich(sublines) = self.layout()
+        {
+            let mut top = self.bounds.top();
+            for sub in sublines {
+                for rect in &sub.code_pills {
+                    let pill = Bounds::new(
+                        point(
+                            self.bounds.left() + rect.left() - h_pad,
+                            top + sub.extra_top + rect.top(),
+                        ),
+                        size((rect.size.width + h_pad * 2.).max(px(6.)), rect.size.height),
+                    );
+                    window.paint_quad(quad(
+                        pill,
+                        radius,
+                        theme.markdown.inline_code_bg,
+                        Edges::all(px(1.)),
+                        fade(theme.markdown.inline_code_border, 0.5),
+                        BorderStyle::default(),
+                    ));
+                }
+                top += sub.height(self.line_height);
+            }
         }
         let kbd_pad_x = px(metrics::KBD_PAD_X * text_scale);
         let kbd_v_pad =
@@ -647,6 +652,7 @@ mod tests {
             display_range: 0..proj.display.len(),
             extra_top: px(8.),
             extra_bottom: px(2.),
+            code_pills: Vec::new(),
             chunks: vec![
                 RichChunk {
                     display_range: 0..1,

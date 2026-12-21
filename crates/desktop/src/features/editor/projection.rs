@@ -6,7 +6,10 @@ use gpui::*;
 use pumice_core::{HighlightToken, Markdown, Style as MarkdownStyle, TokenKind};
 
 use super::{layout::RenderMode, math_render::FormulaImage};
-use crate::ui::theme::{EditorScale, Theme, metrics, mix};
+use crate::ui::{
+    inline_code::{self, VerticalBounds},
+    theme::{EditorScale, Theme, metrics},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct RunScale {
@@ -38,6 +41,7 @@ pub(crate) struct Projection {
     pub(crate) collapsed_emojis: Vec<(Range<usize>, Range<usize>)>,
     pub(crate) font_size: Pixels,
     pub(crate) line_height: Pixels,
+    code_padding_y: Pixels,
 }
 
 impl Projection {
@@ -237,6 +241,7 @@ impl Projection {
             collapsed_emojis: Vec::new(),
             font_size: px(scale.body_size()),
             line_height: px(scale.body_line()),
+            code_padding_y: inline_code::padding_y(scale.text_scale),
         };
         let header = styles.iter().find_map(|style| match style.style {
             MarkdownStyle::Heading(level) => Some(level),
@@ -687,7 +692,7 @@ impl Projection {
         is_header: bool,
         doc_sel: Option<&Range<usize>>,
         theme: &Theme,
-    ) {
+    ) -> Option<Range<usize>> {
         let default_text: Hsla = theme.text.primary.into();
         let muted_text: Hsla = theme.text.secondary.into();
         let sel_display = doc_sel
@@ -757,13 +762,9 @@ impl Projection {
                     .as_ref()
                     .is_some_and(|sel| sel.start <= p0 && p1 <= sel.end);
                 match (is_code, is_sel) {
-                    (true, false) => {
-                        sub.background_color = Some(theme.markdown.inline_code_bg.into());
-                    }
-                    (true, true) => {
-                        sub.background_color = Some(
-                            mix(theme.markdown.inline_code_bg, theme.states.sel, 0.55).into(),
-                        );
+                    (true, _) => {
+                        // 代码背景由独立矩形绘制，避免文本装饰占满整行。
+                        sub.background_color = None;
                     }
                     (false, true) => {
                         sub.background_color = Some(theme.states.sel.into());
@@ -777,6 +778,7 @@ impl Projection {
             }
         }
         self.runs = styled_runs;
+        sel_display
     }
 
     pub(crate) fn display_index(&self, source: usize) -> usize {
@@ -841,6 +843,7 @@ pub(crate) struct RichSubline {
     pub chunks: Vec<RichChunk>,
     pub extra_top: Pixels,
     pub extra_bottom: Pixels,
+    pub code_pills: Vec<Bounds<Pixels>>,
 }
 
 impl RichSubline {
@@ -868,6 +871,7 @@ pub(super) fn display_formula_shape(
             display_range: 0..1,
             extra_top: px(0.),
             extra_bottom: px(0.),
+            code_pills: Vec::new(),
             chunks: vec![RichChunk {
                 display_range: 0..1,
                 x_start: px(0.),
@@ -894,6 +898,7 @@ pub(super) fn display_formula_shape(
             collapsed_emojis: vec![],
             font_size: height,
             line_height: height,
+            code_padding_y: px(0.),
         },
         bg_spans: vec![],
     })
@@ -1154,6 +1159,8 @@ pub(crate) fn shape_rich_row(
             let range = first.display_range.start..last.display_range.end;
             let mut top = px(0.);
             let mut bottom = px(0.);
+            let mut code_pills = Vec::<Bounds<Pixels>>::new();
+            let mut last_code = None;
             for chunk in chunks.iter() {
                 if let Some(image) = &chunk.formula {
                     top = top.max(image.ascent * chunk.formula_scale - norm_baseline);
@@ -1162,11 +1169,44 @@ pub(crate) fn shape_rich_row(
                             - (projection.line_height - norm_baseline),
                     );
                 }
+                let code_index = projection
+                    .code_spans
+                    .partition_point(|code| code.end <= chunk.display_range.start);
+                if let Some(text) = &chunk.shaped
+                    && let Some(code) = projection.code_spans.get(code_index)
+                    && code.start <= chunk.display_range.start
+                    && chunk.display_range.end <= code.end
+                {
+                    let vertical = VerticalBounds::for_code(
+                        &text.unwrapped_layout,
+                        &(0..text.len()),
+                        window.text_system(),
+                        chunk.y_offset,
+                        projection.line_height,
+                        projection.code_padding_y,
+                    );
+                    let (above, below) =
+                        vertical.overflow(projection.line_height, projection.code_padding_y);
+                    top = top.max(above);
+                    bottom = bottom.max(below);
+                    let rect = Bounds::new(
+                        point(chunk.x_start, vertical.top),
+                        size(chunk.x_end - chunk.x_start, vertical.bottom - vertical.top),
+                    );
+                    // 一个代码片段可包含多个排版块，每个折行只绘制一个背景。
+                    if last_code == Some(code_index) && let Some(last) = code_pills.last_mut() {
+                        *last = last.union(&rect);
+                    } else {
+                        code_pills.push(rect);
+                    }
+                    last_code = Some(code_index);
+                }
             }
             sublines.push(RichSubline {
                 display_range: range,
                 extra_top: top,
                 extra_bottom: bottom,
+                code_pills,
                 chunks: std::mem::take(chunks),
             });
         }
@@ -1336,7 +1376,7 @@ mod tests {
 
     use super::{Projection, should_draw_heading_underline};
     use crate::features::editor::layout::RenderMode;
-    use crate::ui::theme::{self, EditorScale, metrics, mix};
+    use crate::ui::theme::{self, EditorScale, metrics};
 
     fn project_with(
         text: &str,
@@ -1710,12 +1750,14 @@ mod tests {
         let text = "`Ctrl+/` 后体验断崖";
         let mut projection = project(text, RenderMode::Live, &[]);
         let full = 0..text.len();
-        projection.apply_cell_styling(theme.text.secondary, false, Some(&full), &theme);
+        let selection =
+            projection.apply_cell_styling(theme.text.secondary, false, Some(&full), &theme);
         assert_eq!(projection.display.as_ref(), "Ctrl+/ 后体验断崖");
         assert!(projection.runs.len() >= 2);
         let sel_bg: Hsla = theme.states.sel.into();
-        let code_bg: Hsla = mix(theme.markdown.inline_code_bg, theme.states.sel, 0.55).into();
-        assert_eq!(projection.runs[0].background_color, Some(code_bg));
+        assert_eq!(selection, Some(0..projection.display.len()));
+        assert_eq!(projection.code_spans(), &[0..6]);
+        assert_eq!(projection.runs[0].background_color, None);
         assert_eq!(projection.runs[1].background_color, Some(sel_bg));
     }
 

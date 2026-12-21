@@ -11,6 +11,7 @@ pub mod field;
 pub mod file_dialog;
 pub mod icon_button;
 pub mod icons;
+pub(crate) mod inline_code;
 pub mod list_row;
 pub mod menu;
 pub mod modal;

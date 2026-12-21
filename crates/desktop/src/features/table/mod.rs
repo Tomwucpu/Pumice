@@ -22,6 +22,13 @@ pub use actions::{
 pub use render::{grid_for_row, hit_table_offset};
 pub use state::TableState;
 
+pub struct ProjectedCell {
+    pub(crate) display: SharedString,
+    pub(crate) runs: Vec<TextRun>,
+    pub(crate) code_spans: Vec<Range<usize>>,
+    pub(crate) selection: Option<Range<usize>>,
+}
+
 /// 表格渲染与编辑对宿主编辑器的最小依赖契约。
 pub trait TableHost: Sized + 'static {
     fn table_state(&self) -> &TableState;
@@ -47,5 +54,5 @@ pub trait TableHost: Sized + 'static {
         is_header: bool,
         doc_sel: Option<&Range<usize>>,
         theme: &Theme,
-    ) -> (SharedString, Vec<TextRun>);
+    ) -> ProjectedCell;
 }

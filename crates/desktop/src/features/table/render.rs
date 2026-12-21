@@ -6,7 +6,7 @@ use gpui::{prelude::*, *};
 use pumice_core::{Alignment, Selection, Table, allocate_column_widths};
 
 use super::{
-    TableHost, actions, drag,
+    ProjectedCell, TableHost, actions, drag,
     state::{DragAxis, GridSelection, SETTLE_DURATION, TableLayoutFallback},
     toolbar,
 };
@@ -16,16 +16,12 @@ use crate::ui::{
         BackTab, Backspace, Copy, Delete, Down, Enter, ExitCodeBlock, Left, Paste, Right, Tab,
         TableDeleteRow, Up,
     },
-    theme::{ActiveTheme, Theme, UI_FONT, fade, metrics},
+    inline_code::{self, CodeText, CodeTextStyle},
+    theme::{ActiveTheme, Theme, UI_FONT, fade, metrics, mix},
 };
 
 const WRAP_MIN_EMS: f32 = 10.0;
 const OVERFLOW_FADE_W: f32 = 24.0;
-
-struct ProjectedCell {
-    display: SharedString,
-    runs: Vec<TextRun>,
-}
 
 fn is_cjk_breakable(ch: char) -> bool {
     matches!(
@@ -350,15 +346,14 @@ fn grid_view<H: TableHost>(
                         .get(row_index)
                         .and_then(|row| row.get(column))
                         .map(|s| (range.start + s.start)..(range.start + s.end))?;
-                    let (display, runs) = host.project_cell_text(
+                    Some(host.project_cell_text(
                         span,
                         syntax,
                         text_color,
                         is_header,
                         doc_sel.as_ref(),
                         &theme,
-                    );
-                    Some(ProjectedCell { display, runs })
+                    ))
                 })
                 .collect()
         })
@@ -1151,7 +1146,32 @@ fn render_cell<H: TableHost>(
                 .text_size(px(grid_font_size))
                 .when(alignment == Alignment::Center, |el| el.text_center())
                 .when(alignment == Alignment::Right, |el| el.text_right());
-            if !proj.display.is_empty() {
+            if !proj.code_spans.is_empty() {
+                box_el = box_el.child(CodeText {
+                    text: proj.display.clone(),
+                    runs: proj.runs.clone(),
+                    code_spans: proj.code_spans.clone(),
+                    selection: proj.selection.clone(),
+                    style: CodeTextStyle {
+                        font_size: px(grid_font_size),
+                        line_height: px(row_line_h),
+                        padding: inline_code::padding_y(scale.text_scale),
+                        align: match alignment {
+                            Alignment::Center => TextAlign::Center,
+                            Alignment::Right => TextAlign::Right,
+                            _ => TextAlign::Left,
+                        },
+                        background: theme.markdown.inline_code_bg.into(),
+                        selected_background: mix(
+                            theme.markdown.inline_code_bg,
+                            theme.states.sel,
+                            0.55,
+                        )
+                        .into(),
+                    },
+                    layout_sink: None,
+                });
+            } else if !proj.display.is_empty() {
                 box_el = box_el.child(StyledText::new(proj.display.clone()).with_runs(proj.runs.clone()));
             }
             box_el

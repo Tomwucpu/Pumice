@@ -39,6 +39,7 @@ use crate::ui::{
         TableDeleteRow, Underline, Undo, Redo, UnorderedList, Up,
     },
     anim, capture_scroll_wheel, icons,
+    inline_code::{self, CodeText, CodeTextStyle},
     theme::{ActiveTheme, Theme, fade, metrics, mix},
     tooltip_text,
 };
@@ -883,9 +884,7 @@ impl EditorView {
                 } else if let Some(tip) = this.footnote_tip.as_mut()
                     && let Some(layout) = tip.layout.borrow().as_ref()
                 {
-                    let ix = match layout.index_for_position(event.position) {
-                        Ok(i) | Err(i) => i,
-                    };
+                    let ix = layout.index_for_position(event.position);
                     let text = tip.text.borrow();
                     let ix = ix.min(text.len());
                     let (a, b) = if tip.drag_anchor <= ix {
@@ -2688,9 +2687,10 @@ impl EditorView {
         let def = syntax.and_then(|s| s.footnote_def_by_key(&tip.key));
         let sel_bg: Hsla = theme.states.sel.into();
 
-        let (display_text, runs, links, trailing_action): (
+        let (display_text, runs, code_spans, links, trailing_action): (
             SharedString,
             Vec<TextRun>,
+            Vec<Range<usize>>,
             Vec<(Range<usize>, String)>,
             Option<AnyElement>,
         ) = if let Some(def) = def {
@@ -2704,7 +2704,7 @@ impl EditorView {
                     underline: None,
                     strikethrough: None,
                 };
-                (text, vec![run], Vec::new(), None)
+                (text, vec![run], Vec::new(), Vec::new(), None)
             } else {
                 let raw = self.editor.doc.slice(def.content.clone());
                 let mut tip_scale = self.scale;
@@ -2742,7 +2742,8 @@ impl EditorView {
                             .collect()
                     })
                     .unwrap_or_default();
-                (proj.display, proj.runs, links, None)
+                let code_spans = proj.code_spans().to_vec();
+                (proj.display, proj.runs, code_spans, links, None)
             }
         } else {
             let label = tip.raw_label.clone();
@@ -2770,7 +2771,7 @@ impl EditorView {
                 })
                 .child("点击添加定义")
                 .into_any_element();
-            (text, vec![run], Vec::new(), Some(create_btn))
+            (text, vec![run], Vec::new(), Vec::new(), Some(create_btn))
         };
 
         *tip.text.borrow_mut() = display_text.clone();
@@ -2778,10 +2779,24 @@ impl EditorView {
             .selection
             .clone()
             .filter(|r| r.start < r.end && r.end <= display_text.len());
-        let styled_runs = apply_selection_to_runs(runs, active_sel, sel_bg);
-        let styled = StyledText::new(display_text.clone()).with_runs(styled_runs);
-        let text_layout = styled.layout().clone();
-        *tip.layout.borrow_mut() = Some(text_layout.clone());
+        let styled_runs = apply_selection_to_runs(runs, active_sel.clone(), sel_bg, &code_spans);
+        let text_layout = Rc::clone(&tip.layout);
+        let code_bg: Hsla = theme.markdown.inline_code_bg.into();
+        let styled = CodeText {
+            text: display_text,
+            runs: styled_runs,
+            code_spans,
+            selection: active_sel,
+            style: CodeTextStyle {
+                font_size: px(if def.is_some() { 13.0 } else { 12.5 }),
+                line_height: px(if def.is_some() { 19.0 } else { 18.0 }),
+                padding: inline_code::padding_y(1.),
+                align: TextAlign::Left,
+                background: code_bg,
+                selected_background: code_bg.blend(sel_bg.opacity(0.65)),
+            },
+            layout_sink: Some(Rc::clone(&text_layout)),
+        };
 
         let down_layout = text_layout.clone();
         let down_owner = entity.clone();
@@ -2801,9 +2816,10 @@ impl EditorView {
             .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                 cx.stop_propagation();
                 down_focus.focus(window);
-                let ix = match down_layout.index_for_position(event.position) {
-                    Ok(i) | Err(i) => i,
-                };
+                let ix = down_layout
+                    .borrow()
+                    .as_ref()
+                    .map_or(0, |layout| layout.index_for_position(event.position));
                 down_owner.update(cx, |ed, cx| {
                     if let Some(tip) = ed.footnote_tip.as_mut() {
                         let text = tip.text.borrow();
@@ -2827,9 +2843,10 @@ impl EditorView {
                 if event.pressed_button != Some(MouseButton::Left) {
                     return;
                 }
-                let ix = match move_layout.index_for_position(event.position) {
-                    Ok(i) | Err(i) => i,
-                };
+                let ix = move_layout
+                    .borrow()
+                    .as_ref()
+                    .map_or(0, |layout| layout.index_for_position(event.position));
                 move_owner.update(cx, |ed, cx| {
                     if let Some(tip) = ed.footnote_tip.as_mut()
                         && tip.dragging
@@ -2990,6 +3007,7 @@ fn apply_selection_to_runs(
     runs: Vec<TextRun>,
     selection: Option<Range<usize>>,
     sel_bg: Hsla,
+    code_spans: &[Range<usize>],
 ) -> Vec<TextRun> {
     let Some(sel) = selection.filter(|r| r.start < r.end) else {
         return runs;
@@ -3003,7 +3021,12 @@ fn apply_selection_to_runs(
         if run.len == 0 {
             continue;
         }
-        if r_end <= sel.start || r_start >= sel.end {
+        if r_end <= sel.start
+            || r_start >= sel.end
+            || code_spans
+                .iter()
+                .any(|code| code.start <= r_start && r_end <= code.end)
+        {
             out.push(run);
             continue;
         }
@@ -3221,7 +3244,7 @@ mod tests {
             underline: None,
             strikethrough: None,
         };
-        let split = apply_selection_to_runs(vec![run], Some(2..7), sel);
+        let split = apply_selection_to_runs(vec![run], Some(2..7), sel, &[]);
         assert_eq!(split.len(), 3);
         assert_eq!(split[0].len, 2);
         assert_eq!(split[0].background_color, None);
