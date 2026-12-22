@@ -6,20 +6,22 @@ mod file_panel;
 mod glob_modal;
 mod image_panel;
 mod markdown_panel;
+mod shortcuts_panel;
 pub mod state;
 
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, AppContext, Context, CursorStyle, Entity, EventEmitter, FontWeight,
+    AnyElement, AppContext, Context, CursorStyle, Entity, EventEmitter, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Subscription, Window, WindowControlArea, div,
-    prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement, Styled, Subscription, Window, WindowControlArea, canvas, div,
+    prelude::FluentBuilder as _, px, transparent_black,
 };
 use pumice_storage::{
     Appearance, AppearanceSettings, DefaultExtensionPreset, FileSettings, ImageMode, ImageSettings,
     MAX_CUSTOM_FONT_SIZE, MAX_WORDS_PER_MINUTE, MIN_CUSTOM_FONT_SIZE, MIN_WORDS_PER_MINUTE,
-    MarkdownSettings, Settings, SidebarSettings, normalize_default_extension,
+    MarkdownSettings, ResolvedShortcuts, Settings, ShortcutSettings, SidebarSettings,
+    normalize_default_extension,
 };
 
 use catalog::{SettingGroupSlice, SettingId, count_group_items, groups_for_section, search_settings};
@@ -40,8 +42,10 @@ pub enum SettingsEvent {
     ImagesChanged(ImageSettings),
     MarkdownChanged(MarkdownSettings),
     FileChanged(FileSettings),
+    ShortcutsChanged(ShortcutSettings),
     OpenDraftsFolder,
     RequestClearHistory,
+    RequestResetAllShortcuts,
     Notice(String),
 }
 
@@ -53,8 +57,12 @@ pub struct SettingsView {
     pub(super) images: ImageSettings,
     pub(super) markdown: MarkdownSettings,
     pub(super) file: FileSettings,
+    pub(super) shortcuts: ShortcutSettings,
+    pub(super) resolved_shortcuts: ResolvedShortcuts,
     pub(super) has_history: bool,
     pub(super) search_field: Entity<Field>,
+    pub(super) shortcut_search_field: Entity<Field>,
+    pub(super) record_focus: FocusHandle,
     pub(super) path_field: Entity<Field>,
     pub(super) ext_field: Entity<Field>,
     pub(super) font_size_field: Entity<Field>,
@@ -74,12 +82,20 @@ fn section_icon(section: SettingsSection) -> &'static str {
         SettingsSection::File => icons::FILE,
         SettingsSection::Image => icons::IMAGE,
         SettingsSection::Markdown => icons::MARKDOWN,
+        SettingsSection::Shortcuts => icons::KEYBOARD,
     }
 }
 
 impl SettingsView {
     pub fn new(settings: &Settings, cx: &mut Context<Self>) -> Self {
         let search_field = cx.new(|cx| Field::new("", cx).placeholder("搜索设置").plain().compact());
+        let shortcut_search_field = cx.new(|cx| {
+            Field::new("", cx)
+                .placeholder("搜索命令")
+                .plain()
+                .compact()
+        });
+        let record_focus = cx.focus_handle();
         let path_field = cx.new(|cx| {
             Field::new_mono(&settings.images.directory, cx)
                 .placeholder("例如：./${filename}.assets")
@@ -111,12 +127,30 @@ impl SettingsView {
             if version != this.ui.last_search_version {
                 this.ui.last_search_version = version;
                 this.ui.dropdown_open = None;
+                this.ui.shortcut_record = None;
+                this.ui.shortcut_edit_reveal.clear();
+                this.ui.shortcut_context_menu = None;
+                this.ui.shortcut_key_search_recording = false;
+                this.ui.shortcut_key_search_preview = None;
+                this.ui.scroll.reset();
+            }
+            cx.notify();
+        });
+        let shortcut_search_sub = cx.observe(&shortcut_search_field, |this, field, cx| {
+            let version = field.read(cx).content_version();
+            if version != this.ui.last_shortcut_search_version {
+                this.ui.last_shortcut_search_version = version;
+                this.ui.shortcut_record = None;
+                this.ui.shortcut_edit_reveal.clear();
+                this.ui.shortcut_context_menu = None;
+                this.ui.shortcut_key_search_filter = None;
                 this.ui.scroll.reset();
             }
             cx.notify();
         });
         let mut ui = SettingsUiState::default();
         ui.custom_ext_editing = settings.file.extension_preset() == DefaultExtensionPreset::Custom;
+        let resolved_shortcuts = ResolvedShortcuts::from_settings(&settings.shortcuts);
         Self {
             ui,
             appearance: settings.appearance,
@@ -125,13 +159,17 @@ impl SettingsView {
             images: settings.images.clone(),
             markdown: settings.markdown,
             file: settings.file.clone(),
+            shortcuts: settings.shortcuts.clone(),
+            resolved_shortcuts,
             has_history: has_any_history(settings),
             search_field,
+            shortcut_search_field,
+            record_focus,
             path_field,
             ext_field,
             font_size_field,
             wpm_field,
-            _subscriptions: vec![search_sub],
+            _subscriptions: vec![search_sub, shortcut_search_sub],
         }
     }
 
@@ -143,9 +181,15 @@ impl SettingsView {
         self.images = settings.images.clone();
         self.markdown = settings.markdown;
         self.file = settings.file.clone();
+        self.shortcuts = settings.shortcuts.clone();
+        self.resolved_shortcuts = ResolvedShortcuts::from_settings(&settings.shortcuts);
         self.has_history = has_any_history(settings);
         self.ui.custom_ext_editing =
             self.file.extension_preset() == DefaultExtensionPreset::Custom;
+        self.ui.shortcut_record = None;
+        self.ui.shortcut_edit_reveal.clear();
+        self.ui.shortcut_context_menu = None;
+        self.ui.hovered_shortcut = None;
         self.ui.reset_switches();
         let directory = self.images.directory.clone();
         self.path_field.update(cx, |field, cx| field.set(&directory, cx));
@@ -159,10 +203,22 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// 聚焦左侧搜索框并全选现有关键词（用于 `Ctrl+F`）。
+    /// 聚焦搜索框并全选现有关键词（在快捷键页且非全局搜索时聚焦快捷键页内搜索框，其余聚焦左侧全局搜索框）。
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.search_field.update(cx, |field, cx| field.select_all(cx));
-        self.search_field.read(cx).focus().focus(window);
+        self.cancel_shortcut_record(cx);
+        self.ui.shortcut_context_menu = None;
+        let global_searching = !self.search_field.read(cx).text().trim().is_empty();
+        if self.ui.active_section == SettingsSection::Shortcuts && !global_searching {
+            self.ui.shortcut_key_search_recording = false;
+            self.ui.shortcut_key_search_preview = None;
+            self.ui.shortcut_key_search_filter = None;
+            self.shortcut_search_field
+                .update(cx, |field, cx| field.select_all(cx));
+            self.shortcut_search_field.read(cx).focus().focus(window);
+        } else {
+            self.search_field.update(cx, |field, cx| field.select_all(cx));
+            self.search_field.read(cx).focus().focus(window);
+        }
         cx.notify();
     }
 
@@ -274,6 +330,11 @@ impl SettingsView {
         self.commit_custom_extension(cx);
         self.ui.dropdown_open = None;
         self.ui.glob_modal = None;
+        self.ui.shortcut_record = None;
+        self.ui.shortcut_edit_reveal.clear();
+        self.ui.shortcut_key_search_recording = false;
+        self.ui.shortcut_key_search_preview = None;
+        self.ui.shortcut_context_menu = None;
         true
     }
 
@@ -286,8 +347,24 @@ impl SettingsView {
         true
     }
 
-    /// Esc 逐层关闭：Glob 弹窗 → 下拉菜单 → 清空非空搜索词 → 校验并关闭设置窗口。
+    /// Esc 逐层关闭：行内快捷键录制 → 退出按键反查 → 快捷键右键菜单 → Glob 弹窗 → 下拉菜单 → 清空快捷键页内搜索 → 清空左侧全局搜索 → 校验并关闭设置窗口。
     pub fn dismiss_overlay_or_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.ui.shortcut_record.is_some() {
+            self.cancel_shortcut_record(cx);
+            return true;
+        }
+        if self.ui.shortcut_key_search_recording {
+            self.ui.shortcut_key_search_recording = false;
+            self.ui.shortcut_key_search_preview = None;
+            self.ui.shortcut_key_search_filter = None;
+            self.ui.scroll.reset();
+            cx.notify();
+            return true;
+        }
+        if self.ui.shortcut_context_menu.take().is_some() {
+            cx.notify();
+            return true;
+        }
         if self.ui.glob_modal.is_some() {
             self.close_glob_modal(cx);
             return true;
@@ -295,6 +372,14 @@ impl SettingsView {
         if self.ui.dropdown_open.is_some() {
             self.ui.dropdown_open = None;
             cx.notify();
+            return true;
+        }
+        if self.ui.active_section == SettingsSection::Shortcuts
+            && self.search_field.read(cx).text().is_empty()
+            && (!self.shortcut_search_field.read(cx).text().is_empty()
+                || self.ui.shortcut_key_search_filter.is_some())
+        {
+            self.clear_shortcut_search(cx);
             return true;
         }
         if !self.search_field.read(cx).text().is_empty() {
@@ -434,6 +519,7 @@ impl SettingsView {
         &self,
         groups: &[SettingGroupSlice],
         include_section_prefix: bool,
+        extra_section: Option<AnyElement>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut page = SettingPage::new();
@@ -449,6 +535,9 @@ impl SettingsView {
                 .map(|&id| self.render_setting_item(id, cx))
                 .collect();
             page = page.section(SettingCard::new().heading(heading).rows(rows));
+        }
+        if let Some(extra) = extra_section {
+            page = page.section(extra);
         }
         page.into_any_element()
     }
@@ -496,7 +585,7 @@ impl EventEmitter<SettingsEvent> for SettingsView {}
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.ui.advance_switches(Instant::now()) {
+        if self.ui.advance_animations(Instant::now()) {
             window.request_animation_frame();
         }
         self.ui.scroll.advance(window);
@@ -514,12 +603,18 @@ impl Render for SettingsView {
         } else {
             Vec::new()
         };
-        let search_match_count = count_group_items(&search_groups);
+        let shortcut_search_matches = if searching {
+            self.resolved_shortcuts.search_commands(&trimmed_query).len()
+        } else {
+            0
+        };
+        let search_match_count =
+            count_group_items(&search_groups) + usize::from(shortcut_search_matches > 0);
         let is_maximized = window.is_maximized();
         // 非最大化时为窗口外缘留出 5px 原生缩放热区，避免 HTCAPTION 覆盖系统缩放边框。
         let edge_inset = if is_maximized { 0. } else { 5. };
 
-        // 左侧搜索框（Winc 中性圆角搜索输入，occlude 隔离底层窗口拖拽热区）
+        // 左侧搜索框（Winc 中性圆角搜索输入，无静态描边，聚焦呈现主题环；occlude 隔离底层窗口拖拽热区）
         let search_bg = mix(
             theme.surfaces.panel_bg,
             theme.text.primary,
@@ -528,21 +623,22 @@ impl Render for SettingsView {
         let search_border = if search_focused {
             fade(theme.accent.primary, 1.0)
         } else {
-            fade(theme.borders.subtle, 0.9)
+            transparent_black()
         };
         let clear_entity = entity.clone();
         let search_box = div()
             .w_full()
             .h(px(30.))
-            .px(px(9.))
+            .pl(px(9.))
+            .pr(px(6.))
             .rounded(px(7.))
             .bg(search_bg)
             .border_1()
             .border_color(search_border)
+            .when(search_focused, |el| el.shadow(theme.shadow_focus_ring()))
             .occlude()
             .flex()
             .items_center()
-            .gap(px(6.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(icons::icon(icons::SEARCH, 13., theme.text.muted))
             .child(div().flex_1().min_w(px(0.)).child(self.search_field.clone()))
@@ -596,6 +692,12 @@ impl Render for SettingsView {
                             }
                             this.ui.active_section = target;
                             this.ui.dropdown_open = None;
+                            this.ui.shortcut_record = None;
+                            this.ui.shortcut_edit_reveal.clear();
+                            this.ui.shortcut_context_menu = None;
+                            this.ui.hovered_shortcut = None;
+                            this.ui.shortcut_key_search_recording = false;
+                            this.ui.shortcut_key_search_preview = None;
                             this.ui.scroll.reset();
                             cx.notify();
                         });
@@ -636,6 +738,8 @@ impl Render for SettingsView {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.commit_pending_inputs_silent(cx);
+                    this.cancel_shortcut_record(cx);
+                    this.close_shortcut_context_menu(cx);
                     if this.ui.dropdown_open.is_some() {
                         this.ui.dropdown_open = None;
                         cx.notify();
@@ -717,6 +821,9 @@ impl Render for SettingsView {
                 .child(close_btn)
         };
 
+        let shortcuts_header_search = (!searching && section == SettingsSection::Shortcuts)
+            .then(|| self.render_shortcuts_header_search(window, cx));
+
         let header = div()
             .h(px(44.))
             .w_full()
@@ -727,6 +834,8 @@ impl Render for SettingsView {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.commit_pending_inputs_silent(cx);
+                    this.cancel_shortcut_record(cx);
+                    this.close_shortcut_context_menu(cx);
                     if this.ui.dropdown_open.is_some() {
                         this.ui.dropdown_open = None;
                         cx.notify();
@@ -748,6 +857,7 @@ impl Render for SettingsView {
                     .window_control_area(WindowControlArea::Drag)
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_size(px(13.))
                             .text_color(theme.text.muted)
                             .child("设置"),
@@ -755,6 +865,7 @@ impl Render for SettingsView {
                     .child(icons::icon(icons::CHEVRON_RIGHT, 10., theme.text.muted))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text.primary)
@@ -770,19 +881,49 @@ impl Render for SettingsView {
                         )
                     }),
             )
+            .when_some(shortcuts_header_search, |el, search_el| {
+                el.child(
+                    div()
+                        .relative()
+                        .h_full()
+                        .pr(px(10.))
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(edge_inset))
+                                .bottom_0()
+                                .left_0()
+                                .right_0()
+                                .window_control_area(WindowControlArea::Drag),
+                        )
+                        .child(search_el),
+                )
+            })
             .child(window_controls);
 
         let content = if searching {
-            if search_groups.is_empty() {
+            if search_groups.is_empty() && shortcut_search_matches == 0 {
                 self.render_search_empty(&trimmed_query, cx)
             } else {
-                self.render_group_cards(&search_groups, true, cx)
+                let extra = (shortcut_search_matches > 0).then(|| {
+                    self.render_global_shortcut_matches_card(
+                        &trimmed_query,
+                        shortcut_search_matches,
+                        cx,
+                    )
+                });
+                self.render_group_cards(&search_groups, true, extra, cx)
             }
+        } else if section == SettingsSection::Shortcuts {
+            self.render_shortcuts_content(cx)
         } else {
             let groups = groups_for_section(section);
-            self.render_group_cards(&groups, false, cx)
+            self.render_group_cards(&groups, false, None, cx)
         };
 
+        let record_focus_handle = self.record_focus.clone();
         div()
             .id("settings-container")
             .relative()
@@ -792,6 +933,16 @@ impl Render for SettingsView {
             .flex()
             .bg(theme.surfaces.window_bg)
             .text_color(theme.text.primary)
+            .child(
+                canvas(
+                    move |_, window, cx| {
+                        window.set_focus_handle(&record_focus_handle, cx);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_0(),
+            )
             .child(sidebar)
             .child(
                 div()
@@ -816,6 +967,8 @@ impl Render for SettingsView {
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     this.commit_pending_inputs_silent(cx);
+                                    this.cancel_shortcut_record(cx);
+                                    this.close_shortcut_context_menu(cx);
                                     if this.ui.dropdown_open.is_some() {
                                         this.ui.dropdown_open = None;
                                         cx.notify();
@@ -838,5 +991,6 @@ impl Render for SettingsView {
                     ),
             )
             .children(self.render_glob_modal(cx))
+            .children(self.render_shortcut_context_menu(window, cx))
     }
 }

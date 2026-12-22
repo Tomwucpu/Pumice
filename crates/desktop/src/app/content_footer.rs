@@ -7,11 +7,13 @@ use gpui::{
     InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Radians,
     StatefulInteractiveElement, Styled, canvas, div, prelude::FluentBuilder as _, px,
 };
+use pumice_storage::ShortcutCommandId;
 
 use super::Workspace;
 use crate::features::editor::{DocStats, SelectionStats};
 use crate::ui::{
-    Divider, IconButton, IconButtonSize, MenuSurface, anim, attach_anchored_tooltip, icons,
+    AppShortcuts, Divider, IconButton, IconButtonSize, MenuSurface, anim, attach_anchored_tooltip,
+    icons,
     theme::{ActiveTheme, fade, metrics},
 };
 
@@ -144,14 +146,14 @@ pub fn render_content_footer(
         attach_anchored_tooltip(
             btn,
             "cf-source-toggle".into(),
-            "退出源码模式 (Ctrl+/)".into(),
+            cx.tooltip_with_shortcut("退出源码模式", ShortcutCommandId::ViewToggleSource),
             cx,
         )
         .into_any_element()
     } else {
         IconButton::new("cf-source-toggle", icons::MODE)
             .size(IconButtonSize::Sm)
-            .tooltip("切换到源码模式 (Ctrl+/)")
+            .tooltip(cx.tooltip_with_shortcut("切换到源码模式", ShortcutCommandId::ViewToggleSource))
             .on_click(move |_, window, cx| {
                 owner_source.update(cx, |this, cx| this.toggle_source_mode(window, cx));
             })

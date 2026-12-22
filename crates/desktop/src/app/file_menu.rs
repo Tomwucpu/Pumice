@@ -7,11 +7,11 @@ use std::{
 };
 
 use gpui::{prelude::*, *};
-use pumice_storage::{MAX_RECENT_FILES, split_name_parts};
+use pumice_storage::{MAX_RECENT_FILES, ShortcutCommandId, split_name_parts};
 
 use super::{Workspace, files::Destination};
 use crate::ui::{
-    Backdrop, Divider, EmptyState, IconButton, IconButtonSize, MenuItem, MenuSurface,
+    AppShortcuts, Backdrop, Divider, EmptyState, IconButton, IconButtonSize, MenuItem, MenuSurface,
     SplitFilename, anim, icons,
     theme::{ActiveTheme, metrics},
     tooltip_text,
@@ -155,7 +155,7 @@ impl FileMenuState {
             .child(
                 MenuItem::new("fm-new", "新建")
                     .leading_icon(icons::PLUS)
-                    .shortcut("Ctrl+N")
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::FileNew))
                     .on_hover(close_recent_hover(entity.clone()))
                     .on_click(move |_, window, cx| {
                         e_new.update(cx, |this, cx| {
@@ -167,7 +167,7 @@ impl FileMenuState {
             .child(
                 MenuItem::new("fm-new-window", "新建窗口")
                     .leading_icon(icons::NEW_WINDOW)
-                    .shortcut("Ctrl+Shift+N")
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::FileNewWindow))
                     .on_hover(close_recent_hover(entity.clone()))
                     .on_click(move |_, _, cx| {
                         e_new_win.update(cx, |this, cx| {
@@ -179,7 +179,7 @@ impl FileMenuState {
             .child(
                 MenuItem::new("fm-open", "打开…")
                     .leading_icon(icons::FOLDER_OPEN)
-                    .shortcut("Ctrl+O")
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::FileOpen))
                     .on_hover(close_recent_hover(entity.clone()))
                     .on_click(move |_, window, cx| {
                         e_open.update(cx, |this, cx| {
@@ -191,7 +191,7 @@ impl FileMenuState {
             .child(
                 MenuItem::new("fm-open-folder", "打开文件夹…")
                     .leading_icon(icons::FOLDER)
-                    .shortcut("Ctrl+Shift+O")
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::FileOpenFolder))
                     .on_hover(close_recent_hover(entity.clone()))
                     .on_click(move |_, window, cx| {
                         e_open_folder.update(cx, |this, cx| {
@@ -204,7 +204,7 @@ impl FileMenuState {
             .child(
                 MenuItem::new("fm-quick-open", "快速打开…")
                     .leading_icon(icons::SEARCH)
-                    .shortcut("Ctrl+P")
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::FileQuickOpen))
                     .on_hover(close_recent_hover(entity.clone()))
                     .on_click(move |_, window, cx| {
                         e_quick.update(cx, |this, cx| {
@@ -240,7 +240,7 @@ impl FileMenuState {
             .child(
                 MenuItem::new("fm-save", "保存")
                     .leading_icon(icons::SAVE)
-                    .shortcut("Ctrl+S")
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::FileSave))
                     .on_hover(close_recent_hover(entity.clone()))
                     .on_click(move |_, window, cx| {
                         e_save.update(cx, |this, cx| {
@@ -252,7 +252,7 @@ impl FileMenuState {
             .child(
                 MenuItem::new("fm-save-as", "另存为…")
                     .leading_icon(icons::SAVE_AS)
-                    .shortcut("Ctrl+Shift+S")
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::FileSaveAs))
                     .on_hover(close_recent_hover(entity.clone()))
                     .on_click(move |_, window, cx| {
                         e_save_as.update(cx, |this, cx| {
@@ -291,7 +291,7 @@ impl FileMenuState {
             .child(
                 MenuItem::new("fm-settings", "偏好设置…")
                     .leading_icon(icons::SETTINGS)
-                    .shortcut("Ctrl+,")
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::AppOpenSettings))
                     .on_hover(close_recent_hover(entity.clone()))
                     .on_click(move |_, window, cx| {
                         e_settings.update(cx, |this, cx| {
@@ -304,7 +304,7 @@ impl FileMenuState {
             .child(
                 MenuItem::new("fm-close-window", "关闭窗口")
                     .leading_icon(icons::CLOSE)
-                    .shortcut("Ctrl+W")
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::WindowClose))
                     .on_hover(close_recent_hover(entity.clone()))
                     .on_click(move |_, window, cx| {
                         e_close_win.update(cx, |this, cx| {

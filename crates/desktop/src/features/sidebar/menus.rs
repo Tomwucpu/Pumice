@@ -3,12 +3,14 @@
 use std::path::PathBuf;
 
 use gpui::{prelude::*, *};
-use pumice_storage::{SortBy, SortOrder, open_with_default_app, reveal_in_explorer};
+use pumice_storage::{
+    ShortcutCommandId, SortBy, SortOrder, open_with_default_app, reveal_in_explorer,
+};
 
 use super::{SidebarEvent, SidebarView, state::ContextTarget};
 use crate::ui::{
-    Divider, IconButton, IconButtonSize, MenuItem, MenuSurface, attach_anchored_tooltip, icons,
-    smooth_scroll_box,
+    AppShortcuts, Divider, IconButton, IconButtonSize, MenuItem, MenuSurface,
+    attach_anchored_tooltip, icons, smooth_scroll_box,
     theme::{ActiveTheme, fade, metrics, mix},
 };
 
@@ -226,7 +228,7 @@ impl SidebarView {
             .child(
                 MenuItem::new("footer-new-doc", "新建文档")
                     .leading_icon(icons::PLUS)
-                    .shortcut("Ctrl+N")
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::FileNew))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_footer_menu_open(false, cx);
                         cx.emit(SidebarEvent::NewDocument);
@@ -235,7 +237,7 @@ impl SidebarView {
             .child(
                 MenuItem::new("footer-search", "搜索…")
                     .leading_icon(icons::SEARCH)
-                    .shortcut("Ctrl+Shift+F")
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::ViewSearchFiles))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.set_footer_menu_open(false, cx);
                         this.open_search(window, cx);

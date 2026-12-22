@@ -3,12 +3,13 @@
 use std::time::Duration;
 
 use gpui::{
-    AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, PromptLevel, Render, Styled, Subscription, Task, Window, canvas, div,
+    AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeystrokeEvent,
+    ModifiersChangedEvent, MouseButton, ParentElement, PromptLevel, Render, Styled, Subscription,
+    Task, Window, canvas, div,
 };
-use pumice_storage::{Appearance, Settings, Store, open_folder_in_explorer};
+use pumice_storage::{Appearance, Settings, ShortcutSettings, Store, open_folder_in_explorer};
 
-use super::{AppHub, toast};
+use super::{AppHub, bindings, toast};
 use crate::{
     features::settings::{SettingsEvent, SettingsView},
     ui::{
@@ -69,19 +70,29 @@ impl SettingsWindow {
                     this.settings.file = file_cfg.clone();
                     this.persist_and_broadcast(cx);
                 }
+                SettingsEvent::ShortcutsChanged(shortcuts_cfg) => {
+                    this.settings.shortcuts = shortcuts_cfg.clone();
+                    bindings::apply(&this.settings.shortcuts, cx);
+                    this.persist_and_broadcast(cx);
+                }
                 SettingsEvent::OpenDraftsFolder => {
                     this.open_drafts_folder(cx);
                 }
                 SettingsEvent::RequestClearHistory => {
                     this.confirm_clear_history(window, cx);
                 }
+                SettingsEvent::RequestResetAllShortcuts => {
+                    this.confirm_reset_all_shortcuts(window, cx);
+                }
                 SettingsEvent::Notice(msg) => {
                     this.show_toast(msg.clone(), cx);
                 }
             }),
-            cx.observe_window_activation(window, |_, window, cx| {
+            cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
                     crate::ui::dismiss_tooltip(cx);
+                    this.view
+                        .update(cx, |sv, cx| sv.cancel_shortcut_capture_on_blur(cx));
                 }
             }),
             cx.observe_window_appearance(window, |this, window, cx| {
@@ -91,6 +102,29 @@ impl SettingsWindow {
                 }
             }),
         ];
+
+        // 快捷键录制 / 按键反查态下在设置窗口内全局拦截按键，避免误触 Ctrl+W / Ctrl+F / Ctrl+, 等窗口动作。
+        let settings_handle = window.window_handle();
+        let view_for_intercept = view.downgrade();
+        subscriptions.push(cx.intercept_keystrokes(
+            move |event: &KeystrokeEvent, window, cx| {
+                if window.window_handle() != settings_handle {
+                    return;
+                }
+                let Some(view_entity) = view_for_intercept.upgrade() else {
+                    return;
+                };
+                if !view_entity.read(cx).is_capturing_shortcut() {
+                    return;
+                }
+                let consumed = view_entity.update(cx, |sv, cx| {
+                    sv.handle_recorded_keystroke(&event.keystroke, window, cx)
+                });
+                if consumed {
+                    cx.stop_propagation();
+                }
+            },
+        ));
 
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
@@ -221,6 +255,35 @@ impl SettingsWindow {
             cx,
         );
     }
+
+    fn confirm_reset_all_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open {
+            return;
+        }
+        self.modal_open = true;
+        let reply = window.prompt(
+            PromptLevel::Warning,
+            "恢复全部默认快捷键",
+            Some("将清除所有自定义快捷键并还原为默认配置。"),
+            &["恢复全部默认", "取消"],
+            cx,
+        );
+        cx.spawn_in(window, async move |weak, cx| {
+            let answer = reply.await.ok();
+            _ = weak.update_in(cx, |this, _, cx| {
+                this.modal_open = false;
+                if answer == Some(0) {
+                    this.settings.shortcuts = ShortcutSettings::default();
+                    bindings::apply(&this.settings.shortcuts, cx);
+                    this.persist_and_broadcast(cx);
+                    let snapshot = this.settings.clone();
+                    this.view.update(cx, |sv, cx| sv.sync_all(&snapshot, cx));
+                    this.show_toast("已恢复全部默认快捷键", cx);
+                }
+            });
+        })
+        .detach();
+    }
 }
 
 impl Render for SettingsWindow {
@@ -245,6 +308,12 @@ impl Render for SettingsWindow {
                     }
                 }),
             )
+            .on_modifiers_changed(cx.listener(
+                |this, event: &ModifiersChangedEvent, _, cx| {
+                    this.view
+                        .update(cx, |sv, cx| sv.handle_modifiers_changed(&event.modifiers, cx));
+                },
+            ))
             .child(
                 canvas(
                     move |_, window, cx| {

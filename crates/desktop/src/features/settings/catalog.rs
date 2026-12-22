@@ -656,6 +656,11 @@ mod tests {
             assert!(!meta.group.is_empty());
         }
         for section in SettingsSection::ALL {
+            if section == SettingsSection::Shortcuts {
+                // 快捷键页内容由 pumice_storage::SHORTCUT_CATALOG 独立提供。
+                assert!(groups_for_section(section).is_empty());
+                continue;
+            }
             let groups = groups_for_section(section);
             assert!(!groups.is_empty(), "分组 {:?} 不能为空", section);
         }

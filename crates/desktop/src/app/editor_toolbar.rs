@@ -8,13 +8,14 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, canvas, div, prelude::FluentBuilder as _, px,
 };
 use pumice_core::{AlertKind, FormatCmd};
+use pumice_storage::ShortcutCommandId;
 
 use super::Workspace;
 use crate::{
     features::editor::{EditorToolbarSnapshot, ToolbarBlockKind, ToolbarListKind},
     ui::{
-        DeferredPopoverPin, Divider, IconButton, IconButtonSize, MenuItem, MenuSurface,
-        PopoverAlign, PopoverPlacement, anim, attach_anchored_tooltip, icons,
+        AppShortcuts, DeferredPopoverPin, Divider, IconButton, IconButtonSize, MenuItem,
+        MenuSurface, PopoverAlign, PopoverPlacement, anim, attach_anchored_tooltip, icons,
         theme::{ActiveTheme, fade, metrics},
     },
 };
@@ -415,7 +416,7 @@ fn render_block_style_button(
     };
 
     let popover = open.then(|| {
-        let menu = render_block_style_menu(snapshot, state, entity, window);
+        let menu = render_block_style_menu(snapshot, state, entity, window, cx);
         DeferredPopoverPin::new(menu)
             .placement(PopoverPlacement::Above)
             .align(PopoverAlign::Start)
@@ -455,13 +456,43 @@ fn render_toolbar_button(
         return render_list_button(snapshot, state, entity, cx);
     }
 
-    let (id, icon_path, tip, active): (&'static str, &'static str, &'static str, bool) = match btn {
-        ToolbarButton::Bold => ("tb-bold", icons::BOLD, "**加粗** (Ctrl+B)", snapshot.bold),
-        ToolbarButton::Italic => ("tb-italic", icons::ITALIC, "*斜体* (Ctrl+I)", snapshot.italic),
-        ToolbarButton::Code => ("tb-code", icons::CODE, "`代码` (Ctrl+Shift+`)", snapshot.code),
-        ToolbarButton::Link => ("tb-link", icons::LINK, "[超链接]() (Ctrl+K)", snapshot.link),
-        ToolbarButton::Image => ("tb-image", icons::IMAGE, "![图像]() (Ctrl+Shift+I)", false),
-        ToolbarButton::Quote => ("tb-quote", icons::QUOTE, "> 引用 (Ctrl+Shift+Q)", snapshot.quote),
+    let (id, icon_path, tip, active): (&'static str, &'static str, SharedString, bool) = match btn {
+        ToolbarButton::Bold => (
+            "tb-bold",
+            icons::BOLD,
+            cx.tooltip_with_shortcut("**加粗**", ShortcutCommandId::FormatBold),
+            snapshot.bold,
+        ),
+        ToolbarButton::Italic => (
+            "tb-italic",
+            icons::ITALIC,
+            cx.tooltip_with_shortcut("*斜体*", ShortcutCommandId::FormatItalic),
+            snapshot.italic,
+        ),
+        ToolbarButton::Code => (
+            "tb-code",
+            icons::CODE,
+            cx.tooltip_with_shortcut("`代码`", ShortcutCommandId::FormatInlineCode),
+            snapshot.code,
+        ),
+        ToolbarButton::Link => (
+            "tb-link",
+            icons::LINK,
+            cx.tooltip_with_shortcut("[超链接]()", ShortcutCommandId::FormatInsertLink),
+            snapshot.link,
+        ),
+        ToolbarButton::Image => (
+            "tb-image",
+            icons::IMAGE,
+            cx.tooltip_with_shortcut("![图像]()", ShortcutCommandId::InsertPicture),
+            false,
+        ),
+        ToolbarButton::Quote => (
+            "tb-quote",
+            icons::QUOTE,
+            cx.tooltip_with_shortcut("> 引用", ShortcutCommandId::FormatQuote),
+            snapshot.quote,
+        ),
         ToolbarButton::List => unreachable!(),
     };
 
@@ -520,7 +551,7 @@ fn render_toolbar_button(
         })
         .child(icons::inherit(icon_path, 14.));
 
-    attach_anchored_tooltip(button, id.into(), tip.into(), cx).into_any_element()
+    attach_anchored_tooltip(button, id.into(), tip, cx).into_any_element()
 }
 
 fn render_list_button(
@@ -581,7 +612,7 @@ fn render_list_button(
     };
 
     let popover = open.then(|| {
-        let menu = render_list_menu(snapshot, state, entity);
+        let menu = render_list_menu(snapshot, state, entity, cx);
         DeferredPopoverPin::new(menu)
             .placement(PopoverPlacement::Above)
             .align(PopoverAlign::Start)
@@ -642,7 +673,7 @@ fn render_more_button(
     };
 
     let popover = open.then(|| {
-        let menu = render_more_menu(snapshot, state, collapsed, entity, window);
+        let menu = render_more_menu(snapshot, state, collapsed, entity, window, cx);
         DeferredPopoverPin::new(menu)
             .placement(PopoverPlacement::Above)
             .align(PopoverAlign::End)
@@ -769,6 +800,7 @@ fn render_block_style_menu(
     state: &EditorToolbarState,
     entity: &Entity<Workspace>,
     window: &Window,
+    cx: &App,
 ) -> AnyElement {
     let mut menu = MenuSurface::new("tb-block-style-menu").width(214.).padding(5.);
 
@@ -789,12 +821,20 @@ fn render_block_style_menu(
         "五级标题",
         "六级标题",
     ];
+    let heading_ids = [
+        ShortcutCommandId::FormatHeading1,
+        ShortcutCommandId::FormatHeading2,
+        ShortcutCommandId::FormatHeading3,
+        ShortcutCommandId::FormatHeading4,
+        ShortcutCommandId::FormatHeading5,
+        ShortcutCommandId::FormatHeading6,
+    ];
     let heading_disabled = snapshot.block_disabled;
 
     for level in 1..=6u8 {
         let active = snapshot.block == ToolbarBlockKind::Heading(level);
         let owner = entity.clone();
-        let shortcut: SharedString = format!("Ctrl+{level}").into();
+        let shortcut = cx.shortcut_text(heading_ids[(level - 1) as usize]);
         let label = heading_labels[(level - 1) as usize];
         menu = menu.child(
             MenuItem::new(("tb-heading", level as usize), label)
@@ -826,7 +866,7 @@ fn render_block_style_menu(
                 .checkmark(para_active)
                 .selected(para_active)
                 .disabled(snapshot.in_table)
-                .shortcut("Ctrl+0")
+                .shortcut(cx.shortcut_text(ShortcutCommandId::FormatParagraph))
                 .on_hover(clear_sub(entity))
                 .on_click(move |_, window, cx| {
                     para_owner.update(cx, |this, cx| {
@@ -930,7 +970,7 @@ fn render_block_style_menu(
             MenuItem::new("tb-table", "表格")
                 .checkmark(table_active)
                 .selected(table_active)
-                .shortcut("Ctrl+T")
+                .shortcut(cx.shortcut_text(ShortcutCommandId::InsertTable))
                 .on_hover(clear_sub(entity))
                 .on_click(move |_, window, cx| {
                     table_owner.update(cx, |this, cx| {
@@ -944,7 +984,7 @@ fn render_block_style_menu(
                 .checkmark(code_active)
                 .selected(code_active)
                 .disabled(snapshot.in_table)
-                .shortcut("Ctrl+Shift+K")
+                .shortcut(cx.shortcut_text(ShortcutCommandId::InsertCodeFence))
                 .on_hover(clear_sub(entity))
                 .on_click(move |_, window, cx| {
                     code_owner.update(cx, |this, cx| {
@@ -958,7 +998,7 @@ fn render_block_style_menu(
                 .checkmark(math_active)
                 .selected(math_active)
                 .disabled(snapshot.in_table)
-                .shortcut("Ctrl+Shift+M")
+                .shortcut(cx.shortcut_text(ShortcutCommandId::InsertMathBlock))
                 .on_hover(clear_sub(entity))
                 .on_click(move |_, window, cx| {
                     math_owner.update(cx, |this, cx| {
@@ -989,13 +1029,14 @@ fn render_list_menu_items(
     snapshot: EditorToolbarSnapshot,
     prefix: &'static str,
     entity: &Entity<Workspace>,
+    cx: &App,
 ) -> Vec<AnyElement> {
     let disabled = is_button_disabled(ToolbarButton::List, snapshot);
     let items = [
         (
             "ordered",
             "有序列表",
-            "Ctrl+Shift+[",
+            cx.shortcut_text(ShortcutCommandId::FormatOrderedList),
             icons::LIST_ORDERED,
             snapshot.list == Some(ToolbarListKind::Ordered),
             FormatCmd::OrderedList,
@@ -1003,7 +1044,7 @@ fn render_list_menu_items(
         (
             "unordered",
             "无序列表",
-            "Ctrl+Shift+]",
+            cx.shortcut_text(ShortcutCommandId::FormatUnorderedList),
             icons::LIST_BULLET,
             snapshot.list == Some(ToolbarListKind::Unordered),
             FormatCmd::UnorderedList,
@@ -1011,7 +1052,7 @@ fn render_list_menu_items(
         (
             "task",
             "任务列表",
-            "",
+            SharedString::default(),
             icons::LIST_CHECK,
             snapshot.list == Some(ToolbarListKind::Task),
             FormatCmd::TaskList,
@@ -1044,11 +1085,12 @@ fn render_list_menu(
     snapshot: EditorToolbarSnapshot,
     state: &EditorToolbarState,
     entity: &Entity<Workspace>,
+    cx: &App,
 ) -> AnyElement {
     let menu = MenuSurface::new("tb-list-menu")
         .width(196.)
         .padding(5.)
-        .children(render_list_menu_items(snapshot, "tb-list-opt", entity));
+        .children(render_list_menu_items(snapshot, "tb-list-opt", entity, cx));
     wrap_menu_with_dismiss(menu, 196., state, "tb-list-menu-anim", entity)
 }
 
@@ -1058,6 +1100,7 @@ fn render_more_menu(
     collapsed: &[ToolbarButton],
     entity: &Entity<Workspace>,
     window: &Window,
+    cx: &App,
 ) -> AnyElement {
     let mut menu = MenuSurface::new("tb-more-menu").width(228.).padding(5.);
     let open_left = submenu_opens_left(state, window, PopoverAlign::End, 228., 210.);
@@ -1093,7 +1136,7 @@ fn render_more_menu(
                             .selected(snapshot.bold)
                             .disabled(disabled)
                             .leading_icon(icons::BOLD)
-                            .shortcut("Ctrl+B")
+                            .shortcut(cx.shortcut_text(ShortcutCommandId::FormatBold))
                             .on_hover(clear_sub(entity))
                             .on_click(move |_, window, cx| {
                                 owner.update(cx, |this, cx| {
@@ -1111,7 +1154,7 @@ fn render_more_menu(
                             .selected(snapshot.italic)
                             .disabled(disabled)
                             .leading_icon(icons::ITALIC)
-                            .shortcut("Ctrl+I")
+                            .shortcut(cx.shortcut_text(ShortcutCommandId::FormatItalic))
                             .on_hover(clear_sub(entity))
                             .on_click(move |_, window, cx| {
                                 owner.update(cx, |this, cx| {
@@ -1129,7 +1172,7 @@ fn render_more_menu(
                             .selected(snapshot.code)
                             .disabled(disabled)
                             .leading_icon(icons::CODE)
-                            .shortcut("Ctrl+Shift+`")
+                            .shortcut(cx.shortcut_text(ShortcutCommandId::FormatInlineCode))
                             .on_hover(clear_sub(entity))
                             .on_click(move |_, window, cx| {
                                 owner.update(cx, |this, cx| {
@@ -1147,7 +1190,7 @@ fn render_more_menu(
                             .selected(snapshot.link)
                             .disabled(disabled)
                             .leading_icon(icons::LINK)
-                            .shortcut("Ctrl+K")
+                            .shortcut(cx.shortcut_text(ShortcutCommandId::FormatInsertLink))
                             .on_hover(clear_sub(entity))
                             .on_click(move |_, window, cx| {
                                 owner.update(cx, |this, cx| {
@@ -1164,7 +1207,7 @@ fn render_more_menu(
                             .checkmark(false)
                             .disabled(disabled)
                             .leading_icon(icons::IMAGE)
-                            .shortcut("Ctrl+Shift+I")
+                            .shortcut(cx.shortcut_text(ShortcutCommandId::InsertPicture))
                             .on_hover(clear_sub(entity))
                             .on_click(move |_, window, cx| {
                                 owner.update(cx, |this, cx| {
@@ -1182,7 +1225,7 @@ fn render_more_menu(
                             .selected(snapshot.quote)
                             .disabled(disabled)
                             .leading_icon(icons::QUOTE)
-                            .shortcut("Ctrl+Shift+Q")
+                            .shortcut(cx.shortcut_text(ShortcutCommandId::FormatQuote))
                             .on_hover(clear_sub(entity))
                             .on_click(move |_, window, cx| {
                                 owner.update(cx, |this, cx| {
@@ -1228,7 +1271,7 @@ fn render_more_menu(
                         let sub = MenuSurface::new("tb-collapsed-list-submenu")
                             .width(196.)
                             .padding(5.)
-                            .children(render_list_menu_items(snapshot, "tb-sub-list", entity));
+                            .children(render_list_menu_items(snapshot, "tb-sub-list", entity, cx));
                         let submenu_bounds_write = state.submenu_bounds.clone();
                         row = row.child(
                             div()
@@ -1321,7 +1364,7 @@ fn render_more_menu(
                 )
                 .child(
                     MenuItem::new("tb-sub-copy-plain", "复制为纯文本")
-                        .shortcut("Ctrl+Shift+C")
+                        .shortcut(cx.shortcut_text(ShortcutCommandId::EditCopyPlain))
                         .on_click(move |_, window, cx| {
                             copy_plain_owner.update(cx, |this, cx| {
                                 this.editor_toolbar.close_menus(cx);
@@ -1370,7 +1413,7 @@ fn render_more_menu(
                 .checkmark(snapshot.source)
                 .selected(snapshot.source)
                 .leading_icon(icons::MODE)
-                .shortcut("Ctrl+/")
+                .shortcut(cx.shortcut_text(ShortcutCommandId::ViewToggleSource))
                 .on_hover(clear_sub(entity))
                 .on_click(move |_, window, cx| {
                     source_owner.update(cx, |this, cx| {
@@ -1407,7 +1450,7 @@ fn render_more_menu(
             MenuItem::new("tb-more-copy", "复制")
                 .checkmark(false)
                 .leading_icon(icons::COPY)
-                .shortcut("Ctrl+C")
+                .shortcut(cx.shortcut_text(ShortcutCommandId::EditCopy))
                 .on_hover(clear_sub(entity))
                 .on_click(move |_, window, cx| {
                     copy_owner.update(cx, |this, cx| {
@@ -1421,7 +1464,7 @@ fn render_more_menu(
             MenuItem::new("tb-more-paste", "粘贴")
                 .checkmark(false)
                 .leading_icon(icons::PASTE)
-                .shortcut("Ctrl+V")
+                .shortcut(cx.shortcut_text(ShortcutCommandId::EditPaste))
                 .on_hover(clear_sub(entity))
                 .on_click(move |_, window, cx| {
                     paste_owner.update(cx, |this, cx| {
@@ -1436,7 +1479,7 @@ fn render_more_menu(
             MenuItem::new("tb-more-clear-format", "清除样式")
                 .checkmark(false)
                 .disabled(snapshot.inline_disabled)
-                .shortcut("Ctrl+\\")
+                .shortcut(cx.shortcut_text(ShortcutCommandId::FormatClearFormat))
                 .on_hover(clear_sub(entity))
                 .on_click(move |_, window, cx| {
                     clear_owner.update(cx, |this, cx| {

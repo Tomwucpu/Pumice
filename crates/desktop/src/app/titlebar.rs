@@ -3,10 +3,11 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui::{prelude::*, *};
+use pumice_storage::ShortcutCommandId;
 
 use super::Workspace;
 use crate::ui::{
-    IconButton, IconButtonSize, anim, icons,
+    AppShortcuts, IconButton, IconButtonSize, anim, icons,
     theme::{ActiveTheme, fade, metrics},
 };
 
@@ -77,7 +78,10 @@ pub fn render_titlebar(
                     IconButton::new("tb-sidebar", icons::SIDEBAR)
                         .size(IconButtonSize::Lg)
                         .active(props.sidebar_open)
-                        .tooltip("切换侧边栏 (Ctrl+Shift+L)")
+                        .tooltip(cx.tooltip_with_shortcut(
+                            "切换侧边栏",
+                            ShortcutCommandId::ViewToggleSidebar,
+                        ))
                         .on_click(move |_, window, cx| {
                             owner_sidebar.update(cx, |this, cx| this.toggle_sidebar(window, cx));
                         }),
@@ -89,7 +93,10 @@ pub fn render_titlebar(
                             IconButton::new("tb-file-menu", icons::MENU)
                                 .size(IconButtonSize::Lg)
                                 .active(props.file_menu_open)
-                                .tooltip("文件菜单 (Alt+F)")
+                                .tooltip(cx.tooltip_with_shortcut(
+                                    "文件菜单",
+                                    ShortcutCommandId::FileToggleMenu,
+                                ))
                                 .on_click(move |_, _, cx| {
                                     owner_file_menu
                                         .update(cx, |this, cx| this.toggle_file_menu(cx));
@@ -177,7 +184,10 @@ pub fn render_titlebar(
                 .child(
                     IconButton::new("tb-settings", icons::SETTINGS)
                         .size(IconButtonSize::Lg)
-                        .tooltip("偏好设置 (Ctrl+,)")
+                        .tooltip(cx.tooltip_with_shortcut(
+                            "偏好设置",
+                            ShortcutCommandId::AppOpenSettings,
+                        ))
                         .on_click(move |_, window, cx| {
                             owner_settings.update(cx, |this, cx| this.open_settings(window, cx));
                         }),

@@ -1,11 +1,48 @@
-//! 全局与编辑器作用域快捷键注册表。
+//! 全局、编辑器、单行输入框与灯箱作用域快捷键注册表（支持运行期热更新）。
 
 use gpui::{App, KeyBinding};
+use pumice_storage::{
+    ResolvedShortcuts, SHORTCUT_CATALOG, ShortcutCommandId, ShortcutScope, ShortcutSettings,
+};
 
-use crate::ui::actions::*;
+use crate::ui::{ActiveShortcuts, actions::*};
 
+/// 启动时按默认配置注册快捷键（兼容入口）。
+#[allow(dead_code)]
 pub fn register(cx: &mut App) {
-    cx.bind_keys([
+    apply(&ShortcutSettings::default(), cx);
+}
+
+/// 根据最新快捷键配置原子重建全局 `Keymap` 并更新 `ActiveShortcuts` 全局状态。
+pub fn apply(shortcuts: &ShortcutSettings, cx: &mut App) {
+    let resolved = ResolvedShortcuts::from_settings(shortcuts);
+    cx.set_global(ActiveShortcuts(resolved.clone()));
+
+    cx.clear_key_bindings();
+
+    let mut bindings = Vec::with_capacity(110);
+    push_builtin_bindings(&mut bindings);
+    push_customizable_bindings(&resolved, &mut bindings);
+    cx.bind_keys(bindings);
+}
+
+/// 内置固定键：单行输入框独立上下文 `Field`、正文基础导航输入键、翻页、`Alt+F4`、`Esc` 与灯箱局部键。
+fn push_builtin_bindings(out: &mut Vec<KeyBinding>) {
+    out.extend([
+        // ── 单行输入框（独立于 Editor，避免用户改键或解绑剪贴板后锁死搜索框与设置输入）──
+        KeyBinding::new("left", Left, Some("Field")),
+        KeyBinding::new("right", Right, Some("Field")),
+        KeyBinding::new("shift-left", SelectLeft, Some("Field")),
+        KeyBinding::new("shift-right", SelectRight, Some("Field")),
+        KeyBinding::new("home", Home, Some("Field")),
+        KeyBinding::new("end", End, Some("Field")),
+        KeyBinding::new("backspace", Backspace, Some("Field")),
+        KeyBinding::new("delete", Delete, Some("Field")),
+        KeyBinding::new("ctrl-a", SelectAll, Some("Field")),
+        KeyBinding::new("ctrl-c", Copy, Some("Field")),
+        KeyBinding::new("ctrl-x", Cut, Some("Field")),
+        KeyBinding::new("ctrl-v", Paste, Some("Field")),
+        // ── 正文编辑器基础导航与输入固定键 ──
         KeyBinding::new("left", Left, Some("Editor")),
         KeyBinding::new("right", Right, Some("Editor")),
         KeyBinding::new("up", Up, Some("Editor")),
@@ -24,63 +61,14 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("delete", Delete, Some("Editor")),
         KeyBinding::new("enter", Enter, Some("Editor")),
         KeyBinding::new("shift-enter", SoftBreak, Some("Editor")),
-        KeyBinding::new("ctrl-enter", ExitCodeBlock, Some("Editor")),
-        KeyBinding::new("ctrl-shift-backspace", TableDeleteRow, Some("Editor")),
         KeyBinding::new("tab", Tab, Some("Editor")),
         KeyBinding::new("shift-tab", BackTab, Some("Editor")),
-        KeyBinding::new("ctrl-a", SelectAll, Some("Editor")),
-        KeyBinding::new("ctrl-b", Bold, Some("Editor")),
-        KeyBinding::new("ctrl-i", Italic, Some("Editor")),
-        KeyBinding::new("ctrl-u", Underline, Some("Editor")),
-        KeyBinding::new("ctrl-shift-`", InlineCode, Some("Editor")),
-        KeyBinding::new("alt-shift-5", Strike, Some("Editor")),
-        KeyBinding::new("ctrl-k", InsertLink, Some("Editor")),
-        KeyBinding::new("ctrl-\\", ClearFormat, Some("Editor")),
-        KeyBinding::new("ctrl-0", Paragraph, Some("Editor")),
-        KeyBinding::new("ctrl-=", PromoteHeading, Some("Editor")),
-        KeyBinding::new("ctrl--", DemoteHeading, Some("Editor")),
-        KeyBinding::new("ctrl-shift-q", Quote, Some("Editor")),
-        KeyBinding::new("ctrl-shift-[", OrderedList, Some("Editor")),
-        KeyBinding::new("ctrl-shift-]", UnorderedList, Some("Editor")),
-        KeyBinding::new("ctrl-t", InsertTable, Some("Editor")),
-        KeyBinding::new("ctrl-1", Heading1, Some("Editor")),
-        KeyBinding::new("ctrl-2", Heading2, Some("Editor")),
-        KeyBinding::new("ctrl-3", Heading3, Some("Editor")),
-        KeyBinding::new("ctrl-4", Heading4, Some("Editor")),
-        KeyBinding::new("ctrl-5", Heading5, Some("Editor")),
-        KeyBinding::new("ctrl-6", Heading6, Some("Editor")),
-        KeyBinding::new("ctrl-shift-c", CopyPlain, Some("Editor")),
-        KeyBinding::new("ctrl-shift-k", InsertCodeFence, Some("Editor")),
-        KeyBinding::new("ctrl-shift-m", InsertMathBlock, Some("Editor")),
-        KeyBinding::new("ctrl-c", Copy, Some("Editor")),
-        KeyBinding::new("ctrl-x", Cut, Some("Editor")),
-        KeyBinding::new("ctrl-v", Paste, Some("Editor")),
-        KeyBinding::new("ctrl-z", Undo, Some("Editor")),
-        KeyBinding::new("ctrl-y", Redo, Some("Editor")),
-        KeyBinding::new("ctrl-shift-z", Redo, Some("Editor")),
+        // ── 全局固定键 ──
         KeyBinding::new("pageup", PageUp, None),
         KeyBinding::new("pagedown", PageDown, None),
-        KeyBinding::new("ctrl-/", ToggleSource, None),
-        KeyBinding::new("ctrl-shift-l", ToggleSidebar, None),
-        KeyBinding::new("ctrl-f", Find, None),
-        KeyBinding::new("ctrl-shift-f", SearchFiles, None),
-        KeyBinding::new("ctrl-shift-o", OpenFolder, None),
-        KeyBinding::new("ctrl-shift-p", Palette, None),
-        KeyBinding::new("ctrl-shift-i", InsertPicture, None),
-        KeyBinding::new("ctrl-s", Save, None),
-        KeyBinding::new("ctrl-shift-s", SaveAs, None),
-        KeyBinding::new("ctrl-o", Open, None),
-        KeyBinding::new("ctrl-n", New, None),
-        KeyBinding::new("ctrl-shift-n", NewWindow, None),
-        KeyBinding::new("ctrl-p", QuickOpen, None),
-        KeyBinding::new("alt-f", ToggleFileMenu, None),
-        KeyBinding::new("ctrl-,", OpenSettings, None),
-        KeyBinding::new("ctrl-shift-=", ZoomIn, None),
-        KeyBinding::new("ctrl-shift--", ZoomOut, None),
-        KeyBinding::new("ctrl-shift-9", ZoomReset, None),
-        KeyBinding::new("ctrl-w", CloseWindow, None),
         KeyBinding::new("alt-f4", CloseWindow, None),
         KeyBinding::new("escape", Dismiss, None),
+        // ── 灯箱局部固定键 ──
         KeyBinding::new("escape", LightboxClose, Some("Lightbox")),
         KeyBinding::new("=", LightboxZoomIn, Some("Lightbox")),
         KeyBinding::new("shift-=", LightboxZoomIn, Some("Lightbox")),
@@ -88,4 +76,84 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("-", LightboxZoomOut, Some("Lightbox")),
         KeyBinding::new("0", LightboxFit, Some("Lightbox")),
     ]);
+}
+
+/// 将 52 项可自定义命令的当前生效键位注册到 GPUI `Keymap`。
+fn push_customizable_bindings(resolved: &ResolvedShortcuts, out: &mut Vec<KeyBinding>) {
+    for meta in SHORTCUT_CATALOG {
+        let context = match meta.scope {
+            ShortcutScope::Global => None,
+            ShortcutScope::Editor => Some("Editor"),
+        };
+        for key in resolved.keys_for(meta.id) {
+            out.push(binding_for_command(meta.id, key, context));
+        }
+    }
+}
+
+fn binding_for_command(
+    id: ShortcutCommandId,
+    key: &str,
+    context: Option<&'static str>,
+) -> KeyBinding {
+    match id {
+        // 文件与窗口
+        ShortcutCommandId::FileNew => KeyBinding::new(key, New, context),
+        ShortcutCommandId::FileNewWindow => KeyBinding::new(key, NewWindow, context),
+        ShortcutCommandId::FileOpen => KeyBinding::new(key, Open, context),
+        ShortcutCommandId::FileOpenFolder => KeyBinding::new(key, OpenFolder, context),
+        ShortcutCommandId::FileQuickOpen => KeyBinding::new(key, QuickOpen, context),
+        ShortcutCommandId::FileSave => KeyBinding::new(key, Save, context),
+        ShortcutCommandId::FileSaveAs => KeyBinding::new(key, SaveAs, context),
+        ShortcutCommandId::FileToggleMenu => KeyBinding::new(key, ToggleFileMenu, context),
+        ShortcutCommandId::AppOpenSettings => KeyBinding::new(key, OpenSettings, context),
+        ShortcutCommandId::WindowClose => KeyBinding::new(key, CloseWindow, context),
+        // 视图与查找
+        ShortcutCommandId::ViewToggleSource => KeyBinding::new(key, ToggleSource, context),
+        ShortcutCommandId::ViewToggleSidebar => KeyBinding::new(key, ToggleSidebar, context),
+        ShortcutCommandId::ViewFind => KeyBinding::new(key, Find, context),
+        ShortcutCommandId::ViewSearchFiles => KeyBinding::new(key, SearchFiles, context),
+        ShortcutCommandId::ViewPalette => KeyBinding::new(key, Palette, context),
+        ShortcutCommandId::ViewZoomIn => KeyBinding::new(key, ZoomIn, context),
+        ShortcutCommandId::ViewZoomOut => KeyBinding::new(key, ZoomOut, context),
+        ShortcutCommandId::ViewZoomReset => KeyBinding::new(key, ZoomReset, context),
+        ShortcutCommandId::ViewToggleStatusBar => KeyBinding::new(key, ToggleStatusBar, context),
+        ShortcutCommandId::ViewToggleToolbar => KeyBinding::new(key, ToggleToolbar, context),
+        // 编辑与剪贴板
+        ShortcutCommandId::EditUndo => KeyBinding::new(key, Undo, context),
+        ShortcutCommandId::EditRedo => KeyBinding::new(key, Redo, context),
+        ShortcutCommandId::EditCopy => KeyBinding::new(key, Copy, context),
+        ShortcutCommandId::EditCopyPlain => KeyBinding::new(key, CopyPlain, context),
+        ShortcutCommandId::EditCut => KeyBinding::new(key, Cut, context),
+        ShortcutCommandId::EditPaste => KeyBinding::new(key, Paste, context),
+        ShortcutCommandId::EditSelectAll => KeyBinding::new(key, SelectAll, context),
+        // 标题与段落
+        ShortcutCommandId::FormatParagraph => KeyBinding::new(key, Paragraph, context),
+        ShortcutCommandId::FormatHeading1 => KeyBinding::new(key, Heading1, context),
+        ShortcutCommandId::FormatHeading2 => KeyBinding::new(key, Heading2, context),
+        ShortcutCommandId::FormatHeading3 => KeyBinding::new(key, Heading3, context),
+        ShortcutCommandId::FormatHeading4 => KeyBinding::new(key, Heading4, context),
+        ShortcutCommandId::FormatHeading5 => KeyBinding::new(key, Heading5, context),
+        ShortcutCommandId::FormatHeading6 => KeyBinding::new(key, Heading6, context),
+        ShortcutCommandId::FormatPromoteHeading => KeyBinding::new(key, PromoteHeading, context),
+        ShortcutCommandId::FormatDemoteHeading => KeyBinding::new(key, DemoteHeading, context),
+        // 行内格式
+        ShortcutCommandId::FormatBold => KeyBinding::new(key, Bold, context),
+        ShortcutCommandId::FormatItalic => KeyBinding::new(key, Italic, context),
+        ShortcutCommandId::FormatUnderline => KeyBinding::new(key, Underline, context),
+        ShortcutCommandId::FormatInlineCode => KeyBinding::new(key, InlineCode, context),
+        ShortcutCommandId::FormatStrike => KeyBinding::new(key, Strike, context),
+        ShortcutCommandId::FormatInsertLink => KeyBinding::new(key, InsertLink, context),
+        ShortcutCommandId::FormatClearFormat => KeyBinding::new(key, ClearFormat, context),
+        // 插入与块级
+        ShortcutCommandId::InsertPicture => KeyBinding::new(key, InsertPicture, context),
+        ShortcutCommandId::InsertTable => KeyBinding::new(key, InsertTable, context),
+        ShortcutCommandId::InsertCodeFence => KeyBinding::new(key, InsertCodeFence, context),
+        ShortcutCommandId::InsertMathBlock => KeyBinding::new(key, InsertMathBlock, context),
+        ShortcutCommandId::FormatQuote => KeyBinding::new(key, Quote, context),
+        ShortcutCommandId::FormatOrderedList => KeyBinding::new(key, OrderedList, context),
+        ShortcutCommandId::FormatUnorderedList => KeyBinding::new(key, UnorderedList, context),
+        ShortcutCommandId::EditExitCodeBlock => KeyBinding::new(key, ExitCodeBlock, context),
+        ShortcutCommandId::TableDeleteRow => KeyBinding::new(key, TableDeleteRow, context),
+    }
 }

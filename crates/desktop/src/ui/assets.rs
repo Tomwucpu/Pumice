@@ -66,6 +66,7 @@ icons! {
     "icons/appearance.svg" => "appearance.svg",
     "icons/image.svg" => "image.svg",
     "icons/markdown.svg" => "markdown.svg",
+    "icons/keyboard.svg" => "keyboard.svg",
     "icons/folder.svg" => "folder.svg",
     "icons/file.svg" => "file.svg",
     "icons/outline.svg" => "outline.svg",

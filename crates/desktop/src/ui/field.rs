@@ -438,7 +438,7 @@ impl Render for Field {
         };
         div()
             .id("field")
-            .key_context("Editor")
+            .key_context("Field")
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
             .h(height)

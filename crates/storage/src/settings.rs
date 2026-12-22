@@ -4,6 +4,8 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::shortcuts::ShortcutSettings;
+
 pub(crate) const DEFAULT_IMAGE_DIRECTORY: &str = "./${filename}.assets";
 pub(crate) const DEFAULT_ASSETS_DIRECTORY: &str = "./assets";
 
@@ -525,6 +527,9 @@ pub struct Settings {
     /// 外观扩展显示设置（字号、缩放、状态栏、阅读速度与编辑器工具栏）。
     #[serde(default)]
     pub display: AppearanceSettings,
+    /// 用户自定义快捷键差异覆盖表（仅保存与默认值不同的命令）。
+    #[serde(default)]
+    pub shortcuts: ShortcutSettings,
 }
 
 #[cfg(test)]
@@ -540,6 +545,7 @@ mod tests {
         assert_eq!(legacy.markdown, MarkdownSettings::default());
         assert_eq!(legacy.file, FileSettings::default());
         assert_eq!(legacy.display, AppearanceSettings::default());
+        assert_eq!(legacy.shortcuts, ShortcutSettings::default());
         assert!(!legacy.display.use_custom_font_size);
         assert_eq!(legacy.display.custom_font_size, DEFAULT_CUSTOM_FONT_SIZE);
         assert_eq!(legacy.display.zoom_factor, DEFAULT_ZOOM_FACTOR);
@@ -673,6 +679,12 @@ mod tests {
                 words_per_minute: 240,
                 show_toolbar: true,
             },
+            shortcuts: ShortcutSettings {
+                overrides: BTreeMap::from([
+                    ("format.bold".into(), vec![]),
+                    ("file.save".into(), vec!["ctrl-alt-s".into()]),
+                ]),
+            },
         };
         let json = serde_json::to_string(&original).unwrap();
         let restored: Settings = serde_json::from_str(&json).unwrap();
@@ -684,6 +696,7 @@ mod tests {
         assert_eq!(restored.markdown, original.markdown);
         assert_eq!(restored.file, original.file);
         assert_eq!(restored.display, original.display);
+        assert_eq!(restored.shortcuts, original.shortcuts);
         original.sidebar.view_mode = SidebarViewMode::Tree;
         assert_ne!(restored.sidebar, original.sidebar);
     }

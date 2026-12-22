@@ -1,10 +1,12 @@
 //! 居中命令面板（支持模糊过滤、键盘上下选择与点击执行）。
 
 use gpui::{prelude::*, *};
+use pumice_storage::ShortcutCommandId;
 
 use super::Workspace;
 use crate::ui::{
-    Backdrop, EmptyState, Field, ListRow, SmoothScrollHandle, anim, icons, smooth_scroll_box,
+    AppShortcuts, Backdrop, EmptyState, Field, ListRow, SmoothScrollHandle, anim, icons,
+    smooth_scroll_box,
     theme::{ActiveTheme, fade, metrics},
 };
 
@@ -45,62 +47,62 @@ pub enum Command {
     TableSource,
 }
 
-const COMMANDS: &[(Command, &str, &str)] = &[
-    (Command::New, "新建文档", "Ctrl+N"),
-    (Command::NewWindow, "新建窗口", "Ctrl+Shift+N"),
-    (Command::Open, "打开文件…", "Ctrl+O"),
-    (Command::OpenFolder, "打开文件夹…", "Ctrl+Shift+O"),
-    (Command::QuickOpen, "快速打开…", "Ctrl+P"),
-    (Command::Save, "保存", "Ctrl+S"),
-    (Command::SaveAs, "另存为…", "Ctrl+Shift+S"),
-    (Command::Rename, "重命名当前文件…", ""),
-    (Command::ReloadFromDisk, "从磁盘重新加载", ""),
-    (Command::RevealFile, "打开文件位置", ""),
-    (Command::Find, "在文档中查找…", "Ctrl+F"),
-    (Command::SearchFiles, "在文件夹中查找…", "Ctrl+Shift+F"),
-    (Command::Source, "切换源码模式", "Ctrl+/"),
-    (Command::Sidebar, "切换侧边栏", "Ctrl+Shift+L"),
-    (Command::ToggleStatusBar, "切换状态栏", ""),
-    (Command::ToggleToolbar, "切换编辑器工具栏", ""),
-    (Command::ZoomIn, "放大", "Ctrl+Shift+="),
-    (Command::ZoomOut, "缩小", "Ctrl+Shift+-"),
-    (Command::ZoomReset, "实际大小", "Ctrl+Shift+9"),
-    (Command::ToggleView, "切换文件树 / 文件库视图", ""),
-    (Command::Theme, "切换外观", ""),
-    (Command::Settings, "偏好设置…", "Ctrl+,"),
-    (Command::CloseWindow, "关闭窗口", "Ctrl+W"),
-    (Command::Picture, "插入图片…", "Ctrl+Shift+I"),
-    (Command::FrontMatter, "插入 YAML 元数据块", ""),
-    (Command::CodeBlock, "插入代码块", "Ctrl+Shift+K"),
-    (Command::MathBlock, "插入公式块", "Ctrl+Shift+M"),
-    (Command::CopyMarkdown, "复制为 Markdown", ""),
-    (Command::CopyHtml, "复制为 HTML 代码", ""),
-    (Command::CopyPlain, "复制为纯文本", "Ctrl+Shift+C"),
-    (Command::PastePlain, "粘贴为纯文本", ""),
-    (Command::Format(pumice_core::FormatCmd::Bold), "粗体", "Ctrl+B"),
-    (Command::Format(pumice_core::FormatCmd::Italic), "斜体", "Ctrl+I"),
-    (Command::Format(pumice_core::FormatCmd::Underline), "下划线", "Ctrl+U"),
-    (Command::Format(pumice_core::FormatCmd::Code), "行内代码", "Ctrl+Shift+`"),
-    (Command::Format(pumice_core::FormatCmd::Strike), "删除线", "Alt+Shift+5"),
-    (Command::Format(pumice_core::FormatCmd::Highlight), "高亮", ""),
-    (Command::Format(pumice_core::FormatCmd::Superscript), "上标", ""),
-    (Command::Format(pumice_core::FormatCmd::Subscript), "下标", ""),
-    (Command::Format(pumice_core::FormatCmd::Link), "链接", "Ctrl+K"),
-    (Command::Format(pumice_core::FormatCmd::ClearFormat), "清除格式", "Ctrl+\\"),
-    (Command::Format(pumice_core::FormatCmd::Paragraph), "段落", "Ctrl+0"),
-    (Command::Format(pumice_core::FormatCmd::PromoteHeading), "提升标题", "Ctrl+="),
-    (Command::Format(pumice_core::FormatCmd::DemoteHeading), "降低标题", "Ctrl+-"),
-    (Command::Format(pumice_core::FormatCmd::Quote), "引用", "Ctrl+Shift+Q"),
-    (Command::Format(pumice_core::FormatCmd::OrderedList), "有序列表", "Ctrl+Shift+["),
-    (Command::Format(pumice_core::FormatCmd::UnorderedList), "无序列表", "Ctrl+Shift+]"),
-    (Command::Format(pumice_core::FormatCmd::Table), "表格", "Ctrl+T"),
-    (Command::Format(pumice_core::FormatCmd::Heading(1)), "1 级标题", "Ctrl+1"),
-    (Command::Format(pumice_core::FormatCmd::Heading(2)), "2 级标题", "Ctrl+2"),
-    (Command::Format(pumice_core::FormatCmd::Heading(3)), "3 级标题", "Ctrl+3"),
-    (Command::Format(pumice_core::FormatCmd::Heading(4)), "4 级标题", "Ctrl+4"),
-    (Command::Format(pumice_core::FormatCmd::Heading(5)), "5 级标题", "Ctrl+5"),
-    (Command::Format(pumice_core::FormatCmd::Heading(6)), "6 级标题", "Ctrl+6"),
-    (Command::TableSource, "切换表格源码", ""),
+const COMMANDS: &[(Command, &str, Option<ShortcutCommandId>)] = &[
+    (Command::New, "新建文档", Some(ShortcutCommandId::FileNew)),
+    (Command::NewWindow, "新建窗口", Some(ShortcutCommandId::FileNewWindow)),
+    (Command::Open, "打开文件…", Some(ShortcutCommandId::FileOpen)),
+    (Command::OpenFolder, "打开文件夹…", Some(ShortcutCommandId::FileOpenFolder)),
+    (Command::QuickOpen, "快速打开…", Some(ShortcutCommandId::FileQuickOpen)),
+    (Command::Save, "保存", Some(ShortcutCommandId::FileSave)),
+    (Command::SaveAs, "另存为…", Some(ShortcutCommandId::FileSaveAs)),
+    (Command::Rename, "重命名当前文件…", None),
+    (Command::ReloadFromDisk, "从磁盘重新加载", None),
+    (Command::RevealFile, "打开文件位置", None),
+    (Command::Find, "在文档中查找…", Some(ShortcutCommandId::ViewFind)),
+    (Command::SearchFiles, "在文件夹中查找…", Some(ShortcutCommandId::ViewSearchFiles)),
+    (Command::Source, "切换源码模式", Some(ShortcutCommandId::ViewToggleSource)),
+    (Command::Sidebar, "切换侧边栏", Some(ShortcutCommandId::ViewToggleSidebar)),
+    (Command::ToggleStatusBar, "切换状态栏", Some(ShortcutCommandId::ViewToggleStatusBar)),
+    (Command::ToggleToolbar, "切换编辑器工具栏", Some(ShortcutCommandId::ViewToggleToolbar)),
+    (Command::ZoomIn, "放大", Some(ShortcutCommandId::ViewZoomIn)),
+    (Command::ZoomOut, "缩小", Some(ShortcutCommandId::ViewZoomOut)),
+    (Command::ZoomReset, "实际大小", Some(ShortcutCommandId::ViewZoomReset)),
+    (Command::ToggleView, "切换文件树 / 文件库视图", None),
+    (Command::Theme, "切换外观", None),
+    (Command::Settings, "偏好设置…", Some(ShortcutCommandId::AppOpenSettings)),
+    (Command::CloseWindow, "关闭窗口", Some(ShortcutCommandId::WindowClose)),
+    (Command::Picture, "插入图片…", Some(ShortcutCommandId::InsertPicture)),
+    (Command::FrontMatter, "插入 YAML 元数据块", None),
+    (Command::CodeBlock, "插入代码块", Some(ShortcutCommandId::InsertCodeFence)),
+    (Command::MathBlock, "插入公式块", Some(ShortcutCommandId::InsertMathBlock)),
+    (Command::CopyMarkdown, "复制为 Markdown", None),
+    (Command::CopyHtml, "复制为 HTML 代码", None),
+    (Command::CopyPlain, "复制为纯文本", Some(ShortcutCommandId::EditCopyPlain)),
+    (Command::PastePlain, "粘贴为纯文本", None),
+    (Command::Format(pumice_core::FormatCmd::Bold), "粗体", Some(ShortcutCommandId::FormatBold)),
+    (Command::Format(pumice_core::FormatCmd::Italic), "斜体", Some(ShortcutCommandId::FormatItalic)),
+    (Command::Format(pumice_core::FormatCmd::Underline), "下划线", Some(ShortcutCommandId::FormatUnderline)),
+    (Command::Format(pumice_core::FormatCmd::Code), "行内代码", Some(ShortcutCommandId::FormatInlineCode)),
+    (Command::Format(pumice_core::FormatCmd::Strike), "删除线", Some(ShortcutCommandId::FormatStrike)),
+    (Command::Format(pumice_core::FormatCmd::Highlight), "高亮", None),
+    (Command::Format(pumice_core::FormatCmd::Superscript), "上标", None),
+    (Command::Format(pumice_core::FormatCmd::Subscript), "下标", None),
+    (Command::Format(pumice_core::FormatCmd::Link), "链接", Some(ShortcutCommandId::FormatInsertLink)),
+    (Command::Format(pumice_core::FormatCmd::ClearFormat), "清除格式", Some(ShortcutCommandId::FormatClearFormat)),
+    (Command::Format(pumice_core::FormatCmd::Paragraph), "段落", Some(ShortcutCommandId::FormatParagraph)),
+    (Command::Format(pumice_core::FormatCmd::PromoteHeading), "提升标题", Some(ShortcutCommandId::FormatPromoteHeading)),
+    (Command::Format(pumice_core::FormatCmd::DemoteHeading), "降低标题", Some(ShortcutCommandId::FormatDemoteHeading)),
+    (Command::Format(pumice_core::FormatCmd::Quote), "引用", Some(ShortcutCommandId::FormatQuote)),
+    (Command::Format(pumice_core::FormatCmd::OrderedList), "有序列表", Some(ShortcutCommandId::FormatOrderedList)),
+    (Command::Format(pumice_core::FormatCmd::UnorderedList), "无序列表", Some(ShortcutCommandId::FormatUnorderedList)),
+    (Command::Format(pumice_core::FormatCmd::Table), "表格", Some(ShortcutCommandId::InsertTable)),
+    (Command::Format(pumice_core::FormatCmd::Heading(1)), "1 级标题", Some(ShortcutCommandId::FormatHeading1)),
+    (Command::Format(pumice_core::FormatCmd::Heading(2)), "2 级标题", Some(ShortcutCommandId::FormatHeading2)),
+    (Command::Format(pumice_core::FormatCmd::Heading(3)), "3 级标题", Some(ShortcutCommandId::FormatHeading3)),
+    (Command::Format(pumice_core::FormatCmd::Heading(4)), "4 级标题", Some(ShortcutCommandId::FormatHeading4)),
+    (Command::Format(pumice_core::FormatCmd::Heading(5)), "5 级标题", Some(ShortcutCommandId::FormatHeading5)),
+    (Command::Format(pumice_core::FormatCmd::Heading(6)), "6 级标题", Some(ShortcutCommandId::FormatHeading6)),
+    (Command::TableSource, "切换表格源码", None),
 ];
 
 pub struct PaletteState {
@@ -137,7 +139,10 @@ impl PaletteState {
         }
     }
 
-    pub fn filtered_items(&self, cx: &App) -> Vec<(Command, &'static str, &'static str)> {
+    pub fn filtered_items(
+        &self,
+        cx: &App,
+    ) -> Vec<(Command, &'static str, Option<ShortcutCommandId>)> {
         let query = self.field.read(cx).text().to_lowercase();
         COMMANDS
             .iter()
@@ -202,9 +207,10 @@ impl PaletteState {
         if items.is_empty() {
             list = list.child(EmptyState::new("没有匹配的命令").padding(16., 24.));
         } else {
-            for (idx, (cmd, name, shortcut)) in items.into_iter().enumerate() {
+            for (idx, (cmd, name, shortcut_id)) in items.into_iter().enumerate() {
                 let selected = idx == active_cursor;
                 let owner_exec = entity.clone();
+                let shortcut = shortcut_id.and_then(|id| cx.shortcut_display(id));
                 list = list.child(
                     ListRow::new(("palette-item", idx))
                         .height(32.)
@@ -231,7 +237,7 @@ impl PaletteState {
                                 .text_color(theme.text.primary)
                                 .child(name),
                         )
-                        .when(!shortcut.is_empty(), |el| {
+                        .when_some(shortcut, |el, shortcut| {
                             el.child(
                                 div()
                                     .flex_shrink_0()
