@@ -297,6 +297,7 @@ impl Geometry {
         if sub.code_pills.is_empty()
             && projection.key_spans.is_empty()
             && projection.footnote_spans.is_empty()
+            && projection.abbr_spans.is_empty()
             && projection.bg_pill_spans().is_empty()
         {
             return;
@@ -369,6 +370,24 @@ impl Geometry {
                 window.paint_quad(fill(pill, theme.markdown.footnote_bg).corner_radii(fn_radius));
             });
         }
+
+        // `<abbr>` 语义标签绘制点状下划线，对齐浏览器与 Typora 默认样式。
+        let dot_color: Hsla = fade(theme.text.secondary, 0.72).into();
+        for span in &projection.abbr_spans {
+            Self::for_each_subline_span_rect(sub, origin, line_height, span, |rect| {
+                let y = rect.bottom() - (line_height * 0.14).clamp(px(2.0), px(4.0));
+                let mut x = rect.left();
+                let right = rect.right();
+                while x < right {
+                    let seg_w = (right - x).min(px(2.0));
+                    window.paint_quad(fill(
+                        Bounds::new(point(x, y), size(seg_w, px(1.0))),
+                        dot_color,
+                    ));
+                    x += px(4.0);
+                }
+            });
+        }
     }
 
     /// 按正文选区几何绘制单个富文本子行的选区背景，剔除已由 `paint_subline_code_pills` 裁剪染色的代码胶囊区间。
@@ -423,6 +442,7 @@ impl Geometry {
         if projection.code_spans().is_empty()
             && projection.key_spans.is_empty()
             && projection.footnote_spans.is_empty()
+            && projection.abbr_spans.is_empty()
             && projection.bg_pill_spans().is_empty()
         {
             return;
@@ -1060,6 +1080,7 @@ mod tests {
                         shaped: None,
                         formula: None,
                         formula_scale: 1.0,
+                        ruby: None,
                     }],
                 }]),
                 projection,
@@ -1116,6 +1137,7 @@ mod tests {
                     shaped: None,
                     formula: None,
                     formula_scale: 1.0,
+                    ruby: None,
                 },
                 RichChunk {
                     display_range: 1..5,
@@ -1125,6 +1147,7 @@ mod tests {
                     shaped: None,
                     formula: None,
                     formula_scale: 1.0,
+                    ruby: None,
                 },
                 RichChunk {
                     display_range: 5..proj.display.len(),
@@ -1134,6 +1157,7 @@ mod tests {
                     shaped: None,
                     formula: None,
                     formula_scale: 1.0,
+                    ruby: None,
                 },
             ],
         };

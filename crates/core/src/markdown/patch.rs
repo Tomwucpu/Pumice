@@ -1,9 +1,9 @@
 //! 组合态平移、即时局部修补、分块合并与任务状态同步。
 
 use super::model::{
-    AlertSpan, Block, CodeBlock, EmojiSpan, FootnoteDefSpan, FootnoteRefSpan, Heading, HtmlBlock,
-    ItemMark, Link, Mark, Markdown, MarkdownOptions, PendingFence, Picture, Replacement, Span,
-    Style, Styled, Task,
+    AbbrSpan, AlertSpan, Block, CodeBlock, EmojiSpan, FootnoteDefSpan, FootnoteRefSpan, Heading,
+    HtmlBlock, ItemMark, Link, LinkDefSpan, Mark, Markdown, MarkdownOptions, PendingFence, Picture,
+    Replacement, RubySpan, Span, Style, Styled, Task,
 };
 use super::parse::prefix_ends;
 
@@ -229,6 +229,20 @@ impl Markdown {
                 stretch_span(r, start, end, delta);
             }
         }
+        for def in &mut self.link_defs {
+            stretch_span(&mut def.range, start, end, delta);
+            stretch_span(&mut def.label, start, end, delta);
+            stretch_span(&mut def.dest, start, end, delta);
+            if let Some(title) = &mut def.title {
+                stretch_span(title, start, end, delta);
+            }
+        }
+        for abbr in &mut self.abbrs {
+            stretch_span(&mut abbr.range, start, end, delta);
+        }
+        for ruby in &mut self.rubies {
+            stretch_span(&mut ruby.range, start, end, delta);
+        }
         for task in &mut self.tasks {
             stretch_span(&mut task.range, start, end, delta);
         }
@@ -407,6 +421,22 @@ impl Markdown {
                 false
             }
         });
+        self.link_defs.retain_mut(|def| {
+            let keep = patch_span(&mut def.range, &edit, delta, same_line)
+                && patch_span(&mut def.label, &edit, delta, false)
+                && patch_span(&mut def.dest, &edit, delta, same_line);
+            if keep
+                && let Some(title) = &mut def.title
+                && !patch_span(title, &edit, delta, same_line)
+            {
+                return false;
+            }
+            keep
+        });
+        self.abbrs
+            .retain_mut(|abbr| patch_span(&mut abbr.range, &edit, delta, same_line));
+        self.rubies
+            .retain_mut(|ruby| patch_span(&mut ruby.range, &edit, delta, false));
         self.item_marks.retain_mut(|mark| {
             // 标记本身被编辑过就整条失效，等后台重解析重新给出槽位。
             let marker = patch_span(&mut mark.marker, &edit, delta, false);
@@ -646,6 +676,28 @@ impl Markdown {
                 label: item.label.start + shift..item.label.end + shift,
                 close: item.close.start + shift..item.close.end + shift,
                 key: item.key,
+            }));
+        self.link_defs.retain(|item| !hit(&item.range));
+        self.link_defs
+            .extend(fresh.link_defs.into_iter().map(|item| LinkDefSpan {
+                range: item.range.start + shift..item.range.end + shift,
+                label: item.label.start + shift..item.label.end + shift,
+                dest: item.dest.start + shift..item.dest.end + shift,
+                title: item.title.map(|t| t.start + shift..t.end + shift),
+                is_data_url: item.is_data_url,
+            }));
+        self.abbrs.retain(|item| !hit(&item.range));
+        self.abbrs
+            .extend(fresh.abbrs.into_iter().map(|item| AbbrSpan {
+                range: item.range.start + shift..item.range.end + shift,
+                title: item.title,
+            }));
+        self.rubies.retain(|item| !hit(&item.range));
+        self.rubies
+            .extend(fresh.rubies.into_iter().map(|item| RubySpan {
+                range: item.range.start + shift..item.range.end + shift,
+                segments: item.segments,
+                display_text: item.display_text,
             }));
         self.item_marks
             .retain(|item| !(hit(&item.item) || hit(&item.marker)));

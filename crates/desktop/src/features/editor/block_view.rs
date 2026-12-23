@@ -30,30 +30,54 @@ impl EditorView {
         match node.kind {
             K::DetailsFooter => return div().h_0().into_any_element(),
             K::Details | K::DetailsHeader => {
+                let (_, open_line) = doc.line(node.first_line);
                 let (_, summary) = doc.line(node.first_line + 1);
-                let label = summary
-                    .trim()
-                    .trim_start_matches("<summary>")
-                    .trim_end_matches("</summary>");
+                let summary_trimmed = summary.trim();
+                let label_raw = summary_trimmed
+                    .strip_prefix("<summary>")
+                    .or_else(|| summary_trimmed.strip_prefix("<SUMMARY>"))
+                    .unwrap_or(summary_trimmed);
+                let label_raw = label_raw
+                    .strip_suffix("</summary>")
+                    .or_else(|| label_raw.strip_suffix("</SUMMARY>"))
+                    .unwrap_or(label_raw);
+                let label = super::html_parse::decode_html_entities(label_raw);
                 let start = node.range.start;
-                let expanded = self.editor.open_details.contains(&start);
+                let expanded = pumice_core::is_details_expanded(
+                    &open_line,
+                    start,
+                    &self.editor.open_details,
+                );
                 let owner = entity.clone();
                 let toggle = div()
                     .id(("details", start))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
                     .cursor_pointer()
+                    .font_weight(FontWeight::BOLD)
                     .text_color(theme.text.primary)
-                    .child(format!("{} {label}", if expanded { "▾" } else { "▸" }))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(theme.text.secondary)
+                            .child(if expanded { "▾" } else { "▸" }),
+                    )
+                    .child(label)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
                         owner.update(cx, |ed, cx| {
-                            if !ed.editor.open_details.remove(&start) {
-                                ed.editor.open_details.insert(start);
-                            }
-                            ed.rebuild_block_tree_after_details(start, cx);
-                            cx.notify();
+                            ed.toggle_details(start, cx);
                         });
                     });
-                body = body.child(toggle);
+                body = body
+                    .border_1()
+                    .border_color(theme.borders.subtle)
+                    .rounded(px(4.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .gap(px(4.))
+                    .child(toggle);
                 if node.kind == K::DetailsHeader || !expanded {
                     return body.pt(px(node.gap_before)).into_any_element();
                 }
@@ -76,6 +100,13 @@ impl EditorView {
                 body = body
                     .text_size(px(self.scale.footnote_size()))
                     .text_color(theme.text.secondary);
+            }
+            K::LinkDef => {
+                // 对齐 Typora `.footnotes.md-def-link`：小字号并降低对比度。
+                body = body
+                    .text_size(px(self.scale.body_size() * 0.9))
+                    .text_color(theme.text.secondary)
+                    .opacity(0.85);
             }
             K::Code if self.is_mermaid_top_block(node) => {
                 // 抽出独立函数避免增大递归的 `render_block` 栈帧（Windows 调试构建 1 MiB 栈限）。

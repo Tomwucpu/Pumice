@@ -35,18 +35,59 @@ struct FenceCandidate {
     info_empty: bool,
 }
 
-/// 识别行首 0–3 空格 + ≥3 个 `` ` `` / `~` / `·` 的围栏候选行。
+/// 剥离行首重复的引用前缀（`>` 及其后至多一个空格/制表符）与列表续行缩进，返回候选正文起始字节偏移。
+///
+/// 仅在存在 `>` 前缀时额外允许剥离列表缩进空白，避免把顶层 4 空格缩进代码块误判为围栏代码块。
+pub(super) fn strip_container_prefix(body: &str) -> usize {
+    let mut pos = 0usize;
+    let mut saw_quote = false;
+    let bytes = body.as_bytes();
+    while pos < bytes.len() {
+        let ws = bytes[pos..]
+            .iter()
+            .take_while(|&&b| b == b' ')
+            .count();
+        if saw_quote && ws > 3 && bytes.get(pos + ws) != Some(&b'>') {
+            // 引用内部允许嵌套列表续行产生任意数量的空格（如 `>      ```python`）。
+            pos += ws;
+            break;
+        }
+        if ws <= 3 && bytes.get(pos + ws) == Some(&b'>') {
+            saw_quote = true;
+            pos += ws + 1;
+            if matches!(bytes.get(pos), Some(b' ' | b'\t')) {
+                pos += 1;
+            }
+            continue;
+        }
+        if saw_quote {
+            pos += ws;
+        }
+        break;
+    }
+    pos
+}
+
+/// 识别行首 0–3 空格（或剥离引用/列表前缀后）+ ≥3 个 `` ` `` / `~` / `·` 的围栏候选行。
 fn parse_fence_candidate(
     rel_line: usize,
     abs_line: usize,
     rel_start: usize,
     body: &str,
 ) -> Option<FenceCandidate> {
-    let indent = body.bytes().take_while(|&b| b == b' ').count();
-    if indent > 3 {
-        return None;
-    }
-    let rest = &body[indent..];
+    let prefix = strip_container_prefix(body);
+    let after_prefix = &body[prefix..];
+    let indent = if prefix > 0 {
+        // 剥离引用前缀后允许嵌套列表的额外缩进空白。
+        after_prefix.bytes().take_while(|&b| b == b' ').count()
+    } else {
+        let ws = after_prefix.bytes().take_while(|&b| b == b' ').count();
+        if ws > 3 {
+            return None;
+        }
+        ws
+    };
+    let rest = &after_prefix[indent..];
     let first = rest.chars().next()?;
     if !matches!(first, '`' | '~' | '·') {
         return None;
@@ -64,7 +105,7 @@ fn parse_fence_candidate(
     if first == '·' && info.contains('·') {
         return None;
     }
-    let fence_start = rel_start + indent;
+    let fence_start = rel_start + prefix + indent;
     let fence_end = fence_start + fence_bytes;
     let line_end = rel_start + body.len();
     Some(FenceCandidate {
@@ -276,7 +317,7 @@ pub(super) fn prepare_fences_and_edit_line<'a>(
                 info: (offset + cand.info_rel.start)..(offset + cand.info_rel.end),
                 fence_char: cand.fence_char,
             });
-            mask_ranges.push(cand.rel_start..(cand.rel_start + cand.body_len));
+            mask_ranges.push(cand.fence_rel.start..(cand.rel_start + cand.body_len));
             i += 1;
         }
     }

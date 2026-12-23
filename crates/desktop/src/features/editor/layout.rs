@@ -181,6 +181,7 @@ pub fn block_spacing_with(kind: BlockKind, metrics: &BlockMetrics) -> Spacing {
         BlockKind::Table => TopBlockKind::Table,
         BlockKind::Quote => TopBlockKind::Quote,
         BlockKind::FootnoteDef => TopBlockKind::FootnoteDef,
+        BlockKind::LinkDef => TopBlockKind::LinkDef,
         BlockKind::Paragraph => TopBlockKind::Paragraph,
     };
     let (before, after) = match top_kind {
@@ -619,6 +620,8 @@ pub fn estimate_live_block_height(
                 let (font_size, line_h) = if block.kind == TopBlockKind::FootnoteDef {
                     let fn_size = scale.footnote_size();
                     (fn_size, fn_size * 1.45)
+                } else if block.kind == TopBlockKind::LinkDef {
+                    (body_size * 0.9, body_line * 0.9)
                 } else if single_line_para {
                     (body_size, body_line)
                 } else if syntax.is_some_and(|s| s.alert_on_line(line_start, line_end).is_some()) {

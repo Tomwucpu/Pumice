@@ -2060,8 +2060,13 @@ impl EditorView {
     ) -> (Option<CodeRowInfo>, bool) {
         let (doc, _) = self.editor.view();
         let rows = self.editor.view_rows();
+        let line_end = doc.line_end(line);
         let raw_code_block = syntax_live
-            .and_then(|syntax| syntax.code_block_at(line_start))
+            .and_then(|syntax| {
+                syntax
+                    .code_block_at(line_start)
+                    .or_else(|| syntax.code_block_at(line_end.saturating_sub(1).max(line_start)))
+            })
             .filter(|block| {
                 !block.fenced || !block.content.is_empty() || block.close_line.is_some()
             });
@@ -2294,6 +2299,36 @@ impl EditorView {
                     if !revealed.contains(&range) {
                         revealed.push(range);
                     }
+                }
+            }
+            // `<ruby>` 注音标签在光标或选区命中时原地展开原始 HTML 源码。
+            let r_sel = selection.range();
+            let ruby_idx = syntax.rubies.partition_point(|r| r.range.end < span.start);
+            for ruby in &syntax.rubies[ruby_idx..] {
+                if ruby.range.start >= span.end {
+                    break;
+                }
+                let hit = if r_sel.is_empty() {
+                    ruby.range.start <= reveal_head && reveal_head <= ruby.range.end
+                } else {
+                    r_sel.start < ruby.range.end && ruby.range.start < r_sel.end
+                };
+                if hit && !revealed.contains(&ruby.range) {
+                    revealed.push(ruby.range.clone());
+                }
+            }
+            // 引用链接定义超长 `data:` URL 在光标或选区进入该定义行时展开完整原文。
+            let line_end = doc.line_end(line);
+            if let Some(def) = syntax.link_def_on_line(line_start, line_end)
+                && def.is_data_url
+            {
+                let hit = if r_sel.is_empty() {
+                    def.range.start <= reveal_head && reveal_head <= def.range.end
+                } else {
+                    r_sel.start < def.range.end && def.range.start < r_sel.end
+                };
+                if hit && !revealed.contains(&def.dest) {
+                    revealed.push(def.dest.clone());
                 }
             }
         }
@@ -2750,21 +2785,28 @@ impl EditorView {
         syntax_live: Option<&Markdown>,
         entity: &Entity<Self>,
     ) -> AnyElement {
-        let row_links: Vec<(Range<usize>, SharedString)> = syntax_live.map_or_else(Vec::new, |s| {
+        let mut row_tips: Vec<(Range<usize>, SharedString)> = syntax_live.map_or_else(Vec::new, |s| {
             s.links
                 .iter()
                 .filter(|link| link.range.start < span.end && span.start < link.range.end)
                 .map(|link| (link.range.clone(), SharedString::from(link.target.clone())))
                 .collect()
         });
+        if let Some(s) = syntax_live {
+            for abbr in &s.abbrs {
+                if abbr.range.start < span.end && span.start < abbr.range.end {
+                    row_tips.push((abbr.range.clone(), SharedString::from(abbr.title.clone())));
+                }
+            }
+        }
         let mut content = content.id(("row-wrap", start));
-        if !row_links.is_empty() {
+        if !row_tips.is_empty() {
             let layouts = self.editor.layouts.clone();
             let owner = entity.clone();
             content = content.on_mouse_move(move |event, _, cx| {
                 let offset = hit(&layouts.borrow(), event.position, false);
                 let target = offset.and_then(|offset| {
-                    row_links
+                    row_tips
                         .iter()
                         .find(|(range, _)| range.contains(&offset))
                         .map(|(_, target)| target.clone())
@@ -3420,7 +3462,24 @@ fn paint_rich_subline_text(
 ) {
     for chunk in &sub.chunks {
         let origin = origin + point(chunk.x_start, sub.extra_top + chunk.y_offset);
-        if let Some(image) = &chunk.formula {
+        if let Some(ruby_segs) = &chunk.ruby {
+            let mut x = origin.x;
+            for seg in ruby_segs {
+                let base_origin = point(x + seg.base_x, origin.y + seg.base_y);
+                let rt_origin = point(x + seg.rt_x, origin.y + seg.rt_y);
+                if seg.rt.len() > 0 {
+                    let _ = seg
+                        .rt
+                        .paint(rt_origin, seg.rt_h, TextAlign::Left, None, window, cx);
+                }
+                if seg.base.len() > 0 {
+                    let _ = seg
+                        .base
+                        .paint(base_origin, line_height, TextAlign::Left, None, window, cx);
+                }
+                x += seg.slot_w;
+            }
+        } else if let Some(image) = &chunk.formula {
             let size = size(
                 chunk.x_end - chunk.x_start,
                 (image.ascent + image.descent) * chunk.formula_scale,

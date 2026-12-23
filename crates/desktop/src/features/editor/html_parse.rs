@@ -370,6 +370,17 @@ pub(super) fn parse_html_fragment(input: &str) -> Result<HtmlTree, String> {
             }
         }
 
+        // HTML5 容错：`<ruby>` 内省略闭合 `</rt>` / `</rp>` 时，遇下一个 `<rt>` / `<rp>` / `<rb>` 自动闭合前一个。
+        if matches!(tag_name.as_str(), "rt" | "rp" | "rb")
+            && stack
+                .last()
+                .is_some_and(|top| matches!(top.tag.as_str(), "rt" | "rp"))
+            && stack.iter().any(|el| el.tag == "ruby")
+        {
+            let closed = stack.pop().unwrap();
+            stack.last_mut().unwrap().children.push(HtmlNode::Element(closed));
+        }
+
         let elem = HtmlElement {
             tag: tag_name.clone(),
             source: tag_start..i,
@@ -893,5 +904,21 @@ mod tests {
             .find(|s| &mid_text.text[s.local.clone()] == "&")
             .expect("应包含 & 实体映射");
         assert_eq!(&html[amp_span.source.clone()], "&amp;");
+    }
+
+    #[test]
+    fn ruby_auto_closes_implicit_rt_and_rp_tags() {
+        let html = "<ruby>漢<rt>かん<rt>字<rt>じ</ruby>";
+        let tree = parse_html_fragment(html).expect("应成功解析省略闭合 </rt> 的 ruby");
+        let HtmlNode::Element(ruby) = &tree.nodes[0] else {
+            panic!("expected ruby");
+        };
+        assert_eq!(ruby.tag, "ruby");
+        let rt_count = ruby
+            .children
+            .iter()
+            .filter(|n| matches!(n, HtmlNode::Element(el) if el.tag == "rt"))
+            .count();
+        assert_eq!(rt_count, 3);
     }
 }

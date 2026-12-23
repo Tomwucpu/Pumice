@@ -187,6 +187,12 @@ fn is_inline_element(el: &HtmlElement) -> bool {
             | "br"
             | "img"
             | "small"
+            | "big"
+            | "abbr"
+            | "ins"
+            | "ruby"
+            | "rt"
+            | "rp"
             | "label"
     )
 }
@@ -242,9 +248,11 @@ fn flush_inline_run(
         return;
     }
 
-    let contains_img = buf.iter().any(|n| node_contains_tag(n, "img"));
-    if contains_img {
-        let mut row = div().w_full().flex().flex_wrap().items_center().gap(px(4.));
+    let contains_embedded = buf
+        .iter()
+        .any(|n| node_contains_tag(n, "img") || node_contains_tag(n, "ruby"));
+    if contains_embedded {
+        let mut row = div().w_full().flex().flex_wrap().items_end().gap(px(2.));
         if inherit.align == Some(HtmlAlign::Center) {
             row = row.justify_center();
         } else if inherit.align == Some(HtmlAlign::Right) {
@@ -253,19 +261,27 @@ fn flush_inline_run(
         let mut text_seg: Vec<&HtmlNode> = Vec::new();
         for node in buf.drain(..) {
             if let HtmlNode::Element(el) = node
-                && el.tag == "img"
+                && (el.tag == "img" || el.tag == "ruby")
             {
                 if !text_seg.is_empty() && !text_seg.iter().all(|n| is_whitespace_text(n)) {
-                    row = row.child(render_inline_text_group(&text_seg, inherit, ctx));
+                    row = row.child(render_inline_text_group_inline(&text_seg, inherit, ctx));
                 }
                 text_seg.clear();
-                row = row.child(render_html_img(el, true, ctx, cx));
+                if el.tag == "img" {
+                    row = row.child(render_html_img(el, true, ctx, cx));
+                } else {
+                    row = row.child(render_html_ruby(el, inherit));
+                }
             } else {
                 text_seg.push(node);
             }
         }
         if !text_seg.is_empty() && !text_seg.iter().all(|n| is_whitespace_text(n)) {
-            row = row.child(render_inline_text_group(&text_seg, inherit, cx_unused(ctx)));
+            row = row.child(render_inline_text_group_inline(
+                &text_seg,
+                inherit,
+                cx_unused(ctx),
+            ));
         }
         out.push(row.into_any_element());
         return;
@@ -407,7 +423,7 @@ impl InlineBuilder {
                 self.collect_mapped_text(html_text, inherit, href);
             }
             HtmlNode::Element(el) => {
-                if el.style.display == Some(HtmlDisplay::None) {
+                if el.style.display == Some(HtmlDisplay::None) || el.tag == "rp" {
                     return;
                 }
                 if el.tag == "br" {
@@ -421,7 +437,8 @@ impl InlineBuilder {
                 match el.tag.as_str() {
                     "strong" | "b" => next.bold = true,
                     "em" | "i" => next.italic = true,
-                    "u" => next.underline = true,
+                    "u" | "ins" => next.underline = true,
+                    "abbr" => next.underline = true,
                     "s" | "del" | "strike" => next.strikethrough = true,
                     "code" | "kbd" => {
                         next.mono = true;
@@ -440,6 +457,11 @@ impl InlineBuilder {
                     "small" | "sup" | "sub" => {
                         if el.style.font_size.is_none() {
                             next.font_size = (inherit.font_size * 0.82).max(10.5);
+                        }
+                    }
+                    "big" => {
+                        if el.style.font_size.is_none() {
+                            next.font_size = inherit.font_size * 1.18;
                         }
                     }
                     "a" => {
@@ -490,6 +512,106 @@ impl InlineBuilder {
             });
         }
     }
+}
+
+fn render_inline_text_group_inline(
+    nodes: &[&HtmlNode],
+    inherit: TextInherit,
+    ctx: &mut RenderCtx<'_>,
+) -> AnyElement {
+    let mut builder = InlineBuilder {
+        text: String::new(),
+        runs: Vec::new(),
+        links: Vec::new(),
+        src_map: Vec::new(),
+        theme: ctx.theme,
+    };
+    for node in nodes {
+        builder.collect(node, inherit, None);
+    }
+    builder.finish();
+    if builder.text.is_empty() {
+        return div().w_0().into_any_element();
+    }
+    let line_height = px((inherit.font_size * 1.55).max(20.0));
+    div()
+        .text_size(px(inherit.font_size))
+        .line_height(line_height)
+        .text_color(inherit.color)
+        .child(StyledText::new(builder.text).with_runs(builder.runs))
+        .into_any_element()
+}
+
+fn collect_html_node_text(node: &HtmlNode, out: &mut String) {
+    match node {
+        HtmlNode::Text(t) => out.push_str(&t.text),
+        HtmlNode::Element(el) => {
+            if el.tag == "rp" {
+                return;
+            }
+            for child in &el.children {
+                collect_html_node_text(child, out);
+            }
+        }
+    }
+}
+
+/// 将 HTML 块内的 `<ruby>` 渲染为上下叠排的原生注音组件（`<rp>` 忽略）。
+fn render_html_ruby(el: &HtmlElement, inherit: TextInherit) -> AnyElement {
+    let mut segs: Vec<(String, String)> = Vec::new();
+    let mut cur_base = String::new();
+    let mut cur_rt = String::new();
+    for child in &el.children {
+        match child {
+            HtmlNode::Text(t) => {
+                if !cur_rt.is_empty() {
+                    segs.push((std::mem::take(&mut cur_base), std::mem::take(&mut cur_rt)));
+                }
+                cur_base.push_str(&t.text);
+            }
+            HtmlNode::Element(sub) => match sub.tag.as_str() {
+                "rp" => {}
+                "rt" => {
+                    collect_html_node_text(child, &mut cur_rt);
+                    segs.push((std::mem::take(&mut cur_base), std::mem::take(&mut cur_rt)));
+                }
+                _ => {
+                    if !cur_rt.is_empty() {
+                        segs.push((std::mem::take(&mut cur_base), std::mem::take(&mut cur_rt)));
+                    }
+                    collect_html_node_text(child, &mut cur_base);
+                }
+            },
+        }
+    }
+    if !cur_base.is_empty() || !cur_rt.is_empty() {
+        segs.push((cur_base, cur_rt));
+    }
+    let rt_size = (inherit.font_size * 0.56).max(9.0);
+    let mut row = div().flex().items_end().gap(px(1.0));
+    for (base, rt) in segs {
+        row = row.child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(
+                    div()
+                        .text_size(px(rt_size))
+                        .line_height(px(rt_size * 1.15))
+                        .text_color(inherit.color.opacity(0.82))
+                        .child(rt),
+                )
+                .child(
+                    div()
+                        .text_size(px(inherit.font_size))
+                        .line_height(px((inherit.font_size * 1.35).max(18.0)))
+                        .text_color(inherit.color)
+                        .child(base),
+                ),
+        );
+    }
+    row.into_any_element()
 }
 
 fn render_inline_text_group(
@@ -1067,12 +1189,85 @@ fn render_block_element(
                 .py(px(10.));
         }
         "details" => {
-            container = container
-                .border_1()
-                .border_color(ctx.theme.borders.subtle)
-                .rounded(px(4.))
-                .px(px(12.))
-                .py(px(8.));
+            let block_start = ctx.block_start;
+            let expanded = el.has_attr("open") ^ ctx.editor.is_details_toggled(block_start);
+            let mut summary_el: Option<&HtmlElement> = None;
+            let mut rest_nodes: Vec<HtmlNode> = Vec::new();
+            for child in &el.children {
+                if summary_el.is_none()
+                    && let HtmlNode::Element(sub) = child
+                    && sub.tag == "summary"
+                {
+                    summary_el = Some(sub);
+                } else {
+                    rest_nodes.push(child.clone());
+                }
+            }
+            let mut summary_inherit = next;
+            if let Some(sum) = summary_el {
+                summary_inherit = next.merge_block(&sum.style);
+                if sum.style.bold.is_none() {
+                    summary_inherit.bold = true;
+                }
+            } else {
+                summary_inherit.bold = true;
+            }
+            let summary_children = if let Some(sum) = summary_el {
+                render_node_list(&sum.children, summary_inherit, ctx, cx)
+            } else {
+                vec![
+                    div()
+                        .text_size(px(summary_inherit.font_size))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(summary_inherit.color)
+                        .child("详细信息")
+                        .into_any_element(),
+                ]
+            };
+            let owner = ctx.entity.clone();
+            let summary_row = div()
+                .id(("html-details-summary", block_start))
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    owner.update(cx, |ed, cx| {
+                        ed.toggle_details(block_start, cx);
+                    });
+                })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(summary_inherit.font_size))
+                        .text_color(ctx.theme.text.secondary)
+                        .child(if expanded { "▾" } else { "▸" }),
+                )
+                .child(div().flex_1().min_w_0().children(summary_children));
+
+            let mut container = apply_box_style(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .border_1()
+                    .border_color(ctx.theme.borders.subtle)
+                    .rounded(px(4.))
+                    .px(px(12.))
+                    .py(px(8.)),
+                &el.style,
+                ctx.avail_w,
+            )
+            .child(summary_row);
+            if expanded {
+                let body_children = render_node_list(&rest_nodes, next, ctx, cx);
+                container = container.children(body_children);
+            }
+            return Some(container.into_any_element());
         }
         "summary" => {
             if el.style.bold.is_none() {

@@ -2,8 +2,8 @@
 
 use super::emoji::{is_emoji_code_byte, lookup_emoji};
 use super::model::{
-    EmojiSpan, FootnoteRefSpan, Link, Markdown, MarkdownOptions, Replacement, Span, Style, Styled,
-    normalize_footnote_key,
+    EmojiSpan, FootnoteRefSpan, Link, Markdown, MarkdownOptions, Replacement, RubySegment,
+    RubySpan, Span, Style, Styled, normalize_footnote_key,
 };
 use super::parse::add_marks;
 
@@ -42,6 +42,7 @@ pub(super) fn build_skip_ranges(result: &Markdown) -> Vec<Span> {
     skip.extend(result.math.iter().map(|formula| formula.range.clone()));
     skip.extend(result.html_blocks.iter().map(|block| block.range.clone()));
     skip.extend(result.pending_fences.iter().map(|fence| fence.line.clone()));
+    skip.extend(result.rubies.iter().map(|ruby| ruby.range.clone()));
     merge_spans(skip)
 }
 
@@ -115,40 +116,295 @@ pub(super) fn text_replacement(
     })
 }
 
-/// 兼容中文标签后紧接正文的写法，例如双星号包住“输入：”后直接跟变量名。
-pub(super) fn scan_strong_labels(text: &str, run: Span, result: &mut Markdown) {
+fn is_escaped_at(text: &str, pos: usize) -> bool {
+    text[..pos]
+        .bytes()
+        .rev()
+        .take_while(|&b| b == b'\\')
+        .count()
+        % 2
+        == 1
+}
+
+fn is_emphasis_punct(ch: char) -> bool {
+    ch.is_ascii_punctuation() || (!ch.is_alphanumeric() && !ch.is_whitespace() && !ch.is_control())
+}
+
+/// 在单个连续普通文本段内按指定定界符（`**`、`~~`、`*`）补扫被严格 CommonMark 侧翼规则拒绝的强调。
+///
+/// 仅在开定界符紧跟标点或闭定界符紧跟标点之后（例如 `测试**加粗！**后续文本`、`**输入：**值`）时触发，
+/// 避免干扰正常单词与已由 `pulldown-cmark` 解析的区间。
+fn scan_delimiter_pair(
+    text: &str,
+    run: &Span,
+    delim: &str,
+    style: Style,
+    skip: &mut Vec<Span>,
+    result: &mut Markdown,
+) {
     let raw = &text[run.clone()];
-    if !raw.contains("：**") {
+    if !raw.contains(delim) {
         return;
     }
-    let mut opening = None;
-    for (relative, _) in raw.match_indices("**") {
-        let pos = run.start + relative;
-        let before = &text[..pos];
-        let after = &text[pos + 2..];
-        if before.ends_with('*')
-            || after.starts_with('*')
-            || before.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+    let ch = delim.as_bytes()[0];
+    let dlen = delim.len();
+    let bytes = text.as_bytes();
+    let mut i = run.start;
+    while i + dlen <= run.end {
+        if bytes[i..].starts_with(delim.as_bytes())
+            && !is_escaped_at(text, i)
+            && !is_skipped(skip, i)
+            && (i == 0 || bytes[i - 1] != ch)
+            && bytes.get(i + dlen) != Some(&ch)
+            && let Some(first_inner) = text[i + dlen..run.end].chars().next()
+            && !first_inner.is_whitespace()
         {
-            continue;
+            let line_end = text[i..run.end]
+                .find('\n')
+                .map_or(run.end, |rel| i + rel);
+            let mut j = i + dlen;
+            let mut found_close = None;
+            while j + dlen <= line_end {
+                if bytes[j..].starts_with(delim.as_bytes())
+                    && !is_escaped_at(text, j)
+                    && !is_skipped(skip, j)
+                    && bytes[j - 1] != ch
+                    && bytes.get(j + dlen) != Some(&ch)
+                    && let Some(last_inner) = text[i + dlen..j].chars().next_back()
+                    && !last_inner.is_whitespace()
+                {
+                    if is_emphasis_punct(first_inner) || is_emphasis_punct(last_inner) {
+                        found_close = Some(j);
+                        break;
+                    }
+                    // 未命中标点边界时不跨过有效闭合候选，直接退出当前起点。
+                    break;
+                }
+                if is_skipped(skip, j) {
+                    break;
+                }
+                let step = text[j..].chars().next().map_or(1, char::len_utf8);
+                j += step;
+            }
+            if let Some(close) = found_close
+                && close > i + dlen
+            {
+                let owner = i..close + dlen;
+                add_marks(result, &owner, [i..i + dlen, close..close + dlen]);
+                result.styles.push(Styled {
+                    range: owner.clone(),
+                    style,
+                });
+                skip.push(owner);
+                *skip = merge_spans(std::mem::take(skip));
+                i = close + dlen;
+                continue;
+            }
         }
-        if before.ends_with('：')
-            && after.starts_with(char::is_alphanumeric)
-            && let Some(start) = opening.take()
+        let step = text[i..].chars().next().map_or(1, char::len_utf8);
+        i += step;
+    }
+}
+
+/// 兼容 Typora 风格的标点紧跟星号/删除线写法（`**加粗！**后续文本`、`*斜体！*后续`、`~~删除！~~后续`）。
+pub(super) fn scan_cjk_emphasis(text: &str, run: Span, result: &mut Markdown) {
+    let raw = &text[run.clone()];
+    if !raw.contains('*') && !raw.contains("~~") {
+        return;
+    }
+    let mut skip = Vec::new();
+    for s in &result.styles {
+        if s.range.start < run.end
+            && s.range.end > run.start
+            && matches!(
+                s.style,
+                Style::Strong | Style::Emphasis | Style::Strike | Style::Code | Style::Link | Style::Math | Style::Ruby
+            )
         {
-            let owner = start..pos + 2;
-            add_marks(result, &owner, [start..start + 2, pos..pos + 2]);
-            result.styles.push(Styled {
-                range: owner,
-                style: Style::Strong,
+            skip.push(s.range.clone());
+        }
+    }
+    for m in &result.markers {
+        if m.token.start < run.end && m.token.end > run.start {
+            skip.push(m.token.clone());
+        }
+    }
+    for r in &result.rubies {
+        if r.range.start < run.end && r.range.end > run.start {
+            skip.push(r.range.clone());
+        }
+    }
+    skip = merge_spans(skip);
+
+    scan_delimiter_pair(text, &run, "**", Style::Strong, &mut skip, result);
+    scan_delimiter_pair(text, &run, "~~", Style::Strike, &mut skip, result);
+    scan_delimiter_pair(text, &run, "*", Style::Emphasis, &mut skip, result);
+}
+
+/// 解码 HTML 常用实体（用于 `<ruby>` 注音文本等轻量提取场景）。
+fn decode_simple_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    input
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", "\u{00A0}")
+}
+
+/// 解析 `<ruby>...</ruby>` 内部字节区间为 `(base_text, rt_text)` 分段（忽略 `<rp>`，容错省略 `</rt>`/`</rp>`）。
+pub(super) fn parse_ruby_inner(inner: &str) -> Vec<RubySegment> {
+    let mut segments: Vec<RubySegment> = Vec::new();
+    let mut cur_base = String::new();
+    let mut cur_rt = String::new();
+    let mut mode = 0u8; // 0 = base, 1 = rt, 2 = rp
+    let mut i = 0usize;
+    let flush = |segments: &mut Vec<RubySegment>, base: &mut String, rt: &mut String| {
+        if !base.is_empty() || !rt.is_empty() {
+            segments.push(RubySegment {
+                base_text: decode_simple_entities(base),
+                rt_text: decode_simple_entities(rt),
             });
-        } else {
-            opening = after
-                .chars()
-                .next()
-                .filter(|c| !c.is_whitespace())
-                .map(|_| pos);
+            base.clear();
+            rt.clear();
         }
+    };
+    while i < inner.len() {
+        let Some(rel) = inner[i..].find('<') else {
+            let text = &inner[i..];
+            match mode {
+                0 => cur_base.push_str(text),
+                1 => cur_rt.push_str(text),
+                _ => {}
+            }
+            break;
+        };
+        if rel > 0 {
+            let text = &inner[i..i + rel];
+            match mode {
+                0 => cur_base.push_str(text),
+                1 => cur_rt.push_str(text),
+                _ => {}
+            }
+        }
+        let tag_start = i + rel;
+        let Some(gt_rel) = inner[tag_start..].find('>') else {
+            break;
+        };
+        let raw_tag = inner[tag_start + 1..tag_start + gt_rel].trim();
+        let closing = raw_tag.starts_with('/');
+        let name = raw_tag
+            .trim_start_matches('/')
+            .split_ascii_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        i = tag_start + gt_rel + 1;
+        match (name.as_str(), closing) {
+            ("rt", false) => {
+                if mode == 1 {
+                    flush(&mut segments, &mut cur_base, &mut cur_rt);
+                }
+                mode = 1;
+            }
+            ("rt", true) => {
+                if mode == 1 {
+                    flush(&mut segments, &mut cur_base, &mut cur_rt);
+                    mode = 0;
+                }
+            }
+            ("rp", false) => {
+                if mode == 1 {
+                    flush(&mut segments, &mut cur_base, &mut cur_rt);
+                }
+                mode = 2;
+            }
+            ("rp", true) => {
+                if mode == 2 {
+                    mode = 0;
+                }
+            }
+            ("rb", false) => {
+                if mode == 1 {
+                    flush(&mut segments, &mut cur_base, &mut cur_rt);
+                }
+                mode = 0;
+            }
+            ("rb", true) => {
+                mode = 0;
+            }
+            _ => {}
+        }
+    }
+    flush(&mut segments, &mut cur_base, &mut cur_rt);
+    segments.retain(|seg| !seg.base_text.is_empty() || !seg.rt_text.is_empty());
+    segments
+}
+
+/// 扫描行内 `<ruby>...</ruby>` 东亚注音标签并登记为可展开编辑的行内元素。
+pub(super) fn scan_ruby_tags(text: &str, skip: &[Span], result: &mut Markdown) {
+    if !text.contains('<') {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 13 <= bytes.len() {
+        if bytes[i] == b'<'
+            && !is_skipped(skip, i)
+            && bytes[i + 1..].len() >= 4
+            && bytes[i + 1..i + 5].eq_ignore_ascii_case(b"ruby")
+            && matches!(bytes.get(i + 5), Some(b'>' | b' ' | b'\t'))
+            && let Some(open_gt_rel) = text[i..].find('>')
+        {
+            let open_end = i + open_gt_rel + 1;
+            let line_end = text[open_end..].find('\n').map_or(text.len(), |r| open_end + r);
+            // 在同一行内查找 `</ruby>`（大小写不敏感）。
+            let mut search = open_end;
+            let mut close_span: Option<(usize, usize)> = None;
+            while search + 7 <= line_end {
+                let Some(lt_rel) = text[search..line_end].find('<') else {
+                    break;
+                };
+                let lt = search + lt_rel;
+                if lt + 6 <= line_end
+                    && bytes[lt + 1] == b'/'
+                    && bytes[lt + 2..lt + 6].eq_ignore_ascii_case(b"ruby")
+                    && let Some(gt_rel) = text[lt + 6..line_end].find('>')
+                    && text[lt + 6..lt + 6 + gt_rel].trim().is_empty()
+                {
+                    close_span = Some((lt, lt + 6 + gt_rel + 1));
+                    break;
+                }
+                search = lt + 1;
+            }
+            if let Some((close_start, close_end)) = close_span {
+                let inner = &text[open_end..close_start];
+                let segments = parse_ruby_inner(inner);
+                if !segments.is_empty() {
+                    let owner = i..close_end;
+                    let display_text: String =
+                        segments.iter().map(|s| s.base_text.as_str()).collect();
+                    add_marks(result, &owner, [i..open_end, close_start..close_end]);
+                    result.styles.push(Styled {
+                        range: owner.clone(),
+                        style: Style::Ruby,
+                    });
+                    result.rubies.push(RubySpan {
+                        range: owner,
+                        segments,
+                        display_text,
+                    });
+                    i = close_end;
+                    continue;
+                }
+            }
+        }
+        let step = text[i..].chars().next().map_or(1, char::len_utf8);
+        i += step;
     }
 }
 

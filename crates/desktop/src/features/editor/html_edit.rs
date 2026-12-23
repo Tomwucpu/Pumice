@@ -123,7 +123,22 @@ impl EditorView {
             let lower = src.to_ascii_lowercase();
             lower.contains("<video") || lower.contains("<audio") || lower.contains("<iframe")
         };
-        let preview_h = if has_media {
+        let is_collapsed_details = {
+            let trimmed = src.trim_start();
+            let first_line = trimmed.lines().next().unwrap_or("");
+            first_line.len() >= 9
+                && first_line.starts_with('<')
+                && first_line[1..].len() >= 7
+                && first_line.as_bytes()[1..8].eq_ignore_ascii_case(b"details")
+                && !pumice_core::is_details_expanded(
+                    first_line,
+                    block.range.start,
+                    &self.editor.open_details,
+                )
+        };
+        let preview_h = if is_collapsed_details {
+            42.0 * self.scale.text_scale.max(0.85)
+        } else if has_media {
             88.0 * self.scale.zoom_scale
         } else {
             (line_count * self.scale.body_line()).clamp(32.0, 260.0 * self.scale.text_scale.max(1.0))

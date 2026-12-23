@@ -1172,10 +1172,55 @@ impl EditorState {
         self.shapes.borrow_mut().clear();
     }
 
+    /// 判断指定 `<details>` 块起点是否被用户切换（与 HTML `open` 属性异或得当前展开态）。
+    pub fn is_details_toggled(&self, block_start: usize) -> bool {
+        self.open_details.contains(&block_start)
+    }
+
     pub fn code_highlight(&self, block: &CodeBlock) -> Rc<Vec<Vec<HighlightToken>>> {
+        let highlight_content = |content: &str| -> Vec<Vec<HighlightToken>> {
+            if !block.fenced || !content.trim_start().starts_with('>') {
+                return highlight_block(block.language.as_deref(), content);
+            }
+            // 嵌套在引用块内的围栏代码块：先剥离行首引用标记与前导空白再做语法高亮，最后把字节区间平移回原始行。
+            let mut stripped = String::with_capacity(content.len());
+            let mut shifts = Vec::new();
+            for raw_line in content.split_inclusive('\n') {
+                let mut pos = 0usize;
+                let bytes = raw_line.as_bytes();
+                let mut saw_quote = false;
+                while pos < bytes.len() {
+                    let ws = bytes[pos..].iter().take_while(|&&b| b == b' ').count();
+                    if ws <= 3 && bytes.get(pos + ws) == Some(&b'>') {
+                        saw_quote = true;
+                        pos += ws + 1;
+                        if matches!(bytes.get(pos), Some(b' ' | b'\t')) {
+                            pos += 1;
+                        }
+                        continue;
+                    }
+                    if saw_quote {
+                        pos += ws;
+                    }
+                    break;
+                }
+                shifts.push(pos);
+                stripped.push_str(&raw_line[pos..]);
+            }
+            let mut lines = highlight_block(block.language.as_deref(), &stripped);
+            for (tokens, &shift) in lines.iter_mut().zip(&shifts) {
+                if shift > 0 {
+                    for token in tokens {
+                        token.range.start += shift;
+                        token.range.end += shift;
+                    }
+                }
+            }
+            lines
+        };
         if let Some(ime) = &self.composition {
             let content = ime.view.slice(block.content.clone());
-            return Rc::new(highlight_block(block.language.as_deref(), &content));
+            return Rc::new(highlight_content(&content));
         }
         let revision = self.doc.revision();
         if let Some(cached) = self.highlights.borrow().get(&block.range.start)
@@ -1184,7 +1229,7 @@ impl EditorState {
             return cached.lines.clone();
         }
         let content = self.doc.slice(block.content.clone());
-        let lines = Rc::new(highlight_block(block.language.as_deref(), &content));
+        let lines = Rc::new(highlight_content(&content));
         let mut cache = self.highlights.borrow_mut();
         cache.retain(|_, entry| entry.revision == revision);
         cache.insert(

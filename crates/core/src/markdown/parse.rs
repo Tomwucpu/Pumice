@@ -3,14 +3,14 @@
 use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 use super::model::{
-    AlertSpan, Block, BlockKind, CodeBlock, FootnoteDefSpan, FootnoteRefSpan, Heading, HtmlBlock,
-    InlineSpan, ItemMark, Link, Mark, Markdown, MarkdownOptions, MathKind, Picture,
-    PictureSizing, Replacement, Span, Style, Styled, Task, normalize_footnote_key,
+    AbbrSpan, AlertSpan, Block, BlockKind, CodeBlock, FootnoteDefSpan, FootnoteRefSpan, Heading,
+    HtmlBlock, InlineSpan, ItemMark, Link, LinkDefSpan, Mark, Markdown, MarkdownOptions, MathKind,
+    Picture, PictureSizing, Replacement, Span, Style, Styled, Task, normalize_footnote_key,
 };
 use crate::blocks::AlertKind;
 use super::scanners::{
-    build_skip_ranges, scan_bare_urls, scan_emoji, scan_escapes, scan_highlights,
-    scan_strong_labels, scan_sup_sub, scan_undefined_footnotes, text_replacement,
+    build_skip_ranges, scan_bare_urls, scan_cjk_emphasis, scan_emoji, scan_escapes,
+    scan_highlights, scan_ruby_tags, scan_sup_sub, scan_undefined_footnotes, text_replacement,
 };
 
 fn push_marks(
@@ -235,37 +235,73 @@ fn is_line_break_tag(raw: &str) -> bool {
     inner.eq_ignore_ascii_case("br")
 }
 
-/// 识别允许参与行内排版的标签，其他 HTML 交给原文显示。
-fn inline_html_tag(raw: &str) -> Option<(&str, bool)> {
+/// 识别允许参与行内排版的标签（大小写不敏感），其他 HTML 交给原文显示。
+fn inline_html_tag(raw: &str) -> Option<(String, bool)> {
     let inner = raw.strip_prefix('<')?.strip_suffix('>')?.trim();
     if inner.ends_with('/') {
         return None;
     }
-    let tag = inner.trim_start_matches('/').split_ascii_whitespace().next()?;
+    let closing = inner.starts_with('/');
+    let tag = inner
+        .trim_start_matches('/')
+        .split_ascii_whitespace()
+        .next()?
+        .to_ascii_lowercase();
     matches!(
-        tag,
-        "u" | "kbd" | "mark" | "span" | "s" | "del" | "sup" | "sub"
+        tag.as_str(),
+        "u" | "ins"
+            | "kbd"
+            | "mark"
+            | "span"
+            | "s"
+            | "del"
+            | "strike"
+            | "sup"
+            | "sub"
+            | "small"
+            | "big"
+            | "abbr"
+            | "b"
+            | "strong"
+            | "i"
+            | "em"
+            | "code"
     )
-    .then_some((tag, inner.starts_with('/')))
+    .then_some((tag, closing))
 }
 
-/// 按属性边界查找引号包围的 style 值，跳过其他属性的完整值。
-fn html_style(raw: &str) -> Option<&str> {
-    let mut rest = raw.get(raw.find(char::is_whitespace)?..)?.trim_start();
+/// 按属性边界查找引号包围的指定 HTML 属性值（大小写不敏感）。
+fn html_attr(raw: &str, target: &str) -> Option<String> {
+    let inner = raw.strip_prefix('<')?.strip_suffix('>')?.trim();
+    let mut rest = inner.get(inner.find(char::is_whitespace)?..)?.trim_start();
     while !rest.is_empty() {
-        let (name, value) = rest.split_once('=')?;
-        let value = value.trim_start();
-        let quote = value.chars().next()?;
+        let eq = rest.find('=')?;
+        let name = rest[..eq].trim();
+        let after_eq = rest[eq + 1..].trim_start();
+        let quote = after_eq.chars().next()?;
         if !matches!(quote, '\'' | '"') {
-            return None;
+            let end = after_eq
+                .find(char::is_whitespace)
+                .unwrap_or(after_eq.len());
+            let body = &after_eq[..end];
+            if name.eq_ignore_ascii_case(target) {
+                return Some(unescape_html_attr(body));
+            }
+            rest = after_eq[end..].trim_start();
+            continue;
         }
-        let (body, tail) = value[1..].split_once(quote)?;
-        if name.trim() == "style" {
-            return Some(body);
+        let (body, tail) = after_eq[1..].split_once(quote)?;
+        if name.eq_ignore_ascii_case(target) {
+            return Some(unescape_html_attr(body));
         }
         rest = tail.trim_start();
     }
     None
+}
+
+/// 按属性边界查找引号包围的 style 值，跳过其他属性的完整值。
+fn html_style(raw: &str) -> Option<String> {
+    html_attr(raw, "style")
 }
 
 fn unescape_html_attr(value: &str) -> String {
@@ -522,7 +558,21 @@ fn is_pure_html_images(source: &str, tags: &[Span]) -> bool {
     tail.is_empty() || tail.eq_ignore_ascii_case("</img>")
 }
 
-/// 判断是否为 Markdown 跨空行折叠块（`<details>\n<summary>...</summary>` 或 `</details>`）外框行。
+/// 判断是否为 `<details ...>` 开标签（大小写不敏感，允许 `open` 等属性）。
+fn is_details_open_tag(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.len() < 9 || !trimmed.ends_with('>') {
+        return false;
+    }
+    let Some(rest) = trimmed.strip_prefix('<') else {
+        return false;
+    };
+    rest.len() >= 7
+        && rest.as_bytes()[..7].eq_ignore_ascii_case(b"details")
+        && matches!(rest.as_bytes().get(7), Some(b'>' | b' ' | b'\t'))
+}
+
+/// 判断是否为 Markdown 跨空行折叠块（`<details...>\n<summary>...</summary>` 或 `</details>`）外框行。
 fn is_details_markdown_wrapper(source: &str) -> bool {
     let mut lines = source.lines().map(str::trim).filter(|l| !l.is_empty());
     let Some(first) = lines.next() else {
@@ -531,12 +581,13 @@ fn is_details_markdown_wrapper(source: &str) -> bool {
     if first.eq_ignore_ascii_case("</details>") {
         return lines.next().is_none();
     }
-    if first.eq_ignore_ascii_case("<details>") {
+    if is_details_open_tag(first) {
         return match lines.next() {
             None => true,
             Some(second) => {
-                second.starts_with("<summary>")
-                    && second.ends_with("</summary>")
+                let lower = second.to_ascii_lowercase();
+                lower.starts_with("<summary")
+                    && lower.ends_with("</summary>")
                     && lines.next().is_none()
             }
         };
@@ -659,6 +710,159 @@ fn parse_footnote_def_header(
     Some((open, label, close, content_start..trimmed_end))
 }
 
+/// 计算缩进代码块单行前导的 CommonMark 语法缩进字节数（最多 4 列，Tab 按 4 列对齐）。
+pub(super) fn indented_code_prefix_len(line: &str) -> usize {
+    let mut cols = 0usize;
+    let mut bytes = 0usize;
+    for b in line.bytes() {
+        if cols >= 4 {
+            break;
+        }
+        match b {
+            b' ' => {
+                cols += 1;
+                bytes += 1;
+            }
+            b'\t' => {
+                bytes += 1;
+                break;
+            }
+            _ => break,
+        }
+    }
+    bytes
+}
+
+/// 统计前缀字符串的显示列数（Tab 按 4 列对齐）。
+fn display_indent_cols(prefix: &str) -> usize {
+    let mut cols = 0usize;
+    for b in prefix.bytes() {
+        match b {
+            b'\t' => cols += 4 - (cols % 4),
+            _ => cols += 1,
+        }
+    }
+    cols
+}
+
+/// 计算嵌套在引用/列表内的围栏代码块正文单行前导需要隐藏的容器前缀字节数。
+pub(super) fn nested_code_line_prefix_len(
+    line: &str,
+    container_quotes: usize,
+    open_col: usize,
+) -> usize {
+    let bytes = line.as_bytes();
+    let mut pos = 0usize;
+    let mut cols = 0usize;
+    let mut seen_quotes = 0usize;
+    while seen_quotes < container_quotes && pos < bytes.len() {
+        let ws = bytes[pos..].iter().take_while(|&&b| b == b' ').count();
+        if ws > 3 || bytes.get(pos + ws) != Some(&b'>') {
+            break;
+        }
+        pos += ws + 1;
+        cols += ws + 1;
+        if let Some(&after) = bytes.get(pos) {
+            if after == b' ' {
+                pos += 1;
+                cols += 1;
+            } else if after == b'\t' {
+                pos += 1;
+                cols += 4 - (cols % 4);
+            }
+        }
+        seen_quotes += 1;
+    }
+    while cols < open_col && pos < bytes.len() {
+        match bytes[pos] {
+            b' ' => {
+                pos += 1;
+                cols += 1;
+            }
+            b'\t' => {
+                let next_cols = cols + (4 - (cols % 4));
+                if next_cols <= open_col {
+                    pos += 1;
+                    cols = next_cols;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    pos
+}
+
+/// 解析引用式链接定义 `[label]: dest "title"` 的各子区间。
+fn parse_link_def(text: &str, start: usize, end: usize) -> Option<LinkDefSpan> {
+    let raw = text.get(start..end)?;
+    let lead = raw.bytes().take_while(|&b| b == b' ').count();
+    if lead > 3 || !raw[lead..].starts_with('[') {
+        return None;
+    }
+    let label_rel_end = link_label_end(&raw[lead..])?;
+    let colon_rel = lead + label_rel_end + 1;
+    if raw.as_bytes().get(colon_rel) != Some(&b':') {
+        return None;
+    }
+    let label = start + lead..start + lead + label_rel_end + 1;
+    let mut cursor = colon_rel + 1;
+    let after_colon = raw.get(cursor..)?;
+    cursor += after_colon
+        .bytes()
+        .take_while(|b| b.is_ascii_whitespace())
+        .count();
+    let rest = raw.get(cursor..)?;
+    if rest.is_empty() {
+        return None;
+    }
+    let (dest_start_rel, dest_end_rel) = if rest.starts_with('<') {
+        let gt = rest[1..].find('>')?;
+        (cursor, cursor + gt + 2)
+    } else {
+        let len = rest
+            .bytes()
+            .take_while(|b| !b.is_ascii_whitespace())
+            .count();
+        (cursor, cursor + len)
+    };
+    if dest_end_rel <= dest_start_rel {
+        return None;
+    }
+    let dest = start + dest_start_rel..start + dest_end_rel;
+    let dest_str = text[dest.clone()].trim_matches(|c| c == '<' || c == '>');
+    let is_data_url = dest_str
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+        && dest_str.len() > 64;
+
+    let tail = raw.get(dest_end_rel..)?;
+    let tail_ws = tail
+        .bytes()
+        .take_while(|b| b.is_ascii_whitespace())
+        .count();
+    let title_slice = tail.get(tail_ws..)?;
+    let title = if title_slice.starts_with('"')
+        || title_slice.starts_with('\'')
+        || title_slice.starts_with('(')
+    {
+        let title_start = start + dest_end_rel + tail_ws;
+        let title_end = title_start + title_slice.trim_end().len();
+        (title_end > title_start).then_some(title_start..title_end)
+    } else {
+        None
+    };
+
+    Some(LinkDefSpan {
+        range: start..end,
+        label,
+        dest,
+        title,
+        is_data_url,
+    })
+}
+
 pub(super) fn pulldown_options(markdown_options: MarkdownOptions) -> Options {
     let mut options = Options::ENABLE_TABLES
         | Options::ENABLE_TASKLISTS
@@ -755,13 +959,21 @@ impl Markdown {
         let parser = Parser::new_ext(&masked, options);
         // 引用定义由解析器收集，不出现在普通事件流中。
         for (_, def) in parser.reference_definitions().iter() {
-            push_block(
-                &mut blocks,
-                BlockKind::Paragraph,
-                offset + def.span.start,
-                offset + def.span.end,
-                &starts,
-            );
+            let def_start = offset + def.span.start;
+            let def_end = offset + def.span.end;
+            let trimmed_end = text
+                .get(def_start..def_end)
+                .map_or(def_end, |s| def_start + s.trim_end_matches(['\r', '\n']).len());
+            // `[^label]: ...` / `[^]: ...` 属于脚注定义，不归入引用链接定义。
+            let is_footnote_def = parse_footnote_def_header(text, def_start, trimmed_end).is_some();
+            if !is_footnote_def
+                && let Some(parsed_def) = parse_link_def(text, def_start, trimmed_end)
+            {
+                result.link_defs.push(parsed_def);
+                push_block(&mut blocks, BlockKind::LinkDef, def_start, def_end, &starts);
+            } else {
+                push_block(&mut blocks, BlockKind::Paragraph, def_start, def_end, &starts);
+            }
         }
         let mut literal_run: Option<Span> = None;
         for (event, range) in parser.into_offset_iter() {
@@ -780,7 +992,7 @@ impl Markdown {
                 .is_some_and(|run| !literal || run.end != range.start)
                 && let Some(run) = literal_run.take()
             {
-                scan_strong_labels(text, run, &mut result);
+                scan_cjk_emphasis(text, run, &mut result);
             }
             if literal {
                 literal_run.get_or_insert_with(|| range.clone()).end = range.end;
@@ -880,7 +1092,6 @@ impl Markdown {
                     Some(Style::Code)
                 }
                 Event::Start(Tag::CodeBlock(kind)) => {
-                    open.push((BlockKind::Code, range.start));
                     let language = match &kind {
                         CodeBlockKind::Fenced(info) => info
                             .split_whitespace()
@@ -890,13 +1101,51 @@ impl Markdown {
                             .map(str::to_owned),
                         CodeBlockKind::Indented => None,
                     };
+                    let mut block_range = range.clone();
                     let mut fenced = false;
                     let mut open_line = range.start..range.start;
                     let mut info_span = range.start..range.start;
                     let mut content = range.clone();
                     let mut close_line = None;
-                    if matches!(kind, CodeBlockKind::Fenced(_)) {
+                    if matches!(kind, CodeBlockKind::Indented) {
+                        // pulldown-cmark 将缩进代码块起点落在首行 4 空格之后，这里归一化回首行行首。
+                        let first_line_idx = line_of(&starts, range.start);
+                        let first_line_start = starts[first_line_idx];
+                        if text
+                            .get(first_line_start..range.start)
+                            .is_some_and(|lead| lead.bytes().all(|b| matches!(b, b' ' | b'\t')))
+                        {
+                            block_range.start = first_line_start;
+                        }
+                        content = block_range.clone();
+                        // 在实时模式下隐藏缩进代码块每行前导的 4 空格（或 1 个 Tab）语法缩进。
+                        let mut pos = block_range.start;
+                        if let Some(full) = text.get(block_range.clone()) {
+                            for raw_line in full.split_inclusive('\n') {
+                                let body = raw_line.trim_end_matches(['\r', '\n']);
+                                let hide = indented_code_prefix_len(body);
+                                if hide > 0 {
+                                    add_block_marks(
+                                        &mut result,
+                                        &block_range,
+                                        [pos..pos + hide],
+                                    );
+                                }
+                                pos += raw_line.len();
+                            }
+                        }
+                    } else if matches!(kind, CodeBlockKind::Fenced(_)) {
                         fenced = true;
+                        let open_line_start = starts[line_of(&starts, range.start)];
+                        let open_prefix_len = range.start.saturating_sub(open_line_start);
+                        let open_prefix_slice =
+                            text.get(open_line_start..range.start).unwrap_or("");
+                        // 仅当开围栏前面全是空白/引用标记时视为嵌套容器前缀。
+                        let container_quotes = open_prefix_slice
+                            .bytes()
+                            .filter(|&b| b == b'>')
+                            .count();
+                        let open_col = display_indent_cols(open_prefix_slice);
                         let mut lines = source.split_inclusive('\n');
                         if let Some(first) = lines.next() {
                             let first_body = first.trim_end_matches(['\r', '\n']);
@@ -913,23 +1162,53 @@ impl Markdown {
                             let content_start = (range.start + first.len()).min(range.end);
                             let mut content_end = range.end;
                             if let Some(last) = lines.last() {
-                                let offset = range.end - last.len();
-                                let closing = last.trim();
+                                let last_offset = range.end - last.len();
+                                let last_body = last.trim_end_matches(['\r', '\n']);
+                                let last_prefix = if container_quotes > 0 {
+                                    super::guard::strip_container_prefix(last_body)
+                                } else {
+                                    0
+                                };
+                                let closing = last_body[last_prefix..].trim();
                                 if length >= 3
                                     && closing.len() >= length
                                     && closing.bytes().all(|ch| Some(ch) == marker)
                                 {
                                     close_line = Some(
-                                        offset..offset + last.trim_end_matches(['\r', '\n']).len(),
+                                        last_offset..last_offset + last_body.len(),
                                     );
-                                    content_end = offset.max(content_start);
+                                    content_end = last_offset.max(content_start);
                                 }
                             }
                             content = content_start..content_end;
+                            // 嵌套在引用/列表内的围栏代码块：隐藏每行正文前导的容器前缀与列表续行缩进。
+                            if open_prefix_len > 0
+                                && content.start < content.end
+                                && let Some(body_slice) = text.get(content.clone())
+                            {
+                                let mut pos = content.start;
+                                for raw_line in body_slice.split_inclusive('\n') {
+                                    let line_body = raw_line.trim_end_matches(['\r', '\n']);
+                                    let hide = nested_code_line_prefix_len(
+                                        line_body,
+                                        container_quotes,
+                                        open_col,
+                                    );
+                                    if hide > 0 {
+                                        add_block_marks(
+                                            &mut result,
+                                            &block_range,
+                                            [pos..pos + hide],
+                                        );
+                                    }
+                                    pos += raw_line.len();
+                                }
+                            }
                         }
                     }
+                    open.push((BlockKind::Code, block_range.start));
                     result.code_blocks.push(CodeBlock {
-                        range: range.clone(),
+                        range: block_range.clone(),
                         fenced,
                         language,
                         open_line,
@@ -937,7 +1216,11 @@ impl Markdown {
                         content,
                         close_line,
                     });
-                    Some(Style::Code)
+                    result.styles.push(Styled {
+                        range: block_range,
+                        style: Style::Code,
+                    });
+                    None
                 }
                 Event::End(TagEnd::CodeBlock) => {
                     close_block(&mut open, &mut blocks, range.end, &starts);
@@ -1278,14 +1561,29 @@ impl Markdown {
                     } else if html_stack.last().is_some_and(|(tag, _)| *tag == name) {
                         let (_, opening) = html_stack.pop().unwrap();
                         let owner = opening.start..range.end;
-                        let mut styles = match name {
-                            "u" => vec![Style::Underline],
+                        let mut styles = match name.as_str() {
+                            "u" | "ins" => vec![Style::Underline],
                             "kbd" => vec![Style::Keyboard],
-                            "s" | "del" => vec![Style::Strike],
+                            "s" | "del" | "strike" => vec![Style::Strike],
                             "sup" => vec![Style::Superscript],
                             "sub" => vec![Style::Subscript],
+                            "small" => vec![Style::Small],
+                            "big" => vec![Style::Big],
+                            "b" | "strong" => vec![Style::Strong],
+                            "i" | "em" => vec![Style::Emphasis],
+                            "code" => vec![Style::Code],
+                            "abbr" => vec![Style::Abbr],
                             _ => Vec::new(),
                         };
+                        if name == "abbr"
+                            && let Some(title) = html_attr(&text[opening.clone()], "title")
+                            && !title.is_empty()
+                        {
+                            result.abbrs.push(AbbrSpan {
+                                range: owner.clone(),
+                                title,
+                            });
+                        }
                         let mut has_bg = false;
                         if let Some(css) = html_style(&text[opening.clone()]) {
                             for declaration in css.split(';') {
@@ -1468,9 +1766,11 @@ impl Markdown {
             }
         }
         if let Some(run) = literal_run {
-            scan_strong_labels(text, run, &mut result);
+            scan_cjk_emphasis(text, run, &mut result);
         }
 
+        let base_skip = build_skip_ranges(&result);
+        scan_ruby_tags(text, &base_skip, &mut result);
         let skip = build_skip_ranges(&result);
         scan_undefined_footnotes(text, &skip, &mut result);
         if markdown_options.highlight {
@@ -1510,6 +1810,9 @@ impl Markdown {
         result.links.sort_by_key(|link| link.range.start);
         result.footnote_defs.sort_by_key(|def| def.range.start);
         result.footnote_refs.sort_by_key(|r| r.range.start);
+        result.link_defs.sort_by_key(|def| def.range.start);
+        result.abbrs.sort_by_key(|abbr| abbr.range.start);
+        result.rubies.sort_by_key(|ruby| ruby.range.start);
         result.replacements.sort_by_key(|item| item.range.start);
         result.emojis.sort_by_key(|item| item.range.start);
         result.code_blocks.sort_by_key(|b| b.range.start);
@@ -1559,21 +1862,34 @@ impl Markdown {
             if let (Some(open), Some(close)) = (open, close)
                 && open.end <= close.start
             {
-                let kind = match &text[open.clone()] {
+                let open_str = text[open.clone()].to_ascii_lowercase();
+                let kind = match open_str.as_str() {
                     "**" | "__" => Style::Strong,
                     "*" | "_" => Style::Emphasis,
                     "~~" => Style::Strike,
                     "==" => Style::Highlight,
                     "^" => Style::Superscript,
                     "~" => Style::Subscript,
-                    "<u>" => Style::Underline,
+                    "<u>" | "<ins>" => Style::Underline,
                     "<kbd>" => Style::Keyboard,
-                    "<s>" | "<del>" => Style::Strike,
+                    "<s>" | "<del>" | "<strike>" => Style::Strike,
                     "<sup>" => Style::Superscript,
                     "<sub>" => Style::Subscript,
+                    "<small>" => Style::Small,
+                    "<big>" => Style::Big,
+                    "<b>" | "<strong>" => Style::Strong,
+                    "<i>" | "<em>" => Style::Emphasis,
                     "$" | "$$" | "\\(" => Style::Math,
                     "[" | "<" => Style::Link,
                     "[^" => Style::Footnote,
+                    s if s.starts_with("<abbr") => Style::Abbr,
+                    s if s.starts_with("<ruby") => Style::Ruby,
+                    s if s.starts_with("<ins") => Style::Underline,
+                    s if s.starts_with("<mark") => Style::Highlight,
+                    s if s.starts_with("<small") => Style::Small,
+                    s if s.starts_with("<big") => Style::Big,
+                    s if s.starts_with("<code") => Style::Code,
+                    s if s.starts_with("<span") => Style::HtmlTextColor(0),
                     _ => Style::Code,
                 };
                 let content = open.end..close.start;

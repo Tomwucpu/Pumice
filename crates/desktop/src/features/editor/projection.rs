@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use gpui::*;
-use pumice_core::{HighlightToken, Markdown, Style as MarkdownStyle, TokenKind};
+use pumice_core::{HighlightToken, Markdown, RubySegment, Style as MarkdownStyle, TokenKind};
 
 use super::{layout::RenderMode, math_render::FormulaImage};
 use crate::ui::{
@@ -44,6 +44,10 @@ pub struct Projection {
     code_spans: Vec<Range<usize>>,
     pub(crate) key_spans: Vec<Range<usize>>,
     pub(crate) footnote_spans: Vec<Range<usize>>,
+    /// `<abbr>` 虚线下划线显示字节区间。
+    pub(crate) abbr_spans: Vec<Range<usize>>,
+    /// 折叠态 `<ruby>` 注音片段（显示字节区间与基字/注音分段）。
+    pub(crate) ruby_spans: Vec<(Range<usize>, Vec<RubySegment>)>,
     bg_pill_spans: Vec<(Range<usize>, Hsla)>,
     hit_spans: Vec<Range<usize>>,
     pub(crate) display: SharedString,
@@ -175,6 +179,22 @@ impl Projection {
         let footnote_def = (!source && !in_code)
             .then(|| syntax.and_then(|s| s.footnote_def_at(start)))
             .flatten();
+        let link_def = (!source && !in_code && footnote_def.is_none())
+            .then(|| syntax.and_then(|s| s.link_def_on_line(span.start, span.end)))
+            .flatten();
+        let rubies: Vec<&pumice_core::RubySpan> = (!source && !in_code)
+            .then(|| {
+                syntax.into_iter().flat_map(|s| {
+                    let idx = s.rubies.partition_point(|r| r.range.end <= start);
+                    s.rubies[idx..]
+                        .iter()
+                        .take_while(|r| r.range.start < span.end)
+                        .filter(|r| r.range.end <= span.end)
+                })
+            })
+            .into_iter()
+            .flatten()
+            .collect();
         let fence_line = syntax.is_some_and(|syntax| {
             syntax.code_block_at(start).is_some_and(|block| {
                 block.open_line.start == start
@@ -232,6 +252,20 @@ impl Projection {
                 points.push(r.end.clamp(span.start, span.end));
             }
         }
+        if let Some(def) = link_def {
+            points.push(def.label.start.clamp(span.start, span.end));
+            points.push(def.label.end.clamp(span.start, span.end));
+            points.push(def.dest.start.clamp(span.start, span.end));
+            points.push(def.dest.end.clamp(span.start, span.end));
+            if let Some(title) = &def.title {
+                points.push(title.start.clamp(span.start, span.end));
+                points.push(title.end.clamp(span.start, span.end));
+            }
+        }
+        for ruby in &rubies {
+            points.push(ruby.range.start.clamp(span.start, span.end));
+            points.push(ruby.range.end.clamp(span.start, span.end));
+        }
         if let Some(strike_from) = task_strike_from {
             points.push(strike_from.clamp(span.start, span.end));
         }
@@ -248,6 +282,8 @@ impl Projection {
             code_spans: Vec::new(),
             key_spans: Vec::new(),
             footnote_spans: Vec::new(),
+            abbr_spans: Vec::new(),
+            ruby_spans: Vec::new(),
             bg_pill_spans: Vec::new(),
             hit_spans: Vec::new(),
             display: "".into(),
@@ -299,12 +335,103 @@ impl Projection {
             let fn_size = scale.footnote_size();
             result.font_size = px(fn_size);
             result.line_height = px(fn_size * 1.45);
+        } else if link_def.is_some() {
+            // 对齐 Typora `.footnotes.md-def-link`：`font-size: 0.9rem`。
+            result.font_size = px(scale.body_size() * 0.9);
+            result.line_height = px(scale.body_line() * 0.9);
         }
         let mut display = String::new();
         let mut last_code_source: Option<Range<usize>> = None;
         let mut last_footnote_source: Option<Range<usize>> = None;
+        let mut last_abbr_source: Option<Range<usize>> = None;
+        let mut emitted_rubies: Vec<usize> = Vec::new();
+        let mut emitted_data_defs: Vec<usize> = Vec::new();
         for pair in points.windows(2) {
             let range = pair[0]..pair[1];
+            // 折叠态 `<ruby>`：整个区间合并为一个原子注音片段，绕过单标签隐藏逻辑。
+            if let Some(ruby) = rubies
+                .iter()
+                .find(|r| r.range.contains(&range.start) && !revealed.contains(&r.range))
+            {
+                if emitted_rubies.contains(&ruby.range.start) {
+                    continue;
+                }
+                emitted_rubies.push(ruby.range.start);
+                let d_start = display.len();
+                let d_end = d_start + ruby.display_text.len();
+                display.push_str(&ruby.display_text);
+                let run = TextRun {
+                    len: ruby.display_text.len(),
+                    font: font(theme.font()),
+                    color: theme.text.primary.into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                result.ruby_spans.push((d_start..d_end, ruby.segments.clone()));
+                result.ranges.push(ProjectedRange {
+                    source: ruby.range.clone(),
+                    display: d_start..d_end,
+                    collapsed_replacement: true,
+                });
+                result.runs.push(run);
+                result.run_scales.push(RunScale::NORMAL);
+                last_code_source = None;
+                last_footnote_source = None;
+                last_abbr_source = None;
+                continue;
+            }
+            // 引用链接定义超长 `data:` Base64 URL：失焦折叠为摘要胶囊，光标进入后展开完整原文。
+            // 若超长 URL 被行分片切成多个 `Row`，仅在起始分片输出摘要，后续续行分片直接折叠跳过，
+            // 避免 `def.dest.start - start` 下溢并防止重复绘制摘要胶囊。
+            if let Some(def) = link_def
+                && def.is_data_url
+                && def.dest.contains(&range.start)
+                && !revealed.contains(&def.dest)
+            {
+                if def.dest.start < start {
+                    // 续行分片：记录空折叠映射，避免在失焦态重复输出残余 base64 文本。
+                    result.ranges.push(ProjectedRange {
+                        source: range,
+                        display: display.len()..display.len(),
+                        collapsed_replacement: true,
+                    });
+                    continue;
+                }
+                if emitted_data_defs.contains(&def.dest.start) {
+                    continue;
+                }
+                emitted_data_defs.push(def.dest.start);
+                let local_start = def.dest.start - start;
+                let local_end = def.dest.end.min(span.end).saturating_sub(start).min(raw.len());
+                let raw_dest = raw.get(local_start..local_end).unwrap_or("");
+                let summary = data_url_summary(raw_dest);
+                let d_start = display.len();
+                let d_end = d_start + summary.len();
+                display.push_str(&summary);
+                let run = TextRun {
+                    len: summary.len(),
+                    font: font(theme.mono()),
+                    color: theme.text.muted.into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                result
+                    .bg_pill_spans
+                    .push((d_start..d_end, theme.surfaces.code_bg.into()));
+                result.ranges.push(ProjectedRange {
+                    source: def.dest.start..def.dest.end.min(span.end),
+                    display: d_start..d_end,
+                    collapsed_replacement: true,
+                });
+                result.runs.push(run);
+                result.run_scales.push(RunScale::INLINE_CODE);
+                last_code_source = None;
+                last_footnote_source = None;
+                last_abbr_source = None;
+                continue;
+            }
             if hidden.iter().any(|mark| mark.token.contains(&range.start)) {
                 continue;
             }
@@ -314,7 +441,7 @@ impl Projection {
             let task_done_content = task_strike_from.is_some_and(|from| range.start >= from);
             let base_color = if task_done_content {
                 theme.text.muted
-            } else if footnote_def.is_some() {
+            } else if footnote_def.is_some() || link_def.is_some() {
                 theme.text.secondary
             } else {
                 theme.text.primary
@@ -407,6 +534,18 @@ impl Projection {
                     run.font.weight = FontWeight::BOLD;
                 }
             }
+            if let Some(def) = link_def {
+                if def.label.contains(&range.start) {
+                    run.font.weight = FontWeight::BOLD;
+                    run.color = theme.text.secondary.into();
+                } else if def.title.as_ref().is_some_and(|t| t.contains(&range.start)) {
+                    run.color = theme.text.muted.into();
+                    run.font.style = FontStyle::Italic;
+                } else if !def.dest.contains(&range.start) {
+                    run.color = theme.text.muted.into();
+                }
+            }
+            let mut abbr_source: Option<Range<usize>> = None;
             for style in styles
                 .iter()
                 .filter(|style| style.range.contains(&range.start))
@@ -518,6 +657,28 @@ impl Projection {
                             };
                         }
                     }
+                    MarkdownStyle::Small => {
+                        if !source && !in_code {
+                            run_scale = RunScale {
+                                scale: 0.82,
+                                y_shift: 0.0,
+                            };
+                        }
+                    }
+                    MarkdownStyle::Big => {
+                        if !source && !in_code {
+                            run_scale = RunScale {
+                                scale: 1.18,
+                                y_shift: 0.0,
+                            };
+                        }
+                    }
+                    MarkdownStyle::Abbr => {
+                        if !source && !in_code {
+                            abbr_source = Some(style.range.clone());
+                        }
+                    }
+                    MarkdownStyle::Ruby => {}
                     MarkdownStyle::Quote | MarkdownStyle::Rule | MarkdownStyle::Task(_) => {}
                     MarkdownStyle::Heading(_) => {}
                 }
@@ -540,6 +701,7 @@ impl Projection {
                 run.underline = None;
                 run.background_color = None;
                 inline_code_source = None;
+                abbr_source = None;
                 if footnote_ref_source.is_none() {
                     run_scale = RunScale::NORMAL;
                 }
@@ -683,6 +845,20 @@ impl Projection {
             } else if run.len > 0 {
                 last_footnote_source = None;
             }
+            if run.len > 0
+                && let Some(src) = abbr_source
+            {
+                if last_abbr_source.as_ref() == Some(&src)
+                    && let Some(last) = result.abbr_spans.last_mut()
+                {
+                    last.end = d_end;
+                } else {
+                    result.abbr_spans.push(d_start..d_end);
+                }
+                last_abbr_source = Some(src);
+            } else if run.len > 0 {
+                last_abbr_source = None;
+            }
             if d_start < d_end
                 && !in_code_pill
                 && !in_key_pill
@@ -753,6 +929,8 @@ impl Projection {
             || !self.code_spans.is_empty()
             || !self.key_spans.is_empty()
             || !self.footnote_spans.is_empty()
+            || !self.abbr_spans.is_empty()
+            || !self.ruby_spans.is_empty()
             || !self.bg_pill_spans.is_empty()
             || !self.hard_breaks.is_empty()
     }
@@ -943,6 +1121,37 @@ pub(crate) fn should_draw_heading_underline(
     matches!(heading, Some(1 | 2)) && last_row_of_line && !setext_line
 }
 
+/// 已排版的单个 `<ruby>` 注音分段，供绘制层将注音居中绘制于基字正上方。
+#[derive(Clone)]
+pub(crate) struct ShapedRubySeg {
+    pub base: WrappedLine,
+    pub rt: WrappedLine,
+    pub base_x: Pixels,
+    pub rt_x: Pixels,
+    pub base_y: Pixels,
+    pub rt_y: Pixels,
+    pub rt_h: Pixels,
+    pub slot_w: Pixels,
+}
+
+/// 生成超长 `data:` URL 的紧凑可读摘要（例如 `data:image/png;base64,…`）。
+pub(crate) fn data_url_summary(raw_dest: &str) -> String {
+    let trimmed = raw_dest.trim().trim_matches(|c| c == '<' || c == '>');
+    let Some((header, _)) = trimmed.split_once(',') else {
+        return "data:…".to_owned();
+    };
+    let head = if header.len() > 40 {
+        let mut end = 40;
+        while end > 0 && !header.is_char_boundary(end) {
+            end -= 1;
+        }
+        &header[..end]
+    } else {
+        header
+    };
+    format!("{head},…")
+}
+
 #[derive(Clone)]
 pub(crate) struct RichChunk {
     pub display_range: Range<usize>,
@@ -952,6 +1161,7 @@ pub(crate) struct RichChunk {
     pub shaped: Option<WrappedLine>,
     pub(super) formula: Option<FormulaImage>,
     pub formula_scale: f32,
+    pub(crate) ruby: Option<Vec<ShapedRubySeg>>,
 }
 
 #[derive(Clone)]
@@ -1009,6 +1219,7 @@ pub(super) fn display_formula_shape(
                 shaped: None,
                 formula: Some(image),
                 formula_scale: 1.0,
+                ruby: None,
             }],
         }]),
         projection: Projection {
@@ -1022,6 +1233,8 @@ pub(super) fn display_formula_shape(
             code_spans: vec![],
             key_spans: vec![],
             footnote_spans: vec![],
+            abbr_spans: vec![],
+            ruby_spans: vec![],
             bg_pill_spans: vec![],
             hit_spans: vec![],
             display: " ".into(),
@@ -1247,6 +1460,10 @@ pub(crate) fn shape_rich_row(
         cut_points.push(formula.start.min(display.len()));
         cut_points.push(formula.end.min(display.len()));
     }
+    for (ruby_range, _) in &projection.ruby_spans {
+        cut_points.push(ruby_range.start.min(display.len()));
+        cut_points.push(ruby_range.end.min(display.len()));
+    }
     for span in &projection.code_spans {
         cut_points.push(span.start.min(display.len()));
         cut_points.push(span.end.min(display.len()));
@@ -1269,7 +1486,13 @@ pub(crate) fn shape_rich_row(
     cut_points.sort_unstable();
     cut_points.dedup();
 
-    let mut pieces: Vec<(Range<usize>, RunScale, Option<FormulaImage>, InlineInset)> = Vec::new();
+    let mut pieces: Vec<(
+        Range<usize>,
+        RunScale,
+        Option<FormulaImage>,
+        Option<&[RubySegment]>,
+        InlineInset,
+    )> = Vec::new();
     for pair in cut_points.windows(2) {
         let seg = pair[0]..pair[1];
         if seg.is_empty() {
@@ -1284,8 +1507,13 @@ pub(crate) fn shape_rich_row(
             .iter()
             .find(|(r, _)| r.start <= seg.start && seg.end <= r.end)
             .map(|(_, img)| img.clone());
+        let ruby = projection
+            .ruby_spans
+            .iter()
+            .find(|(r, _)| r.start <= seg.start && seg.end <= r.end)
+            .map(|(_, segs)| segs.as_slice());
         let inset = inline_inset_for_piece(projection, &seg, formula.is_some());
-        pieces.push((seg, rs, formula, inset));
+        pieces.push((seg, rs, formula, ruby, inset));
     }
 
     let mut sublines = Vec::new();
@@ -1307,6 +1535,12 @@ pub(crate) fn shape_rich_row(
                         image.descent * chunk.formula_scale
                             - (projection.line_height - norm_baseline),
                     );
+                }
+                if let Some(ruby_segs) = &chunk.ruby {
+                    for seg in ruby_segs {
+                        let need_top = (-seg.rt_y).max(px(0.));
+                        top = top.max(need_top);
+                    }
                 }
                 let code_index = projection
                     .code_spans
@@ -1376,7 +1610,7 @@ pub(crate) fn shape_rich_row(
         });
     };
 
-    for (group_range, rs, formula, inset) in pieces {
+    for (group_range, rs, formula, ruby, inset) in pieces {
         while let Some(&br) = projection.hard_breaks.get(break_idx) {
             if br <= group_range.start {
                 if !cur_chunks.is_empty() {
@@ -1389,6 +1623,89 @@ pub(crate) fn shape_rich_row(
             } else {
                 break;
             }
+        }
+        if let Some(ruby_segs) = ruby {
+            let base_run_tpl = run_offsets
+                .iter()
+                .find(|(r, _)| r.start <= group_range.start && group_range.start < r.end)
+                .map(|(_, run)| (*run).clone())
+                .unwrap_or_else(|| TextRun {
+                    len: 1,
+                    font: font(crate::ui::theme::UI_FONT),
+                    color: black(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            let rt_font_size = (projection.font_size * 0.56).max(px(9.));
+            let mut shaped_segs = Vec::with_capacity(ruby_segs.len());
+            let mut total_w = px(0.);
+            for seg in ruby_segs {
+                let mut base_run = base_run_tpl.clone();
+                base_run.len = seg.base_text.len();
+                let mut rt_run = base_run_tpl.clone();
+                rt_run.len = seg.rt_text.len();
+                rt_run.color = rt_run.color.opacity(0.85);
+                let base_shaped = if seg.base_text.is_empty() {
+                    WrappedLine::default()
+                } else {
+                    shape_unwrapped_line(
+                        window.text_system(),
+                        SharedString::from(seg.base_text.clone()),
+                        projection.font_size,
+                        &[base_run],
+                    )
+                };
+                let rt_shaped = if seg.rt_text.is_empty() {
+                    WrappedLine::default()
+                } else {
+                    shape_unwrapped_line(
+                        window.text_system(),
+                        SharedString::from(seg.rt_text.clone()),
+                        rt_font_size,
+                        &[rt_run],
+                    )
+                };
+                let base_w = base_shaped.unwrapped_layout.width;
+                let rt_w = rt_shaped.unwrapped_layout.width;
+                let slot_w = base_w.max(rt_w) + px(2.);
+                let base_ascent = base_shaped.unwrapped_layout.ascent;
+                let base_descent = base_shaped.unwrapped_layout.descent;
+                let base_baseline =
+                    (projection.line_height - base_ascent - base_descent) / 2. + base_ascent;
+                let base_y = norm_baseline - base_baseline;
+                let rt_h = (rt_shaped.unwrapped_layout.ascent + rt_shaped.unwrapped_layout.descent)
+                    .max(rt_font_size);
+                // 注音基线底部紧贴基字顶部上方 1px，必要时由 `extra_top` 抬高子行。
+                let rt_y = norm_baseline - base_ascent - rt_h - px(1.);
+                shaped_segs.push(ShapedRubySeg {
+                    base: base_shaped,
+                    rt: rt_shaped,
+                    base_x: (slot_w - base_w) * 0.5,
+                    rt_x: (slot_w - rt_w) * 0.5,
+                    base_y,
+                    rt_y,
+                    rt_h,
+                    slot_w,
+                });
+                total_w += slot_w;
+            }
+            if !cur_chunks.is_empty() && cur_x + total_w > text_width {
+                flush_subline(&mut sublines, &mut cur_chunks);
+                cur_x = px(0.);
+            }
+            cur_chunks.push(RichChunk {
+                display_range: group_range,
+                x_start: cur_x,
+                x_end: cur_x + total_w,
+                y_offset: px(0.),
+                shaped: None,
+                formula: None,
+                formula_scale: 1.0,
+                ruby: Some(shaped_segs),
+            });
+            cur_x += total_w;
+            continue;
         }
         if let Some(image) = formula {
             if !cur_chunks.is_empty()
@@ -1413,6 +1730,7 @@ pub(crate) fn shape_rich_row(
                 shaped: None,
                 formula: Some(image),
                 formula_scale: scale,
+                ruby: None,
             });
             cur_x = x_start
                 + width
@@ -1480,6 +1798,7 @@ pub(crate) fn shape_rich_row(
                     shaped: Some(shaped),
                     formula: None,
                     formula_scale: 1.0,
+                    ruby: None,
                 });
                 cur_x = x_end + right_pad + right_outer;
                 break;
@@ -1534,6 +1853,7 @@ pub(crate) fn shape_rich_row(
                 shaped: Some(piece_shaped),
                 formula: None,
                 formula_scale: 1.0,
+                ruby: None,
             });
             flush_subline(&mut sublines, &mut cur_chunks);
             cur_x = px(0.);
@@ -2442,5 +2762,121 @@ mod tests {
         );
         assert_eq!(revealed.display.as_ref(), "A<br>BC");
         assert_eq!(revealed.hard_breaks, vec![5, 6, 6]);
+    }
+
+    #[test]
+    fn ruby_abbr_small_and_data_url_link_def_project_and_reveal() {
+        let theme = theme::light();
+        let line = r#"<abbr title="GitHub">GH</abbr> <small>小</small> <ruby>汉<rt>hàn</rt></ruby>"#;
+        let md = Markdown::parse(line);
+        let collapsed = Projection::new(
+            line,
+            0,
+            Some(&md),
+            &[],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+        );
+        assert_eq!(collapsed.display.as_ref(), "GH 小 汉");
+        assert_eq!(collapsed.abbr_spans.len(), 1);
+        assert_eq!(collapsed.ruby_spans.len(), 1);
+        assert!(collapsed.needs_rich_layout());
+
+        let ruby_range = md.rubies[0].range.clone();
+        let expanded = Projection::new(
+            line,
+            0,
+            Some(&md),
+            &[ruby_range],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+        );
+        assert!(expanded.ruby_spans.is_empty());
+        assert!(expanded.display.contains("<ruby>汉<rt>hàn</rt></ruby>"));
+
+        let b64 = "B".repeat(100);
+        let def_line = format!("[badge]: data:image/png;base64,{b64} \"标题\"");
+        let def_md = Markdown::parse(&def_line);
+        let def_collapsed = Projection::new(
+            &def_line,
+            0,
+            Some(&def_md),
+            &[],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+        );
+        assert_eq!(
+            def_collapsed.display.as_ref(),
+            "[badge]: data:image/png;base64,… \"标题\""
+        );
+        let dest = def_md.link_defs[0].dest.clone();
+        let def_expanded = Projection::new(
+            &def_line,
+            0,
+            Some(&def_md),
+            &[dest],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+        );
+        assert_eq!(def_expanded.display.as_ref(), def_line);
+
+        // 模拟超长 `data:` URL 被行分片切成多个 Row：续行分片（start > def.dest.start）不应下溢 panic，
+        // 且失焦态折叠为空字符串。
+        let cont_start = def_md.link_defs[0].dest.start + 30;
+        let cont_end = def_md.link_defs[0].dest.end;
+        let def_cont_collapsed = Projection::new(
+            &def_line[cont_start..cont_end],
+            cont_start,
+            Some(&def_md),
+            &[],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+        );
+        assert_eq!(def_cont_collapsed.display.as_ref(), "");
     }
 }

@@ -995,3 +995,127 @@ fn list_indent_hide_range_covers_sublists_and_continuations_but_not_code() {
     assert_eq!(parsed.list_indent_hide_range(code_ls, code_lt), None);
     assert_eq!(parsed.live_content_start(code_ls, code_lt), code_ls);
 }
+
+#[test]
+fn indented_code_block_normalizes_first_line_and_hides_four_space_prefix() {
+    let text = "### 10.3 缩进代码块\n\n    // 第一行注释\n    function indentedBlock() {\n        return 1;\n    }\n";
+    let parsed = Markdown::parse(text);
+    let line1 = text.find("    //").unwrap();
+    let block = parsed
+        .code_block_at(line1)
+        .expect("缩进代码块首行行首必须命中代码块");
+    assert!(!block.fenced);
+    assert_eq!(block.range.start, line1);
+    let hidden: Vec<&str> = parsed
+        .markers
+        .iter()
+        .filter(|m| m.block && m.owner == block.range)
+        .map(|m| &text[m.token.clone()])
+        .collect();
+    assert_eq!(hidden, vec!["    ", "    ", "    ", "    "]);
+}
+
+#[test]
+fn nested_fenced_code_block_detects_closing_fence_and_hides_container_prefix() {
+    let text = "\
+> 1. 引用块中的有序列表
+>    - [x] 嵌套任务项
+>      ```python
+>      # 引用 -> 有序列表 -> 代码块
+>      assert 1 + 1 == 2
+>      ```
+";
+    let parsed = Markdown::parse(text);
+    assert_eq!(parsed.code_blocks.len(), 1);
+    let block = &parsed.code_blocks[0];
+    assert!(block.fenced);
+    assert_eq!(block.language.as_deref(), Some("python"));
+    assert!(
+        block.close_line.is_some(),
+        "嵌套在引用与列表内的围栏代码块必须识别闭合围栏"
+    );
+    let content = &text[block.content.clone()];
+    assert!(content.contains("assert 1 + 1 == 2"));
+    assert!(!content.contains("```"));
+    // 检查每行正文前导的 `>      ` 容器前缀已登记为隐藏块标记。
+    let hidden: Vec<&str> = parsed
+        .markers
+        .iter()
+        .filter(|m| m.block && m.owner == block.range)
+        .map(|m| &text[m.token.clone()])
+        .collect();
+    assert_eq!(hidden, vec![">      ", ">      "]);
+}
+
+#[test]
+fn punctuation_adjacent_emphasis_matches_strong_italic_and_strike() {
+    let text = "测试**加粗！**后续文本，以及*斜体？*和~~删除。~~末尾，还有 foo_bar_baz";
+    let parsed = Markdown::parse(text);
+    let has_style = |needle: &str, style: Style| {
+        let start = text.find(needle).unwrap();
+        let end = start + needle.len();
+        parsed
+            .styles
+            .iter()
+            .any(|s| s.style == style && s.range == (start..end))
+    };
+    assert!(has_style("**加粗！**", Style::Strong));
+    assert!(has_style("*斜体？*", Style::Emphasis));
+    assert!(has_style("~~删除。~~", Style::Strike));
+    assert!(
+        !parsed.styles.iter().any(|s| s.style == Style::Emphasis && {
+            let slice = &text[s.range.clone()];
+            slice.contains("bar")
+        }),
+        "单词内部下划线不应误解析为斜体"
+    );
+}
+
+#[test]
+fn semantic_inline_html_and_ruby_parse_with_metadata() {
+    let text = r#"<abbr title="GitHub Flavored Markdown">GFM</abbr>、<ins>插入</ins>、<small>小号</small>、<big>大号</big>、<ruby>汉<rt>hàn</rt>字<rt>zì</rt></ruby> / <ruby>日本語<rp>(</rp><rt>にほんご</rt><rp>)</rp></ruby>"#;
+    let parsed = Markdown::parse(text);
+    assert_eq!(parsed.abbrs.len(), 1);
+    assert_eq!(parsed.abbrs[0].title, "GitHub Flavored Markdown");
+    assert!(parsed.styles.iter().any(|s| s.style == Style::Abbr));
+    assert!(parsed.styles.iter().any(|s| s.style == Style::Underline));
+    assert!(parsed.styles.iter().any(|s| s.style == Style::Small));
+    assert!(parsed.styles.iter().any(|s| s.style == Style::Big));
+    assert_eq!(parsed.rubies.len(), 2);
+    assert_eq!(parsed.rubies[0].display_text, "汉字");
+    assert_eq!(parsed.rubies[0].segments.len(), 2);
+    assert_eq!(parsed.rubies[0].segments[0].rt_text, "hàn");
+    assert_eq!(parsed.rubies[0].segments[1].rt_text, "zì");
+    assert_eq!(parsed.rubies[1].display_text, "日本語");
+    assert_eq!(parsed.rubies[1].segments[0].rt_text, "にほんご");
+}
+
+#[test]
+fn link_defs_and_details_open_attr_align_with_typora() {
+    let long_b64 = "A".repeat(120);
+    let text = format!(
+        "[ref]: https://typora.io \"官网\"\n[img]: data:image/png;base64,{long_b64} \"徽章\"\n\n<details open>\n<summary>展开</summary>\n\n正文\n\n</details>\n"
+    );
+    let parsed = Markdown::parse(&text);
+    assert_eq!(parsed.link_defs.len(), 2);
+    assert!(!parsed.link_defs[0].is_data_url);
+    assert!(parsed.link_defs[1].is_data_url);
+    assert!(parsed.blocks.iter().any(|b| b.kind == BlockKind::LinkDef));
+
+    let empty = std::collections::BTreeSet::new();
+    let tree = pumice_core::BlockTree::build_with_open_details(
+        &text,
+        &parsed,
+        &pumice_core::BlockMetrics::default(),
+        &empty,
+    );
+    assert!(tree.items.iter().any(|n| n.kind == pumice_core::TopBlockKind::LinkDef));
+    assert!(pumice_core::details_has_open_attr("<details open>"));
+    assert!(!pumice_core::details_has_open_attr("<details>"));
+    assert!(pumice_core::is_details_expanded("<details open>", 10, &empty));
+    assert!(!pumice_core::is_details_expanded("<details>", 10, &empty));
+    let mut toggled = std::collections::BTreeSet::new();
+    toggled.insert(10);
+    assert!(!pumice_core::is_details_expanded("<details open>", 10, &toggled));
+    assert!(pumice_core::is_details_expanded("<details>", 10, &toggled));
+}

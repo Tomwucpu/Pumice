@@ -54,6 +54,30 @@ impl BlockMetrics {
     }
 }
 
+/// 判断 `<details ...>` 首行标签是否带有 `open` 布尔属性（大小写不敏感）。
+pub fn details_has_open_attr(open_line: &str) -> bool {
+    let trimmed = open_line.trim();
+    let Some(rest) = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
+        return false;
+    };
+    let mut parts = rest.split_ascii_whitespace();
+    let Some(tag) = parts.next() else {
+        return false;
+    };
+    if !tag.eq_ignore_ascii_case("details") {
+        return false;
+    }
+    parts.any(|attr| {
+        let name = attr.split('=').next().unwrap_or(attr);
+        name.eq_ignore_ascii_case("open")
+    })
+}
+
+/// 综合 HTML `open` 属性与用户切换集合（异或语义）计算 `<details>` 当前是否展开。
+pub fn is_details_expanded(open_line: &str, start: usize, toggled: &BTreeSet<usize>) -> bool {
+    details_has_open_attr(open_line) ^ toggled.contains(&start)
+}
+
 /// 按块类型与度量配置返回 `(段前外边距, 段后外边距)`。
 pub fn margins_for(kind: TopBlockKind, metrics: &BlockMetrics) -> (f32, f32) {
     use TopBlockKind::*;
@@ -61,7 +85,7 @@ pub fn margins_for(kind: TopBlockKind, metrics: &BlockMetrics) -> (f32, f32) {
         // GitHub 主题对六级标题统一使用 1rem 上下外边距。
         Heading(_) | Rule => (metrics.heading, metrics.heading),
         // 对齐 Typora `li p { margin: 0.5rem 0; }`：列表项间距 8px。
-        ListItem { .. } | FootnoteDef => (metrics.list_item, metrics.list_item),
+        ListItem { .. } | FootnoteDef | LinkDef => (metrics.list_item, metrics.list_item),
         Code | CodeChunk | Math | Html => (metrics.code, metrics.code),
         Toc => (metrics.toc, metrics.toc),
         FrontMatter => (0., metrics.heading),
@@ -98,6 +122,8 @@ pub enum TopBlockKind {
     Alert(AlertKind),
     Toc,
     FootnoteDef,
+    /// 引用式链接定义 `[label]: dest "title"`（弱化小字号块）。
+    LinkDef,
     Details,
     DetailsHeader,
     DetailsFooter,
@@ -227,6 +253,7 @@ impl BlockTree {
                     .alert_for_quote(b.range.start)
                     .map_or(K::Quote, |a| K::Alert(a.kind)),
                 BlockKind::FootnoteDef => K::FootnoteDef,
+                BlockKind::LinkDef => K::LinkDef,
                 BlockKind::Paragraph if raw.eq_ignore_ascii_case("[toc]") => K::Toc,
                 BlockKind::Paragraph if raw.starts_with("[^") && raw.contains("]:") => {
                     K::FootnoteDef
@@ -305,10 +332,19 @@ impl BlockTree {
         for (index, item) in items.iter().enumerate() {
             if !matches!(item.kind, K::Paragraph | K::Empty) { continue; }
             let raw = text[pos(item.first_line)..pos(item.first_line + 1)].trim();
-            if raw == "<details>" {
-                let summary = text[pos(item.first_line + 1)..pos(item.first_line + 2)].trim();
-                opening = (summary.starts_with("<summary>") && summary.ends_with("</summary>")).then_some(index);
-            } else if raw == "</details>" && let Some(start) = opening.take() {
+            let is_open_details = raw.len() >= 9
+                && raw.starts_with('<')
+                && raw.ends_with('>')
+                && raw[1..].len() >= 7
+                && raw.as_bytes()[1..8].eq_ignore_ascii_case(b"details")
+                && matches!(raw.as_bytes().get(8), Some(b'>' | b' ' | b'\t'));
+            if is_open_details && item.first_line + 1 < starts.len() {
+                let summary = text[pos(item.first_line + 1)..pos(item.first_line + 2)]
+                    .trim()
+                    .to_ascii_lowercase();
+                opening = (summary.starts_with("<summary") && summary.ends_with("</summary>"))
+                    .then_some(index);
+            } else if raw.eq_ignore_ascii_case("</details>") && let Some(start) = opening.take() {
                 groups.push((start, index));
             }
         }
@@ -659,7 +695,9 @@ impl BlockTree {
                 }
                 K::Quote | K::Alert(_) => emit_quote(n, effective_gap, ctx, out),
                 K::Details => {
-                    if !ctx.open_details.contains(&n.range.start) || lines <= CONTAINER_CHUNK_LINES
+                    let open_line = &ctx.text[ctx.pos(n.first_line)..ctx.pos(n.first_line + 1)];
+                    if !is_details_expanded(open_line, n.range.start, ctx.open_details)
+                        || lines <= CONTAINER_CHUNK_LINES
                     {
                         n.gap_before = effective_gap;
                         out.push(n);
@@ -729,6 +767,9 @@ impl BlockTree {
                 && p.range.end == n.range.start
             {
                 n.gap_before = metrics.list_item;
+            } else if n.kind == K::LinkDef && p.kind == K::LinkDef {
+                // 对齐 Typora `.footnotes + .footnotes { margin-top: 0; }`。
+                n.gap_before = 0.;
             }
         }
         Self { items }

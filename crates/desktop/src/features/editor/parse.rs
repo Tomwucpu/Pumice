@@ -429,6 +429,20 @@ impl EditorView {
         cx.notify();
     }
 
+    /// 判断指定 `<details>` 块起点是否被用户切换（与 HTML `open` 属性异或得展开态）。
+    pub(super) fn is_details_toggled(&self, details_start: usize) -> bool {
+        self.editor.is_details_toggled(details_start)
+    }
+
+    /// 切换指定 `<details>` 块展开/收起状态并同步增量更新虚拟列表。
+    pub(super) fn toggle_details(&mut self, details_start: usize, cx: &mut Context<Self>) {
+        if !self.editor.open_details.remove(&details_start) {
+            self.editor.open_details.insert(details_start);
+        }
+        self.rebuild_block_tree_after_details(details_start, cx);
+        cx.notify();
+    }
+
     /// 切换详情块展开态后局部重算块树并通过 `diff_block_splice` 增量更新虚拟列表。
     pub(super) fn rebuild_block_tree_after_details(
         &mut self,

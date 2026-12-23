@@ -29,6 +29,14 @@ pub enum Style {
     Footnote,
     Superscript,
     Subscript,
+    /// `<small>` 缩小字号语义标签。
+    Small,
+    /// `<big>` 放大字号语义标签。
+    Big,
+    /// `<abbr>` 缩写语义标签（带虚线下划线与悬停 `title` 提示）。
+    Abbr,
+    /// `<ruby>` 东亚注音标签。
+    Ruby,
     /// YAML front matter 正文，渲染层按紧凑等宽块显示。
     FrontMatter,
 }
@@ -186,6 +194,40 @@ pub struct HtmlBlock {
     pub range: Span,
 }
 
+/// `<abbr title="...">` 缩写标签元数据（供渲染层悬停显示完整释义）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AbbrSpan {
+    pub range: Span,
+    pub title: String,
+}
+
+/// `<ruby>` 内部的单个注音分段：基字区间/文本与其对应的 `<rt>` 注音文本。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RubySegment {
+    pub base_text: String,
+    pub rt_text: String,
+}
+
+/// `<ruby>...</ruby>` 东亚注音整段范围及解析后的分段（按起点有序）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RubySpan {
+    pub range: Span,
+    pub segments: Vec<RubySegment>,
+    /// 失焦折叠态下在文本流中占位的基字串联文本（供选区/搜索/复制映射）。
+    pub display_text: String,
+}
+
+/// 引用式链接定义（`[label]: dest "title"`）的结构化区间与类型标记。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkDefSpan {
+    pub range: Span,
+    pub label: Span,
+    pub dest: Span,
+    pub title: Option<Span>,
+    /// 目标是否为超长 `data:` URL（失焦时折叠为紧凑摘要）。
+    pub is_data_url: bool,
+}
+
 /// GFM 警告框（`> [!NOTE]` 等）的引用块范围、首行标记区间与类型。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AlertSpan {
@@ -227,6 +269,8 @@ pub enum BlockKind {
     Heading(u8),
     Paragraph,
     FootnoteDef,
+    /// 引用式链接定义 `[label]: url "title"`。
+    LinkDef,
     List { ordered: bool },
     ListItem { ordered: bool },
     Quote,
@@ -416,6 +460,12 @@ pub struct Markdown {
     pub links: Vec<Link>,
     pub footnote_defs: Vec<FootnoteDefSpan>,
     pub footnote_refs: Vec<FootnoteRefSpan>,
+    /// 引用式链接定义 `[label]: dest "title"`，按起点有序。
+    pub link_defs: Vec<LinkDefSpan>,
+    /// `<abbr title="...">` 缩写语义标签，按起点有序。
+    pub abbrs: Vec<AbbrSpan>,
+    /// `<ruby>...</ruby>` 东亚注音标签，按起点有序。
+    pub rubies: Vec<RubySpan>,
     pub tables: Vec<Span>,
     /// 代码块、引用块与列表项的整段范围，渲染层用它补块级留白与卡片。
     pub code_blocks: Vec<CodeBlock>,

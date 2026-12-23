@@ -1,9 +1,9 @@
 //! Markdown 解析结果的只读查询与混合揭示规则。
 
 use super::model::{
-    AlertSpan, Block, CodeBlock, EmojiSpan, FootnoteDefSpan, FootnoteRefSpan, HtmlBlock,
-    InlineSpan, ItemMark, Link, Mark, Markdown, PendingFence, Replacement, Span, Styled,
-    normalize_footnote_key,
+    AbbrSpan, AlertSpan, Block, CodeBlock, EmojiSpan, FootnoteDefSpan, FootnoteRefSpan, HtmlBlock,
+    InlineSpan, ItemMark, Link, LinkDefSpan, Mark, Markdown, PendingFence, Replacement, RubySpan,
+    Span, Styled, normalize_footnote_key,
 };
 use crate::list::parse_prefix;
 
@@ -204,6 +204,35 @@ impl Markdown {
             .partition_point(|block| block.range.start <= offset);
         let block = self.html_blocks.get(index.checked_sub(1)?)?;
         (offset < block.range.end).then_some(block)
+    }
+
+    /// 命中包含 `offset` 的 `<abbr title="...">` 缩写标签。
+    pub fn abbr_at(&self, offset: usize) -> Option<&AbbrSpan> {
+        let index = self.abbrs.partition_point(|a| a.range.start <= offset);
+        let abbr = self.abbrs.get(index.checked_sub(1)?)?;
+        (offset < abbr.range.end).then_some(abbr)
+    }
+
+    /// 命中包含 `offset` 的 `<ruby>...</ruby>` 注音标签（含末尾边界以兼容光标展开）。
+    pub fn ruby_at(&self, offset: usize) -> Option<&RubySpan> {
+        let index = self.rubies.partition_point(|r| r.range.start <= offset);
+        let ruby = self.rubies.get(index.checked_sub(1)?)?;
+        (offset < ruby.range.end).then_some(ruby)
+    }
+
+    /// 命中包含 `offset` 的引用式链接定义。
+    pub fn link_def_at(&self, offset: usize) -> Option<&LinkDefSpan> {
+        let index = self.link_defs.partition_point(|d| d.range.start <= offset);
+        let def = self.link_defs.get(index.checked_sub(1)?)?;
+        (offset <= def.range.end).then_some(def)
+    }
+
+    /// 查询起点或区间落在 `[line_start, line_end]` 内的引用式链接定义。
+    pub fn link_def_on_line(&self, line_start: usize, line_end: usize) -> Option<&LinkDefSpan> {
+        let index = self.link_defs.partition_point(|d| d.range.end <= line_start);
+        self.link_defs
+            .get(index)
+            .filter(|d| d.range.start <= line_end && d.range.end >= line_start)
     }
 
     /// 命中包含该偏移的列表项标记。
