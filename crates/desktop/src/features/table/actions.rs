@@ -423,6 +423,10 @@ pub fn grid_focus_cell<H: TableHost>(
     window: &mut Window,
     cx: &mut Context<H>,
 ) {
+    if host.is_readonly() {
+        host.focus_readonly_range(range, cx);
+        return;
+    }
     let start = range.start;
     let table_range = host
         .view_syntax()

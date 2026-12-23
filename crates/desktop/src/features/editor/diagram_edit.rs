@@ -156,6 +156,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.readonly {
+            return;
+        }
         let Some(block) = self.mermaid_block_by_start(block_start).cloned() else {
             return;
         };

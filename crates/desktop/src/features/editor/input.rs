@@ -41,6 +41,9 @@ impl EntityInputHandler for EditorView {
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        if self.readonly {
+            return None;
+        }
         let ime = self.editor.composition.as_ref()?;
         Some(ime.view.to_utf16(ime.marked.start)..ime.view.to_utf16(ime.marked.end))
     }
@@ -56,6 +59,9 @@ impl EntityInputHandler for EditorView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.readonly {
+            return;
+        }
         if range.is_none() && text.is_empty() && self.editor.composition.is_some() {
             self.clear_composition(cx);
             return;
@@ -104,6 +110,9 @@ impl EntityInputHandler for EditorView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.readonly {
+            return;
+        }
         if text.is_empty() {
             self.clear_composition(cx);
             return;

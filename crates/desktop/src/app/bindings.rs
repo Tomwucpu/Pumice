@@ -123,6 +123,9 @@ fn binding_for_command(
         ShortcutCommandId::ViewToggleTypewriterMode => {
             KeyBinding::new(key, ToggleTypewriterMode, context)
         }
+        ShortcutCommandId::ViewTogglePreviewMode => {
+            KeyBinding::new(key, TogglePreviewMode, context)
+        }
         // 编辑与剪贴板
         ShortcutCommandId::EditUndo => KeyBinding::new(key, Undo, context),
         ShortcutCommandId::EditRedo => KeyBinding::new(key, Redo, context),

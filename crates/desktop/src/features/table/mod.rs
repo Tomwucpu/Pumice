@@ -41,6 +41,10 @@ pub trait TableHost: Sized + 'static {
     fn editor_source(&self) -> bool;
     fn editor_scale(&self) -> EditorScale;
     fn overlay_blocked(&self) -> bool;
+    fn is_readonly(&self) -> bool {
+        false
+    }
+    fn focus_readonly_range(&mut self, _range: Range<usize>, _cx: &mut Context<Self>) {}
     fn is_editor_focused(&self, window: &Window) -> bool;
     fn caret_visible(&self) -> bool;
     fn doc_len(&self) -> usize;

@@ -378,7 +378,8 @@ fn render_block_style_button(
     cx: &mut App,
 ) -> AnyElement {
     let theme = *cx.theme();
-    let open = state.open_menu == Some(ToolbarMenu::BlockStyle);
+    let disabled = snapshot.readonly;
+    let open = !disabled && state.open_menu == Some(ToolbarMenu::BlockStyle);
     let toggle_owner = entity.clone();
 
     let trigger = div()
@@ -388,22 +389,29 @@ fn render_block_style_button(
         .min_w(px(62.))
         .max_w(px(120.))
         .rounded(px(7.))
-        .cursor(CursorStyle::PointingHand)
         .flex()
         .items_center()
         .justify_between()
         .gap(px(4.))
         .text_size(px(12.5))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(theme.text.primary)
-        .when(open, |el| el.bg(theme.states.selected))
-        .when(!open, |el| el.hover(move |s| s.bg(theme.states.hover)))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, _, cx| {
-            cx.stop_propagation();
-            toggle_owner.update(cx, |this, cx| {
-                this.editor_toolbar.toggle_menu(ToolbarMenu::BlockStyle, cx);
-            });
+        .when(disabled, |el| {
+            el.opacity(0.45)
+                .cursor(CursorStyle::Arrow)
+                .text_color(theme.text.muted)
+        })
+        .when(!disabled, |el| {
+            el.cursor(CursorStyle::PointingHand)
+                .text_color(theme.text.primary)
+                .when(open, |el| el.bg(theme.states.selected))
+                .when(!open, |el| el.hover(move |s| s.bg(theme.states.hover)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    toggle_owner.update(cx, |this, cx| {
+                        this.editor_toolbar.toggle_menu(ToolbarMenu::BlockStyle, cx);
+                    });
+                })
         })
         .child(div().truncate().child(snapshot.block.label()))
         .child(icons::icon(icons::CHEVRON_DOWN, 10., theme.text.muted));
@@ -434,6 +442,9 @@ fn render_block_style_button(
 }
 
 fn is_button_disabled(btn: ToolbarButton, snapshot: EditorToolbarSnapshot) -> bool {
+    if snapshot.readonly {
+        return true;
+    }
     match btn {
         ToolbarButton::Bold
         | ToolbarButton::Italic
@@ -1300,6 +1311,7 @@ fn render_more_menu(
     }
 
     let source_owner = entity.clone();
+    let preview_owner = entity.clone();
     let para_before_owner = entity.clone();
     let para_after_owner = entity.clone();
     let copy_owner = entity.clone();
@@ -1376,6 +1388,7 @@ fn render_more_menu(
                 .child(Divider::horizontal().my(3.))
                 .child(
                     MenuItem::new("tb-sub-paste-plain", "粘贴为纯文本")
+                        .disabled(snapshot.readonly)
                         .on_click(move |_, window, cx| {
                             paste_plain_owner.update(cx, |this, cx| {
                                 this.editor_toolbar.close_menus(cx);
@@ -1422,10 +1435,25 @@ fn render_more_menu(
                     });
                 }),
         )
+        .child(
+            MenuItem::new("tb-more-preview", "预览模式")
+                .checkmark(snapshot.readonly)
+                .selected(snapshot.readonly)
+                .leading_icon(icons::EYE)
+                .shortcut(cx.shortcut_text(ShortcutCommandId::ViewTogglePreviewMode))
+                .on_hover(clear_sub(entity))
+                .on_click(move |_, window, cx| {
+                    preview_owner.update(cx, |this, cx| {
+                        this.editor_toolbar.close_menus(cx);
+                        this.toggle_preview_mode(window, cx);
+                    });
+                }),
+        )
         .child(Divider::horizontal().my(3.))
         .child(
             MenuItem::new("tb-more-para-before", "在上方插入段落")
                 .checkmark(false)
+                .disabled(snapshot.readonly)
                 .on_hover(clear_sub(entity))
                 .on_click(move |_, window, cx| {
                     para_before_owner.update(cx, |this, cx| {
@@ -1437,6 +1465,7 @@ fn render_more_menu(
         .child(
             MenuItem::new("tb-more-para-after", "在下方插入段落")
                 .checkmark(false)
+                .disabled(snapshot.readonly)
                 .on_hover(clear_sub(entity))
                 .on_click(move |_, window, cx| {
                     para_after_owner.update(cx, |this, cx| {
@@ -1463,6 +1492,7 @@ fn render_more_menu(
         .child(
             MenuItem::new("tb-more-paste", "粘贴")
                 .checkmark(false)
+                .disabled(snapshot.readonly)
                 .leading_icon(icons::PASTE)
                 .shortcut(cx.shortcut_text(ShortcutCommandId::EditPaste))
                 .on_hover(clear_sub(entity))
@@ -1478,7 +1508,7 @@ fn render_more_menu(
         .child(
             MenuItem::new("tb-more-clear-format", "清除样式")
                 .checkmark(false)
-                .disabled(snapshot.inline_disabled)
+                .disabled(snapshot.readonly || snapshot.inline_disabled)
                 .shortcut(cx.shortcut_text(ShortcutCommandId::FormatClearFormat))
                 .on_hover(clear_sub(entity))
                 .on_click(move |_, window, cx| {
@@ -1492,6 +1522,7 @@ fn render_more_menu(
         .child(
             MenuItem::new("tb-more-delete-block", "删除块")
                 .checkmark(false)
+                .disabled(snapshot.readonly)
                 .leading_icon(icons::TRASH)
                 .danger(true)
                 .on_hover(clear_sub(entity))
@@ -1617,6 +1648,22 @@ mod tests {
         assert!(!is_button_disabled(ToolbarButton::Link, in_table));
         assert!(is_button_disabled(ToolbarButton::Quote, in_table));
         assert!(is_button_disabled(ToolbarButton::List, in_table));
+
+        let readonly = EditorToolbarSnapshot {
+            readonly: true,
+            ..Default::default()
+        };
+        for btn in [
+            ToolbarButton::Bold,
+            ToolbarButton::Italic,
+            ToolbarButton::Code,
+            ToolbarButton::Link,
+            ToolbarButton::Image,
+            ToolbarButton::Quote,
+            ToolbarButton::List,
+        ] {
+            assert!(is_button_disabled(btn, readonly), "{btn:?} 在预览模式下应禁用");
+        }
     }
 
     #[test]

@@ -76,6 +76,7 @@ actions!(
         ToggleToolbar,
         ToggleFocusMode,
         ToggleTypewriterMode,
+        TogglePreviewMode,
         LightboxClose,
         LightboxZoomIn,
         LightboxZoomOut,

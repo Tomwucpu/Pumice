@@ -202,6 +202,9 @@ pub trait CodeBlockHost: Sized + 'static {
     fn leave_table(&mut self, window: &mut Window, cx: &mut Context<Self>);
     fn clear_composition(&mut self, cx: &mut Context<Self>);
     fn focus_editor(&self, window: &mut Window);
+    fn is_readonly(&self) -> bool {
+        false
+    }
 }
 
 pub fn start_lang_edit<H: CodeBlockHost>(
@@ -212,6 +215,9 @@ pub fn start_lang_edit<H: CodeBlockHost>(
     window: &mut Window,
     cx: &mut Context<H>,
 ) {
+    if host.is_readonly() {
+        return;
+    }
     host.leave_table(window, cx);
     host.clear_composition(cx);
     let theme = *cx.theme();

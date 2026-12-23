@@ -272,6 +272,9 @@ impl EditorView {
     }
 
     pub(super) fn open_math(&mut self, start: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.readonly {
+            return;
+        }
         let Some(formula) = self.math_by_start(start) else {
             return;
         };

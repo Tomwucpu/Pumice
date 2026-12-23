@@ -95,16 +95,16 @@ impl EditorView {
         if viewport_h > 0.0 {
             let prev_vp_h = self.cached_viewport_h.get();
             self.cached_viewport_h.set(viewport_h);
-            if self.editor_settings.typewriter_mode && (viewport_h - prev_vp_h).abs() > 2.0 {
+            if self.effective_typewriter_mode() && (viewport_h - prev_vp_h).abs() > 2.0 {
                 self.rebuild_height_table(f32::from(width));
             }
         }
         let now = Instant::now();
         if !self.editor.source {
-            let focused = self.editor.focus.is_focused(window);
+            let focused = self.is_edit_focused(window);
             self.sync_emoji_suggest(focused);
             self.sync_fence_suggest(focused);
-            let editing_focus = focused || self.lightbox.is_some();
+            let editing_focus = !self.readonly && (focused || self.lightbox.is_some());
             let active_math = self.active_display_math_start(editing_focus);
             let active_mermaid = self.active_mermaid_start(editing_focus);
             let active_html = self.active_html_start(editing_focus);
@@ -524,7 +524,7 @@ impl EditorView {
                         // 打字机模式居中：直接使用 GPUI 实测行/块几何与 list.scroll_by，避免估算高度回退导致的跳跃闪烁。
                         let tw_plan = {
                             let ed = input.read(cx);
-                            if !ed.editor_settings.typewriter_mode
+                            if !ed.effective_typewriter_mode()
                                 || ed.editor.scrollbar_drag.is_some()
                                 || ed.editor.scroll_anim.is_some()
                             {
@@ -713,23 +713,14 @@ impl EditorView {
             let (doc, selection) = self.editor.view();
             let rows = self.editor.view_rows();
             let is_last = row + 1 == rows.count(doc);
-            let dimmed = self.editor_settings.focus_mode && {
-                let r = selection.range();
-                let sel_start_line = doc.line_at(r.start.min(doc.len()));
-                let end_probe = if r.end > r.start { r.end - 1 } else { r.end };
-                let sel_end_line = doc.line_at(end_probe.min(doc.len()));
-                let total = doc.line_count().max(1);
-                let mut para_start = sel_start_line;
-                while para_start > 0 && !doc.is_blank_line(para_start - 1) {
-                    para_start -= 1;
-                }
-                let mut para_end = sel_end_line;
-                while para_end + 1 < total && !doc.is_blank_line(para_end + 1) {
-                    para_end += 1;
-                }
-                let (row_line, _) = rows.range(doc, row);
-                row_line < para_start || row_line > para_end
+            let focus_range = if self.readonly {
+                self.preview_focus_range.clone()
+            } else {
+                Some(selection.range())
             };
+            let dimmed = self.editor_settings.focus_mode
+                && !self.focus_scroll_suspended
+                && is_dimmed_in_source(doc, rows, row, focus_range.as_ref());
             let row_el = self.editor_row(row, width, theme, entity, measure_only, window, cx);
             if is_last || dimmed {
                 return div()
@@ -747,16 +738,18 @@ impl EditorView {
         };
         let (doc, selection) = self.editor.view();
         let line = doc.line_at(selection.head);
-        let editing_gap = selection.range().is_empty()
+        let editing_gap = !self.readonly
+            && selection.range().is_empty()
             && row == tree.item_for_offset(selection.head)
             && doc.is_blank_line(line);
-        let dimmed = self.editor_settings.focus_mode && {
-            let r = selection.range();
-            let active_start = tree.item_for_offset(r.start.min(doc.len()));
-            let end_probe = if r.end > r.start { r.end - 1 } else { r.end };
-            let active_end = tree.item_for_offset(end_probe.min(doc.len()));
-            row < active_start || row > active_end
+        let focus_range = if self.readonly {
+            self.preview_focus_range.clone()
+        } else {
+            Some(selection.range())
         };
+        let dimmed = self.editor_settings.focus_mode
+            && !self.focus_scroll_suspended
+            && is_dimmed_in_live(doc, tree, row, focus_range.as_ref());
         let gap_row = |window: &mut Window| {
             self.editor_row(
                 self.editor.view_rows().first(line),
@@ -986,8 +979,10 @@ impl EditorView {
             MouseButton::Left,
             cx.listener(|this, event: &MouseDownEvent, window, cx| {
                 this.editor.cancel_scroll_animations();
-                let focused = this.editor.focus.is_focused(window);
-                let frozen = if this.editor.composition.is_some() {
+                this.focus_scroll_suspended = false;
+                let readonly = this.readonly;
+                let focused = this.is_edit_focused(window);
+                let frozen = if readonly || this.editor.composition.is_some() {
                     None
                 } else {
                     let (doc, selection) = this.editor.view();
@@ -999,17 +994,20 @@ impl EditorView {
                                 doc,
                                 selection,
                                 focused,
-                                this.editor_settings.expand_simple_block,
+                                this.effective_expand_simple_block(),
                             )
                         })
                 };
                 this.editor.frozen_inline = frozen;
                 cx.emit(EditorEvent::Interacted);
-                this.editor.caret_on = true;
+                if !readonly {
+                    this.editor.caret_on = true;
+                }
                 this.editor.expanded_inline = None;
                 this.selected_picture = None;
                 let mut offset = hit(&this.editor.layouts.borrow(), event.position, true);
-                if !this.editor.source
+                if !readonly
+                    && !this.editor.source
                     && !event.modifiers.shift
                     && !event.modifiers.control
                     && !event.modifiers.platform
@@ -1023,8 +1021,11 @@ impl EditorView {
                 {
                     offset = Some(at.clamp(range.start, range.end));
                 }
-                this.emoji_press = (!this.editor.source && !event.modifiers.shift
-                    && !event.modifiers.control && !event.modifiers.platform)
+                this.emoji_press = (!readonly
+                    && !this.editor.source
+                    && !event.modifiers.shift
+                    && !event.modifiers.control
+                    && !event.modifiers.platform)
                     .then(|| this.editor.layouts.borrow().values().find_map(|layout| layout.emoji_at(event.position)))
                     .flatten();
                 if this.emoji_press.is_none()
@@ -1040,13 +1041,16 @@ impl EditorView {
                         this.emoji_edit = None;
                     }
                 }
-                this.math_press = (!this.editor.source && !event.modifiers.shift
-                    && !event.modifiers.control && !event.modifiers.platform)
+                this.math_press = (!readonly
+                    && !this.editor.source
+                    && !event.modifiers.shift
+                    && !event.modifiers.control
+                    && !event.modifiers.platform)
                     .then(|| this.editor.layouts.borrow().values().find_map(|layout| layout.formula_at(event.position)))
                     .flatten();
                 // 源码区内点击或拖选应保留公式编辑态；仅点击公式范围外才退出。
                 let prev_math_edit = this.math_edit;
-                let keep_math = if this.editor.source || this.math_press.is_some() {
+                let keep_math = if readonly || this.editor.source || this.math_press.is_some() {
                     None
                 } else if let Some(current @ (kind, start)) = this.math_edit {
                     let inside = offset.is_some_and(|at| {
@@ -1161,12 +1165,23 @@ impl EditorView {
                         this.editor.selection.anchor = offset;
                     }
                     this.editor.selection.head = offset;
-                    this.normalize_live_caret();
-                    this.sync_editing_guard_on_cursor_move(cx);
+                    if readonly {
+                        let r = this.editor.selection.range();
+                        this.preview_focus_range = Some(r);
+                    } else {
+                        this.normalize_live_caret();
+                        this.sync_editing_guard_on_cursor_move(cx);
+                    }
+                } else if readonly {
+                    this.preview_focus_range = None;
                 }
                 this.clear_composition(cx);
                 this.editor.text_drag = TextDrag::Pressed(event.position);
                 this.editor.focus.focus(window);
+                if readonly {
+                    cx.notify();
+                    return;
+                }
                 if let Some(prev) = prev_math {
                     let active_math = this
                         .math_edit
@@ -1272,7 +1287,11 @@ impl EditorView {
                 if let Some(offset) = offset {
                     let (doc, _) = this.editor.view();
                     this.editor.selection.head = doc.floor_boundary(offset);
-                    this.editor.caret_on = true;
+                    if this.readonly {
+                        this.preview_focus_range = Some(this.editor.selection.range());
+                    } else {
+                        this.editor.caret_on = true;
+                    }
                     cx.notify();
                 }
             } else if event.pressed_button.is_none()
@@ -1445,7 +1464,7 @@ impl EditorView {
 
         let active = rows.row(doc, selection.head) == row
             && (!segmented || (span.start <= selection.head && selection.head <= span.end));
-        let caret_on = self.editor.caret_on;
+        let caret_on = !self.readonly && self.editor.caret_on;
         let mode = self.editor.mode();
         let syntax = self.editor.view_syntax();
         let syntax_live = (!mode.is_source()).then_some(syntax).flatten();
@@ -1453,13 +1472,16 @@ impl EditorView {
 
         if syntax_live.is_some()
             && layout::is_live_hidden_line(syntax_live, doc, line)
-            && !(active && selection.range().is_empty() && doc.is_blank_line(line))
-            && !self.editing_empty_math_line(line)
+            && !(!self.readonly
+                && active
+                && selection.range().is_empty()
+                && doc.is_blank_line(line))
+            && !(!self.readonly && self.editing_empty_math_line(line))
         {
             return div().h_0().into_any_element();
         }
 
-        let editor_focused = self.editor.focus.is_focused(window);
+        let editor_focused = self.is_edit_focused(window);
         let line_end = doc.line_end(line);
         let code_meta = syntax.and_then(|s| {
             s.code_block_at(line_start)
@@ -1832,6 +1854,7 @@ impl EditorView {
         let preview_shape = shape_entry.clone();
         let layouts = self.editor.layouts.clone();
         let focus = self.editor.focus.clone();
+        let readonly = self.readonly;
         let setext_line = syntax_live.is_some_and(|s| s.setext_underline(line_start));
         let heading_underline =
             should_draw_heading_underline(heading, last_row_of_line, setext_line);
@@ -1846,7 +1869,7 @@ impl EditorView {
                 selection: theme.states.sel,
             },
             move |bounds, geometry, window, _| {
-                if mode.is_source() && active && focus.is_focused(window) {
+                if !readonly && mode.is_source() && active && focus.is_focused(window) {
                     window.paint_quad(fill(
                         Bounds::new(
                             point(bounds.left() - gutter_w, bounds.top()),
@@ -1883,7 +1906,8 @@ impl EditorView {
                         color,
                     ));
                 }
-                if active
+                if !readonly
+                    && active
                     && !block_picture_line
                     && caret_on
                     && selection.range().is_empty()
@@ -1951,6 +1975,12 @@ impl EditorView {
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
                     owner.update(cx, |this, cx| {
+                        this.focus_scroll_suspended = false;
+                        if this.readonly {
+                            this.preview_focus_range = Some(tag_end..tag_end);
+                            cx.notify();
+                            return;
+                        }
                         this.clear_composition(cx);
                         this.editor.selection = pumice_core::Selection::caret(tag_end);
                         this.editor.caret_on = true;
@@ -2476,7 +2506,7 @@ impl EditorView {
             && !empty_placeholder
             && doc.line_at(reveal_head) == line
         {
-            if self.editor_settings.expand_simple_block && start == line_start {
+            if self.effective_expand_simple_block() && start == line_start {
                 let raw = doc.slice(span.clone());
                 if let Some(prefix) = syntax_live.and_then(|md| md.heading_prefix_range(start, &raw))
                 {
@@ -2555,7 +2585,7 @@ impl EditorView {
                 }
             }
             // 引用链接定义与脚注定义在光标或选区进入时整体展开为纯净可编辑原文（受即时渲染开关控制）。
-            if self.editor_settings.expand_simple_block {
+            if self.effective_expand_simple_block() {
                 let line_end = doc.line_end(line);
                 if let Some(def) = syntax.link_def_on_line(line_start, line_end) {
                     let hit = if r_sel.is_empty() {
@@ -2980,6 +3010,7 @@ impl EditorView {
         let owner = entity.clone();
         let hover_owner = entity.clone();
         let click_range = task_range.clone();
+        let readonly = self.readonly;
         let box_el = div()
             .id(("task-box", task_range.start))
             .absolute()
@@ -2987,21 +3018,26 @@ impl EditorView {
             .top(pad_top + (line_height - px(22.)) * 0.5)
             .w(px(22.))
             .h(px(22.))
-            .cursor_pointer()
-            .on_hover(move |&is_hovered, _, cx| {
-                hover_owner.update(cx, |this, cx| {
-                    this.set_hover(hover_key.clone(), is_hovered, cx);
-                });
-            })
-            .active(|el| el.opacity(0.82))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(move |_, window, cx| {
-                owner.update(cx, |this, cx| {
-                    this.editor.caret_on = true;
-                    table::grid_leave(this, window, cx);
-                    this.toggle_task(click_range.clone(), cx);
-                    this.editor.focus.focus(window);
-                });
+            .when(!readonly, |el| {
+                el.cursor_pointer()
+                    .on_hover(move |&is_hovered, _, cx| {
+                        hover_owner.update(cx, |this, cx| {
+                            this.set_hover(hover_key.clone(), is_hovered, cx);
+                        });
+                    })
+                    .active(|el| el.opacity(0.82))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
+                        owner.update(cx, |this, cx| {
+                            if this.readonly {
+                                return;
+                            }
+                            this.editor.caret_on = true;
+                            table::grid_leave(this, window, cx);
+                            this.toggle_task(click_range.clone(), cx);
+                            this.editor.focus.focus(window);
+                        });
+                    })
             })
             .child(box_canvas);
 
@@ -3117,7 +3153,7 @@ impl EditorView {
 
         if let Some((fref, anchor)) = hovered {
             let sel = self.editor.selection.range();
-            let caret_inside = self.editor.focus.is_focused(window)
+            let caret_inside = self.is_edit_focused(window)
                 && ((sel.is_empty() && fref.range.start <= sel.start && sel.start <= fref.range.end)
                     || (!sel.is_empty() && sel.start < fref.range.end && fref.range.start < sel.end));
             if caret_inside {
@@ -3893,6 +3929,52 @@ fn render_source_row(
 #[allow(dead_code)]
 fn _use_instant(_: Instant) {}
 
+/// 源码模式下按空行分隔的段落判定某视觉行是否应在专注模式下淡化。
+/// `focus_range` 为 `None`（例如预览模式尚未指定焦点目标）时不淡化任何行。
+pub(super) fn is_dimmed_in_source(
+    doc: &pumice_core::Document,
+    rows: &pumice_core::Rows,
+    row: usize,
+    focus_range: Option<&Range<usize>>,
+) -> bool {
+    let Some(r) = focus_range else {
+        return false;
+    };
+    let doc_len = doc.len();
+    let sel_start_line = doc.line_at(r.start.min(doc_len));
+    let end_probe = if r.end > r.start { r.end - 1 } else { r.end };
+    let sel_end_line = doc.line_at(end_probe.min(doc_len));
+    let total = doc.line_count().max(1);
+    let mut para_start = sel_start_line;
+    while para_start > 0 && !doc.is_blank_line(para_start - 1) {
+        para_start -= 1;
+    }
+    let mut para_end = sel_end_line;
+    while para_end + 1 < total && !doc.is_blank_line(para_end + 1) {
+        para_end += 1;
+    }
+    let (row_line, _) = rows.range(doc, row);
+    row_line < para_start || row_line > para_end
+}
+
+/// 实时模式下按顶层块判定某个块项是否应在专注模式下淡化。
+/// `focus_range` 为 `None`（例如预览模式尚未指定焦点目标）时不淡化任何块。
+pub(super) fn is_dimmed_in_live(
+    doc: &pumice_core::Document,
+    tree: &pumice_core::BlockTree,
+    row: usize,
+    focus_range: Option<&Range<usize>>,
+) -> bool {
+    let Some(r) = focus_range else {
+        return false;
+    };
+    let doc_len = doc.len();
+    let active_start = tree.item_for_offset(r.start.min(doc_len));
+    let end_probe = if r.end > r.start { r.end - 1 } else { r.end };
+    let active_end = tree.item_for_offset(end_probe.min(doc_len));
+    row < active_start || row > active_end
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::{Hsla, TextRun, font, hsla};
@@ -3925,5 +4007,51 @@ mod tests {
         assert_eq!(word_bounds_at("hello world", 1), 0..5);
         assert_eq!(word_bounds_at("foo_bar baz", 4), 0..7);
         assert_eq!(word_bounds_at("a,  b", 2), 2..3);
+    }
+
+    #[test]
+    fn focus_dimming_in_source_handles_none_and_paragraph_boundaries() {
+        let doc = pumice_core::Document::new("first line\nsecond line\n\nthird line\n");
+        let rows = pumice_core::Rows::new(&doc);
+        // 预览模式尚未指定焦点目标时，不淡化任何行
+        assert!(!super::is_dimmed_in_source(&doc, &rows, 0, None));
+        assert!(!super::is_dimmed_in_source(&doc, &rows, 3, None));
+
+        // 焦点在第一段内：第一段两行保持高亮，空行与第二段淡化
+        let r1 = 2..2;
+        assert!(!super::is_dimmed_in_source(&doc, &rows, 0, Some(&r1)));
+        assert!(!super::is_dimmed_in_source(&doc, &rows, 1, Some(&r1)));
+        assert!(super::is_dimmed_in_source(&doc, &rows, 2, Some(&r1)));
+        assert!(super::is_dimmed_in_source(&doc, &rows, 3, Some(&r1)));
+
+        // 跨段选区覆盖两段（结束偏移恰好在第三段内）
+        let r_span = 0..doc.len();
+        assert!(!super::is_dimmed_in_source(&doc, &rows, 0, Some(&r_span)));
+        assert!(!super::is_dimmed_in_source(&doc, &rows, 3, Some(&r_span)));
+    }
+
+    #[test]
+    fn focus_dimming_in_live_handles_none_and_block_ranges() {
+        let text = "# Title\n\nParagraph one\n\nParagraph two\n";
+        let doc = pumice_core::Document::new(text);
+        let parsed = pumice_core::Markdown::parse(text);
+        let tree = pumice_core::BlockTree::build(text, &parsed);
+        assert!(tree.items.len() >= 3);
+
+        // 无目标时不淡化任何块
+        for i in 0..tree.items.len() {
+            assert!(!super::is_dimmed_in_live(&doc, &tree, i, None));
+        }
+
+        // 聚焦第二块（Paragraph one）时仅该块高亮
+        let p1_start = text.find("Paragraph one").unwrap();
+        let focus = p1_start..p1_start;
+        let active = tree.item_for_offset(p1_start);
+        for i in 0..tree.items.len() {
+            assert_eq!(
+                super::is_dimmed_in_live(&doc, &tree, i, Some(&focus)),
+                i != active
+            );
+        }
     }
 }

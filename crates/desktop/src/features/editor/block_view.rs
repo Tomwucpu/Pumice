@@ -54,7 +54,7 @@ impl EditorView {
                 // 对齐 Typora `.footnotes`：`font-size: 0.9rem; opacity: 0.8;`。
                 // 聚焦编辑时取消透明度压暗以保证符号与源码清晰可读。
                 let sel = self.editor.selection.range();
-                let focused = self.editor.focus.is_focused(window)
+                let focused = self.is_edit_focused(window)
                     && if sel.is_empty() {
                         node.range.start <= sel.start && sel.start <= node.range.end
                     } else {
@@ -334,7 +334,7 @@ impl EditorView {
         window: &Window,
     ) -> Option<Div> {
         let (doc, sel) = self.editor.view();
-        let editing_toc = self.editor.focus.is_focused(window)
+        let editing_toc = self.is_edit_focused(window)
             && sel.range().is_empty()
             && doc.line_at(sel.head) == node.first_line;
         if editing_toc {
@@ -543,7 +543,7 @@ impl EditorView {
                     .or_else(|| m.code_block_at(doc.line_end(node.first_line)))
             })
             .unwrap();
-        let editing = self.editing_diagram(block, self.editor.focus.is_focused(window));
+        let editing = self.editing_diagram(block, self.is_edit_focused(window));
         let reveal = self.source_reveal_snapshot(RevealKind::Mermaid, block.range.start, editing);
         let scale_factor = window.scale_factor() * self.scale.zoom_scale;
         let Some(snap) = reveal else {
@@ -607,7 +607,7 @@ impl EditorView {
         let block = self
             .html_block_by_start(node.range.start)
             .or_else(|| self.html_block_at(node.range.start))?;
-        let focused = self.editor.focus.is_focused(window);
+        let focused = self.is_edit_focused(window);
         let editing = self.editing_html(block, focused);
         let reveal = self.source_reveal_snapshot(RevealKind::Html, block.range.start, editing);
         let Some(snap) = reveal else {
@@ -814,7 +814,7 @@ impl EditorView {
         if !measure_only {
             self.math_renderer.set_scale_factor(window.scale_factor());
         }
-        let editing = self.editing_math(&formula, self.editor.focus.is_focused(window));
+        let editing = self.editing_math(&formula, self.is_edit_focused(window));
         let start = formula.range.start;
         let reveal = self.source_reveal_snapshot(RevealKind::Math, start, editing);
         let key = self.math_key(
@@ -844,7 +844,7 @@ impl EditorView {
                 Some(Ok(image)) => {
                     let range = formula.range.clone();
                     let selection = self.editor.selection;
-                    let draw_selection = self.editor.focus.is_focused(window);
+                    let draw_selection = self.is_edit_focused(window);
                     let sel_color = theme.states.sel;
                     let focused_hit = self
                         .editor

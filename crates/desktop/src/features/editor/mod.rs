@@ -160,6 +160,7 @@ pub struct EditorToolbarSnapshot {
     pub quote: bool,
     pub list: Option<ToolbarListKind>,
     pub source: bool,
+    pub readonly: bool,
     pub in_table: bool,
     pub inline_disabled: bool,
     pub block_disabled: bool,
@@ -176,6 +177,7 @@ impl Default for EditorToolbarSnapshot {
             quote: false,
             list: None,
             source: false,
+            readonly: false,
             in_table: false,
             inline_disabled: false,
             block_disabled: false,
@@ -200,6 +202,12 @@ pub struct EditorView {
     pub markdown_options: MarkdownOptions,
     pub edit_options: EditOptions,
     pub editor_settings: EditorSettings,
+    /// 预览/只读模式（对齐 Typora 1.14.9 `Readonly Mode`；窗口级运行态，不持久化）。
+    pub readonly: bool,
+    /// 预览 + 专注模式同时开启时的当前高亮目标范围（`None` 表示全部正常显示）。
+    pub(super) preview_focus_range: Option<Range<usize>>,
+    /// 打字机 + 专注模式同时开启时，滚轮滚动或拖动滚动条临时解除专注淡化。
+    pub(super) focus_scroll_suspended: bool,
     pub(super) pending_typewriter_center: bool,
     pub(super) last_typewriter_caret: Option<usize>,
     pub(super) typewriter_reveal_budget: u8,
@@ -314,6 +322,9 @@ impl EditorView {
             markdown_options,
             edit_options,
             editor_settings,
+            readonly: false,
+            preview_focus_range: None,
+            focus_scroll_suspended: false,
             pending_typewriter_center: false,
             last_typewriter_caret: None,
             typewriter_reveal_budget: 0,
@@ -398,16 +409,21 @@ impl EditorView {
         if !settings.enable_emoji_autocomplete {
             self.emoji_suggest.clear();
         }
+        if !settings.focus_mode {
+            self.focus_scroll_suspended = false;
+        }
         if prev.typewriter_mode != settings.typewriter_mode {
-            let width = self.fallback_content_width();
-            self.rebuild_height_table(width);
-            if settings.typewriter_mode {
-                self.pending_typewriter_center = true;
-                self.typewriter_reveal_budget = 2;
-            } else {
-                self.pending_typewriter_center = false;
-                self.typewriter_reveal_budget = 0;
-                self.last_typewriter_caret = None;
+            if !self.readonly {
+                let width = self.fallback_content_width();
+                self.rebuild_height_table(width);
+                if settings.typewriter_mode {
+                    self.pending_typewriter_center = true;
+                    self.typewriter_reveal_budget = 2;
+                } else {
+                    self.pending_typewriter_center = false;
+                    self.typewriter_reveal_budget = 0;
+                    self.last_typewriter_caret = None;
+                }
             }
         } else if !settings.always_keep_caret_in_middle {
             self.last_typewriter_caret = None;
@@ -421,6 +437,80 @@ impl EditorView {
         cx.notify();
     }
 
+    /// 编辑器当前是否处于可编辑聚焦态（预览模式下恒为 `false`，禁止一切焦点展开与光标编辑）。
+    #[inline]
+    pub(super) fn is_edit_focused(&self, window: &Window) -> bool {
+        !self.readonly && self.editor.focus.is_focused(window)
+    }
+
+    /// 当前实际生效的打字机模式（进入预览模式时临时暂停，不修改已持久化设置）。
+    #[inline]
+    pub(super) fn effective_typewriter_mode(&self) -> bool {
+        !self.readonly && self.editor_settings.typewriter_mode
+    }
+
+    /// 当前实际生效的「聚焦时展开简单块源码」开关（预览模式下恒为 `false`）。
+    #[inline]
+    pub(super) fn effective_expand_simple_block(&self) -> bool {
+        !self.readonly && self.editor_settings.expand_simple_block
+    }
+
+    /// 切换预览/只读模式（对齐 Typora 1.14.9 `freshLock`：进入时退出全部局部编辑态、暂停打字机留白与居中；退出时按原设置恢复）。
+    pub fn set_readonly(&mut self, readonly: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.readonly == readonly {
+            return;
+        }
+        self.readonly = readonly;
+        self.preview_focus_range = None;
+        self.focus_scroll_suspended = false;
+        if readonly {
+            self.clear_composition(cx);
+            table::grid_leave(self, window, cx);
+            code_block::cancel_lang_edit(self, window, cx);
+            self.math_edit = None;
+            self.math_press = None;
+            self.diagram_edit = None;
+            self.html_edit = None;
+            self.html_drag = None;
+            self.emoji_edit = None;
+            self.emoji_press = None;
+            self.emoji_suggest.clear();
+            self.emoji_suggest.dismissed_colon = None;
+            self.fence_suggest.clear();
+            self.fence_suggest.dismissed_line = None;
+            self.selected_picture = None;
+            self.editing_guard_line = None;
+            self.editor.frozen_inline = None;
+            self.editor.expanded_inline = None;
+            self.editor.caret_on = false;
+            self.editor.text_drag = state::TextDrag::Idle;
+            self.pending_typewriter_center = false;
+            self.typewriter_reveal_budget = 0;
+            self.last_typewriter_caret = None;
+            self.source_reveals.borrow_mut().clear();
+        } else if self.editor_settings.typewriter_mode {
+            self.pending_typewriter_center = true;
+            self.typewriter_reveal_budget = 2;
+        }
+        if self.editor_settings.typewriter_mode {
+            let width = self.fallback_content_width();
+            self.rebuild_height_table(width);
+        }
+        self.editor.clear_shape_cache();
+        cx.notify();
+    }
+
+    /// 供打字机 + 专注模式同时开启时：在滚轮滚动或拖动滚动条时临时解除专注淡化。
+    pub(super) fn suspend_focus_on_scroll(&mut self, cx: &mut Context<Self>) {
+        if self.editor_settings.focus_mode
+            && self.effective_typewriter_mode()
+            && !self.focus_scroll_suspended
+        {
+            self.focus_scroll_suspended = true;
+            cx.notify();
+        }
+    }
+
     /// 计算当前视口下的文档首尾内边距（打字机模式开启时提供半屏留白使首末行均可居中）。
     pub(super) fn typewriter_padding(&self, viewport_h: f32) -> (f32, f32) {
         let base_bottom = if self.editor.source {
@@ -428,7 +518,7 @@ impl EditorView {
         } else {
             layout::LIVE_BOTTOM_PAD
         };
-        if !self.editor_settings.typewriter_mode || viewport_h <= 1.0 {
+        if !self.effective_typewriter_mode() || viewport_h <= 1.0 {
             return (metrics::DOC_PAD_TOP, base_bottom);
         }
         let line_h = self.scale.body_line();
@@ -477,10 +567,13 @@ impl EditorView {
         self.emoji_suggest.dismissed_colon = None;
         self.fence_suggest.clear();
         self.fence_suggest.dismissed_line = None;
+        self.readonly = false;
+        self.preview_focus_range = None;
+        self.focus_scroll_suspended = false;
         self.editing_guard_line = None;
         self.last_typewriter_caret = None;
         self.typewriter_reveal_budget = 0;
-        self.pending_typewriter_center = self.editor_settings.typewriter_mode;
+        self.pending_typewriter_center = self.effective_typewriter_mode();
         self.source_reveals.borrow_mut().clear();
         self.last_outline_sync = None;
         self.picture_sizes.borrow_mut().clear();
@@ -573,10 +666,13 @@ impl EditorView {
         self.emoji_suggest.dismissed_colon = None;
         self.fence_suggest.clear();
         self.fence_suggest.dismissed_line = None;
+        self.readonly = false;
+        self.preview_focus_range = None;
+        self.focus_scroll_suspended = false;
         self.editing_guard_line = None;
         self.last_typewriter_caret = None;
         self.typewriter_reveal_budget = 0;
-        self.pending_typewriter_center = self.editor_settings.typewriter_mode;
+        self.pending_typewriter_center = self.effective_typewriter_mode();
         self.source_reveals.borrow_mut().clear();
         self.last_outline_sync = None;
         self.picture_sizes.borrow_mut().clear();
@@ -1016,6 +1112,7 @@ impl EditorView {
             return;
         };
         self.editor.list.scrollbar_drag_started();
+        self.suspend_focus_on_scroll(cx);
         self.editor.scrollbar_drag = Some(ScrollbarDrag {
             start_mouse_y: event.position.y,
             start_scroll_y,
@@ -1098,6 +1195,7 @@ impl EditorView {
 
         let mut snap = EditorToolbarSnapshot {
             source: self.editor.source,
+            readonly: self.readonly,
             ..Default::default()
         };
 
@@ -1310,6 +1408,9 @@ impl EditorView {
         match self.editor.wheel_scroll.ingest_wheel(event.delta, now) {
             WheelOutcome::Ignore => false,
             WheelOutcome::Direct(px_delta) => {
+                if px_delta.abs() >= 4.0 {
+                    self.suspend_focus_on_scroll(cx);
+                }
                 self.clear_footnote_tip(cx);
                 self.editor.scroll_anim = None;
                 self.editor.last_scroll_probe = None;
@@ -1318,6 +1419,13 @@ impl EditorView {
                 true
             }
             WheelOutcome::Smooth => {
+                let dy = match event.delta {
+                    ScrollDelta::Lines(pt) => f32::from(pt.y) * self.scale.body_line(),
+                    ScrollDelta::Pixels(pt) => f32::from(pt.y),
+                };
+                if dy.abs() >= 4.0 {
+                    self.suspend_focus_on_scroll(cx);
+                }
                 self.editor.scroll_anim = None;
                 self.editor.last_scroll_probe = None;
                 self.wake_scrollbar(cx);
@@ -1331,6 +1439,7 @@ impl EditorView {
         if self.overlay_blocked || direction.abs() <= 1e-4 {
             return;
         }
+        self.suspend_focus_on_scroll(cx);
         let viewport_h = f32::from(self.editor.list.viewport_bounds().size.height);
         let dist = direction.signum() * (viewport_h * 0.85).max(120.0);
         self.editor.scroll_anim = None;
@@ -1942,6 +2051,10 @@ impl CodeBlockHost for EditorView {
     fn focus_editor(&self, window: &mut Window) {
         self.editor.focus.focus(window);
     }
+
+    fn is_readonly(&self) -> bool {
+        self.readonly
+    }
 }
 
 impl TableHost for EditorView {
@@ -1967,12 +2080,22 @@ impl TableHost for EditorView {
         self.overlay_blocked
     }
 
+    fn is_readonly(&self) -> bool {
+        self.readonly
+    }
+
+    fn focus_readonly_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        self.focus_scroll_suspended = false;
+        self.preview_focus_range = Some(range);
+        cx.notify();
+    }
+
     fn is_editor_focused(&self, window: &Window) -> bool {
-        self.editor.focus.is_focused(window)
+        self.is_edit_focused(window)
     }
 
     fn caret_visible(&self) -> bool {
-        self.editor.caret_on
+        !self.readonly && self.editor.caret_on
     }
 
     fn doc_len(&self) -> usize {

@@ -28,6 +28,7 @@ pub enum Destination {
     New,
     Open(PathBuf),
     OpenAt(PathBuf, usize),
+    EnterPreview,
     Close,
 }
 

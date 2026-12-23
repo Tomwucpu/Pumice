@@ -74,6 +74,7 @@ pub struct ContentFooterProps {
     pub lines: usize,
     pub selection: Option<SelectionStats>,
     pub source_mode: bool,
+    pub preview_mode: bool,
     pub dirty: bool,
     pub saving: bool,
     pub conflict: bool,
@@ -121,6 +122,7 @@ pub fn render_content_footer(
     let theme = *cx.theme();
     let owner_hover = entity.clone();
     let owner_source = entity.clone();
+    let owner_preview = entity.clone();
     let owner_word_count = entity.clone();
 
     let source_toggle: AnyElement = if props.source_mode {
@@ -156,6 +158,46 @@ pub fn render_content_footer(
             .tooltip(cx.tooltip_with_shortcut("切换到源码模式", ShortcutCommandId::ViewToggleSource))
             .on_click(move |_, window, cx| {
                 owner_source.update(cx, |this, cx| this.toggle_source_mode(window, cx));
+            })
+            .into_any_element()
+    };
+
+    let preview_toggle: AnyElement = if props.preview_mode {
+        let btn = div()
+            .id("cf-preview-toggle")
+            .h(px(22.))
+            .px(px(8.))
+            .rounded(px(5.))
+            .bg(theme.states.hover)
+            .cursor(CursorStyle::PointingHand)
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .text_size(px(11.5))
+            .text_color(theme.accent.primary)
+            .hover(move |s| s.bg(theme.states.active))
+            .on_click(move |_, window, cx| {
+                owner_preview.update(cx, |this, cx| this.toggle_preview_mode(window, cx));
+            })
+            .child(icons::icon(icons::EYE, 12.5, theme.accent.primary))
+            .child("退出预览模式");
+
+        attach_anchored_tooltip(
+            btn,
+            "cf-preview-toggle".into(),
+            cx.tooltip_with_shortcut("退出预览模式", ShortcutCommandId::ViewTogglePreviewMode),
+            cx,
+        )
+        .into_any_element()
+    } else {
+        IconButton::new("cf-preview-toggle", icons::EYE)
+            .size(IconButtonSize::Sm)
+            .tooltip(cx.tooltip_with_shortcut(
+                "切换到预览模式",
+                ShortcutCommandId::ViewTogglePreviewMode,
+            ))
+            .on_click(move |_, window, cx| {
+                owner_preview.update(cx, |this, cx| this.toggle_preview_mode(window, cx));
             })
             .into_any_element()
     };
@@ -202,6 +244,7 @@ pub fn render_content_footer(
         .gap(px(8.))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(source_toggle)
+        .child(preview_toggle)
         .when_some(transient_status, |el, status| el.child(status))
         .when(props.conflict, |el| {
             el.child(

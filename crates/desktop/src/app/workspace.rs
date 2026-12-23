@@ -42,8 +42,8 @@ use crate::ui::{
     actions::{
         CloseWindow, Dismiss, Find, InsertPicture, New, NewWindow, Open, OpenFolder, OpenSettings,
         PageDown, PageUp, Palette, QuickOpen, Save, SaveAs, SearchFiles, ToggleFileMenu,
-        ToggleFocusMode, ToggleSidebar, ToggleSource, ToggleStatusBar, ToggleToolbar,
-        ToggleTypewriterMode, ZoomIn, ZoomOut, ZoomReset,
+        ToggleFocusMode, TogglePreviewMode, ToggleSidebar, ToggleSource, ToggleStatusBar,
+        ToggleToolbar, ToggleTypewriterMode, ZoomIn, ZoomOut, ZoomReset,
     },
     file_dialog,
     theme::{self, ActiveTheme, EditorScale, metrics},
@@ -610,6 +610,52 @@ impl Workspace {
         self.editor.update(cx, |ed, cx| ed.toggle_source(window, cx));
     }
 
+    pub fn toggle_preview_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor.read(cx).readonly {
+            self.editor
+                .update(cx, |ed, cx| ed.set_readonly(false, window, cx));
+            self.note("已退出预览模式", cx);
+            cx.notify();
+            return;
+        }
+        if self.session.modal {
+            return;
+        }
+        self.editor.update(cx, |ed, cx| table::grid_commit(ed, window, cx));
+        if !self.editor.read(cx).editor.doc.is_dirty() {
+            self.enter_preview_mode(window, cx);
+            return;
+        }
+        self.session.modal = true;
+        let reply = window.prompt(
+            PromptLevel::Warning,
+            "保存对文档的修改？",
+            Some("进入预览模式前有未保存的修改。"),
+            &["保存", "不保存并进入", "取消"],
+            cx,
+        );
+        cx.spawn_in(window, async move |weak, cx| {
+            let answer = reply.await.ok();
+            _ = weak.update_in(cx, |this, window, cx| {
+                this.session.modal = false;
+                match answer {
+                    Some(0) => this.save(false, Some(Destination::EnterPreview), window, cx),
+                    Some(1) => this.enter_preview_mode(window, cx),
+                    _ => {}
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn enter_preview_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor_toolbar.close_menus(cx);
+        self.editor
+            .update(cx, |ed, cx| ed.set_readonly(true, window, cx));
+        self.note("已进入预览模式", cx);
+        cx.notify();
+    }
+
     pub fn open_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.session.modal {
             return;
@@ -684,6 +730,7 @@ impl Workspace {
         match next {
             Destination::Open(path) => self.open_at(path, None, window, cx),
             Destination::OpenAt(path, offset) => self.open_at(path, Some(offset), window, cx),
+            Destination::EnterPreview => self.enter_preview_mode(window, cx),
             Destination::New => self.load(None, false, None, "", false, 0, window, cx),
             Destination::Close => {
                 self.session.open_seq += 1;
@@ -1458,13 +1505,17 @@ impl Workspace {
         }
 
         if !snippets.is_empty() {
-            let pending = self.session.pending.clone();
-            let joined = snippets.join("\n");
-            self.editor.update(cx, |ed, cx| {
-                ed.set_pending_pictures(pending, cx);
-                ed.insert(&joined, cx);
-            });
-            self.editor.read(cx).focus_view(window);
+            if self.editor.read(cx).readonly {
+                self.note("预览模式下无法插入内容", cx);
+            } else {
+                let pending = self.session.pending.clone();
+                let joined = snippets.join("\n");
+                self.editor.update(cx, |ed, cx| {
+                    ed.set_pending_pictures(pending, cx);
+                    ed.insert(&joined, cx);
+                });
+                self.editor.read(cx).focus_view(window);
+            }
         }
 
         if let Some(md_path) = open_markdown {
@@ -1816,6 +1867,7 @@ impl Workspace {
                 self.sync_overlay_blocks(cx);
             }
             Command::Source => self.toggle_source_mode(window, cx),
+            Command::TogglePreviewMode => self.toggle_preview_mode(window, cx),
             Command::Sidebar => self.toggle_sidebar(window, cx),
             Command::ToggleStatusBar => self.toggle_status_bar(cx),
             Command::ToggleToolbar => self.toggle_toolbar(cx),
@@ -1998,6 +2050,7 @@ impl Render for Workspace {
             lines,
             selection: selection_stats,
             source_mode,
+            preview_mode: self.editor.read(cx).readonly,
             dirty: doc_dirty,
             saving: self.session.saving,
             conflict: self.session.conflict,
@@ -2163,6 +2216,9 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &ToggleTypewriterMode, _, cx| {
                 this.toggle_typewriter_mode(cx);
+            }))
+            .on_action(cx.listener(|this, _: &TogglePreviewMode, window, cx| {
+                this.toggle_preview_mode(window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
                 this.visit(Destination::Close, window, cx);

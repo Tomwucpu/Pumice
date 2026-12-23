@@ -97,6 +97,10 @@ impl EditorView {
         reveal_after: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.readonly {
+            return;
+        }
+        self.focus_scroll_suspended = false;
         self.clear_composition(cx);
         self.editor.cancel_scroll_animations();
         cx.emit(EditorEvent::Interacted);
@@ -538,6 +542,9 @@ impl EditorView {
     }
 
     pub fn insert_front_matter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.readonly {
+            return;
+        }
         table::grid_leave(self, window, cx);
         self.clear_composition(cx);
         let nl = self.newline();
@@ -568,6 +575,9 @@ impl EditorView {
     }
 
     pub fn insert_code_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.readonly {
+            return;
+        }
         table::grid_leave(self, window, cx);
         self.clear_composition(cx);
         let range = self.editor.selection.range();
@@ -582,6 +592,9 @@ impl EditorView {
     }
 
     pub(super) fn toggle_task(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        if self.readonly {
+            return;
+        }
         let checked = self.editor.doc.slice(range.clone()).contains(['x', 'X']);
         let next_checked = !checked;
         let selection = self.editor.selection;
@@ -676,6 +689,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.readonly {
+            return;
+        }
         table::grid_leave(self, window, cx);
         self.clear_composition(cx);
         self.clear_footnote_tip(cx);
@@ -737,6 +753,13 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.readonly {
+            self.focus_scroll_suspended = false;
+            let offset = self.editor.doc.floor_boundary(offset);
+            self.preview_focus_range = Some(offset..offset);
+            cx.notify();
+            return;
+        }
         let offset = self.editor.doc.floor_boundary(offset);
         self.editor.cancel_scroll_animations();
         table::grid_leave(self, window, cx);
@@ -802,7 +825,10 @@ impl EditorView {
     ) {
         table::grid_leave(self, window, cx);
         let offset = self.editor.doc.floor_boundary(offset);
-        if move_caret {
+        self.focus_scroll_suspended = false;
+        if self.readonly {
+            self.preview_focus_range = Some(offset..offset);
+        } else if move_caret {
             self.editor.place_caret(offset, false);
         }
         self.sync_visible_heights();
@@ -1367,6 +1393,16 @@ impl EditorView {
     }
 
     pub(super) fn select_all_smart(&mut self, cx: &mut Context<Self>) {
+        if self.readonly {
+            self.focus_scroll_suspended = false;
+            self.editor.selection = Selection {
+                anchor: 0,
+                head: self.editor.doc.len(),
+            };
+            self.preview_focus_range = Some(0..self.editor.doc.len());
+            cx.notify();
+            return;
+        }
         self.editor.frozen_inline = None;
         if !self.editor.source && table::grid_select_all(self, cx) {
             return;
@@ -1413,6 +1449,24 @@ impl EditorView {
     }
 
     pub(super) fn navigate(&mut self, kind: &str, select: bool, cx: &mut Context<Self>) {
+        if self.readonly {
+            if !select {
+                let step = self.scale.body_line() * 2.0;
+                match kind {
+                    "up" => {
+                        self.scroll_by_stable(-step);
+                        cx.notify();
+                    }
+                    "down" => {
+                        self.scroll_by_stable(step);
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+        self.focus_scroll_suspended = false;
         self.clear_composition(cx);
         if !select && matches!(kind, "up" | "down") {
             let delta = if kind == "up" { -1 } else { 1 };
@@ -1907,6 +1961,9 @@ impl EditorView {
     }
 
     pub(super) fn edit_history(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.readonly {
+            return;
+        }
         self.clear_composition(cx);
         self.editor.cancel_scroll_animations();
         let mut scroll = self.editor.list.logical_scroll_top();
@@ -2032,6 +2089,9 @@ impl EditorView {
     }
 
     pub(super) fn clipboard_copy(&mut self, cut: bool, cx: &mut Context<Self>) {
+        if cut && self.readonly {
+            return;
+        }
         let range = self.editor.selection.range();
         // 表格单格活跃编辑态：无选区整行复制/剪切仅作用于当前单元格内容。
         if !self.editor.source && self.table.is_active() {
@@ -2153,6 +2213,9 @@ impl EditorView {
     }
 
     pub fn apply_format(&mut self, cmd: pumice_core::FormatCmd, cx: &mut Context<Self>) {
+        if self.readonly {
+            return;
+        }
         let text = self.editor.doc.snapshot().to_string();
         let owned_md;
         let md = if self.editor.parsed_generation == self.editor.generation
@@ -2176,6 +2239,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.readonly {
+            return;
+        }
         if !self.editor.source && self.table.selected.is_some() {
             if cmd == pumice_core::FormatCmd::DeleteBlock {
                 let fallback = self
@@ -2385,6 +2451,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.readonly {
+            return;
+        }
         if !self.editor.source
             && self.table.selected.is_some()
             && table::grid_paste_text(self, plain, window, cx)
@@ -2402,6 +2471,9 @@ impl EditorView {
     }
 
     pub(super) fn clipboard_paste(&mut self, cx: &mut Context<Self>) {
+        if self.readonly {
+            return;
+        }
         if let Some(data) = cx.read_from_clipboard() {
             if let Some(ClipboardEntry::Image(image)) = data
                 .entries()
@@ -2558,7 +2630,9 @@ impl EditorView {
         let mut scroll = self.editor.list.logical_scroll_top();
         self.clear_footnote_tip(cx);
         self.editor.source = !self.editor.source;
-        self.normalize_live_caret();
+        if !self.readonly {
+            self.normalize_live_caret();
+        }
         self.editor.measured_source = Some(self.editor.source);
         self.rebuild_height_table(self.fallback_content_width());
         self.editor.list = EditorState::build_list_mode(
@@ -2584,7 +2658,9 @@ impl EditorView {
                 }
             });
         }
-        self.editor.focus.focus(window);
+        if !self.readonly {
+            self.editor.focus.focus(window);
+        }
         cx.emit(EditorEvent::SourceToggled);
         cx.notify();
     }

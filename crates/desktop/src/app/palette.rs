@@ -30,6 +30,7 @@ pub enum Command {
     Find,
     SearchFiles,
     Source,
+    TogglePreviewMode,
     Sidebar,
     ToggleStatusBar,
     ToggleToolbar,
@@ -63,6 +64,7 @@ const COMMANDS: &[(Command, &str, Option<ShortcutCommandId>)] = &[
     (Command::Find, "在文档中查找…", Some(ShortcutCommandId::ViewFind)),
     (Command::SearchFiles, "在文件夹中查找…", Some(ShortcutCommandId::ViewSearchFiles)),
     (Command::Source, "切换源码模式", Some(ShortcutCommandId::ViewToggleSource)),
+    (Command::TogglePreviewMode, "切换预览模式", Some(ShortcutCommandId::ViewTogglePreviewMode)),
     (Command::Sidebar, "切换侧边栏", Some(ShortcutCommandId::ViewToggleSidebar)),
     (Command::ToggleStatusBar, "切换状态栏", Some(ShortcutCommandId::ViewToggleStatusBar)),
     (Command::ToggleToolbar, "切换编辑器工具栏", Some(ShortcutCommandId::ViewToggleToolbar)),
@@ -346,6 +348,7 @@ fn command_icon(command: Command) -> &'static str {
         Command::Rename => icons::RENAME,
         Command::ReloadFromDisk => icons::REFRESH,
         Command::Source | Command::CodeBlock | Command::MathBlock | Command::TableSource => icons::MODE,
+        Command::TogglePreviewMode => icons::EYE,
         Command::Sidebar => icons::SIDEBAR,
         Command::ToggleStatusBar
         | Command::ToggleToolbar
