@@ -312,6 +312,45 @@ impl Markdown {
             .find(|def| def.range.start <= offset && offset <= def.range.end)
     }
 
+    /// 判断 `offset` 是否落在脚注定义块（含多段落续行与内嵌块）内部。
+    pub fn in_footnote_def_block(&self, offset: usize) -> bool {
+        let index = self
+            .blocks
+            .partition_point(|block| block.range.start <= offset);
+        self.blocks[..index]
+            .iter()
+            .rev()
+            .take(64)
+            .any(|block| block.kind == super::model::BlockKind::FootnoteDef && offset < block.range.end)
+    }
+
+    /// 判断脚注定义是否包含后续段落或内嵌块（与 `BlockTree` 中 `FootnoteDef.children` 非空一致）。
+    pub fn footnote_def_has_continuation(&self, def_range: &Span) -> bool {
+        let index = self
+            .blocks
+            .partition_point(|block| block.range.start <= def_range.start);
+        let Some(fn_block) = self.blocks[..index].iter().rev().take(64).find(|block| {
+            block.kind == super::model::BlockKind::FootnoteDef
+                && block.range.start <= def_range.start
+                && def_range.start < block.range.end
+        }) else {
+            return false;
+        };
+        let fn_start = fn_block.range.start;
+        let fn_end = fn_block.range.end;
+        let child_idx = self
+            .blocks
+            .partition_point(|block| block.range.start < fn_start);
+        self.blocks[child_idx..]
+            .iter()
+            .take_while(|block| block.range.start < fn_end)
+            .any(|block| {
+                block.kind != super::model::BlockKind::FootnoteDef
+                    && block.range.start >= fn_start
+                    && block.range.end <= fn_end
+            })
+    }
+
     /// 枚举文档中所有与归一化标签键匹配的脚注引用（按出现顺序）。
     pub fn footnote_refs_for<'a>(
         &'a self,

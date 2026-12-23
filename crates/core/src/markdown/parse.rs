@@ -806,7 +806,12 @@ fn parse_link_def(text: &str, start: usize, end: usize) -> Option<LinkDefSpan> {
     if raw.as_bytes().get(colon_rel) != Some(&b':') {
         return None;
     }
-    let label = start + lead..start + lead + label_rel_end + 1;
+    let open = start + lead..start + lead + 1;
+    let label = start + lead + 1..start + lead + label_rel_end;
+    if text[label.clone()].trim().is_empty() {
+        return None;
+    }
+    let close = start + lead + label_rel_end..start + colon_rel + 1;
     let mut cursor = colon_rel + 1;
     let after_colon = raw.get(cursor..)?;
     cursor += after_colon
@@ -843,24 +848,191 @@ fn parse_link_def(text: &str, start: usize, end: usize) -> Option<LinkDefSpan> {
         .take_while(|b| b.is_ascii_whitespace())
         .count();
     let title_slice = tail.get(tail_ws..)?;
-    let title = if title_slice.starts_with('"')
-        || title_slice.starts_with('\'')
-        || title_slice.starts_with('(')
-    {
-        let title_start = start + dest_end_rel + tail_ws;
-        let title_end = title_start + title_slice.trim_end().len();
-        (title_end > title_start).then_some(title_start..title_end)
-    } else {
+    let tail_trimmed = title_slice.trim_end();
+    let title = if tail_trimmed.is_empty() {
         None
+    } else if let Some(close_byte) = match tail_trimmed.as_bytes()[0] {
+        b'"' => Some(b'"'),
+        b'\'' => Some(b'\''),
+        b'(' => Some(b')'),
+        _ => None,
+    } {
+        if tail_trimmed.len() >= 2 && tail_trimmed.as_bytes().last() == Some(&close_byte) {
+            let title_start = start + dest_end_rel + tail_ws;
+            let title_end = title_start + tail_trimmed.len();
+            Some(title_start..title_end)
+        } else {
+            return None;
+        }
+    } else {
+        return None;
     };
 
     Some(LinkDefSpan {
         range: start..end,
+        open,
         label,
+        close,
         dest,
         title,
         is_data_url,
     })
+}
+
+/// 从被 `pulldown-cmark` 合并进段落的续行中拆分出独立的引用链接定义与脚注定义。
+fn split_swallowed_defs(
+    text: &str,
+    starts: &[usize],
+    blocks: &mut Vec<Block>,
+    result: &mut Markdown,
+) {
+    let protected: Vec<Span> = blocks
+        .iter()
+        .filter(|b| {
+            matches!(
+                b.kind,
+                BlockKind::Code
+                    | BlockKind::Html
+                    | BlockKind::Math
+                    | BlockKind::Table
+                    | BlockKind::FrontMatter
+                    | BlockKind::FootnoteDef
+            )
+        })
+        .map(|b| b.range.clone())
+        .collect();
+
+    let mut extracted_link_ranges: Vec<Span> = Vec::new();
+    let mut new_blocks: Vec<Block> = Vec::with_capacity(blocks.len());
+    let mut changed = false;
+
+    for block in blocks.drain(..) {
+        let is_splittable = block.kind == BlockKind::Paragraph
+            && block.first_line < block.last_line
+            && !protected
+                .iter()
+                .any(|p| p.start <= block.range.start && block.range.end <= p.end);
+        if !is_splittable {
+            new_blocks.push(block);
+            continue;
+        }
+
+        enum LineDef {
+            Plain,
+            Link(LinkDefSpan),
+            Footnote(FootnoteDefSpan),
+        }
+
+        let mut line_defs: Vec<(usize, usize, usize, usize, LineDef)> = Vec::new();
+        let mut any_def = false;
+        for line_ix in block.first_line..=block.last_line {
+            let line_start = starts[line_ix].max(block.range.start);
+            let raw_end = starts
+                .get(line_ix + 1)
+                .copied()
+                .unwrap_or(text.len())
+                .min(block.range.end);
+            let trimmed_end = text
+                .get(line_start..raw_end)
+                .map_or(raw_end, |s| line_start + s.trim_end_matches(['\r', '\n']).len());
+
+            let item = if let Some((open_span, label_span, close_span, content_span)) =
+                parse_footnote_def_header(text, line_start, trimmed_end)
+                && !result
+                    .footnote_defs
+                    .iter()
+                    .any(|d| d.range.start == line_start)
+            {
+                any_def = true;
+                let key = normalize_footnote_key(&text[label_span.clone()]);
+                LineDef::Footnote(FootnoteDefSpan {
+                    range: line_start..content_span.end.max(close_span.end),
+                    open: open_span,
+                    label: label_span,
+                    close: close_span,
+                    content: content_span,
+                    key,
+                })
+            } else if let Some(def) = parse_link_def(text, line_start, trimmed_end)
+                && !result.link_defs.iter().any(|d| d.range.start == line_start)
+            {
+                any_def = true;
+                LineDef::Link(def)
+            } else {
+                LineDef::Plain
+            };
+            line_defs.push((line_ix, line_start, raw_end, trimmed_end, item));
+        }
+
+        if !any_def {
+            new_blocks.push(block);
+            continue;
+        }
+        changed = true;
+        let mut plain_start: Option<(usize, usize)> = None;
+        let mut plain_end: Option<(usize, usize)> = None;
+        let flush_plain = |new_blocks: &mut Vec<Block>,
+                           p_start: &mut Option<(usize, usize)>,
+                           p_end: &mut Option<(usize, usize)>| {
+            if let (Some((fl, rs)), Some((ll, re))) = (p_start.take(), p_end.take()) {
+                new_blocks.push(Block {
+                    range: rs..re,
+                    first_line: fl,
+                    last_line: ll,
+                    kind: BlockKind::Paragraph,
+                });
+            }
+        };
+
+        for (line_ix, line_start, raw_end, trimmed_end, item) in line_defs {
+            match item {
+                LineDef::Plain => {
+                    plain_start.get_or_insert((line_ix, line_start));
+                    plain_end = Some((line_ix, trimmed_end));
+                }
+                LineDef::Link(def) => {
+                    flush_plain(&mut new_blocks, &mut plain_start, &mut plain_end);
+                    extracted_link_ranges.push(def.range.clone());
+                    result.link_defs.push(def);
+                    new_blocks.push(Block {
+                        range: line_start..raw_end,
+                        first_line: line_ix,
+                        last_line: line_ix,
+                        kind: BlockKind::LinkDef,
+                    });
+                }
+                LineDef::Footnote(def) => {
+                    flush_plain(&mut new_blocks, &mut plain_start, &mut plain_end);
+                    result.footnote_defs.push(def);
+                    new_blocks.push(Block {
+                        range: line_start..raw_end,
+                        first_line: line_ix,
+                        last_line: line_ix,
+                        kind: BlockKind::FootnoteDef,
+                    });
+                }
+            }
+        }
+        flush_plain(&mut new_blocks, &mut plain_start, &mut plain_end);
+    }
+
+    *blocks = new_blocks;
+    if changed && !extracted_link_ranges.is_empty() {
+        let overlaps = |r: &Span| {
+            extracted_link_ranges
+                .iter()
+                .any(|d| r.start < d.end && d.start < r.end)
+        };
+        result.links.retain(|l| !overlaps(&l.range));
+        result.styles.retain(|s| !overlaps(&s.range));
+        result.markers.retain(|m| !overlaps(&m.token));
+        result.replacements.retain(|r| !overlaps(&r.range));
+        result.emojis.retain(|e| !overlaps(&e.range));
+        result.abbrs.retain(|a| !overlaps(&a.range));
+        result.rubies.retain(|r| !overlaps(&r.range));
+        result.pictures.retain(|p| !overlaps(&p.range));
+        result.footnote_refs.retain(|f| !overlaps(&f.range));
+    }
 }
 
 pub(super) fn pulldown_options(markdown_options: MarkdownOptions) -> Options {
@@ -1346,13 +1518,8 @@ impl Markdown {
                     None
                 }
                 Event::End(TagEnd::FootnoteDefinition) => {
-                    if let Some((_, _, first_para_end)) = active_fn_def.take() {
-                        if first_para_end.is_none() {
-                            close_block(&mut open, &mut blocks, range.end, &starts);
-                        }
-                    } else {
-                        close_block(&mut open, &mut blocks, range.end, &starts);
-                    }
+                    active_fn_def = None;
+                    close_block(&mut open, &mut blocks, range.end, &starts);
                     None
                 }
                 Event::Start(Tag::Paragraph) => {
@@ -1404,8 +1571,9 @@ impl Markdown {
                     if let Some((_, _, ref mut first_para_end)) = active_fn_def
                         && *first_para_end == Some(0)
                     {
+                        // 首段未压入 open 栈，仅记录结束位置；外层 FootnoteDef 留到 TagEnd::FootnoteDefinition 闭合，
+                        // 以完整包裹后续缩进段落、代码块等多段落脚注内容。
                         *first_para_end = Some(range.end);
-                        close_block(&mut open, &mut blocks, range.end, &starts);
                         continue;
                     }
                     close_block(&mut open, &mut blocks, range.end, &starts);
@@ -1768,6 +1936,11 @@ impl Markdown {
         if let Some(run) = literal_run {
             scan_cjk_emphasis(text, run, &mut result);
         }
+
+        // CommonMark 规定引用定义不能打断段落；当某条引用定义被删掉必要符号退化为普通段落时，
+        // 紧随其后且无空行的合法引用定义/脚注定义会被 pulldown-cmark 一并吞入该段落。
+        // 此处按行拆分恢复独立块，对齐 Typora 独立编辑块语义。
+        split_swallowed_defs(text, &starts, &mut blocks, &mut result);
 
         let base_skip = build_skip_ranges(&result);
         scan_ruby_tags(text, &base_skip, &mut result);

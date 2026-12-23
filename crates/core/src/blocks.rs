@@ -84,8 +84,13 @@ pub fn margins_for(kind: TopBlockKind, metrics: &BlockMetrics) -> (f32, f32) {
     match kind {
         // GitHub 主题对六级标题统一使用 1rem 上下外边距。
         Heading(_) | Rule => (metrics.heading, metrics.heading),
-        // 对齐 Typora `li p { margin: 0.5rem 0; }`：列表项间距 8px。
-        ListItem { .. } | FootnoteDef | LinkDef => (metrics.list_item, metrics.list_item),
+        // 对齐 Typora `.footnotes { margin-top: 1em; margin-bottom: 1em; }`（0.9rem 的 1em = 14.4px@16px）
+        // 与 `.footnotes + .footnotes { margin-top: 0; }`（相邻折叠后仍保留前项 margin-bottom = 1em）。
+        ListItem { .. } => (metrics.list_item, metrics.list_item),
+        FootnoteDef | LinkDef => {
+            let fn_gap = metrics.heading * 0.9;
+            (fn_gap, fn_gap)
+        }
         Code | CodeChunk | Math | Html => (metrics.code, metrics.code),
         Toc => (metrics.toc, metrics.toc),
         FrontMatter => (0., metrics.heading),
@@ -370,10 +375,19 @@ impl BlockTree {
                         (metrics.list_item, metrics.list_item)
                     }
                     (Some(K::ListItem { .. }), K::List { .. }) => (0., 0.),
+                    // 脚注定义内部多段落与内嵌块保持适中且均衡的垂直间距。
+                    (Some(K::FootnoteDef), K::Paragraph) => {
+                        (metrics.list_item, metrics.list_item)
+                    }
+                    (Some(K::FootnoteDef), K::Code) => {
+                        (metrics.paragraph, metrics.list_item)
+                    }
                     _ => margins_for(n.kind, metrics),
                 };
                 n.gap_before = match (parent_kind, previous) {
-                    (Some(K::ListItem { .. }), None) if n.first_line > parent_first_line => {
+                    (Some(K::ListItem { .. } | K::FootnoteDef), None)
+                        if n.first_line > parent_first_line =>
+                    {
                         metrics.list_item
                     }
                     (_, Some(p)) => f32::max(p, before),
@@ -767,9 +781,6 @@ impl BlockTree {
                 && p.range.end == n.range.start
             {
                 n.gap_before = metrics.list_item;
-            } else if n.kind == K::LinkDef && p.kind == K::LinkDef {
-                // 对齐 Typora `.footnotes + .footnotes { margin-top: 0; }`。
-                n.gap_before = 0.;
             }
         }
         Self { items }

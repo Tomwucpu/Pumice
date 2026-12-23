@@ -30,54 +30,8 @@ impl EditorView {
         match node.kind {
             K::DetailsFooter => return div().h_0().into_any_element(),
             K::Details | K::DetailsHeader => {
-                let (_, open_line) = doc.line(node.first_line);
-                let (_, summary) = doc.line(node.first_line + 1);
-                let summary_trimmed = summary.trim();
-                let label_raw = summary_trimmed
-                    .strip_prefix("<summary>")
-                    .or_else(|| summary_trimmed.strip_prefix("<SUMMARY>"))
-                    .unwrap_or(summary_trimmed);
-                let label_raw = label_raw
-                    .strip_suffix("</summary>")
-                    .or_else(|| label_raw.strip_suffix("</SUMMARY>"))
-                    .unwrap_or(label_raw);
-                let label = super::html_parse::decode_html_entities(label_raw);
-                let start = node.range.start;
-                let expanded = pumice_core::is_details_expanded(
-                    &open_line,
-                    start,
-                    &self.editor.open_details,
-                );
-                let owner = entity.clone();
-                let toggle = div()
-                    .id(("details", start))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .cursor_pointer()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(theme.text.primary)
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(theme.text.secondary)
-                            .child(if expanded { "▾" } else { "▸" }),
-                    )
-                    .child(label)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, _, cx| {
-                        owner.update(cx, |ed, cx| {
-                            ed.toggle_details(start, cx);
-                        });
-                    });
-                body = body
-                    .border_1()
-                    .border_color(theme.borders.subtle)
-                    .rounded(px(4.))
-                    .px(px(12.))
-                    .py(px(8.))
-                    .gap(px(4.))
-                    .child(toggle);
+                let (next_body, expanded) = self.apply_details_container(body, node, theme, entity);
+                body = next_body;
                 if node.kind == K::DetailsHeader || !expanded {
                     return body.pt(px(node.gap_before)).into_any_element();
                 }
@@ -96,17 +50,26 @@ impl EditorView {
                 };
                 body = body.border_l(px(4.)).border_color(color).px(px(15.));
             }
-            K::FootnoteDef => {
-                body = body
-                    .text_size(px(self.scale.footnote_size()))
-                    .text_color(theme.text.secondary);
-            }
-            K::LinkDef => {
-                // 对齐 Typora `.footnotes.md-def-link`：小字号并降低对比度。
-                body = body
-                    .text_size(px(self.scale.body_size() * 0.9))
-                    .text_color(theme.text.secondary)
-                    .opacity(0.85);
+            K::FootnoteDef | K::LinkDef => {
+                // 对齐 Typora `.footnotes`：`font-size: 0.9rem; opacity: 0.8;`。
+                // 聚焦编辑时取消透明度压暗以保证符号与源码清晰可读。
+                let sel = self.editor.selection.range();
+                let focused = self.editor.focus.is_focused(window)
+                    && if sel.is_empty() {
+                        node.range.start <= sel.start && sel.start <= node.range.end
+                    } else {
+                        sel.start < node.range.end && node.range.start < sel.end
+                    };
+                body = body.text_size(px(self.scale.footnote_size())).text_color(
+                    if focused {
+                        theme.text.primary
+                    } else {
+                        theme.text.secondary
+                    },
+                );
+                if !focused {
+                    body = body.opacity(0.8);
+                }
             }
             K::Code if self.is_mermaid_top_block(node) => {
                 // 抽出独立函数避免增大递归的 `render_block` 栈帧（Windows 调试构建 1 MiB 栈限）。
@@ -144,87 +107,15 @@ impl EditorView {
                 }
             }
             K::Toc => {
-                let (_, sel) = self.editor.view();
-                let editing_toc = self.editor.focus.is_focused(window)
-                    && sel.range().is_empty()
-                    && doc.line_at(sel.head) == node.first_line;
-                if !editing_toc {
-                    let card_owner = entity.clone();
-                    let toc_start = node.range.start;
-                    let toc_line = node.first_line;
-                    body = body
-                        .bg(theme.surfaces.panel_bg)
-                        .rounded(px(6.))
-                        .px(px(16.))
-                        .py(px(10.))
-                        .on_mouse_down(MouseButton::Left, move |_, win, cx| {
-                            cx.stop_propagation();
-                            card_owner.update(cx, |ed, cx| {
-                                ed.focus_toc_source(toc_start, win, cx);
-                            });
-                        });
-                    if self.editor.outline.is_empty() {
-                        body = body.child(
-                            div()
-                                .text_size(px(self.scale.body_size()))
-                                .line_height(px(self.scale.body_line()))
-                                .text_color(theme.text.muted)
-                                .child("暂无标题"),
-                        );
-                    } else {
-                        for h in &self.editor.outline {
-                            let owner = entity.clone();
-                            let offset = h.start;
-                            let item_id: SharedString =
-                                format!("toc-{}-{offset}", node.range.start).into();
-                            body = body.child(
-                                div()
-                                    .id(item_id)
-                                    .pl(px((h.level.saturating_sub(1) as f32) * 14. * self.scale.text_scale))
-                                    .text_size(px(self.scale.body_size()))
-                                    .line_height(px(self.scale.body_line()))
-                                    .text_color(theme.accent.primary)
-                                    .cursor_pointer()
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .child(h.title.clone())
-                                    .on_click(move |_, win, cx| {
-                                        owner.update(cx, |ed, cx| {
-                                            ed.jump_from_toc(toc_line, offset, win, cx);
-                                        });
-                                    }),
-                            );
-                        }
-                    }
+                if let Some(toc_body) = self.render_toc_card(body, node, theme, entity, window) {
+                    body = toc_body;
                     first_content = end_content;
+                } else {
+                    body = div().flex().flex_col().w(width);
                 }
             }
             K::FrontMatter => {
-                let pad = px(16. * self.scale.text_scale);
-                let fm_empty = self
-                    .editor
-                    .view_syntax()
-                    .and_then(|s| s.front_matter_body())
-                    .is_some_and(|b| doc.slice(b).trim_matches(['\r', '\n']).is_empty());
-                body = body
-                    .relative()
-                    .bg(theme.surfaces.metadata_bg)
-                    .rounded(px(3.))
-                    .p(pad);
-                if fm_empty {
-                    body = body.child(
-                        div()
-                            .absolute()
-                            .top(pad)
-                            .left(pad)
-                            .text_size(px(13.6 * self.scale.text_scale))
-                            .line_height(px(13.6 * 1.45 * self.scale.text_scale))
-                            .font_family(theme.mono())
-                            .text_color(theme.text.muted)
-                            .child("输入 YAML Front Matter"),
-                    );
-                }
+                body = self.apply_front_matter_container(body, theme);
             }
             K::Math => {
                 // 抽出独立函数避免增大递归的 `render_block` 栈帧（嵌套列表等深递归场景）。
@@ -258,6 +149,7 @@ impl EditorView {
 
         let rows = self.editor.view_rows();
         let quoted = matches!(node.kind, K::Quote | K::Alert(_) | K::QuoteChunk { .. });
+        let is_footnote_def = node.kind == K::FootnoteDef;
         let first_of_quote = matches!(
             node.kind,
             K::Quote | K::Alert(_) | K::QuoteChunk { first: true, .. }
@@ -281,10 +173,9 @@ impl EditorView {
         let mut next = first_content;
         for child in &node.children {
             for line in next..child.first_line {
-                if quoted
-                    && (!first_of_quote || line > node.first_line)
+                if ((quoted && (!first_of_quote || line > node.first_line) && quote_separator(line))
+                    || (is_footnote_def && line > node.first_line && doc.line(line).1.trim().is_empty()))
                     && line != editing_line
-                    && quote_separator(line)
                 {
                     continue;
                 }
@@ -302,20 +193,38 @@ impl EditorView {
                     ));
                 }
             }
-            body = body.child(self.render_block(
-                child,
-                inner,
-                theme,
-                entity,
-                measure_only,
-                window,
-                cx,
-            ));
+            if is_footnote_def && child.kind != K::Paragraph {
+                let indent = px(16. * self.scale.text_scale);
+                let child_el = self.render_block(
+                    child,
+                    (inner - indent).max(px(80.)),
+                    theme,
+                    entity,
+                    measure_only,
+                    window,
+                    cx,
+                );
+                body = body.child(div().w_full().pl(indent).child(child_el));
+            } else {
+                body = body.child(self.render_block(
+                    child,
+                    inner,
+                    theme,
+                    entity,
+                    measure_only,
+                    window,
+                    cx,
+                ));
+            }
             next = next.max(child.last_line + 1);
         }
 
         for line in next..end_content {
-            if quoted && line < node.last_line && line != editing_line && quote_separator(line) {
+            if ((quoted && quote_separator(line))
+                || (is_footnote_def && doc.line(line).1.trim().is_empty()))
+                && line < node.last_line
+                && line != editing_line
+            {
                 continue;
             }
             if quoted && line > next && quote_separator(line - 1) {
@@ -336,25 +245,15 @@ impl EditorView {
             }
         }
 
+        if is_footnote_def
+            && !node.children.is_empty()
+            && let Some(ret_row) = self.render_footnote_returns_footer(node.range.start, theme, entity)
+        {
+            body = body.child(ret_row);
+        }
+
         let body_el: AnyElement = if let Some((hover_key, member)) = code_hover {
-            let hover_owner = entity.clone();
-            let pad = px(metrics::CODE_PAD_OUTER);
-            body.id(("code-block-hover", node.range.start))
-                .relative()
-                .on_hover(move |&is_hovered, _, cx| {
-                    hover_owner.update(cx, |this, cx| {
-                        this.set_hover_member(hover_key.clone(), member, is_hovered, cx);
-                    });
-                })
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(-pad)
-                        .right(-pad),
-                )
-                .into_any_element()
+            wrap_code_hover(body, node.range.start, hover_key, member, entity)
         } else {
             body.into_any_element()
         };
@@ -367,6 +266,238 @@ impl EditorView {
             .child(body_el)
             .into_any_element()
     }
+
+    #[inline(never)]
+    fn apply_details_container(
+        &self,
+        mut body: Div,
+        node: &TopBlock,
+        theme: Theme,
+        entity: &Entity<Self>,
+    ) -> (Div, bool) {
+        let (doc, _) = self.editor.view();
+        let (_, open_line) = doc.line(node.first_line);
+        let (_, summary) = doc.line(node.first_line + 1);
+        let summary_trimmed = summary.trim();
+        let label_raw = summary_trimmed
+            .strip_prefix("<summary>")
+            .or_else(|| summary_trimmed.strip_prefix("<SUMMARY>"))
+            .unwrap_or(summary_trimmed);
+        let label_raw = label_raw
+            .strip_suffix("</summary>")
+            .or_else(|| label_raw.strip_suffix("</SUMMARY>"))
+            .unwrap_or(label_raw);
+        let label = super::html_parse::decode_html_entities(label_raw);
+        let start = node.range.start;
+        let expanded =
+            pumice_core::is_details_expanded(&open_line, start, &self.editor.open_details);
+        let owner = entity.clone();
+        let toggle = div()
+            .id(("details", start))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .cursor_pointer()
+            .font_weight(FontWeight::BOLD)
+            .text_color(theme.text.primary)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(theme.text.secondary)
+                    .child(if expanded { "▾" } else { "▸" }),
+            )
+            .child(label)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, _, cx| {
+                owner.update(cx, |ed, cx| {
+                    ed.toggle_details(start, cx);
+                });
+            });
+        body = body
+            .border_1()
+            .border_color(theme.borders.subtle)
+            .rounded(px(4.))
+            .px(px(12.))
+            .py(px(8.))
+            .gap(px(4.))
+            .child(toggle);
+        (body, expanded)
+    }
+
+    #[inline(never)]
+    fn render_toc_card(
+        &self,
+        mut body: Div,
+        node: &TopBlock,
+        theme: Theme,
+        entity: &Entity<Self>,
+        window: &Window,
+    ) -> Option<Div> {
+        let (doc, sel) = self.editor.view();
+        let editing_toc = self.editor.focus.is_focused(window)
+            && sel.range().is_empty()
+            && doc.line_at(sel.head) == node.first_line;
+        if editing_toc {
+            return None;
+        }
+        let card_owner = entity.clone();
+        let toc_start = node.range.start;
+        let toc_line = node.first_line;
+        body = body
+            .bg(theme.surfaces.panel_bg)
+            .rounded(px(6.))
+            .px(px(16.))
+            .py(px(10.))
+            .on_mouse_down(MouseButton::Left, move |_, win, cx| {
+                cx.stop_propagation();
+                card_owner.update(cx, |ed, cx| {
+                    ed.focus_toc_source(toc_start, win, cx);
+                });
+            });
+        if self.editor.outline.is_empty() {
+            body = body.child(
+                div()
+                    .text_size(px(self.scale.body_size()))
+                    .line_height(px(self.scale.body_line()))
+                    .text_color(theme.text.muted)
+                    .child("暂无标题"),
+            );
+        } else {
+            for h in &self.editor.outline {
+                let owner = entity.clone();
+                let offset = h.start;
+                let item_id: SharedString = format!("toc-{}-{offset}", node.range.start).into();
+                body = body.child(
+                    div()
+                        .id(item_id)
+                        .pl(px(
+                            (h.level.saturating_sub(1) as f32) * 14. * self.scale.text_scale,
+                        ))
+                        .text_size(px(self.scale.body_size()))
+                        .line_height(px(self.scale.body_line()))
+                        .text_color(theme.accent.primary)
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(h.title.clone())
+                        .on_click(move |_, win, cx| {
+                            owner.update(cx, |ed, cx| {
+                                ed.jump_from_toc(toc_line, offset, win, cx);
+                            });
+                        }),
+                );
+            }
+        }
+        Some(body)
+    }
+
+    #[inline(never)]
+    fn apply_front_matter_container(&self, mut body: Div, theme: Theme) -> Div {
+        let (doc, _) = self.editor.view();
+        let pad = px(16. * self.scale.text_scale);
+        let fm_empty = self
+            .editor
+            .view_syntax()
+            .and_then(|s| s.front_matter_body())
+            .is_some_and(|b| doc.slice(b).trim_matches(['\r', '\n']).is_empty());
+        body = body
+            .relative()
+            .bg(theme.surfaces.metadata_bg)
+            .rounded(px(3.))
+            .p(pad);
+        if fm_empty {
+            body = body.child(
+                div()
+                    .absolute()
+                    .top(pad)
+                    .left(pad)
+                    .text_size(px(13.6 * self.scale.text_scale))
+                    .line_height(px(13.6 * 1.45 * self.scale.text_scale))
+                    .font_family(theme.mono())
+                    .text_color(theme.text.muted)
+                    .child("输入 YAML Front Matter"),
+            );
+        }
+        body
+    }
+
+    /// 独立渲染多段落脚注末尾的回到角标行，避免增大递归 `render_block` 的调试栈帧。
+    #[inline(never)]
+    fn render_footnote_returns_footer(
+        &self,
+        block_start: usize,
+        theme: Theme,
+        entity: &Entity<Self>,
+    ) -> Option<AnyElement> {
+        let syntax = self.editor.view_syntax()?;
+        let def = syntax.footnote_def_at(block_start)?;
+        let refs: Vec<usize> = syntax
+            .footnote_refs_for(&def.key)
+            .map(|r| r.range.start)
+            .collect();
+        if refs.is_empty() {
+            return None;
+        }
+        let fn_size = px(self.scale.footnote_size());
+        let fn_line_h = px(self.scale.body_line() * 0.9);
+        let mut ret_row = div()
+            .pl(px(16. * self.scale.text_scale))
+            .pt(px(6. * self.scale.text_scale))
+            .flex()
+            .items_center()
+            .gap(px(4. * self.scale.text_scale));
+        for (idx, target) in refs.into_iter().enumerate() {
+            let owner = entity.clone();
+            ret_row = ret_row.child(
+                div()
+                    .id(SharedString::from(format!("fn-ret-end-{block_start}-{idx}")))
+                    .font_family(theme.mono())
+                    .text_size(fn_size)
+                    .line_height(fn_line_h)
+                    .text_color(theme.accent.primary)
+                    .cursor_pointer()
+                    .hover(|s| s.underline())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, win, cx| {
+                        owner.update(cx, |ed, cx| ed.jump(target, win, cx));
+                    })
+                    .child("↩"),
+            );
+        }
+        Some(ret_row.into_any_element())
+    }
+}
+
+#[inline(never)]
+fn wrap_code_hover(
+    body: Div,
+    block_start: usize,
+    hover_key: SharedString,
+    member: usize,
+    entity: &Entity<EditorView>,
+) -> AnyElement {
+    let hover_owner = entity.clone();
+    let pad = px(metrics::CODE_PAD_OUTER);
+    body.id(("code-block-hover", block_start))
+        .relative()
+        .on_hover(move |&is_hovered, _, cx| {
+            hover_owner.update(cx, |this, cx| {
+                this.set_hover_member(hover_key.clone(), member, is_hovered, cx);
+            });
+        })
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(-pad)
+                .right(-pad),
+        )
+        .into_any_element()
+}
+
+impl EditorView {
 
     fn is_mermaid_top_block(&self, node: &TopBlock) -> bool {
         let (doc, _) = self.editor.view();

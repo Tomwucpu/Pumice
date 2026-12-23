@@ -44,6 +44,8 @@ pub struct Projection {
     code_spans: Vec<Range<usize>>,
     pub(crate) key_spans: Vec<Range<usize>>,
     pub(crate) footnote_spans: Vec<Range<usize>>,
+    /// 引用链接/脚注定义失焦态标签显示字节区间（排版层添加左右留白）。
+    pub(crate) def_label_spans: Vec<Range<usize>>,
     /// `<abbr>` 虚线下划线显示字节区间。
     pub(crate) abbr_spans: Vec<Range<usize>>,
     /// 折叠态 `<ruby>` 注音片段（显示字节区间与基字/注音分段）。
@@ -179,7 +181,10 @@ impl Projection {
         let footnote_def = (!source && !in_code)
             .then(|| syntax.and_then(|s| s.footnote_def_at(start)))
             .flatten();
-        let link_def = (!source && !in_code && footnote_def.is_none())
+        let in_footnote_body = (!source && !in_code && footnote_def.is_none())
+            .then(|| syntax.is_some_and(|s| s.in_footnote_def_block(start)))
+            .unwrap_or(false);
+        let link_def = (!source && !in_code && footnote_def.is_none() && !in_footnote_body)
             .then(|| syntax.and_then(|s| s.link_def_on_line(span.start, span.end)))
             .flatten();
         let rubies: Vec<&pumice_core::RubySpan> = (!source && !in_code)
@@ -253,10 +258,10 @@ impl Projection {
             }
         }
         if let Some(def) = link_def {
-            points.push(def.label.start.clamp(span.start, span.end));
-            points.push(def.label.end.clamp(span.start, span.end));
-            points.push(def.dest.start.clamp(span.start, span.end));
-            points.push(def.dest.end.clamp(span.start, span.end));
+            for r in [&def.open, &def.label, &def.close, &def.dest] {
+                points.push(r.start.clamp(span.start, span.end));
+                points.push(r.end.clamp(span.start, span.end));
+            }
             if let Some(title) = &def.title {
                 points.push(title.start.clamp(span.start, span.end));
                 points.push(title.end.clamp(span.start, span.end));
@@ -282,6 +287,7 @@ impl Projection {
             code_spans: Vec::new(),
             key_spans: Vec::new(),
             footnote_spans: Vec::new(),
+            def_label_spans: Vec::new(),
             abbr_spans: Vec::new(),
             ruby_spans: Vec::new(),
             bg_pill_spans: Vec::new(),
@@ -331,21 +337,19 @@ impl Projection {
             result.font_size = px(scale.body_size() * 0.9);
             result.line_height = px(scale.body_line() * 0.9);
         }
-        if footnote_def.is_some() {
-            let fn_size = scale.footnote_size();
-            result.font_size = px(fn_size);
-            result.line_height = px(fn_size * 1.45);
-        } else if link_def.is_some() {
-            // 对齐 Typora `.footnotes.md-def-link`：`font-size: 0.9rem`。
-            result.font_size = px(scale.body_size() * 0.9);
+        if footnote_def.is_some() || in_footnote_body || link_def.is_some() {
+            // 对齐 Typora `.footnotes`：`font-size: 0.9rem`。
+            result.font_size = px(scale.footnote_size());
             result.line_height = px(scale.body_line() * 0.9);
         }
+        let fn_focused = footnote_def.is_some_and(|def| revealed.contains(&def.range));
+        let link_def_focused = link_def.is_some_and(|def| revealed.contains(&def.range));
         let mut display = String::new();
         let mut last_code_source: Option<Range<usize>> = None;
         let mut last_footnote_source: Option<Range<usize>> = None;
+        let mut last_def_label_source: Option<Range<usize>> = None;
         let mut last_abbr_source: Option<Range<usize>> = None;
         let mut emitted_rubies: Vec<usize> = Vec::new();
-        let mut emitted_data_defs: Vec<usize> = Vec::new();
         for pair in points.windows(2) {
             let range = pair[0]..pair[1];
             // 折叠态 `<ruby>`：整个区间合并为一个原子注音片段，绕过单标签隐藏逻辑。
@@ -378,57 +382,7 @@ impl Projection {
                 result.run_scales.push(RunScale::NORMAL);
                 last_code_source = None;
                 last_footnote_source = None;
-                last_abbr_source = None;
-                continue;
-            }
-            // 引用链接定义超长 `data:` Base64 URL：失焦折叠为摘要胶囊，光标进入后展开完整原文。
-            // 若超长 URL 被行分片切成多个 `Row`，仅在起始分片输出摘要，后续续行分片直接折叠跳过，
-            // 避免 `def.dest.start - start` 下溢并防止重复绘制摘要胶囊。
-            if let Some(def) = link_def
-                && def.is_data_url
-                && def.dest.contains(&range.start)
-                && !revealed.contains(&def.dest)
-            {
-                if def.dest.start < start {
-                    // 续行分片：记录空折叠映射，避免在失焦态重复输出残余 base64 文本。
-                    result.ranges.push(ProjectedRange {
-                        source: range,
-                        display: display.len()..display.len(),
-                        collapsed_replacement: true,
-                    });
-                    continue;
-                }
-                if emitted_data_defs.contains(&def.dest.start) {
-                    continue;
-                }
-                emitted_data_defs.push(def.dest.start);
-                let local_start = def.dest.start - start;
-                let local_end = def.dest.end.min(span.end).saturating_sub(start).min(raw.len());
-                let raw_dest = raw.get(local_start..local_end).unwrap_or("");
-                let summary = data_url_summary(raw_dest);
-                let d_start = display.len();
-                let d_end = d_start + summary.len();
-                display.push_str(&summary);
-                let run = TextRun {
-                    len: summary.len(),
-                    font: font(theme.mono()),
-                    color: theme.text.muted.into(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                result
-                    .bg_pill_spans
-                    .push((d_start..d_end, theme.surfaces.code_bg.into()));
-                result.ranges.push(ProjectedRange {
-                    source: def.dest.start..def.dest.end.min(span.end),
-                    display: d_start..d_end,
-                    collapsed_replacement: true,
-                });
-                result.runs.push(run);
-                result.run_scales.push(RunScale::INLINE_CODE);
-                last_code_source = None;
-                last_footnote_source = None;
+                last_def_label_source = None;
                 last_abbr_source = None;
                 continue;
             }
@@ -441,8 +395,20 @@ impl Projection {
             let task_done_content = task_strike_from.is_some_and(|from| range.start >= from);
             let base_color = if task_done_content {
                 theme.text.muted
-            } else if footnote_def.is_some() || link_def.is_some() {
+            } else if footnote_def.is_some() {
+                if fn_focused {
+                    theme.text.primary
+                } else {
+                    theme.text.secondary
+                }
+            } else if in_footnote_body {
                 theme.text.secondary
+            } else if link_def.is_some() {
+                if link_def_focused {
+                    theme.text.primary
+                } else {
+                    theme.text.secondary
+                }
             } else {
                 theme.text.primary
             };
@@ -513,6 +479,7 @@ impl Projection {
             }
             let mut inline_code_source: Option<Range<usize>> = None;
             let mut footnote_ref_source: Option<Range<usize>> = None;
+            let mut def_label_source: Option<Range<usize>> = None;
             let mut explicit_color = false;
             let mut explicit_bg = false;
             let mut run_scale = RunScale::NORMAL;
@@ -531,23 +498,52 @@ impl Projection {
                     run.color = theme.text.muted.into();
                     run.font.weight = FontWeight::NORMAL;
                 } else if def.label.contains(&range.start) {
-                    run.font.weight = FontWeight::BOLD;
+                    if !fn_focused {
+                        run.font.weight = FontWeight::BOLD;
+                        run.color = theme.text.secondary.into();
+                        def_label_source = Some(def.label.clone());
+                    } else {
+                        run.font.weight = FontWeight::NORMAL;
+                        run.color = theme.text.primary.into();
+                    }
                 }
             }
             if let Some(def) = link_def {
-                if def.label.contains(&range.start) {
-                    run.font.weight = FontWeight::BOLD;
-                    run.color = theme.text.secondary.into();
+                if def.open.contains(&range.start) || def.close.contains(&range.start) {
+                    run.color = theme.text.muted.into();
+                    run.font.weight = FontWeight::NORMAL;
+                } else if def.label.contains(&range.start) {
+                    if !link_def_focused {
+                        run.font.weight = FontWeight::BOLD;
+                        run.color = theme.text.secondary.into();
+                        def_label_source = Some(def.label.clone());
+                    } else {
+                        run.font.weight = FontWeight::NORMAL;
+                        run.color = theme.text.primary.into();
+                    }
+                } else if def.dest.contains(&range.start) {
+                    if !link_def_focused {
+                        run.color = theme.text.secondary.into();
+                        run.underline = Some(UnderlineStyle {
+                            color: None,
+                            thickness: px(1.),
+                            wavy: false,
+                        });
+                    } else {
+                        run.color = theme.text.primary.into();
+                        run.underline = None;
+                    }
                 } else if def.title.as_ref().is_some_and(|t| t.contains(&range.start)) {
                     run.color = theme.text.muted.into();
-                    run.font.style = FontStyle::Italic;
-                } else if !def.dest.contains(&range.start) {
+                    run.font.style = FontStyle::Normal;
+                } else {
                     run.color = theme.text.muted.into();
                 }
             }
             let mut abbr_source: Option<Range<usize>> = None;
             for style in styles
                 .iter()
+                .filter(|_| link_def.is_none())
                 .filter(|style| style.range.contains(&range.start))
             {
                 match style.style {
@@ -846,6 +842,20 @@ impl Projection {
                 last_footnote_source = None;
             }
             if run.len > 0
+                && let Some(src) = def_label_source
+            {
+                if last_def_label_source.as_ref() == Some(&src)
+                    && let Some(last) = result.def_label_spans.last_mut()
+                {
+                    last.end = d_end;
+                } else {
+                    result.def_label_spans.push(d_start..d_end);
+                }
+                last_def_label_source = Some(src);
+            } else if run.len > 0 {
+                last_def_label_source = None;
+            }
+            if run.len > 0
                 && let Some(src) = abbr_source
             {
                 if last_abbr_source.as_ref() == Some(&src)
@@ -929,6 +939,7 @@ impl Projection {
             || !self.code_spans.is_empty()
             || !self.key_spans.is_empty()
             || !self.footnote_spans.is_empty()
+            || !self.def_label_spans.is_empty()
             || !self.abbr_spans.is_empty()
             || !self.ruby_spans.is_empty()
             || !self.bg_pill_spans.is_empty()
@@ -1134,24 +1145,6 @@ pub(crate) struct ShapedRubySeg {
     pub slot_w: Pixels,
 }
 
-/// 生成超长 `data:` URL 的紧凑可读摘要（例如 `data:image/png;base64,…`）。
-pub(crate) fn data_url_summary(raw_dest: &str) -> String {
-    let trimmed = raw_dest.trim().trim_matches(|c| c == '<' || c == '>');
-    let Some((header, _)) = trimmed.split_once(',') else {
-        return "data:…".to_owned();
-    };
-    let head = if header.len() > 40 {
-        let mut end = 40;
-        while end > 0 && !header.is_char_boundary(end) {
-            end -= 1;
-        }
-        &header[..end]
-    } else {
-        header
-    };
-    format!("{head},…")
-}
-
 #[derive(Clone)]
 pub(crate) struct RichChunk {
     pub display_range: Range<usize>,
@@ -1233,6 +1226,7 @@ pub(super) fn display_formula_shape(
             code_spans: vec![],
             key_spans: vec![],
             footnote_spans: vec![],
+            def_label_spans: vec![],
             abbr_spans: vec![],
             ruby_spans: vec![],
             bg_pill_spans: vec![],
@@ -1381,6 +1375,18 @@ fn inline_inset_for_piece(
             has_right_edge: seg.end == owner.end,
         };
     }
+    if let Some(owner) = projection
+        .def_label_spans
+        .iter()
+        .find(|r| r.start <= seg.start && seg.end <= r.end)
+    {
+        return InlineInset {
+            outer_x: px(0.),
+            pad_x: px(metrics::DEF_LABEL_PAD_X * font_scale),
+            has_left_edge: seg.start == owner.start,
+            has_right_edge: seg.end == owner.end,
+        };
+    }
     if let Some((owner, _)) = projection
         .bg_pill_spans
         .iter()
@@ -1473,6 +1479,10 @@ pub(crate) fn shape_rich_row(
         cut_points.push(span.end.min(display.len()));
     }
     for span in &projection.footnote_spans {
+        cut_points.push(span.start.min(display.len()));
+        cut_points.push(span.end.min(display.len()));
+    }
+    for span in &projection.def_label_spans {
         cut_points.push(span.start.min(display.len()));
         cut_points.push(span.end.min(display.len()));
     }
@@ -1821,7 +1831,19 @@ pub(crate) fn shape_rich_row(
                     prev_space = false;
                 }
             }
-            let mut split = if word_fit > 0 { word_fit } else { best_fit };
+            // 若空白后的下一个词本身超出一整行（如长 data: URL），不在前导空白处强行换行，
+            // 直接按字符边界填满当前行（对齐 Typora `a.url { word-break: break-all }`）。
+            let use_word_fit = if word_fit > 0 {
+                let next_ws_rel = slice[word_fit..]
+                    .find(char::is_whitespace)
+                    .map_or(slice.len(), |i| word_fit + i);
+                let next_word_w =
+                    shaped_layout.x_for_index(next_ws_rel) - shaped_layout.x_for_index(word_fit);
+                next_word_w <= text_width
+            } else {
+                false
+            };
+            let mut split = if use_word_fit { word_fit } else { best_fit };
             if split == 0 && !cur_chunks.is_empty() {
                 flush_subline(&mut sublines, &mut cur_chunks);
                 cur_x = px(0.);
@@ -2619,7 +2641,7 @@ mod tests {
         assert!(exp_runs.iter().any(|(s, c, _)| s == "[^" && *c == muted));
         assert!(exp_runs.iter().any(|(s, c, _)| s == "]" && *c == muted));
 
-        // 脚注定义：`[^` 与 `]:` 呈弱化色，标签加粗，整体使用脚注字号。
+        // 脚注定义失焦态：`[^` 与 `]:` 呈弱化色，标签加粗并带留白，整体使用 0.9rem 脚注字号。
         let def_start = text.find("[^1]:").unwrap();
         let def_proj = Projection::new(
             &text[def_start..],
@@ -2639,6 +2661,8 @@ mod tests {
             None,
         );
         assert_eq!(def_proj.font_size, px(EditorScale::default().footnote_size()));
+        assert_eq!(def_proj.def_label_spans.len(), 1);
+        assert_eq!(&def_proj.display[def_proj.def_label_spans[0].clone()], "1");
         let mut off = 0;
         let label_run = def_proj.runs.iter().find(|r| {
             let s = &def_proj.display[off..off + r.len];
@@ -2649,6 +2673,37 @@ mod tests {
         let def_runs = runs_of(&def_proj);
         assert!(def_runs.iter().any(|(s, c, _)| s == "[^" && *c == muted));
         assert!(def_runs.iter().any(|(s, c, _)| s == "]:" && *c == muted));
+
+        // 脚注定义聚焦态：收起留白、取消粗体，符号保持弱化可编辑。
+        let fn_def_range = md.footnote_defs[0].range.clone();
+        let def_focused = Projection::new(
+            &text[def_start..],
+            def_start,
+            Some(&md),
+            &[fn_def_range],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+        );
+        assert!(def_focused.def_label_spans.is_empty());
+        let mut off = 0;
+        let label_run = def_focused.runs.iter().find(|r| {
+            let s = &def_focused.display[off..off + r.len];
+            off += r.len;
+            s == "1"
+        });
+        assert_eq!(label_run.unwrap().font.weight, gpui::FontWeight::NORMAL);
+        let def_focus_runs = runs_of(&def_focused);
+        assert!(def_focus_runs.iter().any(|(s, c, _)| s == "[^" && *c == muted));
+        assert!(def_focus_runs.iter().any(|(s, c, _)| s == "]:" && *c == muted));
     }
 
     #[test]
@@ -2832,16 +2887,32 @@ mod tests {
             &[],
             None,
         );
+        // 完全对齐 Typora：失焦态完整显示 `data:` URL 并带下划线，不再折叠为摘要胶囊。
+        assert_eq!(def_collapsed.display.as_ref(), def_line);
+        assert_eq!(def_collapsed.def_label_spans.len(), 1);
         assert_eq!(
-            def_collapsed.display.as_ref(),
-            "[badge]: data:image/png;base64,… \"标题\""
+            &def_collapsed.display[def_collapsed.def_label_spans[0].clone()],
+            "badge"
         );
-        let dest = def_md.link_defs[0].dest.clone();
+        let mut off = 0;
+        let url_run = def_collapsed
+            .runs
+            .iter()
+            .find(|r| {
+                let s = &def_collapsed.display[off..off + r.len];
+                off += r.len;
+                s.starts_with("data:image/png;base64,")
+            })
+            .unwrap();
+        assert!(url_run.underline.is_some());
+
+        // 聚焦态收起留白、去除下划线与粗体。
+        let def_range = def_md.link_defs[0].range.clone();
         let def_expanded = Projection::new(
             &def_line,
             0,
             Some(&def_md),
-            &[dest],
+            &[def_range],
             None,
             RenderMode::Live,
             false,
@@ -2855,9 +2926,20 @@ mod tests {
             None,
         );
         assert_eq!(def_expanded.display.as_ref(), def_line);
+        assert!(def_expanded.def_label_spans.is_empty());
+        let mut off = 0;
+        let url_run = def_expanded
+            .runs
+            .iter()
+            .find(|r| {
+                let s = &def_expanded.display[off..off + r.len];
+                off += r.len;
+                s.starts_with("data:image/png;base64,")
+            })
+            .unwrap();
+        assert!(url_run.underline.is_none());
 
-        // 模拟超长 `data:` URL 被行分片切成多个 Row：续行分片（start > def.dest.start）不应下溢 panic，
-        // 且失焦态折叠为空字符串。
+        // 模拟超长 `data:` URL 被行分片切成多个 Row：续行分片应完整保留 URL 片段并继续带下划线。
         let cont_start = def_md.link_defs[0].dest.start + 30;
         let cont_end = def_md.link_defs[0].dest.end;
         let def_cont_collapsed = Projection::new(
@@ -2877,6 +2959,94 @@ mod tests {
             &[],
             None,
         );
-        assert_eq!(def_cont_collapsed.display.as_ref(), "");
+        assert_eq!(def_cont_collapsed.display.as_ref(), &def_line[cont_start..cont_end]);
+        assert!(def_cont_collapsed.runs.iter().all(|r| r.underline.is_some()));
+    }
+
+    #[test]
+    fn link_def_unfocused_and_focused_align_with_typora() {
+        let theme = theme::light();
+        let muted: Hsla = theme.text.muted.into();
+        let line = "[Typora]: https://support.typora.io \"Typora 支持中心\"";
+        let md = Markdown::parse(line);
+        let def_range = md.link_defs[0].range.clone();
+
+        // 失焦态：留白标签加粗、`[`/`]:` 弱化正体、URL 带下划线、标题正体弱化。
+        let unfocused = Projection::new(
+            line,
+            0,
+            Some(&md),
+            &[],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+        );
+        assert_eq!(unfocused.font_size, px(EditorScale::default().footnote_size()));
+        assert_eq!(unfocused.def_label_spans.len(), 1);
+        assert_eq!(&unfocused.display[unfocused.def_label_spans[0].clone()], "Typora");
+        let mut off = 0;
+        for r in &unfocused.runs {
+            let s = &unfocused.display[off..off + r.len];
+            off += r.len;
+            match s {
+                "[" | "]:" => {
+                    assert_eq!(r.color, muted);
+                    assert_eq!(r.font.weight, gpui::FontWeight::NORMAL);
+                }
+                "Typora" => assert_eq!(r.font.weight, gpui::FontWeight::BOLD),
+                "https://support.typora.io" => assert!(r.underline.is_some()),
+                "\"Typora 支持中心\"" => {
+                    assert_eq!(r.color, muted);
+                    assert_eq!(r.font.style, gpui::FontStyle::Normal);
+                }
+                _ => {}
+            }
+        }
+
+        // 聚焦态：收起留白、取消粗体与下划线，完整呈现可编辑源码。
+        let focused = Projection::new(
+            line,
+            0,
+            Some(&md),
+            &[def_range],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+        );
+        assert!(focused.def_label_spans.is_empty());
+        let mut off = 0;
+        for r in &focused.runs {
+            let s = &focused.display[off..off + r.len];
+            off += r.len;
+            match s {
+                "[" | "]:" => {
+                    assert_eq!(r.color, muted);
+                    assert_eq!(r.font.weight, gpui::FontWeight::NORMAL);
+                }
+                "Typora" => assert_eq!(r.font.weight, gpui::FontWeight::NORMAL),
+                "https://support.typora.io" => assert!(r.underline.is_none()),
+                "\"Typora 支持中心\"" => {
+                    assert_eq!(r.color, muted);
+                    assert_eq!(r.font.style, gpui::FontStyle::Normal);
+                }
+                _ => {}
+            }
+        }
     }
 }

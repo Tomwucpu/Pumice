@@ -209,6 +209,8 @@ pub struct EditorView {
     pub overlay_blocked: bool,
     pub selected_picture: Option<usize>,
     pub link_tip: Option<SharedString>,
+    pub(super) hovered_def_url: bool,
+    pub(super) ctrl_down: bool,
     pub(super) footnote_tip: Option<FootnoteTipState>,
     pub(super) footnote_tip_timer: Option<Task<()>>,
     math_renderer: Rc<math_render::MathRenderer>,
@@ -315,6 +317,8 @@ impl EditorView {
             overlay_blocked: false,
             selected_picture: None,
             link_tip: None,
+            hovered_def_url: false,
+            ctrl_down: false,
             footnote_tip: None,
             footnote_tip_timer: None,
             math_renderer: Rc::new(math_render::MathRenderer::default()),
@@ -381,6 +385,7 @@ impl EditorView {
         self.pending_pictures = pending_pictures;
         self.selected_picture = None;
         self.link_tip = None;
+        self.hovered_def_url = false;
         self.footnote_tip = None;
         self.footnote_tip_timer = None;
         self.math_edit = None;
@@ -473,6 +478,7 @@ impl EditorView {
         self.pending_pictures = pending_pictures;
         self.selected_picture = None;
         self.link_tip = None;
+        self.hovered_def_url = false;
         self.footnote_tip = None;
         self.footnote_tip_timer = None;
         self.math_edit = None;

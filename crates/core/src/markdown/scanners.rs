@@ -41,6 +41,7 @@ pub(super) fn build_skip_ranges(result: &Markdown) -> Vec<Span> {
     );
     skip.extend(result.math.iter().map(|formula| formula.range.clone()));
     skip.extend(result.html_blocks.iter().map(|block| block.range.clone()));
+    skip.extend(result.link_defs.iter().map(|def| def.range.clone()));
     skip.extend(result.pending_fences.iter().map(|fence| fence.line.clone()));
     skip.extend(result.rubies.iter().map(|ruby| ruby.range.clone()));
     merge_spans(skip)

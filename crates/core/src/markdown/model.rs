@@ -221,10 +221,15 @@ pub struct RubySpan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkDefSpan {
     pub range: Span,
+    /// 起始 `[`。
+    pub open: Span,
+    /// 内部标签文本（不含 `[` 与 `]`）。
     pub label: Span,
+    /// 闭合 `]:`。
+    pub close: Span,
     pub dest: Span,
     pub title: Option<Span>,
-    /// 目标是否为超长 `data:` URL（失焦时折叠为紧凑摘要）。
+    /// 目标是否为超长 `data:` URL。
     pub is_data_url: bool,
 }
 

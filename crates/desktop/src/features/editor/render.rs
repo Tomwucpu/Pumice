@@ -228,7 +228,8 @@ impl EditorView {
             .bg(theme.surfaces.window_bg)
             .cursor(
                 if !self.editor.source
-                    && self.footnote_tip.as_ref().is_some_and(|t| t.hovered_ref)
+                    && (self.footnote_tip.as_ref().is_some_and(|t| t.hovered_ref)
+                        || (self.ctrl_down && self.hovered_def_url))
                 {
                     CursorStyle::PointingHand
                 } else {
@@ -694,7 +695,7 @@ impl EditorView {
                     table::grid_tab(this, true, window, cx);
                     return;
                 }
-                if !this.indent_code_block(true, cx) {
+                if !this.indent_code_block(true, cx) && !this.navigate_def_field(true, cx) {
                     this.indent_list(true, cx);
                 }
             }))
@@ -904,14 +905,28 @@ impl EditorView {
                         this.jump_to_footnote_def(fref, anchor, window, cx);
                         return;
                     }
-                    if let Some(target) = offset
-                        .and_then(|offset| {
-                            this.editor
-                                .view_syntax()
-                                .and_then(|syntax| syntax.link_at(offset))
-                        })
-                        .map(|link| link.target.clone())
-                    {
+                    if let Some(target) = offset.and_then(|offset| {
+                        let syntax = this.editor.view_syntax()?;
+                        if let Some(link) = syntax.link_at(offset) {
+                            return Some(link.target.clone());
+                        }
+                        let def = syntax.link_def_at(offset)?;
+                        if def.dest.contains(&offset) {
+                            let raw = this
+                                .editor
+                                .doc
+                                .slice(def.dest.clone())
+                                .trim_matches(|c| c == '<' || c == '>')
+                                .to_string();
+                            if !raw
+                                .get(..5)
+                                .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+                            {
+                                return Some(raw);
+                            }
+                        }
+                        None
+                    }) {
                         if let Some(fragment) = target.strip_prefix('#') {
                             if let Some(position) = this.editor.parsed.heading_anchor(fragment) {
                                 this.jump_top(position, window, cx);
@@ -1050,6 +1065,13 @@ impl EditorView {
                 && !this.editor.source
                 && !this.overlay_blocked
             {
+                let ctrl = event.modifiers.platform || event.modifiers.control;
+                let hovered_url = this.is_hovering_link_def_url(event.position);
+                if this.ctrl_down != ctrl || this.hovered_def_url != hovered_url {
+                    this.ctrl_down = ctrl;
+                    this.hovered_def_url = hovered_url;
+                    cx.notify();
+                }
                 this.update_footnote_hover(event.position, window, cx);
             }
         }))
@@ -1759,6 +1781,7 @@ impl EditorView {
             if span.start <= def.range.end
                 && def.range.end <= span.end
                 && let Some(syntax) = syntax_live
+                && !syntax.footnote_def_has_continuation(&def.range)
             {
                 let refs: Vec<usize> = syntax
                     .footnote_refs_for(&def.key)
@@ -2317,18 +2340,26 @@ impl EditorView {
                     revealed.push(ruby.range.clone());
                 }
             }
-            // 引用链接定义超长 `data:` URL 在光标或选区进入该定义行时展开完整原文。
+            // 引用链接定义与脚注定义在光标或选区进入时整体展开为纯净可编辑原文（收起左右留白，可编辑全部符号）。
             let line_end = doc.line_end(line);
-            if let Some(def) = syntax.link_def_on_line(line_start, line_end)
-                && def.is_data_url
-            {
+            if let Some(def) = syntax.link_def_on_line(line_start, line_end) {
                 let hit = if r_sel.is_empty() {
                     def.range.start <= reveal_head && reveal_head <= def.range.end
                 } else {
                     r_sel.start < def.range.end && def.range.start < r_sel.end
                 };
-                if hit && !revealed.contains(&def.dest) {
-                    revealed.push(def.dest.clone());
+                if hit && !revealed.contains(&def.range) {
+                    revealed.push(def.range.clone());
+                }
+            }
+            if let Some(def) = syntax.footnote_def_at(span.start) {
+                let hit = if r_sel.is_empty() {
+                    def.range.start <= reveal_head && reveal_head <= def.range.end
+                } else {
+                    r_sel.start < def.range.end && def.range.start < r_sel.end
+                };
+                if hit && !revealed.contains(&def.range) {
+                    revealed.push(def.range.clone());
                 }
             }
         }
@@ -2823,6 +2854,31 @@ impl EditorView {
             }
         }
         content.into_any_element()
+    }
+
+    fn is_hovering_link_def_url(&self, pos: Point<Pixels>) -> bool {
+        if self.editor.source || self.overlay_blocked {
+            return false;
+        }
+        let layouts = self.editor.layouts.borrow();
+        let Some(row) = layouts.values().find(|g| g.bounds.contains(&pos)) else {
+            return false;
+        };
+        let offset = row.byte_at(pos);
+        let Some(syntax) = self.editor.view_syntax() else {
+            return false;
+        };
+        let Some(def) = syntax.link_def_at(offset) else {
+            return false;
+        };
+        if !def.dest.contains(&offset) {
+            return false;
+        }
+        let raw = self.editor.doc.slice(def.dest.clone());
+        let trimmed = raw.trim_matches(|c| c == '<' || c == '>');
+        !trimmed
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
     }
 
     fn update_footnote_hover(

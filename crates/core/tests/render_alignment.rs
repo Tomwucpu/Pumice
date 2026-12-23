@@ -1098,11 +1098,75 @@ fn link_defs_and_details_open_attr_align_with_typora() {
     );
     let parsed = Markdown::parse(&text);
     assert_eq!(parsed.link_defs.len(), 2);
+    assert_eq!(&text[parsed.link_defs[0].open.clone()], "[");
+    assert_eq!(&text[parsed.link_defs[0].label.clone()], "ref");
+    assert_eq!(&text[parsed.link_defs[0].close.clone()], "]:");
+    assert_eq!(&text[parsed.link_defs[0].dest.clone()], "https://typora.io");
+    assert_eq!(&text[parsed.link_defs[0].title.clone().unwrap()], "\"官网\"");
     assert!(!parsed.link_defs[0].is_data_url);
     assert!(parsed.link_defs[1].is_data_url);
     assert!(parsed.blocks.iter().any(|b| b.kind == BlockKind::LinkDef));
 
+    // 删除必要符号后不再解析为引用链接/脚注定义。
+    for broken in [
+        "ref]: https://typora.io \"官网\"",
+        "[ref: https://typora.io \"官网\"",
+        "[ref] https://typora.io \"官网\"",
+    ] {
+        let md = Markdown::parse(broken);
+        assert!(md.link_defs.is_empty(), "broken link def should degrade: {broken}");
+        assert!(!md.blocks.iter().any(|b| b.kind == BlockKind::LinkDef));
+    }
+    for broken_fn in ["^1]: 内容", "[^1: 内容", "[^1] 内容"] {
+        let md = Markdown::parse(broken_fn);
+        assert!(
+            md.footnote_defs.is_empty(),
+            "broken footnote def should degrade: {broken_fn}"
+        );
+        assert!(!md.blocks.iter().any(|b| b.kind == BlockKind::FootnoteDef));
+    }
+
+    // 相邻 LinkDef / FootnoteDef 对齐 Typora `.footnotes { margin: 1em 0 }` + `.footnotes + .footnotes { margin-top: 0 }`，
+    // 折叠后保留前项 margin-bottom（0.9rem 的 1em = 14.4px@16px）。
+    let combo = "正文\n\n[a]: https://a.io\n[b]: https://b.io\n[^1]: fn1\n[^2]: fn2\n";
+    let combo_md = Markdown::parse(combo);
     let empty = std::collections::BTreeSet::new();
+    let metrics = pumice_core::BlockMetrics::default();
+    let expected_fn_gap = metrics.heading * 0.9;
+    let combo_tree = pumice_core::BlockTree::build_with_open_details(
+        combo,
+        &combo_md,
+        &metrics,
+        &empty,
+    );
+    let defs: Vec<_> = combo_tree
+        .items
+        .iter()
+        .filter(|n| {
+            matches!(
+                n.kind,
+                pumice_core::TopBlockKind::LinkDef | pumice_core::TopBlockKind::FootnoteDef
+            )
+        })
+        .collect();
+    assert_eq!(defs.len(), 4);
+    assert!((defs[0].gap_before - expected_fn_gap).abs() < 0.01);
+    for w in &defs[1..] {
+        assert!(
+            (w.gap_before - expected_fn_gap).abs() < 0.01,
+            "expected Typora 1em gap ({expected_fn_gap}) on {:?}, got {}",
+            w.kind,
+            w.gap_before
+        );
+    }
+
+    // 增量编辑前插文本时，LinkDefSpan 的 open/label/close 同步平移。
+    let mut patched = Markdown::parse("[ref]: https://typora.io \"官网\"");
+    patched.shift_for_composition(0, 0, 3);
+    assert_eq!(patched.link_defs[0].open, 3..4);
+    assert_eq!(patched.link_defs[0].label, 4..7);
+    assert_eq!(patched.link_defs[0].close, 7..9);
+
     let tree = pumice_core::BlockTree::build_with_open_details(
         &text,
         &parsed,
@@ -1118,4 +1182,125 @@ fn link_defs_and_details_open_attr_align_with_typora() {
     toggled.insert(10);
     assert!(!pumice_core::is_details_expanded("<details open>", 10, &toggled));
     assert!(pumice_core::is_details_expanded("<details>", 10, &toggled));
+}
+
+#[test]
+fn broken_link_def_does_not_swallow_following_defs() {
+    let long_b64 = "iVBORw0KGgo".repeat(10);
+    // 复现用户场景：首行删掉 `]:` 后退化为正文，后续紧邻的引用定义与脚注定义不得被吞并。
+    let text = format!(
+        "[ref-typora https://typora.io \"Typora 官方网站\"\n\
+         [Typora]: https://support.typora.io \"Typora 支持中心\"\n\
+         [Shortcut]: https://commonmark.org \"CommonMark 规范\"\n\
+         [img-badge]: data:image/png;base64,{long_b64} \"引用式图片标题\"\n\
+         [^1]: 这是单行脚注，支持 *斜体* 和 `代码`。\n"
+    );
+    let md = Markdown::parse_with(&text, pumice_core::MarkdownOptions::all());
+    let labels: Vec<&str> = md
+        .link_defs
+        .iter()
+        .map(|d| &text[d.label.clone()])
+        .collect();
+    assert_eq!(labels, vec!["Typora", "Shortcut", "img-badge"]);
+    assert_eq!(md.footnote_defs.len(), 1);
+    assert_eq!(md.footnote_defs[0].key, "1");
+
+    // 只有首行（损坏行）允许保留 GFM 裸 URL 链接；后续恢复的 LinkDef 不得被误标为正文链接。
+    assert_eq!(md.links.len(), 1);
+    assert_eq!(&text[md.links[0].range.clone()], "https://typora.io");
+    assert!(
+        md.styles
+            .iter()
+            .filter(|s| s.style == Style::Link)
+            .all(|s| s.range.end <= text.find("[Typora]:").unwrap())
+    );
+
+    // 块树中应为：Paragraph + LinkDef + LinkDef + LinkDef + FootnoteDef，且定义之间间距折叠为 0。
+    let empty = std::collections::BTreeSet::new();
+    let tree = pumice_core::BlockTree::build_with_open_details(
+        &text,
+        &md,
+        &pumice_core::BlockMetrics::default(),
+        &empty,
+    );
+    let kinds: Vec<_> = tree.items.iter().map(|n| n.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            pumice_core::TopBlockKind::Paragraph,
+            pumice_core::TopBlockKind::LinkDef,
+            pumice_core::TopBlockKind::LinkDef,
+            pumice_core::TopBlockKind::LinkDef,
+            pumice_core::TopBlockKind::FootnoteDef,
+            pumice_core::TopBlockKind::Empty,
+        ]
+    );
+    let expected_fn_gap = pumice_core::BlockMetrics::default().heading * 0.9;
+    for node in &tree.items[2..5] {
+        assert!(
+            (node.gap_before - expected_fn_gap).abs() < 0.01,
+            "expected Typora 1em gap ({expected_fn_gap}) on {:?}, got {}",
+            node.kind,
+            node.gap_before
+        );
+    }
+
+    // 中间行删除闭合引号也只退化该行，不影响上下其他引用定义。
+    let mid_broken = "[a]: https://a.io \"A\"\n\
+                      [b]: https://b.io \"B\n\
+                      [c]: https://c.io \"C\"\n";
+    let mid_md = Markdown::parse_with(mid_broken, pumice_core::MarkdownOptions::all());
+    let mid_labels: Vec<&str> = mid_md
+        .link_defs
+        .iter()
+        .map(|d| &mid_broken[d.label.clone()])
+        .collect();
+    assert_eq!(mid_labels, vec!["a", "c"]);
+}
+
+#[test]
+fn multi_paragraph_footnote_keeps_nested_blocks_inside_footnote_def() {
+    let text = "[^multi]: 这是多段落脚注的第一段。\n\n\
+                \x20   这是多段落脚注的第二段（需要 4 空格缩进）。\n\n\
+                \x20   ```text\n\
+                \x20   脚注内嵌代码块测试\n\
+                \x20   ```\n";
+    let md = Markdown::parse_with(text, pumice_core::MarkdownOptions::all());
+    let para2_off = text.find("这是多段落脚注的第二段").unwrap();
+    let code_off = text.find("脚注内嵌代码块测试").unwrap();
+
+    // FootnoteDef 块应包裹整段多段落脚注（含续行段落与内嵌代码块）。
+    assert!(md.in_footnote_def_block(para2_off));
+    assert!(md.in_footnote_def_block(code_off));
+    assert_eq!(md.footnote_defs.len(), 1);
+    assert_eq!(
+        &text[md.footnote_defs[0].content.clone()],
+        "这是多段落脚注的第一段。"
+    );
+
+    let tree = pumice_core::BlockTree::build(text, &md);
+    let non_empty: Vec<_> = tree
+        .items
+        .iter()
+        .filter(|n| n.kind != pumice_core::TopBlockKind::Empty)
+        .collect();
+    assert_eq!(non_empty.len(), 1, "多段落脚注不应被拆成多个顶层块: {non_empty:?}");
+    let fn_node = non_empty[0];
+    assert_eq!(fn_node.kind, pumice_core::TopBlockKind::FootnoteDef);
+    let child_kinds: Vec<_> = fn_node.children.iter().map(|c| c.kind).collect();
+    assert_eq!(
+        child_kinds,
+        vec![
+            pumice_core::TopBlockKind::Paragraph,
+            pumice_core::TopBlockKind::Code,
+        ]
+    );
+    assert!(md.footnote_def_has_continuation(&md.footnote_defs[0].range));
+    assert!(fn_node.children[0].gap_before > 0.0);
+    assert!(fn_node.children[1].gap_before > 0.0);
+
+    // 单行脚注无续行子块，仍保持行尾内联 `↩`。
+    let single = "[^1]: 单行说明\n";
+    let single_md = Markdown::parse_with(single, pumice_core::MarkdownOptions::all());
+    assert!(!single_md.footnote_def_has_continuation(&single_md.footnote_defs[0].range));
 }

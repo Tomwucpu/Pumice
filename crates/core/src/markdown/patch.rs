@@ -231,7 +231,9 @@ impl Markdown {
         }
         for def in &mut self.link_defs {
             stretch_span(&mut def.range, start, end, delta);
+            stretch_span(&mut def.open, start, end, delta);
             stretch_span(&mut def.label, start, end, delta);
+            stretch_span(&mut def.close, start, end, delta);
             stretch_span(&mut def.dest, start, end, delta);
             if let Some(title) = &mut def.title {
                 stretch_span(title, start, end, delta);
@@ -423,7 +425,9 @@ impl Markdown {
         });
         self.link_defs.retain_mut(|def| {
             let keep = patch_span(&mut def.range, &edit, delta, same_line)
+                && patch_span(&mut def.open, &edit, delta, false)
                 && patch_span(&mut def.label, &edit, delta, false)
+                && patch_span(&mut def.close, &edit, delta, false)
                 && patch_span(&mut def.dest, &edit, delta, same_line);
             if keep
                 && let Some(title) = &mut def.title
@@ -681,7 +685,9 @@ impl Markdown {
         self.link_defs
             .extend(fresh.link_defs.into_iter().map(|item| LinkDefSpan {
                 range: item.range.start + shift..item.range.end + shift,
+                open: item.open.start + shift..item.open.end + shift,
                 label: item.label.start + shift..item.label.end + shift,
+                close: item.close.start + shift..item.close.end + shift,
                 dest: item.dest.start + shift..item.dest.end + shift,
                 title: item.title.map(|t| t.start + shift..t.end + shift),
                 is_data_url: item.is_data_url,

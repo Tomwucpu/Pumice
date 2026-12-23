@@ -1066,6 +1066,28 @@ impl EditorView {
         self.apply_plan(plan, cx);
     }
 
+    /// 引用链接/脚注定义内按 `Tab`/`Shift+Tab` 在字段间跳转并选中目标字段（对齐 Typora）。
+    pub(super) fn navigate_def_field(&mut self, backward: bool, cx: &mut Context<Self>) -> bool {
+        if self.editor.source {
+            return false;
+        }
+        let Some(next) = next_def_field_selection(
+            &self.editor.parsed,
+            &self.editor.doc,
+            self.editor.selection,
+            backward,
+        ) else {
+            return false;
+        };
+        if next != self.editor.selection {
+            self.editor.selection = next;
+            self.editor.caret_on = true;
+            self.editor.preferred_x.set(None);
+            cx.notify();
+        }
+        true
+    }
+
     pub(super) fn indent_list(&mut self, dedent: bool, cx: &mut Context<Self>) {
         if self.editor.source {
             return;
@@ -1077,6 +1099,9 @@ impl EditorView {
             return;
         }
         if !dedent && self.indent_code_block(false, cx) {
+            return;
+        }
+        if self.navigate_def_field(dedent, cx) {
             return;
         }
         let selection = self.editor.selection;
@@ -2452,6 +2477,57 @@ impl EditorView {
     }
 }
 
+/// 计算引用链接/脚注定义内 `Tab` / `Shift+Tab` 跳转的目标选区（对齐 Typora 字段导航）。
+fn next_def_field_selection(
+    syntax: &pumice_core::Markdown,
+    doc: &pumice_core::Document,
+    selection: Selection,
+    backward: bool,
+) -> Option<Selection> {
+    let head = selection.head;
+    let fields: Vec<Range<usize>> = if let Some(def) = syntax.link_def_at(head) {
+        let mut fs = vec![def.label.clone(), def.dest.clone()];
+        if let Some(title) = &def.title {
+            let raw = doc.slice(title.clone());
+            let inner = if (raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2)
+                || (raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2)
+                || (raw.starts_with('(') && raw.ends_with(')') && raw.len() >= 2)
+            {
+                title.start + 1..title.end - 1
+            } else {
+                title.clone()
+            };
+            fs.push(inner);
+        }
+        fs
+    } else if let Some(def) = syntax.footnote_def_at(head) {
+        vec![def.label.clone(), def.content.clone()]
+    } else {
+        return None;
+    };
+
+    let cur_idx = fields
+        .iter()
+        .position(|r| r.start <= head && head <= r.end)
+        .unwrap_or_else(|| fields.iter().rposition(|r| r.start <= head).unwrap_or(0));
+
+    let target_idx = if backward {
+        cur_idx.checked_sub(1)
+    } else if cur_idx + 1 < fields.len() {
+        Some(cur_idx + 1)
+    } else {
+        None
+    };
+
+    let Some(next) = target_idx.and_then(|i| fields.get(i)) else {
+        return Some(selection);
+    };
+    Some(Selection {
+        anchor: next.start,
+        head: next.end,
+    })
+}
+
 fn is_remote_image_target(target: &str) -> bool {
     let trimmed = target.trim();
     if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
@@ -2479,7 +2555,8 @@ fn extract_remote_image_targets(text: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::extract_remote_image_targets;
+    use super::{extract_remote_image_targets, next_def_field_selection};
+    use pumice_core::{Document, Markdown, Selection};
 
     #[test]
     fn extracts_deduplicated_remote_image_targets_only() {
@@ -2495,5 +2572,40 @@ mod tests {
                 "//cdn.example.com/3.webp",
             ]
         );
+    }
+
+    #[test]
+    fn def_tab_navigation_aligns_with_typora() {
+        let link_text = "[Typora]: https://support.typora.io \"Typora 支持中心\"";
+        let doc = Document::new(link_text);
+        let md = Markdown::parse(link_text);
+        let def = &md.link_defs[0];
+
+        // label -> dest -> title（去掉引号）
+        let s1 = next_def_field_selection(&md, &doc, Selection::caret(def.label.start), false)
+            .unwrap();
+        assert_eq!(doc.slice(s1.range()), "https://support.typora.io");
+        let s2 = next_def_field_selection(&md, &doc, s1, false).unwrap();
+        assert_eq!(doc.slice(s2.range()), "Typora 支持中心");
+        // 已在末尾字段时保持消费按键不越界。
+        let s3 = next_def_field_selection(&md, &doc, s2, false).unwrap();
+        assert_eq!(s3, s2);
+        // Shift+Tab 反向回退：title -> dest -> label
+        let b1 = next_def_field_selection(&md, &doc, s2, true).unwrap();
+        assert_eq!(doc.slice(b1.range()), "https://support.typora.io");
+        let b2 = next_def_field_selection(&md, &doc, b1, true).unwrap();
+        assert_eq!(doc.slice(b2.range()), "Typora");
+
+        // 脚注定义：label <-> content
+        let fn_text = "[^1]: 脚注正文";
+        let fn_doc = Document::new(fn_text);
+        let fn_md = Markdown::parse(fn_text);
+        let fn_def = &fn_md.footnote_defs[0];
+        let fs1 =
+            next_def_field_selection(&fn_md, &fn_doc, Selection::caret(fn_def.label.start), false)
+                .unwrap();
+        assert_eq!(fn_doc.slice(fs1.range()), "脚注正文");
+        let fb1 = next_def_field_selection(&fn_md, &fn_doc, fs1, true).unwrap();
+        assert_eq!(fn_doc.slice(fb1.range()), "1");
     }
 }

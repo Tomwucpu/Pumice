@@ -38,6 +38,8 @@ pub const FOOTNOTE_REF_SCALE: f32 = 0.75;
 pub const FOOTNOTE_REF_Y_SHIFT: f32 = -0.35;
 pub const FOOTNOTE_REF_PAD_X: f32 = 4.0;
 pub const FOOTNOTE_REF_MARGIN_X: f32 = 2.0;
+/// 引用链接/脚注定义失焦态标签两侧留白（对齐 Typora `.md-def-name`）。
+pub const DEF_LABEL_PAD_X: f32 = 10.0;
 /// 行内代码、键盘按键、背景高亮与行内公式的左右内边距及外边距基准（px@16px）。
 pub const INLINE_CODE_PAD_X: f32 = 4.;
 pub const INLINE_CODE_MARGIN_X: f32 = 2.5;
@@ -107,7 +109,8 @@ impl EditorScale {
     }
 
     pub fn footnote_size(self) -> f32 {
-        13.5 * self.text_scale
+        // 对齐 Typora `.footnotes { font-size: .9rem }`。
+        BODY_SIZE * 0.9 * self.text_scale
     }
 
     pub fn list_indent(self) -> f32 {
