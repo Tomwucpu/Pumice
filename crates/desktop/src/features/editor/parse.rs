@@ -176,20 +176,73 @@ impl EditorView {
         }));
     }
 
-    /// 切换 Markdown 扩展语法或输入配对偏好：
-    /// 仅在扩展语法开关变化时才重解析文档；自动配对/中文标点偏好即时生效且零重解析开销。
+    /// 即时应用全部 Markdown 设置：
+    /// 精细区分「需要重解析的解析选项」与「仅需清缓存/重排的视觉选项」，避免无关切换触发整篇重解析。
     pub fn apply_markdown_settings(
         &mut self,
+        settings: pumice_storage::MarkdownSettings,
         options: pumice_core::MarkdownOptions,
         edit_options: EditOptions,
         cx: &mut Context<Self>,
     ) {
+        let prev_opts = self.markdown_options;
+        let prev_cfg = &self.markdown_settings;
+
+        let need_reparse = prev_opts.strict_mode != options.strict_mode
+            || prev_opts.auto_link != options.auto_link
+            || prev_opts.highlight != options.highlight
+            || prev_opts.superscript != options.superscript
+            || prev_opts.subscript != options.subscript
+            || prev_opts.alert != options.alert
+            || prev_opts.inline_math != options.inline_math
+            || prev_opts.latex_delimiters != options.latex_delimiters
+            || prev_opts.code_block_math != options.code_block_math
+            || prev_opts.legacy_inline_math != options.legacy_inline_math
+            || prev_opts.auto_numbering != options.auto_numbering
+            || prev_opts.allow_physics_conflict != options.allow_physics_conflict;
+
+        let need_relayout = prev_opts.diagram != options.diagram
+            || prev_cfg.show_code_line_numbers != settings.show_code_line_numbers
+            || prev_cfg.code_line_wrapping != settings.code_line_wrapping
+            || prev_cfg.indent_first_line != settings.indent_first_line
+            || prev_cfg.show_br_tags != settings.show_br_tags
+            || prev_cfg.ignore_line_break != settings.ignore_line_break;
+
         self.edit_options = edit_options;
-        if self.markdown_options == options {
+        if self.markdown_settings == settings && self.markdown_options == options {
             cx.notify();
             return;
         }
+        self.markdown_settings = settings;
         self.markdown_options = options;
+
+        if !self.markdown_options.diagram {
+            self.diagram_edit = None;
+            self.sync_source_reveals_for(super::source_reveal::RevealKind::Mermaid, None);
+        }
+        if self.markdown_settings.code_line_wrapping {
+            self.code_scroll_x.borrow_mut().clear();
+            self.code_content_w.borrow_mut().clear();
+            self.code_viewport_w.borrow_mut().clear();
+        }
+
+        if !need_reparse {
+            if need_relayout {
+                let anchor = self.capture_viewport_anchor();
+                self.editor.clear_shape_cache();
+                self.rebuild_height_table(self.fallback_content_width());
+                self.editor.last_scroll_probe = None;
+                self.editor.list = EditorState::build_list_mode(
+                    self.editor.list_len(),
+                    self.editor.is_tier1_full_measure(),
+                    cx,
+                );
+                self.restore_viewport_anchor(anchor);
+            }
+            cx.notify();
+            return;
+        }
+
         self.editor.clear_shape_cache();
         let guard_line = (!self.editor.source)
             .then_some(self.editing_guard_line)

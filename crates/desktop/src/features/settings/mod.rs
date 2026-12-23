@@ -19,10 +19,10 @@ use gpui::{
     prelude::FluentBuilder as _, px, transparent_black,
 };
 use pumice_storage::{
-    Appearance, AppearanceSettings, DefaultExtensionPreset, EditorSettings, FileSettings,
-    ImageMode, ImageSettings, MAX_CUSTOM_FONT_SIZE, MAX_WORDS_PER_MINUTE, MIN_CUSTOM_FONT_SIZE,
-    MIN_WORDS_PER_MINUTE, MarkdownSettings, ResolvedShortcuts, Settings, ShortcutSettings,
-    SidebarSettings, normalize_default_extension,
+    Appearance, AppearanceSettings, DEFAULT_CODE_LANG_LAST_USED, DefaultExtensionPreset,
+    EditorSettings, FileSettings, ImageMode, ImageSettings, MAX_CUSTOM_FONT_SIZE,
+    MAX_WORDS_PER_MINUTE, MIN_CUSTOM_FONT_SIZE, MIN_WORDS_PER_MINUTE, MarkdownSettings,
+    ResolvedShortcuts, Settings, ShortcutSettings, SidebarSettings, normalize_default_extension,
 };
 
 use catalog::{SettingGroupSlice, SettingId, count_group_items, groups_for_section, search_settings};
@@ -71,6 +71,7 @@ pub struct SettingsView {
     pub(super) ext_field: Entity<Field>,
     pub(super) font_size_field: Entity<Field>,
     pub(super) wpm_field: Entity<Field>,
+    pub(super) default_code_lang_field: Entity<Field>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -78,6 +79,14 @@ fn has_any_history(settings: &Settings) -> bool {
     !settings.recent.is_empty()
         || !settings.sidebar.recent_folders.is_empty()
         || !settings.sidebar.pinned_folders.is_empty()
+}
+
+fn code_lang_field_display(stored: &str) -> (&str, &'static str) {
+    if stored == DEFAULT_CODE_LANG_LAST_USED {
+        ("", "上次使用的")
+    } else {
+        (stored, "留空或输入语言名")
+    }
 }
 
 fn section_icon(section: SettingsSection) -> &'static str {
@@ -127,6 +136,14 @@ impl SettingsView {
             .placeholder("1–999")
             .compact()
         });
+        let (code_lang_init, code_lang_placeholder) =
+            code_lang_field_display(&settings.markdown.default_code_lang);
+        let default_code_lang_field = cx.new(|cx| {
+            Field::new_mono(code_lang_init, cx)
+                .placeholder(code_lang_placeholder)
+                .compact()
+        });
+        let initial_code_lang_version = default_code_lang_field.read(cx).content_version();
         let search_sub = cx.observe(&search_field, |this, field, cx| {
             let version = field.read(cx).content_version();
             if version != this.ui.last_search_version {
@@ -153,8 +170,18 @@ impl SettingsView {
             }
             cx.notify();
         });
+        let code_lang_sub = cx.observe(&default_code_lang_field, |this, field, cx| {
+            let version = field.read(cx).content_version();
+            if version != this.ui.last_code_lang_version {
+                this.ui.last_code_lang_version = version;
+                this.ui.code_lang_dirty = true;
+                this.ui.dropdown_open = Some(state::SettingsDropdown::MdDefaultCodeLang);
+            }
+            cx.notify();
+        });
         let mut ui = SettingsUiState::default();
         ui.custom_ext_editing = settings.file.extension_preset() == DefaultExtensionPreset::Custom;
+        ui.last_code_lang_version = initial_code_lang_version;
         let resolved_shortcuts = ResolvedShortcuts::from_settings(&settings.shortcuts);
         Self {
             ui,
@@ -163,7 +190,7 @@ impl SettingsView {
             editor: settings.editor,
             sidebar: settings.sidebar.clone(),
             images: settings.images.clone(),
-            markdown: settings.markdown,
+            markdown: settings.markdown.clone(),
             file: settings.file.clone(),
             shortcuts: settings.shortcuts.clone(),
             resolved_shortcuts,
@@ -175,7 +202,8 @@ impl SettingsView {
             ext_field,
             font_size_field,
             wpm_field,
-            _subscriptions: vec![search_sub, shortcut_search_sub],
+            default_code_lang_field,
+            _subscriptions: vec![search_sub, shortcut_search_sub, code_lang_sub],
         }
     }
 
@@ -186,7 +214,7 @@ impl SettingsView {
         self.editor = settings.editor;
         self.sidebar = settings.sidebar.clone();
         self.images = settings.images.clone();
-        self.markdown = settings.markdown;
+        self.markdown = settings.markdown.clone();
         self.file = settings.file.clone();
         self.shortcuts = settings.shortcuts.clone();
         self.resolved_shortcuts = ResolvedShortcuts::from_settings(&settings.shortcuts);
@@ -207,6 +235,33 @@ impl SettingsView {
             .update(cx, |field, cx| field.set(&font_px, cx));
         let wpm = self.display.effective_words_per_minute().to_string();
         self.wpm_field.update(cx, |field, cx| field.set(&wpm, cx));
+        self.sync_default_code_lang_field(cx);
+        cx.notify();
+    }
+
+    pub(super) fn sync_default_code_lang_field(&mut self, cx: &mut Context<Self>) {
+        let (text, placeholder) = code_lang_field_display(&self.markdown.default_code_lang);
+        let text = text.to_owned();
+        self.default_code_lang_field.update(cx, |field, cx| {
+            field.set(&text, cx);
+            field.set_placeholder(placeholder, cx);
+        });
+        self.ui.last_code_lang_version = self.default_code_lang_field.read(cx).content_version();
+        self.ui.code_lang_dirty = false;
+    }
+
+    /// 提交手动输入的默认代码块语言（仅在输入框被编辑过时生效，避免覆盖 `"__LAST"` 选项）。
+    pub(super) fn commit_default_code_lang(&mut self, cx: &mut Context<Self>) {
+        if !self.ui.code_lang_dirty {
+            return;
+        }
+        let raw = self.default_code_lang_field.read(cx).text().trim().to_owned();
+        self.ui.code_lang_dirty = false;
+        if self.markdown.default_code_lang != raw {
+            self.markdown.default_code_lang = raw;
+            cx.emit(SettingsEvent::MarkdownChanged(self.markdown.clone()));
+        }
+        self.sync_default_code_lang_field(cx);
         cx.notify();
     }
 
@@ -319,11 +374,12 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// 切组或失焦时静默提交未落盘的文本输入（字号、阅读速度、扩展名与非空图片路径）。
+    /// 切组或失焦时静默提交未落盘的文本输入（字号、阅读速度、扩展名、默认代码语言与非空图片路径）。
     pub(super) fn commit_pending_inputs_silent(&mut self, cx: &mut Context<Self>) {
         self.commit_custom_font_size(cx);
         self.commit_reading_speed(cx);
         self.commit_custom_extension(cx);
+        self.commit_default_code_lang(cx);
         let _ = self.commit_custom_image_dir(false, cx);
     }
 
@@ -335,6 +391,7 @@ impl SettingsView {
         self.commit_custom_font_size(cx);
         self.commit_reading_speed(cx);
         self.commit_custom_extension(cx);
+        self.commit_default_code_lang(cx);
         self.ui.dropdown_open = None;
         self.ui.glob_modal = None;
         self.ui.shortcut_record = None;
@@ -523,12 +580,32 @@ impl SettingsView {
             | SettingId::ImagePreferRelative
             | SettingId::ImageAddDotSlash
             | SettingId::ImageAutoEscapeUrl => image_panel::render_image_item(self, id, cx),
-            SettingId::MdHighlight
-            | SettingId::MdSuperscript
-            | SettingId::MdSubscript
+            SettingId::MdStrictMode
+            | SettingId::MdHeadingStyle
+            | SettingId::MdUlStyle
+            | SettingId::MdOlStyle
+            | SettingId::MdAutoLink
             | SettingId::MdInlineMath
-            | SettingId::MdMathAutoNumbering
+            | SettingId::MdSubscript
+            | SettingId::MdSuperscript
+            | SettingId::MdHighlight
+            | SettingId::MdAlert
+            | SettingId::MdDiagram
+            | SettingId::MdCodeLineNumbers
+            | SettingId::MdCodeLineWrapping
+            | SettingId::MdCodeShiftTabAutoIndent
+            | SettingId::MdCodeIndentSize
+            | SettingId::MdDefaultCodeLang
+            | SettingId::MdDefaultCodeLangTrigger
+            | SettingId::MdLatexDelimiters
+            | SettingId::MdCodeBlockMath
             | SettingId::MdPhysicsPackage
+            | SettingId::MdLegacyInlineMath
+            | SettingId::MdMathAutoNumbering
+            | SettingId::MdMathCopyFormat
+            | SettingId::MdIndentFirstLine
+            | SettingId::MdShowBrTags
+            | SettingId::MdIgnoreLineBreak
             | SettingId::MdRemapCjkPunctuation => markdown_panel::render_markdown_item(self, id, cx),
         }
     }

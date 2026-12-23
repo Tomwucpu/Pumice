@@ -153,6 +153,11 @@ impl CodeBlock {
                 .as_deref()
                 .is_some_and(|lang| lang.eq_ignore_ascii_case("math"))
     }
+
+    /// 结合「代码块公式」开关判断是否为块级公式围栏。
+    pub fn is_math_fence_with(&self, enabled: bool) -> bool {
+        enabled && self.is_math_fence()
+    }
 }
 
 /// 孤立未闭合或编辑期被守护的围栏行（如 ```` ```rust ````、`~~~`、`···`），
@@ -427,23 +432,94 @@ impl MathDocIndex {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// 标题生成样式偏好（对齐 Typora 1.14.9 标题样式设置）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HeadingStyle {
+    #[default]
+    Atx,
+    AtxWithSuffix,
+    Setext,
+    VariableWidthSetext,
+}
+
+/// 无序列表标记字符偏好。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum UnorderedListStyle {
+    #[default]
+    Dash,
+    Plus,
+    Asterisk,
+}
+
+impl UnorderedListStyle {
+    pub const fn as_char(self) -> char {
+        match self {
+            Self::Dash => '-',
+            Self::Plus => '+',
+            Self::Asterisk => '*',
+        }
+    }
+}
+
+/// 有序列表编号策略偏好。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OrderedListStyle {
+    #[default]
+    Increment,
+    FixedOne,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MarkdownOptions {
+    pub strict_mode: bool,
+    pub auto_link: bool,
     pub highlight: bool,
     pub superscript: bool,
     pub subscript: bool,
+    pub alert: bool,
+    pub diagram: bool,
     pub inline_math: bool,
+    pub latex_delimiters: bool,
+    pub code_block_math: bool,
+    pub legacy_inline_math: bool,
     pub auto_numbering: MathAutoNumbering,
     pub allow_physics_conflict: bool,
+}
+
+impl Default for MarkdownOptions {
+    fn default() -> Self {
+        Self {
+            strict_mode: false,
+            auto_link: true,
+            highlight: false,
+            superscript: false,
+            subscript: false,
+            alert: true,
+            diagram: true,
+            inline_math: false,
+            latex_delimiters: true,
+            code_block_math: true,
+            legacy_inline_math: false,
+            auto_numbering: MathAutoNumbering::None,
+            allow_physics_conflict: false,
+        }
+    }
 }
 
 impl MarkdownOptions {
     pub const fn all() -> Self {
         Self {
+            strict_mode: false,
+            auto_link: true,
             highlight: true,
             superscript: true,
             subscript: true,
+            alert: true,
+            diagram: true,
             inline_math: true,
+            latex_delimiters: true,
+            code_block_math: true,
+            legacy_inline_math: false,
             auto_numbering: MathAutoNumbering::None,
             allow_physics_conflict: false,
         }

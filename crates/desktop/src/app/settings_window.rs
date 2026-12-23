@@ -75,7 +75,7 @@ impl SettingsWindow {
                     this.persist_and_broadcast(cx);
                 }
                 SettingsEvent::MarkdownChanged(md_cfg) => {
-                    this.settings.markdown = *md_cfg;
+                    this.settings.markdown = md_cfg.clone();
                     this.persist_and_broadcast(cx);
                 }
                 SettingsEvent::FileChanged(file_cfg) => {

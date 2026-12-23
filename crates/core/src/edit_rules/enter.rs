@@ -1,7 +1,10 @@
 //! 回车分块、原子锁定围栏/公式/YAML/分割线/TOC/表格、列表续写与退出容器规则。
 
 use super::{EditOptions, EditPlan, apply_renumber_tail, edit, effective_newline, replace};
-use crate::{Continuation, Markdown, Selection, continuation_with, dedent_line_with, parse_prefix};
+use crate::{
+    Continuation, Markdown, OrderedListStyle, Selection, continuation_with_style, dedent_line_with,
+    parse_prefix,
+};
 
 /// 判断紧随当前行 `line_end` 之后的下一行是否存在非空内容（用于决定锁定块后是否补空行分隔）。
 fn next_line_is_non_empty(text: &str, line_end: usize) -> bool {
@@ -139,7 +142,15 @@ pub fn plan_enter_with(
         {
             let norm_ch = if ch == '·' { '`' } else { ch };
             let fence: String = std::iter::repeat_n(norm_ch, count).collect();
-            let open = format!("{indent}{fence}{lang}");
+            let effective_lang = if lang.is_empty() {
+                opts.default_code_lang_markdown
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+            } else {
+                lang
+            };
+            let open = format!("{indent}{fence}{effective_lang}");
             let close = format!("{indent}{fence}");
             let sep_after = if next_line_is_non_empty(text, end) {
                 nl
@@ -260,9 +271,14 @@ pub fn plan_enter_with(
                 &format!("{nl}{}{nl}{}", pre.quote.trim_end(), pre.quote),
             );
         }
-        if let Some(Continuation::Prefix(next)) = continuation_with(line, opts.indent) {
+        if let Some(Continuation::Prefix(next)) =
+            continuation_with_style(line, opts.indent, opts.ol_style)
+        {
             let mut plan = replace(r, &format!("{nl}{next}{}", if task { "[ ] " } else { "" }));
-            if pre.ordered && plan.range.end <= line_raw_end {
+            if pre.ordered
+                && opts.ol_style == OrderedListStyle::Increment
+                && plan.range.end <= line_raw_end
+            {
                 apply_renumber_tail(
                     text,
                     line_raw_end,

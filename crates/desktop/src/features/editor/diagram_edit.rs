@@ -29,18 +29,22 @@ impl EditorView {
                 .is_some_and(|lang| lang.eq_ignore_ascii_case("mermaid"))
     }
 
+    pub(super) fn is_mermaid_code_block_enabled(&self, block: &CodeBlock) -> bool {
+        self.markdown_options.diagram && Self::is_mermaid_code_block(block)
+    }
+
     pub(super) fn mermaid_block_at(&self, offset: usize) -> Option<&CodeBlock> {
         self.editor
             .view_syntax()?
             .code_block_at(offset)
-            .filter(|block| Self::is_mermaid_code_block(block))
+            .filter(|block| self.is_mermaid_code_block_enabled(block))
     }
 
     pub(super) fn mermaid_block_by_start(&self, start: usize) -> Option<&CodeBlock> {
         let syntax = self.editor.view_syntax()?;
         syntax
             .code_block_at(start)
-            .filter(|block| Self::is_mermaid_code_block(block))
+            .filter(|block| self.is_mermaid_code_block_enabled(block))
     }
 
     pub(super) fn mermaid_key(&self, block: &CodeBlock, dark: bool) -> DiagramKey {

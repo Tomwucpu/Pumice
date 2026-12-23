@@ -98,24 +98,26 @@ impl DocumentSession {
     }
 
     pub fn markdown_options(&self) -> MarkdownOptions {
-        MarkdownOptions {
-            highlight: self.settings.markdown.enable_highlight,
-            superscript: self.settings.markdown.enable_superscript,
-            subscript: self.settings.markdown.enable_subscript,
-            inline_math: self.settings.markdown.enable_inline_math,
-            auto_numbering: self.settings.markdown.auto_numbering_for_math.into(),
-            allow_physics_conflict: self.settings.markdown.allow_physics_conflict,
-        }
+        self.settings.markdown.to_core_options()
     }
 
     pub fn edit_options(&self) -> EditOptions {
+        let md = &self.settings.markdown;
         EditOptions {
             auto_pair_brackets: self.settings.editor.auto_pair_brackets,
             auto_pair_markdown: self.settings.editor.auto_pair_markdown,
-            inline_math: self.settings.markdown.enable_inline_math,
-            remap_cjk_punctuation: self.settings.markdown.remap_cjk_punctuation,
+            inline_math: md.enable_inline_math,
+            remap_cjk_punctuation: md.remap_cjk_punctuation,
             indent: self.settings.editor.indent_options(),
             default_line_ending: self.settings.editor.default_line_ending.into(),
+            strict_mode: md.strict_mode,
+            heading_style: md.heading_style.into(),
+            ul_style: md.ul_style.into(),
+            ol_style: md.ol_style.into(),
+            code_indent_size: md.effective_code_indent_size(),
+            shift_tab_auto_indent: md.shift_tab_auto_indent,
+            default_code_lang_markdown: None,
+            default_code_lang_menubar: None,
         }
     }
 

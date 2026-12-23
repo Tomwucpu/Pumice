@@ -269,3 +269,105 @@ pub(super) fn run(
         notify.wake();
     }
 }
+
+/// 在后台线程中按需批量渲染待导出 HTML 的 MathJax SVG 字符串（保留 `currentColor` 标准语义）。
+pub(super) fn render_export_svgs_blocking(jobs: &[Key]) -> Vec<Option<String>> {
+    if jobs.is_empty() {
+        return Vec::new();
+    }
+    let Ok(runtime) = Runtime::new() else {
+        return vec![None; jobs.len()];
+    };
+    runtime.set_memory_limit(JS_MEMORY_LIMIT);
+    runtime.set_max_stack_size(JS_STACK_LIMIT);
+    let Ok(context) = Context::full(&runtime) else {
+        return vec![None; jobs.len()];
+    };
+
+    let ready_state: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
+    let finish_state: Rc<RefCell<Option<(u64, String)>>> = Rc::new(RefCell::new(None));
+
+    let init_ok = context.with(|ctx| -> Result<()> {
+        let globals = ctx.globals();
+        let load_fn = Function::new(ctx.clone(), |ctx: Ctx<'_>, path: String| {
+            let source = match load_asset_script(&path) {
+                Ok(script) => script,
+                Err(error) => {
+                    return Err(Exception::throw_message(&ctx, &format!("{error:#}")));
+                }
+            };
+            ctx.eval::<(), _>(source)?;
+            Ok(())
+        })
+        .map_err(|error| format_js_error(&ctx, error))?;
+        globals
+            .set("__pumiceLoad", load_fn)
+            .map_err(|error| format_js_error(&ctx, error))?;
+
+        let ready_slot = Rc::clone(&ready_state);
+        let ready_fn = Function::new(ctx.clone(), move |ok: bool, err: String| {
+            *ready_slot.borrow_mut() = Some(if ok { Ok(()) } else { Err(err) });
+        })
+        .map_err(|error| format_js_error(&ctx, error))?;
+        globals
+            .set("__pumiceReady", ready_fn)
+            .map_err(|error| format_js_error(&ctx, error))?;
+
+        let finish_slot = Rc::clone(&finish_state);
+        let finish_fn = Function::new(ctx.clone(), move |id: u64, payload: String| {
+            *finish_slot.borrow_mut() = Some((id, payload));
+        })
+        .map_err(|error| format_js_error(&ctx, error))?;
+        globals
+            .set("__pumiceFinish", finish_fn)
+            .map_err(|error| format_js_error(&ctx, error))?;
+
+        let worker_js = load_asset_script("worker.js")?;
+        ctx.eval::<(), _>(worker_js)
+            .map_err(|error| format_js_error(&ctx, error))?;
+        let mathjax_js = load_asset_script("mathjax/tex-svg-full.js")?;
+        ctx.eval::<(), _>(mathjax_js)
+            .map_err(|error| format_js_error(&ctx, error))?;
+        drain_jobs(&ctx)?;
+        Ok(())
+    });
+
+    if init_ok.is_err() || !matches!(ready_state.borrow_mut().take(), Some(Ok(()))) {
+        return vec![None; jobs.len()];
+    }
+
+    let mut out = Vec::with_capacity(jobs.len());
+    for (idx, key) in jobs.iter().enumerate() {
+        let req_id = (idx + 1) as u64;
+        *finish_state.borrow_mut() = None;
+        let display = key.kind == MathKind::Display;
+        let call_ok = context.with(|ctx| -> Result<()> {
+            let render: Function<'_> = ctx
+                .globals()
+                .get("__pumiceRender")
+                .map_err(|error| format_js_error(&ctx, error))?;
+            let opts = build_render_options(&ctx, key)?;
+            render
+                .call::<_, ()>((req_id, key.tex.as_str(), display, opts))
+                .map_err(|error| format_js_error(&ctx, error))?;
+            drain_jobs(&ctx)?;
+            Ok(())
+        });
+        if call_ok.is_err() {
+            out.push(None);
+            continue;
+        }
+        let svg = finish_state
+            .borrow_mut()
+            .take()
+            .filter(|(id, payload)| *id == req_id && payload.len() <= 2_000_000)
+            .and_then(|(_, payload)| match serde_json::from_str::<JsReply>(&payload) {
+                Ok(JsReply::Formula(reply)) if !reply.svg.is_empty() => {
+                    Some(super::sanitize_export_svg(&reply.svg))
+                }
+                _ => None,
+            });
+        out.push(svg);
+    }
+    out
+}

@@ -226,10 +226,11 @@ fn pictures_report_block_and_inline_layout() {
 
 #[test]
 fn links_record_target_and_label() {
-    let text = "见 [文档](https://example.com/a) 与 [引用][id]\n\n[id]: https://example.com/b\n";
+    let text = "见 [文档](https://example.com/a) 与 [引用][id] 及 https://example.com/c\n\n[id]: https://example.com/b\n";
     let parsed = Markdown::parse(text);
-    // 行内链接、引用式链接，以及定义行里的裸 URL（GFM 自动链接）。
+    // 行内链接、引用式链接，以及正文里的裸 URL（GFM 自动链接）；引用定义由 `link_defs` 独立管理。
     assert_eq!(parsed.links.len(), 3);
+    assert_eq!(parsed.link_defs.len(), 1);
 
     let inline = parsed.link_at(text.find("文档").unwrap()).expect("应命中行内链接");
     assert_eq!(inline.target, "https://example.com/a");
@@ -240,13 +241,13 @@ fn links_record_target_and_label() {
         .link_at(text.find("引用").unwrap())
         .expect("应命中引用式链接");
     assert_eq!(reference.target, "https://example.com/b");
-    // 链接范围之外的偏移不命中；定义行的裸 URL 也登记成链接。
+    // 链接范围之外的偏移不命中；正文中的裸 URL 登记成链接。
     assert!(parsed.link_at(text.find("见").unwrap()).is_none());
     let bare = parsed
-        .link_at(text.rfind("https://").unwrap())
+        .link_at(text.find("https://example.com/c").unwrap())
         .expect("裸 URL 应命中");
-    assert_eq!(bare.target, "https://example.com/b");
-    assert_eq!(&text[bare.range.clone()], "https://example.com/b");
+    assert_eq!(bare.target, "https://example.com/c");
+    assert_eq!(&text[bare.range.clone()], "https://example.com/c");
 }
 
 #[test]

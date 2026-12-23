@@ -104,6 +104,7 @@ pub enum EditorEvent {
     WebImagesPasted(Vec<String>),
     SourceToggled,
     ZoomWheelStep(i32),
+    Notice(String),
 }
 
 /// 编辑器工具栏所需的当前块语义种类。
@@ -202,6 +203,15 @@ pub struct EditorView {
     pub markdown_options: MarkdownOptions,
     pub edit_options: EditOptions,
     pub editor_settings: EditorSettings,
+    pub markdown_settings: pumice_storage::MarkdownSettings,
+    /// 窗口内最近一次使用过的代码块语言（供默认语言 `"__LAST"` 动态解析）。
+    pub(super) last_code_lang: Option<String>,
+    /// 关闭代码块自动换行时，按 `block.range.start` 记录的横向滚动偏移。
+    pub(super) code_scroll_x: RefCell<HashMap<usize, f32>>,
+    /// 关闭代码块自动换行时，按 `block.range.start` 记录的最新最大行内容宽度。
+    pub(super) code_content_w: RefCell<HashMap<usize, f32>>,
+    /// 关闭代码块自动换行时，按 `block.range.start` 记录的视口宽度。
+    pub(super) code_viewport_w: RefCell<HashMap<usize, f32>>,
     /// 预览/只读模式（对齐 Typora 1.14.9 `Readonly Mode`；窗口级运行态，不持久化）。
     pub readonly: bool,
     /// 预览 + 专注模式同时开启时的当前高亮目标范围（`None` 表示全部正常显示）。
@@ -308,6 +318,7 @@ impl EditorView {
         markdown_options: MarkdownOptions,
         edit_options: EditOptions,
         editor_settings: EditorSettings,
+        markdown_settings: pumice_storage::MarkdownSettings,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -322,6 +333,11 @@ impl EditorView {
             markdown_options,
             edit_options,
             editor_settings,
+            markdown_settings,
+            last_code_lang: None,
+            code_scroll_x: RefCell::new(HashMap::new()),
+            code_content_w: RefCell::new(HashMap::new()),
+            code_viewport_w: RefCell::new(HashMap::new()),
             readonly: false,
             preview_focus_range: None,
             focus_scroll_suspended: false,
@@ -1571,11 +1587,13 @@ impl EditorView {
                 .1
             },
             &|code, max_w| {
-                if code.is_math_fence() {
+                if code.is_math_fence_with(self.markdown_options.code_block_math) {
                     let span = math_edit::math_span_from_fence(code);
                     self.estimate_math_block_height(&span, max_w, dark)
-                } else {
+                } else if self.is_mermaid_code_block_enabled(code) {
                     self.estimate_mermaid_card_height(code, max_w, dark)
+                } else {
+                    None
                 }
             },
             &|formula, max_w| self.estimate_math_block_height(formula, max_w, dark),
@@ -2029,6 +2047,11 @@ impl CodeBlockHost for EditorView {
     }
 
     fn update_code_block_language(&mut self, block_start: usize, lang: Option<String>) {
+        if let Some(ref l) = lang
+            && !l.trim().is_empty()
+        {
+            self.last_code_lang = Some(l.trim().to_owned());
+        }
         if let Some(block) = self
             .editor
             .parsed

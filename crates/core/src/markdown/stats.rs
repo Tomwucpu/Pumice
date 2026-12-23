@@ -217,7 +217,7 @@ pub fn extract_visible_text(
         guarded.masked.as_ref(),
         offset,
         options,
-        markdown_options.inline_math,
+        super::math::MathParseOptions::from(markdown_options),
         None,
     );
     let parser = Parser::new_ext(&masked, options);
@@ -246,9 +246,10 @@ pub fn extract_visible_text(
                     .split_whitespace()
                     .next()
                     .map(|w| w.trim_start_matches('{').trim_end_matches('}'));
-                // ` ```math ` 作为块级公式处理，语言标签不计入可见词数，正文公式内容按常规文本统计。
+                // ` ```math ` 在启用代码块公式时作为块级公式处理，语言标签不计入可见词数。
                 if !lang.is_empty()
-                    && !first_token.is_some_and(|w| w.eq_ignore_ascii_case("math"))
+                    && !(markdown_options.code_block_math
+                        && first_token.is_some_and(|w| w.eq_ignore_ascii_case("math")))
                 {
                     push_visible_piece(&mut out, &mut need_sep, lang.as_ref());
                     need_sep = true;

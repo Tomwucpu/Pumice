@@ -5,8 +5,10 @@ use pulldown_cmark::{
 };
 
 use super::emoji::{is_emoji_code_byte, lookup_emoji};
+use super::math::MathParseOptions;
 use super::model::{MarkdownOptions, MathKind, Span};
 use super::parse::{front_matter_bounds, pulldown_options};
+use super::scanners::match_bare_url_end;
 
 fn escape_html_text(out: &mut String, text: &str) {
     for ch in text.chars() {
@@ -31,8 +33,14 @@ fn escape_html_attr(out: &mut String, text: &str) {
     }
 }
 
-/// 将普通文本中的 `==高亮==` 与 `:emoji:` 转换为对应 HTML 片段或 Unicode 符号并转义其余字符。
-fn push_enhanced_text(out: &mut String, text: &str, options: MarkdownOptions, in_code: bool) {
+/// 将普通文本中的 `==高亮==`、`:emoji:` 与裸 URL 转换为对应 HTML 片段或 Unicode 符号并转义其余字符。
+fn push_enhanced_text(
+    out: &mut String,
+    text: &str,
+    options: MarkdownOptions,
+    in_code: bool,
+    in_link: bool,
+) {
     if in_code {
         escape_html_text(out, text);
         return;
@@ -40,6 +48,19 @@ fn push_enhanced_text(out: &mut String, text: &str, options: MarkdownOptions, in
     let mut i = 0;
     let bytes = text.as_bytes();
     while i < text.len() {
+        if options.auto_link
+            && !in_link
+            && let Some(end) = match_bare_url_end(text, i)
+        {
+            let url = &text[i..end];
+            out.push_str("<a href=\"");
+            escape_html_attr(out, url);
+            out.push_str("\">");
+            escape_html_text(out, url);
+            out.push_str("</a>");
+            i = end;
+            continue;
+        }
         if options.highlight && text[i..].starts_with("==") {
             if let Some(close_rel) = text[i + 2..].find("==")
                 && close_rel > 0
@@ -47,7 +68,7 @@ fn push_enhanced_text(out: &mut String, text: &str, options: MarkdownOptions, in
             {
                 let inner = &text[i + 2..i + 2 + close_rel];
                 out.push_str("<mark>");
-                push_enhanced_text(out, inner, options, false);
+                push_enhanced_text(out, inner, options, false, in_link);
                 out.push_str("</mark>");
                 i += 2 + close_rel + 2;
                 continue;
@@ -106,14 +127,56 @@ fn alert_class(kind: BlockQuoteKind) -> &'static str {
     }
 }
 
-/// 将完整 Markdown 文档转换为标准 HTML 片段（对照 Typora「复制为 HTML 代码」输出）。
+fn push_display_math<F>(out: &mut String, tex: &str, offset: usize, render_math: &mut F)
+where
+    F: FnMut(&str, MathKind, usize) -> Option<String>,
+{
+    if let Some(svg) = render_math(tex, MathKind::Display, offset) {
+        out.push_str("<p class=\"md-math-block\">");
+        out.push_str(&svg);
+        out.push_str("</p>\n");
+    } else {
+        out.push_str("<p>$$");
+        escape_html_text(out, tex);
+        out.push_str("$$</p>\n");
+    }
+}
+
+fn push_inline_math<F>(out: &mut String, tex: &str, offset: usize, render_math: &mut F)
+where
+    F: FnMut(&str, MathKind, usize) -> Option<String>,
+{
+    if let Some(svg) = render_math(tex, MathKind::Inline, offset) {
+        out.push_str(&svg);
+    } else {
+        out.push('$');
+        escape_html_text(out, tex);
+        out.push('$');
+    }
+}
+
+/// 将完整 Markdown 文档转换为标准 HTML 片段（公式输出为 LaTeX 源码）。
 pub fn markdown_to_html(source: &str, options: MarkdownOptions) -> String {
+    markdown_to_html_with_math(source, options, |_, _, _| None)
+}
+
+/// 将完整 Markdown 文档转换为标准 HTML 片段，允许调用方通过钩子把公式替换为内联 SVG。
+pub fn markdown_to_html_with_math<F>(
+    source: &str,
+    options: MarkdownOptions,
+    mut render_math: F,
+) -> String
+where
+    F: FnMut(&str, MathKind, usize) -> Option<String>,
+{
     let mut body = source;
+    let mut body_offset = 0usize;
     if let Some((_, close_start)) = front_matter_bounds(source) {
         let after = source[close_start..]
             .find('\n')
             .map_or(source.len(), |i| close_start + i + 1);
         body = &source[after..];
+        body_offset = after;
     }
 
     let parser_opts: Options = pulldown_options(options);
@@ -122,15 +185,17 @@ pub fn markdown_to_html(source: &str, options: MarkdownOptions) -> String {
         guarded.masked.as_ref(),
         0,
         parser_opts,
-        options.inline_math,
+        MathParseOptions::from(options),
         None,
     );
 
     let mut out = String::with_capacity(body.len() * 2);
     let mut in_code_block = false;
     let mut in_math_fence = false;
+    let mut math_fence_offset = 0usize;
     let mut math_fence_buf = String::new();
     let mut in_image = false;
+    let mut in_link = false;
     let mut table_aligns: Vec<Alignment> = Vec::new();
     let mut table_head = false;
     let mut table_col = 0usize;
@@ -143,9 +208,12 @@ pub fn markdown_to_html(source: &str, options: MarkdownOptions) -> String {
                     .get(formula.content.clone())
                     .unwrap_or("")
                     .trim_matches(['\r', '\n']);
-                out.push_str("<p>$$");
-                escape_html_text(&mut out, tex);
-                out.push_str("$$</p>\n");
+                push_display_math(
+                    &mut out,
+                    tex,
+                    body_offset + formula.range.start,
+                    &mut render_math,
+                );
             }
             formulas_iter.next();
         }
@@ -168,17 +236,19 @@ pub fn markdown_to_html(source: &str, options: MarkdownOptions) -> String {
                     }
                 }
                 Tag::CodeBlock(kind) => {
-                    let math_fence = matches!(
-                        &kind,
-                        CodeBlockKind::Fenced(lang)
-                            if lang
-                                .split_whitespace()
-                                .next()
-                                .map(|w| w.trim_start_matches('{').trim_end_matches('}'))
-                                .is_some_and(|w| w.eq_ignore_ascii_case("math"))
-                    );
+                    let math_fence = options.code_block_math
+                        && matches!(
+                            &kind,
+                            CodeBlockKind::Fenced(lang)
+                                if lang
+                                    .split_whitespace()
+                                    .next()
+                                    .map(|w| w.trim_start_matches('{').trim_end_matches('}'))
+                                    .is_some_and(|w| w.eq_ignore_ascii_case("math"))
+                        );
                     if math_fence {
                         in_math_fence = true;
+                        math_fence_offset = body_offset + range.start;
                         math_fence_buf.clear();
                     } else {
                         in_code_block = true;
@@ -228,6 +298,7 @@ pub fn markdown_to_html(source: &str, options: MarkdownOptions) -> String {
                 Tag::Link {
                     dest_url, title, ..
                 } => {
+                    in_link = true;
                     out.push_str("<a href=\"");
                     escape_html_attr(&mut out, &dest_url);
                     out.push('"');
@@ -245,9 +316,6 @@ pub fn markdown_to_html(source: &str, options: MarkdownOptions) -> String {
                     out.push_str("<img src=\"");
                     escape_html_attr(&mut out, &dest_url);
                     out.push_str("\" alt=\"");
-                    if !title.is_empty() {
-                        // title 在闭合后写入，这里暂保持 alt 打开，通过缓冲或简洁处理：
-                    }
                     let _ = title;
                 }
                 Tag::FootnoteDefinition(label) => {
@@ -255,7 +323,11 @@ pub fn markdown_to_html(source: &str, options: MarkdownOptions) -> String {
                     escape_html_attr(&mut out, &label);
                     out.push_str("\">");
                 }
-                Tag::HtmlBlock | Tag::DefinitionList | Tag::DefinitionListTitle | Tag::DefinitionListDefinition | Tag::MetadataBlock(_) => {}
+                Tag::HtmlBlock
+                | Tag::DefinitionList
+                | Tag::DefinitionListTitle
+                | Tag::DefinitionListDefinition
+                | Tag::MetadataBlock(_) => {}
             },
             Event::End(tag) => match tag {
                 TagEnd::Paragraph => out.push_str("</p>\n"),
@@ -268,9 +340,7 @@ pub fn markdown_to_html(source: &str, options: MarkdownOptions) -> String {
                     if in_math_fence {
                         in_math_fence = false;
                         let tex = math_fence_buf.trim_matches(['\r', '\n']);
-                        out.push_str("<p>$$");
-                        escape_html_text(&mut out, tex);
-                        out.push_str("$$</p>\n");
+                        push_display_math(&mut out, tex, math_fence_offset, &mut render_math);
                         math_fence_buf.clear();
                     } else {
                         in_code_block = false;
@@ -294,13 +364,20 @@ pub fn markdown_to_html(source: &str, options: MarkdownOptions) -> String {
                 TagEnd::Strikethrough => out.push_str("</del>"),
                 TagEnd::Superscript => out.push_str("</sup>"),
                 TagEnd::Subscript => out.push_str("</sub>"),
-                TagEnd::Link => out.push_str("</a>"),
+                TagEnd::Link => {
+                    in_link = false;
+                    out.push_str("</a>");
+                }
                 TagEnd::Image => {
                     in_image = false;
                     out.push_str("\" />");
                 }
                 TagEnd::FootnoteDefinition => out.push_str("</div>\n"),
-                TagEnd::HtmlBlock | TagEnd::DefinitionList | TagEnd::DefinitionListTitle | TagEnd::DefinitionListDefinition | TagEnd::MetadataBlock(_) => {}
+                TagEnd::HtmlBlock
+                | TagEnd::DefinitionList
+                | TagEnd::DefinitionListTitle
+                | TagEnd::DefinitionListDefinition
+                | TagEnd::MetadataBlock(_) => {}
             },
             Event::Text(text) => {
                 if in_math_fence {
@@ -323,19 +400,29 @@ pub fn markdown_to_html(source: &str, options: MarkdownOptions) -> String {
                                 &body[cursor..formula.range.start],
                                 options,
                                 false,
+                                in_link,
                             );
                         }
-                        out.push('$');
-                        escape_html_text(&mut out, &body[formula.content.clone()]);
-                        out.push('$');
+                        push_inline_math(
+                            &mut out,
+                            &body[formula.content.clone()],
+                            body_offset + formula.range.start,
+                            &mut render_math,
+                        );
                         cursor = formula.range.end;
                         formulas_iter.next();
                     }
                     if cursor < range.end {
-                        push_enhanced_text(&mut out, &body[cursor..range.end], options, false);
+                        push_enhanced_text(
+                            &mut out,
+                            &body[cursor..range.end],
+                            options,
+                            false,
+                            in_link,
+                        );
                     }
                 } else {
-                    push_enhanced_text(&mut out, &text, options, in_code_block);
+                    push_enhanced_text(&mut out, &text, options, in_code_block, in_link);
                 }
             }
             Event::Code(code) => {
@@ -344,14 +431,17 @@ pub fn markdown_to_html(source: &str, options: MarkdownOptions) -> String {
                 out.push_str("</code>");
             }
             Event::InlineMath(math) => {
-                out.push('$');
-                escape_html_text(&mut out, &math);
-                out.push('$');
+                push_inline_math(&mut out, &math, body_offset + range.start, &mut render_math);
             }
             Event::DisplayMath(math) => {
-                out.push_str("$$");
-                escape_html_text(&mut out, &math);
-                out.push_str("$$");
+                if let Some(svg) = render_math(&math, MathKind::Display, body_offset + range.start)
+                {
+                    out.push_str(&svg);
+                } else {
+                    out.push_str("$$");
+                    escape_html_text(&mut out, &math);
+                    out.push_str("$$");
+                }
             }
             Event::Html(html) | Event::InlineHtml(html) => out.push_str(&html),
             Event::FootnoteReference(label) => {
@@ -379,9 +469,12 @@ pub fn markdown_to_html(source: &str, options: MarkdownOptions) -> String {
             .get(formula.content.clone())
             .unwrap_or("")
             .trim_matches(['\r', '\n']);
-        out.push_str("<p>$$");
-        escape_html_text(&mut out, tex);
-        out.push_str("$$</p>\n");
+        push_display_math(
+            &mut out,
+            tex,
+            body_offset + formula.range.start,
+            &mut render_math,
+        );
     }
 
     out.trim_end_matches('\n').to_owned()
@@ -389,10 +482,25 @@ pub fn markdown_to_html(source: &str, options: MarkdownOptions) -> String {
 
 /// 将文档指定选区切片转换为 HTML 代码。
 pub fn slice_to_html(source: &str, range: Span, options: MarkdownOptions) -> String {
+    slice_to_html_with_math(source, range, options, |_, _, _| None)
+}
+
+/// 将文档指定选区切片转换为 HTML 代码，允许调用方通过钩子把公式替换为内联 SVG。
+pub fn slice_to_html_with_math<F>(
+    source: &str,
+    range: Span,
+    options: MarkdownOptions,
+    mut render_math: F,
+) -> String
+where
+    F: FnMut(&str, MathKind, usize) -> Option<String>,
+{
     let start = range.start.min(source.len());
     let end = range.end.min(source.len()).max(start);
     let slice = &source[start..end];
-    markdown_to_html(slice, options)
+    markdown_to_html_with_math(slice, options, |tex, kind, rel_offset| {
+        render_math(tex, kind, start + rel_offset)
+    })
 }
 
 #[cfg(test)]

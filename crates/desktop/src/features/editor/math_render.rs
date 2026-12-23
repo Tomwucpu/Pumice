@@ -214,6 +214,8 @@ pub(super) struct FormulaImage {
     pub image: Arc<RenderImage>,
     /// 替换 `currentColor` 与未知命令告警色后的最终 SVG 文本，供灯箱高倍率重新光栅化。
     pub svg: Arc<str>,
+    /// 保留标准 `currentColor` 语义的纯 `<svg ...>...</svg>` 字符串，供「复制为 HTML」导出。
+    pub export_svg: Arc<str>,
     pub width: Pixels,
     pub ascent: Pixels,
     pub descent: Pixels,
@@ -240,6 +242,7 @@ impl FormulaImage {
         Self {
             image,
             svg: Arc::from(""),
+            export_svg: Arc::from(""),
             width: px(0.),
             ascent: px(0.),
             descent: px(0.),
@@ -388,6 +391,44 @@ impl MathRenderer {
             Some(Entry::Finished(Ok(image))) => Some(image.clone()),
             _ => None,
         }
+    }
+
+    /// 优先从内存缓存中查找任意字号/明暗匹配该公式语义的导出 SVG（保留 `currentColor`）。
+    pub fn cached_export_svg(&self, key: &Key) -> Option<String> {
+        let cache = self.cache.borrow();
+        if let Some(Entry::Finished(Ok(img))) = cache.values.get(key) {
+            return (!img.export_svg.is_empty()).then(|| img.export_svg.to_string());
+        }
+        // 若当前窗口是暗色/缩放字号已渲染过同一语义公式，其 `export_svg` 仍保留 `currentColor`，可直接复用。
+        cache.values.iter().find_map(|(k, entry)| {
+            if k.tex == key.tex
+                && k.kind == key.kind
+                && k.tags_mode == key.tags_mode
+                && k.physics == key.physics
+                && k.eq_seed == key.eq_seed
+                && k.macro_hash == key.macro_hash
+                && k.labels_hash == key.labels_hash
+                && let Entry::Finished(Ok(img)) = entry
+                && !img.export_svg.is_empty()
+            {
+                Some(img.export_svg.to_string())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// 后台线程批量渲染未命中缓存的导出公式 SVG（供「复制为 HTML 代码」使用）。
+    pub fn render_export_svgs_blocking(jobs: Vec<Key>) -> Vec<Option<String>> {
+        // 在带 8 MiB 栈的工作线程中执行 QuickJS 批量导出，防止默认线程池栈空间不足。
+        let count = jobs.len();
+        std::thread::Builder::new()
+            .name("pumice-math-export".to_owned())
+            .stack_size(WORKER_STACK_BYTES)
+            .spawn(move || engine::render_export_svgs_blocking(&jobs))
+            .ok()
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_else(|| vec![None; count])
     }
 
     pub fn notifier(&self) -> RenderNotify {
@@ -738,12 +779,19 @@ fn rasterize_svg_xml(
     ))
 }
 
+pub(super) fn sanitize_export_svg(svg_raw: &str) -> String {
+    svg_raw
+        .replace(UNDEFINED_SENTINEL_LOWER, "#cc0000")
+        .replace(UNDEFINED_SENTINEL_UPPER, "#cc0000")
+}
+
 pub(super) fn rasterize(
     reply: Reply,
     key: &Key,
     options: &resvg::usvg::Options<'_>,
     bounds: RasterBounds,
 ) -> Rendered {
+    let export_svg: Arc<str> = Arc::from(sanitize_export_svg(&reply.svg));
     let (image, svg, width, ascent, descent, raster_scale) = rasterize_svg_xml(
         &reply.svg,
         reply.width,
@@ -795,6 +843,7 @@ pub(super) fn rasterize(
     Ok(FormulaImage {
         image,
         svg,
+        export_svg,
         width,
         ascent,
         descent,
@@ -1517,5 +1566,20 @@ $$
         }
         assert!(saw_tagged, "应验证到带 \\tag(1) 的巴塞尔公式");
         assert!(saw_eqref_link, "应验证到 \\eqref{{eq:basel}} 的点击热区");
+    }
+
+    #[test]
+    fn export_svg_batch_renders_inline_and_display_with_current_color() {
+        let jobs = vec![
+            Key::simple("E = mc^2".into(), MathKind::Inline, 160, false),
+            Key::simple("\\int_0^1 x^2 \\, dx".into(), MathKind::Display, 160, false),
+        ];
+        let svgs = MathRenderer::render_export_svgs_blocking(jobs);
+        assert_eq!(svgs.len(), 2);
+        for svg in svgs {
+            let svg = svg.expect("导出 SVG 渲染不应失败");
+            assert!(svg.starts_with("<svg"), "应返回标准 SVG 标签");
+            assert!(svg.contains("currentColor"), "导出 SVG 应保留 currentColor 语义");
+        }
     }
 }

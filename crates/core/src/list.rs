@@ -5,6 +5,8 @@
 
 use std::ops::Range;
 
+use crate::markdown::{OrderedListStyle, UnorderedListStyle};
+
 type Span = Range<usize>;
 
 /// 默认缩进大小（严格对齐 Typora 1.14.9 `indentSize`）。
@@ -53,14 +55,19 @@ pub fn format_quote_prefix(opts: IndentOptions) -> String {
     format!(">{}", " ".repeat(spaces))
 }
 
-/// 生成无序列表前缀（对齐 Typora `frame.js`：`pretty` 开启且非 `Tab` 时 `-` 后补 `clamp(n - 1, 1, 4)` 空格）。
+/// 生成无序列表前缀（默认 `-`）。
 pub fn format_ul_prefix(opts: IndentOptions) -> String {
+    format_ul_prefix_with(UnorderedListStyle::Dash, opts)
+}
+
+/// 按指定无序列表标记样式（`-` / `+` / `*`）生成前缀（对齐 Typora `frame.js`）。
+pub fn format_ul_prefix_with(style: UnorderedListStyle, opts: IndentOptions) -> String {
     let spaces = if opts.pretty && !opts.size.is_tab() {
         opts.size.effective_width().saturating_sub(1).clamp(1, 4)
     } else {
         1
     };
-    format!("-{}", " ".repeat(spaces))
+    format!("{}{}", style.as_char(), " ".repeat(spaces))
 }
 
 /// 生成有序列表前缀（对齐 Typora `frame.js`：`pretty` 开启且非 `Tab` 时标记后补 `clamp(n - 2, 1, 4)` 空格）。
@@ -73,11 +80,20 @@ pub fn format_ol_prefix(num: u64, delimiter: char, opts: IndentOptions) -> Strin
     format!("{num}{delimiter}{}", " ".repeat(spaces))
 }
 
-/// 生成任务列表前缀。
+/// 生成任务列表前缀（默认 `-`）。
 pub fn format_task_prefix(checked: bool, opts: IndentOptions) -> String {
+    format_task_prefix_with(checked, UnorderedListStyle::Dash, opts)
+}
+
+/// 按指定无序列表标记样式生成任务列表前缀。
+pub fn format_task_prefix_with(
+    checked: bool,
+    style: UnorderedListStyle,
+    opts: IndentOptions,
+) -> String {
     format!(
         "{}[{}] ",
-        format_ul_prefix(opts),
+        format_ul_prefix_with(style, opts),
         if checked { 'x' } else { ' ' }
     )
 }
@@ -220,14 +236,26 @@ pub fn continuation(line: &str) -> Option<Continuation> {
     continuation_with(line, IndentOptions::default())
 }
 
-/// 按给定缩进选项计算回车后应插入的列表/引用前缀。
+/// 按给定缩进选项计算回车后应插入的列表/引用前缀（有序列表默认递增编号）。
 pub fn continuation_with(line: &str, opts: IndentOptions) -> Option<Continuation> {
+    continuation_with_style(line, opts, OrderedListStyle::Increment)
+}
+
+/// 按给定缩进选项与有序列表编号策略计算回车后应插入的列表/引用前缀。
+pub fn continuation_with_style(
+    line: &str,
+    opts: IndentOptions,
+    ol_style: OrderedListStyle,
+) -> Option<Continuation> {
     let prefix = parse_prefix(line)?;
     if !prefix.has_content {
         return Some(Continuation::Exit(prefix.quote));
     }
     let marker = if prefix.ordered {
-        let next_num = prefix.number.unwrap_or(1).saturating_add(1);
+        let next_num = match ol_style {
+            OrderedListStyle::Increment => prefix.number.unwrap_or(1).saturating_add(1),
+            OrderedListStyle::FixedOne => 1,
+        };
         if opts.pretty && !opts.size.is_tab() {
             format_ol_prefix(next_num, prefix.delimiter, opts)
         } else {

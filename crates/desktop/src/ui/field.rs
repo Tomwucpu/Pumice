@@ -152,6 +152,15 @@ impl Field {
         self
     }
 
+    /// 运行时更新空输入提示文字。
+    pub fn set_placeholder(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let next = Some(text.into());
+        if self.placeholder != next {
+            self.placeholder = next;
+            cx.notify();
+        }
+    }
+
     /// 无边框形态：用于查找条与命令面板的内嵌输入。
     pub fn plain(mut self) -> Self {
         self.plain = true;

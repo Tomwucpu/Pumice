@@ -409,10 +409,55 @@ pub(super) fn scan_ruby_tags(text: &str, skip: &[Span], result: &mut Markdown) {
     }
 }
 
-/// GFM 风格的裸 URL 自动链接。pulldown-cmark 0.13 的 `ENABLE_GFM` 只作用于
-/// 引用标签（`> [!NOTE]`），不支持裸 URL，因此这里本地识别。
+/// 在给定字节偏移 `i` 处识别裸链接（`http://`、`https://` 或 `mailto:<address>`），返回结束偏移。
+pub(super) fn match_bare_url_end(text: &str, i: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    let is_http = bytes[i..].starts_with(b"https://") || bytes[i..].starts_with(b"http://");
+    let is_mailto = !is_http && bytes[i..].starts_with(b"mailto:");
+    if !is_http && !is_mailto {
+        return None;
+    }
+    let mut end = i;
+    while end < bytes.len() {
+        let ch = text[end..].chars().next().unwrap();
+        if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '`') {
+            break;
+        }
+        end += ch.len_utf8();
+    }
+    // GFM 会去掉结尾的标点与不成对的右括号。
+    while end > i {
+        let ch = text[..end].chars().next_back().unwrap();
+        if matches!(ch, '.' | ',' | ';' | ':' | '!' | '?' | '*' | '_' | '~') {
+            end -= ch.len_utf8();
+            continue;
+        }
+        if ch == ')' {
+            let opens = text[i..end].matches('(').count();
+            let closes = text[i..end].matches(')').count();
+            if closes > opens {
+                end -= 1;
+                continue;
+            }
+        }
+        break;
+    }
+    if is_http {
+        (end > i + 8).then_some(end)
+    } else {
+        let addr = &text[i + "mailto:".len()..end];
+        let (local, domain) = addr.split_once('@')?;
+        (!local.is_empty() && !domain.is_empty() && !domain.contains('@')).then_some(end)
+    }
+}
+
+/// GFM 风格的裸 URL 自动链接（支持 `http://`、`https://` 与 `mailto:`）。
+/// pulldown-cmark 0.13 的 `ENABLE_GFM` 只作用于引用标签（`> [!NOTE]`），不支持裸 URL，因此这里本地识别。
 pub(super) fn scan_bare_urls(text: &str, skip: &[Span], result: &mut Markdown) {
-    if !text.contains("http://") && !text.contains("https://") {
+    if !text.contains("http://") && !text.contains("https://") && !text.contains("mailto:") {
         return;
     }
     let mut push = |start: usize, end: usize| {
@@ -431,39 +476,12 @@ pub(super) fn scan_bare_urls(text: &str, skip: &[Span], result: &mut Markdown) {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        let is_scheme = (bytes[i..].starts_with(b"https://") || bytes[i..].starts_with(b"http://"))
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric());
-        if is_scheme && !is_skipped(skip, i) {
-            let mut end = i;
-            while end < bytes.len() {
-                let ch = text[end..].chars().next().unwrap();
-                if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '`') {
-                    break;
-                }
-                end += ch.len_utf8();
-            }
-            // GFM 会去掉结尾的标点与不成对的右括号。
-            while end > i {
-                let ch = text[..end].chars().next_back().unwrap();
-                if matches!(ch, '.' | ',' | ';' | ':' | '!' | '?' | '*' | '_' | '~') {
-                    end -= ch.len_utf8();
-                    continue;
-                }
-                if ch == ')' {
-                    let opens = text[i..end].matches('(').count();
-                    let closes = text[i..end].matches(')').count();
-                    if closes > opens {
-                        end -= 1;
-                        continue;
-                    }
-                }
-                break;
-            }
-            if end > i + 8 {
-                push(i, end);
-                i = end;
-                continue;
-            }
+        if !is_skipped(skip, i)
+            && let Some(end) = match_bare_url_end(text, i)
+        {
+            push(i, end);
+            i = end;
+            continue;
         }
         i += 1;
     }

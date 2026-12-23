@@ -111,10 +111,28 @@ fn latex_paren_and_bracket_delimiters_match_typora_1_14_9() {
             (MathKind::Display, MathDelimiter::Bracket, " a_1 + a_2 = b "),
         ]
     );
-    // 禁用行内公式时，\(...\) 不解析，但多行/单行 \[...\] 仍解析为块级公式。
-    let off = Markdown::parse_with(source, MarkdownOptions::default());
-    assert_eq!(off.math.len(), 2);
-    assert!(off.math.iter().all(|f| f.kind == MathKind::Display && f.delimiter == MathDelimiter::Bracket));
+    // 禁用行内 `$...$` 但保留 LaTeX 定界符时：`\(...\)` 与 `\[...\]` 仍独立解析，`$...$` 不解析。
+    let off_dollar = Markdown::parse_with(source, MarkdownOptions::default());
+    assert_eq!(off_dollar.math.len(), 4);
+    assert!(off_dollar
+        .math
+        .iter()
+        .all(|f| matches!(f.delimiter, MathDelimiter::Paren | MathDelimiter::Bracket)));
+
+    // 禁用 LaTeX 定界符但开启 `$...$` 时：仅 `$...$` 解析，`\( \)` 与 `\[ \]` 不解析。
+    let off_latex = Markdown::parse_with(
+        source,
+        MarkdownOptions {
+            inline_math: true,
+            latex_delimiters: false,
+            ..MarkdownOptions::default()
+        },
+    );
+    assert_eq!(off_latex.math.len(), 2);
+    assert!(off_latex
+        .math
+        .iter()
+        .all(|f| f.delimiter == MathDelimiter::Dollar));
     // 公式内的下划线不应触发 Markdown 斜体样式。
     assert!(
         !md.styles.iter().any(|s| s.style == Style::Emphasis),
@@ -308,4 +326,50 @@ E = mc^2
     let paren_stats = count_doc_stats("欧拉 \\(e^{i\\pi} + 1 = 0\\)", with_inline());
     let dollar_stats = count_doc_stats("欧拉 $e^{i\\pi} + 1 = 0$", with_inline());
     assert_eq!(paren_stats.words, dollar_stats.words);
+}
+
+#[test]
+fn legacy_inline_math_code_block_math_switch_and_html_svg_hook() {
+    // 1. 旧版行内公式兼容模式：允许开闭空格与闭 `$` 后接数字，排除空 `$$`。
+    let legacy_src = "兼容 $ x $\n紧邻数字 $a$1\n孤立 $$ 标记";
+    let normal = Markdown::parse_with(legacy_src, with_inline());
+    assert!(normal.math.is_empty());
+    let legacy = Markdown::parse_with(
+        legacy_src,
+        MarkdownOptions {
+            inline_math: true,
+            legacy_inline_math: true,
+            ..MarkdownOptions::default()
+        },
+    );
+    let contents: Vec<&str> = legacy
+        .math
+        .iter()
+        .map(|f| &legacy_src[f.content.clone()])
+        .collect();
+    assert_eq!(contents, vec![" x ", "a"]);
+
+    // 2. 关闭代码块公式时，```math 按普通代码块处理，不纳入 math_index 且 HTML 导出为 pre/code。
+    let fence_src = "```math\nx^2 + y^2 = z^2\n```";
+    let no_fence_math = MarkdownOptions {
+        inline_math: true,
+        code_block_math: false,
+        ..MarkdownOptions::default()
+    };
+    let parsed = Markdown::parse_with(fence_src, no_fence_math);
+    assert!(parsed.math_index.blocks.is_empty());
+    assert!(!parsed.code_blocks[0].is_math_fence_with(no_fence_math.code_block_math));
+    let html = markdown_to_html(fence_src, no_fence_math);
+    assert!(html.contains("<pre><code class=\"language-math\">"));
+
+    // 3. HTML SVG 钩子：命中返回内联 SVG，未命中回退 LaTeX。
+    let doc = "行内 $a+b$ 与块：\n\n$$\nc^2\n$$\n\n```math\nd^2\n```";
+    let svg_html = pumice_core::markdown_to_html_with_math(
+        doc,
+        with_inline(),
+        |tex, kind, _| Some(format!("<svg data-kind=\"{kind:?}\">{tex}</svg>")),
+    );
+    assert!(svg_html.contains("<svg data-kind=\"Inline\">a+b</svg>"));
+    assert!(svg_html.contains("<p class=\"md-math-block\"><svg data-kind=\"Display\">c^2</svg></p>"));
+    assert!(svg_html.contains("<p class=\"md-math-block\"><svg data-kind=\"Display\">d^2</svg></p>"));
 }

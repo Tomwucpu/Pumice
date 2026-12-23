@@ -202,6 +202,9 @@ impl EditorView {
         let indent = self.fence_suggest.indent.clone();
         let fence_token = self.fence_suggest.fence_token.clone();
 
+        if !lang.is_empty() && lang != "plain" {
+            self.last_code_lang = Some(lang.to_owned());
+        }
         if !lock_block {
             let caret = info_range.start + lang.len();
             self.fence_suggest.clear();

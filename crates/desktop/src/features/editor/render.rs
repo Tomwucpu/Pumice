@@ -18,8 +18,8 @@ use super::{
     geometry::{Geometry, hit},
     layout, picture,
     projection::{
-        Projection, RichSubline, RowLayout, extract_bg_spans, shape_rich_row, shape_unwrapped_line,
-        should_draw_heading_underline,
+        Projection, ProjectionOptions, RichSubline, RowLayout, extract_bg_spans, shape_rich_row,
+        shape_unwrapped_line, should_draw_heading_underline,
     },
     state::{
         CodeRowInfo, EditorState, MEASURE_FRAME_BUDGET, SCROLLBAR_HOLD, ShapeEntry, ShapeKey,
@@ -1607,8 +1607,16 @@ impl EditorView {
         } else {
             code_info.as_ref().map_or(px(0.), |info| info.gutter_w)
         };
-        let text_width = (width - indent - gutter_w).max(px(1.));
-        let mut shape_width = if alert_line.is_some() {
+        let code_pad_l = if code_info.is_some() && gutter_w == px(0.) {
+            px(14.)
+        } else {
+            px(0.)
+        };
+        let no_wrap_code = code_info.is_some() && !self.markdown_settings.code_line_wrapping;
+        let text_width = (width - indent - gutter_w - code_pad_l).max(px(1.));
+        let mut shape_width = if no_wrap_code {
+            px(100_000.)
+        } else if alert_line.is_some() {
             (text_width - px(96. * self.scale.text_scale)).max(px(40.))
         } else {
             text_width
@@ -1630,9 +1638,53 @@ impl EditorView {
             .then(|| syntax_live.and_then(|s| s.list_indent_hide_range(line_start, &line_text)))
             .flatten()
             .filter(|hide| hide.start >= start && hide.end <= span.end);
+        let first_line_indent = if !mode.is_source()
+            && self.markdown_settings.indent_first_line
+            && !in_code
+            && !segmented
+            && heading.is_none()
+            && item_depth == 0
+            && item_mark.is_none()
+            && !checkbox
+            && alert_line.is_none()
+            && !rule
+            && !empty_placeholder
+            && first_row_of_line
+            && !line_text.trim().is_empty()
+            && !line_text.trim().eq_ignore_ascii_case("[toc]")
+            && syntax_live.is_some_and(|s| {
+                s.quote_depth(line_start) == 0
+                    && !s.is_block_picture_line(line_start, line_end)
+                    && s.link_def_on_line(line_start, line_end).is_none()
+                    && s.footnote_def_at(line_start).is_none()
+                    && !s.in_footnote_def_block(line_start)
+                    && s.blocks_at_line(line)
+                        .next()
+                        .is_some_and(|b| b.kind == pumice_core::BlockKind::Paragraph && b.first_line == line)
+            }) {
+            px(2.0 * self.scale.body_size())
+        } else {
+            px(0.)
+        };
+        let collapse_ws = !mode.is_source() && !in_code && self.markdown_settings.ignore_line_break;
+        let show_br = !mode.is_source() && self.markdown_settings.show_br_tags;
+        let active_caret = (editor_focused
+            && selection.range().is_empty()
+            && span.start <= selection.head
+            && selection.head <= span.end)
+            .then_some(selection.head);
+        let proj_opts = ProjectionOptions {
+            show_br_tags: show_br,
+            collapse_whitespace: collapse_ws,
+            merge_soft_breaks: false,
+            first_line_indent,
+            active_caret,
+        };
         let mut math_images = Vec::new();
         let mut math_previews: Vec<InlineMathPreview> = Vec::new();
-        if syntax_live.is_some() && self.markdown_options.inline_math && editor_focused
+        if syntax_live.is_some()
+            && (self.markdown_options.inline_math || self.markdown_options.latex_delimiters)
+            && editor_focused
             && let Some(empty) = self.empty_inline_math()
             && span.start <= empty.start && empty.end <= span.end
         {
@@ -1725,6 +1777,13 @@ impl EditorView {
                 .map(|r| (r.start, r.end))
                 .hash(&mut hasher);
             task_strike_from.hash(&mut hasher);
+            show_br.hash(&mut hasher);
+            collapse_ws.hash(&mut hasher);
+            f32::from(first_line_indent).to_bits().hash(&mut hasher);
+            no_wrap_code.hash(&mut hasher);
+            if collapse_ws {
+                active_caret.hash(&mut hasher);
+            }
             hasher.finish()
         };
 
@@ -1778,7 +1837,7 @@ impl EditorView {
             } else {
                 Vec::new()
             };
-            let mut projection = Projection::new(
+            let mut projection = Projection::new_with_options(
                 raw.as_str(),
                 start,
                 syntax,
@@ -1794,6 +1853,7 @@ impl EditorView {
                 self.scale,
                 &row_hits,
                 current.as_ref(),
+                proj_opts,
             );
             for (range, image) in math_images {
                 let display = projection.display_index(range.start)..projection.display_index(range.end);
@@ -1844,6 +1904,56 @@ impl EditorView {
             px(0.)
         } else {
             shape_entry.layout.height(line_height)
+        };
+
+        let (code_scroll_x, code_inner_w, code_max_scroll) = if no_wrap_code
+            && let Some(info) = &code_info
+        {
+            let vp_w = f32::from(text_width).max(1.0);
+            let row_natural = f32::from(shape_entry.layout.max_line_width()) + 20.0;
+            let block_start = info.block_start;
+            let content_w = {
+                let mut map = self.code_content_w.borrow_mut();
+                let cur = map.entry(block_start).or_insert(vp_w);
+                if row_natural > *cur {
+                    *cur = row_natural;
+                }
+                (*cur).max(vp_w)
+            };
+            self.code_viewport_w.borrow_mut().insert(block_start, vp_w);
+            let max_scroll = (content_w - vp_w).max(0.0);
+            let mut sx = self
+                .code_scroll_x
+                .borrow()
+                .get(&block_start)
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, max_scroll);
+            if !self.readonly
+                && editor_focused
+                && active
+                && selection.range().is_empty()
+                && !measure_only
+            {
+                let probe = Geometry {
+                    bounds: Bounds::new(point(px(0.), px(0.)), size(px(content_w), height)),
+                    shape: shape_entry.clone(),
+                    line_height,
+                    selection: theme.states.sel,
+                };
+                if let Some(caret_pt) = probe.position(selection.head) {
+                    let cx_pos = f32::from(caret_pt.x);
+                    if cx_pos < sx + 12.0 {
+                        sx = (cx_pos - 24.0).clamp(0.0, max_scroll);
+                    } else if cx_pos > sx + vp_w - 24.0 {
+                        sx = (cx_pos - vp_w + 36.0).clamp(0.0, max_scroll);
+                    }
+                    self.code_scroll_x.borrow_mut().insert(block_start, sx);
+                }
+            }
+            (sx, px(content_w), max_scroll)
+        } else {
+            (0.0, text_width, 0.0)
         };
 
         let bullet_top_offset = match &shape_entry.layout {
@@ -2056,7 +2166,10 @@ impl EditorView {
         let inner = div()
             .id(("row", span.start))
             .relative()
-            .when(alert_badge.is_none(), |el| el.w(text_width))
+            .when(alert_badge.is_none() && !no_wrap_code, |el| el.w(text_width))
+            .when(no_wrap_code, |el| {
+                el.w(code_inner_w).ml(px(-code_scroll_x))
+            })
             .when(alert_badge.is_some(), |el| el.flex_1().min_w(px(1.)))
             .h(height + extra_footnote_h)
             .text_size(font_size)
@@ -2111,7 +2224,24 @@ impl EditorView {
             .child(caret_canvas);
 
         let stack = if let Some(info) = code_info {
-            self.render_code_card_row(row, info, inner, gutter_w, text_width, line_height, pad_top, pad_bottom, theme, entity, cx)
+            self.render_code_card_row(
+                row,
+                info,
+                inner,
+                gutter_w,
+                code_pad_l,
+                text_width,
+                no_wrap_code,
+                code_scroll_x,
+                code_max_scroll,
+                f32::from(code_inner_w),
+                line_height,
+                pad_top,
+                pad_bottom,
+                theme,
+                entity,
+                cx,
+            )
         } else if mode.is_source() {
             let number = (row == rows.first(line)).then_some(line + 1);
             render_source_row(number, gutter_w, line_height, pad_top, pad_bottom, inner, theme)
@@ -2310,6 +2440,244 @@ impl EditorView {
         self.attach_link_tooltip(content, start, span, syntax_live, entity)
     }
 
+    /// 实时模式「忽略连续空格与单个换行」：将多行普通正文段落合并为单一流式 `Projection` 排版，
+    /// 保留硬换行与 `<br/>` 折行、首行缩进、行内公式、选区与光标定位。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn editor_merged_paragraph(
+        &self,
+        first_line: usize,
+        last_line: usize,
+        width: Pixels,
+        theme: Theme,
+        entity: &Entity<Self>,
+        measure_only: bool,
+        window: &mut Window,
+        cx: &App,
+    ) -> AnyElement {
+        let _ = cx;
+        let (doc, selection) = self.editor.view();
+        let start = doc.line_start(first_line);
+        let end = doc.line_end(last_line);
+        let span = start..end;
+        let editor_focused = self.is_edit_focused(window);
+        let active = selection.head >= start && selection.head <= end;
+        let caret_on = self.editor.caret_on;
+        let syntax_live = self.editor.view_syntax();
+        let revealed = self.resolve_revealed_spans(
+            first_line,
+            start,
+            start,
+            &span,
+            false,
+            syntax_live,
+            editor_focused,
+        );
+        let marked = self.editor.composition.as_ref().map(|ime| &ime.marked);
+        let first_line_text = doc.slice(start..doc.line_end(first_line));
+        let first_line_indent = if self.markdown_settings.indent_first_line
+            && !first_line_text.trim().is_empty()
+            && !first_line_text.trim().eq_ignore_ascii_case("[toc]")
+            && syntax_live.is_some_and(|s| {
+                s.quote_depth(start) == 0
+                    && s.item_depth_on_line(start, &first_line_text) == 0
+                    && s.link_def_on_line(start, end).is_none()
+                    && s.footnote_def_at(start).is_none()
+                    && !s.in_footnote_def_block(start)
+            }) {
+            px(2.0 * self.scale.body_size())
+        } else {
+            px(0.)
+        };
+        let show_br = self.markdown_settings.show_br_tags;
+        let active_caret = (editor_focused
+            && selection.range().is_empty()
+            && start <= selection.head
+            && selection.head <= end)
+            .then_some(selection.head);
+        let proj_opts = ProjectionOptions {
+            show_br_tags: show_br,
+            collapse_whitespace: true,
+            merge_soft_breaks: true,
+            first_line_indent,
+            active_caret,
+        };
+        let current = self.editor.current_hit();
+        let mut math_images = Vec::new();
+        if let Some(md) = syntax_live {
+            let em = px(self.scale.body_size());
+            let start_ix = md.math.partition_point(|f| f.range.start < span.start);
+            for formula in md.math[start_ix..]
+                .iter()
+                .take_while(|f| f.range.start < span.end)
+                .filter(|f| f.kind == pumice_core::MathKind::Inline && f.range.end <= span.end)
+            {
+                let editing = self.editing_math(formula, editor_focused);
+                let (_, result) =
+                    self.fetch_inline_math(formula, em, theme.dark, !measure_only, editing);
+                if !editing
+                    && let Some(Ok(image)) = result
+                {
+                    math_images.push((formula.range.clone(), image));
+                }
+            }
+        }
+        let row_hash = {
+            let mut hasher = DefaultHasher::new();
+            0x7fu8.hash(&mut hasher);
+            for span_r in revealed
+                .iter()
+                .filter(|r| r.start < span.end && r.end > span.start)
+            {
+                span_r.start.hash(&mut hasher);
+                span_r.end.hash(&mut hasher);
+            }
+            for hit in hits_in_row(&self.editor.hits, span.clone()) {
+                hit.start.hash(&mut hasher);
+                hit.end.hash(&mut hasher);
+                (current.as_ref() == Some(hit)).hash(&mut hasher);
+            }
+            for (range, image) in &math_images {
+                range.hash(&mut hasher);
+                image.image.id.hash(&mut hasher);
+            }
+            show_br.hash(&mut hasher);
+            f32::from(first_line_indent).to_bits().hash(&mut hasher);
+            active_caret.hash(&mut hasher);
+            hasher.finish()
+        };
+        let shape_key = ShapeKey {
+            revision: doc.revision(),
+            generation: self.editor.generation,
+            parsed_revision: self.editor.parsed_revision,
+            parsed_generation: self.editor.parsed_generation,
+            width: f32::from(width).to_bits(),
+            text_scale_bits: self.scale.text_scale.to_bits(),
+            end: span.end,
+            row_hash,
+            source: false,
+            in_code: false,
+            segmented: false,
+            composing: self.editor.composition.is_some(),
+            dark: theme.dark,
+        };
+        let cached = (!shape_key.composing)
+            .then(|| {
+                self.editor
+                    .shapes
+                    .borrow()
+                    .get(&start)
+                    .filter(|entry| entry.key == shape_key)
+                    .cloned()
+            })
+            .flatten();
+        let shape_entry = if let Some(entry) = cached {
+            entry
+        } else {
+            let raw = doc.slice(span.clone());
+            let row_hits: Vec<Range<usize>> = hits_in_row(&self.editor.hits, span.clone())
+                .cloned()
+                .collect();
+            let mut projection = Projection::new_with_options(
+                raw.as_str(),
+                start,
+                syntax_live,
+                &revealed,
+                marked,
+                super::layout::RenderMode::Live,
+                false,
+                &[],
+                None,
+                None,
+                None,
+                &theme,
+                self.scale,
+                &row_hits,
+                current.as_ref(),
+                proj_opts,
+            );
+            for (range, image) in math_images {
+                let display =
+                    projection.display_index(range.start)..projection.display_index(range.end);
+                if !display.is_empty() {
+                    projection.attach_formula(display, image);
+                }
+            }
+            self.shape_or_cached_row(start, shape_key, width, projection, window)
+        };
+        let line_height = shape_entry.projection.line_height;
+        let font_size = shape_entry.projection.font_size;
+        let height = shape_entry.layout.height(line_height);
+        let text_el = render_text_layer(&shape_entry, line_height);
+        let layouts = self.editor.layouts.clone();
+        let focus = self.editor.focus.clone();
+        let readonly = self.readonly;
+        let caret_pos = Rc::new(Cell::new(None));
+        let caret_pos_writer = caret_pos.clone();
+
+        let bg_canvas = canvas(
+            move |bounds, _, _| Geometry {
+                bounds,
+                shape: shape_entry,
+                line_height,
+                selection: theme.states.sel,
+            },
+            move |_, geometry, window, _| {
+                geometry.paint_code_pills(&theme, window);
+                geometry.paint_bg_spans(window);
+                if focus.is_focused(window) {
+                    geometry.paint_selection(selection, window);
+                }
+                if !readonly
+                    && active
+                    && caret_on
+                    && selection.range().is_empty()
+                    && focus.is_focused(window)
+                {
+                    caret_pos_writer.set(geometry.position(selection.head));
+                }
+                layouts
+                    .borrow_mut()
+                    .insert(geometry.projection().source_start, geometry);
+            },
+        )
+        .absolute()
+        .inset_0();
+
+        let caret_canvas = canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                if let Some(caret) = caret_pos.get() {
+                    window.paint_quad(fill(
+                        crate::ui::caret::caret_bounds(
+                            caret.x,
+                            caret.y,
+                            font_size,
+                            line_height,
+                            window.scale_factor(),
+                        ),
+                        theme.accent.primary,
+                    ));
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
+
+        let inner = div()
+            .id(("merged-para", span.start))
+            .relative()
+            .w(width)
+            .h(height)
+            .text_size(font_size)
+            .line_height(line_height)
+            .child(bg_canvas)
+            .child(text_el)
+            .child(caret_canvas);
+
+        let content = div().flex().flex_col().items_center().w_full().child(inner);
+        self.attach_link_tooltip(content, start, span, syntax_live, entity)
+    }
+
     /// 块级公式空正文时，在隐藏的闭合围栏行渲染一行可输入的空白源码行（含收起动画期间）。
     fn editing_empty_math_line(&self, line: usize) -> bool {
         let doc = &self.editor.doc;
@@ -2347,14 +2715,19 @@ impl EditorView {
                 let first_body_row = rows.first(first_body);
                 let last_body_row = rows.first(last_body + 1).saturating_sub(1);
                 let total_lines = last_body.saturating_sub(first_body) + 1;
-                let gutter_w = px(layout::code_gutter_width(total_lines));
-                let line_number =
-                    (row == rows.first(line)).then(|| line.saturating_sub(first_body) + 1);
+                let show_nums = self.markdown_settings.show_code_line_numbers;
+                let gutter_w = if show_nums {
+                    px(layout::code_gutter_width(total_lines))
+                } else {
+                    px(0.)
+                };
+                let line_number = (show_nums && row == rows.first(line))
+                    .then(|| line.saturating_sub(first_body) + 1);
                 let label = if !block.fenced {
                     None
-                } else if Self::is_mermaid_code_block(block) {
+                } else if self.is_mermaid_code_block_enabled(block) {
                     Some(SourceLabel::ReadOnly("mermaid"))
-                } else if block.is_math_fence() {
+                } else if block.is_math_fence_with(self.markdown_options.code_block_math) {
                     Some(SourceLabel::ReadOnly("LaTeX"))
                 } else {
                     Some(SourceLabel::Editable {
@@ -2740,7 +3113,7 @@ impl EditorView {
         dark: bool,
         measure_only: bool,
     ) {
-        if !self.markdown_options.inline_math {
+        if !self.markdown_options.inline_math && !self.markdown_options.latex_delimiters {
             return;
         }
         let Some(md) = syntax else {
@@ -2772,7 +3145,12 @@ impl EditorView {
         info: CodeRowInfo,
         inner: Stateful<Div>,
         gutter_w: Pixels,
+        code_pad_l: Pixels,
         text_width: Pixels,
+        no_wrap_code: bool,
+        scroll_x: f32,
+        max_scroll: f32,
+        content_w: f32,
         line_height: Pixels,
         pad_top: Pixels,
         pad_bottom: Pixels,
@@ -2787,6 +3165,10 @@ impl EditorView {
         let last_of_code = info.last_of_code;
         let toolbar_visible = hovered || is_copied || self.code_block.is_editing_block(info.block_start);
         let pad_outer = px(metrics::CODE_PAD_OUTER);
+        let show_divider = gutter_w > px(0.);
+        let show_h_thumb = no_wrap_code && last_of_code && max_scroll > 0.5;
+        let vp_w = f32::from(text_width).max(1.0);
+        let thumb_left_off = f32::from(gutter_w + code_pad_l);
 
         let card_bg = canvas(
             |_, _, _| (),
@@ -2817,30 +3199,112 @@ impl EditorView {
                     theme.borders.subtle,
                     BorderStyle::default(),
                 ));
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(bounds.left() + gutter_w - px(8.), bounds.top()),
-                        size(px(1.), bounds.size.height),
-                    ),
-                    theme.borders.subtle,
-                ));
+                if show_divider {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(bounds.left() + gutter_w - px(8.), bounds.top()),
+                            size(px(1.), bounds.size.height),
+                        ),
+                        theme.borders.subtle,
+                    ));
+                }
+                if show_h_thumb && content_w > vp_w {
+                    let ratio = (vp_w / content_w).clamp(0.08, 1.0);
+                    let thumb_w = (vp_w * ratio).max(24.0).min(vp_w);
+                    let track = (vp_w - thumb_w).max(0.0);
+                    let thumb_x = if max_scroll > 0.0 {
+                        (scroll_x / max_scroll).clamp(0.0, 1.0) * track
+                    } else {
+                        0.0
+                    };
+                    window.paint_quad(quad(
+                        Bounds::new(
+                            point(
+                                bounds.left() + px(thumb_left_off + thumb_x),
+                                bounds.bottom() - px(4.),
+                            ),
+                            size(px(thumb_w), px(3.)),
+                        ),
+                        Corners::all(px(1.5)),
+                        fade(theme.text.muted, 0.35),
+                        Edges::default(),
+                        transparent_black(),
+                        BorderStyle::default(),
+                    ));
+                }
             },
         )
         .absolute()
         .inset_0();
 
-        let gutter = div()
-            .w(info.gutter_w)
-            .h(line_height)
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_end()
-            .pr(px(16.))
-            .text_size(px(11.5))
-            .font_family(theme.mono())
-            .text_color(fade(theme.text.muted, 0.7))
-            .when_some(info.line_number, |el, num| el.child(num.to_string()));
+        let gutter = if show_divider {
+            div()
+                .w(info.gutter_w)
+                .h(line_height)
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_end()
+                .pr(px(16.))
+                .text_size(px(11.5))
+                .font_family(theme.mono())
+                .text_color(fade(theme.text.muted, 0.7))
+                .when_some(info.line_number, |el, num| el.child(num.to_string()))
+        } else {
+            div().w(code_pad_l).h(line_height).flex_shrink_0()
+        };
+
+        let code_body: AnyElement = if no_wrap_code {
+            let wheel_owner = entity.clone();
+            let block_start = info.block_start;
+            div()
+                .id(("code-vp", row))
+                .w(text_width)
+                .overflow_hidden()
+                .on_scroll_wheel(move |event: &ScrollWheelEvent, _, cx| {
+                    let delta_px = event.delta.pixel_delta(px(24.));
+                    let dx = f32::from(delta_px.x);
+                    let dy = f32::from(delta_px.y);
+                    let horiz = if dx.abs() > 0.01 {
+                        -dx
+                    } else if event.modifiers.shift && dy.abs() > 0.01 {
+                        -dy
+                    } else {
+                        0.0
+                    };
+                    if horiz.abs() > 0.01 {
+                        cx.stop_propagation();
+                        wheel_owner.update(cx, |this, cx| {
+                            let cw = this
+                                .code_content_w
+                                .borrow()
+                                .get(&block_start)
+                                .copied()
+                                .unwrap_or(0.0);
+                            let vw = this
+                                .code_viewport_w
+                                .borrow()
+                                .get(&block_start)
+                                .copied()
+                                .unwrap_or(0.0);
+                            let limit = (cw - vw).max(0.0);
+                            if limit > 0.5 {
+                                let mut map = this.code_scroll_x.borrow_mut();
+                                let cur = map.get(&block_start).copied().unwrap_or(0.0);
+                                let next = (cur + horiz).clamp(0.0, limit);
+                                if (next - cur).abs() > 0.1 {
+                                    map.insert(block_start, next);
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    }
+                })
+                .child(inner)
+                .into_any_element()
+        } else {
+            inner.into_any_element()
+        };
 
         let hover_owner = entity.clone();
         let hover_key_evt = hover_key.clone();
@@ -2859,7 +3323,7 @@ impl EditorView {
         let mut card_row = div()
             .id(("code-row", row))
             .relative()
-            .w(gutter_w + text_width)
+            .w(gutter_w + code_pad_l + text_width)
             .pt(pad_top)
             .pb(pad_bottom)
             .child(card_bg)
@@ -2870,7 +3334,7 @@ impl EditorView {
                     .items_start()
                     .w_full()
                     .child(gutter)
-                    .child(inner),
+                    .child(code_body),
             );
 
         if info.first_of_code {

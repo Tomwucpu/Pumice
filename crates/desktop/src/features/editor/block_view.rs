@@ -171,6 +171,36 @@ impl EditorView {
             ..rows.row(doc, node.range.end.saturating_sub(1).max(node.range.start)) + 1;
 
         let mut next = first_content;
+        // 开启「忽略连续空格与单个换行」时，实时模式将普通多行正文段落合并为单一流式排版块。
+        let can_merge_paragraph = !self.editor.source
+            && self.markdown_settings.ignore_line_break
+            && node.kind == K::Paragraph
+            && node.children.is_empty()
+            && node.first_line < node.last_line
+            && node.range.len() <= pumice_core::ROW_CHUNK_BYTES * 4
+            && self.editor.view_syntax().is_some_and(|md| {
+                (node.first_line..=node.last_line).all(|line| {
+                    let ls = doc.line_start(line);
+                    let le = doc.line_end(line);
+                    !md.is_block_picture_line(ls, le)
+                        && md.alert_on_line(ls, le).is_none()
+                        && md.link_def_on_line(ls, le).is_none()
+                        && md.footnote_def_at(ls).is_none()
+                })
+            });
+        if can_merge_paragraph {
+            body = body.child(self.editor_merged_paragraph(
+                node.first_line,
+                node.last_line,
+                inner,
+                theme,
+                entity,
+                measure_only,
+                window,
+                cx,
+            ));
+            next = end_content;
+        }
         for child in &node.children {
             for line in next..child.first_line {
                 if ((quoted && (!first_of_quote || line > node.first_line) && quote_separator(line))
@@ -507,7 +537,7 @@ impl EditorView {
                 m.code_block_at(node.range.start)
                     .or_else(|| m.code_block_at(doc.line_end(node.first_line)))
             })
-            .is_some_and(Self::is_mermaid_code_block)
+            .is_some_and(|block| self.is_mermaid_code_block_enabled(block))
     }
 
     fn is_math_top_block(&self, node: &TopBlock) -> bool {
@@ -518,7 +548,7 @@ impl EditorView {
                 m.code_block_at(node.range.start)
                     .or_else(|| m.code_block_at(doc.line_end(node.first_line)))
             })
-            .is_some_and(|block| block.is_math_fence())
+            .is_some_and(|block| block.is_math_fence_with(self.markdown_options.code_block_math))
     }
 
     /// 独立渲染 Mermaid 顶层块，避免增大递归 `render_block` 的调试栈帧。

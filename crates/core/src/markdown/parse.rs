@@ -1039,9 +1039,11 @@ pub(super) fn pulldown_options(markdown_options: MarkdownOptions) -> Options {
     let mut options = Options::ENABLE_TABLES
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_STRIKETHROUGH
-        // GFM 裸 URL 自动链接、脚注与按偏好开启的上下标。
-        | Options::ENABLE_GFM
         | Options::ENABLE_FOOTNOTES;
+    // pulldown-cmark 0.13 中 ENABLE_GFM 仅控制 GitHub 风格警报框（`> [!NOTE]` 等）。
+    if markdown_options.alert {
+        options |= Options::ENABLE_GFM;
+    }
     if markdown_options.superscript {
         options |= Options::ENABLE_SUPERSCRIPT;
     }
@@ -1119,7 +1121,7 @@ impl Markdown {
             guarded.masked.as_ref(),
             offset,
             options,
-            markdown_options.inline_math,
+            super::math::MathParseOptions::from(markdown_options),
             guarded.skip_math_line,
         );
         result.math = math;
@@ -1164,7 +1166,9 @@ impl Markdown {
                 .is_some_and(|run| !literal || run.end != range.start)
                 && let Some(run) = literal_run.take()
             {
-                scan_cjk_emphasis(text, run, &mut result);
+                if !markdown_options.strict_mode {
+                    scan_cjk_emphasis(text, run, &mut result);
+                }
             }
             if literal {
                 literal_run.get_or_insert_with(|| range.clone()).end = range.end;
@@ -1933,7 +1937,9 @@ impl Markdown {
                 result.styles.push(Styled { range, style });
             }
         }
-        if let Some(run) = literal_run {
+        if let Some(run) = literal_run
+            && !markdown_options.strict_mode
+        {
             scan_cjk_emphasis(text, run, &mut result);
         }
 
@@ -1953,7 +1959,9 @@ impl Markdown {
             scan_sup_sub(text, markdown_options, &skip, &mut result);
         }
         scan_escapes(text, &skip, &mut result);
-        scan_bare_urls(text, &skip, &mut result);
+        if markdown_options.auto_link {
+            scan_bare_urls(text, &skip, &mut result);
+        }
 
         // 兜底识别未被 pulldown-cmark 归为 FootnoteDefinition 的空标签脚注定义（如 `[^]: 内容`）。
         for block in &mut blocks {
@@ -2008,6 +2016,7 @@ impl Markdown {
             &result.math,
             &result.code_blocks,
             markdown_options.auto_numbering,
+            markdown_options.code_block_math,
         );
         result.scan_inline_pairs(text);
         result.rebuild_indices();

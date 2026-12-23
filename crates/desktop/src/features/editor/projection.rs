@@ -8,8 +8,43 @@ use pumice_core::{HighlightToken, Markdown, RubySegment, Style as MarkdownStyle,
 use super::{layout::RenderMode, math_render::FormulaImage};
 use crate::ui::{
     inline_code::{self, VerticalBounds},
-    theme::{EditorScale, Theme, metrics},
+    theme::{EditorScale, Theme, fade, metrics},
 };
+
+/// 实时模式空格、换行与首行缩进投影选项。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ProjectionOptions {
+    pub show_br_tags: bool,
+    pub collapse_whitespace: bool,
+    pub merge_soft_breaks: bool,
+    pub first_line_indent: Pixels,
+    /// 当前折叠光标偏移（若落在某段连续空格内，保持该段空格展开以便编辑）。
+    pub active_caret: Option<usize>,
+}
+
+impl Default for ProjectionOptions {
+    fn default() -> Self {
+        Self {
+            show_br_tags: false,
+            collapse_whitespace: false,
+            merge_soft_breaks: false,
+            first_line_indent: px(0.),
+            active_caret: None,
+        }
+    }
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3000..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x2FA1F
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct RunScale {
@@ -59,8 +94,10 @@ pub struct Projection {
     pub(crate) collapsed_emojis: Vec<(Range<usize>, Range<usize>)>,
     /// 必须强制换行的显示字节偏移（已排序；连续 `<br><br>` 可出现重复偏移）。
     pub(crate) hard_breaks: Vec<usize>,
-    /// 与 `hard_breaks` 一一对应的源码字节区间（`<br>` / `<br/>` / `<br />`）。
+    /// 与 `hard_breaks` 一一对应的源码字节区间（`<br>` / `<br/>` / `<br />` 或硬换行 `\n`）。
     pub(crate) hard_break_sources: Vec<Range<usize>>,
+    /// 首个视觉折行的水平缩进（`2em` 首行缩进）。
+    pub(crate) first_line_indent: Pixels,
     pub(crate) font_size: Pixels,
     pub(crate) line_height: Pixels,
     code_padding_y: Pixels,
@@ -84,6 +121,45 @@ impl Projection {
         scale: EditorScale,
         hits: &[Range<usize>],
         current: Option<&Range<usize>>,
+    ) -> Self {
+        Self::new_with_options(
+            raw,
+            start,
+            syntax,
+            revealed,
+            marked,
+            mode,
+            in_code,
+            code_tokens,
+            task_hide,
+            list_indent_hide,
+            task_strike_from,
+            theme,
+            scale,
+            hits,
+            current,
+            ProjectionOptions::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_options(
+        raw: &str,
+        start: usize,
+        syntax: Option<&Markdown>,
+        revealed: &[Range<usize>],
+        marked: Option<&Range<usize>>,
+        mode: RenderMode,
+        in_code: bool,
+        code_tokens: &[HighlightToken],
+        task_hide: Option<&Range<usize>>,
+        list_indent_hide: Option<&Range<usize>>,
+        task_strike_from: Option<usize>,
+        theme: &Theme,
+        scale: EditorScale,
+        hits: &[Range<usize>],
+        current: Option<&Range<usize>>,
+        proj_opts: ProjectionOptions,
     ) -> Self {
         let source = mode.is_source();
         let span = start..start + raw.len();
@@ -278,6 +354,88 @@ impl Projection {
             points.push((start + token.range.start).clamp(span.start, span.end));
             points.push((start + token.range.end).clamp(span.start, span.end));
         }
+
+        // 段内单换行合并：在每个 `\r\n` 或 `\n` 边界切分，便于区分软换行与硬换行。
+        let mut newline_spans: Vec<Range<usize>> = Vec::new();
+        if proj_opts.merge_soft_breaks && !source && !in_code {
+            let bytes = raw.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'\n' {
+                    let nl_start = if i > 0 && bytes[i - 1] == b'\r' {
+                        start + i - 1
+                    } else {
+                        start + i
+                    };
+                    let nl_end = start + i + 1;
+                    points.push(nl_start);
+                    points.push(nl_end);
+                    newline_spans.push(nl_start..nl_end);
+                }
+                i += 1;
+            }
+        }
+
+        // 连续空格折叠：在普通正文区域将 2+ 个连续 ASCII 空格折叠为单个显示空格（跳过光标所在空白段与代码/公式等区间）。
+        let mut collapsed_space_spans: Vec<Range<usize>> = Vec::new();
+        if proj_opts.collapse_whitespace
+            && !source
+            && !in_code
+            && footnote_def.is_none()
+            && link_def.is_none()
+        {
+            let bytes = raw.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b' ' {
+                    let run_start = i;
+                    while i < bytes.len() && bytes[i] == b' ' {
+                        i += 1;
+                    }
+                    let run_end = i;
+                    if run_end - run_start >= 2 {
+                        // 跳过行尾紧邻换行的空格（避免干扰两空格硬换行）。
+                        let before_nl = matches!(bytes.get(run_end), Some(b'\r' | b'\n'));
+                        let abs_start = start + run_start;
+                        let abs_end = start + run_end;
+                        let caret_inside = proj_opts
+                            .active_caret
+                            .is_some_and(|c| abs_start <= c && c <= abs_end);
+                        let protected = before_nl
+                            || caret_inside
+                            || styles.iter().any(|s| {
+                                matches!(s.style, MarkdownStyle::Code | MarkdownStyle::Math)
+                                    && s.range.start < abs_end
+                                    && abs_start < s.range.end
+                            })
+                            || inline_maths
+                                .iter()
+                                .any(|m| m.range.start < abs_end && abs_start < m.range.end)
+                            || emojis
+                                .iter()
+                                .any(|e| e.range.start < abs_end && abs_start < e.range.end)
+                            || rubies
+                                .iter()
+                                .any(|r| r.range.start < abs_end && abs_start < r.range.end)
+                            || replacements
+                                .iter()
+                                .any(|r| r.range.start < abs_end && abs_start < r.range.end)
+                            || marks
+                                .iter()
+                                .any(|m| m.token.start < abs_end && abs_start < m.token.end);
+                        if !protected {
+                            points.push(abs_start);
+                            points.push(abs_start + 1);
+                            points.push(abs_end);
+                            collapsed_space_spans.push((abs_start + 1)..abs_end);
+                        }
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
         points.sort_unstable();
         points.dedup();
         let mut result = Self {
@@ -299,6 +457,11 @@ impl Projection {
             collapsed_emojis: Vec::new(),
             hard_breaks: Vec::new(),
             hard_break_sources: Vec::new(),
+            first_line_indent: if !source && !in_code {
+                proj_opts.first_line_indent
+            } else {
+                px(0.)
+            },
             font_size: px(scale.body_size()),
             line_height: px(scale.body_line()),
             code_padding_y: inline_code::padding_y(scale.text_scale),
@@ -427,6 +590,9 @@ impl Projection {
             let mut display_text = text;
             let mut collapsed_emoji_source: Option<Range<usize>> = None;
             let mut emoji_delimiter = false;
+            let mut collapsed_ws = false;
+            let mut merged_nl_hard_break = false;
+            let mut br_badge = false;
             let raw_br = (!source && !in_code)
                 .then(|| {
                     replacements
@@ -444,8 +610,52 @@ impl Projection {
                         .find(|item| item.range == range && !item.line_break)
                 })
                 .flatten();
-            if br_collapsed {
+            if newline_spans.contains(&range) {
+                collapsed_ws = true;
+                // 若换行前紧邻 `HardBreak` 块级标记（行尾两空格或 `\`），保持强制折行；否则合并软换行。
+                let preceded_by_hard_break = marks.iter().any(|m| {
+                    m.block
+                        && m.token.end == range.start
+                        && raw
+                            .get(
+                                m.token.start.saturating_sub(start)
+                                    ..m.token.end.saturating_sub(start),
+                            )
+                            .is_some_and(|tok| tok == "\\" || tok.bytes().all(|b| b == b' '))
+                });
+                if preceded_by_hard_break {
+                    display_text = "";
+                    merged_nl_hard_break = true;
+                } else {
+                    let prev_char = display.chars().next_back();
+                    let next_char = raw
+                        .get(range.end - start..)
+                        .and_then(|s| s.chars().next());
+                    if prev_char.is_some_and(is_cjk_char) && next_char.is_some_and(is_cjk_char) {
+                        display_text = "";
+                    } else {
+                        display_text = " ";
+                    }
+                }
+            } else if collapsed_space_spans
+                .iter()
+                .any(|s| s.start <= range.start && range.end <= s.end)
+            {
                 display_text = "";
+                collapsed_ws = true;
+            } else if br_collapsed {
+                if proj_opts.show_br_tags {
+                    display_text = "<br/>";
+                    br_badge = true;
+                    run.color = fade(theme.text.muted, 0.72).into();
+                    run.font.family = theme.mono().into();
+                    run.font.style = FontStyle::Normal;
+                    run.underline = None;
+                    run.strikethrough = None;
+                    run.background_color = None;
+                } else {
+                    display_text = "";
+                }
             } else if br_revealed {
                 run.color = theme.text.muted.into();
                 run.font.family = theme.mono().into();
@@ -482,7 +692,14 @@ impl Projection {
             let mut def_label_source: Option<Range<usize>> = None;
             let mut explicit_color = false;
             let mut explicit_bg = false;
-            let mut run_scale = RunScale::NORMAL;
+            let mut run_scale = if br_badge {
+                RunScale {
+                    scale: 0.85,
+                    y_shift: 0.0,
+                }
+            } else {
+                RunScale::NORMAL
+            };
             // Alert 正文沿用段落色。嵌套引用以覆盖这段文字的最内层引用为准。
             let alert_body = alert_syntax.is_some_and(|syntax| {
                 styles
@@ -901,10 +1118,12 @@ impl Projection {
             result.ranges.push(ProjectedRange {
                 source: range.clone(),
                 display: d_start..d_end,
-                collapsed_replacement: (replacement.is_some() && d_start < d_end) || br_collapsed,
+                collapsed_replacement: (replacement.is_some() && d_start < d_end)
+                    || br_collapsed
+                    || collapsed_ws,
             });
             display.push_str(display_text);
-            if raw_br.is_some() {
+            if raw_br.is_some() || merged_nl_hard_break {
                 result.hard_breaks.push(display.len());
                 result.hard_break_sources.push(range);
             }
@@ -944,6 +1163,7 @@ impl Projection {
             || !self.ruby_spans.is_empty()
             || !self.bg_pill_spans.is_empty()
             || !self.hard_breaks.is_empty()
+            || self.first_line_indent > px(0.)
     }
 
     pub(crate) fn apply_cell_styling(
@@ -1238,6 +1458,7 @@ pub(super) fn display_formula_shape(
             collapsed_emojis: vec![],
             hard_breaks: vec![],
             hard_break_sources: vec![],
+            first_line_indent: px(0.),
             font_size: height,
             line_height: height,
             code_padding_y: px(0.),
@@ -1258,8 +1479,25 @@ impl RowLayout {
                         .fold(px(0.), |sum, line| sum + line.size(line_height).height)
                 }
             }
-            Self::Rich(sublines) => sublines.iter().map(|sub| sub.height(line_height))
-                .fold(px(0.), |a, b| a + b).max(line_height),
+            Self::Rich(sublines) => sublines
+                .iter()
+                .map(|sub| sub.height(line_height))
+                .fold(px(0.), |a, b| a + b)
+                .max(line_height),
+        }
+    }
+
+    /// 返回所有子行中的最大水平内容宽度（用于非自动换行代码块的横向滚动范围计算）。
+    pub fn max_line_width(&self) -> Pixels {
+        match self {
+            Self::Wrapped(lines) => lines
+                .iter()
+                .map(|line| line.unwrapped_layout.width)
+                .fold(px(0.), Pixels::max),
+            Self::Rich(sublines) => sublines
+                .iter()
+                .map(RichSubline::width)
+                .fold(px(0.), Pixels::max),
         }
     }
 }
@@ -1528,7 +1766,7 @@ pub(crate) fn shape_rich_row(
 
     let mut sublines = Vec::new();
     let mut cur_chunks: Vec<RichChunk> = Vec::new();
-    let mut cur_x = px(0.);
+    let mut cur_x = projection.first_line_indent;
     let mut break_idx = 0usize;
 
     let flush_subline = |sublines: &mut Vec<RichSubline>, chunks: &mut Vec<RichChunk>| {
@@ -3048,5 +3286,103 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    fn show_br_tags_collapse_whitespace_and_merge_soft_breaks_keep_mapping() {
+        use super::ProjectionOptions;
+        let theme = crate::ui::theme::presets::preset(crate::ui::theme::presets::ThemeId::Light);
+
+        // 1. 开启 show_br_tags 时折叠态 `<br>` 显示淡色 `<br/>` 并在其后断行；关闭时零宽隐藏。
+        let br_src = "第一行<br>第二行";
+        let br_md = Markdown::parse(br_src);
+        let shown = Projection::new_with_options(
+            br_src,
+            0,
+            Some(&br_md),
+            &[],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+            ProjectionOptions {
+                show_br_tags: true,
+                ..ProjectionOptions::default()
+            },
+        );
+        assert_eq!(shown.display.as_ref(), "第一行<br/>第二行");
+        assert_eq!(shown.hard_breaks, vec!["第一行<br/>".len()]);
+
+        // 2. 连续空格折叠：非光标所在空白段折叠为单空格，光标所在空白段保持展开。
+        let ws_src = "a    b   c";
+        let ws_md = Markdown::parse(ws_src);
+        let ws_collapsed = Projection::new_with_options(
+            ws_src,
+            0,
+            Some(&ws_md),
+            &[],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+            ProjectionOptions {
+                collapse_whitespace: true,
+                active_caret: Some(2), // 光标位于第一段空格内
+                ..ProjectionOptions::default()
+            },
+        );
+        assert_eq!(ws_collapsed.display.as_ref(), "a    b c");
+        assert_eq!(
+            ws_collapsed.source_index(ws_collapsed.display.find('c').unwrap()),
+            ws_src.find('c').unwrap()
+        );
+
+        // 3. 段落单换行合并：英文行间投影为空格，中文行间投影为空串，硬换行保留在 hard_breaks。
+        let merged_src = "hello\nworld\n中文\n段落  \n硬换";
+        let merged_md = Markdown::parse(merged_src);
+        let merged = Projection::new_with_options(
+            merged_src,
+            0,
+            Some(&merged_md),
+            &[],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+            ProjectionOptions {
+                collapse_whitespace: true,
+                merge_soft_breaks: true,
+                first_line_indent: px(32.),
+                ..ProjectionOptions::default()
+            },
+        );
+        assert_eq!(merged.display.as_ref(), "hello world 中文段落硬换");
+        assert_eq!(merged.hard_breaks, vec!["hello world 中文段落".len()]);
+        assert!(merged.needs_rich_layout());
+        assert_eq!(
+            merged.source_index(merged.display.find("硬换").unwrap()),
+            merged_src.find("硬换").unwrap()
+        );
     }
 }

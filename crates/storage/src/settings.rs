@@ -47,8 +47,19 @@ pub const WPM_PRESETS: &[(u16, &str)] = &[
     (382, "382 词每分钟（较快）"),
 ];
 
+/// 代码块默认语言特殊占位值：使用上次使用的语言。
+pub const DEFAULT_CODE_LANG_LAST_USED: &str = "__LAST";
+/// 代码块缩进宽度有效范围与默认值（对齐 Typora 1.14.9：2–5，默认 4）。
+pub const MIN_CODE_INDENT_SIZE: u8 = 2;
+pub const MAX_CODE_INDENT_SIZE: u8 = 5;
+pub const DEFAULT_CODE_INDENT_SIZE: u8 = 4;
+
 fn default_true() -> bool {
     true
+}
+
+fn default_code_indent_size() -> u8 {
+    DEFAULT_CODE_INDENT_SIZE
 }
 
 fn default_custom_font_size() -> u16 {
@@ -468,23 +479,161 @@ impl EditorSettings {
     }
 }
 
-/// Typora 风格的 Markdown 扩展语法与中文标点兼容偏好，保持字段级向后兼容。
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+/// 标题生成样式（对齐 Typora 1.14.9 标题样式设置）。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HeadingStyle {
+    #[default]
+    Atx,
+    AtxWithSuffix,
+    Setext,
+    VariableWidthSetext,
+}
+
+impl From<HeadingStyle> for pumice_core::HeadingStyle {
+    fn from(value: HeadingStyle) -> Self {
+        match value {
+            HeadingStyle::Atx => Self::Atx,
+            HeadingStyle::AtxWithSuffix => Self::AtxWithSuffix,
+            HeadingStyle::Setext => Self::Setext,
+            HeadingStyle::VariableWidthSetext => Self::VariableWidthSetext,
+        }
+    }
+}
+
+impl From<pumice_core::HeadingStyle> for HeadingStyle {
+    fn from(value: pumice_core::HeadingStyle) -> Self {
+        match value {
+            pumice_core::HeadingStyle::Atx => Self::Atx,
+            pumice_core::HeadingStyle::AtxWithSuffix => Self::AtxWithSuffix,
+            pumice_core::HeadingStyle::Setext => Self::Setext,
+            pumice_core::HeadingStyle::VariableWidthSetext => Self::VariableWidthSetext,
+        }
+    }
+}
+
+/// 无序列表标记样式。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UnorderedListStyle {
+    #[default]
+    Dash,
+    Plus,
+    Asterisk,
+}
+
+impl From<UnorderedListStyle> for pumice_core::UnorderedListStyle {
+    fn from(value: UnorderedListStyle) -> Self {
+        match value {
+            UnorderedListStyle::Dash => Self::Dash,
+            UnorderedListStyle::Plus => Self::Plus,
+            UnorderedListStyle::Asterisk => Self::Asterisk,
+        }
+    }
+}
+
+impl From<pumice_core::UnorderedListStyle> for UnorderedListStyle {
+    fn from(value: pumice_core::UnorderedListStyle) -> Self {
+        match value {
+            pumice_core::UnorderedListStyle::Dash => Self::Dash,
+            pumice_core::UnorderedListStyle::Plus => Self::Plus,
+            pumice_core::UnorderedListStyle::Asterisk => Self::Asterisk,
+        }
+    }
+}
+
+/// 有序列表编号策略。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderedListStyle {
+    #[default]
+    Increment,
+    FixedOne,
+}
+
+impl From<OrderedListStyle> for pumice_core::OrderedListStyle {
+    fn from(value: OrderedListStyle) -> Self {
+        match value {
+            OrderedListStyle::Increment => Self::Increment,
+            OrderedListStyle::FixedOne => Self::FixedOne,
+        }
+    }
+}
+
+impl From<pumice_core::OrderedListStyle> for OrderedListStyle {
+    fn from(value: pumice_core::OrderedListStyle) -> Self {
+        match value {
+            pumice_core::OrderedListStyle::Increment => Self::Increment,
+            pumice_core::OrderedListStyle::FixedOne => Self::FixedOne,
+        }
+    }
+}
+
+/// 自动填入默认代码块语言的触发时机。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultCodeLangTrigger {
+    Markdown,
+    Menubar,
+    #[default]
+    Both,
+}
+
+/// 复制为无格式 HTML 时数学公式的输出格式。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MathCopyFormat {
+    #[default]
+    Svg,
+    Latex,
+}
+
+/// Typora 1.14.9 风格的 Markdown 语法偏好、扩展语法、代码块、公式、空格与换行及标点兼容设置。
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct MarkdownSettings {
-    pub enable_highlight: bool,
-    pub enable_superscript: bool,
-    pub enable_subscript: bool,
-    /// 行内公式开关（默认开启，对齐 Typora 1.14.9；已有显式 `false` 配置予以保留）。
+    // 1. 语法偏好
+    pub strict_mode: bool,
+    pub heading_style: HeadingStyle,
+    pub ul_style: UnorderedListStyle,
+    pub ol_style: OrderedListStyle,
+    // 2. 扩展语法
+    #[serde(default = "default_true")]
+    pub enable_auto_link: bool,
     #[serde(default = "default_true")]
     pub enable_inline_math: bool,
-    /// 块级公式自动编号模式（默认关闭，对齐 Typora 1.14.9）。
-    #[serde(default)]
-    pub auto_numbering_for_math: MathAutoNumbering,
-    /// 启用 MathJax `physics` 宏包（默认关闭，对齐 Typora `allowPhysicsConflict`）。
-    #[serde(default)]
+    pub enable_subscript: bool,
+    pub enable_superscript: bool,
+    pub enable_highlight: bool,
+    #[serde(default = "default_true")]
+    pub enable_alert: bool,
+    #[serde(default = "default_true")]
+    pub enable_diagram: bool,
+    // 3. 代码块
+    #[serde(default = "default_true")]
+    pub show_code_line_numbers: bool,
+    #[serde(default = "default_true")]
+    pub code_line_wrapping: bool,
+    pub shift_tab_auto_indent: bool,
+    #[serde(default = "default_code_indent_size")]
+    pub code_indent_size: u8,
+    pub default_code_lang: String,
+    pub default_code_lang_option: DefaultCodeLangTrigger,
+    // 4. 公式
+    #[serde(default = "default_true")]
+    pub enable_latex_delimiters: bool,
+    #[serde(default = "default_true")]
+    pub enable_code_block_math: bool,
     pub allow_physics_conflict: bool,
-    /// 中文全角标点兼容（默认开）。
+    pub legacy_inline_math_parse: bool,
+    pub auto_numbering_for_math: MathAutoNumbering,
+    pub math_format_on_copy: MathCopyFormat,
+    // 5. 空格与换行
+    pub indent_first_line: bool,
+    #[serde(default = "default_true")]
+    pub show_br_tags: bool,
+    pub ignore_line_break: bool,
+    // 6. 输入与标点兼容
     #[serde(default = "default_true")]
     pub remap_cjk_punctuation: bool,
 }
@@ -492,13 +641,60 @@ pub struct MarkdownSettings {
 impl Default for MarkdownSettings {
     fn default() -> Self {
         Self {
-            enable_highlight: false,
-            enable_superscript: false,
-            enable_subscript: false,
+            strict_mode: false,
+            heading_style: HeadingStyle::Atx,
+            ul_style: UnorderedListStyle::Dash,
+            ol_style: OrderedListStyle::Increment,
+            enable_auto_link: true,
             enable_inline_math: true,
-            auto_numbering_for_math: MathAutoNumbering::None,
+            enable_subscript: false,
+            enable_superscript: false,
+            enable_highlight: false,
+            enable_alert: true,
+            enable_diagram: true,
+            show_code_line_numbers: true,
+            code_line_wrapping: true,
+            shift_tab_auto_indent: false,
+            code_indent_size: DEFAULT_CODE_INDENT_SIZE,
+            default_code_lang: String::new(),
+            default_code_lang_option: DefaultCodeLangTrigger::Both,
+            enable_latex_delimiters: true,
+            enable_code_block_math: true,
             allow_physics_conflict: false,
+            legacy_inline_math_parse: false,
+            auto_numbering_for_math: MathAutoNumbering::None,
+            math_format_on_copy: MathCopyFormat::Svg,
+            indent_first_line: false,
+            show_br_tags: true,
+            ignore_line_break: false,
             remap_cjk_punctuation: true,
+        }
+    }
+}
+
+impl MarkdownSettings {
+    /// 返回裁剪到 `2..=5` 的有效代码块缩进宽度。
+    pub fn effective_code_indent_size(&self) -> u8 {
+        self.code_indent_size
+            .clamp(MIN_CODE_INDENT_SIZE, MAX_CODE_INDENT_SIZE)
+    }
+
+    /// 转换为核心解析选项 `pumice_core::MarkdownOptions`。
+    pub fn to_core_options(&self) -> pumice_core::MarkdownOptions {
+        pumice_core::MarkdownOptions {
+            strict_mode: self.strict_mode,
+            auto_link: self.enable_auto_link,
+            highlight: self.enable_highlight,
+            superscript: self.enable_superscript,
+            subscript: self.enable_subscript,
+            alert: self.enable_alert,
+            diagram: self.enable_diagram,
+            inline_math: self.enable_inline_math,
+            latex_delimiters: self.enable_latex_delimiters,
+            code_block_math: self.enable_code_block_math,
+            legacy_inline_math: self.legacy_inline_math_parse,
+            auto_numbering: self.auto_numbering_for_math.into(),
+            allow_physics_conflict: self.allow_physics_conflict,
         }
     }
 }
@@ -680,15 +876,42 @@ struct RawSettings {
 #[derive(Deserialize)]
 #[serde(default)]
 struct RawMarkdownSettings {
-    enable_highlight: bool,
-    enable_superscript: bool,
-    enable_subscript: bool,
+    strict_mode: bool,
+    heading_style: HeadingStyle,
+    ul_style: UnorderedListStyle,
+    ol_style: OrderedListStyle,
+    #[serde(default = "default_true")]
+    enable_auto_link: bool,
     #[serde(default = "default_true")]
     enable_inline_math: bool,
-    #[serde(default)]
-    auto_numbering_for_math: MathAutoNumbering,
-    #[serde(default)]
+    enable_subscript: bool,
+    enable_superscript: bool,
+    enable_highlight: bool,
+    #[serde(default = "default_true")]
+    enable_alert: bool,
+    #[serde(default = "default_true")]
+    enable_diagram: bool,
+    #[serde(default = "default_true")]
+    show_code_line_numbers: bool,
+    #[serde(default = "default_true")]
+    code_line_wrapping: bool,
+    shift_tab_auto_indent: bool,
+    #[serde(default = "default_code_indent_size")]
+    code_indent_size: u8,
+    default_code_lang: String,
+    default_code_lang_option: DefaultCodeLangTrigger,
+    #[serde(default = "default_true")]
+    enable_latex_delimiters: bool,
+    #[serde(default = "default_true")]
+    enable_code_block_math: bool,
     allow_physics_conflict: bool,
+    legacy_inline_math_parse: bool,
+    auto_numbering_for_math: MathAutoNumbering,
+    math_format_on_copy: MathCopyFormat,
+    indent_first_line: bool,
+    #[serde(default = "default_true")]
+    show_br_tags: bool,
+    ignore_line_break: bool,
     auto_pair_brackets: Option<bool>,
     auto_pair_markdown: Option<bool>,
     #[serde(default = "default_true")]
@@ -697,16 +920,37 @@ struct RawMarkdownSettings {
 
 impl Default for RawMarkdownSettings {
     fn default() -> Self {
+        let d = MarkdownSettings::default();
         Self {
-            enable_highlight: false,
-            enable_superscript: false,
-            enable_subscript: false,
-            enable_inline_math: true,
-            auto_numbering_for_math: MathAutoNumbering::None,
-            allow_physics_conflict: false,
+            strict_mode: d.strict_mode,
+            heading_style: d.heading_style,
+            ul_style: d.ul_style,
+            ol_style: d.ol_style,
+            enable_auto_link: d.enable_auto_link,
+            enable_inline_math: d.enable_inline_math,
+            enable_subscript: d.enable_subscript,
+            enable_superscript: d.enable_superscript,
+            enable_highlight: d.enable_highlight,
+            enable_alert: d.enable_alert,
+            enable_diagram: d.enable_diagram,
+            show_code_line_numbers: d.show_code_line_numbers,
+            code_line_wrapping: d.code_line_wrapping,
+            shift_tab_auto_indent: d.shift_tab_auto_indent,
+            code_indent_size: d.code_indent_size,
+            default_code_lang: d.default_code_lang,
+            default_code_lang_option: d.default_code_lang_option,
+            enable_latex_delimiters: d.enable_latex_delimiters,
+            enable_code_block_math: d.enable_code_block_math,
+            allow_physics_conflict: d.allow_physics_conflict,
+            legacy_inline_math_parse: d.legacy_inline_math_parse,
+            auto_numbering_for_math: d.auto_numbering_for_math,
+            math_format_on_copy: d.math_format_on_copy,
+            indent_first_line: d.indent_first_line,
+            show_br_tags: d.show_br_tags,
+            ignore_line_break: d.ignore_line_break,
             auto_pair_brackets: None,
             auto_pair_markdown: None,
-            remap_cjk_punctuation: true,
+            remap_cjk_punctuation: d.remap_cjk_punctuation,
         }
     }
 }
@@ -776,12 +1020,32 @@ impl From<RawSettings> for Settings {
             always_keep_caret_in_middle: raw.editor.always_keep_caret_in_middle,
         };
         let markdown = MarkdownSettings {
-            enable_highlight: raw.markdown.enable_highlight,
-            enable_superscript: raw.markdown.enable_superscript,
-            enable_subscript: raw.markdown.enable_subscript,
+            strict_mode: raw.markdown.strict_mode,
+            heading_style: raw.markdown.heading_style,
+            ul_style: raw.markdown.ul_style,
+            ol_style: raw.markdown.ol_style,
+            enable_auto_link: raw.markdown.enable_auto_link,
             enable_inline_math: raw.markdown.enable_inline_math,
-            auto_numbering_for_math: raw.markdown.auto_numbering_for_math,
+            enable_subscript: raw.markdown.enable_subscript,
+            enable_superscript: raw.markdown.enable_superscript,
+            enable_highlight: raw.markdown.enable_highlight,
+            enable_alert: raw.markdown.enable_alert,
+            enable_diagram: raw.markdown.enable_diagram,
+            show_code_line_numbers: raw.markdown.show_code_line_numbers,
+            code_line_wrapping: raw.markdown.code_line_wrapping,
+            shift_tab_auto_indent: raw.markdown.shift_tab_auto_indent,
+            code_indent_size: raw.markdown.code_indent_size,
+            default_code_lang: raw.markdown.default_code_lang,
+            default_code_lang_option: raw.markdown.default_code_lang_option,
+            enable_latex_delimiters: raw.markdown.enable_latex_delimiters,
+            enable_code_block_math: raw.markdown.enable_code_block_math,
             allow_physics_conflict: raw.markdown.allow_physics_conflict,
+            legacy_inline_math_parse: raw.markdown.legacy_inline_math_parse,
+            auto_numbering_for_math: raw.markdown.auto_numbering_for_math,
+            math_format_on_copy: raw.markdown.math_format_on_copy,
+            indent_first_line: raw.markdown.indent_first_line,
+            show_br_tags: raw.markdown.show_br_tags,
+            ignore_line_break: raw.markdown.ignore_line_break,
             remap_cjk_punctuation: raw.markdown.remap_cjk_punctuation,
         };
         Self {
@@ -941,12 +1205,32 @@ mod tests {
                 library_filter_patterns: vec!["!draft-*.md".into()],
             },
             markdown: MarkdownSettings {
-                enable_highlight: true,
-                enable_superscript: true,
-                enable_subscript: false,
+                strict_mode: true,
+                heading_style: HeadingStyle::VariableWidthSetext,
+                ul_style: UnorderedListStyle::Asterisk,
+                ol_style: OrderedListStyle::FixedOne,
+                enable_auto_link: false,
                 enable_inline_math: false,
-                auto_numbering_for_math: MathAutoNumbering::Ams,
+                enable_subscript: false,
+                enable_superscript: true,
+                enable_highlight: true,
+                enable_alert: false,
+                enable_diagram: false,
+                show_code_line_numbers: false,
+                code_line_wrapping: false,
+                shift_tab_auto_indent: true,
+                code_indent_size: 2,
+                default_code_lang: DEFAULT_CODE_LANG_LAST_USED.into(),
+                default_code_lang_option: DefaultCodeLangTrigger::Markdown,
+                enable_latex_delimiters: false,
+                enable_code_block_math: false,
                 allow_physics_conflict: true,
+                legacy_inline_math_parse: true,
+                auto_numbering_for_math: MathAutoNumbering::Ams,
+                math_format_on_copy: MathCopyFormat::Latex,
+                indent_first_line: true,
+                show_br_tags: false,
+                ignore_line_break: true,
                 remap_cjk_punctuation: false,
             },
             file: FileSettings {
@@ -1111,5 +1395,80 @@ mod tests {
         assert_eq!(s.step_zoom(1), 2.0);
         s.zoom_factor = 0.5;
         assert_eq!(s.step_zoom(-1), 0.5);
+    }
+
+    #[test]
+    fn markdown_settings_defaults_clamp_snake_case_and_core_conversion() {
+        let def = MarkdownSettings::default();
+        assert!(!def.strict_mode);
+        assert_eq!(def.heading_style, HeadingStyle::Atx);
+        assert_eq!(def.ul_style, UnorderedListStyle::Dash);
+        assert_eq!(def.ol_style, OrderedListStyle::Increment);
+        assert!(def.enable_auto_link);
+        assert!(def.enable_inline_math);
+        assert!(def.enable_alert);
+        assert!(def.enable_diagram);
+        assert!(def.show_code_line_numbers);
+        assert!(def.code_line_wrapping);
+        assert!(!def.shift_tab_auto_indent);
+        assert_eq!(def.code_indent_size, DEFAULT_CODE_INDENT_SIZE);
+        assert!(def.default_code_lang.is_empty());
+        assert_eq!(def.default_code_lang_option, DefaultCodeLangTrigger::Both);
+        assert!(def.enable_latex_delimiters);
+        assert!(def.enable_code_block_math);
+        assert!(!def.legacy_inline_math_parse);
+        assert_eq!(def.math_format_on_copy, MathCopyFormat::Svg);
+        assert!(!def.indent_first_line);
+        assert!(def.show_br_tags);
+        assert!(!def.ignore_line_break);
+        assert!(def.remap_cjk_punctuation);
+
+        let low = MarkdownSettings {
+            code_indent_size: 0,
+            ..Default::default()
+        };
+        assert_eq!(low.effective_code_indent_size(), MIN_CODE_INDENT_SIZE);
+        let high = MarkdownSettings {
+            code_indent_size: 16,
+            ..Default::default()
+        };
+        assert_eq!(high.effective_code_indent_size(), MAX_CODE_INDENT_SIZE);
+
+        let core_opts = def.to_core_options();
+        assert!(core_opts.auto_link);
+        assert!(core_opts.alert);
+        assert!(core_opts.diagram);
+        assert!(core_opts.inline_math);
+        assert!(core_opts.latex_delimiters);
+        assert!(core_opts.code_block_math);
+        assert!(!core_opts.legacy_inline_math);
+
+        // 蛇形命名枚举反序列化与部分字段缺失回退验证。
+        let parsed: Settings = serde_json::from_str(
+            r#"{
+                "markdown": {
+                    "heading_style": "atx_with_suffix",
+                    "ul_style": "plus",
+                    "ol_style": "fixed_one",
+                    "default_code_lang_option": "menubar",
+                    "math_format_on_copy": "latex",
+                    "code_indent_size": 3
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.markdown.heading_style, HeadingStyle::AtxWithSuffix);
+        assert_eq!(parsed.markdown.ul_style, UnorderedListStyle::Plus);
+        assert_eq!(parsed.markdown.ol_style, OrderedListStyle::FixedOne);
+        assert_eq!(
+            parsed.markdown.default_code_lang_option,
+            DefaultCodeLangTrigger::Menubar
+        );
+        assert_eq!(parsed.markdown.math_format_on_copy, MathCopyFormat::Latex);
+        assert_eq!(parsed.markdown.effective_code_indent_size(), 3);
+        assert!(parsed.markdown.show_br_tags);
+        assert!(parsed.markdown.show_code_line_numbers);
+        assert!(parsed.markdown.code_line_wrapping);
+        assert!(parsed.markdown.enable_auto_link);
     }
 }

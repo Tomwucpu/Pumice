@@ -1,10 +1,12 @@
 //! 编辑计划的区间、光标和选区统一使用 UTF-8 字节偏移。
 
+mod code_indent;
 mod enter;
 mod erase;
 mod format;
 mod inline;
 
+pub use code_indent::auto_indent_code_block;
 pub use enter::{plan_enter, plan_enter_with};
 pub use erase::{plan_backspace, plan_delete, plan_erase, plan_erase_with};
 pub use format::{FormatCmd, is_in_literal_or_hr, plan_format, plan_format_with, span_contains_caret};
@@ -13,7 +15,10 @@ pub use inline::{
     plan_text_input_with,
 };
 
-use crate::{IndentOptions, LinePrefix, Selection, Span, list::renumber_following};
+use crate::{
+    HeadingStyle, IndentOptions, LinePrefix, OrderedListStyle, Selection, Span, UnorderedListStyle,
+    list::renumber_following,
+};
 
 /// 新文件的默认换行符。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -44,7 +49,7 @@ pub fn effective_newline(text: &str, default: LineEnding) -> &'static str {
 }
 
 /// 编辑器输入与自动配对选项（对齐 Typora 1.14.9 默认策略）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EditOptions {
     /// 自动配对括号和引号（默认开，对齐 Typora `noPairingMatch: false`）。
     pub auto_pair_brackets: bool,
@@ -58,6 +63,22 @@ pub struct EditOptions {
     pub indent: IndentOptions,
     /// 新文件的默认换行符（`Default` 为 `Lf` 以保持现有纯单测预期；存储层默认 `Crlf`）。
     pub default_line_ending: LineEnding,
+    /// 严格模式（插入或转换块级元素时自动补齐空行分隔）。
+    pub strict_mode: bool,
+    /// 标题生成样式。
+    pub heading_style: HeadingStyle,
+    /// 无序列表标记样式。
+    pub ul_style: UnorderedListStyle,
+    /// 有序列表编号策略。
+    pub ol_style: OrderedListStyle,
+    /// 代码块缩进宽度（2–5，默认 4）。
+    pub code_indent_size: u8,
+    /// Shift+Tab 自动调整代码块所选行缩进。
+    pub shift_tab_auto_indent: bool,
+    /// Markdown 围栏回车锁定时的默认代码块语言。
+    pub default_code_lang_markdown: Option<String>,
+    /// 菜单/快捷键/工具栏插入代码块时的默认代码块语言。
+    pub default_code_lang_menubar: Option<String>,
 }
 
 impl EditOptions {
@@ -76,6 +97,14 @@ impl Default for EditOptions {
             remap_cjk_punctuation: true,
             indent: IndentOptions::default(),
             default_line_ending: LineEnding::Lf,
+            strict_mode: false,
+            heading_style: HeadingStyle::Atx,
+            ul_style: UnorderedListStyle::Dash,
+            ol_style: OrderedListStyle::Increment,
+            code_indent_size: 4,
+            shift_tab_auto_indent: false,
+            default_code_lang_markdown: None,
+            default_code_lang_menubar: None,
         }
     }
 }

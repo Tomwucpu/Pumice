@@ -127,6 +127,7 @@ impl Workspace {
                 markdown_options,
                 edit_options,
                 session.settings.editor,
+                session.settings.markdown.clone(),
                 window,
                 cx,
             )
@@ -236,6 +237,9 @@ impl Workspace {
                 }
                 EditorEvent::ZoomWheelStep(dir) => {
                     this.step_zoom(*dir, cx);
+                }
+                EditorEvent::Notice(msg) => {
+                    this.note(msg.clone(), cx);
                 }
             }),
             cx.observe(&editor, |this, ed, cx| {
@@ -387,9 +391,10 @@ impl Workspace {
         let opts = self.session.markdown_options();
         let edit_opts = self.session.edit_options();
         let editor_cfg = settings.editor;
+        let md_cfg = settings.markdown.clone();
         self.editor.update(cx, |ed, cx| {
-            ed.apply_editor_settings(editor_cfg, edit_opts, cx);
-            ed.apply_markdown_settings(opts, edit_opts, cx);
+            ed.apply_editor_settings(editor_cfg, edit_opts.clone(), cx);
+            ed.apply_markdown_settings(md_cfg, opts, edit_opts, cx);
         });
         if settings.file.auto_save {
             if self.editor.read(cx).editor.doc.is_dirty() {

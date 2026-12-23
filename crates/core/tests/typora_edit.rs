@@ -365,54 +365,54 @@ fn enter_locks_fences_math_yaml_hr_toc_and_splits_heading() {
 #[test]
 fn context_aware_auto_pairing_and_cjk_remap() {
     let default_opts = EditOptions::default();
-    let apply_in = |s: &str, pos: usize, ch: &str, opts: EditOptions| -> (String, usize) {
-        let plan = plan_text_input_with(s, Selection::caret(pos), ch, opts, false);
+    let apply_in = |s: &str, pos: usize, ch: &str, opts: &EditOptions| -> (String, usize) {
+        let plan = plan_text_input_with(s, Selection::caret(pos), ch, opts.clone(), false);
         let mut out = s.to_owned();
         out.replace_range(plan.range, &plan.replacement);
         (out, plan.selection.head)
     };
 
     // don' 不误补右单引号；单词前 `(` 不误补 `)`。
-    let (out, _) = apply_in("don", 3, "'", default_opts);
+    let (out, _) = apply_in("don", 3, "'", &default_opts);
     assert_eq!(out, "don'");
-    let (out, _) = apply_in("word", 0, "(", default_opts);
+    let (out, _) = apply_in("word", 0, "(", &default_opts);
     assert_eq!(out, "(word");
     // 空白/标点前 `(` 正常配对，紧接 `)` 跳过。
-    let (out, caret) = apply_in("hello ", 6, "(", default_opts);
+    let (out, caret) = apply_in("hello ", 6, "(", &default_opts);
     assert_eq!(out, "hello ()");
     assert_eq!(caret, 7);
-    let (out, caret) = apply_in("()", 1, ")", default_opts);
+    let (out, caret) = apply_in("()", 1, ")", &default_opts);
     assert_eq!(out, "()");
     assert_eq!(caret, 2);
 
     // 默认关闭 Markdown 自动配对：输入 `*` 或 `` ` `` 仅插入单字符。
-    let (out, _) = apply_in("", 0, "`", default_opts);
+    let (out, _) = apply_in("", 0, "`", &default_opts);
     assert_eq!(out, "`");
 
     // 开启 Markdown 自动配对：第 3 个反引号绝不补第 4 个；`*|*` 输入 `*` 升级为 `**|**`。
     let md_opts = EditOptions {
         auto_pair_markdown: true,
         inline_math: true,
-        ..default_opts
+        ..default_opts.clone()
     };
-    let (s1, c1) = apply_in("", 0, "`", md_opts);
+    let (s1, c1) = apply_in("", 0, "`", &md_opts);
     assert_eq!((s1.as_str(), c1), ("``", 1));
-    let (s2, c2) = apply_in(&s1, c1, "`", md_opts);
+    let (s2, c2) = apply_in(&s1, c1, "`", &md_opts);
     assert_eq!((s2.as_str(), c2), ("``", 2));
-    let (s3, c3) = apply_in(&s2, c2, "`", md_opts);
+    let (s3, c3) = apply_in(&s2, c2, "`", &md_opts);
     assert_eq!((s3.as_str(), c3), ("```", 3));
 
-    let (b1, bc1) = apply_in("", 0, "*", md_opts);
+    let (b1, bc1) = apply_in("", 0, "*", &md_opts);
     assert_eq!((b1.as_str(), bc1), ("**", 1));
-    let (b2, bc2) = apply_in(&b1, bc1, "*", md_opts);
+    let (b2, bc2) = apply_in(&b1, bc1, "*", &md_opts);
     assert_eq!((b2.as_str(), bc2), ("****", 2));
 
     // 中文标点空格规范化与成对退格。
-    let (out, _) = apply_in("》", "》".len(), " ", default_opts);
+    let (out, _) = apply_in("》", "》".len(), " ", &default_opts);
     assert_eq!(out, "> ");
-    let (out, _) = apply_in("- 【】", "- 【】".len(), " ", default_opts);
+    let (out, _) = apply_in("- 【】", "- 【】".len(), " ", &default_opts);
     assert_eq!(out, "- [ ] ");
-    let (out, _) = apply_in("- 【x】", "- 【x】".len(), " ", default_opts);
+    let (out, _) = apply_in("- 【x】", "- 【x】".len(), " ", &default_opts);
     assert_eq!(out, "- [x] ");
 
     for pair in ["《》", "“”", "‘’", "$$"] {
@@ -458,16 +458,21 @@ fn pairing_and_erase_respect_bracket_and_markdown_switches() {
         ..EditOptions::default()
     };
     assert!(!no_brackets.effective_auto_pair_markdown());
-    let plan_paren = plan_text_input_with("", Selection::caret(0), "(", no_brackets, false);
+    let plan_paren = plan_text_input_with("", Selection::caret(0), "(", no_brackets.clone(), false);
     assert_eq!(plan_paren.replacement, "(");
-    let plan_star = plan_text_input_with("", Selection::caret(0), "*", no_brackets, false);
+    let plan_star = plan_text_input_with("", Selection::caret(0), "*", no_brackets.clone(), false);
     assert_eq!(plan_star.replacement, "*");
 
     // 退格成对消除受开关控制。
     let md_pair = "**";
-    let erased_off =
-        plan_erase_with(md_pair, Selection::caret(1), &Markdown::parse(md_pair), false, no_brackets)
-            .unwrap();
+    let erased_off = plan_erase_with(
+        md_pair,
+        Selection::caret(1),
+        &Markdown::parse(md_pair),
+        false,
+        no_brackets.clone(),
+    )
+    .unwrap();
     assert_eq!(erased_off.range, 0..1);
     let paren_pair = "()";
     let paren_off = plan_erase_with(
@@ -475,7 +480,7 @@ fn pairing_and_erase_respect_bracket_and_markdown_switches() {
         Selection::caret(1),
         &Markdown::parse(paren_pair),
         false,
-        no_brackets,
+        no_brackets.clone(),
     )
     .unwrap();
     assert_eq!(paren_off.range, 0..1);
@@ -493,7 +498,7 @@ fn pairing_and_erase_respect_bracket_and_markdown_switches() {
             Selection::caret(1),
             &Markdown::parse(paren_pair),
             false,
-            brackets_only
+            brackets_only.clone()
         )
         .unwrap()
         .range,
@@ -525,7 +530,7 @@ fn pairing_and_erase_respect_bracket_and_markdown_switches() {
             Selection::caret(1),
             &Markdown::parse(md_pair),
             false,
-            all_no_math
+            all_no_math.clone()
         )
         .unwrap()
         .range,
@@ -554,11 +559,22 @@ fn line_ending_and_pretty_indent_apply_to_new_docs_and_preserve_existing() {
     assert_eq!(effective_newline("第一行\n第二行", LineEnding::Crlf), "\n");
     assert_eq!(effective_newline("第一行\r\n第二行", LineEnding::Lf), "\r\n");
 
-    let enter_empty = plan_enter_with("首行", Selection::caret("首行".len()), &Markdown::parse("首行"), false, crlf_pretty);
+    let enter_empty = plan_enter_with(
+        "首行",
+        Selection::caret("首行".len()),
+        &Markdown::parse("首行"),
+        false,
+        crlf_pretty.clone(),
+    );
     assert_eq!(enter_empty.replacement, "\r\n\r\n");
 
-    let enter_existing_lf =
-        plan_enter_with("首行\n次行", Selection::caret("首行".len()), &Markdown::parse("首行\n次行"), false, crlf_pretty);
+    let enter_existing_lf = plan_enter_with(
+        "首行\n次行",
+        Selection::caret("首行".len()),
+        &Markdown::parse("首行\n次行"),
+        false,
+        crlf_pretty.clone(),
+    );
     assert_eq!(enter_existing_lf.replacement, "\n\n");
 
     let quote_plan = plan_format_with(
@@ -566,7 +582,7 @@ fn line_ending_and_pretty_indent_apply_to_new_docs_and_preserve_existing() {
         Selection::caret(0),
         &Markdown::parse("引用正文"),
         FormatCmd::Quote,
-        crlf_pretty,
+        crlf_pretty.clone(),
     );
     assert_eq!(quote_plan.replacement, ">   引用正文");
 
@@ -575,7 +591,7 @@ fn line_ending_and_pretty_indent_apply_to_new_docs_and_preserve_existing() {
         Selection::caret(0),
         &Markdown::parse("条目"),
         FormatCmd::UnorderedList,
-        crlf_pretty,
+        crlf_pretty.clone(),
     );
     assert_eq!(ul_plan.replacement, "-   条目");
 
@@ -587,7 +603,7 @@ fn line_ending_and_pretty_indent_apply_to_new_docs_and_preserve_existing() {
         },
         &Markdown::parse("第一项\n第二项"),
         FormatCmd::OrderedList,
-        crlf_pretty,
+        crlf_pretty.clone(),
     );
     assert_eq!(ol_plan.replacement, "1.  第一项\n2.  第二项");
 
@@ -596,7 +612,7 @@ fn line_ending_and_pretty_indent_apply_to_new_docs_and_preserve_existing() {
         Selection::caret(0),
         &Markdown::parse("待办"),
         FormatCmd::TaskList,
-        crlf_pretty,
+        crlf_pretty.clone(),
     );
     assert_eq!(task_plan.replacement, "-   [ ] 待办");
 
@@ -608,4 +624,165 @@ fn line_ending_and_pretty_indent_apply_to_new_docs_and_preserve_existing() {
         crlf_pretty,
     );
     assert_eq!(unquote_plan.replacement, "引用正文");
+}
+
+#[test]
+fn markdown_syntax_prefs_strict_mode_auto_link_alert_and_default_code_lang() {
+    use pumice_core::{HeadingStyle, OrderedListStyle, Style, UnorderedListStyle};
+
+    // 1. 4 种标题样式生成与 ATX 后缀剥离
+    for (style, cmd, expected) in [
+        (HeadingStyle::Atx, FormatCmd::Heading(1), "# 标题"),
+        (HeadingStyle::AtxWithSuffix, FormatCmd::Heading(2), "## 标题 ##"),
+        (HeadingStyle::Setext, FormatCmd::Heading(1), "标题\n==="),
+        (HeadingStyle::Setext, FormatCmd::Heading(2), "标题\n---"),
+        (HeadingStyle::Setext, FormatCmd::Heading(3), "### 标题"),
+        (HeadingStyle::VariableWidthSetext, FormatCmd::Heading(1), "标题\n===="),
+        (HeadingStyle::VariableWidthSetext, FormatCmd::Heading(2), "Hi\n---"),
+    ] {
+        let opts = EditOptions {
+            heading_style: style,
+            ..EditOptions::default()
+        };
+        let plan = plan_format_with("标题", Selection::caret(0), &Markdown::parse("标题"), cmd, opts.clone());
+        let src = if expected.starts_with("Hi") { "Hi" } else { "标题" };
+        let plan = if src == "Hi" {
+            plan_format_with(src, Selection::caret(0), &Markdown::parse(src), cmd, opts)
+        } else {
+            plan
+        };
+        assert_eq!(plan.replacement, expected);
+    }
+    // 剥离 ATX 尾部 `#`
+    let stripped = plan_format_with(
+        "## 标题 ##",
+        Selection::caret(3),
+        &Markdown::parse("## 标题 ##"),
+        FormatCmd::Paragraph,
+        EditOptions::default(),
+    );
+    assert_eq!(stripped.replacement, "标题");
+
+    // 2. 无序列表符号与有序列表固定 `1.`
+    let star_ul = plan_format_with(
+        "条目",
+        Selection::caret(0),
+        &Markdown::parse("条目"),
+        FormatCmd::UnorderedList,
+        EditOptions {
+            ul_style: UnorderedListStyle::Asterisk,
+            ..EditOptions::default()
+        },
+    );
+    assert_eq!(star_ul.replacement, "* 条目");
+
+    let fixed_ol_opts = EditOptions {
+        ol_style: OrderedListStyle::FixedOne,
+        ..EditOptions::default()
+    };
+    let ol_src = "甲\n乙\n丙";
+    let ol_plan = plan_format_with(
+        ol_src,
+        Selection { anchor: 0, head: ol_src.len() },
+        &Markdown::parse(ol_src),
+        FormatCmd::OrderedList,
+        fixed_ol_opts.clone(),
+    );
+    assert_eq!(ol_plan.replacement, "1. 甲\n1. 乙\n1. 丙");
+    let ol_enter = plan_enter_with(
+        "1. 甲",
+        Selection::caret("1. 甲".len()),
+        &Markdown::parse("1. 甲"),
+        false,
+        fixed_ol_opts,
+    );
+    assert_eq!(ol_enter.replacement, "\n1. ");
+
+    // 3. 严格模式：关闭 CJK 标点侧翼补扫 + 块级转换补空行分隔
+    let cjk_emph = "测试**加粗！**后续";
+    assert!(
+        Markdown::parse_with(cjk_emph, MarkdownOptions::default())
+            .styles
+            .iter()
+            .any(|s| s.style == Style::Strong)
+    );
+    assert!(
+        !Markdown::parse_with(
+            cjk_emph,
+            MarkdownOptions {
+                strict_mode: true,
+                ..MarkdownOptions::default()
+            }
+        )
+        .styles
+        .iter()
+        .any(|s| s.style == Style::Strong)
+    );
+    let tight = "前段\n目标\n后段";
+    let target_pos = tight.find("目标").unwrap();
+    let strict_plan = plan_format_with(
+        tight,
+        Selection::caret(target_pos),
+        &Markdown::parse(tight),
+        FormatCmd::Heading(2),
+        EditOptions {
+            strict_mode: true,
+            ..EditOptions::default()
+        },
+    );
+    let mut strict_out = tight.to_owned();
+    strict_out.replace_range(strict_plan.range, &strict_plan.replacement);
+    assert_eq!(strict_out, "前段\n\n## 目标\n\n后段");
+
+    // 4. 自动链接（含 mailto:）与警报框开关
+    let link_src = "访问 https://example.com 或 mailto:hi@typora.io";
+    let md_links = Markdown::parse_with(link_src, MarkdownOptions::default());
+    assert_eq!(md_links.links.len(), 2);
+    assert_eq!(md_links.links[1].target, "mailto:hi@typora.io");
+    let md_no_links = Markdown::parse_with(
+        link_src,
+        MarkdownOptions {
+            auto_link: false,
+            ..MarkdownOptions::default()
+        },
+    );
+    assert!(md_no_links.links.is_empty());
+
+    let alert_src = "> [!NOTE]\n> 提示";
+    assert_eq!(Markdown::parse_with(alert_src, MarkdownOptions::default()).alerts.len(), 1);
+    assert!(
+        Markdown::parse_with(
+            alert_src,
+            MarkdownOptions {
+                alert: false,
+                ..MarkdownOptions::default()
+            }
+        )
+        .alerts
+        .is_empty()
+    );
+
+    // 5. 代码块默认语言：Markdown 围栏触发与菜单触发独立生效
+    let md_lang_plan = plan_enter_with(
+        "```",
+        Selection::caret(3),
+        &Markdown::parse("```"),
+        false,
+        EditOptions {
+            default_code_lang_markdown: Some("rust".into()),
+            ..EditOptions::default()
+        },
+    );
+    assert_eq!(md_lang_plan.replacement, "```rust\n\n```");
+    let menu_lang_plan = plan_format_with(
+        "",
+        Selection::caret(0),
+        &Markdown::parse(""),
+        FormatCmd::CodeFence,
+        EditOptions {
+            default_code_lang_menubar: Some("python".into()),
+            ..EditOptions::default()
+        },
+    );
+    assert_eq!(menu_lang_plan.replacement, "```python\n\n```");
 }

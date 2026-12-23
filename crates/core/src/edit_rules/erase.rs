@@ -4,7 +4,9 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::{EditOptions, EditPlan, apply_renumber_tail, edit, replace};
 use crate::list::trim_indent_step;
-use crate::{Markdown, Selection, dedent_line_with, indent_step_with, parse_prefix};
+use crate::{
+    Markdown, OrderedListStyle, Selection, dedent_line_with, indent_step_with, parse_prefix,
+};
 
 pub fn plan_erase(text: &str, sel: Selection, md: &Markdown, forward: bool) -> Option<EditPlan> {
     plan_erase_with(
@@ -229,7 +231,7 @@ pub fn plan_erase_with(
                 }
                 if !p.marker.is_empty() {
                     let mut plan = replace(at - p.marker.len()..at, "");
-                    if p.ordered {
+                    if p.ordered && opts.ol_style == OrderedListStyle::Increment {
                         apply_renumber_tail(
                             text,
                             start + line.trim_end_matches('\r').len(),

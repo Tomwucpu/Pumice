@@ -103,6 +103,9 @@ impl EditorView {
         self.focus_scroll_suspended = false;
         self.clear_composition(cx);
         self.editor.cancel_scroll_animations();
+        if !self.markdown_settings.code_line_wrapping {
+            self.code_content_w.borrow_mut().clear();
+        }
         cx.emit(EditorEvent::Interacted);
         self.editor.caret_on = true;
         let before = self.editor.selection;
@@ -527,7 +530,7 @@ impl EditorView {
                 &context,
                 local,
                 text,
-                self.edit_options,
+                self.effective_edit_options(),
                 in_literal_block,
             );
             plan.range = (plan.range.start + ctx_start)..(plan.range.end + ctx_start);
@@ -1053,9 +1056,38 @@ impl EditorView {
             self.editor.selection,
             &self.editor.parsed,
             true,
-            self.edit_options,
+            self.effective_edit_options(),
         );
         self.apply_plan(plan, cx);
+    }
+
+    /// 结合当前「默认代码块语言」「触发时机」与窗口内 `last_code_lang` 生成本次编辑的 `EditOptions`。
+    pub(super) fn effective_edit_options(&self) -> pumice_core::EditOptions {
+        use pumice_storage::{DEFAULT_CODE_LANG_LAST_USED, DefaultCodeLangTrigger};
+        let mut opts = self.edit_options.clone();
+        let raw_default = self.markdown_settings.default_code_lang.trim();
+        let resolved_lang = if raw_default == DEFAULT_CODE_LANG_LAST_USED {
+            self.last_code_lang.clone()
+        } else if !raw_default.is_empty() {
+            Some(raw_default.to_owned())
+        } else {
+            None
+        };
+        match self.markdown_settings.default_code_lang_option {
+            DefaultCodeLangTrigger::Markdown => {
+                opts.default_code_lang_markdown = resolved_lang;
+                opts.default_code_lang_menubar = None;
+            }
+            DefaultCodeLangTrigger::Menubar => {
+                opts.default_code_lang_markdown = None;
+                opts.default_code_lang_menubar = resolved_lang;
+            }
+            DefaultCodeLangTrigger::Both => {
+                opts.default_code_lang_markdown = resolved_lang.clone();
+                opts.default_code_lang_menubar = resolved_lang;
+            }
+        }
+        opts
     }
 
     pub(super) fn handle_enter(&mut self, cx: &mut Context<Self>) {
@@ -1093,13 +1125,40 @@ impl EditorView {
             self.replace_with_selection(head..head, nl, Selection::caret(head), cx);
             return;
         }
+        // 若当前行是带显式语言的围栏触发行（如 ```` ```rust ````），记忆为窗口最近使用语言。
+        if selection.range().is_empty() {
+            let line = self.editor.doc.line_at(head);
+            let ls = self.editor.doc.line_start(line);
+            let le = self.editor.doc.line_end(line);
+            if head == le {
+                let raw_line = self.editor.doc.slice(ls..le);
+                let trimmed = raw_line.trim_start_matches(' ');
+                if raw_line.len() - trimmed.len() <= 3
+                    && let Some(ch) = trimmed.chars().next()
+                    && (matches!(ch, '`' | '~')
+                        || (self.edit_options.remap_cjk_punctuation && ch == '·'))
+                {
+                    let count = trimmed.chars().take_while(|&c| c == ch).count();
+                    if count >= 3 {
+                        let info = trimmed[count * ch.len_utf8()..].trim();
+                        if !info.is_empty() && !info.contains(ch) {
+                            if let Some(first) = info.split_whitespace().next()
+                                && !first.eq_ignore_ascii_case("plain")
+                            {
+                                self.last_code_lang = Some(first.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let text = self.editor.doc.snapshot().to_string();
         let plan = pumice_core::plan_enter_with(
             &text,
             self.editor.selection,
             &self.editor.parsed,
             false,
-            self.edit_options,
+            self.effective_edit_options(),
         );
         self.apply_plan(plan, cx);
     }
@@ -1229,23 +1288,26 @@ impl EditorView {
         let Some(syntax) = self.editor.analysis() else {
             return false;
         };
-        let (first_body, last_body, spaces) = if let Some(body) = syntax.front_matter_body()
+        let code_indent = self.markdown_settings.effective_code_indent_size();
+        let (first_body, last_body, spaces, is_fenced_code) = if let Some(body) =
+            syntax.front_matter_body()
             && body.contains(&sel_range.start)
             && sel_range.end <= body.end
         {
             (
                 doc.line_at(body.start),
                 doc.line_at(body.end.saturating_sub(1)),
-                "  ",
+                "  ".to_owned(),
+                false,
             )
         } else if let Some(block) = syntax.code_block_at(selection.head).filter(|b| b.fenced) {
             let (first, last) = code_block_body_lines(doc, block);
-            (first, last, "    ")
+            (first, last, " ".repeat(code_indent as usize), true)
         } else {
             return false;
         };
         if !dedent && sel_range.is_empty() {
-            self.insert(spaces, cx);
+            self.insert(&spaces, cx);
             return true;
         }
         let start_line = doc.line_at(sel_range.start).clamp(first_body, last_body);
@@ -1257,11 +1319,43 @@ impl EditorView {
             end_line -= 1;
         }
 
+        // Shift+Tab 自动调整所选代码缩进：按代码块括号/冒号嵌套层级重排目标行缩进。
+        if dedent && is_fenced_code && self.markdown_settings.shift_tab_auto_indent {
+            let body_owned: Vec<String> = (first_body..=last_body)
+                .map(|line_idx| doc.slice(doc.line_start(line_idx)..doc.line_end(line_idx)))
+                .collect();
+            let body_refs: Vec<&str> = body_owned.iter().map(String::as_str).collect();
+            let rel_start = start_line - first_body;
+            let rel_end = end_line - first_body;
+            let reindented = pumice_core::auto_indent_code_block(
+                &body_refs,
+                rel_start..=rel_end,
+                code_indent,
+            );
+            let nl = self.newline();
+            let edit_start = doc.line_start(start_line);
+            let edit_end = doc.line_end(end_line);
+            let replaced = reindented.join(nl);
+            if replaced == doc.slice(edit_start..edit_end) {
+                return true;
+            }
+            let next_sel = if sel_range.is_empty() {
+                Selection::caret(edit_start + replaced.len())
+            } else {
+                Selection {
+                    anchor: edit_start,
+                    head: edit_start + replaced.len(),
+                }
+            };
+            self.replace_with_selection(edit_start..edit_end, &replaced, next_sel, cx);
+            return true;
+        }
+
         let edit_start = doc.line_start(start_line);
         let edit_end = doc.line_end(end_line);
         let nl = self.newline();
         let mut replaced =
-            String::with_capacity(edit_end - edit_start + (end_line - start_line + 1) * 4);
+            String::with_capacity(edit_end - edit_start + (end_line - start_line + 1) * spaces.len());
         let mut delta_anchor: isize = 0;
         let mut delta_head: isize = 0;
 
@@ -1285,7 +1379,7 @@ impl EditorView {
                 replaced.push_str(&line_str[removed..]);
                 -(removed as isize)
             } else {
-                replaced.push_str(spaces);
+                replaced.push_str(&spaces);
                 replaced.push_str(&line_str);
                 spaces.len() as isize
             };
@@ -1791,7 +1885,7 @@ impl EditorView {
                 self.editor.selection,
                 &self.editor.parsed,
                 forward,
-                self.edit_options,
+                self.effective_edit_options(),
             ) {
                 let ordinary = self.editor.doc.grapheme(range.start, forward);
                 let normal = ordinary.min(range.start)..ordinary.max(range.start);
@@ -2228,8 +2322,13 @@ impl EditorView {
         } else {
             &self.editor.parsed
         };
-        let plan =
-            pumice_core::plan_format_with(&text, self.editor.selection, md, cmd, self.edit_options);
+        let plan = pumice_core::plan_format_with(
+            &text,
+            self.editor.selection,
+            md,
+            cmd,
+            self.effective_edit_options(),
+        );
         self.apply_plan(plan, cx);
     }
 
@@ -2421,6 +2520,109 @@ impl EditorView {
             table::TableCopyMode::Html => {
                 if is_rule {
                     "<hr />".to_owned()
+                } else if self.markdown_settings.math_format_on_copy
+                    == pumice_storage::MathCopyFormat::Svg
+                {
+                    let opts = self.markdown_options;
+                    let tags_mode = super::math_render::MathTagsMode::from(opts.auto_numbering);
+                    let physics = opts.allow_physics_conflict;
+                    let known_labels = {
+                        let list = md.math_index.known_labels();
+                        (!list.is_empty()).then(|| std::sync::Arc::<[(String, String)]>::from(list))
+                    };
+                    let build_key = |tex: &str, kind: pumice_core::MathKind, offset: usize| {
+                        let eq_seed = if kind == pumice_core::MathKind::Display {
+                            md.math_index.eq_seed_for(offset)
+                        } else {
+                            0
+                        };
+                        let preamble = md
+                            .math_index
+                            .preamble_before(&text, offset)
+                            .map(std::sync::Arc::<str>::from);
+                        super::math_render::Key::with_context(
+                            tex.to_owned(),
+                            kind,
+                            160,
+                            false,
+                            tags_mode,
+                            physics,
+                            eq_seed,
+                            preamble,
+                            known_labels.clone(),
+                        )
+                    };
+                    // 第一次扫描收集选区内所有公式键并检查内存缓存命中率。
+                    let mut jobs: Vec<(usize, super::math_render::Key)> = Vec::new();
+                    let mut cached: std::collections::HashMap<usize, String> =
+                        std::collections::HashMap::new();
+                    let mut missing_idx: Vec<usize> = Vec::new();
+                    let mut missing_keys: Vec<super::math_render::Key> = Vec::new();
+                    let _ = pumice_core::slice_to_html_with_math(
+                        &text,
+                        range.clone(),
+                        opts,
+                        |tex, kind, offset| {
+                            let idx = jobs.len();
+                            let key = build_key(tex, kind, offset);
+                            if let Some(svg) = self.math_renderer.cached_export_svg(&key) {
+                                cached.insert(idx, svg);
+                            } else {
+                                missing_idx.push(idx);
+                                missing_keys.push(key.clone());
+                            }
+                            jobs.push((idx, key));
+                            None
+                        },
+                    );
+                    if missing_keys.is_empty() {
+                        let mut cursor = 0usize;
+                        pumice_core::slice_to_html_with_math(&text, range, opts, |_, _, _| {
+                            let idx = cursor;
+                            cursor += 1;
+                            cached.get(&idx).cloned()
+                        })
+                    } else {
+                        self.editor.focus.focus(window);
+                        let bg_text = text;
+                        let bg_range = range;
+                        cx.spawn(async move |weak, cx| {
+                            let rendered = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    super::math_render::MathRenderer::render_export_svgs_blocking(
+                                        missing_keys,
+                                    )
+                                })
+                                .await;
+                            for (idx, svg) in missing_idx.into_iter().zip(rendered) {
+                                if let Some(svg) = svg {
+                                    cached.insert(idx, svg);
+                                }
+                            }
+                            let mut cursor = 0usize;
+                            let html = pumice_core::slice_to_html_with_math(
+                                &bg_text,
+                                bg_range,
+                                opts,
+                                |_, _, _| {
+                                    let idx = cursor;
+                                    cursor += 1;
+                                    cached.get(&idx).cloned()
+                                },
+                            );
+                            _ = weak.update(cx, |_, cx| {
+                                if !html.is_empty() {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(html));
+                                    cx.emit(EditorEvent::Notice(
+                                        "已复制为 HTML 代码（含公式 SVG）".into(),
+                                    ));
+                                }
+                            });
+                        })
+                        .detach();
+                        return;
+                    }
                 } else {
                     pumice_core::slice_to_html(&text, range, self.markdown_options)
                 }
@@ -2514,7 +2716,7 @@ impl EditorView {
                         self.editor.selection,
                         &text,
                         in_prose,
-                        self.edit_options,
+                        self.effective_edit_options(),
                     ),
                     cx,
                 );

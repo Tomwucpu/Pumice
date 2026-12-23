@@ -50,13 +50,38 @@ pub enum SettingId {
     ImagePreferRelative,
     ImageAddDotSlash,
     ImageAutoEscapeUrl,
-    // Markdown
-    MdHighlight,
-    MdSuperscript,
-    MdSubscript,
+    // Markdown — 1. Markdown 语法偏好
+    MdStrictMode,
+    MdHeadingStyle,
+    MdUlStyle,
+    MdOlStyle,
+    // Markdown — 2. Markdown 扩展语法
+    MdAutoLink,
     MdInlineMath,
-    MdMathAutoNumbering,
+    MdSubscript,
+    MdSuperscript,
+    MdHighlight,
+    MdAlert,
+    MdDiagram,
+    // Markdown — 3. 代码块
+    MdCodeLineNumbers,
+    MdCodeLineWrapping,
+    MdCodeShiftTabAutoIndent,
+    MdCodeIndentSize,
+    MdDefaultCodeLang,
+    MdDefaultCodeLangTrigger,
+    // Markdown — 4. 公式
+    MdLatexDelimiters,
+    MdCodeBlockMath,
     MdPhysicsPackage,
+    MdLegacyInlineMath,
+    MdMathAutoNumbering,
+    MdMathCopyFormat,
+    // Markdown — 5. 空格与换行
+    MdIndentFirstLine,
+    MdShowBrTags,
+    MdIgnoreLineBreak,
+    // Markdown — 6. 输入与标点兼容
     MdRemapCjkPunctuation,
 }
 
@@ -560,44 +585,350 @@ pub const CATALOG: &[SettingMeta] = &[
         keywords: &["escape", "encode", "url", "percent", "space", "转义", "编码", "空格", "兼容"],
     },
     // ── Markdown ──
+    // 1. Markdown 语法偏好
     SettingMeta {
-        id: SettingId::MdHighlight,
+        id: SettingId::MdStrictMode,
         section: SettingsSection::Markdown,
-        group: "扩展语法",
-        title: "高亮（例：==key==）",
-        detail: "使用 ==文本== 语法标记重点内容，开启后即时生效",
-        keywords: &["highlight", "mark", "==", "高亮", "荧光笔"],
+        group: "Markdown 语法偏好",
+        title: "严格模式",
+        detail: "严格遵循 CommonMark/GFM 侧翼规则，插入或转换块级元素时自动补齐空行分隔",
+        keywords: &[
+            "strict",
+            "strict mode",
+            "commonmark",
+            "syntax",
+            "严格模式",
+            "语法偏好",
+            "空行",
+        ],
     },
     SettingMeta {
-        id: SettingId::MdSuperscript,
+        id: SettingId::MdHeadingStyle,
         section: SettingsSection::Markdown,
-        group: "扩展语法",
-        title: "上标（例：X^2^）",
-        detail: "使用 ^内容^ 语法渲染上标（含词内上标），开启后即时生效",
-        keywords: &["superscript", "sup", "^", "上标"],
+        group: "Markdown 语法偏好",
+        title: "标题样式",
+        detail: "选择快捷键与工具栏生成标题时的 Markdown 语法风格（ATX / ATX 后缀 / Setext）",
+        keywords: &[
+            "heading",
+            "header",
+            "atx",
+            "setext",
+            "h1",
+            "h2",
+            "标题",
+            "标题样式",
+            "下划线",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::MdUlStyle,
+        section: SettingsSection::Markdown,
+        group: "Markdown 语法偏好",
+        title: "无序列表",
+        detail: "设置工具栏与快捷键创建无序列表和任务列表时使用的默认项目符号（- / + / *）",
+        keywords: &[
+            "unordered",
+            "bullet",
+            "list",
+            "ul",
+            "dash",
+            "plus",
+            "asterisk",
+            "无序列表",
+            "项目符号",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::MdOlStyle,
+        section: SettingsSection::Markdown,
+        group: "Markdown 语法偏好",
+        title: "有序列表",
+        detail: "选择创建及回车续写有序列表时采用递增编号（1. 2. 3.）或统一固定 1.",
+        keywords: &[
+            "ordered",
+            "list",
+            "ol",
+            "number",
+            "increment",
+            "fixed",
+            "有序列表",
+            "编号",
+            "递增",
+        ],
+    },
+    // 2. Markdown 扩展语法
+    SettingMeta {
+        id: SettingId::MdAutoLink,
+        section: SettingsSection::Markdown,
+        group: "Markdown 扩展语法",
+        title: "自动识别链接",
+        detail: "自动将正文中的 http(s):// 网址与 mailto:user@example.com 邮箱识别为可点击链接",
+        keywords: &[
+            "autolink",
+            "auto link",
+            "url",
+            "http",
+            "https",
+            "mailto",
+            "link",
+            "自动链接",
+            "自动识别链接",
+            "裸链",
+            "邮箱",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::MdInlineMath,
+        section: SettingsSection::Markdown,
+        group: "Markdown 扩展语法",
+        title: "内联公式（例：$x$）",
+        detail: "使用 $...$ 语法渲染行内 LaTeX 公式，关闭后避免货币符号被误解析为公式",
+        keywords: &[
+            "math",
+            "latex",
+            "formula",
+            "inline",
+            "inline math",
+            "$",
+            "内联公式",
+            "行内公式",
+            "公式",
+            "数学",
+        ],
     },
     SettingMeta {
         id: SettingId::MdSubscript,
         section: SettingsSection::Markdown,
-        group: "扩展语法",
+        group: "Markdown 扩展语法",
         title: "下标（例：H~2~O）",
         detail: "使用 ~内容~ 语法渲染下标（含词内下标，不影响 ~~删除线~~），开启后即时生效",
         keywords: &["subscript", "sub", "~", "下标"],
     },
     SettingMeta {
-        id: SettingId::MdInlineMath,
+        id: SettingId::MdSuperscript,
         section: SettingsSection::Markdown,
-        group: "扩展语法",
-        title: "行内公式（$...$ 与 \\(...\\)）",
-        detail: "使用 $...$ 或 \\(...\\) 渲染行内 LaTeX；块级 $$、\\[...\\] 与 ```math 始终可用",
+        group: "Markdown 扩展语法",
+        title: "上标（例：X^2^）",
+        detail: "使用 ^内容^ 语法渲染上标（含词内上标），开启后即时生效",
+        keywords: &["superscript", "sup", "^", "上标"],
+    },
+    SettingMeta {
+        id: SettingId::MdHighlight,
+        section: SettingsSection::Markdown,
+        group: "Markdown 扩展语法",
+        title: "高亮（例：==key==）",
+        detail: "使用 ==文本== 语法标记重点内容，开启后即时生效",
+        keywords: &["highlight", "mark", "==", "高亮", "荧光笔"],
+    },
+    SettingMeta {
+        id: SettingId::MdAlert,
+        section: SettingsSection::Markdown,
+        group: "Markdown 扩展语法",
+        title: "GitHub 风格警报框",
+        detail: "将 > [!NOTE] / [!TIP] / [!WARNING] 等引用块渲染为彩色警报卡片，关闭后按普通引用显示",
         keywords: &[
-            "math", "latex", "formula", "inline", "$", "\\(", "公式", "数学", "行内",
+            "alert",
+            "callout",
+            "github",
+            "gfm",
+            "note",
+            "tip",
+            "warning",
+            "警报",
+            "警报框",
+            "警告框",
+            "提示框",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::MdDiagram,
+        section: SettingsSection::Markdown,
+        group: "Markdown 扩展语法",
+        title: "图表",
+        detail: "将 ```mermaid 围栏代码块渲染为可视化图表卡片，关闭后按普通代码块显示",
+        keywords: &[
+            "diagram",
+            "mermaid",
+            "chart",
+            "graph",
+            "flowchart",
+            "图表",
+            "流程图",
+            "时序图",
+        ],
+    },
+    // 3. 代码块
+    SettingMeta {
+        id: SettingId::MdCodeLineNumbers,
+        section: SettingsSection::Markdown,
+        group: "代码块",
+        title: "显示行号",
+        detail: "在实时模式的代码块左侧显示行号槽，开启或关闭后即时生效",
+        keywords: &[
+            "code",
+            "line number",
+            "line numbers",
+            "gutter",
+            "代码块",
+            "行号",
+            "显示行号",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::MdCodeLineWrapping,
+        section: SettingsSection::Markdown,
+        group: "代码块",
+        title: "代码块自动换行",
+        detail: "关闭后超长代码行不折行，支持横向滚轮滑动与光标自动跟随",
+        keywords: &[
+            "code",
+            "wrap",
+            "wrapping",
+            "line wrap",
+            "scroll",
+            "horizontal",
+            "代码块",
+            "自动换行",
+            "横向滚动",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::MdCodeShiftTabAutoIndent,
+        section: SettingsSection::Markdown,
+        group: "代码块",
+        title: "按 Shift+Tab 时自动调整所选代码缩进",
+        detail: "在代码块内按 Shift+Tab 时根据括号与冒号嵌套层级自动重排当前行或选区缩进",
+        keywords: &[
+            "code",
+            "shift+tab",
+            "auto indent",
+            "format",
+            "reindent",
+            "代码块",
+            "自动缩进",
+            "缩进",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::MdCodeIndentSize,
+        section: SettingsSection::Markdown,
+        group: "代码块",
+        title: "代码缩进",
+        detail: "代码块内按 Tab / Shift+Tab 缩进与自动调整缩进时使用的空格宽度（2–5）",
+        keywords: &[
+            "code",
+            "code indent",
+            "indent",
+            "tab",
+            "spaces",
+            "代码块",
+            "代码缩进",
+            "缩进宽度",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::MdDefaultCodeLang,
+        section: SettingsSection::Markdown,
+        group: "代码块",
+        title: "默认的代码块语言",
+        detail: "新建代码块时自动填入的语言标识（留空、沿用上次使用的语言，或指定任意语言）",
+        keywords: &[
+            "code",
+            "default language",
+            "language",
+            "fence",
+            "last used",
+            "默认语言",
+            "代码块语言",
+            "上次使用的",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::MdDefaultCodeLangTrigger,
+        section: SettingsSection::Markdown,
+        group: "代码块",
+        title: "自动添加默认代码块语言的时机",
+        detail: "决定输入 ``` 回车锁定、菜单/快捷键插入代码块或两者皆是时填入默认语言",
+        keywords: &[
+            "code",
+            "default language",
+            "trigger",
+            "menubar",
+            "shortcut",
+            "markdown",
+            "围栏",
+            "触发时机",
+            "菜单",
+        ],
+    },
+    // 4. 公式
+    SettingMeta {
+        id: SettingId::MdLatexDelimiters,
+        section: SettingsSection::Markdown,
+        group: "公式",
+        title: "LaTeX 风格定界符（\\( \\) 与 \\[ \\]）",
+        detail: "支持使用 \\(...\\) 书写行内公式、\\[...\\] 书写块级公式（独立于 $...$ 开关）",
+        keywords: &[
+            "math",
+            "latex",
+            "delimiter",
+            "delimiters",
+            "\\(",
+            "\\[",
+            "定界符",
+            "公式",
+            "数学",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::MdCodeBlockMath,
+        section: SettingsSection::Markdown,
+        group: "公式",
+        title: "代码块公式（```math）",
+        detail: "将语言为 math 的围栏代码块解析并渲染为块级公式，关闭后按普通代码块处理",
+        keywords: &[
+            "math",
+            "code block",
+            "fence",
+            "```math",
+            "代码块公式",
+            "公式块",
+            "公式",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::MdPhysicsPackage,
+        section: SettingsSection::Markdown,
+        group: "公式",
+        title: "启用 physics 宏包（可能覆盖标准命令）",
+        detail: "启用 MathJax physics 扩展（如 \\dv、\\bra、\\ket），可能覆盖标准 \\div、\\Re 等命令",
+        keywords: &[
+            "math", "physics", "latex", "macro", "dv", "bra", "ket", "公式", "数学", "物理",
+            "宏包",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::MdLegacyInlineMath,
+        section: SettingsSection::Markdown,
+        group: "公式",
+        title: "旧版行内公式解析（兼容模式）",
+        detail: "放宽单行 $...$ 匹配规则，允许开闭空格与闭 $ 后紧跟数字（如 $ x $、$a$1）",
+        keywords: &[
+            "math",
+            "legacy",
+            "legacy math",
+            "compat",
+            "inline",
+            "旧版",
+            "兼容模式",
+            "行内公式",
+            "公式",
         ],
     },
     SettingMeta {
         id: SettingId::MdMathAutoNumbering,
         section: SettingsSection::Markdown,
-        group: "扩展语法",
+        group: "公式",
         title: "公式自动编号",
         detail: "控制块级公式自动编号方式（手动 \\tag{...} 在任意模式下均可用）",
         keywords: &[
@@ -606,16 +937,76 @@ pub const CATALOG: &[SettingMeta] = &[
         ],
     },
     SettingMeta {
-        id: SettingId::MdPhysicsPackage,
+        id: SettingId::MdMathCopyFormat,
         section: SettingsSection::Markdown,
-        group: "扩展语法",
-        title: "启用 physics 宏包（可能覆盖标准命令）",
-        detail: "启用 MathJax physics 扩展（如 \\dv、\\bra、\\ket），可能覆盖标准 \\div、\\Re 等命令",
+        group: "公式",
+        title: "当复制为无格式 HTML 时公式格式",
+        detail: "选择「复制为 HTML 代码」时将公式输出为内联 MathJax SVG 矢量图或原始 LaTeX 代码",
         keywords: &[
-            "math", "physics", "latex", "macro", "dv", "bra", "ket", "公式", "数学", "物理",
-            "宏包",
+            "math",
+            "copy",
+            "html",
+            "svg",
+            "latex",
+            "clipboard",
+            "复制为html",
+            "公式格式",
+            "矢量图",
         ],
     },
+    // 5. 空格与换行
+    SettingMeta {
+        id: SettingId::MdIndentFirstLine,
+        section: SettingsSection::Markdown,
+        group: "空格与换行",
+        title: "首行缩进",
+        detail: "在实时模式下为普通正文段落首行自动增加 2em 缩进（不影响标题、列表与代码块）",
+        keywords: &[
+            "indent",
+            "first line",
+            "2em",
+            "paragraph",
+            "首行缩进",
+            "段落缩进",
+            "空格",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::MdShowBrTags,
+        section: SettingsSection::Markdown,
+        group: "空格与换行",
+        title: "编辑时显示 <br/>",
+        detail: "在实时模式下将行内 <br/> 硬换行位置显示为淡色只读标记，便于识别显式换行",
+        keywords: &[
+            "br",
+            "<br/>",
+            "line break",
+            "hard break",
+            "硬换行",
+            "换行",
+            "显示标签",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::MdIgnoreLineBreak,
+        section: SettingsSection::Markdown,
+        group: "空格与换行",
+        title: "编辑时空格与换行",
+        detail: "选择在实时模式下保留原样，或忽略连续空格并将普通正文段落中的单个换行合并排版",
+        keywords: &[
+            "whitespace",
+            "space",
+            "line break",
+            "soft break",
+            "collapse",
+            "空格",
+            "连续空格",
+            "单个换行",
+            "忽略",
+            "保留",
+        ],
+    },
+    // 6. 输入与标点兼容
     SettingMeta {
         id: SettingId::MdRemapCjkPunctuation,
         section: SettingsSection::Markdown,
@@ -734,11 +1125,10 @@ mod tests {
         assert_eq!(dark[0].items, vec![SettingId::ThemeAppearance]);
 
         let latex = search_settings("LaTeX");
-        assert_eq!(count_group_items(&latex), 2);
-        assert_eq!(
-            latex[0].items,
-            vec![SettingId::MdInlineMath, SettingId::MdPhysicsPackage]
-        );
+        assert!(latex.iter().any(|g| g.items.contains(&SettingId::MdInlineMath)));
+        assert!(latex.iter().any(|g| g.items.contains(&SettingId::MdLatexDelimiters)));
+        assert!(latex.iter().any(|g| g.items.contains(&SettingId::MdPhysicsPackage)));
+        assert!(latex.iter().any(|g| g.items.contains(&SettingId::MdMathCopyFormat)));
 
         let eqref = search_settings("eqref");
         assert_eq!(count_group_items(&eqref), 1);
@@ -816,7 +1206,40 @@ mod tests {
             let groups = groups_for_section(section);
             assert!(!groups.is_empty(), "分组 {:?} 不能为空", section);
         }
-        assert_eq!(seen.len(), 48);
+        assert_eq!(seen.len(), 68);
+    }
+
+    #[test]
+    fn markdown_settings_cover_six_cards_and_bilingual_search() {
+        let groups = groups_for_section(SettingsSection::Markdown);
+        assert_eq!(groups.len(), 6);
+        assert_eq!(groups[0].group, "Markdown 语法偏好");
+        assert_eq!(groups[0].items.len(), 4);
+        assert_eq!(groups[1].group, "Markdown 扩展语法");
+        assert_eq!(groups[1].items.len(), 7);
+        assert_eq!(groups[2].group, "代码块");
+        assert_eq!(groups[2].items.len(), 6);
+        assert_eq!(groups[3].group, "公式");
+        assert_eq!(groups[3].items.len(), 6);
+        assert_eq!(groups[4].group, "空格与换行");
+        assert_eq!(groups[4].items.len(), 3);
+        assert_eq!(groups[5].group, "输入与标点兼容");
+        assert_eq!(groups[5].items, vec![SettingId::MdRemapCjkPunctuation]);
+
+        assert_eq!(search_settings("strict")[0].items, vec![SettingId::MdStrictMode]);
+        assert_eq!(search_settings("setext")[0].items, vec![SettingId::MdHeadingStyle]);
+        assert_eq!(search_settings("mailto")[0].items, vec![SettingId::MdAutoLink]);
+        assert_eq!(search_settings("mermaid")[0].items, vec![SettingId::MdDiagram]);
+        assert_eq!(search_settings("wrap")[0].items, vec![SettingId::MdCodeLineWrapping]);
+        assert!(
+            search_settings("shift+tab")[0]
+                .items
+                .contains(&SettingId::MdCodeShiftTabAutoIndent)
+        );
+        assert_eq!(search_settings("svg")[0].items, vec![SettingId::MdMathCopyFormat]);
+        assert_eq!(search_settings("首行缩进")[0].items, vec![SettingId::MdIndentFirstLine]);
+        assert_eq!(search_settings("<br/>")[0].items, vec![SettingId::MdShowBrTags]);
+        assert_eq!(search_settings("whitespace")[0].items, vec![SettingId::MdIgnoreLineBreak]);
     }
 
     #[test]

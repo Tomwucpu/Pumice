@@ -169,6 +169,15 @@ pub enum SettingsDropdown {
     TreeFilter,
     LibraryFilter,
     ImageMode,
+    MdHeadingStyle,
+    MdUlStyle,
+    MdOlStyle,
+    MdCodeIndentSize,
+    MdDefaultCodeLang,
+    MdDefaultCodeLangTrigger,
+    MdMathAutoNumbering,
+    MdMathCopyFormat,
+    MdWhitespaceMode,
 }
 
 pub struct GlobModalState {
@@ -187,6 +196,8 @@ pub struct SettingsUiState {
     pub picking_image_folder: bool,
     pub last_search_version: u64,
     pub last_shortcut_search_version: u64,
+    pub last_code_lang_version: u64,
+    pub code_lang_dirty: bool,
     pub shortcut_record: Option<ShortcutRecordState>,
     pub shortcut_key_search_recording: bool,
     pub shortcut_key_search_filter: Option<String>,

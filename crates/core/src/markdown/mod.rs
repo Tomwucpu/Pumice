@@ -11,7 +11,9 @@ pub mod stats;
 
 pub use emoji::{EMOJI_CODES, EMOJI_SEARCH_MAP, is_emoji_code_byte, lookup_emoji, search_emojis};
 pub use guard::needs_editing_line_guard;
-pub use html::{markdown_to_html, slice_to_html};
+pub use html::{
+    markdown_to_html, markdown_to_html_with_math, slice_to_html, slice_to_html_with_math,
+};
 pub use model::*;
 pub use parse::{front_matter_bounds, prefix_boundary};
 pub use stats::{

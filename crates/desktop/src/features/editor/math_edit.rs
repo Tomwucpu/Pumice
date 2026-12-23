@@ -123,7 +123,10 @@ impl EditorView {
         }
         syntax
             .code_block_at(start)
-            .filter(|block| block.is_math_fence() && block.range.start == start)
+            .filter(|block| {
+                block.is_math_fence_with(self.markdown_options.code_block_math)
+                    && block.range.start == start
+            })
             .map(math_span_from_fence)
     }
 
@@ -141,7 +144,7 @@ impl EditorView {
         }
         syntax
             .code_block_at(offset)
-            .filter(|block| block.is_math_fence())
+            .filter(|block| block.is_math_fence_with(self.markdown_options.code_block_math))
             .map(math_span_from_fence)
     }
 
@@ -555,7 +558,9 @@ impl EditorView {
                                     })
                                     .map(|formula| formula.range.start)
                                     .collect();
-                                for block in md.code_blocks.iter().filter(|b| b.is_math_fence()) {
+                                for block in md.code_blocks.iter().filter(|b| {
+                                    b.is_math_fence_with(this.markdown_options.code_block_math)
+                                }) {
                                     if changed.iter().any(|key| {
                                         key.kind == MathKind::Display
                                             && doc.slice(block.content.clone()) == key.tex
@@ -659,7 +664,7 @@ impl EditorView {
                 .parsed
                 .code_blocks
                 .iter()
-                .filter(|b| b.is_math_fence())
+                .filter(|b| b.is_math_fence_with(self.markdown_options.code_block_math))
             {
                 let after_macro = earliest_macro_change
                     .is_some_and(|cut| block.range.start > cut);

@@ -10,17 +10,37 @@ use super::{
     MathKind, MathLabelEntry, MathSpan, Span, scanners::merge_spans,
 };
 
+/// 数学定界符解析开关（独立控制 `$...$`、`\(...\)`/`\[...\]` 及旧版行内兼容规则）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MathParseOptions {
+    pub inline_math: bool,
+    pub latex_delimiters: bool,
+    pub legacy_inline_math: bool,
+}
+
+impl From<super::MarkdownOptions> for MathParseOptions {
+    fn from(o: super::MarkdownOptions) -> Self {
+        Self {
+            inline_math: o.inline_math,
+            latex_delimiters: o.latex_delimiters,
+            legacy_inline_math: o.legacy_inline_math,
+        }
+    }
+}
+
 /// 掩码保持 UTF-8 字节偏移和行号。块公式充当空行，行内公式充当普通文本。
 /// `guard_line` 为相对 `source` 的行号，若指定则跳过该行的 `$$` / `\[` 围栏配对，防止编辑期劫持下文公式。
 pub(super) fn prepare<'a>(
     source: &'a str,
     offset: usize,
     options: Options,
-    inline: bool,
+    math_opts: MathParseOptions,
     guard_line: Option<usize>,
 ) -> (Cow<'a, str>, Vec<MathSpan>) {
-    let has_display_candidate = source.contains("$$") || source.contains("\\[");
-    let has_inline_candidate = inline && (source.contains('$') || source.contains("\\("));
+    let has_display_candidate =
+        source.contains("$$") || (math_opts.latex_delimiters && source.contains("\\["));
+    let has_inline_candidate = (math_opts.inline_math && source.contains('$'))
+        || (math_opts.latex_delimiters && source.contains("\\("));
     if !has_display_candidate && !has_inline_candidate {
         return (Cow::Borrowed(source), Vec::new());
     }
@@ -96,7 +116,9 @@ pub(super) fn prepare<'a>(
                     delimiter: MathDelimiter::DoubleDollar,
                 });
             }
-        } else if let Some(open) = bracket_open_fence(start, line) {
+        } else if math_opts.latex_delimiters
+            && let Some(open) = bracket_open_fence(start, line)
+        {
             if !excluded_at(open.start)
                 && let Some((relative, close)) = lines[line_index + 1..]
                     .iter()
@@ -122,7 +144,9 @@ pub(super) fn prepare<'a>(
                     delimiter: MathDelimiter::Bracket,
                 });
             }
-        } else if let Some((open, content, close, end)) = single_line_bracket_block(start, line) {
+        } else if math_opts.latex_delimiters
+            && let Some((open, content, close, end)) = single_line_bracket_block(start, line)
+        {
             if !excluded_at(open.start) && !excluded_at(close.start) {
                 math.push(MathSpan {
                     range: start..end,
@@ -133,18 +157,22 @@ pub(super) fn prepare<'a>(
                     delimiter: MathDelimiter::Bracket,
                 });
             }
-        } else if inline && (line.contains('$') || line.contains("\\(")) {
-            scan_inline(line, start, &excluded, &mut math);
+        } else if (math_opts.inline_math && line.contains('$'))
+            || (math_opts.latex_delimiters && line.contains("\\("))
+        {
+            scan_inline(line, start, &excluded, math_opts, &mut math);
         }
         line_index += 1;
     }
 
-    if inline && !table_ranges.is_empty() {
+    if (math_opts.inline_math || math_opts.latex_delimiters) && !table_ranges.is_empty() {
         for table_range in table_ranges {
             let Some(table_src) = source.get(table_range.clone()) else {
                 continue;
             };
-            if !table_src.contains('$') && !table_src.contains("\\(") {
+            if !(math_opts.inline_math && table_src.contains('$'))
+                && !(math_opts.latex_delimiters && table_src.contains("\\("))
+            {
                 continue;
             }
             for row in crate::Table::cell_spans(table_src) {
@@ -155,9 +183,10 @@ pub(super) fn prepare<'a>(
                         continue;
                     };
                     if !cell_src.contains('\n')
-                        && (cell_src.contains('$') || cell_src.contains("\\("))
+                        && ((math_opts.inline_math && cell_src.contains('$'))
+                            || (math_opts.latex_delimiters && cell_src.contains("\\(")))
                     {
-                        scan_inline(cell_src, abs_start, &inner_excluded, &mut math);
+                        scan_inline(cell_src, abs_start, &inner_excluded, math_opts, &mut math);
                     }
                 }
             }
@@ -267,6 +296,7 @@ fn find_closing_dollar(
     from: usize,
     width: usize,
     excluded: &[Span],
+    legacy: bool,
 ) -> Option<Span> {
     let mut cursor = from;
     while let Some(rel) = line[cursor..].find('$') {
@@ -287,12 +317,16 @@ fn find_closing_dollar(
         if close_width != width {
             continue;
         }
-        let valid_close = from < left
-            && line[..left]
-                .chars()
-                .next_back()
-                .is_some_and(|ch| !ch.is_whitespace())
-            && (width == 2 || !line.as_bytes().get(cursor).is_some_and(u8::is_ascii_digit));
+        let valid_close = if legacy {
+            from < left
+        } else {
+            from < left
+                && line[..left]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|ch| !ch.is_whitespace())
+                && (width == 2 || !line.as_bytes().get(cursor).is_some_and(u8::is_ascii_digit))
+        };
         if valid_close {
             return Some(token);
         }
@@ -323,11 +357,25 @@ fn find_closing_paren(line: &str, start: usize, from: usize, excluded: &[Span]) 
     None
 }
 
-fn scan_inline(line: &str, start: usize, excluded: &[Span], math: &mut Vec<MathSpan>) {
+fn scan_inline(
+    line: &str,
+    start: usize,
+    excluded: &[Span],
+    math_opts: MathParseOptions,
+    math: &mut Vec<MathSpan>,
+) {
     let mut cursor = 0;
     while cursor < line.len() {
-        let next_dollar = line[cursor..].find('$').map(|i| cursor + i);
-        let next_paren = line[cursor..].find("\\(").map(|i| cursor + i);
+        let next_dollar = if math_opts.inline_math {
+            line[cursor..].find('$').map(|i| cursor + i)
+        } else {
+            None
+        };
+        let next_paren = if math_opts.latex_delimiters {
+            line[cursor..].find("\\(").map(|i| cursor + i)
+        } else {
+            None
+        };
         let (left, is_paren) = match (next_dollar, next_paren) {
             (Some(d), Some(p)) => {
                 if d <= p {
@@ -378,16 +426,18 @@ fn scan_inline(line: &str, start: usize, excluded: &[Span], math: &mut Vec<MathS
             continue;
         }
         let open = start + left..start + after;
-        if is_excluded(excluded, &open)
-            || !line[after..]
+        let open_ws_invalid = !math_opts.legacy_inline_math
+            && !line[after..]
                 .chars()
                 .next()
-                .is_some_and(|ch| !ch.is_whitespace())
-        {
+                .is_some_and(|ch| !ch.is_whitespace());
+        if is_excluded(excluded, &open) || open_ws_invalid {
             cursor = after;
             continue;
         }
-        if let Some(close) = find_closing_dollar(line, start, after, width, excluded) {
+        if let Some(close) =
+            find_closing_dollar(line, start, after, width, excluded, math_opts.legacy_inline_math)
+        {
             math.push(MathSpan {
                 range: open.start..close.end,
                 content: open.end..close.start,
@@ -427,6 +477,7 @@ pub(super) fn build_doc_index(
     math: &[MathSpan],
     code_blocks: &[CodeBlock],
     auto_numbering: MathAutoNumbering,
+    code_block_math: bool,
 ) -> MathDocIndex {
     // 1. 收集全部块级公式（`$$`、`\[...\]`、` ```math `）并按文档起点排序。
     let mut blocks: Vec<MathBlockEntry> = math
@@ -441,7 +492,10 @@ pub(super) fn build_doc_index(
             eq_count: 0,
         })
         .collect();
-    for block in code_blocks.iter().filter(|b| b.is_math_fence()) {
+    for block in code_blocks
+        .iter()
+        .filter(|b| b.is_math_fence_with(code_block_math))
+    {
         blocks.push(MathBlockEntry {
             start: block.range.start,
             end: block.range.end,
@@ -469,7 +523,10 @@ pub(super) fn build_doc_index(
         .iter()
         .map(|m| (m.range.start, m.content.clone()))
         .collect();
-    for block in code_blocks.iter().filter(|b| b.is_math_fence()) {
+    for block in code_blocks
+        .iter()
+        .filter(|b| b.is_math_fence_with(code_block_math))
+    {
         all_sources.push((block.range.start, block.content.clone()));
     }
     all_sources.sort_by_key(|(start, _)| *start);

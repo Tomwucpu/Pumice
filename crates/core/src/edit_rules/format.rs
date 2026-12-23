@@ -2,9 +2,9 @@
 
 use super::{EditOptions, EditPlan, edit, effective_newline, inline::plain_text_slice, replace, wrap};
 use crate::{
-    AlertKind, BlockKind, CodeBlock, HtmlBlock, IndentOptions, Markdown, MathKind, MathSpan,
-    Selection, Span, Style, format_ol_prefix, format_quote_prefix, format_task_prefix,
-    format_ul_prefix, parse_prefix,
+    AlertKind, BlockKind, CodeBlock, HeadingStyle, HtmlBlock, IndentOptions, Markdown, MathKind,
+    MathSpan, OrderedListStyle, Selection, Span, Style, format_ol_prefix, format_quote_prefix,
+    format_task_prefix_with, format_ul_prefix_with, parse_prefix,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,6 +267,121 @@ fn plan_table_insert(
     edit(end..end, replacement, caret)
 }
 
+/// 估算标题文本的显示列宽（CJK / 全角字符按 2 列，ASCII 按 1 列），用于变宽 Setext 下划线。
+fn display_width_columns(text: &str) -> usize {
+    text.chars()
+        .map(|ch| {
+            let cp = ch as u32;
+            let wide = matches!(
+                cp,
+                0x1100..=0x115F
+                    | 0x2E80..=0xA4CF
+                    | 0xAC00..=0xD7A3
+                    | 0xF900..=0xFAFF
+                    | 0xFE10..=0xFE19
+                    | 0xFE30..=0xFE6F
+                    | 0xFF00..=0xFF60
+                    | 0xFFE0..=0xFFE6
+                    | 0x20000..=0x2FFFD
+                    | 0x30000..=0x3FFFD
+            );
+            if wide { 2 } else { 1 }
+        })
+        .sum()
+}
+
+/// 剥离 ATX 标题尾部的可选 `#` 后缀（需由空白分隔，符合 CommonMark 规范）。
+fn strip_atx_closing_hashes(body: &str) -> &str {
+    let trimmed_end = body.trim_end_matches([' ', '\t']);
+    let hashes = trimmed_end.bytes().rev().take_while(|&b| b == b'#').count();
+    if hashes == 0 {
+        return body;
+    }
+    let before_hashes = &trimmed_end[..trimmed_end.len() - hashes];
+    if before_hashes.is_empty() {
+        return "";
+    }
+    if before_hashes
+        .as_bytes()
+        .last()
+        .is_some_and(|b| matches!(b, b' ' | b'\t'))
+    {
+        before_hashes.trim_end_matches([' ', '\t'])
+    } else {
+        body
+    }
+}
+
+/// 按给定标题样式格式化指定层级标题文本。
+fn format_heading_line(
+    outer_prefix: &str,
+    level: usize,
+    body: &str,
+    style: HeadingStyle,
+    nl: &str,
+) -> String {
+    if level == 0 {
+        return format!("{outer_prefix}{body}");
+    }
+    match style {
+        HeadingStyle::Atx => format!("{outer_prefix}{} {body}", "#".repeat(level)),
+        HeadingStyle::AtxWithSuffix => {
+            let hashes = "#".repeat(level);
+            if body.is_empty() {
+                format!("{outer_prefix}{hashes}  {hashes}")
+            } else {
+                format!("{outer_prefix}{hashes} {body} {hashes}")
+            }
+        }
+        HeadingStyle::Setext if level <= 2 && outer_prefix.is_empty() => {
+            let ch = if level == 1 { '=' } else { '-' };
+            format!("{body}{nl}{}", ch.to_string().repeat(3))
+        }
+        HeadingStyle::VariableWidthSetext if level <= 2 && outer_prefix.is_empty() => {
+            let ch = if level == 1 { '=' } else { '-' };
+            let width = display_width_columns(body).max(3);
+            format!("{body}{nl}{}", ch.to_string().repeat(width))
+        }
+        HeadingStyle::Setext | HeadingStyle::VariableWidthSetext => {
+            format!("{outer_prefix}{} {body}", "#".repeat(level))
+        }
+    }
+}
+
+/// 严格模式下为插入或转换的块级元素在紧邻非空上下行时自动补齐空行分隔。
+fn ensure_strict_block_spacing(text: &str, mut plan: EditPlan, nl: &str, active: bool) -> EditPlan {
+    if !active {
+        return plan;
+    }
+    if plan.range.start > 0
+        && !plan.replacement.starts_with('\n')
+        && !plan.replacement.starts_with("\r\n")
+        && let Some(before_nl) = text[..plan.range.start]
+            .strip_suffix("\r\n")
+            .or_else(|| text[..plan.range.start].strip_suffix('\n'))
+    {
+        let prev_start = before_nl.rfind('\n').map_or(0, |p| p + 1);
+        if !before_nl[prev_start..].trim().is_empty() {
+            plan.replacement.insert_str(0, nl);
+            plan.selection.anchor += nl.len();
+            plan.selection.head += nl.len();
+        }
+    }
+    if plan.range.end < text.len()
+        && !plan.replacement.ends_with('\n')
+        && !plan.replacement.ends_with("\r\n")
+        && let Some(after_nl) = text[plan.range.end..]
+            .strip_prefix("\r\n")
+            .or_else(|| text[plan.range.end..].strip_prefix('\n'))
+    {
+        let next_end = after_nl.find('\n').unwrap_or(after_nl.len());
+        if !after_nl[..next_end].trim().is_empty() {
+            plan.replacement.push_str(nl);
+        }
+    }
+    plan
+}
+
 fn plan_fence_or_math_block(
     text: &str,
     md: &Markdown,
@@ -275,9 +390,18 @@ fn plan_fence_or_math_block(
     end: usize,
     nl: &str,
     is_math: bool,
+    default_lang: Option<&str>,
 ) -> EditPlan {
     let at = selected.start;
-    let delim = if is_math { "$$" } else { "```" };
+    let close_delim = if is_math { "$$" } else { "```" };
+    let open_delim = if is_math {
+        "$$".to_owned()
+    } else {
+        match default_lang.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(lang) => format!("```{lang}"),
+            None => "```".to_owned(),
+        }
+    };
 
     // 1. 若当前已在公式块内：再点公式块则切回段落，点代码块则互转。
     if let Some(math) = enclosing_display_math(text, md, at) {
@@ -290,8 +414,8 @@ fn plan_fence_or_math_block(
             let caret = block_span.start + raw_body.len();
             return edit(block_span, raw_body, caret);
         }
-        let replacement = format!("```{nl}{raw_body}{nl}```");
-        let caret = block_span.start + 3 + nl.len();
+        let replacement = format!("{open_delim}{nl}{raw_body}{nl}{close_delim}");
+        let caret = block_span.start + open_delim.len() + nl.len();
         return edit(block_span, replacement, caret);
     }
 
@@ -333,20 +457,20 @@ fn plan_fence_or_math_block(
         } else {
             String::new()
         };
-        let replacement = format!("{prefix}{delim}{nl}{body}{nl}{delim}{suffix}");
-        let caret = at + prefix.len() + delim.len() + nl.len();
+        let replacement = format!("{prefix}{open_delim}{nl}{body}{nl}{close_delim}{suffix}");
+        let caret = at + prefix.len() + open_delim.len() + nl.len();
         return edit(selected, replacement, caret);
     }
 
     // 5. 空行直接原地建块；非空行自动在下方拆行新建块，避免吞掉或破坏原段落。
     let value = &text[start..end];
     if value.trim().is_empty() {
-        let replacement = format!("{delim}{nl}{nl}{delim}");
-        let caret = start + delim.len() + nl.len();
+        let replacement = format!("{open_delim}{nl}{nl}{close_delim}");
+        let caret = start + open_delim.len() + nl.len();
         return edit(start..end, replacement, caret);
     }
-    let replacement = format!("{nl}{nl}{delim}{nl}{nl}{delim}");
-    let caret = end + nl.len() * 2 + delim.len() + nl.len();
+    let replacement = format!("{nl}{nl}{open_delim}{nl}{nl}{close_delim}");
+    let caret = end + nl.len() * 2 + open_delim.len() + nl.len();
     edit(end..end, replacement, caret)
 }
 
@@ -828,16 +952,31 @@ pub fn plan_format_with(
     }
     let nl = effective_newline(text, opts.default_line_ending);
     if cmd == CodeFence {
-        return plan_fence_or_math_block(text, md, selected, start, end, nl, false);
+        let converting_back = enclosing_code_block(text, md, at).is_some_and(|cb| cb.fenced);
+        let plan = plan_fence_or_math_block(
+            text,
+            md,
+            selected,
+            start,
+            end,
+            nl,
+            false,
+            opts.default_code_lang_menubar.as_deref(),
+        );
+        return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode && !converting_back);
     }
     if cmd == MathBlock {
-        return plan_fence_or_math_block(text, md, selected, start, end, nl, true);
+        let converting_back = enclosing_display_math(text, md, at).is_some();
+        let plan = plan_fence_or_math_block(text, md, selected, start, end, nl, true, None);
+        return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode && !converting_back);
     }
     if cmd == Table {
-        return plan_table_insert(text, md, selected, start, end, nl, 4, 3);
+        let plan = plan_table_insert(text, md, selected, start, end, nl, 4, 3);
+        return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode);
     }
     if let TableWithSize { rows, cols } = cmd {
-        return plan_table_insert(text, md, selected, start, end, nl, rows, cols);
+        let plan = plan_table_insert(text, md, selected, start, end, nl, rows, cols);
+        return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode);
     }
     if cmd == HorizontalRule {
         if literal_or_hr || enclosing_table(text, md, at).is_some() {
@@ -849,7 +988,8 @@ pub fn plan_format_with(
         if literal_or_hr || enclosing_table(text, md, at).is_some() {
             return edit(selected, "", sel.head);
         }
-        return plan_alert(text, md, at, start, end, nl, kind);
+        let plan = plan_alert(text, md, at, start, end, nl, kind);
+        return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode);
     }
     if cmd == InsertParagraphBefore {
         return plan_insert_paragraph_before(text, md, at, nl);
@@ -864,17 +1004,19 @@ pub fn plan_format_with(
         if let Some(cb) = enclosing_code_block(text, md, at)
             && cb.fenced
         {
-            return plan_fence_or_math_block(text, md, selected, start, end, nl, false);
+            return plan_fence_or_math_block(text, md, selected, start, end, nl, false, None);
         }
         if enclosing_display_math(text, md, at).is_some() {
-            return plan_fence_or_math_block(text, md, selected, start, end, nl, true);
+            return plan_fence_or_math_block(text, md, selected, start, end, nl, true, None);
         }
     }
     if literal_or_hr || enclosing_table(text, md, at).is_some() {
         return edit(selected, "", sel.head);
     }
     if cmd == Quote {
-        return plan_quote_toggle(text, md, selected, start, end, opts.indent);
+        let was_quoted = selected.is_empty() && enclosing_quote_block(text, md, selected.start).is_some();
+        let plan = plan_quote_toggle(text, md, selected, start, end, opts.indent);
+        return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode && !was_quoted);
     }
     if matches!(cmd, OrderedList | UnorderedList | TaskList) {
         let span = if selected.is_empty() {
@@ -956,20 +1098,31 @@ pub fn plan_format_with(
             if !all_target {
                 match cmd {
                     OrderedList => {
-                        result.push_str(&format_ol_prefix(order_num, '.', opts.indent));
-                        order_num += 1;
+                        let num = match opts.ol_style {
+                            OrderedListStyle::Increment => {
+                                let cur = order_num;
+                                order_num += 1;
+                                cur
+                            }
+                            OrderedListStyle::FixedOne => 1,
+                        };
+                        result.push_str(&format_ol_prefix(num, '.', opts.indent));
                     }
                     UnorderedList => {
-                        result.push_str(&format_ul_prefix(opts.indent));
+                        result.push_str(&format_ul_prefix_with(opts.ul_style, opts.indent));
                     }
                     TaskList => {
                         if is_task {
                             // 混合选区统一为任务列表时保留已有任务的勾选状态（`[x]` / `[ ]`）。
                             let checkbox_len = raw_body.len() - item_body.len();
-                            result.push_str(&format_ul_prefix(opts.indent));
+                            result.push_str(&format_ul_prefix_with(opts.ul_style, opts.indent));
                             result.push_str(&raw_body[..checkbox_len]);
                         } else {
-                            result.push_str(&format_task_prefix(false, opts.indent));
+                            result.push_str(&format_task_prefix_with(
+                                false,
+                                opts.ul_style,
+                                opts.indent,
+                            ));
                         }
                     }
                     _ => unreachable!(),
@@ -987,13 +1140,15 @@ pub fn plan_format_with(
             result.push_str(cr);
             src_row_start = src_row_end + 1;
         }
-        if let Some(caret) = tracked_caret {
-            return edit(span, result, caret);
-        }
-        return replace(span, &result);
+        let plan = if let Some(caret) = tracked_caret {
+            edit(span, result, caret)
+        } else {
+            replace(span, &result)
+        };
+        return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode && !all_target);
     }
 
-    // Setext 标题（带 `===` / `---` 下划线行）干净转换为 ATX 标题或段落，同时清除下划线行。
+    // Setext 标题（带 `===` / `---` 下划线行）干净转换为目标样式标题或段落，同时清除旧下划线行。
     if let Some(h) = md.headings.iter().find(|h| {
         h.underline.is_some()
             && span_contains_caret(text, &h.range, at)
@@ -1037,13 +1192,15 @@ pub fn plan_format_with(
             } else {
                 first_clean[outer_len..].to_owned()
             };
-            format!("{outer_prefix}{} {body}", "#".repeat(n))
+            format_heading_line(outer_prefix, n, &body, opts.heading_style, nl)
         };
-        return replace(setext_start..setext_end, &out);
+        let plan = replace(setext_start..setext_end, &out);
+        return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode && n > 0);
     }
 
     let value = &text[start..end];
     let mut result = String::new();
+    let mut any_heading = false;
     for (idx, row) in value.split('\n').enumerate() {
         if idx > 0 {
             result.push('\n');
@@ -1061,7 +1218,11 @@ pub fn plan_format_with(
         } else {
             0
         };
-        let body = if level > 0 { &inner[level + 1..] } else { inner };
+        let body = if level > 0 {
+            strip_atx_closing_hashes(&inner[level + 1..])
+        } else {
+            inner
+        };
         let n = match cmd {
             Heading(n) => n.min(6) as usize,
             PromoteHeading => {
@@ -1075,15 +1236,20 @@ pub fn plan_format_with(
             Paragraph => 0,
             _ => unreachable!(),
         };
-        result.push_str(outer_prefix);
         if n > 0 {
-            result.push_str(&"#".repeat(n));
-            result.push(' ');
+            any_heading = true;
         }
-        result.push_str(body);
+        result.push_str(&format_heading_line(
+            outer_prefix,
+            n,
+            body,
+            opts.heading_style,
+            nl,
+        ));
         result.push_str(cr);
     }
-    replace(start..end, &result)
+    let plan = replace(start..end, &result);
+    ensure_strict_block_spacing(text, plan, nl, opts.strict_mode && any_heading)
 }
 
 #[cfg(test)]
