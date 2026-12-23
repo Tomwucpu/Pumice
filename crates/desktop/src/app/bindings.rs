@@ -63,6 +63,10 @@ fn push_builtin_bindings(out: &mut Vec<KeyBinding>) {
         KeyBinding::new("shift-enter", SoftBreak, Some("Editor")),
         KeyBinding::new("tab", Tab, Some("Editor")),
         KeyBinding::new("shift-tab", BackTab, Some("Editor")),
+        KeyBinding::new("alt-up", TableMoveRowUp, Some("Editor")),
+        KeyBinding::new("alt-down", TableMoveRowDown, Some("Editor")),
+        KeyBinding::new("alt-left", TableMoveColLeft, Some("Editor")),
+        KeyBinding::new("alt-right", TableMoveColRight, Some("Editor")),
         // ── 全局固定键 ──
         KeyBinding::new("pageup", PageUp, None),
         KeyBinding::new("pagedown", PageDown, None),

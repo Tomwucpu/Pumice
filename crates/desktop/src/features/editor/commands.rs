@@ -2944,6 +2944,666 @@ fn is_remote_image_target(target: &str) -> bool {
     trimmed.starts_with("//") && !trimmed.starts_with(r"\\")
 }
 
+impl EditorView {
+    /// 右键菜单：剪切（遵循选区与 `line_wise_copy_cut`）。
+    pub fn cut_selection_cmd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.readonly {
+            return;
+        }
+        self.clipboard_copy(true, cx);
+        self.editor.focus.focus(window);
+    }
+
+    /// 右键菜单：粘贴 / 粘贴为纯文本。
+    pub fn paste_cmd(&mut self, plain: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.paste_from_toolbar(plain, window, cx);
+    }
+
+    /// 右键菜单：删除所选范围（或在折叠原始块上删除整块）。
+    pub fn delete_selection_cmd(
+        &mut self,
+        raw_block: Option<super::context::ContextRawBlockKind>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.readonly {
+            return;
+        }
+        if !self.editor.source && self.table.is_multi_selection() {
+            table::grid_clear_selected(self, window, cx);
+            return;
+        }
+        let range = self.editor.selection.range();
+        if !range.is_empty() {
+            self.replace_with_selection(range.clone(), "", Selection::caret(range.start), cx);
+            self.editor.focus.focus(window);
+            return;
+        }
+        if let Some(raw) = raw_block {
+            let start = match raw {
+                super::context::ContextRawBlockKind::Math(s)
+                | super::context::ContextRawBlockKind::Diagram(s)
+                | super::context::ContextRawBlockKind::Html(s) => s,
+            };
+            self.delete_block_at_cmd(start..start, window, cx);
+        }
+    }
+
+    /// 右键菜单：复制为 Markdown / HTML 代码 / 纯文本。
+    pub fn copy_as_mode_cmd(
+        &mut self,
+        mode: table::TableCopyMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.copy_with_mode(mode, window, cx);
+    }
+
+    /// 右键菜单：复制内容并简化格式（同事务写入 Windows `CF_HTML` + 纯文本）。
+    pub fn copy_without_theme_styling_cmd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editor.source
+            && self.table.selected.is_some()
+            && self.table.is_multi_selection()
+        {
+            if table::grid_copy_table(self, None, self.markdown_options, cx) {
+                cx.emit(EditorEvent::Notice("已复制简化格式内容".into()));
+            }
+            self.editor.focus.focus(window);
+            return;
+        }
+        let text = self.editor.doc.snapshot().to_string();
+        let owned_md;
+        let md = if self.editor.parsed_generation == self.editor.generation
+            && self.editor.parsed_revision == self.editor.doc.revision()
+        {
+            &self.editor.parsed
+        } else if text.len() <= SYNC_PARSE_LIMIT {
+            owned_md = Markdown::parse_with(&text, self.markdown_options);
+            &owned_md
+        } else {
+            &self.editor.parsed
+        };
+        let sel_range = self.editor.selection.range();
+        let (range, is_rule) = if !sel_range.is_empty() {
+            (sel_range, false)
+        } else if let Some(found) = self.fallback_block_copy_range(&text, md, true) {
+            found
+        } else {
+            self.editor.focus.focus(window);
+            return;
+        };
+        let (html, plain) = if is_rule {
+            ("<hr />".to_owned(), "---".to_owned())
+        } else {
+            let html = pumice_core::slice_to_semantic_html(&text, range.clone(), self.markdown_options);
+            let plain = pumice_core::plain_text_slice(&text, md, range)
+                .trim_end_matches(['\r', '\n'])
+                .to_owned();
+            (html, plain)
+        };
+        if crate::ui::clipboard::write_html_and_plain(&html, &plain).is_ok() {
+            cx.emit(EditorEvent::Notice("已复制简化格式内容".into()));
+        } else {
+            cx.write_to_clipboard(ClipboardItem::new_string(plain));
+            cx.emit(EditorEvent::Notice("已复制纯文本".into()));
+        }
+        self.editor.focus.focus(window);
+    }
+
+    /// 右键菜单：复制代码块内容。
+    pub fn copy_code_block_content_cmd(
+        &mut self,
+        content_range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let end = content_range.end.min(self.editor.doc.len());
+        let start = content_range.start.min(end);
+        let code = self.editor.doc.slice(start..end);
+        cx.write_to_clipboard(ClipboardItem::new_string(code));
+        cx.emit(EditorEvent::Notice("已复制代码块内容".into()));
+        self.editor.focus.focus(window);
+    }
+
+    /// 右键菜单：为选中内容 / 整个代码块调整缩进。
+    pub fn auto_indent_code_block_cmd(
+        &mut self,
+        block_start: usize,
+        selected_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.readonly || self.editor.source {
+            return;
+        }
+        let Some(block) = self
+            .editor
+            .analysis()
+            .and_then(|syntax| syntax.code_block_at(block_start))
+            .filter(|b| b.fenced)
+            .cloned()
+        else {
+            return;
+        };
+        let doc = &self.editor.doc;
+        let (first_body, last_body) = code_block_body_lines(doc, &block);
+        if first_body > last_body {
+            return;
+        }
+        let (start_line, end_line) = if selected_only {
+            let sel = self.editor.selection.range();
+            if sel.is_empty() {
+                return;
+            }
+            let s = doc.line_at(sel.start).clamp(first_body, last_body);
+            let mut e = doc.line_at(sel.end).clamp(first_body, last_body);
+            if e > s && sel.end == doc.line_start(e) {
+                e -= 1;
+            }
+            (s, e)
+        } else {
+            (first_body, last_body)
+        };
+        let code_indent = self.markdown_settings.effective_code_indent_size();
+        let body_owned: Vec<String> = (first_body..=last_body)
+            .map(|line_idx| doc.slice(doc.line_start(line_idx)..doc.line_end(line_idx)))
+            .collect();
+        let body_refs: Vec<&str> = body_owned.iter().map(String::as_str).collect();
+        let reindented = pumice_core::auto_indent_code_block(
+            &body_refs,
+            (start_line - first_body)..=(end_line - first_body),
+            code_indent,
+        );
+        let nl = self.newline();
+        let edit_start = doc.line_start(start_line);
+        let edit_end = doc.line_end(end_line);
+        let replaced = reindented.join(nl);
+        if replaced != doc.slice(edit_start..edit_end) {
+            let next_sel = if selected_only {
+                Selection {
+                    anchor: edit_start,
+                    head: edit_start + replaced.len(),
+                }
+            } else {
+                Selection::caret(edit_start)
+            };
+            self.replace_with_selection(edit_start..edit_end, &replaced, next_sel, cx);
+        }
+        self.editor.focus.focus(window);
+    }
+
+    /// 右键菜单：缩放图片（25%~200%，100% 清除 HTML zoom）。
+    pub fn zoom_image_cmd(
+        &mut self,
+        range: Range<usize>,
+        percent: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.readonly || range.end > self.editor.doc.len() {
+            return;
+        }
+        let raw = self.editor.doc.slice(range.clone());
+        if let Some(updated) = pumice_core::apply_image_zoom(&raw, percent)
+            && updated != raw
+        {
+            self.replace_with_selection(
+                range.clone(),
+                &updated,
+                Selection::caret(range.start + updated.len()),
+                cx,
+            );
+            self.selected_picture = Some(range.start);
+        }
+        self.editor.focus.focus(window);
+    }
+
+    /// 右键菜单：在 Markdown 与 HTML `<img>` 语法间无损切换。
+    pub fn switch_image_syntax_cmd(
+        &mut self,
+        range: Range<usize>,
+        to_html: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.readonly || range.end > self.editor.doc.len() {
+            return;
+        }
+        let raw = self.editor.doc.slice(range.clone());
+        if let Some(updated) = pumice_core::switch_image_syntax(&raw, to_html)
+            && updated != raw
+        {
+            self.replace_with_selection(
+                range.clone(),
+                &updated,
+                Selection::caret(range.start + updated.len()),
+                cx,
+            );
+            self.selected_picture = Some(range.start);
+        }
+        self.editor.focus.focus(window);
+    }
+
+    /// 右键菜单：替换单张图片源码中的目标地址，保留 alt/title/style。
+    pub fn replace_single_image_src(
+        &mut self,
+        range: Range<usize>,
+        new_src: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.readonly || range.end > self.editor.doc.len() {
+            return;
+        }
+        let raw = self.editor.doc.slice(range.clone());
+        if let Some(updated) = pumice_core::replace_image_src(&raw, new_src)
+            && updated != raw
+        {
+            self.replace_with_selection(
+                range.clone(),
+                &updated,
+                Selection::caret(range.start + updated.len()),
+                cx,
+            );
+            self.selected_picture = Some(range.start);
+        }
+        self.editor.focus.focus(window);
+    }
+
+    /// 右键菜单：删除文档中的图片引用语法。
+    pub fn delete_image_syntax_cmd(
+        &mut self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.readonly || range.end > self.editor.doc.len() {
+            return;
+        }
+        self.selected_picture = None;
+        self.replace_with_selection(range.clone(), "", Selection::caret(range.start), cx);
+        self.editor.focus.focus(window);
+    }
+
+    /// 右键菜单：进入公式块 / 图表块 / HTML 块的源码编辑态。
+    pub fn enter_raw_block_edit_cmd(
+        &mut self,
+        kind: super::context::ContextRawBlockKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.readonly {
+            return;
+        }
+        match kind {
+            super::context::ContextRawBlockKind::Math(start) => self.open_math(start, window, cx),
+            super::context::ContextRawBlockKind::Diagram(start) => {
+                self.open_diagram(start, window, cx)
+            }
+            super::context::ContextRawBlockKind::Html(start) => self.open_html(start, window, cx),
+        }
+    }
+
+    /// 右键菜单：打开命中的超链接（支持 `#锚点` 跳转与外部 URL）。
+    pub fn open_context_link_cmd(
+        &mut self,
+        target: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(fragment) = trimmed.strip_prefix('#') {
+            if let Some(position) = self.editor.parsed.heading_anchor(fragment) {
+                self.jump_top(position, window, cx);
+            }
+        } else {
+            cx.open_url(trimmed);
+        }
+        self.editor.focus.focus(window);
+    }
+
+    /// 右键菜单：删除指定范围所在的顶层块。
+    pub fn delete_block_at_cmd(
+        &mut self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.readonly {
+            return;
+        }
+        if !self.editor.source && self.table.selected.is_some() {
+            table::grid_delete_table(self, range, window, cx);
+            return;
+        }
+        let at = range.start.min(self.editor.doc.len());
+        self.editor.selection = Selection::caret(at);
+        self.apply_toolbar_format(pumice_core::FormatCmd::DeleteBlock, window, cx);
+    }
+
+    /// 右键菜单：表格动作统一调度入口。
+    pub fn run_table_context_action(
+        &mut self,
+        table_range: Range<usize>,
+        cell: table::Cell,
+        action: TableContextAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if action == TableContextAction::CopyTable {
+            if table::grid_copy_table(self, Some(table_range), self.markdown_options, cx) {
+                cx.emit(EditorEvent::Notice("已复制表格".into()));
+            }
+            self.editor.focus.focus(window);
+            return;
+        }
+        if self.readonly {
+            return;
+        }
+        // 确保目标表格和单元格处于激活态。
+        if self
+            .table
+            .selected
+            .is_none_or(|s| s.start != table_range.start)
+        {
+            self.table.selected = Some(crate::features::table::TableState::selection_for(
+                table_range.clone(),
+                cell,
+            ));
+            let _ = table::actions::sync_active_span(self);
+        }
+        match action {
+            TableContextAction::InsertRowAbove => table::grid_insert_row_above(self, window, cx),
+            TableContextAction::InsertRowBelow => table::grid_insert_row_below(self, window, cx),
+            TableContextAction::InsertColBefore => {
+                table::grid_insert_column_before(self, window, cx)
+            }
+            TableContextAction::InsertColAfter => table::grid_insert_column_after(self, window, cx),
+            TableContextAction::MoveRowUp => table::grid_move_row_up(self, window, cx),
+            TableContextAction::MoveRowDown => table::grid_move_row_down(self, window, cx),
+            TableContextAction::MoveColLeft => table::grid_move_column_left(self, window, cx),
+            TableContextAction::MoveColRight => table::grid_move_column_right(self, window, cx),
+            TableContextAction::DeleteRow => table::grid_remove_row_shortcut(self, window, cx),
+            TableContextAction::DeleteCol => table::grid_remove_column(self, window, cx),
+            TableContextAction::CopyTable => {}
+            TableContextAction::ReformatTable => {
+                if table::grid_reformat_table(self, window, cx) {
+                    cx.emit(EditorEvent::Notice("已格式化表格源码".into()));
+                }
+            }
+            TableContextAction::DeleteTable => {
+                table::grid_delete_table(self, table_range, window, cx)
+            }
+        }
+    }
+
+    /// 构造指定公式的完整 MathJax 渲染键（包含文档前置宏、自动编号与已知 `\label`）。
+    pub(super) fn build_math_export_key(
+        &self,
+        ctx_math: &super::context::ContextMath,
+    ) -> super::math_render::Key {
+        let text = self.editor.doc.snapshot().to_string();
+        let md = &self.editor.parsed;
+        let opts = self.markdown_options;
+        let tags_mode = super::math_render::MathTagsMode::from(opts.auto_numbering);
+        let eq_seed = if ctx_math.kind == pumice_core::MathKind::Display {
+            md.math_index.eq_seed_for(ctx_math.range.start)
+        } else {
+            0
+        };
+        let preamble = md
+            .math_index
+            .preamble_before(&text, ctx_math.range.start)
+            .map(std::sync::Arc::<str>::from);
+        let known_labels = {
+            let list = md.math_index.known_labels();
+            (!list.is_empty()).then(|| std::sync::Arc::<[(String, String)]>::from(list))
+        };
+        super::math_render::Key::with_context(
+            ctx_math.tex.clone(),
+            ctx_math.kind,
+            160,
+            false,
+            tags_mode,
+            opts.allow_physics_conflict,
+            eq_seed,
+            preamble,
+            known_labels,
+        )
+    }
+
+    /// 优先取缓存的公式导出 SVG，若未命中则在后台线程同步渲染（返回带浅色墨色的独立 SVG）。
+    pub(super) fn resolve_math_export_svg_task(
+        &self,
+        ctx_math: &super::context::ContextMath,
+    ) -> (Option<String>, super::math_render::Key) {
+        let key = self.build_math_export_key(ctx_math);
+        let cached = self.math_renderer.cached_export_svg(&key);
+        (cached, key)
+    }
+
+    /// 右键菜单：公式「复制到 MS Word」/「复制为 MathML」。
+    pub fn copy_math_as_mathml_cmd(
+        &mut self,
+        ctx_math: super::context::ContextMath,
+        for_word: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let key = self.build_math_export_key(&ctx_math);
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { super::math_render::MathRenderer::render_mathml_blocking(key) })
+                .await;
+            _ = weak.update(cx, |_, cx| match res {
+                Ok(mml) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(mml));
+                    let msg = if for_word {
+                        "已复制公式（可直接粘贴到 MS Word）"
+                    } else {
+                        "已复制为 MathML"
+                    };
+                    cx.emit(EditorEvent::Notice(msg.into()));
+                }
+                Err(err) => {
+                    cx.emit(EditorEvent::Notice(format!("导出 MathML 失败：{err}")));
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 右键菜单：公式「复制为图片」（导出高分 PNG + CF_DIB）。
+    pub fn copy_math_as_image_cmd(
+        &mut self,
+        ctx_math: super::context::ContextMath,
+        cx: &mut Context<Self>,
+    ) {
+        let (cached, key) = self.resolve_math_export_svg_task(&ctx_math);
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let svg = match cached {
+                        Some(s) => s,
+                        None => super::math_render::MathRenderer::render_export_svgs_blocking(
+                            vec![key],
+                        )
+                        .into_iter()
+                        .next()
+                        .flatten()
+                        .ok_or_else(|| "公式渲染为 SVG 失败".to_owned())?,
+                    };
+                    let styled = svg.replace("currentColor", "#1f2328");
+                    let (w, h, rgba, png) =
+                        crate::ui::clipboard::rasterize_svg_to_rgba_and_png(&styled, 3.0)
+                            .map_err(|e| e.to_string())?;
+                    crate::ui::clipboard::write_image_rgba_and_png(w, h, &rgba, &png)
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            _ = weak.update(cx, |_, cx| match res {
+                Ok(()) => cx.emit(EditorEvent::Notice("已复制公式为图片".into())),
+                Err(err) => cx.emit(EditorEvent::Notice(format!("复制公式图片失败：{err}"))),
+            });
+        })
+        .detach();
+    }
+
+    /// 右键菜单：图表「复制为 HTML 代码」（SVG HTML）。
+    pub fn copy_diagram_as_html_cmd(
+        &mut self,
+        source: String,
+        dark: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let key = super::diagram_render::DiagramKey {
+            source: source.clone(),
+            dark,
+        };
+        let cached = self.diagram_renderer.cached_svg(&key);
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    match cached {
+                        Some(svg) => Ok(svg),
+                        None => super::diagram_render::DiagramRenderer::render_export_svg_blocking(
+                            source, dark,
+                        ),
+                    }
+                })
+                .await;
+            _ = weak.update(cx, |_, cx| match res {
+                Ok(svg) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(svg));
+                    cx.emit(EditorEvent::Notice("已复制图表 SVG HTML".into()));
+                }
+                Err(err) => cx.emit(EditorEvent::Notice(format!("导出图表失败：{err}"))),
+            });
+        })
+        .detach();
+    }
+
+    /// 右键菜单：图表「复制为图片」（PNG + CF_DIB）。
+    pub fn copy_diagram_as_image_cmd(
+        &mut self,
+        source: String,
+        dark: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let key = super::diagram_render::DiagramKey {
+            source: source.clone(),
+            dark,
+        };
+        let cached = self.diagram_renderer.cached_svg(&key);
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let svg = match cached {
+                        Some(svg) => svg,
+                        None => super::diagram_render::DiagramRenderer::render_export_svg_blocking(
+                            source, dark,
+                        )?,
+                    };
+                    let (w, h, rgba, png) =
+                        crate::ui::clipboard::rasterize_svg_to_rgba_and_png(&svg, 2.0)
+                            .map_err(|e| e.to_string())?;
+                    crate::ui::clipboard::write_image_rgba_and_png(w, h, &rgba, &png)
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            _ = weak.update(cx, |_, cx| match res {
+                Ok(()) => cx.emit(EditorEvent::Notice("已复制图表为图片".into())),
+                Err(err) => cx.emit(EditorEvent::Notice(format!("复制图表图片失败：{err}"))),
+            });
+        })
+        .detach();
+    }
+
+    /// 导出公式为 PNG 或 SVG 字节（供 Workspace「将公式另存为…」使用）。
+    pub fn export_math_bytes(
+        &self,
+        ctx_math: &super::context::ContextMath,
+        as_svg: bool,
+        cx: &App,
+    ) -> Task<Result<Vec<u8>, String>> {
+        let (cached, key) = self.resolve_math_export_svg_task(ctx_math);
+        cx.background_executor().spawn(async move {
+            let svg = match cached {
+                Some(s) => s,
+                None => super::math_render::MathRenderer::render_export_svgs_blocking(vec![key])
+                    .into_iter()
+                    .next()
+                    .flatten()
+                    .ok_or_else(|| "公式渲染为 SVG 失败".to_owned())?,
+            };
+            let styled = svg.replace("currentColor", "#1f2328");
+            if as_svg {
+                Ok(styled.into_bytes())
+            } else {
+                let (_, _, _, png) =
+                    crate::ui::clipboard::rasterize_svg_to_rgba_and_png(&styled, 3.0)
+                        .map_err(|e| e.to_string())?;
+                Ok(png)
+            }
+        })
+    }
+
+    /// 导出图表为 PNG 或 SVG 字节（供 Workspace「将图表另存为…」使用）。
+    pub fn export_diagram_bytes(
+        &self,
+        source: String,
+        dark: bool,
+        as_svg: bool,
+        cx: &App,
+    ) -> Task<Result<Vec<u8>, String>> {
+        let key = super::diagram_render::DiagramKey {
+            source: source.clone(),
+            dark,
+        };
+        let cached = self.diagram_renderer.cached_svg(&key);
+        cx.background_executor().spawn(async move {
+            let svg = match cached {
+                Some(svg) => svg,
+                None => {
+                    super::diagram_render::DiagramRenderer::render_export_svg_blocking(source, dark)?
+                }
+            };
+            if as_svg {
+                Ok(svg.into_bytes())
+            } else {
+                let (_, _, _, png) =
+                    crate::ui::clipboard::rasterize_svg_to_rgba_and_png(&svg, 2.0)
+                        .map_err(|e| e.to_string())?;
+                Ok(png)
+            }
+        })
+    }
+}
+
+/// 表格右键子菜单动作枚举。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableContextAction {
+    InsertRowAbove,
+    InsertRowBelow,
+    InsertColBefore,
+    InsertColAfter,
+    MoveRowUp,
+    MoveRowDown,
+    MoveColLeft,
+    MoveColRight,
+    DeleteRow,
+    DeleteCol,
+    CopyTable,
+    ReformatTable,
+    DeleteTable,
+}
+
 fn extract_remote_image_targets(text: &str) -> Vec<String> {
     let lower = text.to_ascii_lowercase();
     if !lower.contains("http://") && !lower.contains("https://") && !text.contains("//") {

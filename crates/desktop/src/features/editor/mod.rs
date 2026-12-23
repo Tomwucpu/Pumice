@@ -3,6 +3,7 @@
 mod block_view;
 pub mod code_block;
 mod commands;
+pub mod context;
 mod diagram_edit;
 mod diagram_render;
 mod diagram_vector;
@@ -64,6 +65,11 @@ use crate::ui::{
     theme::{ActiveTheme, EditorScale, Theme, metrics},
 };
 
+pub use commands::TableContextAction;
+pub use context::{
+    ContextBlockKind, ContextImage, ContextRawBlockKind, ContextTable, EditorContextMenuRequest,
+    EditorContextSnapshot, SaveMediaKind,
+};
 pub use pumice_core::{DocStats, SelectionStats, count_selection_stats};
 pub use state::{EditorState, PrebuiltDocument};
 
@@ -105,6 +111,7 @@ pub enum EditorEvent {
     SourceToggled,
     ZoomWheelStep(i32),
     Notice(String),
+    OpenContextMenu(context::EditorContextMenuRequest),
 }
 
 /// 编辑器工具栏所需的当前块语义种类。
@@ -366,7 +373,9 @@ impl EditorView {
             math_previews: RefCell::new(HashMap::new()),
             math_error_wake_pending: std::cell::Cell::new(false),
             math_error_timer: None,
-            diagram_renderer: Rc::new(diagram_render::DiagramRenderer::default()),
+            diagram_renderer: Rc::new(diagram_render::DiagramRenderer::new(
+                cx.text_system().clone(),
+            )),
             diagram_watch: None,
             diagram_edit: None,
             diagram_previews: RefCell::new(HashMap::new()),
@@ -2006,6 +2015,21 @@ impl PictureHost for EditorView {
         self.editor.focus.focus(window);
         cx.notify();
     }
+
+    fn open_picture_context_menu(
+        &mut self,
+        start: usize,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_editor_right_click(
+            pos,
+            Some(context::ExplicitRightClickTarget::Picture(start)),
+            window,
+            cx,
+        );
+    }
 }
 
 impl CodeBlockHost for EditorView {
@@ -2463,6 +2487,22 @@ impl TableHost for EditorView {
 
     fn clear_cell_layouts(&self) {
         self.cell_layouts.borrow_mut().clear();
+    }
+
+    fn open_table_context_menu(
+        &mut self,
+        table_range: Range<usize>,
+        cell: table::Cell,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_editor_right_click(
+            pos,
+            Some(context::ExplicitRightClickTarget::TableCell { table_range, cell }),
+            window,
+            cx,
+        );
     }
 }
 

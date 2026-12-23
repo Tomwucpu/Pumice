@@ -33,6 +33,11 @@ pub enum FormatCmd {
     TableWithSize { rows: usize, cols: usize },
     HorizontalRule,
     Alert(AlertKind),
+    InsertFootnote,
+    InsertLinkReference,
+    InsertToc,
+    Indent,
+    Outdent,
     InsertParagraphBefore,
     InsertParagraphAfter,
     DeleteBlock,
@@ -650,6 +655,230 @@ fn plan_alert(
     edit(start..end, out, caret)
 }
 
+fn next_footnote_number(md: &Markdown) -> usize {
+    let mut used = std::collections::HashSet::new();
+    for def in &md.footnote_defs {
+        if let Ok(n) = def.key.parse::<usize>() {
+            used.insert(n);
+        }
+    }
+    for fref in &md.footnote_refs {
+        if let Ok(n) = fref.key.parse::<usize>() {
+            used.insert(n);
+        }
+    }
+    let mut n = 1usize;
+    while used.contains(&n) {
+        n += 1;
+    }
+    n
+}
+
+fn plan_insert_footnote(
+    text: &str,
+    md: &Markdown,
+    at: usize,
+    start: usize,
+    end: usize,
+    nl: &str,
+) -> EditPlan {
+    let n = next_footnote_number(md);
+    let snippet = format!("[^{n}]: ");
+    if !is_in_literal_or_hr(text, md, at)
+        && enclosing_table(text, md, at).is_none()
+        && text[start..end].trim().is_empty()
+    {
+        let caret = start + snippet.len();
+        return edit(start..end, snippet, caret);
+    }
+    let block = enclosing_top_block_range(text, md, at);
+    let replacement = format!("{nl}{nl}{snippet}");
+    let caret = block.end + replacement.len();
+    edit(block.end..block.end, replacement, caret)
+}
+
+fn plan_insert_link_reference(
+    text: &str,
+    md: &Markdown,
+    at: usize,
+    start: usize,
+    end: usize,
+    nl: &str,
+) -> EditPlan {
+    let snippet = "[label]: url";
+    if !is_in_literal_or_hr(text, md, at)
+        && enclosing_table(text, md, at).is_none()
+        && text[start..end].trim().is_empty()
+    {
+        return EditPlan {
+            range: start..end,
+            replacement: snippet.to_owned(),
+            selection: Selection {
+                anchor: start + 1,
+                head: start + 6,
+            },
+            expand_owner: None,
+        };
+    }
+    let block = enclosing_top_block_range(text, md, at);
+    let prefix = format!("{nl}{nl}");
+    let base = block.end + prefix.len();
+    EditPlan {
+        range: block.end..block.end,
+        replacement: format!("{prefix}{snippet}"),
+        selection: Selection {
+            anchor: base + 1,
+            head: base + 6,
+        },
+        expand_owner: None,
+    }
+}
+
+fn plan_insert_toc(
+    text: &str,
+    md: &Markdown,
+    at: usize,
+    start: usize,
+    end: usize,
+    nl: &str,
+) -> EditPlan {
+    let snippet = "[TOC]";
+    if !is_in_literal_or_hr(text, md, at)
+        && enclosing_table(text, md, at).is_none()
+        && text[start..end].trim().is_empty()
+    {
+        let caret = start + snippet.len();
+        return edit(start..end, snippet, caret);
+    }
+    let block = enclosing_top_block_range(text, md, at);
+    let replacement = format!("{nl}{nl}{snippet}");
+    let caret = block.end + replacement.len();
+    edit(block.end..block.end, replacement, caret)
+}
+
+fn plan_indent_or_outdent(
+    text: &str,
+    sel: Selection,
+    start: usize,
+    end: usize,
+    indent: IndentOptions,
+    outdent: bool,
+) -> EditPlan {
+    let quote_prefix = format_quote_prefix(indent);
+    let value = &text[start..end];
+    let mut out = String::with_capacity(value.len() + 8);
+    let mut delta_anchor: isize = 0;
+    let mut delta_head: isize = 0;
+    let mut line_start = start;
+    let mut touched = false;
+
+    for (idx, row) in value.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let cr = if row.ends_with('\r') { "\r" } else { "" };
+        let line = row.strip_suffix('\r').unwrap_or(row);
+        if let Some(pre) = parse_prefix(line) {
+            if !pre.marker.is_empty() {
+                if outdent {
+                    if let Some((at_pos, len)) = crate::dedent_line_with(line, line_start, indent) {
+                        let rel = at_pos - line_start;
+                        out.push_str(&line[..rel]);
+                        out.push_str(&line[rel + len..]);
+                        touched = true;
+                        if sel.anchor > at_pos {
+                            delta_anchor -= (sel.anchor - at_pos).min(len) as isize;
+                        }
+                        if sel.head > at_pos {
+                            delta_head -= (sel.head - at_pos).min(len) as isize;
+                        }
+                    } else if !pre.quote.is_empty()
+                        && let Some(stripped) = strip_single_quote_prefix(line)
+                    {
+                        let removed = line.len() - stripped.len();
+                        out.push_str(stripped);
+                        touched = true;
+                        if sel.anchor > line_start {
+                            delta_anchor -= (sel.anchor - line_start).min(removed) as isize;
+                        }
+                        if sel.head > line_start {
+                            delta_head -= (sel.head - line_start).min(removed) as isize;
+                        }
+                    } else {
+                        out.push_str(line);
+                    }
+                } else if let Some((at_pos, ins)) =
+                    crate::indent_line_with(line, line_start, indent)
+                {
+                    let rel = at_pos - line_start;
+                    out.push_str(&line[..rel]);
+                    out.push_str(&ins);
+                    out.push_str(&line[rel..]);
+                    touched = true;
+                    if sel.anchor >= at_pos {
+                        delta_anchor += ins.len() as isize;
+                    }
+                    if sel.head >= at_pos {
+                        delta_head += ins.len() as isize;
+                    }
+                } else {
+                    out.push_str(line);
+                }
+            } else if !pre.quote.is_empty() {
+                if outdent {
+                    if let Some(stripped) = strip_single_quote_prefix(line) {
+                        let removed = line.len() - stripped.len();
+                        out.push_str(stripped);
+                        touched = true;
+                        if sel.anchor > line_start {
+                            delta_anchor -= (sel.anchor - line_start).min(removed) as isize;
+                        }
+                        if sel.head > line_start {
+                            delta_head -= (sel.head - line_start).min(removed) as isize;
+                        }
+                    } else {
+                        out.push_str(line);
+                    }
+                } else {
+                    out.push_str(&quote_prefix);
+                    out.push_str(line);
+                    touched = true;
+                    if sel.anchor >= line_start {
+                        delta_anchor += quote_prefix.len() as isize;
+                    }
+                    if sel.head >= line_start {
+                        delta_head += quote_prefix.len() as isize;
+                    }
+                }
+            } else {
+                out.push_str(line);
+            }
+        } else {
+            out.push_str(line);
+        }
+        out.push_str(cr);
+        line_start += row.len() + 1;
+    }
+
+    if !touched {
+        return EditPlan {
+            range: sel.head..sel.head,
+            replacement: String::new(),
+            selection: sel,
+            expand_owner: None,
+        };
+    }
+
+    let anchor = (sel.anchor as isize + delta_anchor).max(start as isize) as usize;
+    let head = (sel.head as isize + delta_head).max(start as isize) as usize;
+    EditPlan {
+        range: start..end,
+        replacement: out,
+        selection: Selection { anchor, head },
+        expand_owner: None,
+    }
+}
+
 fn plan_insert_paragraph_before(text: &str, md: &Markdown, at: usize, nl: &str) -> EditPlan {
     let block = enclosing_top_block_range(text, md, at);
     if block.start == 0 {
@@ -990,6 +1219,29 @@ pub fn plan_format_with(
         }
         let plan = plan_alert(text, md, at, start, end, nl, kind);
         return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode);
+    }
+    if cmd == InsertFootnote {
+        let plan = plan_insert_footnote(text, md, at, start, end, nl);
+        return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode);
+    }
+    if cmd == InsertLinkReference {
+        let plan = plan_insert_link_reference(text, md, at, start, end, nl);
+        return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode);
+    }
+    if cmd == InsertToc {
+        let plan = plan_insert_toc(text, md, at, start, end, nl);
+        return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode);
+    }
+    if matches!(cmd, Indent | Outdent) {
+        if literal_or_hr || enclosing_table(text, md, at).is_some() {
+            return EditPlan {
+                range: sel.head..sel.head,
+                replacement: String::new(),
+                selection: sel,
+                expand_owner: None,
+            };
+        }
+        return plan_indent_or_outdent(text, sel, start, end, opts.indent, cmd == Outdent);
     }
     if cmd == InsertParagraphBefore {
         return plan_insert_paragraph_before(text, md, at, nl);
@@ -1705,5 +1957,42 @@ mod tests {
         assert_eq!(out, "标题\r\n正文");
         let (out, _) = apply(crlf_h1, Selection::caret(0), FormatCmd::Heading(3));
         assert_eq!(out, "### 标题\r\n正文");
+    }
+
+    #[test]
+    fn insert_footnote_link_ref_and_toc_work_on_empty_and_nonempty_lines() {
+        // 空行直接原地插入脚注、链接引用与内容目录。
+        let (out, sel) = apply("", Selection::caret(0), FormatCmd::InsertFootnote);
+        assert_eq!(out, "[^1]: ");
+        assert_eq!(sel, Selection::caret(out.len()));
+
+        // 已有 [^1] 与 [^2] 时自动递增到 [^3]。
+        let doc = "正文[^1]\n\n[^1]: 一\n\n[^2]: 二";
+        let (out, sel) = apply(doc, Selection::caret(0), FormatCmd::InsertFootnote);
+        assert!(out.contains("\n\n[^3]: "));
+        assert_eq!(sel, Selection::caret(out.find("[^3]: ").unwrap() + "[^3]: ".len()));
+
+        let (out, sel) = apply("", Selection::caret(0), FormatCmd::InsertLinkReference);
+        assert_eq!(out, "[label]: url");
+        assert_eq!(&out[sel.range()], "label");
+
+        let (out, sel) = apply("段落内容", Selection::caret(3), FormatCmd::InsertToc);
+        assert_eq!(out, "段落内容\n\n[TOC]");
+        assert_eq!(sel, Selection::caret(out.len()));
+    }
+
+    #[test]
+    fn indent_and_outdent_support_lists_and_quotes() {
+        let (out, _) = apply("- 列表项", Selection::caret(2), FormatCmd::Indent);
+        assert_eq!(out, "  - 列表项");
+        let (out, _) = apply(&out, Selection::caret(4), FormatCmd::Outdent);
+        assert_eq!(out, "- 列表项");
+
+        let (out, _) = apply("> 引用文本", Selection::caret(2), FormatCmd::Indent);
+        assert_eq!(out, "> > 引用文本");
+        let (out, _) = apply(&out, Selection::caret(4), FormatCmd::Outdent);
+        assert_eq!(out, "> 引用文本");
+        let (out, _) = apply(&out, Selection::caret(2), FormatCmd::Outdent);
+        assert_eq!(out, "引用文本");
     }
 }

@@ -747,3 +747,68 @@ globalThis.__pumiceRender = function (id, tex, display, options) {
       __pumiceFinish(id, JSON.stringify({ error: msg }));
     });
 };
+
+async function convertToMml(tex, display, options) {
+  const opts = options || {};
+  const tagsMode =
+    opts.tagsMode === "ams" || opts.tagsMode === "all" ? opts.tagsMode : "none";
+  const enablePhysics = Boolean(opts.enablePhysics);
+  const eqStart = Number.isFinite(opts.equationStart) ? Math.max(0, opts.equationStart | 0) : 0;
+  const knownLabels = Array.isArray(opts.knownLabels) ? opts.knownLabels : null;
+  const macroPreamble = typeof opts.macroPreamble === "string" ? opts.macroPreamble : "";
+  const needsXypic = XYPIC_RE.test(tex) || (macroPreamble ? XYPIC_RE.test(macroPreamble) : false);
+
+  if (needsXypic) {
+    await ensureXypic();
+  }
+
+  const STATE = MathJax._.core.MathItem.STATE;
+  const convOpts = {
+    display,
+    em: 16,
+    ex: 8,
+    containerWidth: 720,
+    family: cjkFamily,
+    end: STATE.CONVERT
+  };
+
+  while (true) {
+    try {
+      const { texJax, doc } = createTeXDocument(tagsMode, enablePhysics, needsXypic);
+      texJax.parseOptions.tags.reset(eqStart);
+      applyKnownLabels(texJax, knownLabels);
+
+      if (macroPreamble) {
+        try {
+          doc.convert(macroPreamble, Object.assign({}, convOpts, { display: true }));
+        } catch (err) {
+          if (err && err.retry) throw err;
+        }
+        texJax.parseOptions.tags.reset(eqStart);
+        applyKnownLabels(texJax, knownLabels);
+      }
+
+      const root = doc.convert(tex, convOpts);
+      const Visitor = MathJax._.core.MmlTree.SerializedMmlVisitor.SerializedMmlVisitor;
+      const visitor = new Visitor();
+      return visitor.visitTree(root);
+    } catch (error) {
+      if (!error || !error.retry) throw error;
+      await error.retry;
+    }
+  }
+}
+
+globalThis.__pumiceTexToMml = function (id, tex, display, options) {
+  convertToMml(tex, display, options)
+    .then(mathml => {
+      if (!mathml || typeof mathml !== "string") {
+        throw new Error("MathJax 未生成 MathML");
+      }
+      __pumiceFinish(id, JSON.stringify({ mathml }));
+    })
+    .catch(error => {
+      const msg = String(error && error.message ? error.message : error).split("\n")[0];
+      __pumiceFinish(id, JSON.stringify({ error: msg }));
+    });
+};

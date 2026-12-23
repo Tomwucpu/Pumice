@@ -40,6 +40,14 @@ pub trait PictureHost: Sized + 'static {
         window: &mut Window,
         cx: &mut Context<Self>,
     );
+    fn open_picture_context_menu(
+        &mut self,
+        _start: usize,
+        _pos: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+    }
 }
 
 #[derive(Clone)]
@@ -491,6 +499,7 @@ pub fn append_picture_decorations<H: PictureHost>(
         }
         let selected = host.selected_picture() == Some(picture.range.start);
         let owner = entity.clone();
+        let owner_right = entity.clone();
         let alt = picture.alt_range(&host.slice_doc(picture.range.clone()));
 
         let mut frame = div()
@@ -502,6 +511,13 @@ pub fn append_picture_decorations<H: PictureHost>(
             .overflow_hidden()
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                cx.stop_propagation();
+                let pos = event.position;
+                owner_right.update(cx, |this, cx| {
+                    this.open_picture_context_menu(start, pos, window, cx);
+                });
+            })
             .on_click(move |_, window, cx| {
                 let alt_range = alt.clone();
                 owner.update(cx, |this, cx| {

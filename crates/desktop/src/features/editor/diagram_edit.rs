@@ -502,6 +502,7 @@ impl EditorView {
         };
 
         let click_owner = entity.clone();
+        let right_owner = entity.clone();
 
         // 未点击态无边框、无背景、无卡片内边距，直接按正文宽度等比呈现；悬停右上角淡入源码工具条。
         let card = div()
@@ -512,6 +513,20 @@ impl EditorView {
             .items_center()
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                cx.stop_propagation();
+                let pos = event.position;
+                right_owner.update(cx, |this, cx| {
+                    this.handle_editor_right_click(
+                        pos,
+                        Some(super::context::ExplicitRightClickTarget::DiagramBlock(
+                            block_start,
+                        )),
+                        window,
+                        cx,
+                    );
+                });
+            })
             .on_click(move |_, win, cx| {
                 click_owner.update(cx, |this, cx| {
                     this.open_diagram(block_start, win, cx);
@@ -650,6 +665,7 @@ impl EditorView {
             }
         };
 
+        let right_owner = entity.clone();
         let mut container = div()
             .id(("mermaid-live-preview", block_start))
             .mt(px(PREVIEW_GAP * reveal_progress))
@@ -659,6 +675,20 @@ impl EditorView {
             .items_center()
             .gap(px(6.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                cx.stop_propagation();
+                let pos = event.position;
+                right_owner.update(cx, |this, cx| {
+                    this.handle_editor_right_click(
+                        pos,
+                        Some(super::context::ExplicitRightClickTarget::DiagramBlock(
+                            block_start,
+                        )),
+                        window,
+                        cx,
+                    );
+                });
+            })
             .child(body);
         if !empty_source {
             let toolbar = self.mermaid_preview_toolbar(

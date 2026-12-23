@@ -1350,7 +1350,23 @@ impl EditorView {
             entity,
             code_block::ToolbarScope::Card,
         );
-        let container = div().id(("math-card", start)).w(width).child(child);
+        let right_owner = entity.clone();
+        let container = div()
+            .id(("math-card", start))
+            .w(width)
+            .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                cx.stop_propagation();
+                let pos = event.position;
+                right_owner.update(cx, |this, cx| {
+                    this.handle_editor_right_click(
+                        pos,
+                        Some(super::context::ExplicitRightClickTarget::MathBlock(start)),
+                        window,
+                        cx,
+                    );
+                });
+            })
+            .child(child);
         self.attach_preview_hover_toolbar(
             container,
             format!("math:{start}").into(),

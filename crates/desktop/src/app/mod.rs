@@ -3,6 +3,7 @@
 pub mod bindings;
 mod content_footer;
 mod drop;
+mod editor_context_menu;
 mod editor_toolbar;
 mod file_menu;
 mod files;

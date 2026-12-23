@@ -1,16 +1,20 @@
-//! 后台纯 Rust Mermaid 渲染引擎（基于 merman），带 32 MiB 像素字节预算 LRU 缓存与 45s 空闲回收。
+//! 后台纯 Rust Mermaid 渲染引擎（基于 merman），带 48 MiB 字节预算 LRU 缓存与 300s 空闲回收。
 
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
-use gpui::RenderImage;
+use gpui::{Font, FontId, FontStyle, FontWeight, RenderImage, SharedString, TextSystem, px};
 use merman::{
     DrawList, MermaidConfig, OperationControl, RenderError, Renderer, SvgOutput,
-    svg::{NativeMathFallbackPolicy, RenderCapability, SvgPipeline, TextMeasurementPolicy},
+    svg::{
+        LineTextMeasurer, LineTextMetrics, MeasurementProfileId, NativeMathFallbackPolicy,
+        RenderCapability, SvgOutputProfile, SvgPipeline, TextMeasurementPolicy,
+        TextMeasurementProfileIdentity, TextStyle,
+    },
     theme::{
         Appearance, BuiltinPreset, Color, ThemeCompiler, ThemeDocument, ThemePrecedence,
         ThemeSelection,
@@ -95,9 +99,22 @@ enum Entry {
     Finished(RenderedDiagram),
 }
 
+const MAX_MEASURE_CACHE_ENTRIES: usize = 2048;
+
 #[derive(Default)]
 pub(super) struct DiagramRenderer {
     cache: RefCell<Cache>,
+}
+
+impl DiagramRenderer {
+    /// 注入 GPUI `TextSystem`（与 DirectWrite 绘制管线同源），使 `merman` 布局阶段使用真实字形度量。
+    pub fn new(text_system: Arc<TextSystem>) -> Self {
+        let mut cache = Cache::default();
+        cache.text_system = Some(text_system);
+        Self {
+            cache: RefCell::new(cache),
+        }
+    }
 }
 
 struct Cache {
@@ -113,6 +130,7 @@ struct Cache {
     next_job_id: u64,
     display_scale: f32,
     max_bytes_override: Option<usize>,
+    text_system: Option<Arc<TextSystem>>,
 }
 
 impl Default for Cache {
@@ -128,6 +146,7 @@ impl Default for Cache {
             next_job_id: 0,
             display_scale: DEFAULT_DISPLAY_SCALE,
             max_bytes_override: None,
+            text_system: None,
         }
     }
 }
@@ -204,6 +223,38 @@ impl DiagramRenderer {
             Some(Entry::Finished(Ok(graphic))) => Some(graphic.clone()),
             _ => None,
         }
+    }
+
+    /// 优先返回已缓存的光栅化 SVG，否则返回 `None`（交由后台导出管线同步渲染）。
+    pub fn cached_svg(&self, key: &DiagramKey) -> Option<String> {
+        let cache = self.cache.borrow();
+        match cache.values.get(key) {
+            Some(Entry::Finished(Ok(DiagramGraphic::Raster(img)))) if !img.svg.is_empty() => {
+                Some(img.svg.to_string())
+            }
+            _ => None,
+        }
+    }
+
+    /// 在独立 8 MiB 栈线程中将 Mermaid 源码渲染为自包含 SVG（供导出 PNG/SVG 与复制为图片/HTML 使用）。
+    pub fn render_export_svg_blocking(source: String, dark: bool) -> Result<String, String> {
+        if source.trim().is_empty() {
+            return Err("图表源码为空".to_owned());
+        }
+        std::thread::Builder::new()
+            .name("pumice-diagram-export".to_owned())
+            .stack_size(WORKER_STACK_BYTES)
+            .spawn(move || {
+                let renderer = build_merman_renderer(dark, false, None)?;
+                match render_svg_resvg_safe(&renderer, &source, OperationControl::default()) {
+                    SvgRenderOutcome::Output(out) => Ok(out.svg().to_owned()),
+                    SvgRenderOutcome::Cancelled => Err("图表导出已取消".to_owned()),
+                    SvgRenderOutcome::Error(err) => Err(err),
+                }
+            })
+            .map_err(|e| format!("无法启动图表导出线程：{e}"))?
+            .join()
+            .map_err(|_| "图表导出线程异常退出".to_owned())?
     }
 
     pub fn notifier(&self) -> RenderNotify {
@@ -301,9 +352,10 @@ impl DiagramRenderer {
             if !pending.is_empty() {
                 let notify = cache.notify.clone();
                 let scale = cache.display_scale;
+                let text_system = cache.text_system.clone();
                 let worker = cache
                     .worker
-                    .get_or_insert_with(|| Worker::start(notify));
+                    .get_or_insert_with(|| Worker::start(notify, text_system));
                 for (key, job_id) in pending {
                     if matches!(worker.send(key, job_id, scale), SendResult::Closed) {
                         cache.failure = Some("图表渲染器无法启动".to_owned());
@@ -387,7 +439,7 @@ impl Cache {
         let superseded = match send_res {
             SendResult::Queued { superseded } => superseded,
             SendResult::Closed => {
-                let worker = Worker::start(self.notify.clone());
+                let worker = Worker::start(self.notify.clone(), self.text_system.clone());
                 let res = worker.send(key.clone(), job_id, scale);
                 self.worker = Some(worker);
                 match res {
@@ -442,11 +494,15 @@ struct Worker {
 }
 
 impl Worker {
-    fn start(notify: RenderNotify) -> Self {
-        Self::start_with_idle(IDLE_TIMEOUT, notify)
+    fn start(notify: RenderNotify, text_system: Option<Arc<TextSystem>>) -> Self {
+        Self::start_with_idle(IDLE_TIMEOUT, notify, text_system)
     }
 
-    fn start_with_idle(idle_timeout: Duration, notify: RenderNotify) -> Self {
+    fn start_with_idle(
+        idle_timeout: Duration,
+        notify: RenderNotify,
+        text_system: Option<Arc<TextSystem>>,
+    ) -> Self {
         let mailbox = Arc::new(LiveMailbox::new());
         let worker_mailbox = Arc::clone(&mailbox);
         let (output, replies) = mpsc::channel();
@@ -454,7 +510,7 @@ impl Worker {
             .name("pumice-diagram".to_owned())
             .stack_size(WORKER_STACK_BYTES)
             .spawn(move || {
-                run_worker(worker_mailbox, &output, notify, idle_timeout);
+                run_worker(worker_mailbox, &output, notify, idle_timeout, text_system);
             });
         Self { mailbox, replies }
     }
@@ -469,6 +525,7 @@ fn run_worker(
     output: &mpsc::Sender<WorkerMessage>,
     notify: RenderNotify,
     idle_timeout: Duration,
+    text_system: Option<Arc<TextSystem>>,
 ) {
     let mut fonts = FontState::new();
     let mut session: Option<MermanSession> = None;
@@ -490,7 +547,7 @@ fn run_worker(
         let control = OperationControl::new();
         let outcome = match session.as_ref() {
             Some(active) => render_diagram_with_session(&key, active, &mut fonts, control, bounds),
-            None => match MermanSession::new() {
+            None => match MermanSession::new_with_text_system(text_system.clone()) {
                 Ok(active) => {
                     let out = render_diagram_with_session(&key, &active, &mut fonts, control, bounds);
                     session = Some(active);
@@ -528,13 +585,225 @@ struct MermanSession {
     draw_list_dark: Renderer,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct MeasureCacheKey {
+    text: String,
+    family: &'static str,
+    size_milli: u32,
+    weight: u16,
+    style: u8,
+}
+
+/// 复用 GPUI `TextSystem`（Windows DirectWrite）向 `merman` 提供真实字形宽度与 ascent/descent，
+/// 与 `diagram_vector.rs` 绘制管线 100% 同源，且无额外字体内存拷贝、不争用窗口帧级缓存。
+struct GpuiLineTextMeasurer {
+    text_system: Arc<TextSystem>,
+    fonts: Mutex<HashMap<(&'static str, u16, u8), (FontId, Option<FontId>)>>,
+    cache: Mutex<HashMap<MeasureCacheKey, Option<(f64, f64, f64)>>>,
+}
+
+impl GpuiLineTextMeasurer {
+    fn new(text_system: Arc<TextSystem>) -> Self {
+        Self {
+            text_system,
+            fonts: Mutex::new(HashMap::new()),
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn resolve_pair(&self, family: &'static str, weight: u16, style: FontStyle, style_code: u8) -> (FontId, Option<FontId>) {
+        if let Ok(guard) = self.fonts.lock()
+            && let Some(pair) = guard.get(&(family, weight, style_code)).copied()
+        {
+            return pair;
+        }
+        let primary = self.text_system.resolve_font(&Font {
+            family: SharedString::from(family),
+            features: Default::default(),
+            fallbacks: None,
+            weight: FontWeight(f32::from(weight)),
+            style,
+        });
+        let available = self.text_system.all_font_names();
+        let cjk_name = [
+            "Microsoft YaHei",
+            "DengXian",
+            "SimHei",
+            "PingFang SC",
+            "Noto Sans CJK SC",
+            "Noto Sans SC",
+        ]
+        .into_iter()
+        .find(|candidate| available.iter().any(|name| name.eq_ignore_ascii_case(candidate)));
+        let cjk = cjk_name.map(|name| {
+            self.text_system.resolve_font(&Font {
+                family: SharedString::from(name),
+                features: Default::default(),
+                fallbacks: None,
+                weight: FontWeight(f32::from(weight)),
+                style,
+            })
+        });
+        let pair = (primary, cjk);
+        if let Ok(mut guard) = self.fonts.lock() {
+            guard.insert((family, weight, style_code), pair);
+        }
+        pair
+    }
+}
+
+fn is_likely_wide_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x2FFFD
+            | 0x30000..=0x3FFFD
+    )
+}
+
+fn parse_css_weight(raw: Option<&str>) -> u16 {
+    let Some(value) = raw else {
+        return 400;
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "normal" => 400,
+        "bold" | "bolder" => 700,
+        "lighter" => 300,
+        other => other
+            .parse::<u16>()
+            .ok()
+            .filter(|w| (1..=1000).contains(w))
+            .unwrap_or(400),
+    }
+}
+
+fn parse_css_font_style(raw: Option<&str>) -> (FontStyle, u8) {
+    let Some(value) = raw else {
+        return (FontStyle::Normal, 0);
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "italic" => (FontStyle::Italic, 1),
+        "oblique" => (FontStyle::Oblique, 2),
+        _ => (FontStyle::Normal, 0),
+    }
+}
+
+impl LineTextMeasurer for GpuiLineTextMeasurer {
+    fn measure_line(&self, text: &str, style: &TextStyle) -> Option<LineTextMetrics> {
+        if !style.font_size.is_finite() || style.font_size <= 0.0 {
+            return None;
+        }
+        // 多行文本交由 LineTextMeasurerAdapter 拆分后逐行测量。
+        if text.contains('\n') || text.contains('\r') {
+            return None;
+        }
+        if text.is_empty() {
+            return Some(LineTextMetrics::new(
+                0.0,
+                style.font_size * 0.8,
+                style.font_size * 0.2,
+            ));
+        }
+        let family = diagram_vector::pick_font_family_from_css(style.font_family.as_deref());
+        let font_size_f32 = (style.font_size as f32).max(1.0);
+        let weight = parse_css_weight(style.font_weight.as_deref());
+        let (font_style, style_code) = parse_css_font_style(style.font_style.as_deref());
+        let key = MeasureCacheKey {
+            text: text.to_owned(),
+            family,
+            size_milli: (font_size_f32 * 1000.0).round() as u32,
+            weight,
+            style: style_code,
+        };
+        if let Ok(guard) = self.cache.lock()
+            && let Some(cached) = guard.get(&key).copied()
+        {
+            return cached.map(|(w, a, d)| LineTextMetrics::new(w, a, d));
+        }
+        let (primary_id, cjk_id) = self.resolve_pair(family, weight, font_style, style_code);
+        let size_px = px(font_size_f32);
+        let mut width = 0.0_f64;
+        let mut used_cjk = false;
+        for ch in text.chars() {
+            let adv = if let Ok(sz) = self.text_system.advance(primary_id, size_px, ch) {
+                f64::from(f32::from(sz.width))
+            } else if let Some(cid) = cjk_id
+                && let Ok(sz) = self.text_system.advance(cid, size_px, ch)
+            {
+                used_cjk = true;
+                f64::from(f32::from(sz.width))
+            } else if is_likely_wide_char(ch) {
+                used_cjk = true;
+                style.font_size
+            } else if ch == ' ' {
+                style.font_size * 0.28
+            } else {
+                style.font_size * 0.55
+            };
+            if adv.is_finite() && adv >= 0.0 {
+                width += adv;
+            }
+        }
+        let mut ascent = f64::from(f32::from(self.text_system.ascent(primary_id, size_px)));
+        let mut descent = f64::from(f32::from(self.text_system.descent(primary_id, size_px)));
+        if used_cjk && let Some(cid) = cjk_id {
+            ascent = ascent.max(f64::from(f32::from(self.text_system.ascent(cid, size_px))));
+            descent = descent.max(f64::from(f32::from(self.text_system.descent(cid, size_px))));
+        }
+        let value = if width.is_finite()
+            && ascent.is_finite()
+            && descent.is_finite()
+            && width >= 0.0
+            && ascent >= 0.0
+            && descent >= 0.0
+        {
+            Some((width, ascent, descent))
+        } else {
+            None
+        };
+        if let Ok(mut guard) = self.cache.lock() {
+            if guard.len() >= MAX_MEASURE_CACHE_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(key, value);
+        }
+        value.map(|(w, a, d)| LineTextMetrics::new(w, a, d))
+    }
+}
+
+fn build_text_measurement_policy(text_system: Option<Arc<TextSystem>>) -> TextMeasurementPolicy {
+    let Some(text_system) = text_system else {
+        return TextMeasurementPolicy::deterministic();
+    };
+    let identity = TextMeasurementProfileIdentity::new(
+        MeasurementProfileId::new("pumice.gpui-directwrite")
+            .expect("static profile id is valid"),
+        "1",
+    )
+    .expect("static profile version is valid");
+    TextMeasurementPolicy::from_line_measurer(identity, GpuiLineTextMeasurer::new(text_system))
+}
+
 impl MermanSession {
+    #[cfg(test)]
     fn new() -> Result<Self, String> {
+        Self::new_with_text_system(None)
+    }
+
+    fn new_with_text_system(text_system: Option<Arc<TextSystem>>) -> Result<Self, String> {
         Ok(Self {
-            light: build_merman_renderer(false, false)?,
-            dark: build_merman_renderer(true, false)?,
-            draw_list_light: build_merman_renderer(false, true)?,
-            draw_list_dark: build_merman_renderer(true, true)?,
+            light: build_merman_renderer(false, false, text_system.clone())?,
+            dark: build_merman_renderer(true, false, text_system.clone())?,
+            draw_list_light: build_merman_renderer(false, true, text_system.clone())?,
+            draw_list_dark: build_merman_renderer(true, true, text_system)?,
         })
     }
 
@@ -568,7 +837,11 @@ fn build_flat_studio_theme(appearance: Appearance) -> Result<ThemeSelection, Str
     Ok(ThemeSelection::compiled(resolved))
 }
 
-fn build_merman_renderer(dark: bool, compact_draw_list: bool) -> Result<Renderer, String> {
+fn build_merman_renderer(
+    dark: bool,
+    compact_draw_list: bool,
+    text_system: Option<Arc<TextSystem>>,
+) -> Result<Renderer, String> {
     let (appearance, page_bg) = if dark {
         (Appearance::Dark, DARK_PAGE_BG)
     } else {
@@ -593,12 +866,12 @@ fn build_merman_renderer(dark: bool, compact_draw_list: bool) -> Result<Renderer
             "look": "classic",
             "htmlLabels": false,
             "flowchart": { "htmlLabels": false, "curve": "linear" },
-            "fontFamily": "\"Microsoft YaHei\", \"Segoe UI\", \"DejaVu Sans\", sans-serif",
+            "fontFamily": "\"Segoe UI Variable Text\", \"Microsoft YaHei\", \"Segoe UI\", sans-serif",
         }))
     } else {
         MermaidConfig::from_value(serde_json::json!({
             "look": "classic",
-            "fontFamily": "\"Microsoft YaHei\", \"Segoe UI\", \"DejaVu Sans\", sans-serif",
+            "fontFamily": "\"Segoe UI Variable Text\", \"Microsoft YaHei\", \"Segoe UI\", sans-serif",
         }))
     };
 
@@ -607,7 +880,7 @@ fn build_merman_renderer(dark: bool, compact_draw_list: bool) -> Result<Renderer
         .with_svg_pipeline(pipeline)
         .with_native_theme(theme)
         .with_background(page_bg)
-        .with_text_measurement_policy(TextMeasurementPolicy::deterministic())
+        .with_text_measurement_policy(build_text_measurement_policy(text_system))
         .build()
         .map_err(|err| format!("Mermaid 渲染器初始化失败：{err}"))
 }
@@ -628,7 +901,9 @@ fn render_svg_resvg_safe(
     source: &str,
     control: OperationControl,
 ) -> SvgRenderOutcome {
-    let request = renderer.default_svg_request();
+    let request = renderer
+        .default_svg_request()
+        .with_output_profile(SvgOutputProfile::MermaidV12Parity);
     match renderer.render_svg_with(source, request, control.clone()) {
         Ok(output) => SvgRenderOutcome::Output(Box::new(output)),
         Err(RenderError::Cancelled(_)) => SvgRenderOutcome::Cancelled,
@@ -640,7 +915,10 @@ fn render_svg_resvg_safe(
             }
             // 未编译 merman/math 特性时，将 $$ 转义为 HTML 实体以平滑回退为纯文本标签。
             let escaped = source.replace("$$", "&#36;&#36;");
-            match renderer.render_svg_with(&escaped, renderer.default_svg_request(), control) {
+            let retry_req = renderer
+                .default_svg_request()
+                .with_output_profile(SvgOutputProfile::MermaidV12Parity);
+            match renderer.render_svg_with(&escaped, retry_req, control) {
                 Ok(output) => SvgRenderOutcome::Output(Box::new(output)),
                 Err(RenderError::Cancelled(_)) => SvgRenderOutcome::Cancelled,
                 Err(fallback_err) => {
@@ -835,7 +1113,7 @@ mod tests {
             ),
             (
                 "mindmap\n  root((Pumice))\n    基础语法\n      标题\n      列表\n    可视化\n      Mermaid",
-                false,
+                true,
             ),
         ];
         let session = MermanSession::new().expect("merman session init");
@@ -974,7 +1252,8 @@ mod tests {
 
         let keys: Vec<DiagramKey> = (0..4)
             .map(|i| DiagramKey {
-                source: format!("mindmap\n  root((Root{i}))\n    ChildA{i}\n    ChildB{i}\n    ChildC{i}"),
+                // 使用含 actor 的时序图触发 Raster 光栅兜底，真实覆盖像素字节预算 LRU 淘汰（0.13.1 起 mindmap 已走轻量 Vector 路径）。
+                source: format!("sequenceDiagram\n    actor User{i} as 用户{i}\n    participant App as 应用\n    User{i}->>App: 请求{i}"),
                 dark: false,
             })
             .collect();
@@ -998,7 +1277,7 @@ mod tests {
     #[test]
     fn worker_exits_on_idle_and_restarts() {
         let notify = RenderNotify::default();
-        let worker = Worker::start_with_idle(Duration::from_millis(80), notify);
+        let worker = Worker::start_with_idle(Duration::from_millis(80), notify, None);
         let key = DiagramKey {
             source: "flowchart LR; A-->B".to_owned(),
             dark: false,
@@ -1100,15 +1379,16 @@ mod tests {
     fn live_raster_preview_keeps_full_dpi_and_rescales_on_higher_dpi() {
         let renderer = DiagramRenderer::default();
         renderer.set_scale_factor(1.5);
-        let mindmap_key = DiagramKey {
-            source: "mindmap\n  root((Crisp))\n    A\n    B".to_owned(),
+        let raster_key = DiagramKey {
+            // 使用含 actor 的时序图触发 Raster 光栅兜底，验证高 DPI 重绘（0.13.1 起 mindmap 已走 Vector 路径）。
+            source: "sequenceDiagram\n    actor User as 用户\n    participant App as 应用\n    User->>App: Crisp".to_owned(),
             dark: false,
         };
         let vector_key = DiagramKey {
             source: "flowchart LR\n    A --> B".to_owned(),
             dark: false,
         };
-        assert!(renderer.get(&mindmap_key, true, true).is_none());
+        assert!(renderer.get(&raster_key, true, true).is_none());
         assert!(renderer.get(&vector_key, true, false).is_none());
         let deadline = Instant::now() + Duration::from_secs(10);
         while renderer.pending() && Instant::now() < deadline {
@@ -1117,9 +1397,9 @@ mod tests {
         }
 
         // 编辑态回退光栅化直接输出 >= 2.0x 高清图，不再降采样到 1.0x。
-        let DiagramGraphic::Raster(live_img) = renderer.get(&mindmap_key, true, true).unwrap().unwrap()
+        let DiagramGraphic::Raster(live_img) = renderer.get(&raster_key, true, true).unwrap().unwrap()
         else {
-            panic!("expected raster fallback for mindmap");
+            panic!("expected raster fallback for actor sequence diagram");
         };
         assert!((live_img.raster_scale - 2.0).abs() < 0.01);
         assert!(matches!(
@@ -1133,16 +1413,16 @@ mod tests {
             renderer.get(&vector_key, true, false),
             Some(Ok(DiagramGraphic::Vector(_)))
         ));
-        assert!(renderer.get(&mindmap_key, true, true).is_none());
+        assert!(renderer.get(&raster_key, true, true).is_none());
         let deadline = Instant::now() + Duration::from_secs(10);
         while renderer.pending() && Instant::now() < deadline {
             let _ = renderer.poll();
             std::thread::sleep(Duration::from_millis(5));
         }
         let DiagramGraphic::Raster(hi_dpi_img) =
-            renderer.get(&mindmap_key, true, true).unwrap().unwrap()
+            renderer.get(&raster_key, true, true).unwrap().unwrap()
         else {
-            panic!("expected raster fallback for mindmap");
+            panic!("expected raster fallback for actor sequence diagram");
         };
         assert!((hi_dpi_img.raster_scale - 2.5).abs() < 0.01);
     }
@@ -1178,5 +1458,117 @@ mod tests {
         assert!(observed_changed.contains(&k3), "expected latest k3 to complete");
         assert!(renderer.peek_ok(&k1).is_some());
         assert!(renderer.peek_ok(&k3).is_some());
+    }
+
+    #[test]
+    fn renders_section_11_fixtures_and_sequence_alt_label_pixels() {
+        let flowchart_11_1 = "flowchart LR\n    A[\"输入 Markdown\\n纯文本换行测试\"] --> B{\"语法解析器\"}\n    B -->|CommonMark| C[\"`**粗体** Markdown 标签`\"]\n    B -->|扩展语法| D[\"MathJax v4 / Mermaid\"]\n    C --> E((最终渲染))\n    D --> E";
+        let sequence_11_2 = "sequenceDiagram\n    autonumber\n    actor User as 用户\n    participant Editor as 编辑器内核\n    participant Renderer as 渲染引擎\n    User->>Editor: 输入 Markdown 文本\n    Editor->>Renderer: 生成 AST\n    alt 启用实时预览\n        Renderer-->>User: 渲染富文本视图\n    else 源码模式\n        Editor-->>User: 显示高亮源码\n    end";
+        let er_11_5 = "erDiagram\n    DOCUMENT ||--o{ SECTION : contains\n    SECTION ||--|{ BLOCK : has\n    DOCUMENT {\n        string id PK\n        string title\n        string version\n    }\n    BLOCK {\n        string type\n        text content\n    }";
+        let gantt_11_6 = "gantt\n    title Markdown 编辑器开发里程碑\n    dateFormat  YYYY-MM-DD\n    section 解析层\n    CommonMark 规范      :done,    p1, 2026-01-01, 20d\n    GFM 扩展语法         :done,    p2, after p1, 15d\n    section 渲染层\n    MathJax v4 集成      :active,  r1, after p2, 14d\n    Mermaid 11.13 集成   :         r2, after r1, 10d";
+
+        let session = MermanSession::new().expect("session init");
+        let mut fonts = FontState::new();
+        for (name, src) in [
+            ("11_1_flowchart", flowchart_11_1),
+            ("11_2_sequence", sequence_11_2),
+            ("11_5_er", er_11_5),
+            ("11_6_gantt", gantt_11_6),
+        ] {
+            let key = DiagramKey {
+                source: src.to_owned(),
+                dark: false,
+            };
+            let graphic = render_sync(&key, &session, &mut fonts)
+                .unwrap_or_else(|e| panic!("{name} failed: {e}"));
+            assert!(graphic.width() > 20.0 && graphic.height() > 20.0);
+        }
+
+        // 核验 11.2 时序图 SVG 中含 alt 标签，且经 svg_raster::FontState 补齐等宽字体后 resvg 实际绘制出深色 alt 像素。
+        let seq_svg = render_svg_sync(session.renderer(false), sequence_11_2)
+            .expect("11.2 sequence svg");
+        let seq_doc = roxmltree::Document::parse(seq_svg.svg()).expect("11.2 valid svg");
+        let vb: Vec<f32> = seq_doc
+            .root_element()
+            .attribute("viewBox")
+            .expect("viewBox")
+            .split_whitespace()
+            .map(|s| s.parse::<f32>().expect("vb float"))
+            .collect();
+        assert_eq!(vb.len(), 4);
+        let alt_node = seq_doc
+            .descendants()
+            .find(|n| n.has_tag_name("text") && n.text().is_some_and(|t| t.trim() == "alt"))
+            .expect("11.2 SVG must contain alt label text");
+        let alt_x: f32 = alt_node.attribute("x").expect("alt x").parse().expect("f32");
+        let alt_y: f32 = alt_node.attribute("y").expect("alt y").parse().expect("f32");
+        // 确认底部参与者矩形未超出 viewBox 下边界。
+        let max_bottom = seq_doc
+            .descendants()
+            .filter(|n| {
+                n.has_tag_name("rect")
+                    && n.attribute("class")
+                        .is_some_and(|c| c.contains("actor-bottom"))
+            })
+            .filter_map(|n| {
+                let y = n.attribute("y")?.parse::<f32>().ok()?;
+                let h = n.attribute("height")?.parse::<f32>().ok()?;
+                Some(y + h)
+            })
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_bottom <= vb[1] + vb[3],
+            "bottom actor clipped: max_bottom={max_bottom}, viewBox bottom={}",
+            vb[1] + vb[3]
+        );
+
+        fonts.ensure_cjk_font();
+        let tree = resvg::usvg::Tree::from_str(seq_svg.svg(), &fonts.options).expect("11.2 usvg");
+        let scale = 2.0_f32;
+        let w = (vb[2] * scale).ceil() as u32;
+        let h = (vb[3] * scale).ceil() as u32;
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h).expect("pixmap");
+        let tx = resvg::tiny_skia::Transform::from_scale(
+            w as f32 / tree.size().width(),
+            h as f32 / tree.size().height(),
+        );
+        resvg::render(&tree, tx, &mut pixmap.as_mut());
+        let cx = ((alt_x - vb[0]) * scale).round() as i32;
+        let cy = ((alt_y - vb[1]) * scale).round() as i32;
+        let mut dark_pixels = 0_usize;
+        for py in (cy - 18).max(0)..=(cy + 18).min(h as i32 - 1) {
+            for px_i in (cx - 28).max(0)..=(cx + 28).min(w as i32 - 1) {
+                let p = pixmap.pixel(px_i as u32, py as u32).expect("pixel");
+                if p.alpha() > 200 && p.red() < 100 && p.green() < 100 && p.blue() < 120 {
+                    dark_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            dark_pixels >= 20,
+            "expected visible dark `alt` text pixels in labelBox, got {dark_pixels}"
+        );
+    }
+
+    #[test]
+    fn css_font_helpers_match_vector_rules() {
+        assert_eq!(
+            diagram_vector::pick_font_family_from_css(Some(
+                "\"JetBrains Mono\", \"Cascadia Mono\", \"Consolas\", monospace"
+            )),
+            "Cascadia Code"
+        );
+        assert_eq!(
+            diagram_vector::pick_font_family_from_css(Some(
+                "\"Inter\", \"Segoe UI\", \"Noto Sans SC\", sans-serif"
+            )),
+            "Segoe UI Variable Text"
+        );
+        assert_eq!(parse_css_weight(Some("bold")), 700);
+        assert_eq!(parse_css_weight(Some("500")), 500);
+        assert_eq!(parse_css_weight(None), 400);
+        assert_eq!(parse_css_font_style(Some("italic")).0, FontStyle::Italic);
+        assert!(is_likely_wide_char('中'));
+        assert!(!is_likely_wide_char('A'));
     }
 }

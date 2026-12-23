@@ -925,6 +925,7 @@ impl EditorView {
         theme: Theme,
         entity: &Entity<Self>,
     ) -> AnyElement {
+        let right_owner = entity.clone();
         let mut container = div()
             .id(("math-live-preview", start))
             .mt(px(PREVIEW_GAP * reveal_progress))
@@ -932,6 +933,18 @@ impl EditorView {
             .flex()
             .justify_center()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                cx.stop_propagation();
+                let pos = event.position;
+                right_owner.update(cx, |this, cx| {
+                    this.handle_editor_right_click(
+                        pos,
+                        Some(super::context::ExplicitRightClickTarget::MathBlock(start)),
+                        window,
+                        cx,
+                    );
+                });
+            })
             .child(content);
         if show_toolbar {
             let toolbar = self.math_preview_toolbar(

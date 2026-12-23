@@ -66,6 +66,82 @@ impl Table {
         text
     }
 
+    /// 按东亚字符显示列宽美化表格源码，使所有列的 `|` 竖线垂直对齐。
+    pub fn encode_pretty(&self, newline: &str) -> String {
+        let cols = self.alignment.len();
+        if cols == 0 {
+            return String::new();
+        }
+        let mut col_widths = Vec::with_capacity(cols);
+        for (c, align) in self.alignment.iter().enumerate() {
+            let min_w = match align {
+                Alignment::None => 3,
+                Alignment::Left | Alignment::Right => 4,
+                Alignment::Center => 5,
+            };
+            let max_cell = self
+                .rows
+                .iter()
+                .filter_map(|row| row.get(c))
+                .map(|cell| table_display_width(cell))
+                .max()
+                .unwrap_or(0);
+            col_widths.push(max_cell.max(min_w));
+        }
+
+        let mut text = String::new();
+        for (index, row) in self.rows.iter().enumerate() {
+            text.push('|');
+            for (c, &width) in col_widths.iter().enumerate() {
+                let cell = row.get(c).map(String::as_str).unwrap_or("");
+                let w = table_display_width(cell);
+                let pad = width.saturating_sub(w);
+                text.push(' ');
+                text.push_str(cell);
+                for _ in 0..pad {
+                    text.push(' ');
+                }
+                text.push_str(" |");
+            }
+            text.push_str(newline);
+            if index == 0 {
+                text.push('|');
+                for (c, &width) in col_widths.iter().enumerate() {
+                    text.push(' ');
+                    match self.alignment[c] {
+                        Alignment::None => {
+                            for _ in 0..width {
+                                text.push('-');
+                            }
+                        }
+                        Alignment::Left => {
+                            text.push(':');
+                            for _ in 0..width.saturating_sub(1) {
+                                text.push('-');
+                            }
+                        }
+                        Alignment::Right => {
+                            for _ in 0..width.saturating_sub(1) {
+                                text.push('-');
+                            }
+                            text.push(':');
+                        }
+                        Alignment::Center => {
+                            text.push(':');
+                            for _ in 0..width.saturating_sub(2) {
+                                text.push('-');
+                            }
+                            text.push(':');
+                        }
+                    }
+                    text.push_str(" |");
+                }
+                text.push_str(newline);
+            }
+        }
+        text
+    }
+
     pub fn grow(&mut self, rows: usize, columns: usize) {
         let columns = columns.max(self.alignment.len());
         self.alignment.resize(columns, Alignment::None);
@@ -423,6 +499,28 @@ pub fn allocate_column_widths(min: &[f32], max: &[f32], available: f32) -> Vec<f
         .collect()
 }
 
+fn table_display_width(text: &str) -> usize {
+    text.chars()
+        .map(|ch| {
+            let cp = ch as u32;
+            let wide = matches!(
+                cp,
+                0x1100..=0x115F
+                    | 0x2E80..=0xA4CF
+                    | 0xAC00..=0xD7A3
+                    | 0xF900..=0xFAFF
+                    | 0xFE10..=0xFE19
+                    | 0xFE30..=0xFE6F
+                    | 0xFF00..=0xFF60
+                    | 0xFFE0..=0xFFE6
+                    | 0x20000..=0x2FFFD
+                    | 0x30000..=0x3FFFD
+            );
+            if wide { 2 } else { 1 }
+        })
+        .sum()
+}
+
 fn append_row<'a>(text: &mut String, cells: impl Iterator<Item = &'a str>, newline: &str) {
     text.push('|');
     for value in cells {
@@ -525,5 +623,19 @@ mod tests {
         assert_eq!(Table::escape_cell_input("a\r\nb", "", true), "a<br>b");
         assert_eq!(Table::escape_cell_input("a\r\nb", "", false), "a b");
         assert_eq!(Table::escape_cell_input("||", "", false), "\\|\\|");
+    }
+
+    #[test]
+    fn encode_pretty_aligns_columns_with_cjk_and_alignment_markers() {
+        let src = "| 姓名 | Age | 分数 |\n| :--- | :---: | ---: |\n| 张三丰 | 18 | 100 |\n";
+        let table = Table::parse(src).unwrap();
+        let pretty = table.encode_pretty("\n");
+        let lines: Vec<&str> = pretty.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "| 姓名   | Age   | 分数 |");
+        assert_eq!(lines[1], "| :----- | :---: | ---: |");
+        assert_eq!(lines[2], "| 张三丰 | 18    | 100  |");
+        // 重新解析语义完全等价。
+        assert_eq!(Table::parse(&pretty).unwrap(), table);
     }
 }

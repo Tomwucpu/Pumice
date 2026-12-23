@@ -1029,7 +1029,9 @@ fn render_cell<H: TableHost>(
     });
 
     let range_clone = range.clone();
+    let range_right = range.clone();
     let owner_down = entity.clone();
+    let owner_right = entity.clone();
     let owner_move = entity.clone();
     element = element
         .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, window, cx| {
@@ -1045,6 +1047,20 @@ fn render_cell<H: TableHost>(
                     click_pos,
                     click_count,
                     extend,
+                    window,
+                    cx,
+                );
+            });
+        })
+        .on_mouse_down(MouseButton::Right, move |event: &MouseDownEvent, window, cx| {
+            cx.stop_propagation();
+            let click_pos = event.position;
+            owner_right.update(cx, |this, cx| {
+                actions::grid_right_click_cell(
+                    this,
+                    range_right.clone(),
+                    cell_id,
+                    click_pos,
                     window,
                     cx,
                 );

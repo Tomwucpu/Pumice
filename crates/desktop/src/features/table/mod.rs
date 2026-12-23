@@ -15,11 +15,14 @@ use crate::ui::theme::{EditorScale, Theme};
 
 pub use actions::{
     TableCopyMode, clear_grid_selection, grid_apply_cell_format, grid_cell_inline_state,
-    grid_clear_selected, grid_commit, grid_copy_as, grid_delete_table, grid_enter_down,
-    grid_escape, grid_insert_line_break, grid_insert_row_below, grid_leave, grid_paste_text,
-    grid_remove_row_shortcut, grid_select_all, grid_step_horizontal, grid_step_vertical,
-    grid_tab, grid_toggle_source, handle_grid_mouse_move, handle_grid_mouse_up,
-    sync_table_after_selection_change,
+    grid_clear_selected, grid_commit, grid_copy_as, grid_copy_table, grid_delete_table,
+    grid_enter_down, grid_escape, grid_insert_column_after, grid_insert_column_before,
+    grid_insert_line_break, grid_insert_row_above, grid_insert_row_below, grid_leave,
+    grid_move_column_left, grid_move_column_right, grid_move_row_down, grid_move_row_up,
+    grid_paste_text, grid_reformat_table, grid_remove_column, grid_remove_row_shortcut,
+    grid_select_all, grid_step_horizontal,
+    grid_step_vertical, grid_tab, grid_toggle_source, handle_grid_mouse_move,
+    handle_grid_mouse_up, sync_table_after_selection_change,
 };
 pub use render::{grid_for_row, hit_table_offset};
 pub use state::{Cell, TableState};
@@ -114,4 +117,13 @@ pub trait TableHost: Sized + 'static {
         dir: isize,
     ) -> Option<usize>;
     fn clear_cell_layouts(&self);
+    fn open_table_context_menu(
+        &mut self,
+        _table_range: Range<usize>,
+        _cell: Cell,
+        _pos: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+    }
 }

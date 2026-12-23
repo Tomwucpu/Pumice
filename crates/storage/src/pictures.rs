@@ -717,3 +717,283 @@ pub fn inline_destination_span(source: &str, target: &str) -> Option<(usize, usi
     }
     None
 }
+
+/// 解析当前文档生效的图片目标目录（优先 YAML `typora-copy-images-to`，次之全局设置），
+/// 返回 `(规范化绝对目录, 菜单展示短目录名)`。
+pub fn configured_image_target_dir(
+    settings: &ImageSettings,
+    doc_source: &str,
+    doc_path: Option<&Path>,
+) -> Option<(PathBuf, String)> {
+    let (template_opt, _) = settings.resolve_directory(doc_source, false);
+    let template = template_opt?;
+    let trimmed = template.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let abs = if let Some(doc) = doc_path {
+        destination(doc, trimmed).ok()?
+    } else {
+        if trimmed.contains(concat!("$", "{filename}")) {
+            return None;
+        }
+        let p = PathBuf::from(trimmed);
+        if !p.is_absolute() {
+            return None;
+        }
+        clean_path(&p)
+    };
+    let label = abs
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| abs.display().to_string());
+    Some((abs, label))
+}
+
+fn normalized_components_key(path: &Path) -> Vec<String> {
+    let cleaned = clean_path(path);
+    cleaned
+        .components()
+        .map(|c| {
+            let s = c.as_os_str().to_string_lossy();
+            if cfg!(windows) {
+                s.to_ascii_lowercase()
+            } else {
+                s.into_owned()
+            }
+        })
+        .collect()
+}
+
+/// 判断本地文件是否已经位于目标目录（或其子目录）中，Windows 下大小写不敏感。
+pub fn is_path_in_dir(file: &Path, dir: &Path) -> bool {
+    let Some(parent) = file.parent() else {
+        return false;
+    };
+    let p_parts = normalized_components_key(parent);
+    let d_parts = normalized_components_key(dir);
+    if d_parts.is_empty() || p_parts.len() < d_parts.len() {
+        return false;
+    }
+    p_parts[..d_parts.len()] == d_parts[..]
+}
+
+fn sanitize_image_filename(name: &str) -> String {
+    let base = Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("image.png")
+        .trim();
+    let cleaned: String = base
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || ch.is_control()
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        "image.png".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn next_unique_file_path(target_dir: &Path, file_name: &str) -> PathBuf {
+    let safe = sanitize_image_filename(file_name);
+    let candidate = target_dir.join(&safe);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = Path::new(&safe);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("image");
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty());
+    let mut index = 1usize;
+    loop {
+        let name = match ext {
+            Some(ext) => format!("{stem}-{index}.{ext}"),
+            None => format!("{stem}-{index}"),
+        };
+        let next = target_dir.join(name);
+        if !next.exists() {
+            return next;
+        }
+        index += 1;
+    }
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    normalized_components_key(a) == normalized_components_key(b)
+}
+
+/// 将本地图片复制到指定目录（防重名覆盖），返回 `(目标绝对路径, 按偏好格式化的文档引用路径)`。
+pub fn copy_local_image_to_dir(
+    src: &Path,
+    target_dir: &Path,
+    doc_path: Option<&Path>,
+    settings: &ImageSettings,
+) -> Result<(PathBuf, String)> {
+    fs::create_dir_all(target_dir)
+        .with_context(|| format!("无法创建目标图片目录 {}", target_dir.display()))?;
+    let file_name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("源图片缺少有效文件名")?;
+    let direct = target_dir.join(file_name);
+    let dest = if same_path(src, &direct) {
+        direct
+    } else {
+        let dest = next_unique_file_path(target_dir, file_name);
+        fs::copy(src, &dest).with_context(|| {
+            format!("无法复制图片 {} 到 {}", src.display(), dest.display())
+        })?;
+        dest
+    };
+    let reference = format_image_reference(doc_path, &dest, settings)?;
+    Ok((dest, reference))
+}
+
+/// 将内存图片字节落盘到目标目录（供网络图片「复制到…」使用），返回 `(目标绝对路径, 文档引用路径)`。
+pub fn save_bytes_image_to_dir(
+    bytes: &[u8],
+    file_name: &str,
+    target_dir: &Path,
+    doc_path: Option<&Path>,
+    settings: &ImageSettings,
+) -> Result<(PathBuf, String)> {
+    fs::create_dir_all(target_dir)
+        .with_context(|| format!("无法创建目标图片目录 {}", target_dir.display()))?;
+    let dest = next_unique_file_path(target_dir, file_name);
+    let mut temp = tempfile::NamedTempFile::new_in(target_dir)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(&dest)
+        .map_err(|e| e.error)
+        .with_context(|| format!("无法保存图片到 {}", dest.display()))?;
+    let reference = format_image_reference(doc_path, &dest, settings)?;
+    Ok((dest, reference))
+}
+
+/// 移动或重命名本地图片到指定目标文件路径（支持跨盘 copy + remove 回退），返回 `(目标绝对路径, 文档引用路径)`。
+pub fn move_or_rename_image_to_path(
+    src: &Path,
+    dest: &Path,
+    doc_path: Option<&Path>,
+    settings: &ImageSettings,
+) -> Result<(PathBuf, String)> {
+    let parent = dest.parent().context("目标图片路径缺少父目录")?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("无法创建目标目录 {}", parent.display()))?;
+    if !same_path(src, dest) {
+        if let Err(_rename_err) = fs::rename(src, dest) {
+            fs::copy(src, dest).with_context(|| {
+                format!("无法移动图片 {} 到 {}", src.display(), dest.display())
+            })?;
+            fs::remove_file(src).with_context(|| {
+                format!("图片已复制到 {}，但删除原文件失败：{}", dest.display(), src.display())
+            })?;
+        }
+    } else if cfg!(windows) && src.as_os_str() != dest.as_os_str() {
+        // Windows 仅大小写变更的重命名需要通过临时名中转。
+        let temp = parent.join(format!(
+            ".pumice-img-rename-{}",
+            dest.file_name().and_then(|s| s.to_str()).unwrap_or("tmp")
+        ));
+        fs::rename(src, &temp)?;
+        if let Err(err) = fs::rename(&temp, dest) {
+            let _ = fs::rename(&temp, src);
+            return Err(err).with_context(|| format!("重命名图片失败：{}", dest.display()));
+        }
+    }
+    let clean_dest = clean_path(dest);
+    let reference = format_image_reference(doc_path, &clean_dest, settings)?;
+    Ok((clean_dest, reference))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configured_target_dir_prefers_typora_yaml_and_expands_filename() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc_path = dir.path().join("notes.md");
+        let mut settings = ImageSettings::default();
+        settings.mode = ImageMode::AssetsFolder;
+        settings.allow_typora = true;
+
+        let (abs, label) = configured_image_target_dir(&settings, "# hello", Some(&doc_path)).unwrap();
+        assert_eq!(abs, dir.path().join("assets"));
+        assert_eq!(label, "assets");
+
+        settings.mode = ImageMode::Custom;
+        settings.directory = "./${filename}.assets".into();
+        let (abs_custom, label_custom) =
+            configured_image_target_dir(&settings, "# hello", Some(&doc_path)).unwrap();
+        assert_eq!(abs_custom, dir.path().join("notes.assets"));
+        assert_eq!(label_custom, "notes.assets");
+
+        let yaml_doc = "---\ntypora-copy-images-to: ./img\n---\n\nbody";
+        let (abs_yaml, label_yaml) =
+            configured_image_target_dir(&settings, yaml_doc, Some(&doc_path)).unwrap();
+        assert_eq!(abs_yaml, dir.path().join("img"));
+        assert_eq!(label_yaml, "img");
+
+        settings.mode = ImageMode::Reference;
+        assert!(configured_image_target_dir(&settings, "# hello", Some(&doc_path)).is_none());
+    }
+
+    #[test]
+    fn is_path_in_dir_and_copy_move_rewrite_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc_path = dir.path().join("doc.md");
+        let src_dir = dir.path().join("raw");
+        let assets_dir = dir.path().join("assets");
+        fs::create_dir_all(&src_dir).unwrap();
+        let src_file = src_dir.join("pic.png");
+        fs::write(&src_file, b"png-bytes").unwrap();
+
+        assert!(!is_path_in_dir(&src_file, &assets_dir));
+        let settings = ImageSettings::default();
+        let (copied, rel) =
+            copy_local_image_to_dir(&src_file, &assets_dir, Some(&doc_path), &settings).unwrap();
+        assert!(copied.exists());
+        assert!(is_path_in_dir(&copied, &assets_dir));
+        assert_eq!(rel, "./assets/pic.png");
+
+        // 同名再次复制自动防覆盖递增。
+        let (copied2, rel2) =
+            copy_local_image_to_dir(&src_file, &assets_dir, Some(&doc_path), &settings).unwrap();
+        assert_ne!(copied, copied2);
+        assert_eq!(rel2, "./assets/pic-1.png");
+
+        // 移动/重命名同步删除源文件并更新相对路径。
+        let renamed_target = assets_dir.join("banner.png");
+        let (moved, rel_moved) =
+            move_or_rename_image_to_path(&copied2, &renamed_target, Some(&doc_path), &settings)
+                .unwrap();
+        assert!(moved.exists());
+        assert!(!copied2.exists());
+        assert_eq!(rel_moved, "./assets/banner.png");
+
+        // 保存网络字节到目标目录。
+        let (saved, rel_saved) =
+            save_bytes_image_to_dir(b"web-img", "photo.jpg", &assets_dir, Some(&doc_path), &settings)
+                .unwrap();
+        assert!(saved.exists());
+        assert_eq!(rel_saved, "./assets/photo.jpg");
+    }
+}

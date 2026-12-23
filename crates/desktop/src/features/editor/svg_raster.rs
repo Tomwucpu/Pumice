@@ -53,7 +53,7 @@ pub(super) struct RasterizedRegion {
     pub scale: f32,
 }
 
-/// 字体映射状态：仅在首次遇到 `<text>` 节点时按需 memmap 单一系统 CJK 字体，避免常驻内存拷贝。
+/// 字体映射状态：仅在首次遇到 `<text>` 节点时按需 memmap 白名单系统字体（中文、西文、粗体、斜体与等宽），避免常驻内存拷贝与全量扫盘。
 pub(super) struct FontState {
     pub options: resvg::usvg::Options<'static>,
     cjk_loaded: bool,
@@ -74,21 +74,49 @@ impl FontState {
             self.cjk_loaded = true;
             let db = self.options.fontdb_mut();
             let mut loaded_any = false;
-            for candidate in system_cjk_font_candidates() {
+            for candidate in system_font_candidates() {
                 if candidate.is_file() && db.load_font_file(&candidate).is_ok() {
                     loaded_any = true;
-                    break;
                 }
             }
             if !loaded_any {
                 db.load_system_fonts();
             }
-            let family = db
-                .faces()
-                .next()
-                .and_then(|face| face.families.first())
-                .map(|(name, _)| name.clone());
-            if let Some(family) = family {
+            let sans_family = pick_loaded_family(
+                db,
+                &[
+                    "Segoe UI Variable Text",
+                    "Segoe UI",
+                    "Microsoft YaHei",
+                    "DengXian",
+                    "PingFang SC",
+                    "Noto Sans CJK SC",
+                    "Noto Sans SC",
+                    "SimHei",
+                ],
+            )
+            .or_else(|| {
+                db.faces()
+                    .next()
+                    .and_then(|face| face.families.first())
+                    .map(|(name, _)| name.clone())
+            });
+            let mono_family = pick_loaded_family(
+                db,
+                &[
+                    "Cascadia Code",
+                    "Cascadia Mono",
+                    "Consolas",
+                    "JetBrains Mono",
+                    "Menlo",
+                    "DejaVu Sans Mono",
+                    "Noto Sans Mono CJK SC",
+                ],
+            );
+            if let Some(mono) = mono_family {
+                db.set_monospace_family(mono);
+            }
+            if let Some(family) = sans_family {
                 db.set_sans_serif_family(family.clone());
                 self.options.font_family = family.clone();
                 self.cjk_family = Some(family);
@@ -98,19 +126,39 @@ impl FontState {
     }
 }
 
-fn system_cjk_font_candidates() -> Vec<PathBuf> {
+fn pick_loaded_family(db: &resvg::usvg::fontdb::Database, preferred: &[&str]) -> Option<String> {
+    for target in preferred {
+        if let Some(found) = db
+            .faces()
+            .flat_map(|face| face.families.iter())
+            .find(|(name, _)| name.eq_ignore_ascii_case(target))
+            .map(|(name, _)| name.clone())
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn system_font_candidates() -> Vec<PathBuf> {
     #[cfg(windows)]
     {
         let root = std::env::var_os("WINDIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
             .join("Fonts");
+        // 按明确白名单加载：中文字体（常规/粗体）、西文 UI 字体（常规/粗体/斜体）、等宽字体（常规/粗体）及后备中文字体。
         [
             "msyh.ttc",
-            "simhei.ttf",
-            "simsun.ttc",
-            "Deng.ttf",
+            "msyhbd.ttc",
             "segoeui.ttf",
+            "segoeuib.ttf",
+            "segoeuii.ttf",
+            "CascadiaCode.ttf",
+            "consola.ttf",
+            "consolab.ttf",
+            "Deng.ttf",
+            "simhei.ttf",
         ]
         .into_iter()
         .map(|name| root.join(name))
@@ -120,8 +168,13 @@ fn system_cjk_font_candidates() -> Vec<PathBuf> {
     {
         [
             "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/Menlo.ttc",
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
             "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
         ]
         .into_iter()
         .map(PathBuf::from)
@@ -381,5 +434,34 @@ mod tests {
         assert!((dims.width.0.max(0) as u64) * (dims.height.0.max(0) as u64) <= 80_000);
         let bytes = out.image.as_bytes(0).expect("bytes");
         assert!(bytes.chunks_exact(4).all(|pixel| pixel[3] == 255 && pixel[0] > 200 && pixel[2] < 30));
+    }
+
+    #[test]
+    fn loads_cjk_bold_and_monospace_fonts_for_resvg_fallback() {
+        let mut fonts = FontState::new();
+        assert!(fonts.ensure_cjk_font().is_some());
+        let db = &fonts.options.fontdb;
+        let face_count = db.faces().count();
+        assert!(face_count >= 2, "expected multiple font faces loaded, got {face_count}");
+        // 验证等宽字体（如 Cascadia Code / Consolas）可用，防止时序图 alt 等 monospace 标签消失。
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="32" viewBox="0 0 80 32">
+            <rect x="0" y="0" width="80" height="32" fill="#E4EDFF"/>
+            <text x="40" y="16" text-anchor="middle" dominant-baseline="middle"
+                  font-family="JetBrains Mono, Cascadia Mono, Consolas, monospace"
+                  font-size="14" font-weight="500" fill="#0F172A">alt</text>
+        </svg>"##;
+        let tree = resvg::usvg::Tree::from_str(svg, &fonts.options).expect("SVG parse");
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(160, 64).expect("pixmap");
+        let tx = resvg::tiny_skia::Transform::from_scale(2.0, 2.0);
+        resvg::render(&tree, tx, &mut pixmap.as_mut());
+        let dark_pixels = pixmap
+            .pixels()
+            .iter()
+            .filter(|p| p.alpha() > 200 && p.red() < 80 && p.green() < 80 && p.blue() < 100)
+            .count();
+        assert!(
+            dark_pixels >= 20,
+            "expected dark monospace `alt` pixels, got {dark_pixels}"
+        );
     }
 }

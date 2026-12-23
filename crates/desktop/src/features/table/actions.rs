@@ -48,6 +48,16 @@ pub fn grid_insert_row<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut
     focus_selected_cell_start(host, window, cx);
 }
 
+pub fn grid_insert_row_above<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
+    grid_change(host, window, cx, |table, selection| {
+        let col = selection.head.1;
+        let pos = table.insert_row(selection.head.0);
+        selection.head = (pos, col);
+        selection.anchor = selection.head;
+    });
+    focus_selected_cell_start(host, window, cx);
+}
+
 pub fn grid_remove_row<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
     grid_change(host, window, cx, |table, selection| {
         if table.remove_row(selection.head.0) {
@@ -66,6 +76,230 @@ pub fn grid_insert_column<H: TableHost>(host: &mut H, window: &mut Window, cx: &
         selection.anchor = selection.head;
     });
     focus_selected_cell_start(host, window, cx);
+}
+
+pub fn grid_insert_column_before<H: TableHost>(
+    host: &mut H,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) {
+    host.table_state_mut().unlock_widths();
+    grid_change(host, window, cx, |table, selection| {
+        let row = selection.head.0;
+        let pos = table.insert_column(selection.head.1);
+        selection.head = (row, pos);
+        selection.anchor = selection.head;
+    });
+    focus_selected_cell_start(host, window, cx);
+}
+
+pub fn grid_insert_column_after<H: TableHost>(
+    host: &mut H,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) {
+    grid_insert_column(host, window, cx);
+}
+
+pub fn grid_move_row_up<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
+    let mut moved = false;
+    grid_change(host, window, cx, |table, selection| {
+        // 保护表头行（第 0 行）不可被上移或被第 1 行顶替。
+        if selection.head.0 > 1 && table.move_row(selection.head.0, selection.head.0 - 1) {
+            selection.head.0 -= 1;
+            selection.anchor = selection.head;
+            moved = true;
+        }
+    });
+    if moved {
+        focus_selected_cell_start(host, window, cx);
+    }
+}
+
+pub fn grid_move_row_down<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
+    let mut moved = false;
+    grid_change(host, window, cx, |table, selection| {
+        if selection.head.0 > 0
+            && selection.head.0 + 1 < table.rows.len()
+            && table.move_row(selection.head.0, selection.head.0 + 1)
+        {
+            selection.head.0 += 1;
+            selection.anchor = selection.head;
+            moved = true;
+        }
+    });
+    if moved {
+        focus_selected_cell_start(host, window, cx);
+    }
+}
+
+pub fn grid_move_column_left<H: TableHost>(
+    host: &mut H,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) {
+    let mut moved = false;
+    host.table_state_mut().unlock_widths();
+    grid_change(host, window, cx, |table, selection| {
+        if selection.head.1 > 0 && table.move_column(selection.head.1, selection.head.1 - 1) {
+            selection.head.1 -= 1;
+            selection.anchor = selection.head;
+            moved = true;
+        }
+    });
+    if moved {
+        focus_selected_cell_start(host, window, cx);
+    }
+}
+
+pub fn grid_move_column_right<H: TableHost>(
+    host: &mut H,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) {
+    let mut moved = false;
+    host.table_state_mut().unlock_widths();
+    grid_change(host, window, cx, |table, selection| {
+        if selection.head.1 + 1 < table.alignment.len()
+            && table.move_column(selection.head.1, selection.head.1 + 1)
+        {
+            selection.head.1 += 1;
+            selection.anchor = selection.head;
+            moved = true;
+        }
+    });
+    if moved {
+        focus_selected_cell_start(host, window, cx);
+    }
+}
+
+/// 将整张表格同时以语义 HTML（`CF_HTML`）与 Markdown 文本写入剪贴板。
+pub fn grid_copy_table<H: TableHost>(
+    host: &H,
+    fallback_range: Option<Range<usize>>,
+    md_opts: MarkdownOptions,
+    cx: &mut Context<H>,
+) -> bool {
+    let table = grid_data(host).map(|(_, _, t)| t).or_else(|| {
+        let range = fallback_range?;
+        if range.end > host.doc_len() {
+            return None;
+        }
+        Table::parse(&host.doc_slice(range))
+    });
+    let Some(table) = table else {
+        return false;
+    };
+    let html = pumice_core::table_to_clipboard_html(&table, md_opts);
+    let plain = table.encode("\n").trim_end_matches('\n').to_owned();
+    if crate::ui::clipboard::write_html_and_plain(&html, &plain).is_err() {
+        cx.write_to_clipboard(ClipboardItem::new_string(plain));
+    }
+    true
+}
+
+/// 美化当前表格 Markdown 源码（按列宽对齐 `|`），原地替换并保留当前选中单元格。
+pub fn grid_reformat_table<H: TableHost>(
+    host: &mut H,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) -> bool {
+    let Some((mut selected, range, table)) = grid_data(host) else {
+        return false;
+    };
+    let source = host.doc_slice(range.clone());
+    let newline = if source.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut pretty = table.encode_pretty(newline);
+    if !source.ends_with('\n') && pretty.ends_with(newline) {
+        pretty.truncate(pretty.len() - newline.len());
+    }
+    if pretty == source {
+        host.focus_editor(window);
+        return false;
+    }
+    if Table::parse(&pretty).as_ref() != Some(&table) {
+        return false;
+    }
+    host.replace_table(range, &pretty, cx);
+    selected.end = selected.start + pretty.len();
+    host.table_state_mut().selected = Some(selected);
+    let _ = sync_active_span(host);
+    host.focus_editor(window);
+    cx.notify();
+    true
+}
+
+/// 右键命中表格单元格：若落在已有跨格选区或单格文本选区内则保留选区，否则切焦到该格后再打开右键菜单。
+pub fn grid_right_click_cell<H: TableHost>(
+    host: &mut H,
+    range: Range<usize>,
+    cell: Cell,
+    click_pos: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) {
+    let start = range.start;
+    let table_range = host
+        .view_syntax()
+        .and_then(|s| s.tables.iter().find(|t| t.start == start).cloned())
+        .unwrap_or(range);
+
+    if !host.is_readonly() {
+        let keep_selection = host.table_state().selected.is_some_and(|sel| {
+            if sel.start != start {
+                return false;
+            }
+            if sel.anchor != sel.head {
+                let r0 = sel.anchor.0.min(sel.head.0);
+                let r1 = sel.anchor.0.max(sel.head.0);
+                let c0 = sel.anchor.1.min(sel.head.1);
+                let c1 = sel.anchor.1.max(sel.head.1);
+                return (r0..=r1).contains(&cell.0) && (c0..=c1).contains(&cell.1);
+            }
+            if sel.head == cell {
+                let doc_sel = host.doc_selection().range();
+                if !doc_sel.is_empty()
+                    && let Some(hit_off) = host.cell_hit_offset(start, cell, click_pos)
+                {
+                    return doc_sel.start <= hit_off && hit_off <= doc_sel.end;
+                }
+            }
+            false
+        });
+
+        if !keep_selection {
+            let span = raw_cell_span_for(host, &table_range, cell).unwrap_or(start..start);
+            let hit_offset = host
+                .cell_hit_offset(start, cell, click_pos)
+                .map(|o| o.clamp(span.start, span.end))
+                .unwrap_or(span.end);
+            let is_new_table = host
+                .table_state()
+                .selected
+                .is_none_or(|current| current.start != start);
+            if is_new_table {
+                let state = host.table_state_mut();
+                state.toolbar_gen += 1;
+                state.unlock_widths();
+            }
+            {
+                let state = host.table_state_mut();
+                state.selected = Some(GridSelection {
+                    start,
+                    end: table_range.end,
+                    anchor: cell,
+                    head: cell,
+                });
+                state.active_span = Some(span);
+                state.preferred_x = None;
+                state.dragging = false;
+            }
+            host.set_selection(Selection::caret(hit_offset), false);
+            cx.notify();
+        }
+    }
+
+    host.open_table_context_menu(table_range, cell, click_pos, window, cx);
 }
 
 pub fn grid_remove_column<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {

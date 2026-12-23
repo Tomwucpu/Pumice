@@ -510,6 +510,7 @@ impl EditorView {
         };
 
         let press_owner = entity.clone();
+        let right_owner = entity.clone();
 
         let card = div()
             .id(("html-card", block_start))
@@ -519,6 +520,20 @@ impl EditorView {
                 cx.stop_propagation();
                 press_owner.update(cx, |this, cx| {
                     this.begin_html_press(block_start, event.position, true, win, cx);
+                });
+            })
+            .on_mouse_down(MouseButton::Right, move |event, win, cx| {
+                cx.stop_propagation();
+                let pos = event.position;
+                right_owner.update(cx, |this, cx| {
+                    this.handle_editor_right_click(
+                        pos,
+                        Some(super::context::ExplicitRightClickTarget::HtmlBlock(
+                            block_start,
+                        )),
+                        win,
+                        cx,
+                    );
                 });
             })
             .child(content);
@@ -654,6 +669,7 @@ impl EditorView {
         };
 
         let press_owner = entity.clone();
+        let right_owner = entity.clone();
         let mut container = div()
             .id(("html-live-preview", block_start))
             .mt(px(PREVIEW_GAP * reveal_progress))
@@ -665,6 +681,20 @@ impl EditorView {
                 cx.stop_propagation();
                 press_owner.update(cx, |this, cx| {
                     this.begin_html_press(block_start, event.position, clickable_to_open, win, cx);
+                });
+            })
+            .on_mouse_down(MouseButton::Right, move |event, win, cx| {
+                cx.stop_propagation();
+                let pos = event.position;
+                right_owner.update(cx, |this, cx| {
+                    this.handle_editor_right_click(
+                        pos,
+                        Some(super::context::ExplicitRightClickTarget::HtmlBlock(
+                            block_start,
+                        )),
+                        win,
+                        cx,
+                    );
                 });
             })
             .child(body);

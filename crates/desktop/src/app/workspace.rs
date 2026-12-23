@@ -19,6 +19,7 @@ use super::{
         ContentFooterProps, ContentFooterState, render_content_footer, render_word_count_popover,
     },
     drop::{DroppedKind, classify_dropped_path, format_markdown_link, image_alt_text},
+    editor_context_menu::EditorContextMenuState,
     editor_toolbar::{EditorToolbarState, render_editor_toolbar},
     file_menu::FileMenuState,
     files::{Destination, DocumentSession},
@@ -74,7 +75,9 @@ pub struct Workspace {
     pub file_menu: FileMenuState,
     pub content_footer: ContentFooterState,
     pub editor_toolbar: EditorToolbarState,
+    pub editor_context_menu: EditorContextMenuState,
     pub toast: ToastState,
+    last_viewport_size: Option<Size<Pixels>>,
     selection_stats_cache: Option<SelectionStatsCache>,
     _subscriptions: Vec<Subscription>,
 }
@@ -156,6 +159,7 @@ impl Workspace {
         let rename_modal = RenameModalState::new(cx);
         let table_modal = InsertTableModalState::new(cx);
         let file_menu = FileMenuState::default();
+        let editor_context_menu = EditorContextMenuState::new(cx);
 
         let mut subscriptions = vec![
             cx.subscribe_in(&outline, window, |this, _, event, window, cx| match event {
@@ -214,6 +218,9 @@ impl Workspace {
                     this.outline.update(cx, |o, cx| o.sync(entries.clone(), cx));
                 }
                 EditorEvent::TopOffsetChanged(offset) => {
+                    if this.editor_context_menu.open {
+                        this.close_editor_context_menu(false, window, cx);
+                    }
                     this.outline
                         .update(cx, |o, cx| o.set_active_offset(*offset, cx));
                 }
@@ -240,6 +247,9 @@ impl Workspace {
                 }
                 EditorEvent::Notice(msg) => {
                     this.note(msg.clone(), cx);
+                }
+                EditorEvent::OpenContextMenu(req) => {
+                    this.open_editor_context_menu(req.clone(), window, cx);
                 }
             }),
             cx.observe(&editor, |this, ed, cx| {
@@ -319,7 +329,9 @@ impl Workspace {
             file_menu,
             content_footer: ContentFooterState::default(),
             editor_toolbar: EditorToolbarState::default(),
+            editor_context_menu,
             toast: ToastState::default(),
+            last_viewport_size: None,
             selection_stats_cache: None,
             _subscriptions: subscriptions,
         };
@@ -655,6 +667,9 @@ impl Workspace {
 
     fn enter_preview_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor_toolbar.close_menus(cx);
+        if self.editor_context_menu.open {
+            self.close_editor_context_menu(false, window, cx);
+        }
         self.editor
             .update(cx, |ed, cx| ed.set_readonly(true, window, cx));
         self.note("已进入预览模式", cx);
@@ -855,6 +870,9 @@ impl Workspace {
         self.outline.update(cx, |o, cx| o.prepare_reset(cx));
         self.find.reset(cx);
         self.content_footer.close_word_count(cx);
+        if self.editor_context_menu.open {
+            self.close_editor_context_menu(false, window, cx);
+        }
         let recent = self.session.settings.recent.clone();
         self.sidebar
             .update(cx, |sb, cx| sb.set_active_file(Some(path.clone()), recent, cx));
@@ -894,6 +912,9 @@ impl Workspace {
         self.outline.update(cx, |o, cx| o.prepare_reset(cx));
         self.find.reset(cx);
         self.content_footer.close_word_count(cx);
+        if self.editor_context_menu.open {
+            self.close_editor_context_menu(false, window, cx);
+        }
         let recent = self.session.settings.recent.clone();
         self.sidebar
             .update(cx, |sb, cx| sb.set_active_file(path.clone(), recent, cx));
@@ -1330,6 +1351,9 @@ impl Workspace {
         self.close_palette(window, cx);
         self.content_footer.close_word_count(cx);
         self.editor_toolbar.close_menus(cx);
+        if self.editor_context_menu.open {
+            self.close_editor_context_menu(false, window, cx);
+        }
         self.sidebar.update(cx, |sb, cx| sb.dismiss_menu(cx));
         self.table_modal.open(window, cx);
         self.sync_overlay_blocks(cx);
@@ -1680,6 +1704,9 @@ impl Workspace {
         self.close_palette(window, cx);
         self.content_footer.close_word_count(cx);
         self.editor_toolbar.close_menus(cx);
+        if self.editor_context_menu.open {
+            self.close_editor_context_menu(false, window, cx);
+        }
         self.sidebar.update(cx, |sb, cx| sb.dismiss_menu(cx));
         self.session.flush_settings();
         AppHub::open_settings_window(Some(self.session.settings.clone()), cx);
@@ -1689,6 +1716,15 @@ impl Workspace {
         // 1. 主页文件菜单（含「打开最近文件」二级子菜单）
         if self.file_menu.open {
             self.close_file_menu(cx);
+            return;
+        }
+        // 1.5 编辑区右键上下文菜单（先收起二级子菜单，再关闭主菜单并交回编辑器焦点）
+        if self.editor_context_menu.open {
+            if self.editor_context_menu.nav.escape() {
+                cx.notify();
+            } else {
+                self.close_editor_context_menu(true, window, cx);
+            }
             return;
         }
         // 2. 重命名当前文件 / 插入表格模态框
@@ -1918,7 +1954,7 @@ impl Workspace {
         }
     }
 
-    fn sync_overlay_blocks(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn sync_overlay_blocks(&mut self, cx: &mut Context<Self>) {
         let sb_visible = self.sidebar.read(cx).visible;
         let sb_width = if sb_visible {
             self.sidebar.read(cx).state.width
@@ -1929,7 +1965,8 @@ impl Workspace {
             || self.quick_open.open
             || self.rename_modal.open
             || self.table_modal.open
-            || self.file_menu.open;
+            || self.file_menu.open
+            || self.editor_context_menu.open;
         self.editor.update(cx, |ed, cx| {
             ed.set_sidebar_reserved_width(sb_width);
             ed.set_overlay_blocked(blocked, cx);
@@ -1973,6 +2010,14 @@ impl Render for Workspace {
         if self.quick_open.open {
             self.quick_open.scroll.advance(window);
         }
+        let vp_now = window.viewport_size();
+        if self.last_viewport_size.is_some_and(|prev| prev != vp_now)
+            && self.editor_context_menu.open
+        {
+            self.editor_context_menu.close(cx);
+            self.sync_overlay_blocks(cx);
+        }
+        self.last_viewport_size = Some(vp_now);
         let theme = *cx.theme();
         let entity = cx.entity().clone();
 
@@ -2299,6 +2344,12 @@ impl Render for Workspace {
             cx,
         ) {
             root = root.child(file_menu_el);
+        }
+        if let Some(ctx_menu_el) =
+            self.editor_context_menu
+                .render(window.viewport_size(), &entity, cx)
+        {
+            root = root.child(ctx_menu_el);
         }
         if let Some(toast_el) = self.toast.render(show_status_bar, cx) {
             root = root.child(toast_el);

@@ -6,6 +6,7 @@ pub mod anim;
 pub mod assets;
 pub mod button;
 pub mod caret;
+pub mod clipboard;
 pub mod divider;
 pub mod field;
 pub mod file_dialog;

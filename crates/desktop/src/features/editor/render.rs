@@ -36,7 +36,8 @@ use crate::ui::{
         Heading6, Home, InlineCode, InsertCodeFence, InsertLink, InsertMathBlock, InsertTable, Italic, Left,
         OrderedList, Paragraph, Paste, PromoteHeading, Quote, Right, SelectAll, SelectDown,
         SelectEnd, SelectHome, SelectLeft, SelectRight, SelectUp, SoftBreak, Start, Strike, Tab,
-        TableDeleteRow, Underline, Undo, Redo, UnorderedList, Up,
+        TableDeleteRow, TableMoveColLeft, TableMoveColRight, TableMoveRowDown, TableMoveRowUp,
+        Underline, Undo, Redo, UnorderedList, Up,
     },
     anim, capture_scroll_wheel, icons,
     inline_code::{self, CodeText, CodeTextStyle},
@@ -882,6 +883,26 @@ impl EditorView {
                     table::grid_remove_row_shortcut(this, window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &TableMoveRowUp, window, cx| {
+                if !this.editor.source && this.table.selected.is_some() {
+                    table::grid_move_row_up(this, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TableMoveRowDown, window, cx| {
+                if !this.editor.source && this.table.selected.is_some() {
+                    table::grid_move_row_down(this, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TableMoveColLeft, window, cx| {
+                if !this.editor.source && this.table.selected.is_some() {
+                    table::grid_move_column_left(this, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TableMoveColRight, window, cx| {
+                if !this.editor.source && this.table.selected.is_some() {
+                    table::grid_move_column_right(this, window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &Tab, window, cx| {
                 if !this.editor.source && this.table.is_active() {
                     table::grid_tab(this, false, window, cx);
@@ -976,6 +997,12 @@ impl EditorView {
 
     fn bind_editor_mouse(&self, el: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
         el.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                this.handle_editor_right_click(event.position, None, window, cx);
+            }),
+        )
+        .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, event: &MouseDownEvent, window, cx| {
                 this.editor.cancel_scroll_animations();

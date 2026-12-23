@@ -244,6 +244,15 @@ pub struct TableState {
 }
 
 impl TableState {
+    pub fn selection_for(range: Range<usize>, cell: Cell) -> GridSelection {
+        GridSelection {
+            start: range.start,
+            end: range.end,
+            anchor: cell,
+            head: cell,
+        }
+    }
+
     pub fn is_active(&self) -> bool {
         self.selected.is_some()
     }

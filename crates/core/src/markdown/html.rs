@@ -503,6 +503,61 @@ where
     })
 }
 
+/// 将文档指定选区转换为干净无主题样式的语义 HTML（供「复制内容并简化格式」CF_HTML 剪贴板使用）。
+pub fn slice_to_semantic_html(source: &str, range: Span, options: MarkdownOptions) -> String {
+    slice_to_html(source, range, options)
+}
+
+/// 将表格转为带基础边框与列对齐的语义 HTML（供「复制表格」粘贴到 Word / Excel / 富文本编辑器）。
+pub fn table_to_clipboard_html(table: &crate::Table, options: MarkdownOptions) -> String {
+    let mut out = String::from(
+        "<table style=\"border-collapse:collapse;border-spacing:0;\">\n",
+    );
+    for (row_idx, row) in table.rows.iter().enumerate() {
+        if row_idx == 0 {
+            out.push_str("<thead>\n");
+        } else if row_idx == 1 {
+            out.push_str("<tbody>\n");
+        }
+        out.push_str("<tr>\n");
+        let tag = if row_idx == 0 { "th" } else { "td" };
+        for (col_idx, cell) in row.iter().enumerate() {
+            let align = table
+                .alignment
+                .get(col_idx)
+                .copied()
+                .and_then(align_attr);
+            out.push('<');
+            out.push_str(tag);
+            out.push_str(" style=\"border:1px solid #ccc;padding:4px 8px;");
+            if let Some(a) = align {
+                out.push_str("text-align:");
+                out.push_str(a);
+                out.push(';');
+            }
+            out.push_str("\">");
+            let inner_html = markdown_to_html(cell, options);
+            let stripped = inner_html
+                .strip_prefix("<p>")
+                .and_then(|s| s.strip_suffix("</p>"))
+                .unwrap_or(&inner_html);
+            out.push_str(stripped);
+            out.push_str("</");
+            out.push_str(tag);
+            out.push_str(">\n");
+        }
+        out.push_str("</tr>\n");
+        if row_idx == 0 {
+            out.push_str("</thead>\n");
+        }
+    }
+    if table.rows.len() > 1 {
+        out.push_str("</tbody>\n");
+    }
+    out.push_str("</table>");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,5 +593,25 @@ mod tests {
         assert!(html.contains("<th style=\"text-align:right;\">右</th>"));
         assert!(html.contains("<hr />"));
         assert!(html.contains("<p>$$x^2$$</p>"));
+    }
+
+    #[test]
+    fn table_to_clipboard_html_includes_borders_alignment_and_inline_markup() {
+        let table = crate::Table::parse("| **列A** | 列B |\n| :--- | ---: |\n| `1` | 2 |\n").unwrap();
+        let html = table_to_clipboard_html(&table, MarkdownOptions::all());
+        assert!(html.contains("border-collapse:collapse"));
+        assert!(html.contains("border:1px solid #ccc;padding:4px 8px;text-align:left;"));
+        assert!(html.contains("<strong>列A</strong>"));
+        assert!(html.contains("<code>1</code>"));
+        assert!(html.contains("text-align:right;"));
+    }
+
+    #[test]
+    fn slice_to_semantic_html_renders_selected_range() {
+        let src = "前文 **加粗** 后文";
+        let start = src.find("**").unwrap();
+        let end = src.find(" 后文").unwrap();
+        let html = slice_to_semantic_html(src, start..end, MarkdownOptions::all());
+        assert_eq!(html, "<p><strong>加粗</strong></p>");
     }
 }

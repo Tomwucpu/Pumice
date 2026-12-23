@@ -621,7 +621,11 @@ fn paint_text_run(
     };
     let y = match baseline {
         DrawTextBaseline::Alphabetic => pos.y - shaped.ascent,
-        DrawTextBaseline::Central | DrawTextBaseline::Middle => pos.y - line_height * 0.5,
+        // CJK 混排字体（如 Microsoft YaHei）的 winAscent 显著大于 winDescent，直接按 (ascent+descent)/2 会使字形整体偏上/偏下；
+        // 按 0.35em 估算视觉中心相对基线的高度，确保甘特图、序号圆圈与节点文字在跨字体时保持居中。
+        DrawTextBaseline::Central | DrawTextBaseline::Middle => {
+            pos.y + font_size * 0.35 - shaped.ascent
+        }
     };
     let snapped = point(
         snap_px(x, ctx.display_dpi),
@@ -630,11 +634,23 @@ fn paint_text_run(
     let _ = shaped.paint(snapped, line_height, window, cx);
 }
 
-fn pick_font_family(style: &DrawTextStyle) -> &'static str {
+pub(super) fn pick_font_family(style: &DrawTextStyle) -> &'static str {
     let mono = style.families.iter().any(|fam| match fam {
         DrawFontFamily::Generic(DrawGenericFontFamily::Monospace) => true,
         DrawFontFamily::Named(name) => name.eq_ignore_ascii_case("monospace"),
         _ => false,
+    });
+    if mono { MONO_FONT } else { UI_FONT }
+}
+
+/// 与 [`pick_font_family`] 共享同一套等宽/UI 字体判定规则，供后台 `LineTextMeasurer` 复用。
+pub(super) fn pick_font_family_from_css(font_family: Option<&str>) -> &'static str {
+    let Some(raw) = font_family else {
+        return UI_FONT;
+    };
+    let mono = raw.split(',').any(|token| {
+        let cleaned = token.trim().trim_matches(|c| c == '"' || c == '\'');
+        cleaned.eq_ignore_ascii_case("monospace")
     });
     if mono { MONO_FONT } else { UI_FONT }
 }

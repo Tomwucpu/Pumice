@@ -431,6 +431,17 @@ impl MathRenderer {
             .unwrap_or_else(|| vec![None; count])
     }
 
+    /// 在独立 8 MiB 栈线程中将单个公式渲染为标准 MathML（供「复制到 MS Word」与「复制为 MathML」使用）。
+    pub fn render_mathml_blocking(key: Key) -> Result<String, String> {
+        std::thread::Builder::new()
+            .name("pumice-math-mml".to_owned())
+            .stack_size(WORKER_STACK_BYTES)
+            .spawn(move || engine::render_mathml_blocking(&key))
+            .map_err(|e| format!("无法启动 MathML 导出线程：{e}"))?
+            .join()
+            .map_err(|_| "MathML 导出线程异常退出".to_owned())?
+    }
+
     pub fn notifier(&self) -> RenderNotify {
         self.cache.borrow().notify.clone()
     }
@@ -1581,5 +1592,17 @@ $$
             assert!(svg.starts_with("<svg"), "应返回标准 SVG 标签");
             assert!(svg.contains("currentColor"), "导出 SVG 应保留 currentColor 语义");
         }
+    }
+
+    #[test]
+    fn export_mathml_renders_standard_mathml_element() {
+        let key = Key::simple("\\frac{a + b}{c^2}".into(), MathKind::Display, 160, false);
+        let mml = MathRenderer::render_mathml_blocking(key).expect("MathML 导出不应失败");
+        assert!(mml.starts_with("<math"), "应返回 <math> 根节点，实际：{mml}");
+        assert!(
+            mml.contains("http://www.w3.org/1998/Math/MathML"),
+            "应包含标准 MathML 命名空间：{mml}"
+        );
+        assert!(mml.contains("<mfrac"), "应包含分数节点 <mfrac>：{mml}");
     }
 }

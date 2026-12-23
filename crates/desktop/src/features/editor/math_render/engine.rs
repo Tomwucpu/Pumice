@@ -371,3 +371,104 @@ pub(super) fn render_export_svgs_blocking(jobs: &[Key]) -> Vec<Option<String>> {
     }
     out
 }
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MmlJsReply {
+    MathMl { mathml: String },
+    Error { error: String },
+}
+
+/// 在后台线程中通过 MathJax 4.1.0 `SerializedMmlVisitor` 将 TeX 转为标准 MathML。
+pub(super) fn render_mathml_blocking(key: &Key) -> Result<String, String> {
+    let runtime = Runtime::new().map_err(|e| format!("无法初始化 QuickJS：{e}"))?;
+    runtime.set_memory_limit(JS_MEMORY_LIMIT);
+    runtime.set_max_stack_size(JS_STACK_LIMIT);
+    let context = Context::full(&runtime).map_err(|e| format!("无法创建 QuickJS 上下文：{e}"))?;
+
+    let ready_state: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
+    let finish_state: Rc<RefCell<Option<(u64, String)>>> = Rc::new(RefCell::new(None));
+
+    context
+        .with(|ctx| -> Result<()> {
+            let globals = ctx.globals();
+            let load_fn = Function::new(ctx.clone(), |ctx: Ctx<'_>, path: String| {
+                let source = match load_asset_script(&path) {
+                    Ok(script) => script,
+                    Err(error) => {
+                        return Err(Exception::throw_message(&ctx, &format!("{error:#}")));
+                    }
+                };
+                ctx.eval::<(), _>(source)?;
+                Ok(())
+            })
+            .map_err(|error| format_js_error(&ctx, error))?;
+            globals
+                .set("__pumiceLoad", load_fn)
+                .map_err(|error| format_js_error(&ctx, error))?;
+
+            let ready_slot = Rc::clone(&ready_state);
+            let ready_fn = Function::new(ctx.clone(), move |ok: bool, err: String| {
+                *ready_slot.borrow_mut() = Some(if ok { Ok(()) } else { Err(err) });
+            })
+            .map_err(|error| format_js_error(&ctx, error))?;
+            globals
+                .set("__pumiceReady", ready_fn)
+                .map_err(|error| format_js_error(&ctx, error))?;
+
+            let finish_slot = Rc::clone(&finish_state);
+            let finish_fn = Function::new(ctx.clone(), move |id: u64, payload: String| {
+                *finish_slot.borrow_mut() = Some((id, payload));
+            })
+            .map_err(|error| format_js_error(&ctx, error))?;
+            globals
+                .set("__pumiceFinish", finish_fn)
+                .map_err(|error| format_js_error(&ctx, error))?;
+
+            let worker_js = load_asset_script("worker.js")?;
+            ctx.eval::<(), _>(worker_js)
+                .map_err(|error| format_js_error(&ctx, error))?;
+            let mathjax_js = load_asset_script("mathjax/tex-svg-full.js")?;
+            ctx.eval::<(), _>(mathjax_js)
+                .map_err(|error| format_js_error(&ctx, error))?;
+            drain_jobs(&ctx)?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+
+    match ready_state.borrow_mut().take() {
+        Some(Ok(())) => {}
+        Some(Err(reason)) => return Err(reason),
+        None => return Err("MathJax 未完成初始化".to_owned()),
+    }
+
+    let req_id = 1u64;
+    let display = key.kind == MathKind::Display;
+    context
+        .with(|ctx| -> Result<()> {
+            let convert_fn: Function<'_> = ctx
+                .globals()
+                .get("__pumiceTexToMml")
+                .map_err(|error| format_js_error(&ctx, error))?;
+            let opts = build_render_options(&ctx, key)?;
+            convert_fn
+                .call::<_, ()>((req_id, key.tex.as_str(), display, opts))
+                .map_err(|error| format_js_error(&ctx, error))?;
+            drain_jobs(&ctx)?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+
+    let Some((id, payload)) = finish_state.borrow_mut().take() else {
+        return Err("MathJax 未返回 MathML 结果".to_owned());
+    };
+    if id != req_id {
+        return Err("MathML 响应编号不匹配".to_owned());
+    }
+    match serde_json::from_str::<MmlJsReply>(&payload) {
+        Ok(MmlJsReply::MathMl { mathml }) if !mathml.is_empty() => Ok(mathml),
+        Ok(MmlJsReply::MathMl { .. }) => Err("MathML 内容为空".to_owned()),
+        Ok(MmlJsReply::Error { error }) => Err(error),
+        Err(error) => Err(format!("MathML 响应格式错误：{error}")),
+    }
+}
