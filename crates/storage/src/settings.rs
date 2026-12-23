@@ -588,6 +588,17 @@ pub enum MathCopyFormat {
     Latex,
 }
 
+/// Mermaid 图表渲染主题风格。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum MermaidTheme {
+    /// Mermaid 经典主题（源码 / 默认，与 Typora / Mermaid.js 原版一致；深色界面自动切换 dark）。
+    #[default]
+    Classic,
+    /// merman 原生 Studio 主题（平衡低噪的现代阅读风格，带深浅外观）。
+    Studio,
+}
+
 /// Typora 1.14.9 风格的 Markdown 语法偏好、扩展语法、代码块、公式、空格与换行及标点兼容设置。
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
@@ -609,6 +620,7 @@ pub struct MarkdownSettings {
     pub enable_alert: bool,
     #[serde(default = "default_true")]
     pub enable_diagram: bool,
+    pub mermaid_theme: MermaidTheme,
     // 3. 代码块
     #[serde(default = "default_true")]
     pub show_code_line_numbers: bool,
@@ -652,6 +664,7 @@ impl Default for MarkdownSettings {
             enable_highlight: false,
             enable_alert: true,
             enable_diagram: true,
+            mermaid_theme: MermaidTheme::Classic,
             show_code_line_numbers: true,
             code_line_wrapping: true,
             shift_tab_auto_indent: false,
@@ -891,6 +904,7 @@ struct RawMarkdownSettings {
     enable_alert: bool,
     #[serde(default = "default_true")]
     enable_diagram: bool,
+    mermaid_theme: MermaidTheme,
     #[serde(default = "default_true")]
     show_code_line_numbers: bool,
     #[serde(default = "default_true")]
@@ -933,6 +947,7 @@ impl Default for RawMarkdownSettings {
             enable_highlight: d.enable_highlight,
             enable_alert: d.enable_alert,
             enable_diagram: d.enable_diagram,
+            mermaid_theme: d.mermaid_theme,
             show_code_line_numbers: d.show_code_line_numbers,
             code_line_wrapping: d.code_line_wrapping,
             shift_tab_auto_indent: d.shift_tab_auto_indent,
@@ -1031,6 +1046,7 @@ impl From<RawSettings> for Settings {
             enable_highlight: raw.markdown.enable_highlight,
             enable_alert: raw.markdown.enable_alert,
             enable_diagram: raw.markdown.enable_diagram,
+            mermaid_theme: raw.markdown.mermaid_theme,
             show_code_line_numbers: raw.markdown.show_code_line_numbers,
             code_line_wrapping: raw.markdown.code_line_wrapping,
             shift_tab_auto_indent: raw.markdown.shift_tab_auto_indent,
@@ -1093,6 +1109,7 @@ mod tests {
             StartupAction::RestoreLastFilesAndFolders
         );
         assert!(legacy.markdown.enable_inline_math);
+        assert_eq!(legacy.markdown.mermaid_theme, MermaidTheme::Classic);
         assert_eq!(
             legacy.markdown.auto_numbering_for_math,
             MathAutoNumbering::None
@@ -1147,6 +1164,10 @@ mod tests {
         .unwrap();
         assert!(editor_wins.editor.auto_pair_brackets);
         assert!(!editor_wins.editor.auto_pair_markdown);
+
+        let studio_md: Settings =
+            serde_json::from_str(r#"{"markdown":{"mermaid_theme":"studio"}}"#).unwrap();
+        assert_eq!(studio_md.markdown.mermaid_theme, MermaidTheme::Studio);
 
         let explicit_off: Settings = serde_json::from_str(
             r#"{"markdown":{"enable_inline_math":false,"auto_numbering_for_math":"all","allow_physics_conflict":true}}"#,
@@ -1216,6 +1237,7 @@ mod tests {
                 enable_highlight: true,
                 enable_alert: false,
                 enable_diagram: false,
+                mermaid_theme: MermaidTheme::Studio,
                 show_code_line_numbers: false,
                 code_line_wrapping: false,
                 shift_tab_auto_indent: true,

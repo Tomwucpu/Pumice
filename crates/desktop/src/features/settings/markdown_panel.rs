@@ -1,4 +1,4 @@
-//! Markdown 设置分组渲染（6 张 Winc 卡片、27 项设置，单行构建器供分类视图与跨分组搜索视图共用）。
+//! Markdown 设置分组渲染（6 张 Winc 卡片、28 项设置，单行构建器供分类视图与跨分组搜索视图共用）。
 
 use std::time::Instant;
 
@@ -8,13 +8,13 @@ use gpui::{
 };
 use pumice_storage::{
     DEFAULT_CODE_LANG_LAST_USED, DefaultCodeLangTrigger, HeadingStyle, MathAutoNumbering,
-    MathCopyFormat, OrderedListStyle, UnorderedListStyle,
+    MathCopyFormat, MermaidTheme, OrderedListStyle, UnorderedListStyle,
 };
 
 use super::{SettingsEvent, SettingsView, catalog::SettingId, state::SettingsDropdown};
 use crate::ui::{
     DeferredPopoverPin, DropdownOption, MenuItem, MenuSurface, PopoverAlign, PopoverPlacement,
-    SelectRow, SwitchRow, bind_submit_cancel, icons,
+    SegmentedControl, SegmentedOption, SelectRow, SwitchRow, bind_submit_cancel, icons,
     theme::{ActiveTheme, fade},
 };
 
@@ -105,6 +105,82 @@ const CODE_LANG_SUGGESTIONS: &[&str] = &[
     "ini",
     "plain",
 ];
+
+fn render_mermaid_theme(view: &SettingsView, cx: &mut Context<SettingsView>) -> AnyElement {
+    let theme = *cx.theme();
+    let entity = cx.entity();
+    let active_idx = match view.markdown.mermaid_theme {
+        MermaidTheme::Classic => 0,
+        MermaidTheme::Studio => 1,
+    };
+
+    let classic_entity = entity.clone();
+    let studio_entity = entity;
+    let control = div().w(px(176.)).flex_shrink_0().child(
+        SegmentedControl::new("md-mermaid-theme-segmented", active_idx, 176.)
+            .option(SegmentedOption::new(
+                "md-mermaid-theme-classic",
+                "经典",
+                move |_, _, cx| {
+                    classic_entity.update(cx, |this, cx| {
+                        this.commit_pending_inputs_silent(cx);
+                        if this.markdown.mermaid_theme != MermaidTheme::Classic {
+                            this.markdown.mermaid_theme = MermaidTheme::Classic;
+                            cx.emit(SettingsEvent::MarkdownChanged(this.markdown.clone()));
+                            cx.notify();
+                        }
+                    });
+                },
+            ))
+            .option(SegmentedOption::new(
+                "md-mermaid-theme-studio",
+                "Studio",
+                move |_, _, cx| {
+                    studio_entity.update(cx, |this, cx| {
+                        this.commit_pending_inputs_silent(cx);
+                        if this.markdown.mermaid_theme != MermaidTheme::Studio {
+                            this.markdown.mermaid_theme = MermaidTheme::Studio;
+                            cx.emit(SettingsEvent::MarkdownChanged(this.markdown.clone()));
+                            cx.notify();
+                        }
+                    });
+                },
+            )),
+    );
+
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(16.))
+        .px(px(16.))
+        .py(px(13.))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .line_height(px(19.))
+                        .text_color(theme.text.primary)
+                        .child("图表主题"),
+                )
+                .child(
+                    div()
+                        .mt(px(3.))
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(theme.text.muted)
+                        .child("切换 Mermaid 图表默认配色风格（经典为 Mermaid 原版配色，Studio 为现代低噪风格；文档源码 init 配置仍优先）"),
+                ),
+        )
+        .child(control)
+        .into_any_element()
+}
 
 fn toggle_switch_row(
     view: &SettingsView,
@@ -253,6 +329,7 @@ pub(super) fn render_markdown_item(
             cx,
             |m| m.enable_diagram = !m.enable_diagram,
         ),
+        SettingId::MdMermaidTheme => render_mermaid_theme(view, cx),
 
         // ── 3. 代码块 ──
         SettingId::MdCodeLineNumbers => toggle_switch_row(

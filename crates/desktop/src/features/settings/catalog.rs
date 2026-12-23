@@ -63,6 +63,7 @@ pub enum SettingId {
     MdHighlight,
     MdAlert,
     MdDiagram,
+    MdMermaidTheme,
     // Markdown — 3. 代码块
     MdCodeLineNumbers,
     MdCodeLineWrapping,
@@ -757,6 +758,26 @@ pub const CATALOG: &[SettingMeta] = &[
             "时序图",
         ],
     },
+    SettingMeta {
+        id: SettingId::MdMermaidTheme,
+        section: SettingsSection::Markdown,
+        group: "Markdown 扩展语法",
+        title: "图表主题",
+        detail: "切换 Mermaid 图表默认配色风格（经典为 Mermaid 原版配色，Studio 为现代低噪风格；文档源码 init 配置仍优先）",
+        keywords: &[
+            "mermaid",
+            "diagram",
+            "theme",
+            "classic",
+            "studio",
+            "default",
+            "图表",
+            "图表主题",
+            "主题",
+            "经典",
+            "默认",
+        ],
+    },
     // 3. 代码块
     SettingMeta {
         id: SettingId::MdCodeLineNumbers,
@@ -1206,7 +1227,7 @@ mod tests {
             let groups = groups_for_section(section);
             assert!(!groups.is_empty(), "分组 {:?} 不能为空", section);
         }
-        assert_eq!(seen.len(), 68);
+        assert_eq!(seen.len(), 69);
     }
 
     #[test]
@@ -1216,7 +1237,7 @@ mod tests {
         assert_eq!(groups[0].group, "Markdown 语法偏好");
         assert_eq!(groups[0].items.len(), 4);
         assert_eq!(groups[1].group, "Markdown 扩展语法");
-        assert_eq!(groups[1].items.len(), 7);
+        assert_eq!(groups[1].items.len(), 8);
         assert_eq!(groups[2].group, "代码块");
         assert_eq!(groups[2].items.len(), 6);
         assert_eq!(groups[3].group, "公式");
@@ -1229,7 +1250,14 @@ mod tests {
         assert_eq!(search_settings("strict")[0].items, vec![SettingId::MdStrictMode]);
         assert_eq!(search_settings("setext")[0].items, vec![SettingId::MdHeadingStyle]);
         assert_eq!(search_settings("mailto")[0].items, vec![SettingId::MdAutoLink]);
-        assert_eq!(search_settings("mermaid")[0].items, vec![SettingId::MdDiagram]);
+        assert_eq!(
+            search_settings("mermaid")[0].items,
+            vec![SettingId::MdDiagram, SettingId::MdMermaidTheme]
+        );
+        assert_eq!(
+            search_settings("studio")[0].items,
+            vec![SettingId::MdMermaidTheme]
+        );
         assert_eq!(search_settings("wrap")[0].items, vec![SettingId::MdCodeLineWrapping]);
         assert!(
             search_settings("shift+tab")[0]

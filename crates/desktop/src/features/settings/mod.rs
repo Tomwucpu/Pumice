@@ -591,6 +591,7 @@ impl SettingsView {
             | SettingId::MdHighlight
             | SettingId::MdAlert
             | SettingId::MdDiagram
+            | SettingId::MdMermaidTheme
             | SettingId::MdCodeLineNumbers
             | SettingId::MdCodeLineWrapping
             | SettingId::MdCodeShiftTabAutoIndent

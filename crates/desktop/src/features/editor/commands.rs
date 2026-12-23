@@ -3460,9 +3460,11 @@ impl EditorView {
         dark: bool,
         cx: &mut Context<Self>,
     ) {
+        let theme = self.markdown_settings.mermaid_theme;
         let key = super::diagram_render::DiagramKey {
             source: source.clone(),
             dark,
+            theme,
         };
         let cached = self.diagram_renderer.cached_svg(&key);
         cx.spawn(async move |weak, cx| {
@@ -3472,7 +3474,7 @@ impl EditorView {
                     match cached {
                         Some(svg) => Ok(svg),
                         None => super::diagram_render::DiagramRenderer::render_export_svg_blocking(
-                            source, dark,
+                            source, dark, theme,
                         ),
                     }
                 })
@@ -3495,9 +3497,11 @@ impl EditorView {
         dark: bool,
         cx: &mut Context<Self>,
     ) {
+        let theme = self.markdown_settings.mermaid_theme;
         let key = super::diagram_render::DiagramKey {
             source: source.clone(),
             dark,
+            theme,
         };
         let cached = self.diagram_renderer.cached_svg(&key);
         cx.spawn(async move |weak, cx| {
@@ -3507,7 +3511,7 @@ impl EditorView {
                     let svg = match cached {
                         Some(svg) => svg,
                         None => super::diagram_render::DiagramRenderer::render_export_svg_blocking(
-                            source, dark,
+                            source, dark, theme,
                         )?,
                     };
                     let (w, h, rgba, png) =
@@ -3562,17 +3566,19 @@ impl EditorView {
         as_svg: bool,
         cx: &App,
     ) -> Task<Result<Vec<u8>, String>> {
+        let theme = self.markdown_settings.mermaid_theme;
         let key = super::diagram_render::DiagramKey {
             source: source.clone(),
             dark,
+            theme,
         };
         let cached = self.diagram_renderer.cached_svg(&key);
         cx.background_executor().spawn(async move {
             let svg = match cached {
                 Some(svg) => svg,
-                None => {
-                    super::diagram_render::DiagramRenderer::render_export_svg_blocking(source, dark)?
-                }
+                None => super::diagram_render::DiagramRenderer::render_export_svg_blocking(
+                    source, dark, theme,
+                )?,
             };
             if as_svg {
                 Ok(svg.into_bytes())

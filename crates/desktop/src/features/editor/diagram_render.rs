@@ -20,6 +20,7 @@ use merman::{
         ThemeSelection,
     },
 };
+use pumice_storage::MermaidTheme;
 
 use super::{
     diagram_vector,
@@ -41,6 +42,7 @@ const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 pub(super) struct DiagramKey {
     pub source: String,
     pub dark: bool,
+    pub theme: MermaidTheme,
 }
 
 #[derive(Clone)]
@@ -237,7 +239,11 @@ impl DiagramRenderer {
     }
 
     /// 在独立 8 MiB 栈线程中将 Mermaid 源码渲染为自包含 SVG（供导出 PNG/SVG 与复制为图片/HTML 使用）。
-    pub fn render_export_svg_blocking(source: String, dark: bool) -> Result<String, String> {
+    pub fn render_export_svg_blocking(
+        source: String,
+        dark: bool,
+        theme: MermaidTheme,
+    ) -> Result<String, String> {
         if source.trim().is_empty() {
             return Err("图表源码为空".to_owned());
         }
@@ -245,7 +251,7 @@ impl DiagramRenderer {
             .name("pumice-diagram-export".to_owned())
             .stack_size(WORKER_STACK_BYTES)
             .spawn(move || {
-                let renderer = build_merman_renderer(dark, false, None)?;
+                let renderer = build_merman_renderer(dark, false, theme, None)?;
                 match render_svg_resvg_safe(&renderer, &source, OperationControl::default()) {
                     SvgRenderOutcome::Output(out) => Ok(out.svg().to_owned()),
                     SvgRenderOutcome::Cancelled => Err("图表导出已取消".to_owned()),
@@ -528,7 +534,7 @@ fn run_worker(
     text_system: Option<Arc<TextSystem>>,
 ) {
     let mut fonts = FontState::new();
-    let mut session: Option<MermanSession> = None;
+    let mut session = MermanSession::new_with_text_system(text_system);
     loop {
         let Some(next) = mailbox.recv_timeout(idle_timeout) else {
             return;
@@ -545,17 +551,7 @@ fn run_worker(
 
         let bounds = RasterBounds::diagram_for_dpi(scale_factor);
         let control = OperationControl::new();
-        let outcome = match session.as_ref() {
-            Some(active) => render_diagram_with_session(&key, active, &mut fonts, control, bounds),
-            None => match MermanSession::new_with_text_system(text_system.clone()) {
-                Ok(active) => {
-                    let out = render_diagram_with_session(&key, &active, &mut fonts, control, bounds);
-                    session = Some(active);
-                    out
-                }
-                Err(err) => RenderOutcome::Finished(Err(err)),
-            },
-        };
+        let outcome = render_diagram_with_session(&key, &mut session, &mut fonts, control, bounds);
 
         let reply = match outcome {
             RenderOutcome::Finished(result) => Ok(WorkerReply::Rendered { key, result }),
@@ -578,11 +574,40 @@ fn run_worker(
 const LIGHT_PAGE_BG: Color = Color::rgb(0xff, 0xff, 0xff);
 const DARK_PAGE_BG: Color = Color::rgb(0x18, 0x1b, 0x20);
 
-struct MermanSession {
+struct ThemeRenderers {
     light: Renderer,
     dark: Renderer,
     draw_list_light: Renderer,
     draw_list_dark: Renderer,
+}
+
+impl ThemeRenderers {
+    fn new(theme: MermaidTheme, text_system: Option<Arc<TextSystem>>) -> Result<Self, String> {
+        Ok(Self {
+            light: build_merman_renderer(false, false, theme, text_system.clone())?,
+            dark: build_merman_renderer(true, false, theme, text_system.clone())?,
+            draw_list_light: build_merman_renderer(false, true, theme, text_system.clone())?,
+            draw_list_dark: build_merman_renderer(true, true, theme, text_system)?,
+        })
+    }
+
+    fn renderer(&self, dark: bool) -> &Renderer {
+        if dark { &self.dark } else { &self.light }
+    }
+
+    fn draw_list_renderer(&self, dark: bool) -> &Renderer {
+        if dark {
+            &self.draw_list_dark
+        } else {
+            &self.draw_list_light
+        }
+    }
+}
+
+struct MermanSession {
+    text_system: Option<Arc<TextSystem>>,
+    classic: Option<ThemeRenderers>,
+    studio: Option<ThemeRenderers>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -810,29 +835,34 @@ fn build_text_measurement_policy(text_system: Option<Arc<TextSystem>>) -> TextMe
 
 impl MermanSession {
     #[cfg(test)]
-    fn new() -> Result<Self, String> {
+    fn new() -> Self {
         Self::new_with_text_system(None)
     }
 
-    fn new_with_text_system(text_system: Option<Arc<TextSystem>>) -> Result<Self, String> {
-        Ok(Self {
-            light: build_merman_renderer(false, false, text_system.clone())?,
-            dark: build_merman_renderer(true, false, text_system.clone())?,
-            draw_list_light: build_merman_renderer(false, true, text_system.clone())?,
-            draw_list_dark: build_merman_renderer(true, true, text_system)?,
-        })
-    }
-
-    fn renderer(&self, dark: bool) -> &Renderer {
-        if dark { &self.dark } else { &self.light }
-    }
-
-    fn draw_list_renderer(&self, dark: bool) -> &Renderer {
-        if dark {
-            &self.draw_list_dark
-        } else {
-            &self.draw_list_light
+    fn new_with_text_system(text_system: Option<Arc<TextSystem>>) -> Self {
+        Self {
+            text_system,
+            classic: None,
+            studio: None,
         }
+    }
+
+    fn ensure_theme(&mut self, theme: MermaidTheme) -> Result<&ThemeRenderers, String> {
+        let slot = match theme {
+            MermaidTheme::Classic => &mut self.classic,
+            MermaidTheme::Studio => &mut self.studio,
+        };
+        if slot.is_none() {
+            *slot = Some(ThemeRenderers::new(theme, self.text_system.clone())?);
+        }
+        Ok(slot.as_ref().expect("initialized theme renderers"))
+    }
+
+    #[cfg(test)]
+    fn renderer(&mut self, theme: MermaidTheme, dark: bool) -> &Renderer {
+        self.ensure_theme(theme)
+            .expect("merman theme renderer init")
+            .renderer(dark)
     }
 }
 
@@ -856,6 +886,7 @@ fn build_flat_studio_theme(appearance: Appearance) -> Result<ThemeSelection, Str
 fn build_merman_renderer(
     dark: bool,
     compact_draw_list: bool,
+    theme_style: MermaidTheme,
     text_system: Option<Arc<TextSystem>>,
 ) -> Result<Renderer, String> {
     let (appearance, page_bg) = if dark {
@@ -863,50 +894,79 @@ fn build_merman_renderer(
     } else {
         (Appearance::Light, LIGHT_PAGE_BG)
     };
-    let theme = if compact_draw_list {
-        // DrawList / NativeCompact 路径不支持 Studio 的软阴影 filter，保留 Studio 色板并将 elevation 设为 flat。
-        build_flat_studio_theme(appearance)?
-    } else {
-        ThemeSelection::resolved_preset(BuiltinPreset::Studio, Some(appearance))
-            .map_err(|err| format!("Mermaid 主题初始化失败：{err}"))?
-    }
-    .with_precedence(ThemePrecedence::Source)
-    .with_background(page_bg);
     // 启用公式标签文本回退与 resvg 安全管线（由 SvgPipeline::resvg_safe 自动将 <foreignObject> HTML 标签转为纯 SVG 文本，避免 htmlLabels:false 下非 HTML 分词吞掉裸 `>`）。
     let pipeline =
         SvgPipeline::resvg_safe().with_native_math_fallback(NativeMathFallbackPolicy::FallbackToSourceText);
-    // 默认采用 Studio 深浅主题与经典样式；不全局锁定 layout: dagre，使 Mindmap 默认走四周展开的 cose-bilkent 布局。
-    // DrawList / NativeCompact 路径在 dagre 下要求非 HTML 标签与直线边，故单独注入兼容默认项。
-    // Studio 主题 connector_width=1.5 会按 strokeWidth 等比放大 ER 端点标记（zeroOrMore 达 54px），
-    // 默认 80px rankSpacing 会使关系标签遮挡空心圆上半部分，故默认适当放宽 ER 行距（源码配置仍可覆盖）。
-    // Studio 原生主题还会将甘特图默认字号从 Mermaid 标准 11px 抬高到 14px，导致 10d 等较短任务条内文字溢出左移，
-    // 故显式保持 11px 任务字号与 12px 分组字号（与 Typora 一致，源码配置仍可覆盖）。
-    let site_config = if compact_draw_list {
-        MermaidConfig::from_value(serde_json::json!({
-            "look": "classic",
-            "htmlLabels": false,
-            "flowchart": { "htmlLabels": false, "curve": "linear" },
-            "er": { "rankSpacing": 132 },
-            "gantt": { "fontSize": 11, "sectionFontSize": 12 },
-            "fontFamily": "\"Segoe UI Variable Text\", \"Microsoft YaHei\", \"Segoe UI\", sans-serif",
-        }))
-    } else {
-        MermaidConfig::from_value(serde_json::json!({
-            "look": "classic",
-            "er": { "rankSpacing": 132 },
-            "gantt": { "fontSize": 11, "sectionFontSize": 12 },
-            "fontFamily": "\"Segoe UI Variable Text\", \"Microsoft YaHei\", \"Segoe UI\", sans-serif",
-        }))
-    };
 
-    Renderer::builder()
-        .with_site_config(site_config)
-        .with_svg_pipeline(pipeline)
-        .with_native_theme(theme)
-        .with_background(page_bg)
-        .with_text_measurement_policy(build_text_measurement_policy(text_system))
-        .build()
-        .map_err(|err| format!("Mermaid 渲染器初始化失败：{err}"))
+    match theme_style {
+        MermaidTheme::Classic => {
+            // 经典模式走 MermaidParity（对应 merman 演示场「Mermaid 经典主题 · 源码 / 默认」），
+            // 浅色默认 `default`、深色默认 `dark`，源码中的 `%%{init: {"theme": ...}}%%` 仍优先覆盖。
+            let classic_theme = if dark { "dark" } else { "default" };
+            let site_config = if compact_draw_list {
+                MermaidConfig::from_value(serde_json::json!({
+                    "theme": classic_theme,
+                    "look": "classic",
+                    "htmlLabels": false,
+                    "flowchart": { "htmlLabels": false, "curve": "linear" },
+                    "fontFamily": "\"Segoe UI Variable Text\", \"Microsoft YaHei\", \"Segoe UI\", sans-serif",
+                }))
+            } else {
+                MermaidConfig::from_value(serde_json::json!({
+                    "theme": classic_theme,
+                    "look": "classic",
+                    "fontFamily": "\"Segoe UI Variable Text\", \"Microsoft YaHei\", \"Segoe UI\", sans-serif",
+                }))
+            };
+            Renderer::builder()
+                .with_site_config(site_config)
+                .with_svg_pipeline(pipeline)
+                .with_background(page_bg)
+                .with_text_measurement_policy(build_text_measurement_policy(text_system))
+                .build()
+                .map_err(|err| format!("Mermaid 经典渲染器初始化失败：{err}"))
+        }
+        MermaidTheme::Studio => {
+            let theme = if compact_draw_list {
+                // DrawList / NativeCompact 路径不支持 Studio 的软阴影 filter，保留 Studio 色板并将 elevation 设为 flat。
+                build_flat_studio_theme(appearance)?
+            } else {
+                ThemeSelection::resolved_preset(BuiltinPreset::Studio, Some(appearance))
+                    .map_err(|err| format!("Mermaid 主题初始化失败：{err}"))?
+            }
+            .with_precedence(ThemePrecedence::Source)
+            .with_background(page_bg);
+            // Studio 主题 connector_width=1.5 会按 strokeWidth 等比放大 ER 端点标记（zeroOrMore 达 54px），
+            // 默认 80px rankSpacing 会使关系标签遮挡空心圆上半部分，故默认适当放宽 ER 行距（源码配置仍可覆盖）。
+            // Studio 原生主题还会将甘特图默认字号从 Mermaid 标准 11px 抬高到 14px，导致 10d 等较短任务条内文字溢出左移，
+            // 故显式保持 11px 任务字号与 12px 分组字号（与 Typora 一致，源码配置仍可覆盖）。
+            let site_config = if compact_draw_list {
+                MermaidConfig::from_value(serde_json::json!({
+                    "look": "classic",
+                    "htmlLabels": false,
+                    "flowchart": { "htmlLabels": false, "curve": "linear" },
+                    "er": { "rankSpacing": 132 },
+                    "gantt": { "fontSize": 11, "sectionFontSize": 12 },
+                    "fontFamily": "\"Segoe UI Variable Text\", \"Microsoft YaHei\", \"Segoe UI\", sans-serif",
+                }))
+            } else {
+                MermaidConfig::from_value(serde_json::json!({
+                    "look": "classic",
+                    "er": { "rankSpacing": 132 },
+                    "gantt": { "fontSize": 11, "sectionFontSize": 12 },
+                    "fontFamily": "\"Segoe UI Variable Text\", \"Microsoft YaHei\", \"Segoe UI\", sans-serif",
+                }))
+            };
+            Renderer::builder()
+                .with_site_config(site_config)
+                .with_svg_pipeline(pipeline)
+                .with_native_theme(theme)
+                .with_background(page_bg)
+                .with_text_measurement_policy(build_text_measurement_policy(text_system))
+                .build()
+                .map_err(|err| format!("Mermaid 渲染器初始化失败：{err}"))
+        }
+    }
 }
 
 enum RenderOutcome {
@@ -1009,7 +1069,7 @@ fn render_draw_list_fast(
 
 fn render_diagram_with_session(
     key: &DiagramKey,
-    session: &MermanSession,
+    session: &mut MermanSession,
     fonts: &mut FontState,
     control: OperationControl,
     bounds: RasterBounds,
@@ -1021,8 +1081,12 @@ fn render_diagram_with_session(
     if control.is_cancelled() {
         return RenderOutcome::Cancelled;
     }
-    let renderer = session.renderer(key.dark);
-    let draw_list_renderer = session.draw_list_renderer(key.dark);
+    let renderers = match session.ensure_theme(key.theme) {
+        Ok(r) => r,
+        Err(err) => return RenderOutcome::Finished(Err(err)),
+    };
+    let renderer = renderers.renderer(key.dark);
+    let draw_list_renderer = renderers.draw_list_renderer(key.dark);
     match render_draw_list_fast(draw_list_renderer, source, control.clone()) {
         DrawListOutcome::Output(draw_list) => {
             return RenderOutcome::Finished(Ok(DiagramGraphic::Vector(Arc::from(*draw_list))));
@@ -1100,7 +1164,7 @@ mod tests {
 
     fn render_sync(
         key: &DiagramKey,
-        session: &MermanSession,
+        session: &mut MermanSession,
         fonts: &mut FontState,
     ) -> RenderedDiagram {
         match render_diagram_with_session(
@@ -1151,46 +1215,54 @@ mod tests {
                 true,
             ),
         ];
-        let session = MermanSession::new().expect("merman session init");
+        let mut session = MermanSession::new();
         let mut fonts = FontState::new();
-        for dark in [false, true] {
-            for (src, expect_vector) in cases {
-                let key = DiagramKey {
-                    source: src.to_owned(),
-                    dark,
-                };
-                let graphic = render_sync(&key, &session, &mut fonts)
-                    .unwrap_or_else(|e| panic!("dark={dark} failed for {src}: {e}"));
-                let is_vec = matches!(graphic, DiagramGraphic::Vector(_));
-                assert_eq!(
-                    is_vec, expect_vector,
-                    "unexpected vector/raster path for dark={dark} src={src}"
-                );
-                assert!(graphic.width() > 20.0 && graphic.height() > 20.0);
-                assert!(graphic.byte_len() > 0);
+        for theme in [MermaidTheme::Classic, MermaidTheme::Studio] {
+            for dark in [false, true] {
+                for (src, expect_vector) in cases {
+                    let key = DiagramKey {
+                        source: src.to_owned(),
+                        dark,
+                        theme,
+                    };
+                    let graphic = render_sync(&key, &mut session, &mut fonts)
+                        .unwrap_or_else(|e| panic!("theme={theme:?} dark={dark} failed for {src}: {e}"));
+                    let is_vec = matches!(graphic, DiagramGraphic::Vector(_));
+                    // Mermaid 经典 dark 主题下的 mindmap 由 merman 主动回退到 resvg_safe 光栅路径。
+                    let expected = expect_vector
+                        && !(theme == MermaidTheme::Classic && dark && src.starts_with("mindmap"));
+                    assert_eq!(
+                        is_vec, expected,
+                        "unexpected vector/raster path for theme={theme:?} dark={dark} src={src}"
+                    );
+                    assert!(graphic.width() > 20.0 && graphic.height() > 20.0);
+                    assert!(graphic.byte_len() > 0);
+                }
             }
         }
     }
 
     #[test]
     fn reports_invalid_syntax_and_renders_cjk_and_source_theme_and_math_fallback() {
-        let session = MermanSession::new().expect("merman session init");
+        let mut session = MermanSession::new();
         let mut fonts = FontState::new();
         let bad = DiagramKey {
             source: "flowchart TD\n    subgraph unclosed\n    A --> B".to_owned(),
             dark: false,
+            theme: MermaidTheme::Classic,
         };
-        assert!(render_sync(&bad, &session, &mut fonts).is_err());
+        assert!(render_sync(&bad, &mut session, &mut fonts).is_err());
 
         let good = DiagramKey {
             source: "flowchart LR\n    开始 --> 结束".to_owned(),
             dark: false,
+            theme: MermaidTheme::Classic,
         };
-        let img = render_sync(&good, &session, &mut fonts).unwrap();
+        let img = render_sync(&good, &mut session, &mut fonts).unwrap();
         assert!(img.width() > 0.0 && img.height() > 0.0 && img.byte_len() > 0);
         assert!(matches!(img, DiagramGraphic::Vector(_)));
 
-        // 验证默认严格走 MermaidV12Parity 与 Studio 深浅主题，且源码显式 theme 可覆盖站点默认
+        // 验证欢迎页流程图在 resvg_safe 下保留裸 `->` 与完整中文标签
         let welcome_flow = concat!(
             "graph TD\n",
             "    A[开始测试 Typora 1.14.9] --> B{偏好设置是否开启扩展?}\n",
@@ -1200,8 +1272,11 @@ mod tests {
             "    C --> E[导出 PDF / HTML / Word]\n",
             "    E --> F[测试完成]",
         );
-        let welcome_out = render_svg_sync(session.renderer(false), welcome_flow)
-            .expect("welcome flowchart");
+        let welcome_out = render_svg_sync(
+            session.renderer(MermaidTheme::Studio, false),
+            welcome_flow,
+        )
+        .expect("welcome flowchart");
         let welcome_doc = roxmltree::Document::parse(welcome_out.svg()).expect("valid svg xml");
         let text_lines: Vec<String> = welcome_doc
             .descendants()
@@ -1227,8 +1302,9 @@ mod tests {
             &DiagramKey {
                 source: welcome_flow.to_owned(),
                 dark: false,
+                theme: MermaidTheme::Studio,
             },
-            &session,
+            &mut session,
             &mut fonts,
         )
         .expect("welcome flowchart rasterize");
@@ -1236,44 +1312,78 @@ mod tests {
         // 含裸 `->` 的标签会触发 merman 的 flowchart-literal-label 保护并自动回退至 resvg_safe 光栅路径以保留完整字符。
         assert!(matches!(welcome_img, DiagramGraphic::Raster(_)));
 
-        let default_out = render_svg_sync(session.renderer(false), "flowchart LR\n    A --> B")
-            .expect("studio light theme");
-        assert_eq!(default_out.output_profile(), merman::svg::SvgOutputProfile::MermaidV12Parity);
-        assert_eq!(default_out.theme_outcome().mode, ThemeMode::MermanNative);
-        assert_eq!(default_out.theme_outcome().preset_id, Some(BuiltinPreset::Studio));
-        let dark_out = render_svg_sync(session.renderer(true), "flowchart LR\n    A --> B")
-            .expect("studio dark theme");
-        assert_eq!(dark_out.theme_outcome().mode, ThemeMode::MermanNative);
-        assert_eq!(dark_out.theme_outcome().preset_id, Some(BuiltinPreset::Studio));
-        assert_ne!(default_out.svg(), dark_out.svg());
+        // 验证 Classic（Mermaid 经典主题）与 Studio（merman 原生主题）两种模式各自生效且源码显式 theme 可覆盖站点默认
+        let classic_light = render_svg_sync(
+            session.renderer(MermaidTheme::Classic, false),
+            "flowchart LR\n    A --> B",
+        )
+        .expect("classic light theme");
+        assert_eq!(classic_light.theme_outcome().mode, ThemeMode::MermaidParity);
+        let classic_dark = render_svg_sync(
+            session.renderer(MermaidTheme::Classic, true),
+            "flowchart LR\n    A --> B",
+        )
+        .expect("classic dark theme");
+        assert_eq!(classic_dark.theme_outcome().mode, ThemeMode::MermaidParity);
+        assert_ne!(classic_light.svg(), classic_dark.svg());
+
+        let classic_sourced = render_svg_sync(
+            session.renderer(MermaidTheme::Classic, false),
+            "%%{init: {\"theme\": \"forest\"}}%%\nflowchart LR\n    A --> B",
+        )
+        .expect("classic source override");
+        assert_eq!(classic_sourced.theme_outcome().mode, ThemeMode::MermaidParity);
+        assert_ne!(classic_sourced.svg(), classic_light.svg());
+
+        let studio_light = render_svg_sync(
+            session.renderer(MermaidTheme::Studio, false),
+            "flowchart LR\n    A --> B",
+        )
+        .expect("studio light theme");
+        assert_eq!(studio_light.output_profile(), merman::svg::SvgOutputProfile::MermaidV12Parity);
+        assert_eq!(studio_light.theme_outcome().mode, ThemeMode::MermanNative);
+        assert_eq!(studio_light.theme_outcome().preset_id, Some(BuiltinPreset::Studio));
+        assert_ne!(studio_light.svg(), classic_light.svg());
+        let studio_dark = render_svg_sync(
+            session.renderer(MermaidTheme::Studio, true),
+            "flowchart LR\n    A --> B",
+        )
+        .expect("studio dark theme");
+        assert_eq!(studio_dark.theme_outcome().mode, ThemeMode::MermanNative);
+        assert_eq!(studio_dark.theme_outcome().preset_id, Some(BuiltinPreset::Studio));
+        assert_ne!(studio_light.svg(), studio_dark.svg());
 
         let sourced = "%%{init: {\"theme\": \"forest\"}}%%\nflowchart LR\n    A --> B";
-        let out = session
-            .renderer(false)
+        let studio_renderer = session.renderer(MermaidTheme::Studio, false);
+        let out = studio_renderer
             .render_svg_with(
                 sourced,
-                session.renderer(false).default_svg_request(),
+                studio_renderer.default_svg_request(),
                 OperationControl::new(),
             )
             .expect("source theme override");
         assert_eq!(out.theme_outcome().mode, ThemeMode::MermaidParity);
-        assert_ne!(out.svg(), default_out.svg());
+        assert_ne!(out.svg(), studio_light.svg());
 
         // 验证含 $$...$$ 公式文本节点在禁用 merman/math 时平稳回退纯文本
         let with_math = DiagramKey {
             source: "flowchart LR\n    A[\"$$x^2 + y^2$$\"] --> B[完成]".to_owned(),
             dark: true,
+            theme: MermaidTheme::Classic,
         };
-        let math_img = render_sync(&with_math, &session, &mut fonts)
+        let math_img = render_sync(&with_math, &mut session, &mut fonts)
             .expect("math fallback to text");
         assert!(math_img.width() > 0.0 && math_img.byte_len() > 0);
 
         // 验证 Mindmap 默认走四周展开的 cose-bilkent 放射布局，而非强制向下树状 dagre
         let mindmap_src = "mindmap\n  root((中心主题))\n    分支一\n      子节点A\n    分支二\n      子节点B\n    分支三\n      子节点C\n    分支四\n      子节点D";
-        let cose_out = render_svg_sync(session.renderer(false), mindmap_src)
-            .expect("cose-bilkent mindmap");
+        let cose_out = render_svg_sync(
+            session.renderer(MermaidTheme::Studio, false),
+            mindmap_src,
+        )
+        .expect("cose-bilkent mindmap");
         let dagre_out = render_svg_sync(
-            session.renderer(false),
+            session.renderer(MermaidTheme::Studio, false),
             &format!("---\nconfig:\n  layout: dagre\n---\n{mindmap_src}"),
         )
         .expect("dagre mindmap");
@@ -1290,6 +1400,7 @@ mod tests {
                 // 使用含 actor 的时序图触发 Raster 光栅兜底，真实覆盖像素字节预算 LRU 淘汰（0.13.1 起 mindmap 已走轻量 Vector 路径）。
                 source: format!("sequenceDiagram\n    actor User{i} as 用户{i}\n    participant App as 应用\n    User{i}->>App: 请求{i}"),
                 dark: false,
+                theme: MermaidTheme::Classic,
             })
             .collect();
         for key in &keys {
@@ -1316,6 +1427,7 @@ mod tests {
         let key = DiagramKey {
             source: "flowchart LR; A-->B".to_owned(),
             dark: false,
+            theme: MermaidTheme::Classic,
         };
         assert!(matches!(
             worker.send(key.clone(), None, DEFAULT_DISPLAY_SCALE),
@@ -1348,6 +1460,7 @@ mod tests {
             .map(|i| DiagramKey {
                 source: format!("flowchart LR\n    Start{i} --> End{i}"),
                 dark: false,
+                theme: MermaidTheme::Classic,
             })
             .collect();
 
@@ -1397,6 +1510,7 @@ mod tests {
         let key = DiagramKey {
             source: "flowchart LR\n    A --> B".to_owned(),
             dark: false,
+            theme: MermaidTheme::Classic,
         };
         assert!(renderer.get(&key, true, true).is_none());
 
@@ -1418,10 +1532,12 @@ mod tests {
             // 使用含 actor 的时序图触发 Raster 光栅兜底，验证高 DPI 重绘（0.13.1 起 mindmap 已走 Vector 路径）。
             source: "sequenceDiagram\n    actor User as 用户\n    participant App as 应用\n    User->>App: Crisp".to_owned(),
             dark: false,
+            theme: MermaidTheme::Classic,
         };
         let vector_key = DiagramKey {
             source: "flowchart LR\n    A --> B".to_owned(),
             dark: false,
+            theme: MermaidTheme::Classic,
         };
         assert!(renderer.get(&raster_key, true, true).is_none());
         assert!(renderer.get(&vector_key, true, false).is_none());
@@ -1468,14 +1584,17 @@ mod tests {
         let k1 = DiagramKey {
             source: "mindmap\n  root((T0))\n    A".to_owned(),
             dark: false,
+            theme: MermaidTheme::Classic,
         };
         let k2 = DiagramKey {
             source: "mindmap\n  root((T1))\n    A\n    B".to_owned(),
             dark: false,
+            theme: MermaidTheme::Classic,
         };
         let k3 = DiagramKey {
             source: "mindmap\n  root((T2))\n    A\n    B\n    C".to_owned(),
             dark: false,
+            theme: MermaidTheme::Classic,
         };
         assert!(renderer.get(&k1, true, true).is_none());
         // 等待 k1 已被工作线程取走后再连续快速覆盖 k2 -> k3。
@@ -1502,26 +1621,32 @@ mod tests {
         let er_11_5 = "erDiagram\n    DOCUMENT ||--o{ SECTION : contains\n    SECTION ||--|{ BLOCK : has\n    DOCUMENT {\n        string id PK\n        string title\n        string version\n    }\n    BLOCK {\n        string type\n        text content\n    }";
         let gantt_11_6 = "gantt\n    title Markdown 编辑器开发里程碑\n    dateFormat  YYYY-MM-DD\n    section 解析层\n    CommonMark 规范      :done,    p1, 2026-01-01, 20d\n    GFM 扩展语法         :done,    p2, after p1, 15d\n    section 渲染层\n    MathJax v4 集成      :active,  r1, after p2, 14d\n    Mermaid 11.13 集成   :         r2, after r1, 10d";
 
-        let session = MermanSession::new().expect("session init");
+        let mut session = MermanSession::new();
         let mut fonts = FontState::new();
-        for (name, src) in [
-            ("11_1_flowchart", flowchart_11_1),
-            ("11_2_sequence", sequence_11_2),
-            ("11_5_er", er_11_5),
-            ("11_6_gantt", gantt_11_6),
-        ] {
-            let key = DiagramKey {
-                source: src.to_owned(),
-                dark: false,
-            };
-            let graphic = render_sync(&key, &session, &mut fonts)
-                .unwrap_or_else(|e| panic!("{name} failed: {e}"));
-            assert!(graphic.width() > 20.0 && graphic.height() > 20.0);
+        for theme in [MermaidTheme::Classic, MermaidTheme::Studio] {
+            for (name, src) in [
+                ("11_1_flowchart", flowchart_11_1),
+                ("11_2_sequence", sequence_11_2),
+                ("11_5_er", er_11_5),
+                ("11_6_gantt", gantt_11_6),
+            ] {
+                let key = DiagramKey {
+                    source: src.to_owned(),
+                    dark: false,
+                    theme,
+                };
+                let graphic = render_sync(&key, &mut session, &mut fonts)
+                    .unwrap_or_else(|e| panic!("{theme:?} {name} failed: {e}"));
+                assert!(graphic.width() > 20.0 && graphic.height() > 20.0);
+            }
         }
 
         // 核验 11.2 时序图 SVG 中含 alt 标签，且经 svg_raster::FontState 补齐等宽字体后 resvg 实际绘制出深色 alt 像素。
-        let seq_svg = render_svg_sync(session.renderer(false), sequence_11_2)
-            .expect("11.2 sequence svg");
+        let seq_svg = render_svg_sync(
+            session.renderer(MermaidTheme::Studio, false),
+            sequence_11_2,
+        )
+        .expect("11.2 sequence svg");
         let seq_doc = roxmltree::Document::parse(seq_svg.svg()).expect("11.2 valid svg");
         let vb: Vec<f32> = seq_doc
             .root_element()
@@ -1623,7 +1748,7 @@ mod tests {
 
     #[test]
     fn state_diagram_v2_centers_plain_state_nodes_and_preserves_titled_states() {
-        let session = MermanSession::new().expect("session init");
+        let mut session = MermanSession::new();
         let mut fonts = FontState::new();
         let state_11_4 = concat!(
             "stateDiagram-v2\n",
@@ -1639,8 +1764,9 @@ mod tests {
             &DiagramKey {
                 source: state_11_4.to_owned(),
                 dark: false,
+                theme: MermaidTheme::Studio,
             },
-            &session,
+            &mut session,
             &mut fonts,
         )
         .expect("11.4 state render")
@@ -1677,8 +1803,9 @@ mod tests {
             &DiagramKey {
                 source: titled_and_note.to_owned(),
                 dark: false,
+                theme: MermaidTheme::Studio,
             },
-            &session,
+            &mut session,
             &mut fonts,
         )
         .expect("titled state render")
@@ -2007,14 +2134,15 @@ mod tests {
             "      MathJax v4\n",
             "      LaTeX 定界符",
         );
-        let session = MermanSession::new().expect("session init");
+        let mut session = MermanSession::new();
         let mut fonts = FontState::new();
         let DiagramGraphic::Vector(draw_list) = render_sync(
             &DiagramKey {
                 source: mindmap_11_8.to_owned(),
                 dark: false,
+                theme: MermaidTheme::Studio,
             },
-            &session,
+            &mut session,
             &mut fonts,
         )
         .expect("11.8 mindmap render")
@@ -2034,14 +2162,14 @@ mod tests {
             "expected all 9 non-root defaultMindmapNode underlines to be suppressed"
         );
 
-        // 经典非原生 Mermaid 主题下 .node-bkg 无外框描边，底部强调线应保留不被误删。
-        let classic_mindmap = format!("%%{{init: {{\"theme\": \"default\"}}}}%%\n{mindmap_11_8}");
+        // 经典 Mermaid 主题下 .node-bkg 无外框描边，底部强调线应保留不被误删。
         let DiagramGraphic::Vector(classic_list) = render_sync(
             &DiagramKey {
-                source: classic_mindmap,
+                source: mindmap_11_8.to_owned(),
                 dark: false,
+                theme: MermaidTheme::Classic,
             },
-            &session,
+            &mut session,
             &mut fonts,
         )
         .expect("classic mindmap render")
@@ -2081,14 +2209,15 @@ mod tests {
             "    Document \"1\" *-- \"*\" BlockNode\n",
             "    BlockNode <|-- MathBlock",
         );
-        let session = MermanSession::new().expect("session init");
+        let mut session = MermanSession::new();
         let mut fonts = FontState::new();
         let DiagramGraphic::Vector(draw_list) = render_sync(
             &DiagramKey {
                 source: class_11_3.to_owned(),
                 dark: false,
+                theme: MermaidTheme::Studio,
             },
-            &session,
+            &mut session,
             &mut fonts,
         )
         .expect("11.3 class render")

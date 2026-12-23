@@ -201,7 +201,9 @@ impl EditorView {
             || prev_opts.auto_numbering != options.auto_numbering
             || prev_opts.allow_physics_conflict != options.allow_physics_conflict;
 
+        let mermaid_theme_changed = prev_cfg.mermaid_theme != settings.mermaid_theme;
         let need_relayout = prev_opts.diagram != options.diagram
+            || mermaid_theme_changed
             || prev_cfg.show_code_line_numbers != settings.show_code_line_numbers
             || prev_cfg.code_line_wrapping != settings.code_line_wrapping
             || prev_cfg.indent_first_line != settings.indent_first_line
@@ -219,6 +221,9 @@ impl EditorView {
         if !self.markdown_options.diagram {
             self.diagram_edit = None;
             self.sync_source_reveals_for(super::source_reveal::RevealKind::Mermaid, None);
+        }
+        if mermaid_theme_changed {
+            self.diagram_previews.borrow_mut().clear();
         }
         if self.markdown_settings.code_line_wrapping {
             self.code_scroll_x.borrow_mut().clear();

@@ -53,6 +53,7 @@ impl EditorView {
         DiagramKey {
             source: doc.slice(copy_range),
             dark,
+            theme: self.markdown_settings.mermaid_theme,
         }
     }
 
