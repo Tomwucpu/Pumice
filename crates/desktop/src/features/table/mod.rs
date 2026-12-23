@@ -8,46 +8,68 @@ mod toolbar;
 
 use std::ops::Range;
 
-use gpui::{AnyElement, Context, Pixels, Rgba, SharedString, TextRun, Window};
-use pumice_core::{Alignment, Markdown};
+use gpui::{AnyElement, Bounds, Context, Pixels, Point, Rgba, SharedString, TextRun, Window};
+use pumice_core::{Alignment, Markdown, Selection};
 
 use crate::ui::theme::{EditorScale, Theme};
 
 pub use actions::{
     TableCopyMode, clear_grid_selection, grid_apply_cell_format, grid_cell_inline_state,
-    grid_commit, grid_copy_as, grid_delete_table, grid_escape, grid_insert_row_below, grid_leave,
-    grid_paste_text, grid_remove_row_shortcut, grid_toggle_source, handle_grid_mouse_move,
-    handle_grid_mouse_up,
+    grid_clear_selected, grid_commit, grid_copy_as, grid_delete_table, grid_enter_down,
+    grid_escape, grid_insert_line_break, grid_insert_row_below, grid_leave, grid_paste_text,
+    grid_remove_row_shortcut, grid_select_all, grid_step_horizontal, grid_step_vertical,
+    grid_tab, grid_toggle_source, handle_grid_mouse_move, handle_grid_mouse_up,
+    sync_table_after_selection_change,
 };
 pub use render::{grid_for_row, hit_table_offset};
-pub use state::TableState;
+pub use state::{Cell, TableState};
 
 pub struct ProjectedCell<C> {
     pub(crate) display: SharedString,
     pub(crate) runs: Vec<TextRun>,
-    pub(crate) code: Option<C>,
+    pub(crate) rich: Option<C>,
+    pub(crate) pill_pad_x: f32,
     pub(crate) selection: Option<Range<usize>>,
 }
 
 /// 表格渲染与编辑对宿主编辑器的最小依赖契约。
 pub trait TableHost: Sized + 'static {
-    type CodeCellProjection;
+    type RichCellProjection;
 
     fn table_state(&self) -> &TableState;
     fn table_state_mut(&mut self) -> &mut TableState;
     fn editor_source(&self) -> bool;
     fn editor_scale(&self) -> EditorScale;
     fn overlay_blocked(&self) -> bool;
+    fn is_editor_focused(&self, window: &Window) -> bool;
+    fn caret_visible(&self) -> bool;
     fn doc_len(&self) -> usize;
     fn doc_slice(&self, range: Range<usize>) -> String;
+    fn doc_grapheme_step(&self, offset: usize, forward: bool) -> usize;
     fn view_syntax(&self) -> Option<&Markdown>;
-    fn doc_selection_range(&self) -> Range<usize>;
+    fn doc_selection(&self) -> Selection;
+    fn doc_selection_range(&self) -> Range<usize> {
+        self.doc_selection().range()
+    }
     fn collapsed_gap_before(&self, line: usize) -> f32;
     fn replace_table(&mut self, range: Range<usize>, encoded: &str, cx: &mut Context<Self>);
+    fn replace_cell_span(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        selection: Selection,
+        cx: &mut Context<Self>,
+    );
     fn delete_table_range(&mut self, range: Range<usize>, cx: &mut Context<Self>);
     fn set_caret(&mut self, offset: usize);
+    fn set_selection(&mut self, selection: Selection, reveal: bool);
     fn reveal_offset(&mut self, offset: usize);
     fn focus_editor(&self, window: &mut Window);
+    fn start_cell_text_drag(&mut self, pos: Point<Pixels>, anchor: usize, cx: &mut Context<Self>);
+    fn cancel_text_drag(&mut self);
+    fn word_range_in(&self, span: Range<usize>, offset: usize) -> Range<usize>;
+    fn move_out_of_table(&mut self, table_range: Range<usize>, forward: bool, window: &mut Window, cx: &mut Context<Self>);
+    #[allow(clippy::too_many_arguments)]
     fn project_cell_text(
         &self,
         span: Range<usize>,
@@ -55,16 +77,37 @@ pub trait TableHost: Sized + 'static {
         text_color: Rgba,
         is_header: bool,
         doc_sel: Option<&Range<usize>>,
+        reveal_for_caret: bool,
+        force_rich: bool,
+        measure_only: bool,
         theme: &Theme,
-    ) -> ProjectedCell<Self::CodeCellProjection>;
-    fn code_cell_width(&self, cell: &Self::CodeCellProjection, window: &Window) -> Pixels;
-    fn render_code_cell(
+        window: &Window,
+    ) -> ProjectedCell<Self::RichCellProjection>;
+    fn rich_cell_width(&self, cell: &Self::RichCellProjection, window: &Window) -> Pixels;
+    #[allow(clippy::too_many_arguments)]
+    fn render_rich_cell(
         &self,
-        cell: &Self::CodeCellProjection,
+        table_start: usize,
+        cell_id: Cell,
+        span: Range<usize>,
+        cell: &Self::RichCellProjection,
         selection: Option<Range<usize>>,
+        caret: Option<(usize, bool)>,
         width: Pixels,
         alignment: Alignment,
+        record_layout: bool,
         theme: Theme,
         window: &Window,
     ) -> AnyElement;
+    fn cell_hit_offset(&self, table_start: usize, cell_id: Cell, pos: Point<Pixels>) -> Option<usize>;
+    fn cell_caret_bounds(&self, table_start: usize, cell_id: Cell, offset: usize) -> Option<Bounds<Pixels>>;
+    fn cell_vertical_step(
+        &self,
+        table_start: usize,
+        cell_id: Cell,
+        offset: usize,
+        preferred_x: Option<f32>,
+        dir: isize,
+    ) -> Option<usize>;
+    fn clear_cell_layouts(&self);
 }

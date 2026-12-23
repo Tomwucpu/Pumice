@@ -10,6 +10,7 @@ use super::{
     geometry::hit,
     state::Composition,
 };
+use crate::features::table::TableHost;
 
 impl EntityInputHandler for EditorView {
     fn text_for_range(
@@ -76,6 +77,22 @@ impl EntityInputHandler for EditorView {
             })
             .unwrap_or_else(|| self.editor.selection.range());
         self.clear_composition(cx);
+        if !self.editor.source
+            && self.table.is_active()
+            && !self.table.is_multi_selection()
+            && let Some(span) = self.table.active_span.clone()
+        {
+            let clamped = range.start.clamp(span.start, span.end)..range.end.clamp(span.start, span.end);
+            let prev = if clamped.start > span.start {
+                self.editor.doc.slice(span.start..clamped.start)
+            } else {
+                String::new()
+            };
+            let escaped = pumice_core::Table::escape_cell_input(text, &prev, true);
+            let after = Selection::caret(clamped.start + escaped.len());
+            self.replace_cell_span(clamped, &escaped, after, cx);
+            return;
+        }
         self.replace(range, text, cx);
     }
 
@@ -169,6 +186,14 @@ impl EntityInputHandler for EditorView {
     ) -> Option<Bounds<Pixels>> {
         let (doc, _) = self.editor.view();
         let start = doc.from_utf16(range.start);
+        if !self.editor.source
+            && let Some(selected) = self.table.selected
+            && !self.table.is_multi_selection()
+            && let Some(bounds) =
+                TableHost::cell_caret_bounds(self, selected.start, selected.head, start)
+        {
+            return Some(bounds);
+        }
         let layouts = self.editor.layouts.borrow();
         let row = layouts.range(..=start).next_back()?.1;
         Some(Bounds::new(
@@ -183,6 +208,14 @@ impl EntityInputHandler for EditorView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
+        if !self.editor.source
+            && let Some(selected) = self.table.selected
+            && !self.table.is_multi_selection()
+            && let Some(index) =
+                TableHost::cell_hit_offset(self, selected.start, selected.head, point)
+        {
+            return Some(self.editor.view().0.to_utf16(index));
+        }
         let index = hit(&self.editor.layouts.borrow(), point, false)?;
         Some(self.editor.view().0.to_utf16(index))
     }

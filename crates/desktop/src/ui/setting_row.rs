@@ -107,7 +107,7 @@ impl SettingCard {
         while let Some(row) = iter.next() {
             if !self.children.is_empty() {
                 self.children
-                    .push(Divider::horizontal().mx(16.).into_any_element());
+                    .push(Divider::horizontal().snap_ceil().mx(16.).into_any_element());
             }
             self.children.push(row);
         }

@@ -580,12 +580,60 @@ impl EditorView {
     }
 
     fn bind_editor_actions(&self, el: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
-        el.on_action(cx.listener(|this, _: &Left, _, cx| this.navigate("left", false, cx)))
-            .on_action(cx.listener(|this, _: &Right, _, cx| this.navigate("right", false, cx)))
-            .on_action(cx.listener(|this, _: &Up, _, cx| this.navigate("up", false, cx)))
-            .on_action(cx.listener(|this, _: &Down, _, cx| this.navigate("down", false, cx)))
-            .on_action(cx.listener(|this, _: &SelectLeft, _, cx| this.navigate("left", true, cx)))
-            .on_action(cx.listener(|this, _: &SelectRight, _, cx| this.navigate("right", true, cx)))
+        el.on_action(cx.listener(|this, _: &Left, window, cx| {
+            if !this.editor.source
+                && this.table.is_active()
+                && table::grid_step_horizontal(this, false, false, window, cx)
+            {
+                return;
+            }
+            this.navigate("left", false, cx);
+        }))
+            .on_action(cx.listener(|this, _: &Right, window, cx| {
+                if !this.editor.source
+                    && this.table.is_active()
+                    && table::grid_step_horizontal(this, true, false, window, cx)
+                {
+                    return;
+                }
+                this.navigate("right", false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Up, window, cx| {
+                if !this.editor.source
+                    && this.table.is_active()
+                    && table::grid_step_vertical(this, -1, window, cx)
+                {
+                    return;
+                }
+                this.navigate("up", false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Down, window, cx| {
+                if !this.editor.source
+                    && this.table.is_active()
+                    && table::grid_step_vertical(this, 1, window, cx)
+                {
+                    return;
+                }
+                this.navigate("down", false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectLeft, window, cx| {
+                if !this.editor.source
+                    && this.table.is_active()
+                    && table::grid_step_horizontal(this, false, true, window, cx)
+                {
+                    return;
+                }
+                this.navigate("left", true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectRight, window, cx| {
+                if !this.editor.source
+                    && this.table.is_active()
+                    && table::grid_step_horizontal(this, true, true, window, cx)
+                {
+                    return;
+                }
+                this.navigate("right", true, cx);
+            }))
             .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.navigate("up", true, cx)))
             .on_action(cx.listener(|this, _: &SelectDown, _, cx| this.navigate("down", true, cx)))
             .on_action(cx.listener(|this, _: &Home, _, cx| this.navigate("home", false, cx)))
@@ -594,11 +642,34 @@ impl EditorView {
             .on_action(cx.listener(|this, _: &SelectEnd, _, cx| this.navigate("end", true, cx)))
             .on_action(cx.listener(|this, _: &Start, _, cx| this.navigate("start", false, cx)))
             .on_action(cx.listener(|this, _: &Finish, _, cx| this.navigate("finish", false, cx)))
-            .on_action(cx.listener(|this, _: &Backspace, _, cx| this.erase(false, cx)))
-            .on_action(cx.listener(|this, _: &Delete, _, cx| this.erase(true, cx)))
+            .on_action(cx.listener(|this, _: &Backspace, window, cx| {
+                if !this.editor.source && this.table.is_multi_selection() {
+                    table::grid_clear_selected(this, window, cx);
+                    return;
+                }
+                this.erase(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Delete, window, cx| {
+                if !this.editor.source && this.table.is_multi_selection() {
+                    table::grid_clear_selected(this, window, cx);
+                    return;
+                }
+                this.erase(true, cx);
+            }))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all_smart(cx)))
-            .on_action(cx.listener(|this, _: &Enter, _, cx| this.handle_enter(cx)))
-            .on_action(cx.listener(|this, _: &SoftBreak, _, cx| this.handle_soft_break(cx)))
+            .on_action(cx.listener(|this, _: &Enter, window, cx| {
+                if !this.editor.source && this.table.is_active() {
+                    table::grid_enter_down(this, window, cx);
+                    return;
+                }
+                this.handle_enter(cx);
+            }))
+            .on_action(cx.listener(|this, _: &SoftBreak, _, cx| {
+                if !this.editor.source && table::grid_insert_line_break(this, cx) {
+                    return;
+                }
+                this.handle_soft_break(cx);
+            }))
             .on_action(cx.listener(|this, _: &ExitCodeBlock, window, cx| {
                 if !this.editor.source && this.table.selected.is_some() {
                     table::grid_insert_row_below(this, window, cx);
@@ -611,8 +682,18 @@ impl EditorView {
                     table::grid_remove_row_shortcut(this, window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &Tab, _, cx| this.indent_list(false, cx)))
-            .on_action(cx.listener(|this, _: &BackTab, _, cx| {
+            .on_action(cx.listener(|this, _: &Tab, window, cx| {
+                if !this.editor.source && this.table.is_active() {
+                    table::grid_tab(this, false, window, cx);
+                    return;
+                }
+                this.indent_list(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &BackTab, window, cx| {
+                if !this.editor.source && this.table.is_active() {
+                    table::grid_tab(this, true, window, cx);
+                    return;
+                }
                 if !this.indent_code_block(true, cx) {
                     this.indent_list(true, cx);
                 }
@@ -937,6 +1018,25 @@ impl EditorView {
             if this.editor.text_drag.should_extend(event.position) {
                 this.math_press = None;
                 this.emoji_press = None;
+                if !this.editor.source
+                    && let Some(selected) = this.table.selected
+                    && !this.table.is_multi_selection()
+                    && let Some(span) = this.table.active_span.clone()
+                {
+                    if let Some(offset) = table::TableHost::cell_hit_offset(
+                        this,
+                        selected.start,
+                        selected.head,
+                        event.position,
+                    ) {
+                        let clamped = offset.clamp(span.start, span.end);
+                        let (doc, _) = this.editor.view();
+                        this.editor.selection.head = doc.floor_boundary(clamped);
+                        this.editor.caret_on = true;
+                        cx.notify();
+                    }
+                    return;
+                }
                 let anchor = this.editor.selection.anchor;
                 let offset = table::hit_table_offset(this, event.position, anchor)
                     .or_else(|| hit(&this.editor.layouts.borrow(), event.position, true));
@@ -958,6 +1058,7 @@ impl EditorView {
             cx.listener(|this, event: &MouseUpEvent, window, cx| {
                 this.finish_html_drag(Some(event.position), window, cx);
                 this.editor.text_drag = TextDrag::Idle;
+                this.table.dragging = false;
                 if let Some(start) = this.math_press.take() {
                     this.open_math(start, window, cx);
                 } else if let Some(range) = this.emoji_press.take() {
@@ -977,6 +1078,7 @@ impl EditorView {
             cx.listener(|this, _, window, cx| {
                 this.finish_html_drag(None, window, cx);
                 this.editor.text_drag = TextDrag::Idle;
+                this.table.dragging = false;
                 this.math_press = None;
                 this.emoji_press = None;
                 if this.editor.frozen_inline.take().is_some() {
@@ -1096,13 +1198,13 @@ impl EditorView {
         } else {
             span.end
         };
+        if !measure_only {
+            self.math_renderer.set_scale_factor(window.scale_factor());
+        }
         if let Some(table_el) =
             table::grid_for_row(self, row, start..grid_end, width, entity, measure_only, window, cx)
         {
             return table_el;
-        }
-        if !measure_only {
-            self.math_renderer.set_scale_factor(window.scale_factor());
         }
 
         let active = rows.row(doc, selection.head) == row
@@ -1293,8 +1395,7 @@ impl EditorView {
                 .filter(|formula| formula.kind == pumice_core::MathKind::Inline && formula.range.end <= span.end)
             {
                 let editing = self.editing_math(formula, editor_focused);
-                let key = self.math_key(formula, em * metrics::MATH_INLINE_SCALE, theme.dark);
-                let result = self.math_renderer.get(&key, !measure_only, editing);
+                let (key, result) = self.fetch_inline_math(formula, em, theme.dark, !measure_only, editing);
                 let offset = formula.range.start;
                 if !editing {
                     match result {
@@ -2305,6 +2406,53 @@ impl EditorView {
         entry
     }
 
+    pub(super) fn fetch_inline_math(
+        &self,
+        formula: &pumice_core::MathSpan,
+        em: Pixels,
+        dark: bool,
+        enqueue: bool,
+        editing: bool,
+    ) -> (super::math_render::Key, Option<Result<super::math_render::FormulaImage, String>>) {
+        let key = self.math_key(formula, em * metrics::MATH_INLINE_SCALE, dark);
+        let result = self.math_renderer.get(&key, enqueue, editing);
+        (key, result)
+    }
+
+    pub(super) fn attach_inline_math_images(
+        &self,
+        projection: &mut Projection,
+        syntax: Option<&Markdown>,
+        span: &Range<usize>,
+        em: Pixels,
+        dark: bool,
+        measure_only: bool,
+    ) {
+        if !self.markdown_options.inline_math {
+            return;
+        }
+        let Some(md) = syntax else {
+            return;
+        };
+        let start_ix = md.math.partition_point(|formula| formula.range.start < span.start);
+        for formula in md.math[start_ix..]
+            .iter()
+            .take_while(|formula| formula.range.start < span.end)
+            .filter(|formula| {
+                formula.kind == pumice_core::MathKind::Inline && formula.range.end <= span.end
+            })
+        {
+            let (_, result) = self.fetch_inline_math(formula, em, dark, !measure_only, false);
+            if let Some(Ok(image)) = result {
+                let display = projection.display_index(formula.range.start)
+                    ..projection.display_index(formula.range.end);
+                if !display.is_empty() {
+                    projection.attach_formula(display, image);
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_code_card_row(
         &self,
@@ -3166,37 +3314,94 @@ fn code_row_padding(code_info: Option<&CodeRowInfo>) -> (Pixels, Pixels) {
     }
 }
 
-pub(super) fn render_code_cell(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_rich_cell(
+    table_start: usize,
+    cell_id: crate::features::table::Cell,
     projection: &Projection,
     selection: Option<Range<usize>>,
+    caret: Option<(usize, bool)>,
     width: Pixels,
     alignment: pumice_core::Alignment,
+    cell_layouts: Option<std::rc::Rc<std::cell::RefCell<std::collections::HashMap<(usize, crate::features::table::Cell), super::CachedCellLayout>>>>,
     theme: Theme,
     window: &Window,
 ) -> AnyElement {
     let sublines = shape_rich_row(projection, width, window);
     let line_height = projection.line_height;
-    let height = sublines
-        .iter()
-        .fold(px(0.), |total, sub| total + sub.height(line_height));
-    let selected_bg = mix(theme.markdown.inline_code_bg, theme.states.sel, 0.55).into();
+    let height = if sublines.is_empty() {
+        line_height
+    } else {
+        sublines
+            .iter()
+            .fold(px(0.), |total, sub| total + sub.height(line_height))
+    };
+    let scale_factor = window.scale_factor();
+    let selected_code_bg = mix(theme.markdown.inline_code_bg, theme.states.sel, 0.55).into();
+    let sel_color: Hsla = theme.states.sel.into();
+    let caret_color: Hsla = theme.accent.primary.into();
+    let projection = projection.clone();
+    let sublines_for_prepaint = sublines.clone();
+    let proj_for_prepaint = projection.clone();
     canvas(
-        |_, _, _| (),
+        move |bounds, _, _| {
+            if let Some(cache) = &cell_layouts {
+                cache.borrow_mut().insert(
+                    (table_start, cell_id),
+                    super::CachedCellLayout {
+                        bounds,
+                        sublines: sublines_for_prepaint.clone(),
+                        projection: proj_for_prepaint.clone(),
+                        alignment,
+                        scale_factor,
+                    },
+                );
+            }
+        },
         move |bounds, _, window, cx| {
             let mut y = bounds.top();
             for sub in &sublines {
-                // 对齐对象包含代码左右内边距，文字与胶囊一起移动。
-                let remaining = (bounds.size.width - sub.width()).max(px(0.));
-                let indent = match alignment {
-                    pumice_core::Alignment::Center => remaining.half(),
-                    pumice_core::Alignment::Right => remaining,
-                    _ => px(0.),
-                };
+                // 对齐对象包含各类胶囊左右内边距，文字与胶囊一起移动。
+                let indent = super::geometry::aligned_subline_indent(
+                    bounds.size.width,
+                    sub.width(),
+                    alignment,
+                );
                 let origin = point(bounds.left() + indent, y);
-                let selection = selection.as_ref().map(|range| (range, selected_bg));
-                Geometry::paint_subline_code_pills(sub, origin, selection, &theme, window);
-                paint_rich_subline_text(sub, origin, line_height, true, window, cx);
+                let code_sel = selection.as_ref().map(|range| (range, selected_code_bg));
+                Geometry::paint_subline_pills(
+                    sub,
+                    &projection,
+                    origin,
+                    line_height,
+                    code_sel,
+                    &theme,
+                    window,
+                );
+                if let Some(sel) = &selection {
+                    Geometry::paint_subline_selection(
+                        sub,
+                        &projection,
+                        origin,
+                        line_height,
+                        sel,
+                        sel_color,
+                        window,
+                    );
+                }
+                paint_rich_subline_text(sub, origin, line_height, false, window, cx);
                 y += sub.height(line_height);
+            }
+            if let Some((offset, true)) = caret {
+                let rect = super::geometry::rich_cell_caret_bounds(
+                    &sublines,
+                    &projection,
+                    bounds,
+                    alignment,
+                    offset,
+                    scale_factor,
+                );
+                window.paint_quad(fill(rect, caret_color));
             }
         },
     )

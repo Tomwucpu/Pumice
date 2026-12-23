@@ -85,6 +85,15 @@ pub(super) struct FootnoteTipState {
     pub focus: FocusHandle,
 }
 
+/// 表格单元格最近一次渲染的富文本排版快照，用于精准点击命中、光标绘制与 IME 定位。
+pub(super) struct CachedCellLayout {
+    pub bounds: Bounds<Pixels>,
+    pub sublines: Vec<projection::RichSubline>,
+    pub projection: Projection,
+    pub alignment: pumice_core::Alignment,
+    pub scale_factor: f32,
+}
+
 #[derive(Clone, Debug)]
 pub enum EditorEvent {
     OutlineChanged(Vec<OutlineEntry>),
@@ -234,6 +243,7 @@ pub struct EditorView {
     pending_picture_relayouts: RefCell<Vec<usize>>,
     image_cache: Entity<EditorImageCache>,
     lightbox: Option<Entity<Lightbox>>,
+    pub(super) cell_layouts: Rc<RefCell<HashMap<(usize, table::Cell), CachedCellLayout>>>,
     pub(super) last_outline_sync: Option<Option<usize>>,
     hover: HoverAnimator,
     blink: Option<Task<()>>,
@@ -339,6 +349,7 @@ impl EditorView {
             pending_picture_relayouts: RefCell::new(Vec::new()),
             image_cache: EditorImageCache::new(cx),
             lightbox: None,
+            cell_layouts: Rc::new(RefCell::new(HashMap::new())),
             last_outline_sync: None,
             hover: HoverAnimator::default(),
             blink: None,
@@ -440,12 +451,7 @@ impl EditorView {
             .unwrap_or_default();
         self.editor.outline = initial_outline.clone();
         cx.emit(EditorEvent::OutlineChanged(initial_outline));
-        let table_focused = self
-            .table
-            .focus
-            .as_ref()
-            .is_some_and(|focus| focus.is_focused(window));
-        if self.editor.focus.is_focused(window) || table_focused {
+        if self.editor.focus.is_focused(window) {
             window.blur();
         }
         self.stop_blink(cx);
@@ -568,12 +574,7 @@ impl EditorView {
         }
         let initial_outline = self.editor.outline.clone();
         cx.emit(EditorEvent::OutlineChanged(initial_outline));
-        let table_focused = self
-            .table
-            .focus
-            .as_ref()
-            .is_some_and(|focus| focus.is_focused(window));
-        if self.editor.focus.is_focused(window) || table_focused {
+        if self.editor.focus.is_focused(window) {
             window.blur();
         }
         self.stop_blink(cx);
@@ -811,6 +812,17 @@ impl EditorView {
             return true;
         }
         if self.table.is_active() {
+            if self.table.reorder.is_some() {
+                table::grid_escape(self, window, cx);
+                return true;
+            }
+            if self.editor.composition.is_some() {
+                self.clear_composition(cx);
+                return true;
+            }
+            if self.dismiss_emoji_suggest(cx) {
+                return true;
+            }
             table::grid_escape(self, window, cx);
             return true;
         }
@@ -1009,19 +1021,39 @@ impl EditorView {
             ..Default::default()
         };
 
-        if !self.editor.source
-            && (self.table.selected.is_some() || self.table.edit.is_some())
-        {
+        if !self.editor.source && self.table.selected.is_some() {
             snap.block = ToolbarBlockKind::Table;
             snap.in_table = true;
             snap.block_disabled = true;
-            if let Some((b, i, c, l)) =
-                table::grid_cell_inline_state(self, self.markdown_options, cx)
-            {
-                snap.bold = b;
-                snap.italic = i;
-                snap.code = c;
-                snap.link = l;
+            if self.table.is_multi_selection() {
+                if let Some((b, i, c, l)) =
+                    table::grid_cell_inline_state(self, self.markdown_options, cx)
+                {
+                    snap.bold = b;
+                    snap.italic = i;
+                    snap.code = c;
+                    snap.link = l;
+                }
+                return snap;
+            }
+            if let Some(md) = self.editor.view_syntax() {
+                let end_probe = if end > at { end - 1 } else { at };
+                for span in &md.inline_spans {
+                    let hit = if at == end {
+                        span.owner.start <= at && at <= span.owner.end
+                    } else {
+                        span.owner.start <= at && end_probe < span.owner.end
+                    };
+                    if hit {
+                        match span.kind {
+                            MarkdownStyle::Strong => snap.bold = true,
+                            MarkdownStyle::Emphasis => snap.italic = true,
+                            MarkdownStyle::Code => snap.code = true,
+                            MarkdownStyle::Link => snap.link = true,
+                            _ => {}
+                        }
+                    }
+                }
             }
             return snap;
         }
@@ -1817,7 +1849,7 @@ impl CodeBlockHost for EditorView {
 }
 
 impl TableHost for EditorView {
-    type CodeCellProjection = Projection;
+    type RichCellProjection = Projection;
 
     fn table_state(&self) -> &TableState {
         &self.table
@@ -1839,6 +1871,14 @@ impl TableHost for EditorView {
         self.overlay_blocked
     }
 
+    fn is_editor_focused(&self, window: &Window) -> bool {
+        self.editor.focus.is_focused(window)
+    }
+
+    fn caret_visible(&self) -> bool {
+        self.editor.caret_on
+    }
+
     fn doc_len(&self) -> usize {
         self.editor.doc.len()
     }
@@ -1847,12 +1887,16 @@ impl TableHost for EditorView {
         self.editor.view().0.slice(range)
     }
 
+    fn doc_grapheme_step(&self, offset: usize, forward: bool) -> usize {
+        self.editor.view().0.grapheme(offset, forward)
+    }
+
     fn view_syntax(&self) -> Option<&Markdown> {
         self.editor.view_syntax()
     }
 
-    fn doc_selection_range(&self) -> Range<usize> {
-        self.editor.view().1.range()
+    fn doc_selection(&self) -> Selection {
+        self.editor.view().1
     }
 
     fn collapsed_gap_before(&self, row: usize) -> f32 {
@@ -1866,12 +1910,30 @@ impl TableHost for EditorView {
         self.replace_table(range, encoded, cx);
     }
 
+    fn replace_cell_span(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        selection: Selection,
+        cx: &mut Context<Self>,
+    ) {
+        self.replace_cell_span(range, text, selection, cx);
+    }
+
     fn delete_table_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
         self.replace(range, "", cx);
     }
 
     fn set_caret(&mut self, offset: usize) {
         self.editor.selection = Selection::caret(offset);
+    }
+
+    fn set_selection(&mut self, selection: Selection, reveal: bool) {
+        self.editor.selection = selection;
+        self.editor.caret_on = true;
+        if reveal {
+            self.editor.reveal(selection.head);
+        }
     }
 
     fn reveal_offset(&mut self, offset: usize) {
@@ -1882,6 +1944,85 @@ impl TableHost for EditorView {
         self.editor.focus.focus(window);
     }
 
+    fn start_cell_text_drag(&mut self, pos: Point<Pixels>, anchor: usize, cx: &mut Context<Self>) {
+        let frozen = (!self.editor.source)
+            .then(|| {
+                let syntax = self.editor.view_syntax()?;
+                let (doc, _) = self.editor.view();
+                Some(state::revealed_inline_at(syntax, doc, Selection::caret(anchor), None))
+            })
+            .flatten();
+        self.editor.frozen_inline = frozen;
+        self.editor.text_drag = state::TextDrag::Pressed(pos);
+        self.editor.expanded_inline = None;
+        cx.notify();
+    }
+
+    fn cancel_text_drag(&mut self) {
+        self.editor.text_drag = state::TextDrag::Idle;
+        self.editor.frozen_inline = None;
+    }
+
+    fn word_range_in(&self, span: Range<usize>, offset: usize) -> Range<usize> {
+        let clamped = offset.clamp(span.start, span.end);
+        let text = self.editor.view().0.slice(span.clone());
+        let local = (clamped - span.start).min(text.len());
+        let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let mut s = local;
+        while s > 0 {
+            let Some(ch) = text[..s].chars().next_back() else {
+                break;
+            };
+            if !is_word(ch) {
+                break;
+            }
+            s -= ch.len_utf8();
+        }
+        let mut e = local;
+        while e < text.len() {
+            let Some(ch) = text[e..].chars().next() else {
+                break;
+            };
+            if !is_word(ch) {
+                break;
+            }
+            e += ch.len_utf8();
+        }
+        if s == e && e < text.len() {
+            e += text[e..].chars().next().map_or(0, char::len_utf8);
+        }
+        (span.start + s)..(span.start + e)
+    }
+
+    fn move_out_of_table(
+        &mut self,
+        table_range: Range<usize>,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let doc_len = self.editor.doc.len();
+        let target = if forward {
+            if table_range.end < doc_len {
+                let line = self.editor.doc.line_at(table_range.end);
+                self.editor.doc.line_start(line)
+            } else {
+                doc_len
+            }
+        } else if table_range.start > 0 {
+            let prev_end = table_range.start.saturating_sub(1);
+            let line = self.editor.doc.line_at(prev_end);
+            self.editor.doc.line_end(line)
+        } else {
+            0
+        };
+        self.editor.selection = Selection::caret(target);
+        self.editor.caret_on = true;
+        self.editor.reveal(target);
+        self.editor.focus.focus(window);
+        cx.notify();
+    }
+
     fn project_cell_text(
         &self,
         span: Range<usize>,
@@ -1889,15 +2030,61 @@ impl TableHost for EditorView {
         text_color: Rgba,
         is_header: bool,
         doc_sel: Option<&Range<usize>>,
+        reveal_for_caret: bool,
+        force_rich: bool,
+        measure_only: bool,
         theme: &Theme,
-    ) -> table::ProjectedCell<Self::CodeCellProjection> {
-        let raw = self.editor.view().0.slice(span.clone());
+        window: &Window,
+    ) -> table::ProjectedCell<Self::RichCellProjection> {
+        if !measure_only {
+            self.math_renderer.set_scale_factor(window.scale_factor());
+        }
+        let (doc, selection) = self.editor.view();
+        let raw = doc.slice(span.clone());
+        let mut revealed = Vec::new();
+        if reveal_for_caret && let Some(md) = syntax {
+            let frozen = if self.editor.composition.is_some() {
+                None
+            } else {
+                state::drag_frozen(&self.editor.text_drag, self.editor.frozen_inline.as_deref())
+            };
+            revealed = if self.editor.composition.is_some() {
+                md.inline_owners_at(selection.head)
+            } else {
+                state::revealed_inline_at(md, doc, selection, frozen)
+            };
+            if frozen.is_none() {
+                let rep_sel = if self.editor.composition.is_some() {
+                    Selection::caret(selection.head)
+                } else {
+                    selection
+                };
+                for r in state::revealed_replacements_at(md, doc, rep_sel) {
+                    if !revealed.contains(&r) {
+                        revealed.push(r);
+                    }
+                }
+            }
+            if let Some(owner) = &self.editor.expanded_inline
+                && state::inline_owner_revealed(owner, doc, selection)
+                && !revealed.contains(owner)
+            {
+                revealed.push(owner.clone());
+            }
+            if (self.editor.composition.is_some() || selection.range().is_empty())
+                && let Some(emoji) = md.emoji_at(selection.head)
+                && !revealed.contains(&emoji.range)
+            {
+                revealed.push(emoji.range.clone());
+            }
+        }
+        let marked = self.editor.composition.as_ref().map(|ime| &ime.marked);
         let mut projection = Projection::new(
             &raw,
             span.start,
             syntax,
-            &[],
-            None,
+            &revealed,
+            marked,
             layout::RenderMode::Live,
             false,
             &[],
@@ -1909,26 +2096,37 @@ impl TableHost for EditorView {
             &[],
             None,
         );
-        let selection = projection.apply_cell_styling(text_color, is_header, doc_sel, theme);
-        if projection.code_spans().is_empty() {
+        self.attach_inline_math_images(
+            &mut projection,
+            syntax,
+            &span,
+            px(self.scale.grid_font_size()),
+            theme.dark,
+            measure_only,
+        );
+        let selection_display = projection.apply_cell_styling(text_color, is_header, doc_sel, theme);
+        if !force_rich && !projection.needs_rich_layout() && selection_display.is_none() {
             table::ProjectedCell {
                 display: projection.display,
                 runs: projection.runs,
-                code: None,
-                selection,
+                rich: None,
+                pill_pad_x: 0.,
+                selection: selection_display,
             }
         } else {
             projection.use_table_typography(self.scale);
+            let pill_pad_x = projection.max_pill_pad_x();
             table::ProjectedCell {
                 display: projection.display.clone(),
                 runs: Vec::new(),
-                code: Some(projection),
-                selection,
+                rich: Some(projection),
+                pill_pad_x,
+                selection: selection_display,
             }
         }
     }
 
-    fn code_cell_width(&self, cell: &Projection, window: &Window) -> Pixels {
+    fn rich_cell_width(&self, cell: &Projection, window: &Window) -> Pixels {
         projection::shape_rich_row(cell, Pixels::MAX, window)
             .iter()
             .map(projection::RichSubline::width)
@@ -1936,16 +2134,93 @@ impl TableHost for EditorView {
             .unwrap_or(px(0.))
     }
 
-    fn render_code_cell(
+    fn render_rich_cell(
         &self,
+        table_start: usize,
+        cell_id: table::Cell,
+        _span: Range<usize>,
         cell: &Projection,
         selection: Option<Range<usize>>,
+        caret: Option<(usize, bool)>,
         width: Pixels,
         alignment: pumice_core::Alignment,
+        record_layout: bool,
         theme: Theme,
         window: &Window,
     ) -> AnyElement {
-        render::render_code_cell(cell, selection, width, alignment, theme, window)
+        let cell_layouts = record_layout.then(|| self.cell_layouts.clone());
+        render::render_rich_cell(
+            table_start,
+            cell_id,
+            cell,
+            selection,
+            caret,
+            width,
+            alignment,
+            cell_layouts,
+            theme,
+            window,
+        )
+    }
+
+    fn cell_hit_offset(
+        &self,
+        table_start: usize,
+        cell_id: table::Cell,
+        pos: Point<Pixels>,
+    ) -> Option<usize> {
+        let map = self.cell_layouts.borrow();
+        let entry = map.get(&(table_start, cell_id))?;
+        Some(geometry::rich_cell_hit_offset(
+            &entry.sublines,
+            &entry.projection,
+            entry.bounds,
+            entry.alignment,
+            pos,
+        ))
+    }
+
+    fn cell_caret_bounds(
+        &self,
+        table_start: usize,
+        cell_id: table::Cell,
+        offset: usize,
+    ) -> Option<Bounds<Pixels>> {
+        let map = self.cell_layouts.borrow();
+        let entry = map.get(&(table_start, cell_id))?;
+        Some(geometry::rich_cell_caret_bounds(
+            &entry.sublines,
+            &entry.projection,
+            entry.bounds,
+            entry.alignment,
+            offset,
+            entry.scale_factor,
+        ))
+    }
+
+    fn cell_vertical_step(
+        &self,
+        table_start: usize,
+        cell_id: table::Cell,
+        offset: usize,
+        preferred_x: Option<f32>,
+        dir: isize,
+    ) -> Option<usize> {
+        let map = self.cell_layouts.borrow();
+        let entry = map.get(&(table_start, cell_id))?;
+        geometry::rich_cell_vertical_step(
+            &entry.sublines,
+            &entry.projection,
+            entry.bounds,
+            entry.alignment,
+            offset,
+            preferred_x,
+            dir,
+        )
+    }
+
+    fn clear_cell_layouts(&self) {
+        self.cell_layouts.borrow_mut().clear();
     }
 }
 

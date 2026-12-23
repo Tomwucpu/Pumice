@@ -63,6 +63,31 @@ impl EditorView {
         self.editor.list.scroll_to(scroll);
     }
 
+    /// 表格单格内局部编辑：直接修改主 `Document` 字节区间并同步平移 `selected.end` / `active_span`，
+    /// 保持 `locked_widths` 不变，避免每次键入重排整张表格。
+    pub(crate) fn replace_cell_span(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        selection: Selection,
+        cx: &mut Context<Self>,
+    ) {
+        let mut scroll = self.editor.list.logical_scroll_top();
+        let updated_table = self.table.selected.map(|sel| {
+            let delta = text.len() as isize - range.len() as isize;
+            let next_end = (sel.end as isize + delta).max(sel.start as isize) as usize;
+            sel.start..next_end
+        });
+        self.editor.task_anim = None;
+        self.replace_with(range, text, updated_table, Some(selection), true, cx);
+        let max_row = self.editor.rows.count(&self.editor.doc).saturating_sub(1);
+        if scroll.item_ix > max_row {
+            scroll.item_ix = max_row;
+            scroll.offset_in_item = px(0.);
+        }
+        self.editor.list.scroll_to(scroll);
+    }
+
     fn replace_with(
         &mut self,
         range: Range<usize>,
@@ -206,6 +231,35 @@ impl EditorView {
                 *previews = shifted;
             }
         }
+        let cell_updated_table = if updated_table.is_none()
+            && !self.editor.source
+            && let Some(sel) = self.table.selected
+            && !self.table.is_multi_selection()
+            && let Some(span) = &self.table.active_span
+            && range.start >= span.start
+            && range.end <= span.end
+        {
+            let delta = text.len() as isize - range.len() as isize;
+            let next_end = (sel.end as isize + delta).max(sel.start as isize) as usize;
+            Some(sel.start..next_end)
+        } else {
+            updated_table
+        };
+        if let Some(ref next_table) = cell_updated_table
+            && !self.editor.source
+            && let Some(sel) = &mut self.table.selected
+            && sel.start == next_table.start
+        {
+            sel.end = next_table.end;
+            if let Some(span) = &mut self.table.active_span
+                && range.start >= span.start
+                && range.end <= span.end
+            {
+                let delta = text.len() as isize - range.len() as isize;
+                span.end = (span.end as isize + delta).max(span.start as isize) as usize;
+            }
+        }
+        let updated_table = cell_updated_table;
         self.editor.doc.edit(range.clone(), text, before, after);
         if self.editor.parsed_generation == self.editor.generation {
             let line_delta = self.editor.doc.line_count() as isize - old_count as isize;
@@ -339,8 +393,24 @@ impl EditorView {
     }
 
     pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
-        if !self.editor.source && self.table.selected.is_some() && self.table.edit.is_none() {
-            return;
+        if !self.editor.source && self.table.is_active() {
+            if self.table.is_multi_selection() {
+                return;
+            }
+            if let Some(span) = self.table.active_span.clone() {
+                let raw_range = self.editor.selection.range();
+                let range = raw_range.start.clamp(span.start, span.end)
+                    ..raw_range.end.clamp(span.start, span.end);
+                let prev = if range.start > span.start {
+                    self.editor.doc.slice(span.start..range.start)
+                } else {
+                    String::new()
+                };
+                let escaped = pumice_core::Table::escape_cell_input(text, &prev, true);
+                let after = Selection::caret(range.start + escaped.len());
+                self.replace_cell_span(range, &escaped, after, cx);
+                return;
+            }
         }
         let range = self.editor.selection.range();
         if !self.editor.source
@@ -1255,6 +1325,9 @@ impl EditorView {
 
     pub(super) fn select_all_smart(&mut self, cx: &mut Context<Self>) {
         self.editor.frozen_inline = None;
+        if !self.editor.source && table::grid_select_all(self, cx) {
+            return;
+        }
         if !self.editor.source
             && let Some(body) = self.editor.parsed.front_matter_body()
             && body.contains(&self.editor.selection.head)
@@ -1585,6 +1658,35 @@ impl EditorView {
     pub(super) fn erase(&mut self, forward: bool, cx: &mut Context<Self>) {
         self.clear_composition(cx);
         let range = self.editor.selection.range();
+        if !self.editor.source
+            && self.table.is_active()
+            && !self.table.is_multi_selection()
+            && let Some(span) = self.table.active_span.clone()
+        {
+            if range.is_empty() {
+                let head = range.start.clamp(span.start, span.end);
+                if (!forward && head <= span.start) || (forward && head >= span.end) {
+                    return;
+                }
+                let other = self.editor.doc.grapheme(head, forward).clamp(span.start, span.end);
+                let del = head.min(other)..head.max(other);
+                if !del.is_empty() {
+                    self.replace_cell_span(del.clone(), "", Selection::caret(del.start), cx);
+                }
+            } else {
+                let clamped = range.start.clamp(span.start, span.end)
+                    ..range.end.clamp(span.start, span.end);
+                if !clamped.is_empty() {
+                    self.replace_cell_span(
+                        clamped.clone(),
+                        "",
+                        Selection::caret(clamped.start),
+                        cx,
+                    );
+                }
+            }
+            return;
+        }
         if !self.editor.source && range.is_empty() {
             let text = self.editor.doc.snapshot().to_string();
             if let Some(plan) =
@@ -1808,7 +1910,6 @@ impl EditorView {
             *self.diagram_previews.borrow_mut() = shifted_previews.into_iter().collect();
             *self.math_previews.borrow_mut() = shifted_math_previews.into_iter().collect();
             *self.html_previews.borrow_mut() = shifted_html_previews.into_iter().collect();
-            table::clear_grid_selection(self);
             self.editor.task_anim = None;
             self.editor.focus.focus(window);
             self.editor.selection = selection;
@@ -1866,6 +1967,7 @@ impl EditorView {
                     &self.editor.open_details,
                 );
             }
+            table::sync_table_after_selection_change(self);
             self.normalize_live_caret();
             self.rebuild_height_table(self.fallback_content_width());
             self.editor.list = EditorState::build_list_mode(
@@ -1928,9 +2030,7 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.editor.source
-            && (self.table.selected.is_some() || self.table.edit.is_some())
-        {
+        if !self.editor.source && self.table.selected.is_some() {
             if cmd == pumice_core::FormatCmd::DeleteBlock {
                 let fallback = self
                     .table
@@ -1958,7 +2058,12 @@ impl EditorView {
                 self.editor.focus.focus(window);
                 return;
             }
-            let _ = table::grid_apply_cell_format(self, cmd, self.markdown_options, window, cx);
+            if table::grid_apply_cell_format(self, cmd, self.markdown_options, window, cx) {
+                return;
+            }
+            // 单格聚焦编辑态直接复用正文行内格式命令，作用于主 `Document` 选区。
+            self.apply_format(cmd, cx);
+            self.editor.focus.focus(window);
             return;
         }
 
@@ -2051,7 +2156,7 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         if !self.editor.source
-            && (self.table.selected.is_some() || self.table.edit.is_some())
+            && self.table.selected.is_some()
             && table::grid_copy_as(self, mode, self.markdown_options, cx)
         {
             return;
@@ -2135,7 +2240,7 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         if !self.editor.source
-            && (self.table.selected.is_some() || self.table.edit.is_some())
+            && self.table.selected.is_some()
             && table::grid_paste_text(self, plain, window, cx)
         {
             return;

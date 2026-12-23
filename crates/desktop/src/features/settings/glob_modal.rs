@@ -12,7 +12,7 @@ use super::{
     state::{FilterTarget, GlobModalState},
 };
 use crate::ui::{
-    Button, ButtonSize, ButtonVariant, Field, IconButton, IconButtonSize, Modal, icons,
+    Button, ButtonSize, ButtonVariant, Divider, Field, IconButton, IconButtonSize, Modal, icons,
     smooth_scroll_box,
     theme::{ActiveTheme, fade},
 };
@@ -364,13 +364,12 @@ impl SettingsView {
                     .flex()
                     .flex_col()
                     .child(smooth_scroll_box(list_content, &self.ui.glob_scroll))
+                    .child(Divider::horizontal().snap_ceil())
                     .child(
                         div()
                             .px(px(10.))
                             .py(px(8.))
                             .bg(theme.surfaces.window_bg)
-                            .border_t_1()
-                            .border_color(theme.borders.subtle)
                             .flex()
                             .items_center()
                             .justify_between()

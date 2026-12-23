@@ -3,12 +3,13 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
+    ops::Range,
     time::{Duration, Instant},
 };
 
 use gpui::*;
 
-use crate::ui::{Field, anim};
+use crate::ui::anim;
 
 pub const SETTLE_DURATION: Duration = Duration::from_millis(160);
 
@@ -211,13 +212,24 @@ pub struct GridSelection {
     pub head: Cell,
 }
 
+#[derive(Clone, Debug)]
+pub struct LockedColWidths {
+    pub table_start: usize,
+    pub available_width: f32,
+    pub col_count: usize,
+    pub widths: Vec<Pixels>,
+}
+
 #[derive(Default)]
 pub struct TableState {
     pub selected: Option<GridSelection>,
+    /// 单格聚焦编辑时当前单元格在文档中的精确 UTF-8 字节区间（保留编辑期前导/尾随空格）。
+    pub active_span: Option<Range<usize>>,
+    /// 编辑期锁定的列宽快照，避免局部定界符展开或增删字符触发整表重排。
+    pub locked_widths: RefCell<Option<LockedColWidths>>,
+    /// 格内上下移动与跨行移动时保持的期望 X 坐标（屏幕逻辑像素）。
+    pub preferred_x: Option<f32>,
     pub dragging: bool,
-    pub focus: Option<FocusHandle>,
-    pub edit: Option<Entity<Field>>,
-    pub edit_cell: Option<Cell>,
     pub source_tables: HashSet<usize>,
     pub scrolls: RefCell<HashMap<usize, ScrollHandle>>,
     pub metrics: RefCell<HashMap<usize, TableMetrics>>,
@@ -234,6 +246,29 @@ pub struct TableState {
 impl TableState {
     pub fn is_active(&self) -> bool {
         self.selected.is_some()
+    }
+
+    pub fn is_multi_selection(&self) -> bool {
+        self.selected.is_some_and(|sel| sel.anchor != sel.head)
+    }
+
+    pub fn unlock_widths(&mut self) {
+        *self.locked_widths.borrow_mut() = None;
+    }
+
+    pub fn matched_locked_widths(
+        &self,
+        table_start: usize,
+        available_width: f32,
+        col_count: usize,
+    ) -> Option<Vec<Pixels>> {
+        let borrow = self.locked_widths.borrow();
+        let locked = borrow.as_ref()?;
+        (locked.table_start == table_start
+            && locked.col_count == col_count
+            && (locked.available_width - available_width).abs() <= 1.0
+            && locked.widths.len() == col_count)
+            .then(|| locked.widths.clone())
     }
 }
 
@@ -286,5 +321,22 @@ mod tests {
         assert_eq!(fb.row_slots(), vec![(0., 36.), (36., 36.), (72., 36.)]);
         assert_eq!(fb.col_slots(), vec![(-20., 100.), (80., 120.), (200., 140.)]);
         assert_eq!(fb.row_heights(), vec![36., 36., 36.]);
+    }
+
+    #[test]
+    fn locked_widths_match_within_tolerance_and_invalidate_on_change() {
+        let mut state = super::TableState::default();
+        *state.locked_widths.borrow_mut() = Some(super::LockedColWidths {
+            table_start: 42,
+            available_width: 600.0,
+            col_count: 3,
+            widths: vec![px(150.), px(200.), px(250.)],
+        });
+        assert!(state.matched_locked_widths(42, 600.5, 3).is_some());
+        assert!(state.matched_locked_widths(42, 602.0, 3).is_none());
+        assert!(state.matched_locked_widths(42, 600.0, 4).is_none());
+        assert!(state.matched_locked_widths(99, 600.0, 3).is_none());
+        state.unlock_widths();
+        assert!(state.matched_locked_widths(42, 600.0, 3).is_none());
     }
 }

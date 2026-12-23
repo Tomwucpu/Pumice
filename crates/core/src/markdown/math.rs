@@ -31,19 +31,27 @@ pub(super) fn prepare<'a>(
         .iter()
         .map(|(_, def)| def.span.clone())
         .collect();
-    excluded.extend(parser.into_offset_iter().filter_map(|(event, range)| {
-        matches!(
-            event,
-            Event::Code(_)
-                | Event::Start(
-                    Tag::CodeBlock(_) | Tag::HtmlBlock | Tag::Table(_) | Tag::Image { .. }
-                )
-                | Event::Html(_)
-                | Event::InlineHtml(_)
-        )
-        .then_some(range)
-    }));
+    let mut table_ranges = Vec::new();
+    let mut inner_excluded = Vec::new();
+    for (event, range) in parser.into_offset_iter() {
+        match event {
+            Event::Start(Tag::Table(_)) => {
+                // 保留整表排除以防止 `$a | b$` 跨单元格吞掉管道符；单元格内公式随后按 cell_spans 独立扫描。
+                table_ranges.push(range.clone());
+                excluded.push(range);
+            }
+            Event::Code(_) | Event::Html(_) | Event::InlineHtml(_) => {
+                inner_excluded.push(range.clone());
+                excluded.push(range);
+            }
+            Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock | Tag::Image { .. }) => {
+                excluded.push(range);
+            }
+            _ => {}
+        }
+    }
     let excluded = merge_spans(excluded);
+    let inner_excluded = merge_spans(inner_excluded);
     let excluded_at = |pos| {
         let i = excluded.partition_point(|span| span.end <= pos);
         excluded.get(i).is_some_and(|span| span.start <= pos)
@@ -129,6 +137,32 @@ pub(super) fn prepare<'a>(
             scan_inline(line, start, &excluded, &mut math);
         }
         line_index += 1;
+    }
+
+    if inline && !table_ranges.is_empty() {
+        for table_range in table_ranges {
+            let Some(table_src) = source.get(table_range.clone()) else {
+                continue;
+            };
+            if !table_src.contains('$') && !table_src.contains("\\(") {
+                continue;
+            }
+            for row in crate::Table::cell_spans(table_src) {
+                for rel in row {
+                    let abs_start = table_range.start + rel.start;
+                    let abs_end = table_range.start + rel.end;
+                    let Some(cell_src) = source.get(abs_start..abs_end) else {
+                        continue;
+                    };
+                    if !cell_src.contains('\n')
+                        && (cell_src.contains('$') || cell_src.contains("\\("))
+                    {
+                        scan_inline(cell_src, abs_start, &inner_excluded, &mut math);
+                    }
+                }
+            }
+        }
+        math.sort_by_key(|formula| formula.range.start);
     }
 
     if math.is_empty() {
@@ -1023,5 +1057,36 @@ fn collect_top_level_macros(
             continue;
         }
         i += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Markdown, MarkdownOptions, MathKind, Style};
+
+    #[test]
+    fn parses_inline_math_inside_table_cells_without_breaking_pipes() {
+        let text = concat!(
+            "| 标题 | 表达式 |\n",
+            "| --- | --- |\n",
+            "| $x_1 + x_2$ | \\(a_b\\) |\n",
+            "| $a | b$ |\n",
+            "| `$literal$` | 正常 |\n",
+        );
+        let md = Markdown::parse_with(text, MarkdownOptions::all());
+        assert_eq!(md.tables.len(), 1);
+        let contents: Vec<&str> = md
+            .math
+            .iter()
+            .filter(|m| m.kind == MathKind::Inline)
+            .map(|m| &text[m.content.clone()])
+            .collect();
+        assert_eq!(contents, vec!["x_1 + x_2", "a_b"]);
+        // 公式内部的下划线被掩码为 `x`，不应被解析为斜体。
+        assert!(
+            !md.styles
+                .iter()
+                .any(|s| s.style == Style::Emphasis && text[s.range.clone()].contains("1 + x"))
+        );
     }
 }

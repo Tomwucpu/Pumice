@@ -663,6 +663,7 @@ impl Markdown {
             .extend(fresh.replacements.into_iter().map(|item| Replacement {
                 range: item.range.start + shift..item.range.end + shift,
                 text: item.text,
+                line_break: item.line_break,
             }));
         self.emojis.retain(|item| !hit(&item.range));
         self.emojis

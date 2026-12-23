@@ -1,5 +1,10 @@
+//! 表格 GFM 解析、序列化、原始单元格跨度与列宽分配。
+
 pub use pulldown_cmark::Alignment;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+/// 单元格内容最小宽度（对齐 Typora 1.14.9 `base.css`: `table.md-table td { min-width: 32px }`）。
+pub const TABLE_MIN_COL_WIDTH: f32 = 32.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Table {
@@ -182,6 +187,137 @@ impl Table {
         rows
     }
 
+    /// 解析每个单元格内容在 `source` 中的编辑期字节范围（与 `rows` 行列下标一一对应）。
+    ///
+    /// 与 [`Table::cell_spans`] 不同，本函数仅剥离管道符两侧各 1 个标准填充空格，
+    /// 保留用户正在键入的前导/尾随空格，避免输入空格后光标掉出单元格区间。
+    pub fn raw_cell_spans(source: &str) -> Vec<Vec<std::ops::Range<usize>>> {
+        let mut rows = Vec::new();
+        let mut cols = 0;
+        let bytes = source.as_bytes();
+        let mut line_start = 0;
+        let mut row_idx = 0usize;
+
+        while line_start < bytes.len() {
+            let rel_end = bytes[line_start..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(bytes.len() - line_start, |p| p);
+            let mut line_end = line_start + rel_end;
+            if line_end > line_start && bytes[line_end - 1] == b'\r' {
+                line_end -= 1;
+            }
+            let line = &source[line_start..line_end];
+            // 跳过 GFM 分隔行（第 1 物理行）。
+            if row_idx == 1 {
+                line_start += rel_end + usize::from(line_start + rel_end < bytes.len());
+                row_idx += 1;
+                continue;
+            }
+
+            let mut pipes = Vec::new();
+            let mut escaped = false;
+            for (rel, ch) in line.char_indices() {
+                if ch == '|' && !escaped {
+                    pipes.push(line_start + rel);
+                }
+                escaped = ch == '\\' && !escaped;
+            }
+            let trim_rel_start = line.len() - line.trim_start().len();
+            let leading_pipe = line[trim_rel_start..].starts_with('|');
+            let trim_rel_end = line.trim_end().len();
+            let trailing_pipe =
+                line[..trim_rel_end].ends_with('|') && !line[..trim_rel_end].ends_with("\\|");
+
+            let mut seg_bounds = Vec::new();
+            if leading_pipe {
+                let first_pipe = pipes[0];
+                let mut prev = first_pipe + 1;
+                for &pipe in &pipes[1..] {
+                    seg_bounds.push((prev, pipe));
+                    prev = pipe + 1;
+                }
+                if !trailing_pipe {
+                    seg_bounds.push((prev, line_start + trim_rel_end));
+                }
+            } else {
+                let mut prev = line_start + trim_rel_start;
+                for &pipe in &pipes {
+                    seg_bounds.push((prev, pipe));
+                    prev = pipe + 1;
+                }
+                if !trailing_pipe {
+                    seg_bounds.push((prev, line_start + trim_rel_end));
+                }
+            }
+
+            let mut current = Vec::with_capacity(seg_bounds.len());
+            for (mut s, mut e) in seg_bounds {
+                if s < e && bytes[s] == b' ' {
+                    s += 1;
+                }
+                if e > s && bytes[e - 1] == b' ' {
+                    e -= 1;
+                }
+                current.push(s..e);
+            }
+
+            if row_idx == 0 {
+                cols = current.len();
+            } else if current.len() < cols {
+                let fallback = current.last().map_or(line_start + trim_rel_end, |r| r.end);
+                current.resize(cols, fallback..fallback);
+            } else if current.len() > cols {
+                current.truncate(cols);
+            }
+            rows.push(current);
+
+            line_start += rel_end + usize::from(line_start + rel_end < bytes.len());
+            row_idx += 1;
+        }
+        rows
+    }
+
+    /// 对直接键入或粘贴到单元格光标处的文本做安全转义，避免破坏 GFM 表格结构。
+    ///
+    /// - 忽略 `\r`；
+    /// - 将未转义的 `|` 转义为 `\|`（考虑前面已有反斜杠的数量及 `prev_text` 末尾的连续 `\`）；
+    /// - `\n` 按 `newline_as_br` 替换为 `<br>` 或单个空格。
+    pub fn escape_cell_input(text: &str, prev_text: &str, newline_as_br: bool) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut backslashes = prev_text
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'\\')
+            .count();
+        for ch in text.chars() {
+            match ch {
+                '\r' => continue,
+                '\n' => {
+                    out.push_str(if newline_as_br { "<br>" } else { " " });
+                    backslashes = 0;
+                }
+                '|' => {
+                    if backslashes % 2 == 0 {
+                        out.push_str("\\|");
+                    } else {
+                        out.push('|');
+                    }
+                    backslashes = 0;
+                }
+                '\\' => {
+                    out.push('\\');
+                    backslashes += 1;
+                }
+                _ => {
+                    out.push(ch);
+                    backslashes = 0;
+                }
+            }
+        }
+        out
+    }
+
     pub fn cell_text(value: &str) -> String {
         let mut encoded = String::new();
         let mut escaped = false;
@@ -359,5 +495,35 @@ mod tests {
         assert!(Table::from_tsv("A\nB", "\n").is_none());
         assert!(Table::from_tsv("A\tB\n1", "\n").is_none());
         assert!(Table::from_tsv("\tB\n1\t2", "\n").is_none());
+    }
+
+    #[test]
+    fn raw_cell_spans_preserve_editing_spaces_and_br() {
+        let src = "| **P1** | hello  |\n| --- | --- |\n| a<br>b |  |\n| P2 |\n";
+        let spans = Table::raw_cell_spans(src);
+        assert_eq!(spans.len(), 3);
+        assert_eq!(&src[spans[0][0].clone()], "**P1**");
+        assert_eq!(&src[spans[0][1].clone()], "hello ");
+        assert_eq!(&src[spans[1][0].clone()], "a<br>b");
+        assert_eq!(&src[spans[1][1].clone()], "");
+        assert_eq!(&src[spans[2][0].clone()], "P2");
+        assert_eq!(&src[spans[2][1].clone()], "");
+
+        let compact = "|a|b|\n|-|-|\n|c||";
+        let compact_spans = Table::raw_cell_spans(compact);
+        assert_eq!(&compact[compact_spans[0][0].clone()], "a");
+        assert_eq!(&compact[compact_spans[0][1].clone()], "b");
+        assert_eq!(&compact[compact_spans[1][0].clone()], "c");
+        assert_eq!(&compact[compact_spans[1][1].clone()], "");
+    }
+
+    #[test]
+    fn escape_cell_input_escapes_unescaped_pipes_and_newlines() {
+        assert_eq!(Table::escape_cell_input("a|b", "", false), "a\\|b");
+        assert_eq!(Table::escape_cell_input("|", "\\", false), "|");
+        assert_eq!(Table::escape_cell_input("|", "\\\\", false), "\\|");
+        assert_eq!(Table::escape_cell_input("a\r\nb", "", true), "a<br>b");
+        assert_eq!(Table::escape_cell_input("a\r\nb", "", false), "a b");
+        assert_eq!(Table::escape_cell_input("||", "", false), "\\|\\|");
     }
 }

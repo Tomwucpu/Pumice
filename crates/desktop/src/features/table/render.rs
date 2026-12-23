@@ -3,20 +3,15 @@
 use std::ops::Range;
 
 use gpui::{prelude::*, *};
-use pumice_core::{Alignment, Selection, Table, allocate_column_widths};
+use pumice_core::{Alignment, Selection, TABLE_MIN_COL_WIDTH, Table, allocate_column_widths};
 
 use super::{
     ProjectedCell, TableHost, actions, drag,
-    state::{DragAxis, GridSelection, SETTLE_DURATION, TableLayoutFallback},
+    state::{Cell, DragAxis, GridSelection, LockedColWidths, SETTLE_DURATION, TableLayoutFallback},
     toolbar,
 };
 use crate::ui::{
     DeferredPopoverPin, PopoverAlign, PopoverPlacement, anim,
-    actions::{
-        BackTab, Backspace, Copy, Delete, Down, Enter, ExitCodeBlock, Left, Paste, Right, Tab,
-        TableDeleteRow, Up,
-    },
-    inline_code,
     theme::{ActiveTheme, Theme, UI_FONT, fade, metrics},
 };
 
@@ -184,12 +179,11 @@ pub fn grid_for_row<H: TableHost>(
 fn measure_col_widths<H: TableHost>(
     host: &H,
     table: &Table,
-    projected: &[Vec<Option<ProjectedCell<H::CodeCellProjection>>>],
-    selected: Option<GridSelection>,
+    projected: &[Vec<Option<ProjectedCell<H::RichCellProjection>>>],
+    override_active: Option<(Cell, &ProjectedCell<H::RichCellProjection>)>,
     available_width: Pixels,
     theme: Theme,
     window: &mut Window,
-    cx: &App,
 ) -> Vec<Pixels> {
     let columns = table.alignment.len();
     if columns == 0 {
@@ -198,9 +192,8 @@ fn measure_col_widths<H: TableHost>(
     let scale = host.editor_scale();
     let font_size = scale.grid_font_size();
     let padding = scale.cell_pad_x() * 2.0;
-    let mut min_w = vec![padding; columns];
-    let mut max_w = vec![padding; columns];
-    let grid = host.table_state();
+    let mut min_w = vec![TABLE_MIN_COL_WIDTH + padding; columns];
+    let mut max_w = vec![TABLE_MIN_COL_WIDTH + padding; columns];
 
     for (row_index, row) in table.rows.iter().enumerate() {
         let is_header = row_index == 0;
@@ -213,47 +206,22 @@ fn measure_col_widths<H: TableHost>(
             } else {
                 theme.text.secondary
             };
-            let is_editing_here = selected.is_some()
-                && grid.edit.is_some()
-                && grid.edit_cell == Some((row_index, col));
-            let padding = padding + if col == 0 { 0. } else { 1. };
+            let cell_pad = padding + if col == 0 { 0. } else { 1. };
 
-            let (line_w, atom_w) = if is_editing_here && let Some(field) = &grid.edit {
-                let raw = field.read(cx).text();
-                if raw.is_empty() {
-                    (0.0, 0.0)
-                } else {
-                    let mut font_desc = font(UI_FONT);
-                    if is_header {
-                        font_desc.weight = FontWeight::BOLD;
-                    }
-                    let run = TextRun {
-                        len: raw.len(),
-                        font: font_desc,
-                        color: text_color.into(),
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
-                    let lw = f32::from(
-                        window
-                            .text_system()
-                            .shape_line(SharedString::from(raw.clone()), px(font_size), &[run], None)
-                            .width,
-                    );
-                    let aw = max_unbreakable_atom_width(&raw, font_size, is_header, text_color, window);
-                    (lw, aw)
-                }
-            } else if let Some(Some(proj)) = projected.get(row_index).and_then(|r| r.get(col)) {
-                if let Some(code) = &proj.code {
-                    let lw = f32::from(host.code_cell_width(code, window));
+            let proj_ref = match override_active {
+                Some(((ar, ac), p)) if ar == row_index && ac == col => Some(p),
+                _ => projected.get(row_index).and_then(|r| r.get(col)).and_then(|o| o.as_ref()),
+            };
+            let (line_w, atom_w) = if let Some(proj) = proj_ref {
+                if let Some(rich) = &proj.rich {
+                    let lw = f32::from(host.rich_cell_width(rich, window));
                     let aw = max_unbreakable_atom_width(
                         &proj.display,
                         font_size,
                         is_header,
                         text_color,
                         window,
-                    ) + f32::from(inline_code::padding_x(px(font_size))) * 2.;
+                    ) + proj.pill_pad_x * 2.;
                     (lw, aw)
                 } else if proj.display.is_empty() {
                     (0.0, 0.0)
@@ -302,8 +270,8 @@ fn measure_col_widths<H: TableHost>(
             };
 
             let floor = (font_size * WRAP_MIN_EMS).max(atom_w).min(line_w);
-            min_w[col] = min_w[col].max(floor + padding);
-            max_w[col] = max_w[col].max(line_w + padding);
+            min_w[col] = min_w[col].max(floor + cell_pad);
+            max_w[col] = max_w[col].max(line_w + cell_pad);
         }
     }
 
@@ -334,11 +302,19 @@ fn grid_view<H: TableHost>(
     let min_table_w = (width - px(2.)).max(px(0.));
 
     let syntax = host.view_syntax();
+    let editor_focused = host.is_editor_focused(window);
+    let caret_visible = host.caret_visible();
+    let full_sel = host.doc_selection();
     let doc_sel = (!host.editor_source())
-        .then(|| host.doc_selection_range())
+        .then(|| full_sel.range())
         .filter(|sel| !sel.is_empty() && sel.start < range.end && range.start < sel.end);
-    let cell_spans = Table::cell_spans(&host.doc_slice(range.clone()));
-    let projected: Vec<Vec<Option<ProjectedCell<H::CodeCellProjection>>>> = table
+    let is_multi_sel = selected.is_some_and(|s| s.anchor != s.head);
+    let raw_spans = Table::raw_cell_spans(&host.doc_slice(range.clone()));
+    let active_cell_id: Option<Cell> = selected
+        .filter(|_| !is_multi_sel)
+        .map(|s| s.head);
+
+    let projected: Vec<Vec<Option<ProjectedCell<H::RichCellProjection>>>> = table
         .rows
         .iter()
         .enumerate()
@@ -353,33 +329,80 @@ fn grid_view<H: TableHost>(
                     } else {
                         theme.text.secondary
                     };
-                    let span = cell_spans
+                    let span = raw_spans
                         .get(row_index)
                         .and_then(|row| row.get(column))
                         .map(|s| (range.start + s.start)..(range.start + s.end))?;
+                    let is_active = active_cell_id == Some((row_index, column));
+                    let reveal_for_caret = is_active && editor_focused;
+                    let force_rich = !measure_only;
                     Some(host.project_cell_text(
                         span,
                         syntax,
                         text_color,
                         is_header,
                         doc_sel.as_ref(),
+                        reveal_for_caret,
+                        force_rich,
+                        measure_only,
                         &theme,
+                        window,
                     ))
                 })
                 .collect()
         })
         .collect();
 
-    let col_widths = measure_col_widths(
-        host,
-        &table,
-        &projected,
-        selected,
-        min_table_w,
-        theme,
-        window,
-        cx,
-    );
+    let col_widths = if let Some(locked) = selected
+        .and_then(|_| grid.matched_locked_widths(start, f32::from(min_table_w), columns))
+    {
+        locked
+    } else {
+        // 首次锁定列宽时对当前聚焦单元格单独用未展开定界符的投影测量，防止首次点击长链接撑宽列。
+        let measured = if let Some((ar, ac)) = active_cell_id
+            && editor_focused
+            && let Some(rel) = raw_spans.get(ar).and_then(|r| r.get(ac))
+        {
+            let text_color = if ar == 0 || ac == 0 {
+                theme.text.primary
+            } else {
+                theme.text.secondary
+            };
+            let span = (range.start + rel.start)..(range.start + rel.end);
+            let unrevealed = host.project_cell_text(
+                span,
+                syntax,
+                text_color,
+                ar == 0,
+                None,
+                false,
+                false,
+                true,
+                &theme,
+                window,
+            );
+            measure_col_widths(
+                host,
+                &table,
+                &projected,
+                Some(((ar, ac), &unrevealed)),
+                min_table_w,
+                theme,
+                window,
+            )
+        } else {
+            measure_col_widths(host, &table, &projected, None, min_table_w, theme, window)
+        };
+        if selected.is_some() && !measure_only {
+            *grid.locked_widths.borrow_mut() = Some(LockedColWidths {
+                table_start: start,
+                available_width: f32::from(min_table_w),
+                col_count: columns,
+                widths: measured.clone(),
+            });
+        }
+        measured
+    };
     let total_inner_w = col_widths.iter().copied().fold(px(0.), |acc, w| acc + w);
 
     let scroll_handle = grid
@@ -459,93 +482,6 @@ fn grid_view<H: TableHost>(
             }
         });
 
-    if selected.is_some()
-        && let Some(focus) = &grid.focus
-    {
-        scroll_box = scroll_box.track_focus(focus).key_context("Editor");
-    }
-    if selected.is_some() {
-        let owner = entity.clone();
-        let can_type_into_cell = grid.edit.is_none();
-        scroll_box = scroll_box
-            .on_action({
-                let o = owner.clone();
-                move |_: &Enter, window, cx| o.update(cx, |this, cx| actions::grid_enter_down(this, window, cx))
-            })
-            .on_action({
-                let o = owner.clone();
-                move |_: &ExitCodeBlock, window, cx| {
-                    o.update(cx, |this, cx| actions::grid_insert_row_below(this, window, cx))
-                }
-            })
-            .on_action({
-                let o = owner.clone();
-                move |_: &TableDeleteRow, window, cx| {
-                    o.update(cx, |this, cx| actions::grid_remove_row_shortcut(this, window, cx))
-                }
-            })
-            .on_action({
-                let o = owner.clone();
-                move |_: &Tab, window, cx| o.update(cx, |this, cx| actions::grid_tab(this, false, window, cx))
-            })
-            .on_action({
-                let o = owner.clone();
-                move |_: &BackTab, window, cx| o.update(cx, |this, cx| actions::grid_tab(this, true, window, cx))
-            })
-            .on_action({
-                let o = owner.clone();
-                move |_: &Up, window, cx| o.update(cx, |this, cx| actions::grid_arrow(this, -1, 0, window, cx))
-            })
-            .on_action({
-                let o = owner.clone();
-                move |_: &Down, window, cx| o.update(cx, |this, cx| actions::grid_arrow(this, 1, 0, window, cx))
-            })
-            .on_action({
-                let o = owner.clone();
-                move |_: &Left, window, cx| o.update(cx, |this, cx| actions::grid_step_horizontal(this, false, window, cx))
-            })
-            .on_action({
-                let o = owner.clone();
-                move |_: &Right, window, cx| o.update(cx, |this, cx| actions::grid_step_horizontal(this, true, window, cx))
-            })
-            .on_action({
-                let o = owner.clone();
-                move |_: &Paste, window, cx| o.update(cx, |this, cx| actions::grid_paste(this, window, cx))
-            })
-            .on_action({
-                let o = owner.clone();
-                move |_: &Copy, _, cx| o.update(cx, |this, cx| actions::grid_copy(this, cx))
-            })
-            .on_action({
-                let o = owner.clone();
-                move |_: &Delete, window, cx| {
-                    o.update(cx, |this, cx| actions::grid_clear_selected(this, window, cx))
-                }
-            })
-            .on_action({
-                let o = owner.clone();
-                move |_: &Backspace, window, cx| {
-                    o.update(cx, |this, cx| actions::grid_clear_selected(this, window, cx))
-                }
-            });
-        if can_type_into_cell {
-            let o = owner.clone();
-            scroll_box = scroll_box.on_key_down(move |event: &KeyDownEvent, window, cx| {
-                let mods = event.keystroke.modifiers;
-                if mods.control || mods.alt || mods.platform {
-                    return;
-                }
-                if let Some(ch) = event.keystroke.key_char.as_deref()
-                    && !ch.is_empty()
-                    && !ch.chars().any(char::is_control)
-                {
-                    cx.stop_propagation();
-                    o.update(cx, |this, cx| actions::grid_enter_with_text(this, ch, window, cx));
-                }
-            });
-        }
-    }
-
     for (row_index, cells) in table.rows.iter().enumerate() {
         let is_dragged_row =
             active_reorder.is_some_and(|d| d.axis == DragAxis::Row && d.from == row_index);
@@ -600,6 +536,19 @@ fn grid_view<H: TableHost>(
                 active_reorder.is_some_and(|d| d.axis == DragAxis::Column && d.from == column);
             let cell_metrics_ref = grid.metrics.clone();
 
+            let cell_span = raw_spans
+                .get(row_index)
+                .and_then(|row| row.get(column))
+                .map(|s| (range.start + s.start)..(range.start + s.end))
+                .unwrap_or(range.start..range.start);
+            let cell_caret = if active_cell_id == Some(cell_id)
+                && editor_focused
+                && full_sel.range().is_empty()
+            {
+                Some((full_sel.head.clamp(cell_span.start, cell_span.end), caret_visible))
+            } else {
+                None
+            };
             let proj_cell = projected
                 .get(row_index)
                 .and_then(|row| row.get(column))
@@ -608,8 +557,10 @@ fn grid_view<H: TableHost>(
                 host,
                 &range,
                 cell_id,
+                cell_span,
                 cell,
                 proj_cell,
+                cell_caret,
                 cell_width,
                 columns,
                 alignment,
@@ -618,6 +569,7 @@ fn grid_view<H: TableHost>(
                 row_index == 0,
                 is_last_row,
                 is_last_col,
+                !measure_only,
                 theme,
                 entity,
                 window,
@@ -1000,8 +952,10 @@ fn render_cell<H: TableHost>(
     host: &H,
     range: &Range<usize>,
     cell_id: (usize, usize),
+    cell_span: Range<usize>,
     cell: &str,
-    projected: Option<&ProjectedCell<H::CodeCellProjection>>,
+    projected: Option<&ProjectedCell<H::RichCellProjection>>,
+    cell_caret: Option<(usize, bool)>,
     cell_width: Pixels,
     columns: usize,
     alignment: Alignment,
@@ -1010,13 +964,13 @@ fn render_cell<H: TableHost>(
     is_header: bool,
     is_last_row: bool,
     is_last_col: bool,
+    record_layout: bool,
     theme: Theme,
     entity: &Entity<H>,
     window: &Window,
 ) -> Stateful<Div> {
     let start = range.start;
     let (row_index, column) = cell_id;
-    let grid = host.table_state();
     let min_r = selected.map_or(usize::MAX, |s| s.anchor.0.min(s.head.0));
     let max_r = selected.map_or(0, |s| s.anchor.0.max(s.head.0));
     let min_c = selected.map_or(usize::MAX, |s| s.anchor.1.min(s.head.1));
@@ -1026,9 +980,6 @@ fn render_cell<H: TableHost>(
         && (min_r..=max_r).contains(&row_index)
         && (min_c..=max_c).contains(&column);
     let is_multi_selection = selected.is_some_and(|s| s.anchor != s.head) && in_selection;
-    let is_active_cell = selected.is_some_and(|s| s.head == cell_id);
-    let is_editing_here =
-        is_active_cell && grid.edit.is_some() && grid.edit_cell == Some(cell_id);
 
     let text_color = if is_header || column == 0 {
         theme.text.primary
@@ -1054,10 +1005,8 @@ fn render_cell<H: TableHost>(
         .py(px(cell_pad_y))
         .text_color(text_color)
         .cursor(CursorStyle::IBeam)
+        // 对齐 Typora 1.14.9：单格聚焦时不绘制蓝框或重底色，仅跨格多选时显示选区高亮。
         .when(is_multi_selection, |el| el.bg(theme.states.selected))
-        .when(is_active_cell && !is_multi_selection, |el| {
-            el.bg(fade(theme.accent.primary, if theme.dark { 0.11 } else { 0.06 }))
-        })
         .when(is_header && column == 0, |el| el.rounded_tl(px(7.)))
         .when(is_header && is_last_col, |el| el.rounded_tr(px(7.)))
         .when(is_last_row && column == 0, |el| el.rounded_bl(px(7.)))
@@ -1089,56 +1038,41 @@ fn render_cell<H: TableHost>(
             let click_pos = event.position;
             let click_count = event.click_count;
             owner_down.update(cx, |this, cx| {
-                actions::grid_select(this, range_clone.clone(), cell_id, extend, window, cx);
-                this.table_state_mut().dragging = true;
-                if !extend {
-                    actions::grid_enter_at(
-                        this,
-                        cell_id,
-                        if is_header { FontWeight::BOLD } else { FontWeight::NORMAL },
-                        text_color,
-                        alignment,
-                        Some(click_pos),
-                        click_count >= 2,
-                        window,
-                        cx,
-                    );
-                }
+                actions::grid_focus_cell(
+                    this,
+                    range_clone.clone(),
+                    cell_id,
+                    click_pos,
+                    click_count,
+                    extend,
+                    window,
+                    cx,
+                );
             });
         })
-        .on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
+        .on_mouse_move(move |event: &MouseMoveEvent, _window, cx| {
             if event.pressed_button != Some(MouseButton::Left) {
                 return;
             }
             owner_move.update(cx, |this, cx| {
-                let field_dragging = this
-                    .table_state()
-                    .edit
-                    .as_ref()
-                    .is_some_and(|edit| edit.read(cx).is_dragging());
-                if !(this.table_state().dragging || field_dragging) {
+                if !this.table_state().dragging {
                     return;
                 }
-                let Some(selected) = &mut this.table_state_mut().selected else {
+                let Some(selected) = this.table_state().selected else {
                     return;
                 };
                 if selected.start != start {
                     return;
                 }
                 if cell_id == selected.anchor && selected.head == selected.anchor {
-                    if let Some(edit) = &this.table_state().edit {
-                        edit.update(cx, |field, cx| field.drag_to(event.position, cx));
-                    }
+                    // 单格内拖动交给正文 TextDrag 延伸文字选区。
                     return;
                 }
-                if this.table_state().edit.is_some() {
-                    actions::grid_commit(this, window, cx);
-                    if let Some(focus) = &this.table_state().focus {
-                        focus.focus(window);
-                    }
-                }
-                this.table_state_mut().dragging = true;
-                if let Some(selected) = &mut this.table_state_mut().selected
+                // 指针跨出起始格边界，无缝切换为跨格矩形多选。
+                this.cancel_text_drag();
+                let state = this.table_state_mut();
+                state.active_span = None;
+                if let Some(selected) = &mut state.selected
                     && selected.start == start
                     && selected.head != cell_id
                 {
@@ -1148,9 +1082,7 @@ fn render_cell<H: TableHost>(
             });
         });
 
-    if is_editing_here && let Some(field) = &grid.edit {
-        element = element.child(field.clone());
-    } else if !is_dragged_col {
+    if !is_dragged_col {
         let aligned = if let Some(proj) = projected {
             let mut box_el = div()
                 .w_full()
@@ -1159,14 +1091,19 @@ fn render_cell<H: TableHost>(
                 .text_size(px(grid_font_size))
                 .when(alignment == Alignment::Center, |el| el.text_center())
                 .when(alignment == Alignment::Right, |el| el.text_right());
-            if let Some(code) = &proj.code {
+            if let Some(rich) = &proj.rich {
                 let border = px(if column == 0 { 0. } else { 1. });
                 let width = (cell_width - px(cell_pad_x * 2.) - border).max(px(1.));
-                box_el = box_el.child(host.render_code_cell(
-                    code,
+                box_el = box_el.child(host.render_rich_cell(
+                    start,
+                    cell_id,
+                    cell_span,
+                    rich,
                     proj.selection.clone(),
+                    cell_caret,
                     width,
                     alignment,
+                    record_layout,
                     theme,
                     window,
                 ));
@@ -1189,19 +1126,7 @@ fn render_cell<H: TableHost>(
         element = element.child(aligned);
     }
 
-    if is_active_cell && !is_multi_selection {
-        element = element.child(
-            div()
-                .absolute()
-                .inset_0()
-                .border_1()
-                .border_color(theme.accent.primary)
-                .when(is_header && column == 0, |el| el.rounded_tl(px(7.)))
-                .when(is_header && is_last_col, |el| el.rounded_tr(px(7.)))
-                .when(is_last_row && column == 0, |el| el.rounded_bl(px(7.)))
-                .when(is_last_row && is_last_col, |el| el.rounded_br(px(7.))),
-        );
-    } else if is_multi_selection {
+    if is_multi_selection {
         let top_edge = row_index == min_r;
         let bottom_edge = row_index == max_r;
         let left_edge = column == min_c;

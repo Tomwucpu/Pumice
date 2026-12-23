@@ -5,7 +5,7 @@ use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, Options, Parser, Tag,
 use super::model::{
     AlertSpan, Block, BlockKind, CodeBlock, FootnoteDefSpan, FootnoteRefSpan, Heading, HtmlBlock,
     InlineSpan, ItemMark, Link, Mark, Markdown, MarkdownOptions, MathKind, Picture,
-    PictureSizing, Span, Style, Styled, Task, normalize_footnote_key,
+    PictureSizing, Replacement, Span, Style, Styled, Task, normalize_footnote_key,
 };
 use crate::blocks::AlertKind;
 use super::scanners::{
@@ -223,6 +223,16 @@ fn close_block(
     if let Some((kind, start)) = open.pop() {
         push_block(blocks, kind, start, end, starts);
     }
+}
+
+/// 识别允许参与行内排版的 `<br>` / `<br/>` / `<br />` 换行标签（大小写不敏感）。
+fn is_line_break_tag(raw: &str) -> bool {
+    let Some(inner) = raw.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
+        return false;
+    };
+    let inner = inner.trim();
+    let inner = inner.strip_suffix('/').map(str::trim_end).unwrap_or(inner);
+    inner.eq_ignore_ascii_case("br")
 }
 
 /// 识别允许参与行内排版的标签，其他 HTML 交给原文显示。
@@ -1253,6 +1263,14 @@ impl Markdown {
                     close_block(&mut open, &mut blocks, range.end, &starts);
                     None
                 }
+                Event::InlineHtml(_) if is_line_break_tag(source) => {
+                    result.replacements.push(Replacement {
+                        range,
+                        text: String::new(),
+                        line_break: true,
+                    });
+                    continue;
+                }
                 Event::InlineHtml(_) if inline_html_tag(source).is_some() => {
                     let (name, closing) = inline_html_tag(source).unwrap();
                     if !closing {
@@ -1628,5 +1646,18 @@ mod tests {
         let md = "<details>\n<summary>标题</summary>\n<p>折叠面板内部内容</p>\n</details>\n";
         let parsed = Markdown::parse(md);
         assert!(!parsed.html_blocks.is_empty());
+    }
+
+    #[test]
+    fn inline_br_tags_parse_as_line_break_replacements() {
+        let src = "| a | b |\n| - | - |\n| x<br>y<BR/>z<br />w | ok |";
+        let md = Markdown::parse(src);
+        let brs: Vec<&str> = md
+            .replacements
+            .iter()
+            .filter(|r| r.line_break)
+            .map(|r| &src[r.range.clone()])
+            .collect();
+        assert_eq!(brs, vec!["<br>", "<BR/>", "<br />"]);
     }
 }

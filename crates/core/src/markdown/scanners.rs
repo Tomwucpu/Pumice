@@ -98,6 +98,7 @@ pub(super) fn text_replacement(
         return Some(Replacement {
             range: range.start - 1..range.start + 1,
             text: char::from(ch).to_string(),
+            line_break: false,
         });
     }
     let entity = source
@@ -110,6 +111,7 @@ pub(super) fn text_replacement(
     (source != decoded && (entity || escaped)).then(|| Replacement {
         range,
         text: decoded.to_owned(),
+        line_break: false,
     })
 }
 
@@ -232,6 +234,7 @@ pub(super) fn scan_escapes(text: &str, skip: &[Span], result: &mut Markdown) {
                 result.replacements.push(Replacement {
                     range: i..i + 2,
                     text: text[i + 1..].chars().next().unwrap().to_string(),
+                    line_break: false,
                 });
                 i += 2;
                 continue;
@@ -457,6 +460,7 @@ pub(super) fn scan_sup_sub(
                 result.replacements.push(Replacement {
                     range: space,
                     text: " ".into(),
+                    line_break: false,
                 });
             }
             i = end + 1;

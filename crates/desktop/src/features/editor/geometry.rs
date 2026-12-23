@@ -108,6 +108,46 @@ impl Geometry {
         Self::rich_x_in_subline(sub, display_pos)
     }
 
+    fn for_each_subline_span_rect(
+        sub: &RichSubline,
+        origin: Point<Pixels>,
+        line_height: Pixels,
+        span: &Range<usize>,
+        mut f: impl FnMut(Bounds<Pixels>),
+    ) {
+        if span.end <= sub.display_range.start || span.start >= sub.display_range.end {
+            return;
+        }
+        let mut seg_start = span.start.max(sub.display_range.start);
+        let mut seg_end = span.end.min(sub.display_range.end);
+        let mut has_formula = false;
+        for chunk in &sub.chunks {
+            if chunk.formula.is_some()
+                && chunk.display_range.start < seg_end
+                && seg_start < chunk.display_range.end
+            {
+                seg_start = seg_start.min(chunk.display_range.start);
+                seg_end = seg_end.max(chunk.display_range.end);
+                has_formula = true;
+            }
+        }
+        if seg_start >= seg_end {
+            return;
+        }
+        let (local_x0, local_x1) = Self::rich_span_x_range(sub, seg_start, seg_end);
+        let x0 = origin.x + local_x0;
+        let x1 = origin.x + local_x1;
+        let (rect_top, rect_h) = if has_formula {
+            (origin.y, sub.height(line_height))
+        } else {
+            (origin.y + sub.extra_top, line_height)
+        };
+        f(Bounds::new(
+            point(x0, rect_top),
+            size((x1 - x0).max(px(0.)), rect_h),
+        ));
+    }
+
     fn for_each_display_span(&self, span: &Range<usize>, mut f: impl FnMut(Bounds<Pixels>)) {
         match self.layout() {
             RowLayout::Wrapped(lines) => {
@@ -169,40 +209,14 @@ impl Geometry {
             RowLayout::Rich(sublines) => {
                 let mut y = self.bounds.top();
                 for sub in sublines {
-                    let sub_y = y;
-                    let height = sub.height(self.line_height);
-                    y += height;
-                    if span.end <= sub.display_range.start || span.start >= sub.display_range.end {
-                        continue;
-                    }
-                    let mut seg_start = span.start.max(sub.display_range.start);
-                    let mut seg_end = span.end.min(sub.display_range.end);
-                    let mut has_formula = false;
-                    for chunk in &sub.chunks {
-                        if chunk.formula.is_some()
-                            && chunk.display_range.start < seg_end
-                            && seg_start < chunk.display_range.end
-                        {
-                            seg_start = seg_start.min(chunk.display_range.start);
-                            seg_end = seg_end.max(chunk.display_range.end);
-                            has_formula = true;
-                        }
-                    }
-                    if seg_start >= seg_end {
-                        continue;
-                    }
-                    let (local_x0, local_x1) = Self::rich_span_x_range(sub, seg_start, seg_end);
-                    let x0 = self.bounds.left() + local_x0;
-                    let x1 = self.bounds.left() + local_x1;
-                    let (rect_top, rect_h) = if has_formula {
-                        (sub_y, height)
-                    } else {
-                        (sub_y + sub.extra_top, self.line_height)
-                    };
-                    f(Bounds::new(
-                        point(x0, rect_top),
-                        size((x1 - x0).max(px(0.)), rect_h),
-                    ));
+                    Self::for_each_subline_span_rect(
+                        sub,
+                        point(self.bounds.left(), y),
+                        self.line_height,
+                        span,
+                        &mut f,
+                    );
+                    y += sub.height(self.line_height);
                 }
             }
         }
@@ -226,57 +240,61 @@ impl Geometry {
         union
     }
 
-    /// 遍历上标脚注胶囊的精确包围盒（对齐 Typora `sup.md-footnote` 紧凑上标胶囊）。
-    fn for_each_footnote_pill_rect(&self, span: &Range<usize>, mut f: impl FnMut(Bounds<Pixels>)) {
-        let RowLayout::Rich(sublines) = self.layout() else {
-            self.for_each_display_span(span, f);
+    /// 计算单个子行上标脚注胶囊的精确包围盒（对齐 Typora `sup.md-footnote` 紧凑上标胶囊）。
+    fn for_each_subline_footnote_rect(
+        sub: &RichSubline,
+        origin: Point<Pixels>,
+        line_height: Pixels,
+        span: &Range<usize>,
+        mut f: impl FnMut(Bounds<Pixels>),
+    ) {
+        if span.end <= sub.display_range.start || span.start >= sub.display_range.end {
             return;
-        };
-        let mut y = self.bounds.top();
-        for sub in sublines {
-            let sub_y = y;
-            let height = sub.height(self.line_height);
-            y += height;
-            if span.end <= sub.display_range.start || span.start >= sub.display_range.end {
-                continue;
-            }
-            let seg_start = span.start.max(sub.display_range.start);
-            let seg_end = span.end.min(sub.display_range.end);
-            if seg_start >= seg_end {
-                continue;
-            }
-            let (local_x0, local_x1) = Self::rich_span_x_range(sub, seg_start, seg_end);
-            let mut min_top: Option<Pixels> = None;
-            let mut max_bottom: Option<Pixels> = None;
-            for chunk in &sub.chunks {
-                if chunk.display_range.end <= seg_start || chunk.display_range.start >= seg_end {
-                    continue;
-                }
-                if let Some(shaped) = &chunk.shaped {
-                    let layout = &shaped.unwrapped_layout;
-                    let glyph_top = sub_y
-                        + sub.extra_top
-                        + chunk.y_offset
-                        + (self.line_height - layout.ascent - layout.descent) * 0.5;
-                    let glyph_bottom = glyph_top + layout.ascent + layout.descent;
-                    min_top = Some(min_top.map_or(glyph_top, |t| t.min(glyph_top)));
-                    max_bottom = Some(max_bottom.map_or(glyph_bottom, |b| b.max(glyph_bottom)));
-                }
-            }
-            let (top, h) = match (min_top, max_bottom) {
-                (Some(t), Some(b)) => (t, (b - t).max(px(4.))),
-                _ => (sub_y + sub.extra_top, self.line_height),
-            };
-            f(Bounds::new(
-                point(self.bounds.left() + local_x0, top),
-                size((local_x1 - local_x0).max(px(2.)), h),
-            ));
         }
+        let seg_start = span.start.max(sub.display_range.start);
+        let seg_end = span.end.min(sub.display_range.end);
+        if seg_start >= seg_end {
+            return;
+        }
+        let (local_x0, local_x1) = Self::rich_span_x_range(sub, seg_start, seg_end);
+        let mut min_top: Option<Pixels> = None;
+        let mut max_bottom: Option<Pixels> = None;
+        for chunk in &sub.chunks {
+            if chunk.display_range.end <= seg_start || chunk.display_range.start >= seg_end {
+                continue;
+            }
+            if let Some(shaped) = &chunk.shaped {
+                let layout = &shaped.unwrapped_layout;
+                let glyph_top = origin.y
+                    + sub.extra_top
+                    + chunk.y_offset
+                    + (line_height - layout.ascent - layout.descent) * 0.5;
+                let glyph_bottom = glyph_top + layout.ascent + layout.descent;
+                min_top = Some(min_top.map_or(glyph_top, |t| t.min(glyph_top)));
+                max_bottom = Some(max_bottom.map_or(glyph_bottom, |b| b.max(glyph_bottom)));
+            }
+        }
+        let (top, h) = match (min_top, max_bottom) {
+            (Some(t), Some(b)) => (t, (b - t).max(px(4.))),
+            _ => (origin.y + sub.extra_top, line_height),
+        };
+        f(Bounds::new(
+            point(origin.x + local_x0, top),
+            size((local_x1 - local_x0).max(px(2.)), h),
+        ));
     }
 
-    pub fn paint_code_pills(&self, theme: &Theme, window: &mut Window) {
-        let projection = self.projection();
-        if projection.code_spans().is_empty()
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn paint_subline_pills(
+        sub: &RichSubline,
+        projection: &Projection,
+        origin: Point<Pixels>,
+        line_height: Pixels,
+        code_selection: Option<(&Range<usize>, Hsla)>,
+        theme: &Theme,
+        window: &mut Window,
+    ) {
+        if sub.code_pills.is_empty()
             && projection.key_spans.is_empty()
             && projection.footnote_spans.is_empty()
             && projection.bg_pill_spans().is_empty()
@@ -285,17 +303,17 @@ impl Geometry {
         }
         let text_scale = (f32::from(projection.font_size) / metrics::BODY_SIZE).max(0.5);
         let bg_pad_x = px(metrics::INLINE_BG_PAD_X * text_scale);
-        let bg_v_pad = (self.line_height * 0.1).clamp(px(2. * text_scale), px(3.5 * text_scale));
+        let bg_v_pad = (line_height * 0.1).clamp(px(2. * text_scale), px(3.5 * text_scale));
         let bg_radius = Corners::all(px(2.5));
         for (span, color) in projection.bg_pill_spans() {
-            self.for_each_display_span(span, |rect| {
+            Self::for_each_subline_span_rect(sub, origin, line_height, span, |rect| {
                 window.paint_quad(
                     fill(
                         Bounds::new(
                             point(rect.left() - bg_pad_x, rect.top() + bg_v_pad),
                             size(
                                 (rect.size.width + bg_pad_x * 2.).max(px(4.)),
-                                (self.line_height - bg_v_pad * 2.).max(px(4.)),
+                                (line_height - bg_v_pad * 2.).max(px(4.)),
                             ),
                         ),
                         *color,
@@ -305,34 +323,21 @@ impl Geometry {
             });
         }
 
-        let radius = Corners::all(px(3.));
-
-        if !projection.code_spans().is_empty()
-            && let RowLayout::Rich(sublines) = self.layout()
-        {
-            let mut top = self.bounds.top();
-            for sub in sublines {
-                Self::paint_subline_code_pills(
-                    sub,
-                    point(self.bounds.left(), top),
-                    None,
-                    theme,
-                    window,
-                );
-                top += sub.height(self.line_height);
-            }
+        if !sub.code_pills.is_empty() {
+            Self::paint_subline_code_pills(sub, origin, code_selection, theme, window);
         }
+
+        let radius = Corners::all(px(3.));
         let kbd_pad_x = px(metrics::KBD_PAD_X * text_scale);
-        let kbd_v_pad =
-            (self.line_height * 0.11).clamp(px(2.0 * text_scale), px(3.5 * text_scale));
+        let kbd_v_pad = (line_height * 0.11).clamp(px(2.0 * text_scale), px(3.5 * text_scale));
         let kbd_bottom = px(2.0 * text_scale).clamp(px(1.5), px(3.0));
         for span in &projection.key_spans {
-            self.for_each_display_span(span, |rect| {
+            Self::for_each_subline_span_rect(sub, origin, line_height, span, |rect| {
                 let pill = Bounds::new(
                     point(rect.left() - kbd_pad_x, rect.top() + kbd_v_pad),
                     size(
                         (rect.size.width + kbd_pad_x * 2.).max(px(8.)),
-                        (self.line_height - kbd_v_pad * 2.).max(px(4.)),
+                        (line_height - kbd_v_pad * 2.).max(px(4.)),
                     ),
                 );
                 window.paint_quad(quad(
@@ -348,11 +353,12 @@ impl Geometry {
                 ));
             });
         }
+
         let fn_pad_x = px(metrics::FOOTNOTE_REF_PAD_X * text_scale);
         let fn_pad_y = px(2.0 * text_scale).clamp(px(1.5), px(3.0));
         let fn_radius = Corners::all(px(4.));
         for span in &projection.footnote_spans {
-            self.for_each_footnote_pill_rect(span, |rect| {
+            Self::for_each_subline_footnote_rect(sub, origin, line_height, span, |rect| {
                 let pill = Bounds::new(
                     point(rect.left() - fn_pad_x, rect.top() - fn_pad_y),
                     size(
@@ -362,6 +368,77 @@ impl Geometry {
                 );
                 window.paint_quad(fill(pill, theme.markdown.footnote_bg).corner_radii(fn_radius));
             });
+        }
+    }
+
+    /// 按正文选区几何绘制单个富文本子行的选区背景，剔除已由 `paint_subline_code_pills` 裁剪染色的代码胶囊区间。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn paint_subline_selection(
+        sub: &RichSubline,
+        projection: &Projection,
+        origin: Point<Pixels>,
+        line_height: Pixels,
+        selection: &Range<usize>,
+        sel_color: Hsla,
+        window: &mut Window,
+    ) {
+        let start = selection.start.max(sub.display_range.start);
+        let end = selection.end.min(sub.display_range.end);
+        if start >= end {
+            return;
+        }
+        let mut cursor = start;
+        for code in projection.code_spans() {
+            if code.end <= cursor {
+                continue;
+            }
+            if code.start >= end {
+                break;
+            }
+            if cursor < code.start {
+                Self::for_each_subline_span_rect(
+                    sub,
+                    origin,
+                    line_height,
+                    &(cursor..code.start),
+                    |rect| {
+                        window.paint_quad(fill(rect, sel_color));
+                    },
+                );
+            }
+            cursor = cursor.max(code.end);
+        }
+        if cursor < end {
+            Self::for_each_subline_span_rect(sub, origin, line_height, &(cursor..end), |rect| {
+                window.paint_quad(fill(rect, sel_color));
+            });
+        }
+    }
+
+    pub fn paint_code_pills(&self, theme: &Theme, window: &mut Window) {
+        let projection = self.projection();
+        let RowLayout::Rich(sublines) = self.layout() else {
+            return;
+        };
+        if projection.code_spans().is_empty()
+            && projection.key_spans.is_empty()
+            && projection.footnote_spans.is_empty()
+            && projection.bg_pill_spans().is_empty()
+        {
+            return;
+        }
+        let mut top = self.bounds.top();
+        for sub in sublines {
+            Self::paint_subline_pills(
+                sub,
+                projection,
+                point(self.bounds.left(), top),
+                self.line_height,
+                None,
+                theme,
+                window,
+            );
+            top += sub.height(self.line_height);
         }
     }
 
@@ -719,6 +796,212 @@ pub(crate) fn hit(
     Some(row.byte_at(point))
 }
 
+/// 根据单元格对齐方式计算单个富文本子行的左缩进（像素）。
+pub(crate) fn aligned_subline_indent(
+    cell_width: Pixels,
+    sub_width: Pixels,
+    alignment: pumice_core::Alignment,
+) -> Pixels {
+    let remaining = (cell_width - sub_width).max(px(0.));
+    match alignment {
+        pumice_core::Alignment::Center => remaining.half(),
+        pumice_core::Alignment::Right => remaining,
+        _ => px(0.),
+    }
+}
+
+/// 计算源码字节偏移在富文本子行列表中的 `(sub_idx, display_offset)`（精确处理 `<br>` 硬换行与空子行）。
+pub(crate) fn rich_subline_for_source(
+    sublines: &[RichSubline],
+    projection: &Projection,
+    source_offset: usize,
+) -> (usize, usize) {
+    let source = source_offset.clamp(projection.source_start, projection.source_end);
+    let display_pos = projection.display_index(source);
+    if sublines.is_empty() {
+        return (0, 0);
+    }
+    let last_idx = sublines.len() - 1;
+    let mut br_cursor = 0usize;
+    for (idx, sub) in sublines.iter().enumerate() {
+        let is_hard_break_end = projection
+            .hard_breaks
+            .get(br_cursor)
+            .is_some_and(|&br| br == sub.display_range.end);
+        if is_hard_break_end {
+            let br_src = projection.hard_break_sources.get(br_cursor).cloned();
+            br_cursor += 1;
+            if let Some(br_src) = br_src {
+                if source < br_src.end {
+                    return (
+                        idx,
+                        display_pos.clamp(sub.display_range.start, sub.display_range.end),
+                    );
+                }
+                continue;
+            }
+        }
+        if idx == last_idx || display_pos < sub.display_range.end {
+            return (
+                idx,
+                display_pos.clamp(sub.display_range.start, sub.display_range.end),
+            );
+        }
+    }
+    (last_idx, sublines[last_idx].display_range.end)
+}
+
+/// 计算富文本单元格中指定源码字节偏移的光标位置与所在子行高度。
+pub(crate) fn rich_cell_caret_bounds(
+    sublines: &[RichSubline],
+    projection: &Projection,
+    bounds: Bounds<Pixels>,
+    alignment: pumice_core::Alignment,
+    source_offset: usize,
+    scale_factor: f32,
+) -> Bounds<Pixels> {
+    let line_height = projection.line_height;
+    let font_size = projection.font_size;
+    if sublines.is_empty() {
+        let x = bounds.left() + aligned_subline_indent(bounds.size.width, px(0.), alignment);
+        return crate::ui::caret::caret_bounds(x, bounds.top(), font_size, line_height, scale_factor);
+    }
+    let (sub_idx, display_pos) = rich_subline_for_source(sublines, projection, source_offset);
+    let mut y = bounds.top();
+    for sub in &sublines[..sub_idx] {
+        y += sub.height(line_height);
+    }
+    let sub = &sublines[sub_idx];
+    let indent = aligned_subline_indent(bounds.size.width, sub.width(), alignment);
+    let local_x = Geometry::rich_caret_x(sub, display_pos, projection);
+    crate::ui::caret::caret_bounds(
+        bounds.left() + indent + local_x,
+        y + sub.extra_top,
+        font_size,
+        line_height,
+        scale_factor,
+    )
+}
+
+/// 根据屏幕坐标命中富文本单元格内的源码字节偏移（对齐 `<br>` 行尾/行首语义）。
+pub(crate) fn rich_cell_hit_offset(
+    sublines: &[RichSubline],
+    projection: &Projection,
+    bounds: Bounds<Pixels>,
+    alignment: pumice_core::Alignment,
+    pos: Point<Pixels>,
+) -> usize {
+    if sublines.is_empty() {
+        return projection.source_start;
+    }
+    let line_height = projection.line_height;
+    let local_y = (pos.y - bounds.top()).max(px(0.));
+    let mut y = px(0.);
+    let mut sub_idx = sublines.len() - 1;
+    for (idx, sub) in sublines.iter().enumerate() {
+        y += sub.height(line_height);
+        if local_y < y {
+            sub_idx = idx;
+            break;
+        }
+    }
+    let sub = &sublines[sub_idx];
+    // 识别该子行末尾是否由 `<br>` 硬换行截断，若点击行尾则返回 `<br>` 的源码起始偏移。
+    let mut br_cursor = 0usize;
+    let mut sub_end_br_src = None;
+    let mut sub_start_br_src = None;
+    for (idx, s) in sublines.iter().enumerate() {
+        if let Some(&br) = projection.hard_breaks.get(br_cursor)
+            && br == s.display_range.end
+        {
+            if idx == sub_idx {
+                sub_end_br_src = projection.hard_break_sources.get(br_cursor).cloned();
+            }
+            if idx + 1 == sub_idx {
+                sub_start_br_src = projection.hard_break_sources.get(br_cursor).cloned();
+            }
+            br_cursor += 1;
+        }
+    }
+    let Some(last_chunk) = sub.chunks.last() else {
+        return sub_end_br_src
+            .map(|r| r.start)
+            .or_else(|| sub_start_br_src.map(|r| r.end))
+            .unwrap_or_else(|| projection.source_index(sub.display_range.start));
+    };
+    let indent = aligned_subline_indent(bounds.size.width, sub.width(), alignment);
+    let local_x = pos.x - (bounds.left() + indent);
+    let target_chunk = sub
+        .chunks
+        .iter()
+        .find(|c| local_x <= c.x_end)
+        .unwrap_or(last_chunk);
+    let within = target_chunk.shaped.as_ref().map_or_else(
+        || {
+            if local_x >= (target_chunk.x_start + target_chunk.x_end) / 2. {
+                target_chunk.display_range.len()
+            } else {
+                0
+            }
+        },
+        |text| {
+            text.unwrapped_layout
+                .closest_index_for_x((local_x - target_chunk.x_start).max(px(0.)))
+        },
+    );
+    let display_pos = target_chunk.display_range.start + within;
+    if display_pos == sub.display_range.end
+        && let Some(br_src) = sub_end_br_src
+    {
+        return br_src.start;
+    }
+    if display_pos == sub.display_range.start
+        && let Some(br_src) = sub_start_br_src
+    {
+        return br_src.end;
+    }
+    projection.source_index(display_pos)
+}
+
+/// 在富文本单元格内上下移动一个视觉子行；若已在首/末视觉子行则返回 `None` 供跨行跳转。
+pub(crate) fn rich_cell_vertical_step(
+    sublines: &[RichSubline],
+    projection: &Projection,
+    bounds: Bounds<Pixels>,
+    alignment: pumice_core::Alignment,
+    source_offset: usize,
+    preferred_x: Option<f32>,
+    dir: isize,
+) -> Option<usize> {
+    if sublines.is_empty() {
+        return None;
+    }
+    let (cur_idx, display_pos) = rich_subline_for_source(sublines, projection, source_offset);
+    let next_idx = if dir < 0 {
+        cur_idx.checked_sub(1)?
+    } else {
+        (cur_idx + 1 < sublines.len()).then_some(cur_idx + 1)?
+    };
+    let line_height = projection.line_height;
+    let cur_sub = &sublines[cur_idx];
+    let target_x = preferred_x.map(px).unwrap_or_else(|| {
+        let indent = aligned_subline_indent(bounds.size.width, cur_sub.width(), alignment);
+        bounds.left() + indent + Geometry::rich_caret_x(cur_sub, display_pos, projection)
+    });
+    let mut target_y = bounds.top();
+    for sub in &sublines[..next_idx] {
+        target_y += sub.height(line_height);
+    }
+    target_y += sublines[next_idx].height(line_height) * 0.5;
+    Some(rich_cell_hit_offset(
+        sublines,
+        projection,
+        bounds,
+        alignment,
+        point(target_x, target_y),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::rc::Rc;
@@ -768,6 +1051,7 @@ mod tests {
                     extra_top: px(0.),
                     extra_bottom: px(0.),
                     code_pills: Vec::new(),
+                    trailing_pad: px(0.),
                     chunks: vec![RichChunk {
                         display_range: displayed,
                         x_start: px(0.),
@@ -822,6 +1106,7 @@ mod tests {
             extra_top: px(8.),
             extra_bottom: px(2.),
             code_pills: Vec::new(),
+            trailing_pad: px(0.),
             chunks: vec![
                 RichChunk {
                     display_range: 0..1,
@@ -879,5 +1164,50 @@ mod tests {
         assert_eq!(caret.x, px(22.5));
         assert_eq!(caret.y, px(28.));
         let _ = SharedString::from("");
+    }
+
+    #[test]
+    fn rich_subline_for_source_maps_collapsed_br_edges_precisely() {
+        let doc = "| h |\n| - |\n| A<br>B<br><br>C |";
+        let md = Markdown::parse(doc);
+        let start = doc.find("A<br>").unwrap();
+        let end = start + "A<br>B<br><br>C".len();
+        let theme = crate::ui::theme::light();
+        let proj = Projection::new(
+            &doc[start..end],
+            start,
+            Some(&md),
+            &[],
+            None,
+            crate::features::editor::layout::RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            crate::ui::theme::EditorScale::default(),
+            &[],
+            None,
+        );
+        let make_sub = |range: std::ops::Range<usize>| RichSubline {
+            display_range: range,
+            extra_top: px(0.),
+            extra_bottom: px(0.),
+            code_pills: Vec::new(),
+            trailing_pad: px(0.),
+            chunks: Vec::new(),
+        };
+        let sublines = vec![
+            make_sub(0..1),
+            make_sub(1..2),
+            make_sub(2..2),
+            make_sub(2..3),
+        ];
+        // A 末尾（<br> 前）落在第 0 行；B 开头落在第 1 行；连续 <br><br> 之间落在空第 2 行；C 开头落在第 3 行。
+        assert_eq!(super::rich_subline_for_source(&sublines, &proj, start + 1), (0, 1));
+        assert_eq!(super::rich_subline_for_source(&sublines, &proj, start + 5), (1, 1));
+        assert_eq!(super::rich_subline_for_source(&sublines, &proj, start + 10), (2, 2));
+        assert_eq!(super::rich_subline_for_source(&sublines, &proj, start + 14), (3, 2));
     }
 }

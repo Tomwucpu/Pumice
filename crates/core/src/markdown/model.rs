@@ -40,6 +40,8 @@ pub enum Style {
 pub struct Replacement {
     pub range: Span,
     pub text: String,
+    /// 为 `true` 时表示 `<br>` / `<br/>` / `<br />` 行内硬换行标签。
+    pub line_break: bool,
 }
 
 #[derive(Clone, Debug)]

@@ -51,6 +51,10 @@ pub struct Projection {
     run_scales: Vec<RunScale>,
     pub(super) formulas: Vec<(Range<usize>, FormulaImage)>,
     pub(crate) collapsed_emojis: Vec<(Range<usize>, Range<usize>)>,
+    /// 必须强制换行的显示字节偏移（已排序；连续 `<br><br>` 可出现重复偏移）。
+    pub(crate) hard_breaks: Vec<usize>,
+    /// 与 `hard_breaks` 一一对应的源码字节区间（`<br>` / `<br/>` / `<br />`）。
+    pub(crate) hard_break_sources: Vec<Range<usize>>,
     pub(crate) font_size: Pixels,
     pub(crate) line_height: Pixels,
     code_padding_y: Pixels,
@@ -251,6 +255,8 @@ impl Projection {
             run_scales: Vec::new(),
             formulas: Vec::new(),
             collapsed_emojis: Vec::new(),
+            hard_breaks: Vec::new(),
+            hard_break_sources: Vec::new(),
             font_size: px(scale.body_size()),
             line_height: px(scale.body_line()),
             code_padding_y: inline_code::padding_y(scale.text_scale),
@@ -328,10 +334,33 @@ impl Projection {
             let mut display_text = text;
             let mut collapsed_emoji_source: Option<Range<usize>> = None;
             let mut emoji_delimiter = false;
-            let replacement = (!source && !in_code && !revealed.contains(&range))
-                .then(|| replacements.iter().find(|item| item.range == range))
+            let raw_br = (!source && !in_code)
+                .then(|| {
+                    replacements
+                        .iter()
+                        .copied()
+                        .find(|item| item.line_break && item.range == range)
+                })
                 .flatten();
-            if let Some(replacement) = replacement {
+            let br_revealed = raw_br.is_some() && revealed.contains(&range);
+            let br_collapsed = raw_br.is_some() && !br_revealed;
+            let replacement = (!source && !in_code && !revealed.contains(&range))
+                .then(|| {
+                    replacements
+                        .iter()
+                        .find(|item| item.range == range && !item.line_break)
+                })
+                .flatten();
+            if br_collapsed {
+                display_text = "";
+            } else if br_revealed {
+                run.color = theme.text.muted.into();
+                run.font.family = theme.mono().into();
+                run.font.style = FontStyle::Normal;
+                run.underline = None;
+                run.strikethrough = None;
+                run.background_color = None;
+            } else if let Some(replacement) = replacement {
                 display_text = replacement.text.as_str();
             } else if !source
                 && let Some(emoji) = emojis
@@ -684,11 +713,15 @@ impl Projection {
                 result.collapsed_emojis.push((src, d_start..d_end));
             }
             result.ranges.push(ProjectedRange {
-                source: range,
+                source: range.clone(),
                 display: d_start..d_end,
-                collapsed_replacement: replacement.is_some() && d_start < d_end,
+                collapsed_replacement: (replacement.is_some() && d_start < d_end) || br_collapsed,
             });
             display.push_str(display_text);
+            if raw_br.is_some() {
+                result.hard_breaks.push(display.len());
+                result.hard_break_sources.push(range);
+            }
             result.runs.push(run);
             result.run_scales.push(run_scale);
         }
@@ -721,6 +754,7 @@ impl Projection {
             || !self.key_spans.is_empty()
             || !self.footnote_spans.is_empty()
             || !self.bg_pill_spans.is_empty()
+            || !self.hard_breaks.is_empty()
     }
 
     pub(crate) fn apply_cell_styling(
@@ -731,7 +765,6 @@ impl Projection {
         theme: &Theme,
     ) -> Option<Range<usize>> {
         let default_text: Hsla = theme.text.primary.into();
-        let muted_text: Hsla = theme.text.secondary.into();
         let sel_display = doc_sel
             .filter(|sel| {
                 !sel.is_empty() && sel.end > self.source_start && sel.start < self.source_end
@@ -750,10 +783,14 @@ impl Projection {
                 (d_start < d_end).then_some(d_start..d_end)
             });
 
-        let mut styled_runs = Vec::with_capacity(self.runs.len());
-        self.run_scales.clear();
+        let prev_runs = std::mem::take(&mut self.runs);
+        let prev_scales = std::mem::take(&mut self.run_scales);
+        let mut styled_runs = Vec::with_capacity(prev_runs.len());
         let mut offset = 0;
-        for mut run in std::mem::take(&mut self.runs) {
+        for (mut run, orig_scale) in prev_runs
+            .into_iter()
+            .zip(prev_scales.into_iter().chain(std::iter::repeat(RunScale::NORMAL)))
+        {
             let r_start = offset;
             let r_end = offset + run.len;
             offset = r_end;
@@ -764,7 +801,7 @@ impl Projection {
                 run.color = base_color.into();
             }
             if is_header && run.font.weight == FontWeight::NORMAL {
-                run.font.weight = FontWeight::SEMIBOLD;
+                run.font.weight = FontWeight::BOLD;
             }
 
             let mut pts = vec![r_start, r_end];
@@ -796,27 +833,15 @@ impl Projection {
                     .code_spans
                     .iter()
                     .any(|code| code.start <= p0 && p1 <= code.end);
-                let is_sel = sel_display
-                    .as_ref()
-                    .is_some_and(|sel| sel.start <= p0 && p1 <= sel.end);
-                match (is_code, is_sel) {
-                    (true, _) => {
-                        // 代码背景由独立矩形绘制，避免文本装饰占满整行。
-                        sub.background_color = None;
-                    }
-                    (false, true) => {
-                        sub.background_color = Some(theme.states.sel.into());
-                        if sub.color == muted_text {
-                            sub.color = default_text;
-                        }
-                    }
-                    (false, false) => {}
+                if is_code {
+                    // 代码背景由独立矩形绘制，避免文本装饰占满整行。
+                    sub.background_color = None;
                 }
                 styled_runs.push(sub);
                 self.run_scales.push(if is_code {
                     RunScale::INLINE_CODE
                 } else {
-                    RunScale::NORMAL
+                    orig_scale
                 });
             }
         }
@@ -827,10 +852,26 @@ impl Projection {
     pub(super) fn use_table_typography(&mut self, scale: EditorScale) {
         self.font_size = px(scale.grid_font_size());
         self.line_height = px(scale.grid_row_line_h());
-        // 单元格沿用原有的非代码样式，只对代码启用正文的富文本胶囊排版。
-        self.key_spans.clear();
-        self.footnote_spans.clear();
-        self.bg_pill_spans.clear();
+        self.code_padding_y = inline_code::padding_y(scale.text_scale);
+    }
+
+    /// 返回当前投影中存在的所有胶囊类型的最大单侧水平内边距（供表格列宽测量使用）。
+    pub(super) fn max_pill_pad_x(&self) -> f32 {
+        let font_scale = (f32::from(self.font_size) / metrics::BODY_SIZE).max(0.5);
+        let mut pad = 0.0f32;
+        if !self.code_spans.is_empty() {
+            pad = pad.max(f32::from(inline_code::padding_x(self.font_size)));
+        }
+        if !self.key_spans.is_empty() {
+            pad = pad.max(metrics::KBD_PAD_X * font_scale);
+        }
+        if !self.footnote_spans.is_empty() {
+            pad = pad.max(metrics::FOOTNOTE_REF_PAD_X * font_scale);
+        }
+        if !self.bg_pill_spans.is_empty() {
+            pad = pad.max(metrics::INLINE_BG_PAD_X * font_scale);
+        }
+        pad
     }
 
     pub(crate) fn display_index(&self, source: usize) -> usize {
@@ -920,6 +961,7 @@ pub(crate) struct RichSubline {
     pub extra_top: Pixels,
     pub extra_bottom: Pixels,
     pub code_pills: Vec<(Range<usize>, Bounds<Pixels>)>,
+    pub trailing_pad: Pixels,
 }
 
 impl RichSubline {
@@ -928,7 +970,10 @@ impl RichSubline {
     }
 
     pub fn width(&self) -> Pixels {
-        let text_right = self.chunks.last().map_or(px(0.), |chunk| chunk.x_end);
+        let text_right = self
+            .chunks
+            .last()
+            .map_or(px(0.), |chunk| chunk.x_end + self.trailing_pad);
         self.code_pills
             .last()
             .map_or(text_right, |(_, pill)| text_right.max(pill.right()))
@@ -955,6 +1000,7 @@ pub(super) fn display_formula_shape(
             extra_top: px(0.),
             extra_bottom: px(0.),
             code_pills: Vec::new(),
+            trailing_pad: px(0.),
             chunks: vec![RichChunk {
                 display_range: 0..1,
                 x_start: px(0.),
@@ -983,6 +1029,8 @@ pub(super) fn display_formula_shape(
             run_scales: vec![],
             formulas: vec![],
             collapsed_emojis: vec![],
+            hard_breaks: vec![],
+            hard_break_sources: vec![],
             font_size: height,
             line_height: height,
             code_padding_y: px(0.),
@@ -1215,6 +1263,9 @@ pub(crate) fn shape_rich_row(
         cut_points.push(span.start.min(display.len()));
         cut_points.push(span.end.min(display.len()));
     }
+    for &br in &projection.hard_breaks {
+        cut_points.push(br.min(display.len()));
+    }
     cut_points.sort_unstable();
     cut_points.dedup();
 
@@ -1240,6 +1291,7 @@ pub(crate) fn shape_rich_row(
     let mut sublines = Vec::new();
     let mut cur_chunks: Vec<RichChunk> = Vec::new();
     let mut cur_x = px(0.);
+    let mut break_idx = 0usize;
 
     let flush_subline = |sublines: &mut Vec<RichSubline>, chunks: &mut Vec<RichChunk>| {
         if let (Some(first), Some(last)) = (chunks.first(), chunks.last()) {
@@ -1297,17 +1349,47 @@ pub(crate) fn shape_rich_row(
                 rect.origin.x -= padding;
                 rect.size.width = (rect.size.width + padding * 2.).max(px(6.));
             }
+            let trailing_pad = if last.formula.is_some() {
+                px(0.)
+            } else {
+                inline_inset_for_piece(projection, &last.display_range, false).pad_x
+            };
             sublines.push(RichSubline {
                 display_range: range,
                 extra_top: top,
                 extra_bottom: bottom,
                 code_pills,
+                trailing_pad,
                 chunks: std::mem::take(chunks),
             });
         }
     };
 
+    let push_empty_subline = |sublines: &mut Vec<RichSubline>, pos: usize| {
+        sublines.push(RichSubline {
+            display_range: pos..pos,
+            extra_top: px(0.),
+            extra_bottom: px(0.),
+            code_pills: Vec::new(),
+            trailing_pad: px(0.),
+            chunks: Vec::new(),
+        });
+    };
+
     for (group_range, rs, formula, inset) in pieces {
+        while let Some(&br) = projection.hard_breaks.get(break_idx) {
+            if br <= group_range.start {
+                if !cur_chunks.is_empty() {
+                    flush_subline(&mut sublines, &mut cur_chunks);
+                    cur_x = px(0.);
+                } else {
+                    push_empty_subline(&mut sublines, br.min(display.len()));
+                }
+                break_idx += 1;
+            } else {
+                break;
+            }
+        }
         if let Some(image) = formula {
             if !cur_chunks.is_empty()
                 && cur_x + inset.outer_x + image.width.min(text_width) > text_width
@@ -1459,6 +1541,13 @@ pub(crate) fn shape_rich_row(
         }
     }
     flush_subline(&mut sublines, &mut cur_chunks);
+    while let Some(&br) = projection.hard_breaks.get(break_idx) {
+        if sublines.is_empty() {
+            push_empty_subline(&mut sublines, br.min(display.len()));
+        }
+        push_empty_subline(&mut sublines, br.min(display.len()));
+        break_idx += 1;
+    }
     sublines
 }
 
@@ -1980,11 +2069,60 @@ mod tests {
             projection.apply_cell_styling(theme.text.secondary, false, Some(&full), &theme);
         assert_eq!(projection.display.as_ref(), "Ctrl+/ 后体验断崖");
         assert!(projection.runs.len() >= 2);
-        let sel_bg: Hsla = theme.states.sel.into();
         assert_eq!(selection, Some(0..projection.display.len()));
         assert_eq!(projection.code_spans(), &[0..6]);
-        assert_eq!(projection.runs[0].background_color, None);
-        assert_eq!(projection.runs[1].background_color, Some(sel_bg));
+        // 选区由富文本渲染层复用正文选区几何绘制，不再污染 run.background_color。
+        assert!(projection.runs.iter().all(|run| run.background_color.is_none()));
+    }
+
+    #[test]
+    fn table_cell_styling_preserves_pills_scales_and_bold_header() {
+        let theme = theme::light();
+        let scale = EditorScale::default();
+        let text = "==高亮== <kbd>K</kbd> [^1] X^2^ H~2~O `c`";
+        let mut projection = project_with(text, RenderMode::Live, &[], MarkdownOptions::all());
+        projection.apply_cell_styling(theme.text.primary, true, None, &theme);
+        projection.use_table_typography(scale);
+
+        assert!(projection.needs_rich_layout());
+        assert_eq!(projection.bg_pill_spans().len(), 1);
+        assert_eq!(&projection.display[projection.bg_pill_spans()[0].0.clone()], "高亮");
+        assert_eq!(projection.key_spans.len(), 1);
+        assert_eq!(&projection.display[projection.key_spans[0].clone()], "K");
+        assert_eq!(projection.footnote_spans.len(), 1);
+        assert_eq!(&projection.display[projection.footnote_spans[0].clone()], "1");
+        assert_eq!(projection.code_spans().len(), 1);
+        assert!(
+            projection
+                .run_scales
+                .iter()
+                .any(|s| (s.scale - metrics::SUP_SUB_SCALE).abs() < 0.001 && s.y_shift < 0.)
+        );
+        assert!(
+            projection
+                .run_scales
+                .iter()
+                .any(|s| (s.scale - metrics::SUP_SUB_SCALE).abs() < 0.001 && s.y_shift > 0.)
+        );
+        assert!(
+            projection
+                .run_scales
+                .iter()
+                .any(|s| (s.scale - metrics::KBD_SCALE).abs() < 0.001)
+        );
+        assert!(
+            projection
+                .run_scales
+                .iter()
+                .any(|s| (s.scale - metrics::FOOTNOTE_REF_SCALE).abs() < 0.001)
+        );
+        assert!(
+            projection
+                .runs
+                .iter()
+                .all(|run| run.font.weight == gpui::FontWeight::BOLD)
+        );
+        assert!(projection.max_pill_pad_x() > 0.);
     }
 
     #[test]
@@ -2251,5 +2389,58 @@ mod tests {
                 .as_ref(),
             "   1. 有序子项"
         );
+    }
+
+    #[test]
+    fn hard_break_replacement_collapses_when_unrevealed_and_splits_when_revealed() {
+        let doc_text = "| h |\n| - |\n| A<br>B<br><br>C |";
+        let md = Markdown::parse(doc_text);
+        let start = doc_text.find("A<br>").unwrap();
+        let end = start + "A<br>B<br><br>C".len();
+        let raw = &doc_text[start..end];
+        let theme = theme::light();
+
+        let collapsed = Projection::new(
+            raw,
+            start,
+            Some(&md),
+            &[],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+        );
+        assert_eq!(collapsed.display.as_ref(), "ABC");
+        assert_eq!(collapsed.hard_breaks, vec![1, 2, 2]);
+        assert_eq!(collapsed.hard_break_sources.len(), 3);
+        assert!(collapsed.needs_rich_layout());
+
+        let first_br = start + 1..start + 5;
+        let revealed = Projection::new(
+            raw,
+            start,
+            Some(&md),
+            &[first_br],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+        );
+        assert_eq!(revealed.display.as_ref(), "A<br>BC");
+        assert_eq!(revealed.hard_breaks, vec![5, 6, 6]);
     }
 }

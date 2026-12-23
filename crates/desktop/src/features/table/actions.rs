@@ -1,10 +1,10 @@
-//! 表格单元格选区编辑、行列增删、键盘导航与拖拽重排提交逻辑。
+//! 表格单元格富文本选区编辑、行列增删、Typora 风格键盘导航与拖拽重排提交逻辑。
 
 use std::ops::Range;
 
 use gpui::*;
 use pumice_core::{
-    Alignment, FormatCmd, Markdown, MarkdownOptions, Selection, Style as MarkdownStyle, Table,
+    FormatCmd, Markdown, MarkdownOptions, Selection, Style as MarkdownStyle, Table,
     markdown_to_html, plain_text_slice, plan_format,
 };
 
@@ -12,7 +12,6 @@ use super::{
     TableHost,
     state::{Cell, DragAxis, GridSelection, ReorderDrag, SettleAnim, SlotAnim},
 };
-use crate::ui::{Field, theme::ActiveTheme};
 
 pub fn grid_toggle_source<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
     let offset = host
@@ -27,11 +26,13 @@ pub fn grid_toggle_source<H: TableHost>(host: &mut H, window: &mut Window, cx: &
     else {
         return;
     };
-    let state = host.table_state_mut();
-    if !state.source_tables.remove(&range.start) {
-        state.source_tables.insert(range.start);
+    {
+        let state = host.table_state_mut();
+        if !state.source_tables.remove(&range.start) {
+            state.source_tables.insert(range.start);
+        }
     }
-    state.selected = None;
+    clear_grid_selection(host);
     host.set_caret(range.start);
     host.reveal_offset(range.start);
     host.focus_editor(window);
@@ -44,6 +45,7 @@ pub fn grid_insert_row<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut
         selection.head.0 = pos;
         selection.anchor = selection.head;
     });
+    focus_selected_cell_start(host, window, cx);
 }
 
 pub fn grid_remove_row<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
@@ -53,23 +55,28 @@ pub fn grid_remove_row<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut
             selection.anchor = selection.head;
         }
     });
+    focus_selected_cell_start(host, window, cx);
 }
 
 pub fn grid_insert_column<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
+    host.table_state_mut().unlock_widths();
     grid_change(host, window, cx, |table, selection| {
         let pos = table.insert_column(selection.head.1 + 1);
         selection.head.1 = pos;
         selection.anchor = selection.head;
     });
+    focus_selected_cell_start(host, window, cx);
 }
 
 pub fn grid_remove_column<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
+    host.table_state_mut().unlock_widths();
     grid_change(host, window, cx, |table, selection| {
         if table.remove_column(selection.head.1) {
             selection.head.1 = selection.head.1.min(table.alignment.len() - 1);
             selection.anchor = selection.head;
         }
     });
+    focus_selected_cell_start(host, window, cx);
 }
 
 pub fn grid_delete_table<H: TableHost>(
@@ -83,14 +90,7 @@ pub fn grid_delete_table<H: TableHost>(
         .selected
         .map(|s| s.start..s.end)
         .unwrap_or(fallback_range);
-    {
-        let state = host.table_state_mut();
-        state.edit = None;
-        state.edit_cell = None;
-        state.selected = None;
-        state.dragging = false;
-        state.reorder = None;
-    }
+    clear_grid_selection(host);
     if range.end <= host.doc_len() {
         host.delete_table_range(range, cx);
     }
@@ -212,9 +212,6 @@ pub fn handle_grid_mouse_up<H: TableHost>(
             state.dragging = false;
             changed = true;
         }
-        if let Some(edit) = &state.edit {
-            edit.update(cx, |field, _| field.end_drag());
-        }
     }
     if let Some(mut drag) = host.table_state_mut().reorder.take() {
         changed = true;
@@ -234,6 +231,9 @@ pub fn handle_grid_mouse_up<H: TableHost>(
                         .map(|s| s.end)
                 });
             if let Some(end) = range_end {
+                if axis == DragAxis::Column {
+                    host.table_state_mut().unlock_widths();
+                }
                 let prev_selected = host.table_state().selected.filter(|s| s.start == start);
                 let mut next_selected = prev_selected.unwrap_or(GridSelection {
                     start,
@@ -263,6 +263,7 @@ pub fn handle_grid_mouse_up<H: TableHost>(
                     }
                     selection.anchor = selection.head;
                 });
+                focus_selected_cell_start(host, window, cx);
                 if prev_selected.is_none() {
                     host.table_state_mut().toolbar_gen += 1;
                 }
@@ -295,181 +296,221 @@ fn grid_data<H: TableHost>(host: &H) -> Option<(GridSelection, Range<usize>, Tab
     Some((selection, range, table))
 }
 
-pub fn grid_select<H: TableHost>(
+fn raw_cell_span_for<H: TableHost>(host: &H, table_range: &Range<usize>, cell: Cell) -> Option<Range<usize>> {
+    if table_range.end > host.doc_len() {
+        return None;
+    }
+    let source = host.doc_slice(table_range.clone());
+    let spans = Table::raw_cell_spans(&source);
+    let rel = spans.get(cell.0)?.get(cell.1)?;
+    Some((table_range.start + rel.start)..(table_range.start + rel.end))
+}
+
+pub(crate) fn sync_active_span<H: TableHost>(host: &mut H) -> Option<Range<usize>> {
+    let selected = host.table_state().selected?;
+    if selected.anchor != selected.head {
+        host.table_state_mut().active_span = None;
+        return None;
+    }
+    let range = selected.start..selected.end;
+    let span = raw_cell_span_for(host, &range, selected.head);
+    host.table_state_mut().active_span = span.clone();
+    span
+}
+
+/// 撤销/重做或外部选区跳转后，按最新光标位置同步活跃单元格（若不在表格内则退出表格聚焦）。
+pub fn sync_table_after_selection_change<H: TableHost>(host: &mut H) {
+    if host.editor_source() {
+        clear_grid_selection(host);
+        return;
+    }
+    let caret = host.doc_selection().head;
+    let Some(table_range) = host
+        .view_syntax()
+        .and_then(|syntax| {
+            syntax
+                .tables
+                .iter()
+                .find(|t| t.start <= caret && caret <= t.end)
+                .cloned()
+        })
+    else {
+        clear_grid_selection(host);
+        return;
+    };
+    if host.table_state().source_tables.contains(&table_range.start) {
+        clear_grid_selection(host);
+        return;
+    }
+    let source = host.doc_slice(table_range.clone());
+    let spans = Table::raw_cell_spans(&source);
+    for (r, row) in spans.iter().enumerate() {
+        for (c, rel) in row.iter().enumerate() {
+            let abs = (table_range.start + rel.start)..(table_range.start + rel.end);
+            if abs.start <= caret && caret <= abs.end {
+                let prev_table = host.table_state().selected.map(|s| s.start);
+                if prev_table != Some(table_range.start) {
+                    host.table_state_mut().toolbar_gen += 1;
+                    host.table_state_mut().unlock_widths();
+                }
+                host.table_state_mut().selected = Some(GridSelection {
+                    start: table_range.start,
+                    end: table_range.end,
+                    anchor: (r, c),
+                    head: (r, c),
+                });
+                host.table_state_mut().active_span = Some(abs);
+                return;
+            }
+        }
+    }
+    clear_grid_selection(host);
+}
+
+fn focus_cell_with_selection<H: TableHost>(
     host: &mut H,
     range: Range<usize>,
     cell: Cell,
+    selection_in_cell: impl FnOnce(Range<usize>) -> Selection,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) {
+    let is_new_table = host
+        .table_state()
+        .selected
+        .is_none_or(|current| current.start != range.start);
+    if is_new_table {
+        let state = host.table_state_mut();
+        state.toolbar_gen += 1;
+        state.unlock_widths();
+    }
+    let span = raw_cell_span_for(host, &range, cell).unwrap_or(range.start..range.start);
+    let sel = selection_in_cell(span.clone());
+    {
+        let state = host.table_state_mut();
+        state.selected = Some(GridSelection {
+            start: range.start,
+            end: range.end,
+            anchor: cell,
+            head: cell,
+        });
+        state.active_span = Some(span);
+    }
+    host.set_selection(sel, true);
+    host.focus_editor(window);
+    cx.notify();
+}
+
+fn focus_selected_cell_start<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
+    let Some((selected, range, _)) = grid_data(host) else {
+        return;
+    };
+    let span = raw_cell_span_for(host, &range, selected.head).unwrap_or(range.start..range.start);
+    host.table_state_mut().active_span = Some(span.clone());
+    host.table_state_mut().preferred_x = None;
+    host.set_selection(Selection::caret(span.start), true);
+    host.focus_editor(window);
+    cx.notify();
+}
+
+pub fn grid_focus_cell<H: TableHost>(
+    host: &mut H,
+    range: Range<usize>,
+    cell: Cell,
+    click_pos: Point<Pixels>,
+    click_count: usize,
     extend: bool,
     window: &mut Window,
     cx: &mut Context<H>,
 ) {
     let start = range.start;
-    let same_cell_edit = !extend
-        && host.table_state().edit.is_some()
-        && host.table_state().edit_cell == Some(cell);
-    if !same_cell_edit {
-        grid_commit(host, window, cx);
+    let table_range = host
+        .view_syntax()
+        .and_then(|s| s.tables.iter().find(|t| t.start == start).cloned())
+        .unwrap_or(range);
+    let span = raw_cell_span_for(host, &table_range, cell).unwrap_or(start..start);
+    let hit_offset = host
+        .cell_hit_offset(start, cell, click_pos)
+        .map(|o| o.clamp(span.start, span.end))
+        .unwrap_or(span.end);
+
+    if extend
+        && let Some(prev) = host.table_state().selected
+        && prev.start == start
+    {
+        if prev.anchor == cell {
+            let anchor = host.doc_selection().anchor.clamp(span.start, span.end);
+            host.table_state_mut().active_span = Some(span);
+            host.table_state_mut().preferred_x = None;
+            host.set_selection(Selection { anchor, head: hit_offset }, false);
+            host.focus_editor(window);
+            cx.notify();
+            return;
+        }
+        host.cancel_text_drag();
+        host.table_state_mut().selected = Some(GridSelection {
+            start,
+            end: table_range.end,
+            anchor: prev.anchor,
+            head: cell,
+        });
+        host.table_state_mut().active_span = None;
+        host.table_state_mut().preferred_x = None;
+        host.set_caret(start);
+        host.focus_editor(window);
+        cx.notify();
+        return;
     }
+
     let is_new_table = host
         .table_state()
         .selected
         .is_none_or(|current| current.start != start);
     if is_new_table {
-        host.table_state_mut().toolbar_gen += 1;
+        let state = host.table_state_mut();
+        state.toolbar_gen += 1;
+        state.unlock_widths();
     }
-    let end = host
-        .table_state()
-        .selected
-        .filter(|item| item.start == start)
-        .map_or(range.end, |item| item.end);
-    let anchor = if extend {
-        host.table_state()
-            .selected
-            .filter(|current| current.start == start)
-            .map_or(cell, |current| current.anchor)
-    } else {
-        cell
-    };
-    let state = host.table_state_mut();
-    state.selected = Some(GridSelection {
-        start,
-        end,
-        anchor,
-        head: cell,
-    });
-    let focus = state.focus.get_or_insert_with(|| cx.focus_handle());
-    if extend {
-        focus.focus(window);
-    }
-    host.set_caret(start);
-    cx.notify();
-}
 
-#[allow(clippy::too_many_arguments)]
-pub fn grid_enter_at<H: TableHost>(
-    host: &mut H,
-    cell: Cell,
-    weight: FontWeight,
-    color: Rgba,
-    alignment: Alignment,
-    click_at: Option<Point<Pixels>>,
-    select_all: bool,
-    window: &mut Window,
-    cx: &mut Context<H>,
-) {
-    enter_cell_impl(
-        host,
-        cell,
-        weight,
-        color,
-        alignment,
-        click_at,
-        select_all,
-        false,
-        None,
-        window,
-        cx,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn enter_cell_impl<H: TableHost>(
-    host: &mut H,
-    cell: Cell,
-    weight: FontWeight,
-    color: Rgba,
-    alignment: Alignment,
-    click_at: Option<Point<Pixels>>,
-    select_all: bool,
-    caret_start: bool,
-    initial_override: Option<String>,
-    window: &mut Window,
-    cx: &mut Context<H>,
-) {
-    if initial_override.is_none()
-        && host.table_state().edit.is_some()
-        && host.table_state().edit_cell == Some(cell)
-    {
-        return;
-    }
-    let Some((_, _, table)) = grid_data(host) else {
-        return;
-    };
-    let Some(value) = table.rows.get(cell.0).and_then(|row| row.get(cell.1)) else {
-        return;
-    };
-    let initial = initial_override.unwrap_or_else(|| value.clone());
-    let scale = host.editor_scale();
-    let field = cx.new(|cx| {
-        let mut f = Field::new(&initial, cx).inline_cell(
-            px(scale.grid_font_size()),
-            px(scale.grid_row_line_h()),
-            weight,
-            color,
-            alignment,
-            if select_all || caret_start { None } else { click_at },
-        );
-        if select_all {
-            f.select_all(cx);
-        } else if caret_start {
-            f.select_range(0..0, cx);
+    let sel = if click_count >= 3 {
+        Selection {
+            anchor: span.start,
+            head: span.end,
         }
-        f
-    });
-    field.read(cx).focus().focus(window);
-    let state = host.table_state_mut();
-    state.edit = Some(field);
-    state.edit_cell = Some(cell);
+    } else if click_count == 2 {
+        let wr = host.word_range_in(span.clone(), hit_offset);
+        Selection {
+            anchor: wr.start,
+            head: wr.end,
+        }
+    } else {
+        Selection::caret(hit_offset)
+    };
+
+    {
+        let state = host.table_state_mut();
+        state.selected = Some(GridSelection {
+            start,
+            end: table_range.end,
+            anchor: cell,
+            head: cell,
+        });
+        state.active_span = Some(span);
+        state.preferred_x = None;
+        state.dragging = true;
+    }
+    host.set_selection(sel, false);
+    if click_count == 1 {
+        host.start_cell_text_drag(click_pos, hit_offset, cx);
+    } else {
+        host.cancel_text_drag();
+    }
+    host.focus_editor(window);
     cx.notify();
-}
-
-fn cell_style(cell: Cell, alignment: Alignment, cx: &App) -> (FontWeight, Rgba, Alignment) {
-    let theme = *cx.theme();
-    let weight = if cell.0 == 0 {
-        FontWeight::BOLD
-    } else {
-        FontWeight::NORMAL
-    };
-    let color = if cell.0 == 0 || cell.1 == 0 {
-        theme.text.primary
-    } else {
-        theme.text.secondary
-    };
-    (weight, color, alignment)
-}
-
-fn enter_selected_cell<H: TableHost>(
-    host: &mut H,
-    select_all: bool,
-    caret_start: bool,
-    initial_override: Option<String>,
-    window: &mut Window,
-    cx: &mut Context<H>,
-) {
-    let Some((selected, _, table)) = grid_data(host) else {
-        return;
-    };
-    let cell = selected.head;
-    let alignment = table.alignment.get(cell.1).copied().unwrap_or(Alignment::None);
-    let (weight, color, alignment) = cell_style(cell, alignment, cx);
-    enter_cell_impl(
-        host,
-        cell,
-        weight,
-        color,
-        alignment,
-        None,
-        select_all,
-        caret_start,
-        initial_override,
-        window,
-        cx,
-    );
 }
 
 pub fn grid_enter_down<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
-    grid_commit(host, window, cx);
-    let Some((mut selection, _, table)) = grid_data(host) else {
+    let Some((mut selection, range, table)) = grid_data(host) else {
         return;
     };
     if selection.head.0 + 1 >= table.rows.len() {
@@ -479,12 +520,37 @@ pub fn grid_enter_down<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut
             sel.head = (pos, col);
             sel.anchor = sel.head;
         });
+        focus_selected_cell_start(host, window, cx);
     } else {
         selection.head.0 += 1;
         selection.anchor = selection.head;
-        host.table_state_mut().selected = Some(selection);
+        focus_cell_with_selection(
+            host,
+            range,
+            selection.head,
+            |s| Selection::caret(s.start),
+            window,
+            cx,
+        );
     }
-    enter_selected_cell(host, true, false, None, window, cx);
+}
+
+pub fn grid_insert_line_break<H: TableHost>(
+    host: &mut H,
+    cx: &mut Context<H>,
+) -> bool {
+    if !host.table_state().is_active() || host.table_state().is_multi_selection() {
+        return false;
+    }
+    let Some(span) = sync_active_span(host) else {
+        return false;
+    };
+    let sel = host.doc_selection().range();
+    let range = sel.start.clamp(span.start, span.end)..sel.end.clamp(span.start, span.end);
+    let after = Selection::caret(range.start + "<br>".len());
+    host.replace_cell_span(range, "<br>", after, cx);
+    host.table_state_mut().preferred_x = None;
+    true
 }
 
 pub fn grid_insert_row_below<H: TableHost>(
@@ -498,7 +564,7 @@ pub fn grid_insert_row_below<H: TableHost>(
         selection.head = (pos, col);
         selection.anchor = selection.head;
     });
-    enter_selected_cell(host, true, false, None, window, cx);
+    focus_selected_cell_start(host, window, cx);
 }
 
 pub fn grid_remove_row_shortcut<H: TableHost>(
@@ -506,7 +572,6 @@ pub fn grid_remove_row_shortcut<H: TableHost>(
     window: &mut Window,
     cx: &mut Context<H>,
 ) {
-    let was_editing = host.table_state().edit.is_some();
     if host
         .table_state()
         .selected
@@ -522,8 +587,8 @@ pub fn grid_remove_row_shortcut<H: TableHost>(
             selection.anchor = selection.head;
         }
     });
-    if removed && was_editing {
-        enter_selected_cell(host, true, false, None, window, cx);
+    if removed {
+        focus_selected_cell_start(host, window, cx);
     }
 }
 
@@ -537,25 +602,36 @@ pub fn grid_clear_selected<H: TableHost>(host: &mut H, window: &mut Window, cx: 
             }
         }
     });
+    focus_selected_cell_start(host, window, cx);
 }
 
-pub fn grid_enter_with_text<H: TableHost>(
-    host: &mut H,
-    text: &str,
-    window: &mut Window,
-    cx: &mut Context<H>,
-) {
-    let sanitized: String = text
-        .chars()
-        .filter(|&ch| ch != '\r' && ch != '\n')
-        .map(|ch| if ch == '|' { ' ' } else { ch })
-        .collect();
-    let Some(mut selection) = host.table_state().selected else {
-        return;
+/// 两段式全选：首次选中当前单元格全部文本，再按一次退出表格并返回 `false` 由正文全选整文档。
+pub fn grid_select_all<H: TableHost>(host: &mut H, cx: &mut Context<H>) -> bool {
+    if !host.table_state().is_active() {
+        return false;
+    }
+    if host.table_state().is_multi_selection() {
+        clear_grid_selection(host);
+        return false;
+    }
+    let Some(span) = sync_active_span(host) else {
+        clear_grid_selection(host);
+        return false;
     };
-    selection.anchor = selection.head;
-    host.table_state_mut().selected = Some(selection);
-    enter_selected_cell(host, false, false, Some(sanitized), window, cx);
+    let cur = host.doc_selection().range();
+    if cur == span {
+        clear_grid_selection(host);
+        return false;
+    }
+    host.set_selection(
+        Selection {
+            anchor: span.start,
+            head: span.end,
+        },
+        false,
+    );
+    cx.notify();
+    true
 }
 
 pub fn grid_escape<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
@@ -563,44 +639,37 @@ pub fn grid_escape<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Con
         cx.notify();
         return;
     }
-    if host.table_state().edit.is_some() {
-        grid_commit(host, window, cx);
-        if let Some(focus) = &host.table_state().focus {
-            focus.focus(window);
-        }
-    } else {
-        host.table_state_mut().selected.take();
-        host.focus_editor(window);
+    let caret_fallback = host.table_state().selected.map(|s| s.start);
+    clear_grid_selection(host);
+    if host.doc_selection().range().is_empty()
+        && let Some(start) = caret_fallback
+        && host.doc_selection().head < start
+    {
+        host.set_caret(start);
     }
-    host.table_state_mut().dragging = false;
+    host.focus_editor(window);
     cx.notify();
 }
 
-pub fn grid_commit<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
-    let Some(edit) = host.table_state_mut().edit.take() else {
-        host.table_state_mut().edit_cell = None;
-        return;
-    };
-    let cell = host.table_state_mut().edit_cell.take();
-    let value = Table::cell_text(&edit.read(cx).text());
-    grid_change(host, window, cx, |table, selection| {
-        let target = cell.unwrap_or(selection.head);
-        if let Some(slot) = table.rows.get_mut(target.0).and_then(|r| r.get_mut(target.1)) {
-            *slot = value;
-        }
-    });
+/// 编辑已实时写入主 `Document`，提交动作仅保留为兼容入口并同步最新活跃单元格跨度。
+pub fn grid_commit<H: TableHost>(host: &mut H, _window: &mut Window, _cx: &mut Context<H>) {
+    if host.table_state().is_active() {
+        let _ = sync_active_span(host);
+    }
 }
 
-pub fn grid_leave<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
-    grid_commit(host, window, cx);
+pub fn grid_leave<H: TableHost>(host: &mut H, _window: &mut Window, _cx: &mut Context<H>) {
     clear_grid_selection(host);
 }
 
 pub fn clear_grid_selection<H: TableHost>(host: &mut H) {
+    host.cancel_text_drag();
+    host.clear_cell_layouts();
     let state = host.table_state_mut();
     state.selected = None;
-    state.edit = None;
-    state.edit_cell = None;
+    state.active_span = None;
+    *state.locked_widths.borrow_mut() = None;
+    state.preferred_x = None;
     state.dragging = false;
     state.reorder = None;
 }
@@ -618,12 +687,6 @@ pub fn grid_change<H: TableHost>(
         return;
     }
     let original = table.clone();
-    if let Some(edit) = host.table_state_mut().edit.take() {
-        let cell = host.table_state_mut().edit_cell.take().unwrap_or(selected.head);
-        if let Some(slot) = table.rows.get_mut(cell.0).and_then(|r| r.get_mut(cell.1)) {
-            *slot = Table::cell_text(&edit.read(cx).text());
-        }
-    }
     update(&mut table, &mut selected);
     let source = host.doc_slice(range.clone());
     let newline = if source.contains("\r\n") { "\r\n" } else { "\n" };
@@ -631,15 +694,17 @@ pub fn grid_change<H: TableHost>(
     if !source.ends_with('\n') {
         encoded.truncate(encoded.len() - newline.len());
     }
+    let col_count_changed = original.alignment.len() != table.alignment.len();
     if original != table && Table::parse(&encoded).as_ref() == Some(&table) && source != encoded {
         host.replace_table(range, &encoded, cx);
         selected.end = selected.start + encoded.len();
     }
-    host.table_state_mut().selected = Some(selected);
-    host.set_caret(selected.start);
-    if let Some(focus) = &host.table_state().focus {
-        focus.focus(window);
+    if col_count_changed {
+        host.table_state_mut().unlock_widths();
     }
+    host.table_state_mut().selected = Some(selected);
+    let _ = sync_active_span(host);
+    host.focus_editor(window);
     cx.notify();
 }
 
@@ -649,8 +714,7 @@ pub fn grid_tab<H: TableHost>(
     window: &mut Window,
     cx: &mut Context<H>,
 ) {
-    grid_commit(host, window, cx);
-    let Some((mut selection, _, table)) = grid_data(host) else {
+    let Some((mut selection, range, table)) = grid_data(host) else {
         return;
     };
     let columns = table.alignment.len();
@@ -662,6 +726,7 @@ pub fn grid_tab<H: TableHost>(
             sel.head = (pos, 0);
             sel.anchor = sel.head;
         });
+        focus_selected_cell_start(host, window, cx);
     } else {
         let next = if backward {
             index.saturating_sub(1)
@@ -670,38 +735,173 @@ pub fn grid_tab<H: TableHost>(
         };
         selection.head = (next / columns, next % columns);
         selection.anchor = selection.head;
-        host.table_state_mut().selected = Some(selection);
+        focus_cell_with_selection(
+            host,
+            range,
+            selection.head,
+            |s| Selection::caret(if backward { s.end } else { s.start }),
+            window,
+            cx,
+        );
     }
-    enter_selected_cell(host, true, false, None, window, cx);
 }
 
 pub fn grid_step_horizontal<H: TableHost>(
     host: &mut H,
     forward: bool,
+    extend: bool,
     window: &mut Window,
     cx: &mut Context<H>,
-) {
-    let was_editing = host.table_state().edit.is_some();
-    if !was_editing {
-        grid_arrow(host, 0, if forward { 1 } else { -1 }, window, cx);
-        return;
-    }
-    grid_commit(host, window, cx);
-    let Some((mut selection, _, table)) = grid_data(host) else {
-        return;
+) -> bool {
+    let Some((mut selection, range, table)) = grid_data(host) else {
+        return false;
     };
+    if host.table_state().is_multi_selection() {
+        if !extend {
+            grid_arrow(host, 0, if forward { 1 } else { -1 }, window, cx);
+        }
+        return true;
+    }
+    let Some(span) = sync_active_span(host) else {
+        return false;
+    };
+    let cur = host.doc_selection();
+    host.table_state_mut().preferred_x = None;
+
+    if extend {
+        let next_head = host
+            .doc_grapheme_step(cur.head, forward)
+            .clamp(span.start, span.end);
+        let anchor = cur.anchor.clamp(span.start, span.end);
+        host.set_selection(Selection { anchor, head: next_head }, true);
+        cx.notify();
+        return true;
+    }
+
+    if !cur.range().is_empty() {
+        let collapsed = if forward {
+            cur.range().end.clamp(span.start, span.end)
+        } else {
+            cur.range().start.clamp(span.start, span.end)
+        };
+        host.set_selection(Selection::caret(collapsed), true);
+        cx.notify();
+        return true;
+    }
+
+    let head = cur.head.clamp(span.start, span.end);
+    let at_edge = if forward {
+        head >= span.end
+    } else {
+        head <= span.start
+    };
+    if !at_edge {
+        let next = host
+            .doc_grapheme_step(head, forward)
+            .clamp(span.start, span.end);
+        host.set_selection(Selection::caret(next), true);
+        cx.notify();
+        return true;
+    }
+
     let columns = table.alignment.len();
     let total = table.rows.len() * columns;
     let index = selection.head.0 * columns + selection.head.1;
-    let next = if forward {
-        (index + 1).min(total.saturating_sub(1))
-    } else {
-        index.saturating_sub(1)
-    };
+    if forward && index + 1 >= total {
+        clear_grid_selection(host);
+        host.move_out_of_table(range, true, window, cx);
+        return true;
+    }
+    if !forward && index == 0 {
+        clear_grid_selection(host);
+        host.move_out_of_table(range, false, window, cx);
+        return true;
+    }
+    let next = if forward { index + 1 } else { index - 1 };
     selection.head = (next / columns, next % columns);
     selection.anchor = selection.head;
+    focus_cell_with_selection(
+        host,
+        range,
+        selection.head,
+        |s| Selection::caret(if forward { s.start } else { s.end }),
+        window,
+        cx,
+    );
+    true
+}
+
+pub fn grid_step_vertical<H: TableHost>(
+    host: &mut H,
+    dir: isize,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) -> bool {
+    let Some((mut selection, range, table)) = grid_data(host) else {
+        return false;
+    };
+    if host.table_state().is_multi_selection() {
+        grid_arrow(host, dir, 0, window, cx);
+        return true;
+    }
+    let Some(span) = sync_active_span(host) else {
+        return false;
+    };
+    let head = host.doc_selection().head.clamp(span.start, span.end);
+    let preferred_x = host.table_state().preferred_x.or_else(|| {
+        host.cell_caret_bounds(selection.start, selection.head, head)
+            .map(|b| f32::from(b.left()))
+    });
+    host.table_state_mut().preferred_x = preferred_x;
+
+    if let Some(next_offset) =
+        host.cell_vertical_step(selection.start, selection.head, head, preferred_x, dir)
+    {
+        host.set_selection(
+            Selection::caret(next_offset.clamp(span.start, span.end)),
+            true,
+        );
+        cx.notify();
+        return true;
+    }
+
+    let next_row_isize = selection.head.0 as isize + dir;
+    if next_row_isize < 0 {
+        clear_grid_selection(host);
+        host.move_out_of_table(range, false, window, cx);
+        return true;
+    }
+    if next_row_isize >= table.rows.len() as isize {
+        clear_grid_selection(host);
+        host.move_out_of_table(range, true, window, cx);
+        return true;
+    }
+    let next_cell = (next_row_isize as usize, selection.head.1);
+    let next_span = raw_cell_span_for(host, &range, next_cell).unwrap_or(range.start..range.start);
+    let target_offset = preferred_x
+        .and_then(|x| {
+            let probe_y = if dir < 0 {
+                f32::MAX
+            } else {
+                0.0
+            };
+            host.cell_hit_offset(selection.start, next_cell, point(px(x), px(probe_y)))
+        })
+        .map(|o| o.clamp(next_span.start, next_span.end))
+        .unwrap_or(if dir < 0 {
+            next_span.end
+        } else {
+            next_span.start
+        });
+
+    selection.head = next_cell;
+    selection.anchor = next_cell;
     host.table_state_mut().selected = Some(selection);
-    enter_selected_cell(host, false, forward, None, window, cx);
+    host.table_state_mut().active_span = Some(next_span);
+    host.set_selection(Selection::caret(target_offset), true);
+    host.focus_editor(window);
+    cx.notify();
+    true
 }
 
 pub fn grid_arrow<H: TableHost>(
@@ -711,11 +911,7 @@ pub fn grid_arrow<H: TableHost>(
     window: &mut Window,
     cx: &mut Context<H>,
 ) {
-    let was_editing = host.table_state().edit.is_some();
-    if was_editing {
-        grid_commit(host, window, cx);
-    }
-    let Some((mut selection, _, table)) = grid_data(host) else {
+    let Some((mut selection, range, table)) = grid_data(host) else {
         return;
     };
     let rows = table.rows.len();
@@ -724,12 +920,14 @@ pub fn grid_arrow<H: TableHost>(
     let next_c = (selection.head.1 as isize + dc).clamp(0, cols.saturating_sub(1) as isize) as usize;
     selection.head = (next_r, next_c);
     selection.anchor = selection.head;
-    host.table_state_mut().selected = Some(selection);
-    if was_editing {
-        enter_selected_cell(host, true, false, None, window, cx);
-    } else {
-        cx.notify();
-    }
+    focus_cell_with_selection(
+        host,
+        range,
+        selection.head,
+        |s| Selection::caret(s.start),
+        window,
+        cx,
+    );
 }
 
 pub fn grid_paste<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
@@ -755,10 +953,6 @@ pub fn grid_paste<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Cont
     });
 }
 
-pub fn grid_copy<H: TableHost>(host: &H, cx: &mut Context<H>) {
-    let _ = grid_copy_as(host, TableCopyMode::Default, MarkdownOptions::default(), cx);
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableCopyMode {
     Default,
@@ -767,43 +961,14 @@ pub enum TableCopyMode {
     Plain,
 }
 
-fn is_inline_table_cmd(cmd: FormatCmd) -> bool {
-    matches!(
-        cmd,
-        FormatCmd::Bold
-            | FormatCmd::Italic
-            | FormatCmd::Underline
-            | FormatCmd::Code
-            | FormatCmd::Strike
-            | FormatCmd::Highlight
-            | FormatCmd::Superscript
-            | FormatCmd::Subscript
-            | FormatCmd::Link
-            | FormatCmd::ClearFormat
-    )
-}
-
 pub fn grid_cell_inline_state<H: TableHost>(
     host: &H,
     md_opts: MarkdownOptions,
-    cx: &App,
+    _cx: &App,
 ) -> Option<(bool, bool, bool, bool)> {
-    if let Some(edit) = &host.table_state().edit {
-        let field = edit.read(cx);
-        let text = field.text();
-        let sel = field.selection().range();
-        let md = Markdown::parse_with(&text, md_opts);
-        let check = |kind: MarkdownStyle| {
-            md.inline_spans
-                .iter()
-                .any(|s| s.kind == kind && s.owner.start <= sel.start && sel.end <= s.owner.end)
-        };
-        return Some((
-            check(MarkdownStyle::Strong),
-            check(MarkdownStyle::Emphasis),
-            check(MarkdownStyle::Code),
-            check(MarkdownStyle::Link),
-        ));
+    // 单格编辑态直接复用正文 EditorView 的光标/选区查询。
+    if !host.table_state().is_multi_selection() {
+        return None;
     }
     let (selection, _, table) = grid_data(host)?;
     let cell = table
@@ -827,6 +992,22 @@ pub fn grid_cell_inline_state<H: TableHost>(
     ))
 }
 
+fn is_inline_table_cmd(cmd: FormatCmd) -> bool {
+    matches!(
+        cmd,
+        FormatCmd::Bold
+            | FormatCmd::Italic
+            | FormatCmd::Underline
+            | FormatCmd::Code
+            | FormatCmd::Strike
+            | FormatCmd::Highlight
+            | FormatCmd::Superscript
+            | FormatCmd::Subscript
+            | FormatCmd::Link
+            | FormatCmd::ClearFormat
+    )
+}
+
 pub fn grid_apply_cell_format<H: TableHost>(
     host: &mut H,
     cmd: FormatCmd,
@@ -834,23 +1015,11 @@ pub fn grid_apply_cell_format<H: TableHost>(
     window: &mut Window,
     cx: &mut Context<H>,
 ) -> bool {
-    if !is_inline_table_cmd(cmd) {
+    // 单格编辑态返回 `false`，交由正文 `apply_format` 直接作用于主 `Document` 选区。
+    if !host.table_state().is_multi_selection() {
         return false;
     }
-    if let Some(edit) = host.table_state().edit.clone() {
-        let (text, sel) = {
-            let field = edit.read(cx);
-            (field.text(), field.selection())
-        };
-        let md = Markdown::parse_with(&text, md_opts);
-        let plan = plan_format(&text, sel, &md, cmd);
-        if !plan.range.is_empty() || !plan.replacement.is_empty() || plan.selection != sel {
-            edit.update(cx, |field, cx| {
-                field.apply_edit_plan(plan.range, &plan.replacement, plan.selection, cx);
-            });
-        }
-        edit.read(cx).focus().focus(window);
-        cx.notify();
+    if !is_inline_table_cmd(cmd) {
         return true;
     }
     let Some((selection, _, _)) = grid_data(host) else {
@@ -896,9 +1065,10 @@ pub fn grid_copy_as<H: TableHost>(
     md_opts: MarkdownOptions,
     cx: &mut Context<H>,
 ) -> bool {
-    if let Some(edit) = &host.table_state().edit {
-        let selected = edit.read(cx).selected_text();
-        if !selected.is_empty() {
+    if !host.table_state().is_multi_selection() {
+        let sel = host.doc_selection().range();
+        if !sel.is_empty() {
+            let selected = host.doc_slice(sel);
             let output = match mode {
                 TableCopyMode::Default | TableCopyMode::Markdown => selected,
                 TableCopyMode::Html => markdown_to_html(&selected, md_opts),
@@ -1002,34 +1172,29 @@ pub fn grid_paste_text<H: TableHost>(
     window: &mut Window,
     cx: &mut Context<H>,
 ) -> bool {
-    if let Some(edit) = host.table_state().edit.clone() {
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            return true;
-        };
-        edit.update(cx, |field, cx| field.paste_text(&text, plain, cx));
-        edit.read(cx).focus().focus(window);
-        cx.notify();
+    if !host.table_state().is_active() {
+        return false;
+    }
+    let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+        return true;
+    };
+    let is_tsv = !plain && (text.contains('\t') || (text.contains('\n') && Table::from_tsv(&text, "\n").is_some()));
+    if host.table_state().is_multi_selection() || is_tsv {
+        grid_paste(host, window, cx);
         return true;
     }
-    if host.table_state().selected.is_some() {
-        if plain {
-            let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-                return true;
-            };
-            let cell_val = Table::cell_text(&text);
-            grid_change(host, window, cx, |table, selection| {
-                let (r, c) = selection.head;
-                if let Some(slot) = table.rows.get_mut(r).and_then(|row| row.get_mut(c)) {
-                    *slot = cell_val;
-                }
-            });
-        } else {
-            grid_paste(host, window, cx);
-        }
-        return true;
-    }
-    false
+    let Some(span) = sync_active_span(host) else {
+        return false;
+    };
+    let sel = host.doc_selection().range();
+    let range = sel.start.clamp(span.start, span.end)..sel.end.clamp(span.start, span.end);
+    let prev = if range.start > span.start {
+        host.doc_slice(span.start..range.start)
+    } else {
+        String::new()
+    };
+    let escaped = Table::escape_cell_input(&text, &prev, true);
+    let after = Selection::caret(range.start + escaped.len());
+    host.replace_cell_span(range, &escaped, after, cx);
+    true
 }
-
-#[allow(dead_code)]
-fn _use_selection(_: Selection) {}

@@ -1357,7 +1357,7 @@ impl SettingsView {
 
         let e_reset = cx.entity();
         surface = surface
-            .child(Divider::horizontal().my(4.))
+            .child(Divider::horizontal().snap_ceil().my(4.))
             .child(
                 MenuItem::new("sc-ctx-reset", "恢复默认")
                     .disabled(!is_custom)
