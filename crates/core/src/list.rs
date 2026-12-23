@@ -7,6 +7,102 @@ use std::ops::Range;
 
 type Span = Range<usize>;
 
+/// 默认缩进大小（严格对齐 Typora 1.14.9 `indentSize`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IndentSize {
+    Auto,
+    #[default]
+    Spaces2,
+    Spaces3,
+    Spaces4,
+    Spaces5,
+    Tab,
+}
+
+impl IndentSize {
+    /// 返回用于标记对齐与缩进计算的有效列宽。
+    pub const fn effective_width(self) -> usize {
+        match self {
+            Self::Auto | Self::Spaces2 | Self::Tab => 2,
+            Self::Spaces3 => 3,
+            Self::Spaces4 => 4,
+            Self::Spaces5 => 5,
+        }
+    }
+
+    /// 是否使用制表符缩进。
+    pub const fn is_tab(self) -> bool {
+        matches!(self, Self::Tab)
+    }
+}
+
+/// 缩进与对齐选项（对齐 Typora `indentSize` + `prettyIndent`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndentOptions {
+    pub size: IndentSize,
+    pub pretty: bool,
+}
+
+/// 生成引用前缀（对齐 Typora `frame.js`：`pretty` 开启且非 `Tab` 时 `>` 后补 `clamp(n - 1, 1, 4)` 空格）。
+pub fn format_quote_prefix(opts: IndentOptions) -> String {
+    let spaces = if opts.pretty && !opts.size.is_tab() {
+        opts.size.effective_width().saturating_sub(1).clamp(1, 4)
+    } else {
+        1
+    };
+    format!(">{}", " ".repeat(spaces))
+}
+
+/// 生成无序列表前缀（对齐 Typora `frame.js`：`pretty` 开启且非 `Tab` 时 `-` 后补 `clamp(n - 1, 1, 4)` 空格）。
+pub fn format_ul_prefix(opts: IndentOptions) -> String {
+    let spaces = if opts.pretty && !opts.size.is_tab() {
+        opts.size.effective_width().saturating_sub(1).clamp(1, 4)
+    } else {
+        1
+    };
+    format!("-{}", " ".repeat(spaces))
+}
+
+/// 生成有序列表前缀（对齐 Typora `frame.js`：`pretty` 开启且非 `Tab` 时标记后补 `clamp(n - 2, 1, 4)` 空格）。
+pub fn format_ol_prefix(num: u64, delimiter: char, opts: IndentOptions) -> String {
+    let spaces = if opts.pretty && !opts.size.is_tab() {
+        opts.size.effective_width().saturating_sub(2).clamp(1, 4)
+    } else {
+        1
+    };
+    format!("{num}{delimiter}{}", " ".repeat(spaces))
+}
+
+/// 生成任务列表前缀。
+pub fn format_task_prefix(checked: bool, opts: IndentOptions) -> String {
+    format!(
+        "{}[{}] ",
+        format_ul_prefix(opts),
+        if checked { 'x' } else { ' ' }
+    )
+}
+
+/// 缩进设置等宽实时预览文案（逐字复刻本地 Typora 1.14.9 `Preferences.js` 的 9 组样例）。
+pub fn indent_preview_text(size: IndentSize, pretty: bool) -> &'static str {
+    if size.is_tab() {
+        return "> Quote\n- List item\n\t1. sub-bullet\n\t\tline2";
+    }
+    let idx = size.effective_width().clamp(2, 5) - 2;
+    const NORMAL: [&str; 4] = [
+        "> Quote\n- List item\n  1. sub-bullet\n     line2",
+        "> Quote\n- List item\n   1. sub-bullet\n      line2",
+        "> Quote\n- List item\n    1. sub-bullet\n        line2",
+        "> Quote\n- List item\n     1. sub-bullet\n          line2",
+    ];
+    const PRETTY: [&str; 4] = [
+        "> Quote\n- List item\n  1. sub-bullet\n     line2",
+        ">  Quote\n-  List item\n   1. sub-bullet\n      line2",
+        ">   Quote\n-   List item\n    1.  sub-bullet\n        line2",
+        ">    Quote\n-    List item\n     1.   sub-bullet\n          line2",
+    ];
+    if pretty { PRETTY[idx] } else { NORMAL[idx] }
+}
+
 /// 一行开头的引用/缩进/列表标记结构。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinePrefix {
@@ -73,7 +169,13 @@ pub fn parse_prefix(line: &str) -> Option<LinePrefix> {
                 .get(i + 1)
                 .is_some_and(|b| matches!(b, b' ' | b'\t'));
         if bullet {
-            i += 2;
+            i += 1;
+            if bytes[i] == b'\t' {
+                i += 1;
+            } else {
+                let spaces = bytes[i..].iter().take(4).take_while(|&&b| b == b' ').count();
+                i += spaces;
+            }
         } else if bytes[i].is_ascii_digit() {
             let digits = bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
             let delimiter_at = bytes.get(i + digits).copied();
@@ -86,7 +188,13 @@ pub fn parse_prefix(line: &str) -> Option<LinePrefix> {
                 number = line[i..i + digits].parse().ok();
                 ordered = true;
                 delimiter = ch as char;
-                i += digits + 2;
+                i += digits + 1;
+                if bytes[i] == b'\t' {
+                    i += 1;
+                } else {
+                    let spaces = bytes[i..].iter().take(4).take_while(|&&b| b == b' ').count();
+                    i += spaces;
+                }
             }
         }
     }
@@ -107,18 +215,29 @@ pub fn parse_prefix(line: &str) -> Option<LinePrefix> {
     })
 }
 
-/// 回车后应插入的前缀。
+/// 回车后应插入的前缀（使用默认 2 空格非对齐选项）。
 pub fn continuation(line: &str) -> Option<Continuation> {
+    continuation_with(line, IndentOptions::default())
+}
+
+/// 按给定缩进选项计算回车后应插入的列表/引用前缀。
+pub fn continuation_with(line: &str, opts: IndentOptions) -> Option<Continuation> {
     let prefix = parse_prefix(line)?;
     if !prefix.has_content {
         return Some(Continuation::Exit(prefix.quote));
     }
     let marker = if prefix.ordered {
-        format!(
-            "{}{} ",
-            prefix.number.unwrap_or(1).saturating_add(1),
-            prefix.delimiter
-        )
+        let next_num = prefix.number.unwrap_or(1).saturating_add(1);
+        if opts.pretty && !opts.size.is_tab() {
+            format_ol_prefix(next_num, prefix.delimiter, opts)
+        } else {
+            let pad = prefix
+                .marker
+                .len()
+                .saturating_sub(prefix.marker.trim_end().len())
+                .max(1);
+            format!("{next_num}{}{}", prefix.delimiter, " ".repeat(pad))
+        }
     } else {
         prefix.marker.clone()
     };
@@ -135,6 +254,15 @@ pub fn indent_step(line: &str) -> usize {
         .map_or(2, |prefix| prefix.marker.len().max(2))
 }
 
+/// 按给定缩进选项计算当前行反缩进时应移除的空格步长。
+pub fn indent_step_with(line: &str, opts: IndentOptions) -> usize {
+    match opts.size {
+        IndentSize::Auto => indent_step(line),
+        IndentSize::Tab => 2,
+        _ => opts.size.effective_width(),
+    }
+}
+
 /// Tab：在引用前缀之后插入缩进，返回插入位置与文本。
 pub fn indent_line(line: &str, line_start: usize, step: usize) -> Option<(usize, String)> {
     let prefix = parse_prefix(line)?;
@@ -142,6 +270,28 @@ pub fn indent_line(line: &str, line_start: usize, step: usize) -> Option<(usize,
         return None;
     }
     Some((line_start + prefix.quote.len(), " ".repeat(step)))
+}
+
+/// Tab：按给定缩进选项在引用前缀之后插入制表符或空格缩进。
+pub fn indent_line_with(
+    line: &str,
+    line_start: usize,
+    opts: IndentOptions,
+) -> Option<(usize, String)> {
+    let prefix = parse_prefix(line)?;
+    if prefix.marker.is_empty() {
+        return None;
+    }
+    let inserted = if opts.size.is_tab() {
+        "\t".to_owned()
+    } else {
+        let width = match opts.size {
+            IndentSize::Auto => indent_step(line),
+            _ => opts.size.effective_width(),
+        };
+        " ".repeat(width)
+    };
+    Some((line_start + prefix.quote.len(), inserted))
 }
 
 pub(crate) fn trim_indent_step(indent: &str, step: usize) -> usize {
@@ -164,6 +314,15 @@ pub fn dedent_line(line: &str, line_start: usize, step: usize) -> Option<(usize,
     }
     let removed = trim_indent_step(&prefix.indent, step);
     (removed > 0).then_some((line_start + prefix.quote.len(), removed))
+}
+
+/// Shift+Tab：按给定缩进选项移除引用前缀之后的缩进（制表符删 1 字节，空格按步长移除）。
+pub fn dedent_line_with(
+    line: &str,
+    line_start: usize,
+    opts: IndentOptions,
+) -> Option<(usize, usize)> {
+    dedent_line(line, line_start, indent_step_with(line, opts))
 }
 
 fn line_index_at(text: &str, at: usize) -> usize {
@@ -414,5 +573,103 @@ mod tests {
         // 只改同级项，嵌套子项原样保留。
         assert_eq!(&text[span.clone()], text.trim_end());
         assert_eq!(rebuilt, "1. 甲\n   1. 子\n2. 乙");
+    }
+
+    #[test]
+    fn indent_preview_matches_typora_matrix_verbatim() {
+        // 9 组预览样例逐字对齐本地 Typora 1.14.9 Preferences.js。
+        assert_eq!(
+            indent_preview_text(IndentSize::Tab, false),
+            "> Quote\n- List item\n\t1. sub-bullet\n\t\tline2"
+        );
+        assert_eq!(
+            indent_preview_text(IndentSize::Tab, true),
+            "> Quote\n- List item\n\t1. sub-bullet\n\t\tline2"
+        );
+        assert_eq!(
+            indent_preview_text(IndentSize::Auto, false),
+            "> Quote\n- List item\n  1. sub-bullet\n     line2"
+        );
+        assert_eq!(
+            indent_preview_text(IndentSize::Spaces2, false),
+            "> Quote\n- List item\n  1. sub-bullet\n     line2"
+        );
+        assert_eq!(
+            indent_preview_text(IndentSize::Spaces3, false),
+            "> Quote\n- List item\n   1. sub-bullet\n      line2"
+        );
+        assert_eq!(
+            indent_preview_text(IndentSize::Spaces4, false),
+            "> Quote\n- List item\n    1. sub-bullet\n        line2"
+        );
+        assert_eq!(
+            indent_preview_text(IndentSize::Spaces5, false),
+            "> Quote\n- List item\n     1. sub-bullet\n          line2"
+        );
+        assert_eq!(
+            indent_preview_text(IndentSize::Auto, true),
+            "> Quote\n- List item\n  1. sub-bullet\n     line2"
+        );
+        assert_eq!(
+            indent_preview_text(IndentSize::Spaces2, true),
+            "> Quote\n- List item\n  1. sub-bullet\n     line2"
+        );
+        assert_eq!(
+            indent_preview_text(IndentSize::Spaces3, true),
+            ">  Quote\n-  List item\n   1. sub-bullet\n      line2"
+        );
+        assert_eq!(
+            indent_preview_text(IndentSize::Spaces4, true),
+            ">   Quote\n-   List item\n    1.  sub-bullet\n        line2"
+        );
+        assert_eq!(
+            indent_preview_text(IndentSize::Spaces5, true),
+            ">    Quote\n-    List item\n     1.   sub-bullet\n          line2"
+        );
+    }
+
+    #[test]
+    fn indent_options_format_prefixes_tab_and_pretty_continuation() {
+        let s4_pretty = IndentOptions {
+            size: IndentSize::Spaces4,
+            pretty: true,
+        };
+        assert_eq!(format_quote_prefix(s4_pretty), ">   ");
+        assert_eq!(format_ul_prefix(s4_pretty), "-   ");
+        assert_eq!(format_ol_prefix(1, '.', s4_pretty), "1.  ");
+        assert_eq!(format_task_prefix(false, s4_pretty), "-   [ ] ");
+        assert_eq!(format_task_prefix(true, s4_pretty), "-   [x] ");
+
+        let tab_opts = IndentOptions {
+            size: IndentSize::Tab,
+            pretty: true,
+        };
+        assert_eq!(format_quote_prefix(tab_opts), "> ");
+        assert_eq!(format_ul_prefix(tab_opts), "- ");
+        assert_eq!(format_ol_prefix(1, '.', tab_opts), "1. ");
+        assert_eq!(indent_line_with("- 甲", 0, tab_opts), Some((0, "\t".into())));
+        assert_eq!(dedent_line_with("\t- 甲", 0, tab_opts), Some((0, 1)));
+        assert_eq!(indent_line_with("> - 甲", 0, s4_pretty), Some((2, "    ".into())));
+        assert_eq!(dedent_line_with(">     - 甲", 0, s4_pretty), Some((2, 4)));
+
+        // parse_prefix 支持 pretty_indent 的多空格引用与列表标记；列表前仅消费 `>` 后单空格以保证缩进可逆。
+        let pretty_q = parse_prefix(">   -   [ ] 任务").unwrap();
+        assert_eq!(pretty_q.quote, "> ");
+        assert_eq!(pretty_q.indent, "  ");
+        assert_eq!(pretty_q.marker, "-   ");
+        assert_eq!(&">   -   [ ] 任务"[pretty_q.content..], "[ ] 任务");
+        let pretty_plain_q = parse_prefix(">   引用").unwrap();
+        assert_eq!(pretty_plain_q.quote, "> ");
+        assert_eq!(pretty_plain_q.indent, "  ");
+        assert_eq!(&">   引用"[pretty_plain_q.content..], "引用");
+
+        assert_eq!(
+            continuation_with("1.  首项", s4_pretty),
+            Some(Continuation::Prefix("2.  ".into()))
+        );
+        assert_eq!(
+            continuation_with("-   首项", s4_pretty),
+            Some(Continuation::Prefix("-   ".into()))
+        );
     }
 }

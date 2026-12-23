@@ -447,3 +447,165 @@ fn backspace_at_list_continuation_dedents_step_by_step() {
     quoted.replace_range(q_plan.range, &q_plan.replacement);
     assert_eq!(quoted, "> > - 项\n> > 续行");
 }
+
+#[test]
+fn pairing_and_erase_respect_bracket_and_markdown_switches() {
+    // 关闭括号配对时，Markdown 配对开关即使为 true 也自动失效。
+    let no_brackets = EditOptions {
+        auto_pair_brackets: false,
+        auto_pair_markdown: true,
+        inline_math: true,
+        ..EditOptions::default()
+    };
+    assert!(!no_brackets.effective_auto_pair_markdown());
+    let plan_paren = plan_text_input_with("", Selection::caret(0), "(", no_brackets, false);
+    assert_eq!(plan_paren.replacement, "(");
+    let plan_star = plan_text_input_with("", Selection::caret(0), "*", no_brackets, false);
+    assert_eq!(plan_star.replacement, "*");
+
+    // 退格成对消除受开关控制。
+    let md_pair = "**";
+    let erased_off =
+        plan_erase_with(md_pair, Selection::caret(1), &Markdown::parse(md_pair), false, no_brackets)
+            .unwrap();
+    assert_eq!(erased_off.range, 0..1);
+    let paren_pair = "()";
+    let paren_off = plan_erase_with(
+        paren_pair,
+        Selection::caret(1),
+        &Markdown::parse(paren_pair),
+        false,
+        no_brackets,
+    )
+    .unwrap();
+    assert_eq!(paren_off.range, 0..1);
+
+    // 仅开启括号配对：括号成对消，Markdown 符号单删。
+    let brackets_only = EditOptions {
+        auto_pair_brackets: true,
+        auto_pair_markdown: false,
+        inline_math: true,
+        ..EditOptions::default()
+    };
+    assert_eq!(
+        plan_erase_with(
+            paren_pair,
+            Selection::caret(1),
+            &Markdown::parse(paren_pair),
+            false,
+            brackets_only
+        )
+        .unwrap()
+        .range,
+        0..2
+    );
+    assert_eq!(
+        plan_erase_with(
+            md_pair,
+            Selection::caret(1),
+            &Markdown::parse(md_pair),
+            false,
+            brackets_only
+        )
+        .unwrap()
+        .range,
+        0..1
+    );
+
+    // 同时开启括号与 Markdown：两者均成对消；行内公式关闭时 `$` 单删。
+    let all_no_math = EditOptions {
+        auto_pair_brackets: true,
+        auto_pair_markdown: true,
+        inline_math: false,
+        ..EditOptions::default()
+    };
+    assert_eq!(
+        plan_erase_with(
+            md_pair,
+            Selection::caret(1),
+            &Markdown::parse(md_pair),
+            false,
+            all_no_math
+        )
+        .unwrap()
+        .range,
+        0..2
+    );
+    assert_eq!(
+        plan_erase_with("$$", Selection::caret(1), &Markdown::parse("$$"), false, all_no_math)
+            .unwrap()
+            .range,
+        0..1
+    );
+}
+
+#[test]
+fn line_ending_and_pretty_indent_apply_to_new_docs_and_preserve_existing() {
+    let crlf_pretty = EditOptions {
+        indent: IndentOptions {
+            size: IndentSize::Spaces4,
+            pretty: true,
+        },
+        default_line_ending: LineEnding::Crlf,
+        ..EditOptions::default()
+    };
+    assert_eq!(effective_newline("", LineEnding::Crlf), "\r\n");
+    assert_eq!(effective_newline("单行无换行", LineEnding::Crlf), "\r\n");
+    assert_eq!(effective_newline("第一行\n第二行", LineEnding::Crlf), "\n");
+    assert_eq!(effective_newline("第一行\r\n第二行", LineEnding::Lf), "\r\n");
+
+    let enter_empty = plan_enter_with("首行", Selection::caret("首行".len()), &Markdown::parse("首行"), false, crlf_pretty);
+    assert_eq!(enter_empty.replacement, "\r\n\r\n");
+
+    let enter_existing_lf =
+        plan_enter_with("首行\n次行", Selection::caret("首行".len()), &Markdown::parse("首行\n次行"), false, crlf_pretty);
+    assert_eq!(enter_existing_lf.replacement, "\n\n");
+
+    let quote_plan = plan_format_with(
+        "引用正文",
+        Selection::caret(0),
+        &Markdown::parse("引用正文"),
+        FormatCmd::Quote,
+        crlf_pretty,
+    );
+    assert_eq!(quote_plan.replacement, ">   引用正文");
+
+    let ul_plan = plan_format_with(
+        "条目",
+        Selection::caret(0),
+        &Markdown::parse("条目"),
+        FormatCmd::UnorderedList,
+        crlf_pretty,
+    );
+    assert_eq!(ul_plan.replacement, "-   条目");
+
+    let ol_plan = plan_format_with(
+        "第一项\n第二项",
+        Selection {
+            anchor: 0,
+            head: "第一项\n第二项".len(),
+        },
+        &Markdown::parse("第一项\n第二项"),
+        FormatCmd::OrderedList,
+        crlf_pretty,
+    );
+    assert_eq!(ol_plan.replacement, "1.  第一项\n2.  第二项");
+
+    let task_plan = plan_format_with(
+        "待办",
+        Selection::caret(0),
+        &Markdown::parse("待办"),
+        FormatCmd::TaskList,
+        crlf_pretty,
+    );
+    assert_eq!(task_plan.replacement, "-   [ ] 待办");
+
+    let unquote_plan = plan_format_with(
+        ">   引用正文",
+        Selection::caret(4),
+        &Markdown::parse(">   引用正文"),
+        FormatCmd::Quote,
+        crlf_pretty,
+    );
+    assert_eq!(unquote_plan.replacement, "引用正文");
+}

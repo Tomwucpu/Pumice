@@ -41,7 +41,7 @@ use pumice_core::{
     AlertKind, BlockKind, BlockTree, EditOptions, Markdown, MarkdownOptions, MathKind, Selection,
     Style as MarkdownStyle, parse_prefix,
 };
-use pumice_storage::{PendingPicture, ResolvedPicture, image_size, resolve_picture_source};
+use pumice_storage::{EditorSettings, PendingPicture, ResolvedPicture, image_size, resolve_picture_source};
 
 use self::{
     code_block::{CodeBlockHost, CodeBlockState},
@@ -199,6 +199,11 @@ pub struct EditorView {
     pub code_block: CodeBlockState,
     pub markdown_options: MarkdownOptions,
     pub edit_options: EditOptions,
+    pub editor_settings: EditorSettings,
+    pub(super) pending_typewriter_center: bool,
+    pub(super) last_typewriter_caret: Option<usize>,
+    pub(super) typewriter_reveal_budget: u8,
+    pub(super) cached_viewport_h: std::cell::Cell<f32>,
     pub(super) editing_guard_line: Option<usize>,
     pub doc_path: Option<PathBuf>,
     pub pending_pictures: Vec<PendingPicture>,
@@ -294,6 +299,7 @@ impl EditorView {
     pub fn new(
         markdown_options: MarkdownOptions,
         edit_options: EditOptions,
+        editor_settings: EditorSettings,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -307,6 +313,11 @@ impl EditorView {
             code_block: CodeBlockState::default(),
             markdown_options,
             edit_options,
+            editor_settings,
+            pending_typewriter_center: false,
+            last_typewriter_caret: None,
+            typewriter_reveal_budget: 0,
+            cached_viewport_h: std::cell::Cell::new(0.0),
             editing_guard_line: None,
             doc_path: None,
             pending_pictures: Vec::new(),
@@ -363,11 +374,68 @@ impl EditorView {
 
     pub fn newline(&self) -> &'static str {
         let doc = &self.editor.doc;
-        if doc.slice(doc.line_end(0)..doc.line_start(1)) == "\r\n" {
-            "\r\n"
+        if doc.line_count() > 1 {
+            if doc.slice(doc.line_end(0)..doc.line_start(1)) == "\r\n" {
+                "\r\n"
+            } else {
+                "\n"
+            }
         } else {
-            "\n"
+            self.editor_settings.default_line_ending.as_str()
         }
+    }
+
+    /// 即时应用编辑器设置（配对、缩进、Emoji 补全、即时渲染、复制行为、换行符、打字机/专注模式）。
+    pub fn apply_editor_settings(
+        &mut self,
+        settings: EditorSettings,
+        edit_options: EditOptions,
+        cx: &mut Context<Self>,
+    ) {
+        let prev = self.editor_settings;
+        self.editor_settings = settings;
+        self.edit_options = edit_options;
+        if !settings.enable_emoji_autocomplete {
+            self.emoji_suggest.clear();
+        }
+        if prev.typewriter_mode != settings.typewriter_mode {
+            let width = self.fallback_content_width();
+            self.rebuild_height_table(width);
+            if settings.typewriter_mode {
+                self.pending_typewriter_center = true;
+                self.typewriter_reveal_budget = 2;
+            } else {
+                self.pending_typewriter_center = false;
+                self.typewriter_reveal_budget = 0;
+                self.last_typewriter_caret = None;
+            }
+        } else if !settings.always_keep_caret_in_middle {
+            self.last_typewriter_caret = None;
+        }
+        if prev.expand_simple_block != settings.expand_simple_block
+            || prev.focus_mode != settings.focus_mode
+            || prev.typewriter_mode != settings.typewriter_mode
+        {
+            self.editor.clear_shape_cache();
+        }
+        cx.notify();
+    }
+
+    /// 计算当前视口下的文档首尾内边距（打字机模式开启时提供半屏留白使首末行均可居中）。
+    pub(super) fn typewriter_padding(&self, viewport_h: f32) -> (f32, f32) {
+        let base_bottom = if self.editor.source {
+            layout::SOURCE_BOTTOM_PAD
+        } else {
+            layout::LIVE_BOTTOM_PAD
+        };
+        if !self.editor_settings.typewriter_mode || viewport_h <= 1.0 {
+            return (metrics::DOC_PAD_TOP, base_bottom);
+        }
+        let line_h = self.scale.body_line();
+        (
+            ((viewport_h - line_h) * 0.5).max(metrics::DOC_PAD_TOP),
+            ((viewport_h + line_h) * 0.5).max(base_bottom),
+        )
     }
 
     pub fn load_document(
@@ -410,6 +478,9 @@ impl EditorView {
         self.fence_suggest.clear();
         self.fence_suggest.dismissed_line = None;
         self.editing_guard_line = None;
+        self.last_typewriter_caret = None;
+        self.typewriter_reveal_budget = 0;
+        self.pending_typewriter_center = self.editor_settings.typewriter_mode;
         self.source_reveals.borrow_mut().clear();
         self.last_outline_sync = None;
         self.picture_sizes.borrow_mut().clear();
@@ -503,6 +574,9 @@ impl EditorView {
         self.fence_suggest.clear();
         self.fence_suggest.dismissed_line = None;
         self.editing_guard_line = None;
+        self.last_typewriter_caret = None;
+        self.typewriter_reveal_budget = 0;
+        self.pending_typewriter_center = self.editor_settings.typewriter_mode;
         self.source_reveals.borrow_mut().clear();
         self.last_outline_sync = None;
         self.picture_sizes.borrow_mut().clear();
@@ -1335,6 +1409,7 @@ impl EditorView {
     /// 估算单个列表条目（Live 顶层块或 Source 显示行）的像素高度。
     pub(super) fn estimate_item_height(&self, ix: usize, content_width: f32) -> f32 {
         let (doc, _) = self.editor.view();
+        let (tw_top, tw_bottom) = self.typewriter_padding(self.cached_viewport_h.get());
         if self.editor.source {
             let rows = self.editor.view_rows();
             let total = rows.count(doc);
@@ -1342,7 +1417,7 @@ impl EditorView {
                 return 0.0;
             }
             let (_, span) = rows.range(doc, ix);
-            return layout::estimate_source_row_height(
+            let mut h = layout::estimate_source_row_height(
                 ix,
                 total,
                 doc,
@@ -1350,17 +1425,25 @@ impl EditorView {
                 content_width,
                 self.scale,
             );
+            if ix == 0 {
+                h += tw_top - metrics::DOC_PAD_TOP;
+            }
+            if ix + 1 == total {
+                h += tw_bottom - layout::SOURCE_BOTTOM_PAD;
+            }
+            return h.max(1.0);
         }
         let tree = self.editor.tree();
         let Some(block) = tree.items.get(ix) else {
             return 0.0;
         };
+        let total = tree.items.len();
         let syntax = self.editor.view_syntax();
         let dark = self.editor.measured_dark.unwrap_or(false);
-        layout::estimate_live_block_height(
+        let mut h = layout::estimate_live_block_height(
             block,
             ix,
-            tree.items.len(),
+            total,
             doc,
             syntax,
             content_width,
@@ -1388,7 +1471,14 @@ impl EditorView {
             },
             &|formula, max_w| self.estimate_math_block_height(formula, max_w, dark),
             &|html, max_w| Some(self.estimate_html_block_height(html, max_w)),
-        )
+        );
+        if ix == 0 {
+            h += tw_top - metrics::DOC_PAD_TOP;
+        }
+        if ix + 1 == total {
+            h += tw_bottom - layout::LIVE_BOTTOM_PAD;
+        }
+        h.max(1.0)
     }
 
     /// 结合给定正文列宽重建整篇高度表。

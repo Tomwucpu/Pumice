@@ -335,7 +335,140 @@ impl From<pumice_core::MathAutoNumbering> for MathAutoNumbering {
     }
 }
 
-/// Typora 风格的 Markdown 扩展语法与输入配对偏好，保持字段级向后兼容。
+/// 默认缩进大小（严格对齐 Typora 1.14.9 `indentSize`）。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum IndentSize {
+    Auto,
+    #[default]
+    Spaces2,
+    Spaces3,
+    Spaces4,
+    Spaces5,
+    Tab,
+}
+
+impl From<IndentSize> for pumice_core::IndentSize {
+    fn from(value: IndentSize) -> Self {
+        match value {
+            IndentSize::Auto => Self::Auto,
+            IndentSize::Spaces2 => Self::Spaces2,
+            IndentSize::Spaces3 => Self::Spaces3,
+            IndentSize::Spaces4 => Self::Spaces4,
+            IndentSize::Spaces5 => Self::Spaces5,
+            IndentSize::Tab => Self::Tab,
+        }
+    }
+}
+
+impl From<pumice_core::IndentSize> for IndentSize {
+    fn from(value: pumice_core::IndentSize) -> Self {
+        match value {
+            pumice_core::IndentSize::Auto => Self::Auto,
+            pumice_core::IndentSize::Spaces2 => Self::Spaces2,
+            pumice_core::IndentSize::Spaces3 => Self::Spaces3,
+            pumice_core::IndentSize::Spaces4 => Self::Spaces4,
+            pumice_core::IndentSize::Spaces5 => Self::Spaces5,
+            pumice_core::IndentSize::Tab => Self::Tab,
+        }
+    }
+}
+
+/// 新文件的默认换行符（Windows 平台默认 CRLF，对齐 Typora 1.14.9）。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DefaultLineEnding {
+    Lf,
+    #[default]
+    Crlf,
+}
+
+impl DefaultLineEnding {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lf => "\n",
+            Self::Crlf => "\r\n",
+        }
+    }
+}
+
+impl From<DefaultLineEnding> for pumice_core::LineEnding {
+    fn from(value: DefaultLineEnding) -> Self {
+        match value {
+            DefaultLineEnding::Lf => Self::Lf,
+            DefaultLineEnding::Crlf => Self::Crlf,
+        }
+    }
+}
+
+/// 编辑器行为设置（完整复刻 Typora 1.14.9「编辑器」分组，不含拼写检查）。
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct EditorSettings {
+    pub indent_size: IndentSize,
+    pub pretty_indent: bool,
+    /// 自动配对括号和引号（默认开，对齐 Typora `no_pairing_match: false`）。
+    #[serde(default = "default_true")]
+    pub auto_pair_brackets: bool,
+    /// 自动配对 Markdown 行内符号（默认关，关闭括号配对时自动失效）。
+    pub auto_pair_markdown: bool,
+    /// 开启 Emoji 自动补全（默认开，对齐 Typora `noEmojiAutoComplete: false`）。
+    #[serde(default = "default_true")]
+    pub enable_emoji_autocomplete: bool,
+    /// 聚焦时显示简单块元素源码（如标题、链接/脚注定义；默认开，对齐 Typora `expandSimpleBlock`）。
+    #[serde(default = "default_true")]
+    pub expand_simple_block: bool,
+    /// 当复制纯文本时复制 Markdown 源码（默认开，对齐 Typora `copyMarkdownByDefault`）。
+    #[serde(default = "default_true")]
+    pub copy_markdown_by_default: bool,
+    /// 无选区时复制或剪切整行（默认关，对齐 Typora `lineWiseCopyCut`）。
+    pub line_wise_copy_cut: bool,
+    /// 新文件的默认换行符（默认 CRLF）。
+    pub default_line_ending: DefaultLineEnding,
+    /// 打字机模式（默认关，`F9` 切换）。
+    pub typewriter_mode: bool,
+    /// 专注模式（默认关，`F8` 切换）。
+    pub focus_mode: bool,
+    /// 在打字机模式下始终保证光标在屏幕中间（默认开，对齐 Typora `scrollWithCursor`）。
+    #[serde(default = "default_true")]
+    pub always_keep_caret_in_middle: bool,
+}
+
+impl Default for EditorSettings {
+    fn default() -> Self {
+        Self {
+            indent_size: IndentSize::Spaces2,
+            pretty_indent: false,
+            auto_pair_brackets: true,
+            auto_pair_markdown: false,
+            enable_emoji_autocomplete: true,
+            expand_simple_block: true,
+            copy_markdown_by_default: true,
+            line_wise_copy_cut: false,
+            default_line_ending: DefaultLineEnding::Crlf,
+            typewriter_mode: false,
+            focus_mode: false,
+            always_keep_caret_in_middle: true,
+        }
+    }
+}
+
+impl EditorSettings {
+    /// 转换为 core 缩进选项。
+    pub fn indent_options(self) -> pumice_core::IndentOptions {
+        pumice_core::IndentOptions {
+            size: self.indent_size.into(),
+            pretty: self.pretty_indent,
+        }
+    }
+
+    /// 运行时有效的 Markdown 自动配对开关（关闭括号配对时自动失效）。
+    pub const fn effective_auto_pair_markdown(self) -> bool {
+        self.auto_pair_brackets && self.auto_pair_markdown
+    }
+}
+
+/// Typora 风格的 Markdown 扩展语法与中文标点兼容偏好，保持字段级向后兼容。
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct MarkdownSettings {
@@ -351,11 +484,6 @@ pub struct MarkdownSettings {
     /// 启用 MathJax `physics` 宏包（默认关闭，对齐 Typora `allowPhysicsConflict`）。
     #[serde(default)]
     pub allow_physics_conflict: bool,
-    /// 自动配对括号和引号（默认开，对齐 Typora 1.14.9）。
-    #[serde(default = "default_true")]
-    pub auto_pair_brackets: bool,
-    /// 自动配对 Markdown 行内符号（默认关，对齐 Typora 1.14.9）。
-    pub auto_pair_markdown: bool,
     /// 中文全角标点兼容（默认开）。
     #[serde(default = "default_true")]
     pub remap_cjk_punctuation: bool,
@@ -370,8 +498,6 @@ impl Default for MarkdownSettings {
             enable_inline_math: true,
             auto_numbering_for_math: MathAutoNumbering::None,
             allow_physics_conflict: false,
-            auto_pair_brackets: true,
-            auto_pair_markdown: false,
             remap_cjk_punctuation: true,
         }
     }
@@ -511,7 +637,7 @@ impl Default for SidebarSettings {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(default, from = "RawSettings")]
 pub struct Settings {
     pub images: ImageSettings,
     pub recent: Vec<PathBuf>,
@@ -527,9 +653,150 @@ pub struct Settings {
     /// 外观扩展显示设置（字号、缩放、状态栏、阅读速度与编辑器工具栏）。
     #[serde(default)]
     pub display: AppearanceSettings,
+    /// 编辑器行为设置（缩进、配对、补全、即时渲染、复制行为、换行符、打字机/专注模式）。
+    #[serde(default)]
+    pub editor: EditorSettings,
     /// 用户自定义快捷键差异覆盖表（仅保存与默认值不同的命令）。
     #[serde(default)]
     pub shortcuts: ShortcutSettings,
+}
+
+/// 兼容旧版 `settings.json` 的中间反序列化结构，用于无损迁移 `markdown.auto_pair_*` 到 `editor`。
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawSettings {
+    images: ImageSettings,
+    recent: Vec<PathBuf>,
+    appearance: Appearance,
+    table_widths: BTreeMap<String, Vec<f32>>,
+    sidebar: SidebarSettings,
+    markdown: RawMarkdownSettings,
+    file: FileSettings,
+    display: AppearanceSettings,
+    editor: RawEditorSettings,
+    shortcuts: ShortcutSettings,
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct RawMarkdownSettings {
+    enable_highlight: bool,
+    enable_superscript: bool,
+    enable_subscript: bool,
+    #[serde(default = "default_true")]
+    enable_inline_math: bool,
+    #[serde(default)]
+    auto_numbering_for_math: MathAutoNumbering,
+    #[serde(default)]
+    allow_physics_conflict: bool,
+    auto_pair_brackets: Option<bool>,
+    auto_pair_markdown: Option<bool>,
+    #[serde(default = "default_true")]
+    remap_cjk_punctuation: bool,
+}
+
+impl Default for RawMarkdownSettings {
+    fn default() -> Self {
+        Self {
+            enable_highlight: false,
+            enable_superscript: false,
+            enable_subscript: false,
+            enable_inline_math: true,
+            auto_numbering_for_math: MathAutoNumbering::None,
+            allow_physics_conflict: false,
+            auto_pair_brackets: None,
+            auto_pair_markdown: None,
+            remap_cjk_punctuation: true,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct RawEditorSettings {
+    indent_size: IndentSize,
+    pretty_indent: bool,
+    auto_pair_brackets: Option<bool>,
+    auto_pair_markdown: Option<bool>,
+    #[serde(default = "default_true")]
+    enable_emoji_autocomplete: bool,
+    #[serde(default = "default_true")]
+    expand_simple_block: bool,
+    #[serde(default = "default_true")]
+    copy_markdown_by_default: bool,
+    line_wise_copy_cut: bool,
+    default_line_ending: DefaultLineEnding,
+    typewriter_mode: bool,
+    focus_mode: bool,
+    #[serde(default = "default_true")]
+    always_keep_caret_in_middle: bool,
+}
+
+impl Default for RawEditorSettings {
+    fn default() -> Self {
+        Self {
+            indent_size: IndentSize::Spaces2,
+            pretty_indent: false,
+            auto_pair_brackets: None,
+            auto_pair_markdown: None,
+            enable_emoji_autocomplete: true,
+            expand_simple_block: true,
+            copy_markdown_by_default: true,
+            line_wise_copy_cut: false,
+            default_line_ending: DefaultLineEnding::Crlf,
+            typewriter_mode: false,
+            focus_mode: false,
+            always_keep_caret_in_middle: true,
+        }
+    }
+}
+
+impl From<RawSettings> for Settings {
+    fn from(raw: RawSettings) -> Self {
+        let editor = EditorSettings {
+            indent_size: raw.editor.indent_size,
+            pretty_indent: raw.editor.pretty_indent,
+            auto_pair_brackets: raw
+                .editor
+                .auto_pair_brackets
+                .or(raw.markdown.auto_pair_brackets)
+                .unwrap_or(true),
+            auto_pair_markdown: raw
+                .editor
+                .auto_pair_markdown
+                .or(raw.markdown.auto_pair_markdown)
+                .unwrap_or(false),
+            enable_emoji_autocomplete: raw.editor.enable_emoji_autocomplete,
+            expand_simple_block: raw.editor.expand_simple_block,
+            copy_markdown_by_default: raw.editor.copy_markdown_by_default,
+            line_wise_copy_cut: raw.editor.line_wise_copy_cut,
+            default_line_ending: raw.editor.default_line_ending,
+            typewriter_mode: raw.editor.typewriter_mode,
+            focus_mode: raw.editor.focus_mode,
+            always_keep_caret_in_middle: raw.editor.always_keep_caret_in_middle,
+        };
+        let markdown = MarkdownSettings {
+            enable_highlight: raw.markdown.enable_highlight,
+            enable_superscript: raw.markdown.enable_superscript,
+            enable_subscript: raw.markdown.enable_subscript,
+            enable_inline_math: raw.markdown.enable_inline_math,
+            auto_numbering_for_math: raw.markdown.auto_numbering_for_math,
+            allow_physics_conflict: raw.markdown.allow_physics_conflict,
+            remap_cjk_punctuation: raw.markdown.remap_cjk_punctuation,
+        };
+        Self {
+            images: raw.images,
+            recent: raw.recent,
+            appearance: raw.appearance,
+            table_widths: raw.table_widths,
+            sidebar: raw.sidebar,
+            markdown,
+            file: raw.file,
+            display: raw.display,
+            editor,
+            shortcuts: raw.shortcuts,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -545,6 +812,7 @@ mod tests {
         assert_eq!(legacy.markdown, MarkdownSettings::default());
         assert_eq!(legacy.file, FileSettings::default());
         assert_eq!(legacy.display, AppearanceSettings::default());
+        assert_eq!(legacy.editor, EditorSettings::default());
         assert_eq!(legacy.shortcuts, ShortcutSettings::default());
         assert!(!legacy.display.use_custom_font_size);
         assert_eq!(legacy.display.custom_font_size, DEFAULT_CUSTOM_FONT_SIZE);
@@ -566,8 +834,16 @@ mod tests {
             MathAutoNumbering::None
         );
         assert!(!legacy.markdown.allow_physics_conflict);
-        assert!(legacy.markdown.auto_pair_brackets);
-        assert!(!legacy.markdown.auto_pair_markdown);
+        assert!(legacy.editor.auto_pair_brackets);
+        assert!(!legacy.editor.auto_pair_markdown);
+        assert!(legacy.editor.enable_emoji_autocomplete);
+        assert!(legacy.editor.expand_simple_block);
+        assert!(legacy.editor.copy_markdown_by_default);
+        assert!(!legacy.editor.line_wise_copy_cut);
+        assert_eq!(legacy.editor.default_line_ending, DefaultLineEnding::Crlf);
+        assert!(!legacy.editor.typewriter_mode);
+        assert!(!legacy.editor.focus_mode);
+        assert!(legacy.editor.always_keep_caret_in_middle);
         assert!(legacy.markdown.remap_cjk_punctuation);
         assert!(legacy.recent.is_empty());
         assert!(legacy.table_widths.is_empty());
@@ -585,9 +861,28 @@ mod tests {
             MathAutoNumbering::None
         );
         assert!(!partial_md.markdown.allow_physics_conflict);
-        assert!(partial_md.markdown.auto_pair_brackets);
-        assert!(!partial_md.markdown.auto_pair_markdown);
+        assert!(partial_md.editor.auto_pair_brackets);
+        assert!(!partial_md.editor.auto_pair_markdown);
         assert!(partial_md.markdown.remap_cjk_punctuation);
+
+        // 旧版 markdown.auto_pair_* 在无 editor 节时必须无损迁移至 settings.editor。
+        let migrated: Settings = serde_json::from_str(
+            r#"{"markdown":{"auto_pair_brackets":false,"auto_pair_markdown":true}}"#,
+        )
+        .unwrap();
+        assert!(!migrated.editor.auto_pair_brackets);
+        assert!(migrated.editor.auto_pair_markdown);
+        assert!(!migrated.editor.effective_auto_pair_markdown());
+        assert!(migrated.editor.enable_emoji_autocomplete);
+        assert_eq!(migrated.editor.default_line_ending, DefaultLineEnding::Crlf);
+
+        // 新版 editor 节显式字段优先于旧版 markdown 残留字段。
+        let editor_wins: Settings = serde_json::from_str(
+            r#"{"markdown":{"auto_pair_brackets":false,"auto_pair_markdown":true},"editor":{"auto_pair_brackets":true,"auto_pair_markdown":false}}"#,
+        )
+        .unwrap();
+        assert!(editor_wins.editor.auto_pair_brackets);
+        assert!(!editor_wins.editor.auto_pair_markdown);
 
         let explicit_off: Settings = serde_json::from_str(
             r#"{"markdown":{"enable_inline_math":false,"auto_numbering_for_math":"all","allow_physics_conflict":true}}"#,
@@ -652,8 +947,6 @@ mod tests {
                 enable_inline_math: false,
                 auto_numbering_for_math: MathAutoNumbering::Ams,
                 allow_physics_conflict: true,
-                auto_pair_brackets: false,
-                auto_pair_markdown: true,
                 remap_cjk_punctuation: false,
             },
             file: FileSettings {
@@ -679,6 +972,20 @@ mod tests {
                 words_per_minute: 240,
                 show_toolbar: true,
             },
+            editor: EditorSettings {
+                indent_size: IndentSize::Spaces4,
+                pretty_indent: true,
+                auto_pair_brackets: false,
+                auto_pair_markdown: true,
+                enable_emoji_autocomplete: false,
+                expand_simple_block: false,
+                copy_markdown_by_default: false,
+                line_wise_copy_cut: true,
+                default_line_ending: DefaultLineEnding::Lf,
+                typewriter_mode: true,
+                focus_mode: true,
+                always_keep_caret_in_middle: false,
+            },
             shortcuts: ShortcutSettings {
                 overrides: BTreeMap::from([
                     ("format.bold".into(), vec![]),
@@ -696,6 +1003,7 @@ mod tests {
         assert_eq!(restored.markdown, original.markdown);
         assert_eq!(restored.file, original.file);
         assert_eq!(restored.display, original.display);
+        assert_eq!(restored.editor, original.editor);
         assert_eq!(restored.shortcuts, original.shortcuts);
         original.sidebar.view_mode = SidebarViewMode::Tree;
         assert_ne!(restored.sidebar, original.sidebar);

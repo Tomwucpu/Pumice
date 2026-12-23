@@ -42,7 +42,8 @@ use crate::ui::{
     actions::{
         CloseWindow, Dismiss, Find, InsertPicture, New, NewWindow, Open, OpenFolder, OpenSettings,
         PageDown, PageUp, Palette, QuickOpen, Save, SaveAs, SearchFiles, ToggleFileMenu,
-        ToggleSidebar, ToggleSource, ToggleStatusBar, ToggleToolbar, ZoomIn, ZoomOut, ZoomReset,
+        ToggleFocusMode, ToggleSidebar, ToggleSource, ToggleStatusBar, ToggleToolbar,
+        ToggleTypewriterMode, ZoomIn, ZoomOut, ZoomReset,
     },
     file_dialog,
     theme::{self, ActiveTheme, EditorScale, metrics},
@@ -121,8 +122,15 @@ impl Workspace {
                 cx,
             )
         });
-        let editor =
-            cx.new(|cx| EditorView::new(markdown_options, edit_options, window, cx));
+        let editor = cx.new(|cx| {
+            EditorView::new(
+                markdown_options,
+                edit_options,
+                session.settings.editor,
+                window,
+                cx,
+            )
+        });
         let editor_view = AnyView::from(editor.clone());
         let sidebar_view = AnyView::from(sidebar.clone());
 
@@ -378,8 +386,11 @@ impl Workspace {
         });
         let opts = self.session.markdown_options();
         let edit_opts = self.session.edit_options();
-        self.editor
-            .update(cx, |ed, cx| ed.apply_markdown_settings(opts, edit_opts, cx));
+        let editor_cfg = settings.editor;
+        self.editor.update(cx, |ed, cx| {
+            ed.apply_editor_settings(editor_cfg, edit_opts, cx);
+            ed.apply_markdown_settings(opts, edit_opts, cx);
+        });
         if settings.file.auto_save {
             if self.editor.read(cx).editor.doc.is_dirty() {
                 self.session.schedule_auto_save(cx);
@@ -450,6 +461,48 @@ impl Workspace {
             self.editor_toolbar.reset_hint_mode();
         }
         self.apply_display_and_broadcast(cx);
+    }
+
+    pub fn toggle_focus_mode(&mut self, cx: &mut Context<Self>) {
+        let next = !self.session.settings.editor.focus_mode;
+        self.session.settings.editor.focus_mode = next;
+        let edit_opts = self.session.edit_options();
+        let cfg = self.session.settings.editor;
+        self.editor
+            .update(cx, |ed, cx| ed.apply_editor_settings(cfg, edit_opts, cx));
+        if let Err(err) = self.session.persist_settings() {
+            self.note(format!("无法保存设置：{err:#}"), cx);
+        }
+        AppHub::broadcast_settings(self.session.window_id, self.session.settings.clone(), cx);
+        self.note(
+            if next {
+                "已开启专注模式"
+            } else {
+                "已关闭专注模式"
+            },
+            cx,
+        );
+    }
+
+    pub fn toggle_typewriter_mode(&mut self, cx: &mut Context<Self>) {
+        let next = !self.session.settings.editor.typewriter_mode;
+        self.session.settings.editor.typewriter_mode = next;
+        let edit_opts = self.session.edit_options();
+        let cfg = self.session.settings.editor;
+        self.editor
+            .update(cx, |ed, cx| ed.apply_editor_settings(cfg, edit_opts, cx));
+        if let Err(err) = self.session.persist_settings() {
+            self.note(format!("无法保存设置：{err:#}"), cx);
+        }
+        AppHub::broadcast_settings(self.session.window_id, self.session.settings.clone(), cx);
+        self.note(
+            if next {
+                "已开启打字机模式"
+            } else {
+                "已关闭打字机模式"
+            },
+            cx,
+        );
     }
 
     pub fn dismiss_toolbar_hint_and_hide(&mut self, cx: &mut Context<Self>) {
@@ -1766,6 +1819,8 @@ impl Workspace {
             Command::Sidebar => self.toggle_sidebar(window, cx),
             Command::ToggleStatusBar => self.toggle_status_bar(cx),
             Command::ToggleToolbar => self.toggle_toolbar(cx),
+            Command::ToggleFocusMode => self.toggle_focus_mode(cx),
+            Command::ToggleTypewriterMode => self.toggle_typewriter_mode(cx),
             Command::ZoomIn => self.step_zoom(1, cx),
             Command::ZoomOut => self.step_zoom(-1, cx),
             Command::ZoomReset => self.reset_zoom(cx),
@@ -2102,6 +2157,12 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &ToggleToolbar, _, cx| {
                 this.toggle_toolbar(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleFocusMode, _, cx| {
+                this.toggle_focus_mode(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTypewriterMode, _, cx| {
+                this.toggle_typewriter_mode(cx);
             }))
             .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
                 this.visit(Destination::Close, window, cx);

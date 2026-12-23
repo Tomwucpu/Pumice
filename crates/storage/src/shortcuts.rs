@@ -50,7 +50,7 @@ impl ShortcutGroup {
     }
 }
 
-/// 全部 52 项可自定义功能命令的强类型标识。
+/// 全部 54 项可自定义功能命令的强类型标识。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ShortcutCommandId {
     // 文件与窗口
@@ -75,6 +75,8 @@ pub enum ShortcutCommandId {
     ViewZoomReset,
     ViewToggleStatusBar,
     ViewToggleToolbar,
+    ViewToggleFocusMode,
+    ViewToggleTypewriterMode,
     // 编辑与剪贴板
     EditUndo,
     EditRedo,
@@ -137,6 +139,8 @@ impl ShortcutCommandId {
             Self::ViewZoomReset => "view.zoom_reset",
             Self::ViewToggleStatusBar => "view.toggle_status_bar",
             Self::ViewToggleToolbar => "view.toggle_toolbar",
+            Self::ViewToggleFocusMode => "view.toggle_focus_mode",
+            Self::ViewToggleTypewriterMode => "view.toggle_typewriter_mode",
             Self::EditUndo => "edit.undo",
             Self::EditRedo => "edit.redo",
             Self::EditCopy => "edit.copy",
@@ -200,7 +204,7 @@ pub struct ShortcutCommandMeta {
     pub default_keys: &'static [&'static str],
 }
 
-/// 全部 52 项可自定义快捷键命令的规范有序目录。
+/// 全部 54 项可自定义快捷键命令的规范有序目录。
 pub const SHORTCUT_CATALOG: &[ShortcutCommandMeta] = &[
     // ── 文件与窗口 ──
     ShortcutCommandMeta {
@@ -363,6 +367,22 @@ pub const SHORTCUT_CATALOG: &[ShortcutCommandMeta] = &[
         keywords: &["toolbar", "format bar", "工具栏", "格式栏"],
         scope: ShortcutScope::Global,
         default_keys: &[],
+    },
+    ShortcutCommandMeta {
+        id: ShortcutCommandId::ViewToggleFocusMode,
+        group: ShortcutGroup::ViewSearch,
+        title: "切换专注模式",
+        keywords: &["focus", "focus mode", "专注", "专注模式", "f8"],
+        scope: ShortcutScope::Global,
+        default_keys: &["f8"],
+    },
+    ShortcutCommandMeta {
+        id: ShortcutCommandId::ViewToggleTypewriterMode,
+        group: ShortcutGroup::ViewSearch,
+        title: "切换打字机模式",
+        keywords: &["typewriter", "typewriter mode", "打字机", "打字机模式", "居中", "f9"],
+        scope: ShortcutScope::Global,
+        default_keys: &["f9"],
     },
     // ── 编辑与剪贴板 ──
     ShortcutCommandMeta {
@@ -1375,7 +1395,7 @@ mod tests {
 
     #[test]
     fn catalog_integrity_and_unique_defaults() {
-        assert_eq!(SHORTCUT_CATALOG.len(), 52);
+        assert_eq!(SHORTCUT_CATALOG.len(), 54);
         let mut seen_ids = HashSet::new();
         let mut seen_str_ids = HashSet::new();
         let mut seen_default_keys = HashSet::new();

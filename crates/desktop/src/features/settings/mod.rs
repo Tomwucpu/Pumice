@@ -2,6 +2,7 @@
 
 mod appearance_panel;
 pub mod catalog;
+mod editor_panel;
 mod file_panel;
 mod glob_modal;
 mod image_panel;
@@ -18,10 +19,10 @@ use gpui::{
     prelude::FluentBuilder as _, px, transparent_black,
 };
 use pumice_storage::{
-    Appearance, AppearanceSettings, DefaultExtensionPreset, FileSettings, ImageMode, ImageSettings,
-    MAX_CUSTOM_FONT_SIZE, MAX_WORDS_PER_MINUTE, MIN_CUSTOM_FONT_SIZE, MIN_WORDS_PER_MINUTE,
-    MarkdownSettings, ResolvedShortcuts, Settings, ShortcutSettings, SidebarSettings,
-    normalize_default_extension,
+    Appearance, AppearanceSettings, DefaultExtensionPreset, EditorSettings, FileSettings,
+    ImageMode, ImageSettings, MAX_CUSTOM_FONT_SIZE, MAX_WORDS_PER_MINUTE, MIN_CUSTOM_FONT_SIZE,
+    MIN_WORDS_PER_MINUTE, MarkdownSettings, ResolvedShortcuts, Settings, ShortcutSettings,
+    SidebarSettings, normalize_default_extension,
 };
 
 use catalog::{SettingGroupSlice, SettingId, count_group_items, groups_for_section, search_settings};
@@ -38,6 +39,8 @@ pub enum SettingsEvent {
     Close,
     AppearanceChanged(Appearance),
     DisplayChanged(AppearanceSettings),
+    EditorChanged(EditorSettings),
+    DisableTypewriterAndFocusMode,
     SidebarChanged(SidebarSettings),
     ImagesChanged(ImageSettings),
     MarkdownChanged(MarkdownSettings),
@@ -53,6 +56,7 @@ pub struct SettingsView {
     pub(super) ui: SettingsUiState,
     pub(super) appearance: Appearance,
     pub(super) display: AppearanceSettings,
+    pub(super) editor: EditorSettings,
     pub(super) sidebar: SidebarSettings,
     pub(super) images: ImageSettings,
     pub(super) markdown: MarkdownSettings,
@@ -80,6 +84,7 @@ fn section_icon(section: SettingsSection) -> &'static str {
     match section {
         SettingsSection::Appearance => icons::APPEARANCE,
         SettingsSection::File => icons::FILE,
+        SettingsSection::Editor => icons::RENAME,
         SettingsSection::Image => icons::IMAGE,
         SettingsSection::Markdown => icons::MARKDOWN,
         SettingsSection::Shortcuts => icons::KEYBOARD,
@@ -155,6 +160,7 @@ impl SettingsView {
             ui,
             appearance: settings.appearance,
             display: settings.display,
+            editor: settings.editor,
             sidebar: settings.sidebar.clone(),
             images: settings.images.clone(),
             markdown: settings.markdown,
@@ -177,6 +183,7 @@ impl SettingsView {
     pub fn sync_all(&mut self, settings: &Settings, cx: &mut Context<Self>) {
         self.appearance = settings.appearance;
         self.display = settings.display;
+        self.editor = settings.editor;
         self.sidebar = settings.sidebar.clone();
         self.images = settings.images.clone();
         self.markdown = settings.markdown;
@@ -496,6 +503,19 @@ impl SettingsView {
             | SettingId::ShowHiddenFiles
             | SettingId::TreeFilter
             | SettingId::LibraryFilter => file_panel::render_file_item(self, id, cx),
+            SettingId::EditorIndentSize
+            | SettingId::EditorPrettyIndent
+            | SettingId::EditorAutoPairBrackets
+            | SettingId::EditorAutoPairMarkdown
+            | SettingId::EditorEmojiAutocomplete
+            | SettingId::EditorExpandSimpleBlock
+            | SettingId::EditorCopyMarkdown
+            | SettingId::EditorLineWiseCopyCut
+            | SettingId::EditorDefaultLineEnding
+            | SettingId::EditorTypewriterMode
+            | SettingId::EditorFocusMode
+            | SettingId::EditorTypewriterMiddle
+            | SettingId::EditorTurnOffTypewriterFocus => editor_panel::render_editor_item(self, id, cx),
             SettingId::ImageSaveMode
             | SettingId::ImageApplyToLocal
             | SettingId::ImageApplyToWeb
@@ -509,8 +529,6 @@ impl SettingsView {
             | SettingId::MdInlineMath
             | SettingId::MdMathAutoNumbering
             | SettingId::MdPhysicsPackage
-            | SettingId::MdAutoPairBrackets
-            | SettingId::MdAutoPairMarkdown
             | SettingId::MdRemapCjkPunctuation => markdown_panel::render_markdown_item(self, id, cx),
         }
     }

@@ -1,7 +1,7 @@
 //! 回车分块、原子锁定围栏/公式/YAML/分割线/TOC/表格、列表续写与退出容器规则。
 
-use super::{EditOptions, EditPlan, apply_renumber_tail, edit, replace};
-use crate::{Continuation, Markdown, Selection, continuation, dedent_line, indent_step, parse_prefix};
+use super::{EditOptions, EditPlan, apply_renumber_tail, edit, effective_newline, replace};
+use crate::{Continuation, Markdown, Selection, continuation_with, dedent_line_with, parse_prefix};
 
 /// 判断紧随当前行 `line_end` 之后的下一行是否存在非空内容（用于决定锁定块后是否补空行分隔）。
 fn next_line_is_non_empty(text: &str, line_end: usize) -> bool {
@@ -92,7 +92,7 @@ pub fn plan_enter_with(
     let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
     let line = text[start..end].trim_end_matches('\r');
     let line_raw_end = start + line.len();
-    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let nl = effective_newline(text, opts.default_line_ending);
 
     // 1. YAML Front Matter 正文：保留当前缩进。
     if md.front_matter.as_ref().is_some_and(|block| block.contains(&at))
@@ -230,7 +230,7 @@ pub fn plan_enter_with(
             || content.starts_with("[x] ")
             || content.starts_with("[X] ");
         if !pre.has_content || (task && content[4..].trim().is_empty()) {
-            if let Some((p, n)) = dedent_line(line, start, indent_step(line)) {
+            if let Some((p, n)) = dedent_line_with(line, start, opts.indent) {
                 return edit(p..p + n, "", at.saturating_sub(n));
             }
             // 空引用段退出时把前一行的引用分隔符还原为空行。
@@ -260,7 +260,7 @@ pub fn plan_enter_with(
                 &format!("{nl}{}{nl}{}", pre.quote.trim_end(), pre.quote),
             );
         }
-        if let Some(Continuation::Prefix(next)) = continuation(line) {
+        if let Some(Continuation::Prefix(next)) = continuation_with(line, opts.indent) {
             let mut plan = replace(r, &format!("{nl}{next}{}", if task { "[ ] " } else { "" }));
             if pre.ordered && plan.range.end <= line_raw_end {
                 apply_renumber_tail(

@@ -1,9 +1,10 @@
 //! 行内与块级格式化命令状态机。
 
-use super::{EditPlan, edit, inline::plain_text_slice, replace, wrap};
+use super::{EditOptions, EditPlan, edit, effective_newline, inline::plain_text_slice, replace, wrap};
 use crate::{
-    AlertKind, BlockKind, CodeBlock, HtmlBlock, Markdown, MathKind, MathSpan, Selection, Span,
-    Style, parse_prefix,
+    AlertKind, BlockKind, CodeBlock, HtmlBlock, IndentOptions, Markdown, MathKind, MathSpan,
+    Selection, Span, Style, format_ol_prefix, format_quote_prefix, format_task_prefix,
+    format_ul_prefix, parse_prefix,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -350,13 +351,9 @@ fn plan_fence_or_math_block(
 }
 
 fn strip_single_quote_prefix(line: &str) -> Option<&str> {
-    if let Some(rest) = line.strip_prefix("> ") {
-        Some(rest)
-    } else if let Some(rest) = line.strip_prefix('>') {
-        Some(rest)
-    } else {
-        None
-    }
+    let rest = line.strip_prefix('>')?;
+    let spaces = rest.bytes().take(4).take_while(|&b| b == b' ').count();
+    Some(&rest[spaces..])
 }
 
 fn plan_quote_toggle(
@@ -365,7 +362,9 @@ fn plan_quote_toggle(
     selected: Span,
     start: usize,
     end: usize,
+    indent: IndentOptions,
 ) -> EditPlan {
+    let quote_prefix = format_quote_prefix(indent);
     if selected.is_empty()
         && let Some(qb) = enclosing_quote_block(text, md, selected.start)
     {
@@ -411,7 +410,7 @@ fn plan_quote_toggle(
         if all_quoted {
             out.push_str(strip_single_quote_prefix(line).unwrap_or(line));
         } else {
-            out.push_str("> ");
+            out.push_str(&quote_prefix);
             out.push_str(line);
         }
         out.push_str(cr);
@@ -669,6 +668,17 @@ fn empty_delim_pair_range(
 
 /// 优先编辑光标所在的语法元素，命令产生的文本与选区一起进入撤销历史。
 pub fn plan_format(text: &str, sel: Selection, md: &Markdown, cmd: FormatCmd) -> EditPlan {
+    plan_format_with(text, sel, md, cmd, EditOptions::default())
+}
+
+/// 按给定编辑选项（缩进、对齐、默认换行符）规划格式化命令。
+pub fn plan_format_with(
+    text: &str,
+    sel: Selection,
+    md: &Markdown,
+    cmd: FormatCmd,
+    opts: EditOptions,
+) -> EditPlan {
     use FormatCmd::*;
     let selected = sel.range();
     let at = selected.start.min(text.len());
@@ -816,7 +826,7 @@ pub fn plan_format(text: &str, sel: Selection, md: &Markdown, cmd: FormatCmd) ->
     if end > start && text.as_bytes()[end - 1] == b'\r' {
         end -= 1;
     }
-    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let nl = effective_newline(text, opts.default_line_ending);
     if cmd == CodeFence {
         return plan_fence_or_math_block(text, md, selected, start, end, nl, false);
     }
@@ -864,7 +874,7 @@ pub fn plan_format(text: &str, sel: Selection, md: &Markdown, cmd: FormatCmd) ->
         return edit(selected, "", sel.head);
     }
     if cmd == Quote {
-        return plan_quote_toggle(text, md, selected, start, end);
+        return plan_quote_toggle(text, md, selected, start, end, opts.indent);
     }
     if matches!(cmd, OrderedList | UnorderedList | TaskList) {
         let span = if selected.is_empty() {
@@ -902,7 +912,7 @@ pub fn plan_format(text: &str, sel: Selection, md: &Markdown, cmd: FormatCmd) ->
                 .all(line_is_target);
 
         let mut result = String::new();
-        let mut order_num = 1usize;
+        let mut order_num = 1u64;
         let mut src_row_start = span.start;
         let mut tracked_caret: Option<usize> = None;
 
@@ -946,20 +956,20 @@ pub fn plan_format(text: &str, sel: Selection, md: &Markdown, cmd: FormatCmd) ->
             if !all_target {
                 match cmd {
                     OrderedList => {
-                        result.push_str(&format!("{order_num}. "));
+                        result.push_str(&format_ol_prefix(order_num, '.', opts.indent));
                         order_num += 1;
                     }
                     UnorderedList => {
-                        result.push_str("- ");
+                        result.push_str(&format_ul_prefix(opts.indent));
                     }
                     TaskList => {
                         if is_task {
                             // 混合选区统一为任务列表时保留已有任务的勾选状态（`[x]` / `[ ]`）。
                             let checkbox_len = raw_body.len() - item_body.len();
-                            result.push_str("- ");
+                            result.push_str(&format_ul_prefix(opts.indent));
                             result.push_str(&raw_body[..checkbox_len]);
                         } else {
-                            result.push_str("- [ ] ");
+                            result.push_str(&format_task_prefix(false, opts.indent));
                         }
                     }
                     _ => unreachable!(),

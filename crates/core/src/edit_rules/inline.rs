@@ -1,6 +1,6 @@
 //! 字符输入语境配对、中文标点规范化、粘贴自动建链与纯文本切片提取。
 
-use super::{EditOptions, EditPlan, edit, replace, wrap};
+use super::{EditOptions, EditPlan, edit, effective_newline, replace, wrap};
 use crate::{Markdown, Selection, Span};
 
 /// 判断字符串末尾是否处于奇数个反斜杠转义后。
@@ -207,7 +207,7 @@ pub fn plan_text_input_with(
     {
         return edit(r.clone(), "", r.end + input.len());
     }
-    if opts.auto_pair_markdown
+    if opts.effective_auto_pair_markdown()
         && !in_literal_block
         && (matches!(input, "*" | "_" | "`") || (input == "$" && opts.inline_math))
         && line_after.starts_with(input)
@@ -267,8 +267,8 @@ pub fn plan_text_input_with(
         }
     }
 
-    // 6. 空选区 Markdown 符号自动配对（默认关，严格豁免第 3 个反引号）。
-    if opts.auto_pair_markdown
+    // 6. 空选区 Markdown 符号自动配对（默认关，关闭括号配对时同步失效，严格豁免第 3 个反引号）。
+    if opts.effective_auto_pair_markdown()
         && !in_literal_block
         && (matches!(input, "*" | "_" | "`") || (input == "$" && opts.inline_math))
     {
@@ -312,7 +312,18 @@ pub fn plan_paste(text: &str, sel: Selection, pasted: &str) -> EditPlan {
 
 /// 在常规粘贴基础上，若光标处于正文上下文且剪贴板为制表符分隔的多行多列数据，自动转换为 GFM 表格。
 pub fn plan_paste_in_prose(text: &str, sel: Selection, pasted: &str, in_prose: bool) -> EditPlan {
-    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    plan_paste_in_prose_with(text, sel, pasted, in_prose, EditOptions::default())
+}
+
+/// 按给定编辑选项（默认换行符）规划正文粘贴与 TSV 转表。
+pub fn plan_paste_in_prose_with(
+    text: &str,
+    sel: Selection,
+    pasted: &str,
+    in_prose: bool,
+    opts: EditOptions,
+) -> EditPlan {
+    let nl = effective_newline(text, opts.default_line_ending);
     if in_prose
         && sel.range().is_empty()
         && let Some(table_md) = crate::Table::from_tsv(pasted, nl)

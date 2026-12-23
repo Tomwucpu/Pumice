@@ -20,15 +20,17 @@ pub enum SettingsSection {
     #[default]
     Appearance,
     File,
+    Editor,
     Image,
     Markdown,
     Shortcuts,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Appearance,
         Self::File,
+        Self::Editor,
         Self::Image,
         Self::Markdown,
         Self::Shortcuts,
@@ -38,6 +40,7 @@ impl SettingsSection {
         match self {
             Self::Appearance => "外观",
             Self::File => "文件",
+            Self::Editor => "编辑器",
             Self::Image => "图像",
             Self::Markdown => "Markdown",
             Self::Shortcuts => "快捷键",
@@ -162,6 +165,7 @@ pub enum SettingsDropdown {
     DropFolder,
     DropMarkdown,
     DropOther,
+    IndentSize,
     TreeFilter,
     LibraryFilter,
     ImageMode,

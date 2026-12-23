@@ -54,6 +54,18 @@ impl SettingsWindow {
                     this.settings.display = *display;
                     this.persist_and_broadcast(cx);
                 }
+                SettingsEvent::EditorChanged(editor_cfg) => {
+                    this.settings.editor = *editor_cfg;
+                    this.persist_and_broadcast(cx);
+                }
+                SettingsEvent::DisableTypewriterAndFocusMode => {
+                    this.settings.editor.typewriter_mode = false;
+                    this.settings.editor.focus_mode = false;
+                    this.persist_and_broadcast(cx);
+                    let snapshot = this.settings.clone();
+                    this.view.update(cx, |sv, cx| sv.sync_all(&snapshot, cx));
+                    this.show_toast("打字机模式 / 专注模式 已被关闭。", cx);
+                }
                 SettingsEvent::SidebarChanged(sidebar_cfg) => {
                     this.settings.sidebar = sidebar_cfg.clone();
                     this.persist_and_broadcast(cx);

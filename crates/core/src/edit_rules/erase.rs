@@ -2,11 +2,33 @@
 
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::{EditPlan, apply_renumber_tail, edit, replace};
+use super::{EditOptions, EditPlan, apply_renumber_tail, edit, replace};
 use crate::list::trim_indent_step;
-use crate::{Markdown, Selection, dedent_line, indent_step, parse_prefix};
+use crate::{Markdown, Selection, dedent_line_with, indent_step_with, parse_prefix};
 
 pub fn plan_erase(text: &str, sel: Selection, md: &Markdown, forward: bool) -> Option<EditPlan> {
+    plan_erase_with(
+        text,
+        sel,
+        md,
+        forward,
+        EditOptions {
+            auto_pair_brackets: true,
+            auto_pair_markdown: true,
+            inline_math: true,
+            ..EditOptions::default()
+        },
+    )
+}
+
+/// 按给定编辑选项规划退格/前向删除（成对符号消除受括号/Markdown/行内公式开关控制）。
+pub fn plan_erase_with(
+    text: &str,
+    sel: Selection,
+    md: &Markdown,
+    forward: bool,
+    opts: EditOptions,
+) -> Option<EditPlan> {
     let r = sel.range();
     let at = r.start;
     if !r.is_empty() {
@@ -32,30 +54,42 @@ pub fn plan_erase(text: &str, sel: Selection, md: &Markdown, forward: bool) -> O
     let before = &text[..at];
     let after = &text[at..];
     if !forward {
-        for (left, right) in [
-            ("**", "**"),
-            ("~~", "~~"),
-            ("==", "=="),
-            ("(", ")"),
-            ("[", "]"),
-            ("{", "}"),
-            ("\"", "\""),
-            ("'", "'"),
-            ("`", "`"),
-            ("*", "*"),
-            ("_", "_"),
-            ("^", "^"),
-            ("~", "~"),
-            ("（", "）"),
-            ("【", "】"),
-            ("「", "」"),
-            ("《", "》"),
-            ("“", "”"),
-            ("‘", "’"),
-            ("$", "$"),
-        ] {
-            if before.ends_with(left) && after.starts_with(right) {
-                return Some(replace(at - left.len()..at + right.len(), ""));
+        if opts.effective_auto_pair_markdown() {
+            for (left, right) in [
+                ("**", "**"),
+                ("~~", "~~"),
+                ("==", "=="),
+                ("`", "`"),
+                ("*", "*"),
+                ("_", "_"),
+                ("^", "^"),
+                ("~", "~"),
+            ] {
+                if before.ends_with(left) && after.starts_with(right) {
+                    return Some(replace(at - left.len()..at + right.len(), ""));
+                }
+            }
+            if opts.inline_math && before.ends_with('$') && after.starts_with('$') {
+                return Some(replace(at - 1..at + 1, ""));
+            }
+        }
+        if opts.auto_pair_brackets {
+            for (left, right) in [
+                ("(", ")"),
+                ("[", "]"),
+                ("{", "}"),
+                ("\"", "\""),
+                ("'", "'"),
+                ("（", "）"),
+                ("【", "】"),
+                ("「", "」"),
+                ("《", "》"),
+                ("“", "”"),
+                ("‘", "’"),
+            ] {
+                if before.ends_with(left) && after.starts_with(right) {
+                    return Some(replace(at - left.len()..at + right.len(), ""));
+                }
             }
         }
     }
@@ -174,7 +208,7 @@ pub fn plan_erase(text: &str, sel: Selection, md: &Markdown, forward: bool) -> O
         {
             let step = md
                 .item_mark_at(hide.end)
-                .map_or(2, |mark| mark.marker.len().max(2));
+                .map_or_else(|| indent_step_with(line, opts.indent), |mark| mark.marker.len().max(2));
             let removed = trim_indent_step(&text[hide.clone()], step);
             if removed > 0 {
                 return Some(edit(hide.start..hide.start + removed, "", at - removed));
@@ -190,7 +224,7 @@ pub fn plan_erase(text: &str, sel: Selection, md: &Markdown, forward: bool) -> O
                 return Some(replace(at - 4..at, ""));
             }
             if at == start + p.content {
-                if let Some((p, n)) = dedent_line(line, start, indent_step(line)) {
+                if let Some((p, n)) = dedent_line_with(line, start, opts.indent) {
                     return Some(edit(p..p + n, "", at - n));
                 }
                 if !p.marker.is_empty() {

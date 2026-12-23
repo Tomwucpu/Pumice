@@ -4,8 +4,8 @@ use std::{ops::Range, time::Instant};
 
 use gpui::*;
 use pumice_core::{
-    BlockTree, Markdown, Rows, Selection, Style as MarkdownStyle, dedent_line, indent_line,
-    indent_step, parse_prefix,
+    BlockTree, Markdown, Rows, Selection, Style as MarkdownStyle, dedent_line_with,
+    indent_line_with, parse_prefix,
 };
 
 use super::{
@@ -353,10 +353,20 @@ impl EditorView {
                 );
             }
         }
+        let tw_auto_center =
+            self.editor_settings.typewriter_mode && self.editor_settings.always_keep_caret_in_middle;
         if reveal_after {
-            self.editor.pending_reveal = Some(after.head);
+            if tw_auto_center {
+                // 打字机居中模式下由居中逻辑统一控制滚动，避免与 pending_reveal / anchor 相互抢占导致闪烁跳跃。
+                self.pending_typewriter_center = true;
+                self.typewriter_reveal_budget = 2;
+            } else {
+                self.editor.pending_reveal = Some(after.head);
+            }
         }
-        self.anchor_scroll_after_edit(before_pad, cx);
+        if !tw_auto_center {
+            self.anchor_scroll_after_edit(before_pad, cx);
+        }
         self.schedule_parse(cx);
         cx.emit(EditorEvent::DocEdited);
         cx.notify();
@@ -867,7 +877,9 @@ impl EditorView {
         };
         let end = self.editor.doc.line_end(line);
         let text = self.editor.doc.slice(start..end);
-        if let Some(prefix) = syntax.heading_prefix_range(start, &text) {
+        if self.editor_settings.expand_simple_block
+            && let Some(prefix) = syntax.heading_prefix_range(start, &text)
+        {
             return prefix.start;
         }
         syntax.live_content_start(start, &text)
@@ -1125,9 +1137,8 @@ impl EditorView {
             }
             let start = doc.line_start(line);
             let text = doc.slice(start..doc.line_end(line));
-            let step = indent_step(&text);
             if dedent {
-                if let Some((at, len)) = dedent_line(&text, start, step) {
+                if let Some((at, len)) = dedent_line_with(&text, start, self.edit_options.indent) {
                     let rel = at - start;
                     replaced.push_str(&text[..rel]);
                     replaced.push_str(&text[rel + len..]);
@@ -1140,7 +1151,9 @@ impl EditorView {
                     }
                     continue;
                 }
-            } else if let Some((at, insert)) = indent_line(&text, start, step) {
+            } else if let Some((at, insert)) =
+                indent_line_with(&text, start, self.edit_options.indent)
+            {
                 let rel = at - start;
                 replaced.push_str(&text[..rel]);
                 replaced.push_str(&insert);
@@ -1158,7 +1171,12 @@ impl EditorView {
         }
         if !touched {
             if !dedent {
-                self.insert("  ", cx);
+                let fallback = if self.edit_options.indent.size.is_tab() {
+                    "\t".to_owned()
+                } else {
+                    " ".repeat(self.edit_options.indent.size.effective_width())
+                };
+                self.insert(&fallback, cx);
             }
             return;
         }
@@ -1714,9 +1732,13 @@ impl EditorView {
         }
         if !self.editor.source && range.is_empty() {
             let text = self.editor.doc.snapshot().to_string();
-            if let Some(plan) =
-                pumice_core::plan_erase(&text, self.editor.selection, &self.editor.parsed, forward)
-            {
+            if let Some(plan) = pumice_core::plan_erase_with(
+                &text,
+                self.editor.selection,
+                &self.editor.parsed,
+                forward,
+                self.edit_options,
+            ) {
                 let ordinary = self.editor.doc.grapheme(range.start, forward);
                 let normal = ordinary.min(range.start)..ordinary.max(range.start);
                 if plan.range != normal || plan.expand_owner.is_some() {
@@ -2011,13 +2033,111 @@ impl EditorView {
 
     pub(super) fn clipboard_copy(&mut self, cut: bool, cx: &mut Context<Self>) {
         let range = self.editor.selection.range();
-        if !range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.editor.doc.slice(range.clone()),
-            ));
-            if cut {
-                self.replace(range, "", cx);
+        // 表格单格活跃编辑态：无选区整行复制/剪切仅作用于当前单元格内容。
+        if !self.editor.source && self.table.is_active() {
+            if self.table.is_multi_selection() {
+                return;
             }
+            let Some(span) = self.table.active_span.clone() else {
+                return;
+            };
+            let clamped =
+                range.start.clamp(span.start, span.end)..range.end.clamp(span.start, span.end);
+            let copy_range = if !clamped.is_empty() {
+                clamped
+            } else if self.editor_settings.line_wise_copy_cut {
+                span
+            } else {
+                return;
+            };
+            let raw = self.editor.doc.slice(copy_range.clone());
+            let payload = if self.editor_settings.copy_markdown_by_default {
+                raw
+            } else {
+                let md = Markdown::parse_with(&raw, self.markdown_options);
+                pumice_core::plain_text_slice(&raw, &md, 0..raw.len())
+            };
+            cx.write_to_clipboard(ClipboardItem::new_string(payload));
+            if cut {
+                self.replace_cell_span(
+                    copy_range.clone(),
+                    "",
+                    Selection::caret(copy_range.start),
+                    cx,
+                );
+            }
+            return;
+        }
+
+        let (copy_range, del_range) = if !range.is_empty() {
+            (range.clone(), range)
+        } else if self.editor_settings.line_wise_copy_cut {
+            let doc = &self.editor.doc;
+            let line = doc.line_at(range.start.min(doc.len()));
+            let line_start = doc.line_start(line);
+            let line_end = doc.line_end(line);
+            let del = if line + 1 < doc.line_count() {
+                line_start..doc.line_start(line + 1)
+            } else if line > 0 {
+                doc.line_end(line - 1)..line_end
+            } else {
+                0..doc.len()
+            };
+            (line_start..line_end, del)
+        } else {
+            return;
+        };
+
+        let copy_plain_text = !self.editor.source && !self.editor_settings.copy_markdown_by_default;
+        let payload = if copy_plain_text {
+            let doc = &self.editor.doc;
+            let probe = copy_range.start.min(doc.len());
+            let in_literal = self.editor.analysis().is_some_and(|md| {
+                md.code_blocks
+                    .iter()
+                    .any(|cb| super::doc_span_contains_caret(doc, &cb.range, probe))
+                    || md.math.iter().any(|m| {
+                        m.kind == pumice_core::MathKind::Display
+                            && super::doc_span_contains_caret(doc, &m.range, probe)
+                    })
+                    || md
+                        .html_blocks
+                        .iter()
+                        .any(|hb| super::doc_span_contains_caret(doc, &hb.range, probe))
+                    || md
+                        .front_matter
+                        .as_ref()
+                        .is_some_and(|r| super::doc_span_contains_caret(doc, r, probe))
+            });
+            if in_literal {
+                self.editor.doc.slice(copy_range.clone())
+            } else {
+                let text = self.editor.doc.snapshot().to_string();
+                let owned_md;
+                let md = if self.editor.parsed_generation == self.editor.generation
+                    && self.editor.parsed_revision == self.editor.doc.revision()
+                {
+                    &self.editor.parsed
+                } else if text.len() <= SYNC_PARSE_LIMIT {
+                    owned_md = Markdown::parse_with(&text, self.markdown_options);
+                    &owned_md
+                } else {
+                    &self.editor.parsed
+                };
+                pumice_core::plain_text_slice(&text, md, copy_range.clone())
+            }
+        } else {
+            self.editor.doc.slice(copy_range.clone())
+        };
+
+        cx.write_to_clipboard(ClipboardItem::new_string(payload));
+        if cut {
+            self.replace_with_selection(
+                del_range.clone(),
+                "",
+                Selection::caret(del_range.start),
+                cx,
+            );
         }
     }
 
@@ -2045,7 +2165,8 @@ impl EditorView {
         } else {
             &self.editor.parsed
         };
-        let plan = pumice_core::plan_format(&text, self.editor.selection, md, cmd);
+        let plan =
+            pumice_core::plan_format_with(&text, self.editor.selection, md, cmd, self.edit_options);
         self.apply_plan(plan, cx);
     }
 
@@ -2316,7 +2437,13 @@ impl EditorView {
                 let skip_web = in_inline_code
                     || pumice_core::is_in_literal_or_hr(&doc, &self.editor.parsed, at);
                 self.apply_plan(
-                    pumice_core::plan_paste_in_prose(&doc, self.editor.selection, &text, in_prose),
+                    pumice_core::plan_paste_in_prose_with(
+                        &doc,
+                        self.editor.selection,
+                        &text,
+                        in_prose,
+                        self.edit_options,
+                    ),
                     cx,
                 );
                 if !skip_web {

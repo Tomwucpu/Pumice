@@ -33,6 +33,8 @@ pub enum Command {
     Sidebar,
     ToggleStatusBar,
     ToggleToolbar,
+    ToggleFocusMode,
+    ToggleTypewriterMode,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -64,6 +66,8 @@ const COMMANDS: &[(Command, &str, Option<ShortcutCommandId>)] = &[
     (Command::Sidebar, "切换侧边栏", Some(ShortcutCommandId::ViewToggleSidebar)),
     (Command::ToggleStatusBar, "切换状态栏", Some(ShortcutCommandId::ViewToggleStatusBar)),
     (Command::ToggleToolbar, "切换编辑器工具栏", Some(ShortcutCommandId::ViewToggleToolbar)),
+    (Command::ToggleFocusMode, "切换专注模式", Some(ShortcutCommandId::ViewToggleFocusMode)),
+    (Command::ToggleTypewriterMode, "切换打字机模式", Some(ShortcutCommandId::ViewToggleTypewriterMode)),
     (Command::ZoomIn, "放大", Some(ShortcutCommandId::ViewZoomIn)),
     (Command::ZoomOut, "缩小", Some(ShortcutCommandId::ViewZoomOut)),
     (Command::ZoomReset, "实际大小", Some(ShortcutCommandId::ViewZoomReset)),
@@ -343,7 +347,10 @@ fn command_icon(command: Command) -> &'static str {
         Command::ReloadFromDisk => icons::REFRESH,
         Command::Source | Command::CodeBlock | Command::MathBlock | Command::TableSource => icons::MODE,
         Command::Sidebar => icons::SIDEBAR,
-        Command::ToggleStatusBar | Command::ToggleToolbar => icons::APPEARANCE,
+        Command::ToggleStatusBar
+        | Command::ToggleToolbar
+        | Command::ToggleFocusMode
+        | Command::ToggleTypewriterMode => icons::APPEARANCE,
         Command::ZoomIn | Command::ZoomOut | Command::ZoomReset => icons::APPEARANCE,
         Command::ToggleView => icons::FILE_LIST,
         Command::Theme => icons::SUN,

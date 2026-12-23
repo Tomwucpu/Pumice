@@ -140,7 +140,8 @@ pub(super) struct EmojiMatch {
 impl EditorView {
     /// 检测当前单光标处是否存在可触发 `:emoji` 自动联想的输入片段。
     pub(super) fn detect_emoji_query(&self, focused: bool) -> Option<EmojiMatch> {
-        if self.editor.source
+        if !self.editor_settings.enable_emoji_autocomplete
+            || self.editor.source
             || !focused
             || self.editor.composition.is_some()
             || self.table.is_active()

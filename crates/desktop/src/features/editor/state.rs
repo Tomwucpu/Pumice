@@ -509,6 +509,7 @@ pub(super) fn frozen_at_press(
     doc: &Document,
     selection: Selection,
     focused: bool,
+    expand_simple_block: bool,
 ) -> Vec<Range<usize>> {
     let mut frozen = revealed_inline_at(syntax, doc, selection, None);
     if focused {
@@ -522,7 +523,8 @@ pub(super) fn frozen_at_press(
                 frozen.push(emoji);
             }
         }
-        if selection.range().is_empty()
+        if expand_simple_block
+            && selection.range().is_empty()
             && let Some(prefix) = heading_prefix_at(syntax, doc, selection.head)
             && !frozen.contains(&prefix)
         {
@@ -1535,13 +1537,13 @@ mod tests {
             vec![escape, number]
         );
         let before = Selection::caret(named.start + 1);
-        let frozen = frozen_at_press(&md, &doc, before, true);
+        let frozen = frozen_at_press(&md, &doc, before, true, true);
         assert_eq!(frozen, vec![named]);
         assert_eq!(
             revealed_inline_at(&md, &doc, selection, Some(&frozen)),
             frozen
         );
-        assert!(frozen_at_press(&md, &doc, before, false).is_empty());
+        assert!(frozen_at_press(&md, &doc, before, false, true).is_empty());
     }
 
     #[test]
@@ -1630,13 +1632,13 @@ mod tests {
         let bold_end = bold_start + "**甲**".len();
         let bold = bold_start..bold_end;
 
-        assert_eq!(frozen_at_press(&md, &doc, Selection::caret(bold_end), true), vec![bold.clone()]);
-        assert!(frozen_at_press(&md, &doc, Selection::caret(0), true).is_empty());
+        assert_eq!(frozen_at_press(&md, &doc, Selection::caret(bold_end), true, true), vec![bold.clone()]);
+        assert!(frozen_at_press(&md, &doc, Selection::caret(0), true, true).is_empty());
         let prev = Selection {
             anchor: bold_start + 2,
             head: bold_start + 5,
         };
-        assert_eq!(frozen_at_press(&md, &doc, prev, true), vec![bold]);
+        assert_eq!(frozen_at_press(&md, &doc, prev, true, true), vec![bold]);
     }
 
     #[test]
@@ -1651,16 +1653,17 @@ mod tests {
             let bold = bold_start..bold_start + "**步骤**".len();
             let caret = Selection::caret(bold_start + 5);
 
-            let frozen = frozen_at_press(&md, &doc, caret, true);
+            let frozen = frozen_at_press(&md, &doc, caret, true, true);
             assert!(frozen.contains(&prefix));
             assert!(frozen.contains(&bold));
-            assert!(!frozen_at_press(&md, &doc, caret, false).contains(&prefix));
+            assert!(!frozen_at_press(&md, &doc, caret, false, true).contains(&prefix));
+            assert!(!frozen_at_press(&md, &doc, caret, true, false).contains(&prefix));
 
             let selected = Selection {
                 anchor: 0,
                 head: text.len(),
             };
-            assert!(!frozen_at_press(&md, &doc, selected, true).contains(&prefix));
+            assert!(!frozen_at_press(&md, &doc, selected, true, true).contains(&prefix));
         }
     }
 
@@ -1670,7 +1673,7 @@ mod tests {
         let md = Markdown::parse(text);
         let doc = Document::new(text);
         let body = Selection::caret(text.find("正文").unwrap());
-        assert!(frozen_at_press(&md, &doc, body, true).is_empty());
+        assert!(frozen_at_press(&md, &doc, body, true, true).is_empty());
     }
 
     #[test]
@@ -1696,7 +1699,7 @@ mod tests {
         assert!(sel.range().is_empty());
         assert!(md.emoji_at(sel.head).is_some());
         assert_eq!(revealed_emojis_at(&md, &doc, sel), vec![smile.clone()]);
-        assert_eq!(frozen_at_press(&md, &doc, sel, true), vec![smile]);
+        assert_eq!(frozen_at_press(&md, &doc, sel, true, true), vec![smile]);
     }
 
     #[test]
@@ -1840,21 +1843,21 @@ mod tests {
         let smile = md.emojis[0].range.clone();
 
         assert_eq!(
-            frozen_at_press(&md, &doc, Selection::caret(smile.start + 1), true),
+            frozen_at_press(&md, &doc, Selection::caret(smile.start + 1), true, true),
             vec![smile.clone()]
         );
-        assert!(frozen_at_press(&md, &doc, Selection::caret(smile.start + 1), false).is_empty());
+        assert!(frozen_at_press(&md, &doc, Selection::caret(smile.start + 1), false, true).is_empty());
         let full = Selection {
             anchor: smile.start,
             head: smile.end,
         };
-        assert!(frozen_at_press(&md, &doc, full, true).contains(&smile));
+        assert!(frozen_at_press(&md, &doc, full, true, true).contains(&smile));
         let all = Selection {
             anchor: 0,
             head: text.len(),
         };
-        assert!(frozen_at_press(&md, &doc, all, true).is_empty());
-        assert!(frozen_at_press(&md, &doc, Selection::caret(0), true).is_empty());
+        assert!(frozen_at_press(&md, &doc, all, true, true).is_empty());
+        assert!(frozen_at_press(&md, &doc, Selection::caret(0), true, true).is_empty());
     }
 
     #[test]
@@ -1866,7 +1869,7 @@ mod tests {
         let smile = md.emojis[0].range.clone();
         let bold = 0..text.len();
 
-        let frozen = frozen_at_press(&md, &doc, Selection::caret(smile.start + 1), true);
+        let frozen = frozen_at_press(&md, &doc, Selection::caret(smile.start + 1), true, true);
         assert!(frozen.contains(&bold));
         assert!(frozen.contains(&smile));
         assert_eq!(frozen.len(), 2);

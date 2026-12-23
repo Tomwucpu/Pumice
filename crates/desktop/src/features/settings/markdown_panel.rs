@@ -130,50 +130,6 @@ pub(super) fn render_markdown_item(
         )
         .into_any_element(),
 
-        SettingId::MdAutoPairBrackets => SwitchRow::new(
-            "md-auto-pair-brackets-switch",
-            "自动配对括号和引号",
-            "输入括号与引号时按语境自动补齐右侧符号并支持跳过右符号（如 don' 与单词前 ( 不误补）",
-            view.ui
-                .switch_progress("md-auto-pair-brackets-switch", md.auto_pair_brackets),
-            move |_, _, cx| {
-                entity.update(cx, |this, cx| {
-                    this.ui.set_switch(
-                        "md-auto-pair-brackets-switch",
-                        md.auto_pair_brackets,
-                        Instant::now(),
-                        false,
-                    );
-                    this.markdown.auto_pair_brackets = !this.markdown.auto_pair_brackets;
-                    cx.emit(SettingsEvent::MarkdownChanged(this.markdown));
-                    cx.notify();
-                });
-            },
-        )
-        .into_any_element(),
-
-        SettingId::MdAutoPairMarkdown => SwitchRow::new(
-            "md-auto-pair-markdown-switch",
-            "自动配对 Markdown 符号",
-            "输入 * / _ / ` / $ 时自动补齐闭合符号（默认关闭，第 3 个 ` 自动豁免以便输入代码块）",
-            view.ui
-                .switch_progress("md-auto-pair-markdown-switch", md.auto_pair_markdown),
-            move |_, _, cx| {
-                entity.update(cx, |this, cx| {
-                    this.ui.set_switch(
-                        "md-auto-pair-markdown-switch",
-                        md.auto_pair_markdown,
-                        Instant::now(),
-                        false,
-                    );
-                    this.markdown.auto_pair_markdown = !this.markdown.auto_pair_markdown;
-                    cx.emit(SettingsEvent::MarkdownChanged(this.markdown));
-                    cx.notify();
-                });
-            },
-        )
-        .into_any_element(),
-
         SettingId::MdRemapCjkPunctuation => SwitchRow::new(
             "md-remap-cjk-punctuation-switch",
             "中文标点兼容",

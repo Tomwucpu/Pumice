@@ -6,13 +6,42 @@ mod format;
 mod inline;
 
 pub use enter::{plan_enter, plan_enter_with};
-pub use erase::{plan_backspace, plan_delete, plan_erase};
-pub use format::{FormatCmd, is_in_literal_or_hr, plan_format, span_contains_caret};
+pub use erase::{plan_backspace, plan_delete, plan_erase, plan_erase_with};
+pub use format::{FormatCmd, is_in_literal_or_hr, plan_format, plan_format_with, span_contains_caret};
 pub use inline::{
-    plain_text_slice, plan_paste, plan_paste_in_prose, plan_text_input, plan_text_input_with,
+    plain_text_slice, plan_paste, plan_paste_in_prose, plan_paste_in_prose_with, plan_text_input,
+    plan_text_input_with,
 };
 
-use crate::{LinePrefix, Selection, Span, list::renumber_following};
+use crate::{IndentOptions, LinePrefix, Selection, Span, list::renumber_following};
+
+/// 新文件的默认换行符。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LineEnding {
+    #[default]
+    Lf,
+    Crlf,
+}
+
+impl LineEnding {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lf => "\n",
+            Self::Crlf => "\r\n",
+        }
+    }
+}
+
+/// 确定当前文档的有效换行符：已有换行符优先保持，单行/空白文档采用默认换行符。
+pub fn effective_newline(text: &str, default: LineEnding) -> &'static str {
+    if text.contains("\r\n") {
+        "\r\n"
+    } else if text.contains('\n') {
+        "\n"
+    } else {
+        default.as_str()
+    }
+}
 
 /// 编辑器输入与自动配对选项（对齐 Typora 1.14.9 默认策略）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +54,17 @@ pub struct EditOptions {
     pub inline_math: bool,
     /// 中文全角标点兼容（默认开，支持 `···`/`》`/`【】`/`【TOC】`/`———`）。
     pub remap_cjk_punctuation: bool,
+    /// 默认缩进大小与对齐选项（对齐 Typora `indentSize` + `prettyIndent`）。
+    pub indent: IndentOptions,
+    /// 新文件的默认换行符（`Default` 为 `Lf` 以保持现有纯单测预期；存储层默认 `Crlf`）。
+    pub default_line_ending: LineEnding,
+}
+
+impl EditOptions {
+    /// Markdown 符号自动配对受括号配对开关约束（关闭括号配对时自动失效）。
+    pub const fn effective_auto_pair_markdown(&self) -> bool {
+        self.auto_pair_brackets && self.auto_pair_markdown
+    }
 }
 
 impl Default for EditOptions {
@@ -34,6 +74,8 @@ impl Default for EditOptions {
             auto_pair_markdown: false,
             inline_math: false,
             remap_cjk_punctuation: true,
+            indent: IndentOptions::default(),
+            default_line_ending: LineEnding::Lf,
         }
     }
 }

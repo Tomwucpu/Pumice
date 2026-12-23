@@ -109,10 +109,12 @@ impl DocumentSession {
 
     pub fn edit_options(&self) -> EditOptions {
         EditOptions {
-            auto_pair_brackets: self.settings.markdown.auto_pair_brackets,
-            auto_pair_markdown: self.settings.markdown.auto_pair_markdown,
+            auto_pair_brackets: self.settings.editor.auto_pair_brackets,
+            auto_pair_markdown: self.settings.editor.auto_pair_markdown,
             inline_math: self.settings.markdown.enable_inline_math,
             remap_cjk_punctuation: self.settings.markdown.remap_cjk_punctuation,
+            indent: self.settings.editor.indent_options(),
+            default_line_ending: self.settings.editor.default_line_ending.into(),
         }
     }
 

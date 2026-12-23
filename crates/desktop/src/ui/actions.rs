@@ -74,6 +74,8 @@ actions!(
         ZoomReset,
         ToggleStatusBar,
         ToggleToolbar,
+        ToggleFocusMode,
+        ToggleTypewriterMode,
         LightboxClose,
         LightboxZoomIn,
         LightboxZoomOut,

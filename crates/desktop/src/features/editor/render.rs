@@ -92,6 +92,13 @@ impl EditorView {
         }
 
         let viewport_h = f32::from(self.editor.list.viewport_bounds().size.height);
+        if viewport_h > 0.0 {
+            let prev_vp_h = self.cached_viewport_h.get();
+            self.cached_viewport_h.set(viewport_h);
+            if self.editor_settings.typewriter_mode && (viewport_h - prev_vp_h).abs() > 2.0 {
+                self.rebuild_height_table(f32::from(width));
+            }
+        }
         let now = Instant::now();
         if !self.editor.source {
             let focused = self.editor.focus.is_focused(window);
@@ -514,6 +521,170 @@ impl EditorView {
                                 });
                             }
                         }
+                        // 打字机模式居中：直接使用 GPUI 实测行/块几何与 list.scroll_by，避免估算高度回退导致的跳跃闪烁。
+                        let tw_plan = {
+                            let ed = input.read(cx);
+                            if !ed.editor_settings.typewriter_mode
+                                || ed.editor.scrollbar_drag.is_some()
+                                || ed.editor.scroll_anim.is_some()
+                            {
+                                None
+                            } else {
+                                let head = ed.editor.selection.head;
+                                let caret_moved = ed.last_typewriter_caret != Some(head);
+                                let should_center = ed.pending_typewriter_center
+                                    || (ed.editor_settings.always_keep_caret_in_middle
+                                        && caret_moved);
+                                if should_center {
+                                    let vp = ed.editor.list.viewport_bounds();
+                                    let vp_top = f32::from(vp.top());
+                                    let vp_h = f32::from(vp.size.height);
+                                    if vp_h > 1.0 {
+                                        let total_items = ed.editor.list_len();
+                                        let item = ed.editor.item_at(head);
+                                        let max_up = ed
+                                            .editor
+                                            .list
+                                            .bounds_for_item(0)
+                                            .map(|b| (vp_top - f32::from(b.top())).max(0.0));
+                                        let max_down = total_items
+                                            .checked_sub(1)
+                                            .and_then(|last| ed.editor.list.bounds_for_item(last))
+                                            .map(|b| {
+                                                (f32::from(b.bottom()) - (vp_top + vp_h)).max(0.0)
+                                            });
+                                        // 仅在源区间确实覆盖 `head` 时才信任 `layouts`，防止表格/代码块误取上一段坐标导致大幅跳跃。
+                                        let from_layout = ed
+                                            .editor
+                                            .layouts
+                                            .borrow()
+                                            .range(..=head)
+                                            .next_back()
+                                            .and_then(|(_, g)| {
+                                                let proj = g.projection();
+                                                (proj.source_start <= head
+                                                    && head <= proj.source_end)
+                                                    .then(|| {
+                                                        g.position(head).map(|p| {
+                                                            f32::from(p.y)
+                                                                + f32::from(g.line_height) * 0.5
+                                                        })
+                                                    })
+                                                    .flatten()
+                                            });
+                                        let from_cell = if from_layout.is_none()
+                                            && !ed.editor.source
+                                            && let Some(sel) = ed.table.selected
+                                        {
+                                            ed.cell_layouts
+                                                .borrow()
+                                                .get(&(sel.start, sel.head))
+                                                .map(|cl| {
+                                                    f32::from(cl.bounds.top())
+                                                        + f32::from(cl.bounds.size.height) * 0.5
+                                                })
+                                        } else {
+                                            None
+                                        };
+                                        let from_item_bounds = if from_layout.is_none()
+                                            && from_cell.is_none()
+                                        {
+                                            ed.editor.list.bounds_for_item(item).map(|b| {
+                                                let bh = f32::from(b.size.height);
+                                                let btop = f32::from(b.top());
+                                                if !ed.editor.source && bh > vp_h * 0.5 {
+                                                    let doc = &ed.editor.doc;
+                                                    if let Some(block) =
+                                                        ed.editor.tree().items.get(item)
+                                                    {
+                                                        let line =
+                                                            doc.line_at(head.min(doc.len()));
+                                                        let span_lines = block
+                                                            .last_line
+                                                            .saturating_sub(block.first_line)
+                                                            .saturating_add(1)
+                                                            as f32;
+                                                        let rel = line
+                                                            .saturating_sub(block.first_line)
+                                                            as f32
+                                                            + 0.5;
+                                                        btop + (bh * (rel / span_lines))
+                                                            .clamp(0.0, bh)
+                                                    } else {
+                                                        btop + bh * 0.5
+                                                    }
+                                                } else {
+                                                    btop + bh * 0.5
+                                                }
+                                            })
+                                        } else {
+                                            None
+                                        };
+                                        let center_y =
+                                            from_layout.or(from_cell).or(from_item_bounds);
+                                        Some((
+                                            head,
+                                            caret_moved,
+                                            center_y,
+                                            vp_top + vp_h * 0.5,
+                                            max_up,
+                                            max_down,
+                                        ))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                        if let Some((head, caret_moved, center_y, vp_mid, max_up, max_down)) =
+                            tw_plan
+                        {
+                            let next_input = input.clone();
+                            let can_retry = input.update(cx, |this, _| {
+                                if caret_moved && this.typewriter_reveal_budget == 0 {
+                                    this.typewriter_reveal_budget = 2;
+                                }
+                                this.pending_typewriter_center = false;
+                                this.last_typewriter_caret = Some(head);
+                                if center_y.is_some() {
+                                    this.typewriter_reveal_budget = 0;
+                                    false
+                                } else if this.typewriter_reveal_budget > 0 {
+                                    this.typewriter_reveal_budget -= 1;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                            if let Some(y) = center_y {
+                                let mut delta = y - vp_mid;
+                                if let Some(limit_up) = max_up {
+                                    delta = delta.max(-limit_up);
+                                }
+                                if let Some(limit_down) = max_down {
+                                    delta = delta.min(limit_down);
+                                }
+                                if delta.abs() > 2.0 {
+                                    window.on_next_frame(move |_, cx| {
+                                        let _ = next_input.update(cx, |this, cx| {
+                                            this.editor.list.scroll_by(px(delta));
+                                            cx.notify();
+                                        });
+                                    });
+                                }
+                            } else if can_retry {
+                                // 目标项不在视口内时最多有限次揭示，杜绝无坐标情况下的无限重绘循环。
+                                window.on_next_frame(move |_, cx| {
+                                    let _ = next_input.update(cx, |this, cx| {
+                                        this.editor.ensure_offset_visible(head);
+                                        this.pending_typewriter_center = true;
+                                        cx.notify();
+                                    });
+                                });
+                            }
+                        }
                     },
                 )
                 .absolute()
@@ -535,11 +706,38 @@ impl EditorView {
         window: &mut Window,
         cx: &App,
     ) -> AnyElement {
+        const FOCUS_DIM_OPACITY: f32 = 0.32;
+        // 使用缓存视口高度，避免在 GPUI `List` 布局回调持有 RefMut 时重入借用 `list.viewport_bounds()`。
+        let (top_pad, bottom_pad) = self.typewriter_padding(self.cached_viewport_h.get());
         if self.editor.source {
-            let is_last = row + 1 == self.editor.view_rows().count(&self.editor.doc);
+            let (doc, selection) = self.editor.view();
+            let rows = self.editor.view_rows();
+            let is_last = row + 1 == rows.count(doc);
+            let dimmed = self.editor_settings.focus_mode && {
+                let r = selection.range();
+                let sel_start_line = doc.line_at(r.start.min(doc.len()));
+                let end_probe = if r.end > r.start { r.end - 1 } else { r.end };
+                let sel_end_line = doc.line_at(end_probe.min(doc.len()));
+                let total = doc.line_count().max(1);
+                let mut para_start = sel_start_line;
+                while para_start > 0 && !doc.is_blank_line(para_start - 1) {
+                    para_start -= 1;
+                }
+                let mut para_end = sel_end_line;
+                while para_end + 1 < total && !doc.is_blank_line(para_end + 1) {
+                    para_end += 1;
+                }
+                let (row_line, _) = rows.range(doc, row);
+                row_line < para_start || row_line > para_end
+            };
             let row_el = self.editor_row(row, width, theme, entity, measure_only, window, cx);
-            if is_last {
-                return div().w_full().pb(px(64.)).child(row_el).into_any_element();
+            if is_last || dimmed {
+                return div()
+                    .w_full()
+                    .when(is_last, |el| el.pb(px(bottom_pad)))
+                    .when(dimmed, |el| el.opacity(FOCUS_DIM_OPACITY))
+                    .child(row_el)
+                    .into_any_element();
             }
             return row_el;
         }
@@ -552,6 +750,13 @@ impl EditorView {
         let editing_gap = selection.range().is_empty()
             && row == tree.item_for_offset(selection.head)
             && doc.is_blank_line(line);
+        let dimmed = self.editor_settings.focus_mode && {
+            let r = selection.range();
+            let active_start = tree.item_for_offset(r.start.min(doc.len()));
+            let end_probe = if r.end > r.start { r.end - 1 } else { r.end };
+            let active_end = tree.item_for_offset(end_probe.min(doc.len()));
+            row < active_start || row > active_end
+        };
         let gap_row = |window: &mut Window| {
             self.editor_row(
                 self.editor.view_rows().first(line),
@@ -568,11 +773,12 @@ impl EditorView {
             .flex()
             .flex_col()
             .items_center()
-            .when(row == 0, |el| el.pt(px(metrics::DOC_PAD_TOP)))
+            .when(row == 0, |el| el.pt(px(top_pad)))
             .when(editing_gap && line < block.first_line, |el| {
                 el.child(gap_row(window))
             })
-            .when(row + 1 == tree.items.len(), |el| el.pb(px(100.)))
+            .when(row + 1 == tree.items.len(), |el| el.pb(px(bottom_pad)))
+            .when(dimmed, |el| el.opacity(FOCUS_DIM_OPACITY))
             .child(self.render_block(block, width, theme, entity, measure_only, window, cx))
             .when(editing_gap && line > block.last_line, |el| {
                 el.child(gap_row(window))
@@ -787,7 +993,15 @@ impl EditorView {
                     let (doc, selection) = this.editor.view();
                     this.editor
                         .view_syntax()
-                        .map(|syntax| frozen_at_press(syntax, doc, selection, focused))
+                        .map(|syntax| {
+                            frozen_at_press(
+                                syntax,
+                                doc,
+                                selection,
+                                focused,
+                                this.editor_settings.expand_simple_block,
+                            )
+                        })
                 };
                 this.editor.frozen_inline = frozen;
                 cx.emit(EditorEvent::Interacted);
@@ -1902,7 +2116,7 @@ impl EditorView {
             .child(div().w(indent).flex_shrink_0())
             .child(stack);
         let top_pad = if mode.is_source() && row == 0 && !segmented {
-            metrics::DOC_PAD_TOP + gap_before
+            self.typewriter_padding(self.cached_viewport_h.get()).0 + gap_before
         } else {
             gap_before
         };
@@ -2262,7 +2476,7 @@ impl EditorView {
             && !empty_placeholder
             && doc.line_at(reveal_head) == line
         {
-            if start == line_start {
+            if self.editor_settings.expand_simple_block && start == line_start {
                 let raw = doc.slice(span.clone());
                 if let Some(prefix) = syntax_live.and_then(|md| md.heading_prefix_range(start, &raw))
                 {
@@ -2340,26 +2554,28 @@ impl EditorView {
                     revealed.push(ruby.range.clone());
                 }
             }
-            // 引用链接定义与脚注定义在光标或选区进入时整体展开为纯净可编辑原文（收起左右留白，可编辑全部符号）。
-            let line_end = doc.line_end(line);
-            if let Some(def) = syntax.link_def_on_line(line_start, line_end) {
-                let hit = if r_sel.is_empty() {
-                    def.range.start <= reveal_head && reveal_head <= def.range.end
-                } else {
-                    r_sel.start < def.range.end && def.range.start < r_sel.end
-                };
-                if hit && !revealed.contains(&def.range) {
-                    revealed.push(def.range.clone());
+            // 引用链接定义与脚注定义在光标或选区进入时整体展开为纯净可编辑原文（受即时渲染开关控制）。
+            if self.editor_settings.expand_simple_block {
+                let line_end = doc.line_end(line);
+                if let Some(def) = syntax.link_def_on_line(line_start, line_end) {
+                    let hit = if r_sel.is_empty() {
+                        def.range.start <= reveal_head && reveal_head <= def.range.end
+                    } else {
+                        r_sel.start < def.range.end && def.range.start < r_sel.end
+                    };
+                    if hit && !revealed.contains(&def.range) {
+                        revealed.push(def.range.clone());
+                    }
                 }
-            }
-            if let Some(def) = syntax.footnote_def_at(span.start) {
-                let hit = if r_sel.is_empty() {
-                    def.range.start <= reveal_head && reveal_head <= def.range.end
-                } else {
-                    r_sel.start < def.range.end && def.range.start < r_sel.end
-                };
-                if hit && !revealed.contains(&def.range) {
-                    revealed.push(def.range.clone());
+                if let Some(def) = syntax.footnote_def_at(span.start) {
+                    let hit = if r_sel.is_empty() {
+                        def.range.start <= reveal_head && reveal_head <= def.range.end
+                    } else {
+                        r_sel.start < def.range.end && def.range.start < r_sel.end
+                    };
+                    if hit && !revealed.contains(&def.range) {
+                        revealed.push(def.range.clone());
+                    }
                 }
             }
         }

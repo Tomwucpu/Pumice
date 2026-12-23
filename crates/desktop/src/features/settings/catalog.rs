@@ -28,6 +28,20 @@ pub enum SettingId {
     ShowHiddenFiles,
     TreeFilter,
     LibraryFilter,
+    // 编辑器
+    EditorIndentSize,
+    EditorPrettyIndent,
+    EditorAutoPairBrackets,
+    EditorAutoPairMarkdown,
+    EditorEmojiAutocomplete,
+    EditorExpandSimpleBlock,
+    EditorCopyMarkdown,
+    EditorLineWiseCopyCut,
+    EditorDefaultLineEnding,
+    EditorTypewriterMode,
+    EditorFocusMode,
+    EditorTypewriterMiddle,
+    EditorTurnOffTypewriterFocus,
     // 图像
     ImageSaveMode,
     ImageApplyToLocal,
@@ -43,8 +57,6 @@ pub enum SettingId {
     MdInlineMath,
     MdMathAutoNumbering,
     MdPhysicsPackage,
-    MdAutoPairBrackets,
-    MdAutoPairMarkdown,
     MdRemapCjkPunctuation,
 }
 
@@ -337,6 +349,143 @@ pub const CATALOG: &[SettingMeta] = &[
         detail: "控制侧边栏文件库视图中扫描与展示的文件范围",
         keywords: &["library", "filter", "glob", "sidebar", "过滤", "规则", "自定义"],
     },
+    // ── 编辑器 ──
+    SettingMeta {
+        id: SettingId::EditorIndentSize,
+        section: SettingsSection::Editor,
+        group: "默认缩进",
+        title: "默认缩进",
+        detail: "作用于工具栏、命令或快捷键创建的引用与列表，以及列表 Tab 缩进与回车续写",
+        keywords: &[
+            "indent",
+            "indentation",
+            "tab",
+            "space",
+            "auto",
+            "缩进",
+            "默认缩进",
+            "制表符",
+            "空格",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::EditorPrettyIndent,
+        section: SettingsSection::Editor,
+        group: "默认缩进",
+        title: "对齐缩进",
+        detail: "开启后按缩进宽度自动补齐引用、无序、有序与任务列表标记后的对齐空格",
+        keywords: &["pretty", "indent", "align", "对齐", "对齐缩进", "缩进"],
+    },
+    SettingMeta {
+        id: SettingId::EditorAutoPairBrackets,
+        section: SettingsSection::Editor,
+        group: "使用成对的符号",
+        title: "匹配括号和引号",
+        detail: "输入括号与引号时按语境自动补齐右侧符号、支持跳过右符号与退格成对消除",
+        keywords: &["pair", "bracket", "quote", "autopair", "括号", "引号", "配对", "匹配", "补齐"],
+    },
+    SettingMeta {
+        id: SettingId::EditorAutoPairMarkdown,
+        section: SettingsSection::Editor,
+        group: "使用成对的符号",
+        title: "匹配 Markdown 字符",
+        detail: "输入 * / _ / ` / $ 时自动补齐闭合符号并支持退格成对消除（关闭括号配对时自动失效）",
+        keywords: &[
+            "pair",
+            "markdown",
+            "symbol",
+            "autopair",
+            "符号",
+            "字符",
+            "配对",
+            "匹配",
+            "闭合符号",
+            "代码块",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::EditorEmojiAutocomplete,
+        section: SettingsSection::Editor,
+        group: "自动补全",
+        title: "开启 Emoji 自动补全",
+        detail: "实时模式下输入 :shortcode 时弹出浮动候选框，关闭后立即隐藏已有浮层",
+        keywords: &["emoji", "autocomplete", "suggest", "表情", "自动补全", "补全", "候选"],
+    },
+    SettingMeta {
+        id: SettingId::EditorExpandSimpleBlock,
+        section: SettingsSection::Editor,
+        group: "即时渲染",
+        title: "显示当前块元素的 Markdown 源码（支持标题等块元素）",
+        detail: "关闭后聚焦标题时隐藏 # 前缀，聚焦链接定义与脚注定义保持渲染态",
+        keywords: &[
+            "live",
+            "render",
+            "expand",
+            "heading",
+            "simple",
+            "source",
+            "即时渲染",
+            "标题",
+            "块元素",
+            "源码",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::EditorCopyMarkdown,
+        section: SettingsSection::Editor,
+        group: "默认复制行为 (Ctrl+C)",
+        title: "当复制纯文本时复制 Markdown 源码",
+        detail: "关闭后实时模式 Ctrl+C / Ctrl+X 写入渲染后纯文本；源码模式与代码块/公式/HTML/YAML 内始终原样复制",
+        keywords: &["copy", "markdown", "plain", "ctrl+c", "clipboard", "复制", "纯文本", "源码", "剪贴板"],
+    },
+    SettingMeta {
+        id: SettingId::EditorLineWiseCopyCut,
+        section: SettingsSection::Editor,
+        group: "默认复制行为 (Ctrl+C)",
+        title: "无选区时复制或剪切整行",
+        detail: "在实时与源码模式下，无选区按 Ctrl+C 复制当前整行，按 Ctrl+X 移除整行及换行符",
+        keywords: &["copy", "cut", "line", "linewise", "复制", "剪切", "整行", "无选区"],
+    },
+    SettingMeta {
+        id: SettingId::EditorDefaultLineEnding,
+        section: SettingsSection::Editor,
+        group: "默认换行符",
+        title: "新文件的默认换行符",
+        detail: "仅作用于新建空白文档及尚无换行符的单行文档；打开已有文件保持原换行符",
+        keywords: &["line ending", "eol", "lf", "crlf", "unix", "windows", "换行符", "换行"],
+    },
+    SettingMeta {
+        id: SettingId::EditorTypewriterMode,
+        section: SettingsSection::Editor,
+        group: "打字机模式",
+        title: "启用打字机模式",
+        detail: "首尾增加半屏留白使首末行均可居中显示（快捷键 F9）",
+        keywords: &["typewriter", "center", "middle", "f9", "打字机", "打字机模式", "居中"],
+    },
+    SettingMeta {
+        id: SettingId::EditorFocusMode,
+        section: SettingsSection::Editor,
+        group: "打字机模式",
+        title: "启用专注模式",
+        detail: "淡化非当前块或段落，聚焦正在编辑的内容（快捷键 F8）",
+        keywords: &["focus", "dim", "opacity", "f8", "专注", "专注模式", "淡化"],
+    },
+    SettingMeta {
+        id: SettingId::EditorTypewriterMiddle,
+        section: SettingsSection::Editor,
+        group: "打字机模式",
+        title: "在打字机模式下，始终保证光标在屏幕中间",
+        detail: "移动光标或编辑时自动将当前行平稳滚动至视口中央",
+        keywords: &["typewriter", "caret", "middle", "center", "scroll", "打字机", "光标", "中间", "居中"],
+    },
+    SettingMeta {
+        id: SettingId::EditorTurnOffTypewriterFocus,
+        section: SettingsSection::Editor,
+        group: "打字机模式",
+        title: "关闭 打字机模式 / 专注模式",
+        detail: "同时关闭打字机模式与专注模式，并跨窗口同步状态",
+        keywords: &["turn off", "disable", "reset", "typewriter", "focus", "关闭", "打字机", "专注"],
+    },
     // ── 图像 ──
     SettingMeta {
         id: SettingId::ImageSaveMode,
@@ -468,25 +617,9 @@ pub const CATALOG: &[SettingMeta] = &[
         ],
     },
     SettingMeta {
-        id: SettingId::MdAutoPairBrackets,
-        section: SettingsSection::Markdown,
-        group: "输入与自动配对",
-        title: "自动配对括号和引号",
-        detail: "输入括号与引号时按语境自动补齐右侧符号并支持跳过右符号",
-        keywords: &["pair", "bracket", "quote", "autopair", "括号", "引号", "配对", "补齐"],
-    },
-    SettingMeta {
-        id: SettingId::MdAutoPairMarkdown,
-        section: SettingsSection::Markdown,
-        group: "输入与自动配对",
-        title: "自动配对 Markdown 符号",
-        detail: "输入 * / _ / ` / $ 时自动补齐闭合符号（第 3 个 ` 自动豁免以便输入代码块）",
-        keywords: &["pair", "markdown", "symbol", "autopair", "符号", "配对", "代码块"],
-    },
-    SettingMeta {
         id: SettingId::MdRemapCjkPunctuation,
         section: SettingsSection::Markdown,
-        group: "输入与自动配对",
+        group: "输入与标点兼容",
         title: "中文标点兼容",
         detail: "中文输入法下支持 ··· 建代码块、》 空格引用、- 【】 任务框、【TOC】 目录与 ——— 分割线",
         keywords: &["cjk", "chinese", "punctuation", "ime", "中文", "标点", "输入法", "全角"],
@@ -629,17 +762,36 @@ mod tests {
 
     #[test]
     fn multi_term_and_query_narrows_results() {
-        // 命中同一卡片分组「输入与自动配对」下的全部 3 项，再叠加关键词可进一步精确收窄。
-        let paired_group = search_settings("自动 配对");
-        assert_eq!(count_group_items(&paired_group), 3);
+        // 命中同一卡片分组「使用成对的符号」下的两项，再叠加关键词可进一步精确收窄。
+        let paired_group = search_settings("配对 匹配");
+        assert_eq!(count_group_items(&paired_group), 2);
 
-        let bracket_only = search_settings("自动 配对 括号");
+        let bracket_only = search_settings("配对 引号");
         assert_eq!(count_group_items(&bracket_only), 1);
-        assert_eq!(bracket_only[0].items, vec![SettingId::MdAutoPairBrackets]);
+        assert_eq!(bracket_only[0].items, vec![SettingId::EditorAutoPairBrackets]);
 
-        let markdown_only = search_settings("自动 配对 闭合符号");
+        let markdown_only = search_settings("配对 闭合符号");
         assert_eq!(count_group_items(&markdown_only), 1);
-        assert_eq!(markdown_only[0].items, vec![SettingId::MdAutoPairMarkdown]);
+        assert_eq!(markdown_only[0].items, vec![SettingId::EditorAutoPairMarkdown]);
+    }
+
+    #[test]
+    fn editor_settings_groups_and_keywords_are_searchable() {
+        let groups = groups_for_section(SettingsSection::Editor);
+        assert_eq!(groups.len(), 7);
+        assert_eq!(groups[0].group, "默认缩进");
+        assert_eq!(groups[1].group, "使用成对的符号");
+        assert_eq!(groups[2].group, "自动补全");
+        assert_eq!(groups[3].group, "即时渲染");
+        assert_eq!(groups[4].group, "默认复制行为 (Ctrl+C)");
+        assert_eq!(groups[5].group, "默认换行符");
+        assert_eq!(groups[6].group, "打字机模式");
+
+        assert_eq!(search_settings("缩进")[0].section, SettingsSection::Editor);
+        assert_eq!(search_settings("emoji")[0].items, vec![SettingId::EditorEmojiAutocomplete]);
+        assert_eq!(search_settings("crlf")[0].items, vec![SettingId::EditorDefaultLineEnding]);
+        assert!(search_settings("打字机")[0].items.contains(&SettingId::EditorTypewriterMode));
+        assert!(search_settings("专注")[0].items.contains(&SettingId::EditorFocusMode));
     }
 
     #[test]
@@ -664,7 +816,7 @@ mod tests {
             let groups = groups_for_section(section);
             assert!(!groups.is_empty(), "分组 {:?} 不能为空", section);
         }
-        assert_eq!(seen.len(), 37);
+        assert_eq!(seen.len(), 48);
     }
 
     #[test]
