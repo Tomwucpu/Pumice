@@ -696,6 +696,22 @@ fn parse_css_font_style(raw: Option<&str>) -> (FontStyle, u8) {
     }
 }
 
+fn normalize_line_metrics(width: f64, ascent: f64, raw_descent: f64) -> Option<(f64, f64, f64)> {
+    // GPUI 在 Windows DirectWrite 下返回负值 descent，而 merman 要求非负下行距离。
+    let descent = raw_descent.abs();
+    if width.is_finite()
+        && ascent.is_finite()
+        && descent.is_finite()
+        && width >= 0.0
+        && ascent >= 0.0
+        && descent >= 0.0
+    {
+        Some((width, ascent, descent))
+    } else {
+        None
+    }
+}
+
 impl LineTextMeasurer for GpuiLineTextMeasurer {
     fn measure_line(&self, text: &str, style: &TextStyle) -> Option<LineTextMetrics> {
         if !style.font_size.is_finite() || style.font_size <= 0.0 {
@@ -733,16 +749,24 @@ impl LineTextMeasurer for GpuiLineTextMeasurer {
         let mut width = 0.0_f64;
         let mut used_cjk = false;
         for ch in text.chars() {
-            let adv = if let Ok(sz) = self.text_system.advance(primary_id, size_px, ch) {
+            // DirectWrite 的 GetGlyphIndices 对缺字返回 GlyphId(0)（.notdef）而非错误；
+            // 宽字符/CJK 优先走 CJK 字体测宽，避免落入西文字体的 .notdef 框宽导致中文被低估。
+            let adv = if is_likely_wide_char(ch) {
+                used_cjk = true;
+                if let Some(cid) = cjk_id
+                    && let Ok(sz) = self.text_system.advance(cid, size_px, ch)
+                {
+                    f64::from(f32::from(sz.width))
+                } else {
+                    style.font_size
+                }
+            } else if let Ok(sz) = self.text_system.advance(primary_id, size_px, ch) {
                 f64::from(f32::from(sz.width))
             } else if let Some(cid) = cjk_id
                 && let Ok(sz) = self.text_system.advance(cid, size_px, ch)
             {
                 used_cjk = true;
                 f64::from(f32::from(sz.width))
-            } else if is_likely_wide_char(ch) {
-                used_cjk = true;
-                style.font_size
             } else if ch == ' ' {
                 style.font_size * 0.28
             } else {
@@ -753,22 +777,14 @@ impl LineTextMeasurer for GpuiLineTextMeasurer {
             }
         }
         let mut ascent = f64::from(f32::from(self.text_system.ascent(primary_id, size_px)));
-        let mut descent = f64::from(f32::from(self.text_system.descent(primary_id, size_px)));
+        let mut descent = f64::from(f32::from(self.text_system.descent(primary_id, size_px))).abs();
         if used_cjk && let Some(cid) = cjk_id {
             ascent = ascent.max(f64::from(f32::from(self.text_system.ascent(cid, size_px))));
-            descent = descent.max(f64::from(f32::from(self.text_system.descent(cid, size_px))));
+            descent = descent.max(
+                f64::from(f32::from(self.text_system.descent(cid, size_px))).abs(),
+            );
         }
-        let value = if width.is_finite()
-            && ascent.is_finite()
-            && descent.is_finite()
-            && width >= 0.0
-            && ascent >= 0.0
-            && descent >= 0.0
-        {
-            Some((width, ascent, descent))
-        } else {
-            None
-        };
+        let value = normalize_line_metrics(width, ascent, descent);
         if let Ok(mut guard) = self.cache.lock() {
             if guard.len() >= MAX_MEASURE_CACHE_ENTRIES {
                 guard.clear();
@@ -861,16 +877,24 @@ fn build_merman_renderer(
         SvgPipeline::resvg_safe().with_native_math_fallback(NativeMathFallbackPolicy::FallbackToSourceText);
     // 默认采用 Studio 深浅主题与经典样式；不全局锁定 layout: dagre，使 Mindmap 默认走四周展开的 cose-bilkent 布局。
     // DrawList / NativeCompact 路径在 dagre 下要求非 HTML 标签与直线边，故单独注入兼容默认项。
+    // Studio 主题 connector_width=1.5 会按 strokeWidth 等比放大 ER 端点标记（zeroOrMore 达 54px），
+    // 默认 80px rankSpacing 会使关系标签遮挡空心圆上半部分，故默认适当放宽 ER 行距（源码配置仍可覆盖）。
+    // Studio 原生主题还会将甘特图默认字号从 Mermaid 标准 11px 抬高到 14px，导致 10d 等较短任务条内文字溢出左移，
+    // 故显式保持 11px 任务字号与 12px 分组字号（与 Typora 一致，源码配置仍可覆盖）。
     let site_config = if compact_draw_list {
         MermaidConfig::from_value(serde_json::json!({
             "look": "classic",
             "htmlLabels": false,
             "flowchart": { "htmlLabels": false, "curve": "linear" },
+            "er": { "rankSpacing": 132 },
+            "gantt": { "fontSize": 11, "sectionFontSize": 12 },
             "fontFamily": "\"Segoe UI Variable Text\", \"Microsoft YaHei\", \"Segoe UI\", sans-serif",
         }))
     } else {
         MermaidConfig::from_value(serde_json::json!({
             "look": "classic",
+            "er": { "rankSpacing": 132 },
+            "gantt": { "fontSize": 11, "sectionFontSize": 12 },
             "fontFamily": "\"Segoe UI Variable Text\", \"Microsoft YaHei\", \"Segoe UI\", sans-serif",
         }))
     };
@@ -1016,7 +1040,18 @@ fn render_diagram_with_session(
     if control.is_cancelled() {
         return RenderOutcome::Cancelled;
     }
-    let svg: Arc<str> = Arc::from(output.svg());
+    // 原生主题 Mindmap 的 defaultMindmapNode 已绘制完整圆角描边，移除 merman 冗余底边横线以免回退 SVG 时露出。
+    let svg: Arc<str> = if output.svg().contains("data-merman-mindmap-root")
+        && output.svg().contains(r#"<line class="node-line-" "#)
+    {
+        Arc::from(
+            output
+                .svg()
+                .replace(r#"<line class="node-line-" "#, r#"<line class="node-line-" display="none" "#),
+        )
+    } else {
+        Arc::from(output.svg())
+    };
     if svg.len() > 4_000_000 {
         return RenderOutcome::Finished(Err("Mermaid SVG 输出过大".to_owned()));
     }
@@ -1570,5 +1605,587 @@ mod tests {
         assert_eq!(parse_css_font_style(Some("italic")).0, FontStyle::Italic);
         assert!(is_likely_wide_char('中'));
         assert!(!is_likely_wide_char('A'));
+    }
+
+    #[test]
+    fn normalize_line_metrics_accepts_negative_directwrite_descent() {
+        assert_eq!(
+            normalize_line_metrics(52.5, 14.2, -3.6),
+            Some((52.5, 14.2, 3.6))
+        );
+        assert_eq!(
+            normalize_line_metrics(52.5, 14.2, 3.6),
+            Some((52.5, 14.2, 3.6))
+        );
+        assert_eq!(normalize_line_metrics(-1.0, 14.2, -3.6), None);
+        assert_eq!(normalize_line_metrics(10.0, f64::NAN, -3.6), None);
+    }
+
+    #[test]
+    fn state_diagram_v2_centers_plain_state_nodes_and_preserves_titled_states() {
+        let session = MermanSession::new().expect("session init");
+        let mut fonts = FontState::new();
+        let state_11_4 = concat!(
+            "stateDiagram-v2\n",
+            "    [*] --> Idle\n",
+            "    Idle --> Editing : 键入字符\n",
+            "    Editing --> Parsing : 防抖触发\n",
+            "    Parsing --> Rendered : 解析成功\n",
+            "    Parsing --> ErrorState : 语法异常\n",
+            "    ErrorState --> Editing : 修正内容\n",
+            "    Rendered --> [*]",
+        );
+        let DiagramGraphic::Vector(draw_list) = render_sync(
+            &DiagramKey {
+                source: state_11_4.to_owned(),
+                dark: false,
+            },
+            &session,
+            &mut fonts,
+        )
+        .expect("11.4 state render")
+        else {
+            panic!("expected Vector DrawList for 11.4 stateDiagram-v2");
+        };
+        let centered_labels: Vec<String> = draw_list
+            .groups()
+            .iter()
+            .filter_map(|group| {
+                let cx = diagram_vector::state_node_text_center_x(draw_list.family(), group)?;
+                assert!(cx.abs() < 1e-6, "expected node center x=0, got {cx}");
+                group.items.iter().find_map(|item| match item {
+                    merman::draw_list::DrawItem::Text(t) => Some(t.text.clone()),
+                    _ => None,
+                })
+            })
+            .collect();
+        for expected in ["Idle", "Editing", "Parsing", "Rendered", "ErrorState"] {
+            assert!(
+                centered_labels.iter().any(|label| label == expected),
+                "expected plain state node `{expected}` to be centered, got {centered_labels:?}"
+            );
+        }
+
+        // 带多行描述分隔线的状态节点（rectWithTitle）与 note 不得被误判为纯矩形状态节点。
+        let titled_and_note = concat!(
+            "stateDiagram-v2\n",
+            "    S1 : 第一行描述\n",
+            "    S1 : 第二行描述\n",
+            "    note right of S1 : 注释文本\n",
+        );
+        let DiagramGraphic::Vector(titled_list) = render_sync(
+            &DiagramKey {
+                source: titled_and_note.to_owned(),
+                dark: false,
+            },
+            &session,
+            &mut fonts,
+        )
+        .expect("titled state render")
+        else {
+            panic!("expected Vector DrawList for titled stateDiagram-v2");
+        };
+        assert!(
+            titled_list
+                .groups()
+                .iter()
+                .all(|group| diagram_vector::state_node_text_center_x(titled_list.family(), group)
+                    .is_none()),
+            "rectWithTitle and note groups should keep merman's original text anchors"
+        );
+    }
+
+    #[test]
+    fn er_diagram_emits_circle_cutouts_and_respects_monospace_column_width() {
+        struct MockDirectWriteMeasurer;
+        impl LineTextMeasurer for MockDirectWriteMeasurer {
+            fn measure_line(&self, text: &str, style: &TextStyle) -> Option<LineTextMetrics> {
+                if text.contains('\n') || text.contains('\r') {
+                    return None;
+                }
+                let is_mono = diagram_vector::pick_font_family_from_css(style.font_family.as_deref())
+                    == crate::ui::theme::MONO_FONT;
+                // 模拟 Cascadia Code（约 0.62em/字）显著宽于比例字体（约 0.45em/字）。
+                let char_em = if is_mono { 0.62 } else { 0.45 };
+                let width = text.chars().count() as f64 * style.font_size * char_em;
+                let (w, a, d) = normalize_line_metrics(
+                    width,
+                    style.font_size * 0.95,
+                    -(style.font_size * 0.25),
+                )?;
+                Some(LineTextMetrics::new(w, a, d))
+            }
+        }
+
+        let er_11_5 = concat!(
+            "erDiagram\n",
+            "    DOCUMENT ||--o{ SECTION : contains\n",
+            "    SECTION ||--|{ BLOCK : has\n",
+            "    DOCUMENT {\n",
+            "        string id PK\n",
+            "        string title\n",
+            "        string version\n",
+            "    }\n",
+            "    BLOCK {\n",
+            "        string type\n",
+            "        text content\n",
+            "    }",
+        );
+
+        let theme = build_flat_studio_theme(Appearance::Light)
+            .expect("flat studio theme")
+            .with_precedence(ThemePrecedence::Source)
+            .with_background(LIGHT_PAGE_BG);
+        let policy = TextMeasurementPolicy::from_line_measurer(
+            TextMeasurementProfileIdentity::new(
+                MeasurementProfileId::new("pumice.test-directwrite").unwrap(),
+                "1",
+            )
+            .unwrap(),
+            MockDirectWriteMeasurer,
+        );
+        let renderer = Renderer::builder()
+            .with_site_config(MermaidConfig::from_value(serde_json::json!({
+                "look": "classic",
+                "htmlLabels": false,
+                "flowchart": { "htmlLabels": false, "curve": "linear" },
+                "fontFamily": "\"Segoe UI Variable Text\", \"Microsoft YaHei\", \"Segoe UI\", sans-serif",
+            })))
+            .with_svg_pipeline(
+                SvgPipeline::resvg_safe()
+                    .with_native_math_fallback(NativeMathFallbackPolicy::FallbackToSourceText),
+            )
+            .with_native_theme(theme)
+            .with_background(LIGHT_PAGE_BG)
+            .with_text_measurement_policy(policy)
+            .build()
+            .expect("custom ER renderer");
+
+        // 透明画布下 ER zeroOrMore（||--o{）边携带 circle_cutouts，确认 DrawList 会产生圆形挖空。
+        let transparent_theme = build_flat_studio_theme(Appearance::Light)
+            .expect("flat studio theme")
+            .with_precedence(ThemePrecedence::Source)
+            .with_background(Color::rgba(0, 0, 0, 0));
+        let transparent_renderer = Renderer::builder()
+            .with_site_config(MermaidConfig::from_value(serde_json::json!({
+                "look": "classic",
+                "htmlLabels": false,
+                "flowchart": { "htmlLabels": false, "curve": "linear" },
+                "er": { "rankSpacing": 132 },
+                "fontFamily": "\"Segoe UI Variable Text\", \"Microsoft YaHei\", \"Segoe UI\", sans-serif",
+            })))
+            .with_svg_pipeline(
+                SvgPipeline::resvg_safe()
+                    .with_native_math_fallback(NativeMathFallbackPolicy::FallbackToSourceText),
+            )
+            .with_native_theme(transparent_theme)
+            .with_background(Color::rgba(0, 0, 0, 0))
+            .build()
+            .expect("transparent ER renderer");
+        let DrawListOutcome::Output(transparent_list) =
+            render_draw_list_fast(&transparent_renderer, er_11_5, OperationControl::new())
+        else {
+            panic!("expected Vector DrawList for transparent ER diagram");
+        };
+        let mut circle_cutout_top_y = None::<f64>;
+        for group in transparent_list.groups() {
+            for item in &group.items {
+                if let merman::draw_list::DrawItem::WindowedPath { window, .. } = item {
+                    for circle in &window.circle_cutouts {
+                        circle_cutout_top_y = Some(circle.center[1] - circle.radius);
+                    }
+                }
+            }
+        }
+        let circle_top = circle_cutout_top_y
+            .expect("expected ER zeroOrMore circle_cutouts on transparent canvas");
+        // 验证放宽 rankSpacing 后，contains 标签背景盒不再压盖 zeroOrMore 空心圆顶部。
+        let contains_bottom = transparent_list
+            .groups()
+            .iter()
+            .filter(|g| g.role == merman::draw_list::DrawRole::EdgeLabel)
+            .find_map(|g| {
+                let has_contains = g.items.iter().any(|item| {
+                    matches!(item, merman::draw_list::DrawItem::Text(t) if t.text == "contains")
+                });
+                if !has_contains {
+                    return None;
+                }
+                g.items.iter().find_map(|item| match item {
+                    merman::draw_list::DrawItem::Rect { bounds, .. } => {
+                        Some(bounds.y + bounds.height)
+                    }
+                    _ => None,
+                })
+            })
+            .expect("expected contains edge label rect");
+        assert!(
+            contains_bottom <= circle_top,
+            "ER `contains` label overlaps zeroOrMore circle: contains_bottom={contains_bottom}, circle_top={circle_top}"
+        );
+
+        let DrawListOutcome::Output(draw_list) =
+            render_draw_list_fast(&renderer, er_11_5, OperationControl::new())
+        else {
+            panic!("expected Vector DrawList for 11.5 erDiagram");
+        };
+
+        // 验证 `string` 列右边界（与 `id` 之间的竖线）严格留有安全余量，不再发生文本撞穿分隔线。
+        let mut checked_string_col = false;
+        for group in draw_list.groups() {
+            let string_item = group.items.iter().find_map(|item| match item {
+                merman::draw_list::DrawItem::Text(t) if t.text == "string" => Some(t),
+                _ => None,
+            });
+            let id_item = group.items.iter().find_map(|item| match item {
+                merman::draw_list::DrawItem::Text(t) if t.text == "id" => Some(t),
+                _ => None,
+            });
+            if let (Some(string_t), Some(id_t)) = (string_item, id_item) {
+                let expected_string_w = 6.0 * string_t.style.size * 0.62;
+                let col_gap = id_t.position[0] - string_t.position[0];
+                assert!(
+                    col_gap >= expected_string_w + 15.0,
+                    "ER monospace `string` column too narrow: col_gap={col_gap}, text_w={expected_string_w}"
+                );
+                checked_string_col = true;
+            }
+        }
+        assert!(checked_string_col, "expected DOCUMENT `string`/`id` columns");
+    }
+
+    #[test]
+    fn gantt_11_6_keeps_all_task_labels_inside_bars_and_compacts_axis_ticks() {
+        struct MockWinMeasurer;
+        impl LineTextMeasurer for MockWinMeasurer {
+            fn measure_line(&self, text: &str, style: &TextStyle) -> Option<LineTextMetrics> {
+                if text.contains('\n') || text.contains('\r') {
+                    return None;
+                }
+                let mut width = 0.0;
+                for ch in text.chars() {
+                    width += if is_likely_wide_char(ch) {
+                        style.font_size
+                    } else if ch == ' ' {
+                        style.font_size * 0.28
+                    } else {
+                        style.font_size * 0.56
+                    };
+                }
+                let (w, a, d) = normalize_line_metrics(
+                    width,
+                    style.font_size * 0.92,
+                    -(style.font_size * 0.24),
+                )?;
+                Some(LineTextMetrics::new(w, a, d))
+            }
+        }
+
+        let gantt_11_6 = concat!(
+            "gantt\n",
+            "    title Markdown 编辑器开发里程碑\n",
+            "    dateFormat  YYYY-MM-DD\n",
+            "    section 解析层\n",
+            "    CommonMark 规范      :done,    p1, 2026-01-01, 20d\n",
+            "    GFM 扩展语法         :done,    p2, after p1, 15d\n",
+            "    section 渲染层\n",
+            "    MathJax v4 集成      :active,  r1, after p2, 14d\n",
+            "    Mermaid 11.13 集成   :         r2, after r1, 10d",
+        );
+
+        let theme = build_flat_studio_theme(Appearance::Light)
+            .expect("flat studio theme")
+            .with_precedence(ThemePrecedence::Source)
+            .with_background(LIGHT_PAGE_BG);
+        let policy = TextMeasurementPolicy::from_line_measurer(
+            TextMeasurementProfileIdentity::new(
+                MeasurementProfileId::new("pumice.test-gantt-directwrite").unwrap(),
+                "1",
+            )
+            .unwrap(),
+            MockWinMeasurer,
+        );
+        let renderer = Renderer::builder()
+            .with_site_config(MermaidConfig::from_value(serde_json::json!({
+                "look": "classic",
+                "htmlLabels": false,
+                "gantt": { "fontSize": 11, "sectionFontSize": 12 },
+                "fontFamily": "\"Segoe UI Variable Text\", \"Microsoft YaHei\", \"Segoe UI\", sans-serif",
+            })))
+            .with_svg_pipeline(
+                SvgPipeline::resvg_safe()
+                    .with_native_math_fallback(NativeMathFallbackPolicy::FallbackToSourceText),
+            )
+            .with_native_theme(theme)
+            .with_background(LIGHT_PAGE_BG)
+            .with_text_measurement_policy(policy)
+            .build()
+            .expect("gantt renderer");
+
+        let DrawListOutcome::Output(draw_list) =
+            render_draw_list_fast(&renderer, gantt_11_6, OperationControl::new())
+        else {
+            panic!("expected Vector DrawList for 11.6 gantt");
+        };
+
+        let mut bars = HashMap::new();
+        for group in draw_list.groups() {
+            if group.role == merman::draw_list::DrawRole::Node
+                && let Some(id) = group.id.as_deref()
+                && let Some(merman::draw_list::DrawItem::Rect { bounds, .. }) = group.items.first()
+            {
+                bars.insert(id.to_owned(), *bounds);
+            }
+        }
+        assert_eq!(bars.len(), 4, "expected 4 gantt task bars");
+
+        let mut checked_tasks = 0usize;
+        let mut compacted_ticks = 0usize;
+        for group in draw_list.groups() {
+            let id = group.id.as_deref().unwrap_or("");
+            if let Some(bar_id) = id.strip_suffix("-text")
+                && let Some(bar) = bars.get(bar_id)
+            {
+                let text = group
+                    .items
+                    .iter()
+                    .find_map(|item| match item {
+                        merman::draw_list::DrawItem::Text(t) => Some(t),
+                        _ => None,
+                    })
+                    .expect("task label text");
+                assert_eq!(
+                    text.anchor,
+                    merman::draw_list::DrawTextAnchor::Middle,
+                    "task `{}` should stay centered inside its bar instead of overflowing outside",
+                    text.text
+                );
+                assert!(
+                    text.position[0] > bar.x && text.position[0] < bar.x + bar.width,
+                    "task `{}` x={} outside bar [{}, {}]",
+                    text.text,
+                    text.position[0],
+                    bar.x,
+                    bar.x + bar.width
+                );
+                assert!(
+                    (text.style.size - 11.0).abs() < 1e-3,
+                    "expected gantt task font size 11, got {}",
+                    text.style.size
+                );
+                checked_tasks += 1;
+            }
+            if id.starts_with("bottom-tick-") {
+                for item in &group.items {
+                    if let merman::draw_list::DrawItem::Text(t) = item {
+                        let (new_size, dy_shift) =
+                            diagram_vector::gantt_tick_text_adjustment(draw_list.family(), group, t)
+                                .expect("expected bottom tick compaction");
+                        assert!((new_size - 11.0).abs() < 1e-3);
+                        assert!(dy_shift < 0.0);
+                        compacted_ticks += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked_tasks, 4, "expected all 4 gantt task labels checked");
+        assert!(compacted_ticks >= 4, "expected compacted bottom axis ticks");
+    }
+
+    #[test]
+    fn mindmap_11_8_suppresses_redundant_native_node_underline() {
+        let mindmap_11_8 = concat!(
+            "mindmap\n",
+            "  root((Typora 1.14.9))\n",
+            "    基础语法\n",
+            "      CommonMark\n",
+            "      GFM 表格与任务\n",
+            "    图表引擎\n",
+            "      Mermaid 11.13.0\n",
+            "      Venn & Ishikawa\n",
+            "    数学引擎\n",
+            "      MathJax v4\n",
+            "      LaTeX 定界符",
+        );
+        let session = MermanSession::new().expect("session init");
+        let mut fonts = FontState::new();
+        let DiagramGraphic::Vector(draw_list) = render_sync(
+            &DiagramKey {
+                source: mindmap_11_8.to_owned(),
+                dark: false,
+            },
+            &session,
+            &mut fonts,
+        )
+        .expect("11.8 mindmap render")
+        else {
+            panic!("expected Vector DrawList for 11.8 mindmap");
+        };
+
+        let suppressed: usize = draw_list
+            .groups()
+            .iter()
+            .filter(|group| {
+                diagram_vector::is_redundant_mindmap_node_underline(draw_list.family(), group, 1)
+            })
+            .count();
+        assert_eq!(
+            suppressed, 9,
+            "expected all 9 non-root defaultMindmapNode underlines to be suppressed"
+        );
+
+        // 经典非原生 Mermaid 主题下 .node-bkg 无外框描边，底部强调线应保留不被误删。
+        let classic_mindmap = format!("%%{{init: {{\"theme\": \"default\"}}}}%%\n{mindmap_11_8}");
+        let DiagramGraphic::Vector(classic_list) = render_sync(
+            &DiagramKey {
+                source: classic_mindmap,
+                dark: false,
+            },
+            &session,
+            &mut fonts,
+        )
+        .expect("classic mindmap render")
+        else {
+            panic!("expected Vector DrawList for classic mindmap");
+        };
+        let classic_suppressed: usize = classic_list
+            .groups()
+            .iter()
+            .filter(|group| {
+                diagram_vector::is_redundant_mindmap_node_underline(classic_list.family(), group, 1)
+            })
+            .count();
+        assert_eq!(
+            classic_suppressed, 0,
+            "classic unstroked mindmap nodes must keep their accent underline"
+        );
+    }
+
+    #[test]
+    fn class_11_3_extends_native_header_to_divider_and_centers_compartments() {
+        let class_11_3 = concat!(
+            "classDiagram\n",
+            "    class Document {\n",
+            "        +String title\n",
+            "        +Map frontMatter\n",
+            "        +parse() AST\n",
+            "    }\n",
+            "    class BlockNode {\n",
+            "        <<abstract>>\n",
+            "        +render() HTMLElement\n",
+            "    }\n",
+            "    class MathBlock {\n",
+            "        +String tex\n",
+            "        +render() HTMLElement\n",
+            "    }\n",
+            "    Document \"1\" *-- \"*\" BlockNode\n",
+            "    BlockNode <|-- MathBlock",
+        );
+        let session = MermanSession::new().expect("session init");
+        let mut fonts = FontState::new();
+        let DiagramGraphic::Vector(draw_list) = render_sync(
+            &DiagramKey {
+                source: class_11_3.to_owned(),
+                dark: false,
+            },
+            &session,
+            &mut fonts,
+        )
+        .expect("11.3 class render")
+        else {
+            panic!("expected Vector DrawList for 11.3 classDiagram");
+        };
+
+        let mut patched_nodes = 0usize;
+        for group in draw_list.groups() {
+            if group.role != merman::draw_list::DrawRole::Node {
+                continue;
+            }
+            let patch = diagram_vector::analyze_class_node_group(draw_list.family(), group)
+                .expect("expected native class node patch");
+            assert!(
+                patch.defer_outer_stroke,
+                "outer border stroke should be deferred after native header fill"
+            );
+
+            let merman::draw_list::DrawItem::Rect { bounds: outer, .. } = group.items[0] else {
+                panic!("expected outer rect");
+            };
+            let merman::draw_list::DrawItem::Path(header) = &group.items[1] else {
+                panic!("expected native header path");
+            };
+            let orig_hb = match header.commands.as_slice() {
+                [_, _, _, _, merman::draw_list::DrawPathCommand::LineTo { end: [_, y] }, ..] => *y,
+                _ => panic!("unexpected header path shape"),
+            };
+            let mut dividers: Vec<f64> = group
+                .items
+                .iter()
+                .skip(2)
+                .filter_map(|item| match item {
+                    merman::draw_list::DrawItem::Path(p) if p.paint.fill.is_none() => {
+                        match p.commands.as_slice() {
+                            [
+                                merman::draw_list::DrawPathCommand::MoveTo { end: [_, y0] },
+                                merman::draw_list::DrawPathCommand::LineTo { end: [_, y1] },
+                            ] if (y0 - y1).abs() <= 1e-3 => Some(*y0),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                })
+                .collect();
+            dividers.sort_by(|a, b| a.total_cmp(b));
+            assert_eq!(dividers.len(), 2, "expected 2 class dividers");
+            assert!(
+                dividers[0] > orig_hb + 1.0,
+                "merman dagre/svg header should have had gap before patch: orig_hb={orig_hb}, d1={}",
+                dividers[0]
+            );
+            assert!(
+                (patch.header_bottom - dividers[0]).abs() < 1e-6,
+                "patched header_bottom={} must align flush with divider1_y={}",
+                patch.header_bottom,
+                dividers[0]
+            );
+
+            // 验证表头文本被水平居中到卡片中心，且方法栏（含空属性栏后的 BlockNode）在分隔带内垂直居中。
+            let outer_cx = outer.x + outer.width * 0.5;
+            let mut saw_centered_header = false;
+            let mut saw_centered_method = false;
+            for (idx, item) in group.items.iter().enumerate() {
+                if let merman::draw_list::DrawItem::Text(t) = item {
+                    let (dy_shift, centered_x) = patch.text_adjustments[idx]
+                        .expect("class text should have compartment adjustment");
+                    let new_baseline = t.position[1] + t.dy + dy_shift;
+                    if t.position[1] <= dividers[0] {
+                        assert!(
+                            centered_x.is_some_and(|x| (x - outer_cx).abs() < 1e-6),
+                            "header text `{}` should be horizontally centered",
+                            t.text
+                        );
+                        assert!(
+                            new_baseline > outer.y && new_baseline < dividers[0],
+                            "header text `{}` outside header band",
+                            t.text
+                        );
+                        saw_centered_header = true;
+                    } else if t.position[1] > dividers[1] {
+                        assert!(centered_x.is_none(), "method text stays left-aligned");
+                        let visual_mid = new_baseline - 0.25 * t.style.size;
+                        let band_mid = (dividers[1] + outer.y + outer.height) * 0.5;
+                        assert!(
+                            (visual_mid - band_mid).abs() < 1e-6,
+                            "method text `{}` should be vertically centered in methods band",
+                            t.text
+                        );
+                        saw_centered_method = true;
+                    }
+                }
+            }
+            assert!(saw_centered_header && saw_centered_method);
+            patched_nodes += 1;
+        }
+        assert_eq!(patched_nodes, 3, "expected Document, BlockNode, MathBlock");
     }
 }

@@ -6,9 +6,10 @@ use gpui::{
     size,
 };
 use merman::draw_list::{
-    DrawBox, DrawColor, DrawFontFamily, DrawFontStyle, DrawGenericFontFamily, DrawGroupEffects,
-    DrawGroupTransform, DrawItem, DrawList, DrawLocalClip, DrawPaint, DrawPath, DrawPathCommand,
-    DrawStroke, DrawTextAnchor, DrawTextBaseline, DrawTextStyle,
+    DrawBox, DrawColor, DrawFontFamily, DrawFontStyle, DrawGenericFontFamily, DrawGroup,
+    DrawGroupEffects, DrawGroupTransform, DrawItem, DrawList, DrawLocalClip, DrawPaint, DrawPath,
+    DrawPathCommand, DrawRole, DrawStroke, DrawText, DrawTextAnchor, DrawTextBaseline,
+    DrawTextStyle,
 };
 
 use crate::ui::theme::{MONO_FONT, UI_FONT};
@@ -66,6 +67,7 @@ pub(super) fn paint_draw_list(
         canvas_bg: vp.canvas,
     };
 
+    let family = draw_list.family();
     for group in draw_list.groups() {
         let effects = group.effects.unwrap_or(DrawGroupEffects {
             transform: None,
@@ -77,9 +79,122 @@ pub(super) fn paint_draw_list(
             continue;
         }
         let transform = effects.transform;
+        let center_text_x = state_node_text_center_x(family, group);
+        let class_patch = analyze_class_node_group(family, group);
         let paint_items = |window: &mut Window, cx: &mut App| {
-            for item in &group.items {
-                paint_item(&ctx, item, transform, opacity, window, cx);
+            for (item_index, item) in group.items.iter().enumerate() {
+                if is_redundant_mindmap_node_underline(family, group, item_index) {
+                    continue;
+                }
+                if let Some(patch) = class_patch.as_ref() {
+                    if item_index == 0
+                        && patch.defer_outer_stroke
+                        && let DrawItem::Rect {
+                            bounds,
+                            radius,
+                            paint,
+                        } = item
+                    {
+                        paint_rect_item(
+                            &ctx,
+                            *bounds,
+                            *radius,
+                            DrawPaint {
+                                fill: paint.fill,
+                                stroke: None,
+                            },
+                            transform,
+                            opacity,
+                            window,
+                        );
+                        continue;
+                    }
+                    if item_index == 1
+                        && let DrawItem::Path(header) = item
+                    {
+                        let mut patched_cmds = header.commands.clone();
+                        if let [_, _, _, _, DrawPathCommand::LineTo { end: [_, y4] }, DrawPathCommand::LineTo { end: [_, y5] }, DrawPathCommand::Close] =
+                            patched_cmds.as_mut_slice()
+                        {
+                            *y4 = patch.header_bottom;
+                            *y5 = patch.header_bottom;
+                        }
+                        let patched_path = DrawPath {
+                            commands: patched_cmds,
+                            paint: header.paint,
+                            start_marker: header.start_marker,
+                            end_marker: header.end_marker,
+                            clips: header.clips.clone(),
+                        };
+                        paint_draw_path(&ctx, &patched_path, transform, opacity, window);
+                        continue;
+                    }
+                    if let DrawItem::Text(text) = item
+                        && let Some((dy_shift, centered_x)) =
+                            patch.text_adjustments.get(item_index).and_then(|v| *v)
+                    {
+                        let (position, anchor) = match centered_x {
+                            Some(cx_x) => ([cx_x, text.position[1] + dy_shift], DrawTextAnchor::Middle),
+                            None => ([text.position[0], text.position[1] + dy_shift], text.anchor),
+                        };
+                        paint_text_run(
+                            &ctx,
+                            &text.text,
+                            position,
+                            text.dy,
+                            anchor,
+                            text.baseline,
+                            &text.style,
+                            transform,
+                            opacity,
+                            window,
+                            cx,
+                        );
+                        continue;
+                    }
+                }
+                if let DrawItem::Text(text) = item
+                    && let Some((tick_size, dy_shift)) = gantt_tick_text_adjustment(family, group, text)
+                {
+                    let mut style = text.style.clone();
+                    style.size = tick_size;
+                    paint_text_run(
+                        &ctx,
+                        &text.text,
+                        [text.position[0], text.position[1] + dy_shift],
+                        text.dy,
+                        text.anchor,
+                        text.baseline,
+                        &style,
+                        transform,
+                        opacity,
+                        window,
+                        cx,
+                    );
+                    continue;
+                }
+                paint_item(&ctx, item, transform, opacity, center_text_x, window, cx);
+            }
+            if let Some(patch) = class_patch.as_ref()
+                && patch.defer_outer_stroke
+                && let Some(DrawItem::Rect {
+                    bounds,
+                    radius,
+                    paint,
+                }) = group.items.first()
+            {
+                paint_rect_item(
+                    &ctx,
+                    *bounds,
+                    *radius,
+                    DrawPaint {
+                        fill: None,
+                        stroke: paint.stroke,
+                    },
+                    transform,
+                    opacity,
+                    window,
+                );
             }
         };
         if let Some(clip) = effects.clip {
@@ -91,6 +206,266 @@ pub(super) fn paint_draw_list(
             paint_items(window, cx);
         }
     }
+}
+
+/// `merman` 0.13.1 在非 `layout-shoal` 布局的 `DrawList` 路径下，普通状态节点（`rect`）的标签会以左对齐
+/// 放置在最小槽宽左边缘（`-lw / 2`）；仅对该类纯矩形状态节点返回框内水平中心以恢复居中绘制。
+pub(super) fn state_node_text_center_x(family: &str, group: &DrawGroup) -> Option<f64> {
+    if !matches!(family, "state" | "stateDiagram") || group.role != DrawRole::Node {
+        return None;
+    }
+    let [DrawItem::Rect { bounds, .. }, rest @ ..] = group.items.as_slice() else {
+        return None;
+    };
+    if rest.is_empty()
+        || !rest.iter().all(|item| {
+            matches!(
+                item,
+                DrawItem::Text(text) if text.anchor == DrawTextAnchor::Start
+            )
+        })
+    {
+        return None;
+    }
+    Some(bounds.x + bounds.width * 0.5)
+}
+
+const GANTT_TICK_MAX_FONT_SIZE: f64 = 11.0;
+
+/// `merman` 原生主题（Studio）将甘特图坐标轴刻度字号硬编码为 `base_size`（14px），
+/// 在 `gantt.fontSize=11` 下显得过大拥挤；将其收紧至 11px 并保持底部刻度与网格线的 3px 间距。
+pub(super) fn gantt_tick_text_adjustment(
+    family: &str,
+    group: &DrawGroup,
+    text: &DrawText,
+) -> Option<(f64, f64)> {
+    if family != "gantt" || group.role != DrawRole::Annotation {
+        return None;
+    }
+    let id = group.id.as_deref()?;
+    let is_bottom = id.starts_with("bottom-tick-");
+    let is_top = !is_bottom && id.starts_with("top-tick-");
+    if (!is_bottom && !is_top) || text.style.size <= GANTT_TICK_MAX_FONT_SIZE + 0.5 {
+        return None;
+    }
+    let dy_shift = if is_bottom {
+        -(text.style.size - GANTT_TICK_MAX_FONT_SIZE)
+    } else {
+        0.0
+    };
+    Some((GANTT_TICK_MAX_FONT_SIZE, dy_shift))
+}
+
+/// `merman` 0.13.1 在原生主题（如 Studio）下为 `defaultMindmapNode` 绘制了完整圆角描边后，
+/// 仍沿用经典无描边主题逻辑在底部追加一条 `[left, bottom] -> [right, bottom]` 横线，
+/// 导致圆角下方露出突兀水平线；仅当底图路径已同时含填充与描边时跳过该冗余底线。
+pub(super) fn is_redundant_mindmap_node_underline(
+    family: &str,
+    group: &DrawGroup,
+    item_index: usize,
+) -> bool {
+    if family != "mindmap" || group.role != DrawRole::Node || item_index != 1 {
+        return false;
+    }
+    let (Some(DrawItem::Path(bg)), Some(DrawItem::Path(line))) =
+        (group.items.first(), group.items.get(1))
+    else {
+        return false;
+    };
+    if bg.paint.fill.is_none() || bg.paint.stroke.is_none() {
+        return false;
+    }
+    if line.paint.fill.is_some() || line.paint.stroke.is_none() {
+        return false;
+    }
+    let [
+        DrawPathCommand::MoveTo { end: [x0, y0] },
+        DrawPathCommand::LineTo { end: [x1, y1] },
+    ] = line.commands.as_slice()
+    else {
+        return false;
+    };
+    if (y0 - y1).abs() > 1e-3 {
+        return false;
+    }
+    let Some((min_x, _min_y, max_x, max_y)) = path_commands_bounds(&bg.commands) else {
+        return false;
+    };
+    (y0 - max_y).abs() <= 1e-2
+        && (x0.min(*x1) - min_x).abs() <= 1e-2
+        && (x0.max(*x1) - max_x).abs() <= 1e-2
+}
+
+fn path_commands_bounds(commands: &[DrawPathCommand]) -> Option<(f64, f64, f64, f64)> {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut push = |[x, y]: [f64; 2]| {
+        if x.is_finite() && y.is_finite() {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    };
+    for &cmd in commands {
+        match cmd {
+            DrawPathCommand::MoveTo { end }
+            | DrawPathCommand::LineTo { end }
+            | DrawPathCommand::ArcTo { end, .. } => push(end),
+            DrawPathCommand::QuadTo { control, end } => {
+                push(control);
+                push(end);
+            }
+            DrawPathCommand::CubicTo {
+                control1,
+                control2,
+                end,
+            } => {
+                push(control1);
+                push(control2);
+                push(end);
+            }
+            DrawPathCommand::Close => {}
+        }
+    }
+    if min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite() {
+        Some((min_x, min_y, max_x, max_y))
+    } else {
+        None
+    }
+}
+
+/// 类图原生卡片节点绘制修正：
+/// 1. `merman` 0.13.1 在非 `layout-shoal` + `htmlLabels:false` 路径下，蓝色表头底边短于 `divider1_y` 约 8px，形成白缝；
+/// 2. GPUI `outline` 为内向描边，先画外框再画表头填充会半覆盖顶部边框，将外框描边延迟到顶层绘制以消除拼接感；
+/// 3. 将表头、属性栏与方法栏文本块在各自分隔带内垂直居中（表头单行并恢复水平居中），消除上大下小的偏移。
+#[derive(Debug, Clone)]
+pub(super) struct ClassNodePatch {
+    pub(super) header_bottom: f64,
+    pub(super) defer_outer_stroke: bool,
+    pub(super) text_adjustments: Vec<Option<(f64, Option<f64>)>>,
+}
+
+pub(super) fn analyze_class_node_group(family: &str, group: &DrawGroup) -> Option<ClassNodePatch> {
+    if !matches!(family, "class" | "classDiagram") || group.role != DrawRole::Node {
+        return None;
+    }
+    let Some(DrawItem::Rect {
+        bounds: outer,
+        paint: outer_paint,
+        ..
+    }) = group.items.first()
+    else {
+        return None;
+    };
+    if outer_paint.fill.is_none() {
+        return None;
+    }
+    let Some(DrawItem::Path(header)) = group.items.get(1) else {
+        return None;
+    };
+    if header.paint.fill.is_none() || header.paint.stroke.is_some() {
+        return None;
+    }
+    let [
+        DrawPathCommand::MoveTo { .. },
+        DrawPathCommand::QuadTo { .. },
+        DrawPathCommand::LineTo { .. },
+        DrawPathCommand::QuadTo { .. },
+        DrawPathCommand::LineTo { end: [_, hb1] },
+        DrawPathCommand::LineTo { end: [_, hb2] },
+        DrawPathCommand::Close,
+    ] = header.commands.as_slice()
+    else {
+        return None;
+    };
+    if (hb1 - hb2).abs() > 1e-3 {
+        return None;
+    }
+
+    let outer_top = outer.y;
+    let outer_bottom = outer.y + outer.height;
+    let outer_left = outer.x;
+    let outer_right = outer.x + outer.width;
+    let mut dividers = Vec::new();
+    for item in group.items.iter().skip(2) {
+        if let DrawItem::Path(path) = item
+            && path.paint.fill.is_none()
+            && path.paint.stroke.is_some()
+            && let [
+                DrawPathCommand::MoveTo { end: [x0, y0] },
+                DrawPathCommand::LineTo { end: [x1, y1] },
+            ] = path.commands.as_slice()
+            && (y0 - y1).abs() <= 1e-3
+            && (x0.min(*x1) - outer_left).abs() <= 1.0
+            && (x0.max(*x1) - outer_right).abs() <= 1.0
+            && *y0 > outer_top + 1.0
+            && *y0 < outer_bottom - 1.0
+        {
+            dividers.push(*y0);
+        }
+    }
+    dividers.sort_by(|a, b| a.total_cmp(b));
+    dividers.dedup_by(|a, b| (*a - *b).abs() <= 0.5);
+
+    let header_bottom = match dividers.first().copied() {
+        Some(d1) if d1 > *hb1 => d1,
+        _ => *hb1,
+    };
+
+    let mut band_edges = Vec::with_capacity(dividers.len() + 2);
+    band_edges.push(outer_top);
+    band_edges.extend(dividers.iter().copied());
+    band_edges.push(outer_bottom);
+
+    let mut text_adjustments = vec![None; group.items.len()];
+    let outer_center_x = outer_left + outer.width * 0.5;
+    for (band_idx, window) in band_edges.windows(2).enumerate() {
+        let (band_top, band_bottom) = (window[0], window[1]);
+        let mut indices = Vec::new();
+        let mut min_top = f64::INFINITY;
+        let mut max_bottom = f64::NEG_INFINITY;
+        for (idx, item) in group.items.iter().enumerate().skip(2) {
+            if let DrawItem::Text(text) = item {
+                let baseline_y = text.position[1] + text.dy;
+                if baseline_y > band_top && baseline_y <= band_bottom {
+                    indices.push((idx, baseline_y, text.anchor));
+                    min_top = min_top.min(baseline_y - 0.72 * text.style.size);
+                    max_bottom = max_bottom.max(baseline_y + 0.22 * text.style.size);
+                }
+            }
+        }
+        if indices.is_empty() {
+            continue;
+        }
+        let content_h = max_bottom - min_top;
+        let band_h = band_bottom - band_top;
+        let dy_shift = if content_h > 0.0 && content_h < band_h {
+            (band_top + band_bottom) * 0.5 - (min_top + max_bottom) * 0.5
+        } else {
+            0.0
+        };
+        for &(idx, baseline_y, anchor) in &indices {
+            let centered_x = if band_idx == 0 && anchor == DrawTextAnchor::Start {
+                let same_line_count = indices
+                    .iter()
+                    .filter(|&&(_, other_y, _)| (other_y - baseline_y).abs() <= 0.5)
+                    .count();
+                (same_line_count == 1).then_some(outer_center_x)
+            } else {
+                None
+            };
+            text_adjustments[idx] = Some((dy_shift, centered_x));
+        }
+    }
+
+    Some(ClassNodePatch {
+        header_bottom,
+        defer_outer_stroke: outer_paint.stroke.is_some(),
+        text_adjustments,
+    })
 }
 
 struct PaintCtx {
@@ -197,6 +572,7 @@ fn paint_item(
     item: &DrawItem,
     transform: Option<DrawGroupTransform>,
     opacity: f32,
+    center_text_x: Option<f64>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -206,35 +582,7 @@ fn paint_item(
             radius,
             paint,
         } => {
-            if transform.is_some_and(has_rotation_or_skew) {
-                let pts = [
-                    [bounds.x, bounds.y],
-                    [bounds.x + bounds.width, bounds.y],
-                    [bounds.x + bounds.width, bounds.y + bounds.height],
-                    [bounds.x, bounds.y + bounds.height],
-                ];
-                paint_polygon(ctx, &pts, *paint, transform, opacity, window);
-                return;
-            }
-            let rect = ctx.map_box(*bounds, transform);
-            let rad = px((*radius as f32 * ctx.stroke_scale(transform)).max(0.0));
-            if let Some(fill_col) = paint.fill {
-                let mut quad = fill(rect, to_hsla(fill_col, opacity));
-                quad.corner_radii = Corners::all(rad);
-                window.paint_quad(quad);
-            }
-            if let Some(stroke) = paint.stroke {
-                if stroke.dash.is_none() {
-                    let w = px((stroke.width as f32 * ctx.stroke_scale(transform)).max(1.0 / ctx.display_dpi));
-                    let mut quad = outline(rect, to_hsla(stroke.color, opacity), BorderStyle::Solid);
-                    quad.corner_radii = Corners::all(rad);
-                    quad.border_widths = Edges::all(w);
-                    window.paint_quad(quad);
-                } else {
-                    let cmds = rounded_rect_commands(*bounds, *radius);
-                    paint_commands(ctx, &cmds, DrawPaint { fill: None, stroke: Some(stroke) }, transform, opacity, window);
-                }
-            }
+            paint_rect_item(ctx, *bounds, *radius, *paint, transform, opacity, window);
         }
         DrawItem::Circle {
             center,
@@ -285,16 +633,36 @@ fn paint_item(
                         );
                         window.paint_quad(fill(cut_bounds, bg_hsla));
                     }
+                    for circle in &clip_win.circle_cutouts {
+                        paint_ellipse(
+                            ctx,
+                            circle.center,
+                            [circle.radius, circle.radius],
+                            DrawPaint {
+                                fill: Some(bg),
+                                stroke: None,
+                            },
+                            transform,
+                            opacity,
+                            window,
+                        );
+                    }
                 }
             });
         }
         DrawItem::Text(text) => {
+            let (position, anchor) = match center_text_x {
+                Some(cx_x) if text.anchor == DrawTextAnchor::Start => {
+                    ([cx_x, text.position[1]], DrawTextAnchor::Middle)
+                }
+                _ => (text.position, text.anchor),
+            };
             paint_text_run(
                 ctx,
                 &text.text,
-                text.position,
+                position,
                 text.dy,
-                text.anchor,
+                anchor,
                 text.baseline,
                 &text.style,
                 transform,
@@ -319,6 +687,56 @@ fn paint_item(
                     cx,
                 );
             }
+        }
+    }
+}
+
+fn paint_rect_item(
+    ctx: &PaintCtx,
+    bounds: DrawBox,
+    radius: f64,
+    paint: DrawPaint,
+    transform: Option<DrawGroupTransform>,
+    opacity: f32,
+    window: &mut Window,
+) {
+    if transform.is_some_and(has_rotation_or_skew) {
+        let pts = [
+            [bounds.x, bounds.y],
+            [bounds.x + bounds.width, bounds.y],
+            [bounds.x + bounds.width, bounds.y + bounds.height],
+            [bounds.x, bounds.y + bounds.height],
+        ];
+        paint_polygon(ctx, &pts, paint, transform, opacity, window);
+        return;
+    }
+    let rect = ctx.map_box(bounds, transform);
+    let rad = px((radius as f32 * ctx.stroke_scale(transform)).max(0.0));
+    if let Some(fill_col) = paint.fill {
+        let mut quad = fill(rect, to_hsla(fill_col, opacity));
+        quad.corner_radii = Corners::all(rad);
+        window.paint_quad(quad);
+    }
+    if let Some(stroke) = paint.stroke {
+        if stroke.dash.is_none() {
+            let w = px((stroke.width as f32 * ctx.stroke_scale(transform)).max(1.0 / ctx.display_dpi));
+            let mut quad = outline(rect, to_hsla(stroke.color, opacity), BorderStyle::Solid);
+            quad.corner_radii = Corners::all(rad);
+            quad.border_widths = Edges::all(w);
+            window.paint_quad(quad);
+        } else {
+            let cmds = rounded_rect_commands(bounds, radius);
+            paint_commands(
+                ctx,
+                &cmds,
+                DrawPaint {
+                    fill: None,
+                    stroke: Some(stroke),
+                },
+                transform,
+                opacity,
+                window,
+            );
         }
     }
 }
