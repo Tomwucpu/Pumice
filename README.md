@@ -9,7 +9,7 @@ cargo run --release -p pumice
 cargo test --workspace
 ```
 
-使用标题栏切换侧边栏、外观与偏好设置，侧栏切换文件树和大纲（Ctrl+O 打开文件）。内容区左下角切换实时和源码模式，右下角查看字数统计；Ctrl+F 查找、Ctrl+Shift+P 打开命令面板、Ctrl+Shift+L 折叠侧栏、Ctrl+K 编辑链接、Ctrl+Shift+M 插入公式块、Ctrl+Shift+C 复制可见文本。使用 Ctrl+V 粘贴剪贴板图片。保存与另存为可使用 Ctrl+S 和 Ctrl+Shift+S。
+使用标题栏切换侧边栏、文件/视图菜单、外观与偏好设置（可在「快捷键」分组中自定义快捷键），侧栏切换文件树和大纲（Ctrl+O 打开文件、Ctrl+P 快速打开）。内容区左下角切换实时、源码与只读预览模式，右下角查看字数统计；Ctrl+F 查找、Ctrl+Shift+P 打开命令面板、Ctrl+Shift+L 折叠侧栏、Ctrl+K 编辑链接、Ctrl+Shift+M 插入公式块、Ctrl+Shift+C 复制纯文本。使用 Ctrl+V 粘贴剪贴板图片。保存与另存为可使用 Ctrl+S 和 Ctrl+Shift+S。
 
 在实时模式中，点击已渲染的块级公式或 Mermaid 图表右上角工具栏的「预览」，可在编辑区内滚轮缩放、拖拽平移，按 Esc 关闭。
 
