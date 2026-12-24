@@ -91,7 +91,7 @@ pub fn margins_for(kind: TopBlockKind, metrics: &BlockMetrics) -> (f32, f32) {
             let fn_gap = metrics.heading * 0.9;
             (fn_gap, fn_gap)
         }
-        Code | CodeChunk | Math | Html => (metrics.code, metrics.code),
+        Code | CodeChunk { .. } | Math | Html => (metrics.code, metrics.code),
         Toc => (metrics.toc, metrics.toc),
         FrontMatter => (0., metrics.heading),
         // 可编辑空段沿用正文间距，输入首字时保持原位。
@@ -123,7 +123,10 @@ pub enum TopBlockKind {
     Rule,
     Empty,
     ListChunk { ordered: bool },
-    CodeChunk,
+    CodeChunk {
+        first: bool,
+        last: bool,
+    },
     Alert(AlertKind),
     Toc,
     FootnoteDef,
@@ -524,14 +527,23 @@ impl BlockTree {
                 return;
             }
             for (ix, body) in (begin..end).step_by(128).enumerate() {
-                let first = if body == begin { n.first_line } else { body };
-                let last = if body + 128 >= end {
+                let is_first = ix == 0;
+                let is_last = body + 128 >= end;
+                let first = if is_first { n.first_line } else { body };
+                let last = if is_last {
                     n.last_line
                 } else {
                     body + 127
                 };
-                let mut chunk = ctx.line_node(TopBlockKind::CodeChunk, first, last);
-                if ix == 0 {
+                let mut chunk = ctx.line_node(
+                    TopBlockKind::CodeChunk {
+                        first: is_first,
+                        last: is_last,
+                    },
+                    first,
+                    last,
+                );
+                if is_first {
                     chunk.gap_before = effective_gap;
                 }
                 out.push(chunk);
@@ -771,7 +783,9 @@ impl BlockTree {
             // 文末一个换行是段内续行，无需段前距；连续同组切片无缝衔接。
             if (n.kind == K::Empty && n.range.is_empty() && n.first_line == p.last_line + 1)
                 || p.last_line == n.first_line
-                || (n.kind == K::CodeChunk && p.kind == n.kind && p.range.end == n.range.start)
+                || (matches!(n.kind, K::CodeChunk { first: false, .. })
+                    && matches!(p.kind, K::CodeChunk { .. })
+                    && p.range.end == n.range.start)
                 || matches!(n.kind, K::QuoteChunk { first: false, .. })
                 || n.kind == K::DetailsFooter
             {
@@ -1104,7 +1118,60 @@ mod tests {
 
         let nested_code = format!("- title\n\n  ```rust\n{}  ```\n", "  let x = 1;\n".repeat(130));
         let tc = BlockTree::build(&nested_code, &Markdown::parse(&nested_code));
-        assert!(tc.items.iter().filter(|n| n.kind == TopBlockKind::CodeChunk).count() >= 2);
+        let code_chunks: Vec<_> = tc
+            .items
+            .iter()
+            .filter(|n| matches!(n.kind, TopBlockKind::CodeChunk { .. }))
+            .collect();
+        assert_eq!(code_chunks.len(), 2);
+        assert_eq!(
+            code_chunks[0].kind,
+            TopBlockKind::CodeChunk {
+                first: true,
+                last: false,
+            }
+        );
+        assert_eq!(
+            code_chunks[1].kind,
+            TopBlockKind::CodeChunk {
+                first: false,
+                last: true,
+            }
+        );
+        assert_eq!(code_chunks[1].gap_before, 0.0);
+
+        // 超过 256 行的顶层代码块应拆出首/中/尾三段连续分片且相邻分片零间距。
+        let huge_code = format!("```rust\n{}```\n", "let x = 1;\n".repeat(300));
+        let th = BlockTree::build(&huge_code, &Markdown::parse(&huge_code));
+        let huge_chunks: Vec<_> = th
+            .items
+            .iter()
+            .filter(|n| matches!(n.kind, TopBlockKind::CodeChunk { .. }))
+            .collect();
+        assert_eq!(huge_chunks.len(), 3);
+        assert_eq!(
+            huge_chunks[0].kind,
+            TopBlockKind::CodeChunk {
+                first: true,
+                last: false,
+            }
+        );
+        assert_eq!(
+            huge_chunks[1].kind,
+            TopBlockKind::CodeChunk {
+                first: false,
+                last: false,
+            }
+        );
+        assert_eq!(huge_chunks[1].gap_before, 0.0);
+        assert_eq!(
+            huge_chunks[2].kind,
+            TopBlockKind::CodeChunk {
+                first: false,
+                last: true,
+            }
+        );
+        assert_eq!(huge_chunks[2].gap_before, 0.0);
 
         let long_mermaid = format!(
             "```mermaid\ngraph TD\n{}```",

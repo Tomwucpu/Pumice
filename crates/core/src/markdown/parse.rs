@@ -1357,8 +1357,19 @@ impl Markdown {
                                 }
                             }
                             content = content_start..content_end;
-                            // 嵌套在引用/列表内的围栏代码块：隐藏每行正文前导的容器前缀与列表续行缩进。
-                            if open_prefix_len > 0
+                            // 仅当围栏代码块真正嵌套在引用/列表/脚注容器内时，才隐藏每行正文前导的容器前缀与续行缩进；
+                            // 顶层围栏误带 1–3 个前导空格时不隐藏正文前导空格，消除实时与源码模式的缩进割裂。
+                            let in_container = container_quotes > 0
+                                || open.iter().any(|(k, _)| {
+                                    matches!(
+                                        k,
+                                        BlockKind::ListItem { .. }
+                                            | BlockKind::Quote
+                                            | BlockKind::FootnoteDef
+                                    )
+                                });
+                            if in_container
+                                && open_prefix_len > 0
                                 && content.start < content.end
                                 && let Some(body_slice) = text.get(content.clone())
                             {

@@ -53,10 +53,21 @@ pub fn plan_erase_with(
             });
         }
     }
+    let in_code_block = md
+        .code_block_at(at)
+        .or_else(|| at.checked_sub(1).and_then(|p| md.code_block_at(p)))
+        .is_some_and(|b| {
+            if b.content.is_empty() {
+                b.fenced && b.close_line.is_some() && at == b.content.start
+            } else {
+                b.content.start <= at && at <= b.editable_content_end(text)
+            }
+        });
     let before = &text[..at];
     let after = &text[at..];
     if !forward {
-        if opts.effective_auto_pair_markdown() {
+        // 代码块内部禁用 Markdown 成对语法自动消除，仅保留括号/引号成对消除（对齐 Typora CodeMirror）。
+        if !in_code_block && opts.effective_auto_pair_markdown() {
             for (left, right) in [
                 ("**", "**"),
                 ("~~", "~~"),
@@ -170,15 +181,9 @@ pub fn plan_erase_with(
                 && at >= b.content.start
                 && at <= b.content.end
         }) {
-            let content = &text[code.content.clone()];
-            let content_end = code.content.start
-                + content
-                    .strip_suffix("\r\n")
-                    .or_else(|| content.strip_suffix('\n'))
-                    .unwrap_or(content)
-                    .len();
+            let content_end = code.editable_content_end(text);
             if at == content_end {
-                if content_end == code.content.start {
+                if code.is_single_empty(text) {
                     return Some(replace(code.range.clone(), ""));
                 }
                 return Some(edit(at..at, "", at));
@@ -191,72 +196,72 @@ pub fn plan_erase_with(
             .iter()
             .find(|b| b.fenced && b.close_line.is_some() && at == b.content.start)
         {
-            if text[code.content.clone()]
-                .trim_end_matches(['\r', '\n'])
-                .is_empty()
-            {
+            if code.is_single_empty(text) {
                 return Some(replace(code.range.clone(), ""));
             }
             return Some(edit(at..at, "", at));
         }
-        let start = before.rfind('\n').map_or(0, |i| i + 1);
-        let line = text[start..].split('\n').next().unwrap_or("");
-        let parsed_prefix = parse_prefix(line);
-        if parsed_prefix
-            .as_ref()
-            .is_none_or(|p| p.marker.is_empty())
-            && let Some(hide) = md.list_indent_hide_range(start, line)
-            && at == hide.end
-        {
-            let step = md
-                .item_mark_at(hide.end)
-                .map_or_else(|| indent_step_with(line, opts.indent), |mark| mark.marker.len().max(2));
-            let removed = trim_indent_step(&text[hide.clone()], step);
-            if removed > 0 {
-                return Some(edit(hide.start..hide.start + removed, "", at - removed));
-            }
-        }
-        if let Some(p) = parsed_prefix {
-            let body = &line[p.content..];
-            if at == start + p.content + 4
-                && ["[ ] ", "[x] ", "[X] "]
-                    .iter()
-                    .any(|s| body.starts_with(s))
+        // 代码块正文内禁用列表/引用/标题前缀剥离及 `\n\n` 双换行合并，退格严格只删单个字素或换行符。
+        if !in_code_block {
+            let start = before.rfind('\n').map_or(0, |i| i + 1);
+            let line = text[start..].split('\n').next().unwrap_or("");
+            let parsed_prefix = parse_prefix(line);
+            if parsed_prefix
+                .as_ref()
+                .is_none_or(|p| p.marker.is_empty())
+                && let Some(hide) = md.list_indent_hide_range(start, line)
+                && at == hide.end
             {
+                let step = md
+                    .item_mark_at(hide.end)
+                    .map_or_else(|| indent_step_with(line, opts.indent), |mark| mark.marker.len().max(2));
+                let removed = trim_indent_step(&text[hide.clone()], step);
+                if removed > 0 {
+                    return Some(edit(hide.start..hide.start + removed, "", at - removed));
+                }
+            }
+            if let Some(p) = parsed_prefix {
+                let body = &line[p.content..];
+                if at == start + p.content + 4
+                    && ["[ ] ", "[x] ", "[X] "]
+                        .iter()
+                        .any(|s| body.starts_with(s))
+                {
+                    return Some(replace(at - 4..at, ""));
+                }
+                if at == start + p.content {
+                    if let Some((p, n)) = dedent_line_with(line, start, opts.indent) {
+                        return Some(edit(p..p + n, "", at - n));
+                    }
+                    if !p.marker.is_empty() {
+                        let mut plan = replace(at - p.marker.len()..at, "");
+                        if p.ordered && opts.ol_style == OrderedListStyle::Increment {
+                            apply_renumber_tail(
+                                text,
+                                start + line.trim_end_matches('\r').len(),
+                                &p,
+                                p.number.unwrap_or(1),
+                                &mut plan,
+                            );
+                        }
+                        return Some(plan);
+                    }
+                    if let Some(i) = p.quote.rfind('>') {
+                        return Some(replace(start + i..at, ""));
+                    }
+                }
+            }
+            if let Some(prefix) = md.heading_prefix_range(start, line)
+                && at == prefix.end
+            {
+                return Some(replace(prefix, ""));
+            }
+            if at == start && before.ends_with("\r\n\r\n") {
                 return Some(replace(at - 4..at, ""));
             }
-            if at == start + p.content {
-                if let Some((p, n)) = dedent_line_with(line, start, opts.indent) {
-                    return Some(edit(p..p + n, "", at - n));
-                }
-                if !p.marker.is_empty() {
-                    let mut plan = replace(at - p.marker.len()..at, "");
-                    if p.ordered && opts.ol_style == OrderedListStyle::Increment {
-                        apply_renumber_tail(
-                            text,
-                            start + line.trim_end_matches('\r').len(),
-                            &p,
-                            p.number.unwrap_or(1),
-                            &mut plan,
-                        );
-                    }
-                    return Some(plan);
-                }
-                if let Some(i) = p.quote.rfind('>') {
-                    return Some(replace(start + i..at, ""));
-                }
+            if at == start && before.ends_with("\n\n") {
+                return Some(replace(at - 2..at, ""));
             }
-        }
-        if let Some(prefix) = md.heading_prefix_range(start, line)
-            && at == prefix.end
-        {
-            return Some(replace(prefix, ""));
-        }
-        if at == start && before.ends_with("\r\n\r\n") {
-            return Some(replace(at - 4..at, ""));
-        }
-        if at == start && before.ends_with("\n\n") {
-            return Some(replace(at - 2..at, ""));
         }
     }
     // 在正文内部删去最后一个字素时，两个标记要一起消失。

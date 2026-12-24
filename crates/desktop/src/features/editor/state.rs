@@ -172,7 +172,7 @@ pub(super) fn build_est_heights_live(items: &[TopBlock]) -> Vec<f32> {
                 TopBlockKind::Heading(3) => lines * 34.3,
                 TopBlockKind::Heading(4) => lines * 28.0,
                 TopBlockKind::Heading(_) => lines * 22.4,
-                TopBlockKind::Code | TopBlockKind::CodeChunk => lines * 24.0 + 38.0,
+                TopBlockKind::Code | TopBlockKind::CodeChunk { .. } => lines * 24.0 + 38.0,
                 TopBlockKind::Table => lines * 34.0 + 16.0,
                 TopBlockKind::Rule => EST_LIVE_LINE_H,
                 TopBlockKind::Math => 42.0,
@@ -716,15 +716,40 @@ pub(super) enum SourceLabel {
     ReadOnly(&'static str),
 }
 
-pub(super) struct CodeRowInfo {
+/// 源码卡片语法高亮来源。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum SourceCardHighlight {
+    CodeBlock(usize),
+    HtmlBlock(usize),
+    Plain,
+}
+
+/// 统一源码卡片容器的块级描述（覆盖普通代码块、超长分片 CodeChunk、Mermaid/公式/HTML 展开源码卡）。
+pub(super) struct SourceCardSpec {
     pub block_start: usize,
+    pub chunk_key: usize,
+    pub first_body_line: usize,
+    pub last_body_line: usize,
+    pub block_first_body_line: usize,
+    pub total_lines: usize,
+    pub empty_placeholder: bool,
+    pub show_top: bool,
+    pub show_bottom: bool,
     pub fenced: bool,
     pub label: Option<SourceLabel>,
     pub copy_range: Range<usize>,
-    pub first_of_code: bool,
-    pub last_of_code: bool,
-    pub gutter_w: Pixels,
+    pub show_line_numbers: bool,
+    pub wrap_lines: bool,
+    pub highlight: SourceCardHighlight,
+}
+
+/// 源码卡片内部单行渲染的轻量上下文（仅承载行级数据，不绘制卡片外壳）。
+#[derive(Clone, Copy)]
+pub(super) struct CodeLineContext {
     pub line_number: Option<usize>,
+    pub no_wrap: bool,
+    pub empty_placeholder: bool,
+    pub highlight: SourceCardHighlight,
 }
 
 #[derive(Clone, Debug)]
@@ -1436,6 +1461,17 @@ pub(super) fn reveal_scroll(list: &ListState, item: usize) -> Option<ListOffset>
     list.bounds_for_item(item)
         .is_none()
         .then(|| top_aligned(item))
+}
+
+/// 统一判定围栏代码块是否为单行空块（兼容 ```` ```\n``` ```` 与 ```` ```\n\n``` ```` 两种空块形态）。
+pub(super) fn is_single_empty_code_block(doc: &Document, block: &CodeBlock) -> bool {
+    if !block.fenced {
+        return false;
+    }
+    if block.content.is_empty() {
+        return true;
+    }
+    matches!(doc.slice(block.content.clone()).as_str(), "" | "\n" | "\r\n")
 }
 
 pub(super) fn code_block_body_lines(doc: &Document, block: &CodeBlock) -> (usize, usize) {
@@ -2341,5 +2377,36 @@ mod tests {
         let updates: Vec<(usize, f32)> = local.iter().map(|&ix| (ix, 26.0)).collect();
         table.set_measured_batch(&updates);
         assert!(table.has_unmeasured_near(1000, 48));
+    }
+
+    #[test]
+    fn code_block_single_empty_and_body_lines_cover_all_blank_shapes() {
+        // 紧凑空块 ` ```\n``` `：单行空块，body lines 指向闭围栏占位行。
+        let compact = "```java\n```";
+        let doc_c = Document::new(compact);
+        let md_c = Markdown::parse(compact);
+        assert!(super::is_single_empty_code_block(&doc_c, &md_c.code_blocks[0]));
+        assert_eq!(super::code_block_body_lines(&doc_c, &md_c.code_blocks[0]), (1, 1));
+
+        // 单空行块 ` ```\n\n``` `：单行空块，body lines = (1, 1)。
+        let single = "```java\n\n```";
+        let doc_s = Document::new(single);
+        let md_s = Markdown::parse(single);
+        assert!(super::is_single_empty_code_block(&doc_s, &md_s.code_blocks[0]));
+        assert_eq!(super::code_block_body_lines(&doc_s, &md_s.code_blocks[0]), (1, 1));
+
+        // 多行空块 ` ```\n\n\n``` `：非单行空块，body lines = (1, 2)。
+        let multi = "```java\n\n\n```";
+        let doc_m = Document::new(multi);
+        let md_m = Markdown::parse(multi);
+        assert!(!super::is_single_empty_code_block(&doc_m, &md_m.code_blocks[0]));
+        assert_eq!(super::code_block_body_lines(&doc_m, &md_m.code_blocks[0]), (1, 2));
+
+        // 含首末空行的代码块：body lines 完整覆盖首空行与末空行。
+        let edged = "```java\n\nqwe\n\n```";
+        let doc_e = Document::new(edged);
+        let md_e = Markdown::parse(edged);
+        assert!(!super::is_single_empty_code_block(&doc_e, &md_e.code_blocks[0]));
+        assert_eq!(super::code_block_body_lines(&doc_e, &md_e.code_blocks[0]), (1, 3));
     }
 }

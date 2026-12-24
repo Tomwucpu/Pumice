@@ -63,32 +63,6 @@ impl EditorView {
                 || (range.start >= block.range.start && range.end <= block.range.end))
     }
 
-    /// 判断指定源码行是否处于编辑态或展开/收起动画中的 HTML 源码区。
-    pub(super) fn html_source_at_line(&self, line: usize, focused: bool) -> Option<&HtmlBlock> {
-        if self.editor.source {
-            return None;
-        }
-        let doc = &self.editor.doc;
-        let syntax = self.editor.view_syntax()?;
-        let line_start = doc.line_start(line);
-        let block = syntax.html_block_at(line_start).or_else(|| {
-            let line_end = doc.line_end(line);
-            syntax.html_blocks.iter().find(|b| {
-                let first = doc.line_at(b.range.start);
-                let last = doc.line_at(b.range.end.saturating_sub(1).max(b.range.start));
-                line >= first && line <= last && b.range.start < line_end
-            })
-        })?;
-        let active = self.html_edit == Some(block.range.start)
-            || self.editing_html(block, focused)
-            || self
-                .source_reveals
-                .borrow()
-                .snapshot(RevealKind::Html, block.range.start)
-                .is_some();
-        active.then_some(block)
-    }
-
     /// 估算 HTML 源码块自身的自然像素高度（用于展开动画首帧与高度表估算）。
     pub(super) fn estimate_html_source_height(
         &self,

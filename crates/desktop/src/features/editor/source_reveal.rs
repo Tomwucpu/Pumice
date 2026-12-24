@@ -130,13 +130,6 @@ impl SourceRevealAnimator {
         true
     }
 
-    /// 枚举当前仍可见源码（展开中、已展开或收起中）的所有同类型块偏移。
-    pub fn visible_starts(&self, kind: RevealKind) -> impl Iterator<Item = usize> + '_ {
-        self.entries
-            .keys()
-            .filter_map(move |&(k, start)| (k == kind).then_some(start))
-    }
-
     /// 文档发生替换编辑后同步平移各动画条目的块起始字节偏移。
     pub fn shift_edit(&mut self, range: Range<usize>, inserted_len: usize) {
         if self.entries.is_empty() {

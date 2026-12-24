@@ -5,10 +5,14 @@ use pumice_core::{TopBlock, TopBlockKind as K};
 
 use super::{
     EditorView, alert_meta,
-    code_block,
+    code_block, layout,
     source_reveal::{RevealKind, RevealSnapshot},
+    state::{
+        CodeLineContext, SourceCardHighlight, SourceCardSpec, SourceLabel,
+        code_block_body_lines, code_block_copy_range,
+    },
 };
-use crate::ui::theme::{Theme, metrics};
+use crate::ui::theme::{Theme, fade, metrics};
 
 impl EditorView {
     #[allow(clippy::too_many_arguments)]
@@ -22,9 +26,7 @@ impl EditorView {
         window: &mut Window,
         cx: &App,
     ) -> AnyElement {
-        let (doc, _) = self.editor.view();
         let mut body = div().flex().flex_col().w(width);
-        let mut code_hover: Option<(SharedString, usize)> = None;
         let mut first_content = node.first_line;
         let mut end_content = node.last_line + 1;
         match node.kind {
@@ -96,14 +98,17 @@ impl EditorView {
                     return el;
                 }
             }
-            K::Code | K::CodeChunk => {
-                if let Some(block) = self.editor.view_syntax().and_then(|m| {
-                    m.code_block_at(node.range.start)
-                        .or_else(|| m.code_block_at(doc.line_end(node.first_line)))
-                }) {
-                    let hover_key: SharedString = format!("code:{}", block.range.start).into();
-                    let member = (1usize << (usize::BITS - 2)) | node.range.start;
-                    code_hover = Some((hover_key, member));
+            K::Code | K::CodeChunk { .. } => {
+                if let Some(el) = self.render_code_top_block(
+                    node,
+                    width,
+                    theme,
+                    entity,
+                    measure_only,
+                    window,
+                    cx,
+                ) {
+                    return el;
                 }
             }
             K::Toc => {
@@ -282,18 +287,12 @@ impl EditorView {
             body = body.child(ret_row);
         }
 
-        let body_el: AnyElement = if let Some((hover_key, member)) = code_hover {
-            wrap_code_hover(body, node.range.start, hover_key, member, entity)
-        } else {
-            body.into_any_element()
-        };
-
         div()
             .flex()
             .pt(px(node.gap_before))
             .justify_center()
             .w_full()
-            .child(body_el)
+            .child(body)
             .into_any_element()
     }
 
@@ -497,34 +496,638 @@ impl EditorView {
         }
         Some(ret_row.into_any_element())
     }
-}
-
-#[inline(never)]
-fn wrap_code_hover(
-    body: Div,
-    block_start: usize,
-    hover_key: SharedString,
-    member: usize,
-    entity: &Entity<EditorView>,
-) -> AnyElement {
-    let hover_owner = entity.clone();
-    let pad = px(metrics::CODE_PAD_OUTER);
-    body.id(("code-block-hover", block_start))
-        .relative()
-        .on_hover(move |&is_hovered, _, cx| {
-            hover_owner.update(cx, |this, cx| {
-                this.set_hover_member(hover_key.clone(), member, is_hovered, cx);
-            });
-        })
-        .child(
+    /// 独立渲染普通代码块与超长代码块分片，走统一块级卡片容器。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn render_code_top_block(
+        &self,
+        node: &TopBlock,
+        width: Pixels,
+        theme: Theme,
+        entity: &Entity<Self>,
+        measure_only: bool,
+        window: &mut Window,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let (doc, _) = self.editor.view();
+        let block = self
+            .editor
+            .view_syntax()
+            .and_then(|m| {
+                m.code_block_at(node.range.start)
+                    .or_else(|| m.code_block_at(doc.line_end(node.first_line)))
+            })
+            .filter(|b| !b.fenced || !b.content.is_empty() || b.close_line.is_some())?;
+        let (show_top, show_bottom) = match node.kind {
+            K::CodeChunk { first, last } => (first, last),
+            _ => (true, true),
+        };
+        let spec = self.build_code_card_spec(
+            block,
+            node.range.start,
+            node.first_line,
+            node.last_line,
+            show_top,
+            show_bottom,
+        );
+        let card = self.render_source_card(spec, width, theme, entity, measure_only, window, cx);
+        Some(
             div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(-pad)
-                .right(-pad),
+                .flex()
+                .pt(px(node.gap_before))
+                .justify_center()
+                .w_full()
+                .child(card)
+                .into_any_element(),
         )
-        .into_any_element()
+    }
+
+    /// 由 `CodeBlock` 构建统一源码卡片描述（覆盖普通代码、分片代码、Mermaid 与 ` ```math `）。
+    fn build_code_card_spec(
+        &self,
+        block: &pumice_core::CodeBlock,
+        chunk_key: usize,
+        node_first_line: usize,
+        node_last_line: usize,
+        show_top: bool,
+        show_bottom: bool,
+    ) -> SourceCardSpec {
+        let (doc, _) = self.editor.view();
+        let (block_first_body, block_last_body) = code_block_body_lines(doc, block);
+        let empty_placeholder = block.fenced && block.content.is_empty() && block.close_line.is_some();
+        let first_body_line = if empty_placeholder {
+            block_first_body
+        } else {
+            node_first_line.max(block_first_body)
+        };
+        let last_body_line = if empty_placeholder {
+            block_last_body
+        } else {
+            node_last_line.min(block_last_body).max(first_body_line)
+        };
+        let total_lines = block_last_body.saturating_sub(block_first_body) + 1;
+        let label = if !block.fenced {
+            None
+        } else if self.is_mermaid_code_block_enabled(block) {
+            Some(SourceLabel::ReadOnly("mermaid"))
+        } else if block.is_math_fence_with(self.markdown_options.code_block_math) {
+            Some(SourceLabel::ReadOnly("LaTeX"))
+        } else {
+            Some(SourceLabel::Editable {
+                language: block.language.clone(),
+                info_span: block.info_span.clone(),
+            })
+        };
+        SourceCardSpec {
+            block_start: block.range.start,
+            chunk_key,
+            first_body_line,
+            last_body_line,
+            block_first_body_line: block_first_body,
+            total_lines,
+            empty_placeholder,
+            show_top,
+            show_bottom,
+            fenced: block.fenced,
+            label,
+            copy_range: code_block_copy_range(doc, block),
+            show_line_numbers: self.markdown_settings.show_code_line_numbers,
+            wrap_lines: self.markdown_settings.code_line_wrapping,
+            highlight: SourceCardHighlight::CodeBlock(block.range.start),
+        }
+    }
+
+    /// 根据展开类型构造 Mermaid / 块级公式 / HTML 源码卡片描述。
+    fn build_reveal_card_spec(&self, node: &TopBlock, wrap: &RevealWrap) -> Option<SourceCardSpec> {
+        let (doc, _) = self.editor.view();
+        let syntax = self.editor.view_syntax()?;
+        match wrap.kind {
+            RevealKind::Mermaid => {
+                let block = syntax
+                    .code_block_at(wrap.start)
+                    .or_else(|| syntax.code_block_at(doc.line_end(node.first_line)))?;
+                Some(self.build_code_card_spec(
+                    block,
+                    block.range.start,
+                    node.first_line,
+                    node.last_line,
+                    true,
+                    true,
+                ))
+            }
+            RevealKind::Math => {
+                if let Some(block) = syntax
+                    .code_block_at(wrap.start)
+                    .filter(|b| b.is_math_fence_with(self.markdown_options.code_block_math))
+                {
+                    return Some(self.build_code_card_spec(
+                        block,
+                        block.range.start,
+                        node.first_line,
+                        node.last_line,
+                        true,
+                        true,
+                    ));
+                }
+                let formula = self.math_by_start(wrap.start)?;
+                let open_line = doc.line_at(formula.open.start);
+                let close_line = doc.line_at(formula.close.start);
+                let (first_body_line, last_body_line, empty_placeholder, copy_range) =
+                    if open_line == close_line {
+                        (
+                            open_line,
+                            open_line,
+                            false,
+                            super::math_edit::math_copy_range(doc, &formula),
+                        )
+                    } else if formula.content.is_empty() {
+                        (
+                            close_line,
+                            close_line,
+                            true,
+                            formula.content.start..formula.content.start,
+                        )
+                    } else {
+                        let first = doc.line_at(formula.content.start);
+                        let last = close_line.saturating_sub(1).max(first);
+                        (
+                            first,
+                            last,
+                            false,
+                            super::math_edit::math_copy_range(doc, &formula),
+                        )
+                    };
+                let total_lines = last_body_line.saturating_sub(first_body_line) + 1;
+                Some(SourceCardSpec {
+                    block_start: formula.range.start,
+                    chunk_key: formula.range.start,
+                    first_body_line,
+                    last_body_line,
+                    block_first_body_line: first_body_line,
+                    total_lines,
+                    empty_placeholder,
+                    show_top: true,
+                    show_bottom: true,
+                    fenced: true,
+                    label: Some(SourceLabel::ReadOnly("LaTeX")),
+                    copy_range,
+                    show_line_numbers: true,
+                    wrap_lines: self.markdown_settings.code_line_wrapping,
+                    highlight: SourceCardHighlight::Plain,
+                })
+            }
+            RevealKind::Html => {
+                let html = self
+                    .html_block_by_start(wrap.start)
+                    .or_else(|| self.html_block_at(wrap.start))?;
+                let first_line = doc.line_at(html.range.start);
+                let last_line =
+                    doc.line_at(html.range.end.saturating_sub(1).max(html.range.start));
+                let total_lines = last_line.saturating_sub(first_line) + 1;
+                Some(SourceCardSpec {
+                    block_start: html.range.start,
+                    chunk_key: html.range.start,
+                    first_body_line: first_line,
+                    last_body_line: last_line,
+                    block_first_body_line: first_line,
+                    total_lines,
+                    empty_placeholder: false,
+                    show_top: true,
+                    show_bottom: true,
+                    fenced: true,
+                    label: Some(SourceLabel::ReadOnly("HTML")),
+                    copy_range: html.range.clone(),
+                    show_line_numbers: true,
+                    wrap_lines: self.markdown_settings.code_line_wrapping,
+                    highlight: SourceCardHighlight::HtmlBlock(html.range.start),
+                })
+            }
+        }
+    }
+
+    /// 统一源码卡片容器：独占外边框、圆角、上下留白、单一 hover、右上角工具条、行号列与块级横向滚动。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn render_source_card(
+        &self,
+        spec: SourceCardSpec,
+        width: Pixels,
+        theme: Theme,
+        entity: &Entity<Self>,
+        measure_only: bool,
+        window: &mut Window,
+        cx: &App,
+    ) -> AnyElement {
+        let (doc, _) = self.editor.view();
+        let rows = self.editor.view_rows();
+        let syntax = self.editor.view_syntax();
+
+        let block_line = doc.line_at(spec.block_start);
+        let block_line_start = doc.line_start(block_line);
+        let block_line_text = doc.slice(block_line_start..doc.line_end(block_line));
+        let item_depth =
+            syntax.map_or(0, |s| s.item_depth_on_line(block_line_start, &block_line_text));
+        let indent = px(item_depth as f32 * self.scale.list_indent())
+            .min((width - px(80.)).max(px(0.)));
+        let card_width = (width - indent).max(px(80.));
+
+        let gutter_w = if spec.show_line_numbers {
+            px(layout::code_gutter_width(spec.total_lines))
+        } else {
+            px(0.)
+        };
+        let show_divider = gutter_w > px(0.);
+        let code_pad_l = if show_divider { px(0.) } else { px(14.) };
+        let text_width = (card_width - gutter_w - code_pad_l).max(px(1.));
+        let no_wrap = !spec.wrap_lines;
+        let pad_top = if spec.show_top {
+            px(metrics::CODE_PAD_TOP)
+        } else {
+            px(0.)
+        };
+        let pad_bottom = if spec.show_bottom {
+            px(if spec.fenced {
+                metrics::CODE_PAD_BOTTOM
+            } else {
+                10.
+            })
+        } else {
+            px(0.)
+        };
+
+        let mut built_lines = Vec::new();
+        let mut max_natural_w = 0.0_f32;
+        let mut active_caret_x: Option<f32> = None;
+
+        if spec.empty_placeholder {
+            let line = spec.first_body_line;
+            let row = rows.first(line);
+            let ctx = CodeLineContext {
+                line_number: spec.show_line_numbers.then_some(1),
+                no_wrap,
+                empty_placeholder: true,
+                highlight: spec.highlight,
+            };
+            let built =
+                self.build_code_line_row(row, line, ctx, text_width, theme, measure_only, window);
+            max_natural_w = max_natural_w.max(built.natural_w);
+            if let Some(cx_pos) = built.active_caret_x {
+                active_caret_x = Some(cx_pos);
+            }
+            built_lines.push(built);
+        } else {
+            for line in spec.first_body_line..=spec.last_body_line {
+                let first_row = rows.first(line);
+                let end_row = rows.first(line + 1);
+                for row in first_row..end_row {
+                    let line_number = (spec.show_line_numbers && row == first_row)
+                        .then(|| line.saturating_sub(spec.block_first_body_line) + 1);
+                    let ctx = CodeLineContext {
+                        line_number,
+                        no_wrap,
+                        empty_placeholder: false,
+                        highlight: spec.highlight,
+                    };
+                    let built = self.build_code_line_row(
+                        row,
+                        line,
+                        ctx,
+                        text_width,
+                        theme,
+                        measure_only,
+                        window,
+                    );
+                    max_natural_w = max_natural_w.max(built.natural_w);
+                    if let Some(cx_pos) = built.active_caret_x {
+                        active_caret_x = Some(cx_pos);
+                    }
+                    built_lines.push(built);
+                }
+            }
+        }
+
+        let vp_w = f32::from(text_width).max(1.0);
+        let (scroll_x, content_w, max_scroll) = if no_wrap {
+            let block_start = spec.block_start;
+            let content_w = {
+                let mut map = self.code_content_w.borrow_mut();
+                if spec.show_top && spec.show_bottom {
+                    let w = max_natural_w.max(vp_w);
+                    map.insert(block_start, w);
+                    w
+                } else {
+                    let cur = map.entry(block_start).or_insert(vp_w);
+                    if max_natural_w > *cur {
+                        *cur = max_natural_w;
+                    }
+                    (*cur).max(vp_w)
+                }
+            };
+            self.code_viewport_w.borrow_mut().insert(block_start, vp_w);
+            let max_scroll = (content_w - vp_w).max(0.0);
+            let mut sx = self
+                .code_scroll_x
+                .borrow()
+                .get(&block_start)
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, max_scroll);
+            if let Some(cx_pos) = active_caret_x {
+                if cx_pos < sx + 12.0 {
+                    sx = (cx_pos - 24.0).clamp(0.0, max_scroll);
+                } else if cx_pos > sx + vp_w - 24.0 {
+                    sx = (cx_pos - vp_w + 36.0).clamp(0.0, max_scroll);
+                }
+                self.code_scroll_x.borrow_mut().insert(block_start, sx);
+            }
+            (sx, content_w, max_scroll)
+        } else {
+            (0.0, vp_w, 0.0)
+        };
+
+        let mut gutter_cells = Vec::with_capacity(if show_divider { built_lines.len() } else { 0 });
+        let mut text_rows = Vec::with_capacity(built_lines.len());
+        for built in built_lines {
+            if show_divider {
+                gutter_cells.push(
+                    div()
+                        .w(gutter_w)
+                        .h(built.row_height)
+                        .flex()
+                        .items_start()
+                        .justify_end()
+                        .pr(px(16.))
+                        .child(
+                            div()
+                                .h(built.line_height)
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.5))
+                                .font_family(theme.mono())
+                                .text_color(fade(theme.text.muted, 0.7))
+                                .when_some(built.line_number, |el, num| el.child(num.to_string())),
+                        ),
+                );
+            }
+            text_rows.push(built.text_el);
+        }
+
+        let left_col: AnyElement = if show_divider {
+            div()
+                .w(gutter_w)
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .children(gutter_cells)
+                .into_any_element()
+        } else {
+            div().w(code_pad_l).flex_shrink_0().into_any_element()
+        };
+
+        let right_col: AnyElement = if no_wrap {
+            let wheel_owner = entity.clone();
+            let block_start = spec.block_start;
+            div()
+                .id(("code-vp", spec.chunk_key))
+                .w(text_width)
+                .overflow_hidden()
+                .on_scroll_wheel(move |event: &ScrollWheelEvent, _, cx| {
+                    let delta_px = event.delta.pixel_delta(px(24.));
+                    let dx = f32::from(delta_px.x);
+                    let dy = f32::from(delta_px.y);
+                    let horiz = if dx.abs() > 0.01 {
+                        -dx
+                    } else if event.modifiers.shift && dy.abs() > 0.01 {
+                        -dy
+                    } else {
+                        0.0
+                    };
+                    if horiz.abs() > 0.01 {
+                        cx.stop_propagation();
+                        wheel_owner.update(cx, |this, cx| {
+                            let cw = this
+                                .code_content_w
+                                .borrow()
+                                .get(&block_start)
+                                .copied()
+                                .unwrap_or(0.0);
+                            let vw = this
+                                .code_viewport_w
+                                .borrow()
+                                .get(&block_start)
+                                .copied()
+                                .unwrap_or(0.0);
+                            let limit = (cw - vw).max(0.0);
+                            if limit > 0.5 {
+                                let mut map = this.code_scroll_x.borrow_mut();
+                                let cur = map.get(&block_start).copied().unwrap_or(0.0);
+                                let next = (cur + horiz).clamp(0.0, limit);
+                                if (next - cur).abs() > 0.1 {
+                                    map.insert(block_start, next);
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    }
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w(px(content_w))
+                        .ml(px(-scroll_x))
+                        .children(text_rows),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .w(text_width)
+                .flex()
+                .flex_col()
+                .children(text_rows)
+                .into_any_element()
+        };
+
+        let hover_key: SharedString = format!("code:{}", spec.block_start).into();
+        let hovered = self.hover.is_hovered(&hover_key);
+        let is_copied = self.code_block.is_copied(spec.block_start);
+        let toolbar_visible =
+            hovered || is_copied || self.code_block.is_editing_block(spec.block_start);
+        let pad_outer = px(metrics::CODE_PAD_OUTER);
+        let show_top = spec.show_top;
+        let show_bottom = spec.show_bottom;
+        let show_h_thumb = no_wrap && show_bottom && max_scroll > 0.5;
+        let thumb_left_off = f32::from(gutter_w + code_pad_l);
+
+        let card_bg = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let mut radii = Corners::<Pixels>::default();
+                if show_top {
+                    radii.top_left = px(8.);
+                    radii.top_right = px(8.);
+                }
+                if show_bottom {
+                    radii.bottom_left = px(8.);
+                    radii.bottom_right = px(8.);
+                }
+                let card = Bounds::new(
+                    point(bounds.left() - pad_outer, bounds.top()),
+                    size(bounds.size.width + pad_outer * 2., bounds.size.height),
+                );
+                window.paint_quad(quad(
+                    card,
+                    radii,
+                    theme.surfaces.code_bg,
+                    Edges {
+                        top: if show_top { px(1.) } else { px(0.) },
+                        right: px(1.),
+                        bottom: if show_bottom { px(1.) } else { px(0.) },
+                        left: px(1.),
+                    },
+                    theme.borders.subtle,
+                    BorderStyle::default(),
+                ));
+                if show_divider {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(bounds.left() + gutter_w - px(8.), bounds.top()),
+                            size(px(1.), bounds.size.height),
+                        ),
+                        theme.borders.subtle,
+                    ));
+                }
+                if show_h_thumb && content_w > vp_w {
+                    let ratio = (vp_w / content_w).clamp(0.08, 1.0);
+                    let thumb_w = (vp_w * ratio).max(24.0).min(vp_w);
+                    let track = (vp_w - thumb_w).max(0.0);
+                    let thumb_x = if max_scroll > 0.0 {
+                        (scroll_x / max_scroll).clamp(0.0, 1.0) * track
+                    } else {
+                        0.0
+                    };
+                    window.paint_quad(quad(
+                        Bounds::new(
+                            point(
+                                bounds.left() + px(thumb_left_off + thumb_x),
+                                bounds.bottom() - px(4.),
+                            ),
+                            size(px(thumb_w), px(3.)),
+                        ),
+                        Corners::all(px(1.5)),
+                        fade(theme.text.muted, 0.35),
+                        Edges::default(),
+                        transparent_black(),
+                        BorderStyle::default(),
+                    ));
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
+
+        let hover_owner = entity.clone();
+        let hover_key_evt = hover_key;
+        let hover_member = spec.chunk_key;
+        let hover_hit = div()
+            .id(("code-hit", spec.chunk_key))
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(-pad_outer)
+            .right(-pad_outer)
+            .on_hover(move |&is_hovered, _, cx| {
+                hover_owner.update(cx, |this, cx| {
+                    this.set_hover_member(hover_key_evt.clone(), hover_member, is_hovered, cx);
+                });
+            });
+
+        let mut card = div()
+            .id(("code-card", spec.chunk_key))
+            .relative()
+            .w(card_width)
+            .pt(pad_top)
+            .pb(pad_bottom)
+            .child(card_bg)
+            .child(hover_hit)
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .w_full()
+                    .child(left_col)
+                    .child(right_col),
+            );
+
+        if show_top {
+            let label = match &spec.label {
+                Some(SourceLabel::Editable {
+                    language,
+                    info_span,
+                }) => Some(code_block::render_lang_control(
+                    self,
+                    spec.block_start,
+                    info_span.clone(),
+                    language.as_deref(),
+                    toolbar_visible,
+                    entity,
+                    cx,
+                )),
+                Some(SourceLabel::ReadOnly(name)) => Some(
+                    code_block::render_readonly_lang_label(
+                        name,
+                        toolbar_visible,
+                        code_block::ToolbarSurface::InlineCard,
+                        theme,
+                    ),
+                ),
+                None => None,
+            };
+            let owner = entity.clone();
+            let copy_range = spec.copy_range.clone();
+            let block_start = spec.block_start;
+            let toolbar = code_block::render_block_toolbar(
+                block_start,
+                code_block::ToolbarScope::Card,
+                label,
+                is_copied,
+                toolbar_visible,
+                code_block::ToolbarSurface::InlineCard,
+                None,
+                move |_, _, cx| {
+                    let text = copy_range.clone();
+                    owner.update(cx, |this, cx| {
+                        if this
+                            .math_by_start(block_start)
+                            .is_some_and(|formula| formula.kind == pumice_core::MathKind::Display)
+                        {
+                            this.copy_math_source(block_start, cx);
+                        } else {
+                            code_block::copy_code_block(this, block_start, text, cx);
+                        }
+                    });
+                },
+            );
+            card = card.child(
+                div()
+                    .absolute()
+                    .right(px(0.))
+                    .top(px(5.))
+                    .child(toolbar),
+            );
+        }
+
+        if indent > px(0.) {
+            div()
+                .flex()
+                .w(width)
+                .child(div().w(indent).flex_shrink_0())
+                .child(card)
+                .into_any_element()
+        } else {
+            card.into_any_element()
+        }
+    }
 }
 
 impl EditorView {
@@ -727,7 +1330,7 @@ impl EditorView {
         }
     }
 
-    /// 组装带展开/收起动画裁切的源码列与下方实时预览区（独立栈帧，不参与 `render_block` 递归）。
+    /// 组装带展开/收起动画裁切的统一源码卡片与下方实时预览区（独立栈帧，不参与 `render_block` 递归）。
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn render_revealed_block(
@@ -742,38 +1345,22 @@ impl EditorView {
         wrap: RevealWrap,
         preview: AnyElement,
     ) -> AnyElement {
-        let (doc, _) = self.editor.view();
-        let rows = self.editor.view_rows();
-        let visible_rows = rows.row(doc, node.range.start)
-            ..rows.row(doc, node.range.end.saturating_sub(1).max(node.range.start)) + 1;
-        let hover_key: SharedString = format!("code:{}", wrap.start).into();
-        let hover_owner = entity.clone();
         let mut source_col = div()
-            .id(("reveal-code-hover", wrap.start))
             .relative()
             .flex()
             .flex_col()
             .w(width)
-            .flex_shrink_0()
-            .on_hover(move |&is_hovered, _, cx| {
-                hover_owner.update(cx, |this, cx| {
-                    this.set_hover_member(hover_key.clone(), usize::MAX, is_hovered, cx);
-                });
-            });
-        for line in node.first_line..node.last_line + 1 {
-            for row in
-                rows.first(line).max(visible_rows.start)..rows.first(line + 1).min(visible_rows.end)
-            {
-                source_col = source_col.child(self.editor_row(
-                    row,
-                    width,
-                    theme,
-                    entity,
-                    measure_only,
-                    window,
-                    cx,
-                ));
-            }
+            .flex_shrink_0();
+        if let Some(spec) = self.build_reveal_card_spec(node, &wrap) {
+            source_col = source_col.child(self.render_source_card(
+                spec,
+                width,
+                theme,
+                entity,
+                measure_only,
+                window,
+                cx,
+            ));
         }
         if !measure_only {
             let reveals = self.source_reveals.clone();

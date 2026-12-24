@@ -1110,7 +1110,7 @@ impl EditorView {
             self.insert(nl, cx);
             return;
         }
-        // 空闭合代码块占位行回车：插入换行并保持光标在代码正文首行。
+        // 空闭合代码块（` ```\n``` `）占位行回车：展开为 2 行空行并将光标落在第 2 行，与 ` ```\n\n``` ` 体验完全一致。
         let selection = self.editor.selection;
         let head = selection.head;
         if selection.range().is_empty()
@@ -1122,7 +1122,13 @@ impl EditorView {
             && block.content.is_empty()
             && block.close_line.as_ref().is_some_and(|c| head == c.start)
         {
-            self.replace_with_selection(head..head, nl, Selection::caret(head), cx);
+            let inserted = format!("{nl}{nl}");
+            self.replace_with_selection(
+                head..head,
+                &inserted,
+                Selection::caret(head + nl.len()),
+                cx,
+            );
             return;
         }
         // 若当前行是带显式语言的围栏触发行（如 ```` ```rust ````），记忆为窗口最近使用语言。
@@ -1905,14 +1911,9 @@ impl EditorView {
                 && block.fenced
             {
                 let doc = &self.editor.doc;
-                let (first_body, last_body) = code_block_body_lines(doc, block);
-                let cur_line = doc.line_at(range.start);
-                let body_empty = block.content.is_empty()
-                    || (first_body == last_body
-                        && doc.line_start(first_body) == doc.line_end(first_body)
-                        && cur_line == first_body
-                        && range.start == doc.line_start(cur_line));
-                if body_empty {
+                if super::state::is_single_empty_code_block(doc, block)
+                    && range.start == block.content.start
+                {
                     let full_start = block.open_line.start;
                     let full_end = block.close_line.as_ref().map_or(block.range.end, |c| c.end);
                     self.replace_with_selection(
@@ -1929,9 +1930,13 @@ impl EditorView {
                 let line = doc.line_at(range.start);
                 let line_start = doc.line_start(line);
                 let line_end = doc.line_end(line);
+                let in_verbatim = self
+                    .editor
+                    .analysis()
+                    .is_some_and(|s| layout::is_in_verbatim_block(doc, s, line));
                 let raw_line = doc.slice(line_start..line_end);
                 let content_start = self.live_content_start(line);
-                if range.start == content_start && content_start > line_start {
+                if !in_verbatim && range.start == content_start && content_start > line_start {
                     if let Some(syntax) = self.editor.analysis() {
                         let task_idx = syntax.tasks.partition_point(|t| t.range.end <= line_start);
                         if let Some(task) = syntax
@@ -2012,7 +2017,8 @@ impl EditorView {
                     }
                     return;
                 }
-                if range.start == line_start
+                if !in_verbatim
+                    && range.start == line_start
                     && line >= 2
                     && self.is_live_hidden_line(line - 1)
                     && layout::is_blank_line(doc, line - 1)
@@ -2032,6 +2038,10 @@ impl EditorView {
                 && !self.editor.source
                 && let doc = &self.editor.doc
                 && let line = doc.line_at(range.start)
+                && !self
+                    .editor
+                    .analysis()
+                    .is_some_and(|s| layout::is_in_verbatim_block(doc, s, line))
                 && range.start == doc.line_end(line)
                 && line + 2 < doc.line_count()
                 && self.is_live_hidden_line(line + 1)

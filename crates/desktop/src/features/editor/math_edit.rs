@@ -199,45 +199,6 @@ impl EditorView {
             .filter(|formula| formula.kind == MathKind::Display)
     }
 
-    /// 返回包含指定文档行且当前处于编辑态或源码展开/收起动画中的块级公式。
-    pub(super) fn display_math_source_at_line(&self, line: usize) -> Option<MathSpan> {
-        if self.editor.source {
-            return None;
-        }
-        let doc = &self.editor.doc;
-        let line_matches = |formula: &MathSpan| -> bool {
-            if formula.kind != MathKind::Display {
-                return false;
-            }
-            let open_line = doc.line_at(formula.open.start);
-            let close_line = doc.line_at(formula.close.start);
-            if open_line == close_line {
-                return line == open_line;
-            }
-            if formula.content.is_empty() {
-                line == close_line
-            } else {
-                let first_body = doc.line_at(formula.content.start);
-                let last_body = close_line.saturating_sub(1).max(first_body);
-                line >= first_body && line <= last_body
-            }
-        };
-        if let Some(formula) = self.editing_display_math()
-            && line_matches(&formula)
-        {
-            return Some(formula);
-        }
-        let reveals = self.source_reveals.borrow();
-        for start in reveals.visible_starts(RevealKind::Math) {
-            if let Some(formula) = self.math_by_start(start)
-                && line_matches(&formula)
-            {
-                return Some(formula);
-            }
-        }
-        None
-    }
-
     /// 估算块级公式源码面板自身的自然像素高度（用于展开首帧与高度表估算）。
     pub(super) fn estimate_math_source_height(
         &self,

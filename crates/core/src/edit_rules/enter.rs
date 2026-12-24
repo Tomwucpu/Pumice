@@ -108,12 +108,19 @@ pub fn plan_enter_with(
         return replace(r, &format!("{nl}{indent}"));
     }
 
-    // 2. 已闭合代码块正文内部：继承前导缩进。
+    // 2. 已闭合代码块正文内部（含 ` ```\n``` ` 空内容块）：继承前导缩进，始终仅插入单个换行。
     let in_closed_code = md
-        .code_block_at(at.saturating_sub(1))
-        .or_else(|| md.code_block_at(at))
+        .code_block_at(at)
+        .or_else(|| at.checked_sub(1).and_then(|p| md.code_block_at(p)))
         .is_some_and(|b| {
-            (!b.fenced || b.close_line.is_some()) && b.content.start <= at && at <= b.content.end
+            if b.fenced && b.close_line.is_none() {
+                return false;
+            }
+            if b.content.is_empty() {
+                b.fenced && b.close_line.is_some() && at == b.content.start
+            } else {
+                b.content.start <= at && at <= b.editable_content_end(text)
+            }
         });
     if in_closed_code {
         let indent: String = text[start..at]
@@ -140,6 +147,12 @@ pub fn plan_enter_with(
         if let Some((indent, ch, count, lang)) =
             parse_pending_fence_line(line, opts.remap_cjk_punctuation)
         {
+            // 顶层围栏误带 1–3 个前导空格时归一化到列 0（对标 Typora 1.14.9），
+            // 避免把多余空格复制到正文与闭围栏，导致实时与源码模式缩进不一致。
+            let in_container = md.quote_depth(start) > 0
+                || md.item_depth_on_line(start, line) > 0
+                || md.in_footnote_def_block(start);
+            let effective_indent = if in_container { indent } else { "" };
             let norm_ch = if ch == '·' { '`' } else { ch };
             let fence: String = std::iter::repeat_n(norm_ch, count).collect();
             let effective_lang = if lang.is_empty() {
@@ -150,15 +163,15 @@ pub fn plan_enter_with(
             } else {
                 lang
             };
-            let open = format!("{indent}{fence}{effective_lang}");
-            let close = format!("{indent}{fence}");
+            let open = format!("{effective_indent}{fence}{effective_lang}");
+            let close = format!("{effective_indent}{fence}");
             let sep_after = if next_line_is_non_empty(text, end) {
                 nl
             } else {
                 ""
             };
-            let replacement = format!("{open}{nl}{indent}{nl}{close}{sep_after}");
-            let caret = start + open.len() + nl.len() + indent.len();
+            let replacement = format!("{open}{nl}{effective_indent}{nl}{close}{sep_after}");
+            let caret = start + open.len() + nl.len() + effective_indent.len();
             return edit(start..line_raw_end, replacement, caret);
         }
 

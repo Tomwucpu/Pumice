@@ -158,6 +158,25 @@ impl CodeBlock {
     pub fn is_math_fence_with(&self, enabled: bool) -> bool {
         enabled && self.is_math_fence()
     }
+
+    /// 判断代码块正文是否仅为单行空内容（统一兼容 ```` ```\n``` ```` 与 ```` ```\n\n``` ```` 两种空块形态）。
+    pub fn is_single_empty(&self, text: &str) -> bool {
+        text.get(self.content.clone())
+            .is_some_and(|s| matches!(s, "" | "\n" | "\r\n"))
+    }
+
+    /// 返回代码块正文最后一个可编辑位置（不含闭围栏前的末尾换行符）。
+    pub fn editable_content_end(&self, text: &str) -> usize {
+        let Some(content) = text.get(self.content.clone()) else {
+            return self.content.start;
+        };
+        self.content.start
+            + content
+                .strip_suffix("\r\n")
+                .or_else(|| content.strip_suffix('\n'))
+                .unwrap_or(content)
+                .len()
+    }
 }
 
 /// 孤立未闭合或编辑期被守护的围栏行（如 ```` ```rust ````、`~~~`、`···`），

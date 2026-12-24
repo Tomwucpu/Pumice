@@ -172,7 +172,7 @@ fn math_code_fence_is_atomic_block_while_latex_and_tex_stay_regular_code() {
     assert_eq!(
         tree.items
             .iter()
-            .filter(|b| b.kind == TopBlockKind::CodeChunk)
+            .filter(|b| matches!(b.kind, TopBlockKind::CodeChunk { .. }))
             .count(),
         0
     );

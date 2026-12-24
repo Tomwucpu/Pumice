@@ -481,7 +481,8 @@ impl Projection {
             _ => px(1.),
         };
         let alert_syntax = syntax.filter(|syntax| !source && !syntax.alerts.is_empty());
-        if in_code {
+        // 实时模式代码卡片使用 0.9em 等宽字号；源码模式全篇保持统一等宽字号与行高（对标 Typora CodeMirror）。
+        if in_code && !source {
             result.font_size = px(scale.code_font_size());
             result.line_height = px(scale.code_line_height());
         }

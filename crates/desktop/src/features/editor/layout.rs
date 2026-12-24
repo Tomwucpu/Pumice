@@ -261,6 +261,37 @@ fn is_in_front_matter(doc: &Document, syntax: &Markdown, line: usize) -> bool {
         .is_some_and(|block| block.contains(&doc.line_start(line)))
 }
 
+/// 判断该行是否处于原样保留空行的源码块（代码块、块级公式、HTML 块）内部。
+pub(super) fn is_in_verbatim_block(doc: &Document, syntax: &Markdown, line: usize) -> bool {
+    let start = doc.line_start(line);
+    let end = doc.line_end(line);
+    let probe = end.saturating_sub(1).max(start);
+    if !syntax.code_blocks.is_empty()
+        && syntax
+            .code_block_at(start)
+            .or_else(|| syntax.code_block_at(probe))
+            .is_some()
+    {
+        return true;
+    }
+    if !syntax.math.is_empty()
+        && syntax
+            .math_overlapping(start, end)
+            .is_some_and(|formula| formula.kind == MathKind::Display)
+    {
+        return true;
+    }
+    if !syntax.html_blocks.is_empty()
+        && syntax
+            .html_block_at(start)
+            .or_else(|| syntax.html_block_at(probe))
+            .is_some()
+    {
+        return true;
+    }
+    false
+}
+
 pub(super) fn is_hidden_front_matter_fence(
     doc: &Document,
     syntax: &Markdown,
@@ -295,6 +326,7 @@ pub fn is_live_hidden_line(syntax: Option<&Markdown>, doc: &Document, line: usiz
         return true;
     }
     !is_in_front_matter(doc, syntax, line)
+        && !is_in_verbatim_block(doc, syntax, line)
         && is_blank_line(doc, line)
         && classify_blank_line(doc, line) == BlankKind::ParagraphGap
 }
@@ -503,7 +535,7 @@ pub fn estimate_live_block_height(
             let row_h = scale.grid_row_line_h() + scale.cell_pad_y() * 2.0;
             lines.max(1) as f32 * row_h + 16.0
         }
-        TopBlockKind::Code | TopBlockKind::CodeChunk => {
+        TopBlockKind::Code | TopBlockKind::CodeChunk { .. } => {
             if let Some(code_block) = syntax.and_then(|s| {
                 s.code_block_at(block.range.start)
                     .or_else(|| s.code_block_at(doc.line_end(block.first_line)))
@@ -511,6 +543,10 @@ pub fn estimate_live_block_height(
             {
                 return top_pad + block.gap_before + card_h + bottom_pad;
             }
+            let (show_top, show_bottom) = match block.kind {
+                TopBlockKind::CodeChunk { first, last } => (first, last),
+                _ => (true, true),
+            };
             let mut lines_h = 0.0f32;
             let code_w = (content_width - 48.0).max(80.0);
             for line in block.first_line..=block.last_line {
@@ -532,8 +568,8 @@ pub fn estimate_live_block_height(
                 .and_then(|s| s.code_block_at(block.range.start))
                 .is_some_and(|c| c.language.as_deref() == Some("mermaid"));
             lines_h.max(code_line)
-                + metrics::CODE_PAD_TOP
-                + metrics::CODE_PAD_BOTTOM
+                + if show_top { metrics::CODE_PAD_TOP } else { 0.0 }
+                + if show_bottom { metrics::CODE_PAD_BOTTOM } else { 0.0 }
                 + if mermaid_extra { body_line } else { 0.0 }
         }
         TopBlockKind::Empty if block.first_line == block.last_line => body_line,
@@ -996,5 +1032,62 @@ mod tests {
             + scale.body_line()
             + super::LIVE_BOTTOM_PAD;
         assert!((h - expected).abs() < 0.1, "got {h}, expected {expected}");
+    }
+
+    #[test]
+    fn live_hidden_line_never_hides_blank_lines_inside_verbatim_blocks() {
+        use super::is_live_hidden_line;
+        // 1. 围栏代码块：首行空行、中间单空行、连续空行、末行空行全部保留可见，仅开/闭围栏隐藏。
+        let code = "```java\n\nqwe\n\nqwe\n\n\nqwewqe\n\nqwe\n\n```\n\n下文段落";
+        let doc = Document::new(code);
+        let md = Markdown::parse(code);
+        // line 0: ```java (隐藏)
+        assert!(is_live_hidden_line(Some(&md), &doc, 0));
+        // lines 1..=10: 正文（含首行空行 1、中间单空行 3/8、连续空行 5/6、末行空行 10）全部可见
+        for line in 1..=10 {
+            assert!(
+                !is_live_hidden_line(Some(&md), &doc, line),
+                "代码块内第 {line} 行不应被隐藏"
+            );
+        }
+        // line 11: ``` (隐藏)
+        assert!(is_live_hidden_line(Some(&md), &doc, 11));
+        // line 12: 代码块与下文段落之间的块间空行应正常作为段落间隔隐藏
+        assert!(is_live_hidden_line(Some(&md), &doc, 12));
+        // line 13: 下文段落可见
+        assert!(!is_live_hidden_line(Some(&md), &doc, 13));
+
+        // 2. 缩进代码块内的空行不隐藏。
+        let indented = "    line1\n\n    line2\n";
+        let doc_i = Document::new(indented);
+        let md_i = Markdown::parse(indented);
+        assert!(!is_live_hidden_line(Some(&md_i), &doc_i, 0));
+        assert!(!is_live_hidden_line(Some(&md_i), &doc_i, 1));
+        assert!(!is_live_hidden_line(Some(&md_i), &doc_i, 2));
+
+        // 3. 块级公式内的首/中/末空行不隐藏，仅上下 $$ 围栏隐藏。
+        let math = "$$\n\nx + 1\n\ny + 2\n\n$$\n";
+        let doc_m = Document::new(math);
+        let md_m = Markdown::parse(math);
+        assert!(is_live_hidden_line(Some(&md_m), &doc_m, 0));
+        for line in 1..=5 {
+            assert!(
+                !is_live_hidden_line(Some(&md_m), &doc_m, line),
+                "块级公式内第 {line} 行不应被隐藏"
+            );
+        }
+        assert!(is_live_hidden_line(Some(&md_m), &doc_m, 6));
+
+        // 4. 跨空行 HTML 块（CommonMark Type 1 如 `<pre>`）内的单空行不隐藏。
+        let html = "<pre>\n\n<span>hi</span>\n\n</pre>\n";
+        let doc_h = Document::new(html);
+        let md_h = Markdown::parse(html);
+        assert_eq!(md_h.html_blocks.len(), 1);
+        for line in 0..=4 {
+            assert!(
+                !is_live_hidden_line(Some(&md_h), &doc_h, line),
+                "HTML 块内第 {line} 行不应被隐藏"
+            );
+        }
     }
 }

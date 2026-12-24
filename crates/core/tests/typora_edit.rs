@@ -786,3 +786,124 @@ fn markdown_syntax_prefs_strict_mode_auto_link_alert_and_default_code_lang() {
     );
     assert_eq!(menu_lang_plan.replacement, "```python\n\n```");
 }
+
+#[test]
+fn code_block_blank_lines_and_top_level_indent_and_erase_boundaries() {
+    // 1. 顶层围栏带 1–3 空格时：解析不再生成正文隐藏标记；嵌套在列表/引用内的围栏仍隐藏容器前缀。
+    let top_spaced = "  ```java\n  qwe\n  ```";
+    let md_top = Markdown::parse(top_spaced);
+    assert_eq!(md_top.code_blocks.len(), 1);
+    let body_marks_top: Vec<_> = md_top
+        .markers_in(md_top.code_blocks[0].content.clone())
+        .collect();
+    assert!(
+        body_marks_top.is_empty(),
+        "顶层代码块不应隐藏正文前导空格: {body_marks_top:?}"
+    );
+
+    let list_nested = "- item\n\n  ```java\n  qwe\n  ```";
+    let md_nested = Markdown::parse(list_nested);
+    assert_eq!(md_nested.code_blocks.len(), 1);
+    let body_marks_nested: Vec<_> = md_nested
+        .markers_in(md_nested.code_blocks[0].content.clone())
+        .collect();
+    assert_eq!(body_marks_nested.len(), 1);
+    assert_eq!(&list_nested[body_marks_nested[0].token.clone()], "  ");
+
+    // 2. 顶层误带前导空格的围栏回车锁定归一化到列 0。
+    let spaced_pending = "  ```java";
+    let md_pending = Markdown::parse_live(spaced_pending, MarkdownOptions::default(), Some(0));
+    let lock_plan = plan_enter_with(
+        spaced_pending,
+        Selection::caret(spaced_pending.len()),
+        &md_pending,
+        false,
+        EditOptions::default(),
+    );
+    let mut locked = spaced_pending.to_owned();
+    locked.replace_range(lock_plan.range, &lock_plan.replacement);
+    assert_eq!(locked, "```java\n\n```");
+    assert_eq!(lock_plan.selection.head, "```java\n".len());
+
+    // 3. 空代码块（` ```\n``` ` 与 ` ```\n\n``` `）内回车只插单换行，连续空行回车不吞行。
+    let compact_empty = "```java\n```";
+    let md_compact = Markdown::parse(compact_empty);
+    assert!(md_compact.code_blocks[0].is_single_empty(compact_empty));
+    let p_compact = plan_enter(
+        compact_empty,
+        Selection::caret("```java\n".len()),
+        &md_compact,
+        false,
+    );
+    let mut after_compact = compact_empty.to_owned();
+    after_compact.replace_range(p_compact.range, &p_compact.replacement);
+    assert_eq!(after_compact, "```java\n\n```");
+
+    let one_blank = "```java\n\n```";
+    let md_one_blank = Markdown::parse(one_blank);
+    assert!(md_one_blank.code_blocks[0].is_single_empty(one_blank));
+    let p_two_blank = plan_enter(
+        one_blank,
+        Selection::caret("```java\n".len()),
+        &md_one_blank,
+        false,
+    );
+    let mut two_blank = one_blank.to_owned();
+    two_blank.replace_range(p_two_blank.range, &p_two_blank.replacement);
+    assert_eq!(two_blank, "```java\n\n\n```");
+    assert!(!Markdown::parse(&two_blank).code_blocks[0].is_single_empty(&two_blank));
+
+    // 4. 代码块内空行后按 Backspace 只删 1 个换行符（禁用 `\n\n` 双删）。
+    let with_blank = "```java\nqwe\n\nbar\n```";
+    let md_blank = Markdown::parse(with_blank);
+    let bar_at = with_blank.find("bar").unwrap();
+    let bs_blank = plan_backspace(with_blank, Selection::caret(bar_at), &md_blank).unwrap();
+    let mut after_bs_blank = with_blank.to_owned();
+    after_bs_blank.replace_range(bs_blank.range, &bs_blank.replacement);
+    assert_eq!(after_bs_blank, "```java\nqwe\nbar\n```");
+
+    // 5. 代码块内禁用 Markdown 成对删除（`**`/`$`）及列表前缀整段删除，仅保留括号成对删除。
+    let pair_code = "```js\n**x**\n$$y\n()z\n- item\n```";
+    let md_pair = Markdown::parse(pair_code);
+    let star_mid = pair_code.find("**x").unwrap() + 1;
+    let bs_star = plan_backspace(pair_code, Selection::caret(star_mid), &md_pair).unwrap();
+    assert_eq!(bs_star.range, star_mid - 1..star_mid);
+
+    let dollar_mid = pair_code.find("$$").unwrap() + 1;
+    let bs_dollar = plan_backspace(pair_code, Selection::caret(dollar_mid), &md_pair).unwrap();
+    assert_eq!(bs_dollar.range, dollar_mid - 1..dollar_mid);
+
+    let paren_mid = pair_code.find("()").unwrap() + 1;
+    let bs_paren = plan_backspace(pair_code, Selection::caret(paren_mid), &md_pair).unwrap();
+    assert_eq!(bs_paren.range, paren_mid - 1..paren_mid + 1);
+
+    let list_like_at = pair_code.find("item").unwrap();
+    let bs_list_like = plan_backspace(pair_code, Selection::caret(list_like_at), &md_pair).unwrap();
+    assert_eq!(bs_list_like.range, list_like_at - 1..list_like_at);
+
+    // 6. 边界删块规则：仅单行空块允许退格/Delete 删块；多行空块首/末行保护围栏。
+    for empty_block in ["```java\n```", "```java\n\n```", "```java\r\n\r\n```"] {
+        let md_e = Markdown::parse(empty_block);
+        let at = md_e.code_blocks[0].content.start;
+        let bs = plan_backspace(empty_block, Selection::caret(at), &md_e).unwrap();
+        assert_eq!(bs.range, 0..empty_block.len(), "单行空块退格应删整块: {empty_block:?}");
+        let del = plan_delete(empty_block, Selection::caret(at), &md_e).unwrap();
+        assert_eq!(del.range, 0..empty_block.len(), "单行空块 Delete 应删整块: {empty_block:?}");
+    }
+
+    let multi_empty = "```java\n\n\n```";
+    let md_multi = Markdown::parse(multi_empty);
+    let first_line_at = md_multi.code_blocks[0].content.start;
+    let last_line_at = md_multi.code_blocks[0].editable_content_end(multi_empty);
+    // 多行空块首行退格：原地保护开围栏。
+    let bs_multi = plan_backspace(multi_empty, Selection::caret(first_line_at), &md_multi).unwrap();
+    assert!(bs_multi.range.is_empty());
+    // 多行空块末行 Delete：原地保护闭围栏。
+    let del_multi = plan_delete(multi_empty, Selection::caret(last_line_at), &md_multi).unwrap();
+    assert!(del_multi.range.is_empty());
+    // 多行空块第 2 行退格：仅删 1 个换行，收敛为单行空块。
+    let bs_second = plan_backspace(multi_empty, Selection::caret(last_line_at), &md_multi).unwrap();
+    let mut shrunk = multi_empty.to_owned();
+    shrunk.replace_range(bs_second.range, &bs_second.replacement);
+    assert_eq!(shrunk, "```java\n\n```");
+}
