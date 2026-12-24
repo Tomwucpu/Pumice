@@ -1,9 +1,10 @@
 //! 回车分块、原子锁定围栏/公式/YAML/分割线/TOC/表格、列表续写与退出容器规则。
 
 use super::{EditOptions, EditPlan, apply_renumber_tail, edit, effective_newline, replace};
+use crate::list::ops::{next_list_item_prefix, plan_empty_item_enter, plan_empty_quote_enter};
 use crate::{
-    Continuation, IndentOptions, LinePrefix, Markdown, OrderedListStyle, Selection,
-    continuation_with_style, dedent_line_with, format_ol_prefix, parse_prefix,
+    Continuation, LinePrefix, Markdown, OrderedListStyle, Selection, continuation_with_style,
+    parse_prefix,
 };
 
 /// 判断紧随当前行 `line_end` 之后的下一行是否存在非空内容（用于决定锁定块后是否补空行分隔）。
@@ -77,49 +78,8 @@ fn parse_pending_fence_line<'a>(
     Some((&line[..lead], ch, count, info.trim()))
 }
 
-/// 判断列表项正文是否以任务复选框（`[ ] ` / `[x] ` / `[X] ` 或裸 `[ ]` / `[x]` / `[X]`）开头。
-fn is_task_list_body(body: &str) -> bool {
-    body.starts_with("[ ] ")
-        || body.starts_with("[x] ")
-        || body.starts_with("[X] ")
-        || matches!(body.trim_end(), "[ ]" | "[x]" | "[X]")
-}
-
-/// 按所属列表项前缀构造同级下一个列表项的行首前缀（无序沿用原标记，有序递增/固定 1，任务附加 `[ ] `）。
-fn next_list_item_prefix(
-    owner: &LinePrefix,
-    is_task: bool,
-    indent_opts: IndentOptions,
-    ol_style: OrderedListStyle,
-) -> String {
-    let marker = if owner.ordered {
-        let next_num = match ol_style {
-            OrderedListStyle::Increment => owner.number.unwrap_or(1).saturating_add(1),
-            OrderedListStyle::FixedOne => 1,
-        };
-        if indent_opts.pretty && !indent_opts.size.is_tab() {
-            format_ol_prefix(next_num, owner.delimiter, indent_opts)
-        } else {
-            let pad = owner
-                .marker
-                .len()
-                .saturating_sub(owner.marker.trim_end().len())
-                .max(1);
-            format!("{next_num}{}{}", owner.delimiter, " ".repeat(pad))
-        }
-    } else {
-        owner.marker.clone()
-    };
-    let task_suffix = if is_task && !owner.ordered {
-        "[ ] "
-    } else {
-        ""
-    };
-    format!("{}{}{}{}", owner.quote, owner.indent, marker, task_suffix)
-}
-
-/// 解析位于 `item_start` 所在行的所属列表项前缀及其是否为任务列表项。
-fn parse_owner_item_at(text: &str, item_start: usize) -> Option<(LinePrefix, bool)> {
+/// 解析位于 `item_start` 所在行的所属列表项前缀（任务复选框由 `LinePrefix.task` 统一承载）。
+fn parse_owner_item_at(text: &str, item_start: usize) -> Option<LinePrefix> {
     let ls = text[..item_start.min(text.len())]
         .rfind('\n')
         .map_or(0, |i| i + 1);
@@ -129,8 +89,7 @@ fn parse_owner_item_at(text: &str, item_start: usize) -> Option<(LinePrefix, boo
     if owner_pre.marker.is_empty() {
         return None;
     }
-    let is_task = !owner_pre.ordered && is_task_list_body(&owner_line[owner_pre.content..]);
-    Some((owner_pre, is_task))
+    Some(owner_pre)
 }
 
 /// 定位当前列表续行（非空续行或 `Shift+Enter` 刚产生的带缩进空续行）所属的最内层列表项。
@@ -141,7 +100,7 @@ fn find_owning_list_item(
     line: &str,
     cur_quote: &str,
     cur_indent: &str,
-) -> Option<(LinePrefix, bool)> {
+) -> Option<LinePrefix> {
     if cur_indent.is_empty() {
         return None;
     }
@@ -157,10 +116,10 @@ fn find_owning_list_item(
 
     // 1. 优先复用已解析语法树中的最内层列表项（准确处理多层嵌套及外层项续行）。
     if let Some(mark) = md.item_mark_on_line(start, line)
-        && let Some((owner_pre, is_task)) = parse_owner_item_at(text, mark.item.start)
+        && let Some(owner_pre) = parse_owner_item_at(text, mark.item.start)
         && owner_pre.quote == cur_quote
     {
-        return Some((owner_pre, is_task));
+        return Some(owner_pre);
     }
 
     // 2. 向上扫描兜底：覆盖 `Shift+Enter` 空白续行与异步解析尚未完成时的刚键入续行。
@@ -195,11 +154,11 @@ fn find_owning_list_item(
             if probe >= mark.item.end {
                 continue;
             }
-            if let Some((owner_pre, is_task)) = parse_owner_item_at(text, mark.item.start)
+            if let Some(owner_pre) = parse_owner_item_at(text, mark.item.start)
                 && owner_pre.quote == cur_quote
                 && crate::list::indent_columns_cm(&owner_pre.indent) < cur_indent_cols
             {
-                return Some((owner_pre, is_task));
+                return Some(owner_pre);
             }
         }
 
@@ -208,8 +167,7 @@ fn find_owning_list_item(
             && prev_pre.quote == cur_quote
             && crate::list::indent_columns_cm(&prev_pre.indent) < cur_indent_cols
         {
-            let is_task = !prev_pre.ordered && is_task_list_body(&prev_line[prev_pre.content..]);
-            return Some((prev_pre, is_task));
+            return Some(prev_pre);
         }
 
         let prev_lead_len = prev_rest
@@ -239,9 +197,8 @@ fn plan_list_continuation_enter(
     cur_quote: &str,
     cur_indent: &str,
 ) -> Option<EditPlan> {
-    let (owner_pre, is_task) =
-        find_owning_list_item(text, md, start, line, cur_quote, cur_indent)?;
-    let next_prefix = next_list_item_prefix(&owner_pre, is_task, opts.indent, opts.ol_style);
+    let owner_pre = find_owning_list_item(text, md, start, line, cur_quote, cur_indent)?;
+    let next_prefix = next_list_item_prefix(&owner_pre, opts.indent, opts.ol_style);
     let indent_end = start + cur_quote.len() + cur_indent.len();
     let mut plan = if r.start <= indent_end {
         // 空续行（如 `- a\n  |`）或光标在续行正文起点（`- a\n  |world`）：
@@ -500,48 +457,28 @@ pub fn plan_enter_with(
         }
     }
     if let Some(pre) = parsed_prefix {
-        let content = &line[pre.content..];
-        let task_with_space = content.starts_with("[ ] ")
-            || content.starts_with("[x] ")
-            || content.starts_with("[X] ");
-        let bare_task = matches!(content.trim_end(), "[ ]" | "[x]" | "[X]");
-        let empty_task = (task_with_space && content[4..].trim().is_empty()) || bare_task;
-        if !pre.has_content || empty_task {
-            if !pre.marker.is_empty()
-                && !pre.indent.is_empty()
-                && let Some(outdented) =
-                    crate::plan_list_outdent(text, sel, opts.indent, opts.ol_style)
-            {
-                return EditPlan {
-                    range: outdented.range,
-                    replacement: outdented.replacement,
-                    selection: outdented.selection,
-                    expand_owner: None,
-                };
+        // 空列表/任务项（顶层/嵌套/引用内）：统一交由核心引擎退级或退出至可见空段。
+        if !pre.marker.is_empty() && pre.is_empty_item(line) {
+            if let Some(plan) = plan_empty_item_enter(text, sel, opts, nl) {
+                return plan;
             }
-            if let Some((p, n)) = dedent_line_with(line, start, opts.indent) {
-                return edit(p..p + n, "", at.saturating_sub(n));
+            return replace(start..line_raw_end, &pre.quote);
+        }
+        // 纯空引用行：逐层退出至外层引用或顶层可见空段。
+        if pre.marker.is_empty() && !pre.has_content && !pre.quote.is_empty() {
+            if let Some(plan) = plan_empty_quote_enter(text, sel, nl) {
+                return plan;
             }
-            // 空引用段退出时把前一行的引用分隔符还原为空行。
-            if pre.marker.is_empty()
-                && let Some(before) = text[..start].strip_suffix(nl)
-            {
-                let previous_start = before.rfind('\n').map_or(0, |i| i + 1);
-                if before[previous_start..].trim_end() == pre.quote.trim_end() {
-                    return replace(previous_start..line_raw_end, nl);
-                }
-            }
-            let keep = if pre.marker.is_empty() {
-                ""
-            } else {
-                &pre.quote
-            };
-            return replace(start..line_raw_end, keep);
+            return replace(start..line_raw_end, "");
         }
         // 已勾选或未勾选的非空任务项在正文起点回车：上方插入未勾选空任务，下方保留原勾选状态与正文。
-        if task_with_space && r.is_empty() && at == start + pre.content + 4 {
+        if let Some(task) = pre.task
+            && task.has_trailing_space
+            && r.is_empty()
+            && at == start + pre.body_start()
+        {
             let marker_start = pre.quote.len() + pre.indent.len();
-            let orig_prefix = &line[marker_start..pre.content + 4];
+            let orig_prefix = &line[marker_start..pre.body_start()];
             let upper = format!("{}{}{}[ ] ", pre.quote, pre.indent, pre.marker);
             let lower = format!("{}{}{}", pre.quote, pre.indent, orig_prefix);
             let replacement = format!("{upper}{nl}{lower}");
@@ -562,10 +499,12 @@ pub fn plan_enter_with(
         if let Some(Continuation::Prefix(next)) =
             continuation_with_style(line, opts.indent, opts.ol_style)
         {
-            let mut plan = replace(
-                r,
-                &format!("{nl}{next}{}", if task_with_space { "[ ] " } else { "" }),
-            );
+            let task_suffix = if pre.task.is_some_and(|t| t.has_trailing_space) {
+                "[ ] "
+            } else {
+                ""
+            };
+            let mut plan = replace(r, &format!("{nl}{next}{task_suffix}"));
             if pre.ordered
                 && opts.ol_style == OrderedListStyle::Increment
                 && plan.range.end <= line_raw_end

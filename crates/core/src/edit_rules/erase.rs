@@ -2,11 +2,17 @@
 
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::{EditOptions, EditPlan, apply_renumber_tail, edit, replace};
-use crate::list::{ListItemPosition, classify_list_item_position, trim_indent_step};
+use super::{EditOptions, EditPlan, apply_renumber_tail, edit, effective_newline, replace};
+use crate::list::ops::{
+    plan_collapse_empty_paragraph_between_lists, plan_continuation_backspace, plan_empty_item_enter,
+    plan_empty_quote_enter, plan_forward_delete_into_list_item,
+};
+use crate::list::{
+    ListItemPosition, classify_list_item_position, is_pure_quote_blank_line, quote_depth_of,
+};
 use crate::{
-    BlockKind, Markdown, OrderedListStyle, Selection, dedent_line_with, indent_step_with,
-    parse_prefix, word_boundary_in_str,
+    BlockKind, Markdown, OrderedListStyle, Selection, dedent_line_with, parse_prefix,
+    word_boundary_in_str,
 };
 
 pub fn plan_erase(text: &str, sel: Selection, md: &Markdown, forward: bool) -> Option<EditPlan> {
@@ -198,6 +204,13 @@ pub fn plan_erase_with(
                 .iter()
                 .any(|m| m.kind == crate::MathKind::Display && m.range.start <= at && at <= m.range.end);
         if !in_verbatim {
+            let nl = effective_newline(text, opts.default_line_ending);
+            // 0. 跨两列表间的唯一可见空段前向删除：收拢合并为同一列表并顺延重排有序编号。
+            if let Some(plan) =
+                plan_collapse_empty_paragraph_between_lists(text, sel, true, opts.clone(), nl)
+            {
+                return Some(plan);
+            }
             let start = before.rfind('\n').map_or(0, |i| i + 1);
             let line_raw_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
             let line = text[start..line_raw_end].trim_end_matches('\r');
@@ -314,41 +327,22 @@ pub fn plan_erase_with(
                     return Some(edit(at..ul_end, next_line, at));
                 }
 
-                // 下一块为普通段落 / ATX 标题 / 列表项 / 引用：先剥离其隐藏块首前缀再合并。
-                let mut merge_from = md.live_content_start(next_start, next_line);
+                // 下一块为列表项：剥离标记与复选框、同步保护/提升嵌套子项并重排剩余有序兄弟。
                 let next_prefix = parse_prefix(next_line);
-                if let Some(ref np) = next_prefix {
-                    let n_body = &next_line[np.content..];
-                    let task_extra = if !np.marker.is_empty() && !np.ordered {
-                        if ["[ ] ", "[x] ", "[X] "]
-                            .iter()
-                            .any(|s| n_body.starts_with(s))
-                        {
-                            4
-                        } else if matches!(n_body, "[ ]" | "[x]" | "[X]") {
-                            3
-                        } else {
-                            0
-                        }
-                    } else {
-                        0
-                    };
-                    merge_from = merge_from.max(next_start + np.content + task_extra);
-                }
-                let mut plan = edit(at..merge_from.min(next_line_end), "", at);
                 if let Some(ref np) = next_prefix
-                    && np.ordered
-                    && opts.ol_style == OrderedListStyle::Increment
+                    && !np.marker.is_empty()
+                    && let Some(plan) =
+                        plan_forward_delete_into_list_item(text, at, next_start, opts.clone())
                 {
-                    apply_renumber_tail(
-                        text,
-                        next_line_end,
-                        np,
-                        np.number.unwrap_or(1),
-                        &mut plan,
-                    );
+                    return Some(plan);
                 }
-                return Some(plan);
+
+                // 下一块为普通段落 / ATX 标题 / 引用：先剥离其隐藏块首前缀再合并。
+                let mut merge_from = md.live_content_start(next_start, next_line);
+                if let Some(ref np) = next_prefix {
+                    merge_from = merge_from.max(next_start + np.content);
+                }
+                return Some(edit(at..merge_from.min(next_line_end), "", at));
             }
         }
     }
@@ -365,18 +359,30 @@ pub fn plan_erase_with(
         }
         // 代码块正文内禁用列表/引用/标题前缀剥离及 `\n\n` 双换行合并，退格严格只删单个字素或换行符。
         if !in_code_block {
+            let nl = effective_newline(text, opts.default_line_ending);
+            // 0. 两列表间唯一可见空段退格：收拢合并为同一列表并顺延重排有序编号。
+            if let Some(plan) =
+                plan_collapse_empty_paragraph_between_lists(text, sel, false, opts.clone(), nl)
+            {
+                return Some(plan);
+            }
             let start = before.rfind('\n').map_or(0, |i| i + 1);
             let line = text[start..].split('\n').next().unwrap_or("");
             let line_no_cr = line.trim_end_matches('\r');
             let parsed_prefix = parse_prefix(line_no_cr);
-            // 软换行刚产生的纯空白列表续行（如 `"- a\n  "`，此时因尚无正文尚未归入 `ListItem`）：
+            // 软换行刚产生的纯空白列表续行（顶层 `"- a\n  "` 或引用内 `"> - a\n>   "`）：
             // 按一次 Backspace 直接撤回前导换行与整段续行缩进，回到上一行行尾。
-            if parsed_prefix.is_none()
-                && !line_no_cr.is_empty()
-                && line_no_cr.bytes().all(|b| b == b' ' || b == b'\t')
-                && at == start + line_no_cr.len()
-                && start > 0
-            {
+            let is_empty_soft_cont = if let Some(ref p) = parsed_prefix {
+                p.marker.is_empty()
+                    && !p.has_content
+                    && !p.indent.is_empty()
+                    && at == start + p.content
+            } else {
+                !line_no_cr.is_empty()
+                    && line_no_cr.bytes().all(|b| b == b' ' || b == b'\t')
+                    && at == start + line_no_cr.len()
+            };
+            if is_empty_soft_cont && start > 0 {
                 let before_line = &text[..start];
                 let cut_start = if before_line.ends_with("\r\n") {
                     start - 2
@@ -387,63 +393,47 @@ pub fn plan_erase_with(
                 };
                 let prev_start = before_line[..cut_start].rfind('\n').map_or(0, |i| i + 1);
                 let prev_line = before_line[prev_start..cut_start].trim_end_matches('\r');
-                if md.item_depth_on_line(prev_start, prev_line) > 0
-                    || parse_prefix(prev_line).is_some_and(|p| !p.marker.is_empty())
+                let same_quote = parsed_prefix
+                    .as_ref()
+                    .map_or(0, |p| p.quote_depth())
+                    == quote_depth_of(prev_line);
+                if same_quote
+                    && (md.item_depth_on_line(prev_start, prev_line) > 0
+                        || parse_prefix(prev_line).is_some_and(|p| !p.marker.is_empty()))
                 {
                     return Some(edit(cut_start..at, "", cut_start));
                 }
             }
+            // 列表续行行首退格（含非首项第 1 次退格转续行后的第 2 次退格）：
+            // 一步删除前导换行（及松散续段分隔行）与隐藏缩进并入上一行行尾，消除视觉无变化的空步。
             if parsed_prefix
                 .as_ref()
                 .is_none_or(|p| p.marker.is_empty())
                 && let Some(hide) = md.list_indent_hide_range(start, line)
                 && at == hide.end
+                && let Some(plan) = plan_continuation_backspace(text, md, at, hide.end)
             {
-                let rest_empty = text[hide.end..start + line_no_cr.len()].trim().is_empty();
-                if rest_empty && parsed_prefix.is_none() && start > 0 {
-                    // 空续行：一步删除前导换行与整段缩进回到上一行行尾，避免连按多次退格。
-                    let before_line = &text[..start];
-                    let cut_start = if before_line.ends_with("\r\n") {
-                        start - 2
-                    } else if before_line.ends_with('\n') {
-                        start - 1
-                    } else {
-                        start
-                    };
-                    return Some(edit(cut_start..start + line_no_cr.len(), "", cut_start));
-                }
-                let step = md
-                    .item_mark_at(hide.end)
-                    .map_or_else(|| indent_step_with(line, opts.indent), |mark| mark.marker.len().max(2));
-                let removed = trim_indent_step(&text[hide.clone()], step);
-                if removed > 0 {
-                    return Some(edit(hide.start..hide.start + removed, "", at - removed));
-                }
+                return Some(plan);
             }
             if let Some(p) = parsed_prefix {
-                let body = &line_no_cr[p.content..];
-                if at == start + p.content + 4
-                    && ["[ ] ", "[x] ", "[X] "]
-                        .iter()
-                        .any(|s| body.starts_with(s))
+                // 任务列表项正文起点退格：第 1 步剥离复选框（`[ ] ` / `[x] ` / 裸 `[ ]`）退化为普通无序项。
+                if let Some(task) = p.task
+                    && at == start + p.body_start()
                 {
-                    return Some(replace(at - 4..at, ""));
-                }
-                if at == start + p.content + 3 && matches!(body, "[ ]" | "[x]" | "[X]") {
-                    return Some(replace(at - 3..at, ""));
+                    return Some(replace(at - task.byte_len..at, ""));
                 }
                 if at == start + p.content {
                     let line_end = start + line_no_cr.len();
                     if !p.marker.is_empty() {
-                        let is_empty_item = body.trim().is_empty();
+                        let is_empty_item = p.is_empty_item(line_no_cr);
                         match classify_list_item_position(text, start, opts.indent) {
                             Some(ListItemPosition::NonFirst {
                                 prev_content_indent,
                             }) => {
                                 if is_empty_item && start > 0 {
-                                    // 空非首项：直接删除整行回到上一项行尾，不留纯空格行；并重排后续编号。
+                                    // 空非首项：直接删除整行（含紧邻单个隐藏空行或引用分隔行）回到上一项行尾并重排后续编号。
                                     let before_line = &text[..start];
-                                    let cut_start = if before_line.ends_with("\r\n\r\n") {
+                                    let mut cut_start = if before_line.ends_with("\r\n\r\n") {
                                         start - 4
                                     } else if before_line.ends_with("\n\n") {
                                         start - 2
@@ -454,6 +444,27 @@ pub fn plan_erase_with(
                                     } else {
                                         start
                                     };
+                                    if !p.quote.is_empty() && cut_start > 0 {
+                                        let prev_ls = before_line[..cut_start]
+                                            .rfind('\n')
+                                            .map_or(0, |i| i + 1);
+                                        let prev_l = before_line[prev_ls..cut_start]
+                                            .trim_end_matches('\r');
+                                        if is_pure_quote_blank_line(prev_l)
+                                            && quote_depth_of(prev_l) == p.quote_depth()
+                                            && prev_ls > 0
+                                        {
+                                            let sep_cut = if before_line[..prev_ls].ends_with("\r\n")
+                                            {
+                                                prev_ls - 2
+                                            } else if before_line[..prev_ls].ends_with('\n') {
+                                                prev_ls - 1
+                                            } else {
+                                                prev_ls
+                                            };
+                                            cut_start = sep_cut;
+                                        }
+                                    }
                                     let mut plan = edit(cut_start..line_end, "", cut_start);
                                     if p.ordered && opts.ol_style == OrderedListStyle::Increment {
                                         apply_renumber_tail(
@@ -495,6 +506,12 @@ pub fn plan_erase_with(
                             }
                             _ => {}
                         }
+                        // 顶层/引用内一级空列表项：统一退出至可见空段，防止光标落入隐藏分隔空行。
+                        if is_empty_item
+                            && let Some(plan) = plan_empty_item_enter(text, sel, opts.clone(), nl)
+                        {
+                            return Some(plan);
+                        }
                         if let Some((pos, n)) = dedent_line_with(line_no_cr, start, opts.indent) {
                             return Some(edit(pos..pos + n, "", at - n));
                         }
@@ -512,6 +529,50 @@ pub fn plan_erase_with(
                     }
                     if let Some((pos, n)) = dedent_line_with(line_no_cr, start, opts.indent) {
                         return Some(edit(pos..pos + n, "", at - n));
+                    }
+                    // 纯空引用行退格：若紧跟同层引用段/隐藏引用分隔行则回退到上一引用行尾；否则安全退出至可见空段。
+                    if !p.has_content && !p.quote.is_empty() {
+                        if start > 0 {
+                            let before_line = &text[..start];
+                            let prev_end = if before_line.ends_with("\r\n") {
+                                start - 2
+                            } else if before_line.ends_with('\n') {
+                                start - 1
+                            } else {
+                                start
+                            };
+                            let prev_start = before_line[..prev_end]
+                                .rfind('\n')
+                                .map_or(0, |i| i + 1);
+                            let prev_line =
+                                before_line[prev_start..prev_end].trim_end_matches('\r');
+                            if quote_depth_of(prev_line) == p.quote_depth() {
+                                if is_pure_quote_blank_line(prev_line) && prev_start > 0 {
+                                    let prev2_end = if before_line[..prev_start].ends_with("\r\n") {
+                                        prev_start - 2
+                                    } else if before_line[..prev_start].ends_with('\n') {
+                                        prev_start - 1
+                                    } else {
+                                        prev_start
+                                    };
+                                    let prev2_start = before_line[..prev2_end]
+                                        .rfind('\n')
+                                        .map_or(0, |i| i + 1);
+                                    let prev2_line = before_line[prev2_start..prev2_end]
+                                        .trim_end_matches('\r');
+                                    if quote_depth_of(prev2_line) >= p.quote_depth()
+                                        && !is_pure_quote_blank_line(prev2_line)
+                                    {
+                                        return Some(edit(prev2_end..line_end, "", prev2_end));
+                                    }
+                                } else if !is_pure_quote_blank_line(prev_line) {
+                                    return Some(edit(prev_end..line_end, "", prev_end));
+                                }
+                            }
+                        }
+                        if let Some(plan) = plan_empty_quote_enter(text, sel, nl) {
+                            return Some(plan);
+                        }
                     }
                     if let Some(i) = p.quote.rfind('>') {
                         return Some(replace(start + i..at, ""));

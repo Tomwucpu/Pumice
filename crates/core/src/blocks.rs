@@ -452,6 +452,207 @@ impl BlockTree {
             *nodes = merged;
         }
         merge_adjacent_unordered_top_blocks(&mut roots, text, &starts, false, active_blank_line);
+
+        // 在间距计算前将包含可见空段的松散列表拆为 `[List, Empty, List]`，
+        // 同时为引用块内的可见空引用段显式补发 `Empty` 子节点，保证 Live 渲染段距与键入文字后完全一致。
+        #[derive(Clone, Copy)]
+        struct QuoteCtx {
+            first_line: usize,
+            end_line: usize,
+            depth: usize,
+        }
+
+        fn visible_gap_lines_in(
+            gap_first: usize,
+            gap_end: usize,
+            quote_ctx: Option<QuoteCtx>,
+            text: &str,
+            starts: &[usize],
+        ) -> Vec<usize> {
+            if gap_first >= gap_end {
+                return Vec::new();
+            }
+            let total_lines = starts.len();
+            let pos = |i: usize| starts.get(i).copied().unwrap_or(text.len());
+            let line_slice = |i: usize| -> &str {
+                text.get(pos(i)..pos(i + 1))
+                    .unwrap_or("")
+                    .trim_end_matches(['\r', '\n'])
+            };
+            match quote_ctx {
+                None => {
+                    let line_is_blank = |i: usize| line_slice(i).trim().is_empty();
+                    live_separator_lines(line_is_blank, gap_first..gap_end, total_lines)
+                        .filter_map(|(line, hidden)| (!hidden).then_some(line))
+                        .collect()
+                }
+                Some(qc) => {
+                    let is_q_sep = |i: usize| {
+                        let s = line_slice(i);
+                        crate::list::is_pure_quote_blank_line(s)
+                            && crate::list::quote_depth_of(s) == qc.depth
+                    };
+                    (gap_first..gap_end)
+                        .filter(|&line| {
+                            is_q_sep(line)
+                                && !crate::list::is_live_hidden_quote_separator_line(
+                                    is_q_sep,
+                                    line,
+                                    qc.first_line,
+                                    qc.end_line,
+                                )
+                        })
+                        .collect()
+                }
+            }
+        }
+
+        fn split_lists_and_quote_empties(
+            nodes: Vec<TopBlock>,
+            quote_ctx: Option<QuoteCtx>,
+            text: &str,
+            starts: &[usize],
+        ) -> Vec<TopBlock> {
+            use TopBlockKind as K;
+            let pos = |i: usize| starts.get(i).copied().unwrap_or(text.len());
+            let make_empty = |line: usize| TopBlock {
+                kind: K::Empty,
+                first_line: line,
+                last_line: line,
+                range: pos(line)..pos(line + 1),
+                gap_before: 0.,
+                children: Vec::new(),
+            };
+            let mut out = Vec::with_capacity(nodes.len());
+            for mut n in nodes {
+                match n.kind {
+                    K::Quote | K::Alert(_) => {
+                        let inner_ctx = QuoteCtx {
+                            first_line: n.first_line,
+                            end_line: n.last_line + 1,
+                            depth: quote_ctx.map_or(1, |q| q.depth + 1),
+                        };
+                        if !n.children.is_empty() {
+                            let children = split_lists_and_quote_empties(
+                                std::mem::take(&mut n.children),
+                                Some(inner_ctx),
+                                text,
+                                starts,
+                            );
+                            let mut expanded = Vec::with_capacity(children.len());
+                            let mut next_line = n.first_line;
+                            for child in children {
+                                for vis in visible_gap_lines_in(
+                                    next_line,
+                                    child.first_line,
+                                    Some(inner_ctx),
+                                    text,
+                                    starts,
+                                ) {
+                                    expanded.push(make_empty(vis));
+                                }
+                                next_line = next_line.max(child.last_line + 1);
+                                expanded.push(child);
+                            }
+                            for vis in visible_gap_lines_in(
+                                next_line,
+                                n.last_line + 1,
+                                Some(inner_ctx),
+                                text,
+                                starts,
+                            ) {
+                                expanded.push(make_empty(vis));
+                            }
+                            n.children = expanded;
+                        }
+                        out.push(n);
+                    }
+                    K::List { ordered } => {
+                        for child in &mut n.children {
+                            if !child.children.is_empty() {
+                                child.children = split_lists_and_quote_empties(
+                                    std::mem::take(&mut child.children),
+                                    quote_ctx,
+                                    text,
+                                    starts,
+                                );
+                            }
+                        }
+                        if n.children.len() < 2 {
+                            out.push(n);
+                            continue;
+                        }
+                        let mut has_split = false;
+                        for pair in n.children.windows(2) {
+                            let gap_first = pair[0].last_line + 1;
+                            let gap_end = pair[1].first_line;
+                            if !visible_gap_lines_in(gap_first, gap_end, quote_ctx, text, starts)
+                                .is_empty()
+                            {
+                                has_split = true;
+                                break;
+                            }
+                        }
+                        if !has_split {
+                            out.push(n);
+                            continue;
+                        }
+                        let mut batch: Vec<TopBlock> = Vec::new();
+                        let flush_batch = |batch: &mut Vec<TopBlock>, out: &mut Vec<TopBlock>| {
+                            if batch.is_empty() {
+                                return;
+                            }
+                            let children = std::mem::take(batch);
+                            let first_line = children[0].first_line;
+                            let last_line = children.last().unwrap().last_line;
+                            let range =
+                                children[0].range.start..children.last().unwrap().range.end;
+                            out.push(TopBlock {
+                                kind: K::List { ordered },
+                                first_line,
+                                last_line,
+                                range,
+                                gap_before: 0.,
+                                children,
+                            });
+                        };
+                        for child in n.children {
+                            if let Some(prev) = batch.last() {
+                                let vis_lines = visible_gap_lines_in(
+                                    prev.last_line + 1,
+                                    child.first_line,
+                                    quote_ctx,
+                                    text,
+                                    starts,
+                                );
+                                if !vis_lines.is_empty() {
+                                    flush_batch(&mut batch, &mut out);
+                                    for vis in vis_lines {
+                                        out.push(make_empty(vis));
+                                    }
+                                }
+                            }
+                            batch.push(child);
+                        }
+                        flush_batch(&mut batch, &mut out);
+                    }
+                    _ => {
+                        if !n.children.is_empty() {
+                            n.children = split_lists_and_quote_empties(
+                                std::mem::take(&mut n.children),
+                                quote_ctx,
+                                text,
+                                starts,
+                            );
+                        }
+                        out.push(n);
+                    }
+                }
+            }
+            out
+        }
+
+        roots = split_lists_and_quote_empties(roots, None, text, &starts);
         let total_lines = starts.len();
         let line_is_blank = |i: usize| text[pos(i)..pos(i + 1)].trim().is_empty();
         let empty_blocks = |lines| {

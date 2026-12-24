@@ -287,6 +287,44 @@ pub(super) fn is_hidden_front_matter_fence(
     }
 }
 
+fn is_hidden_quote_separator_line(doc: &Document, syntax: &Markdown, line: usize) -> bool {
+    if syntax.quotes.is_empty() {
+        return false;
+    }
+    let ls = doc.line_start(line);
+    let le = doc.line_end(line);
+    let raw = doc.slice(ls..le);
+    if !pumice_core::list::is_pure_quote_blank_line(&raw) {
+        return false;
+    }
+    let depth = pumice_core::list::quote_depth_of(&raw);
+    if depth == 0 {
+        return false;
+    }
+    // `blocks_at_line` 由内向外返回，按引用深度定位对应的完整 Quote 块边界（不受 QuoteChunk 切片影响）。
+    let quotes: Vec<_> = syntax
+        .blocks_at_line(line)
+        .filter(|b| b.kind == BlockKind::Quote)
+        .collect();
+    let Some(quote) = quotes.len().checked_sub(depth).and_then(|i| quotes.get(i)) else {
+        return false;
+    };
+    let quote_first = quote.first_line;
+    let quote_end = quote.last_line + 1;
+    pumice_core::list::is_live_hidden_quote_separator_line(
+        |l| {
+            let s = doc.line_start(l);
+            let e = doc.line_end(l);
+            let r = doc.slice(s..e);
+            pumice_core::list::is_pure_quote_blank_line(&r)
+                && pumice_core::list::quote_depth_of(&r) == depth
+        },
+        line,
+        quote_first,
+        quote_end,
+    )
+}
+
 pub fn is_live_hidden_line(syntax: Option<&Markdown>, doc: &Document, line: usize) -> bool {
     let Some(syntax) = syntax else {
         return false;
@@ -306,14 +344,15 @@ pub fn is_live_hidden_line(syntax: Option<&Markdown>, doc: &Document, line: usiz
     if syntax.has_setext_lines() && syntax.setext_underline(doc.line_start(line)) {
         return true;
     }
-    // 与 `BlockTree` 严格共用 core 单一事实来源，消除空行隐藏/可见分歧。
-    !is_in_front_matter(doc, syntax, line)
-        && !is_in_verbatim_block(doc, syntax, line)
-        && pumice_core::blocks::is_live_separator_blank_line(
-            |l| doc.is_blank_line(l),
-            line,
-            doc.line_count(),
-        )
+    if is_in_front_matter(doc, syntax, line) || is_in_verbatim_block(doc, syntax, line) {
+        return false;
+    }
+    // 与 `BlockTree` 严格共用 core 单一事实来源，消除顶层空行与引用分隔行隐藏/可见分歧。
+    pumice_core::blocks::is_live_separator_blank_line(
+        |l| doc.is_blank_line(l),
+        line,
+        doc.line_count(),
+    ) || is_hidden_quote_separator_line(doc, syntax, line)
 }
 
 fn prev_visible_line(syntax: Option<&Markdown>, doc: &Document, mut line: usize) -> Option<usize> {
@@ -610,12 +649,6 @@ pub fn estimate_live_block_height(
                     doc.line_start(line)
                 };
                 let line_end = doc.line_end(line);
-                if quoted && line > first_line && line + 1 < end_line {
-                    let raw = doc.slice(line_start..line_end);
-                    if raw.contains('>') && raw.chars().all(|c| c == '>' || c.is_whitespace()) {
-                        continue;
-                    }
-                }
                 let indent = syntax
                     .filter(|s| !s.items.is_empty())
                     .map_or(0, |s| {

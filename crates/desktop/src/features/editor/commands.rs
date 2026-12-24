@@ -946,7 +946,9 @@ impl EditorView {
         if self.editor.source {
             return false;
         }
-        if self.editor.soft_break_line == Some(line) && self.editor.doc.is_blank_line(line) {
+        if self.editor.soft_break_line == Some(line)
+            && Self::line_is_soft_break_blank(&self.editor.doc, line)
+        {
             return false;
         }
         layout::is_live_hidden_line(self.editor.analysis(), &self.editor.doc, line)

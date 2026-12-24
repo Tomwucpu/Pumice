@@ -1,0 +1,738 @@
+//! 有序/无序/任务列表及引用内列表编辑核心引擎全矩阵端到端测试。
+//!
+//! 每条退出/拆段用例均同时断言：
+//! 1. 源码结果与光标字节偏移（含 UTF-8 / CRLF 边界完整）；
+//! 2. `Markdown::parse` 语法层级（`item_depth`、`quote_depth`、无意外缩进代码块）；
+//! 3. Live 模式可见空段不变量（顶层 `!is_live_separator_blank_line` 或引用层 `!is_live_hidden_quote_separator_line`）；
+//! 4. `BlockTree::build` 块结构与 `PARAGRAPH_GAP` 间距，以及键入文字后零跳变。
+
+use pumice_core::{
+    BlockKind, BlockTree, Document, EditOptions, FormatCmd, Markdown, OrderedListStyle,
+    PARAGRAPH_GAP, Selection, TopBlock, TopBlockKind,
+    blocks::is_live_separator_blank_line,
+    list::{
+        is_live_hidden_quote_separator_line, is_pure_quote_blank_line, quote_depth_of,
+    },
+    plan_enter_with, plan_erase_with, plan_format_with,
+};
+
+fn apply_enter(src: &str, caret: usize, soft: bool, opts: EditOptions) -> (String, Selection) {
+    let md = Markdown::parse(src);
+    let plan = plan_enter_with(src, Selection::caret(caret), &md, soft, opts);
+    let mut out = src.to_owned();
+    out.replace_range(plan.range, &plan.replacement);
+    (out, plan.selection)
+}
+
+fn apply_bs(src: &str, caret: usize, opts: EditOptions) -> (String, Selection) {
+    let md = Markdown::parse(src);
+    let plan = plan_erase_with(src, Selection::caret(caret), &md, false, opts)
+        .expect("Backspace 应返回有效编辑计划");
+    let mut out = src.to_owned();
+    out.replace_range(plan.range, &plan.replacement);
+    (out, plan.selection)
+}
+
+fn apply_del(src: &str, caret: usize, opts: EditOptions) -> (String, Selection) {
+    let md = Markdown::parse(src);
+    let plan = plan_erase_with(src, Selection::caret(caret), &md, true, opts)
+        .expect("Delete 应返回有效编辑计划");
+    let mut out = src.to_owned();
+    out.replace_range(plan.range, &plan.replacement);
+    (out, plan.selection)
+}
+
+fn apply_fmt(src: &str, sel: Selection, cmd: FormatCmd, opts: EditOptions) -> (String, Selection) {
+    let md = Markdown::parse(src);
+    let plan = plan_format_with(src, sel, &md, cmd, opts);
+    let mut out = src.to_owned();
+    out.replace_range(plan.range, &plan.replacement);
+    (out, plan.selection)
+}
+
+fn assert_valid_utf8_and_crlf(text: &str, sel: Selection) {
+    assert!(text.is_char_boundary(sel.anchor), "anchor 不在 UTF-8 边界: {sel:?} {text:?}");
+    assert!(text.is_char_boundary(sel.head), "head 不在 UTF-8 边界: {sel:?} {text:?}");
+    for (i, b) in text.bytes().enumerate() {
+        if b == b'\r' {
+            assert_eq!(text.as_bytes().get(i + 1), Some(&b'\n'), "存在被劈开的 CRLF: {text:?}");
+        }
+    }
+    let pos = sel.head;
+    assert!(
+        !(pos > 0
+            && text.as_bytes().get(pos - 1) == Some(&b'\r')
+            && text.as_bytes().get(pos) == Some(&b'\n')),
+        "光标落入 \\r|\\n 中间: pos={pos}, text={text:?}"
+    );
+}
+
+/// 断言光标位于顶层可见空段：非隐藏分隔行、脱离列表/引用、`BlockTree` 产出对应 `Empty` 块，
+/// 且原地键入文字后块布局与段距保持一致。
+fn assert_visible_top_empty_caret(text: &str, sel: Selection, label: &str) {
+    assert_valid_utf8_and_crlf(text, sel);
+    let doc = Document::new(text);
+    let md = Markdown::parse(text);
+    let tree = BlockTree::build(text, &md);
+    let line = doc.line_at(sel.head);
+
+    assert!(
+        doc.is_blank_line(line),
+        "[{label}] 光标行应为空行: text={text:?}, sel={sel:?}, line={line}"
+    );
+    assert!(
+        !is_live_separator_blank_line(|l| doc.is_blank_line(l), line, doc.line_count()),
+        "[{label}] 光标绝不可落在隐藏分隔空行: text={text:?}, sel={sel:?}, line={line}"
+    );
+    let ls = doc.line_start(line);
+    let le = doc.line_end(line);
+    let line_str = doc.slice(ls..le);
+    assert_eq!(
+        md.item_depth_on_line(ls, &line_str),
+        0,
+        "[{label}] 顶层可见空段 item_depth 必须为 0: text={text:?}, line={line}"
+    );
+    assert_eq!(
+        md.quote_depth(ls),
+        0,
+        "[{label}] 顶层可见空段 quote_depth 必须为 0: text={text:?}, line={line}"
+    );
+    assert!(
+        tree.items
+            .iter()
+            .any(|b| b.kind == TopBlockKind::Empty && b.first_line == line),
+        "[{label}] BlockTree 必须包含光标所在 Empty 块: text={text:?}, line={line}, items={:?}",
+        tree.items
+            .iter()
+            .map(|b| (b.kind, b.first_line, b.last_line, b.gap_before))
+            .collect::<Vec<_>>()
+    );
+
+    // 键入首字验证零跳变：同一行号与相同段前距转为独立普通段落。
+    let geom_before: Vec<_> = tree
+        .items
+        .iter()
+        .map(|b| (b.first_line, b.gap_before))
+        .collect();
+    let mut typed = text.to_owned();
+    typed.insert_str(sel.head, "字");
+    let md_after = Markdown::parse(&typed);
+    let tree_after = BlockTree::build(&typed, &md_after);
+    let geom_after: Vec<_> = tree_after
+        .items
+        .iter()
+        .map(|b| (b.first_line, b.gap_before))
+        .collect();
+    assert_eq!(
+        geom_before, geom_after,
+        "[{label}] 在可见空段键入首字后不应发生块间距/行号跳变: before={text:?} after={typed:?}"
+    );
+    assert_eq!(
+        md_after.item_depth(sel.head),
+        0,
+        "[{label}] 键入文字后应归属顶层段落而非列表: after={typed:?}"
+    );
+}
+
+fn find_quote_node_containing_line<'a>(
+    nodes: &'a [TopBlock],
+    line: usize,
+    depth_remaining: usize,
+) -> Option<&'a TopBlock> {
+    for n in nodes {
+        if n.first_line <= line && line <= n.last_line {
+            if matches!(n.kind, TopBlockKind::Quote | TopBlockKind::Alert(_)) {
+                if depth_remaining == 1 {
+                    return Some(n);
+                }
+                return find_quote_node_containing_line(&n.children, line, depth_remaining - 1);
+            }
+            if let Some(found) = find_quote_node_containing_line(&n.children, line, depth_remaining) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// 断言光标位于指定引用层级的可见空引用段：非隐藏分隔符、脱离列表、`BlockTree` 对应引用子块可见。
+fn assert_visible_quote_empty_caret(
+    text: &str,
+    sel: Selection,
+    expected_depth: usize,
+    label: &str,
+) {
+    assert_valid_utf8_and_crlf(text, sel);
+    let doc = Document::new(text);
+    let md = Markdown::parse(text);
+    let tree = BlockTree::build(text, &md);
+    let line = doc.line_at(sel.head);
+    let ls = doc.line_start(line);
+    let le = doc.line_end(line);
+    let line_str = doc.slice(ls..le);
+
+    assert!(
+        is_pure_quote_blank_line(&line_str),
+        "[{label}] 光标行应为纯引用空白行: text={text:?}, line={line}, raw={line_str:?}"
+    );
+    assert_eq!(
+        quote_depth_of(&line_str),
+        expected_depth,
+        "[{label}] 引用深度不符: text={text:?}, line={line}, raw={line_str:?}"
+    );
+    assert_eq!(
+        md.item_depth_on_line(ls, &line_str),
+        0,
+        "[{label}] 引用内退出列表后的空段 item_depth 必须为 0: text={text:?}, line={line}"
+    );
+
+    let quotes: Vec<_> = md
+        .blocks_at_line(line)
+        .filter(|b| b.kind == BlockKind::Quote)
+        .collect();
+    let q = quotes
+        .len()
+        .checked_sub(expected_depth)
+        .and_then(|i| quotes.get(i))
+        .unwrap_or_else(|| panic!("[{label}] 未找到对应层级的 Quote 块: text={text:?} line={line}"));
+    assert!(
+        !is_live_hidden_quote_separator_line(
+            |l| {
+                let s = doc.line_start(l);
+                let e = doc.line_end(l);
+                let r = doc.slice(s..e);
+                is_pure_quote_blank_line(&r) && quote_depth_of(&r) == expected_depth
+            },
+            line,
+            q.first_line,
+            q.last_line + 1,
+        ),
+        "[{label}] 光标不可落在隐藏引用分隔行: text={text:?}, line={line}"
+    );
+
+    if let Some(qnode) = find_quote_node_containing_line(&tree.items, line, expected_depth)
+        && !qnode.children.is_empty()
+    {
+        let empty = qnode
+            .children
+            .iter()
+            .find(|c| c.kind == TopBlockKind::Empty && c.first_line == line)
+            .unwrap_or_else(|| {
+                panic!(
+                    "[{label}] 非空 Quote 的 children 中必须存在可见 Empty 节点: text={text:?}, children={:?}",
+                    qnode
+                        .children
+                        .iter()
+                        .map(|c| (c.kind, c.first_line, c.last_line, c.gap_before))
+                        .collect::<Vec<_>>()
+                )
+            });
+        if line > qnode.first_line {
+            assert_eq!(
+                empty.gap_before, PARAGRAPH_GAP,
+                "[{label}] 引用内拆出的 Empty 段距应为 PARAGRAPH_GAP"
+            );
+        }
+    }
+}
+
+#[test]
+fn level1_empty_item_double_enter_exit_matrix() {
+    let default = EditOptions::default();
+    let fixed_one = EditOptions {
+        ol_style: OrderedListStyle::FixedOne,
+        ..EditOptions::default()
+    };
+
+    // 1. 文末双回车退出：无序(- / * / +)、有序(1. / 1) / FixedOne)、任务([ ] / [x])
+    for (src, opts, label) in [
+        ("- item", default.clone(), "ul-dash-eof"),
+        ("* item", default.clone(), "ul-star-eof"),
+        ("+ item", default.clone(), "ul-plus-eof"),
+        ("1. item", default.clone(), "ol-dot-eof"),
+        ("1) item", default.clone(), "ol-paren-eof"),
+        ("1. item", fixed_one.clone(), "ol-fixed1-eof"),
+        ("- [ ] task", default.clone(), "task-unchecked-eof"),
+        ("- [x] done", default.clone(), "task-checked-eof"),
+    ] {
+        let (step1, sel1) = apply_enter(src, src.len(), false, opts.clone());
+        let (step2, sel2) = apply_enter(&step1, sel1.head, false, opts);
+        assert_eq!(step2, format!("{src}\n\n"), "[{label}] 文末双回车应生成 \\n\\n");
+        assert_eq!(sel2, Selection::caret(step2.len()), "[{label}] 光标应位于文末可见空段");
+        assert_visible_top_empty_caret(&step2, sel2, label);
+    }
+
+    // 2. 块前（单换行与双换行）及列表中段空项按 Enter
+    for (src, caret, expected, expected_caret, label) in [
+        ("- a\n- \n正文", 6, "- a\n\n\n\n正文", 5, "before-para-single-nl"),
+        ("- a\n- \n\n正文", 6, "- a\n\n\n\n正文", 5, "before-para-double-nl"),
+        ("- a\n- \n- b", 6, "- a\n\n\n\n- b", 5, "mid-ul-split"),
+        ("1. a\n2. \n3. b", 8, "1. a\n\n\n\n1. b", 6, "mid-ol-split"),
+        ("- [ ] a\n- [ ] \n- [ ] b", 14, "- [ ] a\n\n\n\n- [ ] b", 9, "mid-task-split"),
+        ("- [ ] a\n- [ ]", 13, "- [ ] a\n\n", 9, "bare-task-eof"),
+        // 唯一空项（全空 / 块前 / 段后）
+        ("- ", 2, "", 0, "sole-ul-empty-doc"),
+        ("1. ", 3, "", 0, "sole-ol-empty-doc"),
+        ("- [ ] ", 6, "", 0, "sole-task-empty-doc"),
+        ("- \n\n正文", 2, "\n\n正文", 0, "sole-bof-before-para"),
+        ("1. \n2. b", 3, "\n\n1. b", 0, "first-ol-empty-renumbers-tail"),
+        ("前段\n\n- ", "前段\n\n- ".len(), "前段\n\n", "前段\n\n".len(), "sole-after-para"),
+        // CRLF 全对称
+        ("- a\r\n- ", 7, "- a\r\n\r\n", 7, "crlf-eof"),
+        ("1. a\r\n2. \r\n3. b", 9, "1. a\r\n\r\n\r\n\r\n1. b", 8, "crlf-mid-ol"),
+        ("- a\r\n- \r\n\r\n后文", 7, "- a\r\n\r\n\r\n\r\n后文", 7, "crlf-before-para"),
+    ] {
+        let (out, sel) = apply_enter(src, caret, false, default.clone());
+        assert_eq!(out, expected, "[{label}] 源码不符");
+        assert_eq!(sel, Selection::caret(expected_caret), "[{label}] 光标不符");
+        assert_visible_top_empty_caret(&out, sel, label);
+    }
+}
+
+#[test]
+fn mid_list_split_block_tree_typing_and_roundtrip_merge() {
+    let default = EditOptions::default();
+
+    // 1. 有序列表中段拆段：1. a / 2. | / 3. b -> 1. a / 空段 / 1. b
+    let src = "1. a\n2. \n3. b";
+    let (split, sel) = apply_enter(src, "1. a\n2. ".len(), false, default.clone());
+    assert_eq!(split, "1. a\n\n\n\n1. b");
+    assert_eq!(sel, Selection::caret("1. a\n\n".len()));
+    assert_visible_top_empty_caret(&split, sel, "mid-ol-split");
+
+    let md = Markdown::parse(&split);
+    let tree = BlockTree::build(&split, &md);
+    let summary: Vec<_> = tree
+        .items
+        .iter()
+        .map(|b| (b.kind, b.first_line, b.last_line, b.gap_before))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (TopBlockKind::List { ordered: true }, 0, 0, 0.0),
+            (TopBlockKind::Empty, 2, 2, PARAGRAPH_GAP),
+            (TopBlockKind::List { ordered: true }, 4, 4, PARAGRAPH_GAP),
+        ]
+    );
+
+    // 2. 紧接着按 Backspace 收拢唯一空段：重新合并为同一列表并顺延重排为 2. b
+    let (bs_out, bs_sel) = apply_bs(&split, sel.head, default.clone());
+    assert_eq!(bs_out, "1. a\n2. b");
+    assert_eq!(bs_sel, Selection::caret("1. a".len()));
+
+    // 3. 紧接着按 Delete 收拢唯一空段：同样合并并重排为 2. b，光标落于下半段正文起点
+    let (del_out, del_sel) = apply_del(&split, sel.head, default.clone());
+    assert_eq!(del_out, "1. a\n2. b");
+    assert_eq!(del_sel, Selection::caret("1. a\n2. ".len()));
+
+    // 4. 在上半段末项行尾按 Delete 跨唯一空段收拢合并并顺延重排
+    let (tail_del, tail_sel) = apply_del(&split, "1. a".len(), default.clone());
+    assert_eq!(tail_del, "1. a\n2. b");
+    assert_eq!(tail_sel, Selection::caret("1. a".len()));
+
+    // 5. 多项有序拆段与收拢重排（2 项 + 空段 + 2 项）
+    let multi = "1. a\n2. b\n3. \n4. c\n5. d";
+    let (m_split, m_sel) = apply_enter(multi, "1. a\n2. b\n3. ".len(), false, default.clone());
+    assert_eq!(m_split, "1. a\n2. b\n\n\n\n1. c\n2. d");
+    assert_visible_top_empty_caret(&m_split, m_sel, "multi-ol-split");
+    let (m_back, _) = apply_bs(&m_split, m_sel.head, default.clone());
+    assert_eq!(m_back, "1. a\n2. b\n3. c\n4. d");
+
+    // 6. 无序列表中段拆段与收拢合并
+    let ul = "- a\n- \n- b";
+    let (ul_split, ul_sel) = apply_enter(ul, "- a\n- ".len(), false, default.clone());
+    assert_eq!(ul_split, "- a\n\n\n\n- b");
+    let (ul_back, _) = apply_bs(&ul_split, ul_sel.head, default.clone());
+    assert_eq!(ul_back, "- a\n- b");
+
+    // 7. 异类列表（有序 + 空段 + 无序）收拢唯一空段时保留块间隔，不错误合并为同列表
+    let hetero = "1. a\n\n\n\n- b";
+    let (h_back, h_sel) = apply_bs(hetero, "1. a\n\n".len(), default);
+    assert_eq!(h_back, "1. a\n\n- b");
+    assert_eq!(h_sel, Selection::caret("1. a".len()));
+}
+
+#[test]
+fn multi_level_nesting_step_out_and_child_lifting() {
+    let default = EditOptions::default();
+
+    // 1. 3 级嵌套连按 4 次 Enter：L3 -> L2 -> L1 -> 顶层可见空段
+    let mut s = String::from("- L1\n  - L2\n    - L3");
+    let mut sel = Selection::caret(s.len());
+    (s, sel) = apply_enter(&s, sel.head, false, default.clone());
+    assert_eq!(s, "- L1\n  - L2\n    - L3\n    - ");
+    (s, sel) = apply_enter(&s, sel.head, false, default.clone());
+    assert_eq!(s, "- L1\n  - L2\n    - L3\n  - ");
+    (s, sel) = apply_enter(&s, sel.head, false, default.clone());
+    assert_eq!(s, "- L1\n  - L2\n    - L3\n- ");
+    (s, sel) = apply_enter(&s, sel.head, false, default.clone());
+    assert_eq!(s, "- L1\n  - L2\n    - L3\n\n");
+    assert_visible_top_empty_caret(&s, sel, "3-level-ul-step-out");
+
+    // 2. 嵌套中段空项退级：接管原后续同级兄弟成为子项并从 1. 重排，外层后续有序兄弟顺延递增
+    let mid_nested = "1. P\n   1. A\n   2. \n   3. B\n2. Q";
+    let (out, out_sel) = apply_enter(
+        mid_nested,
+        "1. P\n   1. A\n   2. ".len(),
+        false,
+        default.clone(),
+    );
+    assert_eq!(out, "1. P\n   1. A\n2. \n   1. B\n3. Q");
+    assert_eq!(out_sel, Selection::caret("1. P\n   1. A\n2. ".len()));
+
+    // 3. 一级空项下方挂有嵌套子项时按 Enter 退出：同步将子项提升一级，绝不残留 4+ 空格变代码块
+    let with_children = "1. A\n2. \n   - child\n     - grand\n3. B";
+    let (lifted, lift_sel) = apply_enter(with_children, "1. A\n2. ".len(), false, default.clone());
+    assert_eq!(lifted, "1. A\n\n\n\n- child\n  - grand\n1. B");
+    assert_visible_top_empty_caret(&lifted, lift_sel, "level1-empty-with-children-lift");
+    let md = Markdown::parse(&lifted);
+    assert!(md.code_blocks.is_empty(), "子项提升后绝不可误成缩进代码块");
+    assert_eq!(md.item_depth(lifted.find("- child").unwrap()), 1);
+    assert_eq!(md.item_depth(lifted.find("- grand").unwrap()), 2);
+
+    // 4. 一级空项下方挂有序子项时提升并顺延重排后续一级有序项
+    let ol_children = "1. A\n2. \n   1. sub\n3. B";
+    let (ol_lifted, ol_sel) = apply_enter(ol_children, "1. A\n2. ".len(), false, default);
+    assert_eq!(ol_lifted, "1. A\n\n\n\n1. sub\n2. B");
+    assert_visible_top_empty_caret(&ol_lifted, ol_sel, "level1-empty-with-ol-child-lift");
+}
+
+#[test]
+fn backspace_and_forward_delete_matrix() {
+    let default = EditOptions::default();
+
+    // 1. 非空非首项两步法 Backspace：第 1 次转续行并重排后续有序项，第 2 次一步并入上行行尾（无视觉空步）
+    let (s1, sel1) = apply_bs("1. A\n2. B\n3. C", "1. A\n2. ".len(), default.clone());
+    assert_eq!(s1, "1. A\n   B\n2. C");
+    assert_eq!(sel1, Selection::caret("1. A\n   ".len()));
+    let (s2, sel2) = apply_bs(&s1, sel1.head, default.clone());
+    assert_eq!(s2, "1. AB\n2. C");
+    assert_eq!(sel2, Selection::caret("1. A".len()));
+
+    // 松散续段行首退格同样一步合并
+    let (loose_bs, loose_sel) = apply_bs("1. A\n\n   B", "1. A\n\n   ".len(), default.clone());
+    assert_eq!(loose_bs, "1. AB");
+    assert_eq!(loose_sel, Selection::caret("1. A".len()));
+
+    // 2. 任务项两步退化（先剥离 [ ] / [x]，再按普通无序项处理）
+    let (t1, tsel1) = apply_bs("- a\n- [x] b", "- a\n- [x] ".len(), default.clone());
+    assert_eq!(t1, "- a\n- b");
+    assert_eq!(tsel1, Selection::caret("- a\n- ".len()));
+    let (t2, tsel2) = apply_bs(&t1, tsel1.head, default.clone());
+    assert_eq!(t2, "- a\n  b");
+    let (t3, tsel3) = apply_bs(&t2, tsel2.head, default.clone());
+    assert_eq!(t3, "- ab");
+    assert_eq!(tsel3, Selection::caret("- a".len()));
+
+    // 3. 顶层空首项退格保持可见空段不变量（同时提升子项与重排有序兄弟）
+    for (src, caret, expected, expected_caret, label) in [
+        ("- ", 2, "", 0, "bs-sole-ul"),
+        ("- \n- b", 2, "\n\n- b", 0, "bs-first-ul-before-sibling"),
+        ("1. \n2. b", 3, "\n\n1. b", 0, "bs-first-ol-renumber"),
+        ("- \n  - sub", 2, "\n\n- sub", 0, "bs-first-ul-lift-child"),
+        ("前段\n\n- ", "前段\n\n- ".len(), "前段\n\n", "前段\n\n".len(), "bs-after-para"),
+    ] {
+        let (out, sel) = apply_bs(src, caret, default.clone());
+        assert_eq!(out, expected, "[{label}] 源码不符");
+        assert_eq!(sel, Selection::caret(expected_caret), "[{label}] 光标不符");
+        assert_visible_top_empty_caret(&out, sel, label);
+    }
+
+    // 4. 项尾 Delete 合并带嵌套子项的下一项：同步提升子项杜绝 ≥4 空格误变代码块，并重排有序兄弟
+    let (d1, dsel1) = apply_del("1. a\n   1. b\n      - c", "1. a".len(), default.clone());
+    assert_eq!(d1, "1. ab\n   - c");
+    assert_eq!(dsel1, Selection::caret("1. a".len()));
+    let md1 = Markdown::parse(&d1);
+    assert!(md1.code_blocks.is_empty());
+    assert_eq!(md1.item_depth(d1.find("- c").unwrap()), 2);
+
+    let (d2, _) = apply_del("段落\n\n10. a\n    - b", "段落".len(), default.clone());
+    assert_eq!(d2, "段落a\n- b");
+    assert!(Markdown::parse(&d2).code_blocks.is_empty());
+
+    let (d3, _) = apply_del("1. a\n2. b\n   - c\n3. d", "1. a".len(), default.clone());
+    assert_eq!(d3, "1. ab\n   - c\n2. d");
+
+    let (d4, _) = apply_del("- a\n- [x] b", "- a".len(), default);
+    assert_eq!(d4, "- ab");
+}
+
+#[test]
+fn shift_enter_and_ctrl_enter_in_place_split() {
+    let default = EditOptions::default();
+
+    // 1. Shift+Enter 续行后按 Enter 创建同级下一项（有序/无序/任务/引用）
+    let (se, se_sel) = apply_enter("1. A\n2. B", "1. A".len(), true, default.clone());
+    assert_eq!(se, "1. A\n   \n2. B");
+    let (next_ol, _) = apply_enter(&se, se_sel.head, false, default.clone());
+    assert_eq!(next_ol, "1. A\n2. \n3. B");
+
+    // 2. 列表内 Ctrl+Enter（InsertParagraphAfter）原地拆段跳出、保留自身续行、提升子项与重置有序编号
+    for (src, probe, expected, expected_caret, label) in [
+        ("1. A\n2. B\n3. C", "A", "1. A\n\n\n\n1. B\n2. C", "1. A\n\n".len(), "ctrl-enter-ol-first"),
+        ("1. A\n2. B\n3. C", "B", "1. A\n2. B\n\n\n\n1. C", "1. A\n2. B\n\n".len(), "ctrl-enter-ol-mid"),
+        ("1. A\n2. B\n3. C", "C", "1. A\n2. B\n3. C\n\n", "1. A\n2. B\n3. C\n\n".len(), "ctrl-enter-ol-last"),
+        ("1. A\n   cont\n2. B", "A", "1. A\n   cont\n\n\n\n1. B", "1. A\n   cont\n\n".len(), "ctrl-enter-keeps-own-cont"),
+        ("1. A\n   - sub\n2. B", "A", "1. A\n\n\n\n- sub\n1. B", "1. A\n\n".len(), "ctrl-enter-lifts-child"),
+        ("- L1\n  - L2\n    - L3\n- Next", "L2", "- L1\n  - L2\n\n\n\n- L3\n- Next", "- L1\n  - L2\n\n".len(), "ctrl-enter-from-nested"),
+    ] {
+        let caret = src.find(probe).unwrap();
+        let (out, sel) = apply_fmt(
+            src,
+            Selection::caret(caret),
+            FormatCmd::InsertParagraphAfter,
+            default.clone(),
+        );
+        assert_eq!(out, expected, "[{label}] 源码不符");
+        assert_eq!(sel, Selection::caret(expected_caret), "[{label}] 光标不符");
+        assert_visible_top_empty_caret(&out, sel, label);
+        assert!(Markdown::parse(&out).code_blocks.is_empty(), "[{label}] 不应产生缩进代码块");
+    }
+
+    // 3. 引用内列表 Ctrl+Enter 原地拆出引用内可见空段
+    let q_ol = "> 1. A\n> 2. B";
+    let (q_out, q_sel) = apply_fmt(
+        q_ol,
+        Selection::caret(q_ol.find('A').unwrap()),
+        FormatCmd::InsertParagraphAfter,
+        default,
+    );
+    assert_eq!(q_out, "> 1. A\n>\n> \n>\n> 1. B");
+    assert_eq!(q_sel, Selection::caret("> 1. A\n>\n> ".len()));
+    assert_visible_quote_empty_caret(&q_out, q_sel, 1, "ctrl-enter-quoted-ol");
+}
+
+#[test]
+fn tab_and_shift_tab_matrix() {
+    let default = EditOptions::default();
+
+    // 1. Typora 风格 Tab：首项无操作；单光标仅缩进当前项；多行选区整体缩进子树
+    let (noop, _) = apply_fmt("- A", Selection::caret(2), FormatCmd::Indent, default.clone());
+    assert_eq!(noop, "- A");
+
+    let single = "- A\n- B\n  - sub";
+    let (ind1, _) = apply_fmt(
+        single,
+        Selection::caret(single.find('B').unwrap()),
+        FormatCmd::Indent,
+        default.clone(),
+    );
+    assert_eq!(ind1, "- A\n  - B\n  - sub");
+
+    let (ind_sel, _) = apply_fmt(
+        single,
+        Selection {
+            anchor: single.find('B').unwrap(),
+            head: single.len(),
+        },
+        FormatCmd::Indent,
+        default.clone(),
+    );
+    assert_eq!(ind_sel, "- A\n  - B\n    - sub");
+
+    // 2. 一级非空项 Shift+Tab：补齐 \n\n 分隔、提升子项并重排下方有序兄弟
+    let mid_ol = "1. A\n2. B\n3. C";
+    let (out_mid, sel_mid) = apply_fmt(
+        mid_ol,
+        Selection::caret(mid_ol.find('B').unwrap()),
+        FormatCmd::Outdent,
+        default.clone(),
+    );
+    assert_eq!(out_mid, "1. A\n\nB\n\n1. C");
+    assert_eq!(sel_mid, Selection::caret(out_mid.find('B').unwrap()));
+
+    let with_sub = "- [ ] A\n  - sub\n- B";
+    let (out_sub, _) = apply_fmt(
+        with_sub,
+        Selection::caret(with_sub.find('A').unwrap()),
+        FormatCmd::Outdent,
+        default.clone(),
+    );
+    assert_eq!(out_sub, "A\n\n- sub\n- B");
+    assert!(Markdown::parse(&out_sub).code_blocks.is_empty());
+
+    let last_ul = "- A\n- B";
+    let (out_last, _) = apply_fmt(
+        last_ul,
+        Selection::caret(last_ul.find('B').unwrap()),
+        FormatCmd::Outdent,
+        default.clone(),
+    );
+    assert_eq!(out_last, "- A\n\nB");
+
+    // 3. 一级空项 Shift+Tab 维护可见空段不变量
+    let (emp_eof, emp_sel) = apply_fmt("- A\n- ", Selection::caret(6), FormatCmd::Outdent, default.clone());
+    assert_eq!(emp_eof, "- A\n\n");
+    assert_visible_top_empty_caret(&emp_eof, emp_sel, "shift-tab-level1-empty-eof");
+
+    let (emp_mid, emp_mid_sel) = apply_fmt(
+        "1. A\n2. \n3. B",
+        Selection::caret("1. A\n2. ".len()),
+        FormatCmd::Outdent,
+        default.clone(),
+    );
+    assert_eq!(emp_mid, "1. A\n\n\n\n1. B");
+    assert_visible_top_empty_caret(&emp_mid, emp_mid_sel, "shift-tab-level1-empty-mid");
+
+    // 4. 引用内一级项 Shift+Tab 补齐引用层段落分隔并重置下方有序列表
+    let q_mid = "> 1. A\n> 2. B\n> 3. C";
+    let (q_out, _) = apply_fmt(
+        q_mid,
+        Selection::caret(q_mid.find('B').unwrap()),
+        FormatCmd::Outdent,
+        default,
+    );
+    assert_eq!(q_out, "> 1. A\n>\n> B\n>\n> 1. C");
+}
+
+#[test]
+fn quoted_list_and_pure_quote_layered_exit_matrix() {
+    let default = EditOptions::default();
+
+    // 1. 单层引用内列表连按 3 次 Enter：续写空列表项 -> 退出列表至引用内可见空段 -> 退出引用至顶层可见空段
+    let (q1, s1) = apply_enter("> - a", "> - a".len(), false, default.clone());
+    assert_eq!(q1, "> - a\n> - ");
+    let (q2, s2) = apply_enter(&q1, s1.head, false, default.clone());
+    assert_eq!(q2, "> - a\n>\n> ");
+    assert_eq!(s2, Selection::caret(q2.len()));
+    assert_visible_quote_empty_caret(&q2, s2, 1, "quote-list-exit-to-quote-empty");
+
+    let (q3, s3) = apply_enter(&q2, s2.head, false, default.clone());
+    assert_eq!(q3, "> - a\n\n");
+    assert_eq!(s3, Selection::caret(q3.len()));
+    assert_visible_top_empty_caret(&q3, s3, "quote-list-exit-to-top-empty");
+
+    // 2. 引用内有序列表中段拆段 + Backspace / Delete 往返合并重排
+    let q_mid = "> 1. a\n> 2. \n> 3. b";
+    let (qm_split, qm_sel) = apply_enter(q_mid, "> 1. a\n> 2. ".len(), false, default.clone());
+    assert_eq!(qm_split, "> 1. a\n>\n> \n>\n> 1. b");
+    assert_eq!(qm_sel, Selection::caret("> 1. a\n>\n> ".len()));
+    assert_visible_quote_empty_caret(&qm_split, qm_sel, 1, "quote-ol-mid-split");
+
+    let (qm_bs, qm_bs_sel) = apply_bs(&qm_split, qm_sel.head, default.clone());
+    assert_eq!(qm_bs, "> 1. a\n> 2. b");
+    assert_eq!(qm_bs_sel, Selection::caret("> 1. a".len()));
+
+    let (qm_del, qm_del_sel) = apply_del(&qm_split, qm_sel.head, default.clone());
+    assert_eq!(qm_del, "> 1. a\n> 2. b");
+    assert_eq!(qm_del_sel, Selection::caret("> 1. a\n> 2. ".len()));
+
+    // 3. 双层嵌套引用列表逐层退出：L2 引用列表 -> L2 空段 -> L1 空段 -> 顶层空段
+    let (d1, ds1) = apply_enter("> > - a\n> > - ", "> > - a\n> > - ".len(), false, default.clone());
+    assert_eq!(d1, "> > - a\n> >\n> > ");
+    assert_visible_quote_empty_caret(&d1, ds1, 2, "nested-quote-exit-l2");
+
+    let (d2, ds2) = apply_enter(&d1, ds1.head, false, default.clone());
+    assert_eq!(d2, "> > - a\n>\n> ");
+    assert_visible_quote_empty_caret(&d2, ds2, 1, "nested-quote-exit-l1");
+
+    let (d3, ds3) = apply_enter(&d2, ds2.head, false, default.clone());
+    assert_eq!(d3, "> > - a\n\n");
+    assert_visible_top_empty_caret(&d3, ds3, "nested-quote-exit-top");
+
+    // 4. 纯引用块中段退出保持顶层可见空段（修复同源隐藏空行 Bug）
+    let mid_quote = "> a\n>\n> \n\n后文";
+    let (mq_out, mq_sel) = apply_enter(mid_quote, "> a\n>\n> ".len(), false, default.clone());
+    assert_eq!(mq_out, "> a\n\n\n\n后文");
+    assert_eq!(mq_sel, Selection::caret("> a\n\n".len()));
+    assert_visible_top_empty_caret(&mq_out, mq_sel, "pure-quote-mid-exit");
+
+    // 5. 纯空引用行 Backspace 回到上一引用行尾，绝不残留隐藏文末空行
+    let (qb1, qb1_sel) = apply_bs("> a\n>\n> ", "> a\n>\n> ".len(), default.clone());
+    assert_eq!(qb1, "> a");
+    assert_eq!(qb1_sel, Selection::caret("> a".len()));
+
+    let (qb2, qb2_sel) = apply_bs("> a\n>\n> \n>\n> b", "> a\n>\n> ".len(), default);
+    assert_eq!(qb2, "> a\n>\n> b");
+    assert_eq!(qb2_sel, Selection::caret("> a".len()));
+}
+
+#[test]
+fn list_format_toggle_loose_child_sync_and_cancel() {
+    let default = EditOptions::default();
+
+    // 1. 松散列表识别连续范围（跨单空行），遇可见空段（\n\n\n\n）正确断开
+    let loose = "- a\n\n- b\n\n- c";
+    let (loose_ol, _) = apply_fmt(
+        loose,
+        Selection::caret(loose.find('b').unwrap()),
+        FormatCmd::OrderedList,
+        default.clone(),
+    );
+    assert_eq!(loose_ol, "1. a\n\n2. b\n\n3. c");
+
+    let split_ul = "- a\n\n\n\n- b";
+    let (upper_ol, _) = apply_fmt(
+        split_ul,
+        Selection::caret(2),
+        FormatCmd::OrderedList,
+        default.clone(),
+    );
+    assert_eq!(upper_ol, "1. a\n\n\n\n- b");
+
+    // 2. 无序 <-> 有序互转按新父项内容列同步平移子项与孙子项缩进（含末项带子项与 9->10 进位）
+    let nested_ul = "- A\n  - sub\n    - grand\n- B\n  - tail";
+    let (as_ol, _) = apply_fmt(
+        nested_ul,
+        Selection::caret(2),
+        FormatCmd::OrderedList,
+        default.clone(),
+    );
+    assert_eq!(as_ol, "1. A\n   - sub\n     - grand\n2. B\n   - tail");
+    let md_ol = Markdown::parse(&as_ol);
+    assert_eq!(md_ol.item_depth(as_ol.find("- sub").unwrap()), 2);
+    assert_eq!(md_ol.item_depth(as_ol.find("- grand").unwrap()), 3);
+    assert_eq!(md_ol.item_depth(as_ol.find("- tail").unwrap()), 2);
+
+    let (back_ul, _) = apply_fmt(
+        &as_ol,
+        Selection::caret(3),
+        FormatCmd::UnorderedList,
+        default.clone(),
+    );
+    assert_eq!(back_ul, nested_ul);
+
+    // 10 项列表无序转有序：第 10 项标记宽度 4，子项自动同步补齐到 4 空格保持二级嵌套
+    let mut ten = String::new();
+    for i in 1..=10 {
+        if i > 1 {
+            ten.push('\n');
+        }
+        ten.push_str(&format!("- item {i}"));
+    }
+    ten.push_str("\n  - sub10");
+    let (ten_ol, _) = apply_fmt(&ten, Selection::caret(2), FormatCmd::OrderedList, default.clone());
+    assert!(ten_ol.ends_with("10. item 10\n    - sub10"), "第 10 项子项应同步为 4 空格: {ten_ol}");
+    assert_eq!(Markdown::parse(&ten_ol).item_depth(ten_ol.find("- sub10").unwrap()), 2);
+
+    // 3. 取消列表：各项拆为独立段落（\n\n），提升嵌套子项，并保障空项可见
+    let (cancelled, _) = apply_fmt(
+        "- A\n  - sub\n- B",
+        Selection::caret(2),
+        FormatCmd::UnorderedList,
+        default.clone(),
+    );
+    assert_eq!(cancelled, "A\n\n- sub\n\nB");
+    assert!(Markdown::parse(&cancelled).code_blocks.is_empty());
+
+    // 取消单行空列表项（位于其他块前）：保持可见空段不变量
+    let (cancel_empty, ce_sel) = apply_fmt(
+        "- \n\n后文",
+        Selection::caret(2),
+        FormatCmd::UnorderedList,
+        default.clone(),
+    );
+    assert_eq!(cancel_empty, "\n\n后文");
+    assert_eq!(ce_sel, Selection::caret(0));
+    assert_visible_top_empty_caret(&cancel_empty, ce_sel, "cancel-empty-ul-before-para");
+
+    // 引用内列表取消：使用引用层段落分隔 \n>\n
+    let (cancel_q, _) = apply_fmt(
+        "> - A\n> - B",
+        Selection::caret(4),
+        FormatCmd::UnorderedList,
+        default,
+    );
+    assert_eq!(cancel_q, "> A\n>\n> B");
+}

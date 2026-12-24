@@ -13,7 +13,7 @@ app/ ─▶ features/ ─▶ ui/ ─▶ {pumice-core, pumice-storage}
                               pumice-storage ─▶ pumice-core
 ```
 
-- `crates/core` (`pumice-core`): Pure logic—`Document` (`Rope`, UTF-8/UTF-16, undo/redo), `markdown/` (`emoji`, `guard`, `html`, `image_syntax`, `math`, `model`, `parse`, `patch`, `query`, `scanners`, `stats` aligned with Typora 1.14.9), `blocks` (`BlockTree`, `BlockMetrics`), `rows`, `search` (`FindOptions`, `find_matches_with`), `list`, `table`, `highlight/`, and `edit_rules/`. No UI or filesystem I/O.
+- `crates/core` (`pumice-core`): Pure logic—`Document` (`Rope`, UTF-8/UTF-16, undo/redo), `markdown/` (`emoji`, `guard`, `html`, `image_syntax`, `math`, `model`, `parse`, `patch`, `query`, `scanners`, `stats` aligned with Typora 1.14.9), `blocks` (`BlockTree`, `BlockMetrics`), `rows`, `search` (`FindOptions`, `find_matches_with`), `list/`, `table`, `highlight/`, and `edit_rules/`. No UI or filesystem I/O.
 - `crates/storage` (`pumice-storage`): Persistence under `%LOCALAPPDATA%\Pumice` (`settings.json`, `drafts/` per-window `session-<id>.json` & readable archives, legacy `draft.json`, `draft-assets/`), `shortcuts` (customizable command catalog, key canonicalization & conflict resolution), atomic file I/O with BOM & SHA-256 conflict detection, picture staging/migration, and `library/` folder scan/filter/sort/search/watcher.
 - `crates/desktop` (`pumice`): GPUI desktop application:
   - `src/ui/`: Business-agnostic UI primitives, `anim`, `caret`, `clipboard` (Win32 `CF_HTML` / `PNG` + `CF_DIB`), `shortcuts` (`ActiveShortcuts` via GPUI `Global`, read via `AppShortcuts`), `smooth_scroll`, `tooltip`, and `theme/` (`ActiveTheme` injected via GPUI `Global`, read via `cx.theme()`).

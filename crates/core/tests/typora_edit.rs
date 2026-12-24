@@ -429,27 +429,22 @@ fn context_aware_auto_pairing_and_cjk_remap() {
 }
 
 #[test]
-fn backspace_at_list_continuation_dedents_step_by_step() {
+fn backspace_at_list_continuation_merges_into_previous_line_in_one_step() {
     let mut text = "- 父项\n  - 子项\n    续行".to_owned();
     let at = text.find("续行").unwrap();
     let md = Markdown::parse(&text);
     let plan = plan_backspace(&text, Selection::caret(at), &md).unwrap();
     text.replace_range(plan.range, &plan.replacement);
-    assert_eq!(text, "- 父项\n  - 子项\n  续行");
+    assert_eq!(text, "- 父项\n  - 子项续行");
     assert_eq!(plan.selection.head, text.find("续行").unwrap());
-
-    let md2 = Markdown::parse(&text);
-    let plan2 = plan_backspace(&text, plan.selection, &md2).unwrap();
-    text.replace_range(plan2.range, &plan2.replacement);
-    assert_eq!(text, "- 父项\n  - 子项\n续行");
-    assert_eq!(plan2.selection.head, text.find("续行").unwrap());
 
     let mut quoted = "> > - 项\n> >   续行".to_owned();
     let q_at = quoted.find("续行").unwrap();
     let q_md = Markdown::parse(&quoted);
     let q_plan = plan_backspace(&quoted, Selection::caret(q_at), &q_md).unwrap();
     quoted.replace_range(q_plan.range, &q_plan.replacement);
-    assert_eq!(quoted, "> > - 项\n> > 续行");
+    assert_eq!(quoted, "> > - 项续行");
+    assert_eq!(q_plan.selection.head, quoted.find("续行").unwrap());
 }
 
 #[test]
@@ -998,13 +993,15 @@ fn one_to_one_paragraph_enter_and_backspace_and_word_erase() {
     h_out.replace_range(p_w3.range, &p_w3.replacement);
     assert_eq!(h_out, "");
 
-    // 11. 跨嵌套子项切换列表类型不截断，且子项原样保留
+    // 11. 跨嵌套子项切换列表类型不截断，且子项按新父项内容列同步平移缩进以保持二级嵌套
     let nested_ul = "- A\n  - sub\n- B";
     let md_n = Markdown::parse(nested_ul);
     let p_ol = plan_format_with(nested_ul, Selection::caret(2), &md_n, FormatCmd::OrderedList, EditOptions::default());
     let mut n_out = nested_ul.to_owned();
     n_out.replace_range(p_ol.range, &p_ol.replacement);
-    assert_eq!(n_out, "1. A\n  - sub\n2. B");
+    assert_eq!(n_out, "1. A\n   - sub\n2. B");
+    let md_after = Markdown::parse(&n_out);
+    assert_eq!(md_after.item_depth(n_out.find("- sub").unwrap()), 2);
 }
 
 #[test]
@@ -1363,19 +1360,38 @@ fn list_continuation_enter_creates_matching_sibling_item() {
     let (pi_out, _) = apply_enter(plain_indented, plain_indented.len(), None);
     assert_eq!(pi_out, "普通段落\n  缩进文本\n\n");
 
-    // 9. 混用无序列表 `- a\n* b\n+ c` 上执行 Ctrl+Enter（InsertParagraphAfter），在整组列表末尾插入可见空段。
+    // 9. 混用无序列表 `- a\n* b\n+ c` 上执行 Ctrl+Enter（InsertParagraphAfter）：
+    // 在首项触发时原地拆段跳出，在末项触发时于列表末尾插入可见空段。
     let mixed = "- a\n* b\n+ c";
     let mixed_md = Markdown::parse(mixed);
     let plan = plan_format(mixed, Selection::caret(2), &mixed_md, FormatCmd::InsertParagraphAfter);
     let mut after = mixed.to_owned();
     after.replace_range(plan.range, &plan.replacement);
-    assert_eq!(after, "- a\n* b\n+ c\n\n");
-    assert_eq!(plan.selection, Selection::caret(after.len()));
+    assert_eq!(after, "- a\n\n\n\n* b\n+ c");
+    assert_eq!(plan.selection, Selection::caret("- a\n\n".len()));
     let after_doc = pumice_core::Document::new(&after);
     let caret_line = after_doc.line_at(plan.selection.head);
     assert!(!pumice_core::blocks::is_live_separator_blank_line(
         |l| after_doc.is_blank_line(l),
         caret_line,
         after_doc.line_count(),
+    ));
+
+    let end_plan = plan_format(
+        mixed,
+        Selection::caret(mixed.len()),
+        &mixed_md,
+        FormatCmd::InsertParagraphAfter,
+    );
+    let mut after_end = mixed.to_owned();
+    after_end.replace_range(end_plan.range, &end_plan.replacement);
+    assert_eq!(after_end, "- a\n* b\n+ c\n\n");
+    assert_eq!(end_plan.selection, Selection::caret(after_end.len()));
+    let end_doc = pumice_core::Document::new(&after_end);
+    let end_line = end_doc.line_at(end_plan.selection.head);
+    assert!(!pumice_core::blocks::is_live_separator_blank_line(
+        |l| end_doc.is_blank_line(l),
+        end_line,
+        end_doc.line_count(),
     ));
 }

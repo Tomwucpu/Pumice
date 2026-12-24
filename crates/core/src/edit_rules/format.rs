@@ -1,10 +1,10 @@
 //! 行内与块级格式化命令状态机。
 
 use super::{EditOptions, EditPlan, edit, effective_newline, inline::plain_text_slice, replace, wrap};
+use crate::list::ops::{plan_item_split_paragraph_after, plan_list_format_toggle};
 use crate::{
-    AlertKind, BlockKind, CodeBlock, HeadingStyle, HtmlBlock, IndentOptions, Markdown, MathKind,
-    MathSpan, OrderedListStyle, Selection, Span, Style, format_ol_prefix, format_quote_prefix,
-    format_task_prefix_with, format_ul_prefix_with, parse_prefix,
+    AlertKind, BlockKind, CodeBlock, HeadingStyle, HtmlBlock, IndentOptions, ListItemKind,
+    Markdown, MathKind, MathSpan, Selection, Span, Style, format_quote_prefix, parse_prefix,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,16 +64,6 @@ fn parse_alert_tag(trimmed: &str) -> Option<AlertKind> {
         Some(AlertKind::Warning)
     } else if trimmed.eq_ignore_ascii_case("[!CAUTION]") {
         Some(AlertKind::Caution)
-    } else {
-        None
-    }
-}
-
-fn strip_task_checkbox(body: &str) -> Option<&str> {
-    if body.starts_with("[ ] ") || body.starts_with("[x] ") || body.starts_with("[X] ") {
-        Some(&body[4..])
-    } else if matches!(body, "[ ]" | "[x]" | "[X]") {
-        Some("")
     } else {
         None
     }
@@ -564,109 +554,6 @@ fn plan_quote_toggle(
     replace(start..end, &out)
 }
 
-/// 选区折叠且位于列表行时，收集同层连续列表行的整体起止范围（自动跨越更深层嵌套子项与续行）。
-fn contiguous_list_range(text: &str, line_start: usize, line_end: usize) -> Span {
-    let cur_line = text[line_start..line_end]
-        .strip_suffix('\r')
-        .unwrap_or(&text[line_start..line_end]);
-    let Some(cur_pre) = parse_prefix(cur_line).filter(|p| !p.marker.is_empty()) else {
-        return line_start..line_end;
-    };
-    let cur_quote = cur_pre.quote.len();
-    let cur_indent_cols = cur_pre
-        .indent
-        .bytes()
-        .map(|b| if b == b'\t' { 4 } else { 1 })
-        .sum::<usize>();
-    let line_cols = |p: &crate::LinePrefix| -> usize {
-        p.indent
-            .bytes()
-            .map(|b| if b == b'\t' { 4 } else { 1 })
-            .sum::<usize>()
-    };
-
-    let mut span_start = line_start;
-    let mut scan_start = line_start;
-    while scan_start > 0 {
-        let prev_nl = scan_start - 1;
-        let prev_start = text[..prev_nl].rfind('\n').map_or(0, |p| p + 1);
-        let prev_line = text[prev_start..prev_nl]
-            .strip_suffix('\r')
-            .unwrap_or(&text[prev_start..prev_nl]);
-        if let Some(pre) = parse_prefix(prev_line)
-            && pre.quote.len() == cur_quote
-        {
-            let cols = line_cols(&pre);
-            if !pre.marker.is_empty() && cols == cur_indent_cols {
-                span_start = prev_start;
-                scan_start = prev_start;
-                continue;
-            }
-            if cols > cur_indent_cols {
-                // 跳过属于前驱同级项的嵌套子项或续行，继续向上寻找同级项起点。
-                scan_start = prev_start;
-                continue;
-            }
-        } else if cur_quote == 0 && !prev_line.trim().is_empty() {
-            let lead = prev_line
-                .bytes()
-                .take_while(|&b| b == b' ' || b == b'\t')
-                .count();
-            if crate::list::indent_columns_cm(&prev_line[..lead]) > cur_indent_cols {
-                scan_start = prev_start;
-                continue;
-            }
-        }
-        break;
-    }
-
-    let mut span_end = line_end;
-    let mut scan_end = line_end;
-    while scan_end < text.len() {
-        let next_start = if text[scan_end..].starts_with("\r\n") {
-            scan_end + 2
-        } else if text.as_bytes().get(scan_end) == Some(&b'\n') {
-            scan_end + 1
-        } else {
-            break;
-        };
-        let mut next_end = text[next_start..]
-            .find('\n')
-            .map_or(text.len(), |i| next_start + i);
-        if next_end > next_start && text.as_bytes()[next_end - 1] == b'\r' {
-            next_end -= 1;
-        }
-        let next_line = &text[next_start..next_end];
-        if let Some(pre) = parse_prefix(next_line)
-            && pre.quote.len() == cur_quote
-        {
-            let cols = line_cols(&pre);
-            if !pre.marker.is_empty() && cols == cur_indent_cols {
-                span_end = next_end;
-                scan_end = next_end;
-                continue;
-            }
-            if cols > cur_indent_cols {
-                // 跨过属于当前项的子列表或续行；仅保留 trailing 范围到最后一个同级项之后。
-                scan_end = next_end;
-                continue;
-            }
-        } else if cur_quote == 0 && !next_line.trim().is_empty() {
-            let lead = next_line
-                .bytes()
-                .take_while(|&b| b == b' ' || b == b'\t')
-                .count();
-            if crate::list::indent_columns_cm(&next_line[..lead]) > cur_indent_cols {
-                scan_end = next_end;
-                continue;
-            }
-        }
-        break;
-    }
-
-    span_start..span_end
-}
-
 fn plan_alert(
     text: &str,
     md: &Markdown,
@@ -996,7 +883,21 @@ fn strip_leading_newline(s: &str) -> Option<&str> {
     s.strip_prefix("\r\n").or_else(|| s.strip_prefix('\n'))
 }
 
-fn plan_insert_paragraph_after(text: &str, md: &Markdown, at: usize, nl: &str) -> EditPlan {
+fn plan_insert_paragraph_after(
+    text: &str,
+    sel: Selection,
+    md: &Markdown,
+    opts: EditOptions,
+    nl: &str,
+) -> EditPlan {
+    let at = sel.range().start.min(text.len());
+    // 列表内（及空引用行）执行 Ctrl+Enter 时原地拆段跳出并提升子项/重排有序下半段。
+    if !is_in_literal_or_hr(text, md, at)
+        && enclosing_table(text, md, at).is_none()
+        && let Some(plan) = plan_item_split_paragraph_after(text, sel, opts, nl)
+    {
+        return plan;
+    }
     let block = enclosing_top_block_range(text, md, at);
     let tail = &text[block.end..];
     if tail.is_empty() {
@@ -1070,14 +971,7 @@ fn block_prefix_content_start(text: &str, md: &Markdown, at: usize) -> usize {
     let line_text = &text[line_start..line_end];
     let mut pos = md.live_content_start(line_start, line_text);
     if let Some(pre) = parse_prefix(line_text) {
-        let mut rel = pre.content;
-        if !pre.marker.is_empty()
-            && !pre.ordered
-            && let Some(after_task) = strip_task_checkbox(&line_text[rel..])
-        {
-            rel = line_text.len() - after_task.len();
-        }
-        pos = pos.max(line_start + rel);
+        pos = pos.max(line_start + pre.body_start());
     }
     let rel = pos.saturating_sub(line_start);
     let rest = &line_text[rel..];
@@ -1349,7 +1243,7 @@ pub fn plan_format_with(
         return plan_insert_paragraph_before(text, md, at, nl);
     }
     if cmd == InsertParagraphAfter {
-        return plan_insert_paragraph_after(text, md, at, nl);
+        return plan_insert_paragraph_after(text, sel, md, opts, nl);
     }
     if cmd == DeleteBlock {
         return plan_delete_block(text, md, at, nl);
@@ -1373,164 +1267,14 @@ pub fn plan_format_with(
         return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode && !was_quoted);
     }
     if matches!(cmd, OrderedList | UnorderedList | TaskList) {
-        let cur_line_str = text[start..end].strip_suffix('\r').unwrap_or(&text[start..end]);
-        let cur_depth_cols = if selected.is_empty() {
-            parse_prefix(cur_line_str)
-                .filter(|p| !p.marker.is_empty())
-                .map(|p| {
-                    (
-                        p.quote.len(),
-                        p.indent
-                            .bytes()
-                            .map(|b| if b == b'\t' { 4 } else { 1 })
-                            .sum::<usize>(),
-                    )
-                })
-        } else {
-            None
+        let kind = match cmd {
+            OrderedList => ListItemKind::Ordered,
+            UnorderedList => ListItemKind::Unordered,
+            TaskList => ListItemKind::Task,
+            _ => unreachable!(),
         };
-        let span = if selected.is_empty() {
-            contiguous_list_range(text, start, end)
-        } else {
-            start..end
-        };
-        let value = &text[span.clone()];
-        let rows: Vec<&str> = value.split('\n').collect();
-        let multi_row = rows.len() > 1;
-        let is_target_depth = |line: &str| -> bool {
-            let Some((cq, cc)) = cur_depth_cols else {
-                return true;
-            };
-            let Some(p) = parse_prefix(line) else {
-                return false;
-            };
-            let cols = p
-                .indent
-                .bytes()
-                .map(|b| if b == b'\t' { 4 } else { 1 })
-                .sum::<usize>();
-            p.quote.len() == cq && cols == cc && !p.marker.is_empty()
-        };
-        let line_is_target = |line: &str| -> bool {
-            let pre = parse_prefix(line);
-            let existing = pre.as_ref().filter(|p| !p.marker.is_empty());
-            let raw_body = pre.as_ref().map_or(line, |p| &line[p.content..]);
-            let is_task = existing
-                .filter(|p| !p.ordered)
-                .and_then(|_| strip_task_checkbox(raw_body))
-                .is_some();
-            match cmd {
-                OrderedList => existing.is_some_and(|p| p.ordered),
-                UnorderedList => existing.is_some_and(|p| !p.ordered) && !is_task,
-                TaskList => is_task,
-                _ => unreachable!(),
-            }
-        };
-        let has_non_empty = rows
-            .iter()
-            .map(|row| row.strip_suffix('\r').unwrap_or(row))
-            .any(|line| !line.trim().is_empty() && is_target_depth(line));
-        // 多行选区先统一为目标列表类型，仅当全部目标层非空行均已是目标类型时才批量取消。
-        let all_target = has_non_empty
-            && rows
-                .iter()
-                .map(|row| row.strip_suffix('\r').unwrap_or(row))
-                .filter(|line| !line.trim().is_empty() && is_target_depth(line))
-                .all(line_is_target);
-
-        let mut result = String::new();
-        let mut order_num = 1u64;
-        let mut src_row_start = span.start;
-        let mut tracked_caret: Option<usize> = None;
-
-        for (idx, row) in rows.into_iter().enumerate() {
-            if idx > 0 {
-                result.push('\n');
-            }
-            let out_row_start = span.start + result.len();
-            let cr = if row.ends_with('\r') { "\r" } else { "" };
-            let line = row.strip_suffix('\r').unwrap_or(row);
-            let src_row_end = src_row_start + row.len();
-            let caret_on_row =
-                selected.is_empty() && at >= src_row_start && at <= src_row_end;
-
-            if (multi_row && line.trim().is_empty()) || (cur_depth_cols.is_some() && !is_target_depth(line)) {
-                result.push_str(line);
-                if caret_on_row {
-                    let rel = at.saturating_sub(src_row_start).min(line.len());
-                    tracked_caret = Some(out_row_start + rel);
-                }
-                result.push_str(cr);
-                src_row_start = src_row_end + 1;
-                continue;
-            }
-
-            let pre = parse_prefix(line);
-            let existing = pre.as_ref().filter(|p| !p.marker.is_empty());
-            // 保留引用与缩进前缀（如 `> 文本` -> `> - 文本`），不把列表标记插到 `> ` 之前。
-            let prefix_keep = pre
-                .as_ref()
-                .map_or("", |p| &line[..p.quote.len() + p.indent.len()]);
-            let raw_body = pre.as_ref().map_or(line, |p| &line[p.content..]);
-            let task_body = existing
-                .filter(|p| !p.ordered)
-                .and_then(|_| strip_task_checkbox(raw_body));
-            let is_task = task_body.is_some();
-            let item_body = task_body.unwrap_or(raw_body);
-            let old_body_rel = line.len() - item_body.len();
-
-            result.push_str(prefix_keep);
-            if !all_target {
-                match cmd {
-                    OrderedList => {
-                        let num = match opts.ol_style {
-                            OrderedListStyle::Increment => {
-                                let cur = order_num;
-                                order_num += 1;
-                                cur
-                            }
-                            OrderedListStyle::FixedOne => 1,
-                        };
-                        result.push_str(&format_ol_prefix(num, '.', opts.indent));
-                    }
-                    UnorderedList => {
-                        result.push_str(&format_ul_prefix_with(opts.ul_style, opts.indent));
-                    }
-                    TaskList => {
-                        if is_task {
-                            // 混合选区统一为任务列表时保留已有任务的勾选状态（`[x]` / `[ ]`）。
-                            let checkbox_len = raw_body.len() - item_body.len();
-                            result.push_str(&format_ul_prefix_with(opts.ul_style, opts.indent));
-                            result.push_str(&raw_body[..checkbox_len]);
-                        } else {
-                            result.push_str(&format_task_prefix_with(
-                                false,
-                                opts.ul_style,
-                                opts.indent,
-                            ));
-                        }
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            let new_body_rel = (span.start + result.len()) - out_row_start;
-            result.push_str(item_body);
-
-            if caret_on_row {
-                let rel_at = at.saturating_sub(src_row_start).min(line.len());
-                let body_off = rel_at.saturating_sub(old_body_rel);
-                tracked_caret = Some(out_row_start + new_body_rel + body_off);
-            }
-
-            result.push_str(cr);
-            src_row_start = src_row_end + 1;
-        }
-        let plan = if let Some(caret) = tracked_caret {
-            edit(span, result, caret)
-        } else {
-            replace(span, &result)
-        };
-        return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode && !all_target);
+        let (plan, cancelled) = plan_list_format_toggle(text, sel, kind, opts.clone(), nl);
+        return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode && !cancelled);
     }
 
     // Setext 标题（带 `===` / `---` 下划线行）干净转换为目标样式标题或段落，同时清除旧下划线行。
@@ -1880,7 +1624,7 @@ mod tests {
         let (out, _) = apply(ul, Selection::caret(ul.find('乙').unwrap()), FormatCmd::OrderedList);
         assert_eq!(out, "1. 甲\n2. 乙\n3. 丙");
         let (out, _) = apply(&out, Selection::caret(out.find('乙').unwrap()), FormatCmd::OrderedList);
-        assert_eq!(out, "甲\n乙\n丙");
+        assert_eq!(out, "甲\n\n乙\n\n丙");
 
         // 引用内标题转换保留 `> ` 前缀。
         let (out, _) = apply("> 引用标题", Selection::caret(5), FormatCmd::Heading(2));
@@ -2065,7 +1809,7 @@ mod tests {
             head: unified.len(),
         };
         let (cleared, _) = apply(&unified, sel_unified, FormatCmd::UnorderedList);
-        assert_eq!(cleared, "甲\n普通行");
+        assert_eq!(cleared, "甲\n\n普通行");
 
         // 混合任务列表统一时保留已有任务勾选态 `[x]`。
         let mixed_task = "- [x] 已完成\n- 待办";
@@ -2086,7 +1830,7 @@ mod tests {
             },
             FormatCmd::TaskList,
         );
-        assert_eq!(cleared_task, "已完成\n待办");
+        assert_eq!(cleared_task, "已完成\n\n待办");
 
         // 跨空行多行选区转有序列表时保留空行并连续编号。
         let with_blank = "- 甲\n\n普通行";
@@ -2107,7 +1851,7 @@ mod tests {
         assert_eq!(ol, "1. 甲\n2. 乙丙\n3. 丁");
         assert_eq!(sel, Selection::caret(ol.find('丙').unwrap()));
         let (plain, sel2) = apply(&ol, sel, FormatCmd::OrderedList);
-        assert_eq!(plain, "甲\n乙丙\n丁");
+        assert_eq!(plain, "甲\n\n乙丙\n\n丁");
         assert_eq!(sel2, Selection::caret(plain.find('丙').unwrap()));
     }
 

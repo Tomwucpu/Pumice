@@ -199,6 +199,17 @@ impl EditorView {
         }
     }
 
+    /// 结合当前渲染视图（含 IME 预编辑视图）与活跃软换行判定该行在实时模式下是否隐藏。
+    fn is_view_hidden_line(&self, doc: &pumice_core::Document, line: usize) -> bool {
+        if self.editor.source {
+            return false;
+        }
+        if self.editor.soft_break_line == Some(line) && Self::line_is_soft_break_blank(doc, line) {
+            return false;
+        }
+        layout::is_live_hidden_line(self.editor.view_syntax(), doc, line)
+    }
+
     /// 迭代展开超过最大可视化嵌套深度的引用块子树，防止病理级 `> > > ...` 触发栈溢出。
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -215,12 +226,7 @@ impl EditorView {
         cx: &App,
     ) -> AnyElement {
         let rows = self.editor.view_rows();
-        let (doc, selection) = self.editor.view();
-        let editing_line = doc.line_at(selection.head);
-        let quote_separator = |line: usize| {
-            let (_, raw) = doc.line(line);
-            raw.contains('>') && raw.chars().all(|c| c == '>' || c.is_whitespace())
-        };
+        let (doc, _) = self.editor.view();
         let inner = (width - px(14.)).max(px(80.));
         let mut out: Vec<AnyElement> = Vec::new();
         let mut stack: Vec<(&TopBlock, bool)> = vec![(root, false)];
@@ -263,7 +269,7 @@ impl EditorView {
                 let visible_rows = rows.row(doc, cur.range.start)
                     ..rows.row(doc, cur.range.end.saturating_sub(1).max(cur.range.start)) + 1;
                 for line in cur.first_line..=cur.last_line {
-                    if quote_separator(line) && line < cur.last_line && line != editing_line {
+                    if self.is_view_hidden_line(doc, line) {
                         continue;
                     }
                     for row in rows.first(line).max(visible_rows.start)
@@ -409,16 +415,7 @@ impl EditorView {
             let inner_node = cur;
             let mut inner_elements = Vec::new();
             let rows = self.editor.view_rows();
-            let (doc, selection) = self.editor.view();
-            let first_of_quote = matches!(
-                inner_node.kind,
-                K::Quote | K::Alert(_) | K::QuoteChunk { first: true, .. }
-            );
-            let quote_separator = |line: usize| {
-                let (_, raw) = doc.line(line);
-                raw.contains('>') && raw.chars().all(|c| c == '>' || c.is_whitespace())
-            };
-            let editing_line = doc.line_at(selection.head);
+            let (doc, _) = self.editor.view();
             let visible_rows = rows.row(doc, inner_node.range.start)
                 ..rows.row(
                     doc,
@@ -432,10 +429,7 @@ impl EditorView {
             let end_content = inner_node.last_line + 1;
             for child in &inner_node.children {
                 for line in next..child.first_line {
-                    if (!first_of_quote || line > inner_node.first_line)
-                        && quote_separator(line)
-                        && line != editing_line
-                    {
+                    if self.is_view_hidden_line(doc, line) {
                         continue;
                     }
                     for row in rows.first(line).max(visible_rows.start)
@@ -481,10 +475,10 @@ impl EditorView {
                 next = next.max(child.last_line + 1);
             }
             for line in next..end_content {
-                if quote_separator(line) && line < inner_node.last_line && line != editing_line {
+                if self.is_view_hidden_line(doc, line) {
                     continue;
                 }
-                if line > next && quote_separator(line - 1) {
+                if line > next && self.is_view_hidden_line(doc, line - 1) {
                     inner_elements.push(div().h(px(13.)).into_any_element());
                 }
                 for row in rows.first(line).max(visible_rows.start)

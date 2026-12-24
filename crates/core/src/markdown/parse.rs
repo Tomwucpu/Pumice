@@ -336,8 +336,14 @@ fn push_block(
     });
 }
 
-/// 剥离块级范围末尾被 `pulldown_cmark` 吞入的尾随空行，保留最后一行非空内容及其行尾换行符。
-fn trim_trailing_blank_lines(text: &str, start: usize, mut end: usize) -> usize {
+/// 剥离块级范围末尾被 `pulldown_cmark` 吞入的尾随空行（以及当处于 `outer_quotes` 层引用内时、
+/// 层级不大于 `outer_quotes` 的尾随纯引用空白行），保留最后一行非空内容及其行尾换行符。
+fn trim_trailing_blank_or_quote_lines(
+    text: &str,
+    start: usize,
+    mut end: usize,
+    outer_quotes: usize,
+) -> usize {
     end = end.min(text.len());
     while end > start {
         let before_nl = if end >= start + 2 && &text.as_bytes()[end - 2..end] == b"\r\n" {
@@ -350,7 +356,12 @@ fn trim_trailing_blank_lines(text: &str, start: usize, mut end: usize) -> usize 
         let line_start = text[start..before_nl]
             .rfind('\n')
             .map_or(start, |rel| start + rel + 1);
-        if text[line_start..before_nl].trim().is_empty() {
+        let line = &text[line_start..before_nl];
+        let is_trailing_gap = line.trim().is_empty()
+            || (outer_quotes > 0
+                && crate::list::is_pure_quote_blank_line(line)
+                && crate::list::quote_depth_of(line) <= outer_quotes);
+        if is_trailing_gap {
             if line_start == start {
                 break;
             }
@@ -381,7 +392,8 @@ fn close_block_trimmed(
     starts: &[usize],
 ) {
     if let Some((kind, start)) = open.pop() {
-        let trimmed_end = trim_trailing_blank_lines(text, start, end);
+        let outer_quotes = open.iter().filter(|(k, _)| *k == BlockKind::Quote).count();
+        let trimmed_end = trim_trailing_blank_or_quote_lines(text, start, end, outer_quotes);
         push_block(blocks, kind, start, trimmed_end, starts);
     }
 }
@@ -1618,7 +1630,8 @@ impl Markdown {
                             add_marks(&mut result, &owner, [tag_span]);
                         }
                     }
-                    let quote_end = trim_trailing_blank_lines(text, range.start, range.end);
+                    let quote_end =
+                        trim_trailing_blank_or_quote_lines(text, range.start, range.end, outer_quotes);
                     let quote_range = range.start..quote_end;
                     let quote_source = &text[quote_range.clone()];
                     open.push((BlockKind::Quote, quote_range.start));
@@ -1657,7 +1670,9 @@ impl Markdown {
                     None
                 }
                 Event::Start(Tag::Item) => {
-                    let item_end = trim_trailing_blank_lines(text, range.start, range.end);
+                    let outer_quotes = open.iter().filter(|(k, _)| *k == BlockKind::Quote).count();
+                    let item_end =
+                        trim_trailing_blank_or_quote_lines(text, range.start, range.end, outer_quotes);
                     let item_range = range.start..item_end;
                     open.push((
                         BlockKind::ListItem {
