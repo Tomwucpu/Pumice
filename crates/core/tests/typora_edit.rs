@@ -184,16 +184,20 @@ fn breaks_preserve_quote_structure_and_caret() {
                 assert_eq!(result, format!("{text}{nl}{nl}"));
             }
         }
-        // 文末软换行紧接上行，新段落保留独立的段前距。
-        for soft in [false, true] {
-            let text = format!("前{nl}一行");
-            let plan = plan_enter(&text, Selection::caret(text.len()), &Markdown::parse(&text), soft);
-            let result = text + &plan.replacement;
-            let tree = BlockTree::build(&result, &Markdown::parse(&result));
-            let last = &tree.items[tree.item_for_offset(plan.selection.head)];
-            assert_eq!(last.range.start, result.len());
-            assert_eq!(last.gap_before == 0., soft);
-        }
+        // 文末软换行不产生多余幽灵 Empty 块；普通回车新段落保留独立的段前距。
+        let text = format!("前{nl}一行");
+        let hard_plan = plan_enter(&text, Selection::caret(text.len()), &Markdown::parse(&text), false);
+        let hard_result = text.clone() + &hard_plan.replacement;
+        let hard_tree = BlockTree::build(&hard_result, &Markdown::parse(&hard_result));
+        let last = &hard_tree.items[hard_tree.item_for_offset(hard_plan.selection.head)];
+        assert_eq!(last.range.start, hard_result.len());
+        assert!(last.gap_before > 0.);
+
+        let soft_plan = plan_enter(&text, Selection::caret(text.len()), &Markdown::parse(&text), true);
+        let soft_result = text + &soft_plan.replacement;
+        let soft_tree = BlockTree::build(&soft_result, &Markdown::parse(&soft_result));
+        assert_eq!(soft_tree.items.len(), 1);
+        assert_eq!(soft_plan.selection.head, soft_result.len());
     }
 }
 
@@ -568,6 +572,7 @@ fn line_ending_and_pretty_indent_apply_to_new_docs_and_preserve_existing() {
     );
     assert_eq!(enter_empty.replacement, "\r\n\r\n");
 
+    // 软折行行尾回车按 Typora breakOn 语义仅插入 1 个换行拆分两段，保持文档原 LF 换行符。
     let enter_existing_lf = plan_enter_with(
         "首行\n次行",
         Selection::caret("首行".len()),
@@ -575,7 +580,7 @@ fn line_ending_and_pretty_indent_apply_to_new_docs_and_preserve_existing() {
         false,
         crlf_pretty.clone(),
     );
-    assert_eq!(enter_existing_lf.replacement, "\n\n");
+    assert_eq!(enter_existing_lf.replacement, "\n");
 
     let quote_plan = plan_format_with(
         "引用正文",
@@ -906,4 +911,98 @@ fn code_block_blank_lines_and_top_level_indent_and_erase_boundaries() {
     let mut shrunk = multi_empty.to_owned();
     shrunk.replace_range(bs_second.range, &bs_second.replacement);
     assert_eq!(shrunk, "```java\n\n```");
+}
+
+#[test]
+fn one_to_one_paragraph_enter_and_backspace_and_word_erase() {
+    let apply_enter = |s: &str, pos: usize, soft: bool| -> (String, usize) {
+        let md = Markdown::parse(s);
+        let plan = plan_enter_with(s, Selection::caret(pos), &md, soft, EditOptions::default());
+        let mut out = s.to_owned();
+        out.replace_range(plan.range, &plan.replacement);
+        (out, plan.selection.head)
+    };
+    let apply_bs = |s: &str, pos: usize| -> (String, usize) {
+        let md = Markdown::parse(s);
+        let plan = plan_erase_with(s, Selection::caret(pos), &md, false, EditOptions::default()).unwrap();
+        let mut out = s.to_owned();
+        out.replace_range(plan.range, &plan.replacement);
+        (out, plan.selection.head)
+    };
+
+    // 1. 段尾单 `\n` 回车规整为 1 个空段，不遗留多余尾随换行
+    let (out, caret) = apply_enter("A\n", 1, false);
+    assert_eq!(out, "A\n\n");
+    assert_eq!(caret, 3);
+
+    // 2. 在空段上再按 Enter 仅增 1 个空段
+    let (out2, caret2) = apply_enter(&out, caret, false);
+    assert_eq!(out2, "A\n\n\n");
+    assert_eq!(caret2, 4);
+
+    // 3. 在多个连续空段退格仅减 1 个空段
+    let (bs1, c1) = apply_bs(&out2, caret2);
+    assert_eq!(bs1, "A\n\n");
+    assert_eq!(c1, 3);
+    // 文末唯一空段退格直接回到 A 行尾
+    let (bs2, c2) = apply_bs(&bs1, c1);
+    assert_eq!(bs2, "A");
+    assert_eq!(c2, 1);
+
+    // 4. 两段间插入空段与单次退格收拢（1:1 往返）
+    let (mid, cm) = apply_enter("A\n\nB", 1, false);
+    assert_eq!(mid, "A\n\n\n\nB");
+    assert_eq!(cm, 3);
+    let (back, cb) = apply_bs(&mid, cm);
+    assert_eq!(back, "A\n\nB");
+    assert_eq!(cb, 1);
+
+    // 5. 软折行段尾回车拆分为独立两段
+    let (split, cs) = apply_enter("A\nB", 1, false);
+    assert_eq!(split, "A\n\nB");
+    assert_eq!(cs, 3);
+
+    // 6. 列表内 Shift+Enter 继承内容列缩进
+    let (soft_list, _) = apply_enter("1. 项目", "1. 项目".len(), true);
+    assert_eq!(soft_list, "1. 项目\n   ");
+
+    // 7. 已勾选任务行首回车：上方生成未勾选空任务，下方保留勾选状态与正文
+    let task = "- [x] 完成";
+    let (t_out, t_caret) = apply_enter(task, 6, false);
+    assert_eq!(t_out, "- [ ] \n- [x] 完成");
+    assert_eq!(t_caret, "- [ ] \n- [x] ".len());
+
+    // 8. 非首项列表行首退格：转为上一项续段并重排后续有序编号
+    let ol = "1. A\n2. B\n3. C";
+    let at_b = ol.find('B').unwrap();
+    let (merged, _) = apply_bs(ol, at_b);
+    assert_eq!(merged, "1. A\n   B\n2. C");
+
+    // 9. Setext 标题首行退格：剥离下划线转为普通段落
+    let setext = "标题\n===";
+    let (plain, _) = apply_bs(setext, 0);
+    assert_eq!(plain, "标题");
+
+    // 10. 按词删除不吞噬隐藏块级前缀 `# `
+    let heading = "## hello world";
+    let md_h = Markdown::parse(heading);
+    let p_w = plan_erase_word_with(heading, Selection::caret(heading.len()), &md_h, false, EditOptions::default()).unwrap();
+    let mut h_out = heading.to_owned();
+    h_out.replace_range(p_w.range, &p_w.replacement);
+    assert_eq!(h_out, "## hello ");
+    let p_w2 = plan_erase_word_with(&h_out, Selection::caret(h_out.len()), &Markdown::parse(&h_out), false, EditOptions::default()).unwrap();
+    h_out.replace_range(p_w2.range, &p_w2.replacement);
+    assert_eq!(h_out, "## ");
+    // 已处于正文起点 `## |` 再按 Ctrl+Backspace 回退剥离标题标记
+    let p_w3 = plan_erase_word_with(&h_out, Selection::caret(h_out.len()), &Markdown::parse(&h_out), false, EditOptions::default()).unwrap();
+    h_out.replace_range(p_w3.range, &p_w3.replacement);
+    assert_eq!(h_out, "");
+
+    // 11. 跨嵌套子项切换列表类型不截断，且子项原样保留
+    let nested_ul = "- A\n  - sub\n- B";
+    let md_n = Markdown::parse(nested_ul);
+    let p_ol = plan_format_with(nested_ul, Selection::caret(2), &md_n, FormatCmd::OrderedList, EditOptions::default());
+    let mut n_out = nested_ul.to_owned();
+    n_out.replace_range(p_ol.range, &p_ol.replacement);
+    assert_eq!(n_out, "1. A\n  - sub\n2. B");
 }

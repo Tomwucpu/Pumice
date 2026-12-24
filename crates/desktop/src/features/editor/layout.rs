@@ -325,6 +325,16 @@ pub fn is_live_hidden_line(syntax: Option<&Markdown>, doc: &Document, line: usiz
     if syntax.has_setext_lines() && syntax.setext_underline(doc.line_start(line)) {
         return true;
     }
+    // 文末单个孤立空行（文档以单 `\n` 结尾）不渲染幽灵空行。
+    if line > 0
+        && line + 1 == doc.line_count()
+        && doc.line_start(line) == doc.len()
+        && !doc.is_blank_line(line - 1)
+        && !is_in_front_matter(doc, syntax, line)
+        && !is_in_verbatim_block(doc, syntax, line)
+    {
+        return true;
+    }
     !is_in_front_matter(doc, syntax, line)
         && !is_in_verbatim_block(doc, syntax, line)
         && is_blank_line(doc, line)

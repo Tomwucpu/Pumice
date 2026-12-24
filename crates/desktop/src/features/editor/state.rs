@@ -2367,8 +2367,8 @@ mod tests {
         let prebuilt = super::PrebuiltDocument::build(&big, MarkdownOptions::default());
         assert!(!prebuilt.parsed_complete);
         assert_eq!(prebuilt.doc.line_count(), 5001);
-        assert_eq!(prebuilt.block_tree.items.len(), 5001);
-        assert_eq!(prebuilt.heights.len(), 5001);
+        assert_eq!(prebuilt.block_tree.items.len(), 5000);
+        assert_eq!(prebuilt.heights.len(), 5000);
 
         let mut table = super::HeightTable::from_estimates(vec![24.0; 5000]);
         let local = table.next_unmeasured_batch_with_scope(1000, 64, false);

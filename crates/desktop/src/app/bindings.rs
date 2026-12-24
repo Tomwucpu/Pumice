@@ -59,6 +59,8 @@ fn push_builtin_bindings(out: &mut Vec<KeyBinding>) {
         KeyBinding::new("ctrl-end", Finish, Some("Editor")),
         KeyBinding::new("backspace", Backspace, Some("Editor")),
         KeyBinding::new("delete", Delete, Some("Editor")),
+        KeyBinding::new("ctrl-backspace", DeleteWordBackward, Some("Editor")),
+        KeyBinding::new("ctrl-delete", DeleteWordForward, Some("Editor")),
         KeyBinding::new("enter", Enter, Some("Editor")),
         KeyBinding::new("shift-enter", SoftBreak, Some("Editor")),
         KeyBinding::new("tab", Tab, Some("Editor")),

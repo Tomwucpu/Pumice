@@ -1086,6 +1086,7 @@ impl Markdown {
         let mut blocks: Vec<Block> = Vec::new();
         let mut open: Vec<(BlockKind, usize)> = Vec::new();
         let mut lists: Vec<bool> = Vec::new();
+        let mut list_counters: Vec<Option<u64>> = Vec::new();
         let mut html_stack = Vec::new();
         let mut in_raw_html_block = false;
         let mut in_raw_html_paragraph = false;
@@ -1460,11 +1461,13 @@ impl Markdown {
                 Event::Start(Tag::List(start)) => {
                     let ordered = start.is_some();
                     lists.push(ordered);
+                    list_counters.push(start);
                     open.push((BlockKind::List { ordered }, range.start));
                     None
                 }
                 Event::End(TagEnd::List(_)) => {
                     lists.pop();
+                    list_counters.pop();
                     close_block(&mut open, &mut blocks, range.end, &starts);
                     None
                 }
@@ -1495,14 +1498,23 @@ impl Markdown {
                         let marker = range.start..range.start + prefix + trailing;
                         let last = source.as_bytes()[prefix - 1];
                         let ordered = matches!(last, b'.' | b')');
+                        let visual_num = if ordered {
+                            if let Some(Some(counter)) = list_counters.last_mut() {
+                                let current = *counter;
+                                *counter = counter.saturating_add(1);
+                                Some(current)
+                            } else {
+                                source[..prefix - 1].trim().parse().ok()
+                            }
+                        } else {
+                            None
+                        };
                         add_block_marks(&mut result, &marker, [marker.clone()]);
                         result.item_marks.push(ItemMark {
                             item: range.clone(),
                             marker,
                             ordered,
-                            number: ordered
-                                .then(|| source[..prefix - 1].trim().parse().ok())
-                                .flatten(),
+                            number: visual_num,
                             delimiter: if ordered { last as char } else { '.' },
                             content: range.start + prefix + trailing,
                         });
@@ -2168,5 +2180,18 @@ mod tests {
             .map(|r| &src[r.range.clone()])
             .collect();
         assert_eq!(brs, vec!["<br>", "<BR/>", "<br />"]);
+    }
+
+    #[test]
+    fn ordered_list_item_marks_use_visual_sequential_numbers() {
+        let fixed_one = "1. 第一项\n1. 第二项\n1. 第三项\n";
+        let md = Markdown::parse(fixed_one);
+        let nums: Vec<Option<u64>> = md.item_marks.iter().map(|m| m.number).collect();
+        assert_eq!(nums, vec![Some(1), Some(2), Some(3)]);
+
+        let custom_start = "5. 起始五\n1. 顺延六\n   1. 子一\n   1. 子二\n1. 顺延七\n";
+        let md2 = Markdown::parse(custom_start);
+        let nums2: Vec<Option<u64>> = md2.item_marks.iter().map(|m| m.number).collect();
+        assert_eq!(nums2, vec![Some(5), Some(6), Some(1), Some(2), Some(7)]);
     }
 }

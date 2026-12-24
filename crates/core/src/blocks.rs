@@ -326,9 +326,18 @@ impl BlockTree {
             items.push(n);
         }
         for i in next..starts.len() {
+            let empty_slice = text[pos(i)..pos(i + 1)].trim().is_empty();
+            // 文末单个换行符不产生幽灵 Empty 块；纯换行文档 `"\n"` 仅保留首行供输入。
+            if i + 1 == starts.len()
+                && text[pos(i)..].is_empty()
+                && ((next > 0 && starts.len() == next + 1) || (next == 0 && i == 1))
+            {
+                continue;
+            }
             // 文末首个空行是分隔符；全空文档保留首行供输入。
-            if i + 1 < starts.len() && ((next > 0 && i == next) || (next == 0 && i == 1))
-                && text[pos(i)..pos(i + 1)].trim().is_empty()
+            if i + 1 < starts.len()
+                && ((next > 0 && i == next) || (next == 0 && i == 1))
+                && empty_slice
             {
                 continue;
             }
@@ -780,9 +789,8 @@ impl BlockTree {
             let (prev, cur) = items.split_at_mut(i);
             let p = &prev[i - 1];
             let n = &mut cur[0];
-            // 文末一个换行是段内续行，无需段前距；连续同组切片无缝衔接。
-            if (n.kind == K::Empty && n.range.is_empty() && n.first_line == p.last_line + 1)
-                || p.last_line == n.first_line
+            // 连续同组切片或同行分片无缝衔接；真实文末空段保留段前间距。
+            if p.last_line == n.first_line
                 || (matches!(n.kind, K::CodeChunk { first: false, .. })
                     && matches!(p.kind, K::CodeChunk { .. })
                     && p.range.end == n.range.start)
@@ -874,12 +882,14 @@ impl BlockTree {
             }
             line += 1;
         }
-        if text.ends_with('\n') {
+        if (text.ends_with("\n\n") || text.ends_with("\r\n\r\n"))
+            && items.last().is_none_or(|b| b.range.end < text.len())
+        {
             items.push(TopBlock {
                 range: text.len()..text.len(),
                 first_line: line,
                 last_line: line,
-                gap_before: 0.0,
+                gap_before: metrics.paragraph,
                 kind: K::Empty,
                 children: Vec::new(),
             });
@@ -1256,5 +1266,59 @@ mod tests {
             assert!(w[0].range.end <= w[1].range.start);
             assert!(w[0].last_line <= w[1].first_line);
         }
+    }
+
+    #[test]
+    fn blank_lines_and_eof_newline_map_one_to_one() {
+        let count_empty = |t: &BlockTree| {
+            t.items
+                .iter()
+                .filter(|b| b.kind == TopBlockKind::Empty)
+                .count()
+        };
+
+        // 文末单个换行符不生成多余幽灵 Empty 块
+        let single_nl = BlockTree::build("第一段\n", &Markdown::parse("第一段\n"));
+        assert_eq!(single_nl.items.len(), 1);
+        assert_eq!(count_empty(&single_nl), 0);
+
+        // 文末两个换行符产生 1 个真实可编辑 Empty 块并保留段前距
+        let two_nl = BlockTree::build("第一段\n\n", &Markdown::parse("第一段\n\n"));
+        assert_eq!(two_nl.items.len(), 2);
+        assert_eq!(two_nl.items[1].kind, TopBlockKind::Empty);
+        assert_eq!(two_nl.items[1].gap_before, PARAGRAPH_GAP);
+
+        // 文末三个换行符产生 2 个真实 Empty 块
+        let three_nl = BlockTree::build("第一段\n\n\n", &Markdown::parse("第一段\n\n\n"));
+        assert_eq!(count_empty(&three_nl), 2);
+        assert_eq!(three_nl.items[1].gap_before, PARAGRAPH_GAP);
+        assert_eq!(three_nl.items[2].gap_before, PARAGRAPH_GAP);
+
+        // 段间空行精确 1:1
+        assert_eq!(count_empty(&BlockTree::build("A\n\nB", &Markdown::parse("A\n\nB"))), 0);
+        assert_eq!(
+            count_empty(&BlockTree::build("A\n\n\n\nB", &Markdown::parse("A\n\n\n\nB"))),
+            1
+        );
+        assert_eq!(
+            count_empty(&BlockTree::build(
+                "A\n\n\n\n\nB",
+                &Markdown::parse("A\n\n\n\n\nB")
+            )),
+            2
+        );
+
+        // 全空 / 纯换行文档
+        assert_eq!(count_empty(&BlockTree::build("", &Markdown::parse(""))), 1);
+        assert_eq!(count_empty(&BlockTree::build("\n", &Markdown::parse("\n"))), 1);
+        assert_eq!(count_empty(&BlockTree::build("\n\n", &Markdown::parse("\n\n"))), 2);
+
+        // 快速建树在单换行结尾时不追加幽灵空块
+        let metrics = BlockMetrics::default();
+        let fast_single = BlockTree::build_fast_plain("第一段\n", None, &metrics, &BTreeSet::new());
+        assert_eq!(count_empty(&fast_single), 0);
+        let fast_double =
+            BlockTree::build_fast_plain("第一段\n\n", None, &metrics, &BTreeSet::new());
+        assert_eq!(count_empty(&fast_double), 1);
     }
 }

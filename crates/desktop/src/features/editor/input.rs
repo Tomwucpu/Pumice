@@ -82,7 +82,7 @@ impl EntityInputHandler for EditorView {
                 })
             })
             .unwrap_or_else(|| self.editor.selection.range());
-        self.clear_composition(cx);
+        self.clear_composition_silent();
         if !self.editor.source
             && self.table.is_active()
             && !self.table.is_multi_selection()
@@ -97,6 +97,15 @@ impl EntityInputHandler for EditorView {
             let escaped = pumice_core::Table::escape_cell_input(text, &prev, true);
             let after = Selection::caret(clamped.start + escaped.len());
             self.replace_cell_span(clamped, &escaped, after, cx);
+            return;
+        }
+        // 实时模式单字符 IME 上屏统一走智能输入规则（括号/标点配对、中文标点映射与空块保护）。
+        if !self.editor.source && text.chars().count() == 1 {
+            self.editor.selection = Selection {
+                anchor: range.start,
+                head: range.end,
+            };
+            self.insert(text, cx);
             return;
         }
         self.replace(range, text, cx);
@@ -171,6 +180,11 @@ impl EntityInputHandler for EditorView {
             last,
             view.line_at(original.start + text.len()) - first,
         );
+        let original_start = original.start;
+        let old_block_len = self.editor.block_tree.items.len();
+        let new_block_len = block_tree.items.len();
+        let old_row_len = self.editor.rows.count(&self.editor.doc);
+        let new_row_len = rows.count(&view);
         self.editor.composition = Some(Composition {
             block_tree,
             original,
@@ -180,8 +194,27 @@ impl EntityInputHandler for EditorView {
             selection,
             syntax,
         });
-        self.editor.reset_items();
-        self.editor.list.scroll_to(scroll);
+        // 仅局部失效并 splice 受影响的单个条目，保留其余已测高度与视口锚点避免 IME 闪烁跳动。
+        if !self.editor.source && old_block_len == new_block_len && old_block_len > 0 {
+            let item_ix = self
+                .editor
+                .block_tree
+                .item_for_offset(original_start)
+                .min(old_block_len - 1);
+            self.editor.heights.invalidate(item_ix, None);
+            self.editor.list.splice(item_ix..item_ix + 1, 1);
+        } else if self.editor.source && old_row_len == new_row_len && old_row_len > 0 {
+            let row_ix = self
+                .editor
+                .rows
+                .row(&self.editor.doc, original_start)
+                .min(old_row_len - 1);
+            self.editor.heights.invalidate(row_ix, None);
+            self.editor.list.splice(row_ix..row_ix + 1, 1);
+        } else {
+            self.editor.reset_items();
+            self.editor.list.scroll_to(scroll);
+        }
         self.editor.pending_reveal = Some(selection.head);
         cx.notify();
     }

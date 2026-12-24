@@ -3,10 +3,7 @@
 use std::{ops::Range, time::Instant};
 
 use gpui::*;
-use pumice_core::{
-    BlockTree, Markdown, Rows, Selection, Style as MarkdownStyle, dedent_line_with,
-    indent_line_with, parse_prefix,
-};
+use pumice_core::{BlockTree, Markdown, Rows, Selection, Style as MarkdownStyle};
 
 use super::{
     EditorEvent, EditorView,
@@ -101,7 +98,7 @@ impl EditorView {
             return;
         }
         self.focus_scroll_suspended = false;
-        self.clear_composition(cx);
+        self.clear_composition_silent();
         self.editor.cancel_scroll_animations();
         if !self.markdown_settings.code_line_wrapping {
             self.code_content_w.borrow_mut().clear();
@@ -1208,80 +1205,34 @@ impl EditorView {
             return;
         }
         let selection = self.editor.selection;
-        let range = selection.range();
-        let doc = &self.editor.doc;
-        let first = doc.line_at(range.start);
-        let mut last = doc.line_at(range.end);
-        if last > first && range.end == doc.line_start(last) {
-            last -= 1;
-        }
-        let nl = self.newline();
-        let edit_start = doc.line_start(first);
-        let edit_end = doc.line_end(last);
-        let mut replaced = String::with_capacity(edit_end - edit_start + 8);
-        let mut delta_anchor: isize = 0;
-        let mut delta_head: isize = 0;
-        let mut touched = false;
-        for line in first..=last {
-            if line > first {
-                replaced.push_str(nl);
-            }
-            let start = doc.line_start(line);
-            let text = doc.slice(start..doc.line_end(line));
-            if dedent {
-                if let Some((at, len)) = dedent_line_with(&text, start, self.edit_options.indent) {
-                    let rel = at - start;
-                    replaced.push_str(&text[..rel]);
-                    replaced.push_str(&text[rel + len..]);
-                    touched = true;
-                    if selection.anchor > at {
-                        delta_anchor -= (selection.anchor - at).min(len) as isize;
-                    }
-                    if selection.head > at {
-                        delta_head -= (selection.head - at).min(len) as isize;
-                    }
-                    continue;
-                }
-            } else if let Some((at, insert)) =
-                indent_line_with(&text, start, self.edit_options.indent)
-            {
-                let rel = at - start;
-                replaced.push_str(&text[..rel]);
-                replaced.push_str(&insert);
-                replaced.push_str(&text[rel..]);
-                touched = true;
-                if selection.anchor >= at {
-                    delta_anchor += insert.len() as isize;
-                }
-                if selection.head >= at {
-                    delta_head += insert.len() as isize;
-                }
-                continue;
-            }
-            replaced.push_str(&text);
-        }
-        if !touched {
-            if !dedent {
-                let fallback = if self.edit_options.indent.size.is_tab() {
-                    "\t".to_owned()
-                } else {
-                    " ".repeat(self.edit_options.indent.size.effective_width())
-                };
-                self.insert(&fallback, cx);
+        let opts = self.effective_edit_options();
+        let text = self.editor.doc.snapshot().to_string();
+        let list_edit = if dedent {
+            pumice_core::plan_list_outdent(&text, selection, opts.indent, opts.ol_style)
+        } else {
+            pumice_core::plan_list_indent(
+                &text,
+                selection,
+                opts.indent,
+                opts.ol_style,
+                opts.ul_style,
+            )
+        };
+        if let Some(edit) = list_edit {
+            // 首项列表 Tab 返回空编辑（拦截回退插空格变成代码块）。
+            if edit.replacement != text[edit.range.clone()] || edit.selection != selection {
+                self.replace_with_selection(edit.range, &edit.replacement, edit.selection, cx);
             }
             return;
         }
-        let anchor = (selection.anchor as isize + delta_anchor).max(edit_start as isize) as usize;
-        let head = (selection.head as isize + delta_head).max(edit_start as isize) as usize;
-        if replaced == doc.slice(edit_start..edit_end) {
-            return;
+        if !dedent {
+            let fallback = if self.edit_options.indent.size.is_tab() {
+                "\t".to_owned()
+            } else {
+                " ".repeat(self.edit_options.indent.size.effective_width())
+            };
+            self.insert(&fallback, cx);
         }
-        self.replace_with_selection(
-            edit_start..edit_end,
-            &replaced,
-            Selection { anchor, head },
-            cx,
-        );
     }
 
     pub(super) fn indent_code_block(&mut self, dedent: bool, cx: &mut Context<Self>) -> bool {
@@ -1464,7 +1415,8 @@ impl EditorView {
             .filter(|block| block.fenced)
             .cloned()
         else {
-            self.insert(self.newline(), cx);
+            // 对齐 Typora 1.14.9：在段落/标题/引用/列表内按 Ctrl+Enter 在当前块下方新建段落而不拆分当前行。
+            self.apply_format(pumice_core::FormatCmd::InsertParagraphAfter, cx);
             return;
         };
         let doc = &self.editor.doc;
@@ -1895,7 +1847,11 @@ impl EditorView {
             ) {
                 let ordinary = self.editor.doc.grapheme(range.start, forward);
                 let normal = ordinary.min(range.start)..ordinary.max(range.start);
-                if plan.range != normal || plan.expand_owner.is_some() {
+                if plan.range != normal
+                    || !plan.replacement.is_empty()
+                    || plan.selection != Selection::caret(normal.start)
+                    || plan.expand_owner.is_some()
+                {
                     self.apply_plan(plan, cx);
                     return;
                 }
@@ -1929,80 +1885,6 @@ impl EditorView {
                 let doc = &self.editor.doc;
                 let line = doc.line_at(range.start);
                 let line_start = doc.line_start(line);
-                let line_end = doc.line_end(line);
-                let in_verbatim = self
-                    .editor
-                    .analysis()
-                    .is_some_and(|s| layout::is_in_verbatim_block(doc, s, line));
-                let raw_line = doc.slice(line_start..line_end);
-                let content_start = self.live_content_start(line);
-                if !in_verbatim && range.start == content_start && content_start > line_start {
-                    if let Some(syntax) = self.editor.analysis() {
-                        let task_idx = syntax.tasks.partition_point(|t| t.range.end <= line_start);
-                        if let Some(task) = syntax
-                            .tasks
-                            .get(task_idx)
-                            .filter(|t| t.range.start >= line_start && t.range.end <= line_end)
-                        {
-                            let rel_end = task.range.end - line_start;
-                            let trailing = raw_line[rel_end..]
-                                .chars()
-                                .next()
-                                .is_some_and(|ch| ch == ' ' || ch == '\t');
-                            let task_end = (task.range.end + usize::from(trailing)).min(line_end);
-                            if range.start == task_end {
-                                let start = task.range.start;
-                                self.replace_with_selection(
-                                    start..task_end,
-                                    "",
-                                    Selection::caret(start),
-                                    cx,
-                                );
-                                return;
-                            }
-                        }
-                        if let Some(mark) = syntax
-                            .item_mark_at(range.start)
-                            .filter(|mark| mark.content == range.start)
-                        {
-                            let start = mark.marker.start;
-                            self.replace_with_selection(
-                                start..range.start,
-                               "",
-                                Selection::caret(start),
-                                cx,
-                            );
-                            return;
-                        }
-                        if let Some(heading_prefix) =
-                            syntax.heading_prefix_range(line_start, &raw_line)
-                            && heading_prefix.end == range.start
-                        {
-                            let start = heading_prefix.start;
-                            self.replace_with_selection(
-                                start..heading_prefix.end,
-                                "",
-                                Selection::caret(start),
-                                cx,
-                            );
-                            return;
-                        }
-                    }
-                    if let Some(prefix) = parse_prefix(&raw_line)
-                        && !prefix.quote.is_empty()
-                        && range.start == line_start + prefix.quote.len()
-                    {
-                        let rel_gt = raw_line[..prefix.quote.len()].rfind('>').unwrap_or(0);
-                        let strip_from = line_start + rel_gt;
-                        self.replace_with_selection(
-                            strip_from..range.start,
-                            "",
-                            Selection::caret(strip_from),
-                            cx,
-                        );
-                        return;
-                    }
-                }
                 if range.start == line_start
                     && line >= 1
                     && self
@@ -2017,6 +1899,10 @@ impl EditorView {
                     }
                     return;
                 }
+                let in_verbatim = self
+                    .editor
+                    .analysis()
+                    .is_some_and(|s| layout::is_in_verbatim_block(doc, s, line));
                 if !in_verbatim
                     && range.start == line_start
                     && line >= 2
@@ -2877,12 +2763,97 @@ impl EditorView {
         cx.notify();
     }
 
+    pub(super) fn erase_word(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.clear_composition_silent();
+        let range = self.editor.selection.range();
+        if !self.editor.source
+            && self.table.is_active()
+            && !self.table.is_multi_selection()
+            && let Some(span) = self.table.active_span.clone()
+        {
+            if range.is_empty() {
+                let head = range.start.clamp(span.start, span.end);
+                if (!forward && head <= span.start) || (forward && head >= span.end) {
+                    return;
+                }
+                let other = self
+                    .editor
+                    .doc
+                    .word_boundary(head, forward)
+                    .clamp(span.start, span.end);
+                let del = head.min(other)..head.max(other);
+                if !del.is_empty() {
+                    self.replace_cell_span(del.clone(), "", Selection::caret(del.start), cx);
+                }
+            } else {
+                let clamped =
+                    range.start.clamp(span.start, span.end)..range.end.clamp(span.start, span.end);
+                if !clamped.is_empty() {
+                    self.replace_cell_span(
+                        clamped.clone(),
+                        "",
+                        Selection::caret(clamped.start),
+                        cx,
+                    );
+                }
+            }
+            return;
+        }
+        if !range.is_empty() {
+            self.replace(range, "", cx);
+            return;
+        }
+        if self.editor.source {
+            let target = self.editor.doc.word_boundary(range.start, forward);
+            let del = target.min(range.start)..target.max(range.start);
+            if !del.is_empty() {
+                self.replace(del, "", cx);
+            }
+            return;
+        }
+        let text = self.editor.doc.snapshot().to_string();
+        if let Some(plan) = pumice_core::plan_erase_word_with(
+            &text,
+            self.editor.selection,
+            &self.editor.parsed,
+            forward,
+            self.effective_edit_options(),
+        ) {
+            self.apply_plan(plan, cx);
+        }
+    }
+
+    /// 静默清除 IME 预编辑态（供紧接着执行 `replace_with` 的提交路径使用，避免先全表重置再 `splice` 双倍重排）。
+    pub(super) fn clear_composition_silent(&mut self) {
+        self.editor.composition = None;
+    }
+
     pub fn clear_composition(&mut self, cx: &mut Context<Self>) {
         if let Some(old) = self.editor.composition.take() {
             let scroll = self.editor.list.logical_scroll_top();
             if !self.editor.source
-                || old.rows.count(&old.view) != self.editor.rows.count(&self.editor.doc)
+                && old.block_tree.items.len() == self.editor.block_tree.items.len()
+                && !self.editor.block_tree.items.is_empty()
             {
+                let item_ix = self
+                    .editor
+                    .block_tree
+                    .item_for_offset(old.original.start)
+                    .min(self.editor.block_tree.items.len() - 1);
+                self.editor.heights.invalidate(item_ix, None);
+                self.editor.list.splice(item_ix..item_ix + 1, 1);
+            } else if self.editor.source
+                && old.rows.count(&old.view) == self.editor.rows.count(&self.editor.doc)
+                && self.editor.rows.count(&self.editor.doc) > 0
+            {
+                let row_ix = self
+                    .editor
+                    .rows
+                    .row(&self.editor.doc, old.original.start)
+                    .min(self.editor.rows.count(&self.editor.doc) - 1);
+                self.editor.heights.invalidate(row_ix, None);
+                self.editor.list.splice(row_ix..row_ix + 1, 1);
+            } else {
                 self.rebuild_height_table(self.fallback_content_width());
                 self.editor.reset_items();
                 self.editor.list.scroll_to(scroll);

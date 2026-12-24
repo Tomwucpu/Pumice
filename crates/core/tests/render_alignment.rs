@@ -1233,7 +1233,6 @@ fn broken_link_def_does_not_swallow_following_defs() {
             pumice_core::TopBlockKind::LinkDef,
             pumice_core::TopBlockKind::LinkDef,
             pumice_core::TopBlockKind::FootnoteDef,
-            pumice_core::TopBlockKind::Empty,
         ]
     );
     let expected_fn_gap = pumice_core::BlockMetrics::default().heading * 0.9;

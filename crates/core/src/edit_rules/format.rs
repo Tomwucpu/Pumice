@@ -547,34 +547,60 @@ fn plan_quote_toggle(
     replace(start..end, &out)
 }
 
-/// 选区折叠且位于列表行时，收集同层连续列表行的整体起止范围。
+/// 选区折叠且位于列表行时，收集同层连续列表行的整体起止范围（自动跨越更深层嵌套子项与续行）。
 fn contiguous_list_range(text: &str, line_start: usize, line_end: usize) -> Span {
-    let cur_line = text[line_start..line_end].strip_suffix('\r').unwrap_or(&text[line_start..line_end]);
+    let cur_line = text[line_start..line_end]
+        .strip_suffix('\r')
+        .unwrap_or(&text[line_start..line_end]);
     let Some(cur_pre) = parse_prefix(cur_line).filter(|p| !p.marker.is_empty()) else {
         return line_start..line_end;
     };
-    let cur_depth = (cur_pre.quote.len(), cur_pre.indent.len());
+    let cur_quote = cur_pre.quote.len();
+    let cur_indent_cols = cur_pre
+        .indent
+        .bytes()
+        .map(|b| if b == b'\t' { 4 } else { 1 })
+        .sum::<usize>();
+    let line_cols = |p: &crate::LinePrefix| -> usize {
+        p.indent
+            .bytes()
+            .map(|b| if b == b'\t' { 4 } else { 1 })
+            .sum::<usize>()
+    };
 
     let mut span_start = line_start;
-    while span_start > 0 {
-        let prev_nl = span_start - 1;
+    let mut scan_start = line_start;
+    while scan_start > 0 {
+        let prev_nl = scan_start - 1;
         let prev_start = text[..prev_nl].rfind('\n').map_or(0, |p| p + 1);
-        let prev_line = text[prev_start..prev_nl].strip_suffix('\r').unwrap_or(&text[prev_start..prev_nl]);
-        if let Some(pre) = parse_prefix(prev_line).filter(|p| !p.marker.is_empty())
-            && (pre.quote.len(), pre.indent.len()) == cur_depth
+        let prev_line = text[prev_start..prev_nl]
+            .strip_suffix('\r')
+            .unwrap_or(&text[prev_start..prev_nl]);
+        if let Some(pre) = parse_prefix(prev_line)
+            && pre.quote.len() == cur_quote
         {
-            span_start = prev_start;
-        } else {
-            break;
+            let cols = line_cols(&pre);
+            if !pre.marker.is_empty() && cols == cur_indent_cols {
+                span_start = prev_start;
+                scan_start = prev_start;
+                continue;
+            }
+            if cols > cur_indent_cols {
+                // 跳过属于前驱同级项的嵌套子项或续行，继续向上寻找同级项起点。
+                scan_start = prev_start;
+                continue;
+            }
         }
+        break;
     }
 
     let mut span_end = line_end;
-    while span_end < text.len() {
-        let next_start = if text[span_end..].starts_with("\r\n") {
-            span_end + 2
-        } else if text.as_bytes().get(span_end) == Some(&b'\n') {
-            span_end + 1
+    let mut scan_end = line_end;
+    while scan_end < text.len() {
+        let next_start = if text[scan_end..].starts_with("\r\n") {
+            scan_end + 2
+        } else if text.as_bytes().get(scan_end) == Some(&b'\n') {
+            scan_end + 1
         } else {
             break;
         };
@@ -585,13 +611,22 @@ fn contiguous_list_range(text: &str, line_start: usize, line_end: usize) -> Span
             next_end -= 1;
         }
         let next_line = &text[next_start..next_end];
-        if let Some(pre) = parse_prefix(next_line).filter(|p| !p.marker.is_empty())
-            && (pre.quote.len(), pre.indent.len()) == cur_depth
+        if let Some(pre) = parse_prefix(next_line)
+            && pre.quote.len() == cur_quote
         {
-            span_end = next_end;
-        } else {
-            break;
+            let cols = line_cols(&pre);
+            if !pre.marker.is_empty() && cols == cur_indent_cols {
+                span_end = next_end;
+                scan_end = next_end;
+                continue;
+            }
+            if cols > cur_indent_cols {
+                // 跨过属于当前项的子列表或续行；仅保留 trailing 范围到最后一个同级项之后。
+                scan_end = next_end;
+                continue;
+            }
         }
+        break;
     }
 
     span_start..span_end
@@ -761,11 +796,46 @@ fn plan_indent_or_outdent(
     sel: Selection,
     start: usize,
     end: usize,
-    indent: IndentOptions,
+    opts: EditOptions,
     outdent: bool,
 ) -> EditPlan {
-    let quote_prefix = format_quote_prefix(indent);
+    let indent = opts.indent;
+    if outdent {
+        if let Some(list_edit) = crate::plan_list_outdent(text, sel, indent, opts.ol_style) {
+            return EditPlan {
+                range: list_edit.range,
+                replacement: list_edit.replacement,
+                selection: list_edit.selection,
+                expand_owner: None,
+            };
+        }
+        return EditPlan {
+            range: sel.head..sel.head,
+            replacement: String::new(),
+            selection: sel,
+            expand_owner: None,
+        };
+    }
+
+    // 优先委托文档级列表树缩进引擎；若非列表行但在引用块内则叠加一层引用前缀。
     let value = &text[start..end];
+    let has_list_item = value.split('\n').any(|row| {
+        let line = row.strip_suffix('\r').unwrap_or(row);
+        parse_prefix(line).is_some_and(|p| !p.marker.is_empty())
+    });
+    if has_list_item
+        && let Some(list_edit) =
+            crate::plan_list_indent(text, sel, indent, opts.ol_style, opts.ul_style)
+    {
+        return EditPlan {
+            range: list_edit.range,
+            replacement: list_edit.replacement,
+            selection: list_edit.selection,
+            expand_owner: None,
+        };
+    }
+
+    let quote_prefix = format_quote_prefix(indent);
     let mut out = String::with_capacity(value.len() + 8);
     let mut delta_anchor: isize = 0;
     let mut delta_head: isize = 0;
@@ -778,80 +848,17 @@ fn plan_indent_or_outdent(
         }
         let cr = if row.ends_with('\r') { "\r" } else { "" };
         let line = row.strip_suffix('\r').unwrap_or(row);
-        if let Some(pre) = parse_prefix(line) {
-            if !pre.marker.is_empty() {
-                if outdent {
-                    if let Some((at_pos, len)) = crate::dedent_line_with(line, line_start, indent) {
-                        let rel = at_pos - line_start;
-                        out.push_str(&line[..rel]);
-                        out.push_str(&line[rel + len..]);
-                        touched = true;
-                        if sel.anchor > at_pos {
-                            delta_anchor -= (sel.anchor - at_pos).min(len) as isize;
-                        }
-                        if sel.head > at_pos {
-                            delta_head -= (sel.head - at_pos).min(len) as isize;
-                        }
-                    } else if !pre.quote.is_empty()
-                        && let Some(stripped) = strip_single_quote_prefix(line)
-                    {
-                        let removed = line.len() - stripped.len();
-                        out.push_str(stripped);
-                        touched = true;
-                        if sel.anchor > line_start {
-                            delta_anchor -= (sel.anchor - line_start).min(removed) as isize;
-                        }
-                        if sel.head > line_start {
-                            delta_head -= (sel.head - line_start).min(removed) as isize;
-                        }
-                    } else {
-                        out.push_str(line);
-                    }
-                } else if let Some((at_pos, ins)) =
-                    crate::indent_line_with(line, line_start, indent)
-                {
-                    let rel = at_pos - line_start;
-                    out.push_str(&line[..rel]);
-                    out.push_str(&ins);
-                    out.push_str(&line[rel..]);
-                    touched = true;
-                    if sel.anchor >= at_pos {
-                        delta_anchor += ins.len() as isize;
-                    }
-                    if sel.head >= at_pos {
-                        delta_head += ins.len() as isize;
-                    }
-                } else {
-                    out.push_str(line);
-                }
-            } else if !pre.quote.is_empty() {
-                if outdent {
-                    if let Some(stripped) = strip_single_quote_prefix(line) {
-                        let removed = line.len() - stripped.len();
-                        out.push_str(stripped);
-                        touched = true;
-                        if sel.anchor > line_start {
-                            delta_anchor -= (sel.anchor - line_start).min(removed) as isize;
-                        }
-                        if sel.head > line_start {
-                            delta_head -= (sel.head - line_start).min(removed) as isize;
-                        }
-                    } else {
-                        out.push_str(line);
-                    }
-                } else {
-                    out.push_str(&quote_prefix);
-                    out.push_str(line);
-                    touched = true;
-                    if sel.anchor >= line_start {
-                        delta_anchor += quote_prefix.len() as isize;
-                    }
-                    if sel.head >= line_start {
-                        delta_head += quote_prefix.len() as isize;
-                    }
-                }
-            } else {
-                out.push_str(line);
+        if let Some(pre) = parse_prefix(line)
+            && !pre.quote.is_empty()
+        {
+            out.push_str(&quote_prefix);
+            out.push_str(line);
+            touched = true;
+            if sel.anchor >= line_start {
+                delta_anchor += quote_prefix.len() as isize;
+            }
+            if sel.head >= line_start {
+                delta_head += quote_prefix.len() as isize;
             }
         } else {
             out.push_str(line);
@@ -861,6 +868,16 @@ fn plan_indent_or_outdent(
     }
 
     if !touched {
+        if let Some(list_edit) =
+            crate::plan_list_indent(text, sel, indent, opts.ol_style, opts.ul_style)
+        {
+            return EditPlan {
+                range: list_edit.range,
+                replacement: list_edit.replacement,
+                selection: list_edit.selection,
+                expand_owner: None,
+            };
+        }
         return EditPlan {
             range: sel.head..sel.head,
             replacement: String::new(),
@@ -1241,7 +1258,7 @@ pub fn plan_format_with(
                 expand_owner: None,
             };
         }
-        return plan_indent_or_outdent(text, sel, start, end, opts.indent, cmd == Outdent);
+        return plan_indent_or_outdent(text, sel, start, end, opts, cmd == Outdent);
     }
     if cmd == InsertParagraphBefore {
         return plan_insert_paragraph_before(text, md, at, nl);
@@ -1271,6 +1288,22 @@ pub fn plan_format_with(
         return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode && !was_quoted);
     }
     if matches!(cmd, OrderedList | UnorderedList | TaskList) {
+        let cur_line_str = text[start..end].strip_suffix('\r').unwrap_or(&text[start..end]);
+        let cur_depth_cols = if selected.is_empty() {
+            parse_prefix(cur_line_str)
+                .filter(|p| !p.marker.is_empty())
+                .map(|p| {
+                    (
+                        p.quote.len(),
+                        p.indent
+                            .bytes()
+                            .map(|b| if b == b'\t' { 4 } else { 1 })
+                            .sum::<usize>(),
+                    )
+                })
+        } else {
+            None
+        };
         let span = if selected.is_empty() {
             contiguous_list_range(text, start, end)
         } else {
@@ -1279,6 +1312,20 @@ pub fn plan_format_with(
         let value = &text[span.clone()];
         let rows: Vec<&str> = value.split('\n').collect();
         let multi_row = rows.len() > 1;
+        let is_target_depth = |line: &str| -> bool {
+            let Some((cq, cc)) = cur_depth_cols else {
+                return true;
+            };
+            let Some(p) = parse_prefix(line) else {
+                return false;
+            };
+            let cols = p
+                .indent
+                .bytes()
+                .map(|b| if b == b'\t' { 4 } else { 1 })
+                .sum::<usize>();
+            p.quote.len() == cq && cols == cc && !p.marker.is_empty()
+        };
         let line_is_target = |line: &str| -> bool {
             let pre = parse_prefix(line);
             let existing = pre.as_ref().filter(|p| !p.marker.is_empty());
@@ -1296,13 +1343,14 @@ pub fn plan_format_with(
         };
         let has_non_empty = rows
             .iter()
-            .any(|row| !row.strip_suffix('\r').unwrap_or(row).trim().is_empty());
-        // 多行选区先统一为目标列表类型，仅当全部非空行均已是目标类型时才批量取消。
+            .map(|row| row.strip_suffix('\r').unwrap_or(row))
+            .any(|line| !line.trim().is_empty() && is_target_depth(line));
+        // 多行选区先统一为目标列表类型，仅当全部目标层非空行均已是目标类型时才批量取消。
         let all_target = has_non_empty
             && rows
                 .iter()
                 .map(|row| row.strip_suffix('\r').unwrap_or(row))
-                .filter(|line| !line.trim().is_empty())
+                .filter(|line| !line.trim().is_empty() && is_target_depth(line))
                 .all(line_is_target);
 
         let mut result = String::new();
@@ -1321,7 +1369,7 @@ pub fn plan_format_with(
             let caret_on_row =
                 selected.is_empty() && at >= src_row_start && at <= src_row_end;
 
-            if multi_row && line.trim().is_empty() {
+            if (multi_row && line.trim().is_empty()) || (cur_depth_cols.is_some() && !is_target_depth(line)) {
                 result.push_str(line);
                 if caret_on_row {
                     let rel = at.saturating_sub(src_row_start).min(line.len());
@@ -1983,10 +2031,17 @@ mod tests {
 
     #[test]
     fn indent_and_outdent_support_lists_and_quotes() {
+        // 对齐 Typora 1.14.9：首项无前驱兄弟时禁止缩进；非首项可缩进到前驱下，反缩进可抬升或退出顶层。
         let (out, _) = apply("- 列表项", Selection::caret(2), FormatCmd::Indent);
-        assert_eq!(out, "  - 列表项");
-        let (out, _) = apply(&out, Selection::caret(4), FormatCmd::Outdent);
         assert_eq!(out, "- 列表项");
+        let two = "- 父项\n- 子项";
+        let at_child = two.find("子项").unwrap();
+        let (out, sel) = apply(two, Selection::caret(at_child), FormatCmd::Indent);
+        assert_eq!(out, "- 父项\n  - 子项");
+        let (out, _) = apply(&out, sel, FormatCmd::Outdent);
+        assert_eq!(out, "- 父项\n- 子项");
+        let (out, _) = apply("- 列表项", Selection::caret(2), FormatCmd::Outdent);
+        assert_eq!(out, "列表项");
 
         let (out, _) = apply("> 引用文本", Selection::caret(2), FormatCmd::Indent);
         assert_eq!(out, "> > 引用文本");

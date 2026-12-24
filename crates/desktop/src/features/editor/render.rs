@@ -31,7 +31,8 @@ use super::{
 use crate::features::table;
 use crate::ui::{
     actions::{
-        Backspace, BackTab, Bold, ClearFormat, Copy, CopyPlain, Cut, Delete, DemoteHeading, Down,
+        Backspace, BackTab, Bold, ClearFormat, Copy, CopyPlain, Cut, Delete, DeleteWordBackward,
+        DeleteWordForward, DemoteHeading, Down,
         End, Enter, ExitCodeBlock, Finish, Heading1, Heading2, Heading3, Heading4, Heading5,
         Heading6, Home, InlineCode, InsertCodeFence, InsertLink, InsertMathBlock, InsertTable, Italic, Left,
         OrderedList, Paragraph, Paste, PromoteHeading, Quote, Right, SelectAll, SelectDown,
@@ -752,7 +753,13 @@ impl EditorView {
         let editing_gap = !self.readonly
             && selection.range().is_empty()
             && row == tree.item_for_offset(selection.head)
-            && doc.is_blank_line(line);
+            && doc.is_blank_line(line)
+            && (line < block.first_line || line > block.last_line)
+            && !(line > 0
+                && line + 1 == doc.line_count()
+                && doc.line_start(line) == doc.len()
+                && !doc.is_blank_line(line - 1)
+                && selection.head < doc.len());
         let focus_range = if self.readonly {
             self.preview_focus_range.clone()
         } else {
@@ -866,6 +873,20 @@ impl EditorView {
                     return;
                 }
                 this.erase(true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DeleteWordBackward, window, cx| {
+                if !this.editor.source && this.table.is_multi_selection() {
+                    table::grid_clear_selected(this, window, cx);
+                    return;
+                }
+                this.erase_word(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DeleteWordForward, window, cx| {
+                if !this.editor.source && this.table.is_multi_selection() {
+                    table::grid_clear_selected(this, window, cx);
+                    return;
+                }
+                this.erase_word(true, cx);
             }))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all_smart(cx)))
             .on_action(cx.listener(|this, _: &Enter, window, cx| {
@@ -2188,7 +2209,15 @@ impl EditorView {
             render_source_row(number, gutter_w, line_height, pad_top, pad_bottom, inner, theme)
         } else {
             let task_box = task_info.and_then(|(_, _, _, task_range, checked)| {
-                self.render_task_checkbox(task_range, checked, pad_top, line_height, theme, entity)
+                self.render_task_checkbox(
+                    task_range,
+                    checked,
+                    pad_top,
+                    bullet_top_offset,
+                    line_height,
+                    theme,
+                    entity,
+                )
             });
             let row_body = if let Some(badge) = alert_badge {
                 div()
@@ -3169,11 +3198,13 @@ impl EditorView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_task_checkbox(
         &self,
         task_range: Range<usize>,
         checked: bool,
         pad_top: Pixels,
+        top_offset: Pixels,
         line_height: Pixels,
         theme: Theme,
         entity: &Entity<Self>,
@@ -3186,6 +3217,10 @@ impl EditorView {
             .and_then(|(start, _, seq)| (start == task_range.start).then_some(seq));
         let anim_t = Rc::new(Cell::new(if anim_seq.is_some() { 0.0_f32 } else { 1.0_f32 }));
         let anim_t_paint = anim_t.clone();
+        let ts = self.scale.text_scale;
+        let slot_w = self.scale.list_slot_w();
+        let hit_size = 22.0 * ts;
+        let left_offset = -((slot_w + hit_size) * 0.5).max(hit_size + 2.0 * ts);
 
         let box_canvas = canvas(
             |_, _, _| (),
@@ -3199,7 +3234,7 @@ impl EditorView {
                     (0.0, 0.0, 0.6, 1.0)
                 };
                 let center = bounds.center();
-                let box_size = px(15.) * box_scale;
+                let box_size = px(15.0 * ts) * box_scale;
                 let square = Bounds::new(
                     point(center.x - box_size * 0.5, center.y - box_size * 0.5),
                     size(box_size, box_size),
@@ -3213,9 +3248,9 @@ impl EditorView {
                     let border_color = mix(rest_border, theme.accent.primary, fill_t);
                     window.paint_quad(quad(
                         square,
-                        Corners::all(px(4.)),
+                        Corners::all(px(4.0 * ts)),
                         transparent_black(),
-                        px(1.4),
+                        px(1.4 * ts),
                         border_color,
                         BorderStyle::default(),
                     ));
@@ -3223,11 +3258,11 @@ impl EditorView {
                 if fill_t > 0.001 {
                     window.paint_quad(
                         fill(square, fade(theme.accent.primary, fill_t))
-                            .corner_radii(Corners::all(px(4.))),
+                            .corner_radii(Corners::all(px(4.0 * ts))),
                     );
                 }
                 if check_opacity > 0.01 {
-                    let icon = px(9.) * check_scale;
+                    let icon = px(9.0 * ts) * check_scale;
                     _ = window.paint_svg(
                         Bounds::new(
                             point(center.x - icon * 0.5, center.y - icon * 0.5),
@@ -3250,10 +3285,10 @@ impl EditorView {
         let box_el = div()
             .id(("task-box", task_range.start))
             .absolute()
-            .left(px(-28.5))
-            .top(pad_top + (line_height - px(22.)) * 0.5)
-            .w(px(22.))
-            .h(px(22.))
+            .left(px(left_offset))
+            .top(pad_top + top_offset + (line_height - px(hit_size)) * 0.5)
+            .w(px(hit_size))
+            .h(px(hit_size))
             .when(!readonly, |el| {
                 el.cursor_pointer()
                     .on_hover(move |&is_hovered, _, cx| {
@@ -4023,14 +4058,11 @@ fn paint_rich_subline_text(
 }
 
 fn render_text_layer(shape: &Rc<ShapeEntry>, line_height: Pixels) -> AnyElement {
-    if matches!(shape.layout, RowLayout::Rich(_)) {
-        let shape = Rc::clone(shape);
-        canvas(
-            |_, _, _| (),
-            move |bounds, _, window, cx| {
-                let RowLayout::Rich(sublines) = &shape.layout else {
-                    return;
-                };
+    let shape = Rc::clone(shape);
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, cx| match &shape.layout {
+            RowLayout::Rich(sublines) => {
                 let mut sub_y = bounds.top();
                 for sub in sublines {
                     paint_rich_subline_text(
@@ -4043,15 +4075,25 @@ fn render_text_layer(shape: &Rc<ShapeEntry>, line_height: Pixels) -> AnyElement 
                     );
                     sub_y += sub.height(line_height);
                 }
-            },
-        )
-        .size_full()
-        .into_any_element()
-    } else {
-        StyledText::new(shape.projection.display.clone())
-            .with_runs(shape.projection.runs.clone())
-            .into_any_element()
-    }
+            }
+            RowLayout::Wrapped(lines) => {
+                let mut y = bounds.top();
+                for line in lines {
+                    let _ = line.paint(
+                        point(bounds.left(), y),
+                        line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                    y += line.size(line_height).height;
+                }
+            }
+        },
+    )
+    .size_full()
+    .into_any_element()
 }
 
 fn render_list_bullet(

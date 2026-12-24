@@ -24,6 +24,8 @@ actions!(
         Enter,
         SoftBreak,
         ExitCodeBlock,
+        DeleteWordBackward,
+        DeleteWordForward,
         TableDeleteRow,
         TableMoveRowUp,
         TableMoveRowDown,

@@ -8,7 +8,7 @@ mod inline;
 
 pub use code_indent::auto_indent_code_block;
 pub use enter::{plan_enter, plan_enter_with};
-pub use erase::{plan_backspace, plan_delete, plan_erase, plan_erase_with};
+pub use erase::{plan_backspace, plan_delete, plan_erase, plan_erase_with, plan_erase_word_with};
 pub use format::{FormatCmd, is_in_literal_or_hr, plan_format, plan_format_with, span_contains_caret};
 pub use inline::{
     plain_text_slice, plan_paste, plan_paste_in_prose, plan_paste_in_prose_with, plan_text_input,

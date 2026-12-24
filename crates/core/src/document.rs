@@ -11,6 +11,104 @@ fn is_line_ending(ch: char) -> bool {
     )
 }
 
+/// 字符词边界分类（区分空白、ASCII 标识符、CJK 文字与标点）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WordClass {
+    Whitespace,
+    WordAscii,
+    Cjk,
+    Punct,
+}
+
+fn is_cjk_word_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2FA1F
+    )
+}
+
+fn word_class(ch: char) -> WordClass {
+    if ch.is_whitespace() {
+        WordClass::Whitespace
+    } else if ch.is_ascii_alphanumeric() || ch == '_' {
+        WordClass::WordAscii
+    } else if is_cjk_word_char(ch) {
+        WordClass::Cjk
+    } else {
+        WordClass::Punct
+    }
+}
+
+/// 在纯字符串内按当前行词边界向前/向后跳跃，不跨行吞并换行符。
+pub fn word_boundary_in_str(text: &str, offset: usize, forward: bool) -> usize {
+    let mut at = offset.min(text.len());
+    while at > 0 && !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let mut line_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+    if line_end > line_start && text.as_bytes()[line_end - 1] == b'\r' {
+        line_end -= 1;
+    }
+    if forward {
+        if at >= line_end {
+            return at;
+        }
+        let mut iter = text[at..line_end].char_indices().peekable();
+        // 先跳过前导空白（若有），再跳过同一词类连续字符。
+        while let Some(&(_, ch)) = iter.peek() {
+            if word_class(ch) == WordClass::Whitespace {
+                iter.next();
+            } else {
+                break;
+            }
+        }
+        let Some(&(_, first)) = iter.peek() else {
+            return line_end;
+        };
+        let target = word_class(first);
+        iter.next();
+        while let Some(&(idx, ch)) = iter.peek() {
+            if word_class(ch) != target {
+                return at + idx;
+            }
+            iter.next();
+        }
+        line_end
+    } else {
+        if at <= line_start {
+            return at;
+        }
+        let mut iter = text[line_start..at].char_indices().rev().peekable();
+        // 先跳过尾随空白（若有），再跳过同一词类连续字符。
+        while let Some(&(_, ch)) = iter.peek() {
+            if word_class(ch) == WordClass::Whitespace {
+                iter.next();
+            } else {
+                break;
+            }
+        }
+        let Some(&(_, first)) = iter.peek() else {
+            return line_start;
+        };
+        let target = word_class(first);
+        let mut last_idx = iter.next().map_or(0, |(idx, _)| idx);
+        for (idx, ch) in iter {
+            if word_class(ch) != target {
+                break;
+            }
+            last_idx = idx;
+        }
+        line_start + last_idx
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Selection {
     pub anchor: usize,
@@ -157,6 +255,19 @@ impl Document {
         )
     }
 
+    /// 按词边界向前或向后移动（行内按空白/ASCII 词/CJK/标点切分，行首/行尾回退到单字素）。
+    pub fn word_boundary(&self, offset: usize, forward: bool) -> usize {
+        let at = self.floor_boundary(offset.min(self.len()));
+        let line = self.line_at(at);
+        let line_start = self.line_start(line);
+        let line_end = self.line_end(line);
+        if (!forward && at == line_start) || (forward && at == line_end) {
+            return self.grapheme(at, forward);
+        }
+        let line_text = self.slice(line_start..line_end);
+        line_start + word_boundary_in_str(&line_text, at - line_start, forward)
+    }
+
     pub fn grapheme(&self, offset: usize, forward: bool) -> usize {
         let mut cursor = GraphemeCursor::new(offset, self.len(), true);
         let mut chunk = self.text.chunk_at_byte(offset);
@@ -250,5 +361,40 @@ impl Document {
         let selection = edit.after;
         self.undo.push(edit);
         Some(selection)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_boundary_handles_ascii_cjk_punct_and_line_edges() {
+        let doc = Document::new("hello_world foo  bar\n你好，世界！\nnext");
+        // ASCII backward & forward
+        let end_line0 = doc.line_end(0);
+        assert_eq!(doc.word_boundary(end_line0, false), 17); // "bar"
+        assert_eq!(doc.word_boundary(17, false), 12); // "foo  " -> "foo"
+        assert_eq!(doc.word_boundary(12, false), 0); // "hello_world "
+        assert_eq!(doc.word_boundary(0, true), 11); // "hello_world"
+        assert_eq!(doc.word_boundary(11, true), 15); // " foo"
+        assert_eq!(doc.word_boundary(15, true), end_line0); // "  bar"
+
+        // CJK + CJK punctuation
+        let l1 = doc.line_start(1);
+        let l1_end = doc.line_end(1);
+        let bang = l1 + "你好，世界".len();
+        assert_eq!(doc.word_boundary(l1_end, false), bang); // "！"
+        let world = l1 + "你好，".len();
+        assert_eq!(doc.word_boundary(bang, false), world); // "世界"
+        let comma = l1 + "你好".len();
+        assert_eq!(doc.word_boundary(world, false), comma); // "，"
+        assert_eq!(doc.word_boundary(comma, false), l1); // "你好"
+        assert_eq!(doc.word_boundary(l1, true), comma);
+        assert_eq!(doc.word_boundary(comma, true), world);
+
+        // Line edges step across newline grapheme
+        assert_eq!(doc.word_boundary(l1, false), end_line0);
+        assert_eq!(doc.word_boundary(end_line0, true), l1);
     }
 }

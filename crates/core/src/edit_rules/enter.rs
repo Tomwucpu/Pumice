@@ -132,10 +132,23 @@ pub fn plan_enter_with(
 
     // 3. 软换行（Shift+Enter）。
     if soft {
-        if md.quote_depth(start) > 0
-            && let Some(prefix) = parse_prefix(line)
-        {
-            return replace(r, &format!("{nl}{}", prefix.quote));
+        if let Some(prefix) = parse_prefix(line) {
+            if !prefix.marker.is_empty() {
+                let cont_indent = if opts.indent.size.is_tab() && prefix.indent.contains('\t') {
+                    format!("{}{}\t", prefix.quote, prefix.indent)
+                } else {
+                    format!(
+                        "{}{}{}",
+                        prefix.quote,
+                        prefix.indent,
+                        " ".repeat(prefix.marker.len())
+                    )
+                };
+                return replace(r, &format!("{nl}{cont_indent}"));
+            }
+            if md.quote_depth(start) > 0 {
+                return replace(r, &format!("{nl}{}", prefix.quote));
+            }
         }
         return replace(r, nl);
     }
@@ -254,6 +267,18 @@ pub fn plan_enter_with(
             || content.starts_with("[x] ")
             || content.starts_with("[X] ");
         if !pre.has_content || (task && content[4..].trim().is_empty()) {
+            if !pre.marker.is_empty()
+                && !pre.indent.is_empty()
+                && let Some(outdented) =
+                    crate::plan_list_outdent(text, sel, opts.indent, opts.ol_style)
+            {
+                return EditPlan {
+                    range: outdented.range,
+                    replacement: outdented.replacement,
+                    selection: outdented.selection,
+                    expand_owner: None,
+                };
+            }
             if let Some((p, n)) = dedent_line_with(line, start, opts.indent) {
                 return edit(p..p + n, "", at.saturating_sub(n));
             }
@@ -272,6 +297,16 @@ pub fn plan_enter_with(
                 &pre.quote
             };
             return replace(start..line_raw_end, keep);
+        }
+        // 已勾选或未勾选的非空任务项在正文起点回车：上方插入未勾选空任务，下方保留原勾选状态与正文。
+        if task && r.is_empty() && at == start + pre.content + 4 {
+            let marker_start = pre.quote.len() + pre.indent.len();
+            let orig_prefix = &line[marker_start..pre.content + 4];
+            let upper = format!("{}{}{}[ ] ", pre.quote, pre.indent, pre.marker);
+            let lower = format!("{}{}{}", pre.quote, pre.indent, orig_prefix);
+            let replacement = format!("{upper}{nl}{lower}");
+            let caret = start + replacement.len();
+            return edit(start..at, replacement, caret);
         }
         // 引用内另起一段时，空的引用标记行分隔前后两段；若为 GFM 警告框首行（`> [!NOTE]`），
         // 对齐 Typora 直接续写下一行 `> `，不额外插入空 `>` 分隔行。
@@ -307,6 +342,29 @@ pub fn plan_enter_with(
     // 6. ATX 标题行首回车：在上方插入空段；行中或行尾回车：拆分为普通正文段落（不延续 `#`）。
     if at == md.live_content_start(start, line) && md.heading_prefix_range(start, line).is_some() {
         return edit(start..start, format!("{nl}{nl}"), start);
+    }
+    // 7. 精确 1:1 空段 / 文末单换行 / 软折行拆分规则（对齐 Typora 1.14.9 `breakOn`）。
+    if r.is_empty() && line.trim().is_empty() {
+        if text.is_empty() {
+            return replace(r, &format!("{nl}{nl}"));
+        }
+        return replace(r, nl);
+    }
+    if r.is_empty() && at == line_raw_end {
+        let rest = &text[at..];
+        if rest == nl {
+            return edit(at..text.len(), format!("{nl}{nl}"), at + 2 * nl.len());
+        }
+        if next_line_is_non_empty(text, end) {
+            let existing_nl_len = if rest.starts_with("\r\n") {
+                2
+            } else if rest.starts_with('\n') {
+                1
+            } else {
+                0
+            };
+            return edit(at..at, nl, at + nl.len() + existing_nl_len);
+        }
     }
     replace(r, &format!("{nl}{nl}"))
 }
