@@ -293,14 +293,8 @@ fn merge_adjacent_unordered_lists(text: &str, starts: &[usize], blocks: &mut Vec
             } else if in_quote {
                 gap_end - gap_start == 1 && line_is_pure_quote_sep(gap_start)
             } else {
-                (gap_start..gap_end).all(|l| {
-                    line_is_blank(l)
-                        && crate::blocks::is_live_separator_blank_line(
-                            line_is_blank,
-                            l,
-                            total_lines,
-                        )
-                })
+                crate::blocks::live_separator_lines(line_is_blank, gap_start..gap_end, total_lines)
+                    .all(|(_, hidden)| hidden)
             };
             if can_merge {
                 blocks[prev].range.end = blocks[prev].range.end.max(blocks[idx].range.end);
@@ -1301,6 +1295,7 @@ impl Markdown {
         let (parser_input, sentinel_map) = super::guard::inject_empty_list_sentinels(
             masked.as_ref(),
             &guarded.closed_code_ranges,
+            options,
         );
         let parser = Parser::new_ext(parser_input.as_ref(), options);
         // 引用定义由解析器收集，不出现在普通事件流中。

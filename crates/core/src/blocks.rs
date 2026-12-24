@@ -117,6 +117,11 @@ pub fn is_live_separator_blank_line(
     if line >= total_lines || !is_blank(line) {
         return false;
     }
+    let run = blank_line_run(&is_blank, line, total_lines);
+    !is_blank_line_visible_in_run(line, run.start, run.end, total_lines)
+}
+
+fn blank_line_run(is_blank: &impl Fn(usize) -> bool, line: usize, total_lines: usize) -> Span {
     let mut first = line;
     while first > 0 && is_blank(first - 1) {
         first -= 1;
@@ -125,7 +130,26 @@ pub fn is_live_separator_blank_line(
     while end < total_lines && is_blank(end) {
         end += 1;
     }
-    !is_blank_line_visible_in_run(line, first, end, total_lines)
+    first..end
+}
+
+/// 顺序遍历时，同一连续空行段只扫描一次边界。
+pub(crate) fn live_separator_lines(
+    is_blank: impl Fn(usize) -> bool,
+    lines: Span,
+    total_lines: usize,
+) -> impl Iterator<Item = (usize, bool)> {
+    let mut run = 0..0;
+    lines.map(move |line| {
+        if !run.contains(&line) {
+            if line >= total_lines || !is_blank(line) {
+                return (line, false);
+            }
+            run = blank_line_run(&is_blank, line, total_lines);
+        }
+        let hidden = !is_blank_line_visible_in_run(line, run.start, run.end, total_lines);
+        (line, hidden)
+    })
 }
 
 /// 按块类型与度量配置返回 `(段前外边距, 段后外边距)`。
@@ -413,10 +437,8 @@ impl BlockTree {
                         } else if in_quote {
                             gap_end - gap_start == 1 && line_is_pure_quote_sep(gap_start)
                         } else {
-                            (gap_start..gap_end).all(|l| {
-                                line_is_blank(l)
-                                    && is_live_separator_blank_line(line_is_blank, l, total_lines)
-                            })
+                            live_separator_lines(line_is_blank, gap_start..gap_end, total_lines)
+                                .all(|(_, hidden)| hidden)
                         };
                     if can_merge {
                         prev.range.end = prev.range.end.max(cur.range.end);
@@ -432,28 +454,19 @@ impl BlockTree {
         merge_adjacent_unordered_top_blocks(&mut roots, text, &starts, false, active_blank_line);
         let total_lines = starts.len();
         let line_is_blank = |i: usize| text[pos(i)..pos(i + 1)].trim().is_empty();
+        let empty_blocks = |lines| {
+            live_separator_lines(line_is_blank, lines, total_lines)
+                .filter(move |&(line, hidden)| !hidden || active_blank_line == Some(line))
+                .map(|(line, _)| node(K::Empty, line, line))
+        };
         let mut items = vec![];
         let mut next = 0;
         for n in roots {
-            for i in next..n.first_line {
-                if !line_is_blank(i)
-                    || active_blank_line == Some(i)
-                    || !is_live_separator_blank_line(line_is_blank, i, total_lines)
-                {
-                    items.push(node(K::Empty, i, i));
-                }
-            }
+            items.extend(empty_blocks(next..n.first_line));
             next = n.last_line + 1;
             items.push(n);
         }
-        for i in next..total_lines {
-            if !line_is_blank(i)
-                || active_blank_line == Some(i)
-                || !is_live_separator_blank_line(line_is_blank, i, total_lines)
-            {
-                items.push(node(K::Empty, i, i));
-            }
-        }
+        items.extend(empty_blocks(next..total_lines));
         // 仅组合带独立 summary 行且闭合的详情块，代码围栏保持普通代码。
         let mut groups = Vec::new();
         let mut opening = None;
@@ -577,14 +590,11 @@ impl BlockTree {
                     .get(ctx.pos(i)..ctx.pos(i + 1))
                     .is_some_and(|s| s.trim().is_empty())
             };
-            for line in from..to {
+            for (line, hidden) in live_separator_lines(line_is_blank, from..to, total_lines) {
                 let range = ctx.pos(line)..ctx.pos(line + 1);
                 let is_blank = line_is_blank(line);
                 let is_active_blank = is_blank && ctx.active_blank_line == Some(line);
-                if is_blank
-                    && !is_active_blank
-                    && is_live_separator_blank_line(line_is_blank, line, total_lines)
-                {
+                if hidden && !is_active_blank {
                     continue;
                 }
                 let kind = if is_blank {
@@ -1102,6 +1112,8 @@ impl BlockTree {
     }
 
     /// 巨型文档行级增量更新：仅重建 `[first_line..=new_last_line]` 涉及的纯文本块，返回 `(旧替换区间, 新条目数)`，避免整篇重解析与克隆。
+    /// 活跃软换行即使落在分隔空行上，也暂时保留可供光标停留的条目。
+    #[allow(clippy::too_many_arguments)]
     pub fn splice_plain_lines(
         &mut self,
         old_first_line: usize,
@@ -1111,6 +1123,7 @@ impl BlockTree {
         byte_delta: isize,
         line_delta: isize,
         metrics: &BlockMetrics,
+        active_blank_line: Option<usize>,
     ) -> (Span, usize) {
         let doc_lines = doc.line_count();
         // 若边界紧邻空行段，同步扩展覆盖范围，保证同段内空行的奇偶可见性与全局一致。
@@ -1149,7 +1162,8 @@ impl BlockTree {
         let mut replacement = Vec::new();
         let mut pending_gap = (start_ix > 0 && cover_first > 0 && doc.is_blank_line(cover_first))
             .then_some(metrics.paragraph);
-        for line in cover_first..=cover_last.min(doc_lines.saturating_sub(1)) {
+        let lines = cover_first..(cover_last + 1).min(doc_lines);
+        for (line, hidden) in live_separator_lines(|l| doc.is_blank_line(l), lines, doc_lines) {
             let line_start = doc.line_start(line);
             let line_end = if line + 1 < doc_lines {
                 doc.line_start(line + 1)
@@ -1157,14 +1171,19 @@ impl BlockTree {
                 doc.len()
             };
             if doc.is_blank_line(line) {
-                if is_live_separator_blank_line(|l| doc.is_blank_line(l), line, doc_lines) {
+                if hidden && active_blank_line != Some(line) {
                     pending_gap = Some(pending_gap.unwrap_or(0.0).max(metrics.paragraph));
                 } else {
+                    let gap_before = if active_blank_line == Some(line) {
+                        0.0
+                    } else {
+                        pending_gap.take().unwrap_or(0.0)
+                    };
                     replacement.push(TopBlock {
                         range: line_start..line_end,
                         first_line: line,
                         last_line: line,
-                        gap_before: pending_gap.take().unwrap_or(0.0),
+                        gap_before,
                         kind: TopBlockKind::Empty,
                         children: Vec::new(),
                     });
@@ -1202,6 +1221,45 @@ impl BlockTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_blank_run_is_scanned_once() {
+        let total = 10_001;
+        let checks = std::cell::Cell::new(0);
+        let is_blank = |line| {
+            checks.set(checks.get() + 1);
+            line < total - 1
+        };
+        let visible = live_separator_lines(is_blank, 0..total, total)
+            .filter(|&(_, hidden)| !hidden)
+            .count();
+        assert_eq!(visible, 5_001);
+        assert!(checks.get() <= total + 1, "空行检查次数：{}", checks.get());
+
+        let text = "\n".repeat(total - 1) + "末行";
+        let tree = BlockTree::build(&text, &Markdown::parse(&text));
+        assert_eq!(tree.items.len(), visible);
+    }
+
+    #[test]
+    fn plain_splice_keeps_active_eof_blank_until_cursor_leaves() {
+        let metrics = BlockMetrics::default();
+        let text = "第一行\n末行";
+        let mut tree = BlockTree::build_fast_plain(text, None, &metrics, &BTreeSet::new());
+        let doc = crate::Document::new(&(text.to_owned() + "\n"));
+        let eof_line = doc.line_count() - 1;
+        tree.splice_plain_lines(1, 1, &doc, eof_line, 1, 1, &metrics, Some(eof_line));
+
+        let active = tree.items.last().unwrap();
+        assert_eq!(active.kind, TopBlockKind::Empty);
+        assert_eq!(active.first_line, eof_line);
+        assert_eq!(active.range, doc.len()..doc.len());
+        assert_eq!(active.gap_before, 0.0);
+
+        tree.splice_plain_lines(eof_line, eof_line, &doc, eof_line, 0, 0, &metrics, None);
+        assert_eq!(tree.items.last().unwrap().first_line, 1);
+    }
+
     #[test]
     fn nested_and_chunked() {
         let text = "> - item\n>   - child\n\ntext";
@@ -1425,7 +1483,7 @@ mod tests {
             crate::Selection::caret(line10 + 9),
         );
         let (old_splice, new_count) =
-            tree.splice_plain_lines(10, 10, &doc, 11, 9, 1, &metrics);
+            tree.splice_plain_lines(10, 10, &doc, 11, 9, 1, &metrics, None);
         assert_eq!(old_splice.len(), 1);
         assert_eq!(new_count, 2);
         assert_eq!(tree.items.last().unwrap().range.end, doc.len());

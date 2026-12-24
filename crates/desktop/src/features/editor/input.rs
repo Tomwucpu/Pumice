@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use gpui::*;
-use pumice_core::{Rows, Selection};
+use pumice_core::{Document, Rows, Selection};
 
 use super::{
     EditorView,
@@ -11,6 +11,94 @@ use super::{
     state::Composition,
 };
 use crate::features::table::TableHost;
+
+fn affected_source_rows(doc: &Document, rows: &Rows, range: &Range<usize>) -> Range<usize> {
+    rows.first(doc.line_at(range.start))..rows.first(doc.line_at(range.end) + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{ListAlignment, ListState, px};
+    use pumice_core::{Document, Rows};
+
+    use super::affected_source_rows;
+
+    #[test]
+    fn source_ime_reverts_preview_rows_before_commit() {
+        let doc = Document::new("one\ntwo\nthree\nfour");
+        let rows = Rows::new(&doc);
+        let original = 0.."one\n".len();
+        let old = affected_source_rows(&doc, &rows, &original);
+        let list = ListState::new(rows.count(&doc), ListAlignment::Top, px(0.0));
+
+        let preview = doc.overlay(original.clone(), "中");
+        let preview_rows = Rows::new(&preview);
+        let marked = affected_source_rows(&preview, &preview_rows, &(0.."中".len()));
+        list.splice(old.clone(), marked.len());
+        assert_eq!(list.item_count(), 3);
+
+        // 候选文本可以再次改变行数，下一次替换从当前预览的行区间开始。
+        let next_preview = doc.overlay(original, "中文\n");
+        let next_rows = Rows::new(&next_preview);
+        let next = affected_source_rows(&next_preview, &next_rows, &(0.."中文\n".len()));
+        list.splice(marked.clone(), next.len());
+        assert_eq!(list.item_count(), 4);
+        list.splice(next, marked.len());
+        assert_eq!(list.item_count(), 3);
+
+        list.splice(marked.clone(), old.len());
+        assert_eq!(list.item_count(), rows.count(&doc));
+        list.splice(old, marked.len());
+        assert_eq!(list.item_count(), preview_rows.count(&preview));
+        let (_, last) = preview_rows.range(&preview, list.item_count() - 1);
+        assert_eq!(preview.slice(last), "four");
+    }
+}
+
+impl EditorView {
+    fn splice_composition_source_rows(&mut self, old: Range<usize>, new: Range<usize>) {
+        // 以当前显示的预编辑行索引为旧区间，保留未受影响行的测量结果。
+        let first = old.start.min(new.start);
+        let width = self.fallback_content_width();
+        let estimates = (first..new.end)
+            .map(|row| self.estimate_item_height(row, width))
+            .collect();
+        let scroll = self.editor.list.logical_scroll_top();
+        self.editor.heights.splice(first..old.end, estimates);
+        self.editor.list.splice(first..old.end, new.end - first);
+        if old == new && old.contains(&scroll.item_ix) {
+            self.editor.list.scroll_to(scroll);
+        }
+    }
+
+    pub fn clear_composition(&mut self, cx: &mut Context<Self>) {
+        let Some(old) = self.editor.composition.take() else {
+            return;
+        };
+        if self.editor.source {
+            // 正式写入前将虚拟列表同步回原文行，后续编辑按原文坐标执行 splice。
+            let old_rows = affected_source_rows(&old.view, &old.rows, &old.marked);
+            let new_rows = affected_source_rows(&self.editor.doc, &self.editor.rows, &old.original);
+            self.splice_composition_source_rows(old_rows, new_rows);
+        } else if old.block_tree.items.len() == self.editor.block_tree.items.len()
+            && !self.editor.block_tree.items.is_empty()
+        {
+            let item_ix = self
+                .editor
+                .block_tree
+                .item_for_offset(old.original.start)
+                .min(self.editor.block_tree.items.len() - 1);
+            self.editor.heights.invalidate(item_ix, None);
+            self.editor.list.splice(item_ix..item_ix + 1, 1);
+        } else {
+            let scroll = self.editor.list.logical_scroll_top();
+            self.rebuild_height_table(self.fallback_content_width());
+            self.editor.reset_items();
+            self.editor.list.scroll_to(scroll);
+        }
+        cx.notify();
+    }
+}
 
 impl EntityInputHandler for EditorView {
     fn text_for_range(
@@ -82,7 +170,7 @@ impl EntityInputHandler for EditorView {
                 })
             })
             .unwrap_or_else(|| self.editor.selection.range());
-        self.clear_composition_silent();
+        self.clear_composition(cx);
         if !self.editor.source
             && self.table.is_active()
             && !self.table.is_multi_selection()
@@ -170,6 +258,18 @@ impl EntityInputHandler for EditorView {
         };
         let scroll = self.editor.list.logical_scroll_top();
         let rows = Rows::new(&view);
+        let marked = start..start + text.len();
+        let source_splice = self.editor.source.then(|| {
+            let (old_doc, _) = self.editor.view();
+            let old_range = self
+                .editor
+                .composition
+                .as_ref()
+                .map_or(&original, |ime| &ime.marked);
+            let old = affected_source_rows(old_doc, self.editor.view_rows(), old_range);
+            let new = affected_source_rows(&view, &rows, &marked);
+            (old, new)
+        });
         let mut block_tree = self.editor.block_tree.clone();
         let first = self.editor.doc.line_at(original.start);
         let last = self.editor.doc.line_at(original.end);
@@ -181,21 +281,21 @@ impl EntityInputHandler for EditorView {
             view.line_at(original.start + text.len()) - first,
         );
         let original_start = original.start;
-        let old_block_len = self.editor.block_tree.items.len();
+        let old_block_len = self.editor.tree().items.len();
         let new_block_len = block_tree.items.len();
-        let old_row_len = self.editor.rows.count(&self.editor.doc);
-        let new_row_len = rows.count(&view);
         self.editor.composition = Some(Composition {
             block_tree,
             original,
             view,
             rows,
-            marked: start..start + text.len(),
+            marked,
             selection,
             syntax,
         });
-        // 仅局部失效并 splice 受影响的单个条目，保留其余已测高度与视口锚点避免 IME 闪烁跳动。
-        if !self.editor.source && old_block_len == new_block_len && old_block_len > 0 {
+        // 仅替换预编辑涉及的条目，保留其余已测高度与视口锚点。
+        if let Some((old, new)) = source_splice {
+            self.splice_composition_source_rows(old, new);
+        } else if old_block_len == new_block_len && old_block_len > 0 {
             let item_ix = self
                 .editor
                 .block_tree
@@ -203,15 +303,8 @@ impl EntityInputHandler for EditorView {
                 .min(old_block_len - 1);
             self.editor.heights.invalidate(item_ix, None);
             self.editor.list.splice(item_ix..item_ix + 1, 1);
-        } else if self.editor.source && old_row_len == new_row_len && old_row_len > 0 {
-            let row_ix = self
-                .editor
-                .rows
-                .row(&self.editor.doc, original_start)
-                .min(old_row_len - 1);
-            self.editor.heights.invalidate(row_ix, None);
-            self.editor.list.splice(row_ix..row_ix + 1, 1);
         } else {
+            self.rebuild_height_table(self.fallback_content_width());
             self.editor.reset_items();
             self.editor.list.scroll_to(scroll);
         }

@@ -331,7 +331,29 @@ impl EditorView {
                 || !Self::line_is_soft_break_blank(&self.editor.doc, sb_line))
         {
             self.editor.soft_break_line = None;
-            if !self.editor.source && !self.editor.is_large_plain_mode() {
+            if !self.editor.source && self.editor.is_large_plain_mode() {
+                // 大文档只更新原软换行所在的空行段，避免重建全文。
+                let prev_scroll = self.editor.list.logical_scroll_top();
+                let prev_top_offset = self.editor.top_offset();
+                let (old_splice, new_count) = self.editor.block_tree.splice_plain_lines(
+                    sb_line,
+                    sb_line,
+                    &self.editor.doc,
+                    sb_line,
+                    0,
+                    0,
+                    &self.scale.block_metrics(),
+                    None,
+                );
+                self.splice_list_preserving_top(
+                    old_splice,
+                    new_count,
+                    false,
+                    prev_scroll,
+                    prev_top_offset,
+                    self.editor.selection.head,
+                );
+            } else if !self.editor.source {
                 let anchor = self
                     .editor
                     .doc

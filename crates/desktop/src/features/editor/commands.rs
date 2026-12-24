@@ -112,7 +112,7 @@ impl EditorView {
             return;
         }
         self.focus_scroll_suspended = false;
-        self.clear_composition_silent();
+        self.clear_composition(cx);
         self.editor.cancel_scroll_animations();
         if !self.markdown_settings.code_line_wrapping {
             self.code_content_w.borrow_mut().clear();
@@ -342,6 +342,7 @@ impl EditorView {
                     byte_delta,
                     line_delta,
                     &block_metrics,
+                    self.editor.soft_break_line,
                 );
                 self.splice_list_preserving_top(
                     old_splice,
@@ -406,7 +407,7 @@ impl EditorView {
     }
 
     /// 增量更新高度表与虚拟列表，并在视口首行受影响时维持顶部滚动锚点。
-    fn splice_list_preserving_top(
+    pub(super) fn splice_list_preserving_top(
         &mut self,
         old_splice: Range<usize>,
         new_count: usize,
@@ -3001,7 +3002,7 @@ impl EditorView {
     }
 
     pub(super) fn erase_word(&mut self, forward: bool, cx: &mut Context<Self>) {
-        self.clear_composition_silent();
+        self.clear_composition(cx);
         let range = self.editor.selection.range();
         if !self.editor.source
             && self.table.is_active()
@@ -3057,45 +3058,6 @@ impl EditorView {
             self.effective_edit_options(),
         ) {
             self.apply_plan(plan, cx);
-        }
-    }
-
-    /// 静默清除 IME 预编辑态（供紧接着执行 `replace_with` 的提交路径使用，避免先全表重置再 `splice` 双倍重排）。
-    pub(super) fn clear_composition_silent(&mut self) {
-        self.editor.composition = None;
-    }
-
-    pub fn clear_composition(&mut self, cx: &mut Context<Self>) {
-        if let Some(old) = self.editor.composition.take() {
-            let scroll = self.editor.list.logical_scroll_top();
-            if !self.editor.source
-                && old.block_tree.items.len() == self.editor.block_tree.items.len()
-                && !self.editor.block_tree.items.is_empty()
-            {
-                let item_ix = self
-                    .editor
-                    .block_tree
-                    .item_for_offset(old.original.start)
-                    .min(self.editor.block_tree.items.len() - 1);
-                self.editor.heights.invalidate(item_ix, None);
-                self.editor.list.splice(item_ix..item_ix + 1, 1);
-            } else if self.editor.source
-                && old.rows.count(&old.view) == self.editor.rows.count(&self.editor.doc)
-                && self.editor.rows.count(&self.editor.doc) > 0
-            {
-                let row_ix = self
-                    .editor
-                    .rows
-                    .row(&self.editor.doc, old.original.start)
-                    .min(self.editor.rows.count(&self.editor.doc) - 1);
-                self.editor.heights.invalidate(row_ix, None);
-                self.editor.list.splice(row_ix..row_ix + 1, 1);
-            } else {
-                self.rebuild_height_table(self.fallback_content_width());
-                self.editor.reset_items();
-                self.editor.list.scroll_to(scroll);
-            }
-            cx.notify();
         }
     }
 }

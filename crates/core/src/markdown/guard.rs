@@ -9,6 +9,8 @@
 
 use std::borrow::Cow;
 
+use pulldown_cmark::{Event, Options, Parser, Tag};
+
 use super::model::{PendingFence, Span};
 
 pub(super) struct GuardOutput<'a> {
@@ -112,10 +114,11 @@ fn has_valid_list_ancestor_chain(
 
 /// 为紧贴非空行的空列表项（如 `- a\n- `、`- a\n  - `、`  - a\n    - `、`1. a\n   1. `、`> - a\n>   - `）
 /// 在送入 `pulldown_cmark` 的临时副本末尾注入单字节 `'a'` 占位符，规避 CommonMark §4.3 Setext H2 劫持
-/// 与 §5.2 空列表项无法打断父项段落的限制。无此类行时零分配直接借用原文。
+/// 与 §5.2 空列表项无法打断父项段落的限制。无可用插入点时直接借用原文。
 pub(super) fn inject_empty_list_sentinels<'a>(
     masked: &'a str,
     closed_code_ranges: &[(usize, usize)],
+    options: Options,
 ) -> (Cow<'a, str>, EmptyListSentinelMap) {
     let mut lines: Vec<(usize, &str)> = Vec::new();
     let mut pos = 0usize;
@@ -133,7 +136,7 @@ pub(super) fn inject_empty_list_sentinels<'a>(
 
     let mut ins_orig: Vec<usize> = Vec::new();
     for (rel_line, &(rel_start, body)) in lines.iter().enumerate() {
-        if rel_line == 0 || in_closed_code(rel_line) {
+        if rel_line == 0 {
             continue;
         }
         let prev_body = lines[rel_line - 1].1;
@@ -143,7 +146,7 @@ pub(super) fn inject_empty_list_sentinels<'a>(
         let Some(pre) = crate::list::parse_prefix(body) else {
             continue;
         };
-        if pre.marker.is_empty() || pre.has_content {
+        if pre.marker.is_empty() || pre.has_content || in_closed_code(rel_line) {
             continue;
         }
         let indent_cols = crate::list::indent_columns_cm(&pre.indent);
@@ -155,13 +158,30 @@ pub(super) fn inject_empty_list_sentinels<'a>(
         ins_orig.push(rel_start + body.len());
     }
 
+    if !ins_orig.is_empty() {
+        // 先以未注入的文本识别跨行行内代码等结构，避免把其正文变成打断段落的列表项。
+        let mut protected = vec![false; ins_orig.len()];
+        for (event, range) in Parser::new_ext(masked, options).into_offset_iter() {
+            if matches!(
+                event,
+                Event::Code(_)
+                    | Event::Html(_)
+                    | Event::InlineHtml(_)
+                    | Event::Start(
+                        Tag::CodeBlock(_) | Tag::HtmlBlock | Tag::Link { .. } | Tag::Image { .. }
+                    )
+            ) {
+                let first = ins_orig.partition_point(|&pos| pos < range.start);
+                let end = ins_orig.partition_point(|&pos| pos < range.end);
+                protected[first..end].fill(true);
+            }
+        }
+        let mut protected = protected.into_iter();
+        ins_orig.retain(|_| protected.next() == Some(false));
+    }
+
     if ins_orig.is_empty() {
-        return (
-            Cow::Borrowed(masked),
-            EmptyListSentinelMap {
-                ins_orig: Vec::new(),
-            },
-        );
+        return (Cow::Borrowed(masked), EmptyListSentinelMap { ins_orig });
     }
 
     let mut out = String::with_capacity(masked.len() + ins_orig.len());
@@ -711,6 +731,26 @@ mod tests {
         let stats = crate::count_doc_stats("-", MarkdownOptions::all());
         assert_eq!(stats.words, 0);
         assert_eq!(stats.chars, 1);
+    }
+
+    #[test]
+    fn sentinel_preserves_multiline_inline_code_and_real_empty_items() {
+        use crate::Style;
+
+        for marker in ["* ", "+ ", "1. "] {
+            let code = format!("`代码\n{marker}\n继续`");
+            let text = format!("上文 {code} 结束\n\n- 列表\n- ");
+            let md = Markdown::parse_live(&text, MarkdownOptions::all(), None);
+
+            assert!(
+                md.styles.iter().any(|style| {
+                    style.style == Style::Code && text[style.range.clone()] == code
+                }),
+                "{marker:?}",
+            );
+            assert_eq!(md.item_marks.len(), 2, "{marker:?}");
+            assert_eq!(md.item_marks[1].marker, text.len() - 2..text.len());
+        }
     }
 
     #[test]
