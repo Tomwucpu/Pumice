@@ -11,11 +11,12 @@ mod tree;
 
 use std::{
     path::PathBuf,
+    sync::atomic::Ordering as AtomicOrdering,
     time::{Duration, Instant},
 };
 
 use gpui::{prelude::*, *};
-use pumice_storage::SidebarSettings;
+use pumice_storage::{SidebarSettings, SidebarViewMode};
 
 pub use state::{SidebarState, segmented_metrics};
 
@@ -209,6 +210,61 @@ impl SidebarView {
             self.close_search(cx);
         }
         cx.notify();
+    }
+
+    fn ensure_visible(&mut self) {
+        if !self.visible {
+            self.generation += 1;
+            self.visible = true;
+            self.width_anim_until =
+                Some(Instant::now() + anim::SIDEBAR + Duration::from_millis(32));
+        }
+    }
+
+    /// 静默退出跨文件搜索，避免像 `close_search` 那样误发 `FocusEditor` 事件。
+    fn clear_search_silent(&mut self) {
+        if self.state.search_open {
+            self.state.search_cancel.store(true, AtomicOrdering::Relaxed);
+            self.state.search_task = None;
+            self.state.search_open = false;
+            self.state.search_searching = false;
+        }
+    }
+
+    /// 幂等展开侧栏并直达大纲面板。
+    pub fn show_outline_panel(&mut self, cx: &mut Context<Self>) {
+        self.ensure_visible();
+        self.clear_search_silent();
+        self.close_context_menu(cx);
+        self.set_footer_menu_open(false, cx);
+        self.cancel_inline_edit(cx);
+        if !self.show_outline {
+            self.tab_from = 0;
+            self.show_outline = true;
+            self.state.scroll.reset();
+            self.state.clear_hover();
+        }
+        cx.notify();
+    }
+
+    /// 幂等展开侧栏并直达指定文件面板模式（文档列表 / 文件树）。
+    pub fn show_files_panel(&mut self, mode: SidebarViewMode, cx: &mut Context<Self>) {
+        self.ensure_visible();
+        self.clear_search_silent();
+        self.close_context_menu(cx);
+        self.set_footer_menu_open(false, cx);
+        self.cancel_inline_edit(cx);
+        if self.show_outline {
+            self.tab_from = 1;
+            self.show_outline = false;
+            self.state.scroll.reset();
+            self.outline.update(cx, |o, cx| o.clear_hover(cx));
+        }
+        if self.settings.view_mode != mode {
+            self.set_view_mode(mode, cx);
+        } else {
+            cx.notify();
+        }
     }
 
     fn render_top_bar(&self, cx: &mut Context<Self>) -> AnyElement {

@@ -17,6 +17,7 @@ mod settings_window;
 mod table_modal;
 mod titlebar;
 mod toast;
+mod view_menu;
 mod welcome;
 pub mod workspace;
 

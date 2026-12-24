@@ -1,0 +1,317 @@
+//! 主页标题栏「视图」下拉菜单（对标 Typora 5 组 14 项布局 + 统一勾选槽 + 实时快捷键提示）。
+
+use std::{cell::Cell, rc::Rc};
+
+use gpui::{prelude::*, *};
+use pumice_storage::{ShortcutCommandId, SidebarViewMode};
+
+use super::Workspace;
+use crate::ui::{AppShortcuts, Backdrop, Divider, MenuItem, MenuSurface, anim, theme::metrics};
+
+const MAIN_MENU_W: f32 = 248.;
+const MENU_LEFT_FALLBACK: f32 = 74.;
+
+#[derive(Clone, Copy, Debug)]
+pub struct ViewMenuProps {
+    pub sidebar_visible: bool,
+    pub sidebar_outline: bool,
+    pub sidebar_search: bool,
+    pub sidebar_view_mode: SidebarViewMode,
+    pub source_mode: bool,
+    pub readonly: bool,
+    pub focus_mode: bool,
+    pub typewriter_mode: bool,
+    pub show_status_bar: bool,
+    pub show_toolbar_active: bool,
+    pub is_actual_size: bool,
+}
+
+pub struct ViewMenuState {
+    pub open: bool,
+    pub gen_id: usize,
+    pub trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
+}
+
+impl Default for ViewMenuState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            gen_id: 0,
+            trigger_bounds: Rc::new(Cell::new(Bounds::default())),
+        }
+    }
+}
+
+impl ViewMenuState {
+    pub fn toggle(&mut self) {
+        if self.open {
+            self.close();
+        } else {
+            self.open();
+        }
+    }
+
+    pub fn open(&mut self) {
+        self.open = true;
+        self.gen_id += 1;
+    }
+
+    pub fn close(&mut self) -> bool {
+        if !self.open {
+            return false;
+        }
+        self.open = false;
+        true
+    }
+
+    pub fn render(
+        &self,
+        props: ViewMenuProps,
+        entity: &Entity<Workspace>,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        if !self.open {
+            return None;
+        }
+        let top = metrics::TITLEBAR_H + 4.;
+        let trigger_left = f32::from(self.trigger_bounds.get().origin.x);
+        let main_left = if trigger_left > 1.0 {
+            trigger_left
+        } else {
+            MENU_LEFT_FALLBACK
+        };
+
+        let outline_active = props.sidebar_visible && props.sidebar_outline && !props.sidebar_search;
+        let file_list_active = props.sidebar_visible
+            && !props.sidebar_outline
+            && !props.sidebar_search
+            && props.sidebar_view_mode == SidebarViewMode::Library;
+        let file_tree_active = props.sidebar_visible
+            && !props.sidebar_outline
+            && !props.sidebar_search
+            && props.sidebar_view_mode == SidebarViewMode::Tree;
+        let search_active = props.sidebar_visible && props.sidebar_search;
+
+        // 组 1：侧边栏与面板直达
+        let e_sidebar = entity.clone();
+        let e_outline = entity.clone();
+        let e_file_list = entity.clone();
+        let e_file_tree = entity.clone();
+        let e_search = entity.clone();
+        // 组 2：编辑模式
+        let e_source = entity.clone();
+        let e_readonly = entity.clone();
+        // 组 3：专注与打字机
+        let e_focus = entity.clone();
+        let e_typewriter = entity.clone();
+        // 组 4：辅助界面显隐
+        let e_status_bar = entity.clone();
+        let e_toolbar = entity.clone();
+        // 组 5：缩放
+        let e_zoom_reset = entity.clone();
+        let e_zoom_in = entity.clone();
+        let e_zoom_out = entity.clone();
+
+        let surface = MenuSurface::new("view-menu-surface")
+            .width(MAIN_MENU_W)
+            .padding(6.)
+            .radius(10.)
+            // 组 1
+            .child(
+                MenuItem::new("vm-toggle-sidebar", "显示 / 隐藏侧边栏")
+                    .checkmark(false)
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::ViewToggleSidebar))
+                    .on_click(move |_, window, cx| {
+                        e_sidebar.update(cx, |this, cx| {
+                            this.close_view_menu(cx);
+                            this.toggle_sidebar(window, cx);
+                        });
+                    }),
+            )
+            .child(
+                MenuItem::new("vm-outline", "大纲")
+                    .checkmark(outline_active)
+                    .selected(outline_active)
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::ViewOutline))
+                    .on_click(move |_, _, cx| {
+                        e_outline.update(cx, |this, cx| {
+                            this.close_view_menu(cx);
+                            this.show_outline_panel(cx);
+                        });
+                    }),
+            )
+            .child(
+                MenuItem::new("vm-file-list", "文档列表")
+                    .checkmark(file_list_active)
+                    .selected(file_list_active)
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::ViewFileList))
+                    .on_click(move |_, _, cx| {
+                        e_file_list.update(cx, |this, cx| {
+                            this.close_view_menu(cx);
+                            this.show_file_list_panel(cx);
+                        });
+                    }),
+            )
+            .child(
+                MenuItem::new("vm-file-tree", "文件树")
+                    .checkmark(file_tree_active)
+                    .selected(file_tree_active)
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::ViewFileTree))
+                    .on_click(move |_, _, cx| {
+                        e_file_tree.update(cx, |this, cx| {
+                            this.close_view_menu(cx);
+                            this.show_file_tree_panel(cx);
+                        });
+                    }),
+            )
+            .child(
+                MenuItem::new("vm-search", "搜索")
+                    .checkmark(search_active)
+                    .selected(search_active)
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::ViewSearchFiles))
+                    .on_click(move |_, window, cx| {
+                        e_search.update(cx, |this, cx| {
+                            this.close_view_menu(cx);
+                            this.sidebar.update(cx, |sb, cx| sb.open_search(window, cx));
+                            this.sync_overlay_blocks(cx);
+                        });
+                    }),
+            )
+            .child(Divider::horizontal().my(4.).mx(4.))
+            // 组 2
+            .child(
+                MenuItem::new("vm-source", "源代码模式")
+                    .checkmark(props.source_mode)
+                    .selected(props.source_mode)
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::ViewToggleSource))
+                    .on_click(move |_, window, cx| {
+                        e_source.update(cx, |this, cx| {
+                            this.close_view_menu(cx);
+                            this.toggle_source_mode(window, cx);
+                        });
+                    }),
+            )
+            .child(
+                MenuItem::new("vm-readonly", "只读模式")
+                    .checkmark(props.readonly)
+                    .selected(props.readonly)
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::ViewTogglePreviewMode))
+                    .on_click(move |_, window, cx| {
+                        e_readonly.update(cx, |this, cx| {
+                            this.close_view_menu(cx);
+                            this.toggle_preview_mode(window, cx);
+                        });
+                    }),
+            )
+            .child(Divider::horizontal().my(4.).mx(4.))
+            // 组 3
+            .child(
+                MenuItem::new("vm-focus-mode", "专注模式")
+                    .checkmark(props.focus_mode)
+                    .selected(props.focus_mode)
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::ViewToggleFocusMode))
+                    .on_click(move |_, _, cx| {
+                        e_focus.update(cx, |this, cx| {
+                            this.close_view_menu(cx);
+                            this.toggle_focus_mode(cx);
+                        });
+                    }),
+            )
+            .child(
+                MenuItem::new("vm-typewriter-mode", "打字机模式")
+                    .checkmark(props.typewriter_mode)
+                    .selected(props.typewriter_mode)
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::ViewToggleTypewriterMode))
+                    .on_click(move |_, _, cx| {
+                        e_typewriter.update(cx, |this, cx| {
+                            this.close_view_menu(cx);
+                            this.toggle_typewriter_mode(cx);
+                        });
+                    }),
+            )
+            .child(Divider::horizontal().my(4.).mx(4.))
+            // 组 4
+            .child(
+                MenuItem::new("vm-status-bar", "状态栏")
+                    .checkmark(props.show_status_bar)
+                    .selected(props.show_status_bar)
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::ViewToggleStatusBar))
+                    .on_click(move |_, _, cx| {
+                        e_status_bar.update(cx, |this, cx| {
+                            this.close_view_menu(cx);
+                            this.toggle_status_bar(cx);
+                        });
+                    }),
+            )
+            .child(
+                MenuItem::new("vm-toolbar", "工具栏")
+                    .checkmark(props.show_toolbar_active)
+                    .selected(props.show_toolbar_active)
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::ViewToggleToolbar))
+                    .on_click(move |_, _, cx| {
+                        e_toolbar.update(cx, |this, cx| {
+                            this.close_view_menu(cx);
+                            this.toggle_toolbar(cx);
+                        });
+                    }),
+            )
+            .child(Divider::horizontal().my(4.).mx(4.))
+            // 组 5
+            .child(
+                MenuItem::new("vm-zoom-reset", "实际大小")
+                    .checkmark(props.is_actual_size)
+                    .selected(props.is_actual_size)
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::ViewZoomReset))
+                    .on_click(move |_, _, cx| {
+                        e_zoom_reset.update(cx, |this, cx| {
+                            this.close_view_menu(cx);
+                            this.reset_zoom(cx);
+                        });
+                    }),
+            )
+            .child(
+                MenuItem::new("vm-zoom-in", "放大")
+                    .checkmark(false)
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::ViewZoomIn))
+                    .on_click(move |_, _, cx| {
+                        e_zoom_in.update(cx, |this, cx| {
+                            this.close_view_menu(cx);
+                            this.step_zoom(1, cx);
+                        });
+                    }),
+            )
+            .child(
+                MenuItem::new("vm-zoom-out", "缩小")
+                    .checkmark(false)
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::ViewZoomOut))
+                    .on_click(move |_, _, cx| {
+                        e_zoom_out.update(cx, |this, cx| {
+                            this.close_view_menu(cx);
+                            this.step_zoom(-1, cx);
+                        });
+                    }),
+            );
+
+        let positioned = div()
+            .absolute()
+            .top(px(top))
+            .left(px(main_left))
+            .child(anim::fade_slide_in(
+                div().child(surface),
+                ("view-menu-anim", self.gen_id),
+                -6.,
+                anim::OVERLAY,
+            ));
+
+        let owner_dismiss = entity.clone();
+        Some(
+            Backdrop::transparent("view-menu-backdrop", move |_, cx| {
+                owner_dismiss.update(cx, |this, cx| {
+                    this.close_view_menu(cx);
+                });
+            })
+            .child(positioned)
+            .into_any_element(),
+        )
+    }
+}

@@ -163,13 +163,21 @@ pub struct EditorToolbarSnapshot {
     pub block: ToolbarBlockKind,
     pub bold: bool,
     pub italic: bool,
+    pub underline: bool,
     pub code: bool,
+    pub strike: bool,
+    pub highlight: bool,
+    pub superscript: bool,
+    pub subscript: bool,
     pub link: bool,
     pub quote: bool,
     pub list: Option<ToolbarListKind>,
     pub source: bool,
     pub readonly: bool,
     pub in_table: bool,
+    pub in_front_matter: bool,
+    pub in_footnote_or_link_def: bool,
+    pub can_cut: bool,
     pub inline_disabled: bool,
     pub block_disabled: bool,
 }
@@ -180,13 +188,21 @@ impl Default for EditorToolbarSnapshot {
             block: ToolbarBlockKind::Paragraph,
             bold: false,
             italic: false,
+            underline: false,
             code: false,
+            strike: false,
+            highlight: false,
+            superscript: false,
+            subscript: false,
             link: false,
             quote: false,
             list: None,
             source: false,
             readonly: false,
             in_table: false,
+            in_front_matter: false,
+            in_footnote_or_link_def: false,
+            can_cut: false,
             inline_disabled: false,
             block_disabled: false,
         }
@@ -1221,6 +1237,10 @@ impl EditorView {
         let mut snap = EditorToolbarSnapshot {
             source: self.editor.source,
             readonly: self.readonly,
+            can_cut: !self.readonly
+                && (!selected.is_empty()
+                    || self.editor_settings.line_wise_copy_cut
+                    || self.table.is_multi_selection()),
             ..Default::default()
         };
 
@@ -1229,13 +1249,19 @@ impl EditorView {
             snap.in_table = true;
             snap.block_disabled = true;
             if self.table.is_multi_selection() {
-                if let Some((b, i, c, l)) =
+                if let Some(inline) =
                     table::grid_cell_inline_state(self, self.markdown_options, cx)
                 {
-                    snap.bold = b;
-                    snap.italic = i;
-                    snap.code = c;
-                    snap.link = l;
+                    let inline: table::TableCellInlineState = inline;
+                    snap.bold = inline.bold;
+                    snap.italic = inline.italic;
+                    snap.underline = inline.underline;
+                    snap.code = inline.code;
+                    snap.strike = inline.strike;
+                    snap.highlight = inline.highlight;
+                    snap.superscript = inline.superscript;
+                    snap.subscript = inline.subscript;
+                    snap.link = inline.link;
                 }
                 return snap;
             }
@@ -1251,7 +1277,12 @@ impl EditorView {
                         match span.kind {
                             MarkdownStyle::Strong => snap.bold = true,
                             MarkdownStyle::Emphasis => snap.italic = true,
+                            MarkdownStyle::Underline => snap.underline = true,
                             MarkdownStyle::Code => snap.code = true,
+                            MarkdownStyle::Strike => snap.strike = true,
+                            MarkdownStyle::Highlight => snap.highlight = true,
+                            MarkdownStyle::Superscript => snap.superscript = true,
+                            MarkdownStyle::Subscript => snap.subscript = true,
                             MarkdownStyle::Link => snap.link = true,
                             _ => {}
                         }
@@ -1264,6 +1295,19 @@ impl EditorView {
         let syntax = self.editor.view_syntax();
         let mut inside_literal_or_hr = false;
         if let Some(md) = syntax {
+            snap.in_front_matter = md
+                .front_matter
+                .as_ref()
+                .is_some_and(|r| doc_span_contains_caret(doc, r, at));
+            snap.in_footnote_or_link_def = md
+                .footnote_defs
+                .iter()
+                .any(|d| doc_span_contains_caret(doc, &d.range, at))
+                || md
+                    .link_defs
+                    .iter()
+                    .any(|d| doc_span_contains_caret(doc, &d.range, at));
+
             let end_probe = if end > at { end - 1 } else { at };
             inside_literal_or_hr = doc_is_in_literal_or_hr(doc, md, at)
                 || (end > at && doc_is_in_literal_or_hr(doc, md, end_probe));
@@ -1275,7 +1319,12 @@ impl EditorView {
                 };
                 snap.bold = check_inline(MarkdownStyle::Strong);
                 snap.italic = check_inline(MarkdownStyle::Emphasis);
+                snap.underline = check_inline(MarkdownStyle::Underline);
                 snap.code = check_inline(MarkdownStyle::Code);
+                snap.strike = check_inline(MarkdownStyle::Strike);
+                snap.highlight = check_inline(MarkdownStyle::Highlight);
+                snap.superscript = check_inline(MarkdownStyle::Superscript);
+                snap.subscript = check_inline(MarkdownStyle::Subscript);
                 snap.link = check_inline(MarkdownStyle::Link);
             }
 

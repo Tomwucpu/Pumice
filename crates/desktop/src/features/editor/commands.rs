@@ -2251,6 +2251,9 @@ impl EditorView {
                 cmd,
                 pumice_core::FormatCmd::InsertParagraphBefore
                     | pumice_core::FormatCmd::InsertParagraphAfter
+                    | pumice_core::FormatCmd::InsertFootnote
+                    | pumice_core::FormatCmd::InsertLinkReference
+                    | pumice_core::FormatCmd::InsertToc
                     | pumice_core::FormatCmd::Table
                     | pumice_core::FormatCmd::TableWithSize { .. }
             ) {

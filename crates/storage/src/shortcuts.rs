@@ -50,7 +50,7 @@ impl ShortcutGroup {
     }
 }
 
-/// 全部 55 项可自定义功能命令的强类型标识。
+/// 全部 59 项可自定义功能命令的强类型标识。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ShortcutCommandId {
     // 文件与窗口
@@ -65,8 +65,12 @@ pub enum ShortcutCommandId {
     AppOpenSettings,
     WindowClose,
     // 视图与查找
+    ViewToggleMenu,
     ViewToggleSource,
     ViewToggleSidebar,
+    ViewOutline,
+    ViewFileList,
+    ViewFileTree,
     ViewFind,
     ViewSearchFiles,
     ViewPalette,
@@ -130,8 +134,12 @@ impl ShortcutCommandId {
             Self::FileToggleMenu => "file.toggle_menu",
             Self::AppOpenSettings => "app.open_settings",
             Self::WindowClose => "window.close",
+            Self::ViewToggleMenu => "view.toggle_menu",
             Self::ViewToggleSource => "view.toggle_source",
             Self::ViewToggleSidebar => "view.toggle_sidebar",
+            Self::ViewOutline => "view.outline",
+            Self::ViewFileList => "view.file_list",
+            Self::ViewFileTree => "view.file_tree",
             Self::ViewFind => "view.find",
             Self::ViewSearchFiles => "view.search_files",
             Self::ViewPalette => "view.palette",
@@ -206,7 +214,7 @@ pub struct ShortcutCommandMeta {
     pub default_keys: &'static [&'static str],
 }
 
-/// 全部 55 项可自定义快捷键命令的规范有序目录。
+/// 全部 59 项可自定义快捷键命令的规范有序目录。
 pub const SHORTCUT_CATALOG: &[ShortcutCommandMeta] = &[
     // ── 文件与窗口 ──
     ShortcutCommandMeta {
@@ -291,6 +299,14 @@ pub const SHORTCUT_CATALOG: &[ShortcutCommandMeta] = &[
     },
     // ── 视图与查找 ──
     ShortcutCommandMeta {
+        id: ShortcutCommandId::ViewToggleMenu,
+        group: ShortcutGroup::ViewSearch,
+        title: "打开视图菜单",
+        keywords: &["view menu", "menu", "视图菜单", "视图"],
+        scope: ShortcutScope::Global,
+        default_keys: &["alt-v"],
+    },
+    ShortcutCommandMeta {
         id: ShortcutCommandId::ViewToggleSource,
         group: ShortcutGroup::ViewSearch,
         title: "切换源码模式",
@@ -305,6 +321,30 @@ pub const SHORTCUT_CATALOG: &[ShortcutCommandMeta] = &[
         keywords: &["sidebar", "outline", "tree", "侧边栏", "大纲", "目录"],
         scope: ShortcutScope::Global,
         default_keys: &["ctrl-shift-l"],
+    },
+    ShortcutCommandMeta {
+        id: ShortcutCommandId::ViewOutline,
+        group: ShortcutGroup::ViewSearch,
+        title: "显示大纲",
+        keywords: &["outline", "toc", "headings", "大纲", "目录", "标题"],
+        scope: ShortcutScope::Global,
+        default_keys: &["ctrl-shift-1"],
+    },
+    ShortcutCommandMeta {
+        id: ShortcutCommandId::ViewFileList,
+        group: ShortcutGroup::ViewSearch,
+        title: "显示文档列表",
+        keywords: &["file list", "library", "articles", "文档列表", "文件列表", "文件库"],
+        scope: ShortcutScope::Global,
+        default_keys: &["ctrl-shift-2"],
+    },
+    ShortcutCommandMeta {
+        id: ShortcutCommandId::ViewFileTree,
+        group: ShortcutGroup::ViewSearch,
+        title: "显示文件树",
+        keywords: &["file tree", "tree", "explorer", "文件树", "目录树"],
+        scope: ShortcutScope::Global,
+        default_keys: &["ctrl-shift-3"],
     },
     ShortcutCommandMeta {
         id: ShortcutCommandId::ViewFind,
@@ -1405,7 +1445,7 @@ mod tests {
 
     #[test]
     fn catalog_integrity_and_unique_defaults() {
-        assert_eq!(SHORTCUT_CATALOG.len(), 55);
+        assert_eq!(SHORTCUT_CATALOG.len(), 59);
         let mut seen_ids = HashSet::new();
         let mut seen_str_ids = HashSet::new();
         let mut seen_default_keys = HashSet::new();

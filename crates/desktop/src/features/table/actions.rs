@@ -1199,11 +1199,24 @@ pub enum TableCopyMode {
     Plain,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TableCellInlineState {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub code: bool,
+    pub strike: bool,
+    pub highlight: bool,
+    pub superscript: bool,
+    pub subscript: bool,
+    pub link: bool,
+}
+
 pub fn grid_cell_inline_state<H: TableHost>(
     host: &H,
     md_opts: MarkdownOptions,
     _cx: &App,
-) -> Option<(bool, bool, bool, bool)> {
+) -> Option<TableCellInlineState> {
     // 单格编辑态直接复用正文 EditorView 的光标/选区查询。
     if !host.table_state().is_multi_selection() {
         return None;
@@ -1222,12 +1235,17 @@ pub fn grid_cell_inline_state<H: TableHost>(
                 .iter()
                 .any(|s| s.kind == kind && s.owner.start == 0 && s.owner.end == len)
     };
-    Some((
-        check(MarkdownStyle::Strong),
-        check(MarkdownStyle::Emphasis),
-        check(MarkdownStyle::Code),
-        check(MarkdownStyle::Link),
-    ))
+    Some(TableCellInlineState {
+        bold: check(MarkdownStyle::Strong),
+        italic: check(MarkdownStyle::Emphasis),
+        underline: check(MarkdownStyle::Underline),
+        code: check(MarkdownStyle::Code),
+        strike: check(MarkdownStyle::Strike),
+        highlight: check(MarkdownStyle::Highlight),
+        superscript: check(MarkdownStyle::Superscript),
+        subscript: check(MarkdownStyle::Subscript),
+        link: check(MarkdownStyle::Link),
+    })
 }
 
 fn is_inline_table_cmd(cmd: FormatCmd) -> bool {

@@ -31,6 +31,8 @@ pub enum ToolbarMenu {
 pub enum ToolbarSubmenu {
     Alert,
     CollapsedList,
+    InlineFormat,
+    Insert,
     CopyPasteAs,
 }
 
@@ -261,7 +263,7 @@ fn render_hidden_hint(entity: &Entity<Workspace>, cx: &mut App) -> AnyElement {
         .gap(px(6.))
         .text_size(px(12.5))
         .text_color(theme.text.secondary)
-        .child("工具栏已隐藏，可从")
+        .child("工具栏已隐藏，可从视图菜单、")
         .child(
             div()
                 .id("toolbar-hint-open-settings")
@@ -453,6 +455,30 @@ fn is_button_disabled(btn: ToolbarButton, snapshot: EditorToolbarSnapshot) -> bo
         ToolbarButton::Image => snapshot.inline_disabled,
         ToolbarButton::Quote | ToolbarButton::List => snapshot.inline_disabled || snapshot.in_table,
     }
+}
+
+fn is_heading_shift_disabled(snapshot: EditorToolbarSnapshot) -> bool {
+    snapshot.readonly || snapshot.block_disabled || snapshot.in_table
+}
+
+fn is_indent_disabled(snapshot: EditorToolbarSnapshot) -> bool {
+    is_button_disabled(ToolbarButton::List, snapshot) || (!snapshot.quote && snapshot.list.is_none())
+}
+
+fn is_inline_submenu_disabled(snapshot: EditorToolbarSnapshot) -> bool {
+    snapshot.readonly || snapshot.inline_disabled
+}
+
+fn is_insert_def_disabled(snapshot: EditorToolbarSnapshot) -> bool {
+    snapshot.readonly || snapshot.in_footnote_or_link_def || snapshot.in_front_matter
+}
+
+fn is_insert_block_disabled(snapshot: EditorToolbarSnapshot) -> bool {
+    snapshot.readonly || snapshot.in_front_matter
+}
+
+fn is_cut_disabled(snapshot: EditorToolbarSnapshot) -> bool {
+    !snapshot.can_cut
 }
 
 fn render_toolbar_button(
@@ -868,9 +894,39 @@ fn render_block_style_menu(
         );
     }
 
+    let shift_disabled = is_heading_shift_disabled(snapshot);
+    let promote_owner = entity.clone();
+    let demote_owner = entity.clone();
     let para_active = snapshot.block == ToolbarBlockKind::Paragraph;
     let para_owner = entity.clone();
     menu = menu
+        .child(Divider::horizontal().my(3.))
+        .child(
+            MenuItem::new("tb-promote-heading", "提升标题")
+                .checkmark(false)
+                .disabled(shift_disabled)
+                .shortcut(cx.shortcut_text(ShortcutCommandId::FormatPromoteHeading))
+                .on_hover(clear_sub(entity))
+                .on_click(move |_, window, cx| {
+                    promote_owner.update(cx, |this, cx| {
+                        this.editor_toolbar.close_menus(cx);
+                        apply_editor_format(this, FormatCmd::PromoteHeading, window, cx);
+                    });
+                }),
+        )
+        .child(
+            MenuItem::new("tb-demote-heading", "降低标题")
+                .checkmark(false)
+                .disabled(shift_disabled)
+                .shortcut(cx.shortcut_text(ShortcutCommandId::FormatDemoteHeading))
+                .on_hover(clear_sub(entity))
+                .on_click(move |_, window, cx| {
+                    demote_owner.update(cx, |this, cx| {
+                        this.editor_toolbar.close_menus(cx);
+                        apply_editor_format(this, FormatCmd::DemoteHeading, window, cx);
+                    });
+                }),
+        )
         .child(Divider::horizontal().my(3.))
         .child(
             MenuItem::new("tb-paragraph", "段落")
@@ -1070,7 +1126,7 @@ fn render_list_menu_items(
         ),
     ];
 
-    items
+    let mut out: Vec<AnyElement> = items
         .into_iter()
         .map(|(suffix, label, shortcut, icon_path, active, cmd)| {
             let owner = entity.clone();
@@ -1089,7 +1145,41 @@ fn render_list_menu_items(
                 })
                 .into_any_element()
         })
-        .collect()
+        .collect();
+
+    let indent_disabled = is_indent_disabled(snapshot);
+    let indent_owner = entity.clone();
+    let outdent_owner = entity.clone();
+    out.push(Divider::horizontal().my(3.).into_any_element());
+    out.push(
+        MenuItem::new(SharedString::from(format!("{prefix}-indent")), "增加缩进")
+            .checkmark(false)
+            .disabled(indent_disabled)
+            .leading_icon(icons::INDENT)
+            .shortcut("Tab")
+            .on_click(move |_, window, cx| {
+                indent_owner.update(cx, |this, cx| {
+                    this.editor_toolbar.close_menus(cx);
+                    apply_editor_format(this, FormatCmd::Indent, window, cx);
+                });
+            })
+            .into_any_element(),
+    );
+    out.push(
+        MenuItem::new(SharedString::from(format!("{prefix}-outdent")), "减少缩进")
+            .checkmark(false)
+            .disabled(indent_disabled)
+            .leading_icon(icons::OUTDENT)
+            .shortcut("Shift+Tab")
+            .on_click(move |_, window, cx| {
+                outdent_owner.update(cx, |this, cx| {
+                    this.editor_toolbar.close_menus(cx);
+                    apply_editor_format(this, FormatCmd::Outdent, window, cx);
+                });
+            })
+            .into_any_element(),
+    );
+    out
 }
 
 fn render_list_menu(
@@ -1310,10 +1400,232 @@ fn render_more_menu(
         menu = menu.child(Divider::horizontal().my(3.));
     }
 
-    let source_owner = entity.clone();
-    let preview_owner = entity.clone();
+    let inline_disabled = is_inline_submenu_disabled(snapshot);
+    let inline_sub_open = !inline_disabled && state.open_submenu == Some(ToolbarSubmenu::InlineFormat);
+    let inline_any_active = snapshot.underline
+        || snapshot.strike
+        || snapshot.highlight
+        || snapshot.superscript
+        || snapshot.subscript;
+    let inline_hover_owner = entity.clone();
+    let inline_click_owner = entity.clone();
+    let inline_row = {
+        let mut row = div().relative().child(
+            MenuItem::new("tb-more-inline", "行内格式")
+                .checkmark(false)
+                .selected(inline_any_active || inline_sub_open)
+                .disabled(inline_disabled)
+                .trailing_icon(icons::CHEVRON_RIGHT)
+                .on_hover(move |hovered, _, cx| {
+                    if *hovered && !inline_disabled {
+                        inline_hover_owner.update(cx, |this, cx| {
+                            this.editor_toolbar
+                                .set_submenu(Some(ToolbarSubmenu::InlineFormat), cx);
+                        });
+                    }
+                })
+                .on_click(move |_, _, cx| {
+                    if !inline_disabled {
+                        inline_click_owner.update(cx, |this, cx| {
+                            let next = (this.editor_toolbar.open_submenu
+                                != Some(ToolbarSubmenu::InlineFormat))
+                            .then_some(ToolbarSubmenu::InlineFormat);
+                            this.editor_toolbar.set_submenu(next, cx);
+                        });
+                    }
+                }),
+        );
+        if inline_sub_open {
+            let items = [
+                (
+                    "tb-sub-underline",
+                    "下划线",
+                    cx.shortcut_text(ShortcutCommandId::FormatUnderline),
+                    snapshot.underline,
+                    FormatCmd::Underline,
+                ),
+                (
+                    "tb-sub-strike",
+                    "删除线",
+                    cx.shortcut_text(ShortcutCommandId::FormatStrike),
+                    snapshot.strike,
+                    FormatCmd::Strike,
+                ),
+                (
+                    "tb-sub-highlight",
+                    "高亮",
+                    SharedString::default(),
+                    snapshot.highlight,
+                    FormatCmd::Highlight,
+                ),
+                (
+                    "tb-sub-superscript",
+                    "上标",
+                    SharedString::default(),
+                    snapshot.superscript,
+                    FormatCmd::Superscript,
+                ),
+                (
+                    "tb-sub-subscript",
+                    "下标",
+                    SharedString::default(),
+                    snapshot.subscript,
+                    FormatCmd::Subscript,
+                ),
+            ];
+            let mut sub = MenuSurface::new("tb-inline-format-submenu")
+                .width(204.)
+                .padding(5.);
+            for (id, label, shortcut, checked, cmd) in items {
+                let owner = entity.clone();
+                sub = sub.child(
+                    MenuItem::new(id, label)
+                        .checkmark(checked)
+                        .selected(checked)
+                        .shortcut(shortcut)
+                        .on_click(move |_, window, cx| {
+                            owner.update(cx, |this, cx| {
+                                this.editor_toolbar.close_menus(cx);
+                                apply_editor_format(this, cmd, window, cx);
+                            });
+                        }),
+                );
+            }
+            let submenu_bounds_write = state.submenu_bounds.clone();
+            row = row.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .when(open_left, |el| el.right_full().pr(px(6.)))
+                    .when(!open_left, |el| el.left_full().pl(px(6.)))
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                submenu_bounds_write.set(bounds);
+                            },
+                            |_, _, _, _| (),
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(sub),
+            );
+        }
+        row
+    };
+
+    let insert_disabled = snapshot.readonly;
+    let insert_sub_open = !insert_disabled && state.open_submenu == Some(ToolbarSubmenu::Insert);
+    let insert_hover_owner = entity.clone();
+    let insert_click_owner = entity.clone();
+    let insert_row = {
+        let def_disabled = is_insert_def_disabled(snapshot);
+        let block_disabled = is_insert_block_disabled(snapshot);
+        let footnote_owner = entity.clone();
+        let link_ref_owner = entity.clone();
+        let toc_owner = entity.clone();
+        let fm_owner = entity.clone();
+        let mut row = div().relative().child(
+            MenuItem::new("tb-more-insert", "插入")
+                .checkmark(false)
+                .selected(insert_sub_open)
+                .disabled(insert_disabled)
+                .trailing_icon(icons::CHEVRON_RIGHT)
+                .on_hover(move |hovered, _, cx| {
+                    if *hovered && !insert_disabled {
+                        insert_hover_owner.update(cx, |this, cx| {
+                            this.editor_toolbar
+                                .set_submenu(Some(ToolbarSubmenu::Insert), cx);
+                        });
+                    }
+                })
+                .on_click(move |_, _, cx| {
+                    if !insert_disabled {
+                        insert_click_owner.update(cx, |this, cx| {
+                            let next = (this.editor_toolbar.open_submenu
+                                != Some(ToolbarSubmenu::Insert))
+                            .then_some(ToolbarSubmenu::Insert);
+                            this.editor_toolbar.set_submenu(next, cx);
+                        });
+                    }
+                }),
+        );
+        if insert_sub_open {
+            let sub = MenuSurface::new("tb-insert-submenu")
+                .width(204.)
+                .padding(5.)
+                .child(
+                    MenuItem::new("tb-sub-footnote", "脚注")
+                        .disabled(def_disabled)
+                        .on_click(move |_, window, cx| {
+                            footnote_owner.update(cx, |this, cx| {
+                                this.editor_toolbar.close_menus(cx);
+                                apply_editor_format(this, FormatCmd::InsertFootnote, window, cx);
+                            });
+                        }),
+                )
+                .child(
+                    MenuItem::new("tb-sub-link-ref", "链接引用")
+                        .disabled(def_disabled)
+                        .on_click(move |_, window, cx| {
+                            link_ref_owner.update(cx, |this, cx| {
+                                this.editor_toolbar.close_menus(cx);
+                                apply_editor_format(
+                                    this,
+                                    FormatCmd::InsertLinkReference,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+                .child(
+                    MenuItem::new("tb-sub-toc", "内容目录")
+                        .disabled(block_disabled)
+                        .on_click(move |_, window, cx| {
+                            toc_owner.update(cx, |this, cx| {
+                                this.editor_toolbar.close_menus(cx);
+                                apply_editor_format(this, FormatCmd::InsertToc, window, cx);
+                            });
+                        }),
+                )
+                .child(
+                    MenuItem::new("tb-sub-front-matter", "YAML Front Matter")
+                        .disabled(block_disabled)
+                        .on_click(move |_, window, cx| {
+                            fm_owner.update(cx, |this, cx| {
+                                this.editor_toolbar.close_menus(cx);
+                                this.editor
+                                    .update(cx, |ed, cx| ed.insert_front_matter(window, cx));
+                            });
+                        }),
+                );
+            let submenu_bounds_write = state.submenu_bounds.clone();
+            row = row.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .when(open_left, |el| el.right_full().pr(px(6.)))
+                    .when(!open_left, |el| el.left_full().pl(px(6.)))
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                submenu_bounds_write.set(bounds);
+                            },
+                            |_, _, _, _| (),
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(sub),
+            );
+        }
+        row
+    };
+
     let para_before_owner = entity.clone();
     let para_after_owner = entity.clone();
+    let cut_owner = entity.clone();
     let copy_owner = entity.clone();
     let paste_owner = entity.clone();
     let copy_paste_hover_owner = entity.clone();
@@ -1326,6 +1638,7 @@ fn render_more_menu(
     let copy_paste_row = {
         let copy_md_owner = entity.clone();
         let copy_html_owner = entity.clone();
+        let copy_simple_owner = entity.clone();
         let copy_plain_owner = entity.clone();
         let paste_plain_owner = entity.clone();
         let mut row = div().relative().child(
@@ -1371,6 +1684,17 @@ fn render_more_menu(
                                 this.editor_toolbar.close_menus(cx);
                                 this.editor
                                     .update(cx, |ed, cx| ed.copy_as_html_cmd(window, cx));
+                            });
+                        }),
+                )
+                .child(
+                    MenuItem::new("tb-sub-copy-simple", "复制内容并简化格式")
+                        .on_click(move |_, window, cx| {
+                            copy_simple_owner.update(cx, |this, cx| {
+                                this.editor_toolbar.close_menus(cx);
+                                this.editor.update(cx, |ed, cx| {
+                                    ed.copy_without_theme_styling_cmd(window, cx);
+                                });
                             });
                         }),
                 )
@@ -1421,39 +1745,13 @@ fn render_more_menu(
     };
 
     menu = menu
-        .child(
-            MenuItem::new("tb-more-source", "源代码模式")
-                .checkmark(snapshot.source)
-                .selected(snapshot.source)
-                .leading_icon(icons::MODE)
-                .shortcut(cx.shortcut_text(ShortcutCommandId::ViewToggleSource))
-                .on_hover(clear_sub(entity))
-                .on_click(move |_, window, cx| {
-                    source_owner.update(cx, |this, cx| {
-                        this.editor_toolbar.close_menus(cx);
-                        this.toggle_source_mode(window, cx);
-                    });
-                }),
-        )
-        .child(
-            MenuItem::new("tb-more-preview", "预览模式")
-                .checkmark(snapshot.readonly)
-                .selected(snapshot.readonly)
-                .leading_icon(icons::EYE)
-                .shortcut(cx.shortcut_text(ShortcutCommandId::ViewTogglePreviewMode))
-                .on_hover(clear_sub(entity))
-                .on_click(move |_, window, cx| {
-                    preview_owner.update(cx, |this, cx| {
-                        this.editor_toolbar.close_menus(cx);
-                        this.toggle_preview_mode(window, cx);
-                    });
-                }),
-        )
+        .child(inline_row)
+        .child(insert_row)
         .child(Divider::horizontal().my(3.))
         .child(
             MenuItem::new("tb-more-para-before", "在上方插入段落")
                 .checkmark(false)
-                .disabled(snapshot.readonly)
+                .disabled(is_insert_block_disabled(snapshot))
                 .on_hover(clear_sub(entity))
                 .on_click(move |_, window, cx| {
                     para_before_owner.update(cx, |this, cx| {
@@ -1475,6 +1773,21 @@ fn render_more_menu(
                 }),
         )
         .child(Divider::horizontal().my(3.))
+        .child(
+            MenuItem::new("tb-more-cut", "剪切")
+                .checkmark(false)
+                .disabled(is_cut_disabled(snapshot))
+                .leading_icon(icons::CUT)
+                .shortcut(cx.shortcut_text(ShortcutCommandId::EditCut))
+                .on_hover(clear_sub(entity))
+                .on_click(move |_, window, cx| {
+                    cut_owner.update(cx, |this, cx| {
+                        this.editor_toolbar.close_menus(cx);
+                        this.editor
+                            .update(cx, |ed, cx| ed.cut_selection_cmd(window, cx));
+                    });
+                }),
+        )
         .child(
             MenuItem::new("tb-more-copy", "复制")
                 .checkmark(false)
@@ -1744,5 +2057,73 @@ mod tests {
             214.0,
             168.0,
         ));
+    }
+
+    #[test]
+    fn extended_menu_disable_rules_respect_context_flags() {
+        let normal = EditorToolbarSnapshot {
+            can_cut: true,
+            ..Default::default()
+        };
+        assert!(!is_heading_shift_disabled(normal));
+        assert!(is_indent_disabled(normal));
+        assert!(!is_inline_submenu_disabled(normal));
+        assert!(!is_insert_def_disabled(normal));
+        assert!(!is_insert_block_disabled(normal));
+        assert!(!is_cut_disabled(normal));
+
+        // 列表与引用内允许增加/减少缩进；表格与只读模式下禁用。
+        let in_list = EditorToolbarSnapshot {
+            list: Some(ToolbarListKind::Unordered),
+            ..Default::default()
+        };
+        let in_quote = EditorToolbarSnapshot {
+            quote: true,
+            ..Default::default()
+        };
+        assert!(!is_indent_disabled(in_list));
+        assert!(!is_indent_disabled(in_quote));
+
+        let in_table = EditorToolbarSnapshot {
+            block: ToolbarBlockKind::Table,
+            in_table: true,
+            block_disabled: true,
+            quote: true,
+            list: Some(ToolbarListKind::Unordered),
+            ..Default::default()
+        };
+        assert!(is_heading_shift_disabled(in_table));
+        assert!(is_indent_disabled(in_table));
+
+        // Front Matter 禁用行内插入、脚注/链接引用、内容目录与上方插入段落。
+        let in_fm = EditorToolbarSnapshot {
+            in_front_matter: true,
+            inline_disabled: true,
+            block_disabled: true,
+            ..Default::default()
+        };
+        assert!(is_inline_submenu_disabled(in_fm));
+        assert!(is_insert_def_disabled(in_fm));
+        assert!(is_insert_block_disabled(in_fm));
+        assert!(is_heading_shift_disabled(in_fm));
+
+        // 脚注或链接定义块禁用脚注与链接引用，但允许内容目录与 Front Matter。
+        let in_def = EditorToolbarSnapshot {
+            in_footnote_or_link_def: true,
+            ..Default::default()
+        };
+        assert!(is_insert_def_disabled(in_def));
+        assert!(!is_insert_block_disabled(in_def));
+
+        // 剪切直接由 snapshot.can_cut 决定（只读或无选区且非整行剪切时禁用）。
+        assert!(is_cut_disabled(EditorToolbarSnapshot::default()));
+        assert!(!is_cut_disabled(EditorToolbarSnapshot {
+            can_cut: true,
+            ..Default::default()
+        }));
+
+        // 主栏模板按钮数与折叠顺序保持不变。
+        assert_eq!(FULL_TEMPLATE.len(), 12);
+        assert_eq!(COLLAPSE_ORDER.len(), 7);
     }
 }

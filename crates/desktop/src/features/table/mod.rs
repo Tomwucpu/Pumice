@@ -14,7 +14,8 @@ use pumice_core::{Alignment, Markdown, Selection};
 use crate::ui::theme::{EditorScale, Theme};
 
 pub use actions::{
-    TableCopyMode, clear_grid_selection, grid_apply_cell_format, grid_cell_inline_state,
+    TableCellInlineState, TableCopyMode, clear_grid_selection, grid_apply_cell_format,
+    grid_cell_inline_state,
     grid_clear_selected, grid_commit, grid_copy_as, grid_copy_table, grid_delete_table,
     grid_enter_down, grid_escape, grid_insert_column_after, grid_insert_column_before,
     grid_insert_line_break, grid_insert_row_above, grid_insert_row_below, grid_leave,

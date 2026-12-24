@@ -30,6 +30,7 @@ use super::{
     table_modal::InsertTableModalState,
     titlebar::{TitlebarProps, render_titlebar},
     toast::ToastState,
+    view_menu::{ViewMenuProps, ViewMenuState},
 };
 use crate::features::{
     editor::{
@@ -42,9 +43,10 @@ use crate::features::{
 use crate::ui::{
     actions::{
         CloseWindow, Dismiss, Find, InsertPicture, New, NewWindow, Open, OpenFolder, OpenSettings,
-        PageDown, PageUp, Palette, QuickOpen, Save, SaveAs, SearchFiles, ToggleFileMenu,
-        ToggleFocusMode, TogglePreviewMode, ToggleSidebar, ToggleSource, ToggleStatusBar,
-        ToggleToolbar, ToggleTypewriterMode, ZoomIn, ZoomOut, ZoomReset,
+        PageDown, PageUp, Palette, QuickOpen, Save, SaveAs, SearchFiles, ShowFileList,
+        ShowFileTree, ShowOutline, ToggleFileMenu, ToggleFocusMode, TogglePreviewMode,
+        ToggleSidebar, ToggleSource, ToggleStatusBar, ToggleToolbar, ToggleTypewriterMode,
+        ToggleViewMenu, ZoomIn, ZoomOut, ZoomReset,
     },
     file_dialog,
     theme::{self, ActiveTheme, EditorScale, metrics},
@@ -73,6 +75,7 @@ pub struct Workspace {
     pub rename_modal: RenameModalState,
     pub table_modal: InsertTableModalState,
     pub file_menu: FileMenuState,
+    pub view_menu: ViewMenuState,
     pub content_footer: ContentFooterState,
     pub editor_toolbar: EditorToolbarState,
     pub editor_context_menu: EditorContextMenuState,
@@ -159,6 +162,7 @@ impl Workspace {
         let rename_modal = RenameModalState::new(cx);
         let table_modal = InsertTableModalState::new(cx);
         let file_menu = FileMenuState::default();
+        let view_menu = ViewMenuState::default();
         let editor_context_menu = EditorContextMenuState::new(cx);
 
         let mut subscriptions = vec![
@@ -327,6 +331,7 @@ impl Workspace {
             rename_modal,
             table_modal,
             file_menu,
+            view_menu,
             content_footer: ContentFooterState::default(),
             editor_toolbar: EditorToolbarState::default(),
             editor_context_menu,
@@ -1254,7 +1259,9 @@ impl Workspace {
     pub fn toggle_file_menu(&mut self, cx: &mut Context<Self>) {
         crate::ui::dismiss_tooltip(cx);
         if !self.file_menu.open {
+            self.view_menu.close();
             self.content_footer.close_word_count(cx);
+            self.editor_toolbar.close_menus(cx);
             self.sidebar.update(cx, |sb, cx| sb.dismiss_menu(cx));
         }
         self.file_menu.toggle();
@@ -1269,8 +1276,51 @@ impl Workspace {
         }
     }
 
+    pub fn toggle_view_menu(&mut self, cx: &mut Context<Self>) {
+        crate::ui::dismiss_tooltip(cx);
+        if !self.view_menu.open {
+            self.file_menu.close();
+            self.content_footer.close_word_count(cx);
+            self.editor_toolbar.close_menus(cx);
+            self.sidebar.update(cx, |sb, cx| sb.dismiss_menu(cx));
+        }
+        self.view_menu.toggle();
+        self.sync_overlay_blocks(cx);
+        cx.notify();
+    }
+
+    pub fn close_view_menu(&mut self, cx: &mut Context<Self>) {
+        if self.view_menu.close() {
+            self.sync_overlay_blocks(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn show_outline_panel(&mut self, cx: &mut Context<Self>) {
+        self.sidebar.update(cx, |sb, cx| sb.show_outline_panel(cx));
+        self.sync_overlay_blocks(cx);
+        cx.notify();
+    }
+
+    pub fn show_file_list_panel(&mut self, cx: &mut Context<Self>) {
+        self.sidebar.update(cx, |sb, cx| {
+            sb.show_files_panel(pumice_storage::SidebarViewMode::Library, cx)
+        });
+        self.sync_overlay_blocks(cx);
+        cx.notify();
+    }
+
+    pub fn show_file_tree_panel(&mut self, cx: &mut Context<Self>) {
+        self.sidebar.update(cx, |sb, cx| {
+            sb.show_files_panel(pumice_storage::SidebarViewMode::Tree, cx)
+        });
+        self.sync_overlay_blocks(cx);
+        cx.notify();
+    }
+
     pub fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_file_menu(cx);
+        self.close_view_menu(cx);
         self.close_palette(window, cx);
         self.content_footer.close_word_count(cx);
         let recent = self.session.settings.recent.clone();
@@ -1306,6 +1356,7 @@ impl Workspace {
             return;
         };
         self.close_file_menu(cx);
+        self.close_view_menu(cx);
         self.close_palette(window, cx);
         self.content_footer.close_word_count(cx);
         self.rename_modal.open(path, window, cx);
@@ -1346,6 +1397,7 @@ impl Workspace {
     pub fn open_table_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         crate::ui::dismiss_tooltip(cx);
         self.close_file_menu(cx);
+        self.close_view_menu(cx);
         self.close_quick_open(window, cx);
         self.close_rename_modal(window, cx);
         self.close_palette(window, cx);
@@ -1448,6 +1500,7 @@ impl Workspace {
             return;
         }
         self.close_file_menu(cx);
+        self.close_view_menu(cx);
 
         let folder_action = self.session.settings.file.drop_folder_action;
         let md_action = self.session.settings.file.drop_markdown_action;
@@ -1698,6 +1751,7 @@ impl Workspace {
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor.update(cx, |ed, cx| table::grid_commit(ed, window, cx));
         self.close_file_menu(cx);
+        self.close_view_menu(cx);
         self.close_quick_open(window, cx);
         self.close_rename_modal(window, cx);
         self.close_table_modal(window, cx);
@@ -1713,9 +1767,13 @@ impl Workspace {
     }
 
     pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // 1. 主页文件菜单（含「打开最近文件」二级子菜单）
+        // 1. 主页文件菜单（含「打开最近文件」二级子菜单）与视图菜单
         if self.file_menu.open {
             self.close_file_menu(cx);
+            return;
+        }
+        if self.view_menu.open {
+            self.close_view_menu(cx);
             return;
         }
         // 1.5 编辑区右键上下文菜单（先收起二级子菜单，再关闭主菜单并交回编辑器焦点）
@@ -1864,6 +1922,7 @@ impl Workspace {
 
     pub fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_file_menu(cx);
+        self.close_view_menu(cx);
         self.close_quick_open(window, cx);
         self.content_footer.close_word_count(cx);
         self.palette.open(window, cx);
@@ -1910,6 +1969,9 @@ impl Workspace {
             Command::Source => self.toggle_source_mode(window, cx),
             Command::TogglePreviewMode => self.toggle_preview_mode(window, cx),
             Command::Sidebar => self.toggle_sidebar(window, cx),
+            Command::ShowOutline => self.show_outline_panel(cx),
+            Command::ShowFileList => self.show_file_list_panel(cx),
+            Command::ShowFileTree => self.show_file_tree_panel(cx),
             Command::ToggleStatusBar => self.toggle_status_bar(cx),
             Command::ToggleToolbar => self.toggle_toolbar(cx),
             Command::ToggleFocusMode => self.toggle_focus_mode(cx),
@@ -1966,6 +2028,7 @@ impl Workspace {
             || self.rename_modal.open
             || self.table_modal.open
             || self.file_menu.open
+            || self.view_menu.open
             || self.editor_context_menu.open;
         self.editor.update(cx, |ed, cx| {
             ed.set_sidebar_reserved_width(sb_width);
@@ -2071,6 +2134,9 @@ impl Render for Workspace {
         };
         let sb = self.sidebar.read(cx);
         let sidebar_visible = sb.visible;
+        let sidebar_outline = sb.show_outline;
+        let sidebar_search = sb.state.search_open;
+        let sidebar_view_mode = sb.settings.view_mode;
         let sidebar_raw_w = sb.state.width;
         let sidebar_generation = sb.generation;
         let sidebar_w = if sidebar_visible { sidebar_raw_w } else { 0.0 };
@@ -2083,6 +2149,8 @@ impl Render for Workspace {
                 dirty: doc_dirty,
                 file_menu_open: self.file_menu.open,
                 file_menu_trigger_bounds: self.file_menu.trigger_bounds.clone(),
+                view_menu_open: self.view_menu.open,
+                view_menu_trigger_bounds: self.view_menu.trigger_bounds.clone(),
                 sidebar_open: sidebar_visible,
                 sidebar_width: sidebar_raw_w,
                 sidebar_generation,
@@ -2243,6 +2311,18 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleFileMenu, _, cx| {
                 this.toggle_file_menu(cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleViewMenu, _, cx| {
+                this.toggle_view_menu(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowOutline, _, cx| {
+                this.show_outline_panel(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowFileList, _, cx| {
+                this.show_file_list_panel(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowFileTree, _, cx| {
+                this.show_file_tree_panel(cx);
+            }))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_settings(window, cx);
             }))
@@ -2344,6 +2424,25 @@ impl Render for Workspace {
             cx,
         ) {
             root = root.child(file_menu_el);
+        }
+        if let Some(view_menu_el) = self.view_menu.render(
+            ViewMenuProps {
+                sidebar_visible,
+                sidebar_outline,
+                sidebar_search,
+                sidebar_view_mode,
+                source_mode,
+                readonly: self.editor.read(cx).readonly,
+                focus_mode: self.session.settings.editor.focus_mode,
+                typewriter_mode: self.session.settings.editor.typewriter_mode,
+                show_status_bar,
+                show_toolbar_active: show_toolbar && !self.editor_toolbar.hint_mode,
+                is_actual_size: self.session.settings.display.zoom_percent() == 100,
+            },
+            &entity,
+            cx,
+        ) {
+            root = root.child(view_menu_el);
         }
         if let Some(ctx_menu_el) =
             self.editor_context_menu

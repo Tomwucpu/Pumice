@@ -11,7 +11,7 @@ use crate::ui::{
     theme::{ActiveTheme, fade, metrics},
 };
 
-const LEFT_CONTROLS_W: f32 = 10.0 + 28.0 + 4.0 + 28.0;
+const LEFT_CONTROLS_W: f32 = 10.0 + 28.0 + 4.0 + 28.0 + 4.0 + 28.0;
 const TITLE_OFFSET_AFTER_SIDEBAR: f32 = 14.0;
 const TITLE_GAP_AFTER_ICONS: f32 = 10.0;
 
@@ -26,6 +26,8 @@ pub struct TitlebarProps {
     pub dirty: bool,
     pub file_menu_open: bool,
     pub file_menu_trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub view_menu_open: bool,
+    pub view_menu_trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub sidebar_open: bool,
     pub sidebar_width: f32,
     pub sidebar_generation: usize,
@@ -40,10 +42,12 @@ pub fn render_titlebar(
 ) -> AnyElement {
     let theme = *cx.theme();
     let owner_file_menu = entity.clone();
+    let owner_view_menu = entity.clone();
     let owner_sidebar = entity.clone();
     let owner_theme = entity.clone();
     let owner_settings = entity.clone();
     let trigger_bounds = props.file_menu_trigger_bounds;
+    let view_trigger_bounds = props.view_menu_trigger_bounds;
 
     let title = if props.dirty {
         format!("{} •", props.doc_name)
@@ -106,6 +110,33 @@ pub fn render_titlebar(
                             canvas(
                                 move |bounds, _, _| {
                                     trigger_bounds.set(bounds);
+                                },
+                                |_, _, _, _| (),
+                            )
+                            .absolute()
+                            .inset_0(),
+                        ),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .child(
+                            IconButton::new("tb-view-menu", icons::EYE)
+                                .size(IconButtonSize::Lg)
+                                .active(props.view_menu_open)
+                                .tooltip(cx.tooltip_with_shortcut(
+                                    "视图菜单",
+                                    ShortcutCommandId::ViewToggleMenu,
+                                ))
+                                .on_click(move |_, _, cx| {
+                                    owner_view_menu
+                                        .update(cx, |this, cx| this.toggle_view_menu(cx));
+                                }),
+                        )
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    view_trigger_bounds.set(bounds);
                                 },
                                 |_, _, _, _| (),
                             )
@@ -250,7 +281,7 @@ mod tests {
     fn title_spacer_tracks_sidebar_and_clamps_near_left_icons() {
         assert_eq!(title_spacer_width(0.0), 10.0);
         assert_eq!(title_spacer_width(40.0), 10.0);
-        assert_eq!(title_spacer_width(268.0), 212.0);
+        assert_eq!(title_spacer_width(268.0), 180.0);
         assert_eq!(
             LEFT_CONTROLS_W + title_spacer_width(268.0),
             268.0 + TITLE_OFFSET_AFTER_SIDEBAR

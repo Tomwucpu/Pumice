@@ -84,7 +84,7 @@ fn push_builtin_bindings(out: &mut Vec<KeyBinding>) {
     ]);
 }
 
-/// 将 54 项可自定义命令的当前生效键位注册到 GPUI `Keymap`。
+/// 将 59 项可自定义命令的当前生效键位注册到 GPUI `Keymap`。
 fn push_customizable_bindings(resolved: &ResolvedShortcuts, out: &mut Vec<KeyBinding>) {
     for meta in SHORTCUT_CATALOG {
         let context = match meta.scope {
@@ -115,8 +115,12 @@ fn binding_for_command(
         ShortcutCommandId::AppOpenSettings => KeyBinding::new(key, OpenSettings, context),
         ShortcutCommandId::WindowClose => KeyBinding::new(key, CloseWindow, context),
         // 视图与查找
+        ShortcutCommandId::ViewToggleMenu => KeyBinding::new(key, ToggleViewMenu, context),
         ShortcutCommandId::ViewToggleSource => KeyBinding::new(key, ToggleSource, context),
         ShortcutCommandId::ViewToggleSidebar => KeyBinding::new(key, ToggleSidebar, context),
+        ShortcutCommandId::ViewOutline => KeyBinding::new(key, ShowOutline, context),
+        ShortcutCommandId::ViewFileList => KeyBinding::new(key, ShowFileList, context),
+        ShortcutCommandId::ViewFileTree => KeyBinding::new(key, ShowFileTree, context),
         ShortcutCommandId::ViewFind => KeyBinding::new(key, Find, context),
         ShortcutCommandId::ViewSearchFiles => KeyBinding::new(key, SearchFiles, context),
         ShortcutCommandId::ViewPalette => KeyBinding::new(key, Palette, context),
