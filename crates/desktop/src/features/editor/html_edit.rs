@@ -209,15 +209,7 @@ impl EditorView {
             .editor
             .doc
             .line_at(block.range.end.saturating_sub(1).max(block.range.start));
-        if end_line + 1 < self.editor.doc.line_count() {
-            let next = self.editor.doc.line_start(end_line + 1);
-            self.editor.move_to(next, false);
-            cx.notify();
-        } else {
-            let nl = self.newline();
-            let end = self.editor.doc.len();
-            self.replace_with_selection(end..end, nl, Selection::caret(end + nl.len()), cx);
-        }
+        self.move_out_after_block_line(end_line, cx);
     }
 
     pub(super) fn schedule_html_error_wake(&mut self, cx: &mut Context<Self>) {

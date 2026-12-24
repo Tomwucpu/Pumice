@@ -69,6 +69,9 @@ impl EditorView {
                             .flatten(),
                         this.editor.open_details.clone(),
                         this.scale.block_metrics(),
+                        (!this.editor.source)
+                            .then_some(this.editor.soft_break_line)
+                            .flatten(),
                     )
                 })
                 .ok();
@@ -80,6 +83,7 @@ impl EditorView {
                 guard_line,
                 open_details,
                 block_metrics,
+                soft_break_line,
             )) = snapshot
             else {
                 return;
@@ -99,11 +103,12 @@ impl EditorView {
                         })
                         .collect::<Vec<_>>();
                     let stats = count_doc_stats(&text, options);
-                    let tree = BlockTree::build_with_open_details(
+                    let tree = BlockTree::build_with_active_blank(
                         &text,
                         &markdown,
                         &block_metrics,
                         &open_details,
+                        soft_break_line,
                     );
                     (markdown, outline, stats, tree)
                 })
@@ -120,15 +125,21 @@ impl EditorView {
                 {
                     let anchor = this.capture_viewport_anchor();
                     let current_metrics = this.scale.block_metrics();
-                    let next_tree = if current_metrics == block_metrics {
+                    let current_soft_break = (!this.editor.source)
+                        .then_some(this.editor.soft_break_line)
+                        .flatten();
+                    let next_tree = if current_metrics == block_metrics
+                        && current_soft_break == soft_break_line
+                    {
                         parsed.3
                     } else {
                         let text = this.editor.doc.snapshot().to_string();
-                        BlockTree::build_with_open_details(
+                        BlockTree::build_with_active_blank(
                             &text,
                             &parsed.0,
                             &current_metrics,
                             &this.editor.open_details,
+                            current_soft_break,
                         )
                     };
                     let prev_math_index = this.editor.parsed.math_index.clone();
@@ -272,11 +283,12 @@ impl EditorView {
             self.editor.parsed_revision = self.editor.doc.revision();
             self.editor.parsed_generation = self.editor.generation;
             let block_metrics = self.scale.block_metrics();
-            self.editor.block_tree = BlockTree::build_with_open_details(
+            self.editor.block_tree = BlockTree::build_with_active_blank(
                 &text,
                 &self.editor.parsed,
                 &block_metrics,
                 &self.editor.open_details,
+                self.editor.soft_break_line,
             );
             self.rebuild_height_table(self.fallback_content_width());
             self.editor.last_scroll_probe = None;
@@ -310,12 +322,26 @@ impl EditorView {
         needs_editing_line_guard(prev.as_deref(), &cur).then_some(line)
     }
 
-    /// 光标通过方向键或点击离开被守护编辑行时，清除守护并轻量同步收敛该行渲染。
+    /// 光标通过方向键或点击离开被守护编辑行或临时软换行空续行时，清除状态并轻量同步收敛块树。
     pub(super) fn sync_editing_guard_on_cursor_move(&mut self, cx: &mut Context<Self>) {
+        let cur_line = self.editor.doc.line_at(self.editor.selection.head);
+        if let Some(sb_line) = self.editor.soft_break_line
+            && (self.editor.source
+                || cur_line != sb_line
+                || !Self::line_is_soft_break_blank(&self.editor.doc, sb_line))
+        {
+            self.editor.soft_break_line = None;
+            if !self.editor.source && !self.editor.is_large_plain_mode() {
+                let anchor = self
+                    .editor
+                    .doc
+                    .line_start(sb_line.min(self.editor.doc.line_count().saturating_sub(1)));
+                self.rebuild_block_tree_after_details(anchor, cx);
+            }
+        }
         let Some(guard_line) = self.editing_guard_line else {
             return;
         };
-        let cur_line = self.editor.doc.line_at(self.editor.selection.head);
         if self.editor.source || cur_line != guard_line {
             self.editing_guard_line = None;
             if !self.editor.source {
@@ -359,11 +385,12 @@ impl EditorView {
         self.editor.parsed_revision = self.editor.doc.revision();
         let old_items = std::mem::take(&mut self.editor.block_tree.items);
         let block_metrics = self.scale.block_metrics();
-        self.editor.block_tree = BlockTree::build_with_open_details(
+        self.editor.block_tree = BlockTree::build_with_active_blank(
             &text,
             &self.editor.parsed,
             &block_metrics,
             &self.editor.open_details,
+            self.editor.soft_break_line,
         );
         let clamped_line = prev_guard_line.min(self.editor.doc.line_count().saturating_sub(1));
         let guard_start = self
@@ -513,11 +540,12 @@ impl EditorView {
         let old_items = std::mem::take(&mut self.editor.block_tree.items);
         let text = self.editor.doc.snapshot().to_string();
         let block_metrics = self.scale.block_metrics();
-        self.editor.block_tree = BlockTree::build_with_open_details(
+        self.editor.block_tree = BlockTree::build_with_active_blank(
             &text,
             &self.editor.parsed,
             &block_metrics,
             &self.editor.open_details,
+            self.editor.soft_break_line,
         );
         let new_items = &self.editor.block_tree.items;
         let anchor_range = details_start..details_start;

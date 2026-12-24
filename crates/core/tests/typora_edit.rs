@@ -935,12 +935,12 @@ fn one_to_one_paragraph_enter_and_backspace_and_word_erase() {
     assert_eq!(out, "A\n\n");
     assert_eq!(caret, 3);
 
-    // 2. 在空段上再按 Enter 仅增 1 个空段
+    // 2. 在空段上再按 Enter 按 Typora 1.14.9 `\n\n` 模型精确新增 1 个独立可见空段
     let (out2, caret2) = apply_enter(&out, caret, false);
-    assert_eq!(out2, "A\n\n\n");
-    assert_eq!(caret2, 4);
+    assert_eq!(out2, "A\n\n\n\n");
+    assert_eq!(caret2, 5);
 
-    // 3. 在多个连续空段退格仅减 1 个空段
+    // 3. 在多个连续空段退格精确减 1 个空段（每次减 `\n\n`）
     let (bs1, c1) = apply_bs(&out2, caret2);
     assert_eq!(bs1, "A\n\n");
     assert_eq!(c1, 3);
@@ -949,7 +949,7 @@ fn one_to_one_paragraph_enter_and_backspace_and_word_erase() {
     assert_eq!(bs2, "A");
     assert_eq!(c2, 1);
 
-    // 4. 两段间插入空段与单次退格收拢（1:1 往返）
+    // 4. 两段间插入空段与单次退格收拢（\n\n 对称往返）
     let (mid, cm) = apply_enter("A\n\nB", 1, false);
     assert_eq!(mid, "A\n\n\n\nB");
     assert_eq!(cm, 3);
@@ -972,7 +972,7 @@ fn one_to_one_paragraph_enter_and_backspace_and_word_erase() {
     assert_eq!(t_out, "- [ ] \n- [x] 完成");
     assert_eq!(t_caret, "- [ ] \n- [x] ".len());
 
-    // 8. 非首项列表行首退格：转为上一项续段并重排后续有序编号
+    // 8. 非首项列表行首退格：非空转为上一项续段并重排后续有序编号
     let ol = "1. A\n2. B\n3. C";
     let at_b = ol.find('B').unwrap();
     let (merged, _) = apply_bs(ol, at_b);
@@ -1005,4 +1005,377 @@ fn one_to_one_paragraph_enter_and_backspace_and_word_erase() {
     let mut n_out = nested_ul.to_owned();
     n_out.replace_range(p_ol.range, &p_ol.replacement);
     assert_eq!(n_out, "1. A\n  - sub\n2. B");
+}
+
+#[test]
+fn typora_double_newline_empty_paragraphs_typing_enter_backspace_delete_and_ctrl_enter() {
+    let apply_enter = |s: &str, pos: usize| -> (String, usize) {
+        let md = Markdown::parse(s);
+        let plan = plan_enter_with(s, Selection::caret(pos), &md, false, EditOptions::default());
+        let mut out = s.to_owned();
+        out.replace_range(plan.range, &plan.replacement);
+        (out, plan.selection.head)
+    };
+    let apply_bs = |s: &str, pos: usize| -> (String, usize) {
+        let md = Markdown::parse(s);
+        let plan = plan_erase_with(s, Selection::caret(pos), &md, false, EditOptions::default()).unwrap();
+        let mut out = s.to_owned();
+        out.replace_range(plan.range, &plan.replacement);
+        (out, plan.selection.head)
+    };
+    let apply_del = |s: &str, pos: usize| -> (String, usize) {
+        let md = Markdown::parse(s);
+        let plan = plan_erase_with(s, Selection::caret(pos), &md, true, EditOptions::default()).unwrap();
+        let mut out = s.to_owned();
+        out.replace_range(plan.range, &plan.replacement);
+        (out, plan.selection.head)
+    };
+
+    // 1. 段间连续按 3 次 Enter 创建 3 个空段，在中间第 2 个空段直接输入字符：原地独立成段，不跳行不吞空段
+    let (s1, c1) = apply_enter("A\n\nB", 1);
+    assert_eq!(s1, "A\n\n\n\nB");
+    let (s2, c2) = apply_enter(&s1, c1);
+    assert_eq!(s2, "A\n\n\n\n\n\nB");
+    let (s3, _c3) = apply_enter(&s2, c2);
+    assert_eq!(s3, "A\n\n\n\n\n\n\n\nB");
+    // 3 个可见空段分别位于字节 3、5、7；在字节 5 输入 "中" -> 前后各保留 1 个可见空段
+    let mut typed = s3.clone();
+    typed.insert_str(5, "中");
+    assert_eq!(typed, "A\n\n\n\n中\n\n\n\nB");
+    let tree_typed = pumice_core::BlockTree::build(&typed, &Markdown::parse(&typed));
+    let kinds: Vec<_> = tree_typed.items.iter().map(|b| b.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            pumice_core::TopBlockKind::Paragraph,
+            pumice_core::TopBlockKind::Empty,
+            pumice_core::TopBlockKind::Paragraph,
+            pumice_core::TopBlockKind::Empty,
+            pumice_core::TopBlockKind::Paragraph,
+        ]
+    );
+
+    // 2. 空段上对称 Delete：每次精确消除 1 个空段
+    let (d1, cd1) = apply_del(&s2, 3);
+    assert_eq!(d1, "A\n\n\n\nB");
+    assert_eq!(cd1, 3);
+    let (d2, cd2) = apply_del(&d1, cd1);
+    assert_eq!(d2, "A\n\nB");
+    assert_eq!(cd2, 3);
+
+    // 3. 文档头部空段 Delete 与 Ctrl+Enter（InsertParagraphBefore / After）
+    let (lead_del, lead_c) = apply_del("\n\n\n\nB", 0);
+    assert_eq!(lead_del, "\n\nB");
+    assert_eq!(lead_c, 0);
+    let md_ab = Markdown::parse("A\n\nB");
+    let after_p = plan_format_with(
+        "A\n\nB",
+        Selection::caret(1),
+        &md_ab,
+        FormatCmd::InsertParagraphAfter,
+        EditOptions::default(),
+    );
+    let mut out_after = String::from("A\n\nB");
+    out_after.replace_range(after_p.range, &after_p.replacement);
+    assert_eq!(out_after, "A\n\n\n\nB");
+    assert_eq!(after_p.selection.head, 3);
+
+    // 4. 非空段行尾 Delete 跨空段/普通段/ATX 标题/列表/引用/分割线/原子块
+    let (del_gap, _) = apply_del("A\n\n\n\nB", 1);
+    assert_eq!(del_gap, "A\n\nB");
+    let (del_para, _) = apply_del("A\n\nB", 1);
+    assert_eq!(del_para, "AB");
+    let (del_h, _) = apply_del("A\n\n## Title", 1);
+    assert_eq!(del_h, "ATitle");
+    let (del_li, _) = apply_del("A\n\n- item", 1);
+    assert_eq!(del_li, "Aitem");
+    let (del_q, _) = apply_del("A\n\n> quote", 1);
+    assert_eq!(del_q, "Aquote");
+    let (del_hr, _) = apply_del("A\n\n---\n\nB", 1);
+    assert_eq!(del_hr, "A\n\nB");
+    // 不可合并原子块（代码块 / 表格 / 公式块）受保护不被破坏
+    let code_after = "A\n\n```rs\nlet x = 1;\n```";
+    let (del_code, _) = apply_del(code_after, 1);
+    assert_eq!(del_code, code_after);
+
+    // 5. 代码块 / 表格 / 块级公式 / Setext 标题下方段落按 Backspace 的边界保护
+    let code_empty = "```rs\nlet x = 1;\n```\n\n";
+    let (ce_out, ce_caret) = apply_bs(code_empty, code_empty.len());
+    assert_eq!(ce_out, "```rs\nlet x = 1;\n```");
+    assert_eq!(ce_caret, "```rs\nlet x = 1;".len());
+
+    let code_nonempty = "```rs\nlet x = 1;\n```\n\nhello";
+    let (cn_out, cn_caret) = apply_bs(code_nonempty, code_nonempty.find("hello").unwrap());
+    assert_eq!(cn_out, code_nonempty, "非空段退格不得破坏闭围栏");
+    assert_eq!(cn_caret, "```rs\nlet x = 1;".len());
+
+    let setext_below = "Title\n===\n\nhello";
+    let (sb_out, sb_caret) = apply_bs(setext_below, setext_below.find("hello").unwrap());
+    assert_eq!(sb_out, "Titlehello\n===");
+    assert_eq!(sb_caret, "Title".len());
+}
+
+#[test]
+fn list_head_backspace_cascade_for_empty_task_nested_and_non_first_items() {
+    let apply_bs = |s: &str, pos: usize| -> (String, usize) {
+        let md = Markdown::parse(s);
+        let plan = plan_erase_with(s, Selection::caret(pos), &md, false, EditOptions::default()).unwrap();
+        let mut out = s.to_owned();
+        out.replace_range(plan.range, &plan.replacement);
+        (out, plan.selection.head)
+    };
+
+    // 1. 空任务项（含带空格与无尾随空格）第 1 次退格先移除 `[ ] `，变为普通空列表项
+    let (t1, c1) = apply_bs("- a\n- [ ] ", "- a\n- [ ] ".len());
+    assert_eq!(t1, "- a\n- ");
+    assert_eq!(c1, "- a\n- ".len());
+    let (t_bare, _) = apply_bs("- a\n- [ ]", "- a\n- [ ]".len());
+    assert_eq!(t_bare, "- a\n- ");
+
+    // 2. 空非首项第 2 次退格：直接删行回到上一项行尾，不留纯空格行
+    let (t2, c2) = apply_bs(&t1, c1);
+    assert_eq!(t2, "- a");
+    assert_eq!(c2, 3);
+
+    // 3. 空非首有序项删行并顺延重排后续兄弟
+    let ol_empty = "1. A\n2. \n3. C";
+    let (ol_out, ol_c) = apply_bs(ol_empty, "1. A\n2. ".len());
+    assert_eq!(ol_out, "1. A\n2. C");
+    assert_eq!(ol_c, 4);
+
+    // 4. 空嵌套首项：反缩进一级
+    let nested_empty = "- a\n  - ";
+    let (ne_out, ne_c) = apply_bs(nested_empty, nested_empty.len());
+    assert_eq!(ne_out, "- a\n- ");
+    assert_eq!(ne_c, ne_out.len());
+    // 再按一次退格：此时为空非首项，直接删行回到 `- a` 行尾
+    let (ne_out2, ne_c2) = apply_bs(&ne_out, ne_c);
+    assert_eq!(ne_out2, "- a");
+    assert_eq!(ne_c2, 3);
+
+    // 5. 空任务项无尾随空格按 Enter 退出/反缩进
+    let md_bare = Markdown::parse("- a\n  - [ ]");
+    let ent = plan_enter_with(
+        "- a\n  - [ ]",
+        Selection::caret("- a\n  - [ ]".len()),
+        &md_bare,
+        false,
+        EditOptions::default(),
+    );
+    let mut ent_out = String::from("- a\n  - [ ]");
+    ent_out.replace_range(ent.range, &ent.replacement);
+    assert_eq!(ent_out, "- a\n- [ ]");
+}
+
+#[test]
+fn list_shift_enter_stays_inside_item_with_visible_active_blank_and_clean_backspace() {
+    use std::collections::BTreeSet;
+
+    // 1. 有序列表内按 Shift+Enter 产生对齐内容列的续行，键入正文后仍归属同一列表项且不打断后续编号。
+    let mut text = String::from("1. 第一项\n2. 第二项");
+    let mut sel = Selection::caret("1. 第一项".len());
+    let md = Markdown::parse(&text);
+    let plan = plan_enter_with(&text, sel, &md, true, EditOptions::default());
+    text.replace_range(plan.range, &plan.replacement);
+    sel = plan.selection;
+    assert_eq!(text, "1. 第一项\n   \n2. 第二项");
+    assert_eq!(sel, Selection::caret("1. 第一项\n   ".len()));
+
+    // 键入正文前，通过 active_blank_line 保证该续行可显示且零段距，输入文字后自然融入当前项。
+    let doc = pumice_core::Document::new(&text);
+    let sb_line = doc.line_at(sel.head);
+    assert_eq!(sb_line, 1);
+    let md_mid = Markdown::parse(&text);
+    let tree_mid = BlockTree::build_with_active_blank(
+        &text,
+        &md_mid,
+        &BlockMetrics::default(),
+        &BTreeSet::new(),
+        Some(sb_line),
+    );
+    assert!(!tree_mid.items.is_empty());
+
+    // 键入首字后，续行归入第一项内部（item_depth == 1），第二项保持 2.。
+    text.insert_str(sel.head, "续行内容");
+    sel = Selection::caret(sel.head + "续行内容".len());
+    let md_typed = Markdown::parse(&text);
+    let doc_typed = pumice_core::Document::new(&text);
+    let ls = doc_typed.line_start(1);
+    let le = doc_typed.line_end(1);
+    assert_eq!(md_typed.item_depth_on_line(ls, &doc_typed.slice(ls..le)), 1);
+
+    // 2. 在列表续行上再次按 Shift+Enter，仍保留前导续行缩进，不会退回列 0。
+    let plan2 = plan_enter_with(&text, sel, &md_typed, true, EditOptions::default());
+    text.replace_range(plan2.range, &plan2.replacement);
+    assert_eq!(text, "1. 第一项\n   续行内容\n   \n2. 第二项");
+
+    // 3. 文末无序列表项按 Shift+Enter 后，BlockTree(Some(sb_line)) 发出零段距 Empty 块，光标可见；
+    // 紧接着按 Backspace 一步撤回 `\n  ` 回到上一行末尾。
+    let mut ul = String::from("- 项目一");
+    let ul_md = Markdown::parse(&ul);
+    let ul_plan = plan_enter_with(
+        &ul,
+        Selection::caret(ul.len()),
+        &ul_md,
+        true,
+        EditOptions::default(),
+    );
+    ul.replace_range(ul_plan.range, &ul_plan.replacement);
+    assert_eq!(ul, "- 项目一\n  ");
+    let ul_sel = ul_plan.selection;
+    assert_eq!(ul_sel, Selection::caret(ul.len()));
+
+    let ul_md2 = Markdown::parse(&ul);
+    let ul_tree = BlockTree::build_with_active_blank(
+        &ul,
+        &ul_md2,
+        &BlockMetrics::default(),
+        &BTreeSet::new(),
+        Some(1),
+    );
+    assert!(
+        ul_tree
+            .items
+            .iter()
+            .any(|b| b.kind == TopBlockKind::Empty && b.first_line == 1 && b.gap_before == 0.0),
+        "文末 Shift+Enter 活跃软换行必须生成零段距可见 Empty 块: {ul_tree:#?}"
+    );
+
+    let bs = plan_erase_with(&ul, ul_sel, &ul_md2, false, EditOptions::default())
+        .expect("软换行空白续行应支持一步 Backspace 撤回");
+    ul.replace_range(bs.range, &bs.replacement);
+    assert_eq!(ul, "- 项目一");
+    assert_eq!(bs.selection, Selection::caret(ul.len()));
+
+    // 4. 列表连续按两次 Shift+Enter 仍保留缩进。
+    let mut dbl = String::from("- a\n  ");
+    let dbl_md = Markdown::parse(&dbl);
+    let dbl_plan = plan_enter_with(
+        &dbl,
+        Selection::caret(dbl.len()),
+        &dbl_md,
+        true,
+        EditOptions::default(),
+    );
+    dbl.replace_range(dbl_plan.range, &dbl_plan.replacement);
+    assert_eq!(dbl, "- a\n  \n  ");
+}
+
+#[test]
+fn list_continuation_enter_creates_matching_sibling_item() {
+    let apply_enter = |src: &str, caret: usize, md: Option<&Markdown>| -> (String, Selection) {
+        let parsed;
+        let md_ref = match md {
+            Some(m) => m,
+            None => {
+                parsed = Markdown::parse(src);
+                &parsed
+            }
+        };
+        let plan = plan_enter_with(src, Selection::caret(caret), md_ref, false, EditOptions::default());
+        let mut out = src.to_owned();
+        out.replace_range(plan.range, &plan.replacement);
+        (out, plan.selection)
+    };
+
+    // 1. 混用无序列表（- / * / +）与多层嵌套：Shift+Enter 输入续行后再按 Enter，创建同级对应项。
+    for (src, expected) in [
+        ("- a\n  续行", "- a\n  续行\n- "),
+        ("* a\n  续行", "* a\n  续行\n* "),
+        ("+ a\n  续行", "+ a\n  续行\n+ "),
+        ("- L1\n  * L2\n    + L3\n      续行", "- L1\n  * L2\n    + L3\n      续行\n    + "),
+        ("- a\n  第一续行\n  第二续行", "- a\n  第一续行\n  第二续行\n- "),
+        // 无空行紧随内层项时按 CommonMark 懒续行归属内层项；隔空行缩进至外层正文列时归属外层项。
+        ("- outer\n  - inner\n  lazy cont", "- outer\n  - inner\n  lazy cont\n  - "),
+        ("- outer\n  - inner\n\n  outer cont", "- outer\n  - inner\n\n  outer cont\n- "),
+    ] {
+        let (out, sel) = apply_enter(src, src.len(), None);
+        assert_eq!(out, expected, "src={src:?}");
+        assert_eq!(sel, Selection::caret(expected.len()));
+    }
+
+    // 2. 续行行中与行首正文起点按 Enter：行中拆分，行首原地转换不残留空行。
+    let mid = "- a\n  hello world";
+    let mid_at = mid.find("world").unwrap();
+    let (mid_out, mid_sel) = apply_enter(mid, mid_at, None);
+    assert_eq!(mid_out, "- a\n  hello \n- world");
+    assert_eq!(mid_sel, Selection::caret("- a\n  hello \n- ".len()));
+
+    let lead = "- a\n  world";
+    let lead_at = lead.find("world").unwrap();
+    let (lead_out, lead_sel) = apply_enter(lead, lead_at, None);
+    assert_eq!(lead_out, "- a\n- world");
+    assert_eq!(lead_sel, Selection::caret("- a\n- ".len()));
+
+    // 3. 有序列表续行按 Enter：递增编号并自动重排后续同级编号。
+    let ol = "1. 第一项\n   续行内容\n2. 第二项";
+    let ol_at = ol.find("\n2.").unwrap();
+    let (ol_out, ol_sel) = apply_enter(ol, ol_at, None);
+    assert_eq!(ol_out, "1. 第一项\n   续行内容\n2. \n3. 第二项");
+    assert_eq!(ol_sel, Selection::caret("1. 第一项\n   续行内容\n2. ".len()));
+
+    // 4. 任务列表续行按 Enter：延续未勾选复选框并保留原无序标记。
+    for (src, expected) in [
+        ("- [ ] 任务\n  备注", "- [ ] 任务\n  备注\n- [ ] "),
+        ("* [x] 已完成\n  备注", "* [x] 已完成\n  备注\n* [ ] "),
+        ("  + [ ] 嵌套任务\n    备注", "  + [ ] 嵌套任务\n    备注\n  + [ ] "),
+    ] {
+        let (out, sel) = apply_enter(src, src.len(), None);
+        assert_eq!(out, expected, "task src={src:?}");
+        assert_eq!(sel, Selection::caret(expected.len()));
+    }
+
+    // 5. 引用内列表续行（非空与空续行）按 Enter：保留引用前缀并创建同级列表项。
+    for (src, expected) in [
+        ("> - a\n>   cont", "> - a\n>   cont\n> - "),
+        ("> - a\n>   ", "> - a\n> - "),
+        ("> 1. a\n>    cont\n> 2. b", "> 1. a\n>    cont\n> 2. \n> 3. b"),
+    ] {
+        let at = src.find("\n> 2.").unwrap_or(src.len());
+        let (out, _) = apply_enter(src, at, None);
+        assert_eq!(out, expected, "quote list src={src:?}");
+    }
+
+    // 6. 刚按完 Shift+Enter 的空续行直接按 Enter：收掉空白续行直接创建同级下一项（无残留空行）。
+    for (src, at, expected) in [
+        ("- a\n  ", "- a\n  ".len(), "- a\n- "),
+        ("  * sub\n    ", "  * sub\n    ".len(), "  * sub\n  * "),
+        ("1. first\n   \n2. second", "1. first\n   ".len(), "1. first\n2. \n3. second"),
+        ("- [ ] t\n  ", "- [ ] t\n  ".len(), "- [ ] t\n- [ ] "),
+    ] {
+        let (out, _) = apply_enter(src, at, None);
+        assert_eq!(out, expected, "empty cont src={src:?}");
+    }
+
+    // 7. 异步解析尚未追上（空 Markdown）时的快速输入兜底：仍能正确续写同级列表项。
+    let empty_md = Markdown::default();
+    let rapid = "- a\n  fast";
+    let (rapid_out, rapid_sel) = apply_enter(rapid, rapid.len(), Some(&empty_md));
+    assert_eq!(rapid_out, "- a\n  fast\n- ");
+    assert_eq!(rapid_sel, Selection::caret(rapid_out.len()));
+
+    // 8. 守护场景：列表内引用块与普通缩进段落不误判为外层列表续行。
+    let quote_in_list = "- a\n  > quote";
+    let (qil_out, _) = apply_enter(quote_in_list, quote_in_list.len(), None);
+    assert_eq!(qil_out, "- a\n  > quote\n  >\n  > ");
+
+    let plain_indented = "普通段落\n  缩进文本";
+    let (pi_out, _) = apply_enter(plain_indented, plain_indented.len(), None);
+    assert_eq!(pi_out, "普通段落\n  缩进文本\n\n");
+
+    // 9. 混用无序列表 `- a\n* b\n+ c` 上执行 Ctrl+Enter（InsertParagraphAfter），在整组列表末尾插入可见空段。
+    let mixed = "- a\n* b\n+ c";
+    let mixed_md = Markdown::parse(mixed);
+    let plan = plan_format(mixed, Selection::caret(2), &mixed_md, FormatCmd::InsertParagraphAfter);
+    let mut after = mixed.to_owned();
+    after.replace_range(plan.range, &plan.replacement);
+    assert_eq!(after, "- a\n* b\n+ c\n\n");
+    assert_eq!(plan.selection, Selection::caret(after.len()));
+    let after_doc = pumice_core::Document::new(&after);
+    let caret_line = after_doc.line_at(plan.selection.head);
+    assert!(!pumice_core::blocks::is_live_separator_blank_line(
+        |l| after_doc.is_blank_line(l),
+        caret_line,
+        after_doc.line_count(),
+    ));
 }

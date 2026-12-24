@@ -34,8 +34,8 @@ use crate::ui::{
         Backspace, BackTab, Bold, ClearFormat, Copy, CopyPlain, Cut, Delete, DeleteWordBackward,
         DeleteWordForward, DemoteHeading, Down,
         End, Enter, ExitCodeBlock, Finish, Heading1, Heading2, Heading3, Heading4, Heading5,
-        Heading6, Home, InlineCode, InsertCodeFence, InsertLink, InsertMathBlock, InsertTable, Italic, Left,
-        OrderedList, Paragraph, Paste, PromoteHeading, Quote, Right, SelectAll, SelectDown,
+        Heading6, Home, Indent, InlineCode, InsertCodeFence, InsertLink, InsertMathBlock, InsertTable, Italic, Left,
+        OrderedList, Outdent, Paragraph, Paste, PromoteHeading, Quote, Right, SelectAll, SelectDown,
         SelectEnd, SelectHome, SelectLeft, SelectRight, SelectUp, SoftBreak, Start, Strike, Tab,
         TableDeleteRow, TableMoveColLeft, TableMoveColRight, TableMoveRowDown, TableMoveRowUp,
         Underline, Undo, Redo, UnorderedList, Up,
@@ -749,17 +749,6 @@ impl EditorView {
             return div().into_any_element();
         };
         let (doc, selection) = self.editor.view();
-        let line = doc.line_at(selection.head);
-        let editing_gap = !self.readonly
-            && selection.range().is_empty()
-            && row == tree.item_for_offset(selection.head)
-            && doc.is_blank_line(line)
-            && (line < block.first_line || line > block.last_line)
-            && !(line > 0
-                && line + 1 == doc.line_count()
-                && doc.line_start(line) == doc.len()
-                && !doc.is_blank_line(line - 1)
-                && selection.head < doc.len());
         let focus_range = if self.readonly {
             self.preview_focus_range.clone()
         } else {
@@ -768,32 +757,15 @@ impl EditorView {
         let dimmed = self.editor_settings.focus_mode
             && !self.focus_scroll_suspended
             && is_dimmed_in_live(doc, tree, row, focus_range.as_ref());
-        let gap_row = |window: &mut Window| {
-            self.editor_row(
-                self.editor.view_rows().first(line),
-                width,
-                theme,
-                entity,
-                measure_only,
-                window,
-                cx,
-            )
-        };
         div()
             .w_full()
             .flex()
             .flex_col()
             .items_center()
             .when(row == 0, |el| el.pt(px(top_pad)))
-            .when(editing_gap && line < block.first_line, |el| {
-                el.child(gap_row(window))
-            })
             .when(row + 1 == tree.items.len(), |el| el.pb(px(bottom_pad)))
             .when(dimmed, |el| el.opacity(FOCUS_DIM_OPACITY))
             .child(self.render_block(block, width, theme, entity, measure_only, window, cx))
-            .when(editing_gap && line > block.last_line, |el| {
-                el.child(gap_row(window))
-            })
             .into_any_element()
     }
 
@@ -949,6 +921,12 @@ impl EditorView {
                 if !this.indent_code_block(true, cx) && !this.navigate_def_field(true, cx) {
                     this.indent_list(true, cx);
                 }
+            }))
+            .on_action(cx.listener(|this, _: &Indent, window, cx| {
+                this.handle_indent_command(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Outdent, window, cx| {
+                this.handle_indent_command(true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &Bold, _, cx| {
                 this.apply_format(pumice_core::FormatCmd::Bold, cx)
@@ -1528,13 +1506,7 @@ impl EditorView {
         let syntax_live = (!mode.is_source()).then_some(syntax).flatten();
         let line_start = doc.line_start(line);
 
-        if syntax_live.is_some()
-            && layout::is_live_hidden_line(syntax_live, doc, line)
-            && !(!self.readonly
-                && active
-                && selection.range().is_empty()
-                && doc.is_blank_line(line))
-        {
+        if syntax_live.is_some() && self.is_live_hidden_line(line) {
             return div().h_0().into_any_element();
         }
 
@@ -1594,7 +1566,19 @@ impl EditorView {
         }
 
         let line_text = doc.slice(line_start..line_end);
-        let item_depth = syntax_live.map_or(0, |s| s.item_depth_on_line(line_start, &line_text));
+        let mut item_depth =
+            syntax_live.map_or(0, |s| s.item_depth_on_line(line_start, &line_text));
+        let soft_break_list_hide = if self.editor.soft_break_line == Some(line)
+            && item_depth == 0
+            && let Some(s) = syntax_live
+            && let Some((inherited_depth, hide)) =
+                soft_break_list_alignment(doc, s, line, &line_text, line_start, line_end)
+        {
+            item_depth = inherited_depth;
+            Some(hide)
+        } else {
+            None
+        };
         let line_task = syntax_live.and_then(|s| {
             let index = s.tasks.partition_point(|task| task.range.end <= line_start);
             s.tasks.get(index).filter(|task| task.range.start < line_end)
@@ -1677,7 +1661,10 @@ impl EditorView {
         let current = self.editor.current_hit();
         let in_code = mode.is_source() && code_meta.is_some();
         let list_indent_hide = (!in_code && !empty_placeholder)
-            .then(|| syntax_live.and_then(|s| s.list_indent_hide_range(line_start, &line_text)))
+            .then(|| {
+                soft_break_list_hide
+                    .or_else(|| syntax_live.and_then(|s| s.list_indent_hide_range(line_start, &line_text)))
+            })
             .flatten()
             .filter(|hide| hide.start >= start && hide.end <= span.end);
         let first_line_indent = if !mode.is_source()
@@ -4096,6 +4083,71 @@ fn render_text_layer(shape: &Rc<ShapeEntry>, line_height: Pixels) -> AnyElement 
     .into_any_element()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnorderedBulletKind {
+    Disc,
+    Circle,
+    Square,
+}
+
+/// 无序列表项目符号层级映射：第 1 层实心圆，第 2 层空心圆，第 3 层及以上统一采用实心方块。
+fn unordered_bullet_kind(item_depth: usize) -> UnorderedBulletKind {
+    match item_depth {
+        0 | 1 => UnorderedBulletKind::Disc,
+        2 => UnorderedBulletKind::Circle,
+        _ => UnorderedBulletKind::Square,
+    }
+}
+
+/// 当光标位于 `Shift+Enter` 刚创建的临时空白列表续行上时，从上方所属列表项继承缩进层级与需隐藏的前导续行空白。
+fn soft_break_list_alignment(
+    doc: &pumice_core::Document,
+    syntax: &Markdown,
+    line: usize,
+    line_text: &str,
+    line_start: usize,
+    line_end: usize,
+) -> Option<(usize, Range<usize>)> {
+    if line == 0 || line_text.is_empty() {
+        return None;
+    }
+    let hide = if line_text.bytes().all(|b| b == b' ' || b == b'\t') {
+        line_start..line_end
+    } else if let Some(pre) = pumice_core::parse_prefix(line_text)
+        && pre.marker.is_empty()
+        && !pre.quote.is_empty()
+        && !pre.indent.is_empty()
+        && !pre.has_content
+    {
+        (line_start + pre.quote.len())..line_end
+    } else {
+        return None;
+    };
+    let mut scan = line;
+    while scan > 0 {
+        scan -= 1;
+        let ps = doc.line_start(scan);
+        let pe = doc.line_end(scan);
+        let ptext = doc.slice(ps..pe);
+        if ptext.trim().is_empty() {
+            continue;
+        }
+        if let Some(pre) = pumice_core::parse_prefix(&ptext)
+            && pre.marker.is_empty()
+            && !pre.quote.is_empty()
+            && !pre.has_content
+        {
+            continue;
+        }
+        let depth = syntax.item_depth_on_line(ps, &ptext);
+        if depth > 0 {
+            return Some((depth, hide));
+        }
+        break;
+    }
+    None
+}
+
 fn render_list_bullet(
     item_mark: Option<&pumice_core::ItemMark>,
     item_depth: usize,
@@ -4127,20 +4179,19 @@ fn render_list_bullet(
             .text_color(theme.text.secondary)
             .child(label)
     } else {
-        let level = item_depth.saturating_sub(1) % 3;
         let disc_size = (font_size * 0.42).round().max(px(5.));
         let square_size = (font_size * 0.39).round().max(px(4.5));
-        let bullet = match level {
-            0 => div()
+        let bullet = match unordered_bullet_kind(item_depth) {
+            UnorderedBulletKind::Disc => div()
                 .size(disc_size)
                 .rounded_full()
                 .bg(theme.text.secondary),
-            1 => div()
+            UnorderedBulletKind::Circle => div()
                 .size(disc_size)
                 .rounded_full()
                 .border(px(1.25))
                 .border_color(theme.text.secondary),
-            _ => div()
+            UnorderedBulletKind::Square => div()
                 .size(square_size)
                 .rounded(px(1.))
                 .bg(theme.text.secondary),
@@ -4308,5 +4359,68 @@ mod tests {
                 i != active
             );
         }
+    }
+
+    #[test]
+    fn unordered_bullet_kind_uses_solid_square_from_third_level_onward() {
+        use super::{UnorderedBulletKind as K, unordered_bullet_kind};
+        assert_eq!(unordered_bullet_kind(1), K::Disc);
+        assert_eq!(unordered_bullet_kind(2), K::Circle);
+        for depth in 3..=12 {
+            assert_eq!(
+                unordered_bullet_kind(depth),
+                K::Square,
+                "无序列表第 {depth} 层应使用实心方块"
+            );
+        }
+    }
+
+    #[test]
+    fn soft_break_list_alignment_inherits_depth_only_for_indented_list_continuations() {
+        use super::soft_break_list_alignment;
+
+        // 1. 深层嵌套列表（4 层）Shift+Enter 后的空白续行继承深度 4 并隐藏全部续行缩进。
+        let deep = "- a\n  - b\n    - c\n      - d\n        ";
+        let doc = pumice_core::Document::new(deep);
+        let md = pumice_core::Markdown::parse(deep);
+        let ls = doc.line_start(4);
+        let le = doc.line_end(4);
+        assert_eq!(
+            soft_break_list_alignment(&doc, &md, 4, &doc.slice(ls..le), ls, le),
+            Some((4, ls..le))
+        );
+
+        // 2. 有序列表 Shift+Enter 后的空白续行继承深度 1。
+        let ol = "1. 第一项\n   \n2. 第二项";
+        let doc_ol = pumice_core::Document::new(ol);
+        let md_ol = pumice_core::Markdown::parse(ol);
+        let ls = doc_ol.line_start(1);
+        let le = doc_ol.line_end(1);
+        assert_eq!(
+            soft_break_list_alignment(&doc_ol, &md_ol, 1, &doc_ol.slice(ls..le), ls, le),
+            Some((1, ls..le))
+        );
+
+        // 3. 引用内列表 Shift+Enter 后的 `>   ` 续行继承深度 1 且仅隐藏 `> ` 之后的缩进空白。
+        let ql = "> - item\n>   ";
+        let doc_ql = pumice_core::Document::new(ql);
+        let md_ql = pumice_core::Markdown::parse(ql);
+        let ls = doc_ql.line_start(1);
+        let le = doc_ql.line_end(1);
+        assert_eq!(
+            soft_break_list_alignment(&doc_ql, &md_ql, 1, &doc_ql.slice(ls..le), ls, le),
+            Some((1, (ls + 2)..le))
+        );
+
+        // 4. Ctrl+Enter 插入的独立空段落（`"- a\n\n"`）无缩进空白，不继承列表层级。
+        let ctrl_enter = "- a\n\n";
+        let doc_ce = pumice_core::Document::new(ctrl_enter);
+        let md_ce = pumice_core::Markdown::parse(ctrl_enter);
+        let ls = doc_ce.line_start(2);
+        let le = doc_ce.line_end(2);
+        assert_eq!(
+            soft_break_list_alignment(&doc_ce, &md_ce, 2, &doc_ce.slice(ls..le), ls, le),
+            None
+        );
     }
 }

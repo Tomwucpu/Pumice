@@ -733,11 +733,12 @@ impl EditorView {
             let block_metrics = self.scale.block_metrics();
             let text = self.editor.doc.snapshot().to_string();
             if self.editor.parsed_revision == self.editor.doc.revision() {
-                self.editor.block_tree = BlockTree::build_with_open_details(
+                self.editor.block_tree = BlockTree::build_with_active_blank(
                     &text,
                     &self.editor.parsed,
                     &block_metrics,
                     &self.editor.open_details,
+                    self.editor.soft_break_line,
                 );
             } else {
                 let prefix = (self.editor.parsed_generation == self.editor.generation).then(|| {
@@ -1188,11 +1189,12 @@ impl EditorView {
                     &self.editor.open_details,
                 );
             } else {
-                self.editor.block_tree = BlockTree::build_with_open_details(
+                self.editor.block_tree = BlockTree::build_with_active_blank(
                     &text,
                     &self.editor.parsed,
                     &block_metrics,
                     &self.editor.open_details,
+                    self.editor.soft_break_line,
                 );
             }
         }

@@ -198,6 +198,134 @@ fn line_of(starts: &[usize], offset: usize) -> usize {
         .saturating_sub(1)
 }
 
+/// 块级容器优先级，保证同区间起止时外层容器恒排在内层子块之前。
+#[inline]
+fn block_container_priority(kind: BlockKind) -> u8 {
+    match kind {
+        BlockKind::Quote | BlockKind::FootnoteDef => 0,
+        BlockKind::List { .. } => 1,
+        BlockKind::ListItem { .. } => 2,
+        _ => 3,
+    }
+}
+
+/// 统一的块级排序比较：外层容器在前，按首行与起始字节严格升序、同起点按结束字节降序，
+/// 同时满足行号与字节偏移二分查找。
+pub(super) fn block_sort_cmp(a: &Block, b: &Block) -> std::cmp::Ordering {
+    a.first_line
+        .cmp(&b.first_line)
+        .then(a.range.start.cmp(&b.range.start))
+        .then(b.range.end.cmp(&a.range.end))
+        .then(block_container_priority(a.kind).cmp(&block_container_priority(b.kind)))
+}
+
+/// 将同容器内相邻的无序列表（`-` / `*` / `+` 混用与嵌套，0 空行紧邻或仅夹隐藏分隔空行、无可见空段）
+/// 归并为单一 `BlockKind::List { ordered: false }`，使所有无序列表共享完全一致的块树、间距与渲染模板。
+fn merge_adjacent_unordered_lists(text: &str, starts: &[usize], blocks: &mut Vec<Block>) {
+    if blocks.len() < 2 {
+        return;
+    }
+    let total_lines = starts.len();
+    let line_slice = |i: usize| -> &str {
+        let s = starts.get(i).copied().unwrap_or(text.len());
+        let e = starts.get(i + 1).copied().unwrap_or(text.len());
+        text.get(s..e).unwrap_or("")
+    };
+    let line_is_blank = |i: usize| line_slice(i).trim().is_empty();
+    let line_is_pure_quote_sep = |i: usize| {
+        let trimmed = line_slice(i).trim();
+        trimmed.contains('>') && trimmed.bytes().all(|b| matches!(b, b'>' | b' ' | b'\t'))
+    };
+
+    let mut stack: Vec<usize> = Vec::new();
+    let mut root_children: Vec<usize> = Vec::new();
+    let mut children_of: Vec<Vec<usize>> = vec![Vec::new(); blocks.len()];
+    let mut parent_of: Vec<Option<usize>> = vec![None; blocks.len()];
+
+    for i in 0..blocks.len() {
+        while let Some(&top) = stack.last() {
+            if blocks[top].range.end <= blocks[i].range.start
+                || blocks[top].range.end < blocks[i].range.end
+            {
+                stack.pop();
+            } else {
+                break;
+            }
+        }
+        if let Some(&p) = stack.last() {
+            parent_of[i] = Some(p);
+            children_of[p].push(i);
+        } else {
+            root_children.push(i);
+        }
+        stack.push(i);
+    }
+
+    let in_quote_flags: Vec<bool> = (0..blocks.len())
+        .map(|p| {
+            let mut cur = Some(p);
+            while let Some(node) = cur {
+                if blocks[node].kind == BlockKind::Quote {
+                    return true;
+                }
+                cur = parent_of[node];
+            }
+            false
+        })
+        .collect();
+
+    let mut removed = vec![false; blocks.len()];
+    let mut merge_group = |siblings: &[usize], in_quote: bool| {
+        let mut prev_ul: Option<usize> = None;
+        for &idx in siblings {
+            if blocks[idx].kind != (BlockKind::List { ordered: false }) {
+                prev_ul = None;
+                continue;
+            }
+            let Some(prev) = prev_ul else {
+                prev_ul = Some(idx);
+                continue;
+            };
+            let gap_start = blocks[prev].last_line + 1;
+            let gap_end = blocks[idx].first_line;
+            let can_merge = if gap_start >= gap_end {
+                true
+            } else if in_quote {
+                gap_end - gap_start == 1 && line_is_pure_quote_sep(gap_start)
+            } else {
+                (gap_start..gap_end).all(|l| {
+                    line_is_blank(l)
+                        && crate::blocks::is_live_separator_blank_line(
+                            line_is_blank,
+                            l,
+                            total_lines,
+                        )
+                })
+            };
+            if can_merge {
+                blocks[prev].range.end = blocks[prev].range.end.max(blocks[idx].range.end);
+                blocks[prev].last_line = blocks[prev].last_line.max(blocks[idx].last_line);
+                removed[idx] = true;
+            } else {
+                prev_ul = Some(idx);
+            }
+        }
+    };
+
+    merge_group(&root_children, false);
+    for (p, siblings) in children_of.iter().enumerate() {
+        if siblings.len() >= 2 {
+            merge_group(siblings, in_quote_flags[p]);
+        }
+    }
+
+    if removed.iter().any(|&r| r) {
+        let mut keep = removed.into_iter();
+        blocks.retain(|_| !keep.next().unwrap_or(false));
+        blocks.sort_by(block_sort_cmp);
+    }
+}
+
 fn push_block(
     blocks: &mut Vec<Block>,
     kind: BlockKind,
@@ -214,6 +342,32 @@ fn push_block(
     });
 }
 
+/// 剥离块级范围末尾被 `pulldown_cmark` 吞入的尾随空行，保留最后一行非空内容及其行尾换行符。
+fn trim_trailing_blank_lines(text: &str, start: usize, mut end: usize) -> usize {
+    end = end.min(text.len());
+    while end > start {
+        let before_nl = if end >= start + 2 && &text.as_bytes()[end - 2..end] == b"\r\n" {
+            end - 2
+        } else if text.as_bytes()[end - 1] == b'\n' {
+            end - 1
+        } else {
+            end
+        };
+        let line_start = text[start..before_nl]
+            .rfind('\n')
+            .map_or(start, |rel| start + rel + 1);
+        if text[line_start..before_nl].trim().is_empty() {
+            if line_start == start {
+                break;
+            }
+            end = line_start;
+        } else {
+            break;
+        }
+    }
+    end
+}
+
 fn close_block(
     open: &mut Vec<(BlockKind, usize)>,
     blocks: &mut Vec<Block>,
@@ -222,6 +376,19 @@ fn close_block(
 ) {
     if let Some((kind, start)) = open.pop() {
         push_block(blocks, kind, start, end, starts);
+    }
+}
+
+fn close_block_trimmed(
+    open: &mut Vec<(BlockKind, usize)>,
+    blocks: &mut Vec<Block>,
+    text: &str,
+    end: usize,
+    starts: &[usize],
+) {
+    if let Some((kind, start)) = open.pop() {
+        let trimmed_end = trim_trailing_blank_lines(text, start, end);
+        push_block(blocks, kind, start, trimmed_end, starts);
     }
 }
 
@@ -1131,11 +1298,16 @@ impl Markdown {
                 push_block(&mut blocks, BlockKind::Math, formula.range.start, formula.range.end, &starts);
             }
         }
-        let parser = Parser::new_ext(&masked, options);
+        let (parser_input, sentinel_map) = super::guard::inject_empty_list_sentinels(
+            masked.as_ref(),
+            &guarded.closed_code_ranges,
+        );
+        let parser = Parser::new_ext(parser_input.as_ref(), options);
         // 引用定义由解析器收集，不出现在普通事件流中。
         for (_, def) in parser.reference_definitions().iter() {
-            let def_start = offset + def.span.start;
-            let def_end = offset + def.span.end;
+            let mapped = sentinel_map.map_span(def.span.clone());
+            let def_start = offset + mapped.start;
+            let def_end = offset + mapped.end;
             let trimmed_end = text
                 .get(def_start..def_end)
                 .map_or(def_end, |s| def_start + s.trim_end_matches(['\r', '\n']).len());
@@ -1151,8 +1323,23 @@ impl Markdown {
             }
         }
         let mut literal_run: Option<Span> = None;
-        for (event, range) in parser.into_offset_iter() {
-            let range = offset + range.start..offset + range.end;
+        let mut skip_sentinel_paragraph = false;
+        for (event, raw_range) in parser.into_offset_iter() {
+            let mapped = sentinel_map.map_span(raw_range.clone());
+            let is_pure_sentinel = raw_range.start < raw_range.end && mapped.is_empty();
+            if skip_sentinel_paragraph {
+                if matches!(event, Event::End(TagEnd::Paragraph)) {
+                    skip_sentinel_paragraph = false;
+                }
+                continue;
+            }
+            if is_pure_sentinel {
+                if matches!(event, Event::Start(Tag::Paragraph)) {
+                    skip_sentinel_paragraph = true;
+                }
+                continue;
+            }
+            let range = offset + mapped.start..offset + mapped.end;
             if in_raw_html_paragraph {
                 if matches!(event, Event::End(TagEnd::Paragraph)) {
                     in_raw_html_paragraph = false;
@@ -1436,10 +1623,13 @@ impl Markdown {
                             add_marks(&mut result, &owner, [tag_span]);
                         }
                     }
-                    open.push((BlockKind::Quote, range.start));
-                    result.quotes.push(range.clone());
-                    let mut start = range.start;
-                    for line in source.split_inclusive('\n') {
+                    let quote_end = trim_trailing_blank_lines(text, range.start, range.end);
+                    let quote_range = range.start..quote_end;
+                    let quote_source = &text[quote_range.clone()];
+                    open.push((BlockKind::Quote, quote_range.start));
+                    result.quotes.push(quote_range.clone());
+                    let mut start = quote_range.start;
+                    for line in quote_source.split_inclusive('\n') {
                         let at_line_start =
                             start == 0 || text.as_bytes().get(start - 1) == Some(&b'\n');
                         let skip = if at_line_start { outer_quotes } else { 0 };
@@ -1455,7 +1645,7 @@ impl Markdown {
                     Some(Style::Quote)
                 }
                 Event::End(TagEnd::BlockQuote(_)) => {
-                    close_block(&mut open, &mut blocks, range.end, &starts);
+                    close_block_trimmed(&mut open, &mut blocks, text, range.end, &starts);
                     None
                 }
                 Event::Start(Tag::List(start)) => {
@@ -1468,25 +1658,35 @@ impl Markdown {
                 Event::End(TagEnd::List(_)) => {
                     lists.pop();
                     list_counters.pop();
-                    close_block(&mut open, &mut blocks, range.end, &starts);
+                    close_block_trimmed(&mut open, &mut blocks, text, range.end, &starts);
                     None
                 }
                 Event::Start(Tag::Item) => {
+                    let item_end = trim_trailing_blank_lines(text, range.start, range.end);
+                    let item_range = range.start..item_end;
                     open.push((
                         BlockKind::ListItem {
                             ordered: lists.last().copied().unwrap_or(false),
                         },
-                        range.start,
+                        item_range.start,
                     ));
-                    result.items.push(range.clone());
+                    result.items.push(item_range.clone());
                     let prefix = prefix_marker(source, "-+*.");
-                    let trailing = usize::from(
-                        prefix > 0
-                            && source[prefix..]
-                                .bytes()
-                                .next()
-                                .is_some_and(|b| matches!(b, b' ' | b'\t')),
-                    );
+                    let trailing = if prefix > 0 {
+                        let after = &source.as_bytes()[prefix..];
+                        match after.first().copied() {
+                            Some(b'\t') => 1,
+                            Some(b' ') => {
+                                let spaces = after.iter().take_while(|&&b| b == b' ').count();
+                                // 遵循 CommonMark 规则：标记后超过 4 个空格属于缩进代码块，仅消费 1 个空格；
+                                // 1..=4 个空格全部归入标记对齐空白（兼容 pretty_indent）。
+                                if spaces > 4 { 1 } else { spaces }
+                            }
+                            _ => 0,
+                        }
+                    } else {
+                        0
+                    };
                     // 仅当标记后紧跟空白时才视为有效列表标记，裸 `-` / `*` / `+` / `1.` 不触发圆点渲染。
                     if prefix > 0 && trailing > 0 {
                         if prefix == 1 && source.starts_with(['-', '+', '*']) {
@@ -1511,7 +1711,7 @@ impl Markdown {
                         };
                         add_block_marks(&mut result, &marker, [marker.clone()]);
                         result.item_marks.push(ItemMark {
-                            item: range.clone(),
+                            item: item_range,
                             marker,
                             ordered,
                             number: visual_num,
@@ -1522,7 +1722,7 @@ impl Markdown {
                     None
                 }
                 Event::End(TagEnd::Item) => {
-                    close_block(&mut open, &mut blocks, range.end, &starts);
+                    close_block_trimmed(&mut open, &mut blocks, text, range.end, &starts);
                     None
                 }
                 Event::Start(Tag::FootnoteDefinition(_)) => {
@@ -2025,13 +2225,12 @@ impl Markdown {
         result.tasks.sort_by_key(|task| task.range.start);
         result.markers.sort_by_key(|mark| mark.token.start);
         result.styles.sort_by_key(|item| item.range.start);
+        result.quotes.sort_by_key(|q| q.start);
+        result.items.sort_by_key(|i| i.start);
         result.alerts.sort_by_key(|a| a.quote.start);
-        // 外层块在前，同一起点时较长者优先，便于按行回溯。
-        blocks.sort_by(|a, b| {
-            a.first_line
-                .cmp(&b.first_line)
-                .then(b.last_line.cmp(&a.last_line))
-        });
+        // 外层块在前，按首行与起始字节严格升序、同起点按结束字节降序，同时满足行号与偏移二分。
+        blocks.sort_by(block_sort_cmp);
+        merge_adjacent_unordered_lists(text, &starts, &mut blocks);
         result.blocks = blocks;
         result.setext_lines.sort_by_key(|line| line.start);
         result.math_index = super::math::build_doc_index(
@@ -2134,6 +2333,11 @@ impl Markdown {
     pub(super) fn rebuild_indices(&mut self) {
         self.marker_ends = prefix_ends(self.markers.iter().map(|mark| mark.token.end));
         self.style_ends = prefix_ends(self.styles.iter().map(|item| item.range.end));
+        self.item_ends = prefix_ends(self.items.iter().map(|span| span.end));
+        self.quote_ends = prefix_ends(self.quotes.iter().map(|span| span.end));
+        self.item_mark_ends = prefix_ends(self.item_marks.iter().map(|mark| mark.item.end));
+        self.block_ends = prefix_ends(self.blocks.iter().map(|block| block.range.end));
+        self.block_max_lines = prefix_ends(self.blocks.iter().map(|block| block.last_line));
         rebuild_owner_index(
             self.markers.iter().map(|mark| mark.owner.clone()),
             &mut self.owners,
@@ -2193,5 +2397,61 @@ mod tests {
         let md2 = Markdown::parse(custom_start);
         let nums2: Vec<Option<u64>> = md2.item_marks.iter().map(|m| m.number).collect();
         assert_eq!(nums2, vec![Some(5), Some(6), Some(1), Some(2), Some(7)]);
+    }
+
+    #[test]
+    fn deep_lists_long_lists_and_deep_quotes_never_truncate_depth_or_marks() {
+        // 1. 20 层嵌套列表：item_depth 与 item_mark_at 在任意深度均不截断。
+        let mut deep_list = String::new();
+        for depth in 0..20 {
+            deep_list.push_str(&"  ".repeat(depth));
+            deep_list.push_str(&format!("- L{depth}\n"));
+        }
+        let md_deep = Markdown::parse(&deep_list);
+        for depth in 0..20 {
+            let needle = format!("- L{depth}");
+            let pos = deep_list.find(&needle).unwrap();
+            assert_eq!(
+                md_deep.item_depth(pos),
+                depth + 1,
+                "深度 {depth} 列表项的 item_depth 不应截断"
+            );
+            let mark = md_deep.item_mark_at(pos).expect("深层列表项应命中 ItemMark");
+            assert_eq!(&deep_list[mark.marker.clone()], "- ");
+        }
+
+        // 2. 长列表外层包含 >70 个子项后紧跟续行：突破旧 .take(16) / .take(64) 上限。
+        let mut long_list = String::from("- parent\n");
+        for i in 0..75 {
+            long_list.push_str(&format!("  - child {i}\n"));
+        }
+        long_list.push_str("  - tail\n");
+        let md_long = Markdown::parse(&long_list);
+        let tail_pos = long_list.find("- tail").unwrap();
+        assert_eq!(md_long.item_depth(tail_pos), 2);
+        let tail_mark = md_long.item_mark_at(tail_pos).unwrap();
+        assert_eq!(&long_list[tail_mark.marker.clone()], "- ");
+        let tail_line = long_list[..tail_pos].bytes().filter(|&b| b == b'\n').count();
+        assert!(md_long.blocks_at_line(tail_line).count() >= 3);
+
+        // 3. 20 层嵌套引用：quote_depth 不截断。
+        let deep_quote = format!("{}深层引用\n", "> ".repeat(20));
+        let md_q = Markdown::parse(&deep_quote);
+        let text_pos = deep_quote.find("深层引用").unwrap();
+        assert_eq!(md_q.quote_depth(text_pos), 20);
+    }
+
+    #[test]
+    fn pretty_indent_list_marker_hides_alignment_spaces_but_preserves_indented_code() {
+        let src = "-   正文\n1.  有序\n-     code\n-\t制表\n";
+        let md = Markdown::parse(src);
+        assert_eq!(md.item_marks.len(), 4);
+        assert_eq!(&src[md.item_marks[0].marker.clone()], "-   ");
+        assert_eq!(&src[md.item_marks[0].content..md.item_marks[0].content + "正文".len()], "正文");
+        assert_eq!(&src[md.item_marks[1].marker.clone()], "1.  ");
+        assert_eq!(&src[md.item_marks[1].content..md.item_marks[1].content + "有序".len()], "有序");
+        // 标记后 5 空格按 CommonMark 仅消费 1 空格，其余 4 空格留给缩进代码块。
+        assert_eq!(&src[md.item_marks[2].marker.clone()], "- ");
+        assert_eq!(&src[md.item_marks[3].marker.clone()], "-\t");
     }
 }

@@ -910,6 +910,8 @@ pub struct EditorState {
     pub task_toggle_seq: u64,
     pub task_anim: Option<(usize, bool, u64)>,
     pub(super) pending_reveal: Option<usize>,
+    /// `Shift+Enter` 软换行后光标停留的临时空续行号（尚未输入首字符前保持可见且零段距）。
+    pub(super) soft_break_line: Option<usize>,
     pub(super) scroll_anim: Option<ScrollAnim>,
     pub(super) wheel_scroll: SmoothScroller,
     pub(super) last_scroll_probe: Option<(ListOffset, f32)>,
@@ -962,6 +964,7 @@ impl EditorState {
             task_toggle_seq: 0,
             task_anim: None,
             pending_reveal: None,
+            soft_break_line: None,
             scroll_anim: None,
             wheel_scroll: SmoothScroller::default(),
             last_scroll_probe: None,
@@ -1097,6 +1100,7 @@ impl EditorState {
     ) {
         self.expanded_inline = None;
         self.frozen_inline = None;
+        self.soft_break_line = None;
         self.text_drag = TextDrag::Idle;
         self.open_details.clear();
         self.doc = Document::new(text);
@@ -1160,6 +1164,7 @@ impl EditorState {
     pub fn load_prebuilt(&mut self, prebuilt: PrebuiltDocument, caret: usize) {
         self.expanded_inline = None;
         self.frozen_inline = None;
+        self.soft_break_line = None;
         self.text_drag = TextDrag::Idle;
         self.open_details.clear();
         self.doc = prebuilt.doc;

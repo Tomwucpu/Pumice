@@ -198,27 +198,8 @@ pub fn block_spacing(kind: BlockKind) -> Spacing {
     block_spacing_with(kind, &BlockMetrics::default())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BlankKind {
-    ParagraphGap,
-    Spacer,
-}
-
 pub fn is_blank_line(doc: &Document, line: usize) -> bool {
     doc.is_blank_line(line)
-}
-
-pub fn classify_blank_line(doc: &Document, line: usize) -> BlankKind {
-    if line == 0 || line + 1 >= doc.line_count() {
-        return BlankKind::Spacer;
-    }
-    let prev_blank = is_blank_line(doc, line - 1);
-    let next_blank = is_blank_line(doc, line + 1);
-    if !prev_blank && !next_blank {
-        BlankKind::ParagraphGap
-    } else {
-        BlankKind::Spacer
-    }
 }
 
 fn is_hidden_code_fence(doc: &Document, syntax: &Markdown, line: usize) -> bool {
@@ -325,20 +306,14 @@ pub fn is_live_hidden_line(syntax: Option<&Markdown>, doc: &Document, line: usiz
     if syntax.has_setext_lines() && syntax.setext_underline(doc.line_start(line)) {
         return true;
     }
-    // 文末单个孤立空行（文档以单 `\n` 结尾）不渲染幽灵空行。
-    if line > 0
-        && line + 1 == doc.line_count()
-        && doc.line_start(line) == doc.len()
-        && !doc.is_blank_line(line - 1)
-        && !is_in_front_matter(doc, syntax, line)
-        && !is_in_verbatim_block(doc, syntax, line)
-    {
-        return true;
-    }
+    // 与 `BlockTree` 严格共用 core 单一事实来源，消除空行隐藏/可见分歧。
     !is_in_front_matter(doc, syntax, line)
         && !is_in_verbatim_block(doc, syntax, line)
-        && is_blank_line(doc, line)
-        && classify_blank_line(doc, line) == BlankKind::ParagraphGap
+        && pumice_core::blocks::is_live_separator_blank_line(
+            |l| doc.is_blank_line(l),
+            line,
+            doc.line_count(),
+        )
 }
 
 fn prev_visible_line(syntax: Option<&Markdown>, doc: &Document, mut line: usize) -> Option<usize> {
@@ -1098,6 +1073,55 @@ mod tests {
                 !is_live_hidden_line(Some(&md_h), &doc_h, line),
                 "HTML 块内第 {line} 行不应被隐藏"
             );
+        }
+    }
+
+    #[test]
+    fn live_hidden_line_matches_block_tree_across_blank_runs_and_blocks() {
+        use pumice_core::{BlockTree, TopBlockKind};
+        use super::is_live_hidden_line;
+
+        let samples = [
+            "",
+            "\n",
+            "\n\n",
+            "\n\n\n\n",
+            "\nB",
+            "\n\nB",
+            "\n\n\n\nB",
+            "A\n",
+            "A\n\n",
+            "A\n\n\n",
+            "A\n\n\n\n",
+            "A\n\nB",
+            "A\n\n\nB",
+            "A\n\n\n\nB",
+            "A\n\n\n\n\n\nB",
+            "```rs\nlet x = 1;\n```\n\n\n\n下文",
+            "$$\nx + 1\n$$\n\n",
+            "| A | B |\n| - | - |\n| 1 | 2 |\n\n\n\n后段",
+        ];
+        for src in samples {
+            let doc = Document::new(src);
+            let md = Markdown::parse(src);
+            let tree = BlockTree::build(src, &md);
+            for line in 0..doc.line_count() {
+                if !doc.is_blank_line(line)
+                    || super::is_in_front_matter(&doc, &md, line)
+                    || super::is_in_verbatim_block(&doc, &md, line)
+                {
+                    continue;
+                }
+                let hidden = is_live_hidden_line(Some(&md), &doc, line);
+                let in_tree = tree
+                    .items
+                    .iter()
+                    .any(|b| b.kind == TopBlockKind::Empty && b.first_line == line);
+                assert_eq!(
+                    !hidden, in_tree,
+                    "src={src:?} line={line}: is_live_hidden_line={hidden} vs BlockTree Empty={in_tree}"
+                );
+            }
         }
     }
 }

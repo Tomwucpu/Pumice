@@ -241,15 +241,7 @@ impl EditorView {
         self.sync_source_reveals_for(RevealKind::Mermaid, None);
         let close_end = block.close_line.as_ref().map_or(block.range.end, |c| c.end);
         let close_line = self.editor.doc.line_at(close_end);
-        if close_line + 1 < self.editor.doc.line_count() {
-            let next = self.editor.doc.line_start(close_line + 1);
-            self.editor.move_to(next, false);
-            cx.notify();
-        } else {
-            let nl = self.newline();
-            let end = self.editor.doc.len();
-            self.replace_with_selection(end..end, nl, Selection::caret(end + nl.len()), cx);
-        }
+        self.move_out_after_block_line(close_line, cx);
     }
 
     pub(super) fn watch_diagrams(&mut self, cx: &mut Context<Self>) {

@@ -107,6 +107,8 @@ const COMMANDS: &[(Command, &str, Option<ShortcutCommandId>)] = &[
     (Command::Format(pumice_core::FormatCmd::Quote), "引用", Some(ShortcutCommandId::FormatQuote)),
     (Command::Format(pumice_core::FormatCmd::OrderedList), "有序列表", Some(ShortcutCommandId::FormatOrderedList)),
     (Command::Format(pumice_core::FormatCmd::UnorderedList), "无序列表", Some(ShortcutCommandId::FormatUnorderedList)),
+    (Command::Format(pumice_core::FormatCmd::Indent), "增加缩进", Some(ShortcutCommandId::FormatIndent)),
+    (Command::Format(pumice_core::FormatCmd::Outdent), "减少缩进", Some(ShortcutCommandId::FormatOutdent)),
     (Command::Format(pumice_core::FormatCmd::Table), "表格", Some(ShortcutCommandId::InsertTable)),
     (Command::Format(pumice_core::FormatCmd::InsertFootnote), "插入脚注", None),
     (Command::Format(pumice_core::FormatCmd::InsertLinkReference), "插入链接引用", None),

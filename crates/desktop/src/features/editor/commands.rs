@@ -6,9 +6,7 @@ use gpui::*;
 use pumice_core::{BlockTree, Markdown, Rows, Selection, Style as MarkdownStyle};
 
 use super::{
-    EditorEvent, EditorView,
-    geometry::hit,
-    layout,
+    EditorEvent, EditorView, layout,
     state::{
         EditorState, SYNC_PARSE_LIMIT, ScrollAnim, code_block_body_lines,
         code_block_copy_range, diff_block_splice, is_hidden_fence_line,
@@ -40,7 +38,7 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         self.editor.task_anim = None;
-        self.replace_with(range, text, None, Some(selection), true, cx);
+        self.replace_with(range, text, None, Some(selection), true, false, cx);
     }
 
     pub(crate) fn replace_table(
@@ -51,7 +49,7 @@ impl EditorView {
     ) {
         let mut scroll = self.editor.list.logical_scroll_top();
         let next_range = range.start..range.start + text.len();
-        self.replace_with(range, text, Some(next_range), None, false, cx);
+        self.replace_with(range, text, Some(next_range), None, false, false, cx);
         let max_row = self.editor.rows.count(&self.editor.doc).saturating_sub(1);
         if scroll.item_ix > max_row {
             scroll.item_ix = max_row;
@@ -76,13 +74,28 @@ impl EditorView {
             sel.start..next_end
         });
         self.editor.task_anim = None;
-        self.replace_with(range, text, updated_table, Some(selection), true, cx);
+        self.replace_with(range, text, updated_table, Some(selection), true, false, cx);
         let max_row = self.editor.rows.count(&self.editor.doc).saturating_sub(1);
         if scroll.item_ix > max_row {
             scroll.item_ix = max_row;
             scroll.offset_in_item = px(0.);
         }
         self.editor.list.scroll_to(scroll);
+    }
+
+    /// 判断某行是否为 `Shift+Enter` 软换行后尚未键入正文的临时空续行（含引用内纯缩进续行）。
+    pub(super) fn line_is_soft_break_blank(doc: &pumice_core::Document, line: usize) -> bool {
+        if line >= doc.line_count() {
+            return false;
+        }
+        if doc.is_blank_line(line) {
+            return true;
+        }
+        let ls = doc.line_start(line);
+        let le = doc.line_end(line);
+        let s = doc.slice(ls..le);
+        pumice_core::parse_prefix(&s)
+            .is_some_and(|p| p.marker.is_empty() && !p.quote.is_empty() && !p.has_content)
     }
 
     fn replace_with(
@@ -92,6 +105,7 @@ impl EditorView {
         updated_table: Option<Range<usize>>,
         selection_override: Option<Selection>,
         reveal_after: bool,
+        is_soft_break: bool,
         cx: &mut Context<Self>,
     ) {
         if self.readonly {
@@ -278,6 +292,20 @@ impl EditorView {
         self.editor.expanded_inline = None;
         self.editor.frozen_inline = None;
         self.editor.selection = after;
+        let after_line = self.editor.doc.line_at(after.head);
+        if self.editor.source {
+            self.editor.soft_break_line = None;
+        } else if is_soft_break {
+            self.editor.soft_break_line =
+                Self::line_is_soft_break_blank(&self.editor.doc, after_line).then_some(after_line);
+        } else if self.editor.soft_break_line == Some(after_line)
+            && same_line
+            && Self::line_is_soft_break_blank(&self.editor.doc, after_line)
+        {
+            // 允许在活跃软换行空续行上先键入空格再输入正文，不提前隐藏光标。
+        } else {
+            self.editor.soft_break_line = None;
+        }
         self.editing_guard_line = self.compute_editing_guard_line();
         let new_count = self.editor.doc.line_count();
         let added = new_count + last + 1 - first - old_count;
@@ -336,11 +364,12 @@ impl EditorView {
                 self.editor.block_tree = shifted;
             } else {
                 let block_metrics = self.scale.block_metrics();
-                self.editor.block_tree = BlockTree::build_with_open_details(
+                self.editor.block_tree = BlockTree::build_with_active_blank(
                     &self.editor.doc.snapshot().to_string(),
                     &self.editor.parsed,
                     &block_metrics,
                     &self.editor.open_details,
+                    self.editor.soft_break_line,
                 );
             }
             if !self.editor.source {
@@ -605,6 +634,7 @@ impl EditorView {
             if next_checked { "[x]" } else { "[ ]" },
             None,
             Some(selection),
+            false,
             false,
             cx,
         );
@@ -915,6 +945,9 @@ impl EditorView {
         if self.editor.source {
             return false;
         }
+        if self.editor.soft_break_line == Some(line) && self.editor.doc.is_blank_line(line) {
+            return false;
+        }
         layout::is_live_hidden_line(self.editor.analysis(), &self.editor.doc, line)
     }
 
@@ -936,7 +969,7 @@ impl EditorView {
     }
 
     pub(super) fn normalize_live_caret(&mut self) {
-        if self.editor.source {
+        if self.editor.source || self.table.is_active() {
             return;
         }
         let Some(syntax) = self.editor.analysis() else {
@@ -1019,11 +1052,28 @@ impl EditorView {
         if self.editor.selection.range().is_empty() {
             let cur = self.editor.doc.line_at(self.editor.selection.head);
             if !editing_empty_math && self.is_live_hidden_line(cur) {
-                if let Some(target) = self
-                    .next_visible_line(cur, true)
-                    .or_else(|| self.next_visible_line(cur, false))
+                // 若紧邻上方存在同一空行段内的可见空段（如文末孤立单换行），优先归位到该空段；
+                // 否则优先向下归位到下一可见行首，无下文时向上归位到上一可见行尾。
+                let target = if cur > 0
+                    && self.editor.doc.is_blank_line(cur)
+                    && self.editor.doc.is_blank_line(cur - 1)
+                    && !self.is_live_hidden_line(cur - 1)
                 {
-                    let next = self.live_content_start(target);
+                    Some((cur - 1, false))
+                } else if let Some(down) = self.next_visible_line(cur, true) {
+                    Some((down, true))
+                } else {
+                    self.next_visible_line(cur, false).map(|up| (up, false))
+                };
+                if let Some((target_line, forward)) = target {
+                    let next = if forward {
+                        self.live_content_start(target_line)
+                    } else {
+                        self.editor
+                            .doc
+                            .line_end(target_line)
+                            .max(self.live_content_start(target_line))
+                    };
                     self.editor.selection = Selection::caret(next);
                     return;
                 }
@@ -1055,7 +1105,23 @@ impl EditorView {
             true,
             self.effective_edit_options(),
         );
-        self.apply_plan(plan, cx);
+        if plan.range.is_empty() && plan.replacement.is_empty() {
+            self.editor.selection = plan.selection;
+            self.editor.reveal(plan.selection.head);
+            cx.notify();
+        } else {
+            self.editor.task_anim = None;
+            self.replace_with(
+                plan.range,
+                &plan.replacement,
+                None,
+                Some(plan.selection),
+                true,
+                true,
+                cx,
+            );
+            self.editor.expanded_inline = plan.expand_owner;
+        }
     }
 
     /// 结合当前「默认代码块语言」「触发时机」与窗口内 `last_code_lang` 生成本次编辑的 `EditOptions`。
@@ -1235,7 +1301,153 @@ impl EditorView {
         }
     }
 
+    /// 对齐 Typora 1.14.9 `Ctrl+]`（增加缩进）/ `Ctrl+[`（减少缩进）：
+    /// - 源码模式：整行增减缩进；
+    /// - 表格内：无操作（不跳格）；
+    /// - 围栏代码块 / YAML Front Matter：整行增减代码缩进（不触发行内插空白与 Shift+Tab 自动缩进）；
+    /// - 列表 / 引用 / 普通段落：复用 `FormatCmd::Indent` / `FormatCmd::Outdent`。
+    pub(super) fn handle_indent_command(
+        &mut self,
+        dedent: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.readonly {
+            return;
+        }
+        if self.editor.source {
+            self.indent_source_lines(dedent, cx);
+            return;
+        }
+        if self.table.is_active() {
+            return;
+        }
+        if self.code_block.is_editing() {
+            code_block::cancel_lang_edit(self, window, cx);
+        }
+        if self.indent_code_block_with(dedent, true, cx) {
+            return;
+        }
+        let cmd = if dedent {
+            pumice_core::FormatCmd::Outdent
+        } else {
+            pumice_core::FormatCmd::Indent
+        };
+        self.apply_format(cmd, cx);
+    }
+
+    /// 源码模式下对当前行或选区覆盖的全部行执行整行缩进/反缩进（对齐 Typora CodeMirror `indentMore` / `indentLess`）。
+    fn indent_source_lines(&mut self, dedent: bool, cx: &mut Context<Self>) {
+        let doc = &self.editor.doc;
+        let last_doc_line = doc.line_count().saturating_sub(1);
+        let sel_range = self.editor.selection.range();
+        let start_line = doc.line_at(sel_range.start).min(last_doc_line);
+        let mut end_line = doc.line_at(sel_range.end).min(last_doc_line);
+        if !sel_range.is_empty()
+            && end_line > start_line
+            && sel_range.end == doc.line_start(end_line)
+        {
+            end_line -= 1;
+        }
+        let (unit, dedent_spaces) = if self.edit_options.indent.size.is_tab() {
+            ("\t".to_owned(), self.edit_options.indent.size.effective_width())
+        } else {
+            let width = self.edit_options.indent.size.effective_width();
+            (" ".repeat(width), width)
+        };
+        self.indent_line_range(start_line, end_line, dedent, &unit, dedent_spaces, cx);
+    }
+
+    /// 对 `[start_line..=end_line]` 执行整行缩进或反缩进，并精确同步选区锚点与光标位置。
+    fn indent_line_range(
+        &mut self,
+        start_line: usize,
+        end_line: usize,
+        dedent: bool,
+        unit: &str,
+        dedent_spaces: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let selection = self.editor.selection;
+        let doc = &self.editor.doc;
+        let edit_start = doc.line_start(start_line);
+        let edit_end = doc.line_end(end_line);
+        let nl = self.newline();
+        let mut replaced = String::with_capacity(
+            edit_end - edit_start + (end_line - start_line + 1) * unit.len(),
+        );
+        let mut delta_anchor: isize = 0;
+        let mut delta_head: isize = 0;
+
+        for line_idx in start_line..=end_line {
+            if line_idx > start_line {
+                replaced.push_str(nl);
+            }
+            let ls = doc.line_start(line_idx);
+            let le = doc.line_end(line_idx);
+            let line_str = doc.slice(ls..le);
+            let change: isize = if dedent {
+                let removed = if line_str.starts_with('\t') {
+                    1
+                } else {
+                    line_str
+                        .bytes()
+                        .take(dedent_spaces)
+                        .take_while(|b| *b == b' ')
+                        .count()
+                };
+                replaced.push_str(&line_str[removed..]);
+                -(removed as isize)
+            } else {
+                replaced.push_str(unit);
+                replaced.push_str(&line_str);
+                unit.len() as isize
+            };
+            if change < 0 {
+                let removed = (-change) as usize;
+                if selection.anchor > ls {
+                    delta_anchor -= (selection.anchor - ls).min(removed) as isize;
+                }
+                if selection.head > ls {
+                    delta_head -= (selection.head - ls).min(removed) as isize;
+                }
+            } else if change > 0 {
+                if selection.anchor >= ls {
+                    delta_anchor += change;
+                }
+                if selection.head >= ls {
+                    delta_head += change;
+                }
+            }
+        }
+
+        let new_anchor =
+            (selection.anchor as isize + delta_anchor).max(edit_start as isize) as usize;
+        let new_head = (selection.head as isize + delta_head).max(edit_start as isize) as usize;
+        if replaced == doc.slice(edit_start..edit_end) {
+            return;
+        }
+        self.replace_with_selection(
+            edit_start..edit_end,
+            &replaced,
+            Selection {
+                anchor: new_anchor,
+                head: new_head,
+            },
+            cx,
+        );
+    }
+
     pub(super) fn indent_code_block(&mut self, dedent: bool, cx: &mut Context<Self>) -> bool {
+        self.indent_code_block_with(dedent, false, cx)
+    }
+
+    fn indent_code_block_with(
+        &mut self,
+        dedent: bool,
+        line_mode: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.editor.source {
             return false;
         }
@@ -1263,7 +1475,7 @@ impl EditorView {
         } else {
             return false;
         };
-        if !dedent && sel_range.is_empty() {
+        if !line_mode && !dedent && sel_range.is_empty() {
             self.insert(&spaces, cx);
             return true;
         }
@@ -1276,8 +1488,8 @@ impl EditorView {
             end_line -= 1;
         }
 
-        // Shift+Tab 自动调整所选代码缩进：按代码块括号/冒号嵌套层级重排目标行缩进。
-        if dedent && is_fenced_code && self.markdown_settings.shift_tab_auto_indent {
+        // Shift+Tab 自动调整所选代码缩进：按代码块括号/冒号嵌套层级重排目标行缩进（Ctrl+[ 仅整行反缩进）。
+        if !line_mode && dedent && is_fenced_code && self.markdown_settings.shift_tab_auto_indent {
             let body_owned: Vec<String> = (first_body..=last_body)
                 .map(|line_idx| doc.slice(doc.line_start(line_idx)..doc.line_end(line_idx)))
                 .collect();
@@ -1308,71 +1520,37 @@ impl EditorView {
             return true;
         }
 
-        let edit_start = doc.line_start(start_line);
-        let edit_end = doc.line_end(end_line);
-        let nl = self.newline();
-        let mut replaced =
-            String::with_capacity(edit_end - edit_start + (end_line - start_line + 1) * spaces.len());
-        let mut delta_anchor: isize = 0;
-        let mut delta_head: isize = 0;
-
-        for line_idx in start_line..=end_line {
-            if line_idx > start_line {
-                replaced.push_str(nl);
-            }
-            let ls = doc.line_start(line_idx);
-            let le = doc.line_end(line_idx);
-            let line_str = doc.slice(ls..le);
-            let change: isize = if dedent {
-                let removed = if line_str.starts_with('\t') {
-                    1
-                } else {
-                    line_str
-                        .bytes()
-                        .take(spaces.len())
-                        .take_while(|b| *b == b' ')
-                        .count()
-                };
-                replaced.push_str(&line_str[removed..]);
-                -(removed as isize)
-            } else {
-                replaced.push_str(&spaces);
-                replaced.push_str(&line_str);
-                spaces.len() as isize
-            };
-            if change < 0 {
-                let removed = (-change) as usize;
-                if selection.anchor > ls {
-                    delta_anchor -= (selection.anchor - ls).min(removed) as isize;
-                }
-                if selection.head > ls {
-                    delta_head -= (selection.head - ls).min(removed) as isize;
-                }
-            } else if change > 0 {
-                if selection.anchor >= ls {
-                    delta_anchor += change;
-                }
-                if selection.head >= ls {
-                    delta_head += change;
-                }
-            }
-        }
-
-        let new_anchor = (selection.anchor as isize + delta_anchor).max(edit_start as isize) as usize;
-        let new_head = (selection.head as isize + delta_head).max(edit_start as isize) as usize;
-        if replaced == doc.slice(edit_start..edit_end) {
-            return true;
-        }
-        self.replace_with_selection(
-            edit_start..edit_end,
-            &replaced,
-            Selection {
-                anchor: new_anchor,
-                head: new_head,
-            },
-            cx,
-        );
+        self.indent_line_range(start_line, end_line, dedent, &spaces, spaces.len(), cx);
         true
+    }
+
+    /// 退出块级编辑卡片（Esc 结束公式/图表/HTML 编辑）：优先跳到下方下一可见行，文末则补齐 `\n\n` 可见空段。
+    pub(super) fn move_out_after_block_line(
+        &mut self,
+        block_last_line: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(next_line) = self.next_visible_line(block_last_line, true) {
+            let target = self.live_content_start(next_line);
+            self.editor.move_to(target, false);
+            cx.notify();
+            return;
+        }
+        let nl = self.newline();
+        let end = self.editor.doc.len();
+        let ends_nl = end > 0
+            && self
+                .editor
+                .doc
+                .slice(end.saturating_sub(1)..end)
+                .ends_with('\n');
+        let insert = if ends_nl {
+            nl.to_owned()
+        } else {
+            format!("{nl}{nl}")
+        };
+        let caret = end + insert.len();
+        self.replace_with_selection(end..end, &insert, Selection::caret(caret), cx);
     }
 
     pub(super) fn exit_code_block(&mut self, cx: &mut Context<Self>) {
@@ -1384,64 +1562,19 @@ impl EditorView {
         if let Some(formula) = self.math_at(head)
             && formula.kind == pumice_core::MathKind::Display
         {
-            self.finish_math_block(formula.range.start, cx);
-            return;
+            self.math_edit = None;
+            self.sync_source_reveals_for(super::source_reveal::RevealKind::Math, None);
+        } else if self.mermaid_block_at(head).is_some() {
+            self.diagram_edit = None;
+            self.sync_source_reveals_for(super::source_reveal::RevealKind::Mermaid, None);
+        } else if self.html_block_at(head).is_some() {
+            self.html_edit = None;
+            self.sync_source_reveals_for(super::source_reveal::RevealKind::Html, None);
         }
-        if let Some(block) = self.mermaid_block_at(head) {
-            self.finish_diagram(block.range.start, cx);
-            return;
-        }
-        if let Some(block) = self.html_block_at(head) {
-            self.finish_html(block.range.start, cx);
-            return;
-        }
-        if let Some(block) = self.editor.parsed.front_matter.as_ref().filter(|r| r.contains(&head)) {
-            let end = block.end;
-            if end == self.editor.doc.len()
-                && self.editor.doc.line_start(self.editor.doc.line_at(end)) != end
-            {
-                let nl = self.newline();
-                self.replace_with_selection(end..end, nl, Selection::caret(end + nl.len()), cx);
-            } else {
-                self.editor.move_to(end, false);
-                cx.notify();
-            }
-            return;
-        }
-        let Some(block) = self
-            .editor
-            .analysis()
-            .and_then(|syntax| syntax.code_block_at(head))
-            .filter(|block| block.fenced)
-            .cloned()
-        else {
-            // 对齐 Typora 1.14.9：在段落/标题/引用/列表内按 Ctrl+Enter 在当前块下方新建段落而不拆分当前行。
-            self.apply_format(pumice_core::FormatCmd::InsertParagraphAfter, cx);
-            return;
-        };
-        let doc = &self.editor.doc;
-        let close_end = block.close_line.as_ref().map_or(block.range.end, |c| c.end);
-        let close_line = doc.line_at(close_end);
-        if close_line + 1 < doc.line_count() {
-            let next_start = doc.line_start(close_line + 1);
-            let next_end = doc.line_end(close_line + 1);
-            if next_start == next_end {
-                self.editor.move_to(next_start, false);
-                cx.notify();
-            } else {
-                let nl = self.newline();
-                self.replace_with_selection(
-                    next_start..next_start,
-                    nl,
-                    Selection::caret(next_start),
-                    cx,
-                );
-            }
-        } else {
-            let nl = self.newline();
-            let end = doc.len();
-            self.replace_with_selection(end..end, nl, Selection::caret(end + nl.len()), cx);
-        }
+        // 统一走 `InsertParagraphAfter`（按 `\n\n` 双换行模型在当前顶层块下方新建可见段落块）：
+        // 覆盖列表（有序/无序/任务）、引用、标题、段落、代码块、公式块、HTML 块与 Front Matter，
+        // 保证新建段落块始终可见且光标正常显示。
+        self.apply_format(pumice_core::FormatCmd::InsertParagraphAfter, cx);
     }
 
     pub(super) fn select_all_smart(&mut self, cx: &mut Context<Self>) {
@@ -1625,33 +1758,97 @@ impl EditorView {
                 }
             }
             "up" | "down" => {
-                let offset = self
-                    .editor
-                    .layouts
-                    .borrow()
-                    .range(..=head)
-                    .next_back()
-                    .map(|(_, g)| g)
-                    .and_then(|geometry| {
-                        let mut position = geometry.position(head)?;
-                        position.x = self.editor.preferred_x.get().unwrap_or(position.x);
-                        self.editor.preferred_x.set(Some(position.x));
-                        let forward = kind == "down";
-                        position.y += geometry.line_height * if forward { 1.5 } else { -0.5 };
-                        hit(&self.editor.layouts.borrow(), position, false)
+                let forward = kind == "down";
+                let layouts = self.editor.layouts.borrow();
+                let cur_entry = layouts.range(..=head).next_back().filter(|(_, g)| {
+                    let p = g.projection();
+                    head >= p.source_start && head <= p.source_end
+                });
+                let pref_x = if let Some(x) = self.editor.preferred_x.get() {
+                    Some(x)
+                } else {
+                    let computed = cur_entry.and_then(|(_, g)| g.position(head).map(|p| p.x));
+                    if let Some(x) = computed {
+                        self.editor.preferred_x.set(Some(x));
+                    }
+                    computed
+                };
+                // 1. 先尝试在当前行的软折行视觉子行内按 preferred_x 步进。
+                let in_row = cur_entry.and_then(|(_, g)| {
+                    let x = pref_x?;
+                    g.step_visual_subline(head, x, forward)
+                });
+                if let Some(next_off) = in_row.filter(|&o| o != head) {
+                    next_off
+                } else {
+                    let line_end = self.editor.doc.line_end(line);
+                    // 2. 若当前源行被分页为多个渲染分段，先跨到同一源行的相邻分段。
+                    let sibling_chunk = cur_entry.and_then(|(&cur_key, _)| {
+                        let x = pref_x?;
+                        let next_geom = if forward {
+                            layouts
+                                .range((
+                                    std::ops::Bound::Excluded(cur_key),
+                                    std::ops::Bound::Included(line_end),
+                                ))
+                                .next()
+                                .map(|(_, g)| g)
+                        } else {
+                            layouts.range(start..cur_key).next_back().map(|(_, g)| g)
+                        }?;
+                        Some(next_geom.byte_at_edge_subline(x, forward))
                     });
-                offset.filter(|offset| *offset != head).unwrap_or_else(|| {
-                    let Some(target) = self.next_visible_line(line, kind == "down") else {
-                        return head;
-                    };
-                    let offset = self.editor.doc.line_start(target);
-                    let col = head.saturating_sub(live_min);
-                    let target_min = self.live_content_start(target);
-                    self.editor
-                        .doc
-                        .floor_boundary((target_min + col).min(self.editor.doc.line_end(target)))
-                        .max(offset)
-                })
+                    if let Some(next_off) = sibling_chunk.filter(|&o| o != head) {
+                        next_off
+                    } else {
+                        // 兼容忽略单换行合并段落：离开时以该合并段落的首/末源行作为跨行起点。
+                        let exit_line = cur_entry.map_or(line, |(_, g)| {
+                            let p = g.projection();
+                            if forward {
+                                self.editor.doc.line_at(p.source_end)
+                            } else {
+                                self.editor.doc.line_at(p.source_start)
+                            }
+                        });
+                        if let Some(target) = self.next_visible_line(exit_line, forward) {
+                            let target_start = self.editor.doc.line_start(target);
+                            let target_end = self.editor.doc.line_end(target);
+                            let target_min = self.live_content_start(target);
+                            // 3. 跨源行直接查找目标行 Geometry，向下取首视觉子行、向上取末视觉子行，
+                            //    彻底避开 gap_before 段间距盲区。
+                            let target_geom = if forward {
+                                layouts
+                                    .range(target_start..=target_end)
+                                    .next()
+                                    .or_else(|| {
+                                        layouts
+                                            .range(..target_start)
+                                            .next_back()
+                                            .filter(|(_, g)| g.projection().source_end >= target_start)
+                                    })
+                                    .map(|(_, g)| g)
+                            } else {
+                                layouts
+                                    .range(..=target_end)
+                                    .next_back()
+                                    .filter(|(_, g)| g.projection().source_end >= target_start)
+                                    .map(|(_, g)| g)
+                            };
+                            if let (Some(geom), Some(x)) = (target_geom, pref_x) {
+                                geom.byte_at_edge_subline(x, forward)
+                                    .clamp(target_min, target_end)
+                            } else {
+                                let col = head.saturating_sub(live_min);
+                                self.editor
+                                    .doc
+                                    .floor_boundary((target_min + col).min(target_end))
+                                    .max(target_min)
+                            }
+                        } else {
+                            head
+                        }
+                    }
+                }
             }
             _ => head,
         });
@@ -1852,7 +2049,34 @@ impl EditorView {
                     || plan.selection != Selection::caret(normal.start)
                     || plan.expand_owner.is_some()
                 {
+                    let moved_only = plan.range.is_empty() && plan.replacement.is_empty();
+                    let next_head = plan.selection.head;
                     self.apply_plan(plan, cx);
+                    // 退格进入上方表格/公式块/HTML 块时同步对应编辑态，避免光标留在隐藏行。
+                    table::sync_table_after_selection_change(self);
+                    if !self.table.is_active() {
+                        if let Some(formula) = self.math_at(next_head)
+                            && formula.kind == pumice_core::MathKind::Display
+                        {
+                            self.math_edit = Some((formula.kind, formula.range.start));
+                            self.sync_source_reveals_for(
+                                super::source_reveal::RevealKind::Math,
+                                Some(formula.range.start),
+                            );
+                        } else if let Some(html_start) =
+                            self.html_block_at(next_head).map(|h| h.range.start)
+                        {
+                            self.html_edit = Some(html_start);
+                            self.sync_source_reveals_for(
+                                super::source_reveal::RevealKind::Html,
+                                Some(html_start),
+                            );
+                        }
+                        if moved_only {
+                            self.normalize_live_caret();
+                        }
+                    }
+                    cx.notify();
                     return;
                 }
             }
@@ -2007,6 +2231,7 @@ impl EditorView {
             self.editor.task_anim = None;
             self.editor.focus.focus(window);
             self.editor.selection = selection;
+            self.editor.soft_break_line = None;
             self.editing_guard_line = self.compute_editing_guard_line();
             self.editor.caret_on = true;
             self.editor.rows = Rows::new(&self.editor.doc);
@@ -2235,6 +2460,13 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         if self.readonly {
+            return;
+        }
+        if matches!(
+            cmd,
+            pumice_core::FormatCmd::Indent | pumice_core::FormatCmd::Outdent
+        ) {
+            self.handle_indent_command(cmd == pumice_core::FormatCmd::Outdent, window, cx);
             return;
         }
         if !self.editor.source && self.table.selected.is_some() {
@@ -2695,6 +2927,7 @@ impl EditorView {
             None,
             Some(next_sel),
             false,
+            false,
             cx,
         );
         true
@@ -2712,6 +2945,7 @@ impl EditorView {
         self.fence_suggest.clear();
         self.fence_suggest.dismissed_line = None;
         self.editing_guard_line = None;
+        self.editor.soft_break_line = None;
         self.source_reveals.borrow_mut().clear();
         self.hover.clear(true, std::time::Instant::now());
         table::grid_leave(self, window, cx);

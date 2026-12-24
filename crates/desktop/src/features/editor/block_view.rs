@@ -14,6 +14,30 @@ use super::{
 };
 use crate::ui::theme::{Theme, fade, metrics};
 
+/// 视觉嵌套引用块的安全最大 Div 嵌套层数，超出部分扁平化发射以根治深嵌套栈溢出。
+const MAX_VISUAL_QUOTE_DEPTH: usize = 8;
+
+/// 判断该顶层块是否无视觉容器装饰（可直接通过显式工作栈扁平发射，消除递归与多余 Div 嵌套）。
+#[inline]
+fn is_flat_transparent(kind: K) -> bool {
+    matches!(
+        kind,
+        K::List { .. } | K::ListChunk { .. } | K::ListItem { .. } | K::Paragraph | K::Empty
+    )
+}
+
+enum FlatWork<'a> {
+    Node {
+        node: &'a TopBlock,
+        include_own_gap: bool,
+    },
+    Lines {
+        start_line: usize,
+        end_line: usize,
+        visible_rows: std::ops::Range<usize>,
+    },
+}
+
 impl EditorView {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_block(
@@ -26,6 +50,499 @@ impl EditorView {
         window: &mut Window,
         cx: &App,
     ) -> AnyElement {
+        self.render_block_inner(node, width, 0.0, 0, theme, entity, measure_only, window, cx)
+    }
+
+    /// 迭代扁平化发射无容器装饰节点（`List`/`ListChunk`/`ListItem`/`Paragraph`/`Empty`），
+    /// 任意深度的嵌套列表均在 O(1) Rust 栈深与 O(1) GPUI Div 嵌套深度内完成渲染。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn collect_flat_block_elements(
+        &self,
+        root: &TopBlock,
+        include_root_gap: bool,
+        width: Pixels,
+        quote_depth: usize,
+        theme: Theme,
+        entity: &Entity<Self>,
+        measure_only: bool,
+        window: &mut Window,
+        cx: &App,
+        out: &mut Vec<AnyElement>,
+    ) {
+        let rows = self.editor.view_rows();
+        let (doc, _) = self.editor.view();
+        let mut work = vec![FlatWork::Node {
+            node: root,
+            include_own_gap: include_root_gap,
+        }];
+        let mut pending_gap = 0.0f32;
+        let mut tmp: Vec<FlatWork<'_>> = Vec::new();
+
+        while let Some(task) = work.pop() {
+            match task {
+                FlatWork::Lines {
+                    start_line,
+                    end_line,
+                    visible_rows,
+                } => {
+                    for line in start_line..end_line {
+                        for row in rows.first(line).max(visible_rows.start)
+                            ..rows.first(line + 1).min(visible_rows.end)
+                        {
+                            let el = self.editor_row(
+                                row,
+                                width,
+                                theme,
+                                entity,
+                                measure_only,
+                                window,
+                                cx,
+                            );
+                            if pending_gap > 0.0 {
+                                let gap = std::mem::take(&mut pending_gap);
+                                out.push(div().w_full().pt(px(gap)).child(el).into_any_element());
+                            } else {
+                                out.push(el);
+                            }
+                        }
+                    }
+                }
+                FlatWork::Node {
+                    node,
+                    include_own_gap,
+                } => {
+                    if !is_flat_transparent(node.kind) {
+                        let extra_gap = std::mem::take(&mut pending_gap);
+                        let el = self.render_block_inner(
+                            node,
+                            width,
+                            extra_gap,
+                            quote_depth,
+                            theme,
+                            entity,
+                            measure_only,
+                            window,
+                            cx,
+                        );
+                        out.push(el);
+                        continue;
+                    }
+                    if include_own_gap {
+                        pending_gap += node.gap_before;
+                    }
+                    // 开启「忽略连续空格与单个换行」时，实时模式将普通多行正文段落合并为单一流式排版块。
+                    let can_merge_paragraph = !self.editor.source
+                        && self.markdown_settings.ignore_line_break
+                        && node.kind == K::Paragraph
+                        && node.children.is_empty()
+                        && node.first_line < node.last_line
+                        && node.range.len() <= pumice_core::ROW_CHUNK_BYTES * 4
+                        && self.editor.view_syntax().is_some_and(|md| {
+                            (node.first_line..=node.last_line).all(|line| {
+                                let ls = doc.line_start(line);
+                                let le = doc.line_end(line);
+                                !md.is_block_picture_line(ls, le)
+                                    && md.alert_on_line(ls, le).is_none()
+                                    && md.link_def_on_line(ls, le).is_none()
+                                    && md.footnote_def_at(ls).is_none()
+                            })
+                        });
+                    if can_merge_paragraph {
+                        let el = self.editor_merged_paragraph(
+                            node.first_line,
+                            node.last_line,
+                            width,
+                            theme,
+                            entity,
+                            measure_only,
+                            window,
+                            cx,
+                        );
+                        if pending_gap > 0.0 {
+                            let gap = std::mem::take(&mut pending_gap);
+                            out.push(div().w_full().pt(px(gap)).child(el).into_any_element());
+                        } else {
+                            out.push(el);
+                        }
+                        continue;
+                    }
+                    let visible_rows = rows.row(doc, node.range.start)
+                        ..rows.row(doc, node.range.end.saturating_sub(1).max(node.range.start)) + 1;
+                    let end_content = node.last_line + 1;
+                    let mut next = node.first_line;
+                    tmp.clear();
+                    for child in &node.children {
+                        if next < child.first_line {
+                            tmp.push(FlatWork::Lines {
+                                start_line: next,
+                                end_line: child.first_line,
+                                visible_rows: visible_rows.clone(),
+                            });
+                        }
+                        tmp.push(FlatWork::Node {
+                            node: child,
+                            include_own_gap: true,
+                        });
+                        next = next.max(child.last_line + 1);
+                    }
+                    if next < end_content {
+                        tmp.push(FlatWork::Lines {
+                            start_line: next,
+                            end_line: end_content,
+                            visible_rows,
+                        });
+                    }
+                    work.extend(tmp.drain(..).rev());
+                }
+            }
+        }
+    }
+
+    /// 迭代展开超过最大可视化嵌套深度的引用块子树，防止病理级 `> > > ...` 触发栈溢出。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn render_flat_deep_quote(
+        &self,
+        root: &TopBlock,
+        width: Pixels,
+        effective_gap: f32,
+        border_color: Hsla,
+        theme: Theme,
+        entity: &Entity<Self>,
+        measure_only: bool,
+        window: &mut Window,
+        cx: &App,
+    ) -> AnyElement {
+        let rows = self.editor.view_rows();
+        let (doc, selection) = self.editor.view();
+        let editing_line = doc.line_at(selection.head);
+        let quote_separator = |line: usize| {
+            let (_, raw) = doc.line(line);
+            raw.contains('>') && raw.chars().all(|c| c == '>' || c.is_whitespace())
+        };
+        let inner = (width - px(14.)).max(px(80.));
+        let mut out: Vec<AnyElement> = Vec::new();
+        let mut stack: Vec<(&TopBlock, bool)> = vec![(root, false)];
+        let mut pending_gap = 0.0f32;
+        while let Some((cur, include_gap)) = stack.pop() {
+            if include_gap {
+                pending_gap += cur.gap_before;
+            }
+            if is_flat_transparent(cur.kind) {
+                let before_len = out.len();
+                self.collect_flat_block_elements(
+                    cur,
+                    false,
+                    inner,
+                    MAX_VISUAL_QUOTE_DEPTH,
+                    theme,
+                    entity,
+                    measure_only,
+                    window,
+                    cx,
+                    &mut out,
+                );
+                if pending_gap > 0.0 && out.len() > before_len {
+                    let gap = std::mem::take(&mut pending_gap);
+                    let first_el = out.remove(before_len);
+                    out.insert(
+                        before_len,
+                        div().w_full().pt(px(gap)).child(first_el).into_any_element(),
+                    );
+                }
+                continue;
+            }
+            if matches!(cur.kind, K::Quote | K::Alert(_) | K::QuoteChunk { .. }) {
+                if !cur.children.is_empty() {
+                    for child in cur.children.iter().rev() {
+                        stack.push((child, true));
+                    }
+                    continue;
+                }
+                let visible_rows = rows.row(doc, cur.range.start)
+                    ..rows.row(doc, cur.range.end.saturating_sub(1).max(cur.range.start)) + 1;
+                for line in cur.first_line..=cur.last_line {
+                    if quote_separator(line) && line < cur.last_line && line != editing_line {
+                        continue;
+                    }
+                    for row in rows.first(line).max(visible_rows.start)
+                        ..rows.first(line + 1).min(visible_rows.end)
+                    {
+                        let el = self.editor_row(
+                            row,
+                            inner,
+                            theme,
+                            entity,
+                            measure_only,
+                            window,
+                            cx,
+                        );
+                        if pending_gap > 0.0 {
+                            let gap = std::mem::take(&mut pending_gap);
+                            out.push(div().w_full().pt(px(gap)).child(el).into_any_element());
+                        } else {
+                            out.push(el);
+                        }
+                    }
+                }
+                continue;
+            }
+            let extra_gap = std::mem::take(&mut pending_gap);
+            out.push(self.render_block_inner(
+                cur,
+                inner,
+                extra_gap,
+                MAX_VISUAL_QUOTE_DEPTH,
+                theme,
+                entity,
+                measure_only,
+                window,
+                cx,
+            ));
+        }
+        let body = div()
+            .flex()
+            .flex_col()
+            .w(width)
+            .border_l(px(2.))
+            .border_color(border_color)
+            .pl(px(10.))
+            .children(out);
+        div()
+            .flex()
+            .pt(px(effective_gap))
+            .justify_center()
+            .w_full()
+            .child(body)
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn render_block_inner(
+        &self,
+        node: &TopBlock,
+        width: Pixels,
+        extra_gap: f32,
+        quote_depth: usize,
+        theme: Theme,
+        entity: &Entity<Self>,
+        measure_only: bool,
+        window: &mut Window,
+        cx: &App,
+    ) -> AnyElement {
+        let effective_gap = node.gap_before + extra_gap;
+        if is_flat_transparent(node.kind) {
+            let mut elements = Vec::new();
+            self.collect_flat_block_elements(
+                node,
+                false,
+                width,
+                quote_depth,
+                theme,
+                entity,
+                measure_only,
+                window,
+                cx,
+                &mut elements,
+            );
+            let body = div().flex().flex_col().w(width).children(elements);
+            return div()
+                .flex()
+                .pt(px(effective_gap))
+                .justify_center()
+                .w_full()
+                .child(body)
+                .into_any_element();
+        }
+
+        // 引用块与警告块：迭代剥离连续纯嵌套引用链，并限制可视化 Div 深度以防深嵌套栈溢出。
+        if matches!(node.kind, K::Quote | K::Alert(_) | K::QuoteChunk { .. }) {
+            let mut chain: Vec<(&TopBlock, Hsla, f32)> = Vec::new();
+            let mut cur = node;
+            let mut cur_gap = effective_gap;
+            loop {
+                let alert = match cur.kind {
+                    K::Alert(a) => Some(a),
+                    K::QuoteChunk { alert, .. } => alert,
+                    _ => None,
+                };
+                let color = match alert {
+                    Some(a) => theme.markdown.alerts[alert_meta(a).2],
+                    None => theme.borders.strong,
+                };
+                chain.push((cur, color.into(), cur_gap));
+                if cur.children.len() == 1
+                    && matches!(
+                        cur.children[0].kind,
+                        K::Quote | K::Alert(_) | K::QuoteChunk { .. }
+                    )
+                    && cur.first_line == cur.children[0].first_line
+                    && cur.last_line == cur.children[0].last_line
+                {
+                    let child = &cur.children[0];
+                    cur_gap = child.gap_before;
+                    cur = child;
+                } else {
+                    break;
+                }
+            }
+            if quote_depth >= MAX_VISUAL_QUOTE_DEPTH {
+                let (_, border_color, _) = chain[0];
+                return self.render_flat_deep_quote(
+                    cur,
+                    width,
+                    effective_gap,
+                    border_color,
+                    theme,
+                    entity,
+                    measure_only,
+                    window,
+                    cx,
+                );
+            }
+            let max_add = MAX_VISUAL_QUOTE_DEPTH.saturating_sub(quote_depth);
+            let visual_layers = chain.len().min(max_add);
+            let inner_width = (width - px(34. * visual_layers as f32)).max(px(80.));
+            let next_quote_depth = (quote_depth + visual_layers).min(MAX_VISUAL_QUOTE_DEPTH);
+            let inner_node = cur;
+            let mut inner_elements = Vec::new();
+            let rows = self.editor.view_rows();
+            let (doc, selection) = self.editor.view();
+            let first_of_quote = matches!(
+                inner_node.kind,
+                K::Quote | K::Alert(_) | K::QuoteChunk { first: true, .. }
+            );
+            let quote_separator = |line: usize| {
+                let (_, raw) = doc.line(line);
+                raw.contains('>') && raw.chars().all(|c| c == '>' || c.is_whitespace())
+            };
+            let editing_line = doc.line_at(selection.head);
+            let visible_rows = rows.row(doc, inner_node.range.start)
+                ..rows.row(
+                    doc,
+                    inner_node
+                        .range
+                        .end
+                        .saturating_sub(1)
+                        .max(inner_node.range.start),
+                ) + 1;
+            let mut next = inner_node.first_line;
+            let end_content = inner_node.last_line + 1;
+            for child in &inner_node.children {
+                for line in next..child.first_line {
+                    if (!first_of_quote || line > inner_node.first_line)
+                        && quote_separator(line)
+                        && line != editing_line
+                    {
+                        continue;
+                    }
+                    for row in rows.first(line).max(visible_rows.start)
+                        ..rows.first(line + 1).min(visible_rows.end)
+                    {
+                        inner_elements.push(self.editor_row(
+                            row,
+                            inner_width,
+                            theme,
+                            entity,
+                            measure_only,
+                            window,
+                            cx,
+                        ));
+                    }
+                }
+                if is_flat_transparent(child.kind) {
+                    self.collect_flat_block_elements(
+                        child,
+                        true,
+                        inner_width,
+                        next_quote_depth,
+                        theme,
+                        entity,
+                        measure_only,
+                        window,
+                        cx,
+                        &mut inner_elements,
+                    );
+                } else {
+                    inner_elements.push(self.render_block_inner(
+                        child,
+                        inner_width,
+                        0.0,
+                        next_quote_depth,
+                        theme,
+                        entity,
+                        measure_only,
+                        window,
+                        cx,
+                    ));
+                }
+                next = next.max(child.last_line + 1);
+            }
+            for line in next..end_content {
+                if quote_separator(line) && line < inner_node.last_line && line != editing_line {
+                    continue;
+                }
+                if line > next && quote_separator(line - 1) {
+                    inner_elements.push(div().h(px(13.)).into_any_element());
+                }
+                for row in rows.first(line).max(visible_rows.start)
+                    ..rows.first(line + 1).min(visible_rows.end)
+                {
+                    inner_elements.push(self.editor_row(
+                        row,
+                        inner_width,
+                        theme,
+                        entity,
+                        measure_only,
+                        window,
+                        cx,
+                    ));
+                }
+            }
+            // 由内向外迭代包裹可视化引用左边框。
+            let mut wrapped = div()
+                .flex()
+                .flex_col()
+                .w(inner_width)
+                .children(inner_elements);
+            for (idx, (_, color, layer_gap)) in chain[..visual_layers].iter().enumerate().rev() {
+                let layer_w = (width - px(34. * idx as f32)).max(px(80.));
+                let bordered = div()
+                    .flex()
+                    .flex_col()
+                    .w(layer_w)
+                    .border_l(px(4.))
+                    .border_color(*color)
+                    .px(px(15.))
+                    .child(wrapped);
+                wrapped = if idx == 0 {
+                    div()
+                        .flex()
+                        .pt(px(*layer_gap))
+                        .justify_center()
+                        .w_full()
+                        .child(bordered)
+                } else {
+                    div()
+                        .flex()
+                        .pt(px(*layer_gap))
+                        .w_full()
+                        .child(bordered)
+                };
+            }
+            return wrapped.into_any_element();
+        }
+
+        let wrap_extra_gap = |el: AnyElement| {
+            if extra_gap > 0.0 {
+                div().w_full().pt(px(extra_gap)).child(el).into_any_element()
+            } else {
+                el
+            }
+        };
+
         let mut body = div().flex().flex_col().w(width);
         let mut first_content = node.first_line;
         let mut end_content = node.last_line + 1;
@@ -35,22 +552,10 @@ impl EditorView {
                 let (next_body, expanded) = self.apply_details_container(body, node, theme, entity);
                 body = next_body;
                 if node.kind == K::DetailsHeader || !expanded {
-                    return body.pt(px(node.gap_before)).into_any_element();
+                    return body.pt(px(effective_gap)).into_any_element();
                 }
                 first_content += 2;
                 end_content -= 1;
-            }
-            K::Quote | K::Alert(_) | K::QuoteChunk { .. } => {
-                let alert = match node.kind {
-                    K::Alert(a) => Some(a),
-                    K::QuoteChunk { alert, .. } => alert,
-                    _ => None,
-                };
-                let color = match alert {
-                    Some(a) => theme.markdown.alerts[alert_meta(a).2],
-                    None => theme.borders.strong,
-                };
-                body = body.border_l(px(4.)).border_color(color).px(px(15.));
             }
             K::FootnoteDef | K::LinkDef => {
                 // 对齐 Typora `.footnotes`：`font-size: 0.9rem; opacity: 0.8;`。
@@ -75,7 +580,7 @@ impl EditorView {
             }
             K::Code if self.is_mermaid_top_block(node) => {
                 // 抽出独立函数避免增大递归的 `render_block` 栈帧（Windows 调试构建 1 MiB 栈限）。
-                return self.render_mermaid_block(
+                return wrap_extra_gap(self.render_mermaid_block(
                     node,
                     width,
                     theme,
@@ -83,7 +588,7 @@ impl EditorView {
                     measure_only,
                     window,
                     cx,
-                );
+                ));
             }
             K::Code if self.is_math_top_block(node) => {
                 if let Some(el) = self.render_math_top_block(
@@ -95,7 +600,7 @@ impl EditorView {
                     window,
                     cx,
                 ) {
-                    return el;
+                    return wrap_extra_gap(el);
                 }
             }
             K::Code | K::CodeChunk { .. } => {
@@ -108,7 +613,7 @@ impl EditorView {
                     window,
                     cx,
                 ) {
-                    return el;
+                    return wrap_extra_gap(el);
                 }
             }
             K::Toc => {
@@ -133,7 +638,7 @@ impl EditorView {
                     window,
                     cx,
                 ) {
-                    return el;
+                    return wrap_extra_gap(el);
                 }
             }
             K::Html => {
@@ -146,70 +651,30 @@ impl EditorView {
                     window,
                     cx,
                 ) {
-                    return el;
+                    return wrap_extra_gap(el);
                 }
             }
             _ => {}
         }
 
         let rows = self.editor.view_rows();
-        let quoted = matches!(node.kind, K::Quote | K::Alert(_) | K::QuoteChunk { .. });
         let is_footnote_def = node.kind == K::FootnoteDef;
-        let first_of_quote = matches!(
-            node.kind,
-            K::Quote | K::Alert(_) | K::QuoteChunk { first: true, .. }
-        );
-        let inner = if quoted {
-            (width - px(34.)).max(px(80.))
-        } else if node.kind == K::FrontMatter {
+        let inner = if node.kind == K::FrontMatter {
             (width - px(32. * self.scale.text_scale)).max(px(1.))
         } else {
             width
         };
         let (doc, selection) = self.editor.view();
-        let quote_separator = |line: usize| {
-            let (_, raw) = doc.line(line);
-            raw.contains('>') && raw.chars().all(|c| c == '>' || c.is_whitespace())
-        };
         let editing_line = doc.line_at(selection.head);
         let visible_rows = rows.row(doc, node.range.start)
             ..rows.row(doc, node.range.end.saturating_sub(1).max(node.range.start)) + 1;
 
         let mut next = first_content;
-        // 开启「忽略连续空格与单个换行」时，实时模式将普通多行正文段落合并为单一流式排版块。
-        let can_merge_paragraph = !self.editor.source
-            && self.markdown_settings.ignore_line_break
-            && node.kind == K::Paragraph
-            && node.children.is_empty()
-            && node.first_line < node.last_line
-            && node.range.len() <= pumice_core::ROW_CHUNK_BYTES * 4
-            && self.editor.view_syntax().is_some_and(|md| {
-                (node.first_line..=node.last_line).all(|line| {
-                    let ls = doc.line_start(line);
-                    let le = doc.line_end(line);
-                    !md.is_block_picture_line(ls, le)
-                        && md.alert_on_line(ls, le).is_none()
-                        && md.link_def_on_line(ls, le).is_none()
-                        && md.footnote_def_at(ls).is_none()
-                })
-            });
-        if can_merge_paragraph {
-            body = body.child(self.editor_merged_paragraph(
-                node.first_line,
-                node.last_line,
-                inner,
-                theme,
-                entity,
-                measure_only,
-                window,
-                cx,
-            ));
-            next = end_content;
-        }
         for child in &node.children {
             for line in next..child.first_line {
-                if ((quoted && (!first_of_quote || line > node.first_line) && quote_separator(line))
-                    || (is_footnote_def && line > node.first_line && doc.line(line).1.trim().is_empty()))
+                if is_footnote_def
+                    && line > node.first_line
+                    && doc.line(line).1.trim().is_empty()
                     && line != editing_line
                 {
                     continue;
@@ -230,9 +695,11 @@ impl EditorView {
             }
             if is_footnote_def && child.kind != K::Paragraph {
                 let indent = px(16. * self.scale.text_scale);
-                let child_el = self.render_block(
+                let child_el = self.render_block_inner(
                     child,
                     (inner - indent).max(px(80.)),
+                    0.0,
+                    quote_depth,
                     theme,
                     entity,
                     measure_only,
@@ -241,9 +708,11 @@ impl EditorView {
                 );
                 body = body.child(div().w_full().pl(indent).child(child_el));
             } else {
-                body = body.child(self.render_block(
+                body = body.child(self.render_block_inner(
                     child,
                     inner,
+                    0.0,
+                    quote_depth,
                     theme,
                     entity,
                     measure_only,
@@ -255,15 +724,12 @@ impl EditorView {
         }
 
         for line in next..end_content {
-            if ((quoted && quote_separator(line))
-                || (is_footnote_def && doc.line(line).1.trim().is_empty()))
+            if is_footnote_def
+                && doc.line(line).1.trim().is_empty()
                 && line < node.last_line
                 && line != editing_line
             {
                 continue;
-            }
-            if quoted && line > next && quote_separator(line - 1) {
-                body = body.child(div().h(px(13.)));
             }
             for row in
                 rows.first(line).max(visible_rows.start)..rows.first(line + 1).min(visible_rows.end)
@@ -289,7 +755,7 @@ impl EditorView {
 
         div()
             .flex()
-            .pt(px(node.gap_before))
+            .pt(px(effective_gap))
             .justify_center()
             .w_full()
             .child(body)

@@ -84,7 +84,7 @@ fn push_builtin_bindings(out: &mut Vec<KeyBinding>) {
     ]);
 }
 
-/// 将 59 项可自定义命令的当前生效键位注册到 GPUI `Keymap`。
+/// 将 61 项可自定义命令的当前生效键位注册到 GPUI `Keymap`。
 fn push_customizable_bindings(resolved: &ResolvedShortcuts, out: &mut Vec<KeyBinding>) {
     for meta in SHORTCUT_CATALOG {
         let context = match meta.scope {
@@ -170,6 +170,8 @@ fn binding_for_command(
         ShortcutCommandId::FormatQuote => KeyBinding::new(key, Quote, context),
         ShortcutCommandId::FormatOrderedList => KeyBinding::new(key, OrderedList, context),
         ShortcutCommandId::FormatUnorderedList => KeyBinding::new(key, UnorderedList, context),
+        ShortcutCommandId::FormatIndent => KeyBinding::new(key, Indent, context),
+        ShortcutCommandId::FormatOutdent => KeyBinding::new(key, Outdent, context),
         ShortcutCommandId::EditExitCodeBlock => KeyBinding::new(key, ExitCodeBlock, context),
         ShortcutCommandId::TableDeleteRow => KeyBinding::new(key, TableDeleteRow, context),
     }

@@ -833,11 +833,7 @@ impl Markdown {
         self.tables.sort_by_key(|t| t.start);
         self.setext_lines.sort_by_key(|item| item.start);
         self.front_matter_lines.sort_by_key(|item| item.start);
-        self.blocks.sort_by(|a, b| {
-            a.first_line
-                .cmp(&b.first_line)
-                .then(b.last_line.cmp(&a.last_line))
-        });
+        self.blocks.sort_by(super::parse::block_sort_cmp);
         self.rebuild_indices();
     }
 

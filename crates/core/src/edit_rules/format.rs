@@ -108,19 +108,36 @@ fn enclosing_top_block_range(text: &str, md: &Markdown, at: usize) -> Span {
     if let Some(span) = best {
         let block_start = text[..span.start].rfind('\n').map_or(0, |p| p + 1);
         let mut block_end = span.end.min(text.len());
-        if block_end > block_start && text.as_bytes()[block_end - 1] == b'\n' {
-            block_end -= 1;
-            if block_end > block_start && text.as_bytes()[block_end - 1] == b'\r' {
-                block_end -= 1;
-            }
-        } else if block_end < text.len()
+        if block_end < text.len()
+            && block_end > block_start
+            && !matches!(text.as_bytes()[block_end - 1], b'\n' | b'\r')
             && !matches!(text.as_bytes()[block_end], b'\n' | b'\r')
         {
             block_end = text[block_end..]
                 .find('\n')
                 .map_or(text.len(), |i| block_end + i);
-            if block_end > block_start && text.as_bytes()[block_end - 1] == b'\r' {
-                block_end -= 1;
+        }
+        // 剥离块尾被解析器包含的全部尾随空行与行尾换行符，使 `block_end` 精准落在末行非空正文末尾。
+        while block_end > block_start {
+            let before_nl = if block_end >= block_start + 2
+                && &text.as_bytes()[block_end - 2..block_end] == b"\r\n"
+            {
+                block_end - 2
+            } else if text.as_bytes()[block_end - 1] == b'\n' {
+                block_end - 1
+            } else if text.as_bytes()[block_end - 1] == b'\r' {
+                block_end - 1
+            } else {
+                break;
+            };
+            let line_start = text[block_start..before_nl]
+                .rfind('\n')
+                .map_or(block_start, |rel| block_start + rel + 1);
+            if text[line_start..before_nl].trim().is_empty() && line_start > block_start {
+                block_end = line_start;
+            } else {
+                block_end = before_nl;
+                break;
             }
         }
         block_start..block_end
@@ -590,6 +607,15 @@ fn contiguous_list_range(text: &str, line_start: usize, line_end: usize) -> Span
                 scan_start = prev_start;
                 continue;
             }
+        } else if cur_quote == 0 && !prev_line.trim().is_empty() {
+            let lead = prev_line
+                .bytes()
+                .take_while(|&b| b == b' ' || b == b'\t')
+                .count();
+            if crate::list::indent_columns_cm(&prev_line[..lead]) > cur_indent_cols {
+                scan_start = prev_start;
+                continue;
+            }
         }
         break;
     }
@@ -622,6 +648,15 @@ fn contiguous_list_range(text: &str, line_start: usize, line_end: usize) -> Span
             }
             if cols > cur_indent_cols {
                 // 跨过属于当前项的子列表或续行；仅保留 trailing 范围到最后一个同级项之后。
+                scan_end = next_end;
+                continue;
+            }
+        } else if cur_quote == 0 && !next_line.trim().is_empty() {
+            let lead = next_line
+                .bytes()
+                .take_while(|&b| b == b' ' || b == b'\t')
+                .count();
+            if crate::list::indent_columns_cm(&next_line[..lead]) > cur_indent_cols {
                 scan_end = next_end;
                 continue;
             }
@@ -809,10 +844,53 @@ fn plan_indent_or_outdent(
                 expand_owner: None,
             };
         }
+        // 对齐 Typora 1.14.9 `lessIndent`：普通段落/标题行减少缩进时剥离行首 `\t` 或 1–2 个空格。
+        let value = &text[start..end];
+        let mut out = String::with_capacity(value.len());
+        let mut delta_anchor: isize = 0;
+        let mut delta_head: isize = 0;
+        let mut line_start = start;
+        let mut touched = false;
+        for (idx, row) in value.split('\n').enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            let cr = if row.ends_with('\r') { "\r" } else { "" };
+            let line = row.strip_suffix('\r').unwrap_or(row);
+            let removed = if line.starts_with('\t') {
+                1
+            } else {
+                line.bytes().take(2).take_while(|&b| b == b' ').count()
+            };
+            if removed > 0 {
+                touched = true;
+                out.push_str(&line[removed..]);
+                if sel.anchor > line_start {
+                    delta_anchor -= (sel.anchor - line_start).min(removed) as isize;
+                }
+                if sel.head > line_start {
+                    delta_head -= (sel.head - line_start).min(removed) as isize;
+                }
+            } else {
+                out.push_str(line);
+            }
+            out.push_str(cr);
+            line_start += row.len() + 1;
+        }
+        if !touched {
+            return EditPlan {
+                range: sel.head..sel.head,
+                replacement: String::new(),
+                selection: sel,
+                expand_owner: None,
+            };
+        }
+        let anchor = (sel.anchor as isize + delta_anchor).max(start as isize) as usize;
+        let head = (sel.head as isize + delta_head).max(start as isize) as usize;
         return EditPlan {
-            range: sel.head..sel.head,
-            replacement: String::new(),
-            selection: sel,
+            range: start..end,
+            replacement: out,
+            selection: Selection { anchor, head },
             expand_owner: None,
         };
     }
@@ -914,6 +992,10 @@ fn plan_insert_paragraph_before(text: &str, md: &Markdown, at: usize, nl: &str) 
     }
 }
 
+fn strip_leading_newline(s: &str) -> Option<&str> {
+    s.strip_prefix("\r\n").or_else(|| s.strip_prefix('\n'))
+}
+
 fn plan_insert_paragraph_after(text: &str, md: &Markdown, at: usize, nl: &str) -> EditPlan {
     let block = enclosing_top_block_range(text, md, at);
     let tail = &text[block.end..];
@@ -922,14 +1004,17 @@ fn plan_insert_paragraph_after(text: &str, md: &Markdown, at: usize, nl: &str) -
         let caret = block.end + replacement.len();
         return edit(block.end..block.end, replacement, caret);
     }
-    let double_nl = format!("{nl}{nl}");
-    if tail.starts_with(&double_nl) {
-        let caret = block.end + double_nl.len();
-        return edit(block.end..block.end, double_nl, caret);
-    }
-    if tail == nl {
-        let end = text.len();
-        return edit(end..end, nl, end + nl.len());
+    if let Some(after_first) = strip_leading_newline(tail) {
+        if after_first.is_empty() {
+            // 文末孤立单换行（如 `"- a\n"`）：补齐 1 个换行，使新空段按 `\n\n` 规则可见。
+            let end = text.len();
+            return edit(end..end, nl, end + nl.len());
+        }
+        if strip_leading_newline(after_first).is_some() {
+            let replacement = format!("{nl}{nl}");
+            let caret = block.end + replacement.len();
+            return edit(block.end..block.end, replacement, caret);
+        }
     }
     let replacement = format!("{nl}{nl}{nl}");
     let caret = block.end + nl.len() * 2;
@@ -1648,6 +1733,45 @@ mod tests {
         let (out, sel) = apply(code, Selection::caret(10), FormatCmd::InsertParagraphAfter);
         assert_eq!(out, "```rust\nlet a = 1;\n```\n\n\n\n下一段");
         assert_eq!(sel, Selection::caret("```rust\nlet a = 1;\n```\n\n".len()));
+
+        // 有序/无序/嵌套列表内按 Ctrl+Enter（InsertParagraphAfter）在列表下方新建独立段落块，
+        // 且无论列表处于文末、后接单换行、后接空段还是后接下一块，光标均落在可见的顶层 Empty 段落（item_depth == 0）。
+        for (src, caret_probe) in [
+            ("- 第一项", "第一项"),
+            ("- 第一项\n", "第一项"),
+            ("- 第一项\n\n", "第一项"),
+            ("- 第一项\n- 第二项\n\n下一段", "第一项"),
+            ("1. 第一项\n2. 第二项\n下一段", "第一项"),
+            ("- 一级\n  - 二级\n    - 三级\n      - 四级\n\n后文", "四级"),
+        ] {
+            let at = src.find(caret_probe).unwrap();
+            let (out, sel) = apply(src, Selection::caret(at), FormatCmd::InsertParagraphAfter);
+            let doc = crate::Document::new(&out);
+            let md = Markdown::parse(&out);
+            let tree = crate::BlockTree::build(&out, &md);
+            let line = doc.line_at(sel.head);
+            assert!(
+                !crate::blocks::is_live_separator_blank_line(
+                    |l| doc.is_blank_line(l),
+                    line,
+                    doc.line_count(),
+                ),
+                "InsertParagraphAfter 光标不应落在隐藏分隔空行: src={src:?} out={out:?} sel={sel:?} line={line}"
+            );
+            assert!(
+                tree.items
+                    .iter()
+                    .any(|b| b.kind == crate::TopBlockKind::Empty && b.first_line == line),
+                "InsertParagraphAfter 必须在 BlockTree 中生成光标所在可见 Empty 块: src={src:?} out={out:?} line={line}"
+            );
+            let ls = doc.line_start(line);
+            let le = doc.line_end(line);
+            assert_eq!(
+                md.item_depth_on_line(ls, &doc.slice(ls..le)),
+                0,
+                "Ctrl+Enter 新建段落块应脱离列表缩进: src={src:?} out={out:?} line={line}"
+            );
+        }
     }
 
     #[test]
@@ -2049,5 +2173,25 @@ mod tests {
         assert_eq!(out, "> 引用文本");
         let (out, _) = apply(&out, Selection::caret(2), FormatCmd::Outdent);
         assert_eq!(out, "引用文本");
+
+        // 普通段落：Indent 无操作（不插入空格），Outdent 剥离行首 `\t` 或 1–2 空格（对齐 Typora lessIndent）。
+        let (out, _) = apply("普通段落", Selection::caret(3), FormatCmd::Indent);
+        assert_eq!(out, "普通段落");
+        let (out, sel) = apply("  带缩进段落", Selection::caret(5), FormatCmd::Outdent);
+        assert_eq!(out, "带缩进段落");
+        assert_eq!(sel, Selection::caret(3));
+        let tab_para = "首行\n\t制表符续行";
+        let at_tab = tab_para.find("制表符").unwrap() + "制".len();
+        let (out, sel) = apply(tab_para, Selection::caret(at_tab), FormatCmd::Outdent);
+        assert_eq!(out, "首行\n制表符续行");
+        assert_eq!(sel, Selection::caret(at_tab - 1));
+
+        // 多级有序列表嵌套调整：Ctrl+] / Ctrl+[ 联动重排编号。
+        let ol = "1. 一\n2. 二\n3. 三";
+        let at_two = ol.find("二").unwrap();
+        let (out, sel) = apply(ol, Selection::caret(at_two), FormatCmd::Indent);
+        assert_eq!(out, "1. 一\n   1. 二\n2. 三");
+        let (out, _) = apply(&out, sel, FormatCmd::Outdent);
+        assert_eq!(out, "1. 一\n2. 二\n3. 三");
     }
 }

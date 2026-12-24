@@ -15,6 +15,164 @@ pub(super) struct GuardOutput<'a> {
     pub masked: Cow<'a, str>,
     pub pending_fences: Vec<PendingFence>,
     pub skip_math_line: Option<usize>,
+    /// 已闭合围栏代码块的相对行号闭区间列表（供空列表项虚拟占位跳过代码块内部）。
+    pub closed_code_ranges: Vec<(usize, usize)>,
+}
+
+/// 空列表项虚拟占位映射：仅当存在紧贴非空行的空列表项（如 `- a\n  - `）时，
+/// 在送入 `pulldown_cmark` 的临时副本对应行尾注入单字节 `'a'` 并将事件偏移 `O(log K)` 回映回原始文本。
+pub(super) struct EmptyListSentinelMap {
+    /// 每个虚拟字节在原始 `masked` 中的插入偏移（严格递增，每处插入 1 字节 `'a'`）。
+    ins_orig: Vec<usize>,
+}
+
+impl EmptyListSentinelMap {
+    #[inline]
+    pub(super) fn map_offset(&self, aug_off: usize) -> usize {
+        if self.ins_orig.is_empty() {
+            return aug_off;
+        }
+        let mut lo = 0usize;
+        let mut hi = self.ins_orig.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.ins_orig[mid] + mid < aug_off {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        aug_off - lo
+    }
+
+    #[inline]
+    pub(super) fn map_span(&self, aug_range: Span) -> Span {
+        self.map_offset(aug_range.start)..self.map_offset(aug_range.end)
+    }
+}
+
+/// 校验缩进超过 3 列的空列表项是否归属有效祖先列表链（逐级满足 `parent.content_col <= child <= parent.content_col + 3` 直到 `<= 3`），
+/// 避免将 4 空格缩进代码块内的 `- ` 误识别为嵌套列表项。
+fn has_valid_list_ancestor_chain(
+    lines: &[(usize, &str)],
+    rel_line: usize,
+    quote: &str,
+    mut target_cols: usize,
+) -> bool {
+    let mut scan = rel_line;
+    while target_cols > 3 {
+        let mut found_parent = false;
+        while scan > 0 {
+            scan -= 1;
+            let body = lines[scan].1;
+            let rest = if quote.is_empty() {
+                body
+            } else if let Some(r) = body.strip_prefix(quote) {
+                r
+            } else {
+                return false;
+            };
+            if rest.trim().is_empty() {
+                if rest.is_empty() {
+                    return false;
+                }
+                continue;
+            }
+            if let Some(pre) = crate::list::parse_prefix(body)
+                && !pre.marker.is_empty()
+                && pre.quote == quote
+            {
+                let p_cols = crate::list::indent_columns_cm(&pre.indent);
+                if p_cols < target_cols {
+                    let p_content_col =
+                        crate::list::indent_columns_cm(&body[pre.quote.len()..pre.content]);
+                    if target_cols >= p_content_col && target_cols <= p_content_col + 3 {
+                        target_cols = p_cols;
+                        found_parent = true;
+                        break;
+                    }
+                    return false;
+                }
+                continue;
+            }
+            let lead_len = rest
+                .bytes()
+                .take_while(|&b| b == b' ' || b == b'\t')
+                .count();
+            if lead_len == 0 {
+                return false;
+            }
+        }
+        if !found_parent {
+            return false;
+        }
+    }
+    true
+}
+
+/// 为紧贴非空行的空列表项（如 `- a\n- `、`- a\n  - `、`  - a\n    - `、`1. a\n   1. `、`> - a\n>   - `）
+/// 在送入 `pulldown_cmark` 的临时副本末尾注入单字节 `'a'` 占位符，规避 CommonMark §4.3 Setext H2 劫持
+/// 与 §5.2 空列表项无法打断父项段落的限制。无此类行时零分配直接借用原文。
+pub(super) fn inject_empty_list_sentinels<'a>(
+    masked: &'a str,
+    closed_code_ranges: &[(usize, usize)],
+) -> (Cow<'a, str>, EmptyListSentinelMap) {
+    let mut lines: Vec<(usize, &str)> = Vec::new();
+    let mut pos = 0usize;
+    for raw in masked.split_inclusive('\n') {
+        let body = raw.trim_end_matches(['\r', '\n']);
+        lines.push((pos, body));
+        pos += raw.len();
+    }
+
+    let in_closed_code = |rel_line: usize| -> bool {
+        closed_code_ranges
+            .iter()
+            .any(|&(open, close)| rel_line >= open && rel_line <= close)
+    };
+
+    let mut ins_orig: Vec<usize> = Vec::new();
+    for (rel_line, &(rel_start, body)) in lines.iter().enumerate() {
+        if rel_line == 0 || in_closed_code(rel_line) {
+            continue;
+        }
+        let prev_body = lines[rel_line - 1].1;
+        if prev_body.trim().is_empty() {
+            continue;
+        }
+        let Some(pre) = crate::list::parse_prefix(body) else {
+            continue;
+        };
+        if pre.marker.is_empty() || pre.has_content {
+            continue;
+        }
+        let indent_cols = crate::list::indent_columns_cm(&pre.indent);
+        if indent_cols > 3 && !has_valid_list_ancestor_chain(&lines, rel_line, &pre.quote, indent_cols)
+        {
+            continue;
+        }
+        // 插入点放在当前行正文末尾（`\r`/`\n` 之前），保持原有换行符与前缀字节完全不动。
+        ins_orig.push(rel_start + body.len());
+    }
+
+    if ins_orig.is_empty() {
+        return (
+            Cow::Borrowed(masked),
+            EmptyListSentinelMap {
+                ins_orig: Vec::new(),
+            },
+        );
+    }
+
+    let mut out = String::with_capacity(masked.len() + ins_orig.len());
+    let mut prev = 0usize;
+    for &ins in &ins_orig {
+        out.push_str(&masked[prev..ins]);
+        out.push('a');
+        prev = ins;
+    }
+    out.push_str(&masked[prev..]);
+    (Cow::Owned(out), EmptyListSentinelMap { ins_orig })
 }
 
 struct FenceCandidate {
@@ -121,14 +279,25 @@ fn parse_fence_candidate(
     })
 }
 
-/// 判断该行是否为潜在的 Setext 下划线行（行首 0–3 空格 + 全 `-` 或全 `=` + 可选尾随空白）。
-/// 返回 `(字符, 连续数量)`。
-fn parse_setext_candidate(body: &str) -> Option<(u8, usize)> {
-    let indent = body.bytes().take_while(|&b| b == b' ').count();
-    if indent > 3 {
-        return None;
+/// 判断该行是否为潜在的 Setext 下划线行（剥离可选引用前缀与嵌套列表容器缩进后为全 `-` 或全 `=`）。
+/// 返回 `(字符, 连续数量)`；带尾随空格/制表符的单个 `-`（如 `- ` / `  - ` / `    - `）属于空无序列表项，
+/// 绝不视为 Setext 候选。
+fn parse_setext_candidate(prev_body: Option<&str>, body: &str) -> Option<(u8, usize)> {
+    let prefix = strip_container_prefix(body);
+    let after_quote = &body[prefix..];
+    let indent = after_quote.bytes().take_while(|&b| b == b' ').count();
+    if indent > 3 && prefix == 0 {
+        // 顶层 4+ 空格只有在上一行本身是列表/引用或带缩进续行时，才可能作为列表内部 Setext 下划线出现。
+        let prev_in_container = prev_body.is_some_and(|p| {
+            crate::list::parse_prefix(p).is_some()
+                || p.as_bytes().first().is_some_and(|b| matches!(b, b' ' | b'\t'))
+        });
+        if !prev_in_container {
+            return None;
+        }
     }
-    let trimmed = body[indent..].trim_end_matches([' ', '\t']);
+    let raw_tail = &after_quote[indent..];
+    let trimmed = raw_tail.trim_end_matches([' ', '\t']);
     if trimmed.is_empty() {
         return None;
     }
@@ -136,11 +305,14 @@ fn parse_setext_candidate(body: &str) -> Option<(u8, usize)> {
     if !matches!(first, b'-' | b'=') {
         return None;
     }
-    if trimmed.bytes().all(|b| b == first) {
-        Some((first, trimmed.len()))
-    } else {
-        None
+    if !trimmed.bytes().all(|b| b == first) {
+        return None;
     }
+    // 单个 `-` 后紧跟空白（`- ` / `-\t`）是有效空无序列表项，绝不能当成 Setext 候选掩码为 `x `。
+    if first == b'-' && trimmed.len() == 1 && raw_tail.len() > 1 {
+        return None;
+    }
+    Some((first, trimmed.len()))
 }
 
 /// 判断该行是否为独占 `$$` 或 `\[` 围栏行（行首 0–3 空格 + 定界符 + 可选尾随空白）。
@@ -240,7 +412,7 @@ pub fn needs_editing_line_guard(prev_line: Option<&str>, current_line: &str) -> 
     }
     if let Some(prev) = prev_line
         && !prev.trim().is_empty()
-        && parse_setext_candidate(body).is_some()
+        && parse_setext_candidate(Some(prev.trim_end_matches(['\r', '\n'])), body).is_some()
     {
         return true;
     }
@@ -262,6 +434,7 @@ pub(super) fn prepare_fences_and_edit_line<'a>(
             masked: Cow::Borrowed(source),
             pending_fences: Vec::new(),
             skip_math_line: None,
+            closed_code_ranges: Vec::new(),
         };
     }
 
@@ -340,7 +513,7 @@ pub(super) fn prepare_fences_and_edit_line<'a>(
         if prev_body.trim().is_empty() {
             continue;
         }
-        if let Some((_, count)) = parse_setext_candidate(body) {
+        if let Some((_, count)) = parse_setext_candidate(Some(prev_body), body) {
             let abs_line = base_line + rel_line;
             if editing_line == Some(abs_line) || count < 2 {
                 setext_mask_lines.push(rel_line);
@@ -385,6 +558,7 @@ pub(super) fn prepare_fences_and_edit_line<'a>(
             masked: Cow::Borrowed(source),
             pending_fences,
             skip_math_line,
+            closed_code_ranges,
         };
     }
 
@@ -422,6 +596,7 @@ pub(super) fn prepare_fences_and_edit_line<'a>(
         masked: Cow::Owned(String::from_utf8(bytes).expect("围栏与编辑行掩码必须保留 UTF-8")),
         pending_fences,
         skip_math_line,
+        closed_code_ranges,
     }
 }
 
@@ -536,5 +711,120 @@ mod tests {
         let stats = crate::count_doc_stats("-", MarkdownOptions::all());
         assert_eq!(stats.words, 0);
         assert_eq!(stats.chars, 1);
+    }
+
+    #[test]
+    fn empty_unordered_and_nested_list_items_never_become_literal_dash_or_setext_heading() {
+        // 完整复现截图场景：1 级项下回车 `- `、2 级项下回车 `  - `、2 级项下再缩进 3 级 `    - `。
+        let doc = concat!(
+            "- 普通行内代码：`const version = \"1.14.9\";`\n",
+            "- \n",
+            "  - 包含反引号的行内代码：``使用 `双反引号` 包裹单反引号``\n",
+            "  - \n",
+            "  - CommonMark 空格裁剪规则：`` `code` `` 与 `` spaced ``\n",
+            "  - \n",
+            "  - 空反引号与特殊符号：`<div>&amp;</div>`\n",
+            "    - "
+        );
+
+        for editing in [None, Some(1), Some(3), Some(5), Some(7)] {
+            let md = Markdown::parse_live(doc, MarkdownOptions::all(), editing);
+            assert!(
+                md.headings.is_empty() && md.setext_lines.is_empty(),
+                "空无序列表项绝不应触发 Setext 标题 (editing={editing:?}): headings={:?} setext={:?}",
+                md.headings,
+                md.setext_lines
+            );
+            assert_eq!(
+                md.item_marks.len(),
+                8,
+                "8 行（含 4 个空列表项）均应解析为独立列表项 (editing={editing:?})"
+            );
+
+            // 验证每一行深度与标记隐藏区间精确无偏移。
+            let expected_depths = [1usize, 1, 2, 2, 2, 2, 2, 3];
+            let mut offset = 0usize;
+            for (line_idx, raw_line) in doc.split_inclusive('\n').enumerate() {
+                let body = raw_line.trim_end_matches('\n');
+                assert_eq!(
+                    md.item_depth_on_line(offset, body),
+                    expected_depths[line_idx],
+                    "第 {line_idx} 行 `{body}` 列表深度应为 {} (editing={editing:?})",
+                    expected_depths[line_idx]
+                );
+                let mark = md
+                    .item_mark_on_line(offset, body)
+                    .unwrap_or_else(|| panic!("第 {line_idx} 行 `{body}` 缺少 ItemMark"));
+                assert_eq!(
+                    &doc[mark.marker.clone()],
+                    "- ",
+                    "第 {line_idx} 行标记切片应精确对应 `- `"
+                );
+                offset += raw_line.len();
+            }
+        }
+
+        // 连续多层嵌套空子项（含 `- ` / `* ` / `+ ` / `1. ` / 引用内列表）均立即解析为对应层级。
+        for (sample, expected_marks, last_depth) in [
+            ("- a\n  - ", 2, 2),
+            ("- a\n  * ", 2, 2),
+            ("- a\n  + ", 2, 2),
+            ("1. a\n   1. ", 2, 2),
+            ("- a\n  - \n    - \n      - ", 4, 4),
+            ("> - a\n>   - ", 2, 2),
+            ("普通段落\n- ", 1, 1),
+        ] {
+            let md = Markdown::parse_live(sample, MarkdownOptions::all(), None);
+            assert!(
+                md.headings.is_empty() && md.setext_lines.is_empty(),
+                "`{sample:?}` 不应触发 Setext 标题"
+            );
+            assert_eq!(
+                md.item_marks.len(),
+                expected_marks,
+                "`{sample:?}` 应生成 {expected_marks} 个列表标记"
+            );
+            let last_start = sample.rfind('\n').map_or(0, |i| i + 1);
+            assert_eq!(
+                md.item_depth_on_line(last_start, &sample[last_start..]),
+                last_depth,
+                "`{sample:?}` 末行深度应为 {last_depth}"
+            );
+        }
+
+        // 反向守护：空行后 4 空格 `    - ` 仍为缩进代码块；代码块内部 `- a\n  - ` 不受占位影响；
+        // 裸单字符 `-` / `    -` 既不成列表也不成 Setext；真实 `标题\n---` 离开编辑行仍为 Setext H2。
+        let indented_code = "段落\n\n    - ";
+        let md_code = Markdown::parse_live(indented_code, MarkdownOptions::all(), None);
+        assert!(md_code.item_marks.is_empty());
+        assert!(
+            md_code
+                .blocks
+                .iter()
+                .any(|b| b.kind == BlockKind::Code)
+        );
+
+        let fenced = "```md\n- a\n  - \n```";
+        let md_fence = Markdown::parse_live(fenced, MarkdownOptions::all(), None);
+        assert!(md_fence.item_marks.is_empty());
+        assert_eq!(md_fence.code_blocks.len(), 1);
+
+        let nested_bare_dash = "- 一级\n  - 二级\n    -";
+        let md_bare = Markdown::parse_live(nested_bare_dash, MarkdownOptions::all(), Some(2));
+        assert!(md_bare.headings.is_empty());
+        assert_eq!(md_bare.item_marks.len(), 2);
+        let md_bare_settled = Markdown::parse_live(nested_bare_dash, MarkdownOptions::all(), None);
+        assert!(md_bare_settled.headings.is_empty());
+        assert_eq!(md_bare_settled.item_marks.len(), 2);
+
+        let real_setext = "标题\n---";
+        assert!(needs_editing_line_guard(Some("标题"), "---"));
+        assert!(!needs_editing_line_guard(Some("- 项"), "- "));
+        assert!(!needs_editing_line_guard(Some("  - 项"), "    - "));
+        let md_setext_editing = Markdown::parse_live(real_setext, MarkdownOptions::all(), Some(1));
+        assert!(md_setext_editing.headings.is_empty());
+        let md_setext_done = Markdown::parse_live(real_setext, MarkdownOptions::all(), None);
+        assert_eq!(md_setext_done.headings.len(), 1);
+        assert_eq!(md_setext_done.headings[0].level, 2);
     }
 }

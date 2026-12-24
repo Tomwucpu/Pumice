@@ -50,7 +50,7 @@ impl ShortcutGroup {
     }
 }
 
-/// 全部 59 项可自定义功能命令的强类型标识。
+/// 全部 61 项可自定义功能命令的强类型标识。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ShortcutCommandId {
     // 文件与窗口
@@ -116,6 +116,8 @@ pub enum ShortcutCommandId {
     FormatQuote,
     FormatOrderedList,
     FormatUnorderedList,
+    FormatIndent,
+    FormatOutdent,
     EditExitCodeBlock,
     TableDeleteRow,
 }
@@ -181,6 +183,8 @@ impl ShortcutCommandId {
             Self::FormatQuote => "format.quote",
             Self::FormatOrderedList => "format.ordered_list",
             Self::FormatUnorderedList => "format.unordered_list",
+            Self::FormatIndent => "format.indent",
+            Self::FormatOutdent => "format.outdent",
             Self::EditExitCodeBlock => "edit.exit_code_block",
             Self::TableDeleteRow => "table.delete_row",
         }
@@ -214,7 +218,7 @@ pub struct ShortcutCommandMeta {
     pub default_keys: &'static [&'static str],
 }
 
-/// 全部 59 项可自定义快捷键命令的规范有序目录。
+/// 全部 61 项可自定义快捷键命令的规范有序目录。
 pub const SHORTCUT_CATALOG: &[ShortcutCommandMeta] = &[
     // ── 文件与窗口 ──
     ShortcutCommandMeta {
@@ -677,6 +681,22 @@ pub const SHORTCUT_CATALOG: &[ShortcutCommandMeta] = &[
         keywords: &["unordered list", "ul", "bullet", "list", "项目符号", "无序"],
         scope: ShortcutScope::Editor,
         default_keys: &["ctrl-shift-]"],
+    },
+    ShortcutCommandMeta {
+        id: ShortcutCommandId::FormatIndent,
+        group: ShortcutGroup::InsertBlock,
+        title: "增加缩进",
+        keywords: &["indent", "more indent", "list", "增加缩进", "缩进", "列表缩进"],
+        scope: ShortcutScope::Editor,
+        default_keys: &["ctrl-]"],
+    },
+    ShortcutCommandMeta {
+        id: ShortcutCommandId::FormatOutdent,
+        group: ShortcutGroup::InsertBlock,
+        title: "减少缩进",
+        keywords: &["outdent", "less indent", "dedent", "list", "减少缩进", "反缩进", "取消缩进", "列表缩进"],
+        scope: ShortcutScope::Editor,
+        default_keys: &["ctrl-["],
     },
     ShortcutCommandMeta {
         id: ShortcutCommandId::EditExitCodeBlock,
@@ -1445,7 +1465,7 @@ mod tests {
 
     #[test]
     fn catalog_integrity_and_unique_defaults() {
-        assert_eq!(SHORTCUT_CATALOG.len(), 59);
+        assert_eq!(SHORTCUT_CATALOG.len(), 61);
         let mut seen_ids = HashSet::new();
         let mut seen_str_ids = HashSet::new();
         let mut seen_default_keys = HashSet::new();

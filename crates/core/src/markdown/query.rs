@@ -7,15 +7,19 @@ use super::model::{
 };
 use crate::list::parse_prefix;
 
-/// 统计包含 `offset` 的嵌套区间层数。区间按起点有序，最多回溯几层即可。
-fn nesting(spans: &[Span], offset: usize) -> usize {
+/// 基于前缀最大终点索引统计包含 `offset` 的嵌套区间层数（无层数上限截断）。
+fn nesting_with_ends(spans: &[Span], ends: &[usize], offset: usize) -> usize {
     let index = spans.partition_point(|span| span.start <= offset);
-    spans[..index]
-        .iter()
-        .rev()
-        .take(16)
-        .filter(|span| offset < span.end)
-        .count()
+    let mut count = 0;
+    for k in (0..index).rev() {
+        if ends[k] <= offset {
+            break;
+        }
+        if offset < spans[k].end {
+            count += 1;
+        }
+    }
+    count
 }
 
 fn owners_in_index(
@@ -86,11 +90,11 @@ impl Markdown {
 
     /// 引用块与列表项的嵌套层数，渲染层据此给出缩进。
     pub fn quote_depth(&self, offset: usize) -> usize {
-        nesting(&self.quotes, offset)
+        nesting_with_ends(&self.quotes, &self.quote_ends, offset)
     }
 
     pub fn item_depth(&self, offset: usize) -> usize {
-        nesting(&self.items, offset)
+        nesting_with_ends(&self.items, &self.item_ends, offset)
     }
 
     /// 跳过行首引用前缀（`> `）及列表缩进空白，返回用于探测列表层级与标记的字节偏移。
@@ -142,28 +146,33 @@ impl Markdown {
             .filter(|a| a.tag.start >= line_start && a.tag.end <= line_end)
     }
 
-    /// 命中包含该源文行的块，由内向外返回（最多回溯 64 个）。
+    /// 命中包含该源文行的块，由内向外返回（基于前缀最大行索引精确剪枝）。
     pub fn blocks_at_line(&self, line: usize) -> impl Iterator<Item = &Block> {
         let index = self
             .blocks
             .partition_point(|block| block.first_line <= line);
         self.blocks[..index]
             .iter()
+            .zip(self.block_max_lines[..index].iter())
             .rev()
-            .take(64)
-            .filter(move |block| block.last_line >= line)
+            .take_while(move |(_, max_line)| **max_line >= line)
+            .filter_map(move |(block, _)| (block.last_line >= line).then_some(block))
     }
 
     /// 命中包含该偏移的最内层块。
     pub fn block_at(&self, offset: usize) -> Option<&Block> {
-        let line = self
+        let index = self
             .blocks
             .partition_point(|block| block.range.start <= offset);
-        self.blocks[..line]
-            .iter()
-            .rev()
-            .take(64)
-            .find(|block| offset < block.range.end)
+        for k in (0..index).rev() {
+            if self.block_ends[k] <= offset {
+                break;
+            }
+            if offset < self.blocks[k].range.end {
+                return Some(&self.blocks[k]);
+            }
+        }
+        None
     }
 
     /// 起点正好是该偏移的显示替换。
@@ -240,11 +249,15 @@ impl Markdown {
         let index = self
             .item_marks
             .partition_point(|mark| mark.item.start <= offset);
-        self.item_marks[..index]
-            .iter()
-            .rev()
-            .take(64)
-            .find(|mark| offset < mark.item.end)
+        for k in (0..index).rev() {
+            if self.item_mark_ends[k] <= offset {
+                break;
+            }
+            if offset < self.item_marks[k].item.end {
+                return Some(&self.item_marks[k]);
+            }
+        }
+        None
     }
 
     /// 按可见标题生成页内锚点，保留相邻空格产生的多个连字符。
@@ -317,11 +330,16 @@ impl Markdown {
         let index = self
             .blocks
             .partition_point(|block| block.range.start <= offset);
-        self.blocks[..index]
-            .iter()
-            .rev()
-            .take(64)
-            .any(|block| block.kind == super::model::BlockKind::FootnoteDef && offset < block.range.end)
+        for k in (0..index).rev() {
+            if self.block_ends[k] <= offset {
+                break;
+            }
+            let block = &self.blocks[k];
+            if block.kind == super::model::BlockKind::FootnoteDef && offset < block.range.end {
+                return true;
+            }
+        }
+        false
     }
 
     /// 判断脚注定义是否包含后续段落或内嵌块（与 `BlockTree` 中 `FootnoteDef.children` 非空一致）。
@@ -329,11 +347,21 @@ impl Markdown {
         let index = self
             .blocks
             .partition_point(|block| block.range.start <= def_range.start);
-        let Some(fn_block) = self.blocks[..index].iter().rev().take(64).find(|block| {
-            block.kind == super::model::BlockKind::FootnoteDef
+        let mut fn_block = None;
+        for k in (0..index).rev() {
+            if self.block_ends[k] <= def_range.start {
+                break;
+            }
+            let block = &self.blocks[k];
+            if block.kind == super::model::BlockKind::FootnoteDef
                 && block.range.start <= def_range.start
                 && def_range.start < block.range.end
-        }) else {
+            {
+                fn_block = Some(block);
+                break;
+            }
+        }
+        let Some(fn_block) = fn_block else {
             return false;
         };
         let fn_start = fn_block.range.start;

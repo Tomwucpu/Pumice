@@ -589,6 +589,12 @@ pub struct Markdown {
     // 任意行内区间的上界索引支持从视口第一行开始查找。
     pub(super) marker_ends: Vec<usize>,
     pub(super) style_ends: Vec<usize>,
+    // 列表项、引用块、列表标记与块级模型的前缀最大终点/最大行索引，消除回溯硬截断。
+    pub(super) item_ends: Vec<usize>,
+    pub(super) quote_ends: Vec<usize>,
+    pub(super) item_mark_ends: Vec<usize>,
+    pub(super) block_ends: Vec<usize>,
+    pub(super) block_max_lines: Vec<usize>,
     // 标记 owner 的唯一集合，按起点排序，用于「光标所在元素及其祖先」的揭示查询。
     pub(super) owners: Vec<Span>,
     pub(super) owner_ends: Vec<usize>,

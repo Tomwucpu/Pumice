@@ -33,6 +33,8 @@ actions!(
         TableMoveColRight,
         Tab,
         BackTab,
+        Indent,
+        Outdent,
         Bold,
         Italic,
         Underline,

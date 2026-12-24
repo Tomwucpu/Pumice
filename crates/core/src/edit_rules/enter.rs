@@ -2,8 +2,8 @@
 
 use super::{EditOptions, EditPlan, apply_renumber_tail, edit, effective_newline, replace};
 use crate::{
-    Continuation, Markdown, OrderedListStyle, Selection, continuation_with_style, dedent_line_with,
-    parse_prefix,
+    Continuation, IndentOptions, LinePrefix, Markdown, OrderedListStyle, Selection,
+    continuation_with_style, dedent_line_with, format_ol_prefix, parse_prefix,
 };
 
 /// 判断紧随当前行 `line_end` 之后的下一行是否存在非空内容（用于决定锁定块后是否补空行分隔）。
@@ -77,6 +77,199 @@ fn parse_pending_fence_line<'a>(
     Some((&line[..lead], ch, count, info.trim()))
 }
 
+/// 判断列表项正文是否以任务复选框（`[ ] ` / `[x] ` / `[X] ` 或裸 `[ ]` / `[x]` / `[X]`）开头。
+fn is_task_list_body(body: &str) -> bool {
+    body.starts_with("[ ] ")
+        || body.starts_with("[x] ")
+        || body.starts_with("[X] ")
+        || matches!(body.trim_end(), "[ ]" | "[x]" | "[X]")
+}
+
+/// 按所属列表项前缀构造同级下一个列表项的行首前缀（无序沿用原标记，有序递增/固定 1，任务附加 `[ ] `）。
+fn next_list_item_prefix(
+    owner: &LinePrefix,
+    is_task: bool,
+    indent_opts: IndentOptions,
+    ol_style: OrderedListStyle,
+) -> String {
+    let marker = if owner.ordered {
+        let next_num = match ol_style {
+            OrderedListStyle::Increment => owner.number.unwrap_or(1).saturating_add(1),
+            OrderedListStyle::FixedOne => 1,
+        };
+        if indent_opts.pretty && !indent_opts.size.is_tab() {
+            format_ol_prefix(next_num, owner.delimiter, indent_opts)
+        } else {
+            let pad = owner
+                .marker
+                .len()
+                .saturating_sub(owner.marker.trim_end().len())
+                .max(1);
+            format!("{next_num}{}{}", owner.delimiter, " ".repeat(pad))
+        }
+    } else {
+        owner.marker.clone()
+    };
+    let task_suffix = if is_task && !owner.ordered {
+        "[ ] "
+    } else {
+        ""
+    };
+    format!("{}{}{}{}", owner.quote, owner.indent, marker, task_suffix)
+}
+
+/// 解析位于 `item_start` 所在行的所属列表项前缀及其是否为任务列表项。
+fn parse_owner_item_at(text: &str, item_start: usize) -> Option<(LinePrefix, bool)> {
+    let ls = text[..item_start.min(text.len())]
+        .rfind('\n')
+        .map_or(0, |i| i + 1);
+    let le = text[ls..].find('\n').map_or(text.len(), |i| ls + i);
+    let owner_line = text[ls..le].trim_end_matches('\r');
+    let owner_pre = parse_prefix(owner_line)?;
+    if owner_pre.marker.is_empty() {
+        return None;
+    }
+    let is_task = !owner_pre.ordered && is_task_list_body(&owner_line[owner_pre.content..]);
+    Some((owner_pre, is_task))
+}
+
+/// 定位当前列表续行（非空续行或 `Shift+Enter` 刚产生的带缩进空续行）所属的最内层列表项。
+fn find_owning_list_item(
+    text: &str,
+    md: &Markdown,
+    start: usize,
+    line: &str,
+    cur_quote: &str,
+    cur_indent: &str,
+) -> Option<(LinePrefix, bool)> {
+    if cur_indent.is_empty() {
+        return None;
+    }
+    if md.html_block_at(start).is_some()
+        || md.tables.iter().any(|t| t.start <= start && start < t.end)
+        || md.math.iter().any(|m| {
+            m.kind == crate::MathKind::Display && m.range.start <= start && start < m.range.end
+        })
+        || md.heading_prefix_range(start, line).is_some()
+    {
+        return None;
+    }
+
+    // 1. 优先复用已解析语法树中的最内层列表项（准确处理多层嵌套及外层项续行）。
+    if let Some(mark) = md.item_mark_on_line(start, line)
+        && let Some((owner_pre, is_task)) = parse_owner_item_at(text, mark.item.start)
+        && owner_pre.quote == cur_quote
+    {
+        return Some((owner_pre, is_task));
+    }
+
+    // 2. 向上扫描兜底：覆盖 `Shift+Enter` 空白续行与异步解析尚未完成时的刚键入续行。
+    let cur_indent_cols = crate::list::indent_columns_cm(cur_indent);
+    let mut scan = start;
+    while scan > 0 {
+        let before = text[..scan]
+            .strip_suffix("\r\n")
+            .or_else(|| text[..scan].strip_suffix('\n'))?;
+        let prev_start = before.rfind('\n').map_or(0, |i| i + 1);
+        let prev_line = &before[prev_start..];
+        let prev_rest = if cur_quote.is_empty() {
+            prev_line
+        } else if let Some(rest) = prev_line.strip_prefix(cur_quote) {
+            rest
+        } else {
+            return None;
+        };
+        if prev_rest.trim().is_empty() {
+            if prev_rest.is_empty() {
+                return None;
+            }
+            scan = prev_start;
+            continue;
+        }
+
+        let probe = md.list_probe_offset(prev_start, prev_line);
+        let idx = md
+            .item_marks
+            .partition_point(|mark| mark.item.start <= probe);
+        for mark in md.item_marks[..idx].iter().rev() {
+            if probe >= mark.item.end {
+                continue;
+            }
+            if let Some((owner_pre, is_task)) = parse_owner_item_at(text, mark.item.start)
+                && owner_pre.quote == cur_quote
+                && crate::list::indent_columns_cm(&owner_pre.indent) < cur_indent_cols
+            {
+                return Some((owner_pre, is_task));
+            }
+        }
+
+        if let Some(prev_pre) = parse_prefix(prev_line)
+            && !prev_pre.marker.is_empty()
+            && prev_pre.quote == cur_quote
+            && crate::list::indent_columns_cm(&prev_pre.indent) < cur_indent_cols
+        {
+            let is_task = !prev_pre.ordered && is_task_list_body(&prev_line[prev_pre.content..]);
+            return Some((prev_pre, is_task));
+        }
+
+        let prev_lead_len = prev_rest
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        if prev_lead_len > 0 {
+            scan = prev_start;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+/// 列表项续行按 `Enter`：在所属列表项同一层级创建下一个同类型列表项，有序列表自动顺延重排。
+#[allow(clippy::too_many_arguments)]
+fn plan_list_continuation_enter(
+    text: &str,
+    r: std::ops::Range<usize>,
+    start: usize,
+    line: &str,
+    line_raw_end: usize,
+    nl: &str,
+    md: &Markdown,
+    opts: EditOptions,
+    cur_quote: &str,
+    cur_indent: &str,
+) -> Option<EditPlan> {
+    let (owner_pre, is_task) =
+        find_owning_list_item(text, md, start, line, cur_quote, cur_indent)?;
+    let next_prefix = next_list_item_prefix(&owner_pre, is_task, opts.indent, opts.ol_style);
+    let indent_end = start + cur_quote.len() + cur_indent.len();
+    let mut plan = if r.start <= indent_end {
+        // 空续行（如 `- a\n  |`）或光标在续行正文起点（`- a\n  |world`）：
+        // 原地将前导缩进替换为新列表项前缀，不残留多余空白行。
+        let replace_end = indent_end.max(r.end);
+        edit(
+            start..replace_end,
+            next_prefix.clone(),
+            start + next_prefix.len(),
+        )
+    } else {
+        replace(r, &format!("{nl}{next_prefix}"))
+    };
+    if owner_pre.ordered
+        && opts.ol_style == OrderedListStyle::Increment
+        && plan.range.end <= line_raw_end
+    {
+        apply_renumber_tail(
+            text,
+            line_raw_end,
+            &owner_pre,
+            owner_pre.number.unwrap_or(1).saturating_add(2),
+            &mut plan,
+        );
+    }
+    Some(plan)
+}
+
 pub fn plan_enter(text: &str, sel: Selection, md: &Markdown, soft: bool) -> EditPlan {
     plan_enter_with(text, sel, md, soft, EditOptions::default())
 }
@@ -130,7 +323,7 @@ pub fn plan_enter_with(
         return replace(r, &format!("{nl}{indent}"));
     }
 
-    // 3. 软换行（Shift+Enter）。
+    // 3. 软换行（Shift+Enter）：列表项与列表续行保留内容列缩进，使换行后内容仍归属当前列表项。
     if soft {
         if let Some(prefix) = parse_prefix(line) {
             if !prefix.marker.is_empty() {
@@ -146,9 +339,24 @@ pub fn plan_enter_with(
                 };
                 return replace(r, &format!("{nl}{cont_indent}"));
             }
-            if md.quote_depth(start) > 0 {
-                return replace(r, &format!("{nl}{}", prefix.quote));
+            if !prefix.quote.is_empty() {
+                if !prefix.indent.is_empty()
+                    && (md.item_depth_on_line(start, line) > 0 || !prefix.has_content)
+                {
+                    return replace(r, &format!("{nl}{}{}", prefix.quote, prefix.indent));
+                }
+                if md.quote_depth(start) > 0 {
+                    return replace(r, &format!("{nl}{}", prefix.quote));
+                }
             }
+        }
+        // 列表续行（或连续按 Shift+Enter 产生的带缩进空续行）沿用当前行前导缩进，不脱离列表项。
+        let lead_len = line
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        if lead_len > 0 && (md.item_depth_on_line(start, line) > 0 || lead_len == line.len()) {
+            return replace(r, &format!("{nl}{}", &line[..lead_len]));
         }
         return replace(r, nl);
     }
@@ -260,13 +468,45 @@ pub fn plan_enter_with(
         }
     }
 
-    // 5. 列表与引用续写 / 退出。
-    if let Some(pre) = parse_prefix(line) {
+    // 5. 列表与引用续写 / 退出（含列表内 Shift+Enter 续行按 Enter 创建同级下一项）。
+    let parsed_prefix = parse_prefix(line);
+    if parsed_prefix
+        .as_ref()
+        .is_none_or(|pre| pre.marker.is_empty())
+    {
+        let (cur_quote, cur_indent) = match parsed_prefix.as_ref() {
+            Some(pre) => (pre.quote.as_str(), pre.indent.as_str()),
+            None => {
+                let lead = line
+                    .bytes()
+                    .take_while(|&b| b == b' ' || b == b'\t')
+                    .count();
+                ("", &line[..lead])
+            }
+        };
+        if let Some(plan) = plan_list_continuation_enter(
+            text,
+            r.clone(),
+            start,
+            line,
+            line_raw_end,
+            nl,
+            md,
+            opts.clone(),
+            cur_quote,
+            cur_indent,
+        ) {
+            return plan;
+        }
+    }
+    if let Some(pre) = parsed_prefix {
         let content = &line[pre.content..];
-        let task = content.starts_with("[ ] ")
+        let task_with_space = content.starts_with("[ ] ")
             || content.starts_with("[x] ")
             || content.starts_with("[X] ");
-        if !pre.has_content || (task && content[4..].trim().is_empty()) {
+        let bare_task = matches!(content.trim_end(), "[ ]" | "[x]" | "[X]");
+        let empty_task = (task_with_space && content[4..].trim().is_empty()) || bare_task;
+        if !pre.has_content || empty_task {
             if !pre.marker.is_empty()
                 && !pre.indent.is_empty()
                 && let Some(outdented) =
@@ -299,7 +539,7 @@ pub fn plan_enter_with(
             return replace(start..line_raw_end, keep);
         }
         // 已勾选或未勾选的非空任务项在正文起点回车：上方插入未勾选空任务，下方保留原勾选状态与正文。
-        if task && r.is_empty() && at == start + pre.content + 4 {
+        if task_with_space && r.is_empty() && at == start + pre.content + 4 {
             let marker_start = pre.quote.len() + pre.indent.len();
             let orig_prefix = &line[marker_start..pre.content + 4];
             let upper = format!("{}{}{}[ ] ", pre.quote, pre.indent, pre.marker);
@@ -322,7 +562,10 @@ pub fn plan_enter_with(
         if let Some(Continuation::Prefix(next)) =
             continuation_with_style(line, opts.indent, opts.ol_style)
         {
-            let mut plan = replace(r, &format!("{nl}{next}{}", if task { "[ ] " } else { "" }));
+            let mut plan = replace(
+                r,
+                &format!("{nl}{next}{}", if task_with_space { "[ ] " } else { "" }),
+            );
             if pre.ordered
                 && opts.ol_style == OrderedListStyle::Increment
                 && plan.range.end <= line_raw_end
@@ -343,12 +586,14 @@ pub fn plan_enter_with(
     if at == md.live_content_start(start, line) && md.heading_prefix_range(start, line).is_some() {
         return edit(start..start, format!("{nl}{nl}"), start);
     }
-    // 7. 精确 1:1 空段 / 文末单换行 / 软折行拆分规则（对齐 Typora 1.14.9 `breakOn`）。
+    // 7. Typora 1.14.9 双换行空段 / 文末单换行 / 软折行拆分规则。
     if r.is_empty() && line.trim().is_empty() {
-        if text.is_empty() {
-            return replace(r, &format!("{nl}{nl}"));
+        let rest = &text[at..];
+        if rest == nl {
+            // 文末空段后紧跟孤立单换行（如 `"\n"` 或 `"A\n\n\n"`）：规整为 `\n\n` 新增 1 个空段。
+            return edit(at..text.len(), format!("{nl}{nl}"), at + 2 * nl.len());
         }
-        return replace(r, nl);
+        return replace(r, &format!("{nl}{nl}"));
     }
     if r.is_empty() && at == line_raw_end {
         let rest = &text[at..];

@@ -1156,7 +1156,7 @@ fn render_list_menu_items(
             .checkmark(false)
             .disabled(indent_disabled)
             .leading_icon(icons::INDENT)
-            .shortcut("Tab")
+            .shortcut(cx.shortcut_text(ShortcutCommandId::FormatIndent))
             .on_click(move |_, window, cx| {
                 indent_owner.update(cx, |this, cx| {
                     this.editor_toolbar.close_menus(cx);
@@ -1170,7 +1170,7 @@ fn render_list_menu_items(
             .checkmark(false)
             .disabled(indent_disabled)
             .leading_icon(icons::OUTDENT)
-            .shortcut("Shift+Tab")
+            .shortcut(cx.shortcut_text(ShortcutCommandId::FormatOutdent))
             .on_click(move |_, window, cx| {
                 outdent_owner.update(cx, |this, cx| {
                     this.editor_toolbar.close_menus(cx);

@@ -652,6 +652,85 @@ impl Geometry {
         }
     }
 
+    /// 在当前行的软折行视觉子行内按 `preferred_x` 上下步进；若已处于首/末视觉子行则返回 `None`。
+    pub fn step_visual_subline(
+        &self,
+        source: usize,
+        preferred_x: Pixels,
+        forward: bool,
+    ) -> Option<usize> {
+        let projection = self.projection();
+        if projection.display.is_empty() {
+            return None;
+        }
+        match self.layout() {
+            RowLayout::Rich(sublines) => {
+                if sublines.len() <= 1 {
+                    return None;
+                }
+                let display = projection.display_index(source);
+                let last = sublines.len() - 1;
+                let mut cur_ix = last;
+                for (ix, sub) in sublines.iter().enumerate() {
+                    if display < sub.display_range.end || ix == last {
+                        cur_ix = ix;
+                        break;
+                    }
+                }
+                let target_ix = if forward {
+                    (cur_ix + 1 < sublines.len()).then_some(cur_ix + 1)?
+                } else {
+                    cur_ix.checked_sub(1)?
+                };
+                let mut top = self.bounds.top();
+                for sub in &sublines[..target_ix] {
+                    top += sub.height(self.line_height);
+                }
+                let target_y = top + sublines[target_ix].height(self.line_height) * 0.5;
+                Some(self.byte_at(point(preferred_x, target_y)))
+            }
+            RowLayout::Wrapped(_) => {
+                let pos = self.position(source)?;
+                let probe_y = pos.y + self.line_height * if forward { 1.5 } else { -0.5 };
+                if probe_y < self.bounds.top() || probe_y >= self.bounds.bottom() {
+                    return None;
+                }
+                Some(self.byte_at(point(preferred_x, probe_y)))
+            }
+        }
+    }
+
+    /// 跨源行进入当前行时，结合 `preferred_x` 精准命中首视觉子行（`from_top = true`）或末视觉子行（`from_top = false`）。
+    pub fn byte_at_edge_subline(&self, preferred_x: Pixels, from_top: bool) -> usize {
+        let projection = self.projection();
+        if projection.display.is_empty() {
+            return projection.source_start;
+        }
+        let target_y = match self.layout() {
+            RowLayout::Rich(sublines) => {
+                if from_top {
+                    let h = sublines
+                        .first()
+                        .map_or(self.line_height, |s| s.height(self.line_height));
+                    self.bounds.top() + h * 0.5
+                } else {
+                    let h = sublines
+                        .last()
+                        .map_or(self.line_height, |s| s.height(self.line_height));
+                    (self.bounds.bottom() - h * 0.5).max(self.bounds.top())
+                }
+            }
+            RowLayout::Wrapped(_) => {
+                if from_top {
+                    self.bounds.top() + self.line_height * 0.5
+                } else {
+                    (self.bounds.bottom() - self.line_height * 0.5).max(self.bounds.top())
+                }
+            }
+        };
+        self.byte_at(point(preferred_x, target_y))
+    }
+
     fn rich_subline_at<'a>(&self, sublines: &'a [RichSubline], local_y: Pixels) -> Option<&'a RichSubline> {
         let mut y = px(0.);
         sublines.iter().find(|sub| {

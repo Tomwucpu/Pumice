@@ -406,20 +406,10 @@ impl EditorView {
         let Some(formula) = self.math_by_start(start) else {
             return;
         };
-        let end = formula.range.end;
-        let doc = &self.editor.doc;
-        let close_line = doc.line_at(end);
-        let next = doc.line_start(close_line + 1);
+        let close_line = self.editor.doc.line_at(formula.range.end);
         self.math_edit = None;
-        if close_line + 1 < doc.line_count() {
-            self.editor.move_to(next, false);
-            self.sync_source_reveals_for(RevealKind::Math, None);
-            cx.notify();
-        } else {
-            self.sync_source_reveals_for(RevealKind::Math, None);
-            let nl = self.newline();
-            self.replace_with_selection(end..end, nl, Selection::caret(end + nl.len()), cx);
-        }
+        self.sync_source_reveals_for(RevealKind::Math, None);
+        self.move_out_after_block_line(close_line, cx);
     }
 
     pub(super) fn close_or_complete_math(&mut self, cx: &mut Context<Self>) -> bool {
