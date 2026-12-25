@@ -49,16 +49,25 @@ fn is_cjk_dash_line(trimmed: &str, min_count: usize) -> bool {
     count >= min_count
 }
 
-/// 解析待提交的代码块围栏行（0–3 空格 + ≥3 个 `` ` `` / `~` / 中文 `·` + 可选语言 info）。
-fn parse_pending_fence_line<'a>(
-    line: &'a str,
-    remap_cjk: bool,
-) -> Option<(&'a str, char, usize, &'a str)> {
-    let lead = line.bytes().take_while(|&b| b == b' ').count();
-    if lead > 3 {
-        return None;
+/// 根据所属列表项前缀与缩进配置，计算列表续行（或嵌套块正文/闭围栏）的前导缩进串。
+pub(super) fn list_item_continuation_indent(
+    prefix: &LinePrefix,
+    indent_opts: crate::IndentOptions,
+) -> String {
+    if indent_opts.size.is_tab() && prefix.indent.contains('\t') {
+        format!("{}{}\t", prefix.quote, prefix.indent)
+    } else {
+        format!(
+            "{}{}{}",
+            prefix.quote,
+            prefix.indent,
+            " ".repeat(prefix.marker.len())
+        )
     }
-    let rest = &line[lead..];
+}
+
+/// 解析待提交的代码块围栏后缀（≥3 个 `` ` `` / `~` / 中文 `·` + 可选语言 info）。
+fn parse_fence_tail(rest: &str, remap_cjk: bool) -> Option<(char, usize, &str)> {
     let ch = rest.chars().next()?;
     let allowed = matches!(ch, '`' | '~') || (remap_cjk && ch == '·');
     if !allowed {
@@ -75,7 +84,133 @@ fn parse_pending_fence_line<'a>(
     if ch == '·' && info.contains('·') {
         return None;
     }
-    Some((&line[..lead], ch, count, info.trim()))
+    Some((ch, count, info.trim()))
+}
+
+/// 结合容器上下文解析待提交的代码块围栏行：
+/// 返回 `(open_prefix, body_indent, fence_char, count, lang)`。
+/// 覆盖三种形态：
+/// 1. 列表项同行（`- ```rust`、`  1. ```py`、`> - ``` `）；
+/// 2. 任意层级列表缩进续行 / 引用内列表续行（含 L2+ 4+ 空格、Tab 及空项下首空续行）；
+/// 3. 顶层 / 普通引用（0–3 空格，顶层误带 1–3 空格规整至列 0）。
+fn parse_pending_fence_in_context(
+    text: &str,
+    md: &Markdown,
+    start: usize,
+    line: &str,
+    opts: &EditOptions,
+) -> Option<(String, String, char, usize, String)> {
+    // 1. 列表项同行围栏（如 `- ```rust`、`1. ```py`、`> - ``` `），仅在无任务复选框时触发。
+    if let Some(pre) = parse_prefix(line)
+        && !pre.marker.is_empty()
+        && pre.task.is_none()
+    {
+        let after = &line[pre.content..];
+        let extra_ws = after.bytes().take_while(|&b| b == b' ').count();
+        if extra_ws <= 3
+            && let Some((ch, count, lang)) =
+                parse_fence_tail(&after[extra_ws..], opts.remap_cjk_punctuation)
+        {
+            let open_prefix = line[..pre.content].to_owned();
+            let body_indent = list_item_continuation_indent(&pre, opts.indent);
+            return Some((open_prefix, body_indent, ch, count, lang.to_owned()));
+        }
+    }
+
+    // 2. 引用/列表续行或顶层围栏。
+    let parsed = parse_prefix(line);
+    let (cur_quote, cur_indent, rest) = match parsed.as_ref() {
+        Some(pre) if pre.marker.is_empty() && !pre.quote.is_empty() => {
+            (pre.quote.as_str(), pre.indent.as_str(), &line[pre.content..])
+        }
+        None => {
+            let ws = line
+                .bytes()
+                .take_while(|&b| b == b' ' || b == b'\t')
+                .count();
+            ("", &line[..ws], &line[ws..])
+        }
+        _ => return None,
+    };
+    let (ch, count, lang) = parse_fence_tail(rest, opts.remap_cjk_punctuation)?;
+    let owns_list = !cur_indent.is_empty()
+        && find_owning_list_item(text, md, start, line, cur_quote, cur_indent).is_some();
+    let in_container = !cur_quote.is_empty()
+        || owns_list
+        || md.quote_depth(start) > 0
+        || md.item_depth_on_line(start, line) > 0
+        || md.in_footnote_def_block(start);
+    let indent_cols = crate::list::indent_columns_cm(cur_indent);
+    if !in_container && (indent_cols > 3 || cur_indent.contains('\t')) {
+        return None;
+    }
+    let effective_indent = if in_container {
+        format!("{cur_quote}{cur_indent}")
+    } else {
+        String::new()
+    };
+    Some((
+        effective_indent.clone(),
+        effective_indent,
+        ch,
+        count,
+        lang.to_owned(),
+    ))
+}
+
+/// 结合容器上下文解析待提交的块级数学公式 `$$` 行：返回 `(open_prefix, body_indent)`。
+fn parse_pending_math_in_context(
+    text: &str,
+    md: &Markdown,
+    start: usize,
+    line: &str,
+    opts: &EditOptions,
+) -> Option<(String, String)> {
+    // 1. 列表项同行 `- $$` / `1. $$` / `> - $$`。
+    if let Some(pre) = parse_prefix(line)
+        && !pre.marker.is_empty()
+        && pre.task.is_none()
+    {
+        let after = &line[pre.content..];
+        let extra_ws = after.bytes().take_while(|&b| b == b' ').count();
+        if extra_ws <= 3 && after[extra_ws..].trim_end_matches([' ', '\t']) == "$$" {
+            let open_prefix = line[..pre.content].to_owned();
+            let body_indent = list_item_continuation_indent(&pre, opts.indent);
+            return Some((open_prefix, body_indent));
+        }
+    }
+
+    // 2. 任意层级列表续行 / 引用内 / 顶层 0–3 空格。
+    let parsed = parse_prefix(line);
+    let (cur_quote, cur_indent, rest) = match parsed.as_ref() {
+        Some(pre) if pre.marker.is_empty() && !pre.quote.is_empty() => {
+            (pre.quote.as_str(), pre.indent.as_str(), &line[pre.content..])
+        }
+        None => {
+            let ws = line
+                .bytes()
+                .take_while(|&b| b == b' ' || b == b'\t')
+                .count();
+            ("", &line[..ws], &line[ws..])
+        }
+        _ => return None,
+    };
+    if rest.trim_end_matches([' ', '\t']) != "$$" {
+        return None;
+    }
+    let owns_list = !cur_indent.is_empty()
+        && find_owning_list_item(text, md, start, line, cur_quote, cur_indent).is_some();
+    let in_container = !cur_quote.is_empty()
+        || owns_list
+        || md.quote_depth(start) > 0
+        || md.item_depth_on_line(start, line) > 0
+        || md.in_footnote_def_block(start);
+    let indent_cols = crate::list::indent_columns_cm(cur_indent);
+    if !in_container && (indent_cols > 3 || cur_indent.contains('\t')) {
+        return None;
+    }
+    let prefix = format!("{cur_quote}{cur_indent}");
+    Some((prefix.clone(), prefix))
 }
 
 /// 解析位于 `item_start` 所在行的所属列表项前缀（任务复选框由 `LinePrefix.task` 统一承载）。
@@ -93,7 +228,7 @@ fn parse_owner_item_at(text: &str, item_start: usize) -> Option<LinePrefix> {
 }
 
 /// 定位当前列表续行（非空续行或 `Shift+Enter` 刚产生的带缩进空续行）所属的最内层列表项。
-fn find_owning_list_item(
+pub(super) fn find_owning_list_item(
     text: &str,
     md: &Markdown,
     start: usize,
@@ -122,9 +257,10 @@ fn find_owning_list_item(
         return Some(owner_pre);
     }
 
-    // 2. 向上扫描兜底：覆盖 `Shift+Enter` 空白续行与异步解析尚未完成时的刚键入续行。
+    // 2. 向上扫描兜底：覆盖 `Shift+Enter` 空白续行、空列表项下首空续行与异步解析尚未完成时的刚键入续行。
     let cur_indent_cols = crate::list::indent_columns_cm(cur_indent);
     let mut scan = start;
+    let mut bare_blanks = 0usize;
     while scan > 0 {
         let before = text[..scan]
             .strip_suffix("\r\n")
@@ -135,16 +271,22 @@ fn find_owning_list_item(
             prev_line
         } else if let Some(rest) = prev_line.strip_prefix(cur_quote) {
             rest
+        } else if prev_line.trim_end() == cur_quote.trim_end() {
+            ""
         } else {
             return None;
         };
         if prev_rest.trim().is_empty() {
             if prev_rest.is_empty() {
-                return None;
+                bare_blanks += 1;
+                if bare_blanks >= 2 {
+                    return None;
+                }
             }
             scan = prev_start;
             continue;
         }
+        bare_blanks = 0;
 
         let probe = md.list_probe_offset(prev_start, prev_line);
         let idx = md
@@ -258,11 +400,11 @@ pub fn plan_enter_with(
         return replace(r, &format!("{nl}{indent}"));
     }
 
-    // 2. 已闭合代码块正文内部（含 ` ```\n``` ` 空内容块）：继承前导缩进，始终仅插入单个换行。
-    let in_closed_code = md
+    // 2. 已闭合代码块正文内部（含 ` ```\n``` ` 空内容块）：继承容器前缀与用户前导缩进，始终仅插入单个换行。
+    let closed_code = md
         .code_block_at(at)
         .or_else(|| at.checked_sub(1).and_then(|p| md.code_block_at(p)))
-        .is_some_and(|b| {
+        .filter(|b| {
             if b.fenced && b.close_line.is_none() {
                 return false;
             }
@@ -272,28 +414,22 @@ pub fn plan_enter_with(
                 b.content.start <= at && at <= b.editable_content_end(text)
             }
         });
-    if in_closed_code {
-        let indent: String = text[start..at]
+    if let Some(code) = closed_code {
+        let line_end = start + line.len();
+        let content_start = md.code_line_content_start(code, start, line_end).min(at);
+        let container_prefix = &text[start..content_start];
+        let user_indent: String = text[content_start..at]
             .chars()
             .take_while(|c| matches!(c, ' ' | '\t'))
             .collect();
-        return replace(r, &format!("{nl}{indent}"));
+        return replace(r, &format!("{nl}{container_prefix}{user_indent}"));
     }
 
     // 3. 软换行（Shift+Enter）：列表项与列表续行保留内容列缩进，使换行后内容仍归属当前列表项。
     if soft {
         if let Some(prefix) = parse_prefix(line) {
             if !prefix.marker.is_empty() {
-                let cont_indent = if opts.indent.size.is_tab() && prefix.indent.contains('\t') {
-                    format!("{}{}\t", prefix.quote, prefix.indent)
-                } else {
-                    format!(
-                        "{}{}{}",
-                        prefix.quote,
-                        prefix.indent,
-                        " ".repeat(prefix.marker.len())
-                    )
-                };
+                let cont_indent = list_item_continuation_indent(&prefix, opts.indent);
                 return replace(r, &format!("{nl}{cont_indent}"));
             }
             if !prefix.quote.is_empty() {
@@ -321,16 +457,10 @@ pub fn plan_enter_with(
     // 4. 空选区行尾块级结构原子锁定（围栏代码块 / 数学块 / YAML / 分割线 / [TOC] / 表格）。
     let t = line.trim();
     if at == line_raw_end && r.is_empty() {
-        // (a) 围栏代码块锁定（```` ``` ```` / `~~~` / 中文 `···` + 可选语言名）。
-        if let Some((indent, ch, count, lang)) =
-            parse_pending_fence_line(line, opts.remap_cjk_punctuation)
+        // (a) 围栏代码块锁定（```` ``` ```` / `~~~` / 中文 `···` + 可选语言名，支持列表同行与任意深度列表续行）。
+        if let Some((open_prefix, body_indent, ch, count, lang)) =
+            parse_pending_fence_in_context(text, md, start, line, &opts)
         {
-            // 顶层围栏误带 1–3 个前导空格时归一化到列 0（对标 Typora 1.14.9），
-            // 避免把多余空格复制到正文与闭围栏，导致实时与源码模式缩进不一致。
-            let in_container = md.quote_depth(start) > 0
-                || md.item_depth_on_line(start, line) > 0
-                || md.in_footnote_def_block(start);
-            let effective_indent = if in_container { indent } else { "" };
             let norm_ch = if ch == '·' { '`' } else { ch };
             let fence: String = std::iter::repeat_n(norm_ch, count).collect();
             let effective_lang = if lang.is_empty() {
@@ -339,31 +469,31 @@ pub fn plan_enter_with(
                     .map(str::trim)
                     .unwrap_or("")
             } else {
-                lang
+                lang.as_str()
             };
-            let open = format!("{effective_indent}{fence}{effective_lang}");
-            let close = format!("{effective_indent}{fence}");
+            let open = format!("{open_prefix}{fence}{effective_lang}");
+            let close = format!("{body_indent}{fence}");
             let sep_after = if next_line_is_non_empty(text, end) {
                 nl
             } else {
                 ""
             };
-            let replacement = format!("{open}{nl}{effective_indent}{nl}{close}{sep_after}");
-            let caret = start + open.len() + nl.len() + effective_indent.len();
+            let replacement = format!("{open}{nl}{body_indent}{nl}{close}{sep_after}");
+            let caret = start + open.len() + nl.len() + body_indent.len();
             return edit(start..line_raw_end, replacement, caret);
         }
 
-        // (b) 块级数学公式 `$$` 锁定。
-        let lead = line.bytes().take_while(|&b| b == b' ').count();
-        if lead <= 3 && line[lead..].trim_end_matches([' ', '\t']) == "$$" {
-            let indent = &line[..lead];
+        // (b) 块级数学公式 `$$` 锁定（支持列表同行 `- $$` 与任意深度列表续行）。
+        if let Some((open_prefix, body_indent)) =
+            parse_pending_math_in_context(text, md, start, line, &opts)
+        {
             let sep_after = if next_line_is_non_empty(text, end) {
                 nl
             } else {
                 ""
             };
-            let replacement = format!("{indent}$${nl}{indent}{nl}{indent}$${sep_after}");
-            let caret = start + indent.len() + 2 + nl.len() + indent.len();
+            let replacement = format!("{open_prefix}$${nl}{body_indent}{nl}{body_indent}$${sep_after}");
+            let caret = start + open_prefix.len() + 2 + nl.len() + body_indent.len();
             return edit(start..line_raw_end, replacement, caret);
         }
 
@@ -551,4 +681,70 @@ pub fn plan_enter_with(
         }
     }
     replace(r, &format!("{nl}{nl}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MarkdownOptions;
+
+    fn apply(text: &str, caret: usize, soft: bool) -> (String, usize) {
+        let md = Markdown::parse_live(text, MarkdownOptions::all(), None);
+        let plan = plan_enter(text, Selection::caret(caret), &md, soft);
+        let mut out = text.to_owned();
+        out.replace_range(plan.range, &plan.replacement);
+        (out, plan.selection.head)
+    }
+
+    #[test]
+    fn list_inline_and_nested_continuation_lock_code_and_math_blocks() {
+        // 1. 空列表项同行 `- ```rust` + Enter → 标准 CommonMark 同行写法。
+        let s1 = "- ```rust";
+        let (out1, caret1) = apply(s1, s1.len(), false);
+        assert_eq!(out1, "- ```rust\n  \n  ```");
+        assert_eq!(caret1, "- ```rust\n  ".len());
+
+        let s1_ol = "  1. ```py";
+        let (out1_ol, caret1_ol) = apply(s1_ol, s1_ol.len(), false);
+        assert_eq!(out1_ol, "  1. ```py\n     \n     ```");
+        assert_eq!(caret1_ol, "  1. ```py\n     ".len());
+
+        // 2. 空列表项下首空续行 `- \n  ```rust` + Enter 保留列表缩进不跳出列表。
+        let s2 = "- \n  ```rust";
+        let (out2, caret2) = apply(s2, s2.len(), false);
+        assert_eq!(out2, "- \n  ```rust\n  \n  ```");
+        assert_eq!(caret2, "- \n  ```rust\n  ".len());
+
+        // 3. 2/3 级嵌套列表续行（4/6 空格）与中文 `···` / 引用内列表均正确锁定嵌套代码块。
+        let s3 = "- a\n  - b\n    ```py";
+        let (out3, caret3) = apply(s3, s3.len(), false);
+        assert_eq!(out3, "- a\n  - b\n    ```py\n    \n    ```");
+        assert_eq!(caret3, "- a\n  - b\n    ```py\n    ".len());
+
+        let s4 = "- a\n  - b\n    - c\n      ···ts";
+        let (out4, caret4) = apply(s4, s4.len(), false);
+        assert_eq!(out4, "- a\n  - b\n    - c\n      ```ts\n      \n      ```");
+        assert_eq!(caret4, "- a\n  - b\n    - c\n      ```ts\n      ".len());
+
+        let s5 = "> - a\n>   ~~~go";
+        let (out5, caret5) = apply(s5, s5.len(), false);
+        assert_eq!(out5, "> - a\n>   ~~~go\n>   \n>   ~~~");
+        assert_eq!(caret5, "> - a\n>   ~~~go\n>   ".len());
+
+        // 4. 列表同行 `- $$` 与 L2 列表续行 `    $$` 锁定嵌套数学块。
+        let m1 = "- $$";
+        let (mout1, mcaret1) = apply(m1, m1.len(), false);
+        assert_eq!(mout1, "- $$\n  \n  $$");
+        assert_eq!(mcaret1, "- $$\n  ".len());
+
+        let m2 = "- a\n  - b\n    $$";
+        let (mout2, mcaret2) = apply(m2, m2.len(), false);
+        assert_eq!(mout2, "- a\n  - b\n    $$\n    \n    $$");
+        assert_eq!(mcaret2, "- a\n  - b\n    $$\n    ".len());
+
+        // 5. 顶层 4 空格缩进代码块行不误触围栏锁定。
+        let top_code = "普通段落\n\n    ```rust";
+        let (out_top, _) = apply(top_code, top_code.len(), false);
+        assert!(!out_top.ends_with("\n    ```"));
+    }
 }

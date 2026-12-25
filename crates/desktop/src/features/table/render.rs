@@ -143,6 +143,7 @@ pub fn grid_for_row<H: TableHost>(
     row: usize,
     line: Range<usize>,
     width: Pixels,
+    suppress_top_pad: bool,
     entity: &Entity<H>,
     measure_only: bool,
     window: &mut Window,
@@ -155,7 +156,11 @@ pub fn grid_for_row<H: TableHost>(
         .view_syntax()?
         .tables
         .iter()
-        .find(|table| table.start == line.start && line.start < line.end && table.end <= host.doc_len())?
+        .find(|table| {
+            table.start >= line.start
+                && table.start < line.end
+                && table.end <= host.doc_len()
+        })?
         .clone();
     if host.table_state().source_tables.contains(&range.start) {
         return None;
@@ -169,7 +174,11 @@ pub fn grid_for_row<H: TableHost>(
             selection.end = range.end;
             selection
         });
-    let top_pad = host.collapsed_gap_before(row);
+    let top_pad = if suppress_top_pad {
+        0.0
+    } else {
+        host.collapsed_gap_before(row)
+    };
     Some(grid_view(
         host, range, table, selected, width, top_pad, entity, measure_only, window, cx,
     ))

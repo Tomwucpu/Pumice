@@ -623,6 +623,24 @@ impl Markdown {
         (ws_end > ws_start).then_some(ws_start..ws_end)
     }
 
+    /// 返回嵌套围栏代码块正文某行剥离隐藏容器前缀后的可见正文起始偏移（顶层代码块返回 `line_start`）。
+    pub fn code_line_content_start(
+        &self,
+        block: &CodeBlock,
+        line_start: usize,
+        line_end: usize,
+    ) -> usize {
+        let mut pos = line_start;
+        if block.fenced {
+            for mark in self.markers_in(line_start..line_end) {
+                if mark.block && mark.owner == block.range && mark.token.start == line_start {
+                    pos = pos.max(mark.token.end.min(line_end));
+                }
+            }
+        }
+        pos
+    }
+
     /// 实时模式下隐藏块级前缀（`> `、列表缩进、`- ` / `1. `、`- [ ] `、`# `）后的正文起始字节偏移。
     pub fn live_content_start(&self, line_start: usize, line_text: &str) -> usize {
         let line_end = line_start + line_text.len();

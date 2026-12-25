@@ -322,28 +322,38 @@ impl EditorView {
         needs_editing_line_guard(prev.as_deref(), &cur).then_some(line)
     }
 
-    /// 光标通过方向键或点击离开被守护编辑行或临时软换行空续行时，清除状态并轻量同步收敛块树。
+    /// 光标通过方向键或点击离开被守护编辑行或临时软换行空续行时，同步活跃空续行状态并轻量收敛块树（不修改文档）。
     pub(super) fn sync_editing_guard_on_cursor_move(&mut self, cx: &mut Context<Self>) {
         let cur_line = self.editor.doc.line_at(self.editor.selection.head);
-        if let Some(sb_line) = self.editor.soft_break_line
-            && (self.editor.source
-                || cur_line != sb_line
-                || !Self::line_is_soft_break_blank(&self.editor.doc, sb_line))
+        let next_sb = if self.editor.source {
+            None
+        } else if self.editor.soft_break_line == Some(cur_line)
+            && Self::line_is_soft_break_blank(&self.editor.doc, cur_line)
         {
-            self.editor.soft_break_line = None;
+            Some(cur_line)
+        } else if self.editor.selection.range().is_empty()
+            && self.is_owned_indented_list_blank_line(cur_line)
+        {
+            Some(cur_line)
+        } else {
+            None
+        };
+        if next_sb != self.editor.soft_break_line {
+            let changed_line = self.editor.soft_break_line.or(next_sb).unwrap_or(cur_line);
+            self.editor.soft_break_line = next_sb;
             if !self.editor.source && self.editor.is_large_plain_mode() {
-                // 大文档只更新原软换行所在的空行段，避免重建全文。
+                // 大文档只更新受影响的空行段，避免重建全文。
                 let prev_scroll = self.editor.list.logical_scroll_top();
                 let prev_top_offset = self.editor.top_offset();
                 let (old_splice, new_count) = self.editor.block_tree.splice_plain_lines(
-                    sb_line,
-                    sb_line,
+                    changed_line,
+                    changed_line,
                     &self.editor.doc,
-                    sb_line,
+                    changed_line,
                     0,
                     0,
                     &self.scale.block_metrics(),
-                    None,
+                    self.editor.soft_break_line,
                 );
                 self.splice_list_preserving_top(
                     old_splice,
@@ -357,7 +367,7 @@ impl EditorView {
                 let anchor = self
                     .editor
                     .doc
-                    .line_start(sb_line.min(self.editor.doc.line_count().saturating_sub(1)));
+                    .line_start(changed_line.min(self.editor.doc.line_count().saturating_sub(1)));
                 self.rebuild_block_tree_after_details(anchor, cx);
             }
         }

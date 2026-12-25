@@ -195,6 +195,24 @@ pub fn plan_erase_with(
                 }
                 return Some(edit(at..at, "", at));
             }
+            // 嵌套围栏代码块行尾按前向 Delete：一步删除换行及下一行隐藏容器前缀，防止把隐藏缩进拼入当前行。
+            let cur_ls = before.rfind('\n').map_or(0, |i| i + 1);
+            let cur_raw_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+            let cur_le = cur_ls + text[cur_ls..cur_raw_end].trim_end_matches('\r').len();
+            if at == cur_le && cur_raw_end < content_end {
+                let next_ls = cur_raw_end + 1;
+                if next_ls <= content_end {
+                    let next_raw_end = text[next_ls..]
+                        .find('\n')
+                        .map_or(text.len(), |i| next_ls + i);
+                    let next_le =
+                        next_ls + text[next_ls..next_raw_end].trim_end_matches('\r').len();
+                    let next_content_start = md.code_line_content_start(code, next_ls, next_le);
+                    if next_content_start > next_ls {
+                        return Some(edit(at..next_content_start, "", at));
+                    }
+                }
+            }
         }
         let in_verbatim = in_code_block
             || md.front_matter.as_ref().is_some_and(|b| b.contains(&at))
@@ -326,6 +344,17 @@ pub fn plan_erase_with(
                     return Some(edit(at..ul_end, next_line, at));
                 }
 
+                // 下一行为同引用层纯缩进列表空续行（如 `- a|\n  ` 或 `- a\n  |\n  `）：一步消除整行空续行，避免把缩进空格误拼到当前行尾。
+                if nl_count == 1
+                    && crate::blocks::is_indented_list_blank_line(next_line)
+                    && quote_depth_of(next_line) == quote_depth_of(line)
+                    && (md.item_depth_on_line(start, line) > 0
+                        || parse_prefix(line).is_some_and(|p| !p.marker.is_empty())
+                        || crate::blocks::is_indented_list_blank_line(line))
+                {
+                    return Some(edit(at..next_line_end, "", at));
+                }
+
                 // 下一块为列表项：剥离标记与复选框、同步保护/提升嵌套子项并重排剩余有序兄弟。
                 let next_prefix = parse_prefix(next_line);
                 if let Some(ref np) = next_prefix
@@ -346,15 +375,39 @@ pub fn plan_erase_with(
         }
     }
     if !forward {
-        if let Some(code) = md
-            .code_blocks
-            .iter()
-            .find(|b| b.fenced && b.close_line.is_some() && at == b.content.start)
-        {
-            if code.is_single_empty(text) {
-                return Some(replace(code.range.clone(), ""));
+        let cur_ls = before.rfind('\n').map_or(0, |i| i + 1);
+        let cur_line_no_cr = text[cur_ls..]
+            .split('\n')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('\r');
+        let cur_le = cur_ls + cur_line_no_cr.len();
+        if let Some(code) = md.code_blocks.iter().find(|b| {
+            b.fenced
+                && b.close_line.is_some()
+                && at >= b.content.start
+                && at <= b.content.end
+        }) {
+            let content_start = md.code_line_content_start(code, cur_ls, cur_le);
+            if at == code.content.start || (cur_ls == code.content.start && at <= content_start) {
+                if code.is_single_empty(text) {
+                    return Some(replace(code.range.clone(), ""));
+                }
+                return Some(edit(at..at, "", at));
             }
-            return Some(edit(at..at, "", at));
+            // 嵌套围栏代码块第 2+ 行可见行首按 Backspace：一步同时删除前导换行与本行隐藏容器前缀，
+            // 避免列表/引用隐藏缩进空格导致删除单个空行或合并上一行需要按多次 Backspace。
+            if cur_ls > code.content.start && at <= content_start && content_start > cur_ls {
+                let before_line = &text[..cur_ls];
+                let cut_start = if before_line.ends_with("\r\n") {
+                    cur_ls - 2
+                } else if before_line.ends_with('\n') {
+                    cur_ls - 1
+                } else {
+                    cur_ls
+                };
+                return Some(edit(cut_start..content_start, "", cut_start));
+            }
         }
         // 代码块正文内禁用列表/引用/标题前缀剥离及 `\n\n` 双换行合并，退格严格只删单个字素或换行符。
         if !in_code_block {
@@ -389,16 +442,40 @@ pub fn plan_erase_with(
                 } else {
                     start
                 };
-                let prev_start = before_line[..cut_start].rfind('\n').map_or(0, |i| i + 1);
-                let prev_line = before_line[prev_start..cut_start].trim_end_matches('\r');
-                let same_quote = parsed_prefix
-                    .as_ref()
-                    .map_or(0, |p| p.quote_depth())
-                    == quote_depth_of(prev_line);
-                if same_quote
-                    && (md.item_depth_on_line(prev_start, prev_line) > 0
-                        || parse_prefix(prev_line).is_some_and(|p| !p.marker.is_empty()))
-                {
+                let cur_qd = parsed_prefix.as_ref().map_or(0, |p| p.quote_depth());
+                // 向上跳过连续同引用层纯缩进空续行，支持 2/3/4+ 次 Shift+Enter 后每次 Backspace 精确退一步。
+                let mut scan_end = cut_start;
+                let mut belongs_to_list = false;
+                loop {
+                    let prev_start = before_line[..scan_end]
+                        .rfind('\n')
+                        .map_or(0, |i| i + 1);
+                    let prev_line = before_line[prev_start..scan_end].trim_end_matches('\r');
+                    let prev_qd = parse_prefix(prev_line).map_or(0, |p| p.quote_depth());
+                    if prev_qd != cur_qd {
+                        break;
+                    }
+                    if crate::blocks::is_indented_list_blank_line(prev_line) {
+                        if prev_start == 0 {
+                            break;
+                        }
+                        scan_end = if before_line[..prev_start].ends_with("\r\n") {
+                            prev_start - 2
+                        } else if before_line[..prev_start].ends_with('\n') {
+                            prev_start - 1
+                        } else {
+                            break;
+                        };
+                        continue;
+                    }
+                    if md.item_depth_on_line(prev_start, prev_line) > 0
+                        || parse_prefix(prev_line).is_some_and(|p| !p.marker.is_empty())
+                    {
+                        belongs_to_list = true;
+                    }
+                    break;
+                }
+                if belongs_to_list {
                     return Some(edit(cut_start..at, "", cut_start));
                 }
             }
@@ -863,10 +940,17 @@ pub fn plan_erase_word_with(
     let line_raw_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
     let line = text[line_start..line_raw_end].trim_end_matches('\r');
     let line_end = line_start + line.len();
-    let in_literal = md.code_block_at(at).is_some()
+    let code_at = md
+        .code_block_at(at)
+        .or_else(|| at.checked_sub(1).and_then(|p| md.code_block_at(p)))
+        .filter(|b| b.fenced && at >= b.content.start && at <= b.content.end);
+    let in_literal = code_at.is_some()
+        || md.code_block_at(at).is_some()
         || md.front_matter.as_ref().is_some_and(|b| b.contains(&at))
         || md.html_block_at(at).is_some();
-    let min_col = if in_literal {
+    let min_col = if let Some(code) = code_at {
+        md.code_line_content_start(code, line_start, line_end)
+    } else if in_literal {
         line_start
     } else {
         md.live_content_start(line_start, line)
@@ -890,5 +974,109 @@ pub fn plan_erase_word_with(
             return Some(replace(at..target, ""));
         }
         plan_erase_with(text, sel, md, true, opts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MarkdownOptions;
+
+    fn apply_erase(text: &str, caret: usize, forward: bool) -> (String, usize) {
+        let md = Markdown::parse_live(text, MarkdownOptions::all(), None);
+        let plan = plan_erase(text, Selection::caret(caret), &md, forward)
+            .expect("应生成有效的删除编辑计划");
+        let mut out = text.to_owned();
+        out.replace_range(plan.range, &plan.replacement);
+        (out, plan.selection.head)
+    }
+
+    #[test]
+    fn repeated_list_soft_breaks_step_back_cleanly_and_forward_delete_collapses_blank_cont() {
+        // 1. 4 次连续 Shift+Enter 后的每次 Backspace 精确退回 1 行，直到回到列表项行尾。
+        let mut text = "- a\n  \n  \n  \n  ".to_owned();
+        let mut caret = text.len();
+        for expected in ["- a\n  \n  \n  ", "- a\n  \n  ", "- a\n  ", "- a"] {
+            (text, caret) = apply_erase(&text, caret, false);
+            assert_eq!(text, expected);
+            assert_eq!(caret, expected.len());
+        }
+
+        // 2. 列表项行尾前向 Delete 一步消除紧随其后的纯缩进空续行，不残留多余空格。
+        let fwd = "- a\n  \n  b";
+        let (out_fwd, caret_fwd) = apply_erase(fwd, 3, true);
+        assert_eq!(out_fwd, "- a\n  b");
+        assert_eq!(caret_fwd, 3);
+
+        // 3. 嵌套在空列表项同行的空代码块按 Backspace / Delete 整块删除并干净回到 `- `。
+        let nested_code = "- ```rust\n  \n  ```";
+        let caret_in_code = "- ```rust\n  ".len();
+        let (out_bs, caret_bs) = apply_erase(nested_code, caret_in_code, false);
+        assert_eq!(out_bs, "- ");
+        assert_eq!(caret_bs, 2);
+
+        let (out_del, caret_del) = apply_erase(nested_code, caret_in_code, true);
+        assert_eq!(out_del, "- ");
+        assert_eq!(caret_del, 2);
+    }
+
+    #[test]
+    fn nested_list_and_quote_code_block_erases_blank_lines_in_single_press() {
+        // 1. L1 列表代码块空行：一次 Backspace 直接删除 `\n  `，不再需要连按 3 次。
+        let l1 = "- ```java\n  asdsa\n  \n  ```";
+        let caret = "- ```java\n  asdsa\n  ".len();
+        let (out, next) = apply_erase(l1, caret, false);
+        assert_eq!(out, "- ```java\n  asdsa\n  ```");
+        assert_eq!(next, "- ```java\n  asdsa".len());
+
+        // 2. L2 嵌套列表代码块空行（4 空格隐藏前缀）：同样一次 Backspace 删除。
+        let l2 = "- p\n  - ```java\n    asdsa\n    \n    ```";
+        let caret2 = "- p\n  - ```java\n    asdsa\n    ".len();
+        let (out2, next2) = apply_erase(l2, caret2, false);
+        assert_eq!(out2, "- p\n  - ```java\n    asdsa\n    ```");
+        assert_eq!(next2, "- p\n  - ```java\n    asdsa".len());
+
+        // 3. 第 2 行可见行首退格：一次 Backspace 合并到上一行尾且不残留隐藏缩进空格。
+        let merge = "- ```java\n  asdsa\n  foo\n  ```";
+        let (out_m, next_m) = apply_erase(merge, "- ```java\n  asdsa\n  ".len(), false);
+        assert_eq!(out_m, "- ```java\n  asdsafoo\n  ```");
+        assert_eq!(next_m, "- ```java\n  asdsa".len());
+
+        // 4. 用户主动输入的代码缩进（隐藏 2 空格 + 用户 4 空格）仍正常逐格退格，不会误删整行。
+        let user_indented = "- ```java\n  asdsa\n      \n  ```";
+        let caret_u = "- ```java\n  asdsa\n      ".len();
+        let (out_u, next_u) = apply_erase(user_indented, caret_u, false);
+        assert_eq!(out_u, "- ```java\n  asdsa\n     \n  ```");
+        assert_eq!(next_u, caret_u - 1);
+
+        // 5. 行尾按前向 Delete：一步删除 `\n` 与下一行隐藏容器前缀。
+        let (out_del_blank, next_del_blank) = apply_erase(l1, "- ```java\n  asdsa".len(), true);
+        assert_eq!(out_del_blank, "- ```java\n  asdsa\n  ```");
+        assert_eq!(next_del_blank, "- ```java\n  asdsa".len());
+
+        let (out_del_merge, next_del_merge) = apply_erase(merge, "- ```java\n  asdsa".len(), true);
+        assert_eq!(out_del_merge, "- ```java\n  asdsafoo\n  ```");
+        assert_eq!(next_del_merge, "- ```java\n  asdsa".len());
+
+        // 6. 引用内列表代码块（`>   ` 前缀）：退格与前向 Delete 均一步完成。
+        let quoted = "> - ```java\n>   asdsa\n>   \n>   ```";
+        let (out_q, next_q) = apply_erase(quoted, "> - ```java\n>   asdsa\n>   ".len(), false);
+        assert_eq!(out_q, "> - ```java\n>   asdsa\n>   ```");
+        assert_eq!(next_q, "> - ```java\n>   asdsa".len());
+
+        // 7. Ctrl+Backspace 在嵌套代码块第 2 行可见行首：一步回退上一行尾而非吞掉隐藏空格。
+        let md_l1 = Markdown::parse_with(l1, MarkdownOptions::default());
+        let word_plan = plan_erase_word_with(
+            l1,
+            Selection::caret(caret),
+            &md_l1,
+            false,
+            EditOptions::default(),
+        )
+        .expect("Ctrl+Backspace 应命中嵌套代码块行首删行规则");
+        let mut out_w = l1.to_owned();
+        out_w.replace_range(word_plan.range, &word_plan.replacement);
+        assert_eq!(out_w, "- ```java\n  asdsa\n  ```");
+        assert_eq!(word_plan.selection.head, "- ```java\n  asdsa".len());
     }
 }

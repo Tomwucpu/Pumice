@@ -17,13 +17,87 @@ use crate::ui::theme::{Theme, fade, metrics};
 /// 视觉嵌套引用块的安全最大 Div 嵌套层数，超出部分扁平化发射以根治深嵌套栈溢出。
 const MAX_VISUAL_QUOTE_DEPTH: usize = 8;
 
+/// 实时模式顶层块渲染上下文（集中管理可用宽度、引用深度、已由外层槽位消化的列表深度与水平外扩开关）。
+#[derive(Clone, Copy, Debug)]
+struct BlockRenderCtx {
+    width: Pixels,
+    quote_depth: usize,
+    consumed_list_depth: usize,
+    allow_outer_bleed: bool,
+}
+
+impl BlockRenderCtx {
+    #[inline]
+    fn root(width: Pixels) -> Self {
+        Self {
+            width,
+            quote_depth: 0,
+            consumed_list_depth: 0,
+            allow_outer_bleed: true,
+        }
+    }
+
+    #[inline]
+    fn with_width(self, width: Pixels) -> Self {
+        Self { width, ..self }
+    }
+}
+
+/// 描述各类 `TopBlockKind` 在列表容器内的布局归属（穷举匹配，禁止通配符 `_`）：
+/// 后续在 `pumice-core` 中新增任何块类型时，编译器会强制要求在此归类，确保自动接入统一列表内容槽保护。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockListLayout {
+    /// 扁平透传容器（自身无边框/卡片外壳，通过显式工作栈 O(1) 栈深展开子节点或逐行委托 `editor_row`）。
+    FlatTransparent,
+    /// 无视觉占位的尾部锚点或文档首行元信息（不参与列表缩进）。
+    ZeroOrDocRoot,
+    /// 逐行委托给 `editor_row` 的行级块（缩进、列表标记与复选框由 `editor_row` 按行处理）。
+    LineDelegated,
+    /// 独立块级卡片/容器（统一经 `wrap_block_in_list_slot` 施加缩进、安全边界隔离与首行标记槽）。
+    BlockContainer,
+}
+
+#[inline]
+fn block_list_layout(kind: K) -> BlockListLayout {
+    match kind {
+        K::List { .. } | K::ListChunk { .. } | K::ListItem { .. } | K::Paragraph | K::Empty => {
+            BlockListLayout::FlatTransparent
+        }
+        K::DetailsFooter | K::FrontMatter => BlockListLayout::ZeroOrDocRoot,
+        K::Heading(_) | K::Rule | K::FootnoteDef | K::LinkDef | K::ImageBlock => {
+            BlockListLayout::LineDelegated
+        }
+        K::Code
+        | K::CodeChunk { .. }
+        | K::Math
+        | K::Html
+        | K::Quote
+        | K::Alert(_)
+        | K::QuoteChunk { .. }
+        | K::Details
+        | K::DetailsHeader
+        | K::Toc
+        | K::Table => BlockListLayout::BlockContainer,
+    }
+}
+
 /// 判断该顶层块是否无视觉容器装饰（可直接通过显式工作栈扁平发射，消除递归与多余 Div 嵌套）。
 #[inline]
 fn is_flat_transparent(kind: K) -> bool {
-    matches!(
-        kind,
-        K::List { .. } | K::ListChunk { .. } | K::ListItem { .. } | K::Paragraph | K::Empty
-    )
+    block_list_layout(kind) == BlockListLayout::FlatTransparent
+}
+
+/// 计算源码卡片的 `(负向外扩 pad_outer, 右侧补偿内边距 inner_pad_r)`：
+/// 顶层源码块保持 `CODE_PAD_OUTER` 微外扩；进入列表或引用容器后严格禁用负向外扩（`0.0`），
+/// 保证卡片左边框严格对齐内容列起点 `x = 0`，绝不侵占左侧圆点、数字或任务复选框槽位，
+/// 同时在卡片右侧内部补齐等宽留白避免换行代码与工具条贴边。
+#[inline]
+fn code_card_horizontal_padding(allow_outer_bleed: bool) -> (f32, f32) {
+    if allow_outer_bleed {
+        (metrics::CODE_PAD_OUTER, 0.0)
+    } else {
+        (0.0, metrics::CODE_PAD_OUTER)
+    }
 }
 
 enum FlatWork<'a> {
@@ -50,7 +124,16 @@ impl EditorView {
         window: &mut Window,
         cx: &App,
     ) -> AnyElement {
-        self.render_block_inner(node, width, 0.0, 0, theme, entity, measure_only, window, cx)
+        self.render_block_inner(
+            node,
+            BlockRenderCtx::root(width),
+            0.0,
+            theme,
+            entity,
+            measure_only,
+            window,
+            cx,
+        )
     }
 
     /// 迭代扁平化发射无容器装饰节点（`List`/`ListChunk`/`ListItem`/`Paragraph`/`Empty`），
@@ -61,8 +144,7 @@ impl EditorView {
         &self,
         root: &TopBlock,
         include_root_gap: bool,
-        width: Pixels,
-        quote_depth: usize,
+        ctx: BlockRenderCtx,
         theme: Theme,
         entity: &Entity<Self>,
         measure_only: bool,
@@ -86,21 +168,54 @@ impl EditorView {
                     end_line,
                     visible_rows,
                 } => {
+                    let total_lines = doc.line_count();
+                    let list_gap = self.scale.block_metrics().list_item;
                     for line in start_line..end_line {
+                        if self.is_view_hidden_line(doc, line) {
+                            continue;
+                        }
+                        let ls = doc.line_start(line);
+                        let le = doc.line_end(line);
+                        let line_text = doc.slice(ls..le);
+                        let blank_gap =
+                            if pumice_core::blocks::is_indented_list_blank_line(&line_text) {
+                                let needs_gap = if ctx.quote_depth > 0 {
+                                    pumice_core::blocks::active_blank_needs_paragraph_gap(
+                                        |l| {
+                                            let s = doc.slice(doc.line_start(l)..doc.line_end(l));
+                                            pumice_core::list::is_pure_quote_blank_line(&s)
+                                                && pumice_core::list::quote_depth_of(&s)
+                                                    == ctx.quote_depth
+                                        },
+                                        line,
+                                        total_lines,
+                                    )
+                                } else {
+                                    pumice_core::blocks::active_blank_needs_paragraph_gap(
+                                        |l| doc.is_blank_line(l),
+                                        line,
+                                        total_lines,
+                                    )
+                                };
+                                if needs_gap { list_gap } else { 0.0 }
+                            } else {
+                                0.0
+                            };
                         for row in rows.first(line).max(visible_rows.start)
                             ..rows.first(line + 1).min(visible_rows.end)
                         {
                             let el = self.editor_row(
                                 row,
-                                width,
+                                ctx.width,
+                                ctx.consumed_list_depth,
                                 theme,
                                 entity,
                                 measure_only,
                                 window,
                                 cx,
                             );
-                            if pending_gap > 0.0 {
-                                let gap = std::mem::take(&mut pending_gap);
+                            let gap = std::mem::take(&mut pending_gap).max(blank_gap);
+                            if gap > 0.0 {
                                 out.push(div().w_full().pt(px(gap)).child(el).into_any_element());
                             } else {
                                 out.push(el);
@@ -116,9 +231,8 @@ impl EditorView {
                         let extra_gap = std::mem::take(&mut pending_gap);
                         let el = self.render_block_inner(
                             node,
-                            width,
+                            ctx,
                             extra_gap,
-                            quote_depth,
                             theme,
                             entity,
                             measure_only,
@@ -152,7 +266,7 @@ impl EditorView {
                         let el = self.editor_merged_paragraph(
                             node.first_line,
                             node.last_line,
-                            width,
+                            ctx.width,
                             theme,
                             entity,
                             measure_only,
@@ -210,14 +324,207 @@ impl EditorView {
         layout::is_live_hidden_line(self.editor.view_syntax(), doc, line)
     }
 
+    /// 探测任意顶层块所属的列表嵌套层级（对跨分片代码块/公式/HTML 回退到所属块首行，确保跨分片缩进完全一致）。
+    fn block_list_depth(&self, node: &TopBlock) -> usize {
+        let Some(syntax) = self.editor.view_syntax() else {
+            return 0;
+        };
+        if syntax.items.is_empty() {
+            return 0;
+        }
+        let (doc, _) = self.editor.view();
+        let ls = doc.line_start(node.first_line);
+        let le = doc.line_end(node.first_line);
+        let lt = doc.slice(ls..le);
+        let depth = syntax.item_depth_on_line(ls, &lt);
+        if depth > 0 {
+            return depth;
+        }
+        let owner_start = match node.kind {
+            K::Code | K::CodeChunk { .. } => syntax
+                .code_block_at(node.range.start)
+                .or_else(|| syntax.code_block_at(le))
+                .map(|b| b.range.start),
+            K::Math => syntax
+                .math_overlapping(ls, le)
+                .map(|f| f.range.start),
+            K::Html => syntax.html_block_at(node.range.start).map(|h| h.range.start),
+            _ => None,
+        };
+        if let Some(start) = owner_start {
+            let line = doc.line_at(start);
+            let ols = doc.line_start(line);
+            let ole = doc.line_end(line);
+            let olt = doc.slice(ols..ole);
+            syntax.item_depth_on_line(ols, &olt)
+        } else {
+            0
+        }
+    }
+
+    /// 计算块容器首行列表标记（圆点/数字/复选框）的 `(顶部对齐偏移, 参照行高)`，
+    /// 使不同卡片外壳（源码卡片、折叠 details、目录卡片、普通容器）的首行标记均与视觉首行齐平。
+    fn block_marker_alignment(&self, node: &TopBlock, window: &Window) -> (Pixels, Pixels) {
+        let body_line = px(self.scale.body_line());
+        let code_align = (px(metrics::CODE_PAD_TOP), px(self.scale.code_line_height()));
+        let (doc, _) = self.editor.view();
+        let focused = self.is_edit_focused(window);
+        match node.kind {
+            K::Code | K::CodeChunk { .. } => {
+                if let Some(block) = self.editor.view_syntax().and_then(|m| {
+                    m.code_block_at(node.range.start)
+                        .or_else(|| m.code_block_at(doc.line_end(node.first_line)))
+                }) {
+                    if self.is_mermaid_code_block_enabled(block) {
+                        let editing = self.editing_diagram(block, focused);
+                        let revealed = self
+                            .source_reveal_snapshot(RevealKind::Mermaid, block.range.start, editing)
+                            .is_some();
+                        return if revealed { code_align } else { (px(0.), body_line) };
+                    }
+                    if block.is_math_fence_with(self.markdown_options.code_block_math) {
+                        let editing = self
+                            .math_by_start(node.range.start)
+                            .is_some_and(|f| self.editing_math(&f, focused));
+                        let revealed = self
+                            .source_reveal_snapshot(RevealKind::Math, block.range.start, editing)
+                            .is_some();
+                        return if revealed { code_align } else { (px(0.), body_line) };
+                    }
+                    return code_align;
+                }
+                (px(0.), body_line)
+            }
+            K::Math => {
+                let revealed = self.math_by_start(node.range.start).is_some_and(|f| {
+                    let editing = self.editing_math(&f, focused);
+                    self.source_reveal_snapshot(RevealKind::Math, f.range.start, editing)
+                        .is_some()
+                });
+                if revealed { code_align } else { (px(0.), body_line) }
+            }
+            K::Html => {
+                let revealed = self
+                    .html_block_by_start(node.range.start)
+                    .or_else(|| self.html_block_at(node.range.start))
+                    .is_some_and(|b| {
+                        let editing = self.editing_html(b, focused);
+                        self.source_reveal_snapshot(RevealKind::Html, b.range.start, editing)
+                            .is_some()
+                    });
+                if revealed { code_align } else { (px(0.), body_line) }
+            }
+            K::Details | K::DetailsHeader => (px(8.), body_line),
+            K::Toc => {
+                let editing_toc = self.editor.view_syntax().is_some_and(|syntax| {
+                    let ctx = self.reveal_context(syntax, focused);
+                    super::reveal::is_toc_editing(&ctx, self.active_reveal_freeze(), node.first_line)
+                });
+                if editing_toc {
+                    (px(0.), body_line)
+                } else {
+                    (px(10.), body_line)
+                }
+            }
+            _ => (px(0.), body_line),
+        }
+    }
+
+    /// 统一列表内容槽包装器：为任意 `BlockContainer` 自动施加列表缩进、内容安全列宽、
+    /// 禁负向外扩标志与首行列表标记槽（无序圆点/有序数字/任务复选框），并更新 `consumed_list_depth`
+    /// 防止子容器或子行重复缩进或重复绘制标记。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn wrap_block_in_list_slot(
+        &self,
+        node: &TopBlock,
+        ctx: BlockRenderCtx,
+        theme: Theme,
+        entity: &Entity<Self>,
+        window: &mut Window,
+        render_inner: impl FnOnce(BlockRenderCtx, &mut Window) -> AnyElement,
+    ) -> AnyElement {
+        let block_depth = self.block_list_depth(node);
+        let delta_depth = block_depth.saturating_sub(ctx.consumed_list_depth);
+        let (indent_px, content_w_px) =
+            layout::list_slot_widths(f32::from(ctx.width), delta_depth, self.scale);
+        let indent = px(indent_px);
+        let content_width = px(content_w_px);
+        let next_ctx = BlockRenderCtx {
+            width: content_width,
+            quote_depth: ctx.quote_depth,
+            consumed_list_depth: ctx.consumed_list_depth.max(block_depth),
+            allow_outer_bleed: ctx.allow_outer_bleed && block_depth == 0 && ctx.quote_depth == 0,
+        };
+        let is_continuation_chunk = matches!(
+            node.kind,
+            K::CodeChunk { first: false, .. } | K::QuoteChunk { first: false, .. }
+        );
+        let marker_el: Option<AnyElement> = if delta_depth > 0 && !is_continuation_chunk {
+            let (doc, _) = self.editor.view();
+            let ls = doc.line_start(node.first_line);
+            let le = doc.line_end(node.first_line);
+            let lt = doc.slice(ls..le);
+            let (top_offset, marker_line_h) = self.block_marker_alignment(node, window);
+            self.editor.view_syntax().and_then(|syntax| {
+                let task_idx = syntax.tasks.partition_point(|t| t.range.end <= ls);
+                if let Some(task) = syntax.tasks.get(task_idx).filter(|t| t.range.start < le) {
+                    return self.render_task_checkbox(
+                        task.range.clone(),
+                        task.checked,
+                        px(0.),
+                        top_offset,
+                        marker_line_h,
+                        theme,
+                        entity,
+                    );
+                }
+                let mark = syntax
+                    .item_mark_on_line(ls, &lt)
+                    .filter(|m| m.item.start >= ls && m.item.start < le)?;
+                Some(
+                    super::render::render_list_bullet(
+                        Some(mark),
+                        block_depth,
+                        self.scale,
+                        marker_line_h,
+                        px(self.scale.body_size()),
+                        top_offset,
+                        theme,
+                    )
+                    .into_any_element(),
+                )
+            })
+        } else {
+            None
+        };
+
+        let content_el = render_inner(next_ctx, window);
+        if indent > px(0.) || marker_el.is_some() {
+            div()
+                .flex()
+                .w(ctx.width)
+                .child(div().w(indent).flex_shrink_0())
+                .child(
+                    div()
+                        .relative()
+                        .w(content_width)
+                        .when_some(marker_el, |el, m| el.child(m))
+                        .child(content_el),
+                )
+                .into_any_element()
+        } else {
+            content_el
+        }
+    }
+
     /// 迭代展开超过最大可视化嵌套深度的引用块子树，防止病理级 `> > > ...` 触发栈溢出。
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn render_flat_deep_quote(
         &self,
         root: &TopBlock,
-        width: Pixels,
-        effective_gap: f32,
+        ctx: BlockRenderCtx,
         border_color: Hsla,
         theme: Theme,
         entity: &Entity<Self>,
@@ -227,7 +534,13 @@ impl EditorView {
     ) -> AnyElement {
         let rows = self.editor.view_rows();
         let (doc, _) = self.editor.view();
-        let inner = (width - px(14.)).max(px(80.));
+        let inner = (ctx.width - px(14.)).max(px(80.));
+        let inner_ctx = BlockRenderCtx {
+            width: inner,
+            quote_depth: MAX_VISUAL_QUOTE_DEPTH,
+            consumed_list_depth: ctx.consumed_list_depth,
+            allow_outer_bleed: false,
+        };
         let mut out: Vec<AnyElement> = Vec::new();
         let mut stack: Vec<(&TopBlock, bool)> = vec![(root, false)];
         let mut pending_gap = 0.0f32;
@@ -240,8 +553,7 @@ impl EditorView {
                 self.collect_flat_block_elements(
                     cur,
                     false,
-                    inner,
-                    MAX_VISUAL_QUOTE_DEPTH,
+                    inner_ctx,
                     theme,
                     entity,
                     measure_only,
@@ -278,6 +590,7 @@ impl EditorView {
                         let el = self.editor_row(
                             row,
                             inner,
+                            inner_ctx.consumed_list_depth,
                             theme,
                             entity,
                             measure_only,
@@ -297,9 +610,8 @@ impl EditorView {
             let extra_gap = std::mem::take(&mut pending_gap);
             out.push(self.render_block_inner(
                 cur,
-                inner,
+                inner_ctx,
                 extra_gap,
-                MAX_VISUAL_QUOTE_DEPTH,
                 theme,
                 entity,
                 measure_only,
@@ -307,20 +619,14 @@ impl EditorView {
                 cx,
             ));
         }
-        let body = div()
+        div()
             .flex()
             .flex_col()
-            .w(width)
+            .w(ctx.width)
             .border_l(px(2.))
             .border_color(border_color)
             .pl(px(10.))
-            .children(out);
-        div()
-            .flex()
-            .pt(px(effective_gap))
-            .justify_center()
-            .w_full()
-            .child(body)
+            .children(out)
             .into_any_element()
     }
 
@@ -329,9 +635,8 @@ impl EditorView {
     fn render_block_inner(
         &self,
         node: &TopBlock,
-        width: Pixels,
+        ctx: BlockRenderCtx,
         extra_gap: f32,
-        quote_depth: usize,
         theme: Theme,
         entity: &Entity<Self>,
         measure_only: bool,
@@ -339,35 +644,118 @@ impl EditorView {
         cx: &App,
     ) -> AnyElement {
         let effective_gap = node.gap_before + extra_gap;
-        if is_flat_transparent(node.kind) {
-            let mut elements = Vec::new();
-            self.collect_flat_block_elements(
-                node,
-                false,
-                width,
-                quote_depth,
-                theme,
-                entity,
-                measure_only,
-                window,
-                cx,
-                &mut elements,
-            );
-            let body = div().flex().flex_col().w(width).children(elements);
-            return div()
-                .flex()
-                .pt(px(effective_gap))
-                .justify_center()
-                .w_full()
-                .child(body)
-                .into_any_element();
+        match block_list_layout(node.kind) {
+            BlockListLayout::FlatTransparent => {
+                let mut elements = Vec::new();
+                self.collect_flat_block_elements(
+                    node,
+                    false,
+                    ctx,
+                    theme,
+                    entity,
+                    measure_only,
+                    window,
+                    cx,
+                    &mut elements,
+                );
+                let body = div().flex().flex_col().w(ctx.width).children(elements);
+                div()
+                    .flex()
+                    .pt(px(effective_gap))
+                    .justify_center()
+                    .w_full()
+                    .child(body)
+                    .into_any_element()
+            }
+            BlockListLayout::ZeroOrDocRoot => {
+                if node.kind == K::DetailsFooter {
+                    return div().h_0().into_any_element();
+                }
+                let body = self.render_block_content(
+                    node,
+                    ctx,
+                    theme,
+                    entity,
+                    measure_only,
+                    window,
+                    cx,
+                );
+                div()
+                    .flex()
+                    .pt(px(effective_gap))
+                    .justify_center()
+                    .w_full()
+                    .child(body)
+                    .into_any_element()
+            }
+            BlockListLayout::LineDelegated => {
+                let body = self.render_block_content(
+                    node,
+                    ctx,
+                    theme,
+                    entity,
+                    measure_only,
+                    window,
+                    cx,
+                );
+                div()
+                    .flex()
+                    .pt(px(effective_gap))
+                    .justify_center()
+                    .w_full()
+                    .child(body)
+                    .into_any_element()
+            }
+            BlockListLayout::BlockContainer => {
+                let slotted = self.wrap_block_in_list_slot(
+                    node,
+                    ctx,
+                    theme,
+                    entity,
+                    window,
+                    |inner_ctx, window| {
+                        self.render_block_content(
+                            node,
+                            inner_ctx,
+                            theme,
+                            entity,
+                            measure_only,
+                            window,
+                            cx,
+                        )
+                    },
+                );
+                div()
+                    .flex()
+                    .pt(px(effective_gap))
+                    .justify_center()
+                    .w_full()
+                    .child(slotted)
+                    .into_any_element()
+            }
         }
+    }
 
+    /// 渲染单个非扁平块本体（返回严格占据 `[0, ctx.width]` 且顶部从 `y = 0` 开始的元素，
+    /// 块前段距与列表槽缩进/标记均已由外层 `render_block_inner` 统一处理）。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn render_block_content(
+        &self,
+        node: &TopBlock,
+        ctx: BlockRenderCtx,
+        theme: Theme,
+        entity: &Entity<Self>,
+        measure_only: bool,
+        window: &mut Window,
+        cx: &App,
+    ) -> AnyElement {
+        let width = ctx.width;
         // 引用块与警告块：迭代剥离连续纯嵌套引用链，并限制可视化 Div 深度以防深嵌套栈溢出。
         if matches!(node.kind, K::Quote | K::Alert(_) | K::QuoteChunk { .. }) {
             let mut chain: Vec<(&TopBlock, Hsla, f32)> = Vec::new();
             let mut cur = node;
-            let mut cur_gap = effective_gap;
+            let mut cur_gap = 0.0_f32;
             loop {
                 let alert = match cur.kind {
                     K::Alert(a) => Some(a),
@@ -394,12 +782,11 @@ impl EditorView {
                     break;
                 }
             }
-            if quote_depth >= MAX_VISUAL_QUOTE_DEPTH {
+            if ctx.quote_depth >= MAX_VISUAL_QUOTE_DEPTH {
                 let (_, border_color, _) = chain[0];
                 return self.render_flat_deep_quote(
                     cur,
-                    width,
-                    effective_gap,
+                    ctx,
                     border_color,
                     theme,
                     entity,
@@ -408,10 +795,16 @@ impl EditorView {
                     cx,
                 );
             }
-            let max_add = MAX_VISUAL_QUOTE_DEPTH.saturating_sub(quote_depth);
+            let max_add = MAX_VISUAL_QUOTE_DEPTH.saturating_sub(ctx.quote_depth);
             let visual_layers = chain.len().min(max_add);
             let inner_width = (width - px(34. * visual_layers as f32)).max(px(80.));
-            let next_quote_depth = (quote_depth + visual_layers).min(MAX_VISUAL_QUOTE_DEPTH);
+            let next_quote_depth = (ctx.quote_depth + visual_layers).min(MAX_VISUAL_QUOTE_DEPTH);
+            let inner_ctx = BlockRenderCtx {
+                width: inner_width,
+                quote_depth: next_quote_depth,
+                consumed_list_depth: ctx.consumed_list_depth,
+                allow_outer_bleed: false,
+            };
             let inner_node = cur;
             let mut inner_elements = Vec::new();
             let rows = self.editor.view_rows();
@@ -438,6 +831,7 @@ impl EditorView {
                         inner_elements.push(self.editor_row(
                             row,
                             inner_width,
+                            inner_ctx.consumed_list_depth,
                             theme,
                             entity,
                             measure_only,
@@ -450,8 +844,7 @@ impl EditorView {
                     self.collect_flat_block_elements(
                         child,
                         true,
-                        inner_width,
-                        next_quote_depth,
+                        inner_ctx,
                         theme,
                         entity,
                         measure_only,
@@ -462,9 +855,8 @@ impl EditorView {
                 } else {
                     inner_elements.push(self.render_block_inner(
                         child,
-                        inner_width,
+                        inner_ctx,
                         0.0,
-                        next_quote_depth,
                         theme,
                         entity,
                         measure_only,
@@ -487,6 +879,7 @@ impl EditorView {
                     inner_elements.push(self.editor_row(
                         row,
                         inner_width,
+                        inner_ctx.consumed_list_depth,
                         theme,
                         entity,
                         measure_only,
@@ -512,12 +905,7 @@ impl EditorView {
                     .px(px(15.))
                     .child(wrapped);
                 wrapped = if idx == 0 {
-                    div()
-                        .flex()
-                        .pt(px(*layer_gap))
-                        .justify_center()
-                        .w_full()
-                        .child(bordered)
+                    bordered
                 } else {
                     div()
                         .flex()
@@ -529,14 +917,6 @@ impl EditorView {
             return wrapped.into_any_element();
         }
 
-        let wrap_extra_gap = |el: AnyElement| {
-            if extra_gap > 0.0 {
-                div().w_full().pt(px(extra_gap)).child(el).into_any_element()
-            } else {
-                el
-            }
-        };
-
         let mut body = div().flex().flex_col().w(width);
         let mut first_content = node.first_line;
         let mut end_content = node.last_line + 1;
@@ -546,7 +926,7 @@ impl EditorView {
                 let (next_body, expanded) = self.apply_details_container(body, node, theme, entity);
                 body = next_body;
                 if node.kind == K::DetailsHeader || !expanded {
-                    return body.pt(px(effective_gap)).into_any_element();
+                    return body.into_any_element();
                 }
                 first_content += 2;
                 end_content -= 1;
@@ -576,40 +956,40 @@ impl EditorView {
             }
             K::Code if self.is_mermaid_top_block(node) => {
                 // 抽出独立函数避免增大递归的 `render_block` 栈帧（Windows 调试构建 1 MiB 栈限）。
-                return wrap_extra_gap(self.render_mermaid_block(
+                return self.render_mermaid_block(
                     node,
-                    width,
+                    ctx,
                     theme,
                     entity,
                     measure_only,
                     window,
                     cx,
-                ));
+                );
             }
             K::Code if self.is_math_top_block(node) => {
                 if let Some(el) = self.render_math_top_block(
                     node,
-                    width,
+                    ctx,
                     theme,
                     entity,
                     measure_only,
                     window,
                     cx,
                 ) {
-                    return wrap_extra_gap(el);
+                    return el;
                 }
             }
             K::Code | K::CodeChunk { .. } => {
                 if let Some(el) = self.render_code_top_block(
                     node,
-                    width,
+                    ctx,
                     theme,
                     entity,
                     measure_only,
                     window,
                     cx,
                 ) {
-                    return wrap_extra_gap(el);
+                    return el;
                 }
             }
             K::Toc => {
@@ -627,27 +1007,27 @@ impl EditorView {
                 // 抽出独立函数避免增大递归的 `render_block` 栈帧（嵌套列表等深递归场景）。
                 if let Some(el) = self.render_math_top_block(
                     node,
-                    width,
+                    ctx,
                     theme,
                     entity,
                     measure_only,
                     window,
                     cx,
                 ) {
-                    return wrap_extra_gap(el);
+                    return el;
                 }
             }
             K::Html => {
                 if let Some(el) = self.render_html_top_block(
                     node,
-                    width,
+                    ctx,
                     theme,
                     entity,
                     measure_only,
                     window,
                     cx,
                 ) {
-                    return wrap_extra_gap(el);
+                    return el;
                 }
             }
             _ => {}
@@ -657,8 +1037,16 @@ impl EditorView {
         let is_footnote_def = node.kind == K::FootnoteDef;
         let inner = if node.kind == K::FrontMatter {
             (width - px(32. * self.scale.text_scale)).max(px(1.))
+        } else if node.kind == K::Details {
+            (width - px(26.)).max(px(80.))
         } else {
             width
+        };
+        let child_ctx = BlockRenderCtx {
+            width: inner,
+            quote_depth: ctx.quote_depth,
+            consumed_list_depth: ctx.consumed_list_depth,
+            allow_outer_bleed: ctx.allow_outer_bleed && node.kind != K::Details && !is_footnote_def,
         };
         let (doc, selection) = self.editor.view();
         let editing_line = doc.line_at(selection.head);
@@ -681,6 +1069,7 @@ impl EditorView {
                     body = body.child(self.editor_row(
                         row,
                         inner,
+                        child_ctx.consumed_list_depth,
                         theme,
                         entity,
                         measure_only,
@@ -693,9 +1082,8 @@ impl EditorView {
                 let indent = px(16. * self.scale.text_scale);
                 let child_el = self.render_block_inner(
                     child,
-                    (inner - indent).max(px(80.)),
+                    child_ctx.with_width((inner - indent).max(px(80.))),
                     0.0,
-                    quote_depth,
                     theme,
                     entity,
                     measure_only,
@@ -706,9 +1094,8 @@ impl EditorView {
             } else {
                 body = body.child(self.render_block_inner(
                     child,
-                    inner,
+                    child_ctx,
                     0.0,
-                    quote_depth,
                     theme,
                     entity,
                     measure_only,
@@ -733,6 +1120,7 @@ impl EditorView {
                 body = body.child(self.editor_row(
                     row,
                     inner,
+                    child_ctx.consumed_list_depth,
                     theme,
                     entity,
                     measure_only,
@@ -749,13 +1137,7 @@ impl EditorView {
             body = body.child(ret_row);
         }
 
-        div()
-            .flex()
-            .pt(px(effective_gap))
-            .justify_center()
-            .w_full()
-            .child(body)
-            .into_any_element()
+        body.into_any_element()
     }
 
     #[inline(never)]
@@ -965,7 +1347,7 @@ impl EditorView {
     fn render_code_top_block(
         &self,
         node: &TopBlock,
-        width: Pixels,
+        ctx: BlockRenderCtx,
         theme: Theme,
         entity: &Entity<Self>,
         measure_only: bool,
@@ -993,16 +1375,16 @@ impl EditorView {
             show_top,
             show_bottom,
         );
-        let card = self.render_source_card(spec, width, theme, entity, measure_only, window, cx);
-        Some(
-            div()
-                .flex()
-                .pt(px(node.gap_before))
-                .justify_center()
-                .w_full()
-                .child(card)
-                .into_any_element(),
-        )
+        Some(self.render_source_card(
+            spec,
+            ctx.width,
+            ctx.allow_outer_bleed,
+            theme,
+            entity,
+            measure_only,
+            window,
+            cx,
+        ))
     }
 
     /// 由 `CodeBlock` 构建统一源码卡片描述（覆盖普通代码、分片代码、Mermaid 与 ` ```math `）。
@@ -1169,30 +1551,26 @@ impl EditorView {
     }
 
     /// 统一源码卡片容器：独占外边框、圆角、上下留白、单一 hover、右上角工具条、行号列与块级横向滚动。
+    /// 列表缩进、安全列宽与首行列表标记已由外层 `wrap_block_in_list_slot` 统一承担；
+    /// 当 `allow_outer_bleed == false`（位于列表或引用容器内）时禁止负向水平外扩，保证卡片严格约束在 `[0, width]`。
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn render_source_card(
         &self,
         spec: SourceCardSpec,
         width: Pixels,
+        allow_outer_bleed: bool,
         theme: Theme,
         entity: &Entity<Self>,
         measure_only: bool,
         window: &mut Window,
         cx: &App,
     ) -> AnyElement {
-        let (doc, _) = self.editor.view();
         let rows = self.editor.view_rows();
-        let syntax = self.editor.view_syntax();
-
-        let block_line = doc.line_at(spec.block_start);
-        let block_line_start = doc.line_start(block_line);
-        let block_line_text = doc.slice(block_line_start..doc.line_end(block_line));
-        let item_depth =
-            syntax.map_or(0, |s| s.item_depth_on_line(block_line_start, &block_line_text));
-        let indent = px(item_depth as f32 * self.scale.list_indent())
-            .min((width - px(80.)).max(px(0.)));
-        let card_width = (width - indent).max(px(80.));
+        let card_width = width.max(px(80.));
+        let (pad_outer_px, inner_pad_r_px) = code_card_horizontal_padding(allow_outer_bleed);
+        let pad_outer = px(pad_outer_px);
+        let inner_pad_r = px(inner_pad_r_px);
 
         let gutter_w = if spec.show_line_numbers {
             px(layout::code_gutter_width(spec.total_lines))
@@ -1201,7 +1579,7 @@ impl EditorView {
         };
         let show_divider = gutter_w > px(0.);
         let code_pad_l = if show_divider { px(0.) } else { px(14.) };
-        let text_width = (card_width - gutter_w - code_pad_l).max(px(1.));
+        let text_width = (card_width - gutter_w - code_pad_l - inner_pad_r).max(px(1.));
         let no_wrap = !spec.wrap_lines;
         let pad_top = if spec.show_top {
             px(metrics::CODE_PAD_TOP)
@@ -1416,7 +1794,6 @@ impl EditorView {
         let is_copied = self.code_block.is_copied(spec.block_start);
         let toolbar_visible =
             hovered || is_copied || self.code_block.is_editing_block(spec.block_start);
-        let pad_outer = px(metrics::CODE_PAD_OUTER);
         let show_top = spec.show_top;
         let show_bottom = spec.show_bottom;
         let show_h_thumb = no_wrap && show_bottom && max_scroll > 0.5;
@@ -1574,22 +1951,13 @@ impl EditorView {
             card = card.child(
                 div()
                     .absolute()
-                    .right(px(0.))
+                    .right(inner_pad_r)
                     .top(px(5.))
                     .child(toolbar),
             );
         }
 
-        if indent > px(0.) {
-            div()
-                .flex()
-                .w(width)
-                .child(div().w(indent).flex_shrink_0())
-                .child(card)
-                .into_any_element()
-        } else {
-            card.into_any_element()
-        }
+        card.into_any_element()
     }
 }
 
@@ -1623,13 +1991,14 @@ impl EditorView {
     fn render_mermaid_block(
         &self,
         node: &TopBlock,
-        width: Pixels,
+        ctx: BlockRenderCtx,
         theme: Theme,
         entity: &Entity<Self>,
         measure_only: bool,
         window: &mut Window,
         cx: &App,
     ) -> AnyElement {
+        let width = ctx.width;
         let (doc, _) = self.editor.view();
         let block = self
             .editor
@@ -1643,20 +2012,14 @@ impl EditorView {
         let reveal = self.source_reveal_snapshot(RevealKind::Mermaid, block.range.start, editing);
         let scale_factor = window.scale_factor() * self.scale.zoom_scale;
         let Some(snap) = reveal else {
-            return div()
-                .flex()
-                .pt(px(node.gap_before))
-                .justify_center()
-                .w_full()
-                .child(self.render_mermaid_card(
-                    block,
-                    width,
-                    theme,
-                    entity,
-                    measure_only,
-                    scale_factor,
-                ))
-                .into_any_element();
+            return self.render_mermaid_card(
+                block,
+                width,
+                theme,
+                entity,
+                measure_only,
+                scale_factor,
+            );
         };
         let fallback_height = self.estimate_mermaid_source_height(block, f32::from(width));
         let preview = self.render_mermaid_live_preview(
@@ -1671,7 +2034,7 @@ impl EditorView {
         );
         self.render_revealed_block(
             node,
-            width,
+            ctx,
             theme,
             entity,
             measure_only,
@@ -1693,13 +2056,14 @@ impl EditorView {
     fn render_html_top_block(
         &self,
         node: &TopBlock,
-        width: Pixels,
+        ctx: BlockRenderCtx,
         theme: Theme,
         entity: &Entity<Self>,
         measure_only: bool,
         window: &mut Window,
         cx: &App,
     ) -> Option<AnyElement> {
+        let width = ctx.width;
         let block = self
             .html_block_by_start(node.range.start)
             .or_else(|| self.html_block_at(node.range.start))?;
@@ -1707,23 +2071,15 @@ impl EditorView {
         let editing = self.editing_html(block, focused);
         let reveal = self.source_reveal_snapshot(RevealKind::Html, block.range.start, editing);
         let Some(snap) = reveal else {
-            return Some(
-                div()
-                    .flex()
-                    .pt(px(node.gap_before))
-                    .justify_center()
-                    .w_full()
-                    .child(self.render_html_card(
-                        block,
-                        width,
-                        theme,
-                        entity,
-                        measure_only,
-                        focused,
-                        cx,
-                    ))
-                    .into_any_element(),
-            );
+            return Some(self.render_html_card(
+                block,
+                width,
+                theme,
+                entity,
+                measure_only,
+                focused,
+                cx,
+            ));
         };
         let fallback_height = self.estimate_html_source_height(block, f32::from(width));
         let preview = self.render_html_live_preview(
@@ -1739,7 +2095,7 @@ impl EditorView {
         );
         Some(self.render_revealed_block(
             node,
-            width,
+            ctx,
             theme,
             entity,
             measure_only,
@@ -1761,7 +2117,7 @@ impl EditorView {
     fn render_math_top_block(
         &self,
         node: &TopBlock,
-        width: Pixels,
+        ctx: BlockRenderCtx,
         theme: Theme,
         entity: &Entity<Self>,
         measure_only: bool,
@@ -1770,8 +2126,7 @@ impl EditorView {
     ) -> Option<AnyElement> {
         let rendered = self.render_math_block(
             node.range.start,
-            node.gap_before,
-            width,
+            ctx.width,
             theme,
             entity,
             measure_only,
@@ -1781,7 +2136,7 @@ impl EditorView {
             MathBlockRender::Block(el) => Some(el),
             MathBlockRender::LivePreview { el, wrap } => Some(self.render_revealed_block(
                 node,
-                width,
+                ctx,
                 theme,
                 entity,
                 measure_only,
@@ -1799,7 +2154,7 @@ impl EditorView {
     fn render_revealed_block(
         &self,
         node: &TopBlock,
-        width: Pixels,
+        ctx: BlockRenderCtx,
         theme: Theme,
         entity: &Entity<Self>,
         measure_only: bool,
@@ -1808,6 +2163,7 @@ impl EditorView {
         wrap: RevealWrap,
         preview: AnyElement,
     ) -> AnyElement {
+        let width = ctx.width;
         let mut source_col = div()
             .relative()
             .flex()
@@ -1818,6 +2174,7 @@ impl EditorView {
             source_col = source_col.child(self.render_source_card(
                 spec,
                 width,
+                ctx.allow_outer_bleed,
                 theme,
                 entity,
                 measure_only,
@@ -1846,8 +2203,9 @@ impl EditorView {
         if wrap.snap.running {
             let full_h = wrap.snap.measured_height.unwrap_or(wrap.fallback_height);
             let visible_h = (full_h * wrap.snap.progress).max(0.0);
-            let pad = px(metrics::CODE_PAD_OUTER);
-            // 裁切容器水平外延 CODE_PAD_OUTER，避免垂直折叠动画截断左右代码卡片边框与圆角。
+            let (pad_outer_px, _) = code_card_horizontal_padding(ctx.allow_outer_bleed);
+            let pad = px(pad_outer_px);
+            // 仅在允许水平外扩的顶层块中向外延伸裁切框；列表与引用容器内保持 0 偏移，杜绝越界侵占左侧标记槽。
             body = body.child(
                 div()
                     .flex()
@@ -1863,14 +2221,7 @@ impl EditorView {
         } else {
             body = body.child(source_col);
         }
-        body = body.child(preview);
-        div()
-            .flex()
-            .pt(px(node.gap_before))
-            .justify_center()
-            .w_full()
-            .child(body)
-            .into_any_element()
+        body.child(preview).into_any_element()
     }
 
     /// 块级公式渲染：折叠态图片/状态/占位，或编辑态源码面板下方的无外壳实时预览。
@@ -1879,7 +2230,6 @@ impl EditorView {
     fn render_math_block(
         &self,
         start: usize,
-        gap_before: f32,
         width: Pixels,
         theme: Theme,
         entity: &Entity<Self>,
@@ -1914,11 +2264,10 @@ impl EditorView {
                         entity,
                     );
                     return Some(MathBlockRender::Block(
-                        body.pt(px(gap_before))
-                            .child(self.wrap_math_preview_toolbar(
-                                start, width, false, theme, entity, status,
-                            ))
-                            .into_any_element(),
+                        body.child(self.wrap_math_preview_toolbar(
+                            start, width, false, theme, entity, status,
+                        ))
+                        .into_any_element(),
                     ));
                 }
                 Some(Ok(image)) => {
@@ -2101,11 +2450,10 @@ impl EditorView {
                             .into_any_element()
                     };
                     return Some(MathBlockRender::Block(
-                        body.pt(px(gap_before))
-                            .child(self.wrap_math_preview_toolbar(
-                                start, width, true, theme, entity, el,
-                            ))
-                            .into_any_element(),
+                        body.child(self.wrap_math_preview_toolbar(
+                            start, width, true, theme, entity, el,
+                        ))
+                        .into_any_element(),
                     ));
                 }
                 Some(Err(message)) => {
@@ -2116,24 +2464,22 @@ impl EditorView {
                         entity,
                     );
                     return Some(MathBlockRender::Block(
-                        body.pt(px(gap_before))
-                            .child(self.wrap_math_preview_toolbar(
-                                start, width, false, theme, entity, status,
-                            ))
-                            .into_any_element(),
+                        body.child(self.wrap_math_preview_toolbar(
+                            start, width, false, theme, entity, status,
+                        ))
+                        .into_any_element(),
                     ));
                 }
                 None => {
                     if key.tex.trim().is_empty() {
                         return Some(MathBlockRender::Block(
-                            body.pt(px(gap_before))
-                                .child(render_math_status_inner(
-                                    start,
-                                    width,
-                                    math_message("空公式块", theme, false).into_any_element(),
-                                    entity,
-                                ))
-                                .into_any_element(),
+                            body.child(render_math_status_inner(
+                                start,
+                                width,
+                                math_message("空公式块", theme, false).into_any_element(),
+                                entity,
+                            ))
+                            .into_any_element(),
                         ));
                     }
                     // 首次渲染进行中：不显示等待文案，保留估算高度的空白占位避免下方内容跳动。
@@ -2143,7 +2489,6 @@ impl EditorView {
                         .map_or(px(42.0), |(_, h)| px(h));
                     return Some(MathBlockRender::Block(render_math_placeholder(
                         body,
-                        gap_before,
                         start,
                         width,
                         hint_h,
@@ -2318,26 +2663,24 @@ enum MathBlockRender {
 /// 非编辑态公式首次渲染中的无文字空白占位，保持估算高度且可点击进入编辑。
 fn render_math_placeholder(
     body: Div,
-    gap_before: f32,
     start: usize,
     width: Pixels,
     height: Pixels,
     entity: &Entity<EditorView>,
 ) -> AnyElement {
     let owner = entity.clone();
-    body.pt(px(gap_before))
-        .child(
-            div()
-                .id(("math-state", start))
-                .w(width)
-                .h(height)
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, window, cx| {
-                    owner.update(cx, |this, cx| this.open_math(start, window, cx));
-                }),
-        )
-        .into_any_element()
+    body.child(
+        div()
+            .id(("math-state", start))
+            .w(width)
+            .h(height)
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, window, cx| {
+                owner.update(cx, |this, cx| this.open_math(start, window, cx));
+            }),
+    )
+    .into_any_element()
 }
 
 /// 非编辑态公式未就绪/出错/为空时显示可点击的状态提示，禁止落入普通源码行渲染。
@@ -2424,5 +2767,73 @@ impl EditorView {
             toolbar,
         )
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pumice_core::{AlertKind, TopBlockKind as K};
+
+    use super::{BlockListLayout, block_list_layout, code_card_horizontal_padding};
+    use crate::ui::theme::metrics;
+
+    #[test]
+    fn code_card_outer_bleed_disabled_in_list_and_quote_containers() {
+        // 顶层源码卡片保留视觉微外扩。
+        assert_eq!(
+            code_card_horizontal_padding(true),
+            (metrics::CODE_PAD_OUTER, 0.0)
+        );
+        // 列表或引用容器内禁止向左负向外扩（pad_outer == 0），并在右侧内部补偿等宽留白。
+        let (pad_outer, inner_pad_r) = code_card_horizontal_padding(false);
+        assert_eq!(pad_outer, 0.0);
+        assert_eq!(inner_pad_r, metrics::CODE_PAD_OUTER);
+    }
+
+    #[test]
+    fn block_list_layout_classifies_every_top_block_kind() {
+        for kind in [
+            K::List { ordered: false },
+            K::List { ordered: true },
+            K::ListChunk { ordered: false },
+            K::ListItem { ordered: false },
+            K::Paragraph,
+            K::Empty,
+        ] {
+            assert_eq!(block_list_layout(kind), BlockListLayout::FlatTransparent);
+        }
+        for kind in [K::DetailsFooter, K::FrontMatter] {
+            assert_eq!(block_list_layout(kind), BlockListLayout::ZeroOrDocRoot);
+        }
+        for kind in [
+            K::Heading(1),
+            K::Rule,
+            K::FootnoteDef,
+            K::LinkDef,
+            K::ImageBlock,
+        ] {
+            assert_eq!(block_list_layout(kind), BlockListLayout::LineDelegated);
+        }
+        for kind in [
+            K::Code,
+            K::CodeChunk {
+                first: true,
+                last: false,
+            },
+            K::Math,
+            K::Html,
+            K::Quote,
+            K::Alert(AlertKind::Note),
+            K::QuoteChunk {
+                alert: None,
+                first: true,
+            },
+            K::Details,
+            K::DetailsHeader,
+            K::Toc,
+            K::Table,
+        ] {
+            assert_eq!(block_list_layout(kind), BlockListLayout::BlockContainer);
+        }
     }
 }

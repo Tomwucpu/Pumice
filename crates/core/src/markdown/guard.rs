@@ -246,24 +246,147 @@ pub(super) fn strip_container_prefix(body: &str) -> usize {
     pos
 }
 
-/// 识别行首 0–3 空格（或剥离引用/列表前缀后）+ ≥3 个 `` ` `` / `~` / `·` 的围栏候选行。
+/// 校验缩进超过 3 列（或含 Tab）的围栏/数学行是否归属有效祖先列表链
+/// （逐级满足 `parent.content_col <= child <= parent.content_col + 3` 直到 `<= 3`），
+/// 允许跳过连续缩进空续行与至多 1 行裸空行（支持松散列表内代码块），避免误判顶层缩进代码块。
+fn has_list_container_ancestor(
+    lines: &[(usize, &str)],
+    rel_line: usize,
+    quote: &str,
+    mut target_cols: usize,
+) -> bool {
+    let mut scan = rel_line;
+    let mut need_at_least_one = target_cols > 0;
+    while target_cols > 3 || need_at_least_one {
+        let mut found_parent = false;
+        let mut bare_blanks = 0usize;
+        while scan > 0 {
+            scan -= 1;
+            let body = lines[scan].1;
+            let rest = if quote.is_empty() {
+                body
+            } else if let Some(r) = body.strip_prefix(quote) {
+                r
+            } else if body.trim_end() == quote.trim_end() {
+                ""
+            } else {
+                return false;
+            };
+            if rest.trim().is_empty() {
+                if rest.is_empty() {
+                    bare_blanks += 1;
+                    if bare_blanks >= 2 {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            bare_blanks = 0;
+            if let Some(pre) = crate::list::parse_prefix(body)
+                && !pre.marker.is_empty()
+                && pre.quote == quote
+            {
+                let p_cols = crate::list::indent_columns_cm(&pre.indent);
+                if p_cols < target_cols {
+                    let p_content_col =
+                        crate::list::indent_columns_cm(&body[pre.quote.len()..pre.content]);
+                    if target_cols >= p_content_col && target_cols <= p_content_col + 3 {
+                        target_cols = p_cols;
+                        need_at_least_one = false;
+                        found_parent = true;
+                        break;
+                    }
+                    return false;
+                }
+                continue;
+            }
+            let lead_len = rest
+                .bytes()
+                .take_while(|&b| b == b' ' || b == b'\t')
+                .count();
+            if lead_len == 0 {
+                return false;
+            }
+        }
+        if !found_parent {
+            return false;
+        }
+    }
+    true
+}
+
+/// 解析待提交/闭合围栏行（支持顶层 0–3 空格、列表项同行 `- ``` ` 及任意层级列表缩进续行）。
 fn parse_fence_candidate(
+    lines: &[(usize, &str)],
     rel_line: usize,
     abs_line: usize,
     rel_start: usize,
     body: &str,
 ) -> Option<FenceCandidate> {
+    // 1. 列表项同行围栏（如 `- ```rust`、`  1. ```py`、`> - ``` `），仅在无任务复选框时触发。
+    if let Some(pre) = crate::list::parse_prefix(body)
+        && !pre.marker.is_empty()
+        && pre.task.is_none()
+    {
+        let indent_cols = crate::list::indent_columns_cm(&pre.indent);
+        let valid_item = indent_cols <= 3
+            || !pre.quote.is_empty()
+            || has_list_container_ancestor(lines, rel_line, &pre.quote, indent_cols);
+        if valid_item {
+            let after_marker = &body[pre.content..];
+            let extra_ws = after_marker.bytes().take_while(|&b| b == b' ').count();
+            if extra_ws <= 3 {
+                let rest = &after_marker[extra_ws..];
+                if let Some(first) = rest.chars().next()
+                    && matches!(first, '`' | '~' | '·')
+                {
+                    let count = rest.chars().take_while(|&c| c == first).count();
+                    if count >= 3 {
+                        let fence_bytes = count * first.len_utf8();
+                        let info = &rest[fence_bytes..];
+                        if !((first == '`' && info.contains('`'))
+                            || (first == '·' && info.contains('·')))
+                        {
+                            let fence_start = rel_start + pre.content + extra_ws;
+                            let fence_end = fence_start + fence_bytes;
+                            let line_end = rel_start + body.len();
+                            return Some(FenceCandidate {
+                                rel_line,
+                                abs_line,
+                                rel_start,
+                                body_len: body.len(),
+                                fence_rel: fence_start..fence_end,
+                                info_rel: fence_end..line_end,
+                                fence_char: first,
+                                count,
+                                info_empty: info.trim().is_empty(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 顶层 / 引用内 / 任意层级列表缩进续行围栏（含 Tab 与 4+ 空格嵌套续行）。
     let prefix = strip_container_prefix(body);
     let after_prefix = &body[prefix..];
+    let ws_len = after_prefix
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    let indent_str = &after_prefix[..ws_len];
+    let indent_cols = crate::list::indent_columns_cm(indent_str);
+    let quote_prefix = &body[..prefix];
     let indent = if prefix > 0 {
-        // 剥离引用前缀后允许嵌套列表的额外缩进空白。
-        after_prefix.bytes().take_while(|&b| b == b' ').count()
+        // 引用内部允许嵌套列表的额外缩进空白（空格或 Tab）。
+        ws_len
+    } else if indent_cols <= 3 && !indent_str.contains('\t') {
+        ws_len
+    } else if has_list_container_ancestor(lines, rel_line, quote_prefix, indent_cols) {
+        ws_len
     } else {
-        let ws = after_prefix.bytes().take_while(|&b| b == b' ').count();
-        if ws > 3 {
-            return None;
-        }
-        ws
+        return None;
     };
     let rest = &after_prefix[indent..];
     let first = rest.chars().next()?;
@@ -335,10 +458,76 @@ fn parse_setext_candidate(prev_body: Option<&str>, body: &str) -> Option<(u8, us
     Some((first, trimmed.len()))
 }
 
-/// 判断该行是否为独占 `$$` 或 `\[` 围栏行（行首 0–3 空格 + 定界符 + 可选尾随空白）。
-fn is_math_fence_line(body: &str) -> bool {
-    let indent = body.bytes().take_while(|&b| b == b' ').count();
-    indent <= 3 && matches!(body[indent..].trim_end_matches([' ', '\t']), "$$" | "\\[")
+/// 判断该行是否为独占 `$$` 或 `\[` 围栏行（支持顶层 0–3 空格、列表同行 `- $$` 及任意层级列表缩进续行）。
+fn is_math_fence_line(lines: &[(usize, &str)], rel_line: usize, body: &str) -> bool {
+    if let Some(pre) = crate::list::parse_prefix(body)
+        && !pre.marker.is_empty()
+        && pre.task.is_none()
+    {
+        let after = &body[pre.content..];
+        let extra_ws = after.bytes().take_while(|&b| b == b' ').count();
+        if extra_ws <= 3 && matches!(after[extra_ws..].trim_end_matches([' ', '\t']), "$$" | "\\[")
+        {
+            return true;
+        }
+    }
+    let prefix = strip_container_prefix(body);
+    let after = &body[prefix..];
+    let ws_len = after.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+    let indent_str = &after[..ws_len];
+    let indent_cols = crate::list::indent_columns_cm(indent_str);
+    let allowed = prefix > 0
+        || (indent_cols <= 3 && !indent_str.contains('\t'))
+        || has_list_container_ancestor(lines, rel_line, &body[..prefix], indent_cols);
+    allowed && matches!(after[ws_len..].trim_end_matches([' ', '\t']), "$$" | "\\[")
+}
+
+/// 轻量级单行形态预判：用于 `needs_editing_line_guard` 快速决定是否对当前编辑行启用守护。
+fn looks_like_editing_fence_or_math(prev_line: Option<&str>, body: &str) -> bool {
+    let check_tail = |tail: &str| -> bool {
+        let trimmed = tail.trim_end_matches([' ', '\t']);
+        if matches!(trimmed, "$$" | "\\[") {
+            return true;
+        }
+        let Some(first) = tail.chars().next() else {
+            return false;
+        };
+        if !matches!(first, '`' | '~' | '·') {
+            return false;
+        }
+        let count = tail.chars().take_while(|&c| c == first).count();
+        if count < 3 {
+            return false;
+        }
+        let info = &tail[count * first.len_utf8()..];
+        !((first == '`' && info.contains('`')) || (first == '·' && info.contains('·')))
+    };
+
+    if let Some(pre) = crate::list::parse_prefix(body)
+        && !pre.marker.is_empty()
+        && pre.task.is_none()
+    {
+        let after = &body[pre.content..];
+        let ws = after.bytes().take_while(|&b| b == b' ').count();
+        if ws <= 3 && check_tail(&after[ws..]) {
+            return true;
+        }
+    }
+
+    let prefix = strip_container_prefix(body);
+    let after = &body[prefix..];
+    let ws = after.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+    let indent_str = &after[..ws];
+    let indent_cols = crate::list::indent_columns_cm(indent_str);
+    let prev_in_container = prev_line.is_some_and(|p| {
+        let p = p.trim_end_matches(['\r', '\n']);
+        crate::list::parse_prefix(p).is_some()
+            || p.as_bytes().first().is_some_and(|b| matches!(b, b' ' | b'\t'))
+    });
+    if prefix > 0 || (indent_cols <= 3 && !indent_str.contains('\t')) || prev_in_container {
+        return check_tail(&after[ws..]);
+    }
+    false
 }
 
 /// 判断该行是否为正在输入的空加粗编辑行（允许可选引用/列表前缀 + 0–3 空格 + `****` + 可选尾随空白）。
@@ -424,10 +613,7 @@ fn is_empty_bold_candidate(body: &str) -> bool {
 /// 判断当前编辑行是否需要启用编辑行守护（待提交围栏、孤立 `$$`、空加粗 `****` 或非空行下方 Setext 候选）。
 pub fn needs_editing_line_guard(prev_line: Option<&str>, current_line: &str) -> bool {
     let body = current_line.trim_end_matches(['\r', '\n']);
-    if parse_fence_candidate(0, 0, 0, body).is_some()
-        || is_math_fence_line(body)
-        || is_empty_bold_candidate(body)
-    {
+    if looks_like_editing_fence_or_math(prev_line, body) || is_empty_bold_candidate(body) {
         return true;
     }
     if let Some(prev) = prev_line
@@ -459,15 +645,19 @@ pub(super) fn prepare_fences_and_edit_line<'a>(
     }
 
     let mut lines: Vec<(usize, &str)> = Vec::new();
-    let mut candidates: Vec<FenceCandidate> = Vec::new();
     let mut pos = 0;
-    for (rel_line, raw) in source.split_inclusive('\n').enumerate() {
+    for raw in source.split_inclusive('\n') {
         let body = raw.trim_end_matches(['\r', '\n']);
         lines.push((pos, body));
-        if let Some(cand) = parse_fence_candidate(rel_line, base_line + rel_line, pos, body) {
+        pos += raw.len();
+    }
+    let mut candidates: Vec<FenceCandidate> = Vec::new();
+    for (rel_line, &(rel_start, body)) in lines.iter().enumerate() {
+        if let Some(cand) =
+            parse_fence_candidate(&lines, rel_line, base_line + rel_line, rel_start, body)
+        {
             candidates.push(cand);
         }
-        pos += raw.len();
     }
 
     // 1. 配对围栏：区分已闭合代码块区间与孤立/编辑期围栏。
@@ -545,7 +735,8 @@ pub(super) fn prepare_fences_and_edit_line<'a>(
     let skip_math_line = editing_line.and_then(|edit_abs| {
         let rel_line = edit_abs.checked_sub(base_line)?;
         let &(_, body) = lines.get(rel_line)?;
-        (!in_closed_code(rel_line) && is_math_fence_line(body)).then_some(rel_line)
+        (!in_closed_code(rel_line) && is_math_fence_line(&lines, rel_line, body))
+            .then_some(rel_line)
     });
 
     // 4. 空加粗编辑行 `****` 防早产为水平分割线（仅掩码正文区 `*`，保留前缀中的 `* ` 列表标记）。
@@ -866,5 +1057,51 @@ mod tests {
         let md_setext_done = Markdown::parse_live(real_setext, MarkdownOptions::all(), None);
         assert_eq!(md_setext_done.headings.len(), 1);
         assert_eq!(md_setext_done.headings[0].level, 2);
+    }
+
+    #[test]
+    fn list_inline_and_nested_continuation_fences_and_math_are_guarded_without_hijacking_indented_code() {
+        // 1. 空列表项同行围栏（`- ```rust` / `1. ```py` / `> - ``` `）识别为 pending_fence 且保留列表项标记。
+        for (doc, edit_line, expect_marks) in [
+            ("- ```rust", Some(0), 1),
+            ("1. ```py", Some(0), 1),
+            ("- a\n  - ```ts", Some(1), 2),
+            ("> - ```go", Some(0), 1),
+        ] {
+            let md = Markdown::parse_live(doc, MarkdownOptions::all(), edit_line);
+            assert_eq!(md.pending_fences.len(), 1, "doc={doc:?}");
+            assert_eq!(md.item_marks.len(), expect_marks, "doc={doc:?}");
+            assert!(md.code_blocks.is_empty(), "未闭合同行围栏不应生成代码块: {doc:?}");
+        }
+
+        // 2. 任意层级列表缩进续行（L1~L3、Tab、空项下首空续行）识别为 pending_fence 且不吞并下文。
+        for (doc, edit_line) in [
+            ("- \n  ```rust\n- next", Some(1)),
+            ("- a\n  - b\n    ```py\n- next", Some(2)),
+            ("- a\n  - b\n    - c\n      ···ts\n- next", Some(3)),
+            ("- a\n\t```rs\n- next", Some(1)),
+        ] {
+            let md = Markdown::parse_live(doc, MarkdownOptions::all(), edit_line);
+            assert_eq!(md.pending_fences.len(), 1, "doc={doc:?}");
+            assert!(md.code_blocks.is_empty(), "未闭合续行围栏不应吞并下文: {doc:?}");
+        }
+
+        // 3. 已闭合的列表同行空代码块可被正确识别为单行空块。
+        let closed_inline = "- ```rust\n  \n  ```";
+        let md_closed = Markdown::parse_live(closed_inline, MarkdownOptions::all(), None);
+        assert_eq!(md_closed.code_blocks.len(), 1);
+        assert!(md_closed.code_blocks[0].is_single_empty(closed_inline));
+        assert_eq!(md_closed.item_marks.len(), 1);
+
+        // 4. 顶层 4 空格缩进代码块绝不被误判为围栏候选。
+        let top_indented = "普通段落\n\n    ```rust";
+        let md_top = Markdown::parse_live(top_indented, MarkdownOptions::all(), Some(2));
+        assert!(md_top.pending_fences.is_empty());
+        assert_eq!(md_top.code_blocks.len(), 1);
+        assert!(!md_top.code_blocks[0].fenced);
+
+        // 5. L2+ 列表同行/缩进数学块 `$$` 同样触发编辑守护。
+        assert!(needs_editing_line_guard(Some("- a"), "- $$"));
+        assert!(needs_editing_line_guard(Some("  - b"), "    $$"));
     }
 }

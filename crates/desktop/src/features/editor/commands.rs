@@ -98,6 +98,32 @@ impl EditorView {
             .is_some_and(|p| p.marker.is_empty() && !p.quote.is_empty() && !p.has_content)
     }
 
+    /// 判断某行是否为归属于列表项的纯缩进空白续行（删光续行正文、跨空续行退格、撤销或导航到达时保持可见）。
+    pub(super) fn is_owned_indented_list_blank_line(&self, line: usize) -> bool {
+        if self.editor.source || line == 0 || line >= self.editor.doc.line_count() {
+            return false;
+        }
+        let ls = self.editor.doc.line_start(line);
+        let le = self.editor.doc.line_end(line);
+        let text = self.editor.doc.slice(ls..le);
+        if !pumice_core::blocks::is_indented_list_blank_line(&text) {
+            return false;
+        }
+        let Some(syntax) = self.editor.analysis() else {
+            return true;
+        };
+        super::render::soft_break_list_alignment(
+            &self.editor.doc,
+            syntax,
+            line,
+            &text,
+            ls,
+            le,
+            None,
+        )
+        .is_some()
+    }
+
     fn replace_with(
         &mut self,
         range: Range<usize>,
@@ -303,6 +329,9 @@ impl EditorView {
             && Self::line_is_soft_break_blank(&self.editor.doc, after_line)
         {
             // 允许在活跃软换行空续行上先键入空格再输入正文，不提前隐藏光标。
+        } else if after.range().is_empty() && self.is_owned_indented_list_blank_line(after_line) {
+            // 删光列表续行正文或跨空续行回退落入纯缩进空续行时，保持该行活跃可见，根除光标消失。
+            self.editor.soft_break_line = Some(after_line);
         } else {
             self.editor.soft_break_line = None;
         }
@@ -327,6 +356,14 @@ impl EditorView {
         let large_plain = self.editor.is_large_plain_mode();
         if !large_plain {
             self.sync_parse_after_edit(cx);
+            if !self.editor.source
+                && !is_soft_break
+                && self.editor.soft_break_line.is_none()
+                && after.range().is_empty()
+                && self.is_owned_indented_list_blank_line(after_line)
+            {
+                self.editor.soft_break_line = Some(after_line);
+            }
         }
         if large_plain {
             if !self.editor.source {
@@ -940,7 +977,15 @@ impl EditorView {
             return prefix.start;
         }
         let mut pos = syntax.live_content_start(start, &text);
-        if self.editor.soft_break_line == Some(line)
+        if let Some(code) = syntax
+            .code_block_at(start)
+            .or_else(|| syntax.code_block_at(end.saturating_sub(1).max(start)))
+            .filter(|b| b.fenced && start >= b.content.start && start < b.content.end)
+        {
+            pos = pos.max(syntax.code_line_content_start(code, start, end));
+        }
+        if (self.editor.soft_break_line == Some(line)
+            || pumice_core::blocks::is_indented_list_blank_line(&text))
             && let Some((_, hide)) = super::render::soft_break_list_alignment(
                 &self.editor.doc,
                 syntax,
@@ -1211,16 +1256,18 @@ impl EditorView {
             );
             return;
         }
-        // 若当前行是带显式语言的围栏触发行（如 ```` ```rust ````），记忆为窗口最近使用语言。
+        // 若当前行是带显式语言的围栏触发行（含列表同行 `- ```rust` 与任意缩进续行），记忆为窗口最近使用语言。
         if selection.range().is_empty() {
             let line = self.editor.doc.line_at(head);
             let ls = self.editor.doc.line_start(line);
             let le = self.editor.doc.line_end(line);
             if head == le {
                 let raw_line = self.editor.doc.slice(ls..le);
-                let trimmed = raw_line.trim_start_matches(' ');
-                if raw_line.len() - trimmed.len() <= 3
-                    && let Some(ch) = trimmed.chars().next()
+                let after_container = pumice_core::parse_prefix(&raw_line)
+                    .filter(|p| p.task.is_none())
+                    .map_or(raw_line.as_str(), |p| &raw_line[p.content..]);
+                let trimmed = after_container.trim_start_matches([' ', '\t']);
+                if let Some(ch) = trimmed.chars().next()
                     && (matches!(ch, '`' | '~')
                         || (self.edit_options.remap_cjk_punctuation && ch == '·'))
                 {
@@ -1937,7 +1984,7 @@ impl EditorView {
                             self.next_visible_line(c_line, true)
                                 .map_or(head, |next| self.live_content_start(next))
                         } else if !block.content.is_empty() {
-                            block.content.start
+                            self.live_content_start(first_body)
                         } else {
                             close_line.map_or(head, |c| doc.line_start(c))
                         }
@@ -1949,18 +1996,21 @@ impl EditorView {
                                     .max(self.live_content_start(t))
                             })
                         } else {
+                            let body_min = self.live_content_start(last_body);
                             doc.floor_boundary(
-                                (doc.line_start(last_body) + col).min(doc.line_end(last_body)),
+                                (body_min + col).min(doc.line_end(last_body)),
                             )
+                            .max(body_min)
                         }
                     }
                     "down" => {
                         if landed_line == open_line {
                             if !block.content.is_empty() {
+                                let body_min = self.live_content_start(first_body);
                                 doc.floor_boundary(
-                                    (doc.line_start(first_body) + col)
-                                        .min(doc.line_end(first_body)),
+                                    (body_min + col).min(doc.line_end(first_body)),
                                 )
+                                .max(body_min)
                             } else {
                                 close_line.map_or(head, |c| doc.line_start(c))
                             }
@@ -2147,17 +2197,20 @@ impl EditorView {
         if range.is_empty() {
             if !forward
                 && !self.editor.source
-                && let Some(block) = self
-                    .editor
-                    .analysis()
-                    .and_then(|syntax| syntax.code_block_at(range.start))
+                && let Some(syntax) = self.editor.analysis()
+                && let Some(block) = syntax.code_block_at(range.start)
                 && block.fenced
             {
                 let doc = &self.editor.doc;
-                if super::state::is_single_empty_code_block(doc, block)
-                    && range.start == block.content.start
-                {
-                    let full_start = block.open_line.start;
+                let cur_line = doc.line_at(range.start);
+                let first_body_line = doc.line_at(block.content.start);
+                let cur_ls = doc.line_start(cur_line);
+                let cur_le = doc.line_end(cur_line);
+                let at_first_body_start = range.start == block.content.start
+                    || (cur_line == first_body_line
+                        && range.start == syntax.code_line_content_start(block, cur_ls, cur_le));
+                if super::state::is_single_empty_code_block(doc, block) && at_first_body_start {
+                    let full_start = block.range.start;
                     let full_end = block.close_line.as_ref().map_or(block.range.end, |c| c.end);
                     self.replace_with_selection(
                         full_start..full_end,
@@ -2342,11 +2395,20 @@ impl EditorView {
                     self.last_outline_sync = None;
                     cx.emit(EditorEvent::OutlineChanged(outline));
                 }
-                self.editor.block_tree = BlockTree::build_with_open_details(
+                self.editor.soft_break_line =
+                    if !self.editor.source && self.editor.selection.range().is_empty() {
+                        let cur_line = self.editor.doc.line_at(self.editor.selection.head);
+                        self.is_owned_indented_list_blank_line(cur_line)
+                            .then_some(cur_line)
+                    } else {
+                        None
+                    };
+                self.editor.block_tree = BlockTree::build_with_active_blank(
                     &self.editor.doc.snapshot().to_string(),
                     &self.editor.parsed,
                     &metrics,
                     &self.editor.open_details,
+                    self.editor.soft_break_line,
                 );
             }
             table::sync_table_after_selection_change(self);

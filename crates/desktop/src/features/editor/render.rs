@@ -732,7 +732,7 @@ impl EditorView {
             let dimmed = self.editor_settings.focus_mode
                 && !self.focus_scroll_suspended
                 && is_dimmed_in_source(doc, rows, row, focus_range.as_ref());
-            let row_el = self.editor_row(row, width, theme, entity, measure_only, window, cx);
+            let row_el = self.editor_row(row, width, 0, theme, entity, measure_only, window, cx);
             if is_last || dimmed {
                 return div()
                     .w_full()
@@ -1378,6 +1378,7 @@ impl EditorView {
         &self,
         row: usize,
         width: Pixels,
+        consumed_list_depth: usize,
         theme: Theme,
         entity: &Entity<Self>,
         measure_only: bool,
@@ -1391,9 +1392,30 @@ impl EditorView {
             let editor_focused = self.is_edit_focused(window);
             let reveal_ctx = self.reveal_context(md, editor_focused);
             let reveal_freeze = self.active_reveal_freeze();
-            let (_, r) = self.editor.view_rows().range(doc, row);
+            let (line, r) = self.editor.view_rows().range(doc, row);
+            let line_start = doc.line_start(line);
+            let line_end = doc.line_end(line);
+            let line_text = doc.slice(line_start..line_end);
+            let marked = self.editor.composition.as_ref().map(|ime| &ime.marked);
+            let (item_depth, _) = resolve_live_list_alignment(
+                doc,
+                md,
+                line,
+                &line_text,
+                line_start,
+                line_end,
+                self.editor.soft_break_line == Some(line),
+                marked,
+            );
+            let effective_depth = item_depth.saturating_sub(consumed_list_depth);
+            let (indent_px, flow_w_px) =
+                layout::list_slot_widths(f32::from(width), effective_depth, self.scale);
+            let indent = px(indent_px);
+            let flow_width = px(flow_w_px);
+            let seg_consumed = consumed_list_depth.max(item_depth);
+
             let mut cursor = r.start;
-            let mut flow = div().flex().flex_wrap().items_center().w(width);
+            let mut flow = div().flex().flex_wrap().items_center().w(flow_width);
             let mut mixed = false;
             for pic in md.pictures[md.pictures.partition_point(|p| p.range.start < r.start)..]
                 .iter()
@@ -1407,7 +1429,8 @@ impl EditorView {
                 if cursor < pic.range.start {
                     flow = flow.child(self.render_segment(
                         row,
-                        width,
+                        flow_width,
+                        seg_consumed,
                         theme,
                         entity,
                         measure_only,
@@ -1421,7 +1444,7 @@ impl EditorView {
                     div().flex_shrink_0(),
                     pic.range.clone(),
                     &[],
-                    width,
+                    flow_width,
                     theme,
                     md,
                     entity,
@@ -1436,7 +1459,8 @@ impl EditorView {
                 if cursor < r.end {
                     flow = flow.child(self.render_segment(
                         row,
-                        width,
+                        flow_width,
+                        seg_consumed,
                         theme,
                         entity,
                         measure_only,
@@ -1445,10 +1469,71 @@ impl EditorView {
                         Some(cursor..r.end),
                     ));
                 }
+                let marker_el: Option<AnyElement> = if effective_depth > 0 {
+                    let body_line = px(self.scale.body_line());
+                    let body_size = px(self.scale.body_size());
+                    let task_idx = md.tasks.partition_point(|t| t.range.end <= line_start);
+                    if let Some(task) = md
+                        .tasks
+                        .get(task_idx)
+                        .filter(|t| t.range.start >= r.start && t.range.start < r.end)
+                    {
+                        self.render_task_checkbox(
+                            task.range.clone(),
+                            task.checked,
+                            px(0.),
+                            px(0.),
+                            body_line,
+                            theme,
+                            entity,
+                        )
+                    } else {
+                        md.item_mark_on_line(line_start, &line_text)
+                            .filter(|m| m.marker.start >= r.start && m.marker.start < r.end)
+                            .map(|mark| {
+                                render_list_bullet(
+                                    Some(mark),
+                                    item_depth,
+                                    self.scale,
+                                    body_line,
+                                    body_size,
+                                    px(0.),
+                                    theme,
+                                )
+                                .into_any_element()
+                            })
+                    }
+                } else {
+                    None
+                };
+                if indent > px(0.) || marker_el.is_some() {
+                    return div()
+                        .flex()
+                        .w(width)
+                        .child(div().w(indent).flex_shrink_0())
+                        .child(
+                            div()
+                                .relative()
+                                .w(flow_width)
+                                .when_some(marker_el, |el, m| el.child(m))
+                                .child(flow),
+                        )
+                        .into_any_element();
+                }
                 return flow.into_any_element();
             }
         }
-        self.render_segment(row, width, theme, entity, measure_only, window, cx, None)
+        self.render_segment(
+            row,
+            width,
+            consumed_list_depth,
+            theme,
+            entity,
+            measure_only,
+            window,
+            cx,
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1456,6 +1541,7 @@ impl EditorView {
         &self,
         row: usize,
         width: Pixels,
+        consumed_list_depth: usize,
         theme: Theme,
         entity: &Entity<Self>,
         measure_only: bool,
@@ -1482,9 +1568,17 @@ impl EditorView {
         if !measure_only {
             self.math_renderer.set_scale_factor(window.scale_factor());
         }
-        if let Some(table_el) =
-            table::grid_for_row(self, row, start..grid_end, width, entity, measure_only, window, cx)
-        {
+        if let Some(table_el) = table::grid_for_row(
+            self,
+            row,
+            start..grid_end,
+            width,
+            consumed_list_depth > 0,
+            entity,
+            measure_only,
+            window,
+            cx,
+        ) {
             return table_el;
         }
 
@@ -1617,13 +1711,12 @@ impl EditorView {
                     .filter(|a| a.tag.start >= start && a.tag.end <= span.end)
             })
             .flatten();
-        let slot = if checkbox || item_mark.is_none() {
-            0.
-        } else {
-            self.scale.list_slot_w()
-        };
-        let indent = px(item_depth as f32 * self.scale.list_indent())
-            .min((width - px(80.)).max(px(0.)));
+        let effective_depth = item_depth.saturating_sub(consumed_list_depth);
+        let draw_list_marker = effective_depth > 0;
+        let show_bullet = draw_list_marker && !checkbox && item_mark.is_some();
+        let (indent_px, _) =
+            layout::list_slot_widths(f32::from(width), effective_depth, self.scale);
+        let indent = px(indent_px);
         let gutter_w = if mode.is_source() {
             px(layout::source_gutter_width(doc.line_count()))
         } else {
@@ -2010,11 +2103,11 @@ impl EditorView {
         .absolute()
         .inset_0();
 
-        let bullet = (slot > 0.).then(|| {
+        let bullet = show_bullet.then(|| {
             render_list_bullet(
                 item_mark,
                 item_depth,
-                slot,
+                self.scale,
                 line_height,
                 font_size,
                 bullet_top_offset,
@@ -2181,17 +2274,21 @@ impl EditorView {
             let number = (row == rows.first(line)).then_some(line + 1);
             render_source_row(number, gutter_w, line_height, pad_top, pad_bottom, inner, theme)
         } else {
-            let task_box = task_info.and_then(|(_, _, _, task_range, checked)| {
-                self.render_task_checkbox(
-                    task_range,
-                    checked,
-                    pad_top,
-                    bullet_top_offset,
-                    line_height,
-                    theme,
-                    entity,
-                )
-            });
+            let task_box = if draw_list_marker {
+                task_info.and_then(|(_, _, _, task_range, checked)| {
+                    self.render_task_checkbox(
+                        task_range,
+                        checked,
+                        pad_top,
+                        bullet_top_offset,
+                        line_height,
+                        theme,
+                        entity,
+                    )
+                })
+            } else {
+                None
+            };
             let row_body = if let Some(badge) = alert_badge {
                 div()
                     .flex()
@@ -2213,11 +2310,33 @@ impl EditorView {
                 .into_any_element()
         };
 
+        let row_slot: AnyElement = if !mode.is_source() && !segmented {
+            let mut col = div().flex().flex_col().w(text_width).child(stack);
+            if let Some(syntax) = syntax_live {
+                col = picture::append_picture_decorations(
+                    self,
+                    col,
+                    span.clone(),
+                    &revealed,
+                    text_width,
+                    theme,
+                    syntax,
+                    entity,
+                    false,
+                    measure_only,
+                    cx,
+                );
+            }
+            col.into_any_element()
+        } else {
+            stack
+        };
+
         let line_row = div()
             .flex()
             .w(width)
             .child(div().w(indent).flex_shrink_0())
-            .child(stack);
+            .child(row_slot);
         let top_pad = if mode.is_source() && row == 0 && !segmented {
             self.typewriter_padding(self.cached_viewport_h.get()).0 + gap_before
         } else {
@@ -2230,21 +2349,6 @@ impl EditorView {
             .w_full()
             .when(top_pad > 0., |el| el.pt(px(top_pad)))
             .child(line_row);
-        if !segmented && let Some(syntax) = syntax_live {
-            content = picture::append_picture_decorations(
-                self,
-                content,
-                span.clone(),
-                &revealed,
-                width,
-                theme,
-                syntax,
-                entity,
-                false,
-                measure_only,
-                cx,
-            );
-        }
 
         if !math_previews.is_empty()
             || (self.emoji_suggest.is_open()
@@ -3031,7 +3135,7 @@ impl EditorView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_task_checkbox(
+    pub(super) fn render_task_checkbox(
         &self,
         task_range: Range<usize>,
         checked: bool,
@@ -3050,9 +3154,10 @@ impl EditorView {
         let anim_t = Rc::new(Cell::new(if anim_seq.is_some() { 0.0_f32 } else { 1.0_f32 }));
         let anim_t_paint = anim_t.clone();
         let ts = self.scale.text_scale;
-        let slot_w = self.scale.list_slot_w();
-        let hit_size = 22.0 * ts;
-        let left_offset = -((slot_w + hit_size) * 0.5).max(hit_size + 2.0 * ts);
+        let gutter = layout::ListGutterMetrics::for_scale(self.scale);
+        let hit_size = gutter.checkbox_hit;
+        let box_base = gutter.checkbox_box;
+        let left_offset = gutter.checkbox_left_offset;
 
         let box_canvas = canvas(
             |_, _, _| (),
@@ -3066,7 +3171,7 @@ impl EditorView {
                     (0.0, 0.0, 0.6, 1.0)
                 };
                 let center = bounds.center();
-                let box_size = px(15.0 * ts) * box_scale;
+                let box_size = px(box_base) * box_scale;
                 let square = Bounds::new(
                     point(center.x - box_size * 0.5, center.y - box_size * 0.5),
                     size(box_size, box_size),
@@ -3960,7 +4065,9 @@ fn resolve_live_list_alignment(
     marked: Option<&Range<usize>>,
 ) -> (usize, Option<Range<usize>>) {
     let parsed_depth = syntax.item_depth_on_line(line_start, line_text);
-    if is_soft_break_line
+    let try_soft_align =
+        is_soft_break_line || pumice_core::blocks::is_indented_list_blank_line(line_text);
+    if try_soft_align
         && let Some((inherited_depth, hide)) =
             soft_break_list_alignment(doc, syntax, line, line_text, line_start, line_end, marked)
     {
@@ -4089,16 +4196,18 @@ pub(super) fn soft_break_list_alignment(
     None
 }
 
-fn render_list_bullet(
+pub(super) fn render_list_bullet(
     item_mark: Option<&pumice_core::ItemMark>,
     item_depth: usize,
-    slot: f32,
+    scale: crate::ui::theme::EditorScale,
     line_height: Pixels,
     font_size: Pixels,
     top_offset: Pixels,
     theme: Theme,
 ) -> Div {
     let ordered = item_mark.is_some_and(|mark| mark.ordered);
+    let gutter = layout::ListGutterMetrics::for_scale(scale);
+    let slot = gutter.slot_w;
     let container = div()
         .absolute()
         .left(px(-slot))
@@ -4108,7 +4217,11 @@ fn render_list_bullet(
         .flex()
         .items_center()
         .justify_end()
-        .pr(if ordered { font_size * 0.4 } else { px(10.) });
+        .pr(if ordered {
+            px(gutter.ordered_gap(f32::from(font_size)))
+        } else {
+            px(gutter.bullet_gap)
+        });
     if ordered {
         let mark = item_mark.unwrap();
         let label = format!("{}{}", mark.number.unwrap_or(1), mark.delimiter);
@@ -4381,10 +4494,10 @@ mod tests {
             resolve_live_list_alignment(&doc, &md, 3, &line_text, ls, le, true, None),
             (3, Some(ls..le))
         );
-        // 非活跃软换行行仍沿用解析深度。
+        // 可见的纯缩进列表空续行（含多次 Shift+Enter 产生的上方可见空段）同样对齐到真实嵌套深度 3。
         assert_eq!(
             resolve_live_list_alignment(&doc, &md, 3, &line_text, ls, le, false, None),
-            (2, Some(ls..le))
+            (3, Some(ls..le))
         );
 
         // 2. 第 3 层与第 4 层无序列表后接第 2 层外层兄弟项：解析深度为 1，软换行必须分别对齐到 3 与 4。
@@ -4565,6 +4678,26 @@ mod tests {
                 None
             ),
             (1, Some(ls_oc..le_oc))
+        );
+
+        // 7. 3x/4x Shift+Enter 时，上方非光标行的可见纯缩进空段（is_soft_break_line = false）同样对齐至真实嵌套深度。
+        let multi_sb = "- a\n  - b\n    - c\n      \n      \n      \n  - b2";
+        let doc_ms = pumice_core::Document::new(multi_sb);
+        let md_ms = pumice_core::Markdown::parse(multi_sb);
+        let ls_ms = doc_ms.line_start(4);
+        let le_ms = doc_ms.line_end(4);
+        assert_eq!(
+            resolve_live_list_alignment(
+                &doc_ms,
+                &md_ms,
+                4,
+                &doc_ms.slice(ls_ms..le_ms),
+                ls_ms,
+                le_ms,
+                false,
+                None
+            ),
+            (3, Some(ls_ms..le_ms))
         );
     }
 }

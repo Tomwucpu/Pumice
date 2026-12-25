@@ -18,7 +18,8 @@ pub(super) struct FenceSuggestState {
     pub anchor_offset: usize,
     pub line_range: Range<usize>,
     pub info_range: Range<usize>,
-    pub indent: String,
+    pub open_prefix: String,
+    pub body_indent: String,
     pub fence_token: String,
     pub query: String,
     pub items: Vec<&'static str>,
@@ -36,7 +37,8 @@ impl FenceSuggestState {
         self.anchor_offset = 0;
         self.line_range = 0..0;
         self.info_range = 0..0;
-        self.indent.clear();
+        self.open_prefix.clear();
+        self.body_indent.clear();
         self.fence_token.clear();
         self.query.clear();
         self.items.clear();
@@ -49,9 +51,39 @@ pub(super) struct FenceMatch {
     pub anchor_offset: usize,
     pub line_range: Range<usize>,
     pub info_range: Range<usize>,
-    pub indent: String,
+    pub open_prefix: String,
+    pub body_indent: String,
     pub fence_token: String,
     pub query: String,
+}
+
+/// 根据待提交围栏行内容与缩进配置，拆分首行开围栏前缀 `open_prefix` 与正文/闭围栏缩进 `body_indent`。
+/// 例如 `- ```py` 返回 `("- ", "  ")`，`    ```py` 返回 `("    ", "    ")`。
+fn resolve_fence_prefixes(
+    line_text: &str,
+    fence_start: usize,
+    indent_opts: pumice_core::IndentOptions,
+) -> Option<(String, String)> {
+    let raw_prefix = line_text.get(..fence_start)?;
+    if let Some(pre) = pumice_core::parse_prefix(line_text)
+        && !pre.marker.is_empty()
+        && pre.task.is_none()
+        && pre.content <= fence_start
+    {
+        let open_prefix = line_text[..pre.content].to_owned();
+        let body_indent = if indent_opts.size.is_tab() && pre.indent.contains('\t') {
+            format!("{}{}\t", pre.quote, pre.indent)
+        } else {
+            format!(
+                "{}{}{}",
+                pre.quote,
+                pre.indent,
+                " ".repeat(pre.marker.len())
+            )
+        };
+        return Some((open_prefix, body_indent));
+    }
+    Some((raw_prefix.to_owned(), raw_prefix.to_owned()))
 }
 
 /// 在给定单行文档上下文中提取围栏语言查询，供实时同步与单测共用。
@@ -61,11 +93,12 @@ fn extract_fence_query(
     info_rel: Range<usize>,
     fence_char: char,
     remap_cjk: bool,
-) -> Option<(String, String, String)> {
+    indent_opts: pumice_core::IndentOptions,
+) -> Option<(String, String, String, String)> {
     if fence_char == '·' && !remap_cjk {
         return None;
     }
-    let indent = line_text.get(..fence_rel.start)?.to_owned();
+    let (open_prefix, body_indent) = resolve_fence_prefixes(line_text, fence_rel.start, indent_opts)?;
     let raw_fence = line_text.get(fence_rel)?;
     let count = raw_fence.chars().count();
     let norm_char = if fence_char == '·' { '`' } else { fence_char };
@@ -75,7 +108,7 @@ fn extract_fence_query(
     if query.is_empty() || query.contains(char::is_whitespace) {
         return None;
     }
-    Some((indent, fence_token, query.to_owned()))
+    Some((open_prefix, body_indent, fence_token, query.to_owned()))
 }
 
 impl EditorView {
@@ -105,19 +138,21 @@ impl EditorView {
             (pending.fence.start - pending.line.start)..(pending.fence.end - pending.line.start);
         let info_rel =
             (pending.info.start - pending.line.start)..(pending.info.end - pending.line.start);
-        let (indent, fence_token, query) = extract_fence_query(
+        let (open_prefix, body_indent, fence_token, query) = extract_fence_query(
             &line_text,
             fence_rel,
             info_rel,
             pending.fence_char,
             self.edit_options.remap_cjk_punctuation,
+            self.edit_options.indent,
         )?;
         Some(FenceMatch {
             line,
             anchor_offset: pending.info.start,
             line_range: pending.line.clone(),
             info_range: pending.info.clone(),
-            indent,
+            open_prefix,
+            body_indent,
             fence_token,
             query,
         })
@@ -153,7 +188,8 @@ impl EditorView {
         self.fence_suggest.anchor_offset = found.anchor_offset;
         self.fence_suggest.line_range = found.line_range;
         self.fence_suggest.info_range = found.info_range;
-        self.fence_suggest.indent = found.indent;
+        self.fence_suggest.open_prefix = found.open_prefix;
+        self.fence_suggest.body_indent = found.body_indent;
         self.fence_suggest.fence_token = found.fence_token;
         self.fence_suggest.query = found.query;
         self.fence_suggest.items = items;
@@ -199,7 +235,8 @@ impl EditorView {
         let line = self.fence_suggest.active_line;
         let line_range = self.fence_suggest.line_range.clone();
         let info_range = self.fence_suggest.info_range.clone();
-        let indent = self.fence_suggest.indent.clone();
+        let open_prefix = self.fence_suggest.open_prefix.clone();
+        let body_indent = self.fence_suggest.body_indent.clone();
         let fence_token = self.fence_suggest.fence_token.clone();
 
         if !lang.is_empty() && lang != "plain" {
@@ -212,8 +249,8 @@ impl EditorView {
             self.replace_with_selection(info_range, lang, Selection::caret(caret), cx);
         } else {
             let nl = self.newline();
-            let open = format!("{indent}{fence_token}{lang}");
-            let close = format!("{indent}{fence_token}");
+            let open = format!("{open_prefix}{fence_token}{lang}");
+            let close = format!("{body_indent}{fence_token}");
             let next_non_empty = {
                 let doc = &self.editor.doc;
                 let cur_line = doc.line_at(line_range.start);
@@ -224,8 +261,8 @@ impl EditorView {
                         .is_empty()
             };
             let sep_after = if next_non_empty { nl } else { "" };
-            let replacement = format!("{open}{nl}{indent}{nl}{close}{sep_after}");
-            let caret = line_range.start + open.len() + nl.len() + indent.len();
+            let replacement = format!("{open}{nl}{body_indent}{nl}{close}{sep_after}");
+            let caret = line_range.start + open.len() + nl.len() + body_indent.len();
             self.fence_suggest.clear();
             self.fence_suggest.dismissed_line = None;
             self.editing_guard_line = None;
@@ -301,23 +338,44 @@ mod tests {
 
     #[test]
     fn extract_fence_query_supports_ascii_and_cjk_fences() {
+        let opts = pumice_core::IndentOptions::default();
         assert_eq!(
-            extract_fence_query("```py", 0..3, 3..5, '`', true),
-            Some(("".into(), "```".into(), "py".into()))
+            extract_fence_query("```py", 0..3, 3..5, '`', true, opts),
+            Some(("".into(), "".into(), "```".into(), "py".into()))
         );
         assert_eq!(
-            extract_fence_query("  ~~~ ts", 2..5, 5..8, '~', true),
-            Some(("  ".into(), "~~~".into(), "ts".into()))
+            extract_fence_query("  ~~~ ts", 2..5, 5..8, '~', true, opts),
+            Some(("  ".into(), "  ".into(), "~~~".into(), "ts".into()))
         );
         assert_eq!(
-            extract_fence_query("···rs", 0.."···".len(), "···".len().."···rs".len(), '·', true),
-            Some(("".into(), "```".into(), "rs".into()))
+            extract_fence_query(
+                "···rs",
+                0.."···".len(),
+                "···".len().."···rs".len(),
+                '·',
+                true,
+                opts,
+            ),
+            Some(("".into(), "".into(), "```".into(), "rs".into()))
+        );
+        // 列表项同行 `- ```py` 与深层缩进续行 `    ```rust` 正确拆分首行前缀与正文缩进。
+        assert_eq!(
+            extract_fence_query("- ```py", 2..5, 5..7, '`', true, opts),
+            Some(("- ".into(), "  ".into(), "```".into(), "py".into()))
+        );
+        assert_eq!(
+            extract_fence_query("  1. ```ts", 5..8, 8..10, '`', true, opts),
+            Some(("  1. ".into(), "     ".into(), "```".into(), "ts".into()))
+        );
+        assert_eq!(
+            extract_fence_query("    ```rust", 4..7, 7..11, '`', true, opts),
+            Some(("    ".into(), "    ".into(), "```".into(), "rust".into()))
         );
         // 关闭中文兼容时 `···` 不触发联想。
-        assert!(extract_fence_query("···rs", 0..6, 6..8, '·', false).is_none());
+        assert!(extract_fence_query("···rs", 0..6, 6..8, '·', false, opts).is_none());
         // 空语言名或带额外空格参数时不弹出。
-        assert!(extract_fence_query("```", 0..3, 3..3, '`', true).is_none());
-        assert!(extract_fence_query("```rust extra", 0..3, 3..13, '`', true).is_none());
+        assert!(extract_fence_query("```", 0..3, 3..3, '`', true, opts).is_none());
+        assert!(extract_fence_query("```rust extra", 0..3, 3..13, '`', true, opts).is_none());
     }
 
     #[test]

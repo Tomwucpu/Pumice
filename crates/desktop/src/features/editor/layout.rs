@@ -84,6 +84,80 @@ pub fn code_gutter_width(total_lines: usize) -> f32 {
     digits * 8. + metrics::CODE_GUTTER_PAD + 10.
 }
 
+/// 列表标记槽（无序圆点/方点、有序数字、任务复选框）的统一几何度量，
+/// 作为 `render_list_bullet`、`render_task_checkbox` 与块级列表槽安全边界的单一事实来源。
+/// 约定：正文内容列左缘为 `x = 0`，所有列表标记视觉与点击热区严格位于负半轴 `x < 0`。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ListGutterMetrics {
+    pub slot_w: f32,
+    pub bullet_gap: f32,
+    pub checkbox_box: f32,
+    pub checkbox_hit: f32,
+    pub checkbox_left_offset: f32,
+}
+
+impl ListGutterMetrics {
+    pub fn for_scale(scale: EditorScale) -> Self {
+        let ts = scale.text_scale;
+        let slot_w = scale.list_slot_w();
+        let checkbox_box = 15.0 * ts;
+        let checkbox_hit = 22.0 * ts;
+        let checkbox_left_offset = -((slot_w + checkbox_hit) * 0.5).max(checkbox_hit + 2.0 * ts);
+        Self {
+            slot_w,
+            bullet_gap: 10.0 * ts,
+            checkbox_box,
+            checkbox_hit,
+            checkbox_left_offset,
+        }
+    }
+
+    /// 有序列表数字与正文起点 `x = 0` 之间的安全净距。
+    #[inline]
+    pub fn ordered_gap(self, font_size: f32) -> f32 {
+        font_size * 0.4
+    }
+
+    /// 无序列表圆点/空心圆/方点的最右视觉边界（严格 `< 0`）。
+    #[cfg(test)]
+    #[inline]
+    pub fn bullet_right_edge(self) -> f32 {
+        -self.bullet_gap
+    }
+
+    /// 有序列表数字的最右视觉边界（严格 `< 0`）。
+    #[cfg(test)]
+    #[inline]
+    pub fn ordered_right_edge(self, font_size: f32) -> f32 {
+        -self.ordered_gap(font_size)
+    }
+
+    /// 任务列表复选框边框的最右视觉边界（严格 `< 0`）。
+    #[cfg(test)]
+    #[inline]
+    pub fn checkbox_visual_right_edge(self) -> f32 {
+        let center = self.checkbox_left_offset + self.checkbox_hit * 0.5;
+        center + self.checkbox_box * 0.5
+    }
+
+    /// 任务列表复选框可点击热区的最右边界（严格 `< 0`）。
+    #[cfg(test)]
+    #[inline]
+    pub fn checkbox_hit_right_edge(self) -> f32 {
+        self.checkbox_left_offset + self.checkbox_hit
+    }
+}
+
+/// 统一计算列表内容槽的 `(左侧缩进宽, 剩余内容安全列宽)`，确保深层嵌套时内容列不塌缩。
+pub fn list_slot_widths(width: f32, delta_depth: usize, scale: EditorScale) -> (f32, f32) {
+    if delta_depth == 0 {
+        return (0.0, width.max(1.0));
+    }
+    let indent = (delta_depth as f32 * scale.list_indent()).min((width - 80.0).max(0.0));
+    let content_width = (width - indent).max(80.0);
+    (indent, content_width)
+}
+
 /// 根据图片原始尺寸与容器可用宽度计算显示盒像素宽高。
 #[cfg(test)]
 pub fn picture_box(
@@ -505,6 +579,15 @@ pub fn estimate_live_block_height(
     if block.kind == TopBlockKind::DetailsFooter {
         return top_pad + bottom_pad;
     }
+    let block_list_depth = syntax
+        .filter(|s| !s.items.is_empty())
+        .map_or(0, |s| {
+            let ls = doc.line_start(block.first_line);
+            let le = doc.line_end(block.first_line);
+            let lt = doc.slice(ls..le);
+            s.item_depth_on_line(ls, &lt)
+        });
+    let (_, slot_width) = list_slot_widths(content_width, block_list_depth, scale);
     let body = match block.kind {
         TopBlockKind::DetailsHeader => body_line,
         TopBlockKind::Details if !open_details.contains(&block.range.start) => body_line,
@@ -514,7 +597,7 @@ pub fn estimate_live_block_height(
                 s.math.iter().find(|formula| {
                     formula.kind == MathKind::Display && formula.range.start == block.range.start
                 })
-            }) && let Some(card_h) = math_height(formula, content_width)
+            }) && let Some(card_h) = math_height(formula, slot_width)
             {
                 return top_pad + block.gap_before + card_h + bottom_pad;
             }
@@ -522,7 +605,7 @@ pub fn estimate_live_block_height(
         }
         TopBlockKind::Html => {
             if let Some(html_block) = syntax.and_then(|s| s.html_block_at(block.range.start))
-                && let Some(card_h) = html_height(html_block, content_width)
+                && let Some(card_h) = html_height(html_block, slot_width)
             {
                 return top_pad + block.gap_before + card_h + bottom_pad;
             }
@@ -563,7 +646,7 @@ pub fn estimate_live_block_height(
             if let Some(code_block) = syntax.and_then(|s| {
                 s.code_block_at(block.range.start)
                     .or_else(|| s.code_block_at(doc.line_end(block.first_line)))
-            }) && let Some(card_h) = diagram_height(code_block, content_width)
+            }) && let Some(card_h) = diagram_height(code_block, slot_width)
             {
                 return top_pad + block.gap_before + card_h + bottom_pad;
             }
@@ -572,7 +655,7 @@ pub fn estimate_live_block_height(
                 _ => (true, true),
             };
             let mut lines_h = 0.0f32;
-            let code_w = (content_width - 48.0).max(80.0);
+            let code_w = (slot_width - 48.0).max(80.0);
             for line in block.first_line..=block.last_line {
                 if is_live_hidden_line(syntax, doc, line) {
                     continue;
@@ -1156,5 +1239,63 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn list_gutter_metrics_keep_all_markers_strictly_left_of_content_origin() {
+        use super::ListGutterMetrics;
+        use crate::ui::theme::EditorScale;
+
+        for text_scale in [0.75_f32, 1.0, 1.25, 1.5, 2.0] {
+            let scale = EditorScale {
+                text_scale,
+                zoom_scale: 1.0,
+            };
+            let m = ListGutterMetrics::for_scale(scale);
+            let body_size = scale.body_size();
+
+            // 所有列表标记右缘必须严格位于正文起点 x = 0 左侧，并保留按比例缩放的最小安全净距。
+            assert!(
+                m.bullet_right_edge() <= -9.9 * text_scale,
+                "scale={text_scale}: bullet_right_edge={}",
+                m.bullet_right_edge()
+            );
+            assert!(
+                m.ordered_right_edge(body_size) <= -6.0 * text_scale,
+                "scale={text_scale}: ordered_right_edge={}",
+                m.ordered_right_edge(body_size)
+            );
+            assert!(
+                m.checkbox_visual_right_edge() <= -7.0 * text_scale,
+                "scale={text_scale}: checkbox_visual_right_edge={}",
+                m.checkbox_visual_right_edge()
+            );
+            assert!(
+                m.checkbox_hit_right_edge() <= -3.9 * text_scale,
+                "scale={text_scale}: checkbox_hit_right_edge={}",
+                m.checkbox_hit_right_edge()
+            );
+            assert!(m.checkbox_visual_right_edge() < m.checkbox_hit_right_edge());
+            assert!(m.checkbox_hit_right_edge() < 0.0);
+        }
+    }
+
+    #[test]
+    fn list_slot_widths_never_collapse_and_preserve_total_width() {
+        use super::list_slot_widths;
+        use crate::ui::theme::EditorScale;
+
+        let scale = EditorScale::default();
+        assert_eq!(list_slot_widths(860.0, 0, scale), (0.0, 860.0));
+        for depth in 1..=10 {
+            let (indent, content_w) = list_slot_widths(860.0, depth, scale);
+            assert!((indent + content_w - 860.0).abs() < 1e-3);
+            assert!(content_w >= 80.0);
+            assert_eq!(indent, depth as f32 * 30.0);
+        }
+        // 极深嵌套 / 窄视口下内容列严格守住 80px 下限。
+        let (indent, content_w) = list_slot_widths(200.0, 10, scale);
+        assert_eq!(indent, 120.0);
+        assert_eq!(content_w, 80.0);
     }
 }

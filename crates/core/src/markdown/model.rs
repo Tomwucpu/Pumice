@@ -159,10 +159,29 @@ impl CodeBlock {
         enabled && self.is_math_fence()
     }
 
-    /// 判断代码块正文是否仅为单行空内容（统一兼容 ```` ```\n``` ```` 与 ```` ```\n\n``` ```` 两种空块形态）。
+    /// 判断代码块正文是否仅为单行空内容（统一兼容 ```` ```\n``` ````、```` ```\n\n``` ````
+    /// 以及嵌套在列表/引用内的缩进空代码块，如 `- ```rust\n  \n  ``` `）。
     pub fn is_single_empty(&self, text: &str) -> bool {
-        text.get(self.content.clone())
-            .is_some_and(|s| matches!(s, "" | "\n" | "\r\n"))
+        let Some(s) = text.get(self.content.clone()) else {
+            return false;
+        };
+        if matches!(s, "" | "\n" | "\r\n") {
+            return true;
+        }
+        let open_ls = text[..self.open_line.start.min(text.len())]
+            .rfind('\n')
+            .map_or(0, |i| i + 1);
+        if self.open_line.start == open_ls {
+            return false;
+        }
+        let body = s
+            .strip_suffix("\r\n")
+            .or_else(|| s.strip_suffix('\n'))
+            .unwrap_or(s);
+        if body.contains('\n') || body.contains('\r') {
+            return false;
+        }
+        body.trim().is_empty() || crate::list::is_pure_quote_blank_line(body)
     }
 
     /// 返回代码块正文最后一个可编辑位置（不含闭围栏前的末尾换行符）。

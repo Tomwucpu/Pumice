@@ -121,6 +121,39 @@ pub fn is_live_separator_blank_line(
     !is_blank_line_visible_in_run(line, run.start, run.end, total_lines)
 }
 
+/// 判断一行在剥离可选引用前缀后是否为带前导缩进空白的列表空续行（区别于顶层 `""` 或纯引用空行 `"> "`）。
+pub fn is_indented_list_blank_line(raw: &str) -> bool {
+    let body = raw.trim_end_matches(['\r', '\n']);
+    if body.is_empty() {
+        return false;
+    }
+    if body.bytes().all(|b| b == b' ' || b == b'\t') {
+        return true;
+    }
+    crate::list::parse_prefix(body)
+        .is_some_and(|pre| pre.marker.is_empty() && !pre.quote.is_empty() && !pre.indent.is_empty() && !pre.has_content)
+}
+
+/// 判断处于连续空行段内的活跃/可见空行是否应呈现新段落段距（奇偶步进）：
+/// - 块后/块间空行段（`run.start > 0`）：相对起点奇偏移（第 2、4、6… 次 `Shift+Enter`）返回 `true`，
+///   偶偏移（第 1、3、5… 次 `Shift+Enter`）返回 `false`（紧贴上一可见行，`0px`）；
+/// - 文首空行段（`run.start == 0`）：`line > 0 && line % 2 == 0` 返回 `true`，其余返回 `false`。
+pub fn active_blank_needs_paragraph_gap(
+    is_blank: impl Fn(usize) -> bool,
+    line: usize,
+    total_lines: usize,
+) -> bool {
+    if line >= total_lines || !is_blank(line) {
+        return false;
+    }
+    let run = blank_line_run(&is_blank, line, total_lines);
+    if run.start == 0 {
+        line > 0 && line % 2 == 0
+    } else {
+        (line - run.start) % 2 == 1
+    }
+}
+
 fn blank_line_run(is_blank: &impl Fn(usize) -> bool, line: usize, total_lines: usize) -> Span {
     let mut first = line;
     while first > 0 && is_blank(first - 1) {
@@ -493,6 +526,7 @@ impl BlockTree {
             quote_ctx: Option<QuoteCtx>,
             text: &str,
             starts: &[usize],
+            active_blank_line: Option<usize>,
         ) -> Vec<usize> {
             if gap_first >= gap_end {
                 return Vec::new();
@@ -500,7 +534,27 @@ impl BlockTree {
             let (bounds, depth) = quote_ctx.map_or((0..starts.len(), 0), |q| {
                 (q.first_line..q.end_line, q.depth)
             });
-            visible_gap_lines(text, starts, gap_first..gap_end, bounds, depth).collect()
+            let mut out: Vec<usize> =
+                visible_gap_lines(text, starts, gap_first..gap_end, bounds, depth).collect();
+            if let Some(active) = active_blank_line
+                && active >= gap_first
+                && active < gap_end
+                && !out.contains(&active)
+            {
+                let end = starts.get(active + 1).copied().unwrap_or(text.len());
+                let raw = &text[starts[active]..end];
+                let matches_gap = if depth == 0 {
+                    raw.trim().is_empty()
+                } else {
+                    crate::list::is_pure_quote_blank_line(raw)
+                        && crate::list::quote_depth_of(raw) == depth
+                };
+                if matches_gap {
+                    let ins = out.partition_point(|&l| l < active);
+                    out.insert(ins, active);
+                }
+            }
+            out
         }
 
         fn split_lists_and_quote_empties(
@@ -508,6 +562,7 @@ impl BlockTree {
             quote_ctx: Option<QuoteCtx>,
             text: &str,
             starts: &[usize],
+            active_blank_line: Option<usize>,
         ) -> Vec<TopBlock> {
             use TopBlockKind as K;
             let pos = |i: usize| starts.get(i).copied().unwrap_or(text.len());
@@ -518,6 +573,10 @@ impl BlockTree {
                 range: pos(line)..pos(line + 1),
                 gap_before: 0.,
                 children: Vec::new(),
+            };
+            let gap_is_list_continuation = |gap_first: usize, gap_end: usize| -> bool {
+                gap_first < gap_end
+                    && (gap_first..gap_end).all(|l| is_indented_list_blank_line(&text[pos(l)..pos(l + 1)]))
             };
             let mut out = Vec::with_capacity(nodes.len());
             for mut n in nodes {
@@ -534,6 +593,7 @@ impl BlockTree {
                                 Some(inner_ctx),
                                 text,
                                 starts,
+                                active_blank_line,
                             );
                             let mut expanded = Vec::with_capacity(children.len());
                             let mut next_line = n.first_line;
@@ -544,6 +604,7 @@ impl BlockTree {
                                     Some(inner_ctx),
                                     text,
                                     starts,
+                                    active_blank_line,
                                 ) {
                                     expanded.push(make_empty(vis));
                                 }
@@ -556,6 +617,7 @@ impl BlockTree {
                                 Some(inner_ctx),
                                 text,
                                 starts,
+                                active_blank_line,
                             ) {
                                 expanded.push(make_empty(vis));
                             }
@@ -571,6 +633,7 @@ impl BlockTree {
                                     quote_ctx,
                                     text,
                                     starts,
+                                    active_blank_line,
                                 );
                             }
                         }
@@ -582,7 +645,16 @@ impl BlockTree {
                         for pair in n.children.windows(2) {
                             let gap_first = pair[0].last_line + 1;
                             let gap_end = pair[1].first_line;
-                            if !visible_gap_lines_in(gap_first, gap_end, quote_ctx, text, starts)
+                            // 列表项之间的纯缩进续行空行归属当前列表项内部，绝不把列表拆成两段顶层列表。
+                            if !gap_is_list_continuation(gap_first, gap_end)
+                                && !visible_gap_lines_in(
+                                    gap_first,
+                                    gap_end,
+                                    quote_ctx,
+                                    text,
+                                    starts,
+                                    None,
+                                )
                                 .is_empty()
                             {
                                 has_split = true;
@@ -614,13 +686,20 @@ impl BlockTree {
                         };
                         for child in n.children {
                             if let Some(prev) = batch.last() {
-                                let vis_lines = visible_gap_lines_in(
-                                    prev.last_line + 1,
-                                    child.first_line,
-                                    quote_ctx,
-                                    text,
-                                    starts,
-                                );
+                                let gap_first = prev.last_line + 1;
+                                let gap_end = child.first_line;
+                                let vis_lines = if gap_is_list_continuation(gap_first, gap_end) {
+                                    Vec::new()
+                                } else {
+                                    visible_gap_lines_in(
+                                        gap_first,
+                                        gap_end,
+                                        quote_ctx,
+                                        text,
+                                        starts,
+                                        None,
+                                    )
+                                };
                                 if !vis_lines.is_empty() {
                                     flush_batch(&mut batch, &mut out);
                                     for vis in vis_lines {
@@ -639,6 +718,7 @@ impl BlockTree {
                                 quote_ctx,
                                 text,
                                 starts,
+                                active_blank_line,
                             );
                         }
                         out.push(n);
@@ -648,7 +728,7 @@ impl BlockTree {
             out
         }
 
-        roots = split_lists_and_quote_empties(roots, None, text, &starts);
+        roots = split_lists_and_quote_empties(roots, None, text, &starts, active_blank_line);
         let total_lines = starts.len();
         let line_is_blank = |i: usize| text[pos(i)..pos(i + 1)].trim().is_empty();
         let empty_blocks = |lines| {
@@ -694,17 +774,50 @@ impl BlockTree {
             }).cloned().collect();
             items.splice(start..=end, [group]);
         }
+        #[allow(clippy::too_many_arguments)]
         fn gaps(
             nodes: &mut [TopBlock],
             parent_kind: Option<TopBlockKind>,
             parent_first_line: usize,
+            quote_ctx: Option<QuoteCtx>,
+            text: &str,
+            starts: &[usize],
             metrics: &BlockMetrics,
             active_blank_line: Option<usize>,
         ) {
+            let pos = |i: usize| starts.get(i).copied().unwrap_or(text.len());
+            let total_lines = starts.len();
             let mut previous = None;
             for n in nodes {
+                let raw_first = &text[pos(n.first_line)..pos(n.first_line + 1)];
+                let is_indented_list_empty =
+                    n.kind == K::Empty && is_indented_list_blank_line(raw_first);
                 let is_soft_break_empty =
                     n.kind == K::Empty && active_blank_line == Some(n.first_line);
+                let empty_needs_para_gap = if n.kind == K::Empty {
+                    if let Some(q) = quote_ctx {
+                        let q_len = q.end_line.saturating_sub(q.first_line);
+                        let rel_line = n.first_line.saturating_sub(q.first_line);
+                        active_blank_needs_paragraph_gap(
+                            |rel| {
+                                let abs = q.first_line + rel;
+                                let s = &text[pos(abs)..pos(abs + 1)];
+                                crate::list::is_pure_quote_blank_line(s)
+                                    && crate::list::quote_depth_of(s) == q.depth
+                            },
+                            rel_line,
+                            q_len,
+                        )
+                    } else {
+                        active_blank_needs_paragraph_gap(
+                            |l| text[pos(l)..pos(l + 1)].trim().is_empty(),
+                            n.first_line,
+                            total_lines,
+                        )
+                    }
+                } else {
+                    false
+                };
                 let (before, after) = match (parent_kind, n.kind) {
                     // 列表项内部的段落与嵌套列表统一使用列表项间距，避免相邻子列表塌缩为 0px。
                     (Some(K::ListItem { .. }), K::Paragraph)
@@ -720,9 +833,28 @@ impl BlockTree {
                     }
                     _ => margins_for(n.kind, metrics),
                 };
-                n.gap_before = if is_soft_break_empty {
-                    // 活跃软换行续行紧贴上一行渲染，避免输入首字符时发生段距跳变。
-                    0.
+                n.gap_before = if is_indented_list_empty {
+                    // 列表内纯缩进空续行：第 1/3/5… 次紧贴（0px），第 2/4/6… 次立刻呈列表新段落段距（8px）。
+                    if empty_needs_para_gap {
+                        metrics.list_item
+                    } else {
+                        0.
+                    }
+                } else if is_soft_break_empty {
+                    // 非列表活跃软换行空行：第 1/3/5… 次紧贴（0px），第 2/4/6… 次立刻呈段落段距（零跳变）。
+                    if empty_needs_para_gap {
+                        match (parent_kind, previous) {
+                            (Some(K::ListItem { .. } | K::FootnoteDef), None)
+                                if n.first_line > parent_first_line =>
+                            {
+                                metrics.list_item
+                            }
+                            (_, Some(p)) => f32::max(p, before),
+                            (_, None) => 0.,
+                        }
+                    } else {
+                        0.
+                    }
                 } else {
                     match (parent_kind, previous) {
                         (Some(K::ListItem { .. } | K::FootnoteDef), None)
@@ -734,24 +866,49 @@ impl BlockTree {
                         (_, None) => 0.,
                     }
                 };
-                previous = Some(after);
+                previous = Some(if is_indented_list_empty {
+                    metrics.list_item
+                } else {
+                    after
+                });
+                let child_quote_ctx = match n.kind {
+                    K::Quote | K::Alert(_) => Some(QuoteCtx {
+                        first_line: n.first_line,
+                        end_line: n.last_line + 1,
+                        depth: quote_ctx.map_or(1, |q| q.depth + 1),
+                    }),
+                    _ => quote_ctx,
+                };
                 gaps(
                     &mut n.children,
                     Some(n.kind),
                     n.first_line,
+                    child_quote_ctx,
+                    text,
+                    starts,
                     metrics,
                     active_blank_line,
                 );
             }
         }
         // 先在完整语义树上计算节点间距，再做容器拆分与扁平化，避免拆散后丢失父子排版语义。
-        gaps(&mut items, None, 0, metrics, active_blank_line);
+        gaps(
+            &mut items,
+            None,
+            0,
+            None,
+            text,
+            &starts,
+            metrics,
+            active_blank_line,
+        );
 
         struct BuildCtx<'a> {
             text: &'a str,
             md: &'a Markdown,
             starts: &'a [usize],
             open_details: &'a BTreeSet<usize>,
+            metrics: &'a BlockMetrics,
             active_blank_line: Option<usize>,
         }
         impl<'a> BuildCtx<'a> {
@@ -801,8 +958,26 @@ impl BlockTree {
                 };
                 let mut block = ctx.line_node(kind, line, line);
                 block.range = range;
-                block.gap_before = if is_active_blank {
-                    0.
+                block.gap_before = if is_blank {
+                    let raw = ctx.text.get(ctx.pos(line)..ctx.pos(line + 1)).unwrap_or("");
+                    let needs_gap = active_blank_needs_paragraph_gap(line_is_blank, line, total_lines);
+                    if is_indented_list_blank_line(raw) {
+                        pending_gap.take();
+                        if needs_gap {
+                            ctx.metrics.list_item
+                        } else {
+                            0.
+                        }
+                    } else if is_active_blank {
+                        if needs_gap {
+                            pending_gap.take().unwrap_or(ctx.metrics.paragraph)
+                        } else {
+                            pending_gap.take();
+                            0.
+                        }
+                    } else {
+                        pending_gap.take().unwrap_or(0.)
+                    }
                 } else {
                     pending_gap.take().unwrap_or(0.)
                 };
@@ -1129,6 +1304,7 @@ impl BlockTree {
             md,
             starts: &starts,
             open_details,
+            metrics,
             active_blank_line,
         };
         let mut flat = Vec::with_capacity(items.len());
@@ -1372,7 +1548,16 @@ impl BlockTree {
                     pending_gap = Some(pending_gap.unwrap_or(0.0).max(metrics.paragraph));
                 } else {
                     let gap_before = if active_blank_line == Some(line) {
-                        0.0
+                        if active_blank_needs_paragraph_gap(
+                            |l| doc.is_blank_line(l),
+                            line,
+                            doc_lines,
+                        ) {
+                            pending_gap.take().unwrap_or(metrics.paragraph)
+                        } else {
+                            pending_gap.take();
+                            0.0
+                        }
                     } else {
                         pending_gap.take().unwrap_or(0.0)
                     };
@@ -1884,5 +2069,90 @@ mod tests {
         assert_eq!(rich_tree.items[0].children[0].gap_before, 0.0);
         assert_eq!(rich_tree.items[0].children[1].gap_before, LIST_ITEM_GAP);
         assert_eq!(rich_tree.items[0].children[2].gap_before, LIST_ITEM_GAP);
+    }
+
+    #[test]
+    fn repeated_shift_enter_parity_gaps_and_list_continuation_never_splits() {
+        let metrics = BlockMetrics::default();
+        let details = BTreeSet::new();
+
+        // 1. 列表文末 1/2/3/4 次 Shift+Enter：偶偏移紧贴 0px，奇偏移立刻呈 LIST_ITEM_GAP（与输入正文零跳变）。
+        let s1 = "- a\n  ";
+        let t1 = BlockTree::build_with_active_blank(s1, &Markdown::parse(s1), &metrics, &details, Some(1));
+        assert_eq!(t1.items.len(), 2);
+        assert_eq!(t1.items[1].kind, TopBlockKind::Empty);
+        assert_eq!(t1.items[1].gap_before, 0.0);
+
+        let s2 = "- a\n  \n  ";
+        let t2 = BlockTree::build_with_active_blank(s2, &Markdown::parse(s2), &metrics, &details, Some(2));
+        assert_eq!(t2.items.len(), 2);
+        assert_eq!(t2.items[1].kind, TopBlockKind::Empty);
+        assert_eq!(t2.items[1].gap_before, LIST_ITEM_GAP);
+
+        // 对照输入内容后的第 2 段落段距，验证双 Shift+Enter 与输入首字后零跳变。
+        let s2_typed = "- a\n  \n  x";
+        let t2_typed = BlockTree::build(s2_typed, &Markdown::parse(s2_typed));
+        let item_children = &t2_typed.items[0].children[0].children;
+        assert_eq!(item_children.len(), 2);
+        assert_eq!(item_children[1].gap_before, LIST_ITEM_GAP);
+
+        let s3 = "- a\n  \n  \n  ";
+        let t3 = BlockTree::build_with_active_blank(s3, &Markdown::parse(s3), &metrics, &details, Some(3));
+        assert_eq!(t3.items.len(), 3);
+        assert_eq!(t3.items[1].first_line, 2);
+        assert_eq!(t3.items[1].gap_before, LIST_ITEM_GAP);
+        assert_eq!(t3.items[2].first_line, 3);
+        assert_eq!(t3.items[2].gap_before, 0.0);
+
+        let s4 = "- a\n  \n  \n  \n  ";
+        let t4 = BlockTree::build_with_active_blank(s4, &Markdown::parse(s4), &metrics, &details, Some(4));
+        assert_eq!(t4.items.len(), 3);
+        assert_eq!(t4.items[1].first_line, 2);
+        assert_eq!(t4.items[1].gap_before, LIST_ITEM_GAP);
+        assert_eq!(t4.items[2].first_line, 4);
+        assert_eq!(t4.items[2].gap_before, LIST_ITEM_GAP);
+
+        // 2. 列表项间 3+ 次纯缩进空续行绝不把单一列表拆成两段顶层列表。
+        let mid_list = "- a\n  \n  \n  \n- b";
+        let t_mid = BlockTree::build_with_active_blank(
+            mid_list,
+            &Markdown::parse(mid_list),
+            &metrics,
+            &details,
+            Some(3),
+        );
+        assert_eq!(t_mid.items.len(), 1);
+        assert_eq!(t_mid.items[0].kind, TopBlockKind::List { ordered: false });
+        assert_eq!(t_mid.items[0].children.len(), 2);
+
+        // 3. 普通正文 1/2/3/4 次 Shift+Enter 奇偶段距一致。
+        let p1 = "hello\n";
+        let tp1 = BlockTree::build_with_active_blank(p1, &Markdown::parse(p1), &metrics, &details, Some(1));
+        assert_eq!(tp1.items.len(), 2);
+        assert_eq!(tp1.items[1].gap_before, 0.0);
+
+        let p2 = "hello\n\n";
+        let tp2 = BlockTree::build_with_active_blank(p2, &Markdown::parse(p2), &metrics, &details, Some(2));
+        assert_eq!(tp2.items.len(), 2);
+        assert_eq!(tp2.items[1].gap_before, PARAGRAPH_GAP);
+
+        let p3 = "hello\n\n\n";
+        let tp3 = BlockTree::build_with_active_blank(p3, &Markdown::parse(p3), &metrics, &details, Some(3));
+        assert_eq!(tp3.items.len(), 3);
+        assert_eq!(tp3.items[1].gap_before, PARAGRAPH_GAP);
+        assert_eq!(tp3.items[2].gap_before, 0.0);
+
+        // 4. 引用块内 1 次与 2 次 Shift+Enter 奇偶段距一致。
+        let q1 = "> hello\n> ";
+        let tq1 = BlockTree::build_with_active_blank(q1, &Markdown::parse(q1), &metrics, &details, Some(1));
+        assert_eq!(tq1.items[0].children.len(), 2);
+        assert_eq!(tq1.items[0].children[1].kind, TopBlockKind::Empty);
+        assert_eq!(tq1.items[0].children[1].gap_before, 0.0);
+
+        let q2 = "> hello\n> \n> ";
+        let tq2 = BlockTree::build_with_active_blank(q2, &Markdown::parse(q2), &metrics, &details, Some(2));
+        assert_eq!(tq2.items[0].children.len(), 2);
+        assert_eq!(tq2.items[0].children[1].kind, TopBlockKind::Empty);
+        assert_eq!(tq2.items[0].children[1].gap_before, PARAGRAPH_GAP);
     }
 }

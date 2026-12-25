@@ -1288,7 +1288,8 @@ pub(super) fn reveal_scroll(list: &ListState, item: usize) -> Option<ListOffset>
         .then(|| top_aligned(item))
 }
 
-/// 统一判定围栏代码块是否为单行空块（兼容 ```` ```\n``` ```` 与 ```` ```\n\n``` ```` 两种空块形态）。
+/// 统一判定围栏代码块是否为单行空块（兼容 ```` ```\n``` ````、```` ```\n\n``` ````
+/// 以及嵌套在列表/引用内的缩进单行空块，如 `- ```rust\n  \n  ``` `）。
 pub(super) fn is_single_empty_code_block(doc: &Document, block: &CodeBlock) -> bool {
     if !block.fenced {
         return false;
@@ -1296,7 +1297,22 @@ pub(super) fn is_single_empty_code_block(doc: &Document, block: &CodeBlock) -> b
     if block.content.is_empty() {
         return true;
     }
-    matches!(doc.slice(block.content.clone()).as_str(), "" | "\n" | "\r\n")
+    let slice = doc.slice(block.content.clone());
+    if matches!(slice.as_str(), "" | "\n" | "\r\n") {
+        return true;
+    }
+    let open_line = doc.line_at(block.open_line.start);
+    if block.open_line.start == doc.line_start(open_line) {
+        return false;
+    }
+    let body = slice
+        .strip_suffix("\r\n")
+        .or_else(|| slice.strip_suffix('\n'))
+        .unwrap_or(&slice);
+    if body.contains('\n') || body.contains('\r') {
+        return false;
+    }
+    body.trim().is_empty() || pumice_core::list::is_pure_quote_blank_line(body)
 }
 
 pub(super) fn code_block_body_lines(doc: &Document, block: &CodeBlock) -> (usize, usize) {
@@ -1851,5 +1867,16 @@ mod tests {
         let md_e = Markdown::parse(edged);
         assert!(!super::is_single_empty_code_block(&doc_e, &md_e.code_blocks[0]));
         assert_eq!(super::code_block_body_lines(&doc_e, &md_e.code_blocks[0]), (1, 3));
+
+        // 嵌套在空列表项同行的空代码块视为单行空块；顶层含用户键入空格的代码块不误判为空块。
+        let nested_empty = "- ```rust\n  \n  ```";
+        let doc_ne = Document::new(nested_empty);
+        let md_ne = Markdown::parse(nested_empty);
+        assert!(super::is_single_empty_code_block(&doc_ne, &md_ne.code_blocks[0]));
+
+        let top_spaces = "```rust\n  \n```";
+        let doc_ts = Document::new(top_spaces);
+        let md_ts = Markdown::parse(top_spaces);
+        assert!(!super::is_single_empty_code_block(&doc_ts, &md_ts.code_blocks[0]));
     }
 }

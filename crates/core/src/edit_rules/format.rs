@@ -394,6 +394,7 @@ fn ensure_strict_block_spacing(text: &str, mut plan: EditPlan, nl: &str, active:
     plan
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_fence_or_math_block(
     text: &str,
     md: &Markdown,
@@ -403,6 +404,7 @@ fn plan_fence_or_math_block(
     nl: &str,
     is_math: bool,
     default_lang: Option<&str>,
+    indent_opts: IndentOptions,
 ) -> EditPlan {
     let at = selected.start;
     let close_delim = if is_math { "$$" } else { "```" };
@@ -474,12 +476,72 @@ fn plan_fence_or_math_block(
         return edit(selected, replacement, caret);
     }
 
-    // 5. 空行直接原地建块；非空行自动在下方拆行新建块，避免吞掉或破坏原段落。
+    // 5. 空行或列表/引用上下文原地/下拆建块，严格继承当前容器缩进（不打断列表与引用）。
     let value = &text[start..end];
+    if let Some(pre) = parse_prefix(value) {
+        if !pre.marker.is_empty() {
+            let cont_indent = super::enter::list_item_continuation_indent(&pre, indent_opts);
+            if pre.task.is_none() && pre.is_empty_item(value) {
+                // 空列表项 `- |` / `1. |`：原地生成标准 CommonMark 同行嵌套块。
+                let open_prefix = &value[..pre.content];
+                let replacement =
+                    format!("{open_prefix}{open_delim}{nl}{cont_indent}{nl}{cont_indent}{close_delim}");
+                let caret = start + open_prefix.len() + open_delim.len() + nl.len() + cont_indent.len();
+                return edit(start..end, replacement, caret);
+            }
+            // 非空列表项 `- item|`：在下方按当前项续行缩进插入嵌套块，不脱离列表项。
+            let replacement = format!(
+                "{nl}{nl}{cont_indent}{open_delim}{nl}{cont_indent}{nl}{cont_indent}{close_delim}"
+            );
+            let caret =
+                end + nl.len() * 2 + cont_indent.len() + open_delim.len() + nl.len() + cont_indent.len();
+            return edit(end..end, replacement, caret);
+        }
+        if !pre.quote.is_empty() {
+            let prefix = format!("{}{}", pre.quote, pre.indent);
+            if !pre.has_content {
+                let replacement =
+                    format!("{prefix}{open_delim}{nl}{prefix}{nl}{prefix}{close_delim}");
+                let caret = start + prefix.len() + open_delim.len() + nl.len() + prefix.len();
+                return edit(start..end, replacement, caret);
+            }
+            let sep_quote = pre.quote.trim_end();
+            let replacement = format!(
+                "{nl}{sep_quote}{nl}{prefix}{open_delim}{nl}{prefix}{nl}{prefix}{close_delim}"
+            );
+            let caret = end
+                + nl.len()
+                + sep_quote.len()
+                + nl.len()
+                + prefix.len()
+                + open_delim.len()
+                + nl.len()
+                + prefix.len();
+            return edit(end..end, replacement, caret);
+        }
+    }
+
+    let ws_len = value
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    let cur_indent = &value[..ws_len];
+    let owns_list = !cur_indent.is_empty()
+        && super::enter::find_owning_list_item(text, md, start, value, "", cur_indent).is_some();
+
     if value.trim().is_empty() {
-        let replacement = format!("{open_delim}{nl}{nl}{close_delim}");
-        let caret = start + open_delim.len() + nl.len();
+        let prefix = if owns_list { cur_indent } else { "" };
+        let replacement = format!("{prefix}{open_delim}{nl}{prefix}{nl}{prefix}{close_delim}");
+        let caret = start + prefix.len() + open_delim.len() + nl.len() + prefix.len();
         return edit(start..end, replacement, caret);
+    }
+    if owns_list {
+        let replacement = format!(
+            "{nl}{nl}{cur_indent}{open_delim}{nl}{cur_indent}{nl}{cur_indent}{close_delim}"
+        );
+        let caret =
+            end + nl.len() * 2 + cur_indent.len() + open_delim.len() + nl.len() + cur_indent.len();
+        return edit(end..end, replacement, caret);
     }
     let replacement = format!("{nl}{nl}{open_delim}{nl}{nl}{close_delim}");
     let caret = end + nl.len() * 2 + open_delim.len() + nl.len();
@@ -1187,12 +1249,23 @@ pub fn plan_format_with(
             nl,
             false,
             opts.default_code_lang_menubar.as_deref(),
+            opts.indent,
         );
         return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode && !converting_back);
     }
     if cmd == MathBlock {
         let converting_back = enclosing_display_math(text, md, at).is_some();
-        let plan = plan_fence_or_math_block(text, md, selected, start, end, nl, true, None);
+        let plan = plan_fence_or_math_block(
+            text,
+            md,
+            selected,
+            start,
+            end,
+            nl,
+            true,
+            None,
+            opts.indent,
+        );
         return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode && !converting_back);
     }
     if cmd == Table {
@@ -1252,10 +1325,30 @@ pub fn plan_format_with(
         if let Some(cb) = enclosing_code_block(text, md, at)
             && cb.fenced
         {
-            return plan_fence_or_math_block(text, md, selected, start, end, nl, false, None);
+            return plan_fence_or_math_block(
+                text,
+                md,
+                selected,
+                start,
+                end,
+                nl,
+                false,
+                None,
+                opts.indent,
+            );
         }
         if enclosing_display_math(text, md, at).is_some() {
-            return plan_fence_or_math_block(text, md, selected, start, end, nl, true, None);
+            return plan_fence_or_math_block(
+                text,
+                md,
+                selected,
+                start,
+                end,
+                nl,
+                true,
+                None,
+                opts.indent,
+            );
         }
     }
     if literal_or_hr || enclosing_table(text, md, at).is_some() {
@@ -1937,5 +2030,32 @@ mod tests {
         assert_eq!(out, "1. 一\n   1. 二\n2. 三");
         let (out, _) = apply(&out, sel, FormatCmd::Outdent);
         assert_eq!(out, "1. 一\n2. 二\n3. 三");
+    }
+
+    #[test]
+    fn code_and_math_format_commands_preserve_list_and_quote_indentation() {
+        // 空列表项 `- ` 插入代码块/公式块：同行标准 CommonMark。
+        let (out, caret) = apply("- ", Selection::caret(2), FormatCmd::CodeFence);
+        assert_eq!(out, "- ```\n  \n  ```");
+        assert_eq!(caret, Selection::caret("- ```\n  ".len()));
+
+        let (out, caret) = apply("- ", Selection::caret(2), FormatCmd::MathBlock);
+        assert_eq!(out, "- $$\n  \n  $$");
+        assert_eq!(caret, Selection::caret("- $$\n  ".len()));
+
+        // 非空列表项 `- item` 插入代码块：在下方按续行缩进插入，不截断列表。
+        let (out, caret) = apply("- item", Selection::caret(6), FormatCmd::CodeFence);
+        assert_eq!(out, "- item\n\n  ```\n  \n  ```");
+        assert_eq!(caret, Selection::caret("- item\n\n  ```\n  ".len()));
+
+        // L2 缩进空续行插入代码块与公式块：保留 4 空格缩进。
+        let cont = "- a\n  - b\n    ";
+        let (out, caret) = apply(cont, Selection::caret(cont.len()), FormatCmd::CodeFence);
+        assert_eq!(out, "- a\n  - b\n    ```\n    \n    ```");
+        assert_eq!(caret, Selection::caret("- a\n  - b\n    ```\n    ".len()));
+
+        let (out, caret) = apply(cont, Selection::caret(cont.len()), FormatCmd::MathBlock);
+        assert_eq!(out, "- a\n  - b\n    $$\n    \n    $$");
+        assert_eq!(caret, Selection::caret("- a\n  - b\n    $$\n    ".len()));
     }
 }
