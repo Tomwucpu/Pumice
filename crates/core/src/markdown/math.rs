@@ -1,7 +1,7 @@
 //! 识别 Typora 1.14.9 的数学定界符（`$...$`、`$$...$$`、`\(...\)`、`\[...\]`），
 //! 为常规 Markdown 解析隔离 TeX，并构建文档级公式编号、`\label` 注册表与顶层宏索引。
 
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashMap};
 
 use pulldown_cmark::{Event, Options, Parser, Tag};
 
@@ -53,6 +53,7 @@ pub(super) fn prepare<'a>(
         .collect();
     let mut table_ranges = Vec::new();
     let mut inner_excluded = Vec::new();
+    let mut containers = Vec::new();
     for (event, range) in parser.into_offset_iter() {
         match event {
             Event::Start(Tag::Table(_)) => {
@@ -67,6 +68,7 @@ pub(super) fn prepare<'a>(
             Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock | Tag::Image { .. }) => {
                 excluded.push(range);
             }
+            Event::Start(Tag::Item | Tag::BlockQuote(_)) => containers.push(range),
             _ => {}
         }
     }
@@ -83,6 +85,48 @@ pub(super) fn prepare<'a>(
         start += line.len();
     }
 
+    // 每个列表项/引用独立配对，避免嵌套结束符吞掉后面的顶层公式。
+    let mut dollar_lines = Vec::new();
+    let mut containers = containers.into_iter().peekable();
+    let mut active_containers: Vec<Span> = Vec::new();
+    if source.contains("$$") {
+        for (index, &(start, line)) in lines.iter().enumerate() {
+            if guard_line == Some(index) || !line.trim_end().ends_with("$$") {
+                continue;
+            }
+            let body = line.trim_end_matches([' ', '\t', '\r', '\n']);
+            let prefix = crate::list::parse_prefix(body).map_or_else(
+                || body.bytes().take_while(|b| matches!(b, b' ' | b'\t')).count(),
+                |pre| pre.content,
+            );
+            if &body[prefix..] != "$$" || excluded_at(start + prefix) {
+                continue;
+            }
+            let delimiter = start + prefix..start + prefix + 2;
+            while active_containers.last().is_some_and(|range| range.end <= delimiter.start) {
+                active_containers.pop();
+            }
+            while containers.peek().is_some_and(|range| range.start <= delimiter.start) {
+                let range = containers.next().unwrap();
+                if range.end > delimiter.start {
+                    active_containers.push(range);
+                }
+            }
+            let owner = active_containers.last().map(|range| range.start);
+            if owner.is_none() && dollar_fence(start, line).is_none() {
+                continue;
+            }
+            dollar_lines.push((index, delimiter, owner));
+        }
+    }
+    let mut next_in_container = HashMap::new();
+    let mut dollar_pairs = HashMap::new();
+    for (index, open, owner) in dollar_lines.into_iter().rev() {
+        if let Some((close_line, close)) = next_in_container.insert(owner, (index, open.clone())) {
+            dollar_pairs.insert(index, (close_line, open, close, owner.is_some()));
+        }
+    }
+
     let mut math = Vec::new();
     let mut line_index = 0;
     while let Some(&(start, line)) = lines.get(line_index) {
@@ -90,32 +134,18 @@ pub(super) fn prepare<'a>(
             line_index += 1;
             continue;
         }
-        if let Some(open) = dollar_fence(start, line) {
-            if !excluded_at(open.start)
-                && let Some((relative, close)) = lines[line_index + 1..]
-                    .iter()
-                    .enumerate()
-                    .find_map(|(i, &(start, line))| {
-                        if guard_line == Some(line_index + 1 + i) {
-                            return None;
-                        }
-                        dollar_fence(start, line)
-                            .filter(|r| !excluded_at(r.start))
-                            .map(|range| (i, range))
-                    })
-            {
-                line_index += relative + 1;
-                let end =
-                    lines[line_index].0 + lines[line_index].1.trim_end_matches(['\r', '\n']).len();
-                math.push(MathSpan {
-                    range: start..end,
-                    content: start + line.len()..lines[line_index].0,
-                    open,
-                    close,
-                    kind: MathKind::Display,
-                    delimiter: MathDelimiter::DoubleDollar,
-                });
-            }
+        if let Some((close_line, open, close, nested)) = dollar_pairs.remove(&line_index) {
+            line_index = close_line;
+            let end =
+                lines[line_index].0 + lines[line_index].1.trim_end_matches(['\r', '\n']).len();
+            math.push(MathSpan {
+                range: if nested { open.start } else { start }..end,
+                content: start + line.len()..lines[line_index].0,
+                open,
+                close,
+                kind: MathKind::Display,
+                delimiter: MathDelimiter::DoubleDollar,
+            });
         } else if math_opts.latex_delimiters
             && let Some(open) = bracket_open_fence(start, line)
         {
@@ -199,12 +229,36 @@ pub(super) fn prepare<'a>(
     }
     let mut masked = source.as_bytes().to_vec();
     for formula in &mut math {
-        for byte in &mut masked[formula.range.clone()] {
-            if !matches!(*byte, b'\r' | b'\n') {
-                *byte = match formula.kind {
-                    MathKind::Inline => b'x',
-                    MathKind::Display => b' ',
+        let prefix = if formula.kind == MathKind::Display && formula.range.start == formula.open.start {
+            let start = source[..formula.open.start].rfind('\n').map_or(0, |pos| pos + 1);
+            &source[start..formula.open.start]
+        } else {
+            ""
+        };
+        if formula.has_display_container(prefix) {
+            // 留下容器前缀与一个正文占位字节，使 Markdown 保留原列表项和引用的边界。
+            let mut pos = formula.open.start;
+            for line in source[formula.range.clone()].split_inclusive('\n') {
+                let body = line.trim_end_matches(['\r', '\n']);
+                let lead = if pos == formula.open.start {
+                    0
+                } else {
+                    formula.display_body_prefix_len(prefix, body)
                 };
+                if lead < body.len() {
+                    masked[pos + lead..pos + body.len()].fill(b' ');
+                    masked[pos + lead] = b'x';
+                }
+                pos += line.len();
+            }
+        } else {
+            for byte in &mut masked[formula.range.clone()] {
+                if !matches!(*byte, b'\r' | b'\n') {
+                    *byte = match formula.kind {
+                        MathKind::Inline => b'x',
+                        MathKind::Display => b' ',
+                    };
+                }
             }
         }
         for span in [
@@ -513,7 +567,11 @@ pub(super) fn build_doc_index(
     for entry in &mut blocks {
         entry.eq_seed = counter;
         let tex = text.get(entry.content.clone()).unwrap_or("");
-        let stripped = strip_tex_comments(tex);
+        let index = math.partition_point(|formula| formula.range.start < entry.start);
+        let tex = math.get(index)
+            .filter(|formula| formula.range.start == entry.start)
+            .map_or(Cow::Borrowed(tex), |formula| formula.tex_in(text));
+        let stripped = strip_tex_comments(&tex);
         index_block_equations(&stripped, entry.start, auto_numbering, &mut counter, &mut labels);
         entry.eq_count = counter.saturating_sub(entry.eq_seed);
     }
@@ -1145,5 +1203,52 @@ mod tests {
                 .iter()
                 .any(|s| s.style == Style::Emphasis && text[s.range.clone()].contains("1 + x"))
         );
+    }
+
+    #[test]
+    fn nested_display_math_preserves_container_and_following_formula() {
+        for (source, expected_depth) in [
+            ("- $$\n  中文 + x\n  $$", 1),
+            ("- a\n  - b\n    $$\n    中文 + x\n    $$", 2),
+            ("> $$\n> 中文 + x\n> $$", 0),
+            ("> - $$\r\n>   中文 + x\r\n>   $$", 1),
+        ] {
+            let text = format!("{source}\n\n$$\ny\n$$");
+            let md = Markdown::parse(&text);
+            assert_eq!(md.math.len(), 2, "{text:?}");
+            let formula = &md.math[0];
+            assert_eq!(formula.kind, MathKind::Display);
+            assert_eq!(md.item_depth(formula.open.start), expected_depth);
+            let open_line = text[..formula.open.start].rfind('\n').map_or(0, |i| i + 1);
+            assert_eq!(
+                formula.display_tex(&text[open_line..formula.open.start], &text[formula.content.clone()]).trim_end(),
+                "中文 + x"
+            );
+            assert_eq!(&text[md.math[1].content.clone()], "y\n");
+            let tree = crate::blocks::BlockTree::build(&text, &md);
+            let root = &tree.items[0];
+            assert!(matches!(root.kind, crate::blocks::TopBlockKind::List { .. } | crate::blocks::TopBlockKind::Quote), "{root:?}");
+            let mut pending = vec![root];
+            assert!(std::iter::from_fn(|| {
+                let node = pending.pop()?;
+                pending.extend(node.children.iter());
+                Some(node)
+            }).any(|node| node.kind == crate::blocks::TopBlockKind::Math), "{root:?}");
+        }
+
+        // 缺少闭合符的引用或列表项不能借用其他容器的独立围栏。
+        let text = "- $$\n  x\n- $$\n  y\n\n$$\nz\n$$";
+        let md = Markdown::parse(text);
+        assert_eq!(md.math.len(), 1);
+        assert_eq!(&text[md.math[0].content.clone()], "z\n");
+    }
+
+    #[test]
+    fn nested_formula_export_and_stats_skip_the_container_placeholders() {
+        let text = "> - $$\n>   a + b\n>   $$";
+        let options = MarkdownOptions::all();
+        let html = super::super::html::markdown_to_html(text, options);
+        assert!(html.contains("<li><p>$$a + b$$</p>\n</li>"), "{html:?}");
+        assert_eq!(super::super::stats::extract_visible_text(text, true, options), "a + b\n");
     }
 }

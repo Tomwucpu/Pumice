@@ -419,11 +419,33 @@ fn plan_fence_or_math_block(
 
     // 1. 若当前已在公式块内：再点公式块则切回段落，点代码块则互转。
     if let Some(math) = enclosing_display_math(text, md, at) {
-        let block_span = trim_block_range(text, math.range.clone());
-        let raw_body = text
+        let mut block_span = trim_block_range(text, math.range.clone());
+        let mut raw_body = text
             .get(math.content.clone())
             .unwrap_or("")
             .trim_matches(['\r', '\n']);
+        let open_line = text[..math.open.start].rfind('\n').map_or(0, |i| i + 1);
+        let open_prefix = &text[open_line..math.open.start];
+        if math.has_display_container(open_prefix) {
+            block_span.start = math.open.start;
+            let body_prefix = math.display_body_prefix_len(open_prefix, raw_body);
+            if is_math {
+                // 起始围栏前的容器前缀仍在文档中，首行只保留一份前缀。
+                raw_body = &raw_body[body_prefix..];
+                let caret = block_span.start + raw_body.len();
+                return edit(block_span, raw_body, caret);
+            }
+            let close_line = text[..math.close.start].rfind('\n').map_or(0, |i| i + 1);
+            let close_prefix = &text[close_line..math.close.start];
+            let (body, prefix_len) = if raw_body.is_empty() {
+                (close_prefix, close_prefix.len())
+            } else {
+                (raw_body, body_prefix)
+            };
+            let replacement = format!("{open_delim}{nl}{body}{nl}{close_prefix}{close_delim}");
+            let caret = block_span.start + open_delim.len() + nl.len() + prefix_len;
+            return edit(block_span, replacement, caret);
+        }
         if is_math {
             let caret = block_span.start + raw_body.len();
             return edit(block_span, raw_body, caret);
@@ -437,7 +459,7 @@ fn plan_fence_or_math_block(
     if let Some(cb) = enclosing_code_block(text, md, at)
         && cb.fenced
     {
-        let block_span = trim_block_range(text, cb.range.clone());
+        let mut block_span = trim_block_range(text, cb.range.clone());
         let raw_body = text
             .get(cb.content.clone())
             .unwrap_or("")
@@ -446,8 +468,25 @@ fn plan_fence_or_math_block(
             let caret = block_span.start + raw_body.len();
             return edit(block_span, raw_body, caret);
         }
-        let replacement = format!("$${nl}{raw_body}{nl}$$");
-        let caret = block_span.start + 2 + nl.len();
+        // 复用闭合行上的列表和引用前缀，让转换后的两个公式定界符仍在同一容器内。
+        block_span.start = cb.open_line.start;
+        let close_prefix = cb
+            .close_line
+            .as_ref()
+            .and_then(|range| {
+                let line = &text[range.clone()];
+                line.find(['`', '~']).map(|marker| &line[..marker])
+            })
+            .unwrap_or("");
+        let (body, prefix_len) = if raw_body.is_empty() {
+            (close_prefix, close_prefix.len())
+        } else {
+            let line_end = cb.content.start + raw_body.lines().next().map_or(0, str::len);
+            let visible = md.code_line_content_start(cb, cb.content.start, line_end);
+            (raw_body, visible - cb.content.start)
+        };
+        let replacement = format!("$${nl}{body}{nl}{close_prefix}$$");
+        let caret = block_span.start + 2 + nl.len() + prefix_len;
         return edit(block_span, replacement, caret);
     }
 
@@ -480,7 +519,7 @@ fn plan_fence_or_math_block(
     let value = &text[start..end];
     if let Some(pre) = parse_prefix(value) {
         if !pre.marker.is_empty() {
-            let cont_indent = super::enter::list_item_continuation_indent(&pre, indent_opts);
+            let cont_indent = pre.item_continuation_indent(indent_opts);
             if pre.task.is_none() && pre.is_empty_item(value) {
                 // 空列表项 `- |` / `1. |`：原地生成标准 CommonMark 同行嵌套块。
                 let open_prefix = &value[..pre.content];
@@ -490,11 +529,12 @@ fn plan_fence_or_math_block(
                 return edit(start..end, replacement, caret);
             }
             // 非空列表项 `- item|`：在下方按当前项续行缩进插入嵌套块，不脱离列表项。
+            let separator = pre.quote.trim_end();
             let replacement = format!(
-                "{nl}{nl}{cont_indent}{open_delim}{nl}{cont_indent}{nl}{cont_indent}{close_delim}"
+                "{nl}{separator}{nl}{cont_indent}{open_delim}{nl}{cont_indent}{nl}{cont_indent}{close_delim}"
             );
             let caret =
-                end + nl.len() * 2 + cont_indent.len() + open_delim.len() + nl.len() + cont_indent.len();
+                end + separator.len() + nl.len() * 3 + cont_indent.len() * 2 + open_delim.len();
             return edit(end..end, replacement, caret);
         }
         if !pre.quote.is_empty() {
@@ -1477,6 +1517,28 @@ pub fn plan_format_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_insert_keeps_the_quoted_list_item() {
+        let text = "> - item";
+        let (output, selection) = apply(text, Selection::caret(text.len()), FormatCmd::CodeFence);
+        let markdown = Markdown::parse(&output);
+        assert_eq!(markdown.quotes.len(), 1, "{output:?}");
+        assert_eq!(markdown.code_blocks.len(), 1, "{output:?}");
+        assert!(markdown.code_blocks[0].close_line.is_some());
+        assert_eq!(markdown.item_depth(selection.head), 1, "{output:?}");
+    }
+
+    #[test]
+    fn converting_nested_math_keeps_quote_and_list_prefixes() {
+        let text = "> - ```\n>   x\n>   ```";
+        let caret = Selection::caret("> - ```\n>   ".len());
+        let (math, selection) = apply(text, caret, FormatCmd::MathBlock);
+        assert_eq!(math, "> - $$\n>   x\n>   $$");
+        assert_eq!(Markdown::parse(&math).math.len(), 1);
+        assert_eq!(apply(&math, selection, FormatCmd::MathBlock).0, "> - x");
+        assert_eq!(apply(&math, selection, FormatCmd::CodeFence).0, text);
+    }
 
     fn apply(text: &str, sel: Selection, cmd: FormatCmd) -> (String, Selection) {
         let md = Markdown::parse(text);

@@ -229,7 +229,7 @@ pub fn extract_visible_text(
         while let Some(formula) = formulas.peek().filter(|f| f.range.end <= range.start) {
             if formula.kind == super::MathKind::Display {
                 need_sep = true;
-                push_visible_piece(&mut out, &mut need_sep, &text[formula.content.clone()]);
+                push_visible_piece(&mut out, &mut need_sep, &formula.tex_in(text));
                 need_sep = true;
             }
             formulas.next();
@@ -268,6 +268,12 @@ pub fn extract_visible_text(
                 need_sep = true;
             }
             Event::Text(value) => {
+                // 嵌套块公式用正文占位保留容器，统计时只接收随后输出的真实 TeX。
+                if formulas.peek().is_some_and(|f| {
+                    f.kind == super::MathKind::Display && f.range.contains(&range.start)
+                }) {
+                    continue;
+                }
                 if in_image == 0 {
                     if formulas.peek().is_some_and(|f| f.kind == super::MathKind::Inline && f.range.start < range.end) {
                         let mut cursor = range.start;
@@ -307,7 +313,7 @@ pub fn extract_visible_text(
 
     for formula in formulas.filter(|f| f.kind == super::MathKind::Display) {
         need_sep = true;
-        push_visible_piece(&mut out, &mut need_sep, &text[formula.content.clone()]);
+        push_visible_piece(&mut out, &mut need_sep, &formula.tex_in(text));
     }
     out
 }

@@ -159,29 +159,10 @@ impl CodeBlock {
         enabled && self.is_math_fence()
     }
 
-    /// 判断代码块正文是否仅为单行空内容（统一兼容 ```` ```\n``` ````、```` ```\n\n``` ````
-    /// 以及嵌套在列表/引用内的缩进空代码块，如 `- ```rust\n  \n  ``` `）。
+    /// 判断源码中是否只有一行空正文；容器前缀由 Markdown 的语法标记单独处理。
     pub fn is_single_empty(&self, text: &str) -> bool {
-        let Some(s) = text.get(self.content.clone()) else {
-            return false;
-        };
-        if matches!(s, "" | "\n" | "\r\n") {
-            return true;
-        }
-        let open_ls = text[..self.open_line.start.min(text.len())]
-            .rfind('\n')
-            .map_or(0, |i| i + 1);
-        if self.open_line.start == open_ls {
-            return false;
-        }
-        let body = s
-            .strip_suffix("\r\n")
-            .or_else(|| s.strip_suffix('\n'))
-            .unwrap_or(s);
-        if body.contains('\n') || body.contains('\r') {
-            return false;
-        }
-        body.trim().is_empty() || crate::list::is_pure_quote_blank_line(body)
+        text.get(self.content.clone())
+            .is_some_and(|s| matches!(s, "" | "\n" | "\r\n"))
     }
 
     /// 返回代码块正文最后一个可编辑位置（不含闭围栏前的末尾换行符）。
@@ -384,6 +365,48 @@ pub struct MathSpan {
     pub content: Span,
     pub kind: MathKind,
     pub delimiter: MathDelimiter,
+}
+
+impl MathSpan {
+    /// 嵌套块公式的范围从定界符开始，避免把同行列表标记纳入公式块。
+    pub fn has_display_container(&self, open_prefix: &str) -> bool {
+        self.kind == MathKind::Display
+            && self.delimiter == MathDelimiter::DoubleDollar
+            && self.range.start == self.open.start
+            && !open_prefix.is_empty()
+    }
+
+    /// 返回公式正文行中属于列表或引用的前缀长度。
+    pub fn display_body_prefix_len(&self, open_prefix: &str, line: &str) -> usize {
+        if !self.has_display_container(open_prefix) {
+            return 0;
+        }
+        let quote_depth = open_prefix.bytes().filter(|&b| b == b'>').count();
+        let column = crate::list::indent_columns_cm(open_prefix);
+        super::parse::nested_code_line_prefix_len(line, quote_depth, column)
+    }
+
+    /// 拼接供公式渲染的 TeX，过滤 Markdown 容器前缀并保留行尾。
+    pub fn display_tex<'a>(&self, open_prefix: &str, body: &'a str) -> std::borrow::Cow<'a, str> {
+        if !self.has_display_container(open_prefix) {
+            return std::borrow::Cow::Borrowed(body);
+        }
+        let tex = body
+            .split_inclusive('\n')
+            .map(|line| &line[self.display_body_prefix_len(open_prefix, line)..])
+            .collect();
+        std::borrow::Cow::Owned(tex)
+    }
+
+    /// 从完整源码提取渲染、导出和统计共用的公式文本。
+    pub(crate) fn tex_in<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        let body = &text[self.content.clone()];
+        if self.kind != MathKind::Display || self.range.start != self.open.start {
+            return std::borrow::Cow::Borrowed(body);
+        }
+        let line_start = text[..self.open.start].rfind('\n').map_or(0, |i| i + 1);
+        self.display_tex(&text[line_start..self.open.start], body)
+    }
 }
 
 /// 文档级块公式索引条目（统一覆盖 `$$`、`\[...\]` 与 ```` ```math ```` 围栏，按文档顺序排列）。

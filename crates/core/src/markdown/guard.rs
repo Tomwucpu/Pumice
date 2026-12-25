@@ -328,11 +328,7 @@ fn parse_fence_candidate(
         && !pre.marker.is_empty()
         && pre.task.is_none()
     {
-        let indent_cols = crate::list::indent_columns_cm(&pre.indent);
-        let valid_item = indent_cols <= 3
-            || !pre.quote.is_empty()
-            || has_list_container_ancestor(lines, rel_line, &pre.quote, indent_cols);
-        if valid_item {
+        if body[pre.content..].trim_start_matches(' ').starts_with(['`', '~', '·']) {
             let after_marker = &body[pre.content..];
             let extra_ws = after_marker.bytes().take_while(|&b| b == b' ').count();
             if extra_ws <= 3 {
@@ -344,8 +340,12 @@ fn parse_fence_candidate(
                     if count >= 3 {
                         let fence_bytes = count * first.len_utf8();
                         let info = &rest[fence_bytes..];
+                        let indent_cols = crate::list::indent_columns_cm(&pre.indent);
                         if !((first == '`' && info.contains('`'))
                             || (first == '·' && info.contains('·')))
+                            && (indent_cols <= 3
+                                || !pre.quote.is_empty()
+                                || has_list_container_ancestor(lines, rel_line, &pre.quote, indent_cols))
                         {
                             let fence_start = rel_start + pre.content + extra_ws;
                             let fence_end = fence_start + fence_bytes;
@@ -378,17 +378,7 @@ fn parse_fence_candidate(
     let indent_str = &after_prefix[..ws_len];
     let indent_cols = crate::list::indent_columns_cm(indent_str);
     let quote_prefix = &body[..prefix];
-    let indent = if prefix > 0 {
-        // 引用内部允许嵌套列表的额外缩进空白（空格或 Tab）。
-        ws_len
-    } else if indent_cols <= 3 && !indent_str.contains('\t') {
-        ws_len
-    } else if has_list_container_ancestor(lines, rel_line, quote_prefix, indent_cols) {
-        ws_len
-    } else {
-        return None;
-    };
-    let rest = &after_prefix[indent..];
+    let rest = &after_prefix[ws_len..];
     let first = rest.chars().next()?;
     if !matches!(first, '`' | '~' | '·') {
         return None;
@@ -406,7 +396,14 @@ fn parse_fence_candidate(
     if first == '·' && info.contains('·') {
         return None;
     }
-    let fence_start = rel_start + prefix + indent;
+    // 普通缩进正文没有围栏符号，不能对其逐行回溯祖先列表。
+    if prefix == 0
+        && indent_cols > 3
+        && !has_list_container_ancestor(lines, rel_line, quote_prefix, indent_cols)
+    {
+        return None;
+    }
+    let fence_start = rel_start + prefix + ws_len;
     let fence_end = fence_start + fence_bytes;
     let line_end = rel_start + body.len();
     Some(FenceCandidate {
@@ -660,6 +657,49 @@ pub(super) fn prepare_fences_and_edit_line<'a>(
         }
     }
 
+    // 嵌套围栏的闭合行应由实际语法容器决定，不能从正文空行反推祖先列表。
+    let mut nested_closed = Vec::new();
+    if candidates.iter().any(|c| c.fence_rel.start - c.rel_start > 0) {
+        let mut events = Parser::new(source).into_offset_iter();
+        while let Some((event, range)) = events.next() {
+            if !matches!(
+                event,
+                Event::Start(Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(_)))
+            ) {
+                continue;
+            }
+            let open = lines.partition_point(|&(start, _)| start <= range.start) - 1;
+            let close = lines.partition_point(|&(start, _)| start < range.end) - 1;
+            if open == close || range.start == lines[open].0 {
+                continue;
+            }
+            let Ok(index) = candidates.binary_search_by_key(&open, |c| c.rel_line) else {
+                continue;
+            };
+            let candidate = &candidates[index];
+            let tail = lines[close].1;
+            let fence = tail[strip_container_prefix(tail)..].trim();
+            if candidate.fence_rel.start != range.start
+                || fence.len() < candidate.count
+                || !fence.bytes().all(|b| b == candidate.fence_char as u8)
+            {
+                continue;
+            }
+            // 若解析器把末行反引号作为正文输出，它只是代码内的字面量。
+            let mut body_end = 0;
+            for (event, body) in events.by_ref() {
+                match event {
+                    Event::Text(_) => body_end = body.end,
+                    Event::End(pulldown_cmark::TagEnd::CodeBlock) => break,
+                    _ => {}
+                }
+            }
+            if body_end <= lines[close].0 {
+                nested_closed.push((open, close));
+            }
+        }
+    }
+
     // 1. 配对围栏：区分已闭合代码块区间与孤立/编辑期围栏。
     let mut closed_code_ranges: Vec<(usize, usize)> = Vec::new();
     let mut pending_fences: Vec<PendingFence> = Vec::new();
@@ -679,6 +719,16 @@ pub(super) fn prepare_fences_and_edit_line<'a>(
             continue;
         }
         let is_editing = editing_line == Some(cand.abs_line);
+        if !is_editing
+            && let Ok(index) = nested_closed.binary_search_by_key(&cand.rel_line, |&(open, _)| open)
+        {
+            let (_, close) = nested_closed[index];
+            if editing_line != Some(base_line + close) {
+                closed_code_ranges.push((cand.rel_line, close));
+                i = candidates.partition_point(|c| c.rel_line <= close);
+                continue;
+            }
+        }
         let closing_idx = if is_editing {
             None
         } else {
@@ -706,9 +756,8 @@ pub(super) fn prepare_fences_and_edit_line<'a>(
     }
 
     let in_closed_code = |rel_line: usize| -> bool {
-        closed_code_ranges
-            .iter()
-            .any(|&(open, close)| rel_line >= open && rel_line <= close)
+        let i = closed_code_ranges.partition_point(|&(_, close)| close < rel_line);
+        closed_code_ranges.get(i).is_some_and(|&(open, _)| open <= rel_line)
     };
 
     // 2. Setext 标题防误触：
@@ -1090,7 +1139,8 @@ mod tests {
         let closed_inline = "- ```rust\n  \n  ```";
         let md_closed = Markdown::parse_live(closed_inline, MarkdownOptions::all(), None);
         assert_eq!(md_closed.code_blocks.len(), 1);
-        assert!(md_closed.code_blocks[0].is_single_empty(closed_inline));
+        let block = &md_closed.code_blocks[0];
+        assert!(md_closed.is_single_empty_code_body(block, &closed_inline[block.content.clone()]));
         assert_eq!(md_closed.item_marks.len(), 1);
 
         // 4. 顶层 4 空格缩进代码块绝不被误判为围栏候选。
@@ -1103,5 +1153,15 @@ mod tests {
         // 5. L2+ 列表同行/缩进数学块 `$$` 同样触发编辑守护。
         assert!(needs_editing_line_guard(Some("- a"), "- $$"));
         assert!(needs_editing_line_guard(Some("  - b"), "    $$"));
+    }
+
+    #[test]
+    fn nested_fence_stays_closed_after_bare_blank_body_lines() {
+        let text = "- a\n  - b\n    ```rust\n    foo\n\n\n    ```";
+        let md = Markdown::parse(text);
+        assert!(md.pending_fences.is_empty());
+        assert_eq!(md.code_blocks.len(), 1);
+        assert_eq!(md.code_blocks[0].language.as_deref(), Some("rust"));
+        assert!(md.code_blocks[0].close_line.is_some());
     }
 }

@@ -1309,6 +1309,25 @@ impl Markdown {
                 push_block(&mut blocks, BlockKind::Math, formula.range.start, formula.range.end, &starts);
             }
         }
+        let mut math_prefix_marks = Vec::new();
+        for formula in result.math.iter().filter(|m| m.kind == MathKind::Display) {
+            let start = starts[line_of(&starts, formula.open.start)];
+            let prefix = &text[start..formula.open.start];
+            if !formula.has_display_container(prefix) {
+                continue;
+            }
+            let mut pos = formula.content.start;
+            for line in text[formula.content.clone()].split_inclusive('\n') {
+                let hide = formula.display_body_prefix_len(prefix, line);
+                if hide > 0 {
+                    math_prefix_marks.push((formula.range.clone(), pos..pos + hide));
+                }
+                pos += line.len();
+            }
+        }
+        for (owner, token) in math_prefix_marks {
+            add_block_marks(&mut result, &owner, [token]);
+        }
         let (parser_input, sentinel_map) = super::guard::inject_empty_list_sentinels(
             masked.as_ref(),
             &guarded.closed_code_ranges,
@@ -2211,6 +2230,40 @@ impl Markdown {
 
         // CommonMark 规定引用定义不能打断段落；当某条引用定义被删掉必要符号退化为普通段落时，
         // 紧随其后且无空行的合法引用定义/脚注定义会被 pulldown-cmark 一并吞入该段落。
+        // 去掉用于保持列表和引用结构的公式占位段落，保留公式前后的正常正文。
+        let nested_math: Vec<_> = result.math.iter().filter(|formula| {
+            let start = starts[line_of(&starts, formula.open.start)];
+            formula.has_display_container(&text[start..formula.open.start])
+        }).collect();
+        if !nested_math.is_empty() {
+            let mut paragraphs = Vec::new();
+            blocks.retain(|block| {
+                if block.kind != BlockKind::Paragraph {
+                    return true;
+                }
+                let index = nested_math.partition_point(|m| m.range.end <= block.range.start);
+                let overlaps = nested_math[index..].iter()
+                    .take_while(|m| m.range.start < block.range.end);
+                let mut start = block.range.start;
+                for formula in overlaps {
+                    let first = line_of(&starts, formula.open.start);
+                    if start < starts[first] {
+                        push_block(&mut paragraphs, BlockKind::Paragraph, start, starts[first], &starts);
+                    }
+                    let last = line_of(&starts, formula.close.start);
+                    start = starts.get(last + 1).copied().unwrap_or(text.len());
+                }
+                if start == block.range.start {
+                    return true;
+                }
+                if start < block.range.end {
+                    push_block(&mut paragraphs, BlockKind::Paragraph, start, block.range.end, &starts);
+                }
+                false
+            });
+            blocks.extend(paragraphs);
+        }
+
         // 此处按行拆分恢复独立块，对齐 Typora 独立编辑块语义。
         split_swallowed_defs(text, &starts, &mut blocks, &mut result);
 

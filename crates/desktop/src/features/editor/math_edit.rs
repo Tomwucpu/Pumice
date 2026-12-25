@@ -7,7 +7,7 @@ use std::{
 };
 
 use gpui::{prelude::*, *};
-use pumice_core::{CodeBlock, MathDelimiter, MathDocIndex, MathKind, MathSpan, Selection};
+use pumice_core::{CodeBlock, Document, MathDelimiter, MathDocIndex, MathKind, MathSpan, Selection};
 
 use super::{
     EditorView,
@@ -57,10 +57,24 @@ fn tex_uses_eq_ref(tex: &str) -> bool {
     tex.contains("\\eqref") || tex.contains("\\ref")
 }
 
+/// 渲染键和异步完成回调使用同一份去除容器前缀的 TeX。
+fn formula_tex(doc: &Document, formula: &MathSpan) -> String {
+    let body = doc.slice(formula.content.clone());
+    if formula.kind != MathKind::Display || formula.delimiter != MathDelimiter::DoubleDollar {
+        return body;
+    }
+    let start = doc.line_start(doc.line_at(formula.open.start));
+    let prefix = doc.slice(start..formula.open.start);
+    match formula.display_tex(&prefix, &body) {
+        std::borrow::Cow::Borrowed(_) => body,
+        std::borrow::Cow::Owned(tex) => tex,
+    }
+}
+
 impl EditorView {
     pub(super) fn math_key(&self, formula: &MathSpan, em: Pixels, dark: bool) -> Key {
         let (doc, _) = self.editor.view();
-        let tex = doc.slice(formula.content.clone());
+        let tex = formula_tex(doc, formula);
         let syntax = self.editor.view_syntax();
         let tags_mode = MathTagsMode::from(self.markdown_options.auto_numbering);
         let physics = self.markdown_options.allow_physics_conflict;
@@ -508,7 +522,7 @@ impl EditorView {
                                     .filter(|formula| {
                                         changed.iter().any(|key| {
                                             formula.kind == key.kind
-                                                && doc.slice(formula.content.clone()) == key.tex
+                                                && formula_tex(doc, formula) == key.tex
                                         })
                                     })
                                     .map(|formula| formula.range.start)

@@ -146,11 +146,15 @@ pub fn active_blank_needs_paragraph_gap(
     if line >= total_lines || !is_blank(line) {
         return false;
     }
-    let run = blank_line_run(&is_blank, line, total_lines);
-    if run.start == 0 {
+    let first = blank_line_run(&is_blank, line, total_lines).start;
+    blank_gap_parity(line, first)
+}
+
+fn blank_gap_parity(line: usize, first: usize) -> bool {
+    if first == 0 {
         line > 0 && line % 2 == 0
     } else {
-        (line - run.start) % 2 == 1
+        (line - first) % 2 == 1
     }
 }
 
@@ -172,17 +176,36 @@ pub(crate) fn live_separator_lines(
     lines: Span,
     total_lines: usize,
 ) -> impl Iterator<Item = (usize, bool)> {
+    live_blank_line_layout(is_blank, lines, total_lines).map(|(line, hidden, _)| (line, hidden))
+}
+
+/// 顺序遍历同一段空行时复用区间，同时给出可见性与段距奇偶。
+pub(crate) fn live_blank_line_layout(
+    is_blank: impl Fn(usize) -> bool,
+    lines: Span,
+    total_lines: usize,
+) -> impl Iterator<Item = (usize, bool, bool)> {
     let mut run = 0..0;
     lines.map(move |line| {
-        if !run.contains(&line) {
-            if line >= total_lines || !is_blank(line) {
-                return (line, false);
-            }
-            run = blank_line_run(&is_blank, line, total_lines);
-        }
-        let hidden = !is_blank_line_visible_in_run(line, run.start, run.end, total_lines);
-        (line, hidden)
+        let (hidden, paragraph_gap) = blank_line_layout_at(&is_blank, line, total_lines, &mut run);
+        (line, hidden, paragraph_gap)
     })
+}
+
+fn blank_line_layout_at(
+    is_blank: &impl Fn(usize) -> bool,
+    line: usize,
+    total_lines: usize,
+    run: &mut Span,
+) -> (bool, bool) {
+    if !run.contains(&line) {
+        if line >= total_lines || !is_blank(line) {
+            return (false, false);
+        }
+        *run = blank_line_run(is_blank, line, total_lines);
+    }
+    let hidden = !is_blank_line_visible_in_run(line, run.start, run.end, total_lines);
+    (hidden, blank_gap_parity(line, run.start))
 }
 
 /// 顺序查找容器中的可见空段，连续分隔行共用一次边界扫描。
@@ -731,19 +754,25 @@ impl BlockTree {
         roots = split_lists_and_quote_empties(roots, None, text, &starts, active_blank_line);
         let total_lines = starts.len();
         let line_is_blank = |i: usize| text[pos(i)..pos(i + 1)].trim().is_empty();
-        let empty_blocks = |lines| {
-            live_separator_lines(line_is_blank, lines, total_lines)
-                .filter(move |&(line, hidden)| !hidden || active_blank_line == Some(line))
-                .map(|(line, _)| node(K::Empty, line, line))
+        // 已拆开的列表间空段会将同一连续空行段分成多个间隙，跨间隙保留扫描范围。
+        let mut blank_run = 0..0;
+        let mut append_empty_blocks = |lines: Span, items: &mut Vec<TopBlock>| {
+            for line in lines {
+                let (hidden, _) =
+                    blank_line_layout_at(&line_is_blank, line, total_lines, &mut blank_run);
+                if !hidden || active_blank_line == Some(line) {
+                    items.push(node(K::Empty, line, line));
+                }
+            }
         };
         let mut items = vec![];
         let mut next = 0;
         for n in roots {
-            items.extend(empty_blocks(next..n.first_line));
+            append_empty_blocks(next..n.first_line, &mut items);
             next = n.last_line + 1;
             items.push(n);
         }
-        items.extend(empty_blocks(next..total_lines));
+        append_empty_blocks(next..total_lines, &mut items);
         // 仅组合带独立 summary 行且闭合的详情块，代码围栏保持普通代码。
         let mut groups = Vec::new();
         let mut opening = None;
@@ -786,7 +815,19 @@ impl BlockTree {
             active_blank_line: Option<usize>,
         ) {
             let pos = |i: usize| starts.get(i).copied().unwrap_or(text.len());
-            let total_lines = starts.len();
+            let (bounds, depth) =
+                quote_ctx.map_or((0..starts.len(), 0), |q| (q.first_line..q.end_line, q.depth));
+            let is_blank = |line: usize| {
+                let line = line + bounds.start;
+                let raw = &text[pos(line)..pos(line + 1)];
+                if depth == 0 {
+                    raw.trim().is_empty()
+                } else {
+                    crate::list::is_pure_quote_blank_line(raw)
+                        && crate::list::quote_depth_of(raw) == depth
+                }
+            };
+            let mut blank_run = 0..0;
             let mut previous = None;
             for n in nodes {
                 let raw_first = &text[pos(n.first_line)..pos(n.first_line + 1)];
@@ -794,27 +835,12 @@ impl BlockTree {
                     n.kind == K::Empty && is_indented_list_blank_line(raw_first);
                 let is_soft_break_empty =
                     n.kind == K::Empty && active_blank_line == Some(n.first_line);
-                let empty_needs_para_gap = if n.kind == K::Empty {
-                    if let Some(q) = quote_ctx {
-                        let q_len = q.end_line.saturating_sub(q.first_line);
-                        let rel_line = n.first_line.saturating_sub(q.first_line);
-                        active_blank_needs_paragraph_gap(
-                            |rel| {
-                                let abs = q.first_line + rel;
-                                let s = &text[pos(abs)..pos(abs + 1)];
-                                crate::list::is_pure_quote_blank_line(s)
-                                    && crate::list::quote_depth_of(s) == q.depth
-                            },
-                            rel_line,
-                            q_len,
-                        )
-                    } else {
-                        active_blank_needs_paragraph_gap(
-                            |l| text[pos(l)..pos(l + 1)].trim().is_empty(),
-                            n.first_line,
-                            total_lines,
-                        )
+                let empty_needs_para_gap = if is_indented_list_empty || is_soft_break_empty {
+                    let line = n.first_line - bounds.start;
+                    if !blank_run.contains(&line) && is_blank(line) {
+                        blank_run = blank_line_run(&is_blank, line, bounds.len());
                     }
+                    blank_run.contains(&line) && blank_gap_parity(line, blank_run.start)
                 } else {
                     false
                 };
@@ -944,7 +970,9 @@ impl BlockTree {
                     .get(ctx.pos(i)..ctx.pos(i + 1))
                     .is_some_and(|s| s.trim().is_empty())
             };
-            for (line, hidden) in live_separator_lines(line_is_blank, from..to, total_lines) {
+            for (line, hidden, needs_gap) in
+                live_blank_line_layout(line_is_blank, from..to, total_lines)
+            {
                 let range = ctx.pos(line)..ctx.pos(line + 1);
                 let is_blank = line_is_blank(line);
                 let is_active_blank = is_blank && ctx.active_blank_line == Some(line);
@@ -960,7 +988,6 @@ impl BlockTree {
                 block.range = range;
                 block.gap_before = if is_blank {
                     let raw = ctx.text.get(ctx.pos(line)..ctx.pos(line + 1)).unwrap_or("");
-                    let needs_gap = active_blank_needs_paragraph_gap(line_is_blank, line, total_lines);
                     if is_indented_list_blank_line(raw) {
                         pending_gap.take();
                         if needs_gap {
@@ -1536,7 +1563,9 @@ impl BlockTree {
         let mut pending_gap = (start_ix > 0 && cover_first > 0 && doc.is_blank_line(cover_first))
             .then_some(metrics.paragraph);
         let lines = cover_first..(cover_last + 1).min(doc_lines);
-        for (line, hidden) in live_separator_lines(|l| doc.is_blank_line(l), lines, doc_lines) {
+        for (line, hidden, needs_gap) in
+            live_blank_line_layout(|l| doc.is_blank_line(l), lines, doc_lines)
+        {
             let line_start = doc.line_start(line);
             let line_end = if line + 1 < doc_lines {
                 doc.line_start(line + 1)
@@ -1548,11 +1577,7 @@ impl BlockTree {
                     pending_gap = Some(pending_gap.unwrap_or(0.0).max(metrics.paragraph));
                 } else {
                     let gap_before = if active_blank_line == Some(line) {
-                        if active_blank_needs_paragraph_gap(
-                            |l| doc.is_blank_line(l),
-                            line,
-                            doc_lines,
-                        ) {
+                        if needs_gap {
                             pending_gap.take().unwrap_or(metrics.paragraph)
                         } else {
                             pending_gap.take();

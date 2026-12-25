@@ -190,7 +190,7 @@ pub fn plan_erase_with(
         }) {
             let content_end = code.editable_content_end(text);
             if at == content_end {
-                if code.is_single_empty(text) {
+                if md.is_single_empty_code_body(code, &text[code.content.clone()]) {
                     return Some(replace(code.range.clone(), ""));
                 }
                 return Some(edit(at..at, "", at));
@@ -390,7 +390,7 @@ pub fn plan_erase_with(
         }) {
             let content_start = md.code_line_content_start(code, cur_ls, cur_le);
             if at == code.content.start || (cur_ls == code.content.start && at <= content_start) {
-                if code.is_single_empty(text) {
+                if md.is_single_empty_code_body(code, &text[code.content.clone()]) {
                     return Some(replace(code.range.clone(), ""));
                 }
                 return Some(edit(at..at, "", at));
@@ -1018,6 +1018,26 @@ mod tests {
         let (out_del, caret_del) = apply_erase(nested_code, caret_in_code, true);
         assert_eq!(out_del, "- ");
         assert_eq!(caret_del, 2);
+    }
+
+    #[test]
+    fn visible_code_is_not_erased_as_an_empty_fence() {
+        for (open, body, close, visible_start) in [
+            ("- ```rust", "  > ", "  ```", 2),
+            ("- ```rust", "    ", "  ```", 2),
+            ("> ```rust", "> >", "> ```", 2),
+            ("  ```rust", ">", "  ```", 0),
+        ] {
+            let text = format!("{open}\n{body}\n{close}");
+            let markdown = Markdown::parse(&text);
+            let code = &markdown.code_blocks[0];
+            assert!(!markdown.is_single_empty_code_body(code, &text[code.content.clone()]));
+            for (caret, forward) in [(open.len() + 1 + visible_start, false), (open.len() + 1 + body.len(), true)] {
+                if let Some(plan) = plan_erase(&text, Selection::caret(caret), &markdown, forward) {
+                    assert!(!plan.range.contains(&code.open_line.start), "{text:?}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -199,6 +199,22 @@ impl LinePrefix {
         quote_depth_of(&self.quote)
     }
 
+    /// 用 CommonMark 展开列表标记中的 Tab，将续行对齐到正文起始列。
+    pub fn item_continuation_indent(&self, opts: IndentOptions) -> String {
+        let quote_col = indent_columns_cm(&self.quote);
+        let indent_col = indent_columns_cm_from(quote_col, &self.indent);
+        let content_col = indent_columns_cm_from(indent_col, &self.marker);
+        let mut continuation = format!("{}{}", self.quote, self.indent);
+        let tab_col = indent_columns_cm_from(indent_col, "\t");
+        if opts.size.is_tab() && self.indent.contains('\t') && tab_col <= content_col {
+            continuation.push('\t');
+            continuation.push_str(&" ".repeat(content_col - tab_col));
+        } else {
+            continuation.push_str(&" ".repeat(content_col - indent_col));
+        }
+        continuation
+    }
+
     /// 返回列表项语义类型（纯引用行返回 `None`）。
     #[inline]
     pub fn item_kind(&self) -> Option<ListItemKind> {

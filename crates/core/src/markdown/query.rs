@@ -641,6 +641,20 @@ impl Markdown {
         pos
     }
 
+    /// 仅忽略已隐藏的容器前缀，保留用户输入的空格和大于号。
+    pub fn is_single_empty_code_body(&self, block: &CodeBlock, body: &str) -> bool {
+        let line = body
+            .strip_suffix("\r\n")
+            .or_else(|| body.strip_suffix('\n'))
+            .unwrap_or(body);
+        if !block.fenced || line.contains(['\r', '\n']) {
+            return false;
+        }
+        let start = block.content.start;
+        let end = start + line.len();
+        line.is_empty() || self.code_line_content_start(block, start, end) == end
+    }
+
     /// 实时模式下隐藏块级前缀（`> `、列表缩进、`- ` / `1. `、`- [ ] `、`# `）后的正文起始字节偏移。
     pub fn live_content_start(&self, line_start: usize, line_text: &str) -> usize {
         let line_end = line_start + line_text.len();

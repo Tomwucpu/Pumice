@@ -2209,7 +2209,9 @@ impl EditorView {
                 let at_first_body_start = range.start == block.content.start
                     || (cur_line == first_body_line
                         && range.start == syntax.code_line_content_start(block, cur_ls, cur_le));
-                if super::state::is_single_empty_code_block(doc, block) && at_first_body_start {
+                if at_first_body_start
+                    && syntax.is_single_empty_code_body(block, &doc.slice(block.content.clone()))
+                {
                     let full_start = block.range.start;
                     let full_end = block.close_line.as_ref().map_or(block.range.end, |c| c.end);
                     self.replace_with_selection(

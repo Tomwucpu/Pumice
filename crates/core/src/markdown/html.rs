@@ -200,27 +200,66 @@ where
     let mut table_head = false;
     let mut table_col = 0usize;
     let mut formulas_iter = formulas.iter().peekable();
+    let mut display_placeholder_end = 0;
+    let mut in_paragraph = false;
+    let mut paragraph_open = false;
 
     for (event, range) in Parser::new_ext(&masked, parser_opts).into_offset_iter() {
         while let Some(formula) = formulas_iter.peek().filter(|f| f.range.end <= range.start) {
             if formula.kind == MathKind::Display {
-                let tex = body
-                    .get(formula.content.clone())
-                    .unwrap_or("")
-                    .trim_matches(['\r', '\n']);
+                let tex = formula.tex_in(body);
                 push_display_math(
                     &mut out,
-                    tex,
+                    tex.trim_matches(['\r', '\n']),
                     body_offset + formula.range.start,
                     &mut render_math,
                 );
             }
             formulas_iter.next();
         }
+        let is_break = matches!(event, Event::SoftBreak | Event::HardBreak);
+        if (matches!(event, Event::Text(_)) && range.start < display_placeholder_end)
+            || (is_break && range.start <= display_placeholder_end && display_placeholder_end > 0)
+        {
+            continue;
+        }
+        if matches!(event, Event::Text(_))
+            && let Some(formula) = formulas_iter.peek().filter(|f| {
+                f.kind == MathKind::Display && f.range.start == range.start
+            })
+        {
+            // 在所属列表项或引用关闭之前输出公式，跳过保留容器用的正文占位。
+            if paragraph_open {
+                out.push_str("</p>\n");
+                paragraph_open = false;
+            }
+            let tex = formula.tex_in(body);
+            push_display_math(
+                &mut out,
+                tex.trim_matches(['\r', '\n']),
+                body_offset + formula.range.start,
+                &mut render_math,
+            );
+            display_placeholder_end = formula.range.end;
+            formulas_iter.next();
+            continue;
+        }
+        if in_paragraph && !paragraph_open && !matches!(event, Event::End(TagEnd::Paragraph)) {
+            out.push_str("<p>");
+            paragraph_open = true;
+        }
 
         match event {
             Event::Start(tag) => match tag {
-                Tag::Paragraph => out.push_str("<p>"),
+                Tag::Paragraph => {
+                    in_paragraph = true;
+                    if !formulas_iter.peek().is_some_and(|formula| {
+                        formula.kind == MathKind::Display && formula.range.start == range.start
+                    }) {
+                        out.push_str("<p>");
+                        paragraph_open = true;
+                    }
+                }
                 Tag::Heading { level, .. } => {
                     let n = heading_num(level);
                     out.push_str(&format!("<h{n}>"));
@@ -330,7 +369,13 @@ where
                 | Tag::MetadataBlock(_) => {}
             },
             Event::End(tag) => match tag {
-                TagEnd::Paragraph => out.push_str("</p>\n"),
+                TagEnd::Paragraph => {
+                    if paragraph_open {
+                        out.push_str("</p>\n");
+                        paragraph_open = false;
+                    }
+                    in_paragraph = false;
+                }
                 TagEnd::Heading(level) => {
                     let n = heading_num(level);
                     out.push_str(&format!("</h{n}>\n"));
@@ -465,13 +510,10 @@ where
     }
 
     for formula in formulas_iter.filter(|f| f.kind == MathKind::Display) {
-        let tex = body
-            .get(formula.content.clone())
-            .unwrap_or("")
-            .trim_matches(['\r', '\n']);
+        let tex = formula.tex_in(body);
         push_display_math(
             &mut out,
-            tex,
+            tex.trim_matches(['\r', '\n']),
             body_offset + formula.range.start,
             &mut render_math,
         );

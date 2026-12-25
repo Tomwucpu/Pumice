@@ -100,6 +100,25 @@ fn code_card_horizontal_padding(allow_outer_bleed: bool) -> (f32, f32) {
     }
 }
 
+/// 从引用块的语法起点计算祖先列表层级，排除引用首行的子列表。
+fn quote_list_depth(syntax: &pumice_core::Markdown, node: &TopBlock, quote_depth: usize) -> usize {
+    let quotes = || {
+        syntax
+            .blocks_at_line(node.first_line)
+            .filter(|b| b.kind == pumice_core::BlockKind::Quote && b.last_line >= node.last_line)
+    };
+    if let Some(block) = quotes().find(|b| b.range.start == node.range.start) {
+        return syntax.item_depth(block.range.start);
+    }
+    // 后续虚拟分片的起点是物理行首，按已渲染的引用层级定位原引用。
+    let quotes: Vec<_> = quotes().collect();
+    quotes
+        .iter()
+        .rev()
+        .nth(quote_depth)
+        .map_or(0, |b| syntax.item_depth(b.range.start))
+}
+
 enum FlatWork<'a> {
     Node {
         node: &'a TopBlock,
@@ -325,12 +344,15 @@ impl EditorView {
     }
 
     /// 探测任意顶层块所属的列表嵌套层级（对跨分片代码块/公式/HTML 回退到所属块首行，确保跨分片缩进完全一致）。
-    fn block_list_depth(&self, node: &TopBlock) -> usize {
+    fn block_list_depth(&self, node: &TopBlock, quote_depth: usize) -> usize {
         let Some(syntax) = self.editor.view_syntax() else {
             return 0;
         };
         if syntax.items.is_empty() {
             return 0;
+        }
+        if matches!(node.kind, K::Quote | K::Alert(_) | K::QuoteChunk { .. }) {
+            return quote_list_depth(syntax, node, quote_depth);
         }
         let (doc, _) = self.editor.view();
         let ls = doc.line_start(node.first_line);
@@ -384,7 +406,7 @@ impl EditorView {
                     }
                     if block.is_math_fence_with(self.markdown_options.code_block_math) {
                         let editing = self
-                            .math_by_start(node.range.start)
+                            .math_by_start(block.range.start)
                             .is_some_and(|f| self.editing_math(&f, focused));
                         let revealed = self
                             .source_reveal_snapshot(RevealKind::Math, block.range.start, editing)
@@ -396,11 +418,13 @@ impl EditorView {
                 (px(0.), body_line)
             }
             K::Math => {
-                let revealed = self.math_by_start(node.range.start).is_some_and(|f| {
-                    let editing = self.editing_math(&f, focused);
-                    self.source_reveal_snapshot(RevealKind::Math, f.range.start, editing)
-                        .is_some()
-                });
+                let revealed = self
+                    .math_by_start(self.display_math_block_start(node))
+                    .is_some_and(|formula| {
+                        let editing = self.editing_math(&formula, focused);
+                        self.source_reveal_snapshot(RevealKind::Math, formula.range.start, editing)
+                            .is_some()
+                    });
                 if revealed { code_align } else { (px(0.), body_line) }
             }
             K::Html => {
@@ -430,6 +454,26 @@ impl EditorView {
         }
     }
 
+    /// 列表分片可以将虚拟块左边界扩到列表标记，公式仍用定界符位置作为渲染键。
+    fn display_math_block_start(&self, node: &TopBlock) -> usize {
+        let (doc, _) = self.editor.view();
+        let start = doc.line_start(node.first_line);
+        let end = doc.line_end(node.first_line);
+        self.editor
+            .view_syntax()
+            .and_then(|syntax| {
+                if node.kind == K::Math {
+                    syntax
+                        .math_overlapping(start, end)
+                        .filter(|formula| formula.kind == pumice_core::MathKind::Display)
+                        .map(|formula| formula.range.start)
+                } else {
+                    syntax.code_block_at(end).map(|block| block.range.start)
+                }
+            })
+            .unwrap_or(node.range.start)
+    }
+
     /// 统一列表内容槽包装器：为任意 `BlockContainer` 自动施加列表缩进、内容安全列宽、
     /// 禁负向外扩标志与首行列表标记槽（无序圆点/有序数字/任务复选框），并更新 `consumed_list_depth`
     /// 防止子容器或子行重复缩进或重复绘制标记。
@@ -444,7 +488,7 @@ impl EditorView {
         window: &mut Window,
         render_inner: impl FnOnce(BlockRenderCtx, &mut Window) -> AnyElement,
     ) -> AnyElement {
-        let block_depth = self.block_list_depth(node);
+        let block_depth = self.block_list_depth(node, ctx.quote_depth);
         let delta_depth = block_depth.saturating_sub(ctx.consumed_list_depth);
         let (indent_px, content_w_px) =
             layout::list_slot_widths(f32::from(ctx.width), delta_depth, self.scale);
@@ -468,7 +512,9 @@ impl EditorView {
             let (top_offset, marker_line_h) = self.block_marker_alignment(node, window);
             self.editor.view_syntax().and_then(|syntax| {
                 let task_idx = syntax.tasks.partition_point(|t| t.range.end <= ls);
-                if let Some(task) = syntax.tasks.get(task_idx).filter(|t| t.range.start < le) {
+                if let Some(task) = syntax.tasks.get(task_idx).filter(|t| {
+                    t.range.start < le && syntax.item_depth(t.range.start) == block_depth
+                }) {
                     return self.render_task_checkbox(
                         task.range.clone(),
                         task.checked,
@@ -481,7 +527,11 @@ impl EditorView {
                 }
                 let mark = syntax
                     .item_mark_on_line(ls, &lt)
-                    .filter(|m| m.item.start >= ls && m.item.start < le)?;
+                    .filter(|m| {
+                        m.item.start >= ls
+                            && m.item.start < le
+                            && syntax.item_depth(m.item.start) == block_depth
+                    })?;
                 Some(
                     super::render::render_list_bullet(
                         Some(mark),
@@ -2125,7 +2175,7 @@ impl EditorView {
         cx: &App,
     ) -> Option<AnyElement> {
         let rendered = self.render_math_block(
-            node.range.start,
+            self.display_math_block_start(node),
             ctx.width,
             theme,
             entity,
@@ -2774,8 +2824,27 @@ impl EditorView {
 mod tests {
     use pumice_core::{AlertKind, TopBlockKind as K};
 
-    use super::{BlockListLayout, block_list_layout, code_card_horizontal_padding};
+    use super::{BlockListLayout, block_list_layout, code_card_horizontal_padding, quote_list_depth};
     use crate::ui::theme::metrics;
+
+    #[test]
+    fn quote_uses_ancestor_list_depth_instead_of_first_line_child_depth() {
+        let top = "> - item\n>\n> paragraph";
+        let nested = "- outer\n  > - item\n  >\n  > paragraph";
+        for (text, expected) in [(top, 0), (nested, 1)] {
+            let md = pumice_core::Markdown::parse(text);
+            let tree = pumice_core::blocks::BlockTree::build(text, &md);
+            let mut nodes: Vec<_> = tree.items.iter().collect();
+            let quote = loop {
+                let node = nodes.pop().expect("块树应包含引用");
+                if node.kind == K::Quote {
+                    break node;
+                }
+                nodes.extend(node.children.iter());
+            };
+            assert_eq!(quote_list_depth(&md, quote, 0), expected);
+        }
+    }
 
     #[test]
     fn code_card_outer_bleed_disabled_in_list_and_quote_containers() {

@@ -49,23 +49,6 @@ fn is_cjk_dash_line(trimmed: &str, min_count: usize) -> bool {
     count >= min_count
 }
 
-/// 根据所属列表项前缀与缩进配置，计算列表续行（或嵌套块正文/闭围栏）的前导缩进串。
-pub(super) fn list_item_continuation_indent(
-    prefix: &LinePrefix,
-    indent_opts: crate::IndentOptions,
-) -> String {
-    if indent_opts.size.is_tab() && prefix.indent.contains('\t') {
-        format!("{}{}\t", prefix.quote, prefix.indent)
-    } else {
-        format!(
-            "{}{}{}",
-            prefix.quote,
-            prefix.indent,
-            " ".repeat(prefix.marker.len())
-        )
-    }
-}
-
 /// 解析待提交的代码块围栏后缀（≥3 个 `` ` `` / `~` / 中文 `·` + 可选语言 info）。
 fn parse_fence_tail(rest: &str, remap_cjk: bool) -> Option<(char, usize, &str)> {
     let ch = rest.chars().next()?;
@@ -112,7 +95,7 @@ fn parse_pending_fence_in_context(
                 parse_fence_tail(&after[extra_ws..], opts.remap_cjk_punctuation)
         {
             let open_prefix = line[..pre.content].to_owned();
-            let body_indent = list_item_continuation_indent(&pre, opts.indent);
+            let body_indent = pre.item_continuation_indent(opts.indent);
             return Some((open_prefix, body_indent, ch, count, lang.to_owned()));
         }
     }
@@ -175,7 +158,7 @@ fn parse_pending_math_in_context(
         let extra_ws = after.bytes().take_while(|&b| b == b' ').count();
         if extra_ws <= 3 && after[extra_ws..].trim_end_matches([' ', '\t']) == "$$" {
             let open_prefix = line[..pre.content].to_owned();
-            let body_indent = list_item_continuation_indent(&pre, opts.indent);
+            let body_indent = pre.item_continuation_indent(opts.indent);
             return Some((open_prefix, body_indent));
         }
     }
@@ -429,7 +412,7 @@ pub fn plan_enter_with(
     if soft {
         if let Some(prefix) = parse_prefix(line) {
             if !prefix.marker.is_empty() {
-                let cont_indent = list_item_continuation_indent(&prefix, opts.indent);
+                let cont_indent = prefix.item_continuation_indent(opts.indent);
                 return replace(r, &format!("{nl}{cont_indent}"));
             }
             if !prefix.quote.is_empty() {
@@ -746,5 +729,18 @@ mod tests {
         let top_code = "普通段落\n\n    ```rust";
         let (out_top, _) = apply(top_code, top_code.len(), false);
         assert!(!out_top.ends_with("\n    ```"));
+    }
+
+    #[test]
+    fn tab_after_list_marker_keeps_the_code_fence_in_the_item() {
+        for input in ["-\t```rust", "1.\t```rust", "> -\t```rust"] {
+            let (output, caret) = apply(input, input.len(), false);
+            let markdown = Markdown::parse(&output);
+            assert_eq!(markdown.code_blocks.len(), 1, "{output:?}");
+            assert!(markdown.pending_fences.is_empty(), "{output:?}");
+            let code = &markdown.code_blocks[0];
+            assert!(code.close_line.is_some(), "{output:?}");
+            assert_eq!(markdown.item_depth(caret), 1, "{output:?}");
+        }
     }
 }

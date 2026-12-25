@@ -71,16 +71,7 @@ fn resolve_fence_prefixes(
         && pre.content <= fence_start
     {
         let open_prefix = line_text[..pre.content].to_owned();
-        let body_indent = if indent_opts.size.is_tab() && pre.indent.contains('\t') {
-            format!("{}{}\t", pre.quote, pre.indent)
-        } else {
-            format!(
-                "{}{}{}",
-                pre.quote,
-                pre.indent,
-                " ".repeat(pre.marker.len())
-            )
-        };
+        let body_indent = pre.item_continuation_indent(indent_opts);
         return Some((open_prefix, body_indent));
     }
     Some((raw_prefix.to_owned(), raw_prefix.to_owned()))
