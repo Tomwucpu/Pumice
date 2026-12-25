@@ -99,6 +99,7 @@ pub(super) struct CachedCellLayout {
     pub projection: Projection,
     pub alignment: pumice_core::Alignment,
     pub scale_factor: f32,
+    pub render_epoch: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -220,6 +221,36 @@ pub(super) fn alert_meta(kind: AlertKind) -> (&'static str, &'static str, usize)
     }
 }
 
+/// 编辑器选区视觉状态：
+/// - `Active`：编辑器聚焦或依附编辑区的非抢占浮层打开时，保持全强度高亮；
+/// - `Inactive`：焦点移至侧边栏、查找栏或其他窗口时，降为柔和失焦底色。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionVisual {
+    Active,
+    Inactive,
+}
+
+#[inline]
+pub(super) fn resolve_selection_visual(focused: bool, preserve_active: bool) -> SelectionVisual {
+    if focused || preserve_active {
+        SelectionVisual::Active
+    } else {
+        SelectionVisual::Inactive
+    }
+}
+
+#[inline]
+pub(super) fn resolve_selection_color(
+    focused: bool,
+    preserve_active: bool,
+    theme: &Theme,
+) -> Hsla {
+    match resolve_selection_visual(focused, preserve_active) {
+        SelectionVisual::Active => theme.states.sel.into(),
+        SelectionVisual::Inactive => crate::ui::theme::fade(theme.states.sel, 0.50),
+    }
+}
+
 pub struct EditorView {
     pub editor: EditorState,
     pub table: TableState,
@@ -254,6 +285,8 @@ pub struct EditorView {
     pub zoom_by_mouse: bool,
     pub bottom_inset: f32,
     pub overlay_blocked: bool,
+    /// 依附编辑区的非抢占浮层（右键菜单、浮动工具栏菜单、字数统计、文件/视图菜单）是否打开。
+    pub preserve_active_selection: bool,
     pub selected_picture: Option<usize>,
     pub link_tip: Option<SharedString>,
     pub(super) hovered_def_url: bool,
@@ -275,8 +308,8 @@ pub struct EditorView {
     diagram_error_timer: Option<Task<()>>,
     html_edit: Option<usize>,
     html_previews: RefCell<HashMap<usize, html_edit::HtmlPreviewState>>,
-    html_layouts: RefCell<HashMap<usize, html_render::HtmlBlockSegments>>,
-    html_drag: Option<html_edit::HtmlDragState>,
+    html_layouts: RefCell<HashMap<usize, (u64, html_render::HtmlBlockSegments)>>,
+    html_press: Option<html_edit::HtmlPressPending>,
     html_error_wake_pending: std::cell::Cell<bool>,
     html_error_timer: Option<Task<()>>,
     emoji_edit: Option<usize>,
@@ -293,6 +326,7 @@ pub struct EditorView {
     image_cache: Entity<EditorImageCache>,
     lightbox: Option<Entity<Lightbox>>,
     pub(super) cell_layouts: Rc<RefCell<HashMap<(usize, table::Cell), CachedCellLayout>>>,
+    pub(super) render_epoch: u64,
     pub(super) last_outline_sync: Option<Option<usize>>,
     hover: HoverAnimator,
     blink: Option<Task<()>>,
@@ -377,6 +411,7 @@ impl EditorView {
             zoom_by_mouse: false,
             bottom_inset: metrics::CONTENT_FOOTER_H + 8.0,
             overlay_blocked: false,
+            preserve_active_selection: false,
             selected_picture: None,
             link_tip: None,
             hovered_def_url: false,
@@ -401,7 +436,7 @@ impl EditorView {
             html_edit: None,
             html_previews: RefCell::new(HashMap::new()),
             html_layouts: RefCell::new(HashMap::new()),
-            html_drag: None,
+            html_press: None,
             html_error_wake_pending: std::cell::Cell::new(false),
             html_error_timer: None,
             emoji_edit: None,
@@ -418,6 +453,7 @@ impl EditorView {
             image_cache: EditorImageCache::new(cx),
             lightbox: None,
             cell_layouts: Rc::new(RefCell::new(HashMap::new())),
+            render_epoch: 0,
             last_outline_sync: None,
             hover: HoverAnimator::default(),
             blink: None,
@@ -479,10 +515,20 @@ impl EditorView {
         cx.notify();
     }
 
-    /// 编辑器当前是否处于可编辑聚焦态（预览模式下恒为 `false`，禁止一切焦点展开与光标编辑）。
+    /// 编辑器当前是否处于可编辑聚焦态（只读模式下恒为 `false`，禁止一切焦点展开与光标编辑）。
     #[inline]
     pub(super) fn is_edit_focused(&self, window: &Window) -> bool {
         !self.readonly && self.editor.focus.is_focused(window)
+    }
+
+    /// 返回当前帧用于绘制选区的颜色。
+    #[inline]
+    pub(super) fn selection_paint_color(&self, theme: &Theme, window: &Window) -> Hsla {
+        resolve_selection_color(
+            self.editor.focus.is_focused(window),
+            self.preserve_active_selection,
+            theme,
+        )
     }
 
     /// 当前实际生效的打字机模式（进入预览模式时临时暂停，不修改已持久化设置）。
@@ -513,7 +559,7 @@ impl EditorView {
             self.math_press = None;
             self.diagram_edit = None;
             self.html_edit = None;
-            self.html_drag = None;
+            self.html_press = None;
             self.emoji_edit = None;
             self.emoji_press = None;
             self.emoji_suggest.clear();
@@ -600,7 +646,7 @@ impl EditorView {
         self.html_edit = None;
         self.html_previews.borrow_mut().clear();
         self.html_layouts.borrow_mut().clear();
-        self.html_drag = None;
+        self.html_press = None;
         self.html_error_wake_pending.set(false);
         self.html_error_timer = None;
         self.emoji_edit = None;
@@ -625,6 +671,8 @@ impl EditorView {
         self.pending_picture_relayouts.borrow_mut().clear();
         self.image_cache.update(cx, |cache, cx| cache.clear(window, cx));
         table::clear_grid_selection(self);
+        self.table.clear_layout_caches();
+        self.cell_layouts.borrow_mut().clear();
         self.code_block.reset();
         self.code_block.clear_copied();
         self.hover.clear(true, Instant::now());
@@ -699,7 +747,7 @@ impl EditorView {
         self.html_edit = None;
         self.html_previews.borrow_mut().clear();
         self.html_layouts.borrow_mut().clear();
-        self.html_drag = None;
+        self.html_press = None;
         self.html_error_wake_pending.set(false);
         self.html_error_timer = None;
         self.emoji_edit = None;
@@ -724,6 +772,8 @@ impl EditorView {
         self.pending_picture_relayouts.borrow_mut().clear();
         self.image_cache.update(cx, |cache, cx| cache.clear(window, cx));
         table::clear_grid_selection(self);
+        self.table.clear_layout_caches();
+        self.cell_layouts.borrow_mut().clear();
         self.code_block.reset();
         self.code_block.clear_copied();
         self.hover.clear(true, Instant::now());
@@ -818,9 +868,24 @@ impl EditorView {
         self.sidebar_reserved_w = width;
     }
 
-    pub fn set_overlay_blocked(&mut self, blocked: bool, cx: &mut Context<Self>) {
-        if self.overlay_blocked != blocked {
+    pub fn set_preserve_active_selection(&mut self, preserve: bool, cx: &mut Context<Self>) {
+        if self.preserve_active_selection != preserve {
+            self.preserve_active_selection = preserve;
+            cx.notify();
+        }
+    }
+
+    pub fn set_overlay_state(
+        &mut self,
+        blocked: bool,
+        preserve_active_selection: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay_blocked != blocked
+            || self.preserve_active_selection != preserve_active_selection
+        {
             self.overlay_blocked = blocked;
+            self.preserve_active_selection = preserve_active_selection;
             cx.notify();
         }
     }
@@ -1203,6 +1268,8 @@ impl EditorView {
         self.editor.clear_shape_cache();
         self.picture_boxes.borrow_mut().clear();
         self.html_layouts.borrow_mut().clear();
+        self.table.clear_layout_caches();
+        self.cell_layouts.borrow_mut().clear();
         let width = self.fallback_content_width();
         self.editor.measured_text_scale_bits = Some(scale.text_scale.to_bits());
         self.editor.measured_zoom_bits = Some(scale.zoom_scale.to_bits());
@@ -1228,7 +1295,7 @@ impl EditorView {
     }
 
     /// 供底部浮动工具栏读取当前光标处的块类型与行内/块级激活态（兼容实时/源码/表格态）。
-    pub fn toolbar_snapshot(&self, cx: &App) -> EditorToolbarSnapshot {
+    pub fn toolbar_snapshot(&self, _cx: &App) -> EditorToolbarSnapshot {
         let (doc, sel) = self.editor.view();
         let selected = sel.range();
         let at = selected.start.min(doc.len());
@@ -1242,9 +1309,7 @@ impl EditorView {
             source: self.editor.source,
             readonly: self.readonly,
             can_cut: !self.readonly
-                && (!selected.is_empty()
-                    || self.editor_settings.line_wise_copy_cut
-                    || self.table.is_multi_selection()),
+                && (!selected.is_empty() || self.editor_settings.line_wise_copy_cut),
             ..Default::default()
         };
 
@@ -1252,23 +1317,6 @@ impl EditorView {
             snap.block = ToolbarBlockKind::Table;
             snap.in_table = true;
             snap.block_disabled = true;
-            if self.table.is_multi_selection() {
-                if let Some(inline) =
-                    table::grid_cell_inline_state(self, self.markdown_options, cx)
-                {
-                    let inline: table::TableCellInlineState = inline;
-                    snap.bold = inline.bold;
-                    snap.italic = inline.italic;
-                    snap.underline = inline.underline;
-                    snap.code = inline.code;
-                    snap.strike = inline.strike;
-                    snap.highlight = inline.highlight;
-                    snap.superscript = inline.superscript;
-                    snap.subscript = inline.subscript;
-                    snap.link = inline.link;
-                }
-                return snap;
-            }
             if let Some(md) = self.editor.view_syntax() {
                 let end_probe = if end > at { end - 1 } else { at };
                 for span in &md.inline_spans {
@@ -2124,6 +2172,9 @@ impl PictureHost for EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.readonly {
+            return;
+        }
         self.selected_picture = Some(start);
         if let Some(r) = alt_range {
             self.editor.selection = Selection {
@@ -2248,6 +2299,14 @@ impl TableHost for EditorView {
 
     fn is_readonly(&self) -> bool {
         self.readonly
+    }
+
+    fn is_text_dragging(&self) -> bool {
+        !matches!(self.editor.text_drag, state::TextDrag::Idle)
+    }
+
+    fn render_epoch(&self) -> u64 {
+        self.render_epoch
     }
 
     fn focus_readonly_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
@@ -2376,6 +2435,7 @@ impl TableHost for EditorView {
         &mut self,
         table_range: Range<usize>,
         forward: bool,
+        extend: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2394,7 +2454,14 @@ impl TableHost for EditorView {
         } else {
             0
         };
-        self.editor.selection = Selection::caret(target);
+        self.editor.selection = if extend {
+            Selection {
+                anchor: self.editor.selection.anchor,
+                head: target,
+            }
+        } else {
+            Selection::caret(target)
+        };
         self.editor.caret_on = true;
         self.editor.reveal(target);
         self.editor.focus.focus(window);
@@ -2498,15 +2565,18 @@ impl TableHost for EditorView {
         window: &Window,
     ) -> AnyElement {
         let cell_layouts = record_layout.then(|| self.cell_layouts.clone());
+        let sel_color = self.selection_paint_color(&theme, window);
         render::render_rich_cell(
             table_start,
             cell_id,
             cell,
             selection,
+            sel_color,
             caret,
             width,
             alignment,
             cell_layouts,
+            self.render_epoch,
             theme,
             window,
         )
@@ -2520,6 +2590,9 @@ impl TableHost for EditorView {
     ) -> Option<usize> {
         let map = self.cell_layouts.borrow();
         let entry = map.get(&(table_start, cell_id))?;
+        if self.render_epoch > 0 && entry.render_epoch != self.render_epoch {
+            return None;
+        }
         Some(geometry::rich_cell_hit_offset(
             &entry.sublines,
             &entry.projection,
@@ -2568,10 +2641,6 @@ impl TableHost for EditorView {
         )
     }
 
-    fn clear_cell_layouts(&self) {
-        self.cell_layouts.borrow_mut().clear();
-    }
-
     fn open_table_context_menu(
         &mut self,
         table_range: Range<usize>,
@@ -2615,5 +2684,33 @@ mod toolbar_snapshot_tests {
         assert!(!doc_is_in_literal_or_hr(&doc, &md, after_rule));
         assert!(doc_is_in_literal_or_hr(&doc, &md, multi.find("x+1").unwrap()));
         assert!(!doc_is_in_literal_or_hr(&doc, &md, after_math));
+    }
+
+    #[test]
+    fn selection_visual_preserves_active_highlight_for_overlays_and_dims_on_blur() {
+        let light = crate::ui::theme::light();
+        let active_sel: gpui::Hsla = light.states.sel.into();
+
+        // 编辑器聚焦时：Active 全强度
+        assert_eq!(
+            super::resolve_selection_visual(true, false),
+            super::SelectionVisual::Active
+        );
+        assert_eq!(super::resolve_selection_color(true, false, &light), active_sel);
+
+        // 右键菜单/工具栏菜单等依附浮层打开导致编辑器失焦时：仍保持 Active 全强度
+        assert_eq!(
+            super::resolve_selection_visual(false, true),
+            super::SelectionVisual::Active
+        );
+        assert_eq!(super::resolve_selection_color(false, true, &light), active_sel);
+
+        // 真正失焦（焦点移至侧边栏/查找栏/其他窗口）时：柔和失焦高亮（可见但透明减半）
+        assert_eq!(
+            super::resolve_selection_visual(false, false),
+            super::SelectionVisual::Inactive
+        );
+        let inactive = super::resolve_selection_color(false, false, &light);
+        assert!(inactive.a > 0.0 && inactive.a < active_sel.a);
     }
 }

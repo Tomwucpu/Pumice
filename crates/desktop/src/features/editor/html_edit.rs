@@ -14,28 +14,27 @@ use super::{
     code_block,
     html_parse::{HtmlTree, parse_html_fragment},
     html_render::{
-        HtmlSelectionSource, hit_html_link, hit_html_segments, open_html_link, render_html_tree,
+        HtmlSelectionSource, extract_html_selection_text, hit_html_link, hit_html_segments,
+        html_segment_full_source_range, html_segment_word_source_range, html_segments_bounds,
+        open_html_link, render_html_tree,
     },
     layout,
     preview_state::{ERROR_GRACE_DELAY, PreviewState},
     source_reveal::{PREVIEW_GAP, RevealKind},
+    state::TextDrag,
 };
+use crate::features::table;
 use crate::ui::theme::{Theme, metrics};
 
 pub(super) type HtmlPreviewState = PreviewState<HtmlTree, String>;
 
-const HTML_DRAG_THRESHOLD_PX: f32 = 4.0;
-
+/// HTML 渲染卡片上的待确认纯点击态：一旦进入主 `TextDrag::Selecting` 即自动取消，
+/// 确保纯拖选文字松手后保持渲染态高亮选区而不强制展开 HTML 源码卡片。
 #[derive(Clone, Debug)]
-pub(super) struct HtmlDragState {
+pub(super) struct HtmlPressPending {
     pub block_start: usize,
-    pub press_pos: Point<Pixels>,
-    pub anchor_rendered: Option<(usize, usize)>,
-    pub head_rendered: Option<(usize, usize)>,
+    pub clickable_to_open: bool,
     pub anchor_src: Option<usize>,
-    pub head_src: Option<usize>,
-    pub dragged: bool,
-    pub was_collapsed: bool,
 }
 
 impl EditorView {
@@ -53,14 +52,19 @@ impl EditorView {
     }
 
     pub(super) fn editing_html(&self, block: &HtmlBlock, focused: bool) -> bool {
-        if self.editor.source {
+        if self.editor.source || !focused {
+            return false;
+        }
+        if self.html_edit == Some(block.range.start) {
+            return true;
+        }
+        // 鼠标按下待判定、拖选进行中或保持非空渲染态选区时，不自动展开 HTML 源码卡片。
+        if self.html_press.is_some() || !matches!(self.editor.text_drag, TextDrag::Idle) {
             return false;
         }
         let (_, selection) = self.editor.view();
         let range = selection.range();
-        focused
-            && (self.html_edit == Some(block.range.start)
-                || (range.start >= block.range.start && range.end <= block.range.end))
+        range.is_empty() && range.start >= block.range.start && range.end <= block.range.end
     }
 
     /// 估算 HTML 源码块自身的自然像素高度（用于展开动画首帧与高度表估算）。
@@ -247,144 +251,281 @@ impl EditorView {
         self.html_error_wake_pending.replace(false)
     }
 
-    fn hit_html_block_pos(
+    fn hit_html_block_detail(
         &self,
         block_start: usize,
         position: Point<Pixels>,
         nearest: bool,
-    ) -> (Option<(usize, usize)>, Option<usize>) {
-        let Some(segments) = self.html_layouts.borrow().get(&block_start).cloned() else {
-            return (None, None);
-        };
+    ) -> Option<(usize, usize, Option<usize>)> {
+        let segments = self
+            .html_layouts
+            .borrow()
+            .get(&block_start)
+            .map(|(_, segs)| segs.clone())?;
         let segs = segments.borrow();
-        let Some((seg_ix, off, rel_src)) = hit_html_segments(&segs, position, nearest) else {
-            return (None, None);
-        };
+        let (seg_ix, off, rel_src) = hit_html_segments(&segs, position, nearest)?;
         let doc_src = rel_src.map(|rel| {
             self.editor
                 .doc
                 .floor_boundary((block_start + rel).min(self.editor.doc.len()))
         });
-        (Some((seg_ix, off)), doc_src)
+        Some((seg_ix, off, doc_src))
     }
 
+    /// 命中当前可见帧中纵向覆盖 `position.y` 的 HTML 块（含 HTML `<table>` 及其左右空白页边距）。
+    pub(super) fn hit_html_offset(&self, position: Point<Pixels>) -> Option<usize> {
+        if self.editor.source {
+            return None;
+        }
+        let epoch = self.render_epoch;
+        let layouts = self.html_layouts.borrow();
+        let mut best: Option<(Pixels, usize)> = None;
+        for (&block_start, (entry_epoch, segments)) in layouts.iter() {
+            if epoch > 0 && *entry_epoch != epoch {
+                continue;
+            }
+            let segs = segments.borrow();
+            let Some(bounds) = html_segments_bounds(&segs) else {
+                continue;
+            };
+            if position.y < bounds.top() || position.y > bounds.bottom() {
+                continue;
+            }
+            let Some((_, _, Some(rel_src))) = hit_html_segments(&segs, position, true) else {
+                continue;
+            };
+            let doc_src = self
+                .editor
+                .doc
+                .floor_boundary((block_start + rel_src).min(self.editor.doc.len()));
+            let dx = if position.x < bounds.left() {
+                bounds.left() - position.x
+            } else if position.x > bounds.right() {
+                position.x - bounds.right()
+            } else {
+                px(0.)
+            };
+            if best.as_ref().is_none_or(|(d, _)| dx < *d) {
+                best = Some((dx, doc_src));
+            }
+        }
+        best.map(|(_, off)| off)
+    }
+
+    /// 在当前可见帧的所有 HTML 块中查找纵向距离 `position.y` 最近的块与精确文档字节偏移。
+    pub(super) fn nearest_html_hit(&self, position: Point<Pixels>) -> Option<(Pixels, usize)> {
+        if self.editor.source {
+            return None;
+        }
+        let epoch = self.render_epoch;
+        let layouts = self.html_layouts.borrow();
+        let mut best: Option<(Pixels, usize)> = None;
+        for (&block_start, (entry_epoch, segments)) in layouts.iter() {
+            if epoch > 0 && *entry_epoch != epoch {
+                continue;
+            }
+            let segs = segments.borrow();
+            let Some(bounds) = html_segments_bounds(&segs) else {
+                continue;
+            };
+            let dy = if position.y < bounds.top() {
+                bounds.top() - position.y
+            } else if position.y > bounds.bottom() {
+                position.y - bounds.bottom()
+            } else {
+                px(0.)
+            };
+            let clamped_y = position.y.clamp(bounds.top(), bounds.bottom());
+            let Some((_, _, Some(rel_src))) =
+                hit_html_segments(&segs, point(position.x, clamped_y), true)
+            else {
+                continue;
+            };
+            let doc_src = self
+                .editor
+                .doc
+                .floor_boundary((block_start + rel_src).min(self.editor.doc.len()));
+            if best.as_ref().is_none_or(|(d, _)| dy < *d) {
+                best = Some((dy, doc_src));
+            }
+        }
+        best
+    }
+
+    /// 提取折叠态 HTML 块内选区对应的可见文本（HTML `<table>` 自动以 `\t`/`\n` 分隔）。
+    pub(super) fn extract_collapsed_html_selection_text(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> Option<String> {
+        if self.editor.source || range.is_empty() {
+            return None;
+        }
+        let block = self
+            .editor
+            .view_syntax()?
+            .html_blocks
+            .iter()
+            .find(|b| b.range.start <= range.start && range.end <= b.range.end)?;
+        if self.html_edit == Some(block.range.start) {
+            return None;
+        }
+        let segments = self
+            .html_layouts
+            .borrow()
+            .get(&block.range.start)
+            .map(|(_, segs)| segs.clone())?;
+        extract_html_selection_text(&segments.borrow(), block.range.start, range)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn begin_html_press(
         &mut self,
         block_start: usize,
         position: Point<Pixels>,
-        was_collapsed: bool,
+        click_count: usize,
+        extend: bool,
+        clickable_to_open: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (anchor_rendered, anchor_src) = self.hit_html_block_pos(block_start, position, true);
-        self.html_drag = Some(HtmlDragState {
+        self.editor.cancel_scroll_animations();
+        self.focus_scroll_suspended = false;
+        let pre_press_freeze = self.capture_reveal_snapshot(window);
+        cx.emit(super::EditorEvent::Interacted);
+        self.clear_composition(cx);
+        self.clear_footnote_tip(cx);
+        table::grid_leave(self, window, cx);
+        code_block::commit_lang_edit(self, None, window, cx);
+        self.math_press = None;
+        self.emoji_press = None;
+        self.selected_picture = None;
+        self.editor.expanded_inline = None;
+        self.editor.preferred_x.set(None);
+
+        let detail = self.hit_html_block_detail(block_start, position, true);
+        let hit_src = detail
+            .and_then(|(_, _, src)| src)
+            .unwrap_or(block_start)
+            .min(self.editor.doc.len());
+
+        if extend {
+            let sel = Selection {
+                anchor: self.editor.selection.anchor,
+                head: hit_src,
+            };
+            self.editor.selection = sel;
+            self.editor.text_drag = TextDrag::Idle;
+            self.editor.reveal_freeze = None;
+            self.html_press = None;
+            if self.readonly {
+                self.preview_focus_range = Some(sel.range());
+            } else {
+                self.editor.caret_on = true;
+            }
+            self.editor.focus.focus(window);
+            cx.notify();
+            return;
+        }
+
+        if click_count >= 2 {
+            let multi_range = detail.and_then(|(seg_ix, off, _)| {
+                let segments = self
+                    .html_layouts
+                    .borrow()
+                    .get(&block_start)
+                    .map(|(_, segs)| segs.clone())?;
+                let segs = segments.borrow();
+                let seg = segs.get(seg_ix)?;
+                if click_count >= 3 {
+                    html_segment_full_source_range(seg, block_start)
+                } else {
+                    html_segment_word_source_range(seg, block_start, off)
+                }
+            });
+            let sel = if let Some(r) = multi_range {
+                Selection {
+                    anchor: self.editor.doc.floor_boundary(r.start.min(self.editor.doc.len())),
+                    head: self.editor.doc.floor_boundary(r.end.min(self.editor.doc.len())),
+                }
+            } else {
+                Selection::caret(hit_src)
+            };
+            self.editor.selection = sel;
+            self.editor.text_drag = TextDrag::Idle;
+            self.editor.reveal_freeze = None;
+            self.html_press = None;
+            if self.readonly {
+                self.preview_focus_range = Some(sel.range());
+            } else {
+                self.editor.caret_on = true;
+            }
+            self.editor.focus.focus(window);
+            cx.notify();
+            return;
+        }
+
+        let sel = Selection::caret(hit_src);
+        self.editor.selection = sel;
+        self.editor.reveal_freeze = pre_press_freeze;
+        self.editor.text_drag = TextDrag::Pressed(position);
+        self.html_press = Some(HtmlPressPending {
             block_start,
-            press_pos: position,
-            anchor_rendered,
-            head_rendered: anchor_rendered,
-            anchor_src,
-            head_src: anchor_src,
-            dragged: false,
-            was_collapsed,
+            clickable_to_open,
+            anchor_src: Some(hit_src),
         });
+        if self.readonly {
+            self.preview_focus_range = Some(sel.range());
+        } else {
+            self.editor.caret_on = true;
+        }
         self.editor.focus.focus(window);
         cx.notify();
     }
 
-    pub(super) fn update_html_drag(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some(mut drag) = self.html_drag.take() else {
-            return;
-        };
-        if !drag.dragged {
-            let delta = position - drag.press_pos;
-            if f32::from(delta.x).hypot(f32::from(delta.y)) < HTML_DRAG_THRESHOLD_PX {
-                self.html_drag = Some(drag);
-                return;
-            }
-            drag.dragged = true;
-        }
-        let (head_rendered, head_src) = self.hit_html_block_pos(drag.block_start, position, true);
-        if head_rendered.is_some() {
-            drag.head_rendered = head_rendered;
-        }
-        if head_src.is_some() {
-            drag.head_src = head_src;
-        }
-        if !drag.was_collapsed
-            && let (Some(a), Some(h)) = (drag.anchor_src, drag.head_src)
-        {
-            self.html_edit = Some(drag.block_start);
-            self.editor.selection = Selection { anchor: a, head: h };
-            self.editor.caret_on = true;
-        }
-        self.html_drag = Some(drag);
-        cx.notify();
-    }
-
-    pub(super) fn finish_html_drag(
+    pub(super) fn finish_html_press(
         &mut self,
         position: Option<Point<Pixels>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(drag) = self.html_drag.take() else {
+        let Some(pending) = self.html_press.take() else {
             return;
         };
-        if !drag.dragged {
-            let link_url = position.and_then(|pos| {
-                self.html_layouts
-                    .borrow()
-                    .get(&drag.block_start)
-                    .and_then(|segments| hit_html_link(&segments.borrow(), pos))
-            });
-            if let Some(url) = link_url {
-                open_html_link(self, &url, window, cx);
-                return;
-            }
-            if drag.was_collapsed {
-                self.open_html(drag.block_start, window, cx);
-            } else if let Some(src) = drag.anchor_src {
-                self.html_edit = Some(drag.block_start);
-                self.editor.focus.focus(window);
-                self.editor.caret_on = true;
-                self.editor.selection = Selection::caret(src);
-                self.editor.preferred_x.set(None);
-                cx.notify();
-            }
+        let link_url = position.and_then(|pos| {
+            self.html_layouts
+                .borrow()
+                .get(&pending.block_start)
+                .and_then(|(_, segments)| hit_html_link(&segments.borrow(), pos))
+        });
+        if let Some(url) = link_url {
+            open_html_link(self, &url, window, cx);
             return;
         }
-        if let (Some(a), Some(h)) = (drag.anchor_src, drag.head_src)
-            && (a != h || drag.anchor_rendered != drag.head_rendered)
-        {
-            cx.emit(super::EditorEvent::Interacted);
-            self.math_edit = None;
-            self.diagram_edit = None;
-            self.emoji_edit = None;
-            self.html_edit = Some(drag.block_start);
+        if self.readonly {
+            let caret = pending.anchor_src.unwrap_or(pending.block_start);
+            self.editor.selection = Selection::caret(caret);
+            self.preview_focus_range = Some(caret..caret);
+            self.editor.focus.focus(window);
+            cx.notify();
+            return;
+        }
+        if pending.clickable_to_open {
+            self.open_html(pending.block_start, window, cx);
+        } else if let Some(src) = pending.anchor_src {
+            self.html_edit = Some(pending.block_start);
             self.editor.focus.focus(window);
             self.editor.caret_on = true;
-            self.editor.selection = Selection {
-                anchor: self.editor.doc.floor_boundary(a),
-                head: self.editor.doc.floor_boundary(h),
-            };
+            self.editor.selection = Selection::caret(src);
             self.editor.preferred_x.set(None);
-            self.sync_source_reveals_for(RevealKind::Html, Some(drag.block_start));
+            cx.notify();
         }
-        cx.notify();
     }
 
-    fn html_selection_for(&self, block: &HtmlBlock, focused: bool) -> HtmlSelectionSource {
+    fn html_selection_for(&self, block: &HtmlBlock) -> HtmlSelectionSource {
         let block_start = block.range.start;
-        if let Some(drag) = &self.html_drag
-            && drag.block_start == block_start
-            && drag.dragged
-            && let (Some(anchor), Some(head)) = (drag.anchor_rendered, drag.head_rendered)
-        {
-            return HtmlSelectionSource::Drag { anchor, head };
-        }
-        if self.editing_html(block, focused) || self.html_edit == Some(block_start) {
-            let (_, selection) = self.editor.view();
-            let range = selection.range();
+        let (_, selection) = self.editor.view();
+        let range = selection.range();
+        if !range.is_empty() && range.start < block.range.end && block.range.start < range.end {
             let start = range.start.max(block_start).saturating_sub(block_start);
             let end = range.end.min(block.range.end).saturating_sub(block_start);
             if start < end {
@@ -394,6 +535,7 @@ impl EditorView {
         HtmlSelectionSource::None
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_html_card(
         &self,
         block: &HtmlBlock,
@@ -401,7 +543,7 @@ impl EditorView {
         theme: Theme,
         entity: &Entity<Self>,
         measure_only: bool,
-        focused: bool,
+        selection_color: Hsla,
         cx: &App,
     ) -> AnyElement {
         let block_start = block.range.start;
@@ -439,7 +581,7 @@ impl EditorView {
 
         let link_clicked = Rc::new(Cell::new(false));
         let avail_w = f32::from(width).max(64.0);
-        let selection = self.html_selection_for(block, focused);
+        let selection = self.html_selection_for(block);
         let content = match parsed {
             Ok(tree) => {
                 if !measure_only {
@@ -459,11 +601,14 @@ impl EditorView {
                     theme,
                     measure_only,
                     selection,
+                    selection_color,
                     link_clicked,
                     cx,
                 );
                 if !measure_only {
-                    self.html_layouts.borrow_mut().insert(block_start, layout_sink);
+                    self.html_layouts
+                        .borrow_mut()
+                        .insert(block_start, (self.render_epoch, layout_sink));
                 }
                 el
             }
@@ -481,11 +626,14 @@ impl EditorView {
         let card = div()
             .id(("html-card", block_start))
             .w(width)
-            .cursor_pointer()
+            .when(!self.readonly, |el| el.cursor_pointer())
             .on_mouse_down(MouseButton::Left, move |event, win, cx| {
                 cx.stop_propagation();
+                let pos = event.position;
+                let click_count = event.click_count;
+                let extend = event.modifiers.shift;
                 press_owner.update(cx, |this, cx| {
-                    this.begin_html_press(block_start, event.position, true, win, cx);
+                    this.begin_html_press(block_start, pos, click_count, extend, true, win, cx);
                 });
             })
             .on_mouse_down(MouseButton::Right, move |event, win, cx| {
@@ -515,7 +663,7 @@ impl EditorView {
         theme: Theme,
         entity: &Entity<Self>,
         measure_only: bool,
-        focused: bool,
+        selection_color: Hsla,
         reveal_progress: f32,
         clickable_to_open: bool,
         cx: &App,
@@ -579,7 +727,7 @@ impl EditorView {
 
         let link_clicked = Rc::new(Cell::new(false));
         let avail_w = f32::from(width).max(64.0);
-        let selection = self.html_selection_for(block, focused);
+        let selection = self.html_selection_for(block);
         let body: AnyElement = match parsed {
             Ok(tree) => {
                 let (el, layout_sink) = render_html_tree(
@@ -591,11 +739,14 @@ impl EditorView {
                     theme,
                     measure_only,
                     selection,
+                    selection_color,
                     link_clicked,
                     cx,
                 );
                 if !measure_only {
-                    self.html_layouts.borrow_mut().insert(block_start, layout_sink);
+                    self.html_layouts
+                        .borrow_mut()
+                        .insert(block_start, (self.render_epoch, layout_sink));
                 }
                 el
             }
@@ -610,11 +761,14 @@ impl EditorView {
                         theme,
                         measure_only,
                         selection,
+                        selection_color,
                         link_clicked,
                         cx,
                     );
                     if !measure_only {
-                        self.html_layouts.borrow_mut().insert(block_start, layout_sink);
+                        self.html_layouts
+                            .borrow_mut()
+                            .insert(block_start, (self.render_epoch, layout_sink));
                     }
                     let mut container = div().w_full().flex().flex_col().gap(px(6.)).child(el);
                     if let Some(err_msg) = compact_error {
@@ -645,8 +799,19 @@ impl EditorView {
             .gap(px(6.))
             .on_mouse_down(MouseButton::Left, move |event, win, cx| {
                 cx.stop_propagation();
+                let pos = event.position;
+                let click_count = event.click_count;
+                let extend = event.modifiers.shift;
                 press_owner.update(cx, |this, cx| {
-                    this.begin_html_press(block_start, event.position, clickable_to_open, win, cx);
+                    this.begin_html_press(
+                        block_start,
+                        pos,
+                        click_count,
+                        extend,
+                        clickable_to_open,
+                        win,
+                        cx,
+                    );
                 });
             })
             .on_mouse_down(MouseButton::Right, move |event, win, cx| {

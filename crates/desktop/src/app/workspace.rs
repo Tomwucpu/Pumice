@@ -636,7 +636,7 @@ impl Workspace {
         if self.editor.read(cx).readonly {
             self.editor
                 .update(cx, |ed, cx| ed.set_readonly(false, window, cx));
-            self.note("已退出预览模式", cx);
+            self.note("已退出只读模式", cx);
             cx.notify();
             return;
         }
@@ -652,7 +652,7 @@ impl Workspace {
         let reply = window.prompt(
             PromptLevel::Warning,
             "保存对文档的修改？",
-            Some("进入预览模式前有未保存的修改。"),
+            Some("进入只读模式前有未保存的修改。"),
             &["保存", "不保存并进入", "取消"],
             cx,
         );
@@ -677,7 +677,7 @@ impl Workspace {
         }
         self.editor
             .update(cx, |ed, cx| ed.set_readonly(true, window, cx));
-        self.note("已进入预览模式", cx);
+        self.note("已进入只读模式", cx);
         cx.notify();
     }
 
@@ -1395,6 +1395,10 @@ impl Workspace {
     }
 
     pub fn open_table_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor.read(cx).readonly {
+            self.note("只读模式下无法编辑", cx);
+            return;
+        }
         crate::ui::dismiss_tooltip(cx);
         self.close_file_menu(cx);
         self.close_view_menu(cx);
@@ -1421,6 +1425,12 @@ impl Workspace {
     }
 
     pub fn confirm_table_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor.read(cx).readonly {
+            self.table_modal.close(cx);
+            self.sync_overlay_blocks(cx);
+            cx.notify();
+            return;
+        }
         match self.table_modal.parse_dimensions(cx) {
             Ok((rows, cols)) => {
                 self.table_modal.close(cx);
@@ -1505,10 +1515,12 @@ impl Workspace {
         let folder_action = self.session.settings.file.drop_folder_action;
         let md_action = self.session.settings.file.drop_markdown_action;
         let other_action = self.session.settings.file.drop_other_action;
+        let readonly = self.editor.read(cx).readonly;
 
         let mut open_folder: Option<PathBuf> = None;
         let mut open_markdown: Option<PathBuf> = None;
         let mut snippets: Vec<String> = Vec::new();
+        let mut blocked_insert = false;
         let doc_path = self.session.path.clone();
 
         for path in paths {
@@ -1520,9 +1532,13 @@ impl Workspace {
                         }
                     }
                     DropFolderAction::InsertFolderLink => {
-                        match format_markdown_link(doc_path.as_deref(), path) {
-                            Ok(link) => snippets.push(link),
-                            Err(err) => self.note(format!("{err:#}"), cx),
+                        if readonly {
+                            blocked_insert = true;
+                        } else {
+                            match format_markdown_link(doc_path.as_deref(), path) {
+                                Ok(link) => snippets.push(link),
+                                Err(err) => self.note(format!("{err:#}"), cx),
+                            }
                         }
                     }
                 },
@@ -1533,45 +1549,61 @@ impl Workspace {
                         }
                     }
                     DropMarkdownAction::InsertFileLink => {
-                        match format_markdown_link(doc_path.as_deref(), path) {
-                            Ok(link) => snippets.push(link),
-                            Err(err) => self.note(format!("{err:#}"), cx),
+                        if readonly {
+                            blocked_insert = true;
+                        } else {
+                            match format_markdown_link(doc_path.as_deref(), path) {
+                                Ok(link) => snippets.push(link),
+                                Err(err) => self.note(format!("{err:#}"), cx),
+                            }
                         }
                     }
                 },
-                DroppedKind::Image => match other_action {
-                    DropOtherAction::InsertMediaOrLink => {
-                        let source = self.editor.read(cx).editor.doc.snapshot().to_string();
-                        match self
-                            .session
-                            .prepare_picture_insert(&source, Some(path.clone()), None)
-                        {
-                            Ok(prepared) => {
-                                let alt = image_alt_text(path);
-                                let dest = if prepared.is_pending {
-                                    format!("<{}>", prepared.target)
-                                } else {
-                                    format_image_markdown_destination(&prepared.target)
-                                };
-                                snippets.push(format!("![{alt}]({dest})"));
-                                if let Some(warning) = prepared.warning {
-                                    self.note(warning, cx);
+                DroppedKind::Image => {
+                    if readonly {
+                        blocked_insert = true;
+                    } else {
+                        match other_action {
+                            DropOtherAction::InsertMediaOrLink => {
+                                let source =
+                                    self.editor.read(cx).editor.doc.snapshot().to_string();
+                                match self.session.prepare_picture_insert(
+                                    &source,
+                                    Some(path.clone()),
+                                    None,
+                                ) {
+                                    Ok(prepared) => {
+                                        let alt = image_alt_text(path);
+                                        let dest = if prepared.is_pending {
+                                            format!("<{}>", prepared.target)
+                                        } else {
+                                            format_image_markdown_destination(&prepared.target)
+                                        };
+                                        snippets.push(format!("![{alt}]({dest})"));
+                                        if let Some(warning) = prepared.warning {
+                                            self.note(warning, cx);
+                                        }
+                                    }
+                                    Err(err) => self.note(format!("{err:#}"), cx),
                                 }
                             }
-                            Err(err) => self.note(format!("{err:#}"), cx),
+                            DropOtherAction::InsertFileLink => {
+                                match format_markdown_link(doc_path.as_deref(), path) {
+                                    Ok(link) => snippets.push(link),
+                                    Err(err) => self.note(format!("{err:#}"), cx),
+                                }
+                            }
                         }
                     }
-                    DropOtherAction::InsertFileLink => {
+                }
+                DroppedKind::OtherFile => {
+                    if readonly {
+                        blocked_insert = true;
+                    } else {
                         match format_markdown_link(doc_path.as_deref(), path) {
                             Ok(link) => snippets.push(link),
                             Err(err) => self.note(format!("{err:#}"), cx),
                         }
-                    }
-                },
-                DroppedKind::OtherFile => {
-                    match format_markdown_link(doc_path.as_deref(), path) {
-                        Ok(link) => snippets.push(link),
-                        Err(err) => self.note(format!("{err:#}"), cx),
                     }
                 }
             }
@@ -1586,18 +1618,16 @@ impl Workspace {
             self.sync_overlay_blocks(cx);
         }
 
-        if !snippets.is_empty() {
-            if self.editor.read(cx).readonly {
-                self.note("预览模式下无法插入内容", cx);
-            } else {
-                let pending = self.session.pending.clone();
-                let joined = snippets.join("\n");
-                self.editor.update(cx, |ed, cx| {
-                    ed.set_pending_pictures(pending, cx);
-                    ed.insert(&joined, cx);
-                });
-                self.editor.read(cx).focus_view(window);
-            }
+        if blocked_insert {
+            self.note("只读模式下无法插入内容", cx);
+        } else if !snippets.is_empty() {
+            let pending = self.session.pending.clone();
+            let joined = snippets.join("\n");
+            self.editor.update(cx, |ed, cx| {
+                ed.set_pending_pictures(pending, cx);
+                ed.insert(&joined, cx);
+            });
+            self.editor.read(cx).focus_view(window);
         }
 
         if let Some(md_path) = open_markdown {
@@ -1606,6 +1636,10 @@ impl Workspace {
     }
 
     pub(super) fn import_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor.read(cx).readonly {
+            self.note("只读模式下无法编辑", cx);
+            return;
+        }
         if self.session.modal {
             return;
         }
@@ -1624,6 +1658,10 @@ impl Workspace {
             let picked = file_dialog::pick_file(parent, opts);
             _ = weak.update_in(cx, |this, window, cx| {
                 this.session.modal = false;
+                if this.editor.read(cx).readonly {
+                    this.note("只读模式下无法编辑", cx);
+                    return;
+                }
                 match picked {
                     Ok(Some(path)) => {
                         let source = this.editor.read(cx).editor.doc.snapshot().to_string();
@@ -1656,6 +1694,9 @@ impl Workspace {
     }
 
     pub fn paste_image(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if self.editor.read(cx).readonly {
+            return;
+        }
         let source = self.editor.read(cx).editor.doc.snapshot().to_string();
         match self.session.prepare_picture_insert(&source, None, Some(bytes)) {
             Ok(prepared) => {
@@ -1679,7 +1720,7 @@ impl Workspace {
 
     /// 根据「对网络位置的图片应用上述规则」异步下载粘贴文本中的远程图片并替换链接。
     fn download_web_images(&mut self, urls: Vec<String>, cx: &mut Context<Self>) {
-        if urls.is_empty() {
+        if urls.is_empty() || self.editor.read(cx).readonly {
             return;
         }
         let source = self.editor.read(cx).editor.doc.snapshot().to_string();
@@ -1948,6 +1989,21 @@ impl Workspace {
 
     pub fn execute_command(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
         self.close_palette(window, cx);
+        if self.editor.read(cx).readonly
+            && matches!(
+                cmd,
+                Command::Picture
+                    | Command::Format(_)
+                    | Command::PastePlain
+                    | Command::FrontMatter
+                    | Command::MathBlock
+                    | Command::CodeBlock
+                    | Command::TableSource
+            )
+        {
+            self.note("只读模式下无法编辑", cx);
+            return;
+        }
         match cmd {
             Command::New => self.visit(Destination::New, window, cx),
             Command::NewWindow => self.open_new_window(cx),
@@ -2016,6 +2072,16 @@ impl Workspace {
         }
     }
 
+    /// 当前是否存在依附编辑区的非抢占浮层（右键菜单、浮动工具栏菜单、字数统计、文件/视图菜单），
+    /// 打开期间保持选区全强度高亮，避免「打开菜单后选区消失」的错觉。
+    fn preserve_active_selection(&self) -> bool {
+        self.editor_context_menu.open
+            || self.editor_toolbar.open_menu.is_some()
+            || self.content_footer.word_count_open
+            || self.file_menu.open
+            || self.view_menu.open
+    }
+
     pub(super) fn sync_overlay_blocks(&mut self, cx: &mut Context<Self>) {
         let sb_visible = self.sidebar.read(cx).visible;
         let sb_width = if sb_visible {
@@ -2030,9 +2096,10 @@ impl Workspace {
             || self.file_menu.open
             || self.view_menu.open
             || self.editor_context_menu.open;
+        let preserve_selection = self.preserve_active_selection();
         self.editor.update(cx, |ed, cx| {
             ed.set_sidebar_reserved_width(sb_width);
-            ed.set_overlay_blocked(blocked, cx);
+            ed.set_overlay_state(blocked, preserve_selection, cx);
         });
     }
 
@@ -2081,6 +2148,13 @@ impl Render for Workspace {
             self.sync_overlay_blocks(cx);
         }
         self.last_viewport_size = Some(vp_now);
+        // 幂等同步依附编辑区的浮层状态（覆盖工具栏菜单与字数统计等直接改状态的路径）
+        let preserve_selection = self.preserve_active_selection();
+        if self.editor.read(cx).preserve_active_selection != preserve_selection {
+            self.editor.update(cx, |ed, cx| {
+                ed.set_preserve_active_selection(preserve_selection, cx);
+            });
+        }
         let theme = *cx.theme();
         let entity = cx.entity().clone();
 
@@ -2168,7 +2242,6 @@ impl Render for Workspace {
             lines,
             selection: selection_stats,
             source_mode,
-            preview_mode: self.editor.read(cx).readonly,
             dirty: doc_dirty,
             saving: self.session.saving,
             conflict: self.session.conflict,

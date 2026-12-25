@@ -1975,7 +1975,7 @@ mod tests {
             ToolbarButton::Quote,
             ToolbarButton::List,
         ] {
-            assert!(is_button_disabled(btn, readonly), "{btn:?} 在预览模式下应禁用");
+            assert!(is_button_disabled(btn, readonly), "{btn:?} 在只读模式下应禁用");
         }
     }
 

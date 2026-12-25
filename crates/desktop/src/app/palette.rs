@@ -67,7 +67,7 @@ const COMMANDS: &[(Command, &str, Option<ShortcutCommandId>)] = &[
     (Command::Find, "在文档中查找…", Some(ShortcutCommandId::ViewFind)),
     (Command::SearchFiles, "在文件夹中查找…", Some(ShortcutCommandId::ViewSearchFiles)),
     (Command::Source, "切换源码模式", Some(ShortcutCommandId::ViewToggleSource)),
-    (Command::TogglePreviewMode, "切换预览模式", Some(ShortcutCommandId::ViewTogglePreviewMode)),
+    (Command::TogglePreviewMode, "切换只读模式", Some(ShortcutCommandId::ViewTogglePreviewMode)),
     (Command::Sidebar, "切换侧边栏", Some(ShortcutCommandId::ViewToggleSidebar)),
     (Command::ShowOutline, "显示大纲", Some(ShortcutCommandId::ViewOutline)),
     (Command::ShowFileList, "显示文档列表", Some(ShortcutCommandId::ViewFileList)),

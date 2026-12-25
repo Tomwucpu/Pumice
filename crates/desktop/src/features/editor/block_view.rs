@@ -2119,6 +2119,7 @@ impl EditorView {
             .or_else(|| self.html_block_at(node.range.start))?;
         let focused = self.is_edit_focused(window);
         let editing = self.editing_html(block, focused);
+        let sel_color = self.selection_paint_color(&theme, window);
         let reveal = self.source_reveal_snapshot(RevealKind::Html, block.range.start, editing);
         let Some(snap) = reveal else {
             return Some(self.render_html_card(
@@ -2127,7 +2128,7 @@ impl EditorView {
                 theme,
                 entity,
                 measure_only,
-                focused,
+                sel_color,
                 cx,
             ));
         };
@@ -2138,7 +2139,7 @@ impl EditorView {
             theme,
             entity,
             measure_only,
-            focused,
+            sel_color,
             snap.progress,
             !snap.target_open,
             cx,
@@ -2323,8 +2324,8 @@ impl EditorView {
                 Some(Ok(image)) => {
                     let range = formula.range.clone();
                     let selection = self.editor.selection;
-                    let draw_selection = self.is_edit_focused(window);
-                    let sel_color = theme.states.sel;
+                    let focus = self.editor.focus.clone();
+                    let preserve_sel = self.preserve_active_selection;
                     let focused_hit = self
                         .editor
                         .current_hit()
@@ -2354,6 +2355,11 @@ impl EditorView {
                                         range.clone(),
                                         draw_image.clone(),
                                     );
+                                    let sel_color = super::resolve_selection_color(
+                                        focus.is_focused(window),
+                                        preserve_sel,
+                                        &theme,
+                                    );
                                     let geometry = super::geometry::Geometry {
                                         bounds: body_bounds,
                                         shape,
@@ -2363,9 +2369,7 @@ impl EditorView {
                                     if focused_hit {
                                         window.paint_quad(fill(body_bounds, theme.markdown.mark_bg));
                                     }
-                                    if draw_selection {
-                                        geometry.paint_selection(selection, window);
-                                    }
+                                    geometry.paint_selection(selection, window);
                                     let _ = window.paint_image(
                                         body_bounds,
                                         Corners::default(),
@@ -2407,6 +2411,11 @@ impl EditorView {
                                         range.clone(),
                                         draw_image.clone(),
                                     );
+                                    let sel_color = super::resolve_selection_color(
+                                        focus.is_focused(window),
+                                        preserve_sel,
+                                        &theme,
+                                    );
                                     let geometry = super::geometry::Geometry {
                                         bounds: body_bounds,
                                         shape,
@@ -2416,9 +2425,7 @@ impl EditorView {
                                     if focused_hit {
                                         window.paint_quad(fill(body_bounds, theme.markdown.mark_bg));
                                     }
-                                    if draw_selection {
-                                        geometry.paint_selection(selection, window);
-                                    }
+                                    geometry.paint_selection(selection, window);
                                     let _ = window.paint_image(
                                         body_bounds,
                                         Corners::default(),
@@ -2468,6 +2475,11 @@ impl EditorView {
                                     range.clone(),
                                     draw_image.clone(),
                                 );
+                                let sel_color = super::resolve_selection_color(
+                                    focus.is_focused(window),
+                                    preserve_sel,
+                                    &theme,
+                                );
                                 let geometry = super::geometry::Geometry {
                                     bounds,
                                     shape,
@@ -2477,9 +2489,7 @@ impl EditorView {
                                 if focused_hit {
                                     window.paint_quad(fill(bounds, theme.markdown.mark_bg));
                                 }
-                                if draw_selection {
-                                    geometry.paint_selection(selection, window);
-                                }
+                                geometry.paint_selection(selection, window);
                                 let _ = window.paint_image(
                                     bounds,
                                     Corners::default(),

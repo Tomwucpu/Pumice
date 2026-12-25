@@ -4,6 +4,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     ops::Range,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -164,9 +165,11 @@ pub struct SettleAnim {
 
 #[derive(Clone, Default)]
 pub struct TableMetrics {
+    pub viewport_bounds: Option<Bounds<Pixels>>,
     pub table_bounds: Option<Bounds<Pixels>>,
     pub rows: Vec<Bounds<Pixels>>,
     pub cols: Vec<Bounds<Pixels>>,
+    pub render_epoch: u64,
 }
 
 /// 渲染阶段同步记录的兜底几何参数，确保 `metrics` 尚未采样时仍可稳定计算拖拽槽位。
@@ -208,7 +211,6 @@ pub type Cell = (usize, usize);
 pub struct GridSelection {
     pub start: usize,
     pub end: usize,
-    pub anchor: Cell,
     pub head: Cell,
 }
 
@@ -229,11 +231,11 @@ pub struct TableState {
     pub locked_widths: RefCell<Option<LockedColWidths>>,
     /// 格内上下移动与跨行移动时保持的期望 X 坐标（屏幕逻辑像素）。
     pub preferred_x: Option<f32>,
-    pub dragging: bool,
     pub source_tables: HashSet<usize>,
     pub scrolls: RefCell<HashMap<usize, ScrollHandle>>,
-    pub metrics: RefCell<HashMap<usize, TableMetrics>>,
+    pub metrics: Rc<RefCell<HashMap<usize, TableMetrics>>>,
     pub layouts: RefCell<HashMap<usize, TableLayoutFallback>>,
+    pub render_epoch: u64,
     pub reorder: Option<ReorderDrag>,
     pub settle: Option<SettleAnim>,
     pub settle_epoch: u64,
@@ -248,7 +250,6 @@ impl TableState {
         GridSelection {
             start: range.start,
             end: range.end,
-            anchor: cell,
             head: cell,
         }
     }
@@ -257,11 +258,14 @@ impl TableState {
         self.selected.is_some()
     }
 
-    pub fn is_multi_selection(&self) -> bool {
-        self.selected.is_some_and(|sel| sel.anchor != sel.head)
+    pub fn unlock_widths(&mut self) {
+        *self.locked_widths.borrow_mut() = None;
     }
 
-    pub fn unlock_widths(&mut self) {
+    /// 切换文档、模式或缩放时清理所有与视口几何相关的表格布局缓存。
+    pub fn clear_layout_caches(&mut self) {
+        self.metrics.borrow_mut().clear();
+        self.layouts.borrow_mut().clear();
         *self.locked_widths.borrow_mut() = None;
     }
 
@@ -347,5 +351,19 @@ mod tests {
         assert!(state.matched_locked_widths(99, 600.0, 3).is_none());
         state.unlock_widths();
         assert!(state.matched_locked_widths(42, 600.0, 3).is_none());
+    }
+
+    #[test]
+    fn metrics_clone_shares_backing_map_for_canvas_prepaint() {
+        let state = super::TableState::default();
+        let cloned = state.metrics.clone();
+        cloned.borrow_mut().insert(
+            128,
+            super::TableMetrics {
+                render_epoch: 7,
+                ..Default::default()
+            },
+        );
+        assert_eq!(state.metrics.borrow().get(&128).map(|m| m.render_epoch), Some(7));
     }
 }

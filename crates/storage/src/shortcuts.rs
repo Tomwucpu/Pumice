@@ -433,7 +433,7 @@ pub const SHORTCUT_CATALOG: &[ShortcutCommandMeta] = &[
     ShortcutCommandMeta {
         id: ShortcutCommandId::ViewTogglePreviewMode,
         group: ShortcutGroup::ViewSearch,
-        title: "切换预览模式",
+        title: "切换只读模式",
         keywords: &["preview", "readonly", "read only", "预览", "只读", "阅读"],
         scope: ShortcutScope::Global,
         default_keys: &[],

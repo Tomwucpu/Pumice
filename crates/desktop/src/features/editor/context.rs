@@ -186,7 +186,6 @@ pub struct ContextTable {
     pub col: usize,
     pub row_count: usize,
     pub col_count: usize,
-    pub is_multi_selection: bool,
 }
 
 impl ContextTable {
@@ -405,7 +404,7 @@ impl EditorView {
     ) -> EditorContextSnapshot {
         let doc = &self.editor.doc;
         let sel = self.editor.selection.range();
-        let has_selection = !sel.is_empty() || self.table.is_multi_selection();
+        let has_selection = !sel.is_empty();
         let mut snap = EditorContextSnapshot {
             source_mode: self.editor.source,
             readonly: self.readonly,
@@ -446,17 +445,12 @@ impl EditorView {
                 .get(table_range.clone())
                 .and_then(Table::parse)
             {
-                let is_multi = self
-                    .table
-                    .selected
-                    .is_some_and(|s| s.start == table_range.start && s.anchor != s.head);
                 snap.table = Some(ContextTable {
                     range: table_range.clone(),
                     row: cell.0.min(tbl.rows.len().saturating_sub(1)),
                     col: cell.1.min(tbl.alignment.len().saturating_sub(1)),
                     row_count: tbl.rows.len(),
                     col_count: tbl.alignment.len(),
-                    is_multi_selection: is_multi,
                 });
             }
         } else if let Some(tbl_span) = md
@@ -466,12 +460,12 @@ impl EditorView {
             .cloned()
             && let Some(tbl) = full_text.get(tbl_span.clone()).and_then(Table::parse)
         {
-            let (row, col, is_multi) = if let Some(sel) = self.table.selected
+            let (row, col) = if let Some(sel) = self.table.selected
                 && sel.start == tbl_span.start
             {
-                (sel.head.0, sel.head.1, sel.anchor != sel.head)
+                (sel.head.0, sel.head.1)
             } else {
-                (0, 0, false)
+                (0, 0)
             };
             snap.table = Some(ContextTable {
                 range: tbl_span,
@@ -479,7 +473,6 @@ impl EditorView {
                 col: col.min(tbl.alignment.len().saturating_sub(1)),
                 row_count: tbl.rows.len(),
                 col_count: tbl.alignment.len(),
-                is_multi_selection: is_multi,
             });
         }
 

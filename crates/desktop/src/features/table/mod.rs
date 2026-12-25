@@ -14,18 +14,16 @@ use pumice_core::{Alignment, Markdown, Selection};
 use crate::ui::theme::{EditorScale, Theme};
 
 pub use actions::{
-    TableCellInlineState, TableCopyMode, clear_grid_selection, grid_apply_cell_format,
-    grid_cell_inline_state,
-    grid_clear_selected, grid_commit, grid_copy_as, grid_copy_table, grid_delete_table,
-    grid_enter_down, grid_escape, grid_insert_column_after, grid_insert_column_before,
-    grid_insert_line_break, grid_insert_row_above, grid_insert_row_below, grid_leave,
-    grid_move_column_left, grid_move_column_right, grid_move_row_down, grid_move_row_up,
-    grid_paste_text, grid_reformat_table, grid_remove_column, grid_remove_row_shortcut,
-    grid_select_all, grid_step_horizontal,
+    TableCopyMode, clear_grid_selection, grid_commit, grid_copy_as, grid_copy_table,
+    grid_delete_table, grid_enter_down, grid_escape, grid_insert_column_after,
+    grid_insert_column_before, grid_insert_line_break, grid_insert_row_above,
+    grid_insert_row_below, grid_leave, grid_move_column_left, grid_move_column_right,
+    grid_move_row_down, grid_move_row_up, grid_paste_text, grid_reformat_table,
+    grid_remove_column, grid_remove_row_shortcut, grid_select_all, grid_step_horizontal,
     grid_step_vertical, grid_tab, grid_toggle_source, handle_grid_mouse_move,
     handle_grid_mouse_up, sync_table_after_selection_change,
 };
-pub use render::{grid_for_row, hit_table_offset};
+pub use render::{grid_for_row, hit_table_at, nearest_table_hit, nudge_table_scroll_for_drag};
 pub use state::{Cell, TableState};
 
 pub struct ProjectedCell<C> {
@@ -47,6 +45,12 @@ pub trait TableHost: Sized + 'static {
     fn overlay_blocked(&self) -> bool;
     fn is_readonly(&self) -> bool {
         false
+    }
+    fn is_text_dragging(&self) -> bool {
+        false
+    }
+    fn render_epoch(&self) -> u64 {
+        0
     }
     fn focus_readonly_range(&mut self, _range: Range<usize>, _cx: &mut Context<Self>) {}
     fn is_editor_focused(&self, window: &Window) -> bool;
@@ -76,7 +80,14 @@ pub trait TableHost: Sized + 'static {
     fn start_cell_text_drag(&mut self, pos: Point<Pixels>, window: &Window, cx: &mut Context<Self>);
     fn cancel_text_drag(&mut self);
     fn word_range_in(&self, span: Range<usize>, offset: usize) -> Range<usize>;
-    fn move_out_of_table(&mut self, table_range: Range<usize>, forward: bool, window: &mut Window, cx: &mut Context<Self>);
+    fn move_out_of_table(
+        &mut self,
+        table_range: Range<usize>,
+        forward: bool,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    );
     #[allow(clippy::too_many_arguments)]
     fn project_cell_text(
         &self,
@@ -117,7 +128,6 @@ pub trait TableHost: Sized + 'static {
         preferred_x: Option<f32>,
         dir: isize,
     ) -> Option<usize>;
-    fn clear_cell_layouts(&self);
     fn open_table_context_menu(
         &mut self,
         _table_range: Range<usize>,

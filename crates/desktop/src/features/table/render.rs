@@ -88,21 +88,135 @@ fn max_unbreakable_atom_width(
     max_w
 }
 
-pub fn hit_table_offset<H: TableHost>(
+/// 表格精确命中结果（供统一文档选区调度与表内焦点/边距起拖复用）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableHit {
+    pub offset: usize,
+    pub table_range: Range<usize>,
+    pub cell: Cell,
+    pub inside_viewport: bool,
+}
+
+fn valid_row_index_for_y(rows: &[Bounds<Pixels>], y: Pixels) -> Option<usize> {
+    let mut last_valid = None;
+    for (idx, bounds) in rows.iter().enumerate() {
+        if bounds.size.height <= px(0.) {
+            continue;
+        }
+        last_valid = Some(idx);
+        if y <= bounds.bottom() {
+            return Some(idx);
+        }
+    }
+    last_valid
+}
+
+fn visible_col_index_for_x(
+    cols: &[Bounds<Pixels>],
+    viewport: Bounds<Pixels>,
+    x: Pixels,
+) -> Option<usize> {
+    let mut visible: Vec<(usize, Bounds<Pixels>)> = cols
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| {
+            b.size.width > px(0.)
+                && b.right() > viewport.left() + px(0.5)
+                && b.left() < viewport.right() - px(0.5)
+        })
+        .map(|(idx, &b)| (idx, b))
+        .collect();
+    if visible.is_empty() {
+        visible = cols
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.size.width > px(0.))
+            .map(|(idx, &b)| (idx, b))
+            .collect();
+    }
+    if visible.is_empty() {
+        return None;
+    }
+    if x < viewport.left() {
+        return Some(visible.first()?.0);
+    }
+    if x > viewport.right() {
+        return Some(visible.last()?.0);
+    }
+    visible
+        .iter()
+        .find(|(_, b)| x <= b.right())
+        .or_else(|| visible.last())
+        .map(|(idx, _)| *idx)
+}
+
+fn hit_single_table<H: TableHost>(
+    host: &H,
+    table_start: usize,
+    table_range: &Range<usize>,
+    entry: &super::state::TableMetrics,
+    pos: Point<Pixels>,
+    anchor: usize,
+) -> Option<TableHit> {
+    let vb = entry.viewport_bounds.or(entry.table_bounds)?;
+    let row_ix = valid_row_index_for_y(&entry.rows, pos.y)?;
+    let col_ix = visible_col_index_for_x(&entry.cols, vb, pos.x)?;
+    let raw_spans = Table::raw_cell_spans(&host.doc_slice(table_range.clone()));
+    let rel = raw_spans.get(row_ix).and_then(|row| row.get(col_ix))?;
+    let abs_start = (table_range.start + rel.start).min(table_range.end);
+    let abs_end = (table_range.start + rel.end).min(table_range.end);
+    let inside_viewport = pos.x >= vb.left() && pos.x <= vb.right();
+
+    let offset = if pos.x < vb.left() {
+        abs_start
+    } else if pos.x > vb.right() {
+        abs_end
+    } else if let Some(exact) = host.cell_hit_offset(table_start, (row_ix, col_ix), pos) {
+        exact.clamp(abs_start, abs_end)
+    } else if let Some(col_bounds) = entry.cols.get(col_ix) {
+        if pos.x >= col_bounds.center().x {
+            abs_end
+        } else {
+            abs_start
+        }
+    } else if anchor <= table_range.start {
+        abs_end
+    } else {
+        abs_start
+    };
+
+    Some(TableHit {
+        offset,
+        table_range: table_range.clone(),
+        cell: (row_ix, col_ix),
+        inside_viewport,
+    })
+}
+
+/// 命中当前可见帧中纵向覆盖 `pos.y` 的 GFM 表格（包含表格左右空白页边距，按可见视口裁切宽表隐藏列）。
+pub fn hit_table_at<H: TableHost>(
     host: &H,
     pos: Point<Pixels>,
     anchor: usize,
-) -> Option<usize> {
+) -> Option<TableHit> {
     if host.editor_source() {
         return None;
     }
     let syntax = host.view_syntax()?;
-    let metrics = host.table_state().metrics.borrow();
+    let current_epoch = host.render_epoch();
+    let state = host.table_state();
+    let metrics = state.metrics.borrow();
     for (&table_start, entry) in metrics.iter() {
-        let Some(tb) = entry.table_bounds else {
+        if current_epoch > 0 && entry.render_epoch != current_epoch {
+            continue;
+        }
+        if state.source_tables.contains(&table_start) {
+            continue;
+        }
+        let Some(vb) = entry.viewport_bounds.or(entry.table_bounds) else {
             continue;
         };
-        if pos.y < tb.top() || pos.y > tb.bottom() || entry.rows.is_empty() {
+        if pos.y < vb.top() || pos.y > vb.bottom() || entry.rows.is_empty() {
             continue;
         }
         let table_idx = syntax
@@ -115,26 +229,130 @@ pub fn hit_table_offset<H: TableHost>(
         else {
             continue;
         };
-        let row_ix = entry
-            .rows
-            .iter()
-            .position(|bounds| pos.y <= bounds.bottom())
-            .unwrap_or_else(|| entry.rows.len() - 1);
-        let col_ix = entry
-            .cols
-            .iter()
-            .position(|bounds| pos.x <= bounds.right())
-            .unwrap_or_else(|| entry.cols.len().saturating_sub(1));
-        let spans = Table::cell_spans(&host.doc_slice(table_range.clone()));
-        let cell_span = spans.get(row_ix).and_then(|row| row.get(col_ix))?;
-        let offset = if anchor <= table_range.start {
-            table_range.start + cell_span.end
-        } else {
-            table_range.start + cell_span.start
-        };
-        return Some(offset.min(table_range.end));
+        if let Some(hit) = hit_single_table(host, table_start, table_range, entry, pos, anchor) {
+            return Some(hit);
+        }
     }
     None
+}
+
+/// 在当前可见帧的所有 GFM 表格中查找纵向距离 `pos.y` 最近的表格及其对应字符偏移，供跨块最近命中比距。
+pub fn nearest_table_hit<H: TableHost>(
+    host: &H,
+    pos: Point<Pixels>,
+    anchor: usize,
+) -> Option<(Pixels, TableHit)> {
+    if host.editor_source() {
+        return None;
+    }
+    let syntax = host.view_syntax()?;
+    let current_epoch = host.render_epoch();
+    let state = host.table_state();
+    let metrics = state.metrics.borrow();
+    let mut best: Option<(Pixels, usize, Range<usize>, super::state::TableMetrics)> = None;
+    for (&table_start, entry) in metrics.iter() {
+        if current_epoch > 0 && entry.render_epoch != current_epoch {
+            continue;
+        }
+        if state.source_tables.contains(&table_start) || entry.rows.is_empty() {
+            continue;
+        }
+        let Some(vb) = entry.viewport_bounds.or(entry.table_bounds) else {
+            continue;
+        };
+        let table_idx = syntax
+            .tables
+            .partition_point(|table| table.start < table_start);
+        let Some(table_range) = syntax
+            .tables
+            .get(table_idx)
+            .filter(|table| table.start == table_start)
+        else {
+            continue;
+        };
+        let dy = if pos.y < vb.top() {
+            vb.top() - pos.y
+        } else if pos.y > vb.bottom() {
+            pos.y - vb.bottom()
+        } else {
+            px(0.)
+        };
+        if best.as_ref().is_none_or(|(d, _, _, _)| dy < *d) {
+            best = Some((dy, table_start, table_range.clone(), entry.clone()));
+        }
+    }
+    let (dy, table_start, table_range, entry) = best?;
+    let vb = entry.viewport_bounds.or(entry.table_bounds)?;
+    let clamped_y = pos.y.clamp(vb.top(), vb.bottom());
+    let hit = hit_single_table(
+        host,
+        table_start,
+        &table_range,
+        &entry,
+        point(pos.x, clamped_y),
+        anchor,
+    )?;
+    Some((dy, hit))
+}
+
+/// 拖选期间若光标贴近或超出宽表左右边缘，自动平滑横向滚动表格视口。
+pub fn nudge_table_scroll_for_drag<H: TableHost>(host: &H, pos: Point<Pixels>) -> bool {
+    const EDGE_BAND: f32 = 24.0;
+    const STEP_MIN: f32 = 8.0;
+    const STEP_MAX: f32 = 28.0;
+    if host.editor_source() {
+        return false;
+    }
+    let current_epoch = host.render_epoch();
+    let state = host.table_state();
+    let target = {
+        let metrics = state.metrics.borrow();
+        let layouts = state.layouts.borrow();
+        metrics.iter().find_map(|(&table_start, entry)| {
+            if current_epoch > 0 && entry.render_epoch != current_epoch {
+                return None;
+            }
+            if state.source_tables.contains(&table_start) {
+                return None;
+            }
+            let vb = entry.viewport_bounds?;
+            if pos.y < vb.top() || pos.y > vb.bottom() {
+                return None;
+            }
+            let layout = layouts.get(&table_start)?;
+            let max_scroll = (layout.table_width - f32::from(vb.size.width)).max(0.0);
+            (max_scroll > 1.0).then_some((table_start, vb, max_scroll))
+        })
+    };
+    let Some((table_start, vb, max_scroll)) = target else {
+        return false;
+    };
+    let left_edge = f32::from(vb.left()) + EDGE_BAND;
+    let right_edge = f32::from(vb.right()) - EDGE_BAND;
+    let px_x = f32::from(pos.x);
+    let delta = if px_x < left_edge {
+        let ratio = ((left_edge - px_x) / EDGE_BAND).clamp(0.0, 2.0);
+        STEP_MIN + (STEP_MAX - STEP_MIN) * (ratio * 0.5)
+    } else if px_x > right_edge {
+        let ratio = ((px_x - right_edge) / EDGE_BAND).clamp(0.0, 2.0);
+        -(STEP_MIN + (STEP_MAX - STEP_MIN) * (ratio * 0.5))
+    } else {
+        return false;
+    };
+    let handle = {
+        let scrolls = state.scrolls.borrow();
+        scrolls.get(&table_start).cloned()
+    };
+    let Some(handle) = handle else {
+        return false;
+    };
+    let cur = handle.offset();
+    let next_x = (f32::from(cur.x) + delta).clamp(-max_scroll, 0.0);
+    if (next_x - f32::from(cur.x)).abs() < 0.5 {
+        return false;
+    }
+    handle.set_offset(point(px(next_x), cur.y));
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -311,17 +529,15 @@ fn grid_view<H: TableHost>(
     let min_table_w = (width - px(2.)).max(px(0.));
 
     let syntax = host.view_syntax();
+    let readonly = host.is_readonly();
     let editor_focused = host.is_editor_focused(window);
     let caret_visible = host.caret_visible();
     let full_sel = host.doc_selection();
     let doc_sel = (!host.editor_source())
         .then(|| full_sel.range())
         .filter(|sel| !sel.is_empty() && sel.start < range.end && range.start < sel.end);
-    let is_multi_sel = selected.is_some_and(|s| s.anchor != s.head);
     let raw_spans = Table::raw_cell_spans(&host.doc_slice(range.clone()));
-    let active_cell_id: Option<Cell> = selected
-        .filter(|_| !is_multi_sel)
-        .map(|s| s.head);
+    let active_cell_id: Option<Cell> = (!readonly).then(|| selected.map(|s| s.head)).flatten();
 
     let projected: Vec<Vec<Option<ProjectedCell<H::RichCellProjection>>>> = table
         .rows
@@ -443,6 +659,7 @@ fn grid_view<H: TableHost>(
         );
     }
 
+    let render_epoch = host.render_epoch();
     let metrics_ref = grid.metrics.clone();
     let mut table_rows_el = div()
         .relative()
@@ -456,6 +673,7 @@ fn grid_view<H: TableHost>(
                         let mut map = metrics_ref.borrow_mut();
                         let entry = map.entry(start).or_default();
                         entry.table_bounds = Some(bounds);
+                        entry.render_epoch = render_epoch;
                         entry.rows.resize(row_count, Bounds::default());
                         entry.cols.resize(columns, Bounds::default());
                     },
@@ -467,6 +685,8 @@ fn grid_view<H: TableHost>(
         });
 
     let owner_for_hover_clear = entity.clone();
+    let owner_for_scroll_down = entity.clone();
+    let range_for_scroll_down = range.clone();
     let mut scroll_box = div()
         .id(("table", start))
         .w_full()
@@ -479,7 +699,39 @@ fn grid_view<H: TableHost>(
         .text_size(px(grid_font_size))
         .line_height(px(row_line_h))
         .cursor(CursorStyle::Arrow)
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, window, cx| {
+            cx.stop_propagation();
+            let pos = event.position;
+            let extend = event.modifiers.shift;
+            let click_count = event.click_count;
+            let fallback_range = range_for_scroll_down.clone();
+            owner_for_scroll_down.update(cx, |this, cx| {
+                let anchor = this.doc_selection().anchor;
+                if let Some(hit) = hit_table_at(this, pos, anchor) {
+                    actions::grid_focus_cell(
+                        this,
+                        hit.table_range,
+                        hit.cell,
+                        pos,
+                        click_count,
+                        extend,
+                        window,
+                        cx,
+                    );
+                } else {
+                    actions::grid_focus_cell(
+                        this,
+                        fallback_range,
+                        (0, 0),
+                        pos,
+                        click_count,
+                        extend,
+                        window,
+                        cx,
+                    );
+                }
+            });
+        })
         .on_hover(move |hovered, _, cx| {
             if !hovered {
                 owner_for_hover_clear.update(cx, |this, cx| {
@@ -573,7 +825,6 @@ fn grid_view<H: TableHost>(
                 cell_width,
                 columns,
                 alignment,
-                selected,
                 is_dragged_col,
                 row_index == 0,
                 is_last_row,
@@ -737,7 +988,26 @@ fn grid_view<H: TableHost>(
     }
 
     scroll_box = scroll_box.child(table_rows_el);
-    let mut table_shell = div().relative().w(width).child(scroll_box);
+    let viewport_metrics_ref = grid.metrics.clone();
+    let mut table_shell = div()
+        .relative()
+        .w(width)
+        .when(!measure_only, |el| {
+            el.child(
+                canvas(
+                    move |bounds, _, _| {
+                        let mut map = viewport_metrics_ref.borrow_mut();
+                        let entry = map.entry(start).or_default();
+                        entry.viewport_bounds = Some(bounds);
+                        entry.render_epoch = render_epoch;
+                    },
+                    |_, (), _, _| (),
+                )
+                .absolute()
+                .inset_0(),
+            )
+        })
+        .child(scroll_box);
 
     if total_inner_w > min_table_w + px(0.5) {
         let scrolled = f32::from(-scroll_x).max(0.0);
@@ -780,7 +1050,7 @@ fn grid_view<H: TableHost>(
     }
 
     let metrics_snapshot = grid.metrics.borrow().get(&start).cloned();
-    if active_reorder.is_none() {
+    if !readonly && active_reorder.is_none() {
         let active_row = grid
             .hover_row_handle
             .filter(|(t, _)| *t == start)
@@ -916,7 +1186,10 @@ fn grid_view<H: TableHost>(
         }
     }
 
-    if selected.is_some()
+    if !readonly
+        && selected.is_some()
+        && full_sel.range().is_empty()
+        && !host.is_text_dragging()
         && active_reorder.is_none()
         && !host.overlay_blocked()
         && let Some(selection) = selected
@@ -968,7 +1241,6 @@ fn render_cell<H: TableHost>(
     cell_width: Pixels,
     columns: usize,
     alignment: Alignment,
-    selected: Option<GridSelection>,
     is_dragged_col: bool,
     is_header: bool,
     is_last_row: bool,
@@ -980,15 +1252,7 @@ fn render_cell<H: TableHost>(
 ) -> Stateful<Div> {
     let start = range.start;
     let (row_index, column) = cell_id;
-    let min_r = selected.map_or(usize::MAX, |s| s.anchor.0.min(s.head.0));
-    let max_r = selected.map_or(0, |s| s.anchor.0.max(s.head.0));
-    let min_c = selected.map_or(usize::MAX, |s| s.anchor.1.min(s.head.1));
-    let max_c = selected.map_or(0, |s| s.anchor.1.max(s.head.1));
-
-    let in_selection = selected.is_some()
-        && (min_r..=max_r).contains(&row_index)
-        && (min_c..=max_c).contains(&column);
-    let is_multi_selection = selected.is_some_and(|s| s.anchor != s.head) && in_selection;
+    let readonly = host.is_readonly();
 
     let text_color = if is_header || column == 0 {
         theme.text.primary
@@ -1014,34 +1278,36 @@ fn render_cell<H: TableHost>(
         .py(px(cell_pad_y))
         .text_color(text_color)
         .cursor(CursorStyle::IBeam)
-        // 对齐 Typora 1.14.9：单格聚焦时不绘制蓝框或重底色，仅跨格多选时显示选区高亮。
-        .when(is_multi_selection, |el| el.bg(theme.states.selected))
         .when(is_header && column == 0, |el| el.rounded_tl(px(7.)))
         .when(is_header && is_last_col, |el| el.rounded_tr(px(7.)))
         .when(is_last_row && column == 0, |el| el.rounded_bl(px(7.)))
         .when(is_last_row && is_last_col, |el| el.rounded_br(px(7.)));
 
-    let owner_hover = entity.clone();
-    element = element.on_hover(move |hovered, _, cx| {
-        let hovered = *hovered;
-        owner_hover.update(cx, |this, cx| {
-            if hovered {
-                if this.table_state().hover_cell != Some((start, row_index, column)) {
-                    this.table_state_mut().hover_cell = Some((start, row_index, column));
+    if !readonly {
+        let owner_hover = entity.clone();
+        element = element.on_hover(move |hovered, _, cx| {
+            let hovered = *hovered;
+            owner_hover.update(cx, |this, cx| {
+                if this.is_readonly() {
+                    return;
+                }
+                if hovered {
+                    if this.table_state().hover_cell != Some((start, row_index, column)) {
+                        this.table_state_mut().hover_cell = Some((start, row_index, column));
+                        cx.notify();
+                    }
+                } else if this.table_state().hover_cell == Some((start, row_index, column)) {
+                    this.table_state_mut().hover_cell = None;
                     cx.notify();
                 }
-            } else if this.table_state().hover_cell == Some((start, row_index, column)) {
-                this.table_state_mut().hover_cell = None;
-                cx.notify();
-            }
+            });
         });
-    });
+    }
 
     let range_clone = range.clone();
     let range_right = range.clone();
     let owner_down = entity.clone();
     let owner_right = entity.clone();
-    let owner_move = entity.clone();
     element = element
         .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, window, cx| {
             cx.stop_propagation();
@@ -1073,37 +1339,6 @@ fn render_cell<H: TableHost>(
                     window,
                     cx,
                 );
-            });
-        })
-        .on_mouse_move(move |event: &MouseMoveEvent, _window, cx| {
-            if event.pressed_button != Some(MouseButton::Left) {
-                return;
-            }
-            owner_move.update(cx, |this, cx| {
-                if !this.table_state().dragging {
-                    return;
-                }
-                let Some(selected) = this.table_state().selected else {
-                    return;
-                };
-                if selected.start != start {
-                    return;
-                }
-                if cell_id == selected.anchor && selected.head == selected.anchor {
-                    // 单格内拖动交给正文 TextDrag 延伸文字选区。
-                    return;
-                }
-                // 指针跨出起始格边界，无缝切换为跨格矩形多选。
-                this.cancel_text_drag();
-                let state = this.table_state_mut();
-                state.active_span = None;
-                if let Some(selected) = &mut state.selected
-                    && selected.start == start
-                    && selected.head != cell_id
-                {
-                    selected.head = cell_id;
-                    cx.notify();
-                }
             });
         });
 
@@ -1151,29 +1386,49 @@ fn render_cell<H: TableHost>(
         element = element.child(aligned);
     }
 
-    if is_multi_selection {
-        let top_edge = row_index == min_r;
-        let bottom_edge = row_index == max_r;
-        let left_edge = column == min_c;
-        let right_edge = column == max_c;
-        element = element.child(
-            div()
-                .absolute()
-                .inset_0()
-                .when(top_edge, |el| el.border_t_1())
-                .when(bottom_edge, |el| el.border_b_1())
-                .when(left_edge, |el| el.border_l_1())
-                .when(right_edge, |el| el.border_r_1())
-                .border_color(theme.accent.primary)
-                .when(is_header && column == 0, |el| el.rounded_tl(px(7.)))
-                .when(is_header && is_last_col, |el| el.rounded_tr(px(7.)))
-                .when(is_last_row && column == 0, |el| el.rounded_bl(px(7.)))
-                .when(is_last_row && is_last_col, |el| el.rounded_br(px(7.))),
-        );
-    }
-
     element
 }
 
 #[allow(dead_code)]
 fn _use_selection(_: Selection) {}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Bounds, point, px, size};
+
+    use super::{valid_row_index_for_y, visible_col_index_for_x};
+
+    #[test]
+    fn valid_row_index_skips_unmeasured_default_bounds() {
+        let rows = vec![
+            Bounds::new(point(px(100.), px(40.)), size(px(300.), px(32.))),
+            Bounds::default(),
+            Bounds::new(point(px(100.), px(104.)), size(px(300.), px(32.))),
+        ];
+        // 命中第 0 行
+        assert_eq!(valid_row_index_for_y(&rows, px(55.)), Some(0));
+        // 命中空默认行的 Y 区间时应落到后续第一个有效行（第 2 行），不误用 0 高度边界
+        assert_eq!(valid_row_index_for_y(&rows, px(90.)), Some(2));
+        // 全部为默认空边界时返回 None
+        assert_eq!(valid_row_index_for_y(&[Bounds::default()], px(50.)), None);
+    }
+
+    #[test]
+    fn visible_col_index_clips_scrolled_columns_and_margins() {
+        let viewport = Bounds::new(point(px(100.), px(40.)), size(px(200.), px(100.)));
+        // 宽表向左滚动 120px：第 0 列完全滚出左侧，第 1/2 列在视口内，第 3 列完全滚出右侧
+        let cols = vec![
+            Bounds::new(point(px(-20.), px(40.)), size(px(100.), px(32.))),
+            Bounds::new(point(px(80.), px(40.)), size(px(120.), px(32.))),
+            Bounds::new(point(px(200.), px(40.)), size(px(120.), px(32.))),
+            Bounds::new(point(px(320.), px(40.)), size(px(120.), px(32.))),
+        ];
+        // 左侧空白页边距应命中当前最左可见列（第 1 列），不误命中滚出左侧的第 0 列
+        assert_eq!(visible_col_index_for_x(&cols, viewport, px(20.)), Some(1));
+        // 视口内准确命中第 1 列与第 2 列
+        assert_eq!(visible_col_index_for_x(&cols, viewport, px(150.)), Some(1));
+        assert_eq!(visible_col_index_for_x(&cols, viewport, px(250.)), Some(2));
+        // 右侧空白页边距应命中当前最右可见列（第 2 列），不误命中滚出右侧的第 3 列
+        assert_eq!(visible_col_index_for_x(&cols, viewport, px(450.)), Some(2));
+    }
+}

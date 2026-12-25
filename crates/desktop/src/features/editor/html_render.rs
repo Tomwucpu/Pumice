@@ -77,21 +77,19 @@ impl TextInherit {
 #[derive(Clone, Debug)]
 pub(super) enum HtmlSelectionSource {
     None,
-    Drag {
-        anchor: (usize, usize),
-        head: (usize, usize),
-    },
     SourceRel(Range<usize>),
 }
 
 #[derive(Clone)]
 pub(super) struct HtmlTextSegmentLayout {
     pub bounds: Bounds<Pixels>,
+    pub text: SharedString,
     pub lines: Vec<WrappedLine>,
     pub line_height: Pixels,
     pub align: TextAlign,
     pub src_map: Vec<HtmlTextSpan>,
     pub links: Vec<(Range<usize>, String)>,
+    pub table_cell: Option<(usize, usize)>,
 }
 
 pub(super) type HtmlBlockSegments = Rc<RefCell<Vec<HtmlTextSegmentLayout>>>;
@@ -104,22 +102,17 @@ struct RenderCtx<'a> {
     measure_only: bool,
     block_start: usize,
     next_id: usize,
-    next_seg: usize,
     selection: HtmlSelectionSource,
+    selection_color: Hsla,
     layout_sink: HtmlBlockSegments,
     link_clicked: Rc<Cell<bool>>,
+    current_table_cell: Option<(usize, usize)>,
 }
 
 impl<'a> RenderCtx<'a> {
     fn next_seed(&mut self) -> usize {
         self.next_id += 1;
         self.block_start.wrapping_mul(131).wrapping_add(self.next_id)
-    }
-
-    fn next_seg_ix(&mut self) -> usize {
-        let ix = self.next_seg;
-        self.next_seg += 1;
-        ix
     }
 }
 
@@ -134,6 +127,7 @@ pub(super) fn render_html_tree(
     theme: Theme,
     measure_only: bool,
     selection: HtmlSelectionSource,
+    selection_color: Hsla,
     link_clicked: Rc<Cell<bool>>,
     cx: &App,
 ) -> (AnyElement, HtmlBlockSegments) {
@@ -146,10 +140,11 @@ pub(super) fn render_html_tree(
         measure_only,
         block_start,
         next_id: 0,
-        next_seg: 0,
         selection,
+        selection_color,
         layout_sink: layout_sink.clone(),
         link_clicked,
+        current_table_cell: None,
     };
     let inherit = TextInherit::root(theme, editor.scale);
     let children = render_node_list(&tree.nodes, inherit, &mut ctx, cx);
@@ -634,13 +629,8 @@ fn render_inline_text_group(
         return div().h_0().into_any_element();
     }
 
-    let seg_ix = ctx.next_seg_ix();
-    let text_len = builder.text.len();
     let active_selection = match &ctx.selection {
         HtmlSelectionSource::None => None,
-        HtmlSelectionSource::Drag { anchor, head } => {
-            drag_range_for_segment(seg_ix, text_len, *anchor, *head)
-        }
         HtmlSelectionSource::SourceRel(rel_range) => {
             source_range_to_rendered(&builder.src_map, rel_range.clone())
         }
@@ -659,10 +649,11 @@ fn render_inline_text_group(
         align,
         links: builder.links,
         src_map: builder.src_map,
-        selection_color: ctx.theme.states.sel,
+        selection_color: ctx.selection_color,
         active_selection,
         measure_only: ctx.measure_only,
         layout_sink: ctx.layout_sink.clone(),
+        table_cell: ctx.current_table_cell,
     };
 
     let mut wrap = div()
@@ -677,33 +668,6 @@ fn render_inline_text_group(
         wrap = wrap.text_right();
     }
     wrap.child(selectable).into_any_element()
-}
-
-pub(super) fn drag_range_for_segment(
-    seg_ix: usize,
-    seg_len: usize,
-    anchor: (usize, usize),
-    head: (usize, usize),
-) -> Option<Range<usize>> {
-    let (start_pt, end_pt) = if anchor <= head {
-        (anchor, head)
-    } else {
-        (head, anchor)
-    };
-    if seg_ix < start_pt.0 || seg_ix > end_pt.0 {
-        return None;
-    }
-    let start = if seg_ix == start_pt.0 {
-        start_pt.1.min(seg_len)
-    } else {
-        0
-    };
-    let end = if seg_ix == end_pt.0 {
-        end_pt.1.min(seg_len)
-    } else {
-        seg_len
-    };
-    (start < end).then_some(start..end)
 }
 
 /// 将渲染文本偏移映射回相对 HTML 块起点的源码字节偏移。
@@ -881,6 +845,144 @@ pub(super) fn hit_html_segment(
     (0, rendered_to_source(&seg.src_map, 0))
 }
 
+fn horiz_dist_to_bounds(x: Pixels, bounds: Bounds<Pixels>) -> Pixels {
+    if x < bounds.left() {
+        bounds.left() - x
+    } else if x > bounds.right() {
+        x - bounds.right()
+    } else {
+        px(0.)
+    }
+}
+
+fn vert_dist_to_bounds(y: Pixels, bounds: Bounds<Pixels>) -> Pixels {
+    if y < bounds.top() {
+        bounds.top() - y
+    } else if y > bounds.bottom() {
+        y - bounds.bottom()
+    } else {
+        px(0.)
+    }
+}
+
+pub(super) fn html_segments_bounds(segments: &[HtmlTextSegmentLayout]) -> Option<Bounds<Pixels>> {
+    let mut iter = segments.iter().filter(|s| s.bounds.size.height > px(0.));
+    let first = iter.next()?.bounds;
+    let mut left = first.left();
+    let mut top = first.top();
+    let mut right = first.right();
+    let mut bottom = first.bottom();
+    for seg in iter {
+        left = left.min(seg.bounds.left());
+        top = top.min(seg.bounds.top());
+        right = right.max(seg.bounds.right());
+        bottom = bottom.max(seg.bounds.bottom());
+    }
+    Some(Bounds::new(
+        point(left, top),
+        size((right - left).max(px(0.)), (bottom - top).max(px(0.))),
+    ))
+}
+
+/// 从折叠态 HTML 块（含 HTML `<table>`）的渲染段中提取与文档源码选区 `sel` 对应的可读文本。
+///
+/// 表格同行不同单元格以 `\t` 分隔，不同行或普通段落以 `\n` 分隔。
+pub(super) fn extract_html_selection_text(
+    segments: &[HtmlTextSegmentLayout],
+    block_start: usize,
+    sel: Range<usize>,
+) -> Option<String> {
+    if sel.is_empty() || segments.is_empty() {
+        return None;
+    }
+    let rel_start = sel.start.saturating_sub(block_start);
+    let rel_end = sel.end.saturating_sub(block_start);
+    if rel_start >= rel_end {
+        return None;
+    }
+    let mut out = String::new();
+    let mut prev_cell: Option<(usize, usize)> = None;
+    let mut has_any = false;
+    for seg in segments {
+        let Some(rendered) = source_range_to_rendered(&seg.src_map, rel_start..rel_end) else {
+            continue;
+        };
+        let text = seg.text.as_ref();
+        let s = rendered.start.min(text.len());
+        let e = rendered.end.min(text.len());
+        if s >= e || !text.is_char_boundary(s) || !text.is_char_boundary(e) {
+            continue;
+        }
+        let slice = &text[s..e];
+        if slice.is_empty() {
+            continue;
+        }
+        if has_any {
+            match (prev_cell, seg.table_cell) {
+                (Some((pr, pc)), Some((r, c))) if pr == r && pc != c => out.push('\t'),
+                _ => out.push('\n'),
+            }
+        }
+        out.push_str(slice);
+        prev_cell = seg.table_cell;
+        has_any = true;
+    }
+    has_any.then_some(out)
+}
+
+pub(super) fn html_segment_word_source_range(
+    seg: &HtmlTextSegmentLayout,
+    block_start: usize,
+    rendered_off: usize,
+) -> Option<Range<usize>> {
+    let text = seg.text.as_ref();
+    if text.is_empty() {
+        return None;
+    }
+    let mut local = rendered_off.min(text.len());
+    while local > 0 && !text.is_char_boundary(local) {
+        local -= 1;
+    }
+    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let mut s = local;
+    while s > 0 {
+        let Some(ch) = text[..s].chars().next_back() else {
+            break;
+        };
+        if !is_word(ch) {
+            break;
+        }
+        s -= ch.len_utf8();
+    }
+    let mut e = local;
+    while e < text.len() {
+        let Some(ch) = text[e..].chars().next() else {
+            break;
+        };
+        if !is_word(ch) {
+            break;
+        }
+        e += ch.len_utf8();
+    }
+    if s == e && e < text.len() {
+        e += text[e..].chars().next().map_or(0, char::len_utf8);
+    }
+    let src_s = block_start + rendered_to_source(&seg.src_map, s)?;
+    let src_e = block_start + rendered_to_source(&seg.src_map, e)?;
+    (src_s < src_e).then_some(src_s..src_e)
+}
+
+pub(super) fn html_segment_full_source_range(
+    seg: &HtmlTextSegmentLayout,
+    block_start: usize,
+) -> Option<Range<usize>> {
+    let first = seg.src_map.first()?;
+    let last = seg.src_map.last()?;
+    let start = block_start + first.source.start;
+    let end = block_start + last.source.end;
+    (start < end).then_some(start..end)
+}
+
 pub(super) fn hit_html_segments(
     segments: &[HtmlTextSegmentLayout],
     position: Point<Pixels>,
@@ -897,10 +999,12 @@ pub(super) fn hit_html_segments(
         let (off, src) = hit_html_segment(seg, position);
         return Some((ix, off, src));
     }
+    // 同水平带内按 X 距离最近选取，防止 HTML <table> 单元格间隙总是回退到该行第 0 列。
     if let Some((ix, seg)) = segments
         .iter()
         .enumerate()
-        .find(|(_, seg)| seg.bounds.top() <= position.y && position.y < seg.bounds.bottom())
+        .filter(|(_, seg)| seg.bounds.top() <= position.y && position.y <= seg.bounds.bottom())
+        .min_by_key(|(_, seg)| horiz_dist_to_bounds(position.x, seg.bounds))
     {
         let (off, src) = hit_html_segment(seg, position);
         return Some((ix, off, src));
@@ -909,11 +1013,10 @@ pub(super) fn hit_html_segments(
         return None;
     }
     let (ix, seg) = segments.iter().enumerate().min_by_key(|(_, seg)| {
-        if position.y < seg.bounds.top() {
-            seg.bounds.top() - position.y
-        } else {
-            position.y - seg.bounds.bottom()
-        }
+        (
+            vert_dist_to_bounds(position.y, seg.bounds),
+            horiz_dist_to_bounds(position.x, seg.bounds),
+        )
     })?;
     let (off, src) = hit_html_segment(seg, position);
     Some((ix, off, src))
@@ -942,10 +1045,11 @@ struct SelectableHtmlText {
     align: TextAlign,
     links: Vec<(Range<usize>, String)>,
     src_map: Vec<HtmlTextSpan>,
-    selection_color: Rgba,
+    selection_color: Hsla,
     active_selection: Option<Range<usize>>,
     measure_only: bool,
     layout_sink: HtmlBlockSegments,
+    table_cell: Option<(usize, usize)>,
 }
 
 struct SelectableHtmlPrepaint {
@@ -1039,11 +1143,13 @@ impl Element for SelectableHtmlText {
             }
             self.layout_sink.borrow_mut().push(HtmlTextSegmentLayout {
                 bounds,
+                text: self.text.clone(),
                 lines: lines.clone(),
                 line_height: self.line_height,
                 align: self.align,
                 src_map: self.src_map.clone(),
                 links: self.links.clone(),
+                table_cell: self.table_cell,
             });
         }
         SelectableHtmlPrepaint {
@@ -1485,8 +1591,10 @@ fn render_html_table(
     }
 
     let mut row_els = Vec::new();
-    for (tr, in_thead) in tr_nodes {
+    let prev_cell = ctx.current_table_cell;
+    for (row_idx, (tr, in_thead)) in tr_nodes.into_iter().enumerate() {
         let mut cell_els = Vec::new();
+        let mut col_idx = 0usize;
         for cell_node in &tr.children {
             let HtmlNode::Element(cell) = cell_node else {
                 continue;
@@ -1499,7 +1607,9 @@ fn render_html_table(
             if is_th && cell.style.bold.is_none() {
                 cell_inherit.bold = true;
             }
+            ctx.current_table_cell = Some((row_idx, col_idx));
             let inner = render_node_list(&cell.children, cell_inherit, ctx, cx);
+            col_idx += 1;
             let mut box_el = div()
                 .flex_1()
                 .px(px(10.))
@@ -1516,6 +1626,7 @@ fn render_html_table(
             row_els.push(div().w_full().flex().children(cell_els).into_any_element());
         }
     }
+    ctx.current_table_cell = prev_cell;
     apply_box_style(
         div()
             .w_full()
@@ -1819,9 +1930,14 @@ fn render_media_shell(
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
+    use gpui::{Bounds, SharedString, TextAlign, point, px, size};
+
     use super::{
-        HtmlNode, HtmlStyle, InlineBuilder, TextInherit, rendered_to_source,
-        source_range_to_rendered,
+        HtmlNode, HtmlStyle, HtmlTextSegmentLayout, HtmlTextSpan, InlineBuilder, TextInherit,
+        extract_html_selection_text, hit_html_segments, html_segment_full_source_range,
+        html_segment_word_source_range, rendered_to_source, source_range_to_rendered,
     };
     use crate::features::editor::html_parse::{HtmlColor, parse_html_fragment};
     use crate::ui::theme::presets::dark;
@@ -1876,5 +1992,76 @@ mod tests {
         );
         let mapped_back = source_range_to_rendered(&builder.src_map, src_start..src_end).unwrap();
         assert_eq!(mapped_back, sel_start..sel_end);
+    }
+
+    #[test]
+    fn hit_html_segments_picks_horizontally_closest_cell_in_table_row() {
+        let make_seg = |left: f32, top: f32, text: &'static str, src: Range<usize>, cell: (usize, usize)| {
+            HtmlTextSegmentLayout {
+                bounds: Bounds::new(point(px(left), px(top)), size(px(80.), px(24.))),
+                text: SharedString::from(text),
+                lines: Vec::new(),
+                line_height: px(24.),
+                align: TextAlign::Left,
+                src_map: vec![HtmlTextSpan {
+                    local: 0..text.len(),
+                    source: src,
+                }],
+                links: Vec::new(),
+                table_cell: Some(cell),
+            }
+        };
+        let segs = vec![
+            make_seg(100., 20., "A1", 10..12, (0, 0)),
+            make_seg(200., 20., "B1", 20..22, (0, 1)),
+            make_seg(300., 20., "C1", 30..32, (0, 2)),
+        ];
+        // 落在第 1 列与第 2 列之间的水平间隙（靠近 C1 左侧）时应命中第 2 列而非跳回第 0 列
+        let (ix, _, _) = hit_html_segments(&segs, point(px(295.), px(30.)), false).unwrap();
+        assert_eq!(ix, 2);
+        // 落在整行右侧空白页边距时应命中该行最后一列
+        let (ix_right, _, _) = hit_html_segments(&segs, point(px(480.), px(30.)), false).unwrap();
+        assert_eq!(ix_right, 2);
+        // 落在整行左侧空白页边距时应命中该行第一列
+        let (ix_left, _, _) = hit_html_segments(&segs, point(px(10.), px(30.)), false).unwrap();
+        assert_eq!(ix_left, 0);
+    }
+
+    #[test]
+    fn extract_html_selection_text_formats_table_cells_with_tabs_and_newlines() {
+        let html = "<table><tr><td>Alpha</td><td>Beta</td></tr><tr><td>Gamma</td><td>Delta</td></tr></table>";
+        let base = 100usize;
+        let seg = |word: &'static str, cell: (usize, usize)| {
+            let start = html.find(word).unwrap();
+            HtmlTextSegmentLayout {
+                bounds: Bounds::default(),
+                text: SharedString::from(word),
+                lines: Vec::new(),
+                line_height: px(24.),
+                align: TextAlign::Left,
+                src_map: vec![HtmlTextSpan {
+                    local: 0..word.len(),
+                    source: start..(start + word.len()),
+                }],
+                links: Vec::new(),
+                table_cell: Some(cell),
+            }
+        };
+        let segs = vec![
+            seg("Alpha", (0, 0)),
+            seg("Beta", (0, 1)),
+            seg("Gamma", (1, 0)),
+            seg("Delta", (1, 1)),
+        ];
+        let s = base + html.find("lpha").unwrap();
+        let e = base + html.find("Del").unwrap() + 3;
+        let extracted = extract_html_selection_text(&segs, base, s..e).unwrap();
+        assert_eq!(extracted, "lpha\tBeta\nGamma\tDel");
+
+        // 验证双击选词与三击选格映射
+        let word = html_segment_word_source_range(&segs[0], base, 2).unwrap();
+        assert_eq!(&html[(word.start - base)..(word.end - base)], "Alpha");
+        let full = html_segment_full_source_range(&segs[1], base).unwrap();
+        assert_eq!(&html[(full.start - base)..(full.end - base)], "Beta");
     }
 }

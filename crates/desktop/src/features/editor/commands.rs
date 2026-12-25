@@ -58,6 +58,113 @@ impl EditorView {
         self.editor.list.scroll_to(scroll);
     }
 
+    /// 整表替换并精确设置编辑后选区/光标（用于表格跨格连续文本编辑、删除与格式应用）。
+    pub(super) fn replace_table_with_selection(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        selection: Selection,
+        cx: &mut Context<Self>,
+    ) {
+        let mut scroll = self.editor.list.logical_scroll_top();
+        let next_range = range.start..range.start + text.len();
+        self.editor.task_anim = None;
+        self.replace_with(
+            range,
+            text,
+            Some(next_range),
+            Some(selection),
+            true,
+            false,
+            cx,
+        );
+        let max_row = self.editor.rows.count(&self.editor.doc).saturating_sub(1);
+        if scroll.item_ix > max_row {
+            scroll.item_ix = max_row;
+            scroll.offset_in_item = px(0.);
+        }
+        self.editor.list.scroll_to(scroll);
+        table::sync_table_after_selection_change(self);
+    }
+
+    /// 非空选区完全落在同一张实时渲染 GFM 表格内时，返回该表格在文档中的字节范围。
+    pub(super) fn single_table_for_range(&self, range: &Range<usize>) -> Option<Range<usize>> {
+        if self.editor.source || range.is_empty() {
+            return None;
+        }
+        let syntax = self.editor.view_syntax()?;
+        let t = syntax
+            .tables
+            .iter()
+            .find(|t| t.start <= range.start && range.end <= t.end)?;
+        if self.table.source_tables.contains(&t.start) {
+            return None;
+        }
+        Some(t.clone())
+    }
+
+    /// 当实时模式选区完全落在当前活跃单元格内时，返回该单元格的文档字节跨度。
+    pub(super) fn active_cell_span_containing(&self, range: &Range<usize>) -> Option<Range<usize>> {
+        if self.editor.source || !self.table.is_active() {
+            return None;
+        }
+        let span = self.table.active_span.as_ref()?;
+        (range.start >= span.start && range.end <= span.end).then(|| span.clone())
+    }
+
+    /// 保护表结构 `|` 与分隔行，在单张表格的跨格连续选区内执行替换或删除。
+    pub(super) fn replace_selection_in_single_table(
+        &mut self,
+        table_range: Range<usize>,
+        range: Range<usize>,
+        replacement: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.readonly || table_range.end > self.editor.doc.len() {
+            return false;
+        }
+        let source = self.editor.doc.slice(table_range.clone());
+        let Some((next_src, next_caret)) = pumice_core::Table::replace_selection_in_table(
+            &source,
+            table_range.start,
+            range,
+            replacement,
+        ) else {
+            return false;
+        };
+        self.replace_table_with_selection(table_range, &next_src, Selection::caret(next_caret), cx);
+        true
+    }
+
+    /// 保护表结构 `|`，在单张表格的跨格连续选区内逐格应用行内格式命令并保留合并后的选区范围。
+    fn format_selection_in_single_table(
+        &mut self,
+        table_range: Range<usize>,
+        range: Range<usize>,
+        cmd: pumice_core::FormatCmd,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.readonly || table_range.end > self.editor.doc.len() {
+            return false;
+        }
+        let source = self.editor.doc.slice(table_range.clone());
+        let Some((next_src, next_sel)) = pumice_core::Table::format_selection_in_table(
+            &source,
+            table_range.start,
+            range,
+            cmd,
+            self.markdown_options,
+        ) else {
+            return false;
+        };
+        let after = Selection {
+            anchor: next_sel.start,
+            head: next_sel.end,
+        };
+        self.replace_table_with_selection(table_range, &next_src, after, cx);
+        true
+    }
+
     /// 表格单格内局部编辑：直接修改主 `Document` 字节区间并同步平移 `selected.end` / `active_span`，
     /// 保持 `locked_widths` 不变，避免每次键入重排整张表格。
     pub(crate) fn replace_cell_span(
@@ -278,7 +385,6 @@ impl EditorView {
         let cell_updated_table = if updated_table.is_none()
             && !self.editor.source
             && let Some(sel) = self.table.selected
-            && !self.table.is_multi_selection()
             && let Some(span) = &self.table.active_span
             && range.start >= span.start
             && range.end <= span.end
@@ -474,24 +580,27 @@ impl EditorView {
     }
 
     pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
-        if !self.editor.source && self.table.is_active() {
-            if self.table.is_multi_selection() {
-                return;
-            }
-            if let Some(span) = self.table.active_span.clone() {
-                let raw_range = self.editor.selection.range();
-                let range = raw_range.start.clamp(span.start, span.end)
-                    ..raw_range.end.clamp(span.start, span.end);
-                let prev = if range.start > span.start {
-                    self.editor.doc.slice(span.start..range.start)
-                } else {
-                    String::new()
-                };
-                let escaped = pumice_core::Table::escape_cell_input(text, &prev, true);
-                let after = Selection::caret(range.start + escaped.len());
-                self.replace_cell_span(range, &escaped, after, cx);
-                return;
-            }
+        if self.readonly {
+            return;
+        }
+        let raw_range = self.editor.selection.range();
+        if let Some(span) = self.active_cell_span_containing(&raw_range) {
+            let range = raw_range.start.clamp(span.start, span.end)
+                ..raw_range.end.clamp(span.start, span.end);
+            let prev = if range.start > span.start {
+                self.editor.doc.slice(span.start..range.start)
+            } else {
+                String::new()
+            };
+            let escaped = pumice_core::Table::escape_cell_input(text, &prev, true);
+            let after = Selection::caret(range.start + escaped.len());
+            self.replace_cell_span(range, &escaped, after, cx);
+            return;
+        }
+        if let Some(table_range) = self.single_table_for_range(&raw_range)
+            && self.replace_selection_in_single_table(table_range, raw_range, text, cx)
+        {
+            return;
         }
         let range = self.editor.selection.range();
         if !self.editor.source
@@ -1112,8 +1221,16 @@ impl EditorView {
         }
 
         if self.editor.selection.range().is_empty() {
-            let cur = self.editor.doc.line_at(self.editor.selection.head);
-            if !editing_empty_math && self.is_live_hidden_line(cur) {
+            let head = self.editor.selection.head;
+            let in_rendered_table = self.editor.analysis().is_some_and(|syntax| {
+                syntax.tables.iter().any(|t| {
+                    t.start <= head
+                        && head <= t.end
+                        && !self.table.source_tables.contains(&t.start)
+                })
+            });
+            let cur = self.editor.doc.line_at(head);
+            if !editing_empty_math && !in_rendered_table && self.is_live_hidden_line(cur) {
                 // 若紧邻上方存在同一空行段内的可见空段（如文末孤立单换行），优先归位到该空段；
                 // 否则优先向下归位到下一可见行首，无下文时向上归位到上一可见行尾。
                 let target = if cur > 0
@@ -1148,6 +1265,9 @@ impl EditorView {
     }
 
     pub(super) fn handle_soft_break(&mut self, cx: &mut Context<Self>) {
+        if self.readonly {
+            return;
+        }
         self.clear_composition(cx);
         let nl = self.newline();
         if self.editor.source
@@ -1216,6 +1336,9 @@ impl EditorView {
     }
 
     pub(super) fn handle_enter(&mut self, cx: &mut Context<Self>) {
+        if self.readonly {
+            return;
+        }
         self.clear_composition(cx);
         if self.commit_emoji_suggest(None, None, cx) {
             return;
@@ -1319,7 +1442,7 @@ impl EditorView {
     }
 
     pub(super) fn indent_list(&mut self, dedent: bool, cx: &mut Context<Self>) {
-        if self.editor.source {
+        if self.readonly || self.editor.source {
             return;
         }
         if !dedent && self.commit_emoji_suggest(None, None, cx) {
@@ -1512,7 +1635,7 @@ impl EditorView {
         line_mode: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.editor.source {
+        if self.readonly || self.editor.source {
             return false;
         }
         let selection = self.editor.selection;
@@ -1618,6 +1741,9 @@ impl EditorView {
     }
 
     pub(super) fn exit_code_block(&mut self, cx: &mut Context<Self>) {
+        if self.readonly {
+            return;
+        }
         if self.editor.source {
             self.insert(self.newline(), cx);
             return;
@@ -1644,6 +1770,9 @@ impl EditorView {
     pub(super) fn select_all_smart(&mut self, cx: &mut Context<Self>) {
         if self.readonly {
             self.focus_scroll_suspended = false;
+            if !self.editor.source && table::grid_select_all(self, cx) {
+                return;
+            }
             self.editor.selection = Selection {
                 anchor: 0,
                 head: self.editor.doc.len(),
@@ -2115,13 +2244,12 @@ impl EditorView {
     }
 
     pub(super) fn erase(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.readonly {
+            return;
+        }
         self.clear_composition(cx);
         let range = self.editor.selection.range();
-        if !self.editor.source
-            && self.table.is_active()
-            && !self.table.is_multi_selection()
-            && let Some(span) = self.table.active_span.clone()
-        {
+        if let Some(span) = self.active_cell_span_containing(&range) {
             if range.is_empty() {
                 let head = range.start.clamp(span.start, span.end);
                 if (!forward && head <= span.start) || (forward && head >= span.end) {
@@ -2144,6 +2272,11 @@ impl EditorView {
                     );
                 }
             }
+            return;
+        }
+        if let Some(table_range) = self.single_table_for_range(&range)
+            && self.replace_selection_in_single_table(table_range, range.clone(), "", cx)
+        {
             return;
         }
         if !self.editor.source && range.is_empty() {
@@ -2435,14 +2568,8 @@ impl EditorView {
             return;
         }
         let range = self.editor.selection.range();
-        // 表格单格活跃编辑态：无选区整行复制/剪切仅作用于当前单元格内容。
-        if !self.editor.source && self.table.is_active() {
-            if self.table.is_multi_selection() {
-                return;
-            }
-            let Some(span) = self.table.active_span.clone() else {
-                return;
-            };
+        // 表格内连续文本选区（含单格与跨格，编辑态与只读态统一生效）。
+        if let Some(span) = self.active_cell_span_containing(&range) {
             let clamped =
                 range.start.clamp(span.start, span.end)..range.end.clamp(span.start, span.end);
             let copy_range = if !clamped.is_empty() {
@@ -2470,6 +2597,27 @@ impl EditorView {
             }
             return;
         }
+        if let Some(table_range) = self.single_table_for_range(&range) {
+            let source = self.editor.doc.slice(table_range.clone());
+            if let Some(copied) = pumice_core::Table::extract_selection_clipboard(
+                &source,
+                table_range.start,
+                range.clone(),
+                self.markdown_options,
+            ) {
+                if self.editor_settings.copy_markdown_by_default {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copied.markdown));
+                } else if crate::ui::clipboard::write_html_and_plain(&copied.html, &copied.plain)
+                    .is_err()
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copied.plain));
+                }
+                if cut {
+                    let _ = self.replace_selection_in_single_table(table_range, range, "", cx);
+                }
+                return;
+            }
+        }
 
         let (copy_range, del_range) = if !range.is_empty() {
             (range.clone(), range)
@@ -2492,41 +2640,45 @@ impl EditorView {
 
         let copy_plain_text = !self.editor.source && !self.editor_settings.copy_markdown_by_default;
         let payload = if copy_plain_text {
-            let doc = &self.editor.doc;
-            let probe = copy_range.start.min(doc.len());
-            let in_literal = self.editor.analysis().is_some_and(|md| {
-                md.code_blocks
-                    .iter()
-                    .any(|cb| super::doc_span_contains_caret(doc, &cb.range, probe))
-                    || md.math.iter().any(|m| {
-                        m.kind == pumice_core::MathKind::Display
-                            && super::doc_span_contains_caret(doc, &m.range, probe)
-                    })
-                    || md
-                        .html_blocks
-                        .iter()
-                        .any(|hb| super::doc_span_contains_caret(doc, &hb.range, probe))
-                    || md
-                        .front_matter
-                        .as_ref()
-                        .is_some_and(|r| super::doc_span_contains_caret(doc, r, probe))
-            });
-            if in_literal {
-                self.editor.doc.slice(copy_range.clone())
+            if let Some(html_plain) = self.extract_collapsed_html_selection_text(copy_range.clone()) {
+                html_plain
             } else {
-                let text = self.editor.doc.snapshot().to_string();
-                let owned_md;
-                let md = if self.editor.parsed_generation == self.editor.generation
-                    && self.editor.parsed_revision == self.editor.doc.revision()
-                {
-                    &self.editor.parsed
-                } else if text.len() <= SYNC_PARSE_LIMIT {
-                    owned_md = Markdown::parse_with(&text, self.markdown_options);
-                    &owned_md
+                let doc = &self.editor.doc;
+                let probe = copy_range.start.min(doc.len());
+                let in_literal = self.editor.analysis().is_some_and(|md| {
+                    md.code_blocks
+                        .iter()
+                        .any(|cb| super::doc_span_contains_caret(doc, &cb.range, probe))
+                        || md.math.iter().any(|m| {
+                            m.kind == pumice_core::MathKind::Display
+                                && super::doc_span_contains_caret(doc, &m.range, probe)
+                        })
+                        || md
+                            .html_blocks
+                            .iter()
+                            .any(|hb| super::doc_span_contains_caret(doc, &hb.range, probe))
+                        || md
+                            .front_matter
+                            .as_ref()
+                            .is_some_and(|r| super::doc_span_contains_caret(doc, r, probe))
+                });
+                if in_literal {
+                    self.editor.doc.slice(copy_range.clone())
                 } else {
-                    &self.editor.parsed
-                };
-                pumice_core::plain_text_slice(&text, md, copy_range.clone())
+                    let text = self.editor.doc.snapshot().to_string();
+                    let owned_md;
+                    let md = if self.editor.parsed_generation == self.editor.generation
+                        && self.editor.parsed_revision == self.editor.doc.revision()
+                    {
+                        &self.editor.parsed
+                    } else if text.len() <= SYNC_PARSE_LIMIT {
+                        owned_md = Markdown::parse_with(&text, self.markdown_options);
+                        &owned_md
+                    } else {
+                        &self.editor.parsed
+                    };
+                    pumice_core::plain_text_slice(&text, md, copy_range.clone())
+                }
             }
         } else {
             self.editor.doc.slice(copy_range.clone())
@@ -2544,6 +2696,9 @@ impl EditorView {
     }
 
     pub(super) fn apply_plan(&mut self, plan: pumice_core::EditPlan, cx: &mut Context<Self>) {
+        if self.readonly {
+            return;
+        }
         if plan.range.is_empty() && plan.replacement.is_empty() {
             self.editor.selection = plan.selection;
             self.editor.reveal(plan.selection.head);
@@ -2556,6 +2711,27 @@ impl EditorView {
 
     pub fn apply_format(&mut self, cmd: pumice_core::FormatCmd, cx: &mut Context<Self>) {
         if self.readonly {
+            return;
+        }
+        let range = self.editor.selection.range();
+        if let Some(table_range) = self.single_table_for_range(&range)
+            && self.active_cell_span_containing(&range).is_none()
+        {
+            if matches!(
+                cmd,
+                pumice_core::FormatCmd::Bold
+                    | pumice_core::FormatCmd::Italic
+                    | pumice_core::FormatCmd::Underline
+                    | pumice_core::FormatCmd::Code
+                    | pumice_core::FormatCmd::Strike
+                    | pumice_core::FormatCmd::Highlight
+                    | pumice_core::FormatCmd::Superscript
+                    | pumice_core::FormatCmd::Subscript
+                    | pumice_core::FormatCmd::Link
+                    | pumice_core::FormatCmd::ClearFormat
+            ) {
+                let _ = self.format_selection_in_single_table(table_range, range, cmd, cx);
+            }
             return;
         }
         let text = self.editor.doc.snapshot().to_string();
@@ -2627,10 +2803,7 @@ impl EditorView {
                 self.editor.focus.focus(window);
                 return;
             }
-            if table::grid_apply_cell_format(self, cmd, self.markdown_options, window, cx) {
-                return;
-            }
-            // 单格聚焦编辑态直接复用正文行内格式命令，作用于主 `Document` 选区。
+            // 单格与跨格连续选区统一交由 `apply_format` 处理（单格直改单元格，跨格逐格改写并护 `|`）。
             self.apply_format(cmd, cx);
             self.editor.focus.focus(window);
             return;
@@ -2724,6 +2897,42 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let sel_range = self.editor.selection.range();
+        if let Some(table_range) = self.single_table_for_range(&sel_range) {
+            let source = self.editor.doc.slice(table_range.clone());
+            if let Some(copied) = pumice_core::Table::extract_selection_clipboard(
+                &source,
+                table_range.start,
+                sel_range.clone(),
+                self.markdown_options,
+            ) {
+                match mode {
+                    table::TableCopyMode::Default => {
+                        if self.editor_settings.copy_markdown_by_default {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copied.markdown));
+                        } else if crate::ui::clipboard::write_html_and_plain(
+                            &copied.html,
+                            &copied.plain,
+                        )
+                        .is_err()
+                        {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copied.plain));
+                        }
+                    }
+                    table::TableCopyMode::Markdown => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copied.markdown));
+                    }
+                    table::TableCopyMode::Html => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copied.html));
+                    }
+                    table::TableCopyMode::Plain => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copied.plain));
+                    }
+                }
+                self.editor.focus.focus(window);
+                return;
+            }
+        }
         if !self.editor.source
             && self.table.selected.is_some()
             && table::grid_copy_as(self, mode, self.markdown_options, cx)
@@ -2914,6 +3123,25 @@ impl EditorView {
         if self.readonly {
             return;
         }
+        let sel_range = self.editor.selection.range();
+        if let Some(table_range) = self.single_table_for_range(&sel_range)
+            && self.active_cell_span_containing(&sel_range).is_none()
+        {
+            if let Some(text) = cx.read_from_clipboard().and_then(|data| data.text()) {
+                let is_tsv = !plain
+                    && (text.contains('\t')
+                        || (text.contains('\n')
+                            && pumice_core::Table::from_tsv(&text, "\n").is_some()));
+                if is_tsv && self.table.selected.is_some() {
+                    let _ = table::grid_paste_text(self, plain, window, cx);
+                } else {
+                    let _ =
+                        self.replace_selection_in_single_table(table_range, sel_range, &text, cx);
+                }
+            }
+            self.editor.focus.focus(window);
+            return;
+        }
         if !self.editor.source
             && self.table.selected.is_some()
             && table::grid_paste_text(self, plain, window, cx)
@@ -2942,6 +3170,13 @@ impl EditorView {
             {
                 cx.emit(EditorEvent::PasteImage(image.bytes().to_vec()));
             } else if let Some(text) = data.text() {
+                let sel_range = self.editor.selection.range();
+                if let Some(table_range) = self.single_table_for_range(&sel_range)
+                    && self.active_cell_span_containing(&sel_range).is_none()
+                    && self.replace_selection_in_single_table(table_range, sel_range, &text, cx)
+                {
+                    return;
+                }
                 if self
                     .editor
                     .parsed
@@ -3128,13 +3363,12 @@ impl EditorView {
     }
 
     pub(super) fn erase_word(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.readonly {
+            return;
+        }
         self.clear_composition(cx);
         let range = self.editor.selection.range();
-        if !self.editor.source
-            && self.table.is_active()
-            && !self.table.is_multi_selection()
-            && let Some(span) = self.table.active_span.clone()
-        {
+        if let Some(span) = self.active_cell_span_containing(&range) {
             if range.is_empty() {
                 let head = range.start.clamp(span.start, span.end);
                 if (!forward && head <= span.start) || (forward && head >= span.end) {
@@ -3161,6 +3395,11 @@ impl EditorView {
                     );
                 }
             }
+            return;
+        }
+        if let Some(table_range) = self.single_table_for_range(&range)
+            && self.replace_selection_in_single_table(table_range, range.clone(), "", cx)
+        {
             return;
         }
         if !range.is_empty() {
@@ -3275,13 +3514,24 @@ impl EditorView {
         if self.readonly {
             return;
         }
-        if !self.editor.source && self.table.is_multi_selection() {
-            table::grid_clear_selected(self, window, cx);
-            return;
-        }
         let range = self.editor.selection.range();
         if !range.is_empty() {
-            self.replace_with_selection(range.clone(), "", Selection::caret(range.start), cx);
+            if let Some(span) = self.active_cell_span_containing(&range) {
+                let clamped = range.start.clamp(span.start, span.end)
+                    ..range.end.clamp(span.start, span.end);
+                if !clamped.is_empty() {
+                    self.replace_cell_span(
+                        clamped.clone(),
+                        "",
+                        Selection::caret(clamped.start),
+                        cx,
+                    );
+                }
+            } else if let Some(table_range) = self.single_table_for_range(&range) {
+                let _ = self.replace_selection_in_single_table(table_range, range, "", cx);
+            } else {
+                self.replace_with_selection(range.clone(), "", Selection::caret(range.start), cx);
+            }
             self.editor.focus.focus(window);
             return;
         }
@@ -3307,15 +3557,24 @@ impl EditorView {
 
     /// 右键菜单：复制内容并简化格式（同事务写入 Windows `CF_HTML` + 纯文本）。
     pub fn copy_without_theme_styling_cmd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.editor.source
-            && self.table.selected.is_some()
-            && self.table.is_multi_selection()
-        {
-            if table::grid_copy_table(self, None, self.markdown_options, cx) {
-                cx.emit(EditorEvent::Notice("已复制简化格式内容".into()));
+        let sel_range = self.editor.selection.range();
+        if let Some(table_range) = self.single_table_for_range(&sel_range) {
+            let source = self.editor.doc.slice(table_range.clone());
+            if let Some(copied) = pumice_core::Table::extract_selection_clipboard(
+                &source,
+                table_range.start,
+                sel_range.clone(),
+                self.markdown_options,
+            ) {
+                if crate::ui::clipboard::write_html_and_plain(&copied.html, &copied.plain).is_ok() {
+                    cx.emit(EditorEvent::Notice("已复制简化格式内容".into()));
+                } else {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copied.plain));
+                    cx.emit(EditorEvent::Notice("已复制纯文本".into()));
+                }
+                self.editor.focus.focus(window);
+                return;
             }
-            self.editor.focus.focus(window);
-            return;
         }
         let text = self.editor.doc.snapshot().to_string();
         let owned_md;

@@ -171,11 +171,7 @@ impl EntityInputHandler for EditorView {
             })
             .unwrap_or_else(|| self.editor.selection.range());
         self.clear_composition(cx);
-        if !self.editor.source
-            && self.table.is_active()
-            && !self.table.is_multi_selection()
-            && let Some(span) = self.table.active_span.clone()
-        {
+        if let Some(span) = self.active_cell_span_containing(&range) {
             let clamped = range.start.clamp(span.start, span.end)..range.end.clamp(span.start, span.end);
             let prev = if clamped.start > span.start {
                 self.editor.doc.slice(span.start..clamped.start)
@@ -185,6 +181,11 @@ impl EntityInputHandler for EditorView {
             let escaped = pumice_core::Table::escape_cell_input(text, &prev, true);
             let after = Selection::caret(clamped.start + escaped.len());
             self.replace_cell_span(clamped, &escaped, after, cx);
+            return;
+        }
+        if let Some(table_range) = self.single_table_for_range(&range)
+            && self.replace_selection_in_single_table(table_range, range.clone(), text, cx)
+        {
             return;
         }
         // 实时模式单字符 IME 上屏统一走智能输入规则（括号/标点配对、中文标点映射与空块保护）。
@@ -323,7 +324,6 @@ impl EntityInputHandler for EditorView {
         let start = doc.from_utf16(range.start);
         if !self.editor.source
             && let Some(selected) = self.table.selected
-            && !self.table.is_multi_selection()
             && let Some(bounds) =
                 TableHost::cell_caret_bounds(self, selected.start, selected.head, start)
         {
@@ -345,7 +345,6 @@ impl EntityInputHandler for EditorView {
     ) -> Option<usize> {
         if !self.editor.source
             && let Some(selected) = self.table.selected
-            && !self.table.is_multi_selection()
             && let Some(index) =
                 TableHost::cell_hit_offset(self, selected.start, selected.head, point)
         {

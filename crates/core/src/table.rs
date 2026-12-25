@@ -1,10 +1,43 @@
 //! 表格 GFM 解析、序列化、原始单元格跨度与列宽分配。
 
+use std::ops::Range;
+
 pub use pulldown_cmark::Alignment;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
+use crate::{
+    FormatCmd, Markdown, MarkdownOptions, Selection, markdown_to_html, plain_text_slice,
+    plan_format, table_to_clipboard_html,
+};
+
 /// 单元格内容最小宽度（对齐 Typora 1.14.9 `base.css`: `table.md-table td { min-width: 32px }`）。
 pub const TABLE_MIN_COL_WIDTH: f32 = 32.0;
+
+/// 文档选区落入表格单个单元格内的有效文本片段（绝对字节偏移）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableCellSelectionSlice {
+    pub row: usize,
+    pub col: usize,
+    /// 单元格完整编辑跨度（绝对字节偏移）。
+    pub cell_span: Range<usize>,
+    /// 选区与该单元格的交集区间（绝对字节偏移）。
+    pub selected: Range<usize>,
+}
+
+/// 表格连续文本选区的多格式剪贴板提取结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableSelectionCopy {
+    /// 默认文本（单格为选中原文，跨格为制表符/换行分隔的原文矩阵）。
+    pub default_text: String,
+    /// Markdown 文本（单格为选中 Markdown，跨格为规范 GFM 子表源码）。
+    pub markdown: String,
+    /// HTML 片段（单格为行内 HTML，跨格为 `<table>` HTML）。
+    pub html: String,
+    /// 纯文本（剥离行内 Markdown 语法，跨格以 `\t` 和 `\n` 分隔）。
+    pub plain: String,
+    /// 是否跨越了多个单元格。
+    pub multi_cell: bool,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Table {
@@ -441,6 +474,274 @@ impl Table {
         }
         Some(encoded)
     }
+
+    /// 按阅读顺序（逐行、从左到右）返回文档选区 `sel` 落入表格各单元格的有效切片。
+    pub fn selection_slices(
+        source: &str,
+        table_start: usize,
+        sel: Range<usize>,
+    ) -> Vec<TableCellSelectionSlice> {
+        if sel.is_empty() {
+            return Vec::new();
+        }
+        let spans = Self::raw_cell_spans(source);
+        let mut out = Vec::new();
+        for (row, cells) in spans.into_iter().enumerate() {
+            for (col, rel) in cells.into_iter().enumerate() {
+                let abs = (table_start + rel.start)..(table_start + rel.end);
+                if abs.is_empty() {
+                    if sel.start <= abs.start && abs.end <= sel.end {
+                        out.push(TableCellSelectionSlice {
+                            row,
+                            col,
+                            cell_span: abs.clone(),
+                            selected: abs,
+                        });
+                    }
+                } else if sel.start < abs.end && abs.start < sel.end {
+                    let s = sel.start.max(abs.start);
+                    let e = sel.end.min(abs.end);
+                    if s < e {
+                        out.push(TableCellSelectionSlice {
+                            row,
+                            col,
+                            cell_span: abs,
+                            selected: s..e,
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// 在不破坏 GFM 表格管道符与分隔行结构的前提下，替换表内跨格或单格选区文本。
+    ///
+    /// - 将首个受触及单元格的选中片段替换为经安全转义的 `replacement`；
+    /// - 其余受触及单元格仅清空各自被选中的文字片段；
+    /// - 返回 `(更新后的完整表格源码, 新光标绝对字节偏移)`。
+    pub fn replace_selection_in_table(
+        source: &str,
+        table_start: usize,
+        sel: Range<usize>,
+        replacement: &str,
+    ) -> Option<(String, usize)> {
+        let table_end = table_start + source.len();
+        if sel.is_empty() || sel.start < table_start || sel.end > table_end {
+            return None;
+        }
+        let slices = Self::selection_slices(source, table_start, sel);
+        let first = slices.first()?;
+        let prev_rel_start = first.cell_span.start.checked_sub(table_start)?;
+        let prev_rel_end = first.selected.start.checked_sub(table_start)?;
+        let prev_text = source.get(prev_rel_start..prev_rel_end).unwrap_or("");
+        let escaped = Self::escape_cell_input(replacement, prev_text, true);
+
+        let mut next = source.to_owned();
+        for (idx, slice) in slices.iter().enumerate().rev() {
+            let rel_s = slice.selected.start.checked_sub(table_start)?;
+            let rel_e = slice.selected.end.checked_sub(table_start)?;
+            if idx == 0 {
+                next.replace_range(rel_s..rel_e, &escaped);
+            } else if rel_s < rel_e {
+                next.replace_range(rel_s..rel_e, "");
+            }
+        }
+        if Self::parse(&next).is_none() {
+            return None;
+        }
+        Some((next, first.selected.start + escaped.len()))
+    }
+
+    /// 对表内跨格文本选区逐格应用行内格式命令（加粗/斜体/行内代码/删除线/下划线/高亮/上下标/链接/清除格式）。
+    ///
+    /// 返回 `(更新后的完整表格源码, 更新后的连续选区绝对字节区间)`。
+    pub fn format_selection_in_table(
+        source: &str,
+        table_start: usize,
+        sel: Range<usize>,
+        cmd: FormatCmd,
+        md_opts: MarkdownOptions,
+    ) -> Option<(String, Range<usize>)> {
+        let is_inline = matches!(
+            cmd,
+            FormatCmd::Bold
+                | FormatCmd::Italic
+                | FormatCmd::Underline
+                | FormatCmd::Code
+                | FormatCmd::Strike
+                | FormatCmd::Highlight
+                | FormatCmd::Superscript
+                | FormatCmd::Subscript
+                | FormatCmd::Link
+                | FormatCmd::ClearFormat
+        );
+        if !is_inline {
+            return None;
+        }
+        let table_end = table_start + source.len();
+        if sel.is_empty() || sel.start < table_start || sel.end > table_end {
+            return None;
+        }
+        let slices: Vec<TableCellSelectionSlice> = Self::selection_slices(source, table_start, sel)
+            .into_iter()
+            .filter(|s| !s.selected.is_empty())
+            .collect();
+        if slices.is_empty() {
+            return None;
+        }
+
+        struct PlannedCell {
+            cell_rel: Range<usize>,
+            replacement: String,
+            new_local_start: usize,
+            new_local_end: usize,
+            delta: isize,
+        }
+
+        let mut planned = Vec::with_capacity(slices.len());
+        let mut any_changed = false;
+        for slice in &slices {
+            let cell_rel_s = slice.cell_span.start.checked_sub(table_start)?;
+            let cell_rel_e = slice.cell_span.end.checked_sub(table_start)?;
+            let cell_str = source.get(cell_rel_s..cell_rel_e)?;
+            let local_s = slice.selected.start - slice.cell_span.start;
+            let local_e = slice.selected.end - slice.cell_span.start;
+            let md = Markdown::parse_with(cell_str, md_opts);
+            let plan = plan_format(
+                cell_str,
+                Selection {
+                    anchor: local_s,
+                    head: local_e,
+                },
+                &md,
+                cmd,
+            );
+            let mut next_cell = cell_str.to_owned();
+            if !plan.range.is_empty() || !plan.replacement.is_empty() {
+                next_cell.replace_range(plan.range.clone(), &plan.replacement);
+                any_changed = true;
+            }
+            let plan_sel = plan.selection.range();
+            let delta = next_cell.len() as isize - cell_str.len() as isize;
+            planned.push(PlannedCell {
+                cell_rel: cell_rel_s..cell_rel_e,
+                replacement: next_cell,
+                new_local_start: plan_sel.start,
+                new_local_end: plan_sel.end,
+                delta,
+            });
+        }
+        if !any_changed {
+            return None;
+        }
+
+        let mut next = source.to_owned();
+        for item in planned.iter().rev() {
+            next.replace_range(item.cell_rel.clone(), &item.replacement);
+        }
+        if Self::parse(&next).is_none() {
+            return None;
+        }
+
+        let first = planned.first()?;
+        let new_start = table_start + first.cell_rel.start + first.new_local_start;
+        let last = planned.last()?;
+        let prior_delta: isize = planned[..planned.len() - 1].iter().map(|p| p.delta).sum();
+        let new_end = ((table_start + last.cell_rel.start + last.new_local_end) as isize
+            + prior_delta)
+            .max(new_start as isize) as usize;
+        Some((next, new_start..new_end))
+    }
+
+    /// 提取表内连续文本选区的多格式剪贴板内容（单格为行内片段，跨格为 TSV + GFM 子表 + HTML 表格）。
+    pub fn extract_selection_clipboard(
+        source: &str,
+        table_start: usize,
+        sel: Range<usize>,
+        md_opts: MarkdownOptions,
+    ) -> Option<TableSelectionCopy> {
+        let table_end = table_start + source.len();
+        if sel.is_empty() || sel.start < table_start || sel.end > table_end {
+            return None;
+        }
+        let slices = Self::selection_slices(source, table_start, sel);
+        if slices.is_empty() {
+            return None;
+        }
+        if slices.len() == 1 {
+            let s = &slices[0];
+            let rel = (s.selected.start - table_start)..(s.selected.end - table_start);
+            let raw = source.get(rel)?.to_owned();
+            let md = Markdown::parse_with(&raw, md_opts);
+            let plain = plain_text_slice(&raw, &md, 0..raw.len());
+            let html = markdown_to_html(&raw, md_opts);
+            return Some(TableSelectionCopy {
+                default_text: raw.clone(),
+                markdown: raw,
+                html,
+                plain,
+                multi_cell: false,
+            });
+        }
+
+        let parsed = Self::parse(source)?;
+        let min_r = slices.iter().map(|s| s.row).min()?;
+        let max_r = slices.iter().map(|s| s.row).max()?;
+        let min_c = slices.iter().map(|s| s.col).min()?;
+        let max_c = slices.iter().map(|s| s.col).max()?;
+        let col_count = max_c - min_c + 1;
+        let row_count = max_r - min_r + 1;
+
+        let mut default_rows: Vec<Vec<String>> = Vec::new();
+        let mut plain_rows: Vec<Vec<String>> = Vec::new();
+        let mut sub_rows = vec![vec![String::new(); col_count]; row_count];
+        let mut last_row: Option<usize> = None;
+
+        for slice in &slices {
+            let rel = (slice.selected.start - table_start)..(slice.selected.end - table_start);
+            let raw = source.get(rel).unwrap_or("");
+            let md = Markdown::parse_with(raw, md_opts);
+            let plain = plain_text_slice(raw, &md, 0..raw.len());
+            if last_row != Some(slice.row) {
+                default_rows.push(Vec::new());
+                plain_rows.push(Vec::new());
+                last_row = Some(slice.row);
+            }
+            default_rows.last_mut().unwrap().push(raw.to_owned());
+            plain_rows.last_mut().unwrap().push(plain);
+            sub_rows[slice.row - min_r][slice.col - min_c] = Self::cell_text(raw);
+        }
+
+        let default_text = default_rows
+            .into_iter()
+            .map(|r| r.join("\t"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let plain = plain_rows
+            .into_iter()
+            .map(|r| r.join("\t"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let alignment = (min_c..=max_c)
+            .map(|c| parsed.alignment.get(c).copied().unwrap_or(Alignment::None))
+            .collect();
+        let sub_table = Self {
+            alignment,
+            rows: sub_rows,
+        };
+        let markdown = sub_table.encode("\n").trim_end_matches('\n').to_owned();
+        let html = table_to_clipboard_html(&sub_table, md_opts);
+
+        Some(TableSelectionCopy {
+            default_text,
+            markdown,
+            html,
+            plain,
+            multi_cell: true,
+        })
+    }
 }
 
 /// 根据各列最小折行宽度 `min` 与自然单行宽度 `max`，在可用容器宽度 `available` 内分配列宽。
@@ -637,5 +938,86 @@ mod tests {
         assert_eq!(lines[2], "| 张三丰 | 18    | 100  |");
         // 重新解析语义完全等价。
         assert_eq!(Table::parse(&pretty).unwrap(), table);
+    }
+
+    #[test]
+    fn selection_slices_tracks_reading_order_partial_and_empty_cells() {
+        let src = "| Hello |  | 世界 |\n| --- | --- | --- |\n| Foo | Bar | Baz |";
+        let base = 100usize;
+        let start = base + src.find("llo").unwrap();
+        let end = base + src.find("Fo").unwrap() + 2;
+        let slices = Table::selection_slices(src, base, start..end);
+        assert_eq!(slices.len(), 4);
+        assert_eq!((slices[0].row, slices[0].col), (0, 0));
+        assert_eq!(&src[(slices[0].selected.start - base)..(slices[0].selected.end - base)], "llo");
+        assert_eq!((slices[1].row, slices[1].col), (0, 1));
+        assert!(slices[1].selected.is_empty());
+        assert_eq!((slices[2].row, slices[2].col), (0, 2));
+        assert_eq!(&src[(slices[2].selected.start - base)..(slices[2].selected.end - base)], "世界");
+        assert_eq!((slices[3].row, slices[3].col), (1, 0));
+        assert_eq!(&src[(slices[3].selected.start - base)..(slices[3].selected.end - base)], "Fo");
+    }
+
+    #[test]
+    fn replace_selection_in_table_preserves_structure_and_escapes_pipes() {
+        let src = "| Hello | World |\n| --- | --- |\n| Foo | Bar |";
+        let base = 10usize;
+        let start = base + src.find("llo").unwrap();
+        let end = base + src.find("Fo").unwrap() + 2;
+
+        let (deleted, caret) = Table::replace_selection_in_table(src, base, start..end, "").unwrap();
+        assert_eq!(deleted, "| He |  |\n| --- | --- |\n| o | Bar |");
+        assert_eq!(caret, start);
+        assert!(Table::parse(&deleted).is_some());
+
+        let (replaced, caret2) =
+            Table::replace_selection_in_table(src, base, start..end, "a|b\nc").unwrap();
+        assert_eq!(replaced, "| Hea\\|b<br>c |  |\n| --- | --- |\n| o | Bar |");
+        assert_eq!(caret2, start + "a\\|b<br>c".len());
+        assert!(Table::parse(&replaced).is_some());
+    }
+
+    #[test]
+    fn format_selection_in_table_formats_each_touched_cell_preserving_pipes() {
+        let src = "| Hello | World |\n| --- | --- |\n| Foo | Bar |";
+        let base = 0usize;
+        let start = src.find("llo").unwrap();
+        let end = src.find("Wor").unwrap() + 3;
+        let (formatted, next_sel) = Table::format_selection_in_table(
+            src,
+            base,
+            start..end,
+            crate::FormatCmd::Bold,
+            crate::MarkdownOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(formatted, "| He**llo** | **Wor**ld |\n| --- | --- |\n| Foo | Bar |");
+        assert!(Table::parse(&formatted).is_some());
+        assert!(next_sel.start < next_sel.end);
+    }
+
+    #[test]
+    fn extract_selection_clipboard_handles_single_and_multi_cell_selections() {
+        let src = "| **甲** | 乙 |\n| --- | --- |\n| 丙 | 丁 |";
+        let opts = crate::MarkdownOptions::default();
+
+        // 单格选区
+        let s0 = src.find("**甲**").unwrap();
+        let single =
+            Table::extract_selection_clipboard(src, 0, s0..(s0 + "**甲**".len()), opts).unwrap();
+        assert!(!single.multi_cell);
+        assert_eq!(single.default_text, "**甲**");
+        assert_eq!(single.plain, "甲");
+        assert!(single.html.contains("<strong>甲</strong>"));
+
+        // 跨格跨行选区
+        let e1 = src.find("丙").unwrap() + "丙".len();
+        let multi = Table::extract_selection_clipboard(src, 0, s0..e1, opts).unwrap();
+        assert!(multi.multi_cell);
+        assert_eq!(multi.default_text, "**甲**\t乙\n丙");
+        assert_eq!(multi.plain, "甲\t乙\n丙");
+        assert!(multi.markdown.starts_with("| **甲** | 乙 |"));
+        assert!(multi.html.contains("<table"));
+        assert!(multi.html.contains("<strong>甲</strong>"));
     }
 }

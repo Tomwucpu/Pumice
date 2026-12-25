@@ -15,7 +15,7 @@ pub(crate) struct Geometry {
     pub bounds: Bounds<Pixels>,
     pub shape: Rc<ShapeEntry>,
     pub line_height: Pixels,
-    pub selection: Rgba,
+    pub selection: Hsla,
 }
 
 impl Geometry {
@@ -895,6 +895,36 @@ pub(crate) fn hit(
     Some(row.byte_at(point))
 }
 
+/// 在已排版正文行中查找纵向距离 `point.y` 最近的候选 `(垂直距离, 文档字节偏移)`，
+/// 供跨正文/GFM 表格/HTML 块的统一最近命中比距。
+pub(crate) fn nearest_prose_hit(
+    layouts: &BTreeMap<usize, Geometry>,
+    point: Point<Pixels>,
+) -> Option<(Pixels, usize)> {
+    let first = layouts.values().next()?;
+    let last = layouts.values().next_back()?;
+    if point.y >= last.bounds.bottom() {
+        return Some((point.y - last.bounds.bottom(), last.projection().source_end));
+    }
+    if point.y < first.bounds.top() {
+        return Some((first.bounds.top() - point.y, first.projection().source_start));
+    }
+    let (dy, row) = layouts
+        .values()
+        .map(|row| {
+            let dy = if point.y < row.bounds.top() {
+                row.bounds.top() - point.y
+            } else if point.y > row.bounds.bottom() {
+                point.y - row.bounds.bottom()
+            } else {
+                px(0.)
+            };
+            (dy, row)
+        })
+        .min_by_key(|(dy, _)| *dy)?;
+    Some((dy, row.byte_at(point)))
+}
+
 /// 根据单元格对齐方式计算单个富文本子行的左缩进（像素）。
 pub(crate) fn aligned_subline_indent(
     cell_width: Pixels,
@@ -1166,7 +1196,7 @@ mod tests {
                 bg_spans: Vec::new(),
             }),
             line_height,
-            selection: theme.states.sel,
+            selection: theme.states.sel.into(),
         };
 
         // 字形右半边的一般命中会跳过隐藏的 **，单击时应取实体自己的右边界。
@@ -1251,7 +1281,7 @@ mod tests {
             bounds: Bounds::new(point(px(10.), px(20.)), size(px(200.), line_height + px(10.))),
             shape,
             line_height,
-            selection: theme.states.sel,
+            selection: theme.states.sel.into(),
         };
 
         let mut rects = Vec::new();
@@ -1312,5 +1342,52 @@ mod tests {
         assert_eq!(super::rich_subline_for_source(&sublines, &proj, start + 5), (1, 1));
         assert_eq!(super::rich_subline_for_source(&sublines, &proj, start + 10), (2, 2));
         assert_eq!(super::rich_subline_for_source(&sublines, &proj, start + 14), (3, 2));
+    }
+
+    #[test]
+    fn nearest_prose_hit_reports_exact_vertical_distance() {
+        let theme = crate::ui::theme::light();
+        let make_geom = |start: usize, text: &str, top: f32| {
+            let proj = Projection::new(
+                text,
+                start,
+                None,
+                &[],
+                None,
+                crate::features::editor::layout::RenderMode::Live,
+                false,
+                &[],
+                None,
+                None,
+                None,
+                &theme,
+                EditorScale::default(),
+                &[],
+                None,
+            );
+            let lh = proj.line_height;
+            let shape = Rc::new(ShapeEntry {
+                key: ShapeKey::default(),
+                layout: RowLayout::Rich(Vec::new()),
+                projection: proj,
+                bg_spans: Vec::new(),
+            });
+            Geometry {
+                bounds: Bounds::new(point(px(0.), px(top)), size(px(300.), lh)),
+                shape,
+                line_height: lh,
+                selection: theme.states.sel.into(),
+            }
+        };
+        let mut layouts = std::collections::BTreeMap::new();
+        layouts.insert(0, make_geom(0, "Above", 10.));
+        layouts.insert(100, make_geom(100, "Below", 200.));
+
+        // 在两段正文之间（模拟中间隔着表格）：y=60 离上方正文更近，返回精确垂直距离
+        let (dy_up, _) = super::nearest_prose_hit(&layouts, point(px(50.), px(60.))).unwrap();
+        assert!(dy_up > px(0.) && dy_up < px(60.));
+        // y=195 离下方正文仅 5px
+        let (dy_down, _) = super::nearest_prose_hit(&layouts, point(px(50.), px(195.))).unwrap();
+        assert_eq!(dy_down, px(5.));
     }
 }

@@ -15,7 +15,7 @@ use pumice_core::{HighlightToken, Markdown, Style as MarkdownStyle, hits_in_row}
 use super::{
     EditorEvent, EditorView, alert_meta,
     code_block, emoji_suggest,
-    geometry::{Geometry, hit},
+    geometry::{Geometry, hit, nearest_prose_hit},
     layout, picture,
     projection::{
         Projection, ProjectionOptions, RichSubline, RowLayout, extract_bg_spans, shape_rich_row,
@@ -75,6 +75,8 @@ impl EditorView {
         let input = cx.entity();
         let focus = self.editor.focus.clone();
         self.editor.layouts.borrow_mut().clear();
+        self.render_epoch = self.render_epoch.wrapping_add(1).max(1);
+        self.table.render_epoch = self.render_epoch;
 
         let width_bits = f32::from(width).to_bits();
         let text_scale_bits = self.scale.text_scale.to_bits();
@@ -790,7 +792,7 @@ impl EditorView {
             .on_action(cx.listener(|this, _: &Up, window, cx| {
                 if !this.editor.source
                     && this.table.is_active()
-                    && table::grid_step_vertical(this, -1, window, cx)
+                    && table::grid_step_vertical(this, -1, false, window, cx)
                 {
                     return;
                 }
@@ -799,7 +801,7 @@ impl EditorView {
             .on_action(cx.listener(|this, _: &Down, window, cx| {
                 if !this.editor.source
                     && this.table.is_active()
-                    && table::grid_step_vertical(this, 1, window, cx)
+                    && table::grid_step_vertical(this, 1, false, window, cx)
                 {
                     return;
                 }
@@ -823,40 +825,40 @@ impl EditorView {
                 }
                 this.navigate("right", true, cx);
             }))
-            .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.navigate("up", true, cx)))
-            .on_action(cx.listener(|this, _: &SelectDown, _, cx| this.navigate("down", true, cx)))
+            .on_action(cx.listener(|this, _: &SelectUp, window, cx| {
+                if !this.editor.source
+                    && this.table.is_active()
+                    && table::grid_step_vertical(this, -1, true, window, cx)
+                {
+                    return;
+                }
+                this.navigate("up", true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectDown, window, cx| {
+                if !this.editor.source
+                    && this.table.is_active()
+                    && table::grid_step_vertical(this, 1, true, window, cx)
+                {
+                    return;
+                }
+                this.navigate("down", true, cx);
+            }))
             .on_action(cx.listener(|this, _: &Home, _, cx| this.navigate("home", false, cx)))
             .on_action(cx.listener(|this, _: &End, _, cx| this.navigate("end", false, cx)))
             .on_action(cx.listener(|this, _: &SelectHome, _, cx| this.navigate("home", true, cx)))
             .on_action(cx.listener(|this, _: &SelectEnd, _, cx| this.navigate("end", true, cx)))
             .on_action(cx.listener(|this, _: &Start, _, cx| this.navigate("start", false, cx)))
             .on_action(cx.listener(|this, _: &Finish, _, cx| this.navigate("finish", false, cx)))
-            .on_action(cx.listener(|this, _: &Backspace, window, cx| {
-                if !this.editor.source && this.table.is_multi_selection() {
-                    table::grid_clear_selected(this, window, cx);
-                    return;
-                }
+            .on_action(cx.listener(|this, _: &Backspace, _, cx| {
                 this.erase(false, cx);
             }))
-            .on_action(cx.listener(|this, _: &Delete, window, cx| {
-                if !this.editor.source && this.table.is_multi_selection() {
-                    table::grid_clear_selected(this, window, cx);
-                    return;
-                }
+            .on_action(cx.listener(|this, _: &Delete, _, cx| {
                 this.erase(true, cx);
             }))
-            .on_action(cx.listener(|this, _: &DeleteWordBackward, window, cx| {
-                if !this.editor.source && this.table.is_multi_selection() {
-                    table::grid_clear_selected(this, window, cx);
-                    return;
-                }
+            .on_action(cx.listener(|this, _: &DeleteWordBackward, _, cx| {
                 this.erase_word(false, cx);
             }))
-            .on_action(cx.listener(|this, _: &DeleteWordForward, window, cx| {
-                if !this.editor.source && this.table.is_multi_selection() {
-                    table::grid_clear_selected(this, window, cx);
-                    return;
-                }
+            .on_action(cx.listener(|this, _: &DeleteWordForward, _, cx| {
                 this.erase_word(true, cx);
             }))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all_smart(cx)))
@@ -1003,6 +1005,47 @@ impl EditorView {
             )
     }
 
+    /// 跨正文、GFM 表格与 HTML 块（含 HTML `<table>`）的统一文档坐标命中入口。
+    ///
+    /// 优先按当前可见帧的同行带精确命中（含表格左右页边距同行首/尾定位），
+    /// 若落在块间垂直空隙且 `nearest = true`，则在三类可见块之间选择纵向距离真实最近的候选。
+    pub(super) fn hit_document_offset(
+        &self,
+        pos: Point<Pixels>,
+        anchor: usize,
+        nearest: bool,
+    ) -> Option<usize> {
+        if !self.editor.source {
+            if let Some(hit) = table::hit_table_at(self, pos, anchor) {
+                return Some(hit.offset);
+            }
+            if let Some(offset) = self.hit_html_offset(pos) {
+                return Some(offset);
+            }
+        }
+        let layouts = self.editor.layouts.borrow();
+        if let Some(offset) = hit(&layouts, pos, false) {
+            return Some(offset);
+        }
+        if !nearest {
+            return None;
+        }
+        let mut best: Option<(Pixels, usize)> = nearest_prose_hit(&layouts, pos);
+        if !self.editor.source {
+            if let Some((dy, table_hit)) = table::nearest_table_hit(self, pos, anchor)
+                && best.as_ref().is_none_or(|(d, _)| dy < *d)
+            {
+                best = Some((dy, table_hit.offset));
+            }
+            if let Some((dy, html_off)) = self.nearest_html_hit(pos)
+                && best.as_ref().is_none_or(|(d, _)| dy < *d)
+            {
+                best = Some((dy, html_off));
+            }
+        }
+        best.map(|(_, offset)| offset)
+    }
+
     fn bind_editor_mouse(&self, el: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
         el.on_mouse_down(
             MouseButton::Right,
@@ -1025,7 +1068,9 @@ impl EditorView {
                 }
                 this.editor.expanded_inline = None;
                 this.selected_picture = None;
-                let mut offset = hit(&this.editor.layouts.borrow(), event.position, true);
+                this.html_press = None;
+                let anchor = this.editor.selection.anchor;
+                let mut offset = this.hit_document_offset(event.position, anchor, true);
                 if !readonly
                     && !this.editor.source
                     && !event.modifiers.shift
@@ -1185,6 +1230,9 @@ impl EditorView {
 
                 this.clear_footnote_tip(cx);
 
+                this.clear_composition(cx);
+                this.editor.reveal_freeze = pre_press_freeze;
+                this.editor.text_drag = TextDrag::Pressed(event.position);
                 if let Some(offset) = offset.filter(|offset| *offset <= this.editor.doc.len()) {
                     let offset = this.editor.doc.floor_boundary(offset);
                     if !event.modifiers.shift {
@@ -1195,15 +1243,15 @@ impl EditorView {
                         let r = this.editor.selection.range();
                         this.preview_focus_range = Some(r);
                     } else {
+                        if !this.editor.source {
+                            table::sync_table_after_selection_change(this);
+                        }
                         this.normalize_live_caret();
                         this.sync_editing_guard_on_cursor_move(cx);
                     }
                 } else if readonly {
                     this.preview_focus_range = None;
                 }
-                this.clear_composition(cx);
-                this.editor.reveal_freeze = pre_press_freeze;
-                this.editor.text_drag = TextDrag::Pressed(event.position);
                 this.editor.focus.focus(window);
                 if readonly {
                     cx.notify();
@@ -1242,17 +1290,10 @@ impl EditorView {
             }),
         )
         .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-            if this.html_drag.is_some() {
-                if event.pressed_button.is_none() {
-                    this.finish_html_drag(Some(event.position), window, cx);
-                } else {
-                    this.update_html_drag(event.position, cx);
-                }
-                return;
-            }
             if event.pressed_button.is_none()
                 && !matches!(this.editor.text_drag, TextDrag::Idle)
             {
+                this.html_press = None;
                 if this.end_text_drag() {
                     this.prune_stale_inline_edits();
                     cx.notify();
@@ -1289,36 +1330,26 @@ impl EditorView {
             if this.editor.text_drag.should_extend(event.position) {
                 this.math_press = None;
                 this.emoji_press = None;
-                if !this.editor.source
-                    && let Some(selected) = this.table.selected
-                    && !this.table.is_multi_selection()
-                    && let Some(span) = this.table.active_span.clone()
-                {
-                    if let Some(offset) = table::TableHost::cell_hit_offset(
-                        this,
-                        selected.start,
-                        selected.head,
-                        event.position,
-                    ) {
-                        let clamped = offset.clamp(span.start, span.end);
-                        let (doc, _) = this.editor.view();
-                        this.editor.selection.head = doc.floor_boundary(clamped);
-                        this.editor.caret_on = true;
-                        cx.notify();
-                    }
-                    return;
-                }
+                this.html_press = None;
+                let scrolled = table::nudge_table_scroll_for_drag(this, event.position);
                 let anchor = this.editor.selection.anchor;
-                let offset = table::hit_table_offset(this, event.position, anchor)
-                    .or_else(|| hit(&this.editor.layouts.borrow(), event.position, true));
+                let offset = this.hit_document_offset(event.position, anchor, true);
                 if let Some(offset) = offset {
-                    let (doc, _) = this.editor.view();
-                    this.editor.selection.head = doc.floor_boundary(offset);
+                    let head = {
+                        let (doc, _) = this.editor.view();
+                        doc.floor_boundary(offset)
+                    };
+                    this.editor.selection.head = head;
                     if this.readonly {
                         this.preview_focus_range = Some(this.editor.selection.range());
                     } else {
                         this.editor.caret_on = true;
+                        if !this.editor.source {
+                            table::sync_table_after_selection_change(this);
+                        }
                     }
+                    cx.notify();
+                } else if scrolled {
                     cx.notify();
                 }
             } else if event.pressed_button.is_none()
@@ -1338,10 +1369,10 @@ impl EditorView {
         .on_mouse_up(
             MouseButton::Left,
             cx.listener(|this, event: &MouseUpEvent, window, cx| {
-                this.finish_html_drag(Some(event.position), window, cx);
                 let had_freeze = this.end_text_drag();
-                this.table.dragging = false;
-                if let Some(start) = this.math_press.take() {
+                if this.html_press.is_some() {
+                    this.finish_html_press(Some(event.position), window, cx);
+                } else if let Some(start) = this.math_press.take() {
                     this.open_math(start, window, cx);
                 } else if let Some(range) = this.emoji_press.take() {
                     this.emoji_edit = Some(range.start);
@@ -1359,10 +1390,9 @@ impl EditorView {
         )
         .on_mouse_up_out(
             MouseButton::Left,
-            cx.listener(|this, _, window, cx| {
-                this.finish_html_drag(None, window, cx);
+            cx.listener(|this, _, _window, cx| {
+                this.html_press = None;
                 let had_freeze = this.end_text_drag();
-                this.table.dragging = false;
                 this.math_press = None;
                 this.emoji_press = None;
                 this.prune_stale_inline_edits();
@@ -2014,6 +2044,8 @@ impl EditorView {
         let preview_shape = shape_entry.clone();
         let layouts = self.editor.layouts.clone();
         let focus = self.editor.focus.clone();
+        let focus_prepaint = focus.clone();
+        let preserve_sel = self.preserve_active_selection;
         let readonly = self.readonly;
         let setext_line = syntax_live.is_some_and(|s| s.setext_underline(line_start));
         let heading_underline =
@@ -2022,11 +2054,15 @@ impl EditorView {
         let caret_pos_writer = caret_pos.clone();
 
         let bg_canvas = canvas(
-            move |bounds, _, _| Geometry {
+            move |bounds, window, _| Geometry {
                 bounds,
                 shape: shape_entry,
                 line_height,
-                selection: theme.states.sel,
+                selection: super::resolve_selection_color(
+                    focus_prepaint.is_focused(window),
+                    preserve_sel,
+                    &theme,
+                ),
             },
             move |bounds, geometry, window, _| {
                 if !readonly && mode.is_source() && active && focus.is_focused(window) {
@@ -2040,9 +2076,7 @@ impl EditorView {
                 }
                 geometry.paint_code_pills(&theme, window);
                 geometry.paint_bg_spans(window);
-                if focus.is_focused(window) {
-                    geometry.paint_selection(selection, window);
-                }
+                geometry.paint_selection(selection, window);
                 if rule {
                     window.paint_quad(fill(
                         Bounds::new(
@@ -2170,7 +2204,7 @@ impl EditorView {
                 bounds: Bounds::new(point(px(0.), px(0.)), size(text_width, height)),
                 shape: preview_shape.clone(),
                 line_height,
-                selection: theme.states.sel,
+                selection: theme.states.sel.into(),
             };
             if def.content.is_empty()
                 && self.editor.composition.is_none()
@@ -2375,7 +2409,7 @@ impl EditorView {
                 bounds: Bounds::new(point(px(0.), px(0.)), size(text_width, height)),
                 shape: preview_shape,
                 line_height,
-                selection: theme.states.sel,
+                selection: theme.states.sel.into(),
             };
             let content_w = f32::from(width);
             let fit_w = (width - px(18.)).max(px(1.));
@@ -2656,23 +2690,27 @@ impl EditorView {
         let text_el = render_text_layer(&shape_entry, line_height);
         let layouts = self.editor.layouts.clone();
         let focus = self.editor.focus.clone();
+        let focus_prepaint = focus.clone();
+        let preserve_sel = self.preserve_active_selection;
         let readonly = self.readonly;
         let caret_pos = Rc::new(Cell::new(None));
         let caret_pos_writer = caret_pos.clone();
 
         let bg_canvas = canvas(
-            move |bounds, _, _| Geometry {
+            move |bounds, window, _| Geometry {
                 bounds,
                 shape: shape_entry,
                 line_height,
-                selection: theme.states.sel,
+                selection: super::resolve_selection_color(
+                    focus_prepaint.is_focused(window),
+                    preserve_sel,
+                    &theme,
+                ),
             },
             move |_, geometry, window, _| {
                 geometry.paint_code_pills(&theme, window);
                 geometry.paint_bg_spans(window);
-                if focus.is_focused(window) {
-                    geometry.paint_selection(selection, window);
-                }
+                geometry.paint_selection(selection, window);
                 if !readonly
                     && active
                     && caret_on
@@ -2875,7 +2913,7 @@ impl EditorView {
                 ),
                 shape: shape_entry.clone(),
                 line_height,
-                selection: theme.states.sel,
+                selection: theme.states.sel.into(),
             };
             probe.position(selection.head).map(|pt| f32::from(pt.x))
         } else {
@@ -2885,22 +2923,26 @@ impl EditorView {
         let text_layer = render_text_layer(&shape_entry, line_height);
         let layouts = self.editor.layouts.clone();
         let focus = self.editor.focus.clone();
+        let focus_prepaint = focus.clone();
+        let preserve_sel = self.preserve_active_selection;
         let readonly = self.readonly;
         let caret_pos = Rc::new(Cell::new(None));
         let caret_pos_writer = caret_pos.clone();
 
         let bg_canvas = canvas(
-            move |bounds, _, _| Geometry {
+            move |bounds, window, _| Geometry {
                 bounds,
                 shape: shape_entry,
                 line_height,
-                selection: theme.states.sel,
+                selection: super::resolve_selection_color(
+                    focus_prepaint.is_focused(window),
+                    preserve_sel,
+                    &theme,
+                ),
             },
             move |_bounds, geometry, window, _| {
                 geometry.paint_bg_spans(window);
-                if focus.is_focused(window) {
-                    geometry.paint_selection(selection, window);
-                }
+                geometry.paint_selection(selection, window);
                 if !readonly
                     && active
                     && caret_on
@@ -3515,6 +3557,18 @@ impl EditorView {
                 let code_spans = proj.code_spans().to_vec();
                 (proj.display, proj.runs, code_spans, links, None)
             }
+        } else if self.readonly {
+            let label = tip.raw_label.clone();
+            let text: SharedString = format!("未找到脚注 [^{label}] 的定义").into();
+            let run = TextRun {
+                len: text.len(),
+                font: font(theme.font()),
+                color: theme.text.secondary.into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            (text, vec![run], Vec::new(), Vec::new(), None)
         } else {
             let label = tip.raw_label.clone();
             let text: SharedString = format!("未找到脚注 [^{label}] 的定义，").into();
@@ -3855,10 +3909,12 @@ pub(super) fn render_rich_cell(
     cell_id: crate::features::table::Cell,
     projection: &Projection,
     selection: Option<Range<usize>>,
+    sel_color: Hsla,
     caret: Option<(usize, bool)>,
     width: Pixels,
     alignment: pumice_core::Alignment,
     cell_layouts: Option<std::rc::Rc<std::cell::RefCell<std::collections::HashMap<(usize, crate::features::table::Cell), super::CachedCellLayout>>>>,
+    render_epoch: u64,
     theme: Theme,
     window: &Window,
 ) -> AnyElement {
@@ -3872,8 +3928,8 @@ pub(super) fn render_rich_cell(
             .fold(px(0.), |total, sub| total + sub.height(line_height))
     };
     let scale_factor = window.scale_factor();
-    let selected_code_bg = mix(theme.markdown.inline_code_bg, theme.states.sel, 0.55).into();
-    let sel_color: Hsla = theme.states.sel.into();
+    let selected_code_bg =
+        Hsla::from(theme.markdown.inline_code_bg).blend(sel_color.opacity(0.65));
     let caret_color: Hsla = theme.accent.primary.into();
     let projection = projection.clone();
     let sublines_for_prepaint = sublines.clone();
@@ -3889,6 +3945,7 @@ pub(super) fn render_rich_cell(
                         projection: proj_for_prepaint.clone(),
                         alignment,
                         scale_factor,
+                        render_epoch,
                     },
                 );
             }

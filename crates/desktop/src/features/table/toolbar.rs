@@ -19,7 +19,7 @@ pub fn render_floating_toolbar<H: TableHost>(
     entity: &Entity<H>,
     cx: &App,
 ) -> Option<AnyElement> {
-    if range.end > host.doc_len() {
+    if host.is_readonly() || range.end > host.doc_len() {
         return None;
     }
     let theme = *cx.theme();

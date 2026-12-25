@@ -2779,7 +2779,6 @@ mod tests {
             col: 0,
             row_count: 3,
             col_count: 2,
-            is_multi_selection: false,
         });
         let model = ContextMenuModel::build(&snap, &default_shortcuts());
         assert_clean_dividers(&model.rows);
@@ -2914,7 +2913,6 @@ mod tests {
             col: 0,
             row_count: 3,
             col_count: 1,
-            is_multi_selection: false,
         });
         let model = ContextMenuModel::build(&snap, &default_shortcuts());
         let tbl = find_submenu(&model, SubmenuId::Table).unwrap();
