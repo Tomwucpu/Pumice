@@ -447,7 +447,7 @@ pub(crate) fn indent_columns_cm_from(mut cols: usize, s: &str) -> usize {
 }
 
 /// 按 CommonMark 4 列制表位规范计算前导缩进列宽。
-pub(crate) fn indent_columns_cm(s: &str) -> usize {
+pub fn indent_columns_cm(s: &str) -> usize {
     indent_columns_cm_from(0, s)
 }
 

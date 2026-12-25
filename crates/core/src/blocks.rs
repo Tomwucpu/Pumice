@@ -152,6 +152,31 @@ pub(crate) fn live_separator_lines(
     })
 }
 
+/// 顺序查找容器中的可见空段，连续分隔行共用一次边界扫描。
+pub(crate) fn visible_gap_lines<'a>(
+    text: &'a str,
+    starts: &'a [usize],
+    gap: Span,
+    bounds: Span,
+    quote_depth: usize,
+) -> impl Iterator<Item = usize> + 'a {
+    let first = bounds.start;
+    let lines = gap.start.saturating_sub(first)..gap.end.min(bounds.end).saturating_sub(first);
+    let is_gap = move |line: usize| {
+        let line = first + line;
+        let end = starts.get(line + 1).copied().unwrap_or(text.len());
+        let raw = &text[starts[line]..end];
+        if quote_depth == 0 {
+            raw.trim().is_empty()
+        } else {
+            crate::list::is_pure_quote_blank_line(raw)
+                && crate::list::quote_depth_of(raw) == quote_depth
+        }
+    };
+    live_separator_lines(is_gap, lines, bounds.len())
+        .filter_map(move |(line, hidden)| (!hidden && is_gap(line)).then_some(first + line))
+}
+
 /// 按块类型与度量配置返回 `(段前外边距, 段后外边距)`。
 pub fn margins_for(kind: TopBlockKind, metrics: &BlockMetrics) -> (f32, f32) {
     use TopBlockKind::*;
@@ -472,39 +497,10 @@ impl BlockTree {
             if gap_first >= gap_end {
                 return Vec::new();
             }
-            let total_lines = starts.len();
-            let pos = |i: usize| starts.get(i).copied().unwrap_or(text.len());
-            let line_slice = |i: usize| -> &str {
-                text.get(pos(i)..pos(i + 1))
-                    .unwrap_or("")
-                    .trim_end_matches(['\r', '\n'])
-            };
-            match quote_ctx {
-                None => {
-                    let line_is_blank = |i: usize| line_slice(i).trim().is_empty();
-                    live_separator_lines(line_is_blank, gap_first..gap_end, total_lines)
-                        .filter_map(|(line, hidden)| (!hidden).then_some(line))
-                        .collect()
-                }
-                Some(qc) => {
-                    let is_q_sep = |i: usize| {
-                        let s = line_slice(i);
-                        crate::list::is_pure_quote_blank_line(s)
-                            && crate::list::quote_depth_of(s) == qc.depth
-                    };
-                    (gap_first..gap_end)
-                        .filter(|&line| {
-                            is_q_sep(line)
-                                && !crate::list::is_live_hidden_quote_separator_line(
-                                    is_q_sep,
-                                    line,
-                                    qc.first_line,
-                                    qc.end_line,
-                                )
-                        })
-                        .collect()
-                }
-            }
+            let (bounds, depth) = quote_ctx.map_or((0..starts.len(), 0), |q| {
+                (q.first_line..q.end_line, q.depth)
+            });
+            visible_gap_lines(text, starts, gap_first..gap_end, bounds, depth).collect()
         }
 
         fn split_lists_and_quote_empties(

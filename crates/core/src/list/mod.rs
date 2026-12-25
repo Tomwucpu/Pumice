@@ -20,8 +20,8 @@ pub use model::{
     Continuation, IndentOptions, IndentSize, LinePrefix, ListEdit, ListItemKind, TaskMarker,
     continuation, continuation_with, continuation_with_style, format_ol_prefix,
     format_quote_prefix, format_task_prefix, format_task_prefix_with, format_ul_prefix,
-    format_ul_prefix_with, indent_preview_text, is_pure_quote_blank_line, parse_prefix,
-    parse_task_marker, quote_depth_of,
+    format_ul_prefix_with, indent_columns_cm, indent_preview_text, is_pure_quote_blank_line,
+    parse_prefix, parse_task_marker, quote_depth_of,
 };
 pub use renumber::{renumber, renumber_following};
 pub use visibility::{
@@ -29,7 +29,7 @@ pub use visibility::{
     plan_exit_to_visible_empty_paragraph,
 };
 
-pub(crate) use model::{ListItemPosition, classify_list_item_position, indent_columns_cm};
+pub(crate) use model::{ListItemPosition, classify_list_item_position};
 
 #[cfg(test)]
 mod tests {

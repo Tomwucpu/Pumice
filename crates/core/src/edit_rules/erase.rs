@@ -204,10 +204,9 @@ pub fn plan_erase_with(
                 .iter()
                 .any(|m| m.kind == crate::MathKind::Display && m.range.start <= at && at <= m.range.end);
         if !in_verbatim {
-            let nl = effective_newline(text, opts.default_line_ending);
             // 0. 跨两列表间的唯一可见空段前向删除：收拢合并为同一列表并顺延重排有序编号。
             if let Some(plan) =
-                plan_collapse_empty_paragraph_between_lists(text, sel, true, opts.clone(), nl)
+                plan_collapse_empty_paragraph_between_lists(text, sel, true, opts.clone())
             {
                 return Some(plan);
             }
@@ -359,10 +358,9 @@ pub fn plan_erase_with(
         }
         // 代码块正文内禁用列表/引用/标题前缀剥离及 `\n\n` 双换行合并，退格严格只删单个字素或换行符。
         if !in_code_block {
-            let nl = effective_newline(text, opts.default_line_ending);
             // 0. 两列表间唯一可见空段退格：收拢合并为同一列表并顺延重排有序编号。
             if let Some(plan) =
-                plan_collapse_empty_paragraph_between_lists(text, sel, false, opts.clone(), nl)
+                plan_collapse_empty_paragraph_between_lists(text, sel, false, opts.clone())
             {
                 return Some(plan);
             }
@@ -508,7 +506,12 @@ pub fn plan_erase_with(
                         }
                         // 顶层/引用内一级空列表项：统一退出至可见空段，防止光标落入隐藏分隔空行。
                         if is_empty_item
-                            && let Some(plan) = plan_empty_item_enter(text, sel, opts.clone(), nl)
+                            && let Some(plan) = plan_empty_item_enter(
+                                text,
+                                sel,
+                                opts.clone(),
+                                effective_newline(text, opts.default_line_ending),
+                            )
                         {
                             return Some(plan);
                         }
@@ -570,7 +573,11 @@ pub fn plan_erase_with(
                                 }
                             }
                         }
-                        if let Some(plan) = plan_empty_quote_enter(text, sel, nl) {
+                        if let Some(plan) = plan_empty_quote_enter(
+                            text,
+                            sel,
+                            effective_newline(text, opts.default_line_ending),
+                        ) {
                             return Some(plan);
                         }
                     }

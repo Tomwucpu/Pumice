@@ -1553,19 +1553,18 @@ impl EditorView {
         }
 
         let line_text = doc.slice(line_start..line_end);
-        let mut item_depth =
-            syntax_live.map_or(0, |s| s.item_depth_on_line(line_start, &line_text));
-        let soft_break_list_hide = if self.editor.soft_break_line == Some(line)
-            && item_depth == 0
-            && let Some(s) = syntax_live
-            && let Some((inherited_depth, hide)) =
-                soft_break_list_alignment(doc, s, line, &line_text, line_start, line_end)
-        {
-            item_depth = inherited_depth;
-            Some(hide)
-        } else {
-            None
-        };
+        let (item_depth, live_list_indent_hide) = syntax_live.map_or((0, None), |s| {
+            resolve_live_list_alignment(
+                doc,
+                s,
+                line,
+                &line_text,
+                line_start,
+                line_end,
+                self.editor.soft_break_line == Some(line),
+                marked,
+            )
+        });
         let line_task = syntax_live.and_then(|s| {
             let index = s.tasks.partition_point(|task| task.range.end <= line_start);
             s.tasks.get(index).filter(|task| task.range.start < line_end)
@@ -1648,10 +1647,7 @@ impl EditorView {
         let current = self.editor.current_hit();
         let in_code = mode.is_source() && code_meta.is_some();
         let list_indent_hide = (!in_code && !empty_placeholder)
-            .then(|| {
-                soft_break_list_hide
-                    .or_else(|| syntax_live.and_then(|s| s.list_indent_hide_range(line_start, &line_text)))
-            })
+            .then_some(live_list_indent_hide)
             .flatten()
             .filter(|hide| hide.start >= start && hide.end <= span.end);
         let first_line_indent = if !mode.is_source()
@@ -3948,51 +3944,147 @@ fn unordered_bullet_kind(item_depth: usize) -> UnorderedBulletKind {
     }
 }
 
-/// 当光标位于 `Shift+Enter` 刚创建的临时空白列表续行上时，从上方所属列表项继承缩进层级与需隐藏的前导续行空白。
-fn soft_break_list_alignment(
+/// 计算实时模式下当前行的列表嵌套深度与需隐藏的前导缩进区间。
+/// 当该行是活跃的 `Shift+Enter` 临时软换行续行时，即使外层祖先列表项包裹导致
+/// `item_depth_on_line` 返回小于真实层级的正数（如第 3 层后接第 2/3 层兄弟项时返回 1 或 2），
+/// 仍优先按所属列表项对齐，避免光标向左跳偏。
+#[allow(clippy::too_many_arguments)]
+fn resolve_live_list_alignment(
     doc: &pumice_core::Document,
     syntax: &Markdown,
     line: usize,
     line_text: &str,
     line_start: usize,
     line_end: usize,
+    is_soft_break_line: bool,
+    marked: Option<&Range<usize>>,
+) -> (usize, Option<Range<usize>>) {
+    let parsed_depth = syntax.item_depth_on_line(line_start, line_text);
+    if is_soft_break_line
+        && let Some((inherited_depth, hide)) =
+            soft_break_list_alignment(doc, syntax, line, line_text, line_start, line_end, marked)
+    {
+        return (inherited_depth, Some(hide));
+    }
+    let hide = syntax.list_indent_hide_range(line_start, line_text);
+    (parsed_depth, hide)
+}
+
+/// 当光标位于 `Shift+Enter` 刚创建的临时空白列表续行（含 IME 预编辑态）上时，
+/// 按引用层级与 CommonMark 缩进列宽从上方所属列表项继承缩进层级与需隐藏的前导续行空白。
+pub(super) fn soft_break_list_alignment(
+    doc: &pumice_core::Document,
+    syntax: &Markdown,
+    line: usize,
+    line_text: &str,
+    line_start: usize,
+    line_end: usize,
+    marked: Option<&Range<usize>>,
 ) -> Option<(usize, Range<usize>)> {
     if line == 0 || line_text.is_empty() {
         return None;
     }
-    let hide = if line_text.bytes().all(|b| b == b' ' || b == b'\t') {
-        line_start..line_end
-    } else if let Some(pre) = pumice_core::parse_prefix(line_text)
-        && pre.marker.is_empty()
-        && !pre.quote.is_empty()
-        && !pre.indent.is_empty()
-        && !pre.has_content
-    {
-        (line_start + pre.quote.len())..line_end
-    } else {
+    if syntax.code_block_at(line_start).is_some() || syntax.html_block_at(line_start).is_some() {
         return None;
+    }
+    let (prefix_text, hide_end) = if let Some(m) = marked
+        && m.start >= line_start
+        && m.end <= line_end
+    {
+        if m.end != line_end {
+            return None;
+        }
+        (&line_text[..m.start - line_start], m.start)
+    } else {
+        (line_text, line_end)
     };
+    if prefix_text.is_empty() {
+        return None;
+    }
+    let (cur_quote_depth, cur_indent, hide) =
+        if prefix_text.bytes().all(|b| b == b' ' || b == b'\t') {
+            (0usize, prefix_text, line_start..hide_end)
+        } else if let Some(pre) = pumice_core::parse_prefix(prefix_text)
+            && pre.marker.is_empty()
+            && !pre.quote.is_empty()
+            && !pre.indent.is_empty()
+            && !pre.has_content
+        {
+            let qd = pumice_core::list::quote_depth_of(&pre.quote);
+            (
+                qd,
+                &prefix_text[pre.quote.len()..],
+                (line_start + pre.quote.len())..hide_end,
+            )
+        } else {
+            return None;
+        };
+    let cur_indent_cols = pumice_core::list::indent_columns_cm(cur_indent);
+    if cur_indent_cols == 0 {
+        return None;
+    }
+
     let mut scan = line;
     while scan > 0 {
         scan -= 1;
         let ps = doc.line_start(scan);
         let pe = doc.line_end(scan);
         let ptext = doc.slice(ps..pe);
-        if ptext.trim().is_empty() {
-            continue;
-        }
-        if let Some(pre) = pumice_core::parse_prefix(&ptext)
-            && pre.marker.is_empty()
-            && !pre.quote.is_empty()
-            && !pre.has_content
-        {
-            continue;
+        let p_pre = pumice_core::parse_prefix(&ptext);
+        let p_quote_depth = p_pre
+            .as_ref()
+            .map_or(0, |pre| pumice_core::list::quote_depth_of(&pre.quote));
+        if cur_quote_depth == 0 {
+            if ptext.trim().is_empty() {
+                if ptext.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            if p_quote_depth != 0 {
+                break;
+            }
+        } else {
+            if p_quote_depth != cur_quote_depth {
+                break;
+            }
+            if let Some(pre) = p_pre.as_ref()
+                && pre.marker.is_empty()
+                && !pre.has_content
+            {
+                if pre.indent.is_empty() {
+                    break;
+                }
+                continue;
+            }
         }
         let depth = syntax.item_depth_on_line(ps, &ptext);
-        if depth > 0 {
+        if depth == 0 {
+            break;
+        }
+        if let Some(pre) = p_pre.as_ref()
+            && !pre.marker.is_empty()
+        {
+            if pumice_core::list::indent_columns_cm(&pre.indent) < cur_indent_cols {
+                return Some((depth, hide));
+            }
+            continue;
+        }
+        let p_after_quote = if cur_quote_depth == 0 {
+            ptext.as_str()
+        } else if let Some(pre) = p_pre.as_ref() {
+            &ptext[pre.quote.len()..]
+        } else {
+            break;
+        };
+        let p_ws_len = p_after_quote
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        let p_indent_cols = pumice_core::list::indent_columns_cm(&p_after_quote[..p_ws_len]);
+        if p_indent_cols <= cur_indent_cols {
             return Some((depth, hide));
         }
-        break;
     }
     None
 }
@@ -4235,7 +4327,7 @@ mod tests {
         let ls = doc.line_start(4);
         let le = doc.line_end(4);
         assert_eq!(
-            soft_break_list_alignment(&doc, &md, 4, &doc.slice(ls..le), ls, le),
+            soft_break_list_alignment(&doc, &md, 4, &doc.slice(ls..le), ls, le, None),
             Some((4, ls..le))
         );
 
@@ -4246,7 +4338,7 @@ mod tests {
         let ls = doc_ol.line_start(1);
         let le = doc_ol.line_end(1);
         assert_eq!(
-            soft_break_list_alignment(&doc_ol, &md_ol, 1, &doc_ol.slice(ls..le), ls, le),
+            soft_break_list_alignment(&doc_ol, &md_ol, 1, &doc_ol.slice(ls..le), ls, le, None),
             Some((1, ls..le))
         );
 
@@ -4257,7 +4349,7 @@ mod tests {
         let ls = doc_ql.line_start(1);
         let le = doc_ql.line_end(1);
         assert_eq!(
-            soft_break_list_alignment(&doc_ql, &md_ql, 1, &doc_ql.slice(ls..le), ls, le),
+            soft_break_list_alignment(&doc_ql, &md_ql, 1, &doc_ql.slice(ls..le), ls, le, None),
             Some((1, (ls + 2)..le))
         );
 
@@ -4268,8 +4360,211 @@ mod tests {
         let ls = doc_ce.line_start(2);
         let le = doc_ce.line_end(2);
         assert_eq!(
-            soft_break_list_alignment(&doc_ce, &md_ce, 2, &doc_ce.slice(ls..le), ls, le),
+            soft_break_list_alignment(&doc_ce, &md_ce, 2, &doc_ce.slice(ls..le), ls, le, None),
             None
+        );
+    }
+
+    #[test]
+    fn resolve_live_list_alignment_fixes_nested_soft_break_with_following_siblings_and_ime() {
+        use super::resolve_live_list_alignment;
+
+        // 1. 第 3 层无序列表后接同级第 3 层兄弟项：解析深度因外层包裹为 2，软换行必须仍对齐到 3。
+        let l3_same_sib = "- a\n  - b\n    - c\n      \n    - d";
+        let doc = pumice_core::Document::new(l3_same_sib);
+        let md = pumice_core::Markdown::parse(l3_same_sib);
+        let ls = doc.line_start(3);
+        let le = doc.line_end(3);
+        let line_text = doc.slice(ls..le);
+        assert_eq!(md.item_depth_on_line(ls, &line_text), 2);
+        assert_eq!(
+            resolve_live_list_alignment(&doc, &md, 3, &line_text, ls, le, true, None),
+            (3, Some(ls..le))
+        );
+        // 非活跃软换行行仍沿用解析深度。
+        assert_eq!(
+            resolve_live_list_alignment(&doc, &md, 3, &line_text, ls, le, false, None),
+            (2, Some(ls..le))
+        );
+
+        // 2. 第 3 层与第 4 层无序列表后接第 2 层外层兄弟项：解析深度为 1，软换行必须分别对齐到 3 与 4。
+        let l3_outer_sib = "- a\n  - b\n    - c\n      \n  - b2";
+        let doc3 = pumice_core::Document::new(l3_outer_sib);
+        let md3 = pumice_core::Markdown::parse(l3_outer_sib);
+        let ls3 = doc3.line_start(3);
+        let le3 = doc3.line_end(3);
+        let text3 = doc3.slice(ls3..le3);
+        assert_eq!(md3.item_depth_on_line(ls3, &text3), 1);
+        assert_eq!(
+            resolve_live_list_alignment(&doc3, &md3, 3, &text3, ls3, le3, true, None),
+            (3, Some(ls3..le3))
+        );
+
+        let l4_outer_sib = "- a\n  - b\n    - c\n      - d\n        \n  - b2";
+        let doc4 = pumice_core::Document::new(l4_outer_sib);
+        let md4 = pumice_core::Markdown::parse(l4_outer_sib);
+        let ls4 = doc4.line_start(4);
+        let le4 = doc4.line_end(4);
+        let text4 = doc4.slice(ls4..le4);
+        assert_eq!(md4.item_depth_on_line(ls4, &text4), 1);
+        assert_eq!(
+            resolve_live_list_alignment(&doc4, &md4, 4, &text4, ls4, le4, true, None),
+            (4, Some(ls4..le4))
+        );
+
+        // 3. 第 2 层后接第 2 层兄弟项、连续两次 Shift+Enter、Tab 缩进与含 `>` 字符正文。
+        let l2_sib = "- a\n  - b\n    \n  - b2";
+        let doc2 = pumice_core::Document::new(l2_sib);
+        let md2 = pumice_core::Markdown::parse(l2_sib);
+        let ls2 = doc2.line_start(2);
+        let le2 = doc2.line_end(2);
+        assert_eq!(
+            resolve_live_list_alignment(&doc2, &md2, 2, &doc2.slice(ls2..le2), ls2, le2, true, None),
+            (2, Some(ls2..le2))
+        );
+
+        let dbl_sb = "- a\n  - b\n    - c > d\n      \n      \n  - b2";
+        let doc_dbl = pumice_core::Document::new(dbl_sb);
+        let md_dbl = pumice_core::Markdown::parse(dbl_sb);
+        let ls_dbl = doc_dbl.line_start(4);
+        let le_dbl = doc_dbl.line_end(4);
+        assert_eq!(
+            resolve_live_list_alignment(
+                &doc_dbl,
+                &md_dbl,
+                4,
+                &doc_dbl.slice(ls_dbl..le_dbl),
+                ls_dbl,
+                le_dbl,
+                true,
+                None
+            ),
+            (3, Some(ls_dbl..le_dbl))
+        );
+
+        let tab_l3 = "- a\n\t- b\n\t\t- c\n\t\t\t\n\t- b2";
+        let doc_tab = pumice_core::Document::new(tab_l3);
+        let md_tab = pumice_core::Markdown::parse(tab_l3);
+        let ls_tab = doc_tab.line_start(3);
+        let le_tab = doc_tab.line_end(3);
+        assert_eq!(
+            resolve_live_list_alignment(
+                &doc_tab,
+                &md_tab,
+                3,
+                &doc_tab.slice(ls_tab..le_tab),
+                ls_tab,
+                le_tab,
+                true,
+                None
+            ),
+            (3, Some(ls_tab..le_tab))
+        );
+
+        // 4. 有序列表、任务列表与引用内第 3 层列表。
+        let ol_l3 = "1. a\n   1. b\n      1. c\n         \n   2. b2";
+        let doc_ol = pumice_core::Document::new(ol_l3);
+        let md_ol = pumice_core::Markdown::parse(ol_l3);
+        let ls_ol = doc_ol.line_start(3);
+        let le_ol = doc_ol.line_end(3);
+        assert_eq!(
+            resolve_live_list_alignment(
+                &doc_ol,
+                &md_ol,
+                3,
+                &doc_ol.slice(ls_ol..le_ol),
+                ls_ol,
+                le_ol,
+                true,
+                None
+            ),
+            (3, Some(ls_ol..le_ol))
+        );
+
+        let task_l3 = "- [ ] a\n  - [ ] b\n    - [ ] c\n      \n  - [ ] b2";
+        let doc_task = pumice_core::Document::new(task_l3);
+        let md_task = pumice_core::Markdown::parse(task_l3);
+        let ls_task = doc_task.line_start(3);
+        let le_task = doc_task.line_end(3);
+        assert_eq!(
+            resolve_live_list_alignment(
+                &doc_task,
+                &md_task,
+                3,
+                &doc_task.slice(ls_task..le_task),
+                ls_task,
+                le_task,
+                true,
+                None
+            ),
+            (3, Some(ls_task..le_task))
+        );
+
+        let quote_l3 = "> - a\n>   - b\n>     - c > d\n>       \n>   - b2";
+        let doc_ql = pumice_core::Document::new(quote_l3);
+        let md_ql = pumice_core::Markdown::parse(quote_l3);
+        let ls_ql = doc_ql.line_start(3);
+        let le_ql = doc_ql.line_end(3);
+        assert_eq!(
+            resolve_live_list_alignment(
+                &doc_ql,
+                &md_ql,
+                3,
+                &doc_ql.slice(ls_ql..le_ql),
+                ls_ql,
+                le_ql,
+                true,
+                None
+            ),
+            (3, Some((ls_ql + 2)..le_ql))
+        );
+
+        // 5. IME 预编辑态：syntax 尚未重解析，但仍保持深度 3 并仅隐藏前导 6 空格。
+        let ime_base = "- a\n  - b\n    - c\n      \n  - b2";
+        let mut md_ime = pumice_core::Markdown::parse(ime_base);
+        let insert_at = pumice_core::Document::new(ime_base).line_end(3);
+        md_ime.shift_for_composition(insert_at, 0, 2);
+        let doc_ime = pumice_core::Document::new(ime_base).overlay(insert_at..insert_at, "ni");
+        let ls_ime = doc_ime.line_start(3);
+        let le_ime = doc_ime.line_end(3);
+        let marked = insert_at..(insert_at + 2);
+        assert_eq!(
+            resolve_live_list_alignment(
+                &doc_ime,
+                &md_ime,
+                3,
+                &doc_ime.slice(ls_ime..le_ime),
+                ls_ime,
+                le_ime,
+                true,
+                Some(&marked)
+            ),
+            (3, Some(ls_ime..insert_at))
+        );
+
+        // 6. 外层续段（第 3 层之后隔空行回到第 1 层续段）按 Shift+Enter 保持深度 1，不误吸第 3 层；
+        // 无空行时的 lazy continuation 本身归属第 3 层，则与上一行保持一致。
+        let outer_cont = "- a\n  - b\n    - c\n\n  outer\n  \n- a2";
+        let doc_oc = pumice_core::Document::new(outer_cont);
+        let md_oc = pumice_core::Markdown::parse(outer_cont);
+        assert_eq!(
+            md_oc.item_depth_on_line(doc_oc.line_start(4), &doc_oc.slice(doc_oc.line_start(4)..doc_oc.line_end(4))),
+            1
+        );
+        let ls_oc = doc_oc.line_start(5);
+        let le_oc = doc_oc.line_end(5);
+        assert_eq!(
+            resolve_live_list_alignment(
+                &doc_oc,
+                &md_oc,
+                5,
+                &doc_oc.slice(ls_oc..le_oc),
+                ls_oc,
+                le_oc,
+                true,
+                None
+            ),
+            (1, Some(ls_oc..le_oc))
         );
     }
 }

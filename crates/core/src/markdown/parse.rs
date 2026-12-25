@@ -7,7 +7,7 @@ use super::model::{
     HtmlBlock, InlineSpan, ItemMark, Link, LinkDefSpan, Mark, Markdown, MarkdownOptions, MathKind,
     Picture, PictureSizing, Replacement, Span, Style, Styled, Task, normalize_footnote_key,
 };
-use crate::blocks::AlertKind;
+use crate::blocks::{AlertKind, visible_gap_lines};
 use super::scanners::{
     build_skip_ranges, scan_bare_urls, scan_cjk_emphasis, scan_emoji, scan_escapes,
     scan_highlights, scan_ruby_tags, scan_sup_sub, scan_undefined_footnotes, text_replacement,
@@ -196,6 +196,12 @@ fn line_of(starts: &[usize], offset: usize) -> usize {
     starts
         .partition_point(|start| *start <= offset)
         .saturating_sub(1)
+}
+
+/// 跟踪同一 CommonMark 列表中的 Live 编号与上一项末行。
+struct OpenList {
+    next_number: Option<u64>,
+    last_item_line: Option<usize>,
 }
 
 /// 块级容器优先级，保证同区间起止时外层容器恒排在内层子块之前。
@@ -1258,8 +1264,7 @@ impl Markdown {
         let mut link: Option<Link> = None;
         let mut blocks: Vec<Block> = Vec::new();
         let mut open: Vec<(BlockKind, usize)> = Vec::new();
-        let mut lists: Vec<bool> = Vec::new();
-        let mut list_counters: Vec<Option<u64>> = Vec::new();
+        let mut lists: Vec<OpenList> = Vec::new();
         let mut html_stack = Vec::new();
         let mut in_raw_html_block = false;
         let mut in_raw_html_paragraph = false;
@@ -1657,15 +1662,18 @@ impl Markdown {
                     None
                 }
                 Event::Start(Tag::List(start)) => {
-                    let ordered = start.is_some();
-                    lists.push(ordered);
-                    list_counters.push(start);
-                    open.push((BlockKind::List { ordered }, range.start));
+                    lists.push(OpenList {
+                        next_number: start,
+                        last_item_line: None,
+                    });
+                    open.push((
+                        BlockKind::List { ordered: start.is_some() },
+                        range.start,
+                    ));
                     None
                 }
                 Event::End(TagEnd::List(_)) => {
                     lists.pop();
-                    list_counters.pop();
                     close_block_trimmed(&mut open, &mut blocks, text, range.end, &starts);
                     None
                 }
@@ -1676,12 +1684,35 @@ impl Markdown {
                     let item_range = range.start..item_end;
                     open.push((
                         BlockKind::ListItem {
-                            ordered: lists.last().copied().unwrap_or(false),
+                            ordered: lists.last().is_some_and(|list| list.next_number.is_some()),
                         },
                         item_range.start,
                     ));
                     result.items.push(item_range.clone());
                     let prefix = prefix_marker(source, "-+*.");
+                    if let Some(list) = lists.last_mut()
+                        && let Some(counter) = &mut list.next_number
+                    {
+                        // 块树按可见空段拆开松散列表，编号在相同的边界重新读取源码起始值。
+                        let previous = list
+                            .last_item_line
+                            .replace(line_of(&starts, item_end.saturating_sub(1)));
+                        if let Some(previous) = previous
+                            && prefix > 0
+                            && visible_gap_lines(
+                                text,
+                                &starts,
+                                previous + 1..line_of(&starts, range.start),
+                                0..starts.len(),
+                                outer_quotes,
+                            )
+                            .next()
+                            .is_some()
+                            && let Ok(number) = source[..prefix - 1].trim().parse()
+                        {
+                            *counter = number;
+                        }
+                    }
                     let trailing = if prefix > 0 {
                         let after = &source.as_bytes()[prefix..];
                         match after.first().copied() {
@@ -1709,7 +1740,9 @@ impl Markdown {
                         let last = source.as_bytes()[prefix - 1];
                         let ordered = matches!(last, b'.' | b')');
                         let visual_num = if ordered {
-                            if let Some(Some(counter)) = list_counters.last_mut() {
+                            if let Some(counter) =
+                                lists.last_mut().and_then(|list| list.next_number.as_mut())
+                            {
                                 let current = *counter;
                                 *counter = counter.saturating_add(1);
                                 Some(current)

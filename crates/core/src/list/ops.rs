@@ -10,14 +10,15 @@
 use std::collections::BTreeMap;
 
 use crate::document::Selection;
-use crate::edit_rules::{EditOptions, EditPlan};
+use crate::edit_rules::{EditOptions, EditPlan, effective_newline};
 use crate::markdown::{BlockKind, Markdown, MathKind, OrderedListStyle};
 
 use super::indent::plan_list_outdent;
 use super::model::{
     DocLine, IndentOptions, ListDoc, ListEdit, ListFormatCtx, ListItemKind, ListStyle,
     OrderedLevel, PrefixRewrite, adjust_indent_by_delta, apply_prefix_rewrites, format_ol_prefix,
-    format_task_prefix_with, format_ul_prefix_with, indent_columns_cm_from, strip_innermost_quote,
+    format_task_prefix_with, format_ul_prefix_with, indent_columns_cm_from, parse_prefix,
+    strip_innermost_quote,
 };
 use super::renumber::collect_renumber_rewrites;
 use super::visibility::{
@@ -598,13 +599,59 @@ pub fn plan_collapse_empty_paragraph_between_lists(
     sel: Selection,
     forward: bool,
     opts: EditOptions,
-    nl: &str,
 ) -> Option<EditPlan> {
     if !sel.range().is_empty() {
         return None;
     }
     let at = sel.range().start;
+    let line_start = text.get(..at)?.rfind('\n').map_or(0, |pos| pos + 1);
+    let raw = text[line_start..].split('\n').next()?;
+    let line = raw.strip_suffix('\r').unwrap_or(raw);
+    let prefix = parse_prefix(line);
+    let quote_depth = prefix.as_ref().map_or(0, |p| p.quote_depth());
+    let line_end = line_start + line.len();
+    let on_empty_paragraph = if quote_depth == 0 {
+        at == line_start && line.trim().is_empty()
+    } else {
+        let quote_end = prefix.as_ref()?.quote.len();
+        (at == line_start + quote_end || at == line_end) && line[quote_end..].trim().is_empty()
+    };
+
+    // 先用光标附近的四行排除普通字素删除，再构建含列表归属关系的全文行表。
+    let gap_start = if on_empty_paragraph {
+        text[..line_start.checked_sub(1)?]
+            .rfind('\n')
+            .map_or(0, |pos| pos + 1)
+    } else if forward && at == line_end {
+        line_start + raw.len() + 1
+    } else {
+        return None;
+    };
+    let mut nearby_lines = text.get(gap_start..)?.split('\n');
+    for _ in 0..3 {
+        let raw = nearby_lines.next()?;
+        let is_gap = if quote_depth == 0 {
+            raw.trim().is_empty()
+        } else {
+            parse_prefix(raw).is_some_and(|p| {
+                p.quote_depth() == quote_depth && raw[p.quote.len()..].trim().is_empty()
+            })
+        };
+        if !is_gap {
+            return None;
+        }
+    }
+    let lower = nearby_lines.next()?;
+    let lower_prefix = parse_prefix(lower.strip_suffix('\r').unwrap_or(lower))?;
+    if lower_prefix.marker.is_empty()
+        || !lower_prefix.indent.is_empty()
+        || lower_prefix.quote_depth() != quote_depth
+    {
+        return None;
+    }
+
     let doc = ListDoc::parse(text);
+    let nl = effective_newline(text, opts.default_line_ending);
     let lines = &doc.lines;
     let idx = doc.line_at_offset(at);
     let cur = lines.get(idx)?;
@@ -1013,6 +1060,21 @@ pub(crate) fn plan_cancel_selected_level1_items(
     let span_end_line = doc.subtree_end(last_item);
 
     let (q_first, q_end) = doc.quote_block_bounds(first_item, qd);
+    // 段落拼装只接收同一容器中的连续列表项，避免覆盖中间的独立块。
+    if last_item >= q_end
+        || targets.windows(2).any(|pair| {
+            let first_gap = doc.subtree_end(pair[0]) + 1;
+            let next_item = pair[1];
+            !lines[next_item].same_quote(&lines[first_item])
+                || first_gap > next_item
+                || next_item - first_gap >= 3
+                || lines[first_gap..next_item]
+                    .iter()
+                    .any(|line| line.in_literal || !line.is_gap_for(qd))
+        })
+    {
+        return None;
+    }
     let prev_outside = (q_first..first_item)
         .rev()
         .find(|&i| !lines[i].is_gap_for(qd));
@@ -1121,7 +1183,10 @@ pub(crate) fn plan_cancel_selected_level1_items(
         lines[first_item].start
     };
 
-    let tail_end_line = next_outside.and_then(|n| split_tail_end_line(doc, n, qd));
+    // 可见空段或不同类型的列表标记已经划定独立列表的边界。
+    let tail_end_line = next_outside
+        .filter(|&n| gap_after < 3 && lists_compatible_for_merge(&lines[last_item], &lines[n]))
+        .and_then(|n| split_tail_end_line(doc, n, qd));
     let range_end = if let Some(te) = tail_end_line {
         lines[te].raw_end
     } else if need_outer_next_sep {
@@ -1283,28 +1348,25 @@ pub fn plan_list_format_toggle(
             return (to_edit_plan(edit), true);
         }
 
-        // 嵌套子列表取消：在父项缩进内转为独立续段（`\n\n`），孙子项同步左移。
+        // 嵌套项或跨块选区逐行取消。保留已有分隔与字面块，并同步左移有效的子项。
         let span_start = lines[span_first].start;
         let span_end = lines[span_last].raw_end;
         let mut out = String::new();
         let mut tracked_caret: Option<usize> = None;
         let mut active_shift: Option<(usize, isize)> = None;
-        let mut prev_was_target_para = false;
-        let qd = lines[target_indices[0]].quote_depth;
-        let quote_sep = lines[target_indices[0]].quote_sep();
-        let para_sep = if qd == 0 {
-            format!("{nl}{nl}")
-        } else {
-            format!("{nl}{quote_sep}{nl}")
-        };
+        let mut previous_target_depth = None;
 
         for idx in span_first..=span_last {
             let l = &lines[idx];
             let raw_no_cr = &text[l.start..l.end];
+            if idx > span_first {
+                out.push_str(&text[lines[idx - 1].end..l.start]);
+            }
             if is_target_line(l) {
-                if prev_was_target_para {
-                    out.push_str(&para_sep);
-                } else if idx > span_first {
+                if let Some(depth) = previous_target_depth {
+                    if depth == l.quote_depth {
+                        out.push_str(&l.quote_sep());
+                    }
                     out.push_str(nl);
                 }
                 let out_row_start = span_start + out.len();
@@ -1318,14 +1380,14 @@ pub fn plan_list_format_toggle(
                 }
                 let shift = l.content_col.saturating_sub(l.indent_cols) as isize;
                 active_shift = Some((l.quote_depth, -shift));
-                prev_was_target_para = true;
-            } else if l.is_gap_for(qd) {
-                continue;
+                previous_target_depth = Some(l.quote_depth);
             } else {
-                if idx > span_first {
-                    out.push_str(nl);
-                }
-                if let Some((pqd, delta)) = active_shift
+                if l.in_literal || l.is_blank || l.is_quote_blank {
+                    out.push_str(raw_no_cr);
+                    if l.in_literal {
+                        active_shift = None;
+                    }
+                } else if let Some((pqd, delta)) = active_shift
                     && l.quote_depth == pqd
                     && delta != 0
                 {
@@ -1337,7 +1399,7 @@ pub fn plan_list_format_toggle(
                 } else {
                     out.push_str(raw_no_cr);
                 }
-                prev_was_target_para = false;
+                previous_target_depth = None;
             }
         }
         if lines[span_last].raw_end > lines[span_last].end {

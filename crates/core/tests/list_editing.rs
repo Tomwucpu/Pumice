@@ -736,3 +736,88 @@ fn list_format_toggle_loose_child_sync_and_cancel() {
     );
     assert_eq!(cancel_q, "> A\n>\n> B");
 }
+
+#[test]
+fn cancelling_list_items_preserves_intervening_blocks_and_quote_boundaries() {
+    for (src, expected) in [
+        (
+            "- 甲\r\n\r\n```\r\n保留\r\n```\r\n\r\n- 乙",
+            "甲\r\n\r\n```\r\n保留\r\n```\r\n\r\n乙",
+        ),
+        (
+            "> - 甲\n>\n> ```\n> 保留\n> ```\n>\n> - 乙",
+            "> 甲\n>\n> ```\n> 保留\n> ```\n>\n> 乙",
+        ),
+        ("> - 甲\n\n> - 乙", "> 甲\n\n> 乙"),
+        ("> - \n\n> - ", "> \n\n> "),
+    ] {
+        let (out, _) = apply_fmt(
+            src,
+            Selection {
+                anchor: 0,
+                head: src.len(),
+            },
+            FormatCmd::UnorderedList,
+            EditOptions::default(),
+        );
+        assert_eq!(out, expected);
+    }
+}
+
+#[test]
+fn cancelling_list_item_preserves_independent_ordered_list_numbers() {
+    let (out, _) = apply_fmt(
+        "- first\n\n\n\n7. keep\n8. keep",
+        Selection::caret(3),
+        FormatCmd::UnorderedList,
+        EditOptions::default(),
+    );
+    assert_eq!(out, "first\n\n\n\n7. keep\n8. keep");
+
+    // 同类型列表也以可见空段为界，保留下方独立的起始编号。
+    let (out, _) = apply_fmt(
+        "1. first\n\n\n\n7. keep\n8. keep",
+        Selection::caret(4),
+        FormatCmd::OrderedList,
+        EditOptions::default(),
+    );
+    assert_eq!(out, "first\n\n\n\n7. keep\n8. keep");
+}
+
+#[test]
+fn live_ordered_numbers_restart_at_visible_top_level_or_quote_gap() {
+    for (src, caret) in [("1. a\n2. \n3. b", 8), ("> 1. a\n> 2. \n> 3. b", 12)] {
+        let (out, _) = apply_enter(src, caret, false, EditOptions::default());
+        let md = Markdown::parse(&out);
+        assert_eq!(
+            md.item_marks.iter().map(|item| item.number).collect::<Vec<_>>(),
+            [Some(1), Some(1)]
+        );
+    }
+
+    // 隐藏分隔行不打断同一个有序列表的显示编号。
+    for src in ["1. a\n\n7. b", "> 1. a\n>\n> 7. b"] {
+        let md = Markdown::parse(src);
+        assert_eq!(
+            md.item_marks.iter().map(|item| item.number).collect::<Vec<_>>(),
+            [Some(1), Some(2)]
+        );
+    }
+}
+
+#[test]
+fn quote_empty_paragraph_parity_survives_chunking_a_long_separator_run() {
+    let separator_count = 4096;
+    let text = format!("> 甲\n{}> 乙", ">\n".repeat(separator_count));
+    let md = Markdown::parse(&text);
+    let tree = BlockTree::build(&text, &md);
+    let empty_lines = tree
+        .items
+        .iter()
+        .flat_map(|chunk| &chunk.children)
+        .filter(|child| child.kind == TopBlockKind::Empty)
+        .map(|child| child.first_line);
+
+    // 分片边界不改变空引用段的可见奇偶性，且保留末尾隐藏分隔行。
+    assert!(empty_lines.eq((2..separator_count).step_by(2)));
+}

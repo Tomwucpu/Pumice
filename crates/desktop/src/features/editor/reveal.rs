@@ -612,7 +612,7 @@ pub(super) fn step_visual_selection(
     if forward {
         let mut pos = head;
         // 1. 跳过当前位置起始的隐藏定界符（如进入 `**` 或跨出 `**`）。
-        loop {
+        while pos < line_end {
             if let Some((tok, _)) = hidden_marks
                 .iter()
                 .find(|(tok, _)| tok.start <= pos && pos < tok.end)
@@ -635,7 +635,7 @@ pub(super) fn step_visual_selection(
             pos = doc.grapheme(pos, true).min(line_end);
         }
         // 3. 配平紧邻其后的闭合定界符（扩选已含开定界符）或跳过收缩后悬空的开定界符。
-        loop {
+        while pos < line_end {
             if let Some((tok, _)) = hidden_marks.iter().find(|(tok, owner)| {
                 tok.start == pos
                     && ((tok.start > owner.start && anchor <= owner.start)
@@ -650,7 +650,7 @@ pub(super) fn step_visual_selection(
     } else {
         let mut pos = head;
         // 1. 跳过紧贴左侧的隐藏定界符。
-        loop {
+        while pos > line_min {
             if let Some((tok, _)) = hidden_marks
                 .iter()
                 .find(|(tok, _)| tok.start < pos && pos <= tok.end)
@@ -673,7 +673,7 @@ pub(super) fn step_visual_selection(
             pos = doc.grapheme(pos, false).max(line_min);
         }
         // 3. 配平紧邻其前的开定界符（扩选已含闭定界符）或跳过收缩后悬空的开定界符。
-        loop {
+        while pos > line_min {
             if let Some((tok, _)) = hidden_marks.iter().find(|(tok, owner)| {
                 tok.end == pos
                     && ((tok.end < owner.end && anchor >= owner.end)
@@ -1286,6 +1286,40 @@ mod tests {
         assert_eq!(
             step_visual_selection(&doc, &md, url_mid, url_mid, true, 0, end),
             None
+        );
+    }
+
+    #[test]
+    fn shift_arrow_crosses_line_boundary_in_multiline_link_marker() {
+        let text = "[x](https://example.com\n \"title\")";
+        let doc = Document::new(text);
+        let md = Markdown::parse_with(text, MarkdownOptions::all());
+        let closing_marker_start = text.find(']').unwrap();
+
+        // 跨行标记裁到行界后立即切换行，避免在同一偏移反复匹配。
+        assert_eq!(
+            step_visual_selection(
+                &doc,
+                &md,
+                closing_marker_start,
+                closing_marker_start,
+                true,
+                0,
+                doc.line_end(0),
+            ),
+            Some(VisualStep::NextLine)
+        );
+        assert_eq!(
+            step_visual_selection(
+                &doc,
+                &md,
+                text.len(),
+                text.len(),
+                false,
+                doc.line_start(1),
+                doc.line_end(1),
+            ),
+            Some(VisualStep::PrevLine)
         );
     }
 

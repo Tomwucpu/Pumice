@@ -939,7 +939,21 @@ impl EditorView {
         {
             return prefix.start;
         }
-        syntax.live_content_start(start, &text)
+        let mut pos = syntax.live_content_start(start, &text);
+        if self.editor.soft_break_line == Some(line)
+            && let Some((_, hide)) = super::render::soft_break_list_alignment(
+                &self.editor.doc,
+                syntax,
+                line,
+                &text,
+                start,
+                end,
+                None,
+            )
+        {
+            pos = pos.max(hide.end.min(end));
+        }
+        pos
     }
 
     pub(super) fn is_live_hidden_line(&self, line: usize) -> bool {
