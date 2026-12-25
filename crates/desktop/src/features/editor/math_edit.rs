@@ -166,25 +166,29 @@ impl EditorView {
     }
 
     pub(super) fn editing_math(&self, formula: &MathSpan, focused: bool) -> bool {
-        if self.editor.source || self.math_press.is_some() || !focused {
+        if self.editor.source {
             return false;
         }
-        let (_, selection) = self.editor.view();
-        let selection = selection.range();
-        let overlaps =
-            selection.start <= formula.range.end && selection.end >= formula.range.start;
         if formula.kind == MathKind::Display {
+            if self.math_press.is_some() || !focused {
+                return false;
+            }
+            let (_, selection) = self.editor.view();
+            let selection = selection.range();
+            let overlaps =
+                selection.start <= formula.range.end && selection.end >= formula.range.start;
             // 块级公式必须显式进入编辑（点击/回车/插入），避免失焦收起后重新聚焦自动展开；
             // 失焦时由 `stop_blink` 统一收起并清除 `math_edit`。
             return self.math_edit == Some((MathKind::Display, formula.range.start)) && overlaps;
         }
-        if self.math_edit == Some((formula.kind, formula.range.start)) {
-            // 行内公式源码选区变化不中断编辑。
-            return overlaps;
+        if self.math_press == Some(formula.range.start) {
+            return false;
         }
-        selection.is_empty()
-            && selection.start > formula.range.start
-            && selection.end < formula.range.end
+        let Some(syntax) = self.editor.view_syntax() else {
+            return false;
+        };
+        let ctx = self.reveal_context(syntax, focused);
+        super::reveal::is_inline_math_revealed(&ctx, self.active_reveal_freeze(), formula)
     }
 
     /// 当前正在编辑的块级公式（用于渲染源码面板与高度估算）。

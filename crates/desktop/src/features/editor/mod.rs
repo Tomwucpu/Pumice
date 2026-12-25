@@ -24,6 +24,7 @@ pub mod picture;
 mod preview_state;
 pub mod projection;
 mod render;
+mod reveal;
 mod source_reveal;
 mod state;
 mod svg_raster;
@@ -521,7 +522,7 @@ impl EditorView {
             self.fence_suggest.dismissed_line = None;
             self.selected_picture = None;
             self.editing_guard_line = None;
-            self.editor.frozen_inline = None;
+            self.editor.reveal_freeze = None;
             self.editor.expanded_inline = None;
             self.editor.caret_on = false;
             self.editor.text_drag = state::TextDrag::Idle;
@@ -861,6 +862,7 @@ impl EditorView {
 
     pub fn stop_blink(&mut self, cx: &mut Context<Self>) {
         self.blink.take();
+        self.end_text_drag();
         self.editor.caret_on = true;
         self.emoji_edit = None;
         self.emoji_press = None;
@@ -1960,6 +1962,101 @@ impl EditorView {
     pub fn handle_mouse_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.end_scrollbar_drag(cx);
         table::handle_grid_mouse_up(self, window, cx);
+        if self.end_text_drag() {
+            self.prune_stale_inline_edits();
+            cx.notify();
+        }
+    }
+
+    fn reveal_context<'a>(
+        &'a self,
+        syntax: &'a Markdown,
+        focused: bool,
+    ) -> reveal::RevealContext<'a> {
+        let (doc, selection) = self.editor.view();
+        let reveal_head = match self.editor.composition.as_ref() {
+            Some(ime) => ime.original.start,
+            None => selection.head,
+        };
+        reveal::RevealContext {
+            doc,
+            syntax,
+            selection,
+            reveal_head,
+            composing: self.editor.composition.is_some(),
+            focused,
+            expand_simple_block: self.effective_expand_simple_block(),
+            expanded_inline: self.editor.expanded_inline.as_ref(),
+            math_edit: self.math_edit,
+            selected_picture: self.selected_picture,
+            ignore_line_break: self.markdown_settings.ignore_line_break,
+        }
+    }
+
+    fn active_reveal_freeze(&self) -> Option<&reveal::RevealSnapshot> {
+        reveal::active_freeze(
+            &self.editor.text_drag,
+            self.editor.reveal_freeze.as_ref(),
+            self.editor.composition.is_some(),
+        )
+    }
+
+    fn capture_reveal_snapshot(&self, window: &Window) -> Option<reveal::RevealSnapshot> {
+        if self.readonly || self.editor.source || self.editor.composition.is_some() {
+            return None;
+        }
+        let focused = self.is_edit_focused(window);
+        let syntax = self.editor.view_syntax()?;
+        let ctx = self.reveal_context(syntax, focused);
+        Some(reveal::capture_press_snapshot(&ctx))
+    }
+
+    /// 结束鼠标拖选并释放冻结快照，返回是否曾持有冻结态（用于决定是否需要刷新视图）。
+    fn end_text_drag(&mut self) -> bool {
+        self.editor.text_drag = state::TextDrag::Idle;
+        self.editor.reveal_freeze.take().is_some()
+    }
+
+    /// 拖选松手后清理已越界的行内公式/Emoji/图片显式编辑态，避免残留展开。
+    fn prune_stale_inline_edits(&mut self) {
+        let sel = self.editor.selection.range();
+        if let Some((MathKind::Inline, start)) = self.math_edit {
+            let keep = self.math_by_start(start).is_some_and(|formula| {
+                formula.kind == MathKind::Inline
+                    && sel.start >= formula.range.start
+                    && sel.end <= formula.range.end
+            });
+            if !keep {
+                self.math_edit = None;
+            }
+        }
+        if let Some(start) = self.emoji_edit {
+            let keep = self
+                .editor
+                .view_syntax()
+                .and_then(|s| s.emojis.iter().find(|e| e.range.start == start))
+                .is_some_and(|e| {
+                    if sel.is_empty() {
+                        e.range.start < sel.start && sel.start < e.range.end
+                    } else {
+                        (e.range.start < sel.start && sel.start < e.range.end)
+                            || (e.range.start < sel.end && sel.end < e.range.end)
+                    }
+                });
+            if !keep {
+                self.emoji_edit = None;
+            }
+        }
+        if let Some(start) = self.selected_picture {
+            let keep = self
+                .editor
+                .view_syntax()
+                .and_then(|s| s.pictures.iter().find(|p| p.range.start == start))
+                .is_some_and(|p| sel.start >= p.range.start && sel.end <= p.range.end);
+            if !keep {
+                self.selected_picture = None;
+            }
+        }
     }
 }
 
@@ -2261,15 +2358,8 @@ impl TableHost for EditorView {
         self.editor.focus.focus(window);
     }
 
-    fn start_cell_text_drag(&mut self, pos: Point<Pixels>, anchor: usize, cx: &mut Context<Self>) {
-        let frozen = (!self.editor.source)
-            .then(|| {
-                let syntax = self.editor.view_syntax()?;
-                let (doc, _) = self.editor.view();
-                Some(state::revealed_inline_at(syntax, doc, Selection::caret(anchor), None))
-            })
-            .flatten();
-        self.editor.frozen_inline = frozen;
+    fn start_cell_text_drag(&mut self, pos: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        self.editor.reveal_freeze = self.capture_reveal_snapshot(window);
         self.editor.text_drag = state::TextDrag::Pressed(pos);
         self.editor.expanded_inline = None;
         cx.notify();
@@ -2277,7 +2367,7 @@ impl TableHost for EditorView {
 
     fn cancel_text_drag(&mut self) {
         self.editor.text_drag = state::TextDrag::Idle;
-        self.editor.frozen_inline = None;
+        self.editor.reveal_freeze = None;
     }
 
     fn word_range_in(&self, span: Range<usize>, offset: usize) -> Range<usize> {
@@ -2356,45 +2446,16 @@ impl TableHost for EditorView {
         if !measure_only {
             self.math_renderer.set_scale_factor(window.scale_factor());
         }
-        let (doc, selection) = self.editor.view();
+        let (doc, _) = self.editor.view();
         let raw = doc.slice(span.clone());
-        let mut revealed = Vec::new();
-        if reveal_for_caret && let Some(md) = syntax {
-            let frozen = if self.editor.composition.is_some() {
-                None
-            } else {
-                state::drag_frozen(&self.editor.text_drag, self.editor.frozen_inline.as_deref())
-            };
-            revealed = if self.editor.composition.is_some() {
-                md.inline_owners_at(selection.head)
-            } else {
-                state::revealed_inline_at(md, doc, selection, frozen)
-            };
-            if frozen.is_none() {
-                let rep_sel = if self.editor.composition.is_some() {
-                    Selection::caret(selection.head)
-                } else {
-                    selection
-                };
-                for r in state::revealed_replacements_at(md, doc, rep_sel) {
-                    if !revealed.contains(&r) {
-                        revealed.push(r);
-                    }
-                }
-            }
-            if let Some(owner) = &self.editor.expanded_inline
-                && state::inline_owner_revealed(owner, doc, selection)
-                && !revealed.contains(owner)
-            {
-                revealed.push(owner.clone());
-            }
-            if (self.editor.composition.is_some() || selection.range().is_empty())
-                && let Some(emoji) = md.emoji_at(selection.head)
-                && !revealed.contains(&emoji.range)
-            {
-                revealed.push(emoji.range.clone());
-            }
-        }
+        let revealed = if reveal_for_caret && let Some(md) = syntax {
+            let focused = self.is_edit_focused(window);
+            let ctx = self.reveal_context(md, focused);
+            let freeze = self.active_reveal_freeze();
+            reveal::resolve_cell_reveals(&ctx, freeze, &span)
+        } else {
+            Vec::new()
+        };
         let marked = self.editor.composition.as_ref().map(|ime| &ime.marked);
         let mut projection = Projection::new(
             &raw,

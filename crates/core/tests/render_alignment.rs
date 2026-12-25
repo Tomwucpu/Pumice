@@ -711,7 +711,7 @@ fn inline_owners_inside_uses_half_open_bounds() {
 }
 
 #[test]
-fn inline_reveal_between_uses_first_and_last_character() {
+fn inline_owners_for_selection_collapses_rich_text_and_protects_hidden_markers() {
     let text = "前 **甲** 中 *乙* 后\n";
     let parsed = Markdown::parse(text);
     let bold_start = text.find("**甲**").unwrap();
@@ -719,50 +719,68 @@ fn inline_reveal_between_uses_first_and_last_character() {
     let em_start = text.find("*乙*").unwrap();
     let em_end = em_start + "*乙*".len();
 
-    // 1. 选区末端紧贴样式之后（末字符是样式后的空格）：不展开该样式。
-    assert!(
-        parsed
-            .inline_revealed_between(bold_end, bold_end)
-            .is_empty()
-    );
+    // 1. 常规富文本非空选区一律保持折叠（对齐 Typora，避免拖选/松手/Shift 扩选闪烁）。
+    assert!(parsed.inline_owners_for_selection(bold_start + 2..bold_start + 5).is_empty());
+    assert!(parsed.inline_owners_for_selection(bold_start + 2..bold_end).is_empty());
+    assert!(parsed.inline_owners_for_selection(bold_start..bold_end).is_empty());
+    assert!(parsed.inline_owners_for_selection(bold_start + 2..em_start + 4).is_empty());
+    assert!(parsed.inline_owners_for_selection(0..text.find('后').unwrap()).is_empty());
+    assert!(parsed.inline_owners_for_selection(bold_start - 1..bold_start + 5).is_empty());
+    assert!(parsed.inline_owners_for_selection(bold_start..em_end).is_empty());
 
-    // 2. 选区从样式内部开始：展开该样式。
+    // 2. 主动选中定界符本身或端点严格落在定界符内部时，保留展开防止选区不可见。
     assert_eq!(
-        parsed.inline_revealed_between(bold_start + 2, bold_start + 5),
+        parsed.inline_owners_for_selection(bold_start..bold_start + 2),
+        vec![bold_start..bold_end]
+    );
+    assert_eq!(
+        parsed.inline_owners_for_selection(bold_start..bold_start + 1),
+        vec![bold_start..bold_end]
+    );
+    assert_eq!(
+        parsed.inline_owners_for_selection(bold_end - 2..bold_end),
+        vec![bold_start..bold_end]
+    );
+    assert_eq!(
+        parsed.inline_owners_for_selection(bold_start + 1..bold_start + 5),
         vec![bold_start..bold_end]
     );
 
-    // 3. 选区完整包含定界符：仍展开。
+    // 3. 嵌套样式：普通选区折叠；纯定界符选区 `***` 级联展开内外层。
+    let nested = "前 ***粗斜体*** 后";
+    let nested_md = Markdown::parse(nested);
+    let n_start = nested.find("***粗斜体***").unwrap();
+    let n_end = n_start + "***粗斜体***".len();
+    assert!(nested_md.inline_owners_for_selection(n_start + 3..n_end).is_empty());
+    assert!(nested_md.inline_owners_for_selection(0..nested.len()).is_empty());
     assert_eq!(
-        parsed.inline_revealed_between(bold_start, bold_end - 1),
-        vec![bold_start..bold_end]
+        nested_md.inline_owners_for_selection(n_start..n_start + 3),
+        vec![n_start..n_end, n_start + 1..n_end - 1]
     );
 
-    // 4. 首尾分处两个样式：两处都展开。
-    let both = parsed.inline_revealed_between(bold_start + 2, em_start + 1);
-    assert!(both.contains(&(bold_start..bold_end)));
-    assert!(both.contains(&(em_start..em_end)));
-
-    // 5. 样式完全被选区包住但不接触首尾字符：保持隐藏。
-    let whole = parsed.inline_revealed_between(0, text.find('后').unwrap());
-    assert!(
-        whole.is_empty(),
-        "middle inline spans must stay hidden: {whole:?}"
-    );
-
-    // 6. 末字符恰为 `span.end`、首字符在样式之前：末字符按半开区间不命中。
-    assert!(
-        parsed
-            .inline_revealed_between(bold_start - 1, bold_end)
-            .is_empty(),
-        "end boundary must not count as inside"
-    );
-
-    // 7. 首字符在样式之前、末字符在样式内：仍展开。
+    // 4. 链接：普通选中链接标题保持折叠；在已展开链接内拖选 URL 时保持展开。
+    let link = "看 [**链接**](https://example.com) 文档";
+    let link_md = Markdown::parse(link);
+    let l_start = link.find("[**链接**]").unwrap();
+    let l_end = link.find(" 文档").unwrap();
+    let b_start = link.find("**链接**").unwrap();
+    let b_end = b_start + "**链接**".len();
+    let url_start = link.find("https://").unwrap();
+    let url_end = url_start + "https://example.com".len();
+    assert!(link_md.inline_owners_for_selection(b_start + 2..l_end).is_empty());
+    assert!(link_md.inline_owners_for_selection(0..link.len()).is_empty());
     assert_eq!(
-        parsed.inline_revealed_between(bold_start - 1, bold_start + 2),
-        vec![bold_start..bold_end]
+        link_md.inline_owners_for_selection(url_start..url_end),
+        vec![l_start..l_end, b_start..b_end]
     );
+
+    // 5. 行内图片按原子元素独立治理，不被纯定界符检查误触发。
+    let img = "前 ![图](a.png) 后";
+    let img_md = Markdown::parse(img);
+    let p_start = img.find("![图]").unwrap();
+    let p_end = p_start + "![图](a.png)".len();
+    assert!(img_md.inline_owners_for_selection(p_start..p_end).is_empty());
+    assert!(img_md.inline_owners_for_selection(0..img.len()).is_empty());
 }
 
 #[test]

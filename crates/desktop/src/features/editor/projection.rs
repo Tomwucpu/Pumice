@@ -2487,13 +2487,18 @@ mod tests {
     }
 
     #[test]
-    fn revealed_inline_spans_keep_markers_expanded_on_selection() {
+    fn non_empty_selection_keeps_markers_collapsed_unless_targeting_hidden_delimiters() {
         let text = "前 _斜体_ 后";
         let md = Markdown::parse(text);
-        let revealed =
-            md.inline_revealed_between(text.find('斜').unwrap(), text.find('体').unwrap());
-        let proj = project(text, RenderMode::Live, &revealed);
-        assert_eq!(proj.display.as_ref(), "前 _斜体_ 后");
+        let content_sel = text.find('斜').unwrap()..text.find('体').unwrap() + '体'.len_utf8();
+        let collapsed = md.inline_owners_for_selection(content_sel);
+        let proj_collapsed = project(text, RenderMode::Live, &collapsed);
+        assert_eq!(proj_collapsed.display.as_ref(), "前 斜体 后");
+
+        let delim_start = text.find('_').unwrap();
+        let delim_revealed = md.inline_owners_for_selection(delim_start..delim_start + 1);
+        let proj_revealed = project(text, RenderMode::Live, &delim_revealed);
+        assert_eq!(proj_revealed.display.as_ref(), "前 _斜体_ 后");
     }
 
     #[test]

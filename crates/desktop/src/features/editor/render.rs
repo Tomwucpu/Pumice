@@ -10,7 +10,7 @@ use std::{
 };
 
 use gpui::{prelude::*, *};
-use pumice_core::{HighlightToken, Markdown, Selection, Style as MarkdownStyle, hits_in_row};
+use pumice_core::{HighlightToken, Markdown, Style as MarkdownStyle, hits_in_row};
 
 use super::{
     EditorEvent, EditorView, alert_meta,
@@ -21,11 +21,10 @@ use super::{
         Projection, ProjectionOptions, RichSubline, RowLayout, extract_bg_spans, shape_rich_row,
         shape_unwrapped_line, should_draw_heading_underline,
     },
+    reveal,
     state::{
         CodeLineContext, EditorState, MEASURE_FRAME_BUDGET, SCROLLBAR_HOLD, ShapeEntry, ShapeKey,
-        SourceCardHighlight, TextDrag, compute_scrollbar_metrics,
-        drag_frozen, emoji_click_selection, frozen_at_press, inline_owner_revealed,
-        revealed_emojis_at, revealed_inline_at, revealed_replacements_at, revealed_rule_spans,
+        SourceCardHighlight, TextDrag, compute_scrollbar_metrics, emoji_click_selection,
     },
 };
 use crate::features::table;
@@ -1017,24 +1016,9 @@ impl EditorView {
                 this.editor.cancel_scroll_animations();
                 this.focus_scroll_suspended = false;
                 let readonly = this.readonly;
-                let focused = this.is_edit_focused(window);
-                let frozen = if readonly || this.editor.composition.is_some() {
-                    None
-                } else {
-                    let (doc, selection) = this.editor.view();
-                    this.editor
-                        .view_syntax()
-                        .map(|syntax| {
-                            frozen_at_press(
-                                syntax,
-                                doc,
-                                selection,
-                                focused,
-                                this.effective_expand_simple_block(),
-                            )
-                        })
-                };
-                this.editor.frozen_inline = frozen;
+                // 在修改选区或退出表格前捕获完整按下前展开快照，并在 `table::grid_leave` 之后安装，
+                // 防止表格退出流程清空冻结态导致拖选期间行内语法动态展开闪烁。
+                let pre_press_freeze = this.capture_reveal_snapshot(window);
                 cx.emit(EditorEvent::Interacted);
                 if !readonly {
                     this.editor.caret_on = true;
@@ -1098,9 +1082,15 @@ impl EditorView {
                     });
                     inside.then_some(current)
                 } else {
+                    // 仅当该公式在按下前已处于源码展开态（例如键盘进入行内公式后点击内部）时，
+                    // 才在按下阶段提升为显式 `math_edit`，避免点击折叠公式边缘误展开。
                     offset.and_then(|at| {
                         this.math_at(at).and_then(|formula| {
-                            (at >= formula.range.start && at <= formula.range.end)
+                            let was_open = formula.kind == pumice_core::MathKind::Inline
+                                && pre_press_freeze
+                                    .as_ref()
+                                    .is_some_and(|snap| snap.inline_maths.contains(&formula.range.start));
+                            (was_open && at >= formula.range.start && at <= formula.range.end)
                                 .then_some((formula.kind, formula.range.start))
                         })
                     })
@@ -1212,6 +1202,7 @@ impl EditorView {
                     this.preview_focus_range = None;
                 }
                 this.clear_composition(cx);
+                this.editor.reveal_freeze = pre_press_freeze;
                 this.editor.text_drag = TextDrag::Pressed(event.position);
                 this.editor.focus.focus(window);
                 if readonly {
@@ -1262,8 +1253,8 @@ impl EditorView {
             if event.pressed_button.is_none()
                 && !matches!(this.editor.text_drag, TextDrag::Idle)
             {
-                this.editor.text_drag = TextDrag::Idle;
-                if this.editor.frozen_inline.take().is_some() {
+                if this.end_text_drag() {
+                    this.prune_stale_inline_edits();
                     cx.notify();
                 }
             }
@@ -1348,7 +1339,7 @@ impl EditorView {
             MouseButton::Left,
             cx.listener(|this, event: &MouseUpEvent, window, cx| {
                 this.finish_html_drag(Some(event.position), window, cx);
-                this.editor.text_drag = TextDrag::Idle;
+                let had_freeze = this.end_text_drag();
                 this.table.dragging = false;
                 if let Some(start) = this.math_press.take() {
                     this.open_math(start, window, cx);
@@ -1358,8 +1349,10 @@ impl EditorView {
                     this.editor.caret_on = true;
                     this.editor.focus.focus(window);
                     cx.notify();
+                } else {
+                    this.prune_stale_inline_edits();
                 }
-                if this.editor.frozen_inline.take().is_some() {
+                if had_freeze {
                     cx.notify();
                 }
             }),
@@ -1368,11 +1361,12 @@ impl EditorView {
             MouseButton::Left,
             cx.listener(|this, _, window, cx| {
                 this.finish_html_drag(None, window, cx);
-                this.editor.text_drag = TextDrag::Idle;
+                let had_freeze = this.end_text_drag();
                 this.table.dragging = false;
                 this.math_press = None;
                 this.emoji_press = None;
-                if this.editor.frozen_inline.take().is_some() {
+                this.prune_stale_inline_edits();
+                if had_freeze {
                     cx.notify();
                 }
             }),
@@ -1390,27 +1384,23 @@ impl EditorView {
         window: &mut Window,
         cx: &App,
     ) -> AnyElement {
-        let (doc, selection) = self.editor.view();
+        let (doc, _) = self.editor.view();
         if !self.editor.source
             && let Some(md) = self.editor.view_syntax()
         {
+            let editor_focused = self.is_edit_focused(window);
+            let reveal_ctx = self.reveal_context(md, editor_focused);
+            let reveal_freeze = self.active_reveal_freeze();
             let (_, r) = self.editor.view_rows().range(doc, row);
             let mut cursor = r.start;
             let mut flow = div().flex().flex_wrap().items_center().w(width);
             let mut mixed = false;
-            let sel_range = selection.range();
             for pic in md.pictures[md.pictures.partition_point(|p| p.range.start < r.start)..]
                 .iter()
                 .take_while(|p| p.range.start < r.end)
                 .filter(|p| !p.block && p.range.end <= r.end)
             {
-                let editing_inline = (sel_range.is_empty()
-                    && pic.range.start <= selection.head
-                    && selection.head <= pic.range.end)
-                    || (self.selected_picture == Some(pic.range.start)
-                        && sel_range.start >= pic.range.start
-                        && sel_range.end <= pic.range.end);
-                if editing_inline {
+                if reveal::is_picture_revealed(&reveal_ctx, reveal_freeze, pic, false) {
                     continue;
                 }
                 mixed = true;
@@ -1535,20 +1525,17 @@ impl EditorView {
             editor_focused,
         );
         let picture_edit = syntax_live.and_then(|m| {
-            let selection_range = selection.range();
+            let reveal_ctx = self.reveal_context(m, editor_focused);
+            let reveal_freeze = self.active_reveal_freeze();
             let idx = m.pictures.partition_point(|p| p.range.start < start);
             m.pictures[idx..]
                 .iter()
                 .take_while(|p| p.range.start < span.end)
-                .find(|p| {
-                    p.block
-                        && ((editor_focused && active && selection_range.is_empty())
-                            || (self.selected_picture == Some(p.range.start)
-                                && selection_range.start >= p.range.start
-                                && selection_range.end <= p.range.end))
-                })
+                .find(|p| p.block && reveal::is_picture_revealed(&reveal_ctx, reveal_freeze, p, active))
         });
-        if let Some(p) = picture_edit {
+        if let Some(p) = picture_edit
+            && !revealed.contains(&p.range)
+        {
             revealed.push(p.range.clone());
         }
         let marked = self.editor.composition.as_ref().map(|ime| &ime.marked);
@@ -1697,11 +1684,14 @@ impl EditorView {
         };
         let collapse_ws = !mode.is_source() && !in_code && self.markdown_settings.ignore_line_break;
         let show_br = !mode.is_source() && self.markdown_settings.show_br_tags;
-        let active_caret = (editor_focused
-            && selection.range().is_empty()
-            && span.start <= selection.head
-            && selection.head <= span.end)
-            .then_some(selection.head);
+        let active_caret = if collapse_ws {
+            syntax_live.and_then(|md| {
+                let reveal_ctx = self.reveal_context(md, editor_focused);
+                reveal::active_caret_for_ws(&reveal_ctx, self.active_reveal_freeze(), &span)
+            })
+        } else {
+            None
+        };
         let proj_opts = ProjectionOptions {
             show_br_tags: show_br,
             collapse_whitespace: collapse_ws,
@@ -2446,11 +2436,10 @@ impl EditorView {
             px(0.)
         };
         let show_br = self.markdown_settings.show_br_tags;
-        let active_caret = (editor_focused
-            && selection.range().is_empty()
-            && start <= selection.head
-            && selection.head <= end)
-            .then_some(selection.head);
+        let active_caret = syntax_live.and_then(|md| {
+            let reveal_ctx = self.reveal_context(md, editor_focused);
+            reveal::active_caret_for_ws(&reveal_ctx, self.active_reveal_freeze(), &span)
+        });
         let proj_opts = ProjectionOptions {
             show_br_tags: show_br,
             collapse_whitespace: true,
@@ -2881,152 +2870,12 @@ impl EditorView {
         syntax_live: Option<&Markdown>,
         editor_focused: bool,
     ) -> Vec<Range<usize>> {
-        let (doc, selection) = self.editor.view();
-        let selection_range = selection.range();
-        let reveal_head = match self.editor.composition.as_ref() {
-            Some(ime) => ime.original.start,
-            None => selection.head,
+        let Some(syntax) = syntax_live else {
+            return Vec::new();
         };
-        let frozen = if self.editor.composition.is_some() || !editor_focused {
-            None
-        } else {
-            drag_frozen(&self.editor.text_drag, self.editor.frozen_inline.as_deref())
-        };
-        let mut revealed = if self.editor.composition.is_some() {
-            syntax_live.map_or_else(Vec::new, |s| s.inline_owners_at(reveal_head))
-        } else {
-            syntax_live.map_or_else(Vec::new, |s| revealed_inline_at(s, doc, selection, frozen))
-        };
-        if editor_focused
-            && !empty_placeholder
-            && let Some(md) = syntax_live
-        {
-            // 分割线 `---`/`***`/`___` 不受按下冻结快照或选区非空限制，只要光标/选区仍在该行就保持原文，
-            // 防止点击按下与抬起之间闪烁回横线；光标离开该行或失焦后才重新渲染为横线。
-            for range in revealed_rule_spans(
-                md,
-                doc,
-                line,
-                span,
-                selection,
-                reveal_head,
-                editor_focused,
-            ) {
-                if !revealed.contains(&range) {
-                    revealed.push(range);
-                }
-            }
-        }
-        if editor_focused
-            && frozen.is_none()
-            && selection_range.is_empty()
-            && !empty_placeholder
-            && doc.line_at(reveal_head) == line
-        {
-            if self.effective_expand_simple_block() && start == line_start {
-                let raw = doc.slice(span.clone());
-                if let Some(prefix) = syntax_live.and_then(|md| md.heading_prefix_range(start, &raw))
-                {
-                    revealed.push(prefix);
-                }
-            }
-            if let Some(md) = syntax_live {
-                let line_end = doc.line_end(line);
-                if let Some(alert) = md.alert_on_line(line_start, line_end)
-                    && !revealed.contains(&alert.tag)
-                {
-                    revealed.push(alert.tag.clone());
-                }
-                // `[TOC]` 编辑期间保留原文可见，按 Enter 或移开光标后渲染目录卡片。
-                if doc
-                    .slice(line_start..line_end)
-                    .trim()
-                    .eq_ignore_ascii_case("[toc]")
-                {
-                    for mark in md.markers_in(line_start..line_end) {
-                        if mark.block && !revealed.contains(&mark.owner) {
-                            revealed.push(mark.owner.clone());
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(owner) = &self.editor.expanded_inline
-            && inline_owner_revealed(owner, doc, selection)
-            && !revealed.contains(owner)
-        {
-            revealed.push(owner.clone());
-        }
-        if editor_focused
-            && let Some(syntax) = syntax_live
-        {
-            if frozen.is_none() {
-                let replacement_selection = if self.editor.composition.is_some() {
-                    Selection::caret(reveal_head)
-                } else {
-                    selection
-                };
-                for range in revealed_replacements_at(syntax, doc, replacement_selection) {
-                    if !revealed.contains(&range) {
-                        revealed.push(range);
-                    }
-                }
-            }
-            if self.editor.composition.is_some() || selection_range.is_empty() {
-                if let Some(emoji) = syntax.emoji_at(reveal_head)
-                    && !revealed.contains(&emoji.range)
-                {
-                    revealed.push(emoji.range.clone());
-                }
-            } else if frozen.is_none() {
-                for range in revealed_emojis_at(syntax, doc, selection) {
-                    if !revealed.contains(&range) {
-                        revealed.push(range);
-                    }
-                }
-            }
-            // `<ruby>` 注音标签在光标或选区命中时原地展开原始 HTML 源码。
-            let r_sel = selection.range();
-            let ruby_idx = syntax.rubies.partition_point(|r| r.range.end < span.start);
-            for ruby in &syntax.rubies[ruby_idx..] {
-                if ruby.range.start >= span.end {
-                    break;
-                }
-                let hit = if r_sel.is_empty() {
-                    ruby.range.start <= reveal_head && reveal_head <= ruby.range.end
-                } else {
-                    r_sel.start < ruby.range.end && ruby.range.start < r_sel.end
-                };
-                if hit && !revealed.contains(&ruby.range) {
-                    revealed.push(ruby.range.clone());
-                }
-            }
-            // 引用链接定义与脚注定义在光标或选区进入时整体展开为纯净可编辑原文（受即时渲染开关控制）。
-            if self.effective_expand_simple_block() {
-                let line_end = doc.line_end(line);
-                if let Some(def) = syntax.link_def_on_line(line_start, line_end) {
-                    let hit = if r_sel.is_empty() {
-                        def.range.start <= reveal_head && reveal_head <= def.range.end
-                    } else {
-                        r_sel.start < def.range.end && def.range.start < r_sel.end
-                    };
-                    if hit && !revealed.contains(&def.range) {
-                        revealed.push(def.range.clone());
-                    }
-                }
-                if let Some(def) = syntax.footnote_def_at(span.start) {
-                    let hit = if r_sel.is_empty() {
-                        def.range.start <= reveal_head && reveal_head <= def.range.end
-                    } else {
-                        r_sel.start < def.range.end && def.range.start < r_sel.end
-                    };
-                    if hit && !revealed.contains(&def.range) {
-                        revealed.push(def.range.clone());
-                    }
-                }
-            }
-        }
-        revealed
+        let ctx = self.reveal_context(syntax, editor_focused);
+        let freeze = self.active_reveal_freeze();
+        reveal::resolve_line_reveals(&ctx, freeze, line, start, line_start, span, empty_placeholder)
     }
 
     fn extract_code_tokens(

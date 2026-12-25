@@ -73,7 +73,7 @@ pub trait TableHost: Sized + 'static {
     fn set_selection(&mut self, selection: Selection, reveal: bool);
     fn reveal_offset(&mut self, offset: usize);
     fn focus_editor(&self, window: &mut Window);
-    fn start_cell_text_drag(&mut self, pos: Point<Pixels>, anchor: usize, cx: &mut Context<Self>);
+    fn start_cell_text_drag(&mut self, pos: Point<Pixels>, window: &Window, cx: &mut Context<Self>);
     fn cancel_text_drag(&mut self);
     fn word_range_in(&self, span: Range<usize>, offset: usize) -> Range<usize>;
     fn move_out_of_table(&mut self, table_range: Range<usize>, forward: bool, window: &mut Window, cx: &mut Context<Self>);

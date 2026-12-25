@@ -502,21 +502,87 @@ impl Markdown {
         found
     }
 
-    /// 非空选区的揭示集合：`first` 是选区首个字符的起点，`last` 是选区末个字符的起点
-    /// （调用方用 `Document::grapheme(end, false)` 求出），两处按半开区间命中后取并集。
+    /// 非空选区的行内揭示集合（对齐 Typora 1.14.9 + 零不可见选区保护）：
     ///
-    /// 因此选区末端紧贴某行内样式之后时不会误展开该样式；被选区完整包住、但不接触
-    /// 首尾字符的样式保持隐藏。
-    pub fn inline_revealed_between(&self, first: usize, last: usize) -> Vec<Span> {
-        let mut found = self.inline_owners_inside(first);
-        if last != first {
-            for span in self.inline_owners_inside(last) {
-                if !found.contains(&span) {
-                    found.push(span);
+    /// - 正常富文本非空选区默认返回空（保持行内定界符折叠，避免拖动、松手与 `Shift+方向键` 扩选闪烁）；
+    /// - 仅当选区明确指向已隐藏的行内定界符本身时才保留对应祖先展开，防止选区在折叠后退化为 0 宽不可见：
+    ///   1. 选区起止端点严格落在某个隐藏行内定界符内部（如选中 `[text](https://...)` 中的 URL 子串）；
+    ///   2. 选区全部字节完全被隐藏行内定界符覆盖、不含任何可见正文字节（如单独选中 `**`、`***` 或整个 `](url)`）。
+    ///
+    /// 行内图片（`mark.token == mark.owner` 且属于 `self.pictures`）按原子元素由上层图片展开规则独立处理。
+    pub fn inline_owners_for_selection(&self, sel: Span) -> Vec<Span> {
+        if sel.is_empty() {
+            return Vec::new();
+        }
+        let is_hidden_inline = |mark: &&Mark| -> bool {
+            if mark.block || mark.token.is_empty() {
+                return false;
+            }
+            if mark.token == mark.owner
+                && self
+                    .pictures
+                    .binary_search_by_key(&mark.owner.start, |pic| pic.range.start)
+                    .is_ok_and(|idx| self.pictures[idx].range == mark.owner)
+            {
+                return false;
+            }
+            !self
+                .empty_pairs
+                .iter()
+                .any(|r| r.start <= mark.token.start && mark.token.end <= r.end)
+        };
+
+        let mut found: Vec<Span> = Vec::new();
+        let mut push_owners = |offset: usize| {
+            for owner in self.inline_owners_inside(offset) {
+                if !found.contains(&owner) {
+                    found.push(owner);
                 }
             }
-            found.sort_unstable_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+        };
+
+        // 1. 检查选区起点/终点是否严格落在某个隐藏行内定界符内部。
+        if self
+            .markers_in(sel.start..sel.start.saturating_add(1))
+            .filter(is_hidden_inline)
+            .any(|mark| mark.token.start < sel.start && sel.start < mark.token.end)
+        {
+            push_owners(sel.start);
         }
+        let last_byte = sel.end - 1;
+        if self
+            .markers_in(last_byte..sel.end.saturating_add(1))
+            .filter(is_hidden_inline)
+            .any(|mark| mark.token.start < sel.end && sel.end < mark.token.end)
+        {
+            push_owners(last_byte);
+        }
+
+        // 2. 检查选区是否完全由隐藏行内定界符构成（折叠态可见宽度为 0）。
+        let mut covered_until = sel.start;
+        let mut covering_offsets: Vec<usize> = Vec::new();
+        for mark in self.markers_in(sel.clone()).filter(is_hidden_inline) {
+            if mark.token.end <= sel.start {
+                continue;
+            }
+            if mark.token.start > covered_until {
+                break;
+            }
+            if mark.token.end > covered_until {
+                covered_until = mark.token.end;
+            }
+            let sample = mark.token.start.max(sel.start);
+            if !covering_offsets.contains(&sample) {
+                covering_offsets.push(sample);
+            }
+        }
+        if covered_until >= sel.end {
+            for offset in covering_offsets {
+                push_owners(offset);
+            }
+        }
+
+        found.sort_unstable_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
         found
     }
 

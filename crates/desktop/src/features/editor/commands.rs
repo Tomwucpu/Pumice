@@ -290,7 +290,7 @@ impl EditorView {
             );
         }
         self.editor.expanded_inline = None;
-        self.editor.frozen_inline = None;
+        self.editor.reveal_freeze = None;
         self.editor.selection = after;
         let after_line = self.editor.doc.line_at(after.head);
         if self.editor.source {
@@ -1591,7 +1591,7 @@ impl EditorView {
             cx.notify();
             return;
         }
-        self.editor.frozen_inline = None;
+        self.editor.reveal_freeze = None;
         if !self.editor.source && table::grid_select_all(self, cx) {
             return;
         }
@@ -1702,14 +1702,55 @@ impl EditorView {
                 if !self.editor.source && head <= live_min {
                     self.next_visible_line(line, false)
                         .map_or(head, |prev| self.editor.doc.line_end(prev))
+                } else if select
+                    && !self.editor.source
+                    && let Some(syntax) = self.editor.view_syntax()
+                    && let Some(step) = super::reveal::step_visual_selection(
+                        &self.editor.doc,
+                        syntax,
+                        self.editor.selection.anchor,
+                        head,
+                        false,
+                        live_min,
+                        self.editor.doc.line_end(line),
+                    )
+                {
+                    match step {
+                        super::reveal::VisualStep::Offset(next) => next,
+                        super::reveal::VisualStep::PrevLine => self
+                            .next_visible_line(line, false)
+                            .map_or(live_min, |prev| self.editor.doc.line_end(prev)),
+                        super::reveal::VisualStep::NextLine => head,
+                    }
                 } else {
                     self.editor.doc.grapheme(head, false).max(live_min)
                 }
             }
             "right" => {
-                if !self.editor.source && head >= self.editor.doc.line_end(line) {
+                let line_end = self.editor.doc.line_end(line);
+                if !self.editor.source && head >= line_end {
                     self.next_visible_line(line, true)
                         .map_or(head, |next| self.live_content_start(next))
+                } else if select
+                    && !self.editor.source
+                    && let Some(syntax) = self.editor.view_syntax()
+                    && let Some(step) = super::reveal::step_visual_selection(
+                        &self.editor.doc,
+                        syntax,
+                        self.editor.selection.anchor,
+                        head,
+                        true,
+                        live_min,
+                        line_end,
+                    )
+                {
+                    match step {
+                        super::reveal::VisualStep::Offset(next) => next,
+                        super::reveal::VisualStep::NextLine => self
+                            .next_visible_line(line, true)
+                            .map_or(line_end, |next| self.live_content_start(next)),
+                        super::reveal::VisualStep::PrevLine => head,
+                    }
                 } else {
                     self.editor.doc.grapheme(head, true)
                 }
@@ -1966,8 +2007,13 @@ impl EditorView {
                 && self.math_by_start(start).is_some_and(|formula| {
                     let selection = self.editor.selection.range();
                     formula.kind == kind
-                        && selection.start <= formula.range.end
-                        && selection.end >= formula.range.start
+                        && if kind == pumice_core::MathKind::Inline {
+                            selection.start >= formula.range.start
+                                && selection.end <= formula.range.end
+                        } else {
+                            selection.start <= formula.range.end
+                                && selection.end >= formula.range.start
+                        }
                 });
             if !still_editing {
                 if self.math_edit == Some((kind, start)) {

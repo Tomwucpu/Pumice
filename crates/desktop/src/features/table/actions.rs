@@ -737,11 +737,13 @@ pub fn grid_focus_cell<H: TableHost>(
         state.preferred_x = None;
         state.dragging = true;
     }
-    host.set_selection(sel, false);
     if click_count == 1 {
-        host.start_cell_text_drag(click_pos, hit_offset, cx);
+        // 先于修改选区捕获按下前完整展开快照，保证点击与拖选过程零重排。
+        host.start_cell_text_drag(click_pos, window, cx);
+        host.set_selection(sel, false);
     } else {
         host.cancel_text_drag();
+        host.set_selection(sel, false);
     }
     host.focus_editor(window);
     cx.notify();
@@ -897,6 +899,10 @@ pub fn grid_commit<H: TableHost>(host: &mut H, _window: &mut Window, _cx: &mut C
 }
 
 pub fn grid_leave<H: TableHost>(host: &mut H, _window: &mut Window, _cx: &mut Context<H>) {
+    let state = host.table_state();
+    if !state.is_active() && !state.dragging && state.reorder.is_none() {
+        return;
+    }
     clear_grid_selection(host);
 }
 

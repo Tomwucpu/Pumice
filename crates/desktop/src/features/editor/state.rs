@@ -494,188 +494,8 @@ impl TextDrag {
     }
 }
 
-pub(super) fn drag_frozen<'a>(
-    text_drag: &TextDrag,
-    frozen: Option<&'a [Range<usize>]>,
-) -> Option<&'a [Range<usize>]> {
-    match text_drag {
-        TextDrag::Idle => None,
-        TextDrag::Pressed(_) | TextDrag::Selecting => frozen,
-    }
-}
-
-pub(super) fn frozen_at_press(
-    syntax: &Markdown,
-    doc: &Document,
-    selection: Selection,
-    focused: bool,
-    expand_simple_block: bool,
-) -> Vec<Range<usize>> {
-    let mut frozen = revealed_inline_at(syntax, doc, selection, None);
-    if focused {
-        for range in revealed_replacements_at(syntax, doc, selection) {
-            if !frozen.contains(&range) {
-                frozen.push(range);
-            }
-        }
-        for emoji in revealed_emojis_at(syntax, doc, selection) {
-            if !frozen.contains(&emoji) {
-                frozen.push(emoji);
-            }
-        }
-        if expand_simple_block
-            && selection.range().is_empty()
-            && let Some(prefix) = heading_prefix_at(syntax, doc, selection.head)
-            && !frozen.contains(&prefix)
-        {
-            frozen.push(prefix);
-        }
-    }
-    frozen
-}
-
-pub(super) fn heading_prefix_at(
-    syntax: &Markdown,
-    doc: &Document,
-    offset: usize,
-) -> Option<Range<usize>> {
-    let line = doc.line_at(offset.min(doc.len()));
-    let start = doc.line_start(line);
-    let text = doc.slice(start..doc.line_end(line));
-    syntax.heading_prefix_range(start, &text)
-}
-
-/// 单击折叠 Emoji 字形后的选区：光标落在起始冒号之后（严格内部），只放置光标、不选中短码文本。
 pub(super) fn emoji_click_selection(range: &Range<usize>) -> Selection {
     Selection::caret(range.start + 1)
-}
-
-/// 由选区推导应展开的 Emoji 源区间（与 `Projection` 的 `revealed` 键一致）。
-///
-/// 空选区时与 `emoji_at` 一致，光标须严格落在 `:code:` 内部（边界折叠）；
-/// 非空选区与 `inline_owner_revealed` 对称，只看首/末字符起点是否命中
-/// `[start, end)`（含两端冒号），被选区完整包住的中间 Emoji 不展开。
-pub(super) fn revealed_emojis_at(
-    syntax: &Markdown,
-    doc: &Document,
-    selection: Selection,
-) -> Vec<Range<usize>> {
-    let range = selection.range();
-    if range.is_empty() {
-        return syntax
-            .emoji_at(selection.head)
-            .map(|emoji| vec![emoji.range.clone()])
-            .unwrap_or_default();
-    }
-    let last = last_char_start(doc, range.end, range.start);
-    syntax
-        .emojis
-        .iter()
-        .filter(|emoji| {
-            let touched = |offset: usize| emoji.range.start <= offset && offset < emoji.range.end;
-            touched(range.start) || touched(last)
-        })
-        .map(|emoji| emoji.range.clone())
-        .collect()
-}
-
-/// 光标包含两端边界，非空选区只检查首末字素的起点，避免展开选区中间的标记。
-pub(super) fn revealed_replacements_at(
-    syntax: &Markdown,
-    doc: &Document,
-    selection: Selection,
-) -> Vec<Range<usize>> {
-    let range = selection.range();
-    if range.is_empty() {
-        return syntax
-            .replacements_at(selection.head, true)
-            .map(|item| item.range.clone())
-            .collect();
-    }
-    let last = last_char_start(doc, range.end, range.start);
-    let mut revealed = Vec::new();
-    for offset in [range.start, last] {
-        for item in syntax.replacements_at(offset, false) {
-            if !revealed.contains(&item.range) {
-                revealed.push(item.range.clone());
-            }
-        }
-    }
-    revealed
-}
-
-/// 冻结快照可能同时包含普通内联 owner、Emoji 与转义／实体的源区间，存在时原样返回。
-pub(super) fn revealed_inline_at(
-    syntax: &Markdown,
-    doc: &Document,
-    selection: Selection,
-    frozen: Option<&[Range<usize>]>,
-) -> Vec<Range<usize>> {
-    if let Some(frozen) = frozen {
-        return frozen.to_vec();
-    }
-    let range = selection.range();
-    if range.is_empty() {
-        return syntax.inline_owners_at(selection.head);
-    }
-    syntax.inline_revealed_between(range.start, last_char_start(doc, range.end, range.start))
-}
-
-pub(super) fn last_char_start(doc: &Document, end: usize, first: usize) -> usize {
-    let end = doc.floor_boundary(end);
-    doc.grapheme(end, false).max(first)
-}
-
-pub(super) fn inline_owner_revealed(
-    owner: &Range<usize>,
-    doc: &Document,
-    selection: Selection,
-) -> bool {
-    let range = selection.range();
-    if range.is_empty() {
-        return owner.contains(&selection.head) || owner.end == selection.head;
-    }
-    let last = last_char_start(doc, range.end, range.start);
-    [range.start, last]
-        .into_iter()
-        .any(|offset| owner.start <= offset && offset < owner.end)
-}
-
-/// 判断光标或选区是否仍停留/覆盖指定源码行，用于分割线在离开该行前保持源码态不闪烁。
-pub(super) fn line_has_caret_or_selection(
-    doc: &Document,
-    line: usize,
-    selection: Selection,
-    reveal_head: usize,
-) -> bool {
-    let range = selection.range();
-    if range.is_empty() {
-        return doc.line_at(reveal_head) == line;
-    }
-    let line_start = doc.line_start(line);
-    let line_end = doc.line_end(line);
-    doc.line_at(reveal_head) == line
-        || (range.start <= line_end && range.end > line_start)
-}
-
-/// 返回指定行内因光标/选区停留而保持原文可见的水平分割线区间。
-pub(super) fn revealed_rule_spans(
-    syntax: &Markdown,
-    doc: &Document,
-    line: usize,
-    span: &Range<usize>,
-    selection: Selection,
-    reveal_head: usize,
-    editor_focused: bool,
-) -> Vec<Range<usize>> {
-    if !editor_focused || !line_has_caret_or_selection(doc, line, selection, reveal_head) {
-        return Vec::new();
-    }
-    syntax
-        .styles_in(span.clone())
-        .filter(|style| style.style == pumice_core::Style::Rule)
-        .map(|style| style.range.clone())
-        .collect()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -903,7 +723,7 @@ pub struct EditorState {
     pub(super) highlights: RefCell<BTreeMap<usize, CachedHighlight>>,
     pub(super) shapes: RefCell<BTreeMap<usize, Rc<ShapeEntry>>>,
     pub expanded_inline: Option<Range<usize>>,
-    pub frozen_inline: Option<Vec<Range<usize>>>,
+    pub(super) reveal_freeze: Option<super::reveal::RevealSnapshot>,
     pub preferred_x: Cell<Option<Pixels>>,
     pub(super) text_drag: TextDrag,
     pub caret_on: bool,
@@ -957,7 +777,7 @@ impl EditorState {
             highlights: RefCell::default(),
             shapes: RefCell::default(),
             expanded_inline: None,
-            frozen_inline: None,
+            reveal_freeze: None,
             preferred_x: Cell::new(None),
             text_drag: TextDrag::Idle,
             caret_on: true,
@@ -1099,7 +919,7 @@ impl EditorState {
         metrics: &pumice_core::blocks::BlockMetrics,
     ) {
         self.expanded_inline = None;
-        self.frozen_inline = None;
+        self.reveal_freeze = None;
         self.soft_break_line = None;
         self.text_drag = TextDrag::Idle;
         self.open_details.clear();
@@ -1163,7 +983,7 @@ impl EditorState {
     /// 直接移交后台线程预构建完成的文档模型，主线程零解析、零建树、零统计。
     pub fn load_prebuilt(&mut self, prebuilt: PrebuiltDocument, caret: usize) {
         self.expanded_inline = None;
-        self.frozen_inline = None;
+        self.reveal_freeze = None;
         self.soft_break_line = None;
         self.text_drag = TextDrag::Idle;
         self.open_details.clear();
@@ -1407,7 +1227,7 @@ impl EditorState {
 
     pub fn place_caret(&mut self, offset: usize, extend: bool) {
         self.expanded_inline = None;
-        self.frozen_inline = None;
+        self.reveal_freeze = None;
         self.selection.head = offset;
         if !extend {
             self.selection.anchor = offset;
@@ -1545,47 +1365,10 @@ pub(super) fn is_hidden_math_fence_line(doc: &Document, formula: &MathSpan, line
 #[cfg(test)]
 mod tests {
     use gpui::{ListAlignment, ListState, point, px};
-    use pumice_core::{Document, Markdown, Selection};
+    use pumice_core::{Document, Markdown};
 
-    use super::{
-        ShapeKey, TextDrag, drag_frozen, emoji_click_selection, frozen_at_press,
-        inline_owner_revealed, last_char_start, reveal_scroll, revealed_emojis_at,
-        revealed_inline_at, revealed_replacements_at, revealed_rule_spans, top_aligned,
-    };
+    use super::{ShapeKey, TextDrag, emoji_click_selection, reveal_scroll, top_aligned};
     use crate::ui::theme;
-
-    #[test]
-    fn replacement_reveal_uses_caret_boundaries_selection_ends_and_drag_snapshot() {
-        let text = "前 \\*&copy;&#20013; 后";
-        let doc = Document::new(text);
-        let md = Markdown::parse(text);
-        let escape = md.replacements[0].range.clone();
-        let named = md.replacements[1].range.clone();
-        let number = md.replacements[2].range.clone();
-        let caret = |offset| revealed_replacements_at(&md, &doc, Selection::caret(offset));
-        assert_eq!(caret(escape.start), vec![escape.clone()]);
-        assert_eq!(caret(named.start), vec![escape.clone(), named.clone()]);
-        assert_eq!(caret(named.start + 1), vec![named.clone()]);
-        assert_eq!(caret(number.end), vec![number.clone()]);
-        assert!(caret(number.end + 1).is_empty());
-
-        let selection = Selection {
-            anchor: number.end,
-            head: escape.start,
-        };
-        assert_eq!(
-            revealed_replacements_at(&md, &doc, selection),
-            vec![escape, number]
-        );
-        let before = Selection::caret(named.start + 1);
-        let frozen = frozen_at_press(&md, &doc, before, true, true);
-        assert_eq!(frozen, vec![named]);
-        assert_eq!(
-            revealed_inline_at(&md, &doc, selection, Some(&frozen)),
-            frozen
-        );
-        assert!(frozen_at_press(&md, &doc, before, false, true).is_empty());
-    }
 
     #[test]
     fn marker_reflow_does_not_start_a_text_drag() {
@@ -1617,120 +1400,9 @@ mod tests {
     }
 
     #[test]
-    fn revealed_inline_at_uses_selection_ends_and_freezes_on_drag() {
-        let text = "前 **甲** 中 *乙* 后";
-        let md = Markdown::parse(text);
-        let doc = Document::new(text);
-        let bold_start = text.find("**甲**").unwrap();
-        let bold_end = bold_start + "**甲**".len();
-        let bold = bold_start..bold_end;
-
-        assert_eq!(
-            revealed_inline_at(&md, &doc, Selection::caret(bold_end), None),
-            vec![bold.clone()]
-        );
-
-        let after = Selection {
-            anchor: 0,
-            head: bold_end + 1,
-        };
-        assert!(revealed_inline_at(&md, &doc, after, None).is_empty());
-        assert!(!inline_owner_revealed(&bold, &doc, after));
-
-        let inside = Selection {
-            anchor: bold_start + 2,
-            head: bold_start + 5,
-        };
-        assert_eq!(revealed_inline_at(&md, &doc, inside, None), vec![bold.clone()]);
-
-        let frozen = vec![bold.clone()];
-        assert_eq!(revealed_inline_at(&md, &doc, after, Some(&frozen)), vec![bold.clone()]);
-        assert_eq!(
-            revealed_inline_at(&md, &doc, Selection::caret(0), Some(&frozen)),
-            vec![bold.clone()]
-        );
-        let back = Selection::caret(bold_end);
-        assert!(inline_owner_revealed(&bold, &doc, back));
-        assert!(!inline_owner_revealed(&bold, &doc, Selection::caret(0)));
-    }
-
-    #[test]
-    fn last_char_start_walks_back_one_grapheme() {
-        let crlf = Document::new("ab\r\ncd");
-        assert_eq!(last_char_start(&crlf, 4, 0), 2);
-        let wide = Document::new("甲x");
-        assert_eq!(last_char_start(&wide, 4, 0), 3);
-        assert_eq!(last_char_start(&wide, 2, 0), 0);
-        assert_eq!(last_char_start(&wide, 1, 0), 0);
-    }
-
-    #[test]
-    fn frozen_at_press_keeps_previous_expansion() {
-        let text = "前 **甲** 中 *乙* 后";
-        let md = Markdown::parse(text);
-        let doc = Document::new(text);
-        let bold_start = text.find("**甲**").unwrap();
-        let bold_end = bold_start + "**甲**".len();
-        let bold = bold_start..bold_end;
-
-        assert_eq!(frozen_at_press(&md, &doc, Selection::caret(bold_end), true, true), vec![bold.clone()]);
-        assert!(frozen_at_press(&md, &doc, Selection::caret(0), true, true).is_empty());
-        let prev = Selection {
-            anchor: bold_start + 2,
-            head: bold_start + 5,
-        };
-        assert_eq!(frozen_at_press(&md, &doc, prev, true, true), vec![bold]);
-    }
-
-    #[test]
-    fn frozen_at_press_keeps_heading_prefix_for_all_levels() {
-        for level in 1..=6 {
-            let hashes = "#".repeat(level);
-            let text = format!("{hashes} 安装**步骤**");
-            let md = Markdown::parse(&text);
-            let doc = Document::new(&text);
-            let prefix = md.heading_prefix_range(0, &text).unwrap();
-            let bold_start = text.find("**步骤**").unwrap();
-            let bold = bold_start..bold_start + "**步骤**".len();
-            let caret = Selection::caret(bold_start + 5);
-
-            let frozen = frozen_at_press(&md, &doc, caret, true, true);
-            assert!(frozen.contains(&prefix));
-            assert!(frozen.contains(&bold));
-            assert!(!frozen_at_press(&md, &doc, caret, false, true).contains(&prefix));
-            assert!(!frozen_at_press(&md, &doc, caret, true, false).contains(&prefix));
-
-            let selected = Selection {
-                anchor: 0,
-                head: text.len(),
-            };
-            assert!(!frozen_at_press(&md, &doc, selected, true, true).contains(&prefix));
-        }
-    }
-
-    #[test]
-    fn frozen_at_press_skips_heading_prefix_off_line() {
-        let text = "# 标题\n正文";
-        let md = Markdown::parse(text);
-        let doc = Document::new(text);
-        let body = Selection::caret(text.find("正文").unwrap());
-        assert!(frozen_at_press(&md, &doc, body, true, true).is_empty());
-    }
-
-    #[test]
-    fn drag_frozen_applies_from_press_until_release() {
-        let frozen = vec![0..4, 8..12];
-        let pressed = TextDrag::Pressed(point(px(0.), px(0.)));
-        assert!(drag_frozen(&TextDrag::Idle, Some(&frozen)).is_none());
-        assert_eq!(drag_frozen(&pressed, Some(&frozen)), Some(&frozen[..]));
-        assert_eq!(drag_frozen(&TextDrag::Selecting, Some(&frozen)), Some(&frozen[..]));
-    }
-
-    #[test]
     fn emoji_click_selection_selects_nothing_and_expands() {
         let text = "前 :smile: 后";
         let md = Markdown::parse(text);
-        let doc = Document::new(text);
         assert_eq!(md.emojis.len(), 1);
         let smile = md.emojis[0].range.clone();
 
@@ -1739,240 +1411,6 @@ mod tests {
         assert_eq!(sel.head, smile.start + 1);
         assert!(sel.range().is_empty());
         assert!(md.emoji_at(sel.head).is_some());
-        assert_eq!(revealed_emojis_at(&md, &doc, sel), vec![smile.clone()]);
-        assert_eq!(frozen_at_press(&md, &doc, sel, true, true), vec![smile]);
-    }
-
-    #[test]
-    fn revealed_emojis_at_expands_caret_only_strictly_inside() {
-        let text = "嗨 :smile: 走";
-        let md = Markdown::parse(text);
-        let doc = Document::new(text);
-        let smile = md.emojis[0].range.clone();
-
-        assert!(revealed_emojis_at(&md, &doc, Selection::caret(smile.start)).is_empty());
-        assert_eq!(
-            revealed_emojis_at(&md, &doc, Selection::caret(smile.start + 1)),
-            vec![smile.clone()]
-        );
-        assert_eq!(
-            revealed_emojis_at(&md, &doc, Selection::caret(smile.end - 1)),
-            vec![smile.clone()]
-        );
-        assert!(revealed_emojis_at(&md, &doc, Selection::caret(smile.end)).is_empty());
-        assert!(revealed_emojis_at(&md, &doc, Selection::caret(0)).is_empty());
-    }
-
-    #[test]
-    fn revealed_emojis_at_uses_colon_inclusive_endpoints() {
-        let text = "嗨 :smile: 走";
-        let md = Markdown::parse(text);
-        let doc = Document::new(text);
-        let smile = md.emojis[0].range.clone();
-
-        let full = Selection {
-            anchor: smile.start,
-            head: smile.end,
-        };
-        assert_eq!(revealed_emojis_at(&md, &doc, full), vec![smile.clone()]);
-        let reversed = Selection {
-            anchor: smile.end,
-            head: smile.start,
-        };
-        assert_eq!(revealed_emojis_at(&md, &doc, reversed), vec![smile.clone()]);
-        let crosses_opening_colon = Selection {
-            anchor: smile.start - 1,
-            head: smile.start + 1,
-        };
-        assert_eq!(
-            revealed_emojis_at(&md, &doc, crosses_opening_colon),
-            vec![smile.clone()]
-        );
-        let starts_inside = Selection {
-            anchor: smile.start + 3,
-            head: smile.end,
-        };
-        assert_eq!(
-            revealed_emojis_at(&md, &doc, starts_inside),
-            vec![smile.clone()]
-        );
-        let ends_on_closing_colon = Selection {
-            anchor: 0,
-            head: smile.end,
-        };
-        assert_eq!(
-            revealed_emojis_at(&md, &doc, ends_on_closing_colon),
-            vec![smile.clone()]
-        );
-        let ends_before_emoji = Selection {
-            anchor: 0,
-            head: smile.start,
-        };
-        assert!(revealed_emojis_at(&md, &doc, ends_before_emoji).is_empty());
-        let starts_after_emoji = Selection {
-            anchor: smile.end,
-            head: smile.end + 1,
-        };
-        assert!(revealed_emojis_at(&md, &doc, starts_after_emoji).is_empty());
-    }
-
-    #[test]
-    fn revealed_emojis_at_ignores_fully_covered_middle_emoji() {
-        let text = "a :smile: b :heart: c";
-        let md = Markdown::parse(text);
-        let doc = Document::new(text);
-        assert_eq!(md.emojis.len(), 2);
-        let all = Selection {
-            anchor: 0,
-            head: text.len(),
-        };
-        assert!(revealed_emojis_at(&md, &doc, all).is_empty());
-
-        let text = ":joy: a :smile: b :heart:";
-        let md = Markdown::parse(text);
-        let doc = Document::new(text);
-        assert_eq!(md.emojis.len(), 3);
-        let all = Selection {
-            anchor: 0,
-            head: text.len(),
-        };
-        assert_eq!(
-            revealed_emojis_at(&md, &doc, all),
-            vec![md.emojis[0].range.clone(), md.emojis[2].range.clone()]
-        );
-
-        let text = "a :smile:\nb";
-        let md = Markdown::parse(text);
-        let doc = Document::new(text);
-        let all = Selection {
-            anchor: 0,
-            head: text.len(),
-        };
-        assert!(revealed_emojis_at(&md, &doc, all).is_empty());
-    }
-
-    #[test]
-    fn revealed_emojis_at_handles_document_edge_emoji() {
-        let text = ":smile:";
-        let md = Markdown::parse(text);
-        let doc = Document::new(text);
-        let smile = md.emojis[0].range.clone();
-
-        assert!(revealed_emojis_at(&md, &doc, Selection::caret(0)).is_empty());
-        assert_eq!(
-            revealed_emojis_at(&md, &doc, Selection::caret(1)),
-            vec![smile.clone()]
-        );
-        assert!(revealed_emojis_at(&md, &doc, Selection::caret(text.len())).is_empty());
-        let all = Selection {
-            anchor: 0,
-            head: text.len(),
-        };
-        assert_eq!(revealed_emojis_at(&md, &doc, all), vec![smile.clone()]);
-        let reversed = Selection {
-            anchor: text.len(),
-            head: 0,
-        };
-        assert_eq!(revealed_emojis_at(&md, &doc, reversed), vec![smile]);
-    }
-
-    #[test]
-    fn frozen_at_press_keeps_revealed_emoji() {
-        let text = "前 :smile: 后";
-        let md = Markdown::parse(text);
-        let doc = Document::new(text);
-        let smile = md.emojis[0].range.clone();
-
-        assert_eq!(
-            frozen_at_press(&md, &doc, Selection::caret(smile.start + 1), true, true),
-            vec![smile.clone()]
-        );
-        assert!(frozen_at_press(&md, &doc, Selection::caret(smile.start + 1), false, true).is_empty());
-        let full = Selection {
-            anchor: smile.start,
-            head: smile.end,
-        };
-        assert!(frozen_at_press(&md, &doc, full, true, true).contains(&smile));
-        let all = Selection {
-            anchor: 0,
-            head: text.len(),
-        };
-        assert!(frozen_at_press(&md, &doc, all, true, true).is_empty());
-        assert!(frozen_at_press(&md, &doc, Selection::caret(0), true, true).is_empty());
-    }
-
-    #[test]
-    fn frozen_at_press_keeps_inline_and_emoji_together() {
-        let text = "**:smile:**";
-        let md = Markdown::parse(text);
-        let doc = Document::new(text);
-        assert_eq!(md.emojis.len(), 1);
-        let smile = md.emojis[0].range.clone();
-        let bold = 0..text.len();
-
-        let frozen = frozen_at_press(&md, &doc, Selection::caret(smile.start + 1), true, true);
-        assert!(frozen.contains(&bold));
-        assert!(frozen.contains(&smile));
-        assert_eq!(frozen.len(), 2);
-    }
-
-    #[test]
-    fn revealed_rule_spans_stays_revealed_until_caret_and_selection_leave_line() {
-        let text = "前文\n\n---\n\n后文";
-        let md = Markdown::parse(text);
-        let doc = Document::new(text);
-        let rule_start = text.find("---").unwrap();
-        let rule_end = rule_start + 3;
-        let line = doc.line_at(rule_start);
-        let span = rule_start..rule_end;
-
-        // 1. 光标落在该行（含按下/抬起全过程）即稳定保持 `---` 原文可见
-        for offset in rule_start..=rule_end {
-            assert_eq!(
-                revealed_rule_spans(&md, &doc, line, &span, Selection::caret(offset), offset, true),
-                vec![rule_start..rule_end + 1]
-            );
-        }
-
-        // 2. 双击或拖选覆盖该行时仍保持 `---` 原文，不闪烁折叠为横线
-        let selected = Selection {
-            anchor: rule_start,
-            head: rule_end,
-        };
-        assert_eq!(
-            revealed_rule_spans(&md, &doc, line, &span, selected, selected.head, true),
-            vec![rule_start..rule_end + 1]
-        );
-        let cross_line = Selection {
-            anchor: 0,
-            head: rule_start + 2,
-        };
-        assert_eq!(
-            revealed_rule_spans(&md, &doc, line, &span, cross_line, cross_line.head, true),
-            vec![rule_start..rule_end + 1]
-        );
-
-        // 3. 光标与选区离开该行，或编辑器失焦时，恢复为横线渲染
-        assert!(
-            revealed_rule_spans(&md, &doc, line, &span, Selection::caret(0), 0, true).is_empty()
-        );
-        let after = text.find("后文").unwrap();
-        assert!(
-            revealed_rule_spans(&md, &doc, line, &span, Selection::caret(after), after, true)
-                .is_empty()
-        );
-        assert!(
-            revealed_rule_spans(
-                &md,
-                &doc,
-                line,
-                &span,
-                Selection::caret(rule_start),
-                rule_start,
-                false
-            )
-            .is_empty()
-        );
     }
 
     #[test]

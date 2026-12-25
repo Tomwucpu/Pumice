@@ -553,14 +553,16 @@ impl EditorView {
             }
             K::FootnoteDef | K::LinkDef => {
                 // 对齐 Typora `.footnotes`：`font-size: 0.9rem; opacity: 0.8;`。
-                // 聚焦编辑时取消透明度压暗以保证符号与源码清晰可读。
-                let sel = self.editor.selection.range();
-                let focused = self.is_edit_focused(window)
-                    && if sel.is_empty() {
-                        node.range.start <= sel.start && sel.start <= node.range.end
-                    } else {
-                        sel.start < node.range.end && node.range.start < sel.end
-                    };
+                // 聚焦编辑时取消透明度压暗以保证符号与源码清晰可读，拖选冻结期间与行渲染完全同步。
+                let editor_focused = self.is_edit_focused(window);
+                let focused = self.editor.view_syntax().is_some_and(|syntax| {
+                    let ctx = self.reveal_context(syntax, editor_focused);
+                    super::reveal::is_def_block_focused(
+                        &ctx,
+                        self.active_reveal_freeze(),
+                        &node.range,
+                    )
+                });
                 body = body.text_size(px(self.scale.footnote_size())).text_color(
                     if focused {
                         theme.text.primary
@@ -822,10 +824,11 @@ impl EditorView {
         entity: &Entity<Self>,
         window: &Window,
     ) -> Option<Div> {
-        let (doc, sel) = self.editor.view();
-        let editing_toc = self.is_edit_focused(window)
-            && sel.range().is_empty()
-            && doc.line_at(sel.head) == node.first_line;
+        let editor_focused = self.is_edit_focused(window);
+        let editing_toc = self.editor.view_syntax().is_some_and(|syntax| {
+            let ctx = self.reveal_context(syntax, editor_focused);
+            super::reveal::is_toc_editing(&ctx, self.active_reveal_freeze(), node.first_line)
+        });
         if editing_toc {
             return None;
         }
