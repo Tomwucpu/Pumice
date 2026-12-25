@@ -502,6 +502,25 @@ impl Markdown {
         found
     }
 
+    /// 判断语法标记 `mark` 是否属于实时模式下可隐藏的行内定界符（排除块级标记、空对与原子行内图片）。
+    pub fn is_hidden_inline_mark(&self, mark: &Mark) -> bool {
+        if mark.block || mark.token.is_empty() {
+            return false;
+        }
+        if mark.token == mark.owner
+            && self
+                .pictures
+                .binary_search_by_key(&mark.owner.start, |pic| pic.range.start)
+                .is_ok_and(|idx| self.pictures[idx].range == mark.owner)
+        {
+            return false;
+        }
+        !self
+            .empty_pairs
+            .iter()
+            .any(|r| r.start <= mark.token.start && mark.token.end <= r.end)
+    }
+
     /// 非空选区的行内揭示集合（对齐 Typora 1.14.9 + 零不可见选区保护）：
     ///
     /// - 正常富文本非空选区默认返回空（保持行内定界符折叠，避免拖动、松手与 `Shift+方向键` 扩选闪烁）；
@@ -514,23 +533,7 @@ impl Markdown {
         if sel.is_empty() {
             return Vec::new();
         }
-        let is_hidden_inline = |mark: &&Mark| -> bool {
-            if mark.block || mark.token.is_empty() {
-                return false;
-            }
-            if mark.token == mark.owner
-                && self
-                    .pictures
-                    .binary_search_by_key(&mark.owner.start, |pic| pic.range.start)
-                    .is_ok_and(|idx| self.pictures[idx].range == mark.owner)
-            {
-                return false;
-            }
-            !self
-                .empty_pairs
-                .iter()
-                .any(|r| r.start <= mark.token.start && mark.token.end <= r.end)
-        };
+        let is_hidden_inline = |mark: &&Mark| self.is_hidden_inline_mark(mark);
 
         let mut found: Vec<Span> = Vec::new();
         let mut push_owners = |offset: usize| {

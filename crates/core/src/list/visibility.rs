@@ -131,6 +131,76 @@ pub(crate) fn build_quote_empty_gap(
     (out, caret_rel)
 }
 
+/// 统一规划器：将顶层（`quote_prefix == ""`）或引用块内的半开行区间 `removed_lines`
+/// 规整为 1 个可见空段（保留前后已有可见空段），空区间 `after+1..after+1` 表示在 `after` 行之后原地插入。
+fn plan_visible_empty_gap(
+    doc: &ListDoc<'_>,
+    anchor_line: usize,
+    removed_lines: Range<usize>,
+    quote_prefix: &str,
+    nl: &str,
+) -> ListEdit {
+    let lines = &doc.lines;
+    let depth = quote_depth_of(quote_prefix);
+    let (bound_first, bound_end) = if depth == 0 {
+        (0, lines.len())
+    } else {
+        doc.quote_block_bounds(anchor_line, depth)
+    };
+    let is_gap = |i: usize| lines[i].is_gap_for(depth);
+
+    let prev_nonblank = (bound_first..removed_lines.start)
+        .rev()
+        .find(|&i| !is_gap(i));
+    let next_nonblank = (removed_lines.end..bound_end).find(|&i| !is_gap(i));
+
+    let blank_before = match prev_nonblank {
+        Some(p) => removed_lines.start.saturating_sub(p + 1),
+        None => removed_lines.start.saturating_sub(bound_first),
+    };
+    let blank_after = match next_nonblank {
+        Some(n) => n.saturating_sub(removed_lines.end),
+        None => bound_end.saturating_sub(removed_lines.end),
+    };
+
+    let k_before = visible_empty_count(blank_before, prev_nonblank.is_some());
+    let k_after = visible_empty_count(blank_after, next_nonblank.is_some());
+
+    if depth == 0 {
+        let (total_nls, caret_nl_idx) = top_level_empty_newlines(
+            prev_nonblank.is_some(),
+            next_nonblank.is_some(),
+            k_before + 1 + k_after,
+            k_before,
+        );
+        let replace_start = prev_nonblank.map_or(0, |p| lines[p].end);
+        let replace_end = next_nonblank.map_or(doc.text.len(), |n| lines[n].start);
+        let replacement = nl.repeat(total_nls);
+        let caret = replace_start + caret_nl_idx * nl.len();
+        ListEdit {
+            range: replace_start..replace_end,
+            replacement,
+            selection: Selection::caret(caret),
+        }
+    } else {
+        let replace_start = prev_nonblank.map_or(lines[bound_first].start, |p| lines[p].end);
+        let replace_end = next_nonblank.map_or(lines[bound_end - 1].end, |n| lines[n].start);
+        let (replacement, caret_rel) = build_quote_empty_gap(
+            prev_nonblank.is_some(),
+            next_nonblank.is_some(),
+            k_before + 1 + k_after,
+            k_before,
+            quote_prefix,
+            nl,
+        );
+        ListEdit {
+            range: replace_start..replace_end,
+            replacement,
+            selection: Selection::caret(replace_start + caret_rel),
+        }
+    }
+}
+
 /// 将顶层行区间 `first_line..=last_line` 替换为 1 个可见空段（保留前后已有可见空段）。
 pub(crate) fn plan_replace_lines_with_visible_empty_paragraph(
     doc: &ListDoc<'_>,
@@ -138,40 +208,7 @@ pub(crate) fn plan_replace_lines_with_visible_empty_paragraph(
     last_line: usize,
     nl: &str,
 ) -> ListEdit {
-    let lines = &doc.lines;
-    let total = lines.len();
-
-    let prev_nonblank = (0..first_line).rev().find(|&i| !lines[i].is_blank);
-    let next_nonblank = (last_line + 1..total).find(|&i| !lines[i].is_blank);
-
-    let blank_before = match prev_nonblank {
-        Some(p) => first_line.saturating_sub(p + 1),
-        None => first_line,
-    };
-    let blank_after = match next_nonblank {
-        Some(n) => n.saturating_sub(last_line + 1),
-        None => total.saturating_sub(1).saturating_sub(last_line),
-    };
-
-    let k_before = visible_empty_count(blank_before, prev_nonblank.is_some());
-    let k_after = visible_empty_count(blank_after, next_nonblank.is_some());
-    let (total_nls, caret_nl_idx) = top_level_empty_newlines(
-        prev_nonblank.is_some(),
-        next_nonblank.is_some(),
-        k_before + 1 + k_after,
-        k_before,
-    );
-
-    let replace_start = prev_nonblank.map_or(0, |p| lines[p].end);
-    let replace_end = next_nonblank.map_or(doc.text.len(), |n| lines[n].start);
-    let replacement = nl.repeat(total_nls);
-    let caret = replace_start + caret_nl_idx * nl.len();
-
-    ListEdit {
-        range: replace_start..replace_end,
-        replacement,
-        selection: Selection::caret(caret),
-    }
+    plan_visible_empty_gap(doc, first_line, first_line..last_line + 1, "", nl)
 }
 
 /// 在顶层第 `after_line` 行之后原地插入 1 个可见空段（保留其后已有可见空段）。
@@ -180,40 +217,8 @@ pub(crate) fn plan_insert_visible_empty_paragraph_after(
     after_line: usize,
     nl: &str,
 ) -> ListEdit {
-    let lines = &doc.lines;
-    let total = lines.len();
-
-    let prev_nonblank = (0..=after_line).rev().find(|&i| !lines[i].is_blank);
-    let next_nonblank = (after_line + 1..total).find(|&i| !lines[i].is_blank);
-
-    let blank_before = match prev_nonblank {
-        Some(p) => after_line.saturating_sub(p),
-        None => after_line + 1,
-    };
-    let blank_after = match next_nonblank {
-        Some(n) => n.saturating_sub(after_line + 1),
-        None => total.saturating_sub(1).saturating_sub(after_line),
-    };
-
-    let k_before = visible_empty_count(blank_before, prev_nonblank.is_some());
-    let k_after = visible_empty_count(blank_after, next_nonblank.is_some());
-    let (total_nls, caret_nl_idx) = top_level_empty_newlines(
-        prev_nonblank.is_some(),
-        next_nonblank.is_some(),
-        k_before + 1 + k_after,
-        k_before,
-    );
-
-    let replace_start = prev_nonblank.map_or(0, |p| lines[p].end);
-    let replace_end = next_nonblank.map_or(doc.text.len(), |n| lines[n].start);
-    let replacement = nl.repeat(total_nls);
-    let caret = replace_start + caret_nl_idx * nl.len();
-
-    ListEdit {
-        range: replace_start..replace_end,
-        replacement,
-        selection: Selection::caret(caret),
-    }
+    let at = after_line + 1;
+    plan_visible_empty_gap(doc, after_line, at..at, "", nl)
 }
 
 /// 将引用块内行区间 `first_line..=last_line` 替换为 1 个引用层可见空段。
@@ -224,45 +229,7 @@ pub(crate) fn plan_replace_lines_with_visible_quote_paragraph(
     quote_prefix: &str,
     nl: &str,
 ) -> ListEdit {
-    let depth = quote_depth_of(quote_prefix);
-    if depth == 0 {
-        return plan_replace_lines_with_visible_empty_paragraph(doc, first_line, last_line, nl);
-    }
-    let lines = &doc.lines;
-    let (quote_first, quote_end) = doc.quote_block_bounds(first_line, depth);
-    let is_q_gap = |i: usize| lines[i].is_gap_for(depth);
-
-    let prev_nonblank = (quote_first..first_line).rev().find(|&i| !is_q_gap(i));
-    let next_nonblank = (last_line + 1..quote_end).find(|&i| !is_q_gap(i));
-
-    let blank_before = match prev_nonblank {
-        Some(p) => first_line.saturating_sub(p + 1),
-        None => first_line.saturating_sub(quote_first),
-    };
-    let blank_after = match next_nonblank {
-        Some(n) => n.saturating_sub(last_line + 1),
-        None => quote_end.saturating_sub(1).saturating_sub(last_line),
-    };
-
-    let k_before = visible_empty_count(blank_before, prev_nonblank.is_some());
-    let k_after = visible_empty_count(blank_after, next_nonblank.is_some());
-
-    let replace_start = prev_nonblank.map_or(lines[quote_first].start, |p| lines[p].end);
-    let replace_end = next_nonblank.map_or(lines[quote_end - 1].end, |n| lines[n].start);
-
-    let (replacement, caret_rel) = build_quote_empty_gap(
-        prev_nonblank.is_some(),
-        next_nonblank.is_some(),
-        k_before + 1 + k_after,
-        k_before,
-        quote_prefix,
-        nl,
-    );
-    ListEdit {
-        range: replace_start..replace_end,
-        replacement,
-        selection: Selection::caret(replace_start + caret_rel),
-    }
+    plan_visible_empty_gap(doc, first_line, first_line..last_line + 1, quote_prefix, nl)
 }
 
 /// 在引用块内第 `after_line` 行之后原地插入 1 个引用层可见空段。
@@ -272,45 +239,8 @@ pub(crate) fn plan_insert_visible_quote_paragraph_after(
     quote_prefix: &str,
     nl: &str,
 ) -> ListEdit {
-    let depth = quote_depth_of(quote_prefix);
-    if depth == 0 {
-        return plan_insert_visible_empty_paragraph_after(doc, after_line, nl);
-    }
-    let lines = &doc.lines;
-    let (quote_first, quote_end) = doc.quote_block_bounds(after_line, depth);
-    let is_q_gap = |i: usize| lines[i].is_gap_for(depth);
-
-    let prev_nonblank = (quote_first..=after_line).rev().find(|&i| !is_q_gap(i));
-    let next_nonblank = (after_line + 1..quote_end).find(|&i| !is_q_gap(i));
-
-    let blank_before = match prev_nonblank {
-        Some(p) => after_line.saturating_sub(p),
-        None => after_line + 1 - quote_first,
-    };
-    let blank_after = match next_nonblank {
-        Some(n) => n.saturating_sub(after_line + 1),
-        None => quote_end.saturating_sub(1).saturating_sub(after_line),
-    };
-
-    let k_before = visible_empty_count(blank_before, prev_nonblank.is_some());
-    let k_after = visible_empty_count(blank_after, next_nonblank.is_some());
-
-    let replace_start = prev_nonblank.map_or(lines[quote_first].start, |p| lines[p].end);
-    let replace_end = next_nonblank.map_or(lines[quote_end - 1].end, |n| lines[n].start);
-
-    let (replacement, caret_rel) = build_quote_empty_gap(
-        prev_nonblank.is_some(),
-        next_nonblank.is_some(),
-        k_before + 1 + k_after,
-        k_before,
-        quote_prefix,
-        nl,
-    );
-    ListEdit {
-        range: replace_start..replace_end,
-        replacement,
-        selection: Selection::caret(replace_start + caret_rel),
-    }
+    let at = after_line + 1;
+    plan_visible_empty_gap(doc, after_line, at..at, quote_prefix, nl)
 }
 
 /// 统一公开入口：将 `replace_range` 规整为顶层（`quote_prefix == ""`）或引用层可见空段。
@@ -327,15 +257,5 @@ pub fn plan_exit_to_visible_empty_paragraph(
     } else {
         first_line
     };
-    if quote_depth_of(quote_prefix) == 0 {
-        plan_replace_lines_with_visible_empty_paragraph(&doc, first_line, last_line, nl)
-    } else {
-        plan_replace_lines_with_visible_quote_paragraph(
-            &doc,
-            first_line,
-            last_line,
-            quote_prefix,
-            nl,
-        )
-    }
+    plan_visible_empty_gap(&doc, first_line, first_line..last_line + 1, quote_prefix, nl)
 }

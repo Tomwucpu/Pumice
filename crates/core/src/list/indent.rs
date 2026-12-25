@@ -12,9 +12,9 @@ use crate::document::Selection;
 use crate::markdown::{OrderedListStyle, UnorderedListStyle};
 
 use super::model::{
-    DocLine, IndentOptions, IndentSize, ListDoc, ListEdit, ListItemKind, PrefixRewrite,
-    adjust_indent_by_delta, apply_prefix_rewrites, compute_child_indent, format_ordered_marker,
-    indent_columns_cm_from, parse_prefix,
+    DocLine, IndentOptions, IndentSize, ListDoc, ListEdit, ListFormatCtx, ListItemKind, ListStyle,
+    OrderedLevel, PrefixRewrite, adjust_indent_by_delta, apply_prefix_rewrites,
+    compute_child_indent, format_ordered_marker, indent_columns_cm_from, parse_prefix,
 };
 use super::ops::{
     lift_and_renumber_split_tail, plan_empty_item_enter_edit, plan_empty_quote_enter_edit,
@@ -428,12 +428,9 @@ pub fn plan_list_indent(
             collect_renumber_rewrites(
                 &doc,
                 sub_end + 1,
-                qd,
-                cur.indent_cols,
-                cur.delimiter,
+                OrderedLevel::new(qd, cur.indent_cols, cur.delimiter),
                 start_num,
-                opts,
-                ol_style,
+                ListStyle::new(opts, ol_style),
                 &targets,
                 &mut rewrites,
             );
@@ -461,37 +458,6 @@ pub fn plan_list_indent(
     apply_prefix_rewrites(text, lines, sel, &rewrites)
 }
 
-/// 定位一级列表项自身非列表续行的末行索引（停在首个嵌套子列表项或更浅行之前）。
-fn own_continuation_end(doc: &ListDoc<'_>, item_idx: usize) -> usize {
-    let cur = &doc.lines[item_idx];
-    let qd = cur.quote_depth;
-    let sub_end = doc.subtree_end(item_idx);
-    let mut last_own = item_idx;
-    let mut i = item_idx + 1;
-    while i <= sub_end {
-        let l = &doc.lines[i];
-        if l.is_gap_for(qd) {
-            let mut j = i;
-            while j <= sub_end && doc.lines[j].is_gap_for(qd) {
-                j += 1;
-            }
-            if j <= sub_end && !doc.lines[j].is_item() {
-                last_own = j;
-                i = j + 1;
-                continue;
-            }
-            break;
-        }
-        if !l.is_item() {
-            last_own = i;
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    last_own
-}
-
 /// 将单个非空一级列表项（及其非列表续行）脱离为独立普通段落，
 /// 自动补齐前后 `\n\n`（或引用层 `\n>\n`）分隔、提升下方嵌套子项并重排剩余有序兄弟。
 fn outdent_single_level1_nonempty_item(
@@ -506,7 +472,7 @@ fn outdent_single_level1_nonempty_item(
     let lines = &doc.lines;
     let cur = &lines[item_idx];
     let qd = cur.quote_depth;
-    let own_end = own_continuation_end(doc, item_idx);
+    let own_end = doc.own_continuation_end(item_idx);
 
     let (quote_first, quote_end) = doc.quote_block_bounds(item_idx, qd);
     let prev_nonblank = (quote_first..item_idx).rev().find(|&i| !lines[i].is_gap_for(qd));
@@ -716,7 +682,11 @@ pub fn plan_list_outdent(
         if targets.iter().all(|&t| doc.find_parent_item(t).is_none()) {
             let kind = lines[targets[0]].kind.unwrap_or(ListItemKind::Unordered);
             if let Some(plan) = super::ops::plan_cancel_selected_level1_items(
-                &doc, &targets, sel, kind, opts, ol_style, nl,
+                &doc,
+                &targets,
+                sel,
+                kind,
+                ListFormatCtx::new(opts, ol_style, nl),
             ) {
                 return Some(plan);
             }
@@ -882,12 +852,9 @@ pub fn plan_list_outdent(
                     collect_renumber_rewrites(
                         &doc,
                         j,
-                        parent.quote_depth,
-                        parent.indent_cols,
-                        cur.delimiter,
+                        OrderedLevel::new(parent.quote_depth, parent.indent_cols, cur.delimiter),
                         new_num.saturating_add(1),
-                        opts,
-                        ol_style,
+                        ListStyle::new(opts, ol_style),
                         &[],
                         &mut rewrites,
                     );
@@ -929,12 +896,9 @@ pub fn plan_list_outdent(
                     collect_renumber_rewrites(
                         &doc,
                         sub_end + 1,
-                        qd,
-                        cur.indent_cols,
-                        cur.delimiter,
+                        OrderedLevel::new(qd, cur.indent_cols, cur.delimiter),
                         1,
-                        opts,
-                        ol_style,
+                        ListStyle::new(opts, ol_style),
                         &targets,
                         &mut rewrites,
                     );

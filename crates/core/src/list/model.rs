@@ -1140,6 +1140,42 @@ impl<'a> ListDoc<'a> {
         (first_item, last_line)
     }
 
+    /// 定位列表项 `item_idx` 自身非列表续行的末行索引（停在首个嵌套子列表项或更浅行之前）。
+    pub(crate) fn own_continuation_end(&self, item_idx: usize) -> usize {
+        self.own_continuation_end_from(item_idx, item_idx)
+    }
+
+    /// 从 `from_line` 出发，在 `owner_idx` 子树范围内向后定位自身非列表续行的末行索引
+    ///（停在首个嵌套子列表项或子树边界之前）。
+    pub(crate) fn own_continuation_end_from(&self, owner_idx: usize, from_line: usize) -> usize {
+        let qd = self.lines[owner_idx].quote_depth;
+        let sub_end = self.subtree_end(owner_idx);
+        let mut last_own = from_line;
+        let mut i = from_line + 1;
+        while i <= sub_end {
+            let l = &self.lines[i];
+            if l.is_gap_for(qd) {
+                let mut j = i;
+                while j <= sub_end && self.lines[j].is_gap_for(qd) {
+                    j += 1;
+                }
+                if j <= sub_end && !self.lines[j].is_item() {
+                    last_own = j;
+                    i = j + 1;
+                    continue;
+                }
+                break;
+            }
+            if !l.is_item() {
+                last_own = i;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        last_own
+    }
+
     /// 定位包含 `idx` 的连续同层引用块行区间 `quote_first..quote_end`（每行均满足 `quote_depth >= depth`）。
     pub(crate) fn quote_block_bounds(&self, idx: usize, depth: usize) -> (usize, usize) {
         if depth == 0 {
@@ -1168,6 +1204,80 @@ impl<'a> ListDoc<'a> {
 pub(crate) struct PrefixRewrite {
     pub(crate) old_prefix_len: usize,
     pub(crate) new_prefix: String,
+}
+
+/// 同级有序列表的层级键（引用深度 + 缩进列宽 + 编号分隔符）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OrderedLevel {
+    pub(crate) quote_depth: usize,
+    pub(crate) indent_cols: usize,
+    pub(crate) delimiter: char,
+}
+
+impl OrderedLevel {
+    #[inline]
+    pub(crate) const fn new(quote_depth: usize, indent_cols: usize, delimiter: char) -> Self {
+        Self {
+            quote_depth,
+            indent_cols,
+            delimiter,
+        }
+    }
+
+    /// 判断有序列表项 `cand` 是否与本层级同引用深、同缩进列、同编号分隔符。
+    #[inline]
+    pub(crate) fn matches(self, cand: &DocLine) -> bool {
+        !cand.in_literal
+            && cand.kind == Some(ListItemKind::Ordered)
+            && cand.quote_depth == self.quote_depth
+            && cand.indent_cols == self.indent_cols
+            && cand.delimiter == self.delimiter
+    }
+
+    /// 判断非空行是否属于本有序层级的嵌套子树（同引用层且缩进严格更深）。
+    #[inline]
+    pub(crate) fn contains_subtree(self, cand: &DocLine) -> bool {
+        !cand.in_literal
+            && !cand.is_blank
+            && !cand.is_quote_blank
+            && cand.quote_depth == self.quote_depth
+            && cand.indent_cols > self.indent_cols
+    }
+}
+
+/// 列表编号与缩进样式参数（合并透传给重排与缩进子程序）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ListStyle {
+    pub(crate) indent: IndentOptions,
+    pub(crate) ol_style: OrderedListStyle,
+}
+
+impl ListStyle {
+    #[inline]
+    pub(crate) const fn new(indent: IndentOptions, ol_style: OrderedListStyle) -> Self {
+        Self { indent, ol_style }
+    }
+}
+
+/// 列表改写共用的格式化上下文（缩进配置、有序编号策略与行尾换行符）。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ListFormatCtx<'a> {
+    pub(crate) style: ListStyle,
+    pub(crate) nl: &'a str,
+}
+
+impl<'a> ListFormatCtx<'a> {
+    #[inline]
+    pub(crate) const fn new(
+        indent: IndentOptions,
+        ol_style: OrderedListStyle,
+        nl: &'a str,
+    ) -> Self {
+        Self {
+            style: ListStyle::new(indent, ol_style),
+            nl,
+        }
+    }
 }
 
 /// 将按行收集的前缀改写合并为单次最小区间 `ListEdit`，并精准映射选区锚点与光标。

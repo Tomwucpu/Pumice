@@ -2020,43 +2020,14 @@ impl EditorView {
     /// 拖选松手后清理已越界的行内公式/Emoji/图片显式编辑态，避免残留展开。
     fn prune_stale_inline_edits(&mut self) {
         let sel = self.editor.selection.range();
-        if let Some((MathKind::Inline, start)) = self.math_edit {
-            let keep = self.math_by_start(start).is_some_and(|formula| {
-                formula.kind == MathKind::Inline
-                    && sel.start >= formula.range.start
-                    && sel.end <= formula.range.end
-            });
-            if !keep {
-                self.math_edit = None;
-            }
-        }
-        if let Some(start) = self.emoji_edit {
-            let keep = self
-                .editor
-                .view_syntax()
-                .and_then(|s| s.emojis.iter().find(|e| e.range.start == start))
-                .is_some_and(|e| {
-                    if sel.is_empty() {
-                        e.range.start < sel.start && sel.start < e.range.end
-                    } else {
-                        (e.range.start < sel.start && sel.start < e.range.end)
-                            || (e.range.start < sel.end && sel.end < e.range.end)
-                    }
-                });
-            if !keep {
-                self.emoji_edit = None;
-            }
-        }
-        if let Some(start) = self.selected_picture {
-            let keep = self
-                .editor
-                .view_syntax()
-                .and_then(|s| s.pictures.iter().find(|p| p.range.start == start))
-                .is_some_and(|p| sel.start >= p.range.start && sel.end <= p.range.end);
-            if !keep {
-                self.selected_picture = None;
-            }
-        }
+        let syntax = self.editor.view_syntax();
+        reveal::prune_stale_inline_edits(
+            syntax,
+            &sel,
+            &mut self.math_edit,
+            &mut self.emoji_edit,
+            &mut self.selected_picture,
+        );
     }
 }
 

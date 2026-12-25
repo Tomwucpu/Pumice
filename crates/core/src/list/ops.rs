@@ -15,9 +15,9 @@ use crate::markdown::{BlockKind, Markdown, MathKind, OrderedListStyle};
 
 use super::indent::plan_list_outdent;
 use super::model::{
-    DocLine, IndentOptions, ListDoc, ListEdit, ListItemKind, PrefixRewrite, Span,
-    adjust_indent_by_delta, apply_prefix_rewrites, format_ol_prefix, format_task_prefix_with,
-    format_ul_prefix_with, indent_columns_cm_from, strip_innermost_quote,
+    DocLine, IndentOptions, ListDoc, ListEdit, ListFormatCtx, ListItemKind, ListStyle,
+    OrderedLevel, PrefixRewrite, adjust_indent_by_delta, apply_prefix_rewrites, format_ol_prefix,
+    format_task_prefix_with, format_ul_prefix_with, indent_columns_cm_from, strip_innermost_quote,
 };
 use super::renumber::collect_renumber_rewrites;
 use super::visibility::{
@@ -162,12 +162,9 @@ pub(crate) fn lift_and_renumber_split_tail(
                 collect_renumber_rewrites(
                     &after,
                     0,
-                    quote_depth,
-                    0,
-                    first.delimiter,
+                    OrderedLevel::new(quote_depth, 0, first.delimiter),
                     1,
-                    opts,
-                    ol_style,
+                    ListStyle::new(opts, ol_style),
                     &[],
                     &mut rewrites,
                 );
@@ -199,12 +196,9 @@ pub(crate) fn lift_and_renumber_split_tail(
                         collect_renumber_rewrites(
                             &after,
                             scan,
-                            quote_depth,
-                            0,
-                            orig_delim,
+                            OrderedLevel::new(quote_depth, 0, orig_delim),
                             1,
-                            opts,
-                            ol_style,
+                            ListStyle::new(opts, ol_style),
                             &[],
                             &mut rewrites,
                         );
@@ -407,32 +401,9 @@ pub fn plan_item_split_paragraph_after(
     let owner_idx = doc.owning_item(idx)?;
     let owner = &doc.lines[owner_idx];
     let qd = owner.quote_depth;
-    let sub_end = doc.subtree_end(owner_idx);
 
     // 停在当前项自有非列表续行之后、任何嵌套子列表项之前。
-    let mut split_after = idx;
-    let mut i = idx + 1;
-    while i <= sub_end {
-        let l = &doc.lines[i];
-        if l.is_gap_for(qd) {
-            let mut j = i;
-            while j <= sub_end && doc.lines[j].is_gap_for(qd) {
-                j += 1;
-            }
-            if j <= sub_end && !doc.lines[j].is_item() {
-                split_after = j;
-                i = j + 1;
-                continue;
-            }
-            break;
-        }
-        if !l.is_item() {
-            split_after = i;
-            i += 1;
-        } else {
-            break;
-        }
-    }
+    let split_after = doc.own_continuation_end_from(owner_idx, idx);
 
     let level1_idx = doc.enclosing_level1_item(owner_idx).unwrap_or(owner_idx);
     let orig_delim =
@@ -545,31 +516,28 @@ fn lists_compatible_for_merge(a: &DocLine, b: &DocLine) -> bool {
 }
 
 /// 将上下两列表之间的唯一可见空段收拢合并，若为同类有序列表则顺延重排下半段编号。
-#[allow(clippy::too_many_arguments)]
 fn build_list_merge_plan(
     doc: &ListDoc<'_>,
     upper_line_idx: usize,
     upper_l1_idx: usize,
     lower_line_idx: usize,
-    quote_depth: usize,
     caret_at_lower_body: bool,
-    opts: IndentOptions,
-    ol_style: OrderedListStyle,
-    nl: &str,
+    fmt: ListFormatCtx<'_>,
 ) -> EditPlan {
     let text = doc.text;
     let lines = &doc.lines;
     let upper_line = &lines[upper_line_idx];
     let upper_l1 = &lines[upper_l1_idx];
     let lower_line = &lines[lower_line_idx];
+    let quote_depth = upper_l1.quote_depth;
     let compatible = lists_compatible_for_merge(upper_l1, lower_line);
 
     let sep = if compatible {
-        nl.to_owned()
+        fmt.nl.to_owned()
     } else if quote_depth == 0 {
-        format!("{nl}{nl}")
+        format!("{}{}", fmt.nl, fmt.nl)
     } else {
-        format!("{nl}{}{nl}", upper_l1.quote_sep())
+        format!("{}{}{}", fmt.nl, upper_l1.quote_sep(), fmt.nl)
     };
 
     let merge_start = upper_line.end;
@@ -580,7 +548,7 @@ fn build_list_merge_plan(
     // 合并同类有序列表时，按上一级末项编号 + 1 顺延重排下半段。
     if compatible
         && upper_l1.kind == Some(ListItemKind::Ordered)
-        && ol_style == OrderedListStyle::Increment
+        && fmt.style.ol_style == OrderedListStyle::Increment
         && let Some(tail_end) = split_tail_end_line(doc, lower_line_idx, quote_depth)
     {
         let start_num = upper_l1.ordered_num.unwrap_or(1).saturating_add(1);
@@ -588,12 +556,9 @@ fn build_list_merge_plan(
         collect_renumber_rewrites(
             doc,
             lower_line_idx,
-            quote_depth,
-            0,
-            upper_l1.delimiter,
+            OrderedLevel::new(quote_depth, 0, upper_l1.delimiter),
             start_num,
-            opts,
-            ol_style,
+            fmt.style,
             &[],
             &mut rewrites,
         );
@@ -681,11 +646,8 @@ pub fn plan_collapse_empty_paragraph_between_lists(
                     upper_line_idx,
                     upper_l1_idx,
                     lower_line_idx,
-                    qd,
                     forward,
-                    opts.indent,
-                    opts.ol_style,
-                    nl,
+                    ListFormatCtx::new(opts.indent, opts.ol_style, nl),
                 ));
             }
         }
@@ -717,11 +679,8 @@ pub fn plan_collapse_empty_paragraph_between_lists(
                     idx,
                     upper_l1_idx,
                     run_end,
-                    qd,
                     false,
-                    opts.indent,
-                    opts.ol_style,
-                    nl,
+                    ListFormatCtx::new(opts.indent, opts.ol_style, nl),
                 ));
             }
         }
@@ -825,12 +784,9 @@ pub fn plan_forward_delete_into_list_item(
         collect_renumber_rewrites(
             &doc,
             sub_end + 1,
-            qd,
-            next.indent_cols,
-            next.delimiter,
+            OrderedLevel::new(qd, next.indent_cols, next.delimiter),
             next.ordered_num.unwrap_or(1),
-            opts.indent,
-            opts.ol_style,
+            ListStyle::new(opts.indent, opts.ol_style),
             &[],
             &mut rewrites,
         );
@@ -873,17 +829,29 @@ enum CancelledSegment {
     },
 }
 
-/// 将一组已取消的一级列表段按 Typora 可见空段与 `\n\n`（或引用层 `\n>\n`）规则拼接输出。
-#[allow(clippy::too_many_arguments)]
-fn assemble_cancelled_segments(
-    segments: Vec<CancelledSegment>,
+/// 拼接已取消一级列表段所需的边界与引用前缀上下文。
+struct CancelAssemblyCtx<'a> {
     base_offset: usize,
     has_prev_outside: bool,
     has_next_outside: bool,
-    quote_prefix: &str,
-    quote_sep: &str,
-    nl: &str,
+    quote_prefix: &'a str,
+    quote_sep: &'a str,
+    nl: &'a str,
+}
+
+/// 将一组已取消的一级列表段按 Typora 可见空段与 `\n\n`（或引用层 `\n>\n`）规则拼接输出。
+fn assemble_cancelled_segments(
+    segments: Vec<CancelledSegment>,
+    ctx: CancelAssemblyCtx<'_>,
 ) -> (String, Option<usize>, Option<usize>) {
+    let CancelAssemblyCtx {
+        base_offset,
+        has_prev_outside,
+        has_next_outside,
+        quote_prefix,
+        quote_sep,
+        nl,
+    } = ctx;
     let qd = super::model::quote_depth_of(quote_prefix);
     let para_sep = if qd == 0 {
         format!("{nl}{nl}")
@@ -1024,21 +992,19 @@ fn assemble_cancelled_segments(
 }
 
 /// 将选定的一级列表项集合批量取消为独立段落（供多选一级 `Shift+Tab` 与取消列表命令复用）。
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_cancel_selected_level1_items(
     doc: &ListDoc<'_>,
     targets: &[usize],
     sel: Selection,
     orig_kind: ListItemKind,
-    opts: IndentOptions,
-    ol_style: OrderedListStyle,
-    nl: &str,
+    fmt: ListFormatCtx<'_>,
 ) -> Option<ListEdit> {
     if targets.is_empty() {
         return None;
     }
     let text = doc.text;
     let lines = &doc.lines;
+    let nl = fmt.nl;
     let first_item = *targets.first()?;
     let last_item = *targets.last()?;
     let qd = lines[first_item].quote_depth;
@@ -1062,29 +1028,7 @@ pub(crate) fn plan_cancel_selected_level1_items(
         let is_empty_head = item.is_empty_item(text);
 
         // 收集当前项的自身正文与非列表续行。
-        let mut own_end = item_idx;
-        let mut k = item_idx + 1;
-        while k <= sub_end {
-            let l = &lines[k];
-            if l.is_gap_for(qd) {
-                let mut j = k;
-                while j <= sub_end && lines[j].is_gap_for(qd) {
-                    j += 1;
-                }
-                if j <= sub_end && !lines[j].is_item() {
-                    own_end = j;
-                    k = j + 1;
-                    continue;
-                }
-                break;
-            }
-            if !l.is_item() {
-                own_end = k;
-                k += 1;
-            } else {
-                break;
-            }
-        }
+        let own_end = doc.own_continuation_end(item_idx);
 
         if is_empty_head && own_end == item_idx {
             let has_anchor = sel.anchor >= item.start && sel.anchor <= item.raw_end;
@@ -1149,7 +1093,13 @@ pub(crate) fn plan_cancel_selected_level1_items(
         let child_start = (own_end + 1..=sub_end).find(|&i| !lines[i].is_gap_for(qd));
         if let Some(cs) = child_start {
             let child_raw = &text[lines[cs].start..lines[sub_end].end];
-            let lifted = lift_and_renumber_split_tail(child_raw, qd, None, opts, ol_style);
+            let lifted = lift_and_renumber_split_tail(
+                child_raw,
+                qd,
+                None,
+                fmt.style.indent,
+                fmt.style.ol_style,
+            );
             segments.push(CancelledSegment::NonEmpty {
                 text: lifted,
                 caret_anchor: None,
@@ -1201,12 +1151,14 @@ pub(crate) fn plan_cancel_selected_level1_items(
     let body_base = range_start + out.len();
     let (body_out, new_anchor, new_head) = assemble_cancelled_segments(
         segments,
-        body_base,
-        prev_outside.is_some(),
-        next_outside.is_some(),
-        &quote_prefix,
-        &quote_sep,
-        nl,
+        CancelAssemblyCtx {
+            base_offset: body_base,
+            has_prev_outside: prev_outside.is_some(),
+            has_next_outside: next_outside.is_some(),
+            quote_prefix: &quote_prefix,
+            quote_sep: &quote_sep,
+            nl,
+        },
     );
     out.push_str(&body_out);
 
@@ -1222,7 +1174,13 @@ pub(crate) fn plan_cancel_selected_level1_items(
         let orig_tail = &text[lines[next_idx].start..lines[te].raw_end];
         let orig_delim =
             (orig_kind == ListItemKind::Ordered).then_some(lines[first_item].delimiter);
-        let transformed = lift_and_renumber_split_tail(orig_tail, qd, orig_delim, opts, ol_style);
+        let transformed = lift_and_renumber_split_tail(
+            orig_tail,
+            qd,
+            orig_delim,
+            fmt.style.indent,
+            fmt.style.ol_style,
+        );
         out.push_str(&transformed);
     } else if need_outer_next_sep && !last_is_empty {
         out.push_str(&para_sep);
@@ -1319,9 +1277,7 @@ pub fn plan_list_format_toggle(
                 &target_indices,
                 sel,
                 target_kind,
-                opts.indent,
-                opts.ol_style,
-                nl,
+                ListFormatCtx::new(opts.indent, opts.ol_style, nl),
             )
         {
             return (to_edit_plan(edit), true);
@@ -1563,9 +1519,4 @@ pub(crate) fn next_list_item_prefix(
         ""
     };
     format!("{}{}{}{}", owner.quote, owner.indent, marker, task_suffix)
-}
-
-#[allow(dead_code)]
-pub(crate) fn span_is_empty(s: &Span) -> bool {
-    s.start >= s.end
 }

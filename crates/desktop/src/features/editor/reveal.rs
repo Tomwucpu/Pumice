@@ -252,87 +252,20 @@ pub(super) fn capture_press_snapshot(ctx: &RevealContext<'_>) -> RevealSnapshot 
     snap
 }
 
-/// 解析正文行（或合并段落）当前应展开的所有源文区间。
-pub(super) fn resolve_line_reveals(
-    ctx: &RevealContext<'_>,
-    freeze: Option<&RevealSnapshot>,
-    line: usize,
-    start: usize,
-    line_start: usize,
-    span: &Range<usize>,
-    empty_placeholder: bool,
-) -> Vec<Range<usize>> {
-    if let Some(snap) = freeze {
-        return snap
-            .spans
-            .iter()
-            .filter(|r| r.start <= span.end && r.end >= span.start)
-            .cloned()
-            .collect();
-    }
-
-    let sel = ctx.selection.range();
-    let mut revealed = if ctx.composing {
-        ctx.syntax.inline_owners_at(ctx.reveal_head)
-    } else if sel.is_empty() {
-        ctx.syntax.inline_owners_at(ctx.reveal_head)
-    } else {
-        ctx.syntax.inline_owners_for_selection(sel.clone())
-    };
-
-    if !ctx.composing
-        && sel.is_empty()
-        && let Some(owner) = ctx.expanded_inline
-        && owner.start <= ctx.reveal_head
-        && ctx.reveal_head <= owner.end
-    {
-        push_unique(&mut revealed, owner.clone());
-    }
-
-    if !ctx.focused {
-        return revealed;
-    }
-
-    if !empty_placeholder {
-        collect_line_block_reveals(ctx, line, start, line_start, span, &mut revealed);
-    }
-
-    collect_replacements(ctx, Some(span), &mut revealed);
-    collect_emojis(ctx, Some(span), &mut revealed);
-    collect_rubies(ctx, Some(span), &mut revealed);
-
-    if ctx.expand_simple_block {
-        let line_end = ctx.doc.line_end(line);
-        if let Some(def) = ctx.syntax.link_def_on_line(line_start, line_end)
-            && def_range_hit(ctx, &def.range)
-        {
-            push_unique(&mut revealed, def.range.clone());
-        }
-        if let Some(def) = ctx.syntax.footnote_def_at(span.start)
-            && def_range_hit(ctx, &def.range)
-        {
-            push_unique(&mut revealed, def.range.clone());
-        }
-    }
-
-    revealed
+/// 从冻结快照中截取与 `span` 相交的已展开区间。
+fn frozen_spans_in(snap: &RevealSnapshot, span: &Range<usize>) -> Vec<Range<usize>> {
+    snap.spans
+        .iter()
+        .filter(|r| r.start <= span.end && r.end >= span.start)
+        .cloned()
+        .collect()
 }
 
-/// 解析表格单元格内当前应展开的行内/替换/Emoji/Ruby 区间（与正文共用同一规则与冻结快照）。
-pub(super) fn resolve_cell_reveals(
+/// 解析正文行与表格单元格共用的行内定界符、退格进入态以及替换/Emoji/Ruby 展开区间。
+fn resolve_common_inline_reveals(
     ctx: &RevealContext<'_>,
-    freeze: Option<&RevealSnapshot>,
     span: &Range<usize>,
 ) -> Vec<Range<usize>> {
-    if let Some(snap) = freeze {
-        return snap
-            .spans
-            .iter()
-            .filter(|r| r.start <= span.end && r.end >= span.start)
-            .cloned()
-            .collect();
-    }
-
     let sel = ctx.selection.range();
     let mut revealed = if ctx.composing || sel.is_empty() {
         ctx.syntax.inline_owners_at(ctx.reveal_head)
@@ -360,6 +293,58 @@ pub(super) fn resolve_cell_reveals(
     revealed
 }
 
+/// 解析正文行（或合并段落）当前应展开的所有源文区间。
+pub(super) fn resolve_line_reveals(
+    ctx: &RevealContext<'_>,
+    freeze: Option<&RevealSnapshot>,
+    line: usize,
+    start: usize,
+    line_start: usize,
+    span: &Range<usize>,
+    empty_placeholder: bool,
+) -> Vec<Range<usize>> {
+    if let Some(snap) = freeze {
+        return frozen_spans_in(snap, span);
+    }
+
+    let mut revealed = resolve_common_inline_reveals(ctx, span);
+    if !ctx.focused {
+        return revealed;
+    }
+
+    if !empty_placeholder {
+        collect_line_block_reveals(ctx, line, start, line_start, span, &mut revealed);
+    }
+
+    if ctx.expand_simple_block {
+        let line_end = ctx.doc.line_end(line);
+        if let Some(def) = ctx.syntax.link_def_on_line(line_start, line_end)
+            && def_range_hit(ctx, &def.range)
+        {
+            push_unique(&mut revealed, def.range.clone());
+        }
+        if let Some(def) = ctx.syntax.footnote_def_at(span.start)
+            && def_range_hit(ctx, &def.range)
+        {
+            push_unique(&mut revealed, def.range.clone());
+        }
+    }
+
+    revealed
+}
+
+/// 解析表格单元格内当前应展开的行内/替换/Emoji/Ruby 区间（与正文共用同一规则与冻结快照）。
+pub(super) fn resolve_cell_reveals(
+    ctx: &RevealContext<'_>,
+    freeze: Option<&RevealSnapshot>,
+    span: &Range<usize>,
+) -> Vec<Range<usize>> {
+    if let Some(snap) = freeze {
+        return frozen_spans_in(snap, span);
+    }
+    resolve_common_inline_reveals(ctx, span)
+}
+
 /// 判断行内公式是否应处于源码展开态。
 pub(super) fn is_inline_math_revealed(
     ctx: &RevealContext<'_>,
@@ -376,7 +361,7 @@ pub(super) fn is_inline_math_revealed(
     let sel = ctx.selection.range();
     if ctx.math_edit == Some((MathKind::Inline, formula.range.start)) {
         // 仅当选区仍完全位于该公式内时维持编辑态；拖出公式到正文后松手自动收起。
-        return sel.start >= formula.range.start && sel.end <= formula.range.end;
+        return is_explicit_edit_retained(&formula.range, &sel);
     }
     if ctx.composing || sel.is_empty() {
         return ctx.reveal_head > formula.range.start && ctx.reveal_head < formula.range.end;
@@ -396,8 +381,7 @@ pub(super) fn is_picture_revealed(
     }
     let sel = ctx.selection.range();
     if ctx.selected_picture == Some(pic.range.start)
-        && sel.start >= pic.range.start
-        && sel.end <= pic.range.end
+        && is_explicit_edit_retained(&pic.range, &sel)
     {
         return true;
     }
@@ -412,6 +396,53 @@ pub(super) fn is_picture_revealed(
         }
     } else {
         is_atomic_revealed_for_selection(&pic.range, &sel)
+    }
+}
+
+/// 清理已越界的行内公式、Emoji 与图片显式编辑态（与本模块的展开判定共享同一真相源）。
+pub(super) fn prune_stale_inline_edits(
+    syntax: Option<&Markdown>,
+    sel: &Range<usize>,
+    math_edit: &mut Option<(MathKind, usize)>,
+    emoji_edit: &mut Option<usize>,
+    selected_picture: &mut Option<usize>,
+) {
+    if let Some((MathKind::Inline, start)) = *math_edit {
+        let keep = syntax
+            .and_then(|s| {
+                s.math
+                    .binary_search_by_key(&start, |f| f.range.start)
+                    .ok()
+                    .map(|idx| &s.math[idx])
+            })
+            .is_some_and(|formula| {
+                formula.kind == MathKind::Inline && is_explicit_edit_retained(&formula.range, sel)
+            });
+        if !keep {
+            *math_edit = None;
+        }
+    }
+    if let Some(start) = *emoji_edit {
+        let keep = syntax
+            .and_then(|s| s.emojis.iter().find(|e| e.range.start == start))
+            .is_some_and(|e| {
+                if sel.is_empty() {
+                    e.range.start < sel.start && sel.start < e.range.end
+                } else {
+                    is_atomic_revealed_for_selection(&e.range, sel)
+                }
+            });
+        if !keep {
+            *emoji_edit = None;
+        }
+    }
+    if let Some(start) = *selected_picture {
+        let keep = syntax
+            .and_then(|s| s.pictures.iter().find(|p| p.range.start == start))
+            .is_some_and(|p| is_explicit_edit_retained(&p.range, sel));
+        if !keep {
+            *selected_picture = None;
+        }
     }
 }
 
@@ -500,22 +531,7 @@ pub(super) fn step_visual_selection(
     let line_span = line_min..line_end;
     let mut hidden_marks: Vec<(Range<usize>, Range<usize>)> = Vec::new();
     for mark in syntax.markers_in(line_span.clone()) {
-        if mark.block || mark.token.is_empty() {
-            continue;
-        }
-        if syntax
-            .empty_pairs
-            .iter()
-            .any(|r| r.start <= mark.token.start && mark.token.end <= r.end)
-        {
-            continue;
-        }
-        if mark.token == mark.owner
-            && syntax
-                .pictures
-                .binary_search_by_key(&mark.owner.start, |pic| pic.range.start)
-                .is_ok_and(|idx| syntax.pictures[idx].range == mark.owner)
-        {
+        if !syntax.is_hidden_inline_mark(mark) {
             continue;
         }
         hidden_marks.push((mark.token.clone(), mark.owner.clone()));
@@ -670,6 +686,12 @@ pub(super) fn step_visual_selection(
         }
         Some(VisualStep::Offset(pos))
     }
+}
+
+/// 判断显式打开的行内元素编辑会话（行内公式/图片）在当前选区下是否仍应保留。
+#[inline]
+fn is_explicit_edit_retained(range: &Range<usize>, sel: &Range<usize>) -> bool {
+    sel.start >= range.start && sel.end <= range.end
 }
 
 /// 原子折叠元素（Emoji、实体/转义、Ruby、行内公式、图片）在非空选区下的零不可见选区保护：
@@ -877,7 +899,8 @@ mod tests {
     use super::{
         RevealContext, TextDrag, VisualStep, active_caret_for_ws, active_freeze,
         capture_press_snapshot, is_def_block_focused, is_inline_math_revealed, is_picture_revealed,
-        is_toc_editing, resolve_cell_reveals, resolve_line_reveals, step_visual_selection,
+        is_toc_editing, prune_stale_inline_edits, resolve_cell_reveals, resolve_line_reveals,
+        step_visual_selection,
     };
 
     fn make_ctx<'a>(doc: &'a Document, syntax: &'a Markdown, selection: Selection) -> RevealContext<'a> {
@@ -1264,5 +1287,57 @@ mod tests {
             step_visual_selection(&doc, &md, url_mid, url_mid, true, 0, end),
             None
         );
+    }
+
+    #[test]
+    fn prune_stale_inline_edits_retains_inside_and_clears_outside() {
+        let text = "前 $x+1$ 中 ![图](a.png) 后 :smile: 完";
+        let md = Markdown::parse_with(text, MarkdownOptions::all());
+        let formula = md.math.iter().find(|f| f.kind == MathKind::Inline).unwrap();
+        let emoji = &md.emojis[0];
+        let pic = &md.pictures[0];
+
+        // 选区仍在各元素内部时维持编辑态。
+        let mut math_edit = Some((MathKind::Inline, formula.range.start));
+        let mut emoji_edit = Some(emoji.range.start);
+        let mut pic_edit = Some(pic.range.start);
+        prune_stale_inline_edits(
+            Some(&md),
+            &(formula.content.start..formula.content.end),
+            &mut math_edit,
+            &mut None,
+            &mut None,
+        );
+        assert_eq!(math_edit, Some((MathKind::Inline, formula.range.start)));
+
+        prune_stale_inline_edits(
+            Some(&md),
+            &(emoji.range.start + 1..emoji.range.end - 1),
+            &mut None,
+            &mut emoji_edit,
+            &mut None,
+        );
+        assert_eq!(emoji_edit, Some(emoji.range.start));
+
+        prune_stale_inline_edits(
+            Some(&md),
+            &(pic.range.start..pic.range.end),
+            &mut None,
+            &mut None,
+            &mut pic_edit,
+        );
+        assert_eq!(pic_edit, Some(pic.range.start));
+
+        // 跨段选区覆盖整个文档时三者一并清理，避免松手后残留展开。
+        prune_stale_inline_edits(
+            Some(&md),
+            &(0..text.len()),
+            &mut math_edit,
+            &mut emoji_edit,
+            &mut pic_edit,
+        );
+        assert_eq!(math_edit, None);
+        assert_eq!(emoji_edit, None);
+        assert_eq!(pic_edit, None);
     }
 }
