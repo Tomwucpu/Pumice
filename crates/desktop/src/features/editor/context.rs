@@ -335,13 +335,13 @@ impl EditorView {
             Some(ExplicitRightClickTarget::Picture(start)) => {
                 if !self.readonly {
                     table::grid_leave(self, window, cx);
-                    self.selected_picture = Some(*start);
+                    self.picture.selected = Some(*start);
                     self.editor.selection = Selection::caret((*start).min(self.editor.doc.len()));
                 }
                 *start
             }
             Some(ExplicitRightClickTarget::TableCell { table_range, cell }) => {
-                self.selected_picture = None;
+                self.picture.selected = None;
                 let source = self.editor.doc.slice(table_range.clone());
                 let spans = Table::raw_cell_spans(&source);
                 spans
@@ -355,7 +355,7 @@ impl EditorView {
             | Some(ExplicitRightClickTarget::HtmlBlock(start)) => {
                 if !self.readonly {
                     table::grid_leave(self, window, cx);
-                    self.selected_picture = None;
+                    self.picture.selected = None;
                 }
                 *start
             }
@@ -376,7 +376,7 @@ impl EditorView {
                 if !keep_sel {
                     if let Some(at) = hit_offset {
                         table::grid_leave(self, window, cx);
-                        self.selected_picture = None;
+                        self.picture.selected = None;
                         self.editor.selection = Selection::caret(at);
                         if !self.readonly {
                             self.normalize_live_caret();
@@ -571,7 +571,7 @@ impl EditorView {
                 .trim_matches(['\r', '\n'])
                 .to_owned();
             let is_collapsed_display = m.kind == MathKind::Display
-                && self.math_edit != Some((MathKind::Display, m.range.start));
+                && self.math.edit != Some((MathKind::Display, m.range.start));
             if is_collapsed_display {
                 snap.raw_block_preview = Some(ContextRawBlockKind::Math(m.range.start));
             }
@@ -606,7 +606,7 @@ impl EditorView {
                         .trim_matches(['\r', '\n'])
                         .to_owned();
                     let is_collapsed =
-                        self.math_edit != Some((MathKind::Display, cb.range.start));
+                        self.math.edit != Some((MathKind::Display, cb.range.start));
                     if is_collapsed {
                         snap.raw_block_preview = Some(ContextRawBlockKind::Math(cb.range.start));
                     }
@@ -622,7 +622,7 @@ impl EditorView {
             } else {
                 let is_diagram = self.is_mermaid_code_block_enabled(cb);
                 let is_editing_source = if is_diagram {
-                    self.diagram_edit == Some(cb.range.start)
+                    self.diagram.edit == Some(cb.range.start)
                 } else {
                     true
                 };
@@ -661,7 +661,7 @@ impl EditorView {
                 .find(|hb| span_contains_caret(&full_text, &hb.range, at)),
         };
         if let Some(hb) = matched_html {
-            if self.html_edit != Some(hb.range.start) {
+            if self.html.edit != Some(hb.range.start) {
                 snap.raw_block_preview = Some(ContextRawBlockKind::Html(hb.range.start));
             }
             snap.block_kind = ContextBlockKind::HtmlBlock;

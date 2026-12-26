@@ -1422,7 +1422,7 @@ impl Lightbox {
         self.settle_seq = self.settle_seq.wrapping_add(1);
         if let Some(editor) = self.editor.upgrade() {
             let _ = editor.update(cx, |editor, cx| {
-                editor.lightbox = None;
+                editor.picture.lightbox = None;
                 cx.notify();
             });
         }
@@ -1764,14 +1764,14 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.lightbox.is_some() {
+        if self.picture.lightbox.is_some() {
             self.close_lightbox(window, cx);
         }
         let dark = cx.theme().dark;
         let editor = cx.weak_entity();
         let editor_focus = self.editor.focus.clone();
-        let math_renderer = Rc::clone(&self.math_renderer);
-        let diagram_renderer = Rc::clone(&self.diagram_renderer);
+        let math_renderer = Rc::clone(&self.math.renderer);
+        let diagram_renderer = Rc::clone(&self.diagram.renderer);
         let lightbox = cx.new(|cx| {
             Lightbox::new(
                 content,
@@ -1785,7 +1785,7 @@ impl EditorView {
             )
         });
         let focus = lightbox.read(cx).focus.clone();
-        self.lightbox = Some(lightbox);
+        self.picture.lightbox = Some(lightbox);
         focus.focus(window);
         cx.notify();
     }
@@ -1805,7 +1805,7 @@ impl EditorView {
             px(self.scale.body_size() * metrics::MATH_DISPLAY_SCALE),
             dark,
         );
-        let Some(image) = self.math_renderer.peek_ok(&key) else {
+        let Some(image) = self.math.renderer.peek_ok(&key) else {
             return;
         };
         if image.empty_macro {
@@ -1830,7 +1830,7 @@ impl EditorView {
         };
         let dark = cx.theme().dark;
         let key = self.mermaid_key(&block, dark);
-        let Some(graphic) = self.diagram_renderer.peek_ok(&key) else {
+        let Some(graphic) = self.diagram.renderer.peek_ok(&key) else {
             return;
         };
         self.present_lightbox(
@@ -1842,7 +1842,7 @@ impl EditorView {
     }
 
     pub(super) fn close_lightbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(lightbox) = self.lightbox.take() {
+        if let Some(lightbox) = self.picture.lightbox.take() {
             let mut drops = Vec::new();
             let _ = lightbox.update(cx, |lightbox, _| {
                 drops = lightbox.take_all_images();
@@ -1861,13 +1861,13 @@ impl EditorView {
     }
 
     pub(super) fn sync_lightbox_theme(&mut self, dark: bool, cx: &mut Context<Self>) {
-        if let Some(lightbox) = self.lightbox.clone() {
+        if let Some(lightbox) = self.picture.lightbox.clone() {
             let _ = lightbox.update(cx, |lightbox, cx| lightbox.sync_theme(dark, cx));
         }
     }
 
     pub(super) fn refresh_lightbox(&mut self, cx: &mut Context<Self>) {
-        if let Some(lightbox) = self.lightbox.clone() {
+        if let Some(lightbox) = self.picture.lightbox.clone() {
             let _ = lightbox.update(cx, |lightbox, cx| {
                 lightbox.refresh_themed_content(cx);
             });

@@ -151,57 +151,57 @@ impl EditorView {
 
     pub(super) fn sync_fence_suggest(&mut self, focused: bool) -> bool {
         let Some(found) = self.detect_fence_query(focused) else {
-            if self.fence_suggest.dismissed_line.is_some() {
-                self.fence_suggest.dismissed_line = None;
+            if self.suggest.fence.dismissed_line.is_some() {
+                self.suggest.fence.dismissed_line = None;
             }
-            self.fence_suggest.clear();
+            self.suggest.fence.clear();
             return false;
         };
-        if self.fence_suggest.dismissed_line == Some(found.line) {
-            self.fence_suggest.clear();
+        if self.suggest.fence.dismissed_line == Some(found.line) {
+            self.suggest.fence.clear();
             return false;
         }
         if self
-            .fence_suggest
+            .suggest.fence
             .dismissed_line
             .is_some_and(|l| l != found.line)
         {
-            self.fence_suggest.dismissed_line = None;
+            self.suggest.fence.dismissed_line = None;
         }
         let items = lang_suggestions_with_limit(&found.query, MAX_FENCE_SUGGESTIONS);
         if items.is_empty() {
-            self.fence_suggest.clear();
+            self.suggest.fence.clear();
             return false;
         }
-        let same_context = self.fence_suggest.active_line == Some(found.line)
-            && self.fence_suggest.query == found.query;
-        self.fence_suggest.active_line = Some(found.line);
-        self.fence_suggest.anchor_offset = found.anchor_offset;
-        self.fence_suggest.line_range = found.line_range;
-        self.fence_suggest.info_range = found.info_range;
-        self.fence_suggest.open_prefix = found.open_prefix;
-        self.fence_suggest.body_indent = found.body_indent;
-        self.fence_suggest.fence_token = found.fence_token;
-        self.fence_suggest.query = found.query;
-        self.fence_suggest.items = items;
+        let same_context = self.suggest.fence.active_line == Some(found.line)
+            && self.suggest.fence.query == found.query;
+        self.suggest.fence.active_line = Some(found.line);
+        self.suggest.fence.anchor_offset = found.anchor_offset;
+        self.suggest.fence.line_range = found.line_range;
+        self.suggest.fence.info_range = found.info_range;
+        self.suggest.fence.open_prefix = found.open_prefix;
+        self.suggest.fence.body_indent = found.body_indent;
+        self.suggest.fence.fence_token = found.fence_token;
+        self.suggest.fence.query = found.query;
+        self.suggest.fence.items = items;
         if same_context {
-            self.fence_suggest.selected = self
-                .fence_suggest
+            self.suggest.fence.selected = self
+                .suggest.fence
                 .selected
-                .min(self.fence_suggest.items.len().saturating_sub(1));
+                .min(self.suggest.fence.items.len().saturating_sub(1));
         } else {
-            self.fence_suggest.selected = 0;
+            self.suggest.fence.selected = 0;
         }
         true
     }
 
     pub(super) fn move_fence_suggest(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
-        if !self.sync_fence_suggest(true) || self.fence_suggest.items.is_empty() {
+        if !self.sync_fence_suggest(true) || self.suggest.fence.items.is_empty() {
             return false;
         }
-        let len = self.fence_suggest.items.len() as isize;
-        let next = (self.fence_suggest.selected as isize + delta).rem_euclid(len) as usize;
-        self.fence_suggest.selected = next;
+        let len = self.suggest.fence.items.len() as isize;
+        let next = (self.suggest.fence.selected as isize + delta).rem_euclid(len) as usize;
+        self.suggest.fence.selected = next;
         cx.notify();
         true
     }
@@ -219,24 +219,24 @@ impl EditorView {
         if !self.sync_fence_suggest(true) {
             return false;
         }
-        let idx = index.unwrap_or(self.fence_suggest.selected);
-        let Some(&lang) = self.fence_suggest.items.get(idx) else {
+        let idx = index.unwrap_or(self.suggest.fence.selected);
+        let Some(&lang) = self.suggest.fence.items.get(idx) else {
             return false;
         };
-        let line = self.fence_suggest.active_line;
-        let line_range = self.fence_suggest.line_range.clone();
-        let info_range = self.fence_suggest.info_range.clone();
-        let open_prefix = self.fence_suggest.open_prefix.clone();
-        let body_indent = self.fence_suggest.body_indent.clone();
-        let fence_token = self.fence_suggest.fence_token.clone();
+        let line = self.suggest.fence.active_line;
+        let line_range = self.suggest.fence.line_range.clone();
+        let info_range = self.suggest.fence.info_range.clone();
+        let open_prefix = self.suggest.fence.open_prefix.clone();
+        let body_indent = self.suggest.fence.body_indent.clone();
+        let fence_token = self.suggest.fence.fence_token.clone();
 
         if !lang.is_empty() && lang != "plain" {
-            self.last_code_lang = Some(lang.to_owned());
+            self.code_scroll.last_lang = Some(lang.to_owned());
         }
         if !lock_block {
             let caret = info_range.start + lang.len();
-            self.fence_suggest.clear();
-            self.fence_suggest.dismissed_line = line;
+            self.suggest.fence.clear();
+            self.suggest.fence.dismissed_line = line;
             self.replace_with_selection(info_range, lang, Selection::caret(caret), cx);
         } else {
             let nl = self.newline();
@@ -254,8 +254,8 @@ impl EditorView {
             let sep_after = if next_non_empty { nl } else { "" };
             let replacement = format!("{open}{nl}{body_indent}{nl}{close}{sep_after}");
             let caret = line_range.start + open.len() + nl.len() + body_indent.len();
-            self.fence_suggest.clear();
-            self.fence_suggest.dismissed_line = None;
+            self.suggest.fence.clear();
+            self.suggest.fence.dismissed_line = None;
             self.editing_guard_line = None;
             self.replace_with_selection(line_range, &replacement, Selection::caret(caret), cx);
         }
@@ -266,11 +266,11 @@ impl EditorView {
     }
 
     pub(super) fn dismiss_fence_suggest(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.fence_suggest.is_open() {
+        if !self.suggest.fence.is_open() {
             return false;
         }
-        self.fence_suggest.dismissed_line = self.fence_suggest.active_line;
-        self.fence_suggest.clear();
+        self.suggest.fence.dismissed_line = self.suggest.fence.active_line;
+        self.suggest.fence.clear();
         cx.notify();
         true
     }

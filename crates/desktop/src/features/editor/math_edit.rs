@@ -1,7 +1,10 @@
 //! 公式编辑复用文档选区、普通输入命令与撤销历史。
 
 use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
     ops::Range,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -13,7 +16,8 @@ use super::{
     EditorView,
     code_block,
     layout,
-    math_render::{FormulaImage, Key, MathTagsMode, Rendered, TagImage},
+    math_render::{FormulaImage, Key, MathRenderer, MathTagsMode, Rendered, TagImage},
+    offset::{ShiftRule, remap_offset_map, shift_offset, shift_offset_map},
     preview_state::{ERROR_GRACE_DELAY, PreviewState},
     source_reveal::{PREVIEW_GAP, RevealKind},
 };
@@ -21,6 +25,74 @@ use crate::ui::theme::{Theme, metrics};
 
 /// 每个公式（块级与行内共用）的编辑期保底预览状态（Stale-While-Revalidate）。
 pub(super) type MathPreviewState = PreviewState<FormulaImage, Key>;
+
+/// 编辑器内公式渲染器、编辑态与预览缓存的统一状态容器。
+pub(super) struct MathFeatureState {
+    pub(super) renderer: Rc<MathRenderer>,
+    pub(super) watch: Option<Task<()>>,
+    pub(super) edit: Option<(MathKind, usize)>,
+    pub(super) press: Option<usize>,
+    pub(super) previews: RefCell<HashMap<usize, MathPreviewState>>,
+    pub(super) error_wake_pending: Cell<bool>,
+    pub(super) error_timer: Option<Task<()>>,
+}
+
+impl MathFeatureState {
+    pub(super) fn new() -> Self {
+        Self {
+            renderer: Rc::new(MathRenderer::default()),
+            watch: None,
+            edit: None,
+            press: None,
+            previews: RefCell::new(HashMap::new()),
+            error_wake_pending: Cell::new(false),
+            error_timer: None,
+        }
+    }
+
+    /// 文档替换编辑后按 `StickyLeft` 规则平移编辑态与预览缓存偏移。
+    pub(super) fn on_edit(&mut self, range: &Range<usize>, inserted_len: usize) {
+        self.edit = self.edit.and_then(|(kind, start)| {
+            shift_offset(start, range, inserted_len, ShiftRule::StickyLeft)
+                .map(|next| (kind, next))
+        });
+        shift_offset_map(
+            &mut self.previews.borrow_mut(),
+            range,
+            inserted_len,
+            ShiftRule::StickyLeft,
+        );
+    }
+
+    /// 撤销/重做前按文档历史锚点采集重映射后的预览缓存。
+    pub(super) fn collect_history_previews(
+        &self,
+        doc: &Document,
+        redo: bool,
+    ) -> HashMap<usize, MathPreviewState> {
+        remap_offset_map(&self.previews.borrow(), |pos| doc.history_anchor(pos, redo))
+    }
+
+    /// 撤销/重做成功后提交已重映射的预览缓存。
+    pub(super) fn apply_history_previews(&self, previews: HashMap<usize, MathPreviewState>) {
+        *self.previews.borrow_mut() = previews;
+    }
+
+    /// 退出瞬态公式编辑与按压（保留后台渲染器与已有预览缓存）。
+    pub(super) fn clear_edit_session(&mut self) {
+        self.edit = None;
+        self.press = None;
+    }
+
+    /// 切换/重载文档时清空全部文档级公式编辑与缓存态（保留后台渲染器线程句柄）。
+    pub(super) fn reset_for_document(&mut self) {
+        self.edit = None;
+        self.press = None;
+        self.previews.borrow_mut().clear();
+        self.error_wake_pending.set(false);
+        self.error_timer = None;
+    }
+}
 
 /// 块级公式主体与右对齐编号之间的最小间距与右侧留白。
 pub(super) const MATH_TAG_GAP: f32 = 16.0;
@@ -163,7 +235,7 @@ impl EditorView {
     }
 
     pub(super) fn empty_inline_math(&self) -> Option<Range<usize>> {
-        let (MathKind::Inline, start) = self.math_edit? else {
+        let (MathKind::Inline, start) = self.math.edit? else {
             return None;
         };
         let (doc, selection) = self.editor.view();
@@ -184,7 +256,7 @@ impl EditorView {
             return false;
         }
         if formula.kind == MathKind::Display {
-            if self.math_press.is_some() || !focused {
+            if self.math.press.is_some() || !focused {
                 return false;
             }
             let (_, selection) = self.editor.view();
@@ -193,9 +265,9 @@ impl EditorView {
                 selection.start <= formula.range.end && selection.end >= formula.range.start;
             // 块级公式必须显式进入编辑（点击/回车/插入），避免失焦收起后重新聚焦自动展开；
             // 失焦时由 `stop_blink` 统一收起并清除 `math_edit`。
-            return self.math_edit == Some((MathKind::Display, formula.range.start)) && overlaps;
+            return self.math.edit == Some((MathKind::Display, formula.range.start)) && overlaps;
         }
-        if self.math_press == Some(formula.range.start) {
+        if self.math.press == Some(formula.range.start) {
             return false;
         }
         let Some(syntax) = self.editor.view_syntax() else {
@@ -210,7 +282,7 @@ impl EditorView {
         if self.editor.source {
             return None;
         }
-        let (MathKind::Display, start) = self.math_edit? else {
+        let (MathKind::Display, start) = self.math.edit? else {
             return None;
         };
         self.math_by_start(start)
@@ -260,9 +332,9 @@ impl EditorView {
         let Some(formula) = self.math_by_start(start) else {
             return;
         };
-        self.math_edit = Some((formula.kind, start));
+        self.math.edit = Some((formula.kind, start));
         if formula.kind == MathKind::Display {
-            self.diagram_edit = None;
+            self.diagram.edit = None;
         }
         self.editor.focus.focus(window);
         self.editor.caret_on = true;
@@ -320,7 +392,7 @@ impl EditorView {
         let start = range.start + prefix.len();
         let head = start + open.len() + nl.len() + body.len();
         let text = [prefix, open, nl, &body, nl, close, suffix].concat();
-        self.math_edit = Some((MathKind::Display, start));
+        self.math.edit = Some((MathKind::Display, start));
         self.replace_with_selection(range, &text, Selection::caret(head), cx);
     }
 
@@ -338,7 +410,7 @@ impl EditorView {
             };
             if outside_body {
                 let target = formula.content.start;
-                self.math_edit = Some((MathKind::Display, formula.range.start));
+                self.math.edit = Some((MathKind::Display, formula.range.start));
                 self.editor.move_to(target, false);
                 cx.notify();
             } else {
@@ -416,7 +488,7 @@ impl EditorView {
         } else {
             formula.range.end
         };
-        self.math_edit = None;
+        self.math.edit = None;
         Some(target.unwrap_or(edge))
     }
 
@@ -425,7 +497,7 @@ impl EditorView {
             return;
         };
         let close_line = self.editor.doc.line_at(formula.range.end);
-        self.math_edit = None;
+        self.math.edit = None;
         self.sync_source_reveals_for(RevealKind::Math, None);
         self.move_out_after_block_line(close_line, cx);
     }
@@ -434,7 +506,7 @@ impl EditorView {
         if self.editor.source {
             return false;
         }
-        if let Some((MathKind::Display, start)) = self.math_edit
+        if let Some((MathKind::Display, start)) = self.math.edit
             && self
                 .math_by_start(start)
                 .is_some_and(|formula| formula.kind == MathKind::Display)
@@ -443,20 +515,20 @@ impl EditorView {
             return true;
         }
         if let Some(empty) = self.empty_inline_math() {
-            self.math_edit = None;
+            self.math.edit = None;
             self.editor.move_to(empty.end, false);
             self.relayout_math([empty.start], cx);
             return true;
         }
         let doc = &self.editor.doc;
         let head = self.editor.selection.head;
-        if self.math_edit.is_some()
+        if self.math.edit.is_some()
             && let Some(formula) = self.math_at(head)
             && formula.kind == MathKind::Inline
         {
             let start = formula.range.start;
             let end = formula.range.end;
-            self.math_edit = None;
+            self.math.edit = None;
             self.editor.move_to(end, false);
             self.relayout_math([start], cx);
             return true;
@@ -496,22 +568,22 @@ impl EditorView {
             return false;
         }
         let delimiter = if width == 1 { "$" } else { "$$" };
-        self.math_edit = Some((MathKind::Inline, head - width));
+        self.math.edit = Some((MathKind::Inline, head - width));
         self.replace_with_selection(head..head, delimiter, Selection::caret(head), cx);
         true
     }
 
     pub(super) fn watch_math(&mut self, cx: &mut Context<Self>) {
-        if self.math_watch.is_some() || !self.math_renderer.pending() {
+        if self.math.watch.is_some() || !self.math.renderer.pending() {
             return;
         }
-        let notify = self.math_renderer.notifier();
-        self.math_watch = Some(cx.spawn(async move |weak, cx| {
+        let notify = self.math.renderer.notifier();
+        self.math.watch = Some(cx.spawn(async move |weak, cx| {
             loop {
                 let notified = notify.notified();
                 let still_pending = weak
                     .update(cx, |this, cx| {
-                        let changed = this.math_renderer.poll();
+                        let changed = this.math.renderer.poll();
                         if !changed.is_empty() && !this.editor.source {
                             // 只刷新当前文档中仍使用该 TeX 内容的公式（涵盖 `$`/`$$`/`\(`/`\[`/` ```math `）。
                             let mut offsets = this.editor.view_syntax().map_or_else(Vec::new, |md| {
@@ -541,10 +613,10 @@ impl EditorView {
                             });
                             // 连续快速输入期间，刚完成的前序在途帧（key 可能已落后当前源码）也立即晋升为保底预览并刷新画面。
                             {
-                                let mut previews = this.math_previews.borrow_mut();
+                                let mut previews = this.math.previews.borrow_mut();
                                 for (&start, state) in previews.iter_mut() {
                                     for key in &changed {
-                                        if let Some(image) = this.math_renderer.peek_ok(key)
+                                        if let Some(image) = this.math.renderer.peek_ok(key)
                                             && state.promote_if_newer(key, image)
                                         {
                                             offsets.push(start);
@@ -557,9 +629,9 @@ impl EditorView {
                         if !changed.is_empty() {
                             this.refresh_lightbox(cx);
                         }
-                        let pending = this.math_renderer.pending();
+                        let pending = this.math.renderer.pending();
                         if !pending {
-                            this.math_watch = None;
+                            this.math.watch = None;
                         }
                         pending
                     })
@@ -652,15 +724,15 @@ impl EditorView {
 
     /// 取走“需调度公式错误宽限唤醒”的一次性标记。
     pub(super) fn take_math_error_wake(&self) -> bool {
-        self.math_error_wake_pending.replace(false)
+        self.math.error_wake_pending.replace(false)
     }
 
     pub(super) fn schedule_math_error_wake(&mut self, cx: &mut Context<Self>) {
-        if self.math_error_timer.is_some() {
+        if self.math.error_timer.is_some() {
             return;
         }
         let next_wait = {
-            let previews = self.math_previews.borrow();
+            let previews = self.math.previews.borrow();
             previews
                 .values()
                 .filter_map(|state| {
@@ -675,12 +747,12 @@ impl EditorView {
         let Some(wait) = next_wait else {
             return;
         };
-        self.math_error_timer = Some(cx.spawn(async move |weak, cx| {
+        self.math.error_timer = Some(cx.spawn(async move |weak, cx| {
             cx.background_executor()
                 .timer(wait + Duration::from_millis(8))
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                this.math_error_timer = None;
+                this.math.error_timer = None;
                 cx.notify();
             });
         }));
@@ -700,7 +772,7 @@ impl EditorView {
         match result {
             Some(Ok(_)) => {
                 if !measure_only {
-                    let mut previews = self.math_previews.borrow_mut();
+                    let mut previews = self.math.previews.borrow_mut();
                     let state = previews.entry(start).or_default();
                     state.record_key(key);
                     if let Some(Ok(image)) = result {
@@ -713,7 +785,7 @@ impl EditorView {
             }
             Some(Err(err)) => {
                 if measure_only {
-                    let previews = self.math_previews.borrow();
+                    let previews = self.math.previews.borrow();
                     let state = previews.get(&start);
                     let show = state.and_then(|s| s.error.as_ref()).is_some_and(
                         |(err_key, _, since)| {
@@ -725,7 +797,7 @@ impl EditorView {
                         show.then(|| err.clone()),
                     )
                 } else {
-                    let mut previews = self.math_previews.borrow_mut();
+                    let mut previews = self.math.previews.borrow_mut();
                     let state = previews.entry(start).or_default();
                     state.record_key(key);
                     let since = match &state.error {
@@ -738,20 +810,20 @@ impl EditorView {
                     };
                     let show = since.elapsed() >= ERROR_GRACE_DELAY;
                     if !show {
-                        self.math_error_wake_pending.set(true);
+                        self.math.error_wake_pending.set(true);
                     }
                     (state.last_good.clone(), show.then(|| err.clone()))
                 }
             }
             None => {
                 if measure_only {
-                    let previews = self.math_previews.borrow();
+                    let previews = self.math.previews.borrow();
                     (
                         previews.get(&start).and_then(|s| s.last_good.clone()),
                         None,
                     )
                 } else {
-                    let mut previews = self.math_previews.borrow_mut();
+                    let mut previews = self.math.previews.borrow_mut();
                     let state = previews.entry(start).or_default();
                     state.record_key(key);
                     (state.last_good.clone(), None)
@@ -762,7 +834,7 @@ impl EditorView {
 
     /// 编辑态首帧尚未就绪时的空白占位高度（命中缓存逻辑尺寸则沿用，否则为 0）。
     pub(super) fn math_placeholder_height(&self, key: &Key) -> Pixels {
-        self.math_renderer
+        self.math.renderer
             .size_hint(key)
             .map_or(px(0.), |(_, h)| px(h))
     }
@@ -797,10 +869,10 @@ impl EditorView {
             .source_reveals
             .borrow()
             .snapshot(RevealKind::Math, formula.range.start);
-        if snap.is_some() || self.math_edit == Some((formula.kind, formula.range.start)) {
+        if snap.is_some() || self.math.edit == Some((formula.kind, formula.range.start)) {
             let progress = snap.map_or(1.0, |s| s.progress);
             let image_h = self
-                .math_previews
+                .math.previews
                 .borrow()
                 .get(&formula.range.start)
                 .and_then(|state| state.last_good.as_ref())
@@ -811,7 +883,7 @@ impl EditorView {
                         f32::from(formula_display_height(image))
                     }
                 })
-                .or_else(|| self.math_renderer.size_hint(&key).map(|(_, h)| h))
+                .or_else(|| self.math.renderer.size_hint(&key).map(|(_, h)| h))
                 .unwrap_or(0.0);
             let source_h = snap
                 .and_then(|s| s.measured_height)
@@ -824,7 +896,7 @@ impl EditorView {
             };
             return Some(source_h * progress + preview_h);
         }
-        match self.math_renderer.get(&key, false, false) {
+        match self.math.renderer.get(&key, false, false) {
             Some(Ok(image)) => {
                 if image.empty_macro {
                     Some(self.scale.body_line())

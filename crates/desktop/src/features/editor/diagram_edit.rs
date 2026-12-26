@@ -1,16 +1,24 @@
 //! Mermaid 图表卡片交互与源码编辑实时预览。
 
-use std::time::{Duration, Instant};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use gpui::{prelude::*, *};
-use pumice_core::{CodeBlock, Selection};
+use pumice_core::{CodeBlock, Document, Selection};
 
 use super::{
     EditorView,
     code_block,
-    diagram_render::{DiagramGraphic, DiagramKey},
+    diagram_render::{DiagramGraphic, DiagramKey, DiagramRenderer},
     diagram_vector,
     layout,
+    offset::{ShiftRule, remap_offset_map, shift_offset_map, shift_option_offset},
     preview_state::{ERROR_GRACE_DELAY, PreviewState},
     source_reveal::{PREVIEW_GAP, RevealKind},
     state::{code_block_body_lines, code_block_copy_range},
@@ -19,6 +27,64 @@ use crate::ui::theme::{Theme, metrics};
 
 /// 每个 Mermaid 代码块的编辑期保底预览状态（Stale-While-Revalidate）。
 pub(super) type BlockPreviewState = PreviewState<DiagramGraphic, DiagramKey>;
+
+/// 编辑器内 Mermaid 图表渲染器、编辑态与预览缓存的统一状态容器。
+pub(super) struct DiagramFeatureState {
+    pub(super) renderer: Rc<DiagramRenderer>,
+    pub(super) watch: Option<Task<()>>,
+    pub(super) edit: Option<usize>,
+    pub(super) previews: RefCell<HashMap<usize, BlockPreviewState>>,
+    pub(super) error_wake_pending: Cell<bool>,
+    pub(super) error_timer: Option<Task<()>>,
+}
+
+impl DiagramFeatureState {
+    pub(super) fn new(text_system: Arc<TextSystem>) -> Self {
+        Self {
+            renderer: Rc::new(DiagramRenderer::new(text_system)),
+            watch: None,
+            edit: None,
+            previews: RefCell::new(HashMap::new()),
+            error_wake_pending: Cell::new(false),
+            error_timer: None,
+        }
+    }
+
+    /// 文档替换编辑后按 `StickyLeft` 规则平移图表编辑态与预览缓存偏移。
+    pub(super) fn on_edit(&mut self, range: &Range<usize>, inserted_len: usize) {
+        shift_option_offset(&mut self.edit, range, inserted_len, ShiftRule::StickyLeft);
+        shift_offset_map(
+            &mut self.previews.borrow_mut(),
+            range,
+            inserted_len,
+            ShiftRule::StickyLeft,
+        );
+    }
+
+    pub(super) fn collect_history_previews(
+        &self,
+        doc: &Document,
+        redo: bool,
+    ) -> HashMap<usize, BlockPreviewState> {
+        remap_offset_map(&self.previews.borrow(), |pos| doc.history_anchor(pos, redo))
+    }
+
+    pub(super) fn apply_history_previews(&self, previews: HashMap<usize, BlockPreviewState>) {
+        *self.previews.borrow_mut() = previews;
+    }
+
+    pub(super) fn clear_edit_session(&mut self) {
+        self.edit = None;
+    }
+
+    /// 切换/重载文档时清空全部文档级图表编辑与缓存态（保留后台渲染器线程句柄）。
+    pub(super) fn reset_for_document(&mut self) {
+        self.edit = None;
+        self.previews.borrow_mut().clear();
+        self.error_wake_pending.set(false);
+        self.error_timer = None;
+    }
+}
 
 impl EditorView {
     pub(super) fn is_mermaid_code_block(block: &CodeBlock) -> bool {
@@ -69,7 +135,7 @@ impl EditorView {
             .as_ref()
             .map_or(block.range.end, |close| close.start);
         focused
-            && (self.diagram_edit == Some(block.range.start)
+            && (self.diagram.edit == Some(block.range.start)
                 || (range.start >= block.range.start && range.end <= inside_end))
     }
 
@@ -113,10 +179,10 @@ impl EditorView {
     ) -> Option<f32> {
         let key = self.mermaid_key(block, dark);
         let disp_h = self
-            .diagram_renderer
+            .diagram.renderer
             .size_hint(&key)
             .or_else(|| {
-                self.diagram_previews
+                self.diagram.previews
                     .borrow()
                     .get(&block.range.start)
                     .and_then(|state| {
@@ -146,7 +212,7 @@ impl EditorView {
             };
             return Some(source_h * snap.progress + gap + preview_h);
         }
-        if self.diagram_edit == Some(block.range.start) {
+        if self.diagram.edit == Some(block.range.start) {
             let source_h = self.estimate_mermaid_source_height(block, content_width);
             let preview_h = disp_h.unwrap_or(0.0);
             let gap = if preview_h > 0.0 { PREVIEW_GAP } else { 0.0 };
@@ -168,8 +234,8 @@ impl EditorView {
             return;
         };
         cx.emit(super::EditorEvent::Interacted);
-        self.math_edit = None;
-        self.diagram_edit = Some(block_start);
+        self.math.edit = None;
+        self.diagram.edit = Some(block_start);
         self.editor.focus.focus(window);
         self.editor.caret_on = true;
         let caret = if block.content.is_empty() {
@@ -228,16 +294,16 @@ impl EditorView {
             }
             _ => return None,
         };
-        self.diagram_edit = None;
+        self.diagram.edit = None;
         Some(target)
     }
 
     pub(super) fn finish_diagram(&mut self, block_start: usize, cx: &mut Context<Self>) {
         let Some(block) = self.mermaid_block_by_start(block_start).cloned() else {
-            self.diagram_edit = None;
+            self.diagram.edit = None;
             return;
         };
-        self.diagram_edit = None;
+        self.diagram.edit = None;
         self.sync_source_reveals_for(RevealKind::Mermaid, None);
         let close_end = block.close_line.as_ref().map_or(block.range.end, |c| c.end);
         let close_line = self.editor.doc.line_at(close_end);
@@ -245,16 +311,16 @@ impl EditorView {
     }
 
     pub(super) fn watch_diagrams(&mut self, cx: &mut Context<Self>) {
-        if self.diagram_watch.is_some() || !self.diagram_renderer.pending() {
+        if self.diagram.watch.is_some() || !self.diagram.renderer.pending() {
             return;
         }
-        let notify = self.diagram_renderer.notifier();
-        self.diagram_watch = Some(cx.spawn(async move |weak, cx| {
+        let notify = self.diagram.renderer.notifier();
+        self.diagram.watch = Some(cx.spawn(async move |weak, cx| {
             loop {
                 let notified = notify.notified();
                 let still_pending = weak
                     .update(cx, |this, cx| {
-                        let changed = this.diagram_renderer.poll();
+                        let changed = this.diagram.renderer.poll();
                         if !changed.is_empty() && !this.editor.source {
                             let mut offsets = this.editor.view_syntax().map_or_else(Vec::new, |md| {
                                 let (doc, _) = this.editor.view();
@@ -272,10 +338,10 @@ impl EditorView {
                             });
                             // 连续快速输入期间，刚完成的前序在途帧（key 可能已落后当前源码）也立即晋升为保底预览并刷新画面。
                             {
-                                let mut previews = this.diagram_previews.borrow_mut();
+                                let mut previews = this.diagram.previews.borrow_mut();
                                 for (&block_start, state) in previews.iter_mut() {
                                     for key in &changed {
-                                        if let Some(img) = this.diagram_renderer.peek_ok(key)
+                                        if let Some(img) = this.diagram.renderer.peek_ok(key)
                                             && state.promote_if_newer(key, img)
                                         {
                                             offsets.push(block_start);
@@ -288,9 +354,9 @@ impl EditorView {
                         if !changed.is_empty() {
                             this.refresh_lightbox(cx);
                         }
-                        let pending = this.diagram_renderer.pending();
+                        let pending = this.diagram.renderer.pending();
                         if !pending {
-                            this.diagram_watch = None;
+                            this.diagram.watch = None;
                         }
                         pending
                     })
@@ -304,15 +370,15 @@ impl EditorView {
     }
 
     pub(super) fn take_diagram_error_wake(&self) -> bool {
-        self.diagram_error_wake_pending.replace(false)
+        self.diagram.error_wake_pending.replace(false)
     }
 
     pub(super) fn schedule_diagram_error_wake(&mut self, cx: &mut Context<Self>) {
-        if self.diagram_error_timer.is_some() {
+        if self.diagram.error_timer.is_some() {
             return;
         }
         let next_wait = {
-            let previews = self.diagram_previews.borrow();
+            let previews = self.diagram.previews.borrow();
             previews
                 .values()
                 .filter_map(|state| {
@@ -327,12 +393,12 @@ impl EditorView {
         let Some(wait) = next_wait else {
             return;
         };
-        self.diagram_error_timer = Some(cx.spawn(async move |weak, cx| {
+        self.diagram.error_timer = Some(cx.spawn(async move |weak, cx| {
             cx.background_executor()
                 .timer(wait + Duration::from_millis(8))
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                this.diagram_error_timer = None;
+                this.diagram.error_timer = None;
                 cx.notify();
             });
         }));
@@ -420,11 +486,11 @@ impl EditorView {
         scale_factor: f32,
     ) -> AnyElement {
         if !measure_only {
-            self.diagram_renderer.set_scale_factor(scale_factor);
+            self.diagram.renderer.set_scale_factor(scale_factor);
         }
         let block_start = block.range.start;
         let key = self.mermaid_key(block, theme.dark);
-        let result = self.diagram_renderer.get(&key, !measure_only, false);
+        let result = self.diagram.renderer.get(&key, !measure_only, false);
         let toolbar = self.mermaid_preview_toolbar(
             block_start,
             key.source.clone(),
@@ -436,24 +502,24 @@ impl EditorView {
 
         let empty_source = key.source.trim().is_empty();
         if empty_source && !measure_only {
-            self.diagram_previews.borrow_mut().remove(&block_start);
+            self.diagram.previews.borrow_mut().remove(&block_start);
         }
         if !measure_only {
             if let Some(Ok(ref img)) = result {
-                let mut previews = self.diagram_previews.borrow_mut();
+                let mut previews = self.diagram.previews.borrow_mut();
                 let state = previews.entry(block_start).or_default();
                 state.record_key(&key);
                 state.last_good = Some(img.clone());
                 state.last_good_key = Some(key.clone());
                 state.error = None;
             } else if let Some(Err(_)) = result
-                && let Some(state) = self.diagram_previews.borrow_mut().get_mut(&block_start)
+                && let Some(state) = self.diagram.previews.borrow_mut().get_mut(&block_start)
             {
                 state.error = None;
             }
         }
         let stale_good = if !empty_source && result.is_none() {
-            self.diagram_previews
+            self.diagram.previews
                 .borrow()
                 .get(&block_start)
                 .and_then(|state| state.last_good.clone())
@@ -471,7 +537,7 @@ impl EditorView {
                     render_diagram_canvas(&img, avail_w, zoom_scale)
                 } else {
                     let hint_h = self
-                        .diagram_renderer
+                        .diagram.renderer
                         .size_hint(&key)
                         .map(|(w, h)| fit_diagram_size(w, h, avail_w, zoom_scale).1)
                         .unwrap_or(68.0);
@@ -548,24 +614,24 @@ impl EditorView {
         clickable_to_open: bool,
     ) -> AnyElement {
         if !measure_only {
-            self.diagram_renderer.set_scale_factor(scale_factor);
+            self.diagram.renderer.set_scale_factor(scale_factor);
         }
         let block_start = block.range.start;
         let key = self.mermaid_key(block, theme.dark);
-        let result = self.diagram_renderer.get(&key, !measure_only, true);
+        let result = self.diagram.renderer.get(&key, !measure_only, true);
         let previewable = matches!(result, Some(Ok(_)));
 
         let empty_source = key.source.trim().is_empty();
         let (stale_good, compact_error): (Option<DiagramGraphic>, Option<String>) = if empty_source {
             if !measure_only {
-                self.diagram_previews.borrow_mut().remove(&block_start);
+                self.diagram.previews.borrow_mut().remove(&block_start);
             }
             (None, None)
         } else {
             match &result {
                 Some(Ok(img)) => {
                     if !measure_only {
-                        let mut previews = self.diagram_previews.borrow_mut();
+                        let mut previews = self.diagram.previews.borrow_mut();
                         let state = previews.entry(block_start).or_default();
                         state.record_key(&key);
                         state.last_good = Some(img.clone());
@@ -576,7 +642,7 @@ impl EditorView {
                 }
                 Some(Err(err)) => {
                     let (last_good, show_error) = if measure_only {
-                        let previews = self.diagram_previews.borrow();
+                        let previews = self.diagram.previews.borrow();
                         let state = previews.get(&block_start);
                         let show = state
                             .and_then(|s| s.error.as_ref())
@@ -585,7 +651,7 @@ impl EditorView {
                             });
                         (state.and_then(|s| s.last_good.clone()), show)
                     } else {
-                        let mut previews = self.diagram_previews.borrow_mut();
+                        let mut previews = self.diagram.previews.borrow_mut();
                         let state = previews.entry(block_start).or_default();
                         state.record_key(&key);
                         let since = match &state.error {
@@ -598,7 +664,7 @@ impl EditorView {
                         };
                         let show = since.elapsed() >= ERROR_GRACE_DELAY;
                         if !show {
-                            self.diagram_error_wake_pending.set(true);
+                            self.diagram.error_wake_pending.set(true);
                         }
                         (state.last_good.clone(), show)
                     };
@@ -606,12 +672,12 @@ impl EditorView {
                 }
                 None => {
                     let last_good = if measure_only {
-                        self.diagram_previews
+                        self.diagram.previews
                             .borrow()
                             .get(&block_start)
                             .and_then(|state| state.last_good.clone())
                     } else {
-                        let mut previews = self.diagram_previews.borrow_mut();
+                        let mut previews = self.diagram.previews.borrow_mut();
                         let state = previews.entry(block_start).or_default();
                         state.record_key(&key);
                         state.last_good.clone()
@@ -645,7 +711,7 @@ impl EditorView {
                 } else {
                     // 首帧未就绪：不显示等待文案，仅按估算高度保留空白占位。
                     let hint_h = self
-                        .diagram_renderer
+                        .diagram.renderer
                         .size_hint(&key)
                         .map(|(w, h)| fit_diagram_size(w, h, f32::from(width), zoom_scale).1)
                         .unwrap_or(0.0);

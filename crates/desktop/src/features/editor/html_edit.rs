@@ -1,25 +1,27 @@
 //! 原始 HTML 与多媒体块交互及上方源码/下方实时渲染状态管理。
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    collections::HashMap,
     ops::Range,
     rc::Rc,
     time::{Duration, Instant},
 };
 
 use gpui::{prelude::*, *};
-use pumice_core::{HtmlBlock, Markdown, Selection, plain_text_slice};
+use pumice_core::{Document, HtmlBlock, Markdown, Selection, plain_text_slice};
 
 use super::{
     EditorView,
     code_block,
     html_parse::{HtmlDisplay, HtmlNode, HtmlTree, parse_html_fragment},
     html_render::{
-        HtmlSelectionSource, extract_html_selection_text, hit_html_link, hit_html_segments,
-        html_segment_full_source_range, html_segment_word_source_range, html_segments_bounds,
-        open_html_link, render_html_tree, source_range_to_rendered,
+        HtmlBlockSegments, HtmlSelectionSource, extract_html_selection_text, hit_html_link,
+        hit_html_segments, html_segment_full_source_range, html_segment_word_source_range,
+        html_segments_bounds, open_html_link, render_html_tree, source_range_to_rendered,
     },
     layout,
+    offset::{ShiftRule, remap_offset_map, shift_offset_map, shift_option_offset},
     preview_state::{ERROR_GRACE_DELAY, PreviewState},
     source_reveal::{PREVIEW_GAP, RevealKind},
     state::TextDrag,
@@ -36,6 +38,77 @@ pub(super) struct HtmlPressPending {
     pub block_start: usize,
     pub clickable_to_open: bool,
     pub anchor_src: Option<usize>,
+}
+
+/// 编辑器内原始 HTML 块编辑态、几何分段与预览缓存的统一状态容器。
+pub(super) struct HtmlFeatureState {
+    pub(super) edit: Option<usize>,
+    pub(super) previews: RefCell<HashMap<usize, HtmlPreviewState>>,
+    pub(super) layouts: RefCell<HashMap<usize, (u64, HtmlBlockSegments)>>,
+    pub(super) press: Option<HtmlPressPending>,
+    pub(super) error_wake_pending: Cell<bool>,
+    pub(super) error_timer: Option<Task<()>>,
+}
+
+impl HtmlFeatureState {
+    pub(super) fn new() -> Self {
+        Self {
+            edit: None,
+            previews: RefCell::new(HashMap::new()),
+            layouts: RefCell::new(HashMap::new()),
+            press: None,
+            error_wake_pending: Cell::new(false),
+            error_timer: None,
+        }
+    }
+
+    /// 文档替换编辑后按 `StickyLeft` 规则平移 HTML 编辑态与预览缓存偏移。
+    pub(super) fn on_edit(&mut self, range: &Range<usize>, inserted_len: usize) {
+        shift_option_offset(&mut self.edit, range, inserted_len, ShiftRule::StickyLeft);
+        shift_offset_map(
+            &mut self.previews.borrow_mut(),
+            range,
+            inserted_len,
+            ShiftRule::StickyLeft,
+        );
+    }
+
+    pub(super) fn collect_history_previews(
+        &self,
+        doc: &Document,
+        redo: bool,
+    ) -> HashMap<usize, HtmlPreviewState> {
+        remap_offset_map(&self.previews.borrow(), |pos| doc.history_anchor(pos, redo))
+    }
+
+    pub(super) fn apply_history_previews(&self, previews: HashMap<usize, HtmlPreviewState>) {
+        *self.previews.borrow_mut() = previews;
+    }
+
+    /// 每帧按 `render_epoch` 淘汰不再可见的 HTML 块几何缓存。
+    pub(super) fn prune_layouts(&self, current_epoch: u64) {
+        self.layouts
+            .borrow_mut()
+            .retain(|_, (epoch, _)| *epoch == current_epoch);
+    }
+
+    /// 退出瞬态 HTML 编辑态；`clear_press` 用于区分只读切换（清空按压）与源码模式切换（保持原语义）。
+    pub(super) fn clear_edit_session(&mut self, clear_press: bool) {
+        self.edit = None;
+        if clear_press {
+            self.press = None;
+        }
+    }
+
+    /// 切换/重载文档时清空全部文档级 HTML 编辑与缓存态。
+    pub(super) fn reset_for_document(&mut self) {
+        self.edit = None;
+        self.previews.borrow_mut().clear();
+        self.layouts.borrow_mut().clear();
+        self.press = None;
+        self.error_wake_pending.set(false);
+        self.error_timer = None;
+    }
 }
 
 impl EditorView {
@@ -56,11 +129,11 @@ impl EditorView {
         if self.editor.source || !focused {
             return false;
         }
-        if self.html_edit == Some(block.range.start) {
+        if self.html.edit == Some(block.range.start) {
             return true;
         }
         // 鼠标按下待判定、拖选进行中或保持非空渲染态选区时，不自动展开 HTML 源码卡片。
-        if self.html_press.is_some() || !matches!(self.editor.text_drag, TextDrag::Idle) {
+        if self.html.press.is_some() || !matches!(self.editor.text_drag, TextDrag::Idle) {
             return false;
         }
         let (_, selection) = self.editor.view();
@@ -133,7 +206,7 @@ impl EditorView {
                 .unwrap_or_else(|| self.estimate_html_source_height(block, content_width));
             return source_h * snap.progress + PREVIEW_GAP * snap.progress + preview_h;
         }
-        if self.html_edit == Some(block.range.start) {
+        if self.html.edit == Some(block.range.start) {
             let source_h = self.estimate_html_source_height(block, content_width);
             return source_h + PREVIEW_GAP + preview_h;
         }
@@ -153,10 +226,10 @@ impl EditorView {
             return;
         };
         cx.emit(super::EditorEvent::Interacted);
-        self.math_edit = None;
-        self.diagram_edit = None;
-        self.emoji_edit = None;
-        self.html_edit = Some(block_start);
+        self.math.edit = None;
+        self.diagram.edit = None;
+        self.suggest.emoji_edit = None;
+        self.html.edit = Some(block_start);
         self.editor.focus.focus(window);
         self.editor.caret_on = true;
         let body = self.editor.doc.slice(block.range.clone());
@@ -199,16 +272,16 @@ impl EditorView {
             "right" if row >= last_line && head >= doc.line_end(last_line) => next_line_start(),
             _ => return None,
         };
-        self.html_edit = None;
+        self.html.edit = None;
         Some(target)
     }
 
     pub(super) fn finish_html(&mut self, block_start: usize, cx: &mut Context<Self>) {
         let Some(block) = self.html_block_by_start(block_start).cloned() else {
-            self.html_edit = None;
+            self.html.edit = None;
             return;
         };
-        self.html_edit = None;
+        self.html.edit = None;
         self.sync_source_reveals_for(RevealKind::Html, None);
         let end_line = self
             .editor
@@ -218,11 +291,11 @@ impl EditorView {
     }
 
     pub(super) fn schedule_html_error_wake(&mut self, cx: &mut Context<Self>) {
-        if self.html_error_timer.is_some() {
+        if self.html.error_timer.is_some() {
             return;
         }
         let next_wait = {
-            let previews = self.html_previews.borrow();
+            let previews = self.html.previews.borrow();
             previews
                 .values()
                 .filter_map(|state| {
@@ -237,19 +310,19 @@ impl EditorView {
         let Some(wait) = next_wait else {
             return;
         };
-        self.html_error_timer = Some(cx.spawn(async move |weak, cx| {
+        self.html.error_timer = Some(cx.spawn(async move |weak, cx| {
             cx.background_executor()
                 .timer(wait + Duration::from_millis(8))
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                this.html_error_timer = None;
+                this.html.error_timer = None;
                 cx.notify();
             });
         }));
     }
 
     pub(super) fn take_html_error_wake(&self) -> bool {
-        self.html_error_wake_pending.replace(false)
+        self.html.error_wake_pending.replace(false)
     }
 
     fn hit_html_block_detail(
@@ -259,7 +332,7 @@ impl EditorView {
         nearest: bool,
     ) -> Option<(usize, usize, Option<usize>)> {
         let segments = self
-            .html_layouts
+            .html.layouts
             .borrow()
             .get(&block_start)
             .map(|(_, segs)| segs.clone())?;
@@ -279,7 +352,7 @@ impl EditorView {
             return None;
         }
         let epoch = self.render_epoch;
-        let layouts = self.html_layouts.borrow();
+        let layouts = self.html.layouts.borrow();
         let mut best: Option<(Pixels, usize)> = None;
         for (&block_start, (entry_epoch, segments)) in layouts.iter() {
             if epoch > 0 && *entry_epoch != epoch {
@@ -319,7 +392,7 @@ impl EditorView {
             return None;
         }
         let epoch = self.render_epoch;
-        let layouts = self.html_layouts.borrow();
+        let layouts = self.html.layouts.borrow();
         let mut best: Option<(Pixels, usize)> = None;
         for (&block_start, (entry_epoch, segments)) in layouts.iter() {
             if epoch > 0 && *entry_epoch != epoch {
@@ -363,13 +436,13 @@ impl EditorView {
         if self.editor.source {
             return plain_text_slice(source, syntax, range);
         }
-        let layouts = self.html_layouts.borrow();
+        let layouts = self.html.layouts.borrow();
         let mut out = String::new();
         let mut cursor = range.start;
         for block in &syntax.html_blocks {
             let start = block.range.start;
             let selected = cursor.max(start)..range.end.min(block.range.end);
-            if selected.is_empty() || self.html_edit == Some(start) {
+            if selected.is_empty() || self.html.edit == Some(start) {
                 continue;
             }
             let Some(html) = source.get(block.range.clone()) else {
@@ -419,7 +492,7 @@ impl EditorView {
         }
         self.editor.analysis()?.html_blocks.iter().find_map(|block| {
             let span = &block.range;
-            (self.html_edit != Some(span.start)
+            (self.html.edit != Some(span.start)
                 && range.start < span.end
                 && span.start < range.end
                 && (span.start < range.start || range.end < span.end))
@@ -429,7 +502,7 @@ impl EditorView {
 
     /// 当一次编辑超出渲染文本能安全替换的范围时，保留选区并显示它覆盖的源码。
     pub(super) fn reveal_html_edit_selection(&mut self, start: usize, cx: &mut Context<Self>) {
-        self.html_edit = Some(start);
+        self.html.edit = Some(start);
         self.sync_source_reveals_for(RevealKind::Html, Some(start));
         cx.notify();
     }
@@ -446,20 +519,20 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         self.editor.cancel_scroll_animations();
-        self.focus_scroll_suspended = false;
+        self.typewriter.focus_scroll_suspended = false;
         let pre_press_freeze = self.capture_reveal_snapshot(window);
         cx.emit(super::EditorEvent::Interacted);
         self.clear_composition(cx);
         self.clear_footnote_tip(cx);
         table::grid_leave(self, window, cx);
         code_block::commit_lang_edit(self, None, window, cx);
-        if self.html_edit.is_some_and(|start| start != block_start) {
-            self.html_edit = None;
+        if self.html.edit.is_some_and(|start| start != block_start) {
+            self.html.edit = None;
             self.sync_source_reveals_for(RevealKind::Html, None);
         }
-        self.math_press = None;
-        self.emoji_press = None;
-        self.selected_picture = None;
+        self.math.press = None;
+        self.suggest.emoji_press = None;
+        self.picture.selected = None;
         self.editor.expanded_inline = None;
         self.editor.preferred_x.set(None);
 
@@ -477,9 +550,9 @@ impl EditorView {
             self.editor.selection = sel;
             self.editor.text_drag = TextDrag::Idle;
             self.editor.reveal_freeze = None;
-            self.html_press = None;
+            self.html.press = None;
             if self.readonly {
-                self.preview_focus_range = Some(sel.range());
+                self.typewriter.preview_focus_range = Some(sel.range());
             } else {
                 self.editor.caret_on = true;
             }
@@ -491,7 +564,7 @@ impl EditorView {
         if click_count >= 2 {
             let multi_range = detail.and_then(|(seg_ix, off, _)| {
                 let segments = self
-                    .html_layouts
+                    .html.layouts
                     .borrow()
                     .get(&block_start)
                     .map(|(_, segs)| segs.clone())?;
@@ -514,9 +587,9 @@ impl EditorView {
             self.editor.selection = sel;
             self.editor.text_drag = TextDrag::Idle;
             self.editor.reveal_freeze = None;
-            self.html_press = None;
+            self.html.press = None;
             if self.readonly {
-                self.preview_focus_range = Some(sel.range());
+                self.typewriter.preview_focus_range = Some(sel.range());
             } else {
                 self.editor.caret_on = true;
             }
@@ -529,13 +602,13 @@ impl EditorView {
         self.editor.selection = sel;
         self.editor.reveal_freeze = pre_press_freeze;
         self.editor.text_drag = TextDrag::Pressed(position);
-        self.html_press = Some(HtmlPressPending {
+        self.html.press = Some(HtmlPressPending {
             block_start,
             clickable_to_open,
             anchor_src: Some(hit_src),
         });
         if self.readonly {
-            self.preview_focus_range = Some(sel.range());
+            self.typewriter.preview_focus_range = Some(sel.range());
         } else {
             self.editor.caret_on = true;
         }
@@ -549,11 +622,11 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(pending) = self.html_press.take() else {
+        let Some(pending) = self.html.press.take() else {
             return;
         };
         let link_url = position.and_then(|pos| {
-            self.html_layouts
+            self.html.layouts
                 .borrow()
                 .get(&pending.block_start)
                 .and_then(|(_, segments)| hit_html_link(&segments.borrow(), pos))
@@ -565,7 +638,7 @@ impl EditorView {
         if self.readonly {
             let caret = pending.anchor_src.unwrap_or(pending.block_start);
             self.editor.selection = Selection::caret(caret);
-            self.preview_focus_range = Some(caret..caret);
+            self.typewriter.preview_focus_range = Some(caret..caret);
             self.editor.focus.focus(window);
             cx.notify();
             return;
@@ -573,7 +646,7 @@ impl EditorView {
         if pending.clickable_to_open {
             self.open_html(pending.block_start, window, cx);
         } else if let Some(src) = pending.anchor_src {
-            self.html_edit = Some(pending.block_start);
+            self.html.edit = Some(pending.block_start);
             self.editor.focus.focus(window);
             self.editor.caret_on = true;
             self.editor.selection = Selection::caret(src);
@@ -647,7 +720,7 @@ impl EditorView {
         let content = match parsed {
             Ok(tree) => {
                 if !measure_only {
-                    let mut previews = self.html_previews.borrow_mut();
+                    let mut previews = self.html.previews.borrow_mut();
                     let state = previews.entry(block_start).or_default();
                     state.record_key(&src);
                     state.last_good = Some(tree.clone());
@@ -668,7 +741,7 @@ impl EditorView {
                     cx,
                 );
                 if !measure_only {
-                    self.html_layouts
+                    self.html.layouts
                         .borrow_mut()
                         .insert(block_start, (self.render_epoch, layout_sink));
                 }
@@ -676,7 +749,7 @@ impl EditorView {
             }
             Err(err) => {
                 if !measure_only {
-                    self.html_layouts.borrow_mut().remove(&block_start);
+                    self.html.layouts.borrow_mut().remove(&block_start);
                 }
                 html_error_text(err, theme)
             }
@@ -738,14 +811,14 @@ impl EditorView {
 
         let (stale_good, compact_error): (Option<HtmlTree>, Option<String>) = if empty_source {
             if !measure_only {
-                self.html_previews.borrow_mut().remove(&block_start);
+                self.html.previews.borrow_mut().remove(&block_start);
             }
             (None, None)
         } else {
             match &parsed {
                 Ok(tree) => {
                     if !measure_only {
-                        let mut previews = self.html_previews.borrow_mut();
+                        let mut previews = self.html.previews.borrow_mut();
                         let state = previews.entry(block_start).or_default();
                         state.record_key(&src);
                         state.last_good = Some(tree.clone());
@@ -756,7 +829,7 @@ impl EditorView {
                 }
                 Err(err) => {
                     let (last_good, show_error) = if measure_only {
-                        let previews = self.html_previews.borrow();
+                        let previews = self.html.previews.borrow();
                         let state = previews.get(&block_start);
                         let show = state
                             .and_then(|s| s.error.as_ref())
@@ -765,7 +838,7 @@ impl EditorView {
                             });
                         (state.and_then(|s| s.last_good.clone()), show)
                     } else {
-                        let mut previews = self.html_previews.borrow_mut();
+                        let mut previews = self.html.previews.borrow_mut();
                         let state = previews.entry(block_start).or_default();
                         state.record_key(&src);
                         let since = match &state.error {
@@ -778,7 +851,7 @@ impl EditorView {
                         };
                         let show = since.elapsed() >= ERROR_GRACE_DELAY;
                         if !show {
-                            self.html_error_wake_pending.set(true);
+                            self.html.error_wake_pending.set(true);
                         }
                         (state.last_good.clone(), show)
                     };
@@ -806,7 +879,7 @@ impl EditorView {
                     cx,
                 );
                 if !measure_only {
-                    self.html_layouts
+                    self.html.layouts
                         .borrow_mut()
                         .insert(block_start, (self.render_epoch, layout_sink));
                 }
@@ -828,7 +901,7 @@ impl EditorView {
                         cx,
                     );
                     if !measure_only {
-                        self.html_layouts
+                        self.html.layouts
                             .borrow_mut()
                             .insert(block_start, (self.render_epoch, layout_sink));
                     }
@@ -839,7 +912,7 @@ impl EditorView {
                     container.into_any_element()
                 } else {
                     if !measure_only {
-                        self.html_layouts.borrow_mut().remove(&block_start);
+                        self.html.layouts.borrow_mut().remove(&block_start);
                     }
                     if let Some(err_msg) = compact_error {
                         html_error_text(err_msg, theme)

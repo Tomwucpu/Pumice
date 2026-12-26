@@ -13,6 +13,7 @@ use std::{
     time::Instant,
 };
 
+use super::offset::{ShiftRule, shift_offset};
 use crate::ui::anim::{self, Tween};
 
 /// 展开源码区与下方渲染预览之间的稳态垂直间距（px）。
@@ -137,11 +138,8 @@ impl SourceRevealAnimator {
         }
         let old = std::mem::take(&mut self.entries);
         for ((kind, start), entry) in old {
-            if start <= range.start {
-                self.entries.insert((kind, start), entry);
-            } else if start >= range.end {
-                self.entries
-                    .insert((kind, start - range.len() + inserted_len), entry);
+            if let Some(next) = shift_offset(start, &range, inserted_len, ShiftRule::StickyLeft) {
+                self.entries.insert((kind, next), entry);
             }
         }
     }

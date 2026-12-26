@@ -230,16 +230,16 @@ impl EditorView {
         self.markdown_options = options;
 
         if !self.markdown_options.diagram {
-            self.diagram_edit = None;
+            self.diagram.edit = None;
             self.sync_source_reveals_for(super::source_reveal::RevealKind::Mermaid, None);
         }
         if mermaid_theme_changed {
-            self.diagram_previews.borrow_mut().clear();
+            self.diagram.previews.borrow_mut().clear();
         }
         if self.markdown_settings.code_line_wrapping {
-            self.code_scroll_x.borrow_mut().clear();
-            self.code_content_w.borrow_mut().clear();
-            self.code_viewport_w.borrow_mut().clear();
+            self.code_scroll.scroll_x.borrow_mut().clear();
+            self.code_scroll.content_w.borrow_mut().clear();
+            self.code_scroll.viewport_w.borrow_mut().clear();
         }
 
         if !need_reparse {

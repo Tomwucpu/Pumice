@@ -1,0 +1,198 @@
+//! 富文本子行底层文本/Ruby/公式绘制与表格单元格富文本渲染。
+
+use std::{ops::Range, rc::Rc};
+
+use gpui::{prelude::*, *};
+
+use super::super::{
+    geometry::Geometry,
+    projection::{Projection, RichSubline, RowLayout, shape_rich_row},
+    state::ShapeEntry,
+};
+use crate::ui::theme::Theme;
+#[allow(clippy::too_many_arguments)]
+pub(in super::super) fn render_rich_cell(
+    table_start: usize,
+    cell_id: crate::features::table::Cell,
+    projection: &Projection,
+    selection: Option<Range<usize>>,
+    sel_color: Hsla,
+    caret: Option<(usize, bool)>,
+    width: Pixels,
+    alignment: pumice_core::Alignment,
+    cell_layouts: Option<std::rc::Rc<std::cell::RefCell<std::collections::HashMap<(usize, crate::features::table::Cell), super::super::CachedCellLayout>>>>,
+    render_epoch: u64,
+    theme: Theme,
+    window: &Window,
+) -> AnyElement {
+    let sublines = shape_rich_row(projection, width, window);
+    let line_height = projection.line_height;
+    let height = if sublines.is_empty() {
+        line_height
+    } else {
+        sublines
+            .iter()
+            .fold(px(0.), |total, sub| total + sub.height(line_height))
+    };
+    let scale_factor = window.scale_factor();
+    let selected_code_bg =
+        Hsla::from(theme.markdown.inline_code_bg).blend(sel_color.opacity(0.65));
+    let caret_color: Hsla = theme.accent.primary.into();
+    let projection = projection.clone();
+    let sublines_for_prepaint = sublines.clone();
+    let proj_for_prepaint = projection.clone();
+    canvas(
+        move |bounds, _, _| {
+            if let Some(cache) = &cell_layouts {
+                cache.borrow_mut().insert(
+                    (table_start, cell_id),
+                    super::super::CachedCellLayout {
+                        bounds,
+                        sublines: sublines_for_prepaint.clone(),
+                        projection: proj_for_prepaint.clone(),
+                        alignment,
+                        scale_factor,
+                        render_epoch,
+                    },
+                );
+            }
+        },
+        move |bounds, _, window, cx| {
+            let mut y = bounds.top();
+            for sub in &sublines {
+                // 对齐对象包含各类胶囊左右内边距，文字与胶囊一起移动。
+                let indent = super::super::geometry::aligned_subline_indent(
+                    bounds.size.width,
+                    sub.width(),
+                    alignment,
+                );
+                let origin = point(bounds.left() + indent, y);
+                let code_sel = selection.as_ref().map(|range| (range, selected_code_bg));
+                Geometry::paint_subline_pills(
+                    sub,
+                    &projection,
+                    origin,
+                    line_height,
+                    code_sel,
+                    &theme,
+                    window,
+                );
+                if let Some(sel) = &selection {
+                    Geometry::paint_subline_selection(
+                        sub,
+                        &projection,
+                        origin,
+                        line_height,
+                        sel,
+                        sel_color,
+                        window,
+                    );
+                }
+                paint_rich_subline_text(sub, origin, line_height, false, window, cx);
+                y += sub.height(line_height);
+            }
+            if let Some((offset, true)) = caret {
+                let rect = super::super::geometry::rich_cell_caret_bounds(
+                    &sublines,
+                    &projection,
+                    bounds,
+                    alignment,
+                    offset,
+                    scale_factor,
+                );
+                window.paint_quad(fill(rect, caret_color));
+            }
+        },
+    )
+    .w_full()
+    .h(height)
+    .into_any_element()
+}
+
+pub(super) fn paint_rich_subline_text(
+    sub: &RichSubline,
+    origin: Point<Pixels>,
+    line_height: Pixels,
+    paint_background: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    for chunk in &sub.chunks {
+        let origin = origin + point(chunk.x_start, sub.extra_top + chunk.y_offset);
+        if let Some(ruby_segs) = &chunk.ruby {
+            let mut x = origin.x;
+            for seg in ruby_segs {
+                let base_origin = point(x + seg.base_x, origin.y + seg.base_y);
+                let rt_origin = point(x + seg.rt_x, origin.y + seg.rt_y);
+                if seg.rt.len() > 0 {
+                    let _ = seg
+                        .rt
+                        .paint(rt_origin, seg.rt_h, TextAlign::Left, None, window, cx);
+                }
+                if seg.base.len() > 0 {
+                    let _ = seg
+                        .base
+                        .paint(base_origin, line_height, TextAlign::Left, None, window, cx);
+                }
+                x += seg.slot_w;
+            }
+        } else if let Some(image) = &chunk.formula {
+            let size = size(
+                chunk.x_end - chunk.x_start,
+                (image.ascent + image.descent) * chunk.formula_scale,
+            );
+            let _ = window.paint_image(
+                Bounds::new(origin, size),
+                Corners::default(),
+                image.image.clone(),
+                0,
+                false,
+            );
+        } else if let Some(text) = &chunk.shaped {
+            if paint_background {
+                let _ =
+                    text.paint_background(origin, line_height, TextAlign::Left, None, window, cx);
+            }
+            let _ = text.paint(origin, line_height, TextAlign::Left, None, window, cx);
+        }
+    }
+}
+
+pub(super) fn render_text_layer(shape: &Rc<ShapeEntry>, line_height: Pixels) -> AnyElement {
+    let shape = Rc::clone(shape);
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, cx| match &shape.layout {
+            RowLayout::Rich(sublines) => {
+                let mut sub_y = bounds.top();
+                for sub in sublines {
+                    paint_rich_subline_text(
+                        sub,
+                        point(bounds.left(), sub_y),
+                        line_height,
+                        false,
+                        window,
+                        cx,
+                    );
+                    sub_y += sub.height(line_height);
+                }
+            }
+            RowLayout::Wrapped(lines) => {
+                let mut y = bounds.top();
+                for line in lines {
+                    let _ = line.paint(
+                        point(bounds.left(), y),
+                        line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                    y += line.size(line_height).height;
+                }
+            }
+        },
+    )
+    .size_full()
+    .into_any_element()
+}

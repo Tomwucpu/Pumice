@@ -1705,7 +1705,7 @@ impl EditorView {
         let (scroll_x, content_w, max_scroll) = if no_wrap {
             let block_start = spec.block_start;
             let content_w = {
-                let mut map = self.code_content_w.borrow_mut();
+                let mut map = self.code_scroll.content_w.borrow_mut();
                 if spec.show_top && spec.show_bottom {
                     let w = max_natural_w.max(vp_w);
                     map.insert(block_start, w);
@@ -1718,10 +1718,11 @@ impl EditorView {
                     (*cur).max(vp_w)
                 }
             };
-            self.code_viewport_w.borrow_mut().insert(block_start, vp_w);
+            self.code_scroll.viewport_w.borrow_mut().insert(block_start, vp_w);
             let max_scroll = (content_w - vp_w).max(0.0);
             let mut sx = self
-                .code_scroll_x
+                .code_scroll
+                .scroll_x
                 .borrow()
                 .get(&block_start)
                 .copied()
@@ -1733,7 +1734,7 @@ impl EditorView {
                 } else if cx_pos > sx + vp_w - 24.0 {
                     sx = (cx_pos - vp_w + 36.0).clamp(0.0, max_scroll);
                 }
-                self.code_scroll_x.borrow_mut().insert(block_start, sx);
+                self.code_scroll.scroll_x.borrow_mut().insert(block_start, sx);
             }
             (sx, content_w, max_scroll)
         } else {
@@ -1801,20 +1802,22 @@ impl EditorView {
                         cx.stop_propagation();
                         wheel_owner.update(cx, |this, cx| {
                             let cw = this
-                                .code_content_w
+                                .code_scroll
+                                .content_w
                                 .borrow()
                                 .get(&block_start)
                                 .copied()
                                 .unwrap_or(0.0);
                             let vw = this
-                                .code_viewport_w
+                                .code_scroll
+                                .viewport_w
                                 .borrow()
                                 .get(&block_start)
                                 .copied()
                                 .unwrap_or(0.0);
                             let limit = (cw - vw).max(0.0);
                             if limit > 0.5 {
-                                let mut map = this.code_scroll_x.borrow_mut();
+                                let mut map = this.code_scroll.scroll_x.borrow_mut();
                                 let cur = map.get(&block_start).copied().unwrap_or(0.0);
                                 let next = (cur + horiz).clamp(0.0, limit);
                                 if (next - cur).abs() > 0.1 {
@@ -2297,7 +2300,7 @@ impl EditorView {
         };
         let formula = self.math_by_start(start)?;
         if !measure_only {
-            self.math_renderer.set_scale_factor(window.scale_factor());
+            self.math.renderer.set_scale_factor(window.scale_factor());
         }
         let editing = self.editing_math(&formula, self.is_edit_focused(window));
         let start = formula.range.start;
@@ -2307,7 +2310,7 @@ impl EditorView {
             px(self.scale.body_size() * metrics::MATH_DISPLAY_SCALE),
             theme.dark,
         );
-        let result = self.math_renderer.get(&key, !measure_only, editing);
+        let result = self.math.renderer.get(&key, !measure_only, editing);
         let Some(snap) = reveal else {
             let body = div().flex().flex_col().w(width);
             match result {
@@ -2548,7 +2551,8 @@ impl EditorView {
                     }
                     // 首次渲染进行中：不显示等待文案，保留估算高度的空白占位避免下方内容跳动。
                     let hint_h = self
-                        .math_renderer
+                        .math
+                        .renderer
                         .size_hint(&key)
                         .map_or(px(42.0), |(_, h)| px(h));
                     return Some(MathBlockRender::Block(render_math_placeholder(
@@ -2565,7 +2569,7 @@ impl EditorView {
         let empty_source = key.tex.trim().is_empty();
         let (mut last_good, mut error) = if empty_source {
             if !measure_only {
-                self.math_previews.borrow_mut().remove(&start);
+                self.math.previews.borrow_mut().remove(&start);
             }
             (None, None)
         } else {

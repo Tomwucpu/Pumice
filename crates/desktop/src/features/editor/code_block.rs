@@ -1,9 +1,28 @@
 //! 代码块语言选择弹层与快捷复制交互控件。
 
-use std::{ops::Range, time::Duration};
+use std::{cell::RefCell, collections::HashMap, ops::Range, time::Duration};
 
 use gpui::{prelude::*, *};
 use pumice_core::{Alignment, Selection};
+
+/// 代码块最近语言记忆与非换行模式下的横向滚动/内容宽度缓存。
+#[derive(Default)]
+pub(super) struct CodeScrollState {
+    /// 窗口内最近一次使用过的代码块语言（供默认语言 `"__LAST"` 动态解析）。
+    pub(super) last_lang: Option<String>,
+    /// 关闭代码块自动换行时，按 `block.range.start` 记录的横向滚动偏移。
+    pub(super) scroll_x: RefCell<HashMap<usize, f32>>,
+    /// 关闭代码块自动换行时，按 `block.range.start` 记录的最新最大行内容宽度。
+    pub(super) content_w: RefCell<HashMap<usize, f32>>,
+    /// 关闭代码块自动换行时，按 `block.range.start` 记录的视口宽度。
+    pub(super) viewport_w: RefCell<HashMap<usize, f32>>,
+}
+
+impl CodeScrollState {
+    pub(super) fn clear_content_widths(&self) {
+        self.content_w.borrow_mut().clear();
+    }
+}
 
 use crate::ui::{
     DeferredPopoverPin, Field, MenuItem, MenuSurface, PopoverAlign, PopoverPlacement,

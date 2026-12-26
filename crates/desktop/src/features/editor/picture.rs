@@ -1,11 +1,12 @@
 //! 编辑器内图片解码缓存、占位框与块/行内图片渲染。
 
 use std::{
-    collections::HashMap,
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
     future::Future,
     hash::{Hash, Hasher},
     ops::Range,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -14,7 +15,54 @@ use gpui::{http_client::Inner as HttpBodyInner, prelude::*, *};
 use pumice_core::{Markdown, PictureSizing, Selection};
 use pumice_storage::{ResolvedPicture, image_size_of};
 
-use super::layout;
+use super::{layout, lightbox::Lightbox};
+
+/// 编辑器内图片选中、尺寸探测、真实绘制框、解码缓存与灯箱的统一运行态容器。
+pub(super) struct PictureRuntimeState {
+    pub(super) selected: Option<usize>,
+    pub(super) sizes: RefCell<HashMap<PathBuf, Option<(u32, u32)>>>,
+    pub(super) probing: RefCell<HashSet<PathBuf>>,
+    pub(super) pending_probes: RefCell<Vec<PathBuf>>,
+    pub(super) probe_scheduled: Cell<bool>,
+    pub(super) boxes: RefCell<HashMap<usize, (f32, f32)>>,
+    pub(super) pending_relayouts: RefCell<Vec<usize>>,
+    pub(super) image_cache: Entity<EditorImageCache>,
+    pub(super) lightbox: Option<Entity<Lightbox>>,
+}
+
+impl PictureRuntimeState {
+    pub(super) fn new(cx: &mut App) -> Self {
+        Self {
+            selected: None,
+            sizes: RefCell::new(HashMap::new()),
+            probing: RefCell::new(HashSet::new()),
+            pending_probes: RefCell::new(Vec::new()),
+            probe_scheduled: Cell::new(false),
+            boxes: RefCell::new(HashMap::new()),
+            pending_relayouts: RefCell::new(Vec::new()),
+            image_cache: EditorImageCache::new(cx),
+            lightbox: None,
+        }
+    }
+
+    /// 文档路径变更时清空本地尺寸与框缓存，供重新探测。
+    pub(super) fn clear_for_path_change(&self) {
+        self.sizes.borrow_mut().clear();
+        self.probing.borrow_mut().clear();
+        self.boxes.borrow_mut().clear();
+    }
+
+    /// 切换/重载文档时清空全部文档级图片选中、探测与解码缓存（调用方需先关闭灯箱）。
+    pub(super) fn reset_for_document(&mut self, window: &mut Window, cx: &mut App) {
+        self.selected = None;
+        self.sizes.borrow_mut().clear();
+        self.probing.borrow_mut().clear();
+        self.pending_probes.borrow_mut().clear();
+        self.boxes.borrow_mut().clear();
+        self.pending_relayouts.borrow_mut().clear();
+        self.image_cache.update(cx, |cache, cx| cache.clear(window, cx));
+    }
+}
 use crate::ui::{
     assets::{insert_transient_asset, remove_transient_asset},
     icons,

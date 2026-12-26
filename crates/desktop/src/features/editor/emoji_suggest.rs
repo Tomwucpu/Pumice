@@ -5,12 +5,42 @@ use std::ops::Range;
 use gpui::{prelude::*, *};
 use pumice_core::{Selection, Style as MarkdownStyle, is_emoji_code_byte, search_emojis};
 
-use super::EditorView;
+use super::{
+    EditorView,
+    fence_suggest::FenceSuggestState,
+    offset::{ShiftRule, shift_option_offset},
+};
 use crate::ui::{
     DeferredPopoverPin, MenuItem, MenuSurface, PopoverAlign, PopoverPlacement, SmoothScrollHandle,
     smooth_scroll_box,
     theme::{Theme, metrics},
 };
+
+/// 编辑器内行内 Emoji 编辑/补全与围栏语言自动补全的统一状态容器。
+#[derive(Default)]
+pub(super) struct InlineSuggestState {
+    pub(super) emoji_edit: Option<usize>,
+    pub(super) emoji_press: Option<Range<usize>>,
+    pub(super) emoji: EmojiSuggestState,
+    pub(super) fence: FenceSuggestState,
+}
+
+impl InlineSuggestState {
+    /// 文档替换编辑后按 `StickyLeft` 规则平移 `emoji_edit` 偏移。
+    pub(super) fn on_edit(&mut self, range: &Range<usize>, inserted_len: usize) {
+        shift_option_offset(&mut self.emoji_edit, range, inserted_len, ShiftRule::StickyLeft);
+    }
+
+    /// 失焦、切只读、切源码模式或重载文档时清空全部 Emoji/围栏补全与编辑态。
+    pub(super) fn clear_all(&mut self) {
+        self.emoji_edit = None;
+        self.emoji_press = None;
+        self.emoji.clear();
+        self.emoji.dismissed_colon = None;
+        self.fence.clear();
+        self.fence.dismissed_line = None;
+    }
+}
 
 const MAX_EMOJI_SUGGESTIONS: usize = 24;
 const POPOVER_MAX_HEIGHT: f32 = 236.0;
@@ -219,54 +249,54 @@ impl EditorView {
 
     pub(super) fn sync_emoji_suggest(&mut self, focused: bool) -> bool {
         let Some(found) = self.detect_emoji_query(focused) else {
-            if self.emoji_suggest.dismissed_colon.is_some() {
-                self.emoji_suggest.dismissed_colon = None;
+            if self.suggest.emoji.dismissed_colon.is_some() {
+                self.suggest.emoji.dismissed_colon = None;
             }
-            self.emoji_suggest.clear();
+            self.suggest.emoji.clear();
             return false;
         };
-        if self.emoji_suggest.dismissed_colon == Some(found.colon_offset) {
-            self.emoji_suggest.clear();
+        if self.suggest.emoji.dismissed_colon == Some(found.colon_offset) {
+            self.suggest.emoji.clear();
             return false;
         }
         if self
-            .emoji_suggest
+            .suggest.emoji
             .dismissed_colon
             .is_some_and(|c| c != found.colon_offset)
         {
-            self.emoji_suggest.dismissed_colon = None;
+            self.suggest.emoji.dismissed_colon = None;
         }
         let items = search_emojis(&found.query, MAX_EMOJI_SUGGESTIONS);
         if items.is_empty() {
-            self.emoji_suggest.clear();
+            self.suggest.emoji.clear();
             return false;
         }
-        let same_context = self.emoji_suggest.active_colon == Some(found.colon_offset)
-            && self.emoji_suggest.query == found.query;
-        self.emoji_suggest.active_colon = Some(found.colon_offset);
-        self.emoji_suggest.replace_range = found.replace_range;
-        self.emoji_suggest.query = found.query;
-        self.emoji_suggest.items = items;
+        let same_context = self.suggest.emoji.active_colon == Some(found.colon_offset)
+            && self.suggest.emoji.query == found.query;
+        self.suggest.emoji.active_colon = Some(found.colon_offset);
+        self.suggest.emoji.replace_range = found.replace_range;
+        self.suggest.emoji.query = found.query;
+        self.suggest.emoji.items = items;
         if same_context {
-            self.emoji_suggest.selected = self
-                .emoji_suggest
+            self.suggest.emoji.selected = self
+                .suggest.emoji
                 .selected
-                .min(self.emoji_suggest.items.len().saturating_sub(1));
+                .min(self.suggest.emoji.items.len().saturating_sub(1));
         } else {
-            self.emoji_suggest.selected = 0;
-            self.emoji_suggest.reset_scroll();
+            self.suggest.emoji.selected = 0;
+            self.suggest.emoji.reset_scroll();
         }
         true
     }
 
     pub(super) fn move_emoji_suggest(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
-        if !self.sync_emoji_suggest(true) || self.emoji_suggest.items.is_empty() {
+        if !self.sync_emoji_suggest(true) || self.suggest.emoji.items.is_empty() {
             return false;
         }
-        let len = self.emoji_suggest.items.len() as isize;
-        let next = (self.emoji_suggest.selected as isize + delta).rem_euclid(len) as usize;
-        self.emoji_suggest.selected = next;
-        self.emoji_suggest.ensure_selected_visible();
+        let len = self.suggest.emoji.items.len() as isize;
+        let next = (self.suggest.emoji.selected as isize + delta).rem_euclid(len) as usize;
+        self.suggest.emoji.selected = next;
+        self.suggest.emoji.ensure_selected_visible();
         cx.notify();
         true
     }
@@ -280,16 +310,16 @@ impl EditorView {
         if !self.sync_emoji_suggest(true) {
             return false;
         }
-        let idx = index.unwrap_or(self.emoji_suggest.selected);
-        let Some(&(name, _)) = self.emoji_suggest.items.get(idx) else {
+        let idx = index.unwrap_or(self.suggest.emoji.selected);
+        let Some(&(name, _)) = self.suggest.emoji.items.get(idx) else {
             return false;
         };
-        let range = self.emoji_suggest.replace_range.clone();
+        let range = self.suggest.emoji.replace_range.clone();
         let inserted = format!(":{name}:");
         let caret = range.start + inserted.len();
-        self.emoji_suggest.clear();
-        self.emoji_suggest.dismissed_colon = None;
-        self.emoji_edit = None;
+        self.suggest.emoji.clear();
+        self.suggest.emoji.dismissed_colon = None;
+        self.suggest.emoji_edit = None;
         self.replace_with_selection(range, &inserted, Selection::caret(caret), cx);
         if let Some(window) = window {
             self.editor.focus.focus(window);
@@ -298,11 +328,11 @@ impl EditorView {
     }
 
     pub(super) fn dismiss_emoji_suggest(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.emoji_suggest.is_open() {
+        if !self.suggest.emoji.is_open() {
             return false;
         }
-        self.emoji_suggest.dismissed_colon = self.emoji_suggest.active_colon;
-        self.emoji_suggest.clear();
+        self.suggest.emoji.dismissed_colon = self.suggest.emoji.active_colon;
+        self.suggest.emoji.clear();
         cx.notify();
         true
     }
@@ -352,7 +382,7 @@ impl EditorView {
             .w_full()
             .max_h(px(POPOVER_MAX_HEIGHT))
             .overflow_y_scroll()
-            .track_scroll(self.emoji_suggest.scroll.handle())
+            .track_scroll(self.suggest.emoji.scroll.handle())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(menu);
 
@@ -362,9 +392,9 @@ impl EditorView {
             .w(px(width))
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(smooth_scroll_box(scroll_area, &self.emoji_suggest.scroll))
+            .child(smooth_scroll_box(scroll_area, &self.suggest.emoji.scroll))
             .child(
-                self.emoji_suggest
+                self.suggest.emoji
                     .scroll
                     .vertical_scrollbar(("emoji-suggest-scrollbar", colon_offset)),
             );
