@@ -2062,21 +2062,25 @@ impl EditorView {
                 } else {
                     let line_end = self.editor.doc.line_end(line);
                     // 2. 若当前源行被分页为多个渲染分段，先跨到同一源行的相邻分段。
-                    let sibling_chunk = cur_entry.and_then(|(&cur_key, _)| {
-                        let x = pref_x?;
-                        let next_geom = if forward {
-                            layouts
-                                .range((
-                                    std::ops::Bound::Excluded(cur_key),
-                                    std::ops::Bound::Included(line_end),
-                                ))
-                                .next()
-                                .map(|(_, g)| g)
-                        } else {
-                            layouts.range(start..cur_key).next_back().map(|(_, g)| g)
-                        }?;
-                        Some(next_geom.byte_at_edge_subline(x, forward))
-                    });
+                    let sibling_chunk = if let Some(wrap) = self.editor.active_picture_wrap(head) {
+                        wrap.step_vertical(&self.editor.doc, &layouts, head, pref_x, forward)
+                    } else {
+                        cur_entry.and_then(|(&cur_key, _)| {
+                            let x = pref_x?;
+                            let next_geom = if forward {
+                                layouts
+                                    .range((
+                                        std::ops::Bound::Excluded(cur_key),
+                                        std::ops::Bound::Included(line_end),
+                                    ))
+                                    .next()
+                                    .map(|(_, g)| g)
+                            } else {
+                                layouts.range(start..cur_key).next_back().map(|(_, g)| g)
+                            }?;
+                            Some(next_geom.byte_at_edge_subline(x, forward))
+                        })
+                    };
                     if let Some(next_off) = sibling_chunk.filter(|&o| o != head) {
                         next_off
                     } else {

@@ -173,11 +173,31 @@ impl Projection {
             .flat_map(|syntax| syntax.markers_in(span.clone()))
             .filter(|mark| mark.token.end > start)
             .collect();
+        let revealed_pics: Vec<_> = (!source && !in_code)
+            .then(|| {
+                syntax.into_iter().flat_map(|syntax| {
+                    syntax
+                        .pictures_in(span.clone())
+                        .filter(|picture| revealed.contains(&picture.range))
+                        .map(|picture| {
+                            let linked = !picture.block
+                                && syntax.links_enclosing(&picture.range).next().is_some();
+                            (picture, linked)
+                        })
+                })
+            })
+            .into_iter()
+            .flatten()
+            .collect();
         let hidden: Vec<_> = marks
             .iter()
             .copied()
             .filter(|mark| {
                 mode.show_markers()
+                    && !revealed_pics.iter().any(|(picture, _)| {
+                        picture.range.start <= mark.token.start
+                            && mark.token.end <= picture.range.end
+                    })
                     && !syntax.is_some_and(|m| {
                         m.empty_pairs
                             .iter()
@@ -187,7 +207,7 @@ impl Projection {
                     && !(mark.block && revealed.contains(&mark.token))
             })
             .collect();
-        let link_owners: Vec<Range<usize>> = syntax
+        let links: Vec<_> = syntax
             .into_iter()
             .flat_map(|syntax| {
                 let idx = syntax.links.partition_point(|link| link.range.end <= start);
@@ -196,12 +216,32 @@ impl Projection {
                     .take_while(|link| link.range.start < span.end)
             })
             .filter(|link| link.range.start < span.end && span.start < link.range.end)
-            .map(|link| link.range.clone())
             .collect();
         let link_marks: Vec<_> = marks
             .iter()
             .copied()
-            .filter(|mark| link_owners.contains(&mark.owner))
+            .filter(|mark| links.iter().any(|link| link.range == mark.owner))
+            .collect();
+        // 对标 Typora：带图片的链接展开时，尾部 URL 高亮并保留下划线，外层括号弱化。
+        let linked_pic_url_ranges: Vec<_> = (!source && !in_code)
+            .then(|| {
+                syntax.into_iter().flat_map(|syntax| {
+                    links.iter().filter_map(|link| {
+                        let url = link.destination.as_ref()?;
+                        (url.start < span.end
+                            && start < url.end
+                            && revealed.contains(&link.range)
+                            && syntax.pictures_in(link.range.clone()).any(|picture| {
+                                !picture.block
+                                    && link.range.start <= picture.range.start
+                                    && picture.range.end <= link.range.end
+                            }))
+                            .then_some(url)
+                    })
+                })
+            })
+            .into_iter()
+            .flatten()
             .collect();
         let replacements: Vec<&pumice_core::Replacement> = syntax
             .into_iter()
@@ -305,6 +345,14 @@ impl Projection {
             points.push(mark.token.start.clamp(span.start, span.end));
             points.push(mark.token.end.clamp(span.start, span.end));
         }
+        for url in &linked_pic_url_ranges {
+            points.push(url.start.clamp(span.start, span.end));
+            points.push(url.end.clamp(span.start, span.end));
+        }
+        for (pic, _) in &revealed_pics {
+            points.push(pic.range.start.clamp(span.start, span.end));
+            points.push(pic.range.end.clamp(span.start, span.end));
+        }
         for item in &replacements {
             points.push(item.range.start.clamp(span.start, span.end));
             points.push(item.range.end.clamp(span.start, span.end));
@@ -403,6 +451,9 @@ impl Projection {
                             .is_some_and(|c| abs_start <= c && c <= abs_end);
                         let protected = before_nl
                             || caret_inside
+                            || revealed_pics.iter().any(|(picture, _)| {
+                                picture.range.start < abs_end && abs_start < picture.range.end
+                            })
                             || styles.iter().any(|s| {
                                 matches!(s.style, MarkdownStyle::Code | MarkdownStyle::Math)
                                     && s.range.start < abs_end
@@ -516,6 +567,9 @@ impl Projection {
         let mut emitted_rubies: Vec<usize> = Vec::new();
         for pair in points.windows(2) {
             let range = pair[0]..pair[1];
+            let revealed_pic = revealed_pics
+                .iter()
+                .find(|(pic, _)| pic.range.contains(&range.start));
             // 折叠态 `<ruby>`：整个区间合并为一个原子注音片段，绕过单标签隐藏逻辑。
             if let Some(ruby) = rubies
                 .iter()
@@ -594,7 +648,7 @@ impl Projection {
             let mut collapsed_ws = false;
             let mut merged_nl_hard_break = false;
             let mut br_badge = false;
-            let raw_br = (!source && !in_code)
+            let raw_br = (!source && !in_code && revealed_pic.is_none())
                 .then(|| {
                     replacements
                         .iter()
@@ -604,13 +658,14 @@ impl Projection {
                 .flatten();
             let br_revealed = raw_br.is_some() && revealed.contains(&range);
             let br_collapsed = raw_br.is_some() && !br_revealed;
-            let replacement = (!source && !in_code && !revealed.contains(&range))
-                .then(|| {
-                    replacements
-                        .iter()
-                        .find(|item| item.range == range && !item.line_break)
-                })
-                .flatten();
+            let replacement =
+                (!source && !in_code && revealed_pic.is_none() && !revealed.contains(&range))
+                    .then(|| {
+                        replacements
+                            .iter()
+                            .find(|item| item.range == range && !item.line_break)
+                    })
+                    .flatten();
             if newline_spans.contains(&range) {
                 collapsed_ws = true;
                 // 若换行前紧邻 `HardBreak` 块级标记（行尾两空格或 `\`），保持强制折行；否则合并软换行。
@@ -667,6 +722,7 @@ impl Projection {
             } else if let Some(replacement) = replacement {
                 display_text = replacement.text.as_str();
             } else if !source
+                && revealed_pic.is_none()
                 && let Some(emoji) = emojis
                     .iter()
                     .find(|emoji| emoji.range == range && !revealed.contains(&emoji.range))
@@ -897,10 +953,53 @@ impl Projection {
                     MarkdownStyle::Heading(_) => {}
                 }
             }
+            let in_linked_pic_url = linked_pic_url_ranges.iter().any(|url| url.contains(&range.start));
             let in_link_marker = link_marks
                 .iter()
                 .any(|mark| mark.token.contains(&range.start));
-            if !source
+            if let Some((pic, in_link)) = revealed_pic {
+                run.strikethrough = None;
+                run.font.style = FontStyle::Normal;
+                run.font.family = theme.mono().into();
+                run.background_color = None;
+                inline_code_source = None;
+                abbr_source = None;
+                if footnote_ref_source.is_none() {
+                    run_scale = RunScale::NORMAL;
+                }
+                // 链接内展开态图片语法继承链接色与下划线（对齐 Typora .md-image>.md-meta），
+                // 独立行内图片则弱化且无下划线。
+                if *in_link {
+                    if !task_done_content {
+                        run.color = theme.accent.primary.into();
+                    }
+                    run.underline = Some(UnderlineStyle {
+                        color: None,
+                        thickness: px(1.),
+                        wavy: false,
+                    });
+                } else if !pic.block {
+                    run.color = theme.text.muted.into();
+                    run.underline = None;
+                }
+            } else if in_linked_pic_url {
+                run.strikethrough = None;
+                run.font.style = FontStyle::Normal;
+                run.background_color = None;
+                inline_code_source = None;
+                abbr_source = None;
+                if footnote_ref_source.is_none() {
+                    run_scale = RunScale::NORMAL;
+                }
+                if !task_done_content {
+                    run.color = theme.accent.primary.into();
+                }
+                run.underline = Some(UnderlineStyle {
+                    color: None,
+                    thickness: px(1.),
+                    wavy: false,
+                });
+            } else if !source
                 && (in_link_marker
                     || marks
                         .iter()
@@ -2299,6 +2398,114 @@ mod tests {
             .expect("URL 应单独成段");
         assert_eq!(url.1, dim);
         assert!(!url.2);
+    }
+
+    #[test]
+    fn revealed_linked_image_matches_typora_link_and_url_styling() {
+        let theme = theme::light();
+        let accent: Hsla = theme.accent.primary.into();
+        let dim: Hsla = theme.text.muted.into();
+        let text = "前 [![可点击的图片链接][img-badge]](https://typora.io)\n\n[img-badge]: https://example.com/badge.png";
+        let md = Markdown::parse(text);
+        let line_end = text.find('\n').unwrap();
+        let pic = md.pictures[0].range.clone();
+        let link = md.links[0].range.clone();
+        let revealed = [link, pic.clone()];
+        let projection = Projection::new(
+            &text[..line_end],
+            0,
+            Some(&md),
+            &revealed,
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+        );
+        let runs = runs_of(&projection);
+        let open_bracket = runs.iter().find(|(s, _, _)| s == "[").unwrap();
+        assert_eq!(open_bracket.1, dim);
+        assert!(!open_bracket.2);
+
+        let img_syntax = runs
+            .iter()
+            .find(|(s, _, _)| s.contains("![可点击的图片链接][img-badge]"))
+            .expect("展开态图片语法应保留");
+        assert_eq!(img_syntax.1, accent);
+        assert!(img_syntax.2);
+
+        let close_paren_prefix = runs.iter().find(|(s, _, _)| s == "](").unwrap();
+        assert_eq!(close_paren_prefix.1, dim);
+        assert!(!close_paren_prefix.2);
+
+        let url = runs
+            .iter()
+            .find(|(s, _, _)| s == "https://typora.io")
+            .expect("链接 URL 应高亮并带下划线");
+        assert_eq!(url.1, accent);
+        assert!(url.2);
+
+        let close_paren = runs.iter().find(|(s, _, _)| s == ")").unwrap();
+        assert_eq!(close_paren.1, dim);
+        assert!(!close_paren.2);
+    }
+
+    #[test]
+    fn revealed_standalone_inline_image_has_no_underline() {
+        let theme = theme::light();
+        let dim: Hsla = theme.text.muted.into();
+        let text = "前 ![徽章](https://example.com/a.png) 后";
+        let md = Markdown::parse(text);
+        let pic = md.pictures[0].range.clone();
+        let revealed = [pic];
+        let projection = project(text, RenderMode::Live, &revealed);
+        let runs = runs_of(&projection);
+        let img_syntax = runs
+            .iter()
+            .find(|(s, _, _)| s.contains("![徽章]"))
+            .expect("独立行内图片展开态语法应保留");
+        assert_eq!(img_syntax.1, dim);
+        assert!(!img_syntax.2);
+    }
+
+    #[test]
+    fn linked_picture_url_stays_underlined_across_rows_and_uses_normal_scale() {
+        let theme = theme::light();
+        let accent = Hsla::from(theme.accent.primary);
+        let text = "前 <sup>[![图](local.png)](https://example.com/a(b)\n \"标题\")</sup> 后";
+        let md = Markdown::parse_with(text, MarkdownOptions::all());
+        let revealed = [md.links[0].range.clone(), md.pictures[0].range.clone()];
+        let url = md.links[0].destination.clone().unwrap();
+        // 模拟 URL 在两个显示分片上分别投影，闭合括号在下一物理行。
+        let middle = url.start + "https://".len();
+        for span in [url.start..middle, middle..url.end] {
+            let projection = Projection::new(
+                &text[span.clone()],
+                span.start,
+                Some(&md),
+                &revealed,
+                None,
+                RenderMode::Live,
+                false,
+                &[],
+                None,
+                None,
+                None,
+                &theme,
+                EditorScale::default(),
+                &[],
+                None,
+            );
+            assert_eq!(projection.display.as_ref(), &text[span]);
+            assert!(projection.runs.iter().all(|run| run.color == accent && run.underline.is_some()));
+            assert!(!projection.has_scaled_runs());
+        }
     }
 
     #[test]

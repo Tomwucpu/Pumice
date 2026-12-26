@@ -102,6 +102,11 @@ pub(super) fn capture_press_snapshot(ctx: &RevealContext<'_>) -> RevealSnapshot 
         }
     }
 
+    for picture in revealed_pictures(ctx) {
+        snap.pictures.push(picture.range.start);
+        collect_picture_spans(ctx.syntax, picture, None, &mut snap.spans);
+    }
+
     if !ctx.focused {
         return snap;
     }
@@ -208,43 +213,7 @@ pub(super) fn capture_press_snapshot(ctx: &RevealContext<'_>) -> RevealSnapshot 
         snap.inline_maths.push(start);
     }
 
-    // 6. 行内与块级图片。
-    let line_start = ctx.doc.line_start(head_line);
-    let line_end = ctx.doc.line_end(head_line);
-    let pic_lo = probe_start.min(line_start);
-    let pic_hi = probe_end.max(line_end);
-    let pic_idx = ctx
-        .syntax
-        .pictures
-        .partition_point(|p| p.range.end < pic_lo);
-    for pic in &ctx.syntax.pictures[pic_idx..] {
-        if pic.range.start > pic_hi {
-            break;
-        }
-        let row_active = ctx.doc.line_at(pic.range.start.min(doc_len)) == head_line;
-        if is_picture_revealed(ctx, None, pic, row_active) {
-            snap.pictures.push(pic.range.start);
-            if pic.block {
-                push_unique(&mut snap.spans, pic.range.clone());
-            }
-        }
-    }
-    if let Some(selected_start) = ctx.selected_picture
-        && !snap.pictures.contains(&selected_start)
-        && let Some(pic) = ctx
-            .syntax
-            .pictures
-            .iter()
-            .find(|p| p.range.start == selected_start)
-        && is_picture_revealed(ctx, None, pic, false)
-    {
-        snap.pictures.push(selected_start);
-        if pic.block {
-            push_unique(&mut snap.spans, pic.range.clone());
-        }
-    }
-
-    // 7. 忽略换行模式下的空白折叠锚点。
+    // 6. 忽略换行模式下的空白折叠锚点。
     if ctx.ignore_line_break && sel.is_empty() {
         snap.active_caret = Some(ctx.reveal_head);
     }
@@ -280,6 +249,10 @@ fn resolve_common_inline_reveals(
         && ctx.reveal_head <= owner.end
     {
         push_unique(&mut revealed, owner.clone());
+    }
+
+    for picture in revealed_pictures(ctx) {
+        collect_picture_spans(ctx.syntax, picture, Some(span), &mut revealed);
     }
 
     if !ctx.focused {
@@ -374,7 +347,6 @@ pub(super) fn is_picture_revealed(
     ctx: &RevealContext<'_>,
     freeze: Option<&RevealSnapshot>,
     pic: &Picture,
-    row_active: bool,
 ) -> bool {
     if let Some(snap) = freeze {
         return snap.pictures.contains(&pic.range.start);
@@ -388,14 +360,61 @@ pub(super) fn is_picture_revealed(
     if !ctx.focused {
         return false;
     }
-    if sel.is_empty() {
+    if ctx.composing || sel.is_empty() {
         if pic.block {
-            row_active
+            // 按整张图覆盖的物理行判断，跨行 title 和跨分片图片共用一个展开态。
+            let line = ctx.doc.line_at(ctx.reveal_head.min(ctx.doc.len()));
+            pic.range.start < ctx.doc.line_end(line) && ctx.doc.line_start(line) < pic.range.end
         } else {
             pic.range.start <= ctx.reveal_head && ctx.reveal_head <= pic.range.end
         }
     } else {
         is_atomic_revealed_for_selection(&pic.range, &sel)
+    }
+}
+
+/// 普通投影和按下快照都按同一组选区端点查找可展开的图片。
+fn revealed_pictures<'a>(ctx: &RevealContext<'a>) -> Vec<&'a Picture> {
+    let selection = ctx.selection.range();
+    let probes = if ctx.composing || selection.is_empty() {
+        let line = ctx.doc.line_at(ctx.reveal_head.min(ctx.doc.len()));
+        [Some(ctx.doc.line_start(line)..=ctx.doc.line_end(line)), None]
+    } else {
+        [Some(selection.start..=selection.start), Some(selection.end..=selection.end)]
+    };
+    let mut pictures = Vec::new();
+    for probe in probes.into_iter().flatten() {
+        let index = ctx.syntax.pictures.partition_point(|p| p.range.end < *probe.start());
+        for picture in ctx.syntax.pictures[index..]
+            .iter()
+            .take_while(|p| p.range.start <= *probe.end())
+        {
+            if is_picture_revealed(ctx, None, picture)
+                && pictures.last().is_none_or(|last: &&Picture| last.range != picture.range)
+            {
+                pictures.push(picture);
+            }
+        }
+    }
+    pictures
+}
+
+fn collect_picture_spans(
+    syntax: &Markdown,
+    picture: &Picture,
+    visible: Option<&Range<usize>>,
+    revealed: &mut Vec<Range<usize>>,
+) {
+    let mut push = |range: &Range<usize>| {
+        if visible.is_none_or(|span| range.start < span.end && span.start < range.end) {
+            push_unique(revealed, range.clone());
+        }
+    };
+    push(&picture.range);
+    if !picture.block {
+        for link in syntax.links_enclosing(&picture.range) {
+            push(&link.range);
+        }
     }
 }
 
@@ -1174,11 +1193,53 @@ mod tests {
             },
         );
         pic_ctx.selected_picture = Some(pic.range.start);
-        assert!(is_picture_revealed(&pic_ctx, None, pic, false));
+        assert!(is_picture_revealed(&pic_ctx, None, pic));
         let pic_snap = capture_press_snapshot(&pic_ctx);
         assert!(pic_snap.pictures.contains(&pic.range.start));
-        assert!(is_picture_revealed(&ctx_out, Some(&pic_snap), pic, false));
-        assert!(!is_picture_revealed(&ctx_out, None, pic, false));
+        assert!(is_picture_revealed(&ctx_out, Some(&pic_snap), pic));
+        assert!(!is_picture_revealed(&ctx_out, None, pic));
+    }
+
+    #[test]
+    fn linked_picture_uses_same_revealed_spans_before_and_during_drag() {
+        let text = "前 [![图片](local.png)](https://example.com) 后";
+        let doc = Document::new(text);
+        let md = Markdown::parse(text);
+        let picture = &md.pictures[0];
+        let link = &md.links[0];
+        let alt = picture.alt_range(&text[picture.range.clone()]).unwrap();
+        let mut ctx = make_ctx(&doc, &md, Selection { anchor: alt.start, head: alt.end });
+        let span = 0..text.len();
+        // 键盘选区、显式选图和保留选图的失焦状态都应冻结相同的图片与链接语法。
+        for (selected, focused) in [(None, true), (Some(picture.range.start), true), (Some(picture.range.start), false)] {
+            ctx.selected_picture = selected;
+            ctx.focused = focused;
+            let snapshot = capture_press_snapshot(&ctx);
+            let initial = resolve_line_reveals(&ctx, None, 0, 0, 0, &span, false);
+            assert!(initial.contains(&picture.range));
+            assert!(initial.contains(&link.range));
+            assert_eq!(initial, resolve_line_reveals(&ctx, Some(&snapshot), 0, 0, 0, &span, false));
+            assert!(is_picture_revealed(&ctx, Some(&snapshot), picture));
+        }
+    }
+
+    #[test]
+    fn multiline_block_picture_is_revealed_from_either_physical_line() {
+        let text = "![图](local.png\n \"title\")\n\n后文";
+        let doc = Document::new(text);
+        let md = Markdown::parse(text);
+        let picture = &md.pictures[0];
+        assert!(picture.block);
+        for line in 0..2 {
+            let ctx = make_ctx(&doc, &md, Selection::caret(doc.line_start(line)));
+            assert!(is_picture_revealed(&ctx, None, picture));
+            assert_eq!(capture_press_snapshot(&ctx).pictures, [picture.range.start]);
+            let span = doc.line_start(1 - line)..doc.line_end(1 - line);
+            assert!(resolve_line_reveals(&ctx, None, 1 - line, span.start, span.start, &span, false)
+                .contains(&picture.range));
+        }
+        let outside = make_ctx(&doc, &md, Selection::caret(doc.line_start(3)));
+        assert!(!is_picture_revealed(&outside, None, picture));
     }
 
     #[test]

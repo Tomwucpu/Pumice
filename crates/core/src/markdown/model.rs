@@ -120,6 +120,8 @@ pub struct Link {
     pub range: Span,
     pub target: String,
     pub label: String,
+    /// 行内链接目标的源码字节范围，不含尖括号或 title。
+    pub destination: Option<Span>,
 }
 
 #[derive(Clone, Debug)]

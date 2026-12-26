@@ -272,14 +272,18 @@ impl EditorView {
                         && node.first_line < node.last_line
                         && node.range.len() <= pumice_core::ROW_CHUNK_BYTES * 4
                         && self.editor.view_syntax().is_some_and(|md| {
-                            (node.first_line..=node.last_line).all(|line| {
-                                let ls = doc.line_start(line);
-                                let le = doc.line_end(line);
-                                !md.is_block_picture_line(ls, le)
-                                    && md.alert_on_line(ls, le).is_none()
-                                    && md.link_def_on_line(ls, le).is_none()
-                                    && md.footnote_def_at(ls).is_none()
-                            })
+                            let ctx = self.reveal_context(md, self.is_edit_focused(window));
+                            let freeze = self.active_reveal_freeze();
+                            !md.pictures_in(node.range.clone())
+                                .any(|pic| super::reveal::is_picture_revealed(&ctx, freeze, pic))
+                                && (node.first_line..=node.last_line).all(|line| {
+                                    let ls = doc.line_start(line);
+                                    let le = doc.line_end(line);
+                                    !md.is_block_picture_line(ls, le)
+                                        && md.alert_on_line(ls, le).is_none()
+                                        && md.link_def_on_line(ls, le).is_none()
+                                        && md.footnote_def_at(ls).is_none()
+                                })
                         });
                     if can_merge_paragraph {
                         let el = self.editor_merged_paragraph(

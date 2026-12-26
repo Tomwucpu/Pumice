@@ -2,7 +2,7 @@
 
 use super::model::{
     AbbrSpan, AlertSpan, Block, CodeBlock, EmojiSpan, FootnoteDefSpan, FootnoteRefSpan, HtmlBlock,
-    InlineSpan, ItemMark, Link, LinkDefSpan, Mark, Markdown, PendingFence, Replacement, RubySpan,
+    InlineSpan, ItemMark, Link, LinkDefSpan, Mark, Markdown, PendingFence, Picture, Replacement, RubySpan,
     Span, Styled, normalize_footnote_key,
 };
 use crate::list::parse_prefix;
@@ -597,6 +597,20 @@ impl Markdown {
         self.pictures.get(index).is_some_and(|item| {
             item.block && item.range.start >= line_start && item.range.end <= line_end
         })
+    }
+
+    /// 遍历与指定半开区间相交的图片。
+    pub fn pictures_in(&self, span: Span) -> impl Iterator<Item = &Picture> {
+        let index = self.pictures.partition_point(|picture| picture.range.end <= span.start);
+        self.pictures[index..]
+            .iter()
+            .take_while(move |picture| !span.is_empty() && picture.range.start < span.end)
+    }
+
+    /// 遍历完整包裹该区间的链接（例如行内图片的外层链接）。
+    pub fn links_enclosing<'a>(&'a self, span: &'a Span) -> impl Iterator<Item = &'a Link> + 'a {
+        let end = self.links.partition_point(|link| link.range.start <= span.start);
+        self.links[..end].iter().rev().filter(|link| span.end <= link.range.end)
     }
 
     /// 实时模式下若该行存在由渲染层缩进替代的列表行首缩进空白，返回其绝对字节区间。

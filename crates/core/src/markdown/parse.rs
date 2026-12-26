@@ -1,6 +1,6 @@
 //! pulldown-cmark 事件翻译、front matter 边界、首屏切分与行内对索引构建。
 
-use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
 
 use super::model::{
     AbbrSpan, AlertSpan, Block, BlockKind, CodeBlock, FootnoteDefSpan, FootnoteRefSpan, Heading,
@@ -859,6 +859,26 @@ pub(super) fn link_label_end(source: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// 只扫描已解析的完整链接尾部，保留目标地址中转义符的源码位置。
+fn extract_inline_link_url(tail: &str, tail_start: usize) -> Option<Span> {
+    let inside = tail.strip_prefix("](")?.strip_suffix(')')?;
+    let trimmed = inside.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
+    let start = tail_start + 2 + inside.len() - trimmed.len();
+    let (start, len) = if let Some(angled) = trimmed.strip_prefix('<') {
+        let mut escaped = false;
+        let len = angled.bytes().position(|byte| {
+            let close = byte == b'>' && !escaped;
+            escaped = byte == b'\\' && !escaped;
+            close
+        })?;
+        (start + 1, len)
+    } else {
+        let len = trimmed.bytes().take_while(|byte| !byte.is_ascii_whitespace()).count();
+        (start, len)
+    };
+    (len > 0).then_some(start..start + len)
 }
 
 /// 解析脚注定义首行 `[^label]: content` 的起止标记与正文区间。
@@ -1868,15 +1888,20 @@ impl Markdown {
                     close_block(&mut open, &mut blocks, range.end, &starts);
                     None
                 }
-                Event::Start(Tag::Link { dest_url, .. }) => {
+                Event::Start(Tag::Link { link_type, dest_url, .. }) => {
+                    let mut destination = None;
                     if source.starts_with('[') {
                         if let Some(label_end) = link_label_end(source) {
+                            let tail_start = range.start + label_end;
+                            if link_type == LinkType::Inline {
+                                destination = extract_inline_link_url(&source[label_end..], tail_start);
+                            }
                             add_marks(
                                 &mut result,
                                 &range,
                                 [
                                     range.start..range.start + 1,
-                                    range.start + label_end..range.end,
+                                    tail_start..range.end,
                                 ],
                             );
                         }
@@ -1892,6 +1917,7 @@ impl Markdown {
                         range: range.clone(),
                         target: dest_url.into_string(),
                         label: String::new(),
+                        destination,
                     });
                     Some(Style::Link)
                 }
@@ -2453,6 +2479,32 @@ impl Markdown {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_link_destination_excludes_title_and_angle_delimiters() {
+        for (text, expected) in [
+            (r#"前 [![图](local.png)](https://example.com/a(b) "标题 )") 后"#, "https://example.com/a(b)"),
+            (r#"前 [![图](local.png)](<https://example.com/a\>b> "标题") 后"#, r"https://example.com/a\>b"),
+            ("前 [![图](local.png)](https://example.com/a(b)\n \"标题\") 后", "https://example.com/a(b)"),
+        ] {
+            let mut md = Markdown::parse(text);
+            let span = md.links[0].destination.clone().unwrap();
+            assert_eq!(&text[span.clone()], expected);
+            assert!(md.links_enclosing(&md.pictures[0].range).next().is_some());
+
+            // 局部合并及后续输入需要一起平移目标地址的字节坐标。
+            let prefix = "前言\n\n";
+            md.merge_block(text, prefix.len()..prefix.len() + text.len(), 2);
+            let shifted = span.start + prefix.len()..span.end + prefix.len();
+            assert_eq!(md.links.last().unwrap().destination.as_ref(), Some(&shifted));
+            md.patch(0..0, "首".len(), true, 0, None);
+            let shifted = shifted.start + "首".len()..shifted.end + "首".len();
+            assert_eq!(md.links.last().unwrap().destination.as_ref(), Some(&shifted));
+        }
+        let md = Markdown::parse("前 ![[图](https://example.com)](local.png) 后");
+        assert!(!md.links.is_empty());
+        assert!(md.links_enclosing(&md.pictures[0].range).next().is_none());
+    }
 
     #[test]
     fn find_html_img_tags_handles_multibyte_after_short_tag() {

@@ -827,6 +827,12 @@ impl Geometry {
     }
 
     pub fn paint_selection(&self, selection: Selection, window: &mut Window) {
+        self.for_each_selection_rect(selection, |rect| {
+            window.paint_quad(fill(rect, self.selection));
+        });
+    }
+
+    fn for_each_selection_rect(&self, selection: Selection, mut paint: impl FnMut(Bounds<Pixels>)) {
         let projection = self.projection();
         let range = selection.range();
         if range.is_empty()
@@ -835,29 +841,47 @@ impl Geometry {
         {
             return;
         }
-        let (Some(start), Some(end)) = (self.position(range.start), self.position(range.end))
-        else {
-            return;
-        };
-        let mut y = start.y;
-        while y <= end.y {
-            let x = if y == start.y {
-                start.x
-            } else {
-                self.bounds.left()
-            };
-            let right = if y == end.y {
-                end.x
-            } else {
-                self.bounds.right()
-            };
-            window.paint_quad(fill(
-                Bounds::new(point(x, y), size((right - x).max(px(1.)), self.line_height)),
-                self.selection,
+        let display = projection.display_index(range.start)..projection.display_index(range.end);
+        // 按已排版子行求交，避免用浮点行高累加来判断选区是否到达末行。
+        if !display.is_empty() {
+            self.for_each_display_span(&display, &mut paint);
+        }
+        // 选中实际空行的换行符时，保留一个可见的选区标记。
+        if projection.source_start == projection.source_end
+            && range.contains(&projection.source_end)
+        {
+            paint(Bounds::new(
+                self.bounds.origin,
+                size(px(1.), self.line_height),
             ));
-            y += self.line_height;
+        }
+        if let RowLayout::Rich(sublines) = self.layout() {
+            let mut breaks = projection
+                .hard_breaks
+                .iter()
+                .zip(&projection.hard_break_sources)
+                .peekable();
+            let mut y = self.bounds.top();
+            for sub in sublines {
+                if let Some((display, br)) = breaks.peek().copied()
+                    && *display == sub.display_range.end
+                {
+                    breaks.next();
+                    if range.start < br.end && br.start < range.end {
+                        paint(Bounds::new(
+                            point(self.bounds.left() + sub.width(), y + sub.extra_top),
+                            size(px(1.), self.line_height),
+                        ));
+                    }
+                }
+                y += sub.height(self.line_height);
+            }
         }
     }
+}
+
+pub(super) fn horizontal_distance(bounds: Bounds<Pixels>, x: Pixels) -> Pixels {
+    (bounds.left() - x).max(x - bounds.right()).max(px(0.))
 }
 
 pub(crate) fn hit(
@@ -870,7 +894,9 @@ pub(crate) fn hit(
     }
     if let Some(row) = layouts
         .values()
-        .find(|row| row.bounds.top() <= point.y && point.y < row.bounds.bottom())
+        .filter(|row| row.bounds.top() <= point.y && point.y < row.bounds.bottom())
+        // 图片或图标占据的同一行空隙应命中最近的文本边缘，拖过预览时不会跳回行首。
+        .min_by_key(|row| horizontal_distance(row.bounds, point.x))
     {
         return Some(row.byte_at(point));
     }
@@ -886,11 +912,12 @@ pub(crate) fn hit(
         return Some(first.projection().source_start);
     }
     let row = layouts.values().min_by_key(|row| {
-        if point.y < row.bounds.top() {
+        let dy = if point.y < row.bounds.top() {
             row.bounds.top() - point.y
         } else {
             point.y - row.bounds.bottom()
-        }
+        };
+        (dy, horizontal_distance(row.bounds, point.x))
     })?;
     Some(row.byte_at(point))
 }
@@ -921,7 +948,7 @@ pub(crate) fn nearest_prose_hit(
             };
             (dy, row)
         })
-        .min_by_key(|(dy, _)| *dy)?;
+        .min_by_key(|(dy, row)| (*dy, horizontal_distance(row.bounds, point.x)))?;
     Some((dy, row.byte_at(point)))
 }
 
@@ -1136,7 +1163,7 @@ mod tests {
     use std::rc::Rc;
 
     use gpui::{Bounds, SharedString, point, px, size};
-    use pumice_core::{Markdown, MarkdownOptions};
+    use pumice_core::{Markdown, MarkdownOptions, Selection};
 
     use super::Geometry;
     use crate::features::editor::{
@@ -1145,6 +1172,205 @@ mod tests {
         state::{ShapeEntry, ShapeKey},
     };
     use crate::ui::theme::{self, EditorScale};
+
+    #[test]
+    fn selection_uses_actual_visual_rows_and_excludes_the_end_boundary() {
+        let theme = theme::light();
+        let projection = Projection::new(
+            "abcdefghij",
+            0,
+            None,
+            &[],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+        );
+        let line_height = px(25.6);
+        let sublines = (0..10)
+            .map(|index| RichSubline {
+                display_range: index..index + 1,
+                extra_top: if index == 6 { px(3.1) } else { px(0.) },
+                extra_bottom: if index == 7 { px(6.7) } else { px(0.) },
+                code_pills: Vec::new(),
+                trailing_pad: px(0.),
+                chunks: vec![RichChunk {
+                    display_range: index..index + 1,
+                    x_start: px(0.),
+                    x_end: px(8.),
+                    y_offset: px(0.),
+                    shaped: None,
+                    formula: None,
+                    formula_scale: 1.,
+                    ruby: None,
+                }],
+            })
+            .collect();
+        let geom = Geometry {
+            bounds: Bounds::new(point(px(0.), px(40.)), size(px(80.), px(270.))),
+            shape: Rc::new(ShapeEntry {
+                key: ShapeKey::default(),
+                layout: RowLayout::Rich(sublines),
+                projection,
+                bg_spans: Vec::new(),
+            }),
+            line_height,
+            selection: theme.states.sel.into(),
+        };
+        for selection in [
+            Selection { anchor: 6, head: 9 },
+            Selection { anchor: 9, head: 6 },
+        ] {
+            let mut rects = Vec::new();
+            geom.for_each_selection_rect(selection, |rect| rects.push(rect));
+            assert_eq!(rects.len(), 3);
+            for (index, rect) in (6..9).zip(rects) {
+                assert_eq!(rect.top(), geom.position(index).unwrap().y);
+                assert_eq!(rect.size.height, line_height);
+                assert_eq!(
+                    geom.byte_at(point(rect.left(), rect.top() + line_height / 2.)),
+                    index
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn selection_paints_a_selected_empty_source_line() {
+        let theme = theme::light();
+        let projection = Projection::new(
+            "",
+            2,
+            None,
+            &[],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+        );
+        let line_height = projection.line_height;
+        let geom = Geometry {
+            bounds: Bounds::new(point(px(0.), px(45.)), size(px(90.), line_height)),
+            shape: Rc::new(ShapeEntry {
+                key: ShapeKey::default(),
+                layout: RowLayout::Wrapped(Vec::new()),
+                projection,
+                bg_spans: Vec::new(),
+            }),
+            line_height,
+            selection: theme.states.sel.into(),
+        };
+        let mut rects = Vec::new();
+        geom.for_each_selection_rect(Selection { anchor: 1, head: 2 }, |rect| rects.push(rect));
+        assert!(rects.is_empty());
+        geom.for_each_selection_rect(Selection { anchor: 1, head: 3 }, |rect| rects.push(rect));
+        assert_eq!(
+            rects,
+            [Bounds::new(geom.bounds.origin, size(px(1.), line_height))]
+        );
+    }
+
+    #[test]
+    fn linked_reference_picture_keeps_text_and_url_selectable_across_preview() {
+        let theme = theme::light();
+        let line = "[![可点击的图片链接][img-badge]](https://typora.io)";
+        let text = format!("{line}\n\n[img-badge]: badge.png");
+        let md = Markdown::parse(&text);
+        let picture = &md.pictures[0].range;
+        let revealed = [md.links[0].range.clone(), picture.clone()];
+        let spans = [0..picture.start, picture.clone(), picture.end..line.len()];
+        let glyph_width = px(8.);
+        let mut x = px(0.);
+        let mut layouts = std::collections::BTreeMap::new();
+
+        // 模拟开括号、图片源码和 URL 的三个文本分片，中间留出图标和预览的位置。
+        for (span, gap) in spans.into_iter().zip([px(24.), px(120.), px(0.)]) {
+            let projection = Projection::new(
+                &text[span.clone()],
+                span.start,
+                Some(&md),
+                &revealed,
+                None,
+                RenderMode::Live,
+                false,
+                &[],
+                None,
+                None,
+                None,
+                &theme,
+                EditorScale::default(),
+                &[],
+                None,
+            );
+            let line_height = projection.line_height;
+            let chunks: Vec<_> = projection.display.char_indices().enumerate()
+                .map(|(index, (offset, ch))| RichChunk {
+                    display_range: offset..offset + ch.len_utf8(),
+                    x_start: glyph_width * index as f32,
+                    x_end: glyph_width * (index + 1) as f32,
+                    y_offset: px(0.),
+                    shaped: None,
+                    formula: None,
+                    formula_scale: 1.0,
+                    ruby: None,
+                })
+                .collect();
+            let width = glyph_width * chunks.len() as f32;
+            let geometry = Geometry {
+                bounds: Bounds::new(point(x, px(0.)), size(width, line_height)),
+                shape: Rc::new(ShapeEntry {
+                    key: ShapeKey::default(),
+                    layout: RowLayout::Rich(vec![RichSubline {
+                        display_range: 0..projection.display.len(),
+                        extra_top: px(0.),
+                        extra_bottom: px(0.),
+                        code_pills: Vec::new(),
+                        trailing_pad: px(0.),
+                        chunks,
+                    }]),
+                    projection,
+                    bg_spans: Vec::new(),
+                }),
+                line_height,
+                selection: theme.states.sel.into(),
+            };
+            layouts.insert(span.start, geometry);
+            x += width + gap;
+        }
+
+        for (fragment, source) in [
+            (picture.start, "可点击的图片链接"),
+            (picture.start, "img-badge"),
+            (picture.end, "https://typora.io"),
+        ] {
+            let start = line.find(source).unwrap();
+            let click = |at| {
+                let x = layouts[&fragment].position(at).unwrap().x;
+                super::hit(&layouts, point(x, px(6.)), false).unwrap()
+            };
+            assert_eq!(&line[click(start)..click(start + source.len())], source);
+        }
+        let preview_left = layouts[&picture.start].bounds.right();
+        let preview_right = layouts[&picture.end].bounds.left();
+        for x in [preview_left + px(12.), preview_right - px(12.)] {
+            assert_eq!(super::hit(&layouts, point(x, px(6.)), true), Some(picture.end));
+        }
+        assert_eq!(super::hit(&layouts, point(x + px(16.), px(6.)), true), Some(line.len()));
+    }
 
     #[test]
     fn click_inside_collapsed_entity_can_stop_before_hidden_closing_marker() {

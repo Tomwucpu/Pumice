@@ -16,7 +16,9 @@ use super::{
     EditorEvent, EditorView, alert_meta,
     code_block, emoji_suggest,
     geometry::{Geometry, hit, nearest_prose_hit},
-    layout, picture,
+    layout,
+    picture::{self, PictureHost},
+    picture_wrap::{CachedPictureWrap, PictureWrap, PictureWrapBuilder, PictureWrapKey},
     projection::{
         Projection, ProjectionOptions, RichSubline, RowLayout, extract_bg_spans, shape_rich_row,
         shape_unwrapped_line, should_draw_heading_underline,
@@ -53,6 +55,14 @@ struct InlineMathPreview {
     hint: Option<&'static str>,
 }
 
+struct EditorRowSpan<'a> {
+    row: usize,
+    line: usize,
+    range: Range<usize>,
+    line_text: &'a str,
+    picture_wrap: Option<&'a PictureWrapKey>,
+}
+
 /// 统一源码卡片单行构建结果（由 `block_view::render_source_card` 装配为统一卡片）。
 pub(super) struct BuiltCodeLine {
     pub row_height: Pixels,
@@ -75,6 +85,7 @@ impl EditorView {
         let input = cx.entity();
         let focus = self.editor.focus.clone();
         self.editor.layouts.borrow_mut().clear();
+        self.editor.active_picture_wraps.borrow_mut().clear();
         // 保留上一帧测量供当前渲染参考，淘汰已滚出视口的旧坐标。
         self.table
             .metrics
@@ -565,7 +576,7 @@ impl EditorView {
                                     let vp_h = f32::from(vp.size.height);
                                     if vp_h > 1.0 {
                                         let total_items = ed.editor.list_len();
-                                        let item = ed.editor.item_at(head);
+                                        let item = ed.editor.item_for_caret(head);
                                         let max_up = ed
                                             .editor
                                             .list
@@ -1449,22 +1460,128 @@ impl EditorView {
         cx: &App,
     ) -> AnyElement {
         let (doc, _) = self.editor.view();
+        let rows = self.editor.view_rows();
+        if row >= rows.count(doc) {
+            return div().into_any_element();
+        }
+        let (line, r) = rows.range(doc, row);
+        let grid_end = if row == rows.first(line) {
+            doc.line_start(line + 1)
+        } else {
+            r.end
+        };
+        if !measure_only {
+            self.math_renderer.set_scale_factor(window.scale_factor());
+        }
+        if let Some(table) = table::grid_for_row(
+            self,
+            row,
+            r.start..grid_end,
+            width,
+            consumed_list_depth > 0,
+            entity,
+            measure_only,
+            window,
+            cx,
+        ) {
+            return table;
+        }
+        let physical_line = doc.line_start(line)..doc.line_end(line);
+        if !self.editor.source
+            && let Some(md) = self.editor.view_syntax()
+            && let Some(plan) = self.picture_wrap_plan(
+                line,
+                physical_line.clone(),
+                width,
+                consumed_list_depth,
+                md,
+                theme,
+                window,
+                cx,
+            )
+        {
+            if !measure_only {
+                self.editor
+                    .active_picture_wraps
+                    .borrow_mut()
+                    .insert(physical_line.start, plan.clone());
+            }
+            // 视觉行可能跨越源码分片。每个分片只发射起点落在自己范围内的行。
+            return div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .children(plan.spans_in(r).map(|range| {
+                    let span = EditorRowSpan {
+                        row,
+                        line,
+                        range,
+                        line_text: &plan.text,
+                        picture_wrap: Some(&plan.key),
+                    };
+                    self.render_editor_row_span(
+                        &span,
+                        width,
+                        consumed_list_depth,
+                        theme,
+                        entity,
+                        measure_only,
+                        window,
+                        cx,
+                    )
+                }))
+                .into_any_element();
+        }
+        let line_text = doc.slice(physical_line);
+        let span = EditorRowSpan {
+            row,
+            line,
+            range: r,
+            line_text: &line_text,
+            picture_wrap: None,
+        };
+        self.render_editor_row_span(
+            &span,
+            width,
+            consumed_list_depth,
+            theme,
+            entity,
+            measure_only,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_editor_row_span(
+        &self,
+        span: &EditorRowSpan<'_>,
+        width: Pixels,
+        consumed_list_depth: usize,
+        theme: Theme,
+        entity: &Entity<Self>,
+        measure_only: bool,
+        window: &mut Window,
+        cx: &App,
+    ) -> AnyElement {
+        let (doc, _) = self.editor.view();
+        let line = span.line;
+        let r = &span.range;
         if !self.editor.source
             && let Some(md) = self.editor.view_syntax()
         {
             let editor_focused = self.is_edit_focused(window);
             let reveal_ctx = self.reveal_context(md, editor_focused);
             let reveal_freeze = self.active_reveal_freeze();
-            let (line, r) = self.editor.view_rows().range(doc, row);
             let line_start = doc.line_start(line);
             let line_end = doc.line_end(line);
-            let line_text = doc.slice(line_start..line_end);
+            let line_text = span.line_text;
             let marked = self.editor.composition.as_ref().map(|ime| &ime.marked);
             let (item_depth, _) = resolve_live_list_alignment(
                 doc,
                 md,
                 line,
-                &line_text,
+                line_text,
                 line_start,
                 line_end,
                 self.editor.soft_break_line == Some(line),
@@ -1480,18 +1597,16 @@ impl EditorView {
             let mut cursor = r.start;
             let mut flow = div().flex().flex_wrap().items_center().w(flow_width);
             let mut mixed = false;
-            for pic in md.pictures[md.pictures.partition_point(|p| p.range.start < r.start)..]
-                .iter()
-                .take_while(|p| p.range.start < r.end)
-                .filter(|p| !p.block && p.range.end <= r.end)
-            {
-                if reveal::is_picture_revealed(&reveal_ctx, reveal_freeze, pic, false) {
-                    continue;
-                }
+            for pic in md.pictures_in(r.clone()).filter(|p| !p.block) {
+                let is_revealed = span.picture_wrap.map_or_else(
+                    || reveal::is_picture_revealed(&reveal_ctx, reveal_freeze, pic),
+                    |wrap| wrap.revealed.contains(&pic.range),
+                );
+                let picture_span = r.start.max(pic.range.start)..r.end.min(pic.range.end);
                 mixed = true;
-                if cursor < pic.range.start {
+                if cursor < picture_span.start {
                     flow = flow.child(self.render_segment(
-                        row,
+                        span,
                         flow_width,
                         seg_consumed,
                         theme,
@@ -1499,29 +1614,82 @@ impl EditorView {
                         measure_only,
                         window,
                         cx,
-                        Some(cursor..pic.range.start),
+                        Some(cursor..picture_span.start),
                     ));
                 }
-                let frame = picture::append_picture_decorations(
-                    self,
-                    div().flex_shrink_0(),
-                    pic.range.clone(),
-                    &[],
-                    flow_width,
-                    theme,
-                    md,
-                    entity,
-                    true,
-                    measure_only,
-                    cx,
-                );
-                flow = flow.child(frame);
-                cursor = pic.range.end;
+                if is_revealed && r.contains(&pic.range.start) {
+                    // 对标 Typora：展开态行内图片在语法前保留图片图标，在链接内随链接着色并加下划线。
+                    let in_link = md.links_enclosing(&pic.range).next().is_some();
+                    let (font_size, line_height, icon_size) =
+                        self.picture_icon_metrics(md, &pic.range);
+                    let icon_color = if in_link {
+                        theme.accent.primary
+                    } else {
+                        theme.text.muted
+                    };
+                    let start = pic.range.start;
+                    let alt_range = pic.alt_range(&doc.slice(pic.range.clone()));
+                    let owner = entity.clone();
+                    let icon_inner = div()
+                        .flex()
+                        .items_center()
+                        .h(px(font_size * 1.15))
+                        .when(in_link, |el| el.border_b_1().border_color(theme.accent.primary))
+                        .child(icons::icon(icons::IMAGE, icon_size, icon_color));
+                    flow = flow.child(
+                        div()
+                            .id(("pic-icon", start))
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .h(px(line_height))
+                            .pr(px(2.))
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, window, cx| {
+                                let alt = alt_range.clone();
+                                owner.update(cx, |this, cx| {
+                                    this.select_picture(start, alt, window, cx);
+                                });
+                            })
+                            .child(icon_inner),
+                    );
+                }
+                if is_revealed {
+                    flow = flow.child(self.render_segment(
+                        span,
+                        flow_width,
+                        seg_consumed,
+                        theme,
+                        entity,
+                        measure_only,
+                        window,
+                        cx,
+                        Some(picture_span.clone()),
+                    ));
+                }
+                if picture::preview_belongs_to_span(&pic.range, &r, is_revealed) {
+                    let frame = picture::append_picture_decorations(
+                        self,
+                        div().flex_shrink_0().when(is_revealed, |el| el.pl(px(2.))),
+                        picture_span.clone(),
+                        if is_revealed { std::slice::from_ref(&pic.range) } else { &[] },
+                        flow_width,
+                        theme,
+                        md,
+                        entity,
+                        true,
+                        measure_only,
+                        cx,
+                    );
+                    flow = flow.child(frame);
+                }
+                cursor = picture_span.end;
             }
             if mixed {
                 if cursor < r.end {
                     flow = flow.child(self.render_segment(
-                        row,
+                        span,
                         flow_width,
                         seg_consumed,
                         theme,
@@ -1551,7 +1719,7 @@ impl EditorView {
                             entity,
                         )
                     } else {
-                        md.item_mark_on_line(line_start, &line_text)
+                        md.item_mark_on_line(line_start, line_text)
                             .filter(|m| m.marker.start >= r.start && m.marker.start < r.end)
                             .map(|mark| {
                                 render_list_bullet(
@@ -1587,7 +1755,7 @@ impl EditorView {
             }
         }
         self.render_segment(
-            row,
+            span,
             width,
             consumed_list_depth,
             theme,
@@ -1599,10 +1767,224 @@ impl EditorView {
         )
     }
 
+    fn picture_icon_metrics(&self, md: &Markdown, range: &Range<usize>) -> (f32, f32, f32) {
+        let (font_size, line_height) = md
+            .styles_in(range.clone())
+            .find_map(|style| match style.style {
+                MarkdownStyle::Heading(level) => Some(self.scale.heading(level)),
+                _ => None,
+            })
+            .unwrap_or_else(|| (self.scale.body_size(), self.scale.body_line()));
+        (font_size, line_height, (font_size * 0.95).round())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn picture_wrap_plan(
+        &self,
+        line: usize,
+        range: Range<usize>,
+        width: Pixels,
+        consumed_list_depth: usize,
+        md: &Markdown,
+        theme: Theme,
+        window: &Window,
+        cx: &App,
+    ) -> Option<CachedPictureWrap> {
+        let mut pictures = md.pictures_in(range.clone()).peekable();
+        pictures.peek()?;
+        let focused = self.is_edit_focused(window);
+        let ctx = self.reveal_context(md, focused);
+        let freeze = self.active_reveal_freeze();
+        let pictures: Vec<_> = pictures
+            .map(|pic| (pic, reveal::is_picture_revealed(&ctx, freeze, pic)))
+            .collect();
+        if !pictures.iter().any(|(_, expanded)| *expanded) {
+            return None;
+        }
+        let (doc, _) = self.editor.view();
+        let revealed = self.resolve_revealed_spans(
+            line,
+            range.start,
+            range.start,
+            &range,
+            false,
+            Some(md),
+            focused,
+        );
+        let collapse_whitespace = self.markdown_settings.ignore_line_break;
+        let whitespace_caret = collapse_whitespace
+            .then(|| reveal::active_caret_for_ws(&ctx, freeze, &range))
+            .flatten()
+            .filter(|&caret| {
+                // 光标在图片源码内移动时不改变外部连续空格的投影。
+                let bytes = doc.rope();
+                let from = caret.saturating_sub(2).max(range.start);
+                let to = caret.saturating_add(2).min(range.end);
+                (from..to.saturating_sub(1))
+                    .any(|at| bytes.byte(at) == b' ' && bytes.byte(at + 1) == b' ')
+                    && !pictures
+                        .iter()
+                        .any(|(pic, expanded)| *expanded && pic.range.contains(&caret))
+            });
+        let key = PictureWrapKey {
+            generation: self.editor.generation,
+            revision: doc.revision(),
+            parsed_revision: self.editor.parsed_revision,
+            parsed_generation: self.editor.parsed_generation,
+            width: f32::from(width).to_bits(),
+            text_scale: self.scale.text_scale.to_bits(),
+            zoom_scale: self.scale.zoom_scale.to_bits(),
+            list_depth: consumed_list_depth,
+            collapse_whitespace,
+            show_br_tags: self.markdown_settings.show_br_tags,
+            revealed,
+            whitespace_caret,
+        };
+        let marked = self.editor.composition.as_ref().map(|ime| &ime.marked);
+        if marked.is_none()
+            && let Some(plan) = self
+                .editor
+                .picture_wraps
+                .borrow()
+                .get(&range.start)
+                .filter(|cached| cached.key == key)
+        {
+            return Some(plan.clone());
+        }
+
+        let text = doc.slice(range.clone());
+        let (item_depth, indent_hide) = resolve_live_list_alignment(
+            doc,
+            md,
+            line,
+            &text,
+            range.start,
+            range.end,
+            self.editor.soft_break_line == Some(line),
+            marked,
+        );
+        let (_, flow_width) = layout::list_slot_widths(
+            f32::from(width),
+            item_depth.saturating_sub(consumed_list_depth),
+            self.scale,
+        );
+        let flow_width = px(flow_width);
+        let mut builder = PictureWrapBuilder::new(range.start, flow_width);
+        let task_index = md
+            .tasks
+            .partition_point(|task| task.range.end <= range.start);
+        let task_hide = md
+            .tasks
+            .get(task_index)
+            .filter(|task| range.contains(&task.range.start))
+            .map(|task| {
+                let start = md
+                    .styles_in(range.start..task.range.start)
+                    .find_map(|style| {
+                        matches!(style.style, MarkdownStyle::Bullet).then_some(style.range.start)
+                    })
+                    .unwrap_or(task.range.start);
+                let space = text
+                    .as_bytes()
+                    .get(task.range.end - range.start)
+                    .is_some_and(|byte| matches!(byte, b' ' | b'\t'));
+                start..task.range.end + usize::from(space)
+            });
+        let add_text = |builder: &mut PictureWrapBuilder,
+                        span: Range<usize>,
+                        picture_source: bool,
+                        leading: Pixels| {
+            let mut from = span.start;
+            while from < span.end {
+                // 单次字形测量有界，未排满的行把剩余宽度留给下一个分片。
+                let limit = (from + pumice_core::ROW_CHUNK_BYTES).min(span.end);
+                let to = if limit == span.end {
+                    limit
+                } else {
+                    doc.grapheme(doc.floor_boundary(limit - 1), true)
+                        .min(span.end)
+                };
+                let raw = &text[from - range.start..to - range.start];
+                let projection = Projection::new_with_options(
+                    raw,
+                    from,
+                    Some(md),
+                    &key.revealed,
+                    marked,
+                    self.editor.mode(),
+                    false,
+                    &[],
+                    task_hide.as_ref(),
+                    indent_hide.as_ref(),
+                    None,
+                    &theme,
+                    self.scale,
+                    &[],
+                    None,
+                    ProjectionOptions {
+                        show_br_tags: key.show_br_tags,
+                        collapse_whitespace,
+                        active_caret: whitespace_caret,
+                        ..ProjectionOptions::default()
+                    },
+                );
+                let leading = if from == span.start { leading } else { px(0.) };
+                builder.add_projection(doc, &projection, !picture_source, leading, window);
+                from = to;
+            }
+        };
+
+        let mut cursor = range.start;
+        for (pic, expanded) in pictures {
+            let start = pic.range.start.max(cursor);
+            let end = pic.range.end.min(range.end);
+            add_text(&mut builder, cursor..start, false, px(0.));
+            if expanded {
+                let icon = if !pic.block && start == pic.range.start {
+                    px(self.picture_icon_metrics(md, &pic.range).2 + 2.)
+                } else {
+                    px(0.)
+                };
+                add_text(&mut builder, start..end, true, icon);
+            }
+            if !pic.block && picture::preview_belongs_to_span(&pic.range, &range, expanded) {
+                let (width, _, _) = picture::render_embedded_picture(
+                    self,
+                    pic.range.start,
+                    &pic.target,
+                    &pic.alt,
+                    pic.sizing,
+                    f32::from(flow_width),
+                    layout::PICTURE_MAX_H,
+                    true,
+                    theme,
+                    true,
+                    cx,
+                );
+                builder.add_preview(px(width + if expanded { 2. } else { 0. }));
+            }
+            cursor = end;
+        }
+        add_text(&mut builder, cursor..range.end, false, px(0.));
+        let plan = Rc::new(PictureWrap {
+            key,
+            text,
+            breaks: builder.finish(range.end),
+        });
+        if marked.is_none() {
+            let mut cache = self.editor.picture_wraps.borrow_mut();
+            if cache.len() >= 32 {
+                cache.clear();
+            }
+            cache.insert(range.start, plan.clone());
+        }
+        Some(plan)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_segment(
         &self,
-        row: usize,
+        row_span: &EditorRowSpan<'_>,
         width: Pixels,
         consumed_list_depth: usize,
         theme: Theme,
@@ -1614,39 +1996,28 @@ impl EditorView {
     ) -> AnyElement {
         let (doc, selection) = self.editor.view();
         let rows = self.editor.view_rows();
-        if row >= rows.count(doc) {
-            return div().into_any_element();
-        }
-        let (line, mut span) = rows.range(doc, row);
+        let EditorRowSpan {
+            row,
+            line,
+            line_text,
+            picture_wrap,
+            ..
+        } = *row_span;
+        let prewrapped = picture_wrap.is_some();
+        let mut span = row_span.range.clone();
+        let line_end = doc.line_end(line);
+        let row_end = if prewrapped { line_end } else { span.end };
         let segmented = segment.is_some();
         if let Some(range) = segment {
             span = range;
         }
         let start = span.start;
-        let grid_end = if row == rows.first(line) {
-            doc.line_start(line + 1)
+        let active = if prewrapped {
+            segment_owns_caret(&span, row_end, selection.head)
         } else {
-            span.end
+            rows.row(doc, selection.head) == row
+                && (!segmented || segment_owns_caret(&span, row_end, selection.head))
         };
-        if !measure_only {
-            self.math_renderer.set_scale_factor(window.scale_factor());
-        }
-        if let Some(table_el) = table::grid_for_row(
-            self,
-            row,
-            start..grid_end,
-            width,
-            consumed_list_depth > 0,
-            entity,
-            measure_only,
-            window,
-            cx,
-        ) {
-            return table_el;
-        }
-
-        let active = rows.row(doc, selection.head) == row
-            && (!segmented || (span.start <= selection.head && selection.head <= span.end));
         let caret_on = !self.readonly && self.editor.caret_on;
         let mode = self.editor.mode();
         let syntax = self.editor.view_syntax();
@@ -1658,7 +2029,6 @@ impl EditorView {
         }
 
         let editor_focused = self.is_edit_focused(window);
-        let line_end = doc.line_end(line);
         let code_meta = syntax.and_then(|s| {
             s.code_block_at(line_start)
                 .or_else(|| s.code_block_at(line_end.saturating_sub(1).max(line_start)))
@@ -1672,28 +2042,31 @@ impl EditorView {
             span = start..start;
         }
 
-        let mut revealed = self.resolve_revealed_spans(
-            line,
-            start,
-            line_start,
-            &span,
-            empty_placeholder,
-            syntax_live,
-            editor_focused,
+        let revealed = picture_wrap.map_or_else(
+            || {
+                self.resolve_revealed_spans(
+                    line,
+                    start,
+                    line_start,
+                    &span,
+                    empty_placeholder,
+                    syntax_live,
+                    editor_focused,
+                )
+            },
+            |wrap| wrap.revealed.clone(),
         );
-        let picture_edit = syntax_live.and_then(|m| {
-            let reveal_ctx = self.reveal_context(m, editor_focused);
-            let reveal_freeze = self.active_reveal_freeze();
-            let idx = m.pictures.partition_point(|p| p.range.start < start);
-            m.pictures[idx..]
-                .iter()
-                .take_while(|p| p.range.start < span.end)
-                .find(|p| p.block && reveal::is_picture_revealed(&reveal_ctx, reveal_freeze, p, active))
+        let collapsed_block_picture = syntax_live.filter(|_| !segmented).and_then(|md| {
+            let picture = md.pictures_in(line_start..line_end).find(|p| p.block)?;
+            let ctx = self.reveal_context(md, editor_focused);
+            (!reveal::is_picture_revealed(&ctx, self.active_reveal_freeze(), picture))
+                .then_some(picture)
         });
-        if let Some(p) = picture_edit
-            && !revealed.contains(&p.range)
+        let block_picture_line = collapsed_block_picture.is_some();
+        if let Some(picture) = collapsed_block_picture
+            && !picture::preview_belongs_to_span(&picture.range, &span, false)
         {
-            revealed.push(p.range.clone());
+            return div().h_0().into_any_element();
         }
         let marked = self.editor.composition.as_ref().map(|ime| &ime.marked);
 
@@ -1709,13 +2082,12 @@ impl EditorView {
             }
         }
 
-        let line_text = doc.slice(line_start..line_end);
         let (item_depth, live_list_indent_hide) = syntax_live.map_or((0, None), |s| {
             resolve_live_list_alignment(
                 doc,
                 s,
                 line,
-                &line_text,
+                line_text,
                 line_start,
                 line_end,
                 self.editor.soft_break_line == Some(line),
@@ -1765,7 +2137,7 @@ impl EditorView {
         });
 
         let item_mark = syntax_live
-            .and_then(|s| s.item_mark_on_line(line_start, &line_text))
+            .and_then(|s| s.item_mark_on_line(line_start, line_text))
             .filter(|mark| mark.marker.start >= start && mark.marker.start < span.end);
         let alert_line = (!segmented)
             .then(|| {
@@ -1792,8 +2164,16 @@ impl EditorView {
             text_width
         };
 
-        let last_row_of_line = row == rows.first(line + 1).saturating_sub(1);
-        let first_row_of_line = row == rows.first(line);
+        let last_row_of_line = if prewrapped {
+            row_span.range.end == line_end
+        } else {
+            row == rows.first(line + 1).saturating_sub(1)
+        };
+        let first_row_of_line = if prewrapped {
+            row_span.range.start == line_start
+        } else {
+            row == rows.first(line)
+        };
         // 源码模式严格对齐 Typora CodeMirror 源码视图：全篇等行距、无段落额外间距；
         // 实时模式的块间外边距由顶层 `BlockTree.gap_before` 统一承担。
         let gap_before = 0.0_f32;
@@ -1810,6 +2190,7 @@ impl EditorView {
             && self.markdown_settings.indent_first_line
             && !in_code
             && !segmented
+            && !prewrapped
             && heading.is_none()
             && item_depth == 0
             && item_mark.is_none()
@@ -1836,7 +2217,9 @@ impl EditorView {
         };
         let collapse_ws = !mode.is_source() && !in_code && self.markdown_settings.ignore_line_break;
         let show_br = !mode.is_source() && self.markdown_settings.show_br_tags;
-        let active_caret = if collapse_ws {
+        let active_caret = if let Some(wrap) = picture_wrap {
+            wrap.whitespace_caret
+        } else if collapse_ws {
             syntax_live.and_then(|md| {
                 let reveal_ctx = self.reveal_context(md, editor_focused);
                 reveal::active_caret_for_ws(&reveal_ctx, self.active_reveal_freeze(), &span)
@@ -1932,6 +2315,7 @@ impl EditorView {
                 span_r.end.hash(&mut hasher);
             }
             0xffu8.hash(&mut hasher);
+            prewrapped.hash(&mut hasher);
             for hit in hits_in_row(&self.editor.hits, span.clone()) {
                 hit.start.hash(&mut hasher);
                 hit.end.hash(&mut hasher);
@@ -1984,8 +2368,8 @@ impl EditorView {
             })
             .flatten();
 
-        let (shape_entry, width) = if let Some(entry) = cached {
-            (entry, width)
+        let shape_entry = if let Some(entry) = cached {
+            entry
         } else {
             let raw = if empty_placeholder {
                 String::new()
@@ -2024,12 +2408,17 @@ impl EditorView {
                     projection.attach_formula(display, image);
                 }
             }
-            let final_width = if segmented {
+            if segmented {
                 let mut natural = if projection.needs_rich_layout() {
                     shape_rich_row(&projection, px(100_000.), window)
                         .iter()
-                        .flat_map(|sub| sub.chunks.iter())
-                        .map(|c| c.x_end)
+                        .map(|sub| {
+                            if prewrapped {
+                                sub.width()
+                            } else {
+                                sub.chunks.last().map_or(px(0.), |chunk| chunk.x_end)
+                            }
+                        })
                         .max()
                         .unwrap_or(px(0.))
                 } else {
@@ -2041,26 +2430,33 @@ impl EditorView {
                     )
                     .width()
                 };
-                if !projection.code_spans().is_empty()
-                    || !projection.key_spans.is_empty()
-                    || !projection.footnote_spans.is_empty()
-                    || !projection.bg_pill_spans().is_empty()
+                if !prewrapped
+                    && (!projection.code_spans().is_empty()
+                        || !projection.key_spans.is_empty()
+                        || !projection.footnote_spans.is_empty()
+                        || !projection.bg_pill_spans().is_empty())
                 {
                     natural += px(8.);
                 }
-                shape_width = shape_width.min(natural.ceil().max(px(1.)));
+                shape_width =
+                    if prewrapped { natural } else { natural.ceil() }.clamp(px(1.), shape_width);
                 shape_key.width = f32::from(shape_width).to_bits();
-                shape_width + indent + gutter_w
-            } else {
-                width
-            };
-            let entry = self.shape_or_cached_row(start, shape_key, shape_width, projection, window);
-            (entry, final_width)
+            }
+            self.shape_or_cached_row(
+                start,
+                shape_key,
+                (!prewrapped).then_some(shape_width),
+                projection,
+                window,
+            )
+        };
+        // 行内图片把一行拆成多个横向文本分片，测量与命中必须使用同一宽度。
+        let (width, text_width) = if segmented {
+            (shape_width + indent + gutter_w, shape_width)
+        } else {
+            (width, text_width)
         };
 
-        let block_picture_line = syntax_live
-            .is_some_and(|s| s.is_block_picture_line(line_start, doc.line_end(line)))
-            && picture_edit.is_none();
         let line_height = shape_entry.projection.line_height;
         let font_size = shape_entry.projection.font_size;
         let height = if block_picture_line {
@@ -2286,10 +2682,11 @@ impl EditorView {
             .when(alert_badge.is_none(), |el| el.w(text_width))
             .when(alert_badge.is_some(), |el| el.flex_1().min_w(px(1.)))
             .h(height + extra_footnote_h)
+            .when(block_picture_line, |el| el.overflow_hidden())
             .text_size(font_size)
             .line_height(line_height)
             .child(bg_canvas)
-            .child(text_el)
+            .when(!block_picture_line, |el| el.child(text_el))
             .when_some(bullet, |el, b| el.child(b))
             .when_some(footnote_placeholder, |el, (pos, label)| {
                 el.child(
@@ -2409,13 +2806,23 @@ impl EditorView {
         } else {
             gap_before
         };
-        let mut content = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .w_full()
-            .when(top_pad > 0., |el| el.pt(px(top_pad)))
-            .child(line_row);
+        let mut content = if segmented {
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .flex_shrink_0()
+                .w(width)
+                .child(line_row)
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .w_full()
+                .when(top_pad > 0., |el| el.pt(px(top_pad)))
+                .child(line_row)
+        };
 
         if !math_previews.is_empty()
             || (self.emoji_suggest.is_open()
@@ -2715,7 +3122,7 @@ impl EditorView {
                     projection.attach_formula(display, image);
                 }
             }
-            self.shape_or_cached_row(start, shape_key, width, projection, window)
+            self.shape_or_cached_row(start, shape_key, Some(width), projection, window)
         };
         let line_height = shape_entry.projection.line_height;
         let font_size = shape_entry.projection.font_size;
@@ -2921,7 +3328,7 @@ impl EditorView {
                 current.as_ref(),
                 proj_opts,
             );
-            self.shape_or_cached_row(start, shape_key, shape_width, projection, window)
+            self.shape_or_cached_row(start, shape_key, Some(shape_width), projection, window)
         };
 
         let line_height = shape_entry.projection.line_height;
@@ -3119,13 +3526,17 @@ impl EditorView {
         &self,
         start: usize,
         shape_key: ShapeKey,
-        text_width: Pixels,
+        wrap_width: Option<Pixels>,
         mut projection: Projection,
         window: &Window,
     ) -> Rc<ShapeEntry> {
         let bg_spans = extract_bg_spans(&mut projection);
         let layout = if projection.needs_rich_layout() {
-            RowLayout::Rich(shape_rich_row(&projection, text_width, window))
+            RowLayout::Rich(shape_rich_row(
+                &projection,
+                wrap_width.unwrap_or(px(100_000.)),
+                window,
+            ))
         } else {
             let lines = window
                 .text_system()
@@ -3133,7 +3544,7 @@ impl EditorView {
                     projection.display.clone(),
                     projection.font_size,
                     &projection.runs,
-                    Some(text_width),
+                    wrap_width,
                     None,
                 )
                 .map(|lines| lines.into_iter().collect::<Vec<_>>())
@@ -4425,11 +4836,28 @@ pub(super) fn is_dimmed_in_live(
     row < active_start || row > active_end
 }
 
+/// 分片边界由右侧文本接管，显示行末尾仍可在最后一个文本分片显示光标。
+fn segment_owns_caret(span: &Range<usize>, row_end: usize, head: usize) -> bool {
+    span.contains(&head) || head == span.end && head == row_end
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::{Hsla, TextRun, font, hsla};
 
-    use super::{apply_selection_to_runs, word_bounds_at};
+    use super::{apply_selection_to_runs, segment_owns_caret, word_bounds_at};
+
+    #[test]
+    fn inline_picture_segments_have_one_caret_at_each_boundary() {
+        let segments = [0..4, 4..12, 12..18];
+        for (head, owner) in [(4, 1), (12, 2), (18, 2)] {
+            let owners: Vec<_> = segments.iter().enumerate()
+                .filter(|(_, span)| segment_owns_caret(span, 18, head))
+                .map(|(index, _)| index)
+                .collect();
+            assert_eq!(owners, [owner]);
+        }
+    }
 
     #[test]
     fn apply_selection_to_runs_splits_and_highlights_selected_slice() {

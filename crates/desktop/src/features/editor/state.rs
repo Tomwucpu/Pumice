@@ -18,9 +18,7 @@ use pumice_core::{
 use pumice_core::TopBlockKind;
 
 use super::{
-    geometry::Geometry,
-    layout::RenderMode,
-    projection::RowLayout,
+    geometry::Geometry, layout::RenderMode, picture_wrap::CachedPictureWrap, projection::RowLayout,
 };
 use crate::{
     features::outline::Entry as OutlineEntry,
@@ -722,6 +720,8 @@ pub struct EditorState {
     pub(super) layouts: Rc<RefCell<BTreeMap<usize, Geometry>>>,
     pub(super) highlights: RefCell<BTreeMap<usize, CachedHighlight>>,
     pub(super) shapes: RefCell<BTreeMap<usize, Rc<ShapeEntry>>>,
+    pub(super) picture_wraps: RefCell<BTreeMap<usize, CachedPictureWrap>>,
+    pub(super) active_picture_wraps: RefCell<BTreeMap<usize, CachedPictureWrap>>,
     pub expanded_inline: Option<Range<usize>>,
     pub(super) reveal_freeze: Option<super::reveal::RevealSnapshot>,
     pub preferred_x: Cell<Option<Pixels>>,
@@ -776,6 +776,8 @@ impl EditorState {
             layouts: Rc::default(),
             highlights: RefCell::default(),
             shapes: RefCell::default(),
+            picture_wraps: RefCell::default(),
+            active_picture_wraps: RefCell::default(),
             expanded_inline: None,
             reveal_freeze: None,
             preferred_x: Cell::new(None),
@@ -1022,6 +1024,8 @@ impl EditorState {
 
     pub fn clear_shape_cache(&self) {
         self.shapes.borrow_mut().clear();
+        self.picture_wraps.borrow_mut().clear();
+        self.active_picture_wraps.borrow_mut().clear();
     }
 
     /// 判断指定 `<details>` 块起点是否被用户切换（与 HTML `open` 属性异或得当前展开态）。
@@ -1139,6 +1143,31 @@ impl EditorState {
         }
     }
 
+    /// 视觉行跨越源码分页时，滚动应揭示该视觉行的起始页。
+    pub(super) fn item_for_caret(&self, offset: usize) -> usize {
+        let owner = self
+            .active_picture_wrap(offset)
+            .and_then(|wrap| wrap.caret_row_start(offset));
+        self.item_at(owner.unwrap_or(offset))
+    }
+
+    pub(super) fn active_picture_wrap(&self, offset: usize) -> Option<CachedPictureWrap> {
+        if self.source || self.composition.is_some() {
+            return None;
+        }
+        let line_start = self.doc.line_start(self.doc.line_at(offset));
+        self.active_picture_wraps
+            .borrow()
+            .get(&line_start)
+            .filter(|wrap| {
+                wrap.key.generation == self.generation
+                    && wrap.key.revision == self.doc.revision()
+                    && wrap.key.parsed_revision == self.parsed_revision
+                    && wrap.key.parsed_generation == self.parsed_generation
+            })
+            .cloned()
+    }
+
     pub fn list_len(&self) -> usize {
         if self.source {
             self.view_rows().count(self.view().0)
@@ -1153,7 +1182,7 @@ impl EditorState {
 
     /// 在列表完成测量后检查目标偏移是否在当前视口内；若已在视野中则保持不动，仅在溢出时最小幅度揭示。
     pub fn ensure_offset_visible(&self, offset: usize) -> bool {
-        let item = self.item_at(offset);
+        let item = self.item_for_caret(offset);
         let viewport = self.list.viewport_bounds();
         if viewport.size.height <= px(0.) {
             return false;
@@ -1179,6 +1208,7 @@ impl EditorState {
                 .borrow()
                 .range(..=offset)
                 .next_back()
+                .filter(|(_, g)| offset <= g.projection().source_end)
                 .and_then(|(_, g)| g.position(offset).map(|p| (p.y, g.line_height)))
             {
                 let (caret_top, line_h) = caret_pos;
@@ -1213,7 +1243,7 @@ impl EditorState {
     }
 
     pub fn reveal(&self, offset: usize) {
-        let item = self.item_at(offset);
+        let item = self.item_for_caret(offset);
         match reveal_scroll(&self.list, item) {
             Some(top) => self.list.scroll_to(top),
             None => self.list.scroll_to_reveal_item(item),

@@ -207,6 +207,9 @@ impl Markdown {
         }
         for link in &mut self.links {
             stretch_span(&mut link.range, start, end, delta);
+            if let Some(destination) = &mut link.destination {
+                stretch_span(destination, start, end, delta);
+            }
         }
         for def in &mut self.footnote_defs {
             for r in [
@@ -367,8 +370,15 @@ impl Markdown {
         });
         self.pictures
             .retain_mut(|p| patch_span(&mut p.range, &edit, delta, false));
-        self.links
-            .retain_mut(|l| patch_span(&mut l.range, &edit, delta, same_line));
+        self.links.retain_mut(|link| {
+            if let Some(mut destination) = link.destination.take()
+                && !touched.contains(&link.range)
+                && patch_span(&mut destination, &edit, delta, false)
+            {
+                link.destination = Some(destination);
+            }
+            patch_span(&mut link.range, &edit, delta, same_line)
+        });
         self.footnote_defs.retain_mut(|def| {
             if def.range.end <= edit.start {
                 true
@@ -661,6 +671,7 @@ impl Markdown {
             range: item.range.start + shift..item.range.end + shift,
             target: item.target,
             label: item.label,
+            destination: item.destination.map(|span| span.start + shift..span.end + shift),
         }));
         self.footnote_defs.retain(|item| !hit(&item.range));
         self.footnote_defs

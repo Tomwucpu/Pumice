@@ -29,7 +29,6 @@ pub trait PictureHost: Sized + 'static {
     fn resolve_picture(&self, target: &str) -> Option<ResolvedPicture>;
     fn image_cache(&self) -> &Entity<EditorImageCache>;
     fn picture_size(&self, path: &Path) -> Option<(u32, u32)>;
-    fn selected_picture(&self) -> Option<usize>;
     fn slice_doc(&self, range: Range<usize>) -> String;
     fn zoom_scale(&self) -> f32;
     fn record_picture_box(&self, start: usize, w: f32, h: f32);
@@ -457,6 +456,19 @@ pub fn render_embedded_picture<H: PictureHost>(
 
 /// 在已排版行容器末尾追加匹配的块级或行内图片装饰。
 #[allow(clippy::too_many_arguments)]
+/// 折叠时预览归属语法起点，展开时归属语法末尾，跨分片只渲染一次。
+pub(super) fn preview_belongs_to_span(
+    picture: &Range<usize>,
+    span: &Range<usize>,
+    revealed: bool,
+) -> bool {
+    if revealed {
+        span.start < picture.end && picture.end <= span.end
+    } else {
+        span.contains(&picture.start)
+    }
+}
+
 pub fn append_picture_decorations<H: PictureHost>(
     host: &H,
     mut line: Div,
@@ -470,14 +482,8 @@ pub fn append_picture_decorations<H: PictureHost>(
     measure_only: bool,
     cx: &App,
 ) -> Div {
-    let pictures = &syntax.pictures[syntax
-        .pictures
-        .partition_point(|item| item.range.start < span.start)..];
-    for picture in pictures
-        .iter()
-        .take_while(|item| item.range.start < span.end)
-    {
-        if !picture.block && revealed.contains(&picture.range) {
+    for picture in syntax.pictures_in(span.clone()) {
+        if !preview_belongs_to_span(&picture.range, &span, revealed.contains(&picture.range)) {
             continue;
         }
         let start = picture.range.start;
@@ -497,12 +503,11 @@ pub fn append_picture_decorations<H: PictureHost>(
         if !measure_only {
             host.record_picture_box(picture.range.start, w, h);
         }
-        let selected = host.selected_picture() == Some(picture.range.start);
         let owner = entity.clone();
         let owner_right = entity.clone();
         let alt = picture.alt_range(&host.slice_doc(picture.range.clone()));
 
-        let mut frame = div()
+        let frame = div()
             .id(("picture", start))
             .relative()
             .w(px(w))
@@ -524,9 +529,6 @@ pub fn append_picture_decorations<H: PictureHost>(
                     this.select_picture(start, alt_range, window, cx);
                 });
             });
-        if selected {
-            frame = frame.border_2().border_color(theme.accent.primary);
-        }
 
         let frame = frame.child(image).into_any_element();
         line = line.child(if picture.block {
@@ -550,6 +552,38 @@ fn data_uri_resource(mime: &str, bytes: &[u8]) -> Resource {
     mime.hash(&mut hasher);
     bytes.hash(&mut hasher);
     Resource::Embedded(format!("data-uri:{:016x}", hasher.finish()).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use pumice_core::{Document, Markdown, ROW_CHUNK_BYTES, Rows};
+
+    use super::preview_belongs_to_span;
+
+    #[test]
+    fn picture_preview_has_one_owner_across_row_chunks() {
+        let url = "x".repeat(ROW_CHUNK_BYTES + 8);
+        let leading_space = "\u{00a0}".repeat(ROW_CHUNK_BYTES / 2 + 1);
+        for (source, block, collapsed_row) in [
+            (format!("前 ![图](https://example.com/{url}) 后"), false, 0),
+            (format!("{leading_space}![图](https://example.com/{url})"), true, 1),
+        ] {
+            let md = Markdown::parse(&source);
+            let picture = &md.pictures[0];
+            assert_eq!(picture.block, block);
+            let doc = Document::new(&source);
+            let rows = Rows::new(&doc);
+            for (revealed, expected) in [(false, collapsed_row), (true, rows.count(&doc) - 1)] {
+                let owners: Vec<_> = (0..rows.count(&doc))
+                    .filter(|&row| {
+                        let (_, span) = rows.range(&doc, row);
+                        preview_belongs_to_span(&picture.range, &span, revealed)
+                    })
+                    .collect();
+                assert_eq!(owners, [expected]);
+            }
+        }
+    }
 }
 
 fn render_cached_img(

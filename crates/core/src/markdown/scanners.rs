@@ -467,6 +467,7 @@ pub(super) fn scan_bare_urls(text: &str, skip: &[Span], result: &mut Markdown) {
             range: span.clone(),
             target,
             label: String::new(),
+            destination: None,
         });
         result.styles.push(Styled {
             range: span,

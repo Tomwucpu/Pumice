@@ -21,6 +21,7 @@ mod math_render;
 pub mod layout;
 mod parse;
 pub mod picture;
+mod picture_wrap;
 mod preview_state;
 pub mod projection;
 mod render;
@@ -1944,10 +1945,25 @@ impl EditorView {
         self.picture_probe_scheduled.set(false);
         let relayout_offsets: Vec<usize> = self.pending_picture_relayouts.borrow_mut().drain(..).collect();
         if !relayout_offsets.is_empty() && !self.editor.source {
-            let mut affected: Vec<usize> = relayout_offsets
-                .into_iter()
-                .map(|off| self.editor.item_at(off))
-                .collect();
+            let mut affected = Vec::new();
+            for start in relayout_offsets {
+                affected.push(self.editor.item_at(start));
+                if let Some(picture) = self.editor.view_syntax().and_then(|md| {
+                    md.pictures_in(start..start.saturating_add(1))
+                        .find(|pic| pic.range.start == start)
+                }) {
+                    // 展开时预览归末行，异步获得尺寸后重排末行所在页。
+                    let end = picture.range.end.saturating_sub(1).max(start);
+                    affected.extend([self.editor.item_at(end), self.editor.item_for_caret(end)]);
+                    let (doc, _) = self.editor.view();
+                    let first = doc.line_start(doc.line_at(start));
+                    let last = doc.line_start(doc.line_at(end));
+                    self.editor
+                        .picture_wraps
+                        .borrow_mut()
+                        .retain(|line, _| !(first..=last).contains(line));
+                }
+            }
             affected.sort_unstable();
             affected.dedup();
             let anchor = self.editor.scrollbar_drag.is_none().then(|| self.capture_viewport_anchor());
@@ -2141,10 +2157,6 @@ impl PictureHost for EditorView {
         None
     }
 
-    fn selected_picture(&self) -> Option<usize> {
-        self.selected_picture
-    }
-
     fn slice_doc(&self, range: Range<usize>) -> String {
         self.editor.view().0.slice(range)
     }
@@ -2175,13 +2187,17 @@ impl PictureHost for EditorView {
         if self.readonly {
             return;
         }
+        // 图片预览和图标自行处理点击，需要结束旧拖选并激活正文选区。
+        self.end_text_drag();
+        self.focus_scroll_suspended = false;
+        self.editor.preferred_x.set(None);
+        self.editor.caret_on = true;
         self.selected_picture = Some(start);
-        if let Some(r) = alt_range {
-            self.editor.selection = Selection {
-                anchor: r.start,
-                head: r.end,
-            };
-        }
+        let range = alt_range.unwrap_or(start..start);
+        self.editor.selection = Selection {
+            anchor: range.start,
+            head: range.end,
+        };
         self.editor.focus.focus(window);
         cx.notify();
     }
