@@ -609,7 +609,7 @@ pub fn sync_table_after_selection_change<H: TableHost>(host: &mut H) {
         syntax
             .tables
             .iter()
-            .find(|t| t.start <= sel_range.start && sel_range.end <= t.end)
+            .find(|t| t.contains(&sel_range.start) && sel_range.end <= t.end)
             .cloned()
     }) else {
         clear_grid_selection_preserving_drag(host);
@@ -959,7 +959,7 @@ pub fn grid_select_all<H: TableHost>(host: &mut H, cx: &mut Context<H>) -> bool 
         syntax
             .tables
             .iter()
-            .find(|t| t.start <= cur.start && cur.end <= t.end)
+            .find(|t| t.contains(&cur.start) && cur.end <= t.end)
             .cloned()
     }) else {
         return false;

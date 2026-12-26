@@ -2,21 +2,22 @@
 
 use std::{
     cell::Cell,
+    ops::Range,
     rc::Rc,
     time::{Duration, Instant},
 };
 
 use gpui::{prelude::*, *};
-use pumice_core::{HtmlBlock, Selection};
+use pumice_core::{HtmlBlock, Markdown, Selection, plain_text_slice};
 
 use super::{
     EditorView,
     code_block,
-    html_parse::{HtmlTree, parse_html_fragment},
+    html_parse::{HtmlDisplay, HtmlNode, HtmlTree, parse_html_fragment},
     html_render::{
         HtmlSelectionSource, extract_html_selection_text, hit_html_link, hit_html_segments,
         html_segment_full_source_range, html_segment_word_source_range, html_segments_bounds,
-        open_html_link, render_html_tree,
+        open_html_link, render_html_tree, source_range_to_rendered,
     },
     layout,
     preview_state::{ERROR_GRACE_DELAY, PreviewState},
@@ -352,29 +353,85 @@ impl EditorView {
         best
     }
 
-    /// 提取折叠态 HTML 块内选区对应的可见文本（HTML `<table>` 自动以 `\t`/`\n` 分隔）。
-    pub(super) fn extract_collapsed_html_selection_text(
+    /// 合并正文与折叠 HTML 的可见文本，跨块复制时保留原有换行。
+    pub(super) fn plain_text_with_rendered_html(
         &self,
-        range: std::ops::Range<usize>,
-    ) -> Option<String> {
-        if self.editor.source || range.is_empty() {
+        source: &str,
+        syntax: &Markdown,
+        range: Range<usize>,
+    ) -> String {
+        if self.editor.source {
+            return plain_text_slice(source, syntax, range);
+        }
+        let layouts = self.html_layouts.borrow();
+        let mut out = String::new();
+        let mut cursor = range.start;
+        for block in &syntax.html_blocks {
+            let start = block.range.start;
+            let selected = cursor.max(start)..range.end.min(block.range.end);
+            if selected.is_empty() || self.html_edit == Some(start) {
+                continue;
+            }
+            let Some(html) = source.get(block.range.clone()) else {
+                continue;
+            };
+            let visible = layouts
+                .get(&start)
+                .filter(|(epoch, _)| *epoch == self.render_epoch)
+                .and_then(|(_, segments)| {
+                    extract_html_selection_text(&segments.borrow(), start, selected.clone())
+                })
+                .or_else(|| {
+                    let tree = parse_html_fragment(html).ok()?;
+                    let local = selected.start - start..selected.end - start;
+                    Some(html_selection_plain_text(&tree.nodes, &local, ""))
+                });
+            let Some(visible) = visible else {
+                continue;
+            };
+            if cursor < selected.start {
+                out.push_str(&plain_text_slice(source, syntax, cursor..selected.start));
+            }
+            out.push_str(&visible);
+            let raw = &source[selected.clone()];
+            let content_end = raw.trim_end_matches(['\r', '\n']).len();
+            out.push_str(&raw[content_end..]);
+            cursor = selected.end;
+        }
+        if cursor < range.end {
+            out.push_str(&plain_text_slice(source, syntax, cursor..range.end));
+        }
+        out
+    }
+
+    /// 查找本次选区编辑会部分改动的折叠 HTML 块，整块删除仍使用文档编辑路径。
+    pub(super) fn collapsed_html_selection_edit(
+        &self,
+        range: &Range<usize>,
+    ) -> Option<Range<usize>> {
+        let selected = self.editor.selection.range();
+        if self.editor.source
+            || selected.is_empty()
+            || range.start >= selected.end
+            || selected.start >= range.end
+        {
             return None;
         }
-        let block = self
-            .editor
-            .view_syntax()?
-            .html_blocks
-            .iter()
-            .find(|b| b.range.start <= range.start && range.end <= b.range.end)?;
-        if self.html_edit == Some(block.range.start) {
-            return None;
-        }
-        let segments = self
-            .html_layouts
-            .borrow()
-            .get(&block.range.start)
-            .map(|(_, segs)| segs.clone())?;
-        extract_html_selection_text(&segments.borrow(), block.range.start, range)
+        self.editor.analysis()?.html_blocks.iter().find_map(|block| {
+            let span = &block.range;
+            (self.html_edit != Some(span.start)
+                && range.start < span.end
+                && span.start < range.end
+                && (span.start < range.start || range.end < span.end))
+                .then(|| span.clone())
+        })
+    }
+
+    /// 当一次编辑超出渲染文本能安全替换的范围时，保留选区并显示它覆盖的源码。
+    pub(super) fn reveal_html_edit_selection(&mut self, start: usize, cx: &mut Context<Self>) {
+        self.html_edit = Some(start);
+        self.sync_source_reveals_for(RevealKind::Html, Some(start));
+        cx.notify();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -396,6 +453,10 @@ impl EditorView {
         self.clear_footnote_tip(cx);
         table::grid_leave(self, window, cx);
         code_block::commit_lang_edit(self, None, window, cx);
+        if self.html_edit.is_some_and(|start| start != block_start) {
+            self.html_edit = None;
+            self.sync_source_reveals_for(RevealKind::Html, None);
+        }
         self.math_press = None;
         self.emoji_press = None;
         self.selected_picture = None;
@@ -517,6 +578,7 @@ impl EditorView {
             self.editor.caret_on = true;
             self.editor.selection = Selection::caret(src);
             self.editor.preferred_x.set(None);
+            self.sync_source_reveals_for(RevealKind::Html, Some(pending.block_start));
             cx.notify();
         }
     }
@@ -836,6 +898,96 @@ impl EditorView {
     }
 }
 
+/// 视口外的 HTML 没有可用的渲染段，此时从解析树提取选中的文本节点。
+fn html_selection_plain_text(
+    nodes: &[HtmlNode],
+    selection: &Range<usize>,
+    separator: &str,
+) -> String {
+    let mut out = String::new();
+    for node in nodes {
+        let text = match node {
+            HtmlNode::Text(text) => {
+                let Some(range) = source_range_to_rendered(&text.spans, selection.clone()) else {
+                    continue;
+                };
+                text.text.get(range).unwrap_or_default().to_owned()
+            }
+            HtmlNode::Element(element) if element.style.display != Some(HtmlDisplay::None) => {
+                let child_separator = match element.tag.as_str() {
+                    "tr" => "\t",
+                    "table" | "thead" | "tbody" | "tfoot" => "\n",
+                    _ => "",
+                };
+                html_selection_plain_text(&element.children, selection, child_separator)
+            }
+            HtmlNode::Element(_) => continue,
+        };
+        if text.is_empty() || (!separator.is_empty() && text.trim().is_empty()) {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(separator);
+        }
+        out.push_str(&text);
+    }
+    out
+}
+
+/// 只替换渲染选区覆盖的文本，保留单元格、行和内联元素的 HTML 标签。
+pub(super) fn replace_html_selection(
+    source: &str,
+    selection: Range<usize>,
+    replacement: &str,
+) -> Option<(String, usize)> {
+    fn collect(nodes: &[HtmlNode], selection: &Range<usize>, ranges: &mut Vec<Range<usize>>) {
+        for node in nodes {
+            match node {
+                HtmlNode::Text(text) if !text.text.trim().is_empty() => {
+                    for span in &text.spans {
+                        let start = span.source.start.max(selection.start);
+                        let end = span.source.end.min(selection.end);
+                        if start < end {
+                            // HTML 实体对应单个渲染字符，按完整实体删除。
+                            ranges.push(if span.local.len() == span.source.len() {
+                                start..end
+                            } else {
+                                span.source.clone()
+                            });
+                        }
+                    }
+                }
+                HtmlNode::Element(element) if element.style.display != Some(HtmlDisplay::None) => {
+                    collect(&element.children, selection, ranges);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let tree = parse_html_fragment(source).ok()?;
+    let mut ranges = Vec::new();
+    collect(&tree.nodes, &selection, &mut ranges);
+    let first = ranges.first()?.start;
+    let mut escaped = String::with_capacity(replacement.len());
+    for ch in replacement.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '\r' => {}
+            '\n' => escaped.push_str("<br>"),
+            _ => escaped.push(ch),
+        }
+    }
+    let mut edited = source.to_owned();
+    for (index, range) in ranges.into_iter().enumerate().rev() {
+        source.get(range.clone())?;
+        edited.replace_range(range, if index == 0 { &escaped } else { "" });
+    }
+    Some((edited, first + escaped.len()))
+}
+
 fn html_block_at_caret(blocks: &[HtmlBlock], offset: usize) -> Option<&HtmlBlock> {
     let index = blocks.partition_point(|block| block.range.start <= offset);
     let block = blocks.get(index.checked_sub(1)?)?;
@@ -855,7 +1007,9 @@ fn html_error_text(message: String, theme: Theme) -> AnyElement {
 mod tests {
     use pumice_core::HtmlBlock;
 
-    use super::html_block_at_caret;
+    use super::{
+        html_block_at_caret, html_selection_plain_text, parse_html_fragment, replace_html_selection,
+    };
 
     #[test]
     fn html_block_at_caret_includes_closing_tag_end() {
@@ -864,5 +1018,37 @@ mod tests {
         assert_eq!(html_block_at_caret(&blocks, 10), Some(&block));
         assert_eq!(html_block_at_caret(&blocks, 64), Some(&block));
         assert_eq!(html_block_at_caret(&blocks, 65), None);
+    }
+
+    #[test]
+    fn rendered_html_table_edit_preserves_cells_inline_tags_and_entities() {
+        let source = "<table><tr><td>Alpha</td><td>Beta</td></tr></table>";
+        let start = source.find("pha").unwrap();
+        let end = source.find("ta</td>").unwrap();
+        let (result, caret) = replace_html_selection(source, start..end, "").unwrap();
+        assert_eq!(result, "<table><tr><td>Al</td><td>ta</td></tr></table>");
+        assert_eq!(caret, start);
+
+        let source = "<table><tr><td>Al<b>pha</b></td><td>B&amp;ta</td></tr></table>";
+        let start = source.find("<b>").unwrap();
+        let end = source.find("amp;").unwrap() + 2;
+        let (result, caret) = replace_html_selection(source, start..end, "中<").unwrap();
+        assert_eq!(
+            result,
+            "<table><tr><td>Al<b>中&lt;</b></td><td>ta</td></tr></table>"
+        );
+        assert_eq!(&result[caret..caret + 4], "</b>");
+    }
+
+    #[test]
+    fn html_clipboard_fallback_extracts_selected_cells_from_an_unlaid_out_table() {
+        let source = "<table>\n<tr><td>Alpha</td><td>B&amp;ta</td></tr>\n</table>";
+        let tree = parse_html_fragment(source).unwrap();
+        let start = source.find("pha").unwrap();
+        let end = source.find("ta</td>").unwrap() + 2;
+        assert_eq!(
+            html_selection_plain_text(&tree.nodes, &(start..end), ""),
+            "pha\tB&ta"
+        );
     }
 }

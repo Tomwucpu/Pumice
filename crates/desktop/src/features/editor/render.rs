@@ -75,6 +75,17 @@ impl EditorView {
         let input = cx.entity();
         let focus = self.editor.focus.clone();
         self.editor.layouts.borrow_mut().clear();
+        // 保留上一帧测量供当前渲染参考，淘汰已滚出视口的旧坐标。
+        self.table
+            .metrics
+            .borrow_mut()
+            .retain(|_, metrics| metrics.render_epoch == self.render_epoch);
+        self.cell_layouts
+            .borrow_mut()
+            .retain(|_, layout| layout.render_epoch == self.render_epoch);
+        self.html_layouts
+            .borrow_mut()
+            .retain(|_, (epoch, _)| *epoch == self.render_epoch);
         self.render_epoch = self.render_epoch.wrapping_add(1).max(1);
         self.table.render_epoch = self.render_epoch;
 
@@ -989,7 +1000,11 @@ impl EditorView {
             .on_action(cx.listener(|this, _: &Heading6, _, cx| {
                 this.apply_format(pumice_core::FormatCmd::Heading(6), cx)
             }))
-            .on_action(cx.listener(|this, _: &CopyPlain, _, cx| this.copy_plain(cx)))
+            .on_action(cx.listener(|this, _: &CopyPlain, window, cx| {
+                if !this.editor.selection.range().is_empty() {
+                    this.copy_plain_cmd(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &InsertMathBlock, _, cx| this.insert_math_block(None, cx)))
             .on_action(cx.listener(|this, _: &InsertCodeFence, window, cx| {
                 this.insert_code_block(window, cx)
@@ -1059,6 +1074,26 @@ impl EditorView {
                 this.editor.cancel_scroll_animations();
                 this.focus_scroll_suspended = false;
                 let readonly = this.readonly;
+                let anchor = this.editor.selection.anchor;
+                let mut offset = this.hit_document_offset(event.position, anchor, true);
+                // 页边距命中折叠 HTML 时，与卡片内按下一样，等松手后再判定是否打开源码。
+                if !this.editor.source
+                    && let Some(block) = offset.and_then(|at| {
+                        this.html_block_at(at).filter(|block| block.range.contains(&at))
+                    })
+                    && !this.editing_html(block, this.is_edit_focused(window))
+                {
+                    this.begin_html_press(
+                        block.range.start,
+                        event.position,
+                        event.click_count,
+                        event.modifiers.shift,
+                        false,
+                        window,
+                        cx,
+                    );
+                    return;
+                }
                 // 在修改选区或退出表格前捕获完整按下前展开快照，并在 `table::grid_leave` 之后安装，
                 // 防止表格退出流程清空冻结态导致拖选期间行内语法动态展开闪烁。
                 let pre_press_freeze = this.capture_reveal_snapshot(window);
@@ -1069,8 +1104,6 @@ impl EditorView {
                 this.editor.expanded_inline = None;
                 this.selected_picture = None;
                 this.html_press = None;
-                let anchor = this.editor.selection.anchor;
-                let mut offset = this.hit_document_offset(event.position, anchor, true);
                 if !readonly
                     && !this.editor.source
                     && !event.modifiers.shift

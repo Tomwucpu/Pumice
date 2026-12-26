@@ -183,9 +183,8 @@ impl EntityInputHandler for EditorView {
             self.replace_cell_span(clamped, &escaped, after, cx);
             return;
         }
-        if let Some(table_range) = self.single_table_for_range(&range)
-            && self.replace_selection_in_single_table(table_range, range.clone(), text, cx)
-        {
+        if let Some(table_range) = self.single_table_for_range(&range) {
+            self.replace_selection_in_single_table(table_range, range, text, cx);
             return;
         }
         // 实时模式单字符 IME 上屏统一走智能输入规则（括号/标点配对、中文标点映射与空块保护）。

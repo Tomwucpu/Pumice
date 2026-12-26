@@ -330,13 +330,14 @@ impl Table {
                 if ch == '|' && !escaped {
                     pipes.push(line_start + rel);
                 }
-                escaped = ch == '\\' && !escaped;
+                escaped = ch == '\\';
             }
             let trim_rel_start = line.len() - line.trim_start().len();
             let leading_pipe = line[trim_rel_start..].starts_with('|');
             let trim_rel_end = line.trim_end().len();
-            let trailing_pipe =
-                line[..trim_rel_end].ends_with('|') && !line[..trim_rel_end].ends_with("\\|");
+            let trailing_pipe = pipes
+                .last()
+                .is_some_and(|&pipe| pipe + 1 == line_start + trim_rel_end);
 
             let mut seg_bounds = Vec::new();
             if leading_pipe {
@@ -490,7 +491,7 @@ impl Table {
             for (col, rel) in cells.into_iter().enumerate() {
                 let abs = (table_start + rel.start)..(table_start + rel.end);
                 if abs.is_empty() {
-                    if sel.start <= abs.start && abs.end <= sel.end {
+                    if sel.contains(&abs.start) {
                         out.push(TableCellSelectionSlice {
                             row,
                             col,
@@ -532,25 +533,77 @@ impl Table {
         }
         let slices = Self::selection_slices(source, table_start, sel);
         let first = slices.first()?;
-        let prev_rel_start = first.cell_span.start.checked_sub(table_start)?;
-        let prev_rel_end = first.selected.start.checked_sub(table_start)?;
-        let prev_text = source.get(prev_rel_start..prev_rel_end).unwrap_or("");
-        let escaped = Self::escape_cell_input(replacement, prev_text, true);
-
+        let mut caret = first.selected.start;
         let mut next = source.to_owned();
-        for (idx, slice) in slices.iter().enumerate().rev() {
-            let rel_s = slice.selected.start.checked_sub(table_start)?;
-            let rel_e = slice.selected.end.checked_sub(table_start)?;
-            if idx == 0 {
-                next.replace_range(rel_s..rel_e, &escaped);
-            } else if rel_s < rel_e {
-                next.replace_range(rel_s..rel_e, "");
+        for row in slices.chunk_by(|a, b| a.row == b.row).rev() {
+            let first_in_row = row.first()?;
+            let last_in_row = row.last()?;
+            let first_offset = first_in_row.selected.start - table_start;
+            let last_offset = last_in_row.selected.end - table_start;
+            let line_start = source.get(..first_offset)?.rfind('\n').map_or(0, |i| i + 1);
+            let line_len = source
+                .get(last_offset..)?
+                .find('\n')
+                .unwrap_or(source.len() - last_offset);
+            let mut line_end = last_offset + line_len;
+            if line_end > line_start && source.as_bytes()[line_end - 1] == b'\r' {
+                line_end -= 1;
             }
+            let original = source.get(line_start..line_end)?;
+            let mut line = original.to_owned();
+            for slice in row.iter().rev() {
+                let start = slice.selected.start - table_start - line_start;
+                let end = slice.selected.end - table_start - line_start;
+                let is_first = (slice.row, slice.col) == (first.row, first.col);
+                let input = if is_first { replacement } else { "" };
+                if start == end && input.is_empty() {
+                    continue;
+                }
+                let prefix = original.get(..start)?;
+                let suffix = original.get(end..)?;
+                let mut escaped = Self::escape_cell_input(input, prefix, true);
+                let joined_backslash =
+                    escaped.ends_with('\\') || (escaped.is_empty() && prefix.ends_with('\\'));
+                let escaped_pipe = original[..end].ends_with('\\');
+                // GFM 将反斜杠紧邻的管道符视为格内文字，即使前面已有反斜杠。
+                if suffix.starts_with('|') && escaped_pipe && !joined_backslash {
+                    escaped.push('\\');
+                }
+                if is_first {
+                    caret += escaped.len();
+                }
+                if suffix.starts_with('|') && !escaped_pipe && joined_backslash {
+                    escaped.push(' ');
+                }
+                line.replace_range(start..end, &escaped);
+            }
+            if line == original {
+                continue;
+            }
+            // 清空首尾格后补上缺失的外侧管道符，保留其余行原有的写法。
+            let original_content = original.trim();
+            let updated_content = line.trim();
+            let add_left = !original_content.starts_with('|')
+                && (updated_content.is_empty() || updated_content.starts_with('|'));
+            let add_right = (!original_content.ends_with('|') || original_content.ends_with("\\|"))
+                && (updated_content.is_empty()
+                    || (updated_content.ends_with('|') && !updated_content.ends_with("\\|")));
+            if add_left {
+                let indent = original.len() - original.trim_start().len();
+                line.insert_str(indent, "| ");
+                if first_in_row.row == first.row {
+                    caret += 2;
+                }
+            }
+            if add_right {
+                line.push_str(" |");
+            }
+            next.replace_range(line_start..line_end, &line);
         }
         if Self::parse(&next).is_none() {
             return None;
         }
-        Some((next, first.selected.start + escaped.len()))
+        Some((next, caret))
     }
 
     /// 对表内跨格文本选区逐格应用行内格式命令（加粗/斜体/行内代码/删除线/下划线/高亮/上下标/链接/清除格式）。
@@ -841,7 +894,7 @@ fn physical_rows_fit(source: &str, columns: usize) -> bool {
             if ch == '|' && !escaped {
                 n += 1;
             }
-            escaped = ch == '\\' && !escaped;
+            escaped = ch == '\\';
         }
         let edges = usize::from(line.starts_with('|'))
             + usize::from(line.ends_with('|') && !line.ends_with("\\|"));
@@ -975,6 +1028,43 @@ mod tests {
         assert_eq!(replaced, "| Hea\\|b<br>c |  |\n| --- | --- |\n| o | Bar |");
         assert_eq!(caret2, start + "a\\|b<br>c".len());
         assert!(Table::parse(&replaced).is_some());
+    }
+
+    #[test]
+    fn replacing_table_text_keeps_optional_edges_and_separator_escapes() {
+        let src = "a | b\r\n--- | ---\r\nc | d\r\n";
+        let (updated, caret) = Table::replace_selection_in_table(src, 0, 0..5, "").unwrap();
+        assert_eq!(Table::parse(&updated).unwrap().rows[0], ["", ""]);
+        assert_eq!(caret, 2);
+        assert!(updated.ends_with("\r\n--- | ---\r\nc | d\r\n"));
+        let src = "left | right\n---- | -----";
+        let (updated, _) = Table::replace_selection_in_table(src, 0, 3..9, "X").unwrap();
+        assert!(updated.starts_with("lefX | ght\n"));
+
+        let src = "|h1|h2|\n|---|---|\n|a|bc|\n";
+        let start = src.find("|a|").unwrap() + 1;
+        let end = src.find("bc").unwrap() + 1;
+        let (updated, caret) = Table::replace_selection_in_table(src, 0, start..end, "\\").unwrap();
+        assert_eq!(Table::parse(&updated).unwrap().rows[1], ["\\", "c"]);
+        assert_eq!(caret, start + 1);
+
+        let separator = src.find("a|b").unwrap() + 1;
+        assert!(Table::replace_selection_in_table(src, 0, separator..separator + 1, "").is_none());
+    }
+
+    #[test]
+    fn copying_one_cell_excludes_padding_at_the_selection_end() {
+        let src = "| a | b | c |\n| --- | --- | --- |\n| 文本 |";
+        let start = src.find("文本").unwrap();
+        let copy = Table::extract_selection_clipboard(
+            src,
+            0,
+            start..start + "文本".len(),
+            crate::MarkdownOptions::default(),
+        )
+        .unwrap();
+        assert!(!copy.multi_cell);
+        assert_eq!(copy.plain, "文本");
     }
 
     #[test]

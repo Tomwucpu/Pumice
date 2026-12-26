@@ -92,6 +92,14 @@ impl EditorView {
         if self.editor.source || range.is_empty() {
             return None;
         }
+        // 整篇文档恰好是一张表时，正文全选已退出表格编辑态。
+        if !self.readonly
+            && range.start == 0
+            && range.end == self.editor.doc.len()
+            && !self.table.is_active()
+        {
+            return None;
+        }
         let syntax = self.editor.view_syntax()?;
         let t = syntax
             .tables
@@ -119,9 +127,9 @@ impl EditorView {
         range: Range<usize>,
         replacement: &str,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) {
         if self.readonly || table_range.end > self.editor.doc.len() {
-            return false;
+            return;
         }
         let source = self.editor.doc.slice(table_range.clone());
         let Some((next_src, next_caret)) = pumice_core::Table::replace_selection_in_table(
@@ -130,10 +138,16 @@ impl EditorView {
             range,
             replacement,
         ) else {
-            return false;
+            return;
         };
-        self.replace_table_with_selection(table_range, &next_src, Selection::caret(next_caret), cx);
-        true
+        if next_src != source {
+            self.replace_table_with_selection(
+                table_range,
+                &next_src,
+                Selection::caret(next_caret),
+                cx,
+            );
+        }
     }
 
     /// 保护表结构 `|`，在单张表格的跨格连续选区内逐格应用行内格式命令并保留合并后的选区范围。
@@ -244,6 +258,31 @@ impl EditorView {
         if self.readonly {
             return;
         }
+        let html_replacement;
+        let (range, text, selection_override) =
+            if let Some(block) = self.collapsed_html_selection_edit(&range) {
+                let safe_edit = if range == self.editor.selection.range()
+                    && block.start <= range.start
+                    && range.end <= block.end
+                {
+                    super::html_edit::replace_html_selection(
+                        &self.editor.doc.slice(block.clone()),
+                        range.start - block.start..range.end - block.start,
+                        text,
+                    )
+                } else {
+                    None
+                };
+                let Some((replacement, caret)) = safe_edit else {
+                    self.reveal_html_edit_selection(block.start, cx);
+                    return;
+                };
+                html_replacement = replacement;
+                let after = Selection::caret(block.start + caret);
+                (block, html_replacement.as_str(), Some(after))
+            } else {
+                (range, text, selection_override)
+            };
         self.focus_scroll_suspended = false;
         self.clear_composition(cx);
         self.editor.cancel_scroll_animations();
@@ -597,9 +636,12 @@ impl EditorView {
             self.replace_cell_span(range, &escaped, after, cx);
             return;
         }
-        if let Some(table_range) = self.single_table_for_range(&raw_range)
-            && self.replace_selection_in_single_table(table_range, raw_range, text, cx)
-        {
+        if let Some(table_range) = self.single_table_for_range(&raw_range) {
+            self.replace_selection_in_single_table(table_range, raw_range, text, cx);
+            return;
+        }
+        if self.collapsed_html_selection_edit(&raw_range).is_some() {
+            self.replace(raw_range, text, cx);
             return;
         }
         let range = self.editor.selection.range();
@@ -1224,9 +1266,7 @@ impl EditorView {
             let head = self.editor.selection.head;
             let in_rendered_table = self.editor.analysis().is_some_and(|syntax| {
                 syntax.tables.iter().any(|t| {
-                    t.start <= head
-                        && head <= t.end
-                        && !self.table.source_tables.contains(&t.start)
+                    t.contains(&head) && !self.table.source_tables.contains(&t.start)
                 })
             });
             let cur = self.editor.doc.line_at(head);
@@ -1270,6 +1310,11 @@ impl EditorView {
         }
         self.clear_composition(cx);
         let nl = self.newline();
+        let range = self.editor.selection.range();
+        if let Some(table_range) = self.single_table_for_range(&range) {
+            self.replace_selection_in_single_table(table_range, range, nl, cx);
+            return;
+        }
         if self.editor.source
             || self
                 .math_at(self.editor.selection.head)
@@ -2274,9 +2319,9 @@ impl EditorView {
             }
             return;
         }
-        if let Some(table_range) = self.single_table_for_range(&range)
-            && self.replace_selection_in_single_table(table_range, range.clone(), "", cx)
-        {
+        if let Some(table_range) = self.single_table_for_range(&range) {
+            // 表格内的分隔符选区没有可删除文本，直接结束本次操作。
+            self.replace_selection_in_single_table(table_range, range, "", cx);
             return;
         }
         if !self.editor.source && range.is_empty() {
@@ -2613,8 +2658,11 @@ impl EditorView {
                     cx.write_to_clipboard(ClipboardItem::new_string(copied.plain));
                 }
                 if cut {
-                    let _ = self.replace_selection_in_single_table(table_range, range, "", cx);
+                    self.replace_selection_in_single_table(table_range, range, "", cx);
                 }
+                return;
+            }
+            if cut {
                 return;
             }
         }
@@ -2640,45 +2688,41 @@ impl EditorView {
 
         let copy_plain_text = !self.editor.source && !self.editor_settings.copy_markdown_by_default;
         let payload = if copy_plain_text {
-            if let Some(html_plain) = self.extract_collapsed_html_selection_text(copy_range.clone()) {
-                html_plain
+            let doc = &self.editor.doc;
+            let probe = copy_range.start.min(doc.len());
+            let in_literal = self.editor.analysis().is_some_and(|md| {
+                md.code_blocks
+                    .iter()
+                    .any(|cb| super::doc_span_contains_caret(doc, &cb.range, probe))
+                    || md.math.iter().any(|m| {
+                        m.kind == pumice_core::MathKind::Display
+                            && super::doc_span_contains_caret(doc, &m.range, probe)
+                    })
+                    || md.html_blocks.iter().any(|hb| {
+                        self.html_edit == Some(hb.range.start)
+                            && super::doc_span_contains_caret(doc, &hb.range, probe)
+                    })
+                    || md
+                        .front_matter
+                        .as_ref()
+                        .is_some_and(|r| super::doc_span_contains_caret(doc, r, probe))
+            });
+            if in_literal {
+                self.editor.doc.slice(copy_range.clone())
             } else {
-                let doc = &self.editor.doc;
-                let probe = copy_range.start.min(doc.len());
-                let in_literal = self.editor.analysis().is_some_and(|md| {
-                    md.code_blocks
-                        .iter()
-                        .any(|cb| super::doc_span_contains_caret(doc, &cb.range, probe))
-                        || md.math.iter().any(|m| {
-                            m.kind == pumice_core::MathKind::Display
-                                && super::doc_span_contains_caret(doc, &m.range, probe)
-                        })
-                        || md
-                            .html_blocks
-                            .iter()
-                            .any(|hb| super::doc_span_contains_caret(doc, &hb.range, probe))
-                        || md
-                            .front_matter
-                            .as_ref()
-                            .is_some_and(|r| super::doc_span_contains_caret(doc, r, probe))
-                });
-                if in_literal {
-                    self.editor.doc.slice(copy_range.clone())
+                let text = self.editor.doc.snapshot().to_string();
+                let owned_md;
+                let md = if self.editor.parsed_generation == self.editor.generation
+                    && self.editor.parsed_revision == self.editor.doc.revision()
+                {
+                    &self.editor.parsed
+                } else if text.len() <= SYNC_PARSE_LIMIT {
+                    owned_md = Markdown::parse_with(&text, self.markdown_options);
+                    &owned_md
                 } else {
-                    let text = self.editor.doc.snapshot().to_string();
-                    let owned_md;
-                    let md = if self.editor.parsed_generation == self.editor.generation
-                        && self.editor.parsed_revision == self.editor.doc.revision()
-                    {
-                        &self.editor.parsed
-                    } else if text.len() <= SYNC_PARSE_LIMIT {
-                        owned_md = Markdown::parse_with(&text, self.markdown_options);
-                        &owned_md
-                    } else {
-                        &self.editor.parsed
-                    };
-                    pumice_core::plain_text_slice(&text, md, copy_range.clone())
-                }
+                    &self.editor.parsed
+                };
+                self.plain_text_with_rendered_html(&text, md, copy_range.clone())
             }
         } else {
             self.editor.doc.slice(copy_range.clone())
@@ -2714,6 +2758,10 @@ impl EditorView {
             return;
         }
         let range = self.editor.selection.range();
+        if let Some(block) = self.collapsed_html_selection_edit(&range) {
+            self.reveal_html_edit_selection(block.start, cx);
+            return;
+        }
         if let Some(table_range) = self.single_table_for_range(&range)
             && self.active_cell_span_containing(&range).is_none()
         {
@@ -2979,7 +3027,7 @@ impl EditorView {
                 if is_rule {
                     String::new()
                 } else {
-                    pumice_core::plain_text_slice(&text, md, range)
+                    self.plain_text_with_rendered_html(&text, md, range)
                         .trim_end_matches(['\r', '\n'])
                         .to_owned()
                 }
@@ -3102,18 +3150,6 @@ impl EditorView {
         self.editor.focus.focus(window);
     }
 
-    pub fn copy_plain(&self, cx: &mut App) {
-        let r = self.editor.selection.range();
-        if !r.is_empty() {
-            let text = self.editor.doc.snapshot().to_string();
-            cx.write_to_clipboard(ClipboardItem::new_string(pumice_core::plain_text_slice(
-                &text,
-                &self.editor.parsed,
-                r,
-            )));
-        }
-    }
-
     pub(super) fn paste_from_toolbar(
         &mut self,
         plain: bool,
@@ -3135,8 +3171,7 @@ impl EditorView {
                 if is_tsv && self.table.selected.is_some() {
                     let _ = table::grid_paste_text(self, plain, window, cx);
                 } else {
-                    let _ =
-                        self.replace_selection_in_single_table(table_range, sel_range, &text, cx);
+                    self.replace_selection_in_single_table(table_range, sel_range, &text, cx);
                 }
             }
             self.editor.focus.focus(window);
@@ -3173,8 +3208,12 @@ impl EditorView {
                 let sel_range = self.editor.selection.range();
                 if let Some(table_range) = self.single_table_for_range(&sel_range)
                     && self.active_cell_span_containing(&sel_range).is_none()
-                    && self.replace_selection_in_single_table(table_range, sel_range, &text, cx)
                 {
+                    self.replace_selection_in_single_table(table_range, sel_range, &text, cx);
+                    return;
+                }
+                if self.collapsed_html_selection_edit(&sel_range).is_some() {
+                    self.replace(sel_range, &text, cx);
                     return;
                 }
                 if self
@@ -3397,9 +3436,8 @@ impl EditorView {
             }
             return;
         }
-        if let Some(table_range) = self.single_table_for_range(&range)
-            && self.replace_selection_in_single_table(table_range, range.clone(), "", cx)
-        {
+        if let Some(table_range) = self.single_table_for_range(&range) {
+            self.replace_selection_in_single_table(table_range, range, "", cx);
             return;
         }
         if !range.is_empty() {
@@ -3528,7 +3566,7 @@ impl EditorView {
                     );
                 }
             } else if let Some(table_range) = self.single_table_for_range(&range) {
-                let _ = self.replace_selection_in_single_table(table_range, range, "", cx);
+                self.replace_selection_in_single_table(table_range, range, "", cx);
             } else {
                 self.replace_with_selection(range.clone(), "", Selection::caret(range.start), cx);
             }
