@@ -10,7 +10,6 @@ pub const SIDEBAR_DEFAULT_W: f32 = 268.;
 pub const SIDEBAR_FOOTER_H: f32 = 34.;
 pub const LIBRARY_CARD_PAD: f32 = 10.;
 pub const CONTENT_FOOTER_H: f32 = 30.;
-pub const CONTENT_FOOTER_WIDE_W: f32 = 1000.;
 pub const TABS_H: f32 = 32.;
 pub const TOC_ROW_H: f32 = 27.;
 pub const TREE_ROW_H: f32 = 26.;

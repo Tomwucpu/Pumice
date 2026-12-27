@@ -274,7 +274,8 @@ impl Workspace {
             self.enable_split();
         }
         let id = self.create_tab(pane, window, cx);
-        self.activate_tab(id, window, cx);
+        self.switch_tab(pane, id, false, window, cx);
+        self.active_editor().read(cx).focus_view(window);
     }
 
     pub(super) fn check_tab_disk(&mut self, id: TabId, cx: &mut Context<Self>) {

@@ -35,6 +35,7 @@ const CLOSE_SIDE: f32 = 18.;
 const DIRTY_DOT: f32 = 6.;
 const TOOL_W: f32 = 24.;
 const TOOL_SPACING: f32 = 11.;
+const SPLIT_RIGHT_LEAD: f32 = 10.;
 const OVERFLOW_FADE: f32 = 32.;
 const AUTO_SCROLL_EDGE: f32 = 36.;
 
@@ -468,7 +469,12 @@ impl Workspace {
             (f32::from(window.viewport_size().width) - wrapper_x - WINDOW_CONTROLS_W).max(0.);
         let split = self.split.enabled;
         let (left_w, rule_x) = if split {
-            split_bar_layout(divider_x, wrapper_x, width, TOOL_W * 3. + TOOL_SPACING + 8.)
+            split_bar_layout(
+                divider_x,
+                wrapper_x,
+                width,
+                TOOL_W * 3. + TOOL_SPACING + 8. + SPLIT_RIGHT_LEAD,
+            )
         } else {
             (width, 0.)
         };
@@ -509,8 +515,8 @@ impl Workspace {
                 el.child(
                     div()
                         .absolute()
-                        .top(px(5.))
-                        .bottom(px(5.))
+                        .top_0()
+                        .bottom(px(-1.))
                         .left(px(rule_x))
                         .w(px(1.))
                         .bg(theme.borders.tab_divider),
@@ -549,20 +555,26 @@ impl Workspace {
             .collect::<Vec<_>>();
         content = (content - PILL_GAP).max(0.);
         let active = self.pane(pane).active_id;
+        let lead = if split && pane == PaneId::Right {
+            SPLIT_RIGHT_LEAD
+        } else {
+            0.
+        };
         let tools = TOOL_W * 3. + TOOL_SPACING;
         let drag_min = if split { 8. } else { 24. };
-        let max_rail = (width - tools - drag_min).max(0.);
+        let max_rail = (width - lead - tools - drag_min).max(0.);
         let badge = (content > max_rail).then(|| labels.len().to_string());
         let badge_w = badge
             .as_ref()
             .map_or(0., |count| 10. + count.len() as f32 * 6.);
         let rail_w = content.min((max_rail - badge_w).max(0.));
         let bar = self.tabs_bar.bar_mut(pane);
-        bar.trigger_right = x + rail_w + 7. + TOOL_W * 2. + badge_w;
+        bar.trigger_right = x + lead + rail_w + 7. + TOOL_W * 2. + badge_w;
         bar.sync_track(slots, content, rail_w, active, now);
         TabGroup {
             pane,
             width,
+            lead,
             labels,
             badge,
             badge_w,
@@ -573,6 +585,7 @@ impl Workspace {
         let TabGroup {
             pane,
             width,
+            lead,
             labels,
             badge,
             badge_w,
@@ -701,6 +714,7 @@ impl Workspace {
             .w(px(width))
             .h_full()
             .flex_shrink_0()
+            .when(lead > 0., |el| el.pl(px(lead)))
             .child(track)
             .child(
                 div()
@@ -761,17 +775,6 @@ impl Workspace {
                     ),
             )
             .child(drag_area(("tabs-drag-area", pane_key), &owner).flex_1())
-            .when(split && self.split.focused == pane, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(2.))
-                        .bg(fade(theme.accent.primary, 0.72)),
-                )
-            })
             .into_any_element()
     }
 
@@ -979,6 +982,7 @@ impl Workspace {
 struct TabGroup {
     pane: PaneId,
     width: f32,
+    lead: f32,
     labels: Vec<TabLabel>,
     badge: Option<String>,
     badge_w: f32,

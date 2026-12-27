@@ -752,23 +752,28 @@ pub struct EditorState {
 
 impl EditorState {
     pub fn new(cx: &mut Context<super::EditorView>) -> Self {
-        let list = Self::build_list(1, cx);
+        let doc = Document::new("");
+        let parsed = Markdown::default();
+        // 新建标签页不经过 `load_document`，必须预先构建空文档的 `Empty` 块，
+        // 否则实时模式下 `tree().items.get(0)` 为空，点击后也无法绘制光标。
+        let block_tree = BlockTree::build("", &parsed);
+        let list = Self::build_list(block_tree.items.len(), cx);
         Self {
-            doc: Document::new(""),
+            doc,
             selection: Selection::default(),
             source: false,
             focus: cx.focus_handle(),
             list,
             rows: Rows::default(),
-            block_tree: BlockTree::default(),
-            parsed: Markdown::default(),
+            block_tree,
+            parsed,
             open_details: Default::default(),
             outline: Vec::new(),
             stats: DocStats::default(),
             hits: Vec::new(),
             hit: None,
             parsed_revision: 0,
-            parsed_generation: u64::MAX,
+            parsed_generation: 0,
             generation: 0,
             parsing: false,
             queued: None,

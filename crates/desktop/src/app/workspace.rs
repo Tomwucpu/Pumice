@@ -269,7 +269,7 @@ impl Workspace {
         }));
 
         cx.on_next_frame(window, move |this, window, cx| match launch {
-            WindowLaunch::NewBlank => this.workspace_focus.focus(window),
+            WindowLaunch::NewBlank => this.active_editor().read(cx).focus_view(window),
             WindowLaunch::OpenFile(path) => this.open(path, window, cx),
             WindowLaunch::Primary { initial } => {
                 let pending = this
@@ -2434,7 +2434,6 @@ impl Workspace {
                 el.child(render_editor_toolbar(
                     toolbar_snapshot.unwrap_or_default(),
                     &self.editor_toolbar,
-                    false,
                     width,
                     &entity,
                     window,
@@ -2589,7 +2588,6 @@ impl Render for Workspace {
             dirty: doc_dirty,
             saving: self.active_tab().doc.saving,
             conflict: self.active_tab().doc.conflict,
-            wide: content_w >= metrics::CONTENT_FOOTER_WIDE_W,
             words_per_minute: self.session.settings.display.effective_words_per_minute(),
         };
         let toolbar_snapshot = (show_toolbar && !self.editor_toolbar.hint_mode)

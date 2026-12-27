@@ -16,7 +16,7 @@ use crate::{
     ui::{
         AppShortcuts, DeferredPopoverPin, Divider, IconButton, IconButtonSize, MenuItem,
         MenuSurface, PopoverAlign, PopoverPlacement, anim, attach_anchored_tooltip, icons,
-        theme::{ActiveTheme, fade, metrics},
+        theme::{ActiveTheme, fade},
     },
 };
 
@@ -143,15 +143,6 @@ pub fn compute_toolbar_layout(content_w: f32) -> ToolbarLayout {
     }
 }
 
-/// 计算浮动胶囊底边距：状态栏显示且内容区较窄（< 1000px）时上移避让状态栏，其余保持 14px。
-pub fn toolbar_bottom_offset(show_status_bar: bool, content_w: f32) -> f32 {
-    if show_status_bar && content_w < metrics::CONTENT_FOOTER_WIDE_W {
-        metrics::CONTENT_FOOTER_H + 10.0
-    } else {
-        14.0
-    }
-}
-
 #[derive(Default)]
 pub struct EditorToolbarState {
     pub open_menu: Option<ToolbarMenu>,
@@ -216,13 +207,11 @@ impl EditorToolbarState {
 pub fn render_editor_toolbar(
     snapshot: EditorToolbarSnapshot,
     state: &EditorToolbarState,
-    show_status_bar: bool,
     content_w: f32,
     entity: &Entity<Workspace>,
     window: &Window,
     cx: &mut App,
 ) -> AnyElement {
-    let bottom = toolbar_bottom_offset(show_status_bar, content_w);
     let inner = if state.hint_mode {
         render_hidden_hint(entity, cx)
     } else {
@@ -234,7 +223,7 @@ pub fn render_editor_toolbar(
         .absolute()
         .left_0()
         .right_0()
-        .bottom(px(bottom))
+        .bottom(px(14.0))
         .flex()
         .justify_center()
         .child(inner)
@@ -1915,15 +1904,6 @@ mod tests {
             min_layout.visible,
             vec![BarEntry::BlockStyle, BarEntry::Divider, BarEntry::More]
         );
-    }
-
-    #[test]
-    fn bottom_offset_avoids_status_bar_only_when_narrow_and_visible() {
-        assert_eq!(toolbar_bottom_offset(false, 600.0), 14.0);
-        assert_eq!(toolbar_bottom_offset(false, 1200.0), 14.0);
-        assert_eq!(toolbar_bottom_offset(true, 1000.0), 14.0);
-        assert_eq!(toolbar_bottom_offset(true, 1200.0), 14.0);
-        assert_eq!(toolbar_bottom_offset(true, 999.0), 40.0);
     }
 
     #[test]

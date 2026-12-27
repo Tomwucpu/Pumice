@@ -1,4 +1,4 @@
-//! 内容区独立底部栏（参考 Typora 1.14.9）：响应式底栏、源码模式切换、瞬态保存/冲突提示与字数统计浮层。
+//! 内容区独立底部栏（参考 Typora 1.14.9）：透明浮动底栏、源码模式切换、瞬态保存/冲突提示与字数统计浮层。
 
 use std::{cell::Cell, f32::consts::PI, rc::Rc};
 
@@ -77,7 +77,6 @@ pub struct ContentFooterProps {
     pub dirty: bool,
     pub saving: bool,
     pub conflict: bool,
-    pub wide: bool,
     pub words_per_minute: u16,
 }
 
@@ -286,11 +285,6 @@ pub fn render_content_footer(
         .right_0()
         .h(px(metrics::CONTENT_FOOTER_H))
         .px(px(12.))
-        .when(!props.wide, |el| {
-            el.bg(theme.surfaces.window_bg)
-                .border_t_1()
-                .border_color(fade(theme.borders.subtle, 0.8))
-        })
         .flex()
         .items_center()
         .justify_between()
