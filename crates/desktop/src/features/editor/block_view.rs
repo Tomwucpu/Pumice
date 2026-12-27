@@ -119,6 +119,185 @@ fn quote_list_depth(syntax: &pumice_core::Markdown, node: &TopBlock, quote_depth
         .map_or(0, |b| syntax.item_depth(b.range.start))
 }
 
+struct ListSlotWrapper {
+    outer_width: Pixels,
+    indent: Pixels,
+    content_width: Pixels,
+    marker_el: Option<AnyElement>,
+}
+
+struct FlatFrame<'a> {
+    ctx: BlockRenderCtx,
+    work: Vec<FlatWork<'a>>,
+    pending_gap: f32,
+    wrap_outer: Option<(Pixels, f32)>,
+    deep_quote_parent_gap: f32,
+    elements: Vec<AnyElement>,
+}
+
+struct QuoteFrame {
+    chain: Vec<(Hsla, f32)>,
+    inner_width: Pixels,
+    outer_width: Pixels,
+    slot: Option<Box<ListSlotWrapper>>,
+    effective_gap: f32,
+    elements: Vec<AnyElement>,
+}
+
+struct DeepQuoteFrame<'a> {
+    inner_ctx: BlockRenderCtx,
+    border_color: Hsla,
+    outer_width: Pixels,
+    slot: Option<Box<ListSlotWrapper>>,
+    effective_gap: f32,
+    stack: Vec<(&'a TopBlock, bool)>,
+    pending_gap: f32,
+    elements: Vec<AnyElement>,
+}
+
+struct GenericFrame {
+    body: Box<Div>,
+    slot: Option<Box<ListSlotWrapper>>,
+    effective_gap: f32,
+    footnote_returns_start: Option<usize>,
+    elements: Vec<AnyElement>,
+}
+
+enum RenderFrame<'a> {
+    Flat(FlatFrame<'a>),
+    Quote(QuoteFrame),
+    DeepQuote(DeepQuoteFrame<'a>),
+    Generic(GenericFrame),
+}
+
+impl RenderFrame<'_> {
+    #[inline]
+    fn push_element(&mut self, el: AnyElement) {
+        match self {
+            Self::Flat(f) => f.elements.push(el),
+            Self::Quote(f) => f.elements.push(el),
+            Self::DeepQuote(f) => f.elements.push(el),
+            Self::Generic(f) => f.elements.push(el),
+        }
+    }
+
+    #[inline]
+    fn extend_elements(&mut self, els: Vec<AnyElement>) {
+        match self {
+            Self::Flat(f) => f.elements.extend(els),
+            Self::Quote(f) => f.elements.extend(els),
+            Self::DeepQuote(f) => f.elements.extend(els),
+            Self::Generic(f) => f.elements.extend(els),
+        }
+    }
+}
+
+enum RenderTask<'a> {
+    EnterBlock {
+        node: &'a TopBlock,
+        ctx: BlockRenderCtx,
+        extra_gap: f32,
+    },
+    EnterFlat {
+        node: &'a TopBlock,
+        ctx: BlockRenderCtx,
+        include_own_gap: bool,
+        wrap_outer: Option<(Pixels, f32)>,
+        deep_quote_parent_gap: f32,
+    },
+    FlatStep,
+    DeepQuoteStep,
+    QuoteLines {
+        start_line: usize,
+        end_line: usize,
+        visible_rows: std::ops::Range<usize>,
+        width: Pixels,
+        consumed_list_depth: usize,
+        insert_hidden_break_spacer: bool,
+    },
+    GenericLines {
+        start_line: usize,
+        end_line: usize,
+        visible_rows: std::ops::Range<usize>,
+        width: Pixels,
+        consumed_list_depth: usize,
+        skip_blank_before_node: Option<usize>,
+        skip_blank_after_node_last: Option<usize>,
+        editing_line: usize,
+    },
+    WrapIndentLast {
+        indent: Pixels,
+    },
+    FinishQuote,
+    FinishGeneric,
+}
+
+#[inline]
+fn emit_rendered_element(
+    el: AnyElement,
+    frames: &mut [RenderFrame<'_>],
+    root_el: &mut Option<AnyElement>,
+) {
+    if let Some(parent) = frames.last_mut() {
+        parent.push_element(el);
+    } else {
+        *root_el = Some(el);
+    }
+}
+
+#[inline]
+fn finish_list_slot(slot: ListSlotWrapper, content_el: AnyElement) -> AnyElement {
+    if slot.indent > px(0.) || slot.marker_el.is_some() {
+        div()
+            .flex()
+            .w(slot.outer_width)
+            .child(div().w(slot.indent).flex_shrink_0())
+            .child(
+                div()
+                    .relative()
+                    .w(slot.content_width)
+                    .when_some(slot.marker_el, |el, m| el.child(m))
+                    .child(content_el),
+            )
+            .into_any_element()
+    } else {
+        content_el
+    }
+}
+
+#[inline]
+fn wrap_block_outer(effective_gap: f32, body: AnyElement) -> AnyElement {
+    div()
+        .flex()
+        .pt(px(effective_gap))
+        .justify_center()
+        .w_full()
+        .child(body)
+        .into_any_element()
+}
+
+#[inline]
+fn finish_slot_and_outer(
+    slot: Option<Box<ListSlotWrapper>>,
+    effective_gap: f32,
+    content_el: AnyElement,
+) -> AnyElement {
+    let slotted = match slot {
+        Some(slot) => finish_list_slot(*slot, content_el),
+        None => content_el,
+    };
+    wrap_block_outer(effective_gap, slotted)
+}
+
+enum BlockLeafOutcome {
+    Done(AnyElement),
+    Continue {
+        body: Box<Div>,
+        first_content: usize,
+        end_content: usize,
+    },
+}
+
 enum FlatWork<'a> {
     Node {
         node: &'a TopBlock,
@@ -132,6 +311,9 @@ enum FlatWork<'a> {
 }
 
 impl EditorView {
+    /// 基于显式堆工作栈迭代渲染整棵 `TopBlock` 子树：
+    /// 任意深度的嵌套引用、警告块、列表、折叠细节与脚注均保持 O(1) Rust 调用栈深，
+    /// 避免 Windows 调试构建 1 MiB 线程栈下深嵌套触发栈溢出崩溃。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_block(
         &self,
@@ -143,50 +325,219 @@ impl EditorView {
         window: &mut Window,
         cx: &App,
     ) -> AnyElement {
-        self.render_block_inner(
+        let mut tasks = vec![RenderTask::EnterBlock {
             node,
-            BlockRenderCtx::root(width),
-            0.0,
-            theme,
-            entity,
-            measure_only,
-            window,
-            cx,
-        )
+            ctx: BlockRenderCtx::root(width),
+            extra_gap: 0.0,
+        }];
+        let mut frames: Vec<RenderFrame<'_>> = Vec::new();
+        let mut root_el: Option<AnyElement> = None;
+
+        while let Some(task) = tasks.pop() {
+            match task {
+                RenderTask::EnterBlock {
+                    node,
+                    ctx,
+                    extra_gap,
+                } => {
+                    self.step_enter_block(
+                        node,
+                        ctx,
+                        extra_gap,
+                        theme,
+                        entity,
+                        measure_only,
+                        window,
+                        cx,
+                        &mut tasks,
+                        &mut frames,
+                        &mut root_el,
+                    );
+                }
+                RenderTask::EnterFlat {
+                    node,
+                    ctx,
+                    include_own_gap,
+                    wrap_outer,
+                    deep_quote_parent_gap,
+                } => {
+                    frames.push(RenderFrame::Flat(FlatFrame {
+                        ctx,
+                        work: vec![FlatWork::Node {
+                            node,
+                            include_own_gap,
+                        }],
+                        pending_gap: 0.0,
+                        wrap_outer,
+                        deep_quote_parent_gap,
+                        elements: Vec::new(),
+                    }));
+                    tasks.push(RenderTask::FlatStep);
+                }
+                RenderTask::FlatStep => {
+                    self.step_flat_frame(
+                        theme,
+                        entity,
+                        measure_only,
+                        window,
+                        cx,
+                        &mut tasks,
+                        &mut frames,
+                        &mut root_el,
+                    );
+                }
+                RenderTask::DeepQuoteStep => {
+                    self.step_deep_quote_frame(
+                        theme,
+                        entity,
+                        measure_only,
+                        window,
+                        cx,
+                        &mut tasks,
+                        &mut frames,
+                        &mut root_el,
+                    );
+                }
+                RenderTask::QuoteLines {
+                    start_line,
+                    end_line,
+                    visible_rows,
+                    width,
+                    consumed_list_depth,
+                    insert_hidden_break_spacer,
+                } => {
+                    if let Some(frame) = frames.last_mut() {
+                        self.emit_quote_lines(
+                            start_line,
+                            end_line,
+                            visible_rows,
+                            width,
+                            consumed_list_depth,
+                            insert_hidden_break_spacer,
+                            theme,
+                            entity,
+                            measure_only,
+                            window,
+                            cx,
+                            frame,
+                        );
+                    }
+                }
+                RenderTask::GenericLines {
+                    start_line,
+                    end_line,
+                    visible_rows,
+                    width,
+                    consumed_list_depth,
+                    skip_blank_before_node,
+                    skip_blank_after_node_last,
+                    editing_line,
+                } => {
+                    if let Some(frame) = frames.last_mut() {
+                        self.emit_generic_lines(
+                            start_line,
+                            end_line,
+                            visible_rows,
+                            width,
+                            consumed_list_depth,
+                            skip_blank_before_node,
+                            skip_blank_after_node_last,
+                            editing_line,
+                            theme,
+                            entity,
+                            measure_only,
+                            window,
+                            cx,
+                            frame,
+                        );
+                    }
+                }
+                RenderTask::WrapIndentLast { indent } => {
+                    if let Some(RenderFrame::Generic(g)) = frames.last_mut()
+                        && let Some(child_el) = g.elements.pop()
+                    {
+                        g.elements
+                            .push(div().w_full().pl(indent).child(child_el).into_any_element());
+                    }
+                }
+                RenderTask::FinishQuote => {
+                    self.step_finish_quote(&mut frames, &mut root_el);
+                }
+                RenderTask::FinishGeneric => {
+                    self.step_finish_generic(theme, entity, &mut frames, &mut root_el);
+                }
+            }
+        }
+
+        root_el.unwrap_or_else(|| div().h_0().into_any_element())
     }
 
-    /// 迭代扁平化发射无容器装饰节点（`List`/`ListChunk`/`ListItem`/`Paragraph`/`Empty`），
-    /// 任意深度的嵌套列表均在 O(1) Rust 栈深与 O(1) GPUI Div 嵌套深度内完成渲染。
+    /// 推进当前 `FlatFrame`：扁平节点就地展开，遇到非扁平子节点则挂起当前帧并压入 `EnterBlock`。
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn collect_flat_block_elements(
+    fn step_flat_frame<'a>(
         &self,
-        root: &TopBlock,
-        include_root_gap: bool,
-        ctx: BlockRenderCtx,
         theme: Theme,
         entity: &Entity<Self>,
         measure_only: bool,
         window: &mut Window,
         cx: &App,
-        out: &mut Vec<AnyElement>,
+        tasks: &mut Vec<RenderTask<'a>>,
+        frames: &mut Vec<RenderFrame<'a>>,
+        root_el: &mut Option<AnyElement>,
     ) {
         let rows = self.editor.view_rows();
         let (doc, _) = self.editor.view();
-        let mut work = vec![FlatWork::Node {
-            node: root,
-            include_own_gap: include_root_gap,
-        }];
-        let mut pending_gap = 0.0f32;
-        let mut tmp: Vec<FlatWork<'_>> = Vec::new();
+        let mut tmp: Vec<FlatWork<'a>> = Vec::new();
 
-        while let Some(task) = work.pop() {
+        loop {
+            let next_work = match frames.last_mut() {
+                Some(RenderFrame::Flat(f)) => f.work.pop(),
+                _ => return,
+            };
+            let Some(task) = next_work else {
+                let Some(RenderFrame::Flat(mut flat)) = frames.pop() else {
+                    return;
+                };
+                if let Some((width, effective_gap)) = flat.wrap_outer {
+                    let body = div()
+                        .flex()
+                        .flex_col()
+                        .w(width)
+                        .children(flat.elements)
+                        .into_any_element();
+                    let el = wrap_block_outer(effective_gap, body);
+                    emit_rendered_element(el, frames, root_el);
+                } else {
+                    if !flat.elements.is_empty() && flat.deep_quote_parent_gap > 0.0 {
+                        let first = flat.elements.remove(0);
+                        let wrapped = div()
+                            .w_full()
+                            .pt(px(flat.deep_quote_parent_gap))
+                            .child(first)
+                            .into_any_element();
+                        flat.elements.insert(0, wrapped);
+                        if let Some(RenderFrame::DeepQuote(dq)) = frames.last_mut() {
+                            dq.pending_gap = 0.0;
+                        }
+                    }
+                    if let Some(parent) = frames.last_mut() {
+                        parent.extend_elements(flat.elements);
+                    }
+                }
+                return;
+            };
+
             match task {
                 FlatWork::Lines {
                     start_line,
                     end_line,
                     visible_rows,
                 } => {
+                    let Some(RenderFrame::Flat(frame)) = frames.last_mut() else {
+                        return;
+                    };
+                    let ctx = frame.ctx;
                     let total_lines = doc.line_count();
                     let list_gap = self.scale.block_metrics().list_item;
                     for line in start_line..end_line {
@@ -233,11 +584,13 @@ impl EditorView {
                                 window,
                                 cx,
                             );
-                            let gap = std::mem::take(&mut pending_gap).max(blank_gap);
+                            let gap = std::mem::take(&mut frame.pending_gap).max(blank_gap);
                             if gap > 0.0 {
-                                out.push(div().w_full().pt(px(gap)).child(el).into_any_element());
+                                frame
+                                    .elements
+                                    .push(div().w_full().pt(px(gap)).child(el).into_any_element());
                             } else {
-                                out.push(el);
+                                frame.elements.push(el);
                             }
                         }
                     }
@@ -247,22 +600,25 @@ impl EditorView {
                     include_own_gap,
                 } => {
                     if !is_flat_transparent(node.kind) {
-                        let extra_gap = std::mem::take(&mut pending_gap);
-                        let el = self.render_block_inner(
+                        let (ctx, extra_gap) = match frames.last_mut() {
+                            Some(RenderFrame::Flat(f)) => {
+                                (f.ctx, std::mem::take(&mut f.pending_gap))
+                            }
+                            _ => return,
+                        };
+                        tasks.push(RenderTask::FlatStep);
+                        tasks.push(RenderTask::EnterBlock {
                             node,
                             ctx,
                             extra_gap,
-                            theme,
-                            entity,
-                            measure_only,
-                            window,
-                            cx,
-                        );
-                        out.push(el);
-                        continue;
+                        });
+                        return;
                     }
+                    let Some(RenderFrame::Flat(frame)) = frames.last_mut() else {
+                        return;
+                    };
                     if include_own_gap {
-                        pending_gap += node.gap_before;
+                        frame.pending_gap += node.gap_before;
                     }
                     // 开启「忽略连续空格与单个换行」时，实时模式将普通多行正文段落合并为单一流式排版块。
                     let can_merge_paragraph = !self.editor.source
@@ -289,18 +645,20 @@ impl EditorView {
                         let el = self.editor_merged_paragraph(
                             node.first_line,
                             node.last_line,
-                            ctx.width,
+                            frame.ctx.width,
                             theme,
                             entity,
                             measure_only,
                             window,
                             cx,
                         );
-                        if pending_gap > 0.0 {
-                            let gap = std::mem::take(&mut pending_gap);
-                            out.push(div().w_full().pt(px(gap)).child(el).into_any_element());
+                        if frame.pending_gap > 0.0 {
+                            let gap = std::mem::take(&mut frame.pending_gap);
+                            frame
+                                .elements
+                                .push(div().w_full().pt(px(gap)).child(el).into_any_element());
                         } else {
-                            out.push(el);
+                            frame.elements.push(el);
                         }
                         continue;
                     }
@@ -330,7 +688,7 @@ impl EditorView {
                             visible_rows,
                         });
                     }
-                    work.extend(tmp.drain(..).rev());
+                    frame.work.extend(tmp.drain(..).rev());
                 }
             }
         }
@@ -371,9 +729,7 @@ impl EditorView {
                 .code_block_at(node.range.start)
                 .or_else(|| syntax.code_block_at(le))
                 .map(|b| b.range.start),
-            K::Math => syntax
-                .math_overlapping(ls, le)
-                .map(|f| f.range.start),
+            K::Math => syntax.math_overlapping(ls, le).map(|f| f.range.start),
             K::Html => syntax.html_block_at(node.range.start).map(|h| h.range.start),
             _ => None,
         };
@@ -478,20 +834,17 @@ impl EditorView {
             .unwrap_or(node.range.start)
     }
 
-    /// 统一列表内容槽包装器：为任意 `BlockContainer` 自动施加列表缩进、内容安全列宽、
-    /// 禁负向外扩标志与首行列表标记槽（无序圆点/有序数字/任务复选框），并更新 `consumed_list_depth`
-    /// 防止子容器或子行重复缩进或重复绘制标记。
+    /// 预处理列表内容槽：计算子上下文、缩进宽度与首行列表标记（无序圆点/有序数字/任务复选框），
+    /// 并更新 `consumed_list_depth` 防止子容器或子行重复缩进或重复绘制标记。
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn wrap_block_in_list_slot(
+    fn prepare_list_slot(
         &self,
         node: &TopBlock,
         ctx: BlockRenderCtx,
         theme: Theme,
         entity: &Entity<Self>,
         window: &mut Window,
-        render_inner: impl FnOnce(BlockRenderCtx, &mut Window) -> AnyElement,
-    ) -> AnyElement {
+    ) -> (BlockRenderCtx, Option<Box<ListSlotWrapper>>) {
         let block_depth = self.block_list_depth(node, ctx.quote_depth);
         let delta_depth = block_depth.saturating_sub(ctx.consumed_list_depth);
         let (indent_px, content_w_px) =
@@ -529,13 +882,11 @@ impl EditorView {
                         entity,
                     );
                 }
-                let mark = syntax
-                    .item_mark_on_line(ls, &lt)
-                    .filter(|m| {
-                        m.item.start >= ls
-                            && m.item.start < le
-                            && syntax.item_depth(m.item.start) == block_depth
-                    })?;
+                let mark = syntax.item_mark_on_line(ls, &lt).filter(|m| {
+                    m.item.start >= ls
+                        && m.item.start < le
+                        && syntax.item_depth(m.item.start) == block_depth
+                })?;
                 Some(
                     super::render::render_list_bullet(
                         Some(mark),
@@ -553,82 +904,87 @@ impl EditorView {
             None
         };
 
-        let content_el = render_inner(next_ctx, window);
-        if indent > px(0.) || marker_el.is_some() {
-            div()
-                .flex()
-                .w(ctx.width)
-                .child(div().w(indent).flex_shrink_0())
-                .child(
-                    div()
-                        .relative()
-                        .w(content_width)
-                        .when_some(marker_el, |el, m| el.child(m))
-                        .child(content_el),
-                )
-                .into_any_element()
+        let wrapper = if indent > px(0.) || marker_el.is_some() {
+            Some(Box::new(ListSlotWrapper {
+                outer_width: ctx.width,
+                indent,
+                content_width,
+                marker_el,
+            }))
         } else {
-            content_el
-        }
+            None
+        };
+        (next_ctx, wrapper)
     }
 
-    /// 迭代展开超过最大可视化嵌套深度的引用块子树，防止病理级 `> > > ...` 触发栈溢出。
+    /// 推进超过最大可视化嵌套深度的引用块展开帧（全程堆工作栈，零递归）。
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn render_flat_deep_quote(
+    fn step_deep_quote_frame<'a>(
         &self,
-        root: &TopBlock,
-        ctx: BlockRenderCtx,
-        border_color: Hsla,
         theme: Theme,
         entity: &Entity<Self>,
         measure_only: bool,
         window: &mut Window,
         cx: &App,
-    ) -> AnyElement {
+        tasks: &mut Vec<RenderTask<'a>>,
+        frames: &mut Vec<RenderFrame<'a>>,
+        root_el: &mut Option<AnyElement>,
+    ) {
         let rows = self.editor.view_rows();
         let (doc, _) = self.editor.view();
-        let inner = (ctx.width - px(14.)).max(px(80.));
-        let inner_ctx = BlockRenderCtx {
-            width: inner,
-            quote_depth: MAX_VISUAL_QUOTE_DEPTH,
-            consumed_list_depth: ctx.consumed_list_depth,
-            allow_outer_bleed: false,
-        };
-        let mut out: Vec<AnyElement> = Vec::new();
-        let mut stack: Vec<(&TopBlock, bool)> = vec![(root, false)];
-        let mut pending_gap = 0.0f32;
-        while let Some((cur, include_gap)) = stack.pop() {
-            if include_gap {
-                pending_gap += cur.gap_before;
-            }
-            if is_flat_transparent(cur.kind) {
-                let before_len = out.len();
-                self.collect_flat_block_elements(
-                    cur,
-                    false,
-                    inner_ctx,
-                    theme,
-                    entity,
-                    measure_only,
-                    window,
-                    cx,
-                    &mut out,
-                );
-                if pending_gap > 0.0 && out.len() > before_len {
-                    let gap = std::mem::take(&mut pending_gap);
-                    let first_el = out.remove(before_len);
-                    out.insert(
-                        before_len,
-                        div().w_full().pt(px(gap)).child(first_el).into_any_element(),
-                    );
+
+        loop {
+            let next_item = match frames.last_mut() {
+                Some(RenderFrame::DeepQuote(dq)) => dq.stack.pop(),
+                _ => return,
+            };
+            let Some((cur, include_gap)) = next_item else {
+                let Some(RenderFrame::DeepQuote(dq)) = frames.pop() else {
+                    return;
+                };
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .w(dq.outer_width)
+                    .border_l(px(2.))
+                    .border_color(dq.border_color)
+                    .pl(px(10.))
+                    .children(dq.elements)
+                    .into_any_element();
+                let el = finish_slot_and_outer(dq.slot, dq.effective_gap, body);
+                emit_rendered_element(el, frames, root_el);
+                return;
+            };
+
+            let (inner_ctx, parent_gap) = match frames.last_mut() {
+                Some(RenderFrame::DeepQuote(dq)) => {
+                    if include_gap {
+                        dq.pending_gap += cur.gap_before;
+                    }
+                    (dq.inner_ctx, dq.pending_gap)
                 }
-                continue;
+                _ => return,
+            };
+
+            if is_flat_transparent(cur.kind) {
+                tasks.push(RenderTask::DeepQuoteStep);
+                tasks.push(RenderTask::EnterFlat {
+                    node: cur,
+                    ctx: inner_ctx,
+                    include_own_gap: false,
+                    wrap_outer: None,
+                    deep_quote_parent_gap: parent_gap,
+                });
+                return;
             }
             if matches!(cur.kind, K::Quote | K::Alert(_) | K::QuoteChunk { .. }) {
+                let Some(RenderFrame::DeepQuote(dq)) = frames.last_mut() else {
+                    return;
+                };
                 if !cur.children.is_empty() {
                     for child in cur.children.iter().rev() {
-                        stack.push((child, true));
+                        dq.stack.push((child, true));
                     }
                     continue;
                 }
@@ -643,7 +999,7 @@ impl EditorView {
                     {
                         let el = self.editor_row(
                             row,
-                            inner,
+                            inner_ctx.width,
                             inner_ctx.consumed_list_depth,
                             theme,
                             entity,
@@ -651,44 +1007,36 @@ impl EditorView {
                             window,
                             cx,
                         );
-                        if pending_gap > 0.0 {
-                            let gap = std::mem::take(&mut pending_gap);
-                            out.push(div().w_full().pt(px(gap)).child(el).into_any_element());
+                        if dq.pending_gap > 0.0 {
+                            let gap = std::mem::take(&mut dq.pending_gap);
+                            dq.elements
+                                .push(div().w_full().pt(px(gap)).child(el).into_any_element());
                         } else {
-                            out.push(el);
+                            dq.elements.push(el);
                         }
                     }
                 }
                 continue;
             }
-            let extra_gap = std::mem::take(&mut pending_gap);
-            out.push(self.render_block_inner(
-                cur,
-                inner_ctx,
+            let extra_gap = match frames.last_mut() {
+                Some(RenderFrame::DeepQuote(dq)) => std::mem::take(&mut dq.pending_gap),
+                _ => return,
+            };
+            tasks.push(RenderTask::DeepQuoteStep);
+            tasks.push(RenderTask::EnterBlock {
+                node: cur,
+                ctx: inner_ctx,
                 extra_gap,
-                theme,
-                entity,
-                measure_only,
-                window,
-                cx,
-            ));
+            });
+            return;
         }
-        div()
-            .flex()
-            .flex_col()
-            .w(ctx.width)
-            .border_l(px(2.))
-            .border_color(border_color)
-            .pl(px(10.))
-            .children(out)
-            .into_any_element()
     }
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn render_block_inner(
+    fn step_enter_block<'a>(
         &self,
-        node: &TopBlock,
+        node: &'a TopBlock,
         ctx: BlockRenderCtx,
         extra_gap: f32,
         theme: Theme,
@@ -696,105 +1044,265 @@ impl EditorView {
         measure_only: bool,
         window: &mut Window,
         cx: &App,
-    ) -> AnyElement {
+        tasks: &mut Vec<RenderTask<'a>>,
+        frames: &mut Vec<RenderFrame<'a>>,
+        root_el: &mut Option<AnyElement>,
+    ) {
         let effective_gap = node.gap_before + extra_gap;
         match block_list_layout(node.kind) {
             BlockListLayout::FlatTransparent => {
-                let mut elements = Vec::new();
-                self.collect_flat_block_elements(
+                tasks.push(RenderTask::EnterFlat {
                     node,
-                    false,
                     ctx,
-                    theme,
-                    entity,
-                    measure_only,
-                    window,
-                    cx,
-                    &mut elements,
-                );
-                let body = div().flex().flex_col().w(ctx.width).children(elements);
-                div()
-                    .flex()
-                    .pt(px(effective_gap))
-                    .justify_center()
-                    .w_full()
-                    .child(body)
-                    .into_any_element()
+                    include_own_gap: false,
+                    wrap_outer: Some((ctx.width, effective_gap)),
+                    deep_quote_parent_gap: 0.0,
+                });
             }
             BlockListLayout::ZeroOrDocRoot => {
                 if node.kind == K::DetailsFooter {
-                    return div().h_0().into_any_element();
+                    emit_rendered_element(div().h_0().into_any_element(), frames, root_el);
+                    return;
                 }
-                let body = self.render_block_content(
+                self.enter_block_content(
                     node,
                     ctx,
+                    None,
+                    effective_gap,
                     theme,
                     entity,
                     measure_only,
                     window,
                     cx,
+                    tasks,
+                    frames,
+                    root_el,
                 );
-                div()
-                    .flex()
-                    .pt(px(effective_gap))
-                    .justify_center()
-                    .w_full()
-                    .child(body)
-                    .into_any_element()
             }
             BlockListLayout::LineDelegated => {
-                let body = self.render_block_content(
+                self.enter_block_content(
                     node,
                     ctx,
+                    None,
+                    effective_gap,
                     theme,
                     entity,
                     measure_only,
                     window,
                     cx,
+                    tasks,
+                    frames,
+                    root_el,
                 );
-                div()
-                    .flex()
-                    .pt(px(effective_gap))
-                    .justify_center()
-                    .w_full()
-                    .child(body)
-                    .into_any_element()
             }
             BlockListLayout::BlockContainer => {
-                let slotted = self.wrap_block_in_list_slot(
+                let (inner_ctx, slot) = self.prepare_list_slot(node, ctx, theme, entity, window);
+                self.enter_block_content(
                     node,
-                    ctx,
+                    inner_ctx,
+                    slot,
+                    effective_gap,
                     theme,
                     entity,
+                    measure_only,
                     window,
-                    |inner_ctx, window| {
-                        self.render_block_content(
-                            node,
-                            inner_ctx,
-                            theme,
-                            entity,
-                            measure_only,
-                            window,
-                            cx,
-                        )
-                    },
+                    cx,
+                    tasks,
+                    frames,
+                    root_el,
                 );
-                div()
-                    .flex()
-                    .pt(px(effective_gap))
-                    .justify_center()
-                    .w_full()
-                    .child(slotted)
-                    .into_any_element()
             }
         }
     }
 
-    /// 渲染单个非扁平块本体（返回严格占据 `[0, ctx.width]` 且顶部从 `y = 0` 开始的元素，
-    /// 块前段距与列表槽缩进/标记均已由外层 `render_block_inner` 统一处理）。
+    /// 展开单个非扁平块本体（引用块链、叶子卡片或通用容器）；所有子节点一律压入显式工作栈。
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn render_block_content(
+    fn enter_block_content<'a>(
+        &self,
+        node: &'a TopBlock,
+        ctx: BlockRenderCtx,
+        slot: Option<Box<ListSlotWrapper>>,
+        effective_gap: f32,
+        theme: Theme,
+        entity: &Entity<Self>,
+        measure_only: bool,
+        window: &mut Window,
+        cx: &App,
+        tasks: &mut Vec<RenderTask<'a>>,
+        frames: &mut Vec<RenderFrame<'a>>,
+        root_el: &mut Option<AnyElement>,
+    ) {
+        if matches!(node.kind, K::Quote | K::Alert(_) | K::QuoteChunk { .. }) {
+            self.enter_quote_block(node, ctx, slot, effective_gap, theme, tasks, frames);
+            return;
+        }
+        match self.dispatch_block_leaf(node, ctx, theme, entity, measure_only, window, cx) {
+            BlockLeafOutcome::Done(el) => {
+                let wrapped = if node.kind == K::DetailsFooter {
+                    el
+                } else {
+                    finish_slot_and_outer(slot, effective_gap, el)
+                };
+                emit_rendered_element(wrapped, frames, root_el);
+            }
+            BlockLeafOutcome::Continue {
+                body,
+                first_content,
+                end_content,
+            } => {
+                self.push_generic_container(
+                    node,
+                    ctx,
+                    slot,
+                    effective_gap,
+                    body,
+                    first_content,
+                    end_content,
+                    tasks,
+                    frames,
+                );
+            }
+        }
+    }
+
+    /// 剥离连续纯嵌套引用链，并压入可视化 `QuoteFrame` 或扁平化 `DeepQuoteFrame`（零递归）。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn enter_quote_block<'a>(
+        &self,
+        node: &'a TopBlock,
+        ctx: BlockRenderCtx,
+        slot: Option<Box<ListSlotWrapper>>,
+        effective_gap: f32,
+        theme: Theme,
+        tasks: &mut Vec<RenderTask<'a>>,
+        frames: &mut Vec<RenderFrame<'a>>,
+    ) {
+        let mut chain: Vec<(Hsla, f32)> = Vec::new();
+        let mut cur = node;
+        let mut cur_gap = 0.0_f32;
+        loop {
+            let alert = match cur.kind {
+                K::Alert(a) => Some(a),
+                K::QuoteChunk { alert, .. } => alert,
+                _ => None,
+            };
+            let color = match alert {
+                Some(a) => theme.markdown.alerts[alert_meta(a).2],
+                None => theme.borders.strong,
+            };
+            chain.push((color.into(), cur_gap));
+            if cur.children.len() == 1
+                && matches!(
+                    cur.children[0].kind,
+                    K::Quote | K::Alert(_) | K::QuoteChunk { .. }
+                )
+                && cur.first_line == cur.children[0].first_line
+                && cur.last_line == cur.children[0].last_line
+            {
+                let child = &cur.children[0];
+                cur_gap = child.gap_before;
+                cur = child;
+            } else {
+                break;
+            }
+        }
+        if ctx.quote_depth >= MAX_VISUAL_QUOTE_DEPTH {
+            let (border_color, _) = chain[0];
+            let inner = (ctx.width - px(14.)).max(px(80.));
+            let inner_ctx = BlockRenderCtx {
+                width: inner,
+                quote_depth: MAX_VISUAL_QUOTE_DEPTH,
+                consumed_list_depth: ctx.consumed_list_depth,
+                allow_outer_bleed: false,
+            };
+            frames.push(RenderFrame::DeepQuote(DeepQuoteFrame {
+                inner_ctx,
+                border_color,
+                outer_width: ctx.width,
+                slot,
+                effective_gap,
+                stack: vec![(cur, false)],
+                pending_gap: 0.0,
+                elements: Vec::new(),
+            }));
+            tasks.push(RenderTask::DeepQuoteStep);
+            return;
+        }
+
+        let max_add = MAX_VISUAL_QUOTE_DEPTH.saturating_sub(ctx.quote_depth);
+        let visual_layers = chain.len().min(max_add);
+        chain.truncate(visual_layers);
+        let inner_width = (ctx.width - px(34. * visual_layers as f32)).max(px(80.));
+        let next_quote_depth = (ctx.quote_depth + visual_layers).min(MAX_VISUAL_QUOTE_DEPTH);
+        let inner_ctx = BlockRenderCtx {
+            width: inner_width,
+            quote_depth: next_quote_depth,
+            consumed_list_depth: ctx.consumed_list_depth,
+            allow_outer_bleed: false,
+        };
+        let rows = self.editor.view_rows();
+        let (doc, _) = self.editor.view();
+        let visible_rows = rows.row(doc, cur.range.start)
+            ..rows.row(doc, cur.range.end.saturating_sub(1).max(cur.range.start)) + 1;
+        let mut pending: Vec<RenderTask<'a>> = Vec::new();
+        let mut next = cur.first_line;
+        let end_content = cur.last_line + 1;
+        for child in &cur.children {
+            if next < child.first_line {
+                pending.push(RenderTask::QuoteLines {
+                    start_line: next,
+                    end_line: child.first_line,
+                    visible_rows: visible_rows.clone(),
+                    width: inner_width,
+                    consumed_list_depth: inner_ctx.consumed_list_depth,
+                    insert_hidden_break_spacer: false,
+                });
+            }
+            if is_flat_transparent(child.kind) {
+                pending.push(RenderTask::EnterFlat {
+                    node: child,
+                    ctx: inner_ctx,
+                    include_own_gap: true,
+                    wrap_outer: None,
+                    deep_quote_parent_gap: 0.0,
+                });
+            } else {
+                pending.push(RenderTask::EnterBlock {
+                    node: child,
+                    ctx: inner_ctx,
+                    extra_gap: 0.0,
+                });
+            }
+            next = next.max(child.last_line + 1);
+        }
+        if next < end_content {
+            pending.push(RenderTask::QuoteLines {
+                start_line: next,
+                end_line: end_content,
+                visible_rows,
+                width: inner_width,
+                consumed_list_depth: inner_ctx.consumed_list_depth,
+                insert_hidden_break_spacer: true,
+            });
+        }
+        frames.push(RenderFrame::Quote(QuoteFrame {
+            chain,
+            inner_width,
+            outer_width: ctx.width,
+            slot,
+            effective_gap,
+            elements: Vec::new(),
+        }));
+        tasks.push(RenderTask::FinishQuote);
+        tasks.extend(pending.into_iter().rev());
+    }
+
+    /// 独立分派非引用块外壳与叶子卡片（`Details`/`FootnoteDef`/`Code`/`Math`/`Html`/`Toc`/`FrontMatter`/`ImageBlock`）。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_block_leaf(
         &self,
         node: &TopBlock,
         ctx: BlockRenderCtx,
@@ -803,184 +1311,18 @@ impl EditorView {
         measure_only: bool,
         window: &mut Window,
         cx: &App,
-    ) -> AnyElement {
+    ) -> BlockLeafOutcome {
         let width = ctx.width;
-        // 引用块与警告块：迭代剥离连续纯嵌套引用链，并限制可视化 Div 深度以防深嵌套栈溢出。
-        if matches!(node.kind, K::Quote | K::Alert(_) | K::QuoteChunk { .. }) {
-            let mut chain: Vec<(&TopBlock, Hsla, f32)> = Vec::new();
-            let mut cur = node;
-            let mut cur_gap = 0.0_f32;
-            loop {
-                let alert = match cur.kind {
-                    K::Alert(a) => Some(a),
-                    K::QuoteChunk { alert, .. } => alert,
-                    _ => None,
-                };
-                let color = match alert {
-                    Some(a) => theme.markdown.alerts[alert_meta(a).2],
-                    None => theme.borders.strong,
-                };
-                chain.push((cur, color.into(), cur_gap));
-                if cur.children.len() == 1
-                    && matches!(
-                        cur.children[0].kind,
-                        K::Quote | K::Alert(_) | K::QuoteChunk { .. }
-                    )
-                    && cur.first_line == cur.children[0].first_line
-                    && cur.last_line == cur.children[0].last_line
-                {
-                    let child = &cur.children[0];
-                    cur_gap = child.gap_before;
-                    cur = child;
-                } else {
-                    break;
-                }
-            }
-            if ctx.quote_depth >= MAX_VISUAL_QUOTE_DEPTH {
-                let (_, border_color, _) = chain[0];
-                return self.render_flat_deep_quote(
-                    cur,
-                    ctx,
-                    border_color,
-                    theme,
-                    entity,
-                    measure_only,
-                    window,
-                    cx,
-                );
-            }
-            let max_add = MAX_VISUAL_QUOTE_DEPTH.saturating_sub(ctx.quote_depth);
-            let visual_layers = chain.len().min(max_add);
-            let inner_width = (width - px(34. * visual_layers as f32)).max(px(80.));
-            let next_quote_depth = (ctx.quote_depth + visual_layers).min(MAX_VISUAL_QUOTE_DEPTH);
-            let inner_ctx = BlockRenderCtx {
-                width: inner_width,
-                quote_depth: next_quote_depth,
-                consumed_list_depth: ctx.consumed_list_depth,
-                allow_outer_bleed: false,
-            };
-            let inner_node = cur;
-            let mut inner_elements = Vec::new();
-            let rows = self.editor.view_rows();
-            let (doc, _) = self.editor.view();
-            let visible_rows = rows.row(doc, inner_node.range.start)
-                ..rows.row(
-                    doc,
-                    inner_node
-                        .range
-                        .end
-                        .saturating_sub(1)
-                        .max(inner_node.range.start),
-                ) + 1;
-            let mut next = inner_node.first_line;
-            let end_content = inner_node.last_line + 1;
-            for child in &inner_node.children {
-                for line in next..child.first_line {
-                    if self.is_view_hidden_line(doc, line) {
-                        continue;
-                    }
-                    for row in rows.first(line).max(visible_rows.start)
-                        ..rows.first(line + 1).min(visible_rows.end)
-                    {
-                        inner_elements.push(self.editor_row(
-                            row,
-                            inner_width,
-                            inner_ctx.consumed_list_depth,
-                            theme,
-                            entity,
-                            measure_only,
-                            window,
-                            cx,
-                        ));
-                    }
-                }
-                if is_flat_transparent(child.kind) {
-                    self.collect_flat_block_elements(
-                        child,
-                        true,
-                        inner_ctx,
-                        theme,
-                        entity,
-                        measure_only,
-                        window,
-                        cx,
-                        &mut inner_elements,
-                    );
-                } else {
-                    inner_elements.push(self.render_block_inner(
-                        child,
-                        inner_ctx,
-                        0.0,
-                        theme,
-                        entity,
-                        measure_only,
-                        window,
-                        cx,
-                    ));
-                }
-                next = next.max(child.last_line + 1);
-            }
-            for line in next..end_content {
-                if self.is_view_hidden_line(doc, line) {
-                    continue;
-                }
-                if line > next && self.is_view_hidden_line(doc, line - 1) {
-                    inner_elements.push(div().h(px(13.)).into_any_element());
-                }
-                for row in rows.first(line).max(visible_rows.start)
-                    ..rows.first(line + 1).min(visible_rows.end)
-                {
-                    inner_elements.push(self.editor_row(
-                        row,
-                        inner_width,
-                        inner_ctx.consumed_list_depth,
-                        theme,
-                        entity,
-                        measure_only,
-                        window,
-                        cx,
-                    ));
-                }
-            }
-            // 由内向外迭代包裹可视化引用左边框。
-            let mut wrapped = div()
-                .flex()
-                .flex_col()
-                .w(inner_width)
-                .children(inner_elements);
-            for (idx, (_, color, layer_gap)) in chain[..visual_layers].iter().enumerate().rev() {
-                let layer_w = (width - px(34. * idx as f32)).max(px(80.));
-                let bordered = div()
-                    .flex()
-                    .flex_col()
-                    .w(layer_w)
-                    .border_l(px(4.))
-                    .border_color(*color)
-                    .px(px(15.))
-                    .child(wrapped);
-                wrapped = if idx == 0 {
-                    bordered
-                } else {
-                    div()
-                        .flex()
-                        .pt(px(*layer_gap))
-                        .w_full()
-                        .child(bordered)
-                };
-            }
-            return wrapped.into_any_element();
-        }
-
         let mut body = div().flex().flex_col().w(width);
         let mut first_content = node.first_line;
         let mut end_content = node.last_line + 1;
         match node.kind {
-            K::DetailsFooter => return div().h_0().into_any_element(),
+            K::DetailsFooter => return BlockLeafOutcome::Done(div().h_0().into_any_element()),
             K::Details | K::DetailsHeader => {
                 let (next_body, expanded) = self.apply_details_container(body, node, theme, entity);
                 body = next_body;
                 if node.kind == K::DetailsHeader || !expanded {
-                    return body.into_any_element();
+                    return BlockLeafOutcome::Done(body.into_any_element());
                 }
                 first_content += 2;
                 end_content -= 1;
@@ -1009,8 +1351,7 @@ impl EditorView {
                 }
             }
             K::Code if self.is_mermaid_top_block(node) => {
-                // 抽出独立函数避免增大递归的 `render_block` 栈帧（Windows 调试构建 1 MiB 栈限）。
-                return self.render_mermaid_block(
+                return BlockLeafOutcome::Done(self.render_mermaid_block(
                     node,
                     ctx,
                     theme,
@@ -1018,7 +1359,7 @@ impl EditorView {
                     measure_only,
                     window,
                     cx,
-                );
+                ));
             }
             K::Code if self.is_math_top_block(node) => {
                 if let Some(el) = self.render_math_top_block(
@@ -1030,7 +1371,7 @@ impl EditorView {
                     window,
                     cx,
                 ) {
-                    return el;
+                    return BlockLeafOutcome::Done(el);
                 }
             }
             K::Code | K::CodeChunk { .. } => {
@@ -1043,7 +1384,7 @@ impl EditorView {
                     window,
                     cx,
                 ) {
-                    return el;
+                    return BlockLeafOutcome::Done(el);
                 }
             }
             K::Toc => {
@@ -1058,7 +1399,6 @@ impl EditorView {
                 body = self.apply_front_matter_container(body, theme);
             }
             K::Math => {
-                // 抽出独立函数避免增大递归的 `render_block` 栈帧（嵌套列表等深递归场景）。
                 if let Some(el) = self.render_math_top_block(
                     node,
                     ctx,
@@ -1068,7 +1408,7 @@ impl EditorView {
                     window,
                     cx,
                 ) {
-                    return el;
+                    return BlockLeafOutcome::Done(el);
                 }
             }
             K::Html => {
@@ -1081,7 +1421,7 @@ impl EditorView {
                     window,
                     cx,
                 ) {
-                    return el;
+                    return BlockLeafOutcome::Done(el);
                 }
             }
             K::ImageBlock => {
@@ -1094,14 +1434,35 @@ impl EditorView {
                     window,
                     cx,
                 ) {
-                    return el;
+                    return BlockLeafOutcome::Done(el);
                 }
             }
             _ => {}
         }
+        BlockLeafOutcome::Continue {
+            body: Box::new(body),
+            first_content,
+            end_content,
+        }
+    }
 
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn push_generic_container<'a>(
+        &self,
+        node: &'a TopBlock,
+        ctx: BlockRenderCtx,
+        slot: Option<Box<ListSlotWrapper>>,
+        effective_gap: f32,
+        body: Box<Div>,
+        first_content: usize,
+        end_content: usize,
+        tasks: &mut Vec<RenderTask<'a>>,
+        frames: &mut Vec<RenderFrame<'a>>,
+    ) {
         let rows = self.editor.view_rows();
         let is_footnote_def = node.kind == K::FootnoteDef;
+        let width = ctx.width;
         let inner = if node.kind == K::FrontMatter {
             (width - px(32. * self.scale.text_scale)).max(px(1.))
         } else if node.kind == K::Details {
@@ -1119,50 +1480,99 @@ impl EditorView {
         let editing_line = doc.line_at(selection.head);
         let visible_rows = rows.row(doc, node.range.start)
             ..rows.row(doc, node.range.end.saturating_sub(1).max(node.range.start)) + 1;
-
+        let mut pending: Vec<RenderTask<'a>> = Vec::new();
         let mut next = first_content;
         for child in &node.children {
-            for line in next..child.first_line {
-                if is_footnote_def
-                    && line > node.first_line
-                    && doc.line(line).1.trim().is_empty()
-                    && line != editing_line
-                {
-                    continue;
-                }
-                for row in rows.first(line).max(visible_rows.start)
-                    ..rows.first(line + 1).min(visible_rows.end)
-                {
-                    body = body.child(self.editor_row(
-                        row,
-                        inner,
-                        child_ctx.consumed_list_depth,
-                        theme,
-                        entity,
-                        measure_only,
-                        window,
-                        cx,
-                    ));
-                }
+            if next < child.first_line {
+                pending.push(RenderTask::GenericLines {
+                    start_line: next,
+                    end_line: child.first_line,
+                    visible_rows: visible_rows.clone(),
+                    width: inner,
+                    consumed_list_depth: child_ctx.consumed_list_depth,
+                    skip_blank_before_node: is_footnote_def.then_some(node.first_line),
+                    skip_blank_after_node_last: None,
+                    editing_line,
+                });
             }
             if is_footnote_def && child.kind != K::Paragraph {
                 let indent = px(16. * self.scale.text_scale);
-                let child_el = self.render_block_inner(
-                    child,
-                    child_ctx.with_width((inner - indent).max(px(80.))),
-                    0.0,
-                    theme,
-                    entity,
-                    measure_only,
-                    window,
-                    cx,
-                );
-                body = body.child(div().w_full().pl(indent).child(child_el));
+                pending.push(RenderTask::EnterBlock {
+                    node: child,
+                    ctx: child_ctx.with_width((inner - indent).max(px(80.))),
+                    extra_gap: 0.0,
+                });
+                pending.push(RenderTask::WrapIndentLast { indent });
             } else {
-                body = body.child(self.render_block_inner(
-                    child,
-                    child_ctx,
-                    0.0,
+                pending.push(RenderTask::EnterBlock {
+                    node: child,
+                    ctx: child_ctx,
+                    extra_gap: 0.0,
+                });
+            }
+            next = next.max(child.last_line + 1);
+        }
+        if next < end_content {
+            pending.push(RenderTask::GenericLines {
+                start_line: next,
+                end_line: end_content,
+                visible_rows,
+                width: inner,
+                consumed_list_depth: child_ctx.consumed_list_depth,
+                skip_blank_before_node: None,
+                skip_blank_after_node_last: is_footnote_def.then_some(node.last_line),
+                editing_line,
+            });
+        }
+        let footnote_returns_start =
+            (is_footnote_def && !node.children.is_empty()).then_some(node.range.start);
+        frames.push(RenderFrame::Generic(GenericFrame {
+            body,
+            slot,
+            effective_gap,
+            footnote_returns_start,
+            elements: Vec::new(),
+        }));
+        tasks.push(RenderTask::FinishGeneric);
+        tasks.extend(pending.into_iter().rev());
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_quote_lines(
+        &self,
+        start_line: usize,
+        end_line: usize,
+        visible_rows: std::ops::Range<usize>,
+        width: Pixels,
+        consumed_list_depth: usize,
+        insert_hidden_break_spacer: bool,
+        theme: Theme,
+        entity: &Entity<Self>,
+        measure_only: bool,
+        window: &mut Window,
+        cx: &App,
+        frame: &mut RenderFrame<'_>,
+    ) {
+        let rows = self.editor.view_rows();
+        let (doc, _) = self.editor.view();
+        for line in start_line..end_line {
+            if self.is_view_hidden_line(doc, line) {
+                continue;
+            }
+            if insert_hidden_break_spacer
+                && line > start_line
+                && self.is_view_hidden_line(doc, line - 1)
+            {
+                frame.push_element(div().h(px(13.)).into_any_element());
+            }
+            for row in
+                rows.first(line).max(visible_rows.start)..rows.first(line + 1).min(visible_rows.end)
+            {
+                frame.push_element(self.editor_row(
+                    row,
+                    width,
+                    consumed_list_depth,
                     theme,
                     entity,
                     measure_only,
@@ -1170,13 +1580,41 @@ impl EditorView {
                     cx,
                 ));
             }
-            next = next.max(child.last_line + 1);
         }
+    }
 
-        for line in next..end_content {
-            if is_footnote_def
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_generic_lines(
+        &self,
+        start_line: usize,
+        end_line: usize,
+        visible_rows: std::ops::Range<usize>,
+        width: Pixels,
+        consumed_list_depth: usize,
+        skip_blank_before_node: Option<usize>,
+        skip_blank_after_node_last: Option<usize>,
+        editing_line: usize,
+        theme: Theme,
+        entity: &Entity<Self>,
+        measure_only: bool,
+        window: &mut Window,
+        cx: &App,
+        frame: &mut RenderFrame<'_>,
+    ) {
+        let rows = self.editor.view_rows();
+        let (doc, _) = self.editor.view();
+        for line in start_line..end_line {
+            if let Some(first) = skip_blank_before_node
+                && line > first
                 && doc.line(line).1.trim().is_empty()
-                && line < node.last_line
+                && line != editing_line
+            {
+                continue;
+            }
+            if let Some(last) = skip_blank_after_node_last
+                && doc.line(line).1.trim().is_empty()
+                && line < last
                 && line != editing_line
             {
                 continue;
@@ -1184,10 +1622,10 @@ impl EditorView {
             for row in
                 rows.first(line).max(visible_rows.start)..rows.first(line + 1).min(visible_rows.end)
             {
-                body = body.child(self.editor_row(
+                frame.push_element(self.editor_row(
                     row,
-                    inner,
-                    child_ctx.consumed_list_depth,
+                    width,
+                    consumed_list_depth,
                     theme,
                     entity,
                     measure_only,
@@ -1196,15 +1634,65 @@ impl EditorView {
                 ));
             }
         }
+    }
 
-        if is_footnote_def
-            && !node.children.is_empty()
-            && let Some(ret_row) = self.render_footnote_returns_footer(node.range.start, theme, entity)
+    #[inline(never)]
+    fn step_finish_quote(
+        &self,
+        frames: &mut Vec<RenderFrame<'_>>,
+        root_el: &mut Option<AnyElement>,
+    ) {
+        let Some(RenderFrame::Quote(q)) = frames.pop() else {
+            return;
+        };
+        let mut wrapped = div()
+            .flex()
+            .flex_col()
+            .w(q.inner_width)
+            .children(q.elements);
+        for (idx, (color, layer_gap)) in q.chain.iter().enumerate().rev() {
+            let layer_w = (q.outer_width - px(34. * idx as f32)).max(px(80.));
+            let bordered = div()
+                .flex()
+                .flex_col()
+                .w(layer_w)
+                .border_l(px(4.))
+                .border_color(*color)
+                .px(px(15.))
+                .child(wrapped);
+            wrapped = if idx == 0 {
+                bordered
+            } else {
+                div()
+                    .flex()
+                    .pt(px(*layer_gap))
+                    .w_full()
+                    .child(bordered)
+            };
+        }
+        let el = finish_slot_and_outer(q.slot, q.effective_gap, wrapped.into_any_element());
+        emit_rendered_element(el, frames, root_el);
+    }
+
+    #[inline(never)]
+    fn step_finish_generic(
+        &self,
+        theme: Theme,
+        entity: &Entity<Self>,
+        frames: &mut Vec<RenderFrame<'_>>,
+        root_el: &mut Option<AnyElement>,
+    ) {
+        let Some(RenderFrame::Generic(mut g)) = frames.pop() else {
+            return;
+        };
+        let mut body = (*g.body).children(g.elements);
+        if let Some(start) = g.footnote_returns_start
+            && let Some(ret_row) = self.render_footnote_returns_footer(start, theme, entity)
         {
             body = body.child(ret_row);
         }
-
-        body.into_any_element()
+        let el = finish_slot_and_outer(g.slot.take(), g.effective_gap, body.into_any_element());
+        emit_rendered_element(el, frames, root_el);
     }
 
     #[inline(never)]
