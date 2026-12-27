@@ -36,7 +36,7 @@ impl SidebarView {
         let viewport = window.viewport_size();
         let menu_w = 196.0_f32;
         let menu_h = match target {
-            ContextTarget::File(_) => 256.0_f32,
+            ContextTarget::File(_) => 320.0_f32,
             ContextTarget::Folder(_) => 210.0_f32,
             ContextTarget::Empty => 126.0_f32,
         };
@@ -138,6 +138,8 @@ impl SidebarView {
                 let f4 = file.clone();
                 let f5 = file.clone();
                 let f6 = file.clone();
+                let other_pane = file.clone();
+                let new_window = file.clone();
                 surface = surface
                     .child(
                         MenuItem::new("ctx-file-open", "打开")
@@ -145,6 +147,22 @@ impl SidebarView {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.close_context_menu(cx);
                                 this.open_path_smart(f1.clone(), cx);
+                            })),
+                    )
+                    .child(
+                        MenuItem::new("ctx-file-other-pane", "在另一分屏打开")
+                            .leading_icon(icons::SPLIT_HORIZONTAL)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_context_menu(cx);
+                                cx.emit(SidebarEvent::OpenFileInOtherPane(other_pane.clone()));
+                            })),
+                    )
+                    .child(
+                        MenuItem::new("ctx-file-new-window", "在新窗口打开")
+                            .leading_icon(icons::NEW_WINDOW)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_context_menu(cx);
+                                cx.emit(SidebarEvent::OpenFileInNewWindow(new_window.clone()));
                             })),
                     )
                     .child(

@@ -271,6 +271,9 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
     }
 
     pub(super) fn fallback_content_width(&self) -> f32 {
+        if let Some(width) = self.pane_content_width() {
+            return width;
+        }
         self.editor
             .measured_width_bits
             .map(f32::from_bits)

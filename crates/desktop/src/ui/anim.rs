@@ -18,6 +18,14 @@ pub const PAGE: Duration = Duration::from_millis(220);
 pub const THUMB: Duration = Duration::from_millis(240);
 /// 侧栏展开与收起。
 pub const SIDEBAR: Duration = Duration::from_millis(280);
+/// 激活胶囊的平移和伸缩。
+pub const TAB_PILL: Duration = Duration::from_millis(260);
+/// 同栏拖拽时的胶囊让位。
+pub const TAB_REORDER: Duration = Duration::from_millis(220);
+/// 分屏放置区滑移及分隔线复位。
+pub const SPLIT_DROP: Duration = Duration::from_millis(250);
+/// 标签轨道溢出时的横向滚动。
+pub const TAB_SCROLL: Duration = Duration::from_millis(200);
 /// 大纲分组折叠。
 pub const FOLD: Duration = Duration::from_millis(220);
 /// 任务勾选框缩放。

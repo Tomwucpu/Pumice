@@ -232,6 +232,7 @@ pub struct EditorView {
     pub doc_path: Option<PathBuf>,
     pub pending_pictures: Vec<PendingPicture>,
     pub sidebar_reserved_w: f32,
+    pane_width_override: Option<f32>,
     pub scale: EditorScale,
     pub zoom_by_mouse: bool,
     pub bottom_inset: f32,
@@ -283,6 +284,7 @@ impl EditorView {
             doc_path: None,
             pending_pictures: Vec::new(),
             sidebar_reserved_w: 0.0,
+            pane_width_override: None,
             scale: EditorScale::default(),
             zoom_by_mouse: false,
             bottom_inset: metrics::CONTENT_FOOTER_H + 8.0,
@@ -376,6 +378,22 @@ impl EditorView {
         self.sidebar_reserved_w = width;
     }
 
+    /// 双屏以实际分栏宽度计算正文列宽，单屏沿用窗口宽度。
+    pub fn set_pane_width(&mut self, width: Option<f32>, cx: &mut Context<Self>) {
+        if self.pane_width_override != width {
+            self.pane_width_override = width;
+            cx.notify();
+        }
+    }
+
+    fn pane_content_width(&self) -> Option<f32> {
+        self.pane_width_override.map(|width| {
+            (width - metrics::DOC_PAD_X * 2.)
+                .max(200.)
+                .min(metrics::doc_max_width(width) - metrics::DOC_PAD_X * 2.)
+        })
+    }
+
     pub fn set_preserve_active_selection(&mut self, preserve: bool, cx: &mut Context<Self>) {
         if self.preserve_active_selection != preserve {
             self.preserve_active_selection = preserve;
@@ -432,11 +450,13 @@ impl Render for EditorView {
         }
         self.suggest.emoji.scroll.advance(window);
         let vp_w = window.viewport_size().width;
-        let width = (vp_w - px(self.sidebar_reserved_w) - px(metrics::DOC_PAD_X * 2.))
+        let width = self.pane_content_width().map(px).unwrap_or_else(|| {
+            (vp_w - px(self.sidebar_reserved_w) - px(metrics::DOC_PAD_X * 2.))
             .max(px(200.))
             .min(px(
                 metrics::doc_max_width(f32::from(vp_w)) - metrics::DOC_PAD_X * 2.,
-            ));
+            ))
+        });
         if self.picture.lightbox.is_some() {
             let dark = cx.theme().dark;
             self.sync_lightbox_theme(dark, cx);

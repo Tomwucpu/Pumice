@@ -145,7 +145,7 @@ impl FindBarState {
         Some((self.current, self.hits[self.current].start))
     }
 
-    pub fn render(&self, entity: &Entity<Workspace>, cx: &App) -> Option<AnyElement> {
+    pub fn render(&self, pane_width: f32, entity: &Entity<Workspace>, cx: &App) -> Option<AnyElement> {
         if !self.open {
             return None;
         }
@@ -169,10 +169,13 @@ impl FindBarState {
             format!("{}/{}", self.current + 1, self.hits.len())
         };
 
+        let width = (pane_width - 24.).clamp(1., 420.);
+        let compact = width < 305.;
         let bar = div()
             .id("find-bar")
-            .h(px(metrics::FIND_H))
-            .w(px(420.))
+            .min_h(px(metrics::FIND_H))
+            .w(px(width))
+            .when(compact, |el| el.flex_wrap().py(px(5.)))
             .px(px(10.))
             .rounded(px(9.))
             .bg(theme.surfaces.window_bg)
@@ -200,7 +203,7 @@ impl FindBarState {
                 }
             })
             .child(icons::icon(icons::SEARCH, 13.5, theme.text.muted))
-            .child(div().flex_1().min_w_0().child(self.field.clone()))
+            .child(div().flex_1().min_w(px(60.)).child(self.field.clone()))
             .child(
                 IconButton::new("find-opt-case", icons::CASE_SENSITIVE)
                     .size(IconButtonSize::Xs)
@@ -283,7 +286,7 @@ impl FindBarState {
         Some(
             div()
                 .absolute()
-                .top(px(metrics::TITLEBAR_H + 10.))
+                .top(px(10.))
                 .right(px(18.))
                 .child(anim::fade_slide_in(
                     bar,

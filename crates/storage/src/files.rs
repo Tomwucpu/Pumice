@@ -200,11 +200,42 @@ impl Store {
 
     /// 仅清理指定窗口自身的崩溃恢复会话文件，避免误删遗留根目录 `draft.json` 或其他窗口草稿。
     pub fn clear_window_draft(&self, window_id: u64) -> Result<()> {
-        let path = self.window_draft_path(window_id);
-        match fs::remove_file(&path) {
-            Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err.into()),
-            _ => Ok(()),
+        self.remove_pending_draft(&self.window_draft_path(window_id))
+    }
+
+    /// 标签移动到另一分屏时继续使用原草稿路径。
+    pub fn tab_draft_path(&self, window_id: u64, tab_id: u64) -> PathBuf {
+        self.drafts_dir().join(format!("session-{window_id}-{tab_id}.json"))
+    }
+
+    pub fn is_tab_draft_path(&self, window_id: u64, tab_id: u64, path: &Path) -> bool {
+        same_draft_path(path, &self.tab_draft_path(window_id, tab_id))
+    }
+
+    pub fn save_tab_draft(&self, window_id: u64, tab_id: u64, draft: &Draft) -> Result<()> {
+        self.ensure_drafts_dir()?;
+        let path = self.tab_draft_path(window_id, tab_id);
+        prepare_file(&path, &serde_json::to_vec(draft)?)?.persist(&path)?;
+        Ok(())
+    }
+
+    /// 先落盘再移除原记录，失败时仍可从原路径恢复。
+    pub fn handoff_pending_tab_draft(
+        &self,
+        window_id: u64,
+        tab_id: u64,
+        old_path: &Path,
+        draft: &Draft,
+    ) -> Result<()> {
+        self.save_tab_draft(window_id, tab_id, draft)?;
+        if !self.is_tab_draft_path(window_id, tab_id, old_path) {
+            let _ = self.remove_pending_draft(old_path);
         }
+        Ok(())
+    }
+
+    pub fn clear_tab_draft(&self, window_id: u64, tab_id: u64) -> Result<()> {
+        self.remove_pending_draft(&self.tab_draft_path(window_id, tab_id))
     }
 
     /// 按路径删除单条待恢复草稿元数据文件。
@@ -491,6 +522,29 @@ mod tests {
             pictures: Vec::new(),
             caret: 0,
         }
+    }
+
+    #[test]
+    fn tab_drafts_coexist_and_handoff_by_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::from_root(temp.path().to_path_buf());
+        let draft = sample_draft("标签");
+        store.save_draft(&draft).unwrap();
+        store.save_window_draft(1, &draft).unwrap();
+        store.save_tab_draft(1, 1, &draft).unwrap();
+        store.save_tab_draft(1, 2, &draft).unwrap();
+        assert_eq!(store.list_pending_drafts().unwrap().len(), 4);
+
+        let source = store.tab_draft_path(1, 1);
+        store.handoff_pending_tab_draft(2, 3, &source, &draft).unwrap();
+        assert!(!source.exists());
+        let target = store.tab_draft_path(2, 3);
+        store.handoff_pending_tab_draft(2, 3, &target, &draft).unwrap();
+        assert!(target.exists());
+        store.clear_tab_draft(1, 2).unwrap();
+        assert_eq!(store.list_pending_drafts().unwrap().len(), 3);
+        assert!(store.window_draft_path(1).exists());
+        assert!(store.draft().unwrap().is_some());
     }
 
     #[test]

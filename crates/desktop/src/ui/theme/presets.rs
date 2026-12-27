@@ -61,6 +61,8 @@ pub fn light() -> Theme {
         dark: false,
         surfaces: SurfaceTokens {
             window_bg: rgb(0xffffff),
+            titlebar_bg: rgb(0xf1f4f9),
+            tab_active_bg: rgb(0xffffff),
             panel_bg: rgb(0xf8f9fc),
             head_bg: rgb(0xedf0f8),
             seg_bg: rgb(0xecf0f7),
@@ -82,6 +84,7 @@ pub fn light() -> Theme {
             strong: rgb(0xcdd3df),
             rule: rgb(0xe2e6ee),
             heading_rule: rgb(0xb8c0ce),
+            tab_divider: rgba(0x1b1f281c),
         },
         accent: AccentTokens {
             primary: rgb(0x31508c),
@@ -95,6 +98,8 @@ pub fn light() -> Theme {
             active: rgba(0x18223813),
             find: rgba(0xffd04a57),
             find_current: rgba(0xffc13099),
+            tab_hover: rgba(0x1822380d),
+            drop_zone_bg: rgba(0x31508c14),
         },
         syntax: SyntaxTokens {
             added: rgb(0x176733),
@@ -155,6 +160,8 @@ pub fn dark() -> Theme {
         dark: true,
         surfaces: SurfaceTokens {
             window_bg: rgb(0x181b20),
+            titlebar_bg: rgb(0x14171d),
+            tab_active_bg: rgb(0x272d38),
             panel_bg: rgb(0x1f2229),
             head_bg: rgb(0x282e39),
             seg_bg: rgb(0x171a21),
@@ -176,6 +183,7 @@ pub fn dark() -> Theme {
             strong: rgb(0x49515f),
             rule: rgb(0x2f3542),
             heading_rule: rgb(0x555e6e),
+            tab_divider: rgba(0xffffff1a),
         },
         accent: AccentTokens {
             primary: rgb(0x7fa8e0),
@@ -189,6 +197,8 @@ pub fn dark() -> Theme {
             active: rgba(0xffffff17),
             find: rgba(0xffcd502b),
             find_current: rgba(0xffc84652),
+            tab_hover: rgba(0xffffff0e),
+            drop_zone_bg: rgba(0x7fa8e01c),
         },
         syntax: SyntaxTokens {
             added: rgb(0x83d999),

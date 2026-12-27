@@ -3,6 +3,23 @@ use std::fs;
 use pumice_storage::*;
 
 #[test]
+fn workspace_session_is_backward_compatible_and_round_trips() {
+    let legacy: Settings = serde_json::from_str(r#"{"appearance":"dark"}"#).unwrap();
+    assert_eq!(legacy.workspace_session, WorkspaceSessionSettings::default());
+    let mut settings: Settings = serde_json::from_str(
+        r#"{"workspace_session":{"left_tabs":["甲.md"],"right_tabs":["乙.md"],"active_right":0}}"#,
+    ).unwrap();
+    assert_eq!(settings.workspace_session.clamped_split_ratio(), 50.0);
+    let serialized = serde_json::to_string(&settings).unwrap();
+    let restored: Settings = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(settings.workspace_session, restored.workspace_session);
+    for (ratio, expected) in [(0.0, 26.0), (100.0, 74.0), (f32::NAN, 50.0)] {
+        settings.workspace_session.split_ratio = ratio;
+        assert_eq!(settings.workspace_session.clamped_split_ratio(), expected);
+    }
+}
+
+#[test]
 fn stale_save_preserves_external_changes_and_bom_round_trips() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("文档.md");

@@ -577,6 +577,35 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
         }
     }
 
+    /// 在判定是否需要保存确认前，将临时编辑提交到正文。
+    pub fn commit_workspace_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let other_focus = window.focused(cx);
+        table::grid_commit(self, window, cx);
+        code_block::commit_lang_edit(self, None, window, cx);
+        if let Some(focus) = other_focus {
+            focus.focus(window);
+        }
+    }
+
+    /// 提交临时编辑并清除仅属于当前显示分屏的浮层和查找高亮。
+    pub fn leave_workspace_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let other_focus = window.focused(cx);
+        self.commit_workspace_tab(window, cx);
+        self.close_lightbox(window, cx);
+        self.clear_footnote_tip(cx);
+        table::grid_leave(self, window, cx);
+        self.clear_composition(cx);
+        self.suggest.emoji.clear();
+        self.suggest.fence.clear();
+        self.editor.hits.clear();
+        self.editor.hit = None;
+        self.set_overlay_state(false, false, cx);
+        if let Some(focus) = other_focus {
+            focus.focus(window);
+        }
+        cx.notify();
+    }
+
     pub fn handle_esc_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.picture.lightbox.is_some() {
             self.close_lightbox(window, cx);

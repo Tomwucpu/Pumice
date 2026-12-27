@@ -5,38 +5,48 @@ use std::{cell::Cell, rc::Rc};
 use gpui::{prelude::*, *};
 use pumice_storage::ShortcutCommandId;
 
-use super::Workspace;
+use super::{Workspace, files::PaneId};
 use crate::ui::{
-    AppShortcuts, IconButton, IconButtonSize, anim, icons,
+    AppShortcuts, IconButton, IconButtonSize, icons,
     theme::{ActiveTheme, fade, metrics},
 };
 
-const LEFT_CONTROLS_W: f32 = 10.0 + 28.0 + 4.0 + 28.0 + 4.0 + 28.0;
-const TITLE_OFFSET_AFTER_SIDEBAR: f32 = 14.0;
-const TITLE_GAP_AFTER_ICONS: f32 = 10.0;
+pub const LEFT_CONTROLS_W: f32 = 10.0 + 28.0 * 5.0 + 4.0 * 4.0;
+pub const WINDOW_CONTROLS_W: f32 = 44.0 * 3.0;
 
-/// 根据当前侧边栏实时宽度计算左侧按钮与文档标题之间的占位宽度，
-/// 展开时将标题对齐到内容区左侧，收缩时紧靠左侧图标且不发生重叠。
+/// 侧栏展开时让标签起点与编辑区对齐。
 pub fn title_spacer_width(sidebar_w: f32) -> f32 {
-    (sidebar_w + TITLE_OFFSET_AFTER_SIDEBAR - LEFT_CONTROLS_W).max(TITLE_GAP_AFTER_ICONS)
+    (sidebar_w - LEFT_CONTROLS_W).max(10.0)
+}
+
+pub fn drag_area(id: impl Into<ElementId>, owner: &Entity<Workspace>) -> Stateful<Div> {
+    let owner = owner.clone();
+    div()
+        .id(id)
+        .h_full()
+        .window_control_area(WindowControlArea::Drag)
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            if event.click_count == 2 {
+                cx.stop_propagation();
+                owner.update(cx, |this, cx| this.new_tab(PaneId::Left, window, cx));
+            }
+        })
 }
 
 pub struct TitlebarProps {
-    pub doc_name: String,
-    pub dirty: bool,
     pub file_menu_open: bool,
     pub file_menu_trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub view_menu_open: bool,
     pub view_menu_trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub sidebar_open: bool,
     pub sidebar_width: f32,
-    pub sidebar_generation: usize,
     pub is_dark: bool,
     pub is_maximized: bool,
 }
 
 pub fn render_titlebar(
     props: TitlebarProps,
+    tabs: AnyElement,
     entity: &Entity<Workspace>,
     cx: &App,
 ) -> AnyElement {
@@ -49,29 +59,17 @@ pub fn render_titlebar(
     let trigger_bounds = props.file_menu_trigger_bounds;
     let view_trigger_bounds = props.view_menu_trigger_bounds;
 
-    let title = if props.dirty {
-        format!("{} •", props.doc_name)
-    } else {
-        props.doc_name
-    };
-
     div()
         .id("titlebar")
         .h(px(metrics::TITLEBAR_H))
         .w_full()
         .flex_shrink_0()
-        .bg(theme.surfaces.window_bg)
+        .bg(theme.surfaces.titlebar_bg)
         .border_b_1()
         .border_color(fade(theme.borders.subtle, 0.8))
         .flex()
         .items_center()
-        .child(
-            div()
-                .w(px(10.))
-                .h_full()
-                .flex_shrink_0()
-                .window_control_area(WindowControlArea::Drag),
-        )
+        .child(drag_area("tb-left-pad", entity).w(px(10.)).flex_shrink_0())
         .child(
             div()
                 .flex()
@@ -143,64 +141,15 @@ pub fn render_titlebar(
                             .absolute()
                             .inset_0(),
                         ),
-                ),
-        )
-        .child({
-            let sidebar_open = props.sidebar_open;
-            let sidebar_width = props.sidebar_width;
-            let generation = props.sidebar_generation;
-            div()
-                .id("tb-title-spacer")
-                .h_full()
-                .flex_shrink_0()
-                .window_control_area(WindowControlArea::Drag)
-                .with_animation(
-                    ("tb-title-spacer", generation),
-                    anim::eased(anim::SIDEBAR),
-                    move |el, delta| {
-                        let current_w = if generation == 0 {
-                            if sidebar_open { sidebar_width } else { 0.0 }
-                        } else if sidebar_open {
-                            anim::lerp(0.0, sidebar_width, delta)
-                        } else {
-                            anim::lerp(sidebar_width, 0.0, delta)
-                        };
-                        el.w(px(title_spacer_width(current_w)))
-                    },
                 )
-        })
-        .child(
-            div()
-                .flex_1()
-                .h_full()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .justify_start()
-                .pr(px(12.))
-                .window_control_area(WindowControlArea::Drag)
-                .child(
-                    div()
-                        .max_w_full()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text.secondary)
-                        .child(title),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     IconButton::new(
                         "tb-theme",
-                        if props.is_dark { icons::SUN } else { icons::MOON },
+                        if props.is_dark {
+                            icons::SUN
+                        } else {
+                            icons::MOON
+                        },
                     )
                     .size(IconButtonSize::Lg)
                     .tooltip(if props.is_dark {
@@ -215,22 +164,23 @@ pub fn render_titlebar(
                 .child(
                     IconButton::new("tb-settings", icons::SETTINGS)
                         .size(IconButtonSize::Lg)
-                        .tooltip(cx.tooltip_with_shortcut(
-                            "偏好设置",
-                            ShortcutCommandId::AppOpenSettings,
-                        ))
+                        .tooltip(
+                            cx.tooltip_with_shortcut(
+                                "偏好设置",
+                                ShortcutCommandId::AppOpenSettings,
+                            ),
+                        )
                         .on_click(move |_, window, cx| {
                             owner_settings.update(cx, |this, cx| this.open_settings(window, cx));
                         }),
                 ),
         )
         .child(
-            div()
-                .w(px(8.))
-                .h_full()
-                .flex_shrink_0()
-                .window_control_area(WindowControlArea::Drag),
+            drag_area("tb-title-spacer", entity)
+                .w(px(title_spacer_width(props.sidebar_width)))
+                .flex_shrink_0(),
         )
+        .child(tabs)
         .child({
             let min_btn = IconButton::new("win-min", icons::MINIMIZE)
                 .window_control(WindowControlArea::Min)
@@ -275,16 +225,14 @@ pub fn render_titlebar(
 
 #[cfg(test)]
 mod tests {
-    use super::{LEFT_CONTROLS_W, TITLE_OFFSET_AFTER_SIDEBAR, title_spacer_width};
+    use super::{LEFT_CONTROLS_W, title_spacer_width};
 
     #[test]
     fn title_spacer_tracks_sidebar_and_clamps_near_left_icons() {
         assert_eq!(title_spacer_width(0.0), 10.0);
         assert_eq!(title_spacer_width(40.0), 10.0);
-        assert_eq!(title_spacer_width(268.0), 180.0);
-        assert_eq!(
-            LEFT_CONTROLS_W + title_spacer_width(268.0),
-            268.0 + TITLE_OFFSET_AFTER_SIDEBAR
-        );
+        assert_eq!(LEFT_CONTROLS_W, 166.0);
+        assert_eq!(title_spacer_width(268.0), 102.0);
+        assert_eq!(LEFT_CONTROLS_W + title_spacer_width(268.0), 268.0);
     }
 }

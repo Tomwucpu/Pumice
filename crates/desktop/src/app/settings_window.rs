@@ -389,7 +389,7 @@ impl Render for SettingsWindow {
             ));
         }
         if window.is_window_active()
-            && let Some(tooltip_el) = crate::ui::render_active_tooltip(cx)
+            && let Some(tooltip_el) = crate::ui::render_active_tooltip(window, cx)
         {
             root = root.child(tooltip_el);
         }

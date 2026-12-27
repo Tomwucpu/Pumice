@@ -11,11 +11,11 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
-use gpui::{Context, Task};
+use gpui::{AnyView, Context, Entity, Subscription, Task};
 use pumice_core::{EditOptions, MarkdownOptions};
 use pumice_storage::{
-    Draft, MAX_RECENT_FILES, PendingPicture, Settings, Store, disk_hash, format_image_reference,
-    prepare_pictures, stage, write_document,
+    Draft, ImageSettings, MAX_RECENT_FILES, PendingPicture, Settings, Store, disk_hash,
+    format_image_reference, prepare_pictures, stage, write_document,
 };
 
 /// 单次图片插入预处理结果。
@@ -26,6 +26,7 @@ pub struct PreparedPicture {
 }
 
 use super::{AppHub, Workspace};
+use crate::features::editor::EditorView;
 
 #[derive(Clone, Debug)]
 pub enum Destination {
@@ -34,9 +35,27 @@ pub enum Destination {
     OpenAt(PathBuf, usize),
     EnterPreview,
     Close,
+    ContinueClose,
 }
 
-/// 单窗口草稿后台 I/O 并发闸门：用单调序号淘汰过时任务，并用互斥锁序列化落盘与清理操作。
+/// 打开时使用规范路径比较，保留原始路径用于显示与写盘。
+pub fn document_path_key(path: &Path) -> String {
+    let path = fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_owned());
+    let value = path.to_string_lossy();
+    #[cfg(windows)]
+    return value.replace('/', "\\").to_lowercase();
+    #[cfg(not(windows))]
+    value.into_owned()
+}
+
+pub fn first_free_untitled(indices: impl IntoIterator<Item = u32>) -> u32 {
+    let used: std::collections::HashSet<_> = indices.into_iter().collect();
+    (1..).find(|index| !used.contains(index)).unwrap()
+}
+
+/// 单标签草稿后台 I/O 并发闸门：用单调序号淘汰过时任务，并用互斥锁序列化落盘与清理操作。
 #[derive(Default)]
 struct DraftIoGate {
     latest_seq: AtomicU64,
@@ -75,7 +94,7 @@ fn execute_draft_write(
     gate: &DraftIoGate,
     seq: u64,
     store: &Store,
-    window_id: u64,
+    key: (u64, u64),
     draft: &Draft,
     archive_name: Option<&str>,
     handoff_from: Option<&Path>,
@@ -85,9 +104,9 @@ fn execute_draft_write(
         return Ok(false);
     }
     if let Some(old_path) = handoff_from {
-        store.handoff_pending_draft(window_id, old_path, draft)?;
+        store.handoff_pending_tab_draft(key.0, key.1, old_path, draft)?;
     } else {
-        store.save_window_draft(window_id, draft)?;
+        store.save_tab_draft(key.0, key.1, draft)?;
     }
     gate.last_written_seq.store(seq, Ordering::Release);
     if let Some(archive) = archive_name {
@@ -101,85 +120,132 @@ fn execute_draft_discard(
     gate: &DraftIoGate,
     seq: u64,
     store: &Store,
-    window_id: u64,
+    key: (u64, u64),
     recovery_paths: &[PathBuf],
 ) -> Result<()> {
     let _io = gate.lock_io();
     // 已排队但尚未成功的新写入不会覆盖磁盘上的旧草稿，旧草稿仍需清理。
     let mut result = if gate.last_written_seq() < seq {
-        store.clear_window_draft(window_id)
+        store.clear_tab_draft(key.0, key.1)
     } else {
         Ok(())
     };
     for path in recovery_paths {
-        if !store.is_window_draft_path(window_id, path) {
+        if !store.is_tab_draft_path(key.0, key.1, path) {
             result = result.and(store.remove_pending_draft(path));
         }
     }
     result
 }
 
-pub struct DocumentSession {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TabId(pub u64);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PaneId {
+    #[default]
+    Left,
+    Right,
+}
+
+impl PaneId {
+    pub fn other(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+}
+
+pub struct DocumentTab {
+    pub id: TabId,
+    pub editor: Entity<EditorView>,
+    pub editor_view: AnyView,
+    pub doc: TabDocState,
+    pub _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Default)]
+pub struct PaneState {
+    pub tabs: Vec<DocumentTab>,
+    pub active_id: TabId,
+}
+
+/// 两个分栏按原顺序归并，返回目标栏的激活项。
+pub fn merge_pane_tabs<T>(
+    left: &mut Vec<T>,
+    right: &mut Vec<T>,
+    active: [TabId; 2],
+    keep: PaneId,
+) -> TabId {
+    left.append(right);
+    match keep {
+        PaneId::Left => active[0],
+        PaneId::Right => active[1],
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum EmptyPaneAction {
+    Keep,
+    NewBlank,
+    Collapse(PaneId),
+}
+
+pub fn after_tab_removal(split: bool, left_empty: bool, right_empty: bool) -> EmptyPaneAction {
+    match (split, left_empty, right_empty) {
+        (true, true, false) => EmptyPaneAction::Collapse(PaneId::Right),
+        (true, false, true) => EmptyPaneAction::Collapse(PaneId::Left),
+        (_, true, true) => EmptyPaneAction::NewBlank,
+        _ => EmptyPaneAction::Keep,
+    }
+}
+
+impl PaneState {
+    pub fn active(&self) -> Option<&DocumentTab> {
+        self.tabs.iter().find(|tab| tab.id == self.active_id)
+    }
+
+    // 删除激活项后优先选择它右侧的邻居。
+    pub fn remove(&mut self, index: usize) -> DocumentTab {
+        let tab = self.tabs.remove(index);
+        if tab.id == self.active_id {
+            self.active_id = self
+                .tabs
+                .get(index)
+                .or_else(|| self.tabs.last())
+                .map_or(TabId::default(), |tab| tab.id);
+        }
+        tab
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum CloseSequence {
+    CloseTab(TabId),
+    CloseOthers { pane: PaneId, keep: TabId },
+    CloseWindow,
+}
+
+pub struct WindowSession {
     pub window_id: u64,
     pub store: Option<Store>,
     pub settings: Settings,
-    pub path: Option<PathBuf>,
-    pub bom: bool,
-    pub hash: Option<[u8; 32]>,
-    pub pending: Vec<PendingPicture>,
-    pub conflict: bool,
     pub modal: bool,
     pub closing: bool,
-    pub saving: bool,
     pub notice: Option<String>,
-    pub draft_timer: Option<Task<()>>,
-    pub draft_archive_name: Option<String>,
-    draft_gate: Arc<DraftIoGate>,
-    draft_write_in_flight: bool,
-    recovered_draft_path: Option<PathBuf>,
-    last_draft_discard_seq: u64,
-    pending_draft_discard: Option<DraftDiscard>,
-    pub auto_save_timer: Option<Task<()>>,
-    pub activation_check: Option<Task<()>>,
-    pub open_seq: u64,
-    pub open_task: Option<Task<()>>,
 }
 
-impl DocumentSession {
+impl WindowSession {
     pub fn new(window_id: u64, settings: Settings) -> Self {
         Self {
             window_id,
             store: Store::local().ok(),
             settings,
-            path: None,
-            bom: false,
-            hash: None,
-            pending: Vec::new(),
-            conflict: false,
             modal: false,
             closing: false,
-            saving: false,
             notice: None,
-            draft_timer: None,
-            draft_archive_name: None,
-            draft_gate: Arc::default(),
-            draft_write_in_flight: false,
-            recovered_draft_path: None,
-            last_draft_discard_seq: 0,
-            pending_draft_discard: None,
-            auto_save_timer: None,
-            activation_check: None,
-            open_seq: 0,
-            open_task: None,
         }
-    }
-
-    pub fn display_name(&self) -> String {
-        self.path
-            .as_deref()
-            .and_then(Path::file_name)
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "未命名".into())
     }
 
     pub fn markdown_options(&self) -> MarkdownOptions {
@@ -245,6 +311,84 @@ impl DocumentSession {
         self.update_settings(|settings| settings.recent.clear(), cx);
         AppHub::schedule_save_settings(cx);
     }
+}
+
+pub struct TabDocState {
+    window_id: u64,
+    pub tab_id: TabId,
+    store: Option<Store>,
+    pub path: Option<PathBuf>,
+    pub opening_path: Option<PathBuf>,
+    pub opening_caret: Option<usize>,
+    pub untitled_index: u32,
+    pub bom: bool,
+    pub hash: Option<[u8; 32]>,
+    pub pending: Vec<PendingPicture>,
+    pub conflict: bool,
+    pub saving: bool,
+    draft_timer: Option<Task<()>>,
+    draft_archive_name: Option<String>,
+    draft_gate: Arc<DraftIoGate>,
+    draft_write_in_flight: bool,
+    recovered_draft_path: Option<PathBuf>,
+    last_draft_discard_seq: u64,
+    pending_draft_discard: Option<DraftDiscard>,
+    pub auto_save_timer: Option<Task<()>>,
+    activation_check: Option<Task<()>>,
+    pub open_seq: u64,
+    pub open_task: Option<Task<()>>,
+}
+
+impl TabDocState {
+    pub fn new(window_id: u64, tab_id: TabId, store: Option<Store>, untitled_index: u32) -> Self {
+        Self {
+            window_id,
+            tab_id,
+            store,
+            untitled_index,
+            path: None,
+            opening_path: None,
+            opening_caret: None,
+            bom: false,
+            hash: None,
+            pending: Vec::new(),
+            conflict: false,
+            saving: false,
+            draft_timer: None,
+            draft_archive_name: None,
+            draft_gate: Arc::default(),
+            draft_write_in_flight: false,
+            recovered_draft_path: None,
+            last_draft_discard_seq: 0,
+            pending_draft_discard: None,
+            auto_save_timer: None,
+            activation_check: None,
+            open_seq: 0,
+            open_task: None,
+        }
+    }
+
+    pub fn display_name(&self) -> String {
+        self.path
+            .as_ref()
+            .or(self.opening_path.as_ref())
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| match self.untitled_index {
+                0 | 1 => "未命名".into(),
+                index => format!("未命名-{index}"),
+            })
+    }
+
+    pub fn tooltip_text(&self) -> String {
+        self.path
+            .as_ref()
+            .or(self.opening_path.as_ref())
+            .map_or_else(
+                || self.display_name(),
+                |path| path.to_string_lossy().into_owned(),
+            )
+    }
 
     /// 只有出现新的清理范围时才推进序号，重复清理继续等待原任务。
     fn prepare_draft_discard(&mut self) -> Option<DraftDiscard> {
@@ -274,19 +418,23 @@ impl DocumentSession {
         let Some(store) = self.store.clone() else {
             return;
         };
-        let window_id = self.window_id;
+        let tab_id = self.tab_id;
+        let key = (self.window_id, tab_id.0);
         let gate = self.draft_gate.clone();
         let seq = discard.seq;
         cx.spawn(async move |weak, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    execute_draft_discard(&gate, seq, &store, window_id, &discard.recovery_paths)
+                    execute_draft_discard(&gate, seq, &store, key, &discard.recovery_paths)
                 })
                 .await;
             _ = weak.update(cx, |this, cx| {
-                let pending_seq = this
-                    .session
+                let Some(tab) = this.tab_by_id_mut(tab_id) else {
+                    return;
+                };
+                let pending_seq = tab
+                    .doc
                     .pending_draft_discard
                     .as_ref()
                     .map(|pending| pending.seq);
@@ -294,7 +442,7 @@ impl DocumentSession {
                     return;
                 }
                 match result {
-                    Ok(()) => this.session.pending_draft_discard = None,
+                    Ok(()) => tab.doc.pending_draft_discard = None,
                     Err(error) => this.note(format!("无法清理恢复草稿：{error:#}"), cx),
                 }
             });
@@ -310,7 +458,7 @@ impl DocumentSession {
                 &self.draft_gate,
                 discard.seq,
                 store,
-                self.window_id,
+                (self.window_id, self.tab_id.0),
                 &discard.recovery_paths,
             )
             .is_ok()
@@ -341,7 +489,8 @@ impl DocumentSession {
         let Some(store) = self.store.clone() else {
             return;
         };
-        let window_id = self.window_id;
+        let tab_id = self.tab_id;
+        let key = (self.window_id, tab_id.0);
         let gate = self.draft_gate.clone();
         let seq = gate.next_seq();
         self.draft_write_in_flight = true;
@@ -356,29 +505,34 @@ impl DocumentSession {
                         &bg_gate,
                         seq,
                         &store,
-                        window_id,
+                        key,
                         &draft,
                         archive_name.as_deref(),
                         bg_handoff.as_deref(),
                     )
                 })
                 .await;
-            _ = weak.update(cx, |this, cx| match result {
-                Ok(true) => {
-                    if let Some(old) = handoff_from
-                        && this.session.recovered_draft_path.as_ref() == Some(&old)
-                    {
-                        this.session.recovered_draft_path = None;
+            _ = weak.update(cx, |this, cx| {
+                let Some(tab) = this.tab_by_id_mut(tab_id) else {
+                    return;
+                };
+                match result {
+                    Ok(true) => {
+                        if let Some(old) = handoff_from
+                            && tab.doc.recovered_draft_path.as_ref() == Some(&old)
+                        {
+                            tab.doc.recovered_draft_path = None;
+                        }
+                        if tab.doc.draft_gate.is_current(seq) {
+                            tab.doc.draft_write_in_flight = false;
+                        }
                     }
-                    if this.session.draft_gate.is_current(seq) {
-                        this.session.draft_write_in_flight = false;
-                    }
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    if this.session.draft_gate.is_current(seq) {
-                        this.session.draft_write_in_flight = false;
-                        this.note(format!("无法保存恢复草稿：{error:#}"), cx);
+                    Ok(false) => {}
+                    Err(error) => {
+                        if tab.doc.draft_gate.is_current(seq) {
+                            tab.doc.draft_write_in_flight = false;
+                            this.note(format!("无法保存恢复草稿：{error:#}"), cx);
+                        }
                     }
                 }
             });
@@ -390,116 +544,94 @@ impl DocumentSession {
         if self.store.is_none() {
             return;
         }
+        let tab_id = self.tab_id;
         self.draft_timer = Some(cx.spawn(async move |weak, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(650))
                 .await;
             _ = weak.update(cx, |this, cx| {
-                let (dirty, source, caret) = {
-                    let ed = &this.editor.read(cx).editor;
-                    (
-                        ed.doc.is_dirty(),
-                        ed.doc.snapshot().to_string(),
-                        ed.selection.head,
-                    )
+                let default_ext = this.session.settings.file.effective_extension().to_owned();
+                let Some(tab) = this.tab_by_id_mut(tab_id) else {
+                    return;
                 };
-                if !dirty {
-                    this.session.discard_draft(cx);
+                let ed = &tab.editor.read(cx).editor;
+                if !ed.doc.is_dirty() {
+                    tab.doc.discard_draft(cx);
                     return;
                 }
-                let archive_name = this
-                    .session
+                let draft = Draft {
+                    path: tab.doc.path.clone(),
+                    bom: tab.doc.bom,
+                    disk_hash: tab.doc.hash,
+                    source: ed.doc.snapshot().to_string(),
+                    pictures: tab.doc.pending.clone(),
+                    caret: ed.selection.head,
+                };
+                let archive_name = tab
+                    .doc
                     .draft_archive_name
                     .get_or_insert_with(|| {
-                        let stem = this
-                            .session
+                        let stem = draft
                             .path
                             .as_deref()
                             .and_then(Path::file_stem)
-                            .and_then(|s| s.to_str())
+                            .and_then(|v| v.to_str())
                             .unwrap_or("未命名");
-                        let ext = this
-                            .session
+                        let ext = draft
                             .path
                             .as_deref()
                             .and_then(Path::extension)
-                            .and_then(|s| s.to_str())
-                            .unwrap_or_else(|| this.session.settings.file.effective_extension());
+                            .and_then(|v| v.to_str())
+                            .unwrap_or(&default_ext);
                         Store::format_draft_archive_name(stem, ext)
                     })
                     .clone();
-                let draft = Draft {
-                    path: this.session.path.clone(),
-                    bom: this.session.bom,
-                    disk_hash: this.session.hash,
-                    source,
-                    pictures: this.session.pending.clone(),
-                    caret,
-                };
-                let handoff_from = this.session.recovered_draft_path.clone();
-                this.session
+                let handoff_from = tab.doc.recovered_draft_path.clone();
+                tab.doc
                     .spawn_draft_write(draft, Some(archive_name), handoff_from, cx);
             });
         }));
     }
 
-    /// 开启「自动保存」时，对已绑定路径且无外部冲突的文档执行 1.5 秒防抖静默写盘（绝不覆盖外部修改）。
-    pub fn schedule_auto_save(&mut self, cx: &mut Context<Workspace>) {
+    /// 对绑定文件按标签独立防抖，保存时仍校验磁盘哈希。
+    pub fn schedule_auto_save(&mut self, enabled: bool, cx: &mut Context<Workspace>) {
         self.auto_save_timer.take();
-        if !self.settings.file.auto_save || self.conflict {
+        if !enabled || self.conflict {
             return;
         }
         let Some(target) = self.path.clone() else {
             return;
         };
         let expected = self.hash;
+        let tab_id = self.tab_id;
         self.auto_save_timer = Some(cx.spawn(async move |weak, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(1500))
                 .await;
-            let check_path = target.clone();
-            let current_disk_hash = cx
-                .background_executor()
-                .spawn(async move { disk_hash(&check_path) })
-                .await;
             _ = weak.update(cx, |this, cx| {
-                this.session.auto_save_timer = None;
-                if !this.session.settings.file.auto_save
-                    || this.session.modal
-                    || this.session.conflict
-                    || this.session.path.as_ref() != Some(&target)
-                    || this.session.hash != expected
+                if !this.session.settings.file.auto_save || this.session.modal {
+                    return;
+                }
+                let Some(tab) = this.tab_by_id(tab_id) else {
+                    return;
+                };
+                if tab.doc.path.as_ref() == Some(&target)
+                    && tab.doc.hash == expected
+                    && !tab.doc.conflict
+                    && tab.editor.read(cx).editor.doc.is_dirty()
                 {
-                    return;
-                }
-                if !this.editor.read(cx).editor.doc.is_dirty() {
-                    return;
-                }
-                match current_disk_hash {
-                    Ok(disk) if disk != expected => {
-                        this.session.conflict = true;
-                        this.note(
-                            "检测到磁盘文件已被外部修改，自动保存已暂停；请重新加载或另存为。",
-                            cx,
-                        );
-                        cx.notify();
-                    }
-                    Ok(_) => {
-                        this.silent_auto_save_to(target, cx);
-                    }
-                    Err(err) => {
-                        this.note(format!("自动保存前检查磁盘失败：{err:#}"), cx);
-                    }
+                    this.silent_auto_save_to(tab_id, target, cx);
                 }
             });
         }));
     }
 
-    pub fn check_disk(&mut self, cx: &mut Context<Workspace>) {
+    pub fn check_disk(&mut self, generation: u64, revision: u64, cx: &mut Context<Workspace>) {
         let Some(path) = self.path.clone() else {
             return;
         };
         let expected = self.hash;
+        let tab_id = self.tab_id;
         self.activation_check = Some(cx.spawn(async move |weak, cx| {
             let check = path.clone();
             let hash = cx
@@ -507,11 +639,17 @@ impl DocumentSession {
                 .spawn(async move { disk_hash(&check) })
                 .await;
             _ = weak.update(cx, |this, cx| {
-                if this.session.path.as_ref() == Some(&path)
-                    && this.session.hash == expected
+                let Some(tab) = this.tab_by_id_mut(tab_id) else {
+                    return;
+                };
+                let ed = &tab.editor.read(cx).editor;
+                if ed.generation == generation
+                    && ed.doc.revision() == revision
+                    && tab.doc.path.as_ref() == Some(&path)
+                    && tab.doc.hash == expected
                     && let Ok(hash) = hash
                 {
-                    this.session.conflict = hash != expected;
+                    tab.doc.conflict = hash != expected;
                     cx.notify();
                 }
             });
@@ -520,10 +658,15 @@ impl DocumentSession {
 
     pub fn save_snapshot(
         &self,
+        images: &ImageSettings,
         current_text: &str,
         target: &Path,
     ) -> Result<(String, [u8; 32])> {
-        let expected = if self.path.as_deref() == Some(target) {
+        let expected = if self
+            .path
+            .as_deref()
+            .is_some_and(|path| document_path_key(path) == document_path_key(target))
+        {
             self.hash
         } else {
             disk_hash(target)?
@@ -536,7 +679,7 @@ impl DocumentSession {
             self.path.as_deref(),
             target,
             &self.pending,
-            &self.settings.images,
+            images,
         )?;
         let hash = write_document(target, &prepared, self.bom, expected)?;
         Ok((prepared, hash))
@@ -544,17 +687,18 @@ impl DocumentSession {
 
     pub fn prepare_picture_insert(
         &mut self,
+        images: &ImageSettings,
         source: &str,
         path: Option<PathBuf>,
         bytes: Option<Vec<u8>>,
     ) -> Result<PreparedPicture> {
-        let (directory, warning) = self.settings.images.directory_for(source, path.is_none());
+        let (directory, warning) = images.directory_for(source, path.is_none());
         let (target, is_pending) = match directory {
             None => {
                 let target = format_image_reference(
                     self.path.as_deref(),
                     path.as_deref().context("缺少原图路径")?,
-                    &self.settings.images,
+                    images,
                 )?;
                 (target, false)
             }
@@ -610,6 +754,43 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn files_reuse_the_lowest_available_untitled_index() {
+        assert_eq!(first_free_untitled([]), 1);
+        assert_eq!(first_free_untitled([3, 1, 3]), 2);
+        assert_eq!(first_free_untitled([2, 3]), 1);
+        let mut tab = TabDocState::new(1, TabId(1), None, 2);
+        assert_eq!(tab.display_name(), "未命名-2");
+        tab.path = Some(PathBuf::from("notes/中文.md"));
+        assert_eq!(tab.display_name(), "中文.md");
+        assert_eq!(tab.tooltip_text(), "notes/中文.md");
+    }
+
+    #[test]
+    fn files_collapse_only_the_empty_side_and_keep_the_last_window() {
+        use EmptyPaneAction::*;
+        assert_eq!(after_tab_removal(false, true, true), NewBlank);
+        assert_eq!(after_tab_removal(false, false, true), Keep);
+        assert_eq!(
+            after_tab_removal(true, true, false),
+            Collapse(PaneId::Right)
+        );
+        assert_eq!(after_tab_removal(true, false, true), Collapse(PaneId::Left));
+        assert_eq!(after_tab_removal(true, false, false), Keep);
+    }
+
+    #[test]
+    fn files_merge_both_sides_without_losing_the_target_active_tab() {
+        for (keep, selected) in [(PaneId::Left, TabId(2)), (PaneId::Right, TabId(4))] {
+            let mut left = vec![TabId(1), TabId(2)];
+            let mut right = vec![TabId(3), TabId(4)];
+            let active = merge_pane_tabs(&mut left, &mut right, [TabId(2), TabId(4)], keep);
+            assert_eq!(active, selected);
+            assert_eq!(left, [TabId(1), TabId(2), TabId(3), TabId(4)]);
+            assert!(right.is_empty());
+        }
+    }
+
     fn temp_store(label: &str) -> (PathBuf, Store) {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -642,12 +823,12 @@ mod tests {
         let write_seq = gate.next_seq();
         let discard_seq = gate.next_seq();
 
-        execute_draft_discard(&gate, discard_seq, &store, 1, &[]).unwrap();
+        execute_draft_discard(&gate, discard_seq, &store, (1, 1), &[]).unwrap();
         let written = execute_draft_write(
             &gate,
             write_seq,
             &store,
-            1,
+            (1, 1),
             &sample_draft("stale-content"),
             None,
             None,
@@ -673,7 +854,7 @@ mod tests {
                 &gate,
                 write_seq,
                 &store,
-                1,
+                (1, 1),
                 &sample_draft("edited"),
                 None,
                 Some(&legacy_path),
@@ -684,7 +865,7 @@ mod tests {
         assert_eq!(store.list_pending_drafts().unwrap().len(), 1);
 
         let discard_seq = gate.next_seq();
-        execute_draft_discard(&gate, discard_seq, &store, 1, &[]).unwrap();
+        execute_draft_discard(&gate, discard_seq, &store, (1, 1), &[]).unwrap();
         assert!(store.list_pending_drafts().unwrap().is_empty());
         let _ = fs::remove_dir_all(root);
     }
@@ -704,19 +885,19 @@ mod tests {
                 &gate,
                 newer_write_seq,
                 &store,
-                1,
+                (1, 1),
                 &sample_draft("fresh-doc"),
                 None,
                 None,
             )
             .unwrap()
         );
-        // 晚到的旧清理任务不得删除更新的 session-1.json，但仍应清理已逻辑放弃的旧 legacy 路径。
+        // 晚到的旧清理任务不得删除更新的 session-1-1.json，但仍应清理已逻辑放弃的旧 legacy 路径。
         execute_draft_discard(
             &gate,
             discard_seq,
             &store,
-            1,
+            (1, 1),
             std::slice::from_ref(&legacy_path),
         )
         .unwrap();
@@ -731,7 +912,7 @@ mod tests {
     #[test]
     fn save_then_new_keeps_the_first_discard_pending() {
         let (root, store) = temp_store("save-then-new");
-        let mut session = DocumentSession::new(1, Settings::default());
+        let mut session = TabDocState::new(1, TabId(1), None, 1);
         session.store = Some(store.clone());
         let write_seq = session.draft_gate.next_seq();
         assert!(
@@ -739,7 +920,7 @@ mod tests {
                 &session.draft_gate,
                 write_seq,
                 &store,
-                1,
+                (1, 1),
                 &sample_draft("saved-doc"),
                 None,
                 None,
@@ -755,7 +936,7 @@ mod tests {
             &session.draft_gate,
             discard.seq,
             &store,
-            1,
+            (1, 1),
             &discard.recovery_paths,
         )
         .unwrap();
@@ -768,13 +949,13 @@ mod tests {
     fn close_takes_over_cleanup_already_queued_by_save() {
         let (root, store) = temp_store("save-then-close");
         store
-            .save_window_draft(1, &sample_draft("saved-doc"))
+            .save_tab_draft(1, 1, &sample_draft("saved-doc"))
             .unwrap();
         store
             .save_window_draft(2, &sample_draft("other-window"))
             .unwrap();
         store.save_draft(&sample_draft("recovered-source")).unwrap();
-        let mut session = DocumentSession::new(1, Settings::default());
+        let mut session = TabDocState::new(1, TabId(1), None, 1);
         session.store = Some(store.clone());
         session.recovered_draft_path = Some(root.join("draft.json"));
 
@@ -793,27 +974,30 @@ mod tests {
     fn queued_new_write_does_not_keep_old_draft_on_disk() {
         let (root, store) = temp_store("discard-before-new-write");
         store
-            .save_window_draft(1, &sample_draft("saved-doc"))
+            .save_tab_draft(1, 1, &sample_draft("saved-doc"))
             .unwrap();
         let gate = DraftIoGate::default();
         let discard_seq = gate.next_seq();
         let new_write_seq = gate.next_seq();
 
-        execute_draft_discard(&gate, discard_seq, &store, 1, &[]).unwrap();
+        execute_draft_discard(&gate, discard_seq, &store, (1, 1), &[]).unwrap();
         assert!(store.list_pending_drafts().unwrap().is_empty());
         assert!(
             execute_draft_write(
                 &gate,
                 new_write_seq,
                 &store,
-                1,
+                (1, 1),
                 &sample_draft("fresh-doc"),
                 None,
                 None,
             )
             .unwrap()
         );
-        assert_eq!(store.list_pending_drafts().unwrap()[0].1.source, "fresh-doc");
+        assert_eq!(
+            store.list_pending_drafts().unwrap()[0].1.source,
+            "fresh-doc"
+        );
         let _ = fs::remove_dir_all(root);
     }
 
@@ -823,12 +1007,15 @@ mod tests {
         store
             .save_window_draft(1, &sample_draft("previous-run"))
             .unwrap();
-        let mut session = DocumentSession::new(1, Settings::default());
+        let mut session = TabDocState::new(1, TabId(1), None, 1);
         session.store = Some(store.clone());
 
         session.discard_draft_sync();
 
-        assert_eq!(store.list_pending_drafts().unwrap()[0].1.source, "previous-run");
+        assert_eq!(
+            store.list_pending_drafts().unwrap()[0].1.source,
+            "previous-run"
+        );
         let _ = fs::remove_dir_all(root);
     }
 }

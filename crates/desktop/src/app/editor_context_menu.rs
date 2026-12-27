@@ -1604,6 +1604,7 @@ pub fn compute_submenu_origin(
 /// `Workspace` 持有的编辑区右键菜单运行态。
 pub struct EditorContextMenuState {
     pub open: bool,
+    pub target_tab: Option<super::files::TabId>,
     pub anchor: Point<Pixels>,
     pub snapshot: EditorContextSnapshot,
     pub model: ContextMenuModel,
@@ -1615,6 +1616,7 @@ impl EditorContextMenuState {
     pub fn new(cx: &mut App) -> Self {
         Self {
             open: false,
+            target_tab: None,
             anchor: point(px(0.), px(0.)),
             snapshot: EditorContextSnapshot::default(),
             model: ContextMenuModel::default(),
@@ -1642,6 +1644,7 @@ impl EditorContextMenuState {
 
     pub fn close(&mut self, cx: &mut App) {
         self.open = false;
+        self.target_tab = None;
         self.nav = ContextMenuNav::default();
         dismiss_tooltip(cx);
     }
@@ -2009,14 +2012,15 @@ impl Workspace {
         self.editor_toolbar.close_menus(cx);
         self.sidebar.update(cx, |sb, cx| sb.dismiss_menu(cx));
 
-        let doc_source = self.editor.read(cx).editor.doc.snapshot().to_string();
-        req.snapshot.doc_saved = self.session.path.is_some();
+        let doc_source = self.active_editor().read(cx).editor.doc.snapshot().to_string();
+        req.snapshot.doc_saved = self.active_tab().doc.path.is_some();
         req.snapshot.configured_image_dir = pumice_storage::configured_image_target_dir(
             &self.session.settings.images,
             &doc_source,
-            self.session.path.as_deref(),
+            self.active_tab().doc.path.as_deref(),
         );
         let shortcuts = current_shortcuts(cx);
+        self.editor_context_menu.target_tab = Some(self.active_tab().id);
         self.editor_context_menu
             .open_at(req.position, req.snapshot, &shortcuts, window);
         self.sync_overlay_blocks(cx);
@@ -2035,7 +2039,7 @@ impl Workspace {
         self.editor_context_menu.close(cx);
         self.sync_overlay_blocks(cx);
         if restore_editor_focus {
-            self.editor.read(cx).focus_view(window);
+            self.active_editor().read(cx).focus_view(window);
         }
         cx.notify();
     }
@@ -2093,67 +2097,71 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.editor_context_menu.target_tab != Some(self.active_tab().id) {
+            self.close_editor_context_menu(false, window, cx);
+            return;
+        }
         let snap = self.editor_context_menu.snapshot.clone();
         self.close_editor_context_menu(false, window, cx);
 
         match action {
             ContextMenuAction::Cut => {
-                self.editor
+                self.active_editor()
                     .update(cx, |ed, cx| ed.cut_selection_cmd(window, cx));
             }
             ContextMenuAction::Copy => {
-                self.editor
+                self.active_editor()
                     .update(cx, |ed, cx| ed.copy_selection_cmd(window, cx));
             }
             ContextMenuAction::Paste => {
-                self.editor
+                self.active_editor()
                     .update(cx, |ed, cx| ed.paste_cmd(false, window, cx));
             }
             ContextMenuAction::PastePlain => {
-                self.editor
+                self.active_editor()
                     .update(cx, |ed, cx| ed.paste_cmd(true, window, cx));
             }
             ContextMenuAction::DeleteSelection => {
-                self.editor.update(cx, |ed, cx| {
+                self.active_editor().update(cx, |ed, cx| {
                     ed.delete_selection_cmd(snap.raw_block_preview, window, cx);
                 });
             }
             ContextMenuAction::CopyAsMarkdown => {
-                self.editor.update(cx, |ed, cx| {
+                self.active_editor().update(cx, |ed, cx| {
                     ed.copy_as_mode_cmd(TableCopyMode::Markdown, window, cx);
                 });
             }
             ContextMenuAction::CopyAsHtml => {
-                self.editor.update(cx, |ed, cx| {
+                self.active_editor().update(cx, |ed, cx| {
                     ed.copy_as_mode_cmd(TableCopyMode::Html, window, cx);
                 });
             }
             ContextMenuAction::CopyWithoutThemeStyling => {
-                self.editor.update(cx, |ed, cx| {
+                self.active_editor().update(cx, |ed, cx| {
                     ed.copy_without_theme_styling_cmd(window, cx);
                 });
             }
             ContextMenuAction::CopyAsPlain => {
-                self.editor.update(cx, |ed, cx| {
+                self.active_editor().update(cx, |ed, cx| {
                     ed.copy_as_mode_cmd(TableCopyMode::Plain, window, cx);
                 });
             }
             ContextMenuAction::CopyLinkAddress(url) => {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
                 self.toast.show("已复制链接地址", cx);
-                self.editor.read(cx).focus_view(window);
+                self.active_editor().read(cx).focus_view(window);
             }
             ContextMenuAction::CopyEmoji(glyph) => {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(glyph));
                 self.toast.show("已复制 Emoji", cx);
-                self.editor.read(cx).focus_view(window);
+                self.active_editor().read(cx).focus_view(window);
             }
             ContextMenuAction::CopyImageBitmap => {
                 self.copy_context_image_bitmap(snap.image, cx);
-                self.editor.read(cx).focus_view(window);
+                self.active_editor().read(cx).focus_view(window);
             }
             ContextMenuAction::CopyCodeBlockContent(range) => {
-                self.editor.update(cx, |ed, cx| {
+                self.active_editor().update(cx, |ed, cx| {
                     ed.copy_code_block_content_cmd(range, window, cx);
                 });
             }
@@ -2161,51 +2169,51 @@ impl Workspace {
                 block_start,
                 selected_only,
             } => {
-                self.editor.update(cx, |ed, cx| {
+                self.active_editor().update(cx, |ed, cx| {
                     ed.auto_indent_code_block_cmd(block_start, selected_only, window, cx);
                 });
             }
             ContextMenuAction::CopyMathAsImage => {
                 if let Some(m) = snap.math {
-                    self.editor
+                    self.active_editor()
                         .update(cx, |ed, cx| ed.copy_math_as_image_cmd(m, cx));
                 }
-                self.editor.read(cx).focus_view(window);
+                self.active_editor().read(cx).focus_view(window);
             }
             ContextMenuAction::CopyMathToMsWord => {
                 if let Some(m) = snap.math {
-                    self.editor
+                    self.active_editor()
                         .update(cx, |ed, cx| ed.copy_math_as_mathml_cmd(m, true, cx));
                 }
-                self.editor.read(cx).focus_view(window);
+                self.active_editor().read(cx).focus_view(window);
             }
             ContextMenuAction::CopyMathAsMathMl => {
                 if let Some(m) = snap.math {
-                    self.editor
+                    self.active_editor()
                         .update(cx, |ed, cx| ed.copy_math_as_mathml_cmd(m, false, cx));
                 }
-                self.editor.read(cx).focus_view(window);
+                self.active_editor().read(cx).focus_view(window);
             }
             ContextMenuAction::CopyMathAsTex(tex) => {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(tex));
                 self.toast.show("已复制 TeX 代码", cx);
-                self.editor.read(cx).focus_view(window);
+                self.active_editor().read(cx).focus_view(window);
             }
             ContextMenuAction::CopyDiagramAsImage => {
                 if let Some(src) = snap.code_block.and_then(|c| c.diagram_source) {
                     let dark = cx.theme().dark;
-                    self.editor
+                    self.active_editor()
                         .update(cx, |ed, cx| ed.copy_diagram_as_image_cmd(src, dark, cx));
                 }
-                self.editor.read(cx).focus_view(window);
+                self.active_editor().read(cx).focus_view(window);
             }
             ContextMenuAction::CopyDiagramAsHtml => {
                 if let Some(src) = snap.code_block.and_then(|c| c.diagram_source) {
                     let dark = cx.theme().dark;
-                    self.editor
+                    self.active_editor()
                         .update(cx, |ed, cx| ed.copy_diagram_as_html_cmd(src, dark, cx));
                 }
-                self.editor.read(cx).focus_view(window);
+                self.active_editor().read(cx).focus_view(window);
             }
             ContextMenuAction::SaveMediaAs(kind) => {
                 self.save_context_media_as(kind, snap, window, cx);
@@ -2214,11 +2222,11 @@ impl Workspace {
                 if let Err(err) = pumice_storage::reveal_in_explorer(&path) {
                     self.note(format!("无法打开图片位置：{err:#}"), cx);
                 }
-                self.editor.read(cx).focus_view(window);
+                self.active_editor().read(cx).focus_view(window);
             }
             ContextMenuAction::OpenRemoteImageInBrowser(url) => {
                 cx.open_url(&url);
-                self.editor.read(cx).focus_view(window);
+                self.active_editor().read(cx).focus_view(window);
             }
             ContextMenuAction::CopyImageToConfiguredDir(dir) => {
                 if let Some(img) = snap.image {
@@ -2241,19 +2249,19 @@ impl Workspace {
                 }
             }
             ContextMenuAction::ZoomImage { range, percent } => {
-                self.editor.update(cx, |ed, cx| {
+                self.active_editor().update(cx, |ed, cx| {
                     ed.zoom_image_cmd(range, percent, window, cx);
                 });
             }
             ContextMenuAction::SwitchImageSyntax { range, to_html } => {
-                self.editor.update(cx, |ed, cx| {
+                self.active_editor().update(cx, |ed, cx| {
                     ed.switch_image_syntax_cmd(range, to_html, window, cx);
                 });
             }
             ContextMenuAction::DeleteLocalImageFile { range, path } => {
                 match pumice_storage::trash_entry(&path) {
                     Ok(()) => {
-                        self.editor.update(cx, |ed, cx| {
+                        self.active_editor().update(cx, |ed, cx| {
                             ed.delete_image_syntax_cmd(range, window, cx);
                         });
                         self.toast.show("已将图片移入回收站", cx);
@@ -2264,22 +2272,22 @@ impl Workspace {
                 }
             }
             ContextMenuAction::DeleteImageSyntax(range) => {
-                self.editor.update(cx, |ed, cx| {
+                self.active_editor().update(cx, |ed, cx| {
                     ed.delete_image_syntax_cmd(range, window, cx);
                 });
             }
             ContextMenuAction::OpenLink(target) => {
-                self.editor.update(cx, |ed, cx| {
+                self.active_editor().update(cx, |ed, cx| {
                     ed.open_context_link_cmd(&target, window, cx);
                 });
             }
             ContextMenuAction::EditRawBlock(kind) => {
-                self.editor.update(cx, |ed, cx| {
+                self.active_editor().update(cx, |ed, cx| {
                     ed.enter_raw_block_edit_cmd(kind, window, cx);
                 });
             }
             ContextMenuAction::Format(cmd) => {
-                self.editor.update(cx, |ed, cx| {
+                self.active_editor().update(cx, |ed, cx| {
                     ed.apply_toolbar_format(cmd, window, cx);
                 });
             }
@@ -2290,12 +2298,12 @@ impl Workspace {
                 self.open_table_modal(window, cx);
             }
             ContextMenuAction::InsertFrontMatter => {
-                self.editor.update(cx, |ed, cx| {
+                self.active_editor().update(cx, |ed, cx| {
                     ed.insert_front_matter(window, cx);
                 });
             }
             ContextMenuAction::DeleteBlock(range) => {
-                self.editor.update(cx, |ed, cx| {
+                self.active_editor().update(cx, |ed, cx| {
                     ed.delete_block_at_cmd(range, window, cx);
                 });
             }
@@ -2304,7 +2312,7 @@ impl Workspace {
                 cell,
                 action,
             } => {
-                self.editor.update(cx, |ed, cx| {
+                self.active_editor().update(cx, |ed, cx| {
                     ed.run_table_context_action(range, cell, action, window, cx);
                 });
             }
@@ -2351,7 +2359,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let doc_path = self.session.path.clone();
+        let doc_path = self.active_tab().doc.path.clone();
         let settings = self.session.settings.images.clone();
         let range = img.range.clone();
         match img.resolved {
@@ -2363,7 +2371,7 @@ impl Workspace {
                     &settings,
                 ) {
                     Ok((_, new_ref)) => {
-                        self.editor.update(cx, |ed, cx| {
+                        self.active_editor().update(cx, |ed, cx| {
                             ed.replace_single_image_src(range, &new_ref, window, cx);
                         });
                         self.toast.show("已复制图片并更新链接", cx);
@@ -2372,8 +2380,10 @@ impl Workspace {
                 }
             }
             Some(pumice_storage::ResolvedPicture::Remote(url)) => {
-                let generation = self.editor.read(cx).editor.generation;
-                let revision = self.editor.read(cx).editor.doc.revision();
+                let tab_id = self.active_tab().id;
+                let binding = doc_path.clone();
+                let generation = self.active_editor().read(cx).editor.generation;
+                let revision = self.active_editor().read(cx).editor.doc.revision();
                 let bg = cx.background_executor().clone();
                 cx.spawn_in(window, async move |weak, cx| {
                     let res = bg
@@ -2391,11 +2401,13 @@ impl Workspace {
                         .await;
                     _ = weak.update_in(cx, |this, window, cx| match res {
                         Ok((_, new_ref)) => {
-                            let ed = this.editor.read(cx);
+                            let Some(tab) = this.tab_by_id(tab_id) else { return };
+                            let ed = tab.editor.read(cx);
                             if ed.editor.generation == generation
                                 && ed.editor.doc.revision() == revision
+                                && tab.doc.path == binding
                             {
-                                this.editor.update(cx, |ed, cx| {
+                                tab.editor.update(cx, |ed, cx| {
                                     ed.replace_single_image_src(range, &new_ref, window, cx);
                                 });
                             }
@@ -2421,9 +2433,7 @@ impl Workspace {
         }
         self.session.modal = true;
         let parent = crate::ui::file_dialog::parent_hwnd(window);
-        let init_dir = self
-            .session
-            .path
+        let init_dir = self.active_tab().doc.path
             .as_deref()
             .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
         let opts = crate::ui::file_dialog::PickFolderOptions {
@@ -2458,7 +2468,7 @@ impl Workspace {
             return;
         };
         let dest = target_dir.join(file_name);
-        let doc_path = self.session.path.clone();
+        let doc_path = self.active_tab().doc.path.clone();
         let settings = self.session.settings.images.clone();
         match pumice_storage::move_or_rename_image_to_path(
             &src,
@@ -2467,7 +2477,7 @@ impl Workspace {
             &settings,
         ) {
             Ok((_, new_ref)) => {
-                self.editor.update(cx, |ed, cx| {
+                self.active_editor().update(cx, |ed, cx| {
                     ed.replace_single_image_src(img.range, &new_ref, window, cx);
                 });
                 self.toast.show("已移动图片并更新链接", cx);
@@ -2512,7 +2522,7 @@ impl Workspace {
             file_name,
             default_extension: default_ext,
         };
-        let doc_path = self.session.path.clone();
+        let doc_path = self.active_tab().doc.path.clone();
         let settings = self.session.settings.images.clone();
         let range = img.range.clone();
         cx.spawn_in(window, async move |weak, cx| {
@@ -2528,7 +2538,7 @@ impl Workspace {
                             &settings,
                         ) {
                             Ok((_, new_ref)) => {
-                                this.editor.update(cx, |ed, cx| {
+                                this.active_editor().update(cx, |ed, cx| {
                                     ed.replace_single_image_src(range, &new_ref, window, cx);
                                 });
                                 this.toast.show("已重命名 / 移动图片", cx);
@@ -2556,9 +2566,7 @@ impl Workspace {
         }
         self.session.modal = true;
         let parent = crate::ui::file_dialog::parent_hwnd(window);
-        let init_dir = self
-            .session
-            .path
+        let init_dir = self.active_tab().doc.path
             .as_deref()
             .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
         let (title, default_name, default_ext, filters) = match kind {
@@ -2673,7 +2681,7 @@ impl Workspace {
                         let Some(m) = snap.math else {
                             return;
                         };
-                        let task = this.editor.read(cx).export_math_bytes(&m, as_svg, cx);
+                        let task = this.active_editor().read(cx).export_math_bytes(&m, as_svg, cx);
                         cx.spawn(async move |weak, cx| {
                             let res = task.await.and_then(|bytes| {
                                 std::fs::write(&dest, bytes).map_err(|e| e.to_string())
@@ -2689,8 +2697,7 @@ impl Workspace {
                         let Some(src) = snap.code_block.and_then(|c| c.diagram_source) else {
                             return;
                         };
-                        let task = this
-                            .editor
+                        let task = this.active_editor()
                             .read(cx)
                             .export_diagram_bytes(src, dark, as_svg, cx);
                         cx.spawn(async move |weak, cx| {

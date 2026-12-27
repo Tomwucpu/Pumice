@@ -21,6 +21,7 @@ use crate::ui::theme::Theme;
 pub enum WindowLaunch {
     Primary { initial: Option<PathBuf> },
     NewBlank,
+    OpenFile(PathBuf),
 }
 
 pub struct AppHub {
@@ -80,7 +81,10 @@ impl AppHub {
             .unwrap_or_default();
         settings.recent.truncate(MAX_RECENT_FILES);
         Self {
-            next_window_id: 1,
+            // 启动后恢复旧草稿时，新窗口的标签路径不可与待恢复队列重名。
+            next_window_id: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default().as_micros() as u64,
             windows: Vec::new(),
             settings_window: None,
             settings,
@@ -305,6 +309,22 @@ impl AppHub {
         {
             let snapshot = settings.clone();
             _ = weak.update(cx, |sw, cx| sw.sync_external_settings(snapshot, cx));
+        }
+    }
+
+    pub fn broadcast_file_renamed(source_id: u64, from: &std::path::Path, to: &std::path::Path, is_dir: bool, cx: &mut App) {
+        for (id, weak) in Self::live_windows(cx) {
+            if id != source_id {
+                _ = weak.update(cx, |ws, cx| ws.remap_tab_paths(from, to, is_dir, cx));
+            }
+        }
+    }
+
+    pub fn broadcast_file_trashed(source_id: u64, path: &std::path::Path, cx: &mut App) {
+        for (id, weak) in Self::live_windows(cx) {
+            if id != source_id {
+                _ = weak.update(cx, |ws, cx| ws.detach_trashed_tabs(path, cx));
+            }
         }
     }
 

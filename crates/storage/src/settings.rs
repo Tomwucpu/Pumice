@@ -913,6 +913,43 @@ impl Default for SidebarSettings {
     }
 }
 
+pub const DEFAULT_SPLIT_RATIO: f32 = 50.0;
+pub const MIN_SPLIT_RATIO: f32 = 26.0;
+pub const MAX_SPLIT_RATIO: f32 = 74.0;
+
+/// 上次退出时的文件标签布局，索引对应各栏的文件列表。
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct WorkspaceSessionSettings {
+    pub left_tabs: Vec<PathBuf>,
+    pub right_tabs: Vec<PathBuf>,
+    pub active_left: Option<usize>,
+    pub active_right: Option<usize>,
+    pub split_ratio: f32,
+}
+
+impl Default for WorkspaceSessionSettings {
+    fn default() -> Self {
+        Self {
+            left_tabs: Vec::new(),
+            right_tabs: Vec::new(),
+            active_left: None,
+            active_right: None,
+            split_ratio: DEFAULT_SPLIT_RATIO,
+        }
+    }
+}
+
+impl WorkspaceSessionSettings {
+    pub fn clamped_split_ratio(&self) -> f32 {
+        if self.split_ratio.is_finite() {
+            self.split_ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO)
+        } else {
+            DEFAULT_SPLIT_RATIO
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, from = "RawSettings")]
 pub struct Settings {
@@ -926,6 +963,8 @@ pub struct Settings {
     /// 文档主窗口尺寸与最大化状态。
     #[serde(default)]
     pub window: WindowSettings,
+    #[serde(default)]
+    pub workspace_session: WorkspaceSessionSettings,
     /// Markdown 扩展内联语法偏好设置。
     pub markdown: MarkdownSettings,
     /// 文件管理、启动行为、自动保存与窗口拖放设置。
@@ -951,6 +990,7 @@ struct RawSettings {
     table_widths: BTreeMap<String, Vec<f32>>,
     sidebar: SidebarSettings,
     window: WindowSettings,
+    workspace_session: WorkspaceSessionSettings,
     markdown: RawMarkdownSettings,
     file: FileSettings,
     display: AppearanceSettings,
@@ -1143,6 +1183,7 @@ impl From<RawSettings> for Settings {
             table_widths: raw.table_widths,
             sidebar: raw.sidebar,
             window: raw.window,
+            workspace_session: raw.workspace_session,
             markdown,
             file: raw.file,
             display: raw.display,
@@ -1270,6 +1311,7 @@ mod tests {
     #[test]
     fn settings_round_trips_full_payload() {
         let mut original = Settings {
+            workspace_session: WorkspaceSessionSettings::default(),
             images: ImageSettings {
                 mode: ImageMode::AssetsFolder,
                 directory: "./assets/${filename}".into(),

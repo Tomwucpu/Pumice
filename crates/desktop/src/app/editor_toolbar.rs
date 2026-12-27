@@ -292,7 +292,7 @@ fn render_hidden_hint(entity: &Entity<Workspace>, cx: &mut App) -> AnyElement {
                 .on_click(move |_, window, cx| {
                     owner_close.update(cx, |this, cx| {
                         this.dismiss_toolbar_hint_and_hide(cx);
-                        this.editor.read(cx).focus_view(window);
+                        this.active_editor().read(cx).focus_view(window);
                     });
                 }),
         )
@@ -1595,7 +1595,7 @@ fn render_more_menu(
                         .on_click(move |_, window, cx| {
                             fm_owner.update(cx, |this, cx| {
                                 this.editor_toolbar.close_menus(cx);
-                                this.editor
+                                this.active_editor()
                                     .update(cx, |ed, cx| ed.insert_front_matter(window, cx));
                             });
                         }),
@@ -1672,7 +1672,7 @@ fn render_more_menu(
                         .on_click(move |_, window, cx| {
                             copy_md_owner.update(cx, |this, cx| {
                                 this.editor_toolbar.close_menus(cx);
-                                this.editor
+                                this.active_editor()
                                     .update(cx, |ed, cx| ed.copy_as_markdown_cmd(window, cx));
                             });
                         }),
@@ -1682,7 +1682,7 @@ fn render_more_menu(
                         .on_click(move |_, window, cx| {
                             copy_html_owner.update(cx, |this, cx| {
                                 this.editor_toolbar.close_menus(cx);
-                                this.editor
+                                this.active_editor()
                                     .update(cx, |ed, cx| ed.copy_as_html_cmd(window, cx));
                             });
                         }),
@@ -1692,7 +1692,7 @@ fn render_more_menu(
                         .on_click(move |_, window, cx| {
                             copy_simple_owner.update(cx, |this, cx| {
                                 this.editor_toolbar.close_menus(cx);
-                                this.editor.update(cx, |ed, cx| {
+                                this.active_editor().update(cx, |ed, cx| {
                                     ed.copy_without_theme_styling_cmd(window, cx);
                                 });
                             });
@@ -1704,7 +1704,7 @@ fn render_more_menu(
                         .on_click(move |_, window, cx| {
                             copy_plain_owner.update(cx, |this, cx| {
                                 this.editor_toolbar.close_menus(cx);
-                                this.editor
+                                this.active_editor()
                                     .update(cx, |ed, cx| ed.copy_plain_cmd(window, cx));
                             });
                         }),
@@ -1716,7 +1716,7 @@ fn render_more_menu(
                         .on_click(move |_, window, cx| {
                             paste_plain_owner.update(cx, |this, cx| {
                                 this.editor_toolbar.close_menus(cx);
-                                this.editor
+                                this.active_editor()
                                     .update(cx, |ed, cx| ed.paste_as_plain_cmd(window, cx));
                             });
                         }),
@@ -1783,7 +1783,7 @@ fn render_more_menu(
                 .on_click(move |_, window, cx| {
                     cut_owner.update(cx, |this, cx| {
                         this.editor_toolbar.close_menus(cx);
-                        this.editor
+                        this.active_editor()
                             .update(cx, |ed, cx| ed.cut_selection_cmd(window, cx));
                     });
                 }),
@@ -1797,7 +1797,7 @@ fn render_more_menu(
                 .on_click(move |_, window, cx| {
                     copy_owner.update(cx, |this, cx| {
                         this.editor_toolbar.close_menus(cx);
-                        this.editor
+                        this.active_editor()
                             .update(cx, |ed, cx| ed.copy_selection_cmd(window, cx));
                     });
                 }),
@@ -1812,7 +1812,7 @@ fn render_more_menu(
                 .on_click(move |_, window, cx| {
                     paste_owner.update(cx, |this, cx| {
                         this.editor_toolbar.close_menus(cx);
-                        this.editor
+                        this.active_editor()
                             .update(cx, |ed, cx| ed.paste_clipboard_cmd(window, cx));
                     });
                 }),
@@ -1867,7 +1867,7 @@ fn apply_editor_format(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    ws.editor
+    ws.active_editor()
         .update(cx, |ed, cx| ed.apply_toolbar_format(cmd, window, cx));
 }
 

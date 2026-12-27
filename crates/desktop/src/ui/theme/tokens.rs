@@ -7,6 +7,8 @@ use super::presets::ThemeId;
 #[derive(Clone, Copy, Debug)]
 pub struct SurfaceTokens {
     pub window_bg: Rgba,
+    pub titlebar_bg: Rgba,
+    pub tab_active_bg: Rgba,
     pub panel_bg: Rgba,
     pub head_bg: Rgba,
     pub seg_bg: Rgba,
@@ -32,6 +34,7 @@ pub struct BorderTokens {
     pub strong: Rgba,
     pub rule: Rgba,
     pub heading_rule: Rgba,
+    pub tab_divider: Rgba,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -49,6 +52,8 @@ pub struct StateTokens {
     pub active: Rgba,
     pub find: Rgba,
     pub find_current: Rgba,
+    pub tab_hover: Rgba,
+    pub drop_zone_bg: Rgba,
 }
 
 #[derive(Clone, Copy, Debug)]

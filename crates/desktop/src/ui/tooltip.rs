@@ -1,16 +1,13 @@
 //! 全局主题感知 Tooltip 实体与 Typora 式锚定按钮定位系统。
 
-use std::{
-    cell::Cell,
-    rc::Rc,
-    time::Duration,
-};
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext, Bounds, Context, Div, Element, ElementId, Entity,
-    Global, GlobalElementId, InspectorElementId, InteractiveElement, IntoElement, LayoutId,
-    MouseButton, ParentElement, Point, Position, Render, SharedString, Size, Stateful,
-    StatefulInteractiveElement, Style, Styled, Task, Window, canvas, div, point, px,
+    AnyElement, AnyView, App, AppContext, Bounds, Context, DispatchPhase, Div, Element, ElementId,
+    Entity, Global, GlobalElementId, HitboxBehavior, HitboxId, InspectorElementId,
+    InteractiveElement, IntoElement, LayoutId, MouseButton, MouseMoveEvent, ParentElement, Pixels,
+    Point, Position, Render, SharedString, Size, Stateful, StatefulInteractiveElement, Style,
+    Styled, Task, Window, WindowId, canvas, deferred, div, point, px,
 };
 
 use crate::ui::theme::{ActiveTheme, Theme};
@@ -60,13 +57,36 @@ pub fn tooltip_text(
 
 #[derive(Default)]
 struct TooltipController {
-    active_id: Option<ElementId>,
-    text: SharedString,
-    anchor: Cell<Bounds<gpui::Pixels>>,
+    target: Option<TooltipTarget>,
+    anchor: Cell<Option<TooltipAnchor>>,
     visible: bool,
     timer: Option<Task<()>>,
-    render_gen: Cell<u64>,
-    seen_gen: Cell<u64>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TooltipTarget {
+    window: WindowId,
+    id: ElementId,
+    text: SharedString,
+}
+
+impl TooltipTarget {
+    fn belongs_to(&self, window: &Window) -> bool {
+        self.window == window.window_handle().window_id()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TooltipAnchor {
+    hitbox: HitboxId,
+    bounds: Bounds<Pixels>,
+}
+
+impl TooltipAnchor {
+    fn is_hovered(self, window: &Window) -> bool {
+        // Win32 离窗只更新窗口悬停状态，光标位置可能仍停在窗口内的最后一点。
+        window.is_window_hovered() && self.hitbox.is_hovered(window)
+    }
 }
 
 struct TooltipGlobal(Entity<TooltipController>);
@@ -83,59 +103,73 @@ fn ensure_controller(cx: &mut App) -> Entity<TooltipController> {
 }
 
 impl TooltipController {
+    fn can_paint(&self, anchor_hovered: bool) -> bool {
+        self.visible && anchor_hovered
+    }
+
     fn enter(
         &mut self,
-        id: ElementId,
-        text: SharedString,
-        bounds: Bounds<gpui::Pixels>,
+        target: TooltipTarget,
+        anchor: TooltipAnchor,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+        if !anchor.is_hovered(window) {
             return;
         }
-        if self.active_id.as_ref() == Some(&id) && (self.visible || self.timer.is_some()) {
-            self.anchor.set(bounds);
-            self.seen_gen.set(self.render_gen.get());
+        self.anchor.set(Some(anchor));
+        if self.target.as_ref() == Some(&target) && (self.visible || self.timer.is_some()) {
             return;
         }
         let was_visible = self.visible;
-        self.active_id = Some(id);
-        self.text = text;
-        self.anchor.set(bounds);
-        self.seen_gen.set(self.render_gen.get());
-        self.timer.take();
+        self.target = Some(target.clone());
         self.visible = false;
         if was_visible {
             cx.refresh_windows();
         }
-        self.timer = Some(cx.spawn(async move |weak, cx| {
+        self.timer = Some(cx.spawn_in(window, async move |weak, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(TOOLTIP_SHOW_DELAY_MS))
                 .await;
-            _ = weak.update(cx, |this, cx| {
-                if this.active_id.is_some() {
+            _ = weak.update_in(cx, |this, window, cx| {
+                if this.target.as_ref() != Some(&target) {
+                    return;
+                }
+                if this
+                    .anchor
+                    .get()
+                    .is_some_and(|anchor| anchor.is_hovered(window))
+                {
                     this.visible = true;
                     cx.refresh_windows();
+                } else {
+                    this.clear(cx);
                 }
             });
         }));
     }
 
-    fn leave(&mut self, id: &ElementId, cx: &mut Context<Self>) {
-        if self.active_id.as_ref() != Some(id) {
-            return;
+    fn leave(&mut self, target: &TooltipTarget, cx: &mut Context<Self>) {
+        if self.target.as_ref() == Some(target) {
+            self.clear(cx);
         }
-        self.clear(cx);
     }
 
-    fn dismiss(&mut self, cx: &mut Context<Self>) {
-        self.clear(cx);
+    fn unhovered(&self, window: &Window) -> bool {
+        self.target
+            .as_ref()
+            .is_some_and(|target| target.belongs_to(window))
+            && !self
+                .anchor
+                .get()
+                .is_some_and(|anchor| anchor.is_hovered(window))
     }
 
     fn clear(&mut self, cx: &mut Context<Self>) {
         let was_visible = self.visible;
         self.timer.take();
-        self.active_id = None;
+        self.target = None;
+        self.anchor.set(None);
         self.visible = false;
         if was_visible {
             cx.refresh_windows();
@@ -146,7 +180,7 @@ impl TooltipController {
 /// 立即隐藏当前显示的按钮提示（窗口失活或切换视图时调用）。
 pub fn dismiss_tooltip(cx: &mut App) {
     if let Some(entity) = cx.try_global::<TooltipGlobal>().map(|g| g.0.clone()) {
-        entity.update(cx, |ctrl, cx| ctrl.dismiss(cx));
+        entity.update(cx, |ctrl, cx| ctrl.clear(cx));
     }
 }
 
@@ -158,24 +192,35 @@ pub fn attach_anchored_tooltip(
     cx: &mut App,
 ) -> Stateful<Div> {
     let controller = ensure_controller(cx);
-    let bounds_cell = Rc::new(Cell::new(Bounds::default()));
-    let prepaint_bounds = bounds_cell.clone();
+    let anchor_cell = Rc::new(Cell::new(None));
+    let prepaint_anchor = anchor_cell.clone();
     let prepaint_id = id.clone();
+    let prepaint_text = text.clone();
     let prepaint_ctrl = controller.clone();
 
-    let hover_bounds = bounds_cell;
-    let hover_id = id;
     let hover_ctrl = controller.clone();
     let click_ctrl = controller;
 
     el.child(
         canvas(
-            move |bounds, _, cx| {
-                prepaint_bounds.set(bounds);
+            move |bounds, window, cx| {
+                let clipped = bounds.intersect(&window.content_mask().bounds);
+                if clipped.is_empty() {
+                    return;
+                }
+                // GPUI 复用侧栏预绘缓存时会保留命中区，画布回调无需每帧重跑。
+                let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal).id;
+                let anchor = TooltipAnchor { hitbox, bounds };
+                prepaint_anchor.set(Some(anchor));
                 let ctrl = prepaint_ctrl.read(cx);
-                if ctrl.active_id.as_ref() == Some(&prepaint_id) {
-                    ctrl.anchor.set(bounds);
-                    ctrl.seen_gen.set(ctrl.render_gen.get());
+                if clipped.contains(&window.mouse_position())
+                    && ctrl.target.as_ref().is_some_and(|target| {
+                        target.belongs_to(window)
+                            && target.id == prepaint_id
+                            && target.text == prepaint_text
+                    })
+                {
+                    ctrl.anchor.set(Some(anchor));
                 }
             },
             |_, _, _, _| (),
@@ -183,20 +228,24 @@ pub fn attach_anchored_tooltip(
         .absolute()
         .inset_0(),
     )
-    .on_hover(move |&hovered, _, cx| {
-        let id = hover_id.clone();
-        let text = text.clone();
-        let bounds = hover_bounds.get();
+    .on_hover(move |&hovered, window, cx| {
+        let target = TooltipTarget {
+            window: window.window_handle().window_id(),
+            id: id.clone(),
+            text: text.clone(),
+        };
         hover_ctrl.update(cx, |ctrl, cx| {
             if hovered {
-                ctrl.enter(id, text, bounds, cx);
+                if let Some(anchor) = anchor_cell.get() {
+                    ctrl.enter(target, anchor, window, cx);
+                }
             } else {
-                ctrl.leave(&id, cx);
+                ctrl.leave(&target, cx);
             }
         });
     })
     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-        click_ctrl.update(cx, |ctrl, cx| ctrl.dismiss(cx));
+        click_ctrl.update(cx, |ctrl, cx| ctrl.clear(cx));
     })
 }
 
@@ -226,13 +275,13 @@ pub fn compute_tooltip_origin(
 }
 
 struct AnchoredTipOverlay {
-    child: Option<AnyElement>,
+    child: AnyElement,
     controller: Entity<TooltipController>,
 }
 
 impl Element for AnchoredTipOverlay {
     type RequestLayoutState = LayoutId;
-    type PrepaintState = ();
+    type PrepaintState = Option<TooltipAnchor>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -249,7 +298,7 @@ impl Element for AnchoredTipOverlay {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let child_layout = self.child.as_mut().unwrap().request_layout(window, cx);
+        let child_layout = self.child.request_layout(window, cx);
         let style = Style {
             position: Position::Absolute,
             ..Style::default()
@@ -266,25 +315,17 @@ impl Element for AnchoredTipOverlay {
         child_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
-    ) {
-        let Some(child) = self.child.take() else {
-            return;
-        };
-        let ctrl = self.controller.read(cx);
-        if !ctrl.visible || ctrl.seen_gen.get() != ctrl.render_gen.get() {
-            return;
-        }
-        let anchor = ctrl.anchor.get();
-        if anchor.size.width <= px(0.) || anchor.size.height <= px(0.) {
-            return;
-        }
+    ) -> Self::PrepaintState {
+        let anchor = self.controller.read(cx).anchor.get()?;
         let child_bounds = window.layout_bounds(*child_layout);
-        let origin = compute_tooltip_origin(anchor, child_bounds.size, window.viewport_size());
-        window.defer_draw(
-            child,
+        let origin =
+            compute_tooltip_origin(anchor.bounds, child_bounds.size, window.viewport_size());
+        self.child.prepaint_at(
             origin - child_bounds.origin + window.element_offset(),
-            10,
+            window,
+            cx,
         );
+        Some(anchor)
     }
 
     fn paint(
@@ -293,10 +334,30 @@ impl Element for AnchoredTipOverlay {
         _: Option<&InspectorElementId>,
         _: Bounds<gpui::Pixels>,
         _: &mut Self::RequestLayoutState,
-        _: &mut Self::PrepaintState,
-        _: &mut Window,
-        _: &mut App,
+        anchor: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
     ) {
+        let ctrl = self.controller.read(cx);
+        // 本帧命中测试在预绘后才完成，此时才能识别已移除、遮挡或裁剪的锚点。
+        if !ctrl.can_paint(anchor.is_some_and(|anchor| anchor.is_hovered(window))) {
+            let controller = self.controller.clone();
+            window.defer(cx, move |window, cx| {
+                if controller.read(cx).unhovered(window) {
+                    controller.update(cx, |ctrl, cx| ctrl.clear(cx));
+                }
+            });
+            return;
+        }
+        self.child.paint(window, cx);
+
+        // 先于其他控件的冒泡监听处理离开，避免快速移动时漏掉隐藏。
+        let controller = self.controller.clone();
+        window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+            if phase == DispatchPhase::Capture && controller.read(cx).unhovered(window) {
+                controller.update(cx, |ctrl, cx| ctrl.clear(cx));
+            }
+        });
     }
 }
 
@@ -309,21 +370,19 @@ impl IntoElement for AnchoredTipOverlay {
 }
 
 /// 在根容器渲染当前激活的按钮锚定提示（由 `Workspace::render` 最末层调用）。
-pub fn render_active_tooltip(cx: &App) -> Option<AnyElement> {
+pub fn render_active_tooltip(window: &Window, cx: &App) -> Option<AnyElement> {
     let controller = cx.try_global::<TooltipGlobal>()?.0.clone();
     let ctrl = controller.read(cx);
-    let next_gen = ctrl.render_gen.get().wrapping_add(1);
-    ctrl.render_gen.set(next_gen);
-
-    if !ctrl.visible {
+    let target = ctrl.target.as_ref()?;
+    if !ctrl.visible || !target.belongs_to(window) {
         return None;
     }
-    let text = ctrl.text.clone();
     Some(
-        AnchoredTipOverlay {
-            child: Some(render_tip_box(text, cx.theme()).into_any_element()),
+        deferred(AnchoredTipOverlay {
+            child: render_tip_box(target.text.clone(), cx.theme()).into_any_element(),
             controller,
-        }
+        })
+        .with_priority(10)
         .into_any_element(),
     )
 }
@@ -336,6 +395,25 @@ mod tests {
 
     fn viewport() -> Size<gpui::Pixels> {
         size(px(1280.), px(820.))
+    }
+
+    #[test]
+    fn cached_anchor_keeps_the_tip_while_still_hovered() {
+        let tooltip = TooltipController {
+            visible: true,
+            ..Default::default()
+        };
+        // 缓存复用保留原命中区，重绘时不需要收到新的进入事件。
+        assert!(tooltip.can_paint(true));
+    }
+
+    #[test]
+    fn re_rendered_anchor_cannot_keep_a_tip_after_pointer_exit() {
+        let tooltip = TooltipController {
+            visible: true,
+            ..Default::default()
+        };
+        assert!(!tooltip.can_paint(false));
     }
 
     #[test]

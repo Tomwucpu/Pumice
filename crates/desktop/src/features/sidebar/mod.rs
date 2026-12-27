@@ -12,7 +12,7 @@ mod tree;
 use std::{
     path::PathBuf,
     sync::atomic::Ordering as AtomicOrdering,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use gpui::{prelude::*, *};
@@ -31,6 +31,8 @@ use crate::ui::{
 #[derive(Clone, Debug)]
 pub enum SidebarEvent {
     OpenFile(PathBuf),
+    OpenFileInOtherPane(PathBuf),
+    OpenFileInNewWindow(PathBuf),
     OpenFileAt { path: PathBuf, offset: usize },
     NewDocument,
     SettingsChanged(Box<SidebarSettingsChange>),
@@ -95,7 +97,7 @@ pub struct SidebarView {
     pub tab_from: usize,
     pub generation: usize,
     pub modal_busy: bool,
-    width_anim_until: Option<Instant>,
+    width_visibility: anim::Tween,
     _child_subs: [Subscription; 2],
 }
 
@@ -130,7 +132,7 @@ impl SidebarView {
             tab_from: usize::from(show_outline),
             generation: 0,
             modal_busy: false,
-            width_anim_until: None,
+            width_visibility: anim::Tween::settled(if visible { 1. } else { 0. }, anim::SIDEBAR),
             _child_subs: [outline_sub, search_sub],
         };
 
@@ -201,8 +203,13 @@ impl SidebarView {
     }
 
     pub fn is_width_animating(&self) -> bool {
-        self.width_anim_until
-            .is_some_and(|until| Instant::now() < until)
+        self.width_visibility.is_running()
+    }
+
+    /// 窗口每帧先采样，标题栏、侧栏和分屏共用同一个宽度。
+    pub fn sample_width(&mut self, now: Instant) -> f32 {
+        self.width_visibility.advance(now);
+        self.state.width * self.width_visibility.value()
     }
 
     pub fn toggle_visible(&mut self, cx: &mut Context<Self>) {
@@ -210,7 +217,7 @@ impl SidebarView {
         self.generation += 1;
         self.visible = !self.visible;
         self.settings.visible = self.visible;
-        self.width_anim_until = Some(Instant::now() + anim::SIDEBAR + Duration::from_millis(32));
+        self.width_visibility.set_target(if self.visible { 1. } else { 0. }, Instant::now(), false);
         if !self.visible {
             self.state.hovered = false;
             self.state.clear_hover();
@@ -295,8 +302,7 @@ impl SidebarView {
         if !self.visible {
             self.generation += 1;
             self.visible = true;
-            self.width_anim_until =
-                Some(Instant::now() + anim::SIDEBAR + Duration::from_millis(32));
+            self.width_visibility.set_target(if self.visible { 1. } else { 0. }, Instant::now(), false);
         }
         self.settings.visible = true;
     }
@@ -417,9 +423,6 @@ impl Render for SidebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.theme();
         let now = Instant::now();
-        if self.width_anim_until.is_some_and(|until| now >= until) {
-            self.width_anim_until = None;
-        }
         let show = self.visible;
         let show_footer = show && !self.show_outline && !self.state.search_open;
         self.state.sync_footer_anim(show_footer, now);
@@ -611,19 +614,6 @@ impl Render for SidebarView {
                         ),
                 )
             })
-            .with_animation(
-                ("sidebar", generation),
-                anim::eased(anim::SIDEBAR),
-                move |el, delta| {
-                    let width = if generation == 0 {
-                        if show { width_val } else { 0. }
-                    } else if show {
-                        anim::lerp(0., width_val, delta)
-                    } else {
-                        anim::lerp(width_val, 0., delta)
-                    };
-                    el.w(px(width))
-                },
-            )
+            .w(px(width_val * self.width_visibility.value()))
     }
 }
