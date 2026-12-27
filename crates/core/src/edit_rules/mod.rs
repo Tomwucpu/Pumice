@@ -195,6 +195,38 @@ pub(super) fn count_blank_lines_after(text: &str, line_end: usize) -> (bool, usi
     }
 }
 
+/// 判断在活跃软换行空行上键入非空白正文前，是否需在上一行可见空段补入 `\`（CommonMark 硬换行）
+/// 以避免 `A\n\n\nx` 被解析器与实时模式吞并成普通段落。
+/// 返回上一空行的起始字节偏移（即 `\` 的插入位置）。
+pub fn soft_break_hard_break_anchor(text: &str, range: &Span) -> Option<usize> {
+    if !range.is_empty() {
+        return None;
+    }
+    let at = range.start.min(text.len());
+    let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let line_raw_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+    let line = text[line_start..line_raw_end].trim_end_matches('\r');
+    if !line.trim().is_empty() {
+        return None;
+    }
+    // 跳过带前导缩进的列表空白续行。
+    if !line.is_empty() {
+        return None;
+    }
+    let (at_bof, blank_before) = count_blank_lines_before(text, line_start);
+    if blank_before < 2 || blank_before % 2 != usize::from(at_bof) {
+        return None;
+    }
+    let before_line = text[..line_start]
+        .strip_suffix("\r\n")
+        .or_else(|| text[..line_start].strip_suffix('\n'))?;
+    let prev_start = before_line.rfind('\n').map_or(0, |i| i + 1);
+    if !before_line[prev_start..].is_empty() {
+        return None;
+    }
+    Some(prev_start)
+}
+
 /// 在非空块起点 `block_start` 上方插入一个严格可见的空段（对齐 `is_blank_line_visible_in_run` 奇偶性）。
 pub(super) fn plan_visible_blank_paragraph_before(
     text: &str,

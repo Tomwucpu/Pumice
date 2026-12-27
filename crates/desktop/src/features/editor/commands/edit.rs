@@ -99,6 +99,48 @@ impl EditorView {
         }
         cx.emit(EditorEvent::Interacted);
         self.editor.caret_on = true;
+        let hard_break_replacement;
+        let mut reparse_hard_break = false;
+        let (range, text, selection_override) = if !self.editor.source
+            && !is_soft_break
+            && updated_table.is_none()
+            && range.is_empty()
+            && !text.trim().is_empty()
+            && !text.starts_with(['\r', '\n'])
+            && self.editor.soft_break_line == Some(self.editor.doc.line_at(range.start))
+            && !self.editor.analysis().is_some_and(|syntax| {
+                let probe = range.start;
+                syntax.code_block_at(probe).is_some()
+                    || syntax.front_matter.as_ref().is_some_and(|r| r.contains(&probe))
+                    || syntax.html_block_at(probe).is_some()
+                    || syntax.math.iter().any(|m| {
+                        m.kind == pumice_core::MathKind::Display
+                            && m.range.start <= probe
+                            && probe < m.range.end
+                    })
+                    || syntax.tables.iter().any(|t| t.start <= probe && probe < t.end)
+            })
+            && let Some(prev_start) = pumice_core::soft_break_hard_break_anchor(
+                &self.editor.doc.snapshot().to_string(),
+                &range,
+            )
+        {
+            let orig_after =
+                selection_override.unwrap_or_else(|| Selection::caret(range.start + text.len()));
+            let between = self.editor.doc.slice(prev_start..range.start);
+            hard_break_replacement = Some(format!("\\{between}{text}"));
+            reparse_hard_break = true;
+            (
+                prev_start..range.end,
+                hard_break_replacement.as_deref().unwrap(),
+                Some(Selection {
+                    anchor: orig_after.anchor + 1,
+                    head: orig_after.head + 1,
+                }),
+            )
+        } else {
+            (range, text, selection_override)
+        };
         let before = self.editor.selection;
         let after = selection_override.unwrap_or_else(|| Selection::caret(range.start + text.len()));
         let prev_top_offset = self.editor.top_offset();
@@ -197,6 +239,16 @@ impl EditorView {
         self.editor.shapes.borrow_mut().clear();
         let large_plain = self.editor.is_large_plain_mode();
         if !large_plain {
+            if reparse_hard_break && self.editor.doc.len() <= SYNC_PARSE_LIMIT {
+                let full_text = self.editor.doc.snapshot().to_string();
+                let guard_line = (!self.editor.source)
+                    .then_some(self.editing_guard_line)
+                    .flatten();
+                self.editor.parsed =
+                    Markdown::parse_live(&full_text, self.markdown_options, guard_line);
+                self.editor.parsed_revision = self.editor.doc.revision();
+                self.editor.parsed_generation = self.editor.generation;
+            }
             self.sync_parse_after_edit(cx);
         }
         if !self.editor.source

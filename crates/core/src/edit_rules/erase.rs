@@ -2,7 +2,10 @@
 
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::{EditOptions, EditPlan, apply_renumber_tail, edit, effective_newline, replace};
+use super::{
+    EditOptions, EditPlan, apply_renumber_tail, count_blank_lines_before, edit, effective_newline,
+    replace,
+};
 use crate::list::ops::{
     plan_collapse_empty_paragraph_between_lists, plan_continuation_backspace, plan_empty_item_enter,
     plan_empty_quote_enter, plan_forward_delete_into_list_item,
@@ -912,6 +915,31 @@ pub fn plan_erase_with(
         before.graphemes(true).next_back()?
     }
     .len();
+    // 删空段首 `\` 硬换行后的唯一正文行时，同步回收孤立 `\` 还原为干净的软换行空行（避免残留字面 `\`）。
+    if !forward && at >= n {
+        let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+        let line_raw_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+        let in_literal = md.code_block_at(at).is_some()
+            || md.front_matter.as_ref().is_some_and(|b| b.contains(&at))
+            || md.html_block_at(at).is_some();
+        if !in_literal
+            && at - n >= line_start
+            && text[line_start..at - n].trim().is_empty()
+            && text[at..line_raw_end].trim_end_matches('\r').trim().is_empty()
+            && let Some(before_line) = text[..line_start]
+                .strip_suffix("\r\n")
+                .or_else(|| text[..line_start].strip_suffix('\n'))
+        {
+            let prev_start = before_line.rfind('\n').map_or(0, |i| i + 1);
+            if &before_line[prev_start..] == "\\" {
+                let (at_bof, blank_before) = count_blank_lines_before(text, prev_start);
+                if blank_before >= 1 && blank_before % 2 == usize::from(!at_bof) {
+                    let nl = &text[prev_start + 1..line_start];
+                    return Some(edit(prev_start..at, nl, prev_start + nl.len()));
+                }
+            }
+        }
+    }
     Some(replace(if forward { at..at + n } else { at - n..at }, ""))
 }
 
@@ -1098,5 +1126,25 @@ mod tests {
         out_w.replace_range(word_plan.range, &word_plan.replacement);
         assert_eq!(out_w, "- ```java\n  asdsa\n  ```");
         assert_eq!(word_plan.selection.head, "- ```java\n  asdsa".len());
+    }
+
+    #[test]
+    fn backspace_last_char_after_leading_hard_break_cleans_orphan_backslash() {
+        for nl in ["\n", "\r\n"] {
+            let src = format!("abc{nl}{nl}\\{nl}x");
+            let md = Markdown::parse(&src);
+            let plan = plan_erase(&src, Selection::caret(src.len()), &md, false).unwrap();
+            let mut out = src.clone();
+            out.replace_range(plan.range, &plan.replacement);
+            assert_eq!(out, format!("abc{nl}{nl}{nl}"));
+            assert_eq!(plan.selection.head, out.len());
+        }
+        // 非空段落后的手动 `\` 硬换行删除 `x` 时不误删 `\`。
+        let manual = "abc\n\\\nx";
+        let md = Markdown::parse(manual);
+        let plan = plan_erase(manual, Selection::caret(manual.len()), &md, false).unwrap();
+        let mut out = manual.to_owned();
+        out.replace_range(plan.range, &plan.replacement);
+        assert_eq!(out, "abc\n\\\n");
     }
 }

@@ -1,8 +1,9 @@
 //! 回车分块、原子锁定围栏/公式/YAML/分割线/TOC/表格、列表续写与退出容器规则。
 
 use super::{
-    EditOptions, EditPlan, apply_renumber_tail, edit, effective_newline, next_line_is_non_empty,
-    plan_visible_blank_line_enter, plan_visible_blank_paragraph_before, replace,
+    EditOptions, EditPlan, apply_renumber_tail, count_blank_lines_before, edit, effective_newline,
+    next_line_is_non_empty, plan_visible_blank_line_enter, plan_visible_blank_paragraph_before,
+    replace,
 };
 use crate::list::ops::{next_list_item_prefix, plan_empty_item_enter, plan_empty_quote_enter};
 use crate::{
@@ -427,6 +428,15 @@ pub fn plan_enter_with(
         if lead_len > 0 && (md.item_depth_on_line(start, line) > 0 || lead_len == line.len()) {
             return replace(r, &format!("{nl}{}", &line[..lead_len]));
         }
+        // 段前分隔后的非空行首（如 `abc\ndef` 经 `Enter` 得 `abc\n\n|def` 再按 `Shift+Enter`）：
+        // 下一行已有正文，直接插入 `\` 硬换行标记，使 `def` 留在新段落内且与上方空行 0px 贴合。
+        if r.is_empty() && at == start && !line.trim().is_empty() {
+            let (at_bof, blank_before) = count_blank_lines_before(text, start);
+            let target_parity = usize::from(!at_bof);
+            if blank_before > 0 && blank_before % 2 == target_parity {
+                return edit(r, format!("\\{nl}"), at + 1 + nl.len());
+            }
+        }
         return replace(r, nl);
     }
 
@@ -833,6 +843,109 @@ mod tests {
         ] {
             let (out, next) = apply(text, caret, false);
             assert_caret_on_visible_blank_line(&out, next, label);
+        }
+    }
+
+    #[test]
+    fn enter_then_shift_enter_then_type_preserves_soft_break_in_paragraph() {
+        use crate::{BlockTree, TopBlockKind, soft_break_hard_break_anchor};
+
+        let apply_with_nl = |text: &str, caret: usize, soft: bool, nl: crate::edit_rules::LineEnding| {
+            let opts = EditOptions {
+                default_line_ending: nl,
+                ..EditOptions::default()
+            };
+            let md = Markdown::parse_live(text, MarkdownOptions::all(), None);
+            let plan = plan_enter_with(text, Selection::caret(caret), &md, soft, opts);
+            let mut out = text.to_owned();
+            out.replace_range(plan.range, &plan.replacement);
+            (out, plan.selection.head)
+        };
+
+        // 1. 正文末尾 Enter → Shift+Enter 保持单换行软续行（0px），输入首字时在上一空行补 `\` 硬换行。
+        for (ending, nl) in [
+            (crate::edit_rules::LineEnding::Lf, "\n"),
+            (crate::edit_rules::LineEnding::Crlf, "\r\n"),
+        ] {
+            let (s1, c1) = apply_with_nl("abc", 3, false, ending);
+            assert_eq!(s1, format!("abc{nl}{nl}"));
+            let (s2, c2) = apply_with_nl(&s1, c1, true, ending);
+            assert_eq!(s2, format!("abc{nl}{nl}{nl}"));
+
+            let anchor = soft_break_hard_break_anchor(&s2, &(c2..c2)).expect("应识别为待补硬换行的活跃软换行");
+            assert_eq!(anchor, format!("abc{nl}{nl}").len());
+            let mut typed = s2.clone();
+            let mid = typed[anchor..c2].to_owned();
+            typed.replace_range(anchor..c2, &format!("\\{mid}x"));
+            assert_eq!(typed, format!("abc{nl}{nl}\\{nl}x"));
+
+            let md = Markdown::parse(&typed);
+            let tree = BlockTree::build(&typed, &md);
+            let kinds: Vec<_> = tree.items.iter().map(|b| b.kind).collect();
+            assert_eq!(kinds, vec![TopBlockKind::Paragraph, TopBlockKind::Paragraph]);
+            assert_eq!(tree.items[1].first_line, 2);
+            assert_eq!(tree.items[1].last_line, 3);
+            assert!(
+                md.markers.iter().any(|m| m.block && &typed[m.token.clone()] == "\\"),
+                "硬换行反斜杠应作为隐藏块级标记"
+            );
+        }
+
+        // 2. 两段之间 Enter → Shift+Enter → 补 `\` 输入正文，保持在同一段落内。
+        let (m1, mc1) = apply("abc\n\ndef", 3, false);
+        assert_eq!(m1, "abc\n\n\n\ndef");
+        let (m2, mc2) = apply(&m1, mc1, true);
+        assert_eq!(m2, "abc\n\n\n\n\ndef");
+        let m_anchor = soft_break_hard_break_anchor(&m2, &(mc2..mc2)).unwrap();
+        let mut m_typed = m2.clone();
+        let m_mid = m_typed[m_anchor..mc2].to_owned();
+        m_typed.replace_range(m_anchor..mc2, &format!("\\{m_mid}x"));
+        assert_eq!(m_typed, "abc\n\n\\\nx\n\ndef");
+        let m_tree = BlockTree::build(&m_typed, &Markdown::parse(&m_typed));
+        let m_kinds: Vec<_> = m_tree.items.iter().map(|b| b.kind).collect();
+        assert_eq!(
+            m_kinds,
+            vec![
+                TopBlockKind::Paragraph,
+                TopBlockKind::Paragraph,
+                TopBlockKind::Paragraph,
+            ]
+        );
+        assert_eq!(m_tree.items[1].first_line, 2);
+        assert_eq!(m_tree.items[1].last_line, 3);
+
+        // 3. 软折行正文 Enter → Shift+Enter：下一行已有正文，直接插入 `\` 硬换行。
+        let (b1, bc1) = apply("abc\ndef", 3, false);
+        assert_eq!(b1, "abc\n\ndef");
+        let (b2, bc2) = apply(&b1, bc1, true);
+        assert_eq!(b2, "abc\n\n\\\ndef");
+        assert_eq!(bc2, "abc\n\n\\\n".len());
+        let b_tree = BlockTree::build(&b2, &Markdown::parse(&b2));
+        let b_kinds: Vec<_> = b_tree.items.iter().map(|b| b.kind).collect();
+        assert_eq!(b_kinds, vec![TopBlockKind::Paragraph, TopBlockKind::Paragraph]);
+        assert_eq!(b_tree.items[1].first_line, 2);
+        assert_eq!(b_tree.items[1].last_line, 3);
+
+        // 4. 空文档 Enter → Shift+Enter 锚点检测。
+        let (e1, ec1) = apply("", 0, false);
+        assert_eq!(e1, "\n\n");
+        let (e2, ec2) = apply(&e1, ec1, true);
+        assert_eq!(e2, "\n\n\n");
+        assert_eq!(soft_break_hard_break_anchor(&e2, &(ec2..ec2)), Some(2));
+
+        // 5. 普通软换行、空段自身与文档头部单/双换行不误触发硬换行锚点。
+        for (text, caret) in [
+            ("abc\n", 4),
+            ("abc\n\n", 5),
+            ("abc\n\n\n\n", 7),
+            ("\n", 1),
+            ("\n\n", 2),
+        ] {
+            assert_eq!(
+                soft_break_hard_break_anchor(text, &(caret..caret)),
+                None,
+                "不应触发: {text:?}"
+            );
         }
     }
 }
