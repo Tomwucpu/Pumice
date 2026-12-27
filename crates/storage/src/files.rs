@@ -164,6 +164,16 @@ impl Store {
         }
     }
 
+    /// 返回指定窗口独立崩溃恢复草稿的路径（`drafts/session-{window_id}.json`）。
+    pub fn window_draft_path(&self, window_id: u64) -> PathBuf {
+        self.drafts_dir().join(format!("session-{window_id}.json"))
+    }
+
+    /// 判断给定路径是否指向指定窗口自身的崩溃恢复草稿文件。
+    pub fn is_window_draft_path(&self, window_id: u64, path: &Path) -> bool {
+        same_draft_path(path, &self.window_draft_path(window_id))
+    }
+
     /// 原子写入多窗口独立崩溃恢复草稿 `drafts/session-{window_id}.json`。
     pub fn save_window_draft(&self, window_id: u64, draft: &Draft) -> Result<()> {
         let dir = self.ensure_drafts_dir()?;
@@ -172,14 +182,29 @@ impl Store {
         Ok(())
     }
 
-    /// 清理指定窗口的崩溃恢复会话文件，并兼容清理遗留根目录 `draft.json`。
-    pub fn clear_window_draft(&self, window_id: u64) -> Result<()> {
-        let path = self.drafts_dir().join(format!("session-{window_id}.json"));
-        match fs::remove_file(&path) {
-            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
-            _ => {}
+    /// 安全交接待恢复草稿：先原子写入当前窗口草稿，成功后再删除与目标路径不同的旧恢复记录。
+    /// 若写入失败则保留旧记录不动，避免二次崩溃或磁盘错误导致自动恢复记录丢失。
+    pub fn handoff_pending_draft(
+        &self,
+        window_id: u64,
+        old_path: &Path,
+        draft: &Draft,
+    ) -> Result<()> {
+        self.save_window_draft(window_id, draft)?;
+        let target = self.window_draft_path(window_id);
+        if !same_draft_path(old_path, &target) {
+            let _ = self.remove_pending_draft(old_path);
         }
-        self.clear_draft()
+        Ok(())
+    }
+
+    /// 仅清理指定窗口自身的崩溃恢复会话文件，避免误删遗留根目录 `draft.json` 或其他窗口草稿。
+    pub fn clear_window_draft(&self, window_id: u64) -> Result<()> {
+        let path = self.window_draft_path(window_id);
+        match fs::remove_file(&path) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err.into()),
+            _ => Ok(()),
+        }
     }
 
     /// 按路径删除单条待恢复草稿元数据文件。
@@ -305,6 +330,36 @@ impl Store {
 
 fn is_session_draft_name(name: &str) -> bool {
     name.starts_with("session-") && name.ends_with(".json")
+}
+
+fn normalized_path_key(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let parent = path.parent()?;
+    let name = path.file_name()?;
+    let canon_parent = fs::canonicalize(parent).ok()?;
+    Some(canon_parent.join(name))
+}
+
+fn same_draft_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (normalized_path_key(a), normalized_path_key(b)) {
+        (Some(ca), Some(cb)) => {
+            #[cfg(windows)]
+            {
+                ca.to_string_lossy()
+                    .eq_ignore_ascii_case(&cb.to_string_lossy())
+            }
+            #[cfg(not(windows))]
+            {
+                ca == cb
+            }
+        }
+        _ => false,
+    }
 }
 
 fn sanitize_draft_stem(raw: &str) -> String {
@@ -452,11 +507,72 @@ mod tests {
 
         store.clear_window_draft(1).unwrap();
         let remaining = store.list_pending_drafts().unwrap();
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].1.source, "win-2");
+        assert_eq!(remaining.len(), 2);
+        let sources: std::collections::BTreeSet<_> =
+            remaining.iter().map(|(_, d)| d.source.as_str()).collect();
+        assert!(sources.contains("legacy"));
+        assert!(sources.contains("win-2"));
 
-        store.remove_pending_draft(&remaining[0].0).unwrap();
+        for (path, _) in remaining {
+            store.remove_pending_draft(&path).unwrap();
+        }
         assert!(store.list_pending_drafts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn handoff_pending_draft_writes_target_before_removing_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::from_root(temp.path().to_path_buf());
+
+        // 1. 从遗留根目录 draft.json 交接到窗口 1
+        let legacy = sample_draft("from-legacy");
+        store.save_draft(&legacy).unwrap();
+        let legacy_path = temp.path().join("draft.json");
+        store.handoff_pending_draft(1, &legacy_path, &legacy).unwrap();
+        assert!(!legacy_path.exists());
+        assert!(store.window_draft_path(1).exists());
+
+        // 2. 同路径交接（窗口 1 -> 窗口 1）直接原子覆盖且保留目标文件
+        let updated = sample_draft("same-window-updated");
+        let win1_path = store.window_draft_path(1);
+        store
+            .handoff_pending_draft(1, &win1_path, &updated)
+            .unwrap();
+        assert!(win1_path.exists());
+        let pending = store.list_pending_drafts().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].1.source, "same-window-updated");
+
+        // 3. 跨窗口交接（窗口 2 -> 窗口 1）后窗口 2 旧记录被删除，窗口 1 保留新内容
+        let from_win2 = sample_draft("from-win-2");
+        store.save_window_draft(2, &from_win2).unwrap();
+        let win2_path = store.window_draft_path(2);
+        store
+            .handoff_pending_draft(1, &win2_path, &from_win2)
+            .unwrap();
+        assert!(!win2_path.exists());
+        assert!(win1_path.exists());
+        let pending = store.list_pending_drafts().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].1.source, "from-win-2");
+    }
+
+    #[test]
+    fn handoff_pending_draft_preserves_old_draft_when_write_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::from_root(temp.path().to_path_buf());
+
+        let legacy = sample_draft("must-not-lose");
+        store.save_draft(&legacy).unwrap();
+        let legacy_path = temp.path().join("draft.json");
+
+        // 用普通文件占据 drafts 路径，使 save_window_draft 必然失败。
+        fs::write(store.drafts_dir(), b"not-a-directory").unwrap();
+
+        let err = store.handoff_pending_draft(1, &legacy_path, &legacy);
+        assert!(err.is_err());
+        assert!(legacy_path.exists());
+        assert_eq!(store.draft().unwrap().unwrap().source, "must-not-lose");
     }
 
     #[test]

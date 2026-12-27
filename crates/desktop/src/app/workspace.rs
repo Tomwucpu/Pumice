@@ -310,7 +310,6 @@ impl Workspace {
                     .and_then(|store| store.list_pending_drafts().ok())
                     .unwrap_or_default();
                 if let Some((draft_path, draft)) = pending.into_iter().next() {
-                    this.session.has_draft = true;
                     this.offer_recovery(draft_path, draft, initial, window, cx);
                 } else {
                     this.run_primary_startup(initial, window, cx);
@@ -760,7 +759,7 @@ impl Workspace {
             Destination::Close => {
                 self.session.open_seq += 1;
                 self.session.open_task = None;
-                self.session.discard_draft(cx);
+                self.session.discard_draft_sync();
                 self.session.flush_settings();
                 self.session.closing = true;
                 AppHub::unregister_window(self.session.window_id, cx);
@@ -1135,10 +1134,8 @@ impl Workspace {
             _ = weak.update_in(cx, |this, window, cx| {
                 this.session.modal = false;
                 if answer == Some(0) {
-                    if let Some(store) = &this.session.store {
-                        let _ = store.remove_pending_draft(&draft_path);
-                    }
                     let pending = draft.pictures.clone();
+                    let draft_for_handoff = draft.clone();
                     this.load(
                         draft.path,
                         draft.bom,
@@ -1153,12 +1150,13 @@ impl Workspace {
                     this.editor
                         .update(cx, |ed, cx| ed.set_pending_pictures(pending, cx));
                     this.session.check_disk(cx);
-                    this.session.schedule_draft(cx);
+                    // 先将恢复内容落盘到当前窗口草稿，成功后再移除旧恢复记录，避免二次崩溃丢稿。
+                    this.session
+                        .handoff_recovered_draft(draft_path, draft_for_handoff, cx);
                 } else if answer == Some(1) {
                     if let Some(store) = &this.session.store {
                         let _ = store.remove_pending_draft(&draft_path);
                     }
-                    this.session.discard_draft(cx);
                     this.run_primary_startup(initial, window, cx);
                 } else {
                     this.run_primary_startup(initial, window, cx);

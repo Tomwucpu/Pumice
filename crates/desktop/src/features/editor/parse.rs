@@ -1,9 +1,12 @@
 //! 文档增量解析、Markdown 开关热刷新与编辑后滚动防抖修正。
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use gpui::*;
-use pumice_core::{BlockTree, EditOptions, Markdown, count_doc_stats, needs_editing_line_guard};
+use pumice_core::{
+    BlockTree, EditOptions, Markdown, blocks::BlockMetrics, count_doc_stats,
+    needs_editing_line_guard,
+};
 
 use super::{
     EditorEvent, EditorView, layout,
@@ -110,7 +113,7 @@ impl EditorView {
                         &open_details,
                         soft_break_line,
                     );
-                    (markdown, outline, stats, tree)
+                    (markdown, outline, stats, tree, open_details)
                 })
                 .await;
             let _ = entity.update(cx, |this, cx| {
@@ -128,20 +131,25 @@ impl EditorView {
                     let current_soft_break = (!this.editor.source)
                         .then_some(this.editor.soft_break_line)
                         .flatten();
-                    let next_tree = if current_metrics == block_metrics
-                        && current_soft_break == soft_break_line
-                    {
-                        parsed.3
-                    } else {
-                        let text = this.editor.doc.snapshot().to_string();
-                        BlockTree::build_with_active_blank(
-                            &text,
-                            &parsed.0,
-                            &current_metrics,
-                            &this.editor.open_details,
-                            current_soft_break,
-                        )
-                    };
+                    let next_tree = resolve_parsed_block_tree(
+                        parsed.3,
+                        &block_metrics,
+                        &current_metrics,
+                        soft_break_line,
+                        current_soft_break,
+                        &parsed.4,
+                        &this.editor.open_details,
+                        || {
+                            let text = this.editor.doc.snapshot().to_string();
+                            BlockTree::build_with_active_blank(
+                                &text,
+                                &parsed.0,
+                                &current_metrics,
+                                &this.editor.open_details,
+                                current_soft_break,
+                            )
+                        },
+                    );
                     let prev_math_index = this.editor.parsed.math_index.clone();
                     this.editor.parsed = parsed.0;
                     this.editor.outline = parsed.1.clone();
@@ -589,5 +597,148 @@ impl EditorView {
             .collect();
         self.editor.heights.splice(old_splice.clone(), new_estimates);
         self.editor.list.splice(old_splice, new_count);
+    }
+}
+
+/// 校验后台解析产出的 `BlockTree` 是否仍与当前视图状态一致；
+/// 若缩放指标、活跃软换行或 `<details>` 展开集合在解析期间发生变化，则按最新状态重建块树。
+#[allow(clippy::too_many_arguments)]
+fn resolve_parsed_block_tree(
+    parsed_tree: BlockTree,
+    snapshot_metrics: &BlockMetrics,
+    current_metrics: &BlockMetrics,
+    snapshot_soft_break: Option<usize>,
+    current_soft_break: Option<usize>,
+    snapshot_open_details: &BTreeSet<usize>,
+    current_open_details: &BTreeSet<usize>,
+    build_fresh: impl FnOnce() -> BlockTree,
+) -> BlockTree {
+    if current_metrics == snapshot_metrics
+        && current_soft_break == snapshot_soft_break
+        && current_open_details == snapshot_open_details
+    {
+        parsed_tree
+    } else {
+        build_fresh()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use pumice_core::{BlockTree, Markdown, MarkdownOptions, blocks::BlockMetrics};
+
+    use super::resolve_parsed_block_tree;
+
+    #[test]
+    fn resolve_parsed_block_tree_reuses_when_view_state_unchanged() {
+        let text = "<details>\n<summary>标题</summary>\n\n正文行\n</details>\n";
+        let md = Markdown::parse_live(text, MarkdownOptions::default(), None);
+        let metrics = BlockMetrics::default();
+        let open = BTreeSet::new();
+        let prebuilt = BlockTree::build_with_active_blank(text, &md, &metrics, &open, None);
+        let expected_len = prebuilt.items.len();
+
+        let mut rebuilt = false;
+        let resolved = resolve_parsed_block_tree(
+            prebuilt,
+            &metrics,
+            &metrics,
+            None,
+            None,
+            &open,
+            &open,
+            || {
+                rebuilt = true;
+                BlockTree::build_with_active_blank(text, &md, &metrics, &open, None)
+            },
+        );
+        assert!(!rebuilt);
+        assert_eq!(resolved.items.len(), expected_len);
+    }
+
+    #[test]
+    fn resolve_parsed_block_tree_rebuilds_when_open_details_toggled_in_flight() {
+        let mut text = String::from("前段\n\n<details>\n<summary>标题</summary>\n\n");
+        let details_start = text.find("<details>").unwrap();
+        for i in 0..40 {
+            text.push_str(&format!("子段 {i}\n\n"));
+        }
+        text.push_str("</details>\n\n后段\n");
+
+        let md = Markdown::parse_live(&text, MarkdownOptions::default(), None);
+        let metrics = BlockMetrics::default();
+        let snapshot_open = BTreeSet::new();
+        let stale_tree =
+            BlockTree::build_with_active_blank(&text, &md, &metrics, &snapshot_open, None);
+        let collapsed_len = stale_tree.items.len();
+
+        let mut current_open = BTreeSet::new();
+        current_open.insert(details_start);
+        let expected_tree =
+            BlockTree::build_with_active_blank(&text, &md, &metrics, &current_open, None);
+        assert!(expected_tree.items.len() > collapsed_len);
+
+        let mut rebuilt = false;
+        let resolved = resolve_parsed_block_tree(
+            stale_tree,
+            &metrics,
+            &metrics,
+            None,
+            None,
+            &snapshot_open,
+            &current_open,
+            || {
+                rebuilt = true;
+                BlockTree::build_with_active_blank(&text, &md, &metrics, &current_open, None)
+            },
+        );
+        assert!(rebuilt);
+        assert_eq!(resolved.items.len(), expected_tree.items.len());
+    }
+
+    #[test]
+    fn resolve_parsed_block_tree_rebuilds_when_metrics_or_soft_break_changed() {
+        let text = "段落一\n\n段落二\n";
+        let md = Markdown::parse_live(text, MarkdownOptions::default(), None);
+        let metrics = BlockMetrics::default();
+        let mut changed_metrics = metrics;
+        changed_metrics.paragraph += 4.0;
+        let open = BTreeSet::new();
+
+        let prebuilt = BlockTree::build_with_active_blank(text, &md, &metrics, &open, None);
+        let mut rebuilt_metrics = false;
+        let _ = resolve_parsed_block_tree(
+            prebuilt,
+            &metrics,
+            &changed_metrics,
+            None,
+            None,
+            &open,
+            &open,
+            || {
+                rebuilt_metrics = true;
+                BlockTree::build_with_active_blank(text, &md, &changed_metrics, &open, None)
+            },
+        );
+        assert!(rebuilt_metrics);
+
+        let prebuilt = BlockTree::build_with_active_blank(text, &md, &metrics, &open, None);
+        let mut rebuilt_soft_break = false;
+        let _ = resolve_parsed_block_tree(
+            prebuilt,
+            &metrics,
+            &metrics,
+            None,
+            Some(1),
+            &open,
+            &open,
+            || {
+                rebuilt_soft_break = true;
+                BlockTree::build_with_active_blank(text, &md, &metrics, &open, Some(1))
+            },
+        );
+        assert!(rebuilt_soft_break);
     }
 }
