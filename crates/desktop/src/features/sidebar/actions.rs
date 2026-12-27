@@ -10,9 +10,9 @@ use std::{
 use gpui::*;
 use pumice_storage::{
     FileEntry, FileFilter, FolderWatcher, LIBRARY_OVERSIZE_LIMIT, MAX_RECENT_FOLDERS, MoveConflict,
-    SidebarViewMode, SortBy, SortOrder, create_file_with_ext, create_folder, duplicate_file,
-    is_editable_text, list_folder, move_entry, open_with_default_app, rename_entry, scan_library,
-    search_folder, split_name_parts, trash_entry,
+    SidebarTab, SidebarViewMode, SortBy, SortOrder, create_file_with_ext, create_folder,
+    duplicate_file, is_editable_text, list_folder, move_entry, open_with_default_app,
+    rename_entry, scan_library, search_folder, split_name_parts, trash_entry,
 };
 
 use super::{
@@ -441,6 +441,7 @@ impl SidebarView {
             return;
         }
         self.settings.view_mode = mode;
+        self.settings.active_tab = SidebarTab::Files;
         self.show_outline = false;
         self.state.search_open = false;
         self.state.inline_edit = None;

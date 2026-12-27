@@ -1084,6 +1084,19 @@ impl EditorView {
                     return el;
                 }
             }
+            K::ImageBlock => {
+                if let Some(el) = self.render_image_top_block(
+                    node,
+                    ctx,
+                    theme,
+                    entity,
+                    measure_only,
+                    window,
+                    cx,
+                ) {
+                    return el;
+                }
+            }
             _ => {}
         }
 
@@ -1601,6 +1614,7 @@ impl EditorView {
                     highlight: SourceCardHighlight::HtmlBlock(html.range.start),
                 })
             }
+            RevealKind::Picture => None,
         }
     }
 
@@ -2167,6 +2181,135 @@ impl EditorView {
             },
             preview,
         ))
+    }
+
+    /// 独立渲染块级图片顶层块：折叠态跳过源码排版并直接渲染居中预览，展开/收起态复用 `SourceRevealAnimator`
+    /// 的 220ms 高度+透明度缓动裁切，同时把图片预览固定在下方单一位置不跨分片搬迁。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn render_image_top_block(
+        &self,
+        node: &TopBlock,
+        ctx: BlockRenderCtx,
+        theme: Theme,
+        entity: &Entity<Self>,
+        measure_only: bool,
+        window: &mut Window,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let syntax = self.editor.view_syntax()?;
+        let (doc, _) = self.editor.view();
+        let rows = self.editor.view_rows();
+        let line = node.first_line;
+        let line_start = doc.line_start(line);
+        let line_end = doc.line_end(line);
+        let picture = syntax.pictures_in(line_start..line_end).find(|p| p.block)?;
+        let line_text = doc.slice(line_start..line_end);
+        let item_depth = syntax.item_depth_on_line(line_start, &line_text);
+        let effective_depth = item_depth.saturating_sub(ctx.consumed_list_depth);
+        let (indent_px, preview_w_px) =
+            layout::list_slot_widths(f32::from(ctx.width), effective_depth, self.scale);
+        let indent = px(indent_px);
+        let preview_w = px(preview_w_px);
+        let start = picture.range.start;
+
+        let focused = self.is_edit_focused(window);
+        let editing_focus = !self.readonly && (focused || self.picture.lightbox.is_some());
+        let reveal_ctx = self.reveal_context(syntax, editing_focus);
+        let revealed =
+            super::reveal::is_picture_revealed(&reveal_ctx, self.active_reveal_freeze(), picture);
+        let snap = self.source_reveal_snapshot(RevealKind::Picture, start, revealed);
+
+        let preview = super::picture::render_block_picture_preview(
+            self,
+            picture,
+            preview_w,
+            theme,
+            entity,
+            measure_only,
+            cx,
+        );
+        let Some(snap) = snap else {
+            return Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w(ctx.width)
+                    .pl(indent)
+                    .child(preview)
+                    .into_any_element(),
+            );
+        };
+
+        let visible_rows = rows.row(doc, node.range.start)
+            ..rows.row(doc, node.range.end.saturating_sub(1).max(node.range.start)) + 1;
+        let mut source_col = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .w(ctx.width)
+            .flex_shrink_0();
+        for row in rows.first(line).max(visible_rows.start)
+            ..rows.first(line + 1).min(visible_rows.end)
+        {
+            source_col = source_col.child(self.editor_row_for_block_image_source(
+                row,
+                ctx.width,
+                ctx.consumed_list_depth,
+                start,
+                theme,
+                entity,
+                measure_only,
+                window,
+                cx,
+            ));
+        }
+        if !measure_only {
+            let reveals = self.source_reveals.clone();
+            source_col = source_col.child(
+                canvas(
+                    move |bounds, _, _| {
+                        reveals.borrow_mut().record_height(
+                            RevealKind::Picture,
+                            start,
+                            f32::from(bounds.size.height),
+                        );
+                    },
+                    |_, (), _, _| (),
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+
+        let fallback_h = self.estimate_picture_source_height(picture, preview_w_px);
+        let mut body = div().flex().flex_col().w(ctx.width);
+        if snap.running {
+            let full_h = snap.measured_height.unwrap_or(fallback_h);
+            let visible_h = (full_h * snap.progress).max(0.0);
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w(ctx.width)
+                    .h(px(visible_h))
+                    .overflow_hidden()
+                    .opacity(snap.progress)
+                    .child(source_col),
+            );
+        } else {
+            body = body.child(source_col);
+        }
+        Some(
+            body.child(
+                div()
+                    .w_full()
+                    .pl(indent)
+                    .pt(px(4.0 * snap.progress))
+                    .child(preview),
+            )
+            .into_any_element(),
+        )
     }
 
     /// 独立渲染块级公式顶层块，避免增大递归 `render_block` 的调试栈帧。

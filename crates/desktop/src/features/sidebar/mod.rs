@@ -16,7 +16,7 @@ use std::{
 };
 
 use gpui::{prelude::*, *};
-use pumice_storage::{SidebarSettings, SidebarViewMode};
+use pumice_storage::{SidebarSettings, SidebarTab, SidebarViewMode};
 
 pub use state::{SidebarState, segmented_metrics};
 
@@ -75,6 +75,7 @@ impl SidebarView {
         let outline_sub = cx.observe(&outline, |_, _, cx| cx.notify());
         let search_sub = cx.observe(&state.search_field, |_, _, cx| cx.notify());
 
+        let show_outline = settings.active_tab == SidebarTab::Outline;
         let mut view = Self {
             state,
             settings: settings.clone(),
@@ -84,8 +85,8 @@ impl SidebarView {
             default_extension,
             remember_recent,
             visible,
-            show_outline: false,
-            tab_from: 0,
+            show_outline,
+            tab_from: usize::from(show_outline),
             generation: 0,
             modal_busy: false,
             width_anim_until: None,
@@ -102,8 +103,22 @@ impl SidebarView {
     }
 
     pub fn sync_settings(&mut self, settings: &SidebarSettings, cx: &mut Context<Self>) {
+        let needs_refresh = self.settings.view_mode != settings.view_mode
+            || self.settings.root_folder != settings.root_folder
+            || self.settings.pinned_folders != settings.pinned_folders
+            || self.settings.recent_folders != settings.recent_folders
+            || self.settings.sort_by != settings.sort_by
+            || self.settings.sort_order != settings.sort_order
+            || self.settings.group_by_folder != settings.group_by_folder
+            || self.settings.show_hidden_files != settings.show_hidden_files
+            || self.settings.tree_filter_mode != settings.tree_filter_mode
+            || self.settings.tree_filter_patterns != settings.tree_filter_patterns
+            || self.settings.library_filter_mode != settings.library_filter_mode
+            || self.settings.library_filter_patterns != settings.library_filter_patterns;
         self.settings = settings.clone();
-        self.refresh(cx);
+        if needs_refresh {
+            self.refresh(cx);
+        }
         cx.notify();
     }
 
@@ -152,6 +167,7 @@ impl SidebarView {
     pub fn toggle_visible(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
         self.visible = !self.visible;
+        self.settings.visible = self.visible;
         self.width_anim_until = Some(Instant::now() + anim::SIDEBAR + Duration::from_millis(32));
         if !self.visible {
             self.state.hovered = false;
@@ -163,6 +179,7 @@ impl SidebarView {
             self.state.reset_footer_hidden();
             self.outline.update(cx, |o, cx| o.clear_hover(cx));
         }
+        cx.emit(SidebarEvent::SettingsChanged(self.settings.clone()));
         cx.notify();
     }
 
@@ -195,30 +212,49 @@ impl SidebarView {
     }
 
     pub fn switch_tab(&mut self, show_outline: bool, cx: &mut Context<Self>) {
-        if self.show_outline == show_outline {
+        let next_tab = if show_outline {
+            SidebarTab::Outline
+        } else {
+            SidebarTab::Files
+        };
+        let tab_pref_changed = self.settings.active_tab != next_tab;
+        if self.show_outline == show_outline && !tab_pref_changed {
             return;
         }
-        self.tab_from = usize::from(self.show_outline);
-        self.show_outline = show_outline;
-        self.state.scroll.reset();
-        if show_outline {
-            self.state.clear_hover();
-        } else {
-            self.outline.update(cx, |o, cx| o.clear_hover(cx));
+        if self.show_outline != show_outline {
+            self.tab_from = usize::from(self.show_outline);
+            self.show_outline = show_outline;
+            self.state.scroll.reset();
+            if show_outline {
+                self.state.clear_hover();
+            } else {
+                self.outline.update(cx, |o, cx| o.clear_hover(cx));
+            }
         }
         if self.state.search_open {
             self.close_search(cx);
         }
+        if tab_pref_changed {
+            self.settings.active_tab = next_tab;
+            cx.emit(SidebarEvent::SettingsChanged(self.settings.clone()));
+        }
         cx.notify();
     }
 
-    fn ensure_visible(&mut self) {
+    fn ensure_visible(&mut self) -> bool {
         if !self.visible {
             self.generation += 1;
             self.visible = true;
+            self.settings.visible = true;
             self.width_anim_until =
                 Some(Instant::now() + anim::SIDEBAR + Duration::from_millis(32));
+            return true;
         }
+        if !self.settings.visible {
+            self.settings.visible = true;
+            return true;
+        }
+        false
     }
 
     /// 静默退出跨文件搜索，避免像 `close_search` 那样误发 `FocusEditor` 事件。
@@ -233,7 +269,7 @@ impl SidebarView {
 
     /// 幂等展开侧栏并直达大纲面板。
     pub fn show_outline_panel(&mut self, cx: &mut Context<Self>) {
-        self.ensure_visible();
+        let mut settings_changed = self.ensure_visible();
         self.clear_search_silent();
         self.close_context_menu(cx);
         self.set_footer_menu_open(false, cx);
@@ -244,12 +280,19 @@ impl SidebarView {
             self.state.scroll.reset();
             self.state.clear_hover();
         }
+        if self.settings.active_tab != SidebarTab::Outline {
+            self.settings.active_tab = SidebarTab::Outline;
+            settings_changed = true;
+        }
+        if settings_changed {
+            cx.emit(SidebarEvent::SettingsChanged(self.settings.clone()));
+        }
         cx.notify();
     }
 
     /// 幂等展开侧栏并直达指定文件面板模式（文档列表 / 文件树）。
     pub fn show_files_panel(&mut self, mode: SidebarViewMode, cx: &mut Context<Self>) {
-        self.ensure_visible();
+        let mut settings_changed = self.ensure_visible();
         self.clear_search_silent();
         self.close_context_menu(cx);
         self.set_footer_menu_open(false, cx);
@@ -260,9 +303,16 @@ impl SidebarView {
             self.state.scroll.reset();
             self.outline.update(cx, |o, cx| o.clear_hover(cx));
         }
+        if self.settings.active_tab != SidebarTab::Files {
+            self.settings.active_tab = SidebarTab::Files;
+            settings_changed = true;
+        }
         if self.settings.view_mode != mode {
             self.set_view_mode(mode, cx);
         } else {
+            if settings_changed {
+                cx.emit(SidebarEvent::SettingsChanged(self.settings.clone()));
+            }
             cx.notify();
         }
     }

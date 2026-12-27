@@ -116,6 +116,7 @@ impl Workspace {
             view.set_collapsible(outline_collapsible, cx);
             view
         });
+        let sidebar_visible = sidebar_settings.visible;
         let sidebar = cx.new(|cx| {
             SidebarView::new(
                 &sidebar_settings,
@@ -124,7 +125,7 @@ impl Workspace {
                 remember_recent,
                 auto_mount_root,
                 outline.clone(),
-                true,
+                sidebar_visible,
                 cx,
             )
         });
@@ -141,7 +142,11 @@ impl Workspace {
         let editor_view = AnyView::from(editor.clone());
         let sidebar_view = AnyView::from(sidebar.clone());
 
-        let initial_sidebar_w = sidebar.read(cx).state.width;
+        let initial_sidebar_w = if sidebar_visible {
+            sidebar.read(cx).state.width
+        } else {
+            0.0
+        };
         let initial_display = session.settings.display;
         let initial_scale = EditorScale::from_settings(&initial_display);
         let initial_bottom_inset = if initial_display.show_status_bar {
@@ -273,6 +278,7 @@ impl Workspace {
                 this.editor.update(cx, |ed, cx| table::grid_commit(ed, window, cx));
                 let dirty = this.editor.read(cx).editor.doc.is_dirty();
                 if this.session.closing || !dirty {
+                    this.capture_window_bounds(window, false, cx);
                     this.session.flush_settings();
                     AppHub::unregister_window(this.session.window_id, cx);
                     return true;
@@ -282,6 +288,10 @@ impl Workspace {
             })
             .unwrap_or(true)
         });
+
+        subscriptions.push(cx.observe_window_bounds(window, |this, window, cx| {
+            this.capture_window_bounds(window, true, cx);
+        }));
 
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
@@ -384,40 +394,114 @@ impl Workspace {
         self.apply_theme(resolved, cx);
     }
 
+    /// 记录当前文档窗口的还原尺寸与最大化状态；缩放时走 500ms 防抖保存，关闭前同步刷盘。
+    fn capture_window_bounds(&mut self, window: &Window, debounced: bool, cx: &mut Context<Self>) {
+        let (w, h, next_maximized) = match window.window_bounds() {
+            WindowBounds::Windowed(bounds) => (
+                f32::from(bounds.size.width),
+                f32::from(bounds.size.height),
+                Some(false),
+            ),
+            WindowBounds::Maximized(bounds) => (
+                f32::from(bounds.size.width),
+                f32::from(bounds.size.height),
+                Some(true),
+            ),
+            WindowBounds::Fullscreen(bounds) => (
+                f32::from(bounds.size.width),
+                f32::from(bounds.size.height),
+                None,
+            ),
+        };
+        let current = &mut self.session.settings.window;
+        let mut changed = false;
+        if w.is_finite()
+            && h.is_finite()
+            && w >= pumice_storage::WINDOW_MIN_WIDTH
+            && h >= pumice_storage::WINDOW_MIN_HEIGHT
+            && ((current.width - w).abs() > 0.5 || (current.height - h).abs() > 0.5)
+        {
+            current.width = w.round();
+            current.height = h.round();
+            changed = true;
+        }
+        if let Some(maximized) = next_maximized
+            && current.maximized != maximized
+        {
+            current.maximized = maximized;
+            changed = true;
+        }
+        if !changed {
+            return;
+        }
+        if debounced {
+            self.session.schedule_save_settings(cx);
+        } else {
+            let _ = self.session.persist_settings();
+        }
+        AppHub::broadcast_settings(self.session.window_id, self.session.settings.clone(), cx);
+    }
+
     /// 接收来自其他窗口的配置广播，保持多窗口配置、历史与开关实时一致。
     pub fn apply_external_settings(&mut self, settings: Settings, cx: &mut Context<Self>) {
-        let prev_show_toolbar = self.session.settings.display.show_toolbar;
+        let prev = self.session.settings.clone();
         self.session.settings = settings.clone();
-        if !prev_show_toolbar && settings.display.show_toolbar {
+        if !prev.display.show_toolbar && settings.display.show_toolbar {
             self.editor_toolbar.reset_hint_mode();
         }
-        self.sync_display_settings(cx);
-        self.outline.update(cx, |o, cx| {
-            o.set_collapsible(settings.file.outline_collapsible, cx);
-        });
-        self.sidebar.update(cx, |sb, cx| {
-            sb.sync_settings(&settings.sidebar, cx);
-            sb.sync_file_settings(
-                settings.file.effective_extension().to_owned(),
-                settings.file.remember_recent,
-                cx,
-            );
-            sb.sync_recent_files(settings.recent.clone(), cx);
-        });
-        let opts = self.session.markdown_options();
-        let edit_opts = self.session.edit_options();
-        let editor_cfg = settings.editor;
-        let md_cfg = settings.markdown.clone();
-        self.editor.update(cx, |ed, cx| {
-            ed.apply_editor_settings(editor_cfg, edit_opts.clone(), cx);
-            ed.apply_markdown_settings(md_cfg, opts, edit_opts, cx);
-        });
-        if settings.file.auto_save {
-            if self.editor.read(cx).editor.doc.is_dirty() {
-                self.session.schedule_auto_save(cx);
+        if prev.display != settings.display {
+            self.sync_display_settings(cx);
+        }
+        if prev.file.outline_collapsible != settings.file.outline_collapsible {
+            self.outline.update(cx, |o, cx| {
+                o.set_collapsible(settings.file.outline_collapsible, cx);
+            });
+        }
+        if prev.sidebar != settings.sidebar
+            || prev.file.default_extension != settings.file.default_extension
+            || prev.file.remember_recent != settings.file.remember_recent
+            || prev.recent != settings.recent
+        {
+            self.sidebar.update(cx, |sb, cx| {
+                if prev.sidebar != settings.sidebar {
+                    sb.sync_settings(&settings.sidebar, cx);
+                }
+                if prev.file.default_extension != settings.file.default_extension
+                    || prev.file.remember_recent != settings.file.remember_recent
+                {
+                    sb.sync_file_settings(
+                        settings.file.effective_extension().to_owned(),
+                        settings.file.remember_recent,
+                        cx,
+                    );
+                }
+                if prev.recent != settings.recent {
+                    sb.sync_recent_files(settings.recent.clone(), cx);
+                }
+            });
+        }
+        if prev.editor != settings.editor || prev.markdown != settings.markdown {
+            let opts = self.session.markdown_options();
+            let edit_opts = self.session.edit_options();
+            let editor_cfg = settings.editor;
+            let md_cfg = settings.markdown.clone();
+            self.editor.update(cx, |ed, cx| {
+                if prev.editor != settings.editor {
+                    ed.apply_editor_settings(editor_cfg, edit_opts.clone(), cx);
+                }
+                if prev.markdown != settings.markdown {
+                    ed.apply_markdown_settings(md_cfg, opts, edit_opts, cx);
+                }
+            });
+        }
+        if prev.file.auto_save != settings.file.auto_save {
+            if settings.file.auto_save {
+                if self.editor.read(cx).editor.doc.is_dirty() {
+                    self.session.schedule_auto_save(cx);
+                }
+            } else {
+                self.session.auto_save_timer.take();
             }
-        } else {
-            self.session.auto_save_timer.take();
         }
         cx.notify();
     }
@@ -760,6 +844,7 @@ impl Workspace {
                 self.session.open_seq += 1;
                 self.session.open_task = None;
                 self.session.discard_draft_sync();
+                self.capture_window_bounds(window, false, cx);
                 self.session.flush_settings();
                 self.session.closing = true;
                 AppHub::unregister_window(self.session.window_id, cx);

@@ -298,9 +298,24 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
         {
             self.reparse_after_guard_change(prev_guard, cx);
         }
-        // 失焦统一收起公式与 Mermaid 的编辑态，触发平滑收起动画并折叠回渲染结果；
-        // 灯箱打开导致的失焦需保留编辑态与源码展开，关闭灯箱后可继续编辑。
+        // 失焦统一收起公式、Mermaid、HTML 与图片的编辑态，触发平滑收起动画并折叠回渲染结果；
+        // 灯箱或右键/浮层菜单打开导致的失焦需保留编辑态与源码展开。
         if !self.editor.source && self.picture.lightbox.is_none() {
+            if !self.preserve_active_selection {
+                if let Some(pic_start) = self.active_picture_start(true) {
+                    let (picture_item, span_end_item) = self.picture_item_span(pic_start);
+                    self.picture.selected = None;
+                    self.picture.pending_expand_reveal = None;
+                    self.picture.collapse_anchor =
+                        Some(source_reveal::RevealAnchorIntent::AnchorPicture {
+                            picture_item,
+                            span_end_item,
+                        });
+                    self.sync_source_reveals_for(source_reveal::RevealKind::Picture, None);
+                } else {
+                    self.picture.selected = None;
+                }
+            }
             let had_diagram = self
                 .diagram
                 .edit
@@ -376,6 +391,61 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
         self.editing_html(block, true).then_some(block.range.start)
     }
 
+    /// 返回当前逻辑激活的图片起始偏移（覆盖块级与行内图片，供 `SourceRevealAnimator` 与收起逻辑共用）。
+    pub(super) fn active_picture_start(&self, focused: bool) -> Option<usize> {
+        if self.editor.source || !focused {
+            return None;
+        }
+        let syntax = self.editor.view_syntax()?;
+        let ctx = self.reveal_context(syntax, true);
+        let freeze = self.active_reveal_freeze();
+        if let Some(start) = self.picture.selected
+            && let Some(pic) = syntax.pictures.iter().find(|p| p.range.start == start)
+            && reveal::is_picture_revealed(&ctx, freeze, pic)
+        {
+            return Some(pic.range.start);
+        }
+        let (doc, selection) = self.editor.view();
+        let head = match self.editor.composition.as_ref() {
+            Some(ime) => ime.original.start,
+            None => selection.head,
+        };
+        let line = doc.line_at(head.min(doc.len()));
+        let ls = doc.line_start(line);
+        let le = doc.line_end(line);
+        syntax
+            .pictures_in(ls..le)
+            .find(|pic| reveal::is_picture_revealed(&ctx, freeze, pic))
+            .map(|pic| pic.range.start)
+    }
+
+    /// 计算图片完整语法跨度对应的顶层列表项闭区间 `(first_item, last_item)`（覆盖超长行内图多页拆分）。
+    pub(super) fn picture_item_span(&self, pic_start: usize) -> (usize, usize) {
+        let first = self.editor.item_at(pic_start);
+        let end_off = self
+            .editor
+            .view_syntax()
+            .and_then(|s| s.pictures.iter().find(|p| p.range.start == pic_start))
+            .map_or(pic_start, |p| p.range.end.saturating_sub(1).max(p.range.start));
+        let last = self.editor.item_at(end_off).max(first);
+        (first, last)
+    }
+
+    /// 显式退出指定图片的源码展开态（用于 `Esc` 或点击块级图片左右留白），原位锚定收起不跳屏。
+    pub(super) fn dismiss_picture_edit(&mut self, start: usize, cx: &mut Context<Self>) {
+        let (picture_item, span_end_item) = self.picture_item_span(start);
+        self.picture.selected = None;
+        self.picture.dismissed = Some(start);
+        self.picture.pending_expand_reveal = None;
+        self.picture.deferred_caret_reveal = None;
+        self.picture.collapse_anchor = Some(source_reveal::RevealAnchorIntent::AnchorPicture {
+            picture_item,
+            span_end_item,
+        });
+        self.sync_source_reveals_for(source_reveal::RevealKind::Picture, None);
+        cx.notify();
+    }
+
     /// 同步单类块的展开/收起目标态，供交互触发点在当帧即可建立动画起点。
     pub(super) fn sync_source_reveals_for(
         &self,
@@ -408,22 +478,42 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
         })
     }
 
-    /// 动画帧内局部重排受影响的顶层列表项，同时保持视口顶部滚位不跳变。
-    pub(super) fn relayout_source_reveals(&mut self, offsets: Vec<usize>) {
-        if offsets.is_empty() || self.editor.source {
+    /// 动画帧内局部重排受影响的顶层列表项，同时按锚定策略做帧级滚位补偿杜绝跳屏。
+    pub(super) fn relayout_source_reveals(&mut self, deltas: Vec<source_reveal::RevealDelta>) {
+        if deltas.is_empty() || self.editor.source {
             return;
         }
         let prev_scroll = self.editor.list.logical_scroll_top();
+        let prev_est_y = self.editor.estimated_scroll_y();
+        let viewport_h = f32::from(self.editor.list.viewport_bounds().size.height);
         let width = self.fallback_content_width();
-        let mut items: Vec<usize> = offsets
-            .into_iter()
-            .map(|offset| self.editor.item_at(offset))
-            .collect();
+        let item_count = self.editor.list_len();
+
+        let mut spans: Vec<(usize, usize, source_reveal::RevealDelta)> = Vec::with_capacity(deltas.len());
+        let mut items: Vec<usize> = Vec::new();
+        for d in deltas {
+            let (first, last) = if d.kind == source_reveal::RevealKind::Picture {
+                self.picture_item_span(d.start)
+            } else {
+                let ix = self.editor.item_at(d.start);
+                (ix, ix)
+            };
+            if first < item_count {
+                let clamped_last = last.min(item_count - 1);
+                spans.push((first, clamped_last, d));
+                for ix in first..=clamped_last {
+                    items.push(ix);
+                }
+            }
+        }
         items.sort_unstable();
         items.dedup();
-        let item_count = self.editor.list_len();
+        if items.is_empty() {
+            return;
+        }
+
         let mut spliced_top = false;
-        for ix in items.into_iter().filter(|&ix| ix < item_count) {
+        for &ix in &items {
             let estimate = self.estimate_item_height(ix, width);
             self.editor.heights.invalidate(ix, Some(estimate));
             self.editor.list.splice(ix..ix + 1, 1);
@@ -431,12 +521,59 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
                 spliced_top = true;
             }
         }
-        if spliced_top {
-            let max_h = self.editor.heights.height(prev_scroll.item_ix).unwrap_or(0.0);
+
+        let new_top_item_h = self.editor.heights.height(prev_scroll.item_ix).unwrap_or(0.0);
+        let max_scroll = self.editor.estimated_max_scroll(viewport_h);
+        let intent = self.picture.collapse_anchor;
+        let mut applied_comp = false;
+        for (first, last, d) in &spans {
+            if let Some(comp) = source_reveal::compensate_scroll_for_reveal(
+                prev_scroll.item_ix,
+                f32::from(prev_scroll.offset_in_item),
+                prev_est_y,
+                *first,
+                *last,
+                d.delta_h,
+                new_top_item_h,
+                max_scroll,
+                (d.kind == source_reveal::RevealKind::Picture).then_some(intent).flatten(),
+            ) {
+                match comp {
+                    source_reveal::ScrollCompensation::ListOffset {
+                        item_ix,
+                        offset_in_item,
+                    } => {
+                        self.editor.list.scroll_to(ListOffset {
+                            item_ix,
+                            offset_in_item: px(offset_in_item),
+                        });
+                    }
+                    source_reveal::ScrollCompensation::EstimatedY(target_y) => {
+                        let offset = self.editor.list_offset_for_estimated_y(target_y);
+                        self.editor.list.scroll_to(offset);
+                    }
+                }
+                applied_comp = true;
+                break;
+            }
+        }
+        if !applied_comp && spliced_top {
+            let max_h = (new_top_item_h - 1.0).max(0.0);
             self.editor.list.scroll_to(ListOffset {
                 item_ix: prev_scroll.item_ix,
                 offset_in_item: px(f32::from(prev_scroll.offset_in_item).clamp(0.0, max_h)),
             });
+        }
+
+        if !self
+            .source_reveals
+            .borrow()
+            .is_running_kind(source_reveal::RevealKind::Picture)
+        {
+            self.picture.collapse_anchor = None;
+            if let Some(deferred) = self.picture.deferred_caret_reveal.take() {
+                self.editor.pending_reveal = Some(deferred);
+            }
         }
     }
 
@@ -516,6 +653,12 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
                 self.finish_html(start, cx);
                 return true;
             }
+            if !self.editor.source
+                && let Some(start) = self.active_picture_start(true)
+            {
+                self.dismiss_picture_edit(start, cx);
+                return true;
+            }
         }
         false
     }
@@ -541,6 +684,7 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
             expanded_inline: self.editor.expanded_inline.as_ref(),
             math_edit: self.math.edit,
             selected_picture: self.picture.selected,
+            dismissed_picture: self.picture.dismissed,
             ignore_line_break: self.markdown_settings.ignore_line_break,
         }
     }

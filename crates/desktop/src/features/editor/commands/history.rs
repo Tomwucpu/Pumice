@@ -105,8 +105,14 @@ impl EditorView {
                 self.editor.soft_break_line =
                     if !self.editor.source && self.editor.selection.range().is_empty() {
                         let cur_line = self.editor.doc.line_at(self.editor.selection.head);
-                        self.is_owned_indented_list_blank_line(cur_line)
-                            .then_some(cur_line)
+                        (self.is_owned_indented_list_blank_line(cur_line)
+                            || (Self::line_is_soft_break_blank(&self.editor.doc, cur_line)
+                                && super::super::layout::is_live_hidden_line(
+                                    self.editor.analysis(),
+                                    &self.editor.doc,
+                                    cur_line,
+                                )))
+                        .then_some(cur_line)
                     } else {
                         None
                     };

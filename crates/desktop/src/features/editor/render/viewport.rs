@@ -7,7 +7,7 @@ use gpui::{prelude::*, *};
 use super::super::{
     EditorEvent, EditorView,
     state::{
-        EditorState, MEASURE_FRAME_BUDGET, SCROLLBAR_HOLD, compute_scrollbar_metrics,
+        EditorState, MEASURE_FRAME_BUDGET, SCROLLBAR_HOLD, ScrollAnim, compute_scrollbar_metrics,
     },
 };
 use crate::ui::{
@@ -28,6 +28,7 @@ impl EditorView {
         let focus = self.editor.focus.clone();
         self.editor.layouts.borrow_mut().clear();
         self.editor.active_picture_wraps.borrow_mut().clear();
+        self.picture.preview_bands.borrow_mut().clear();
         // 保留上一帧测量供当前渲染参考，淘汰已滚出视口的旧坐标。
         self.table
             .metrics
@@ -83,26 +84,76 @@ impl EditorView {
             let active_math = self.active_display_math_start(editing_focus);
             let active_mermaid = self.active_mermaid_start(editing_focus);
             let active_html = self.active_html_start(editing_focus);
-            let (reveal_running, reveal_dirty) = {
+            let active_picture = self.active_picture_start(editing_focus);
+            let (reveal_running, reveal_deltas) = {
+                use super::super::source_reveal::{RevealDelta, RevealKind};
                 let mut reveals = self.source_reveals.borrow_mut();
-                let mut dirty =
-                    reveals.sync_active(super::super::source_reveal::RevealKind::Math, active_math, now);
-                dirty.extend(reveals.sync_active(
-                    super::super::source_reveal::RevealKind::Mermaid,
-                    active_mermaid,
-                    now,
-                ));
-                dirty.extend(reveals.sync_active(
-                    super::super::source_reveal::RevealKind::Html,
-                    active_html,
-                    now,
-                ));
-                let (running, stepped) = reveals.advance(now);
-                dirty.extend(stepped);
-                (running, dirty)
+                let mut deltas: Vec<RevealDelta> = Vec::new();
+                for (kind, active) in [
+                    (RevealKind::Math, active_math),
+                    (RevealKind::Mermaid, active_mermaid),
+                    (RevealKind::Html, active_html),
+                    (RevealKind::Picture, active_picture),
+                ] {
+                    for start in reveals.sync_active(kind, active, now) {
+                        deltas.push(RevealDelta {
+                            kind,
+                            start,
+                            delta_h: 0.0,
+                            collapsing: active != Some(start),
+                            finished: false,
+                        });
+                    }
+                }
+                let (running, stepped) = reveals.advance_with_deltas(now);
+                deltas.extend(stepped);
+                (running, deltas)
             };
-            if !reveal_dirty.is_empty() {
-                self.relayout_source_reveals(reveal_dirty);
+            if !reveal_deltas.is_empty() {
+                self.relayout_source_reveals(reveal_deltas);
+            }
+            // Q7：点击展开图片时，若源码顶部已滚出视口上方或源码底部超出视口下方，则平滑滚入可见区；
+            // 若图片原本完整在视口内则原地平滑展开不乱滚。
+            if let Some(pic_start) = self.picture.pending_expand_reveal
+                && viewport_h > 0.0
+            {
+                let snap = self
+                    .source_reveals
+                    .borrow()
+                    .snapshot(super::super::source_reveal::RevealKind::Picture, pic_start);
+                let item_ix = self.editor.item_at(pic_start);
+                let scroll_top = self.editor.list.logical_scroll_top();
+                let clipped_above = scroll_top.item_ix > item_ix
+                    || (scroll_top.item_ix == item_ix && f32::from(scroll_top.offset_in_item) > 2.0);
+                if clipped_above || snap.is_some_and(|s| s.measured_height.is_some() || !s.running) {
+                    self.picture.pending_expand_reveal = None;
+                    let max_scroll = self.editor.estimated_max_scroll(viewport_h);
+                    let cur_y = self.editor.estimated_scroll_y().clamp(0.0, max_scroll);
+                    let item_top_y = self.editor.estimated_item_top(item_ix).unwrap_or(cur_y);
+                    let source_h = snap
+                        .and_then(|s| s.measured_height)
+                        .unwrap_or_else(|| self.scale.body_line());
+                    let target_y = if clipped_above {
+                        Some((item_top_y - 12.0).clamp(0.0, max_scroll))
+                    } else if item_top_y + source_h > cur_y + viewport_h - 16.0 {
+                        Some((item_top_y + source_h - viewport_h + 24.0).clamp(0.0, max_scroll))
+                    } else {
+                        None
+                    };
+                    if let Some(goal_y) = target_y
+                        && (goal_y - cur_y).abs() > 2.0
+                    {
+                        self.editor.scroll_anim = Some(ScrollAnim {
+                            start_y: cur_y,
+                            target_y: goal_y,
+                            target_item: None,
+                            target_bias_y: 0.0,
+                            started: now,
+                            duration: anim::FOLD,
+                        });
+                        window.request_animation_frame();
+                    }
+                }
             }
             if reveal_running {
                 window.request_animation_frame();

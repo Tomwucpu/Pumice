@@ -17,15 +17,32 @@ use pumice_storage::{ResolvedPicture, image_size_of};
 
 use super::{layout, lightbox::Lightbox};
 
+/// 块级图片预览行在屏幕上的几何带（用于区分点击图片本身与点击左右留白收起）。
+#[derive(Clone, Copy, Debug)]
+pub struct PicturePreviewBand {
+    pub(super) row_bounds: Bounds<Pixels>,
+    pub(super) frame_left: Pixels,
+    pub(super) frame_right: Pixels,
+}
+
 /// 编辑器内图片选中、尺寸探测、真实绘制框、解码缓存与灯箱的统一运行态容器。
 pub(super) struct PictureRuntimeState {
     pub(super) selected: Option<usize>,
+    /// 用户通过 `Esc` 或点击左右留白显式收起的图片起点（在下次点击该图或移动光标/编辑时清除）。
+    pub(super) dismissed: Option<usize>,
     pub(super) sizes: RefCell<HashMap<PathBuf, Option<(u32, u32)>>>,
     pub(super) probing: RefCell<HashSet<PathBuf>>,
     pub(super) pending_probes: RefCell<Vec<PathBuf>>,
     pub(super) probe_scheduled: Cell<bool>,
     pub(super) boxes: RefCell<HashMap<usize, (f32, f32)>>,
+    pub(super) preview_bands: RefCell<HashMap<usize, PicturePreviewBand>>,
     pub(super) pending_relayouts: RefCell<Vec<usize>>,
+    /// 图片收起过程中的视口锚定策略（点下方正文钉住下方正文；其余锚定图片原位归位）。
+    pub(super) collapse_anchor: Option<super::source_reveal::RevealAnchorIntent>,
+    /// 点击展开半滚出视口的图片后，首帧测量完成时执行一次平滑可见性校验。
+    pub(super) pending_expand_reveal: Option<usize>,
+    /// 方向键离开已展开图片时延迟到收起后执行的光标可见性揭示，避免用旧高度同步算错滚位。
+    pub(super) deferred_caret_reveal: Option<usize>,
     pub(super) image_cache: Entity<EditorImageCache>,
     pub(super) lightbox: Option<Entity<Lightbox>>,
 }
@@ -34,12 +51,17 @@ impl PictureRuntimeState {
     pub(super) fn new(cx: &mut App) -> Self {
         Self {
             selected: None,
+            dismissed: None,
             sizes: RefCell::new(HashMap::new()),
             probing: RefCell::new(HashSet::new()),
             pending_probes: RefCell::new(Vec::new()),
             probe_scheduled: Cell::new(false),
             boxes: RefCell::new(HashMap::new()),
+            preview_bands: RefCell::new(HashMap::new()),
             pending_relayouts: RefCell::new(Vec::new()),
+            collapse_anchor: None,
+            pending_expand_reveal: None,
+            deferred_caret_reveal: None,
             image_cache: EditorImageCache::new(cx),
             lightbox: None,
         }
@@ -50,16 +72,22 @@ impl PictureRuntimeState {
         self.sizes.borrow_mut().clear();
         self.probing.borrow_mut().clear();
         self.boxes.borrow_mut().clear();
+        self.preview_bands.borrow_mut().clear();
     }
 
     /// 切换/重载文档时清空全部文档级图片选中、探测与解码缓存（调用方需先关闭灯箱）。
     pub(super) fn reset_for_document(&mut self, window: &mut Window, cx: &mut App) {
         self.selected = None;
+        self.dismissed = None;
         self.sizes.borrow_mut().clear();
         self.probing.borrow_mut().clear();
         self.pending_probes.borrow_mut().clear();
         self.boxes.borrow_mut().clear();
+        self.preview_bands.borrow_mut().clear();
         self.pending_relayouts.borrow_mut().clear();
+        self.collapse_anchor = None;
+        self.pending_expand_reveal = None;
+        self.deferred_caret_reveal = None;
         self.image_cache.update(cx, |cache, cx| cache.clear(window, cx));
     }
 }
@@ -80,6 +108,7 @@ pub trait PictureHost: Sized + 'static {
     fn slice_doc(&self, range: Range<usize>) -> String;
     fn zoom_scale(&self) -> f32;
     fn record_picture_box(&self, start: usize, w: f32, h: f32);
+    fn record_picture_preview_band(&self, _start: usize, _band: PicturePreviewBand) {}
     fn select_picture(
         &mut self,
         start: usize,
@@ -515,6 +544,91 @@ pub(super) fn preview_belongs_to_span(
     } else {
         span.contains(&picture.start)
     }
+}
+
+/// 单独渲染块级图片的居中预览行（与上方可动画裁切的源码区解耦，不再随展开态跨分片搬迁）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_block_picture_preview<H: PictureHost>(
+    host: &H,
+    picture: &pumice_core::Picture,
+    width: Pixels,
+    theme: Theme,
+    entity: &Entity<H>,
+    measure_only: bool,
+    cx: &App,
+) -> AnyElement {
+    let start = picture.range.start;
+    let (w, h, image) = render_embedded_picture(
+        host,
+        start,
+        &picture.target,
+        &picture.alt,
+        picture.sizing,
+        f32::from(width),
+        layout::PICTURE_MAX_H,
+        false,
+        theme,
+        measure_only,
+        cx,
+    );
+    if !measure_only {
+        host.record_picture_box(start, w, h);
+    }
+    let owner = entity.clone();
+    let owner_right = entity.clone();
+    let alt = picture.alt_range(&host.slice_doc(picture.range.clone()));
+
+    let frame = div()
+        .id(("picture", start))
+        .relative()
+        .w(px(w))
+        .h(px(h))
+        .rounded(px(6.))
+        .overflow_hidden()
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            cx.stop_propagation();
+            let pos = event.position;
+            owner_right.update(cx, |this, cx| {
+                this.open_picture_context_menu(start, pos, window, cx);
+            });
+        })
+        .on_click(move |_, window, cx| {
+            let alt_range = alt.clone();
+            owner.update(cx, |this, cx| {
+                this.select_picture(start, alt_range, window, cx);
+            });
+        })
+        .child(image);
+
+    let mut row = div()
+        .relative()
+        .w_full()
+        .flex()
+        .justify_center()
+        .child(frame);
+    if !measure_only {
+        let band_owner = entity.clone();
+        row = row.child(
+            canvas(
+                move |bounds, _, cx| {
+                    let frame_w = px(w);
+                    let margin = ((bounds.size.width - frame_w) * 0.5).max(px(0.));
+                    let band = PicturePreviewBand {
+                        row_bounds: bounds,
+                        frame_left: bounds.left() + margin,
+                        frame_right: bounds.left() + margin + frame_w,
+                    };
+                    band_owner.read(cx).record_picture_preview_band(start, band);
+                },
+                |_, (), _, _| (),
+            )
+            .absolute()
+            .inset_0(),
+        );
+    }
+    row.into_any_element()
 }
 
 pub fn append_picture_decorations<H: PictureHost>(

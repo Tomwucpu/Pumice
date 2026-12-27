@@ -6,7 +6,7 @@ use gpui::{
     App, AppContext, Bounds, Global, Point, TitlebarOptions, WeakEntity, WindowBounds,
     WindowDecorations, WindowHandle, WindowOptions, px, size,
 };
-use pumice_storage::{Settings, Store};
+use pumice_storage::{Settings, Store, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH};
 
 use super::{SettingsWindow, Workspace};
 use crate::ui::theme::Theme;
@@ -81,18 +81,41 @@ impl AppHub {
     pub fn open_workspace_window(launch: WindowLaunch, cx: &mut App) {
         Self::init(cx);
         let existing_count = Self::live_windows(cx).len();
-        let mut bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+        let saved_window = Store::local()
+            .ok()
+            .and_then(|s| s.settings().ok())
+            .unwrap_or_default()
+            .window;
+        let primary_bounds = cx.primary_display().map(|d| d.bounds());
+        let (max_w, max_h) = primary_bounds.map_or((None, None), |b| {
+            (Some(f32::from(b.size.width)), Some(f32::from(b.size.height)))
+        });
+        let (win_w, win_h) = saved_window.clamped_size(max_w, max_h);
+        let mut bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
         if existing_count > 0 {
             let step = ((existing_count % 6) as f32) * 28.0;
             bounds.origin = Point {
                 x: bounds.origin.x + px(step),
                 y: bounds.origin.y + px(step),
             };
+            // 错开偏移后保持窗口中心仍在主屏范围内，避免触发 GPUI `check_given_bounds` 丢弃已保存尺寸。
+            if let Some(display) = primary_bounds {
+                let max_x = (display.right() - bounds.size.width).max(display.left());
+                let max_y = (display.bottom() - bounds.size.height).max(display.top());
+                bounds.origin.x = bounds.origin.x.clamp(display.left(), max_x);
+                bounds.origin.y = bounds.origin.y.clamp(display.top(), max_y);
+            }
         }
+        let window_bounds = if existing_count == 0 && saved_window.maximized {
+            WindowBounds::Maximized(bounds)
+        } else {
+            WindowBounds::Windowed(bounds)
+        };
         let window_id = Self::alloc_window_id(cx);
         if let Ok(handle) = cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(window_bounds),
+                window_min_size: Some(size(px(WINDOW_MIN_WIDTH), px(WINDOW_MIN_HEIGHT))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Pumice".into()),
                     appears_transparent: true,

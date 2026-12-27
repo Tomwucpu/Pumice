@@ -154,6 +154,11 @@ impl EditorView {
         }
         self.editor.expanded_inline = None;
         self.editor.reveal_freeze = None;
+        self.picture.dismissed = None;
+        self.picture.collapse_anchor = None;
+        self.picture.pending_expand_reveal = None;
+        self.picture.deferred_caret_reveal = None;
+        self.picture.preview_bands.borrow_mut().clear();
         self.editor.selection = after;
         let after_line = self.editor.doc.line_at(after.head);
         if self.editor.source {
@@ -193,14 +198,19 @@ impl EditorView {
         let large_plain = self.editor.is_large_plain_mode();
         if !large_plain {
             self.sync_parse_after_edit(cx);
-            if !self.editor.source
-                && !is_soft_break
-                && self.editor.soft_break_line.is_none()
-                && after.range().is_empty()
-                && self.is_owned_indented_list_blank_line(after_line)
-            {
-                self.editor.soft_break_line = Some(after_line);
-            }
+        }
+        if !self.editor.source
+            && self.editor.soft_break_line.is_none()
+            && after.range().is_empty()
+            && (self.is_owned_indented_list_blank_line(after_line)
+                || (Self::line_is_soft_break_blank(&self.editor.doc, after_line)
+                    && super::super::layout::is_live_hidden_line(
+                        self.editor.analysis(),
+                        &self.editor.doc,
+                        after_line,
+                    )))
+        {
+            self.editor.soft_break_line = Some(after_line);
         }
         if large_plain {
             if !self.editor.source {
@@ -310,6 +320,65 @@ impl EditorView {
         }
     }
 
+    /// 在空公式块（`$$\n$$`）、空围栏代码块（` ```\n``` `）或空 Front Matter（`---\n---`）首行插入文本时，
+    /// 自动在文本末尾补一个换行，防止单字/多字 IME 提交或粘贴将内容直接黏连到闭合围栏上。
+    pub(in super::super) fn protect_empty_closed_block_insert(
+        &self,
+        range: &Range<usize>,
+        text: &str,
+    ) -> Option<(String, Selection)> {
+        if self.editor.source
+            || !range.is_empty()
+            || text.is_empty()
+            || text.ends_with('\n')
+            || text.ends_with('\r')
+        {
+            return None;
+        }
+        let need_guard = (|| {
+            if let Some((pumice_core::MathKind::Display, start)) = self.math.edit
+                && let Some(formula) = self.math_by_start(start)
+                && formula.delimiter != pumice_core::MathDelimiter::Fence
+                && self.editor.doc.line_at(formula.open.start)
+                    != self.editor.doc.line_at(formula.close.start)
+                && formula.content.is_empty()
+                && range.start == formula.content.start
+            {
+                return true;
+            }
+            if let Some(block) = self
+                .editor
+                .analysis()
+                .and_then(|syntax| syntax.code_block_at(range.start))
+                && block.fenced
+                && block.content.is_empty()
+                && block
+                    .close_line
+                    .as_ref()
+                    .is_some_and(|close| range.start == close.start)
+            {
+                return true;
+            }
+            if let Some(syntax) = self.editor.analysis()
+                && syntax.front_matter_body().is_some_and(|body| body.is_empty())
+            {
+                let line = self.editor.doc.line_at(range.start);
+                if line > 0
+                    && syntax.front_matter_fence(self.editor.doc.line_start(line))
+                    && range.start == self.editor.doc.line_start(line)
+                {
+                    return true;
+                }
+            }
+            false
+        })();
+        if !need_guard {
+            return None;
+        }
+        let nl = self.newline();
+        Some((format!("{text}{nl}"), Selection::caret(range.start + text.len())))
+    }
+
     pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
         if self.readonly {
             return;
@@ -337,73 +406,8 @@ impl EditorView {
             return;
         }
         let range = self.editor.selection.range();
-        if !self.editor.source
-            && range.is_empty()
-            && !text.ends_with('\n')
-            && !text.ends_with('\r')
-            && let Some((pumice_core::MathKind::Display, start)) = self.math.edit
-            && let Some(formula) = self.math_by_start(start)
-            && formula.delimiter != pumice_core::MathDelimiter::Fence
-            && self.editor.doc.line_at(formula.open.start)
-                != self.editor.doc.line_at(formula.close.start)
-            && formula.content.is_empty()
-            && range.start == formula.content.start
-        {
-            // 空公式块首字符输入补一个换行，避免内容紧贴闭合 $$ 破坏公式结构。
-            let nl = self.newline();
-            let inserted = format!("{text}{nl}");
-            self.replace_with_selection(
-                range.clone(),
-                &inserted,
-                Selection::caret(range.start + text.len()),
-                cx,
-            );
-            return;
-        }
-        if !self.editor.source
-            && range.is_empty()
-            && !text.ends_with('\n')
-            && !text.ends_with('\r')
-            && let Some(block) = self
-                .editor
-                .analysis()
-                .and_then(|syntax| syntax.code_block_at(range.start))
-            && block.fenced
-            && block.content.is_empty()
-            && block
-                .close_line
-                .as_ref()
-                .is_some_and(|close| range.start == close.start)
-        {
-            let nl = self.newline();
-            let inserted = format!("{text}{nl}");
-            self.replace_with_selection(
-                range.clone(),
-                &inserted,
-                Selection::caret(range.start + text.len()),
-                cx,
-            );
-            return;
-        }
-        if !self.editor.source
-            && range.is_empty()
-            && !text.ends_with('\n')
-            && !text.ends_with('\r')
-            && let Some(syntax) = self.editor.analysis()
-            && syntax.front_matter_body().is_some_and(|body| body.is_empty())
-            && let line = self.editor.doc.line_at(range.start)
-            && line > 0
-            && syntax.front_matter_fence(self.editor.doc.line_start(line))
-            && range.start == self.editor.doc.line_start(line)
-        {
-            let nl = self.newline();
-            let inserted = format!("{text}{nl}");
-            self.replace_with_selection(
-                range.clone(),
-                &inserted,
-                Selection::caret(range.start + text.len()),
-                cx,
-            );
+        if let Some((inserted, after)) = self.protect_empty_closed_block_insert(&range, text) {
+            self.replace_with_selection(range, &inserted, after, cx);
             return;
         }
         if !self.editor.source && text.chars().count() == 1 {
@@ -418,9 +422,13 @@ impl EditorView {
                 head: self.editor.selection.head - ctx_start,
             };
             let head = self.editor.selection.head;
+            let head_line_start = doc.line_start(doc.line_at(head));
             let in_literal_block = self.editor.analysis().is_some_and(|syntax| {
                 syntax.code_block_at(head).is_some()
-                    || syntax.code_block_at(head.saturating_sub(1)).is_some()
+                    || head
+                        .checked_sub(1)
+                        .and_then(|p| syntax.code_block_at(p))
+                        .is_some_and(|b| head_line_start < b.range.end)
                     || syntax.front_matter.as_ref().is_some_and(|r| r.contains(&head))
                     || syntax.html_block_at(head).is_some()
                     || syntax

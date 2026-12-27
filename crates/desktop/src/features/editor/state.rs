@@ -886,6 +886,14 @@ impl EditorState {
         let row = scroll.item_ix;
         if let Some(bounds) = self.list.bounds_for_item(row) {
             let top = bounds.top() + scroll.offset_in_item;
+            // 折叠态块级图片不再注册 0 高度文本 Geometry，直接以项外框高度作为锚点防跳过到下一块。
+            if !self.source
+                && let Some(node) = self.tree().items.get(row)
+                && node.kind == pumice_core::TopBlockKind::ImageBlock
+                && bounds.bottom() > top
+            {
+                return node.range.start;
+            }
             if let Some(g) = self
                 .layouts
                 .borrow()

@@ -252,6 +252,7 @@ impl EditorView {
         range: Range<usize>,
         width: Pixels,
         consumed_list_depth: usize,
+        force_reveal_picture: Option<usize>,
         md: &Markdown,
         theme: Theme,
         window: &Window,
@@ -263,13 +264,17 @@ impl EditorView {
         let ctx = self.reveal_context(md, focused);
         let freeze = self.active_reveal_freeze();
         let pictures: Vec<_> = pictures
-            .map(|pic| (pic, reveal::is_picture_revealed(&ctx, freeze, pic)))
+            .map(|pic| {
+                let expanded = force_reveal_picture == Some(pic.range.start)
+                    || reveal::is_picture_revealed(&ctx, freeze, pic);
+                (pic, expanded)
+            })
             .collect();
         if !pictures.iter().any(|(_, expanded)| *expanded) {
             return None;
         }
         let (doc, _) = self.editor.view();
-        let revealed = self.resolve_revealed_spans(
+        let mut revealed = self.resolve_revealed_spans(
             line,
             range.start,
             range.start,
@@ -278,6 +283,12 @@ impl EditorView {
             Some(md),
             focused,
         );
+        if let Some(forced_pic) = force_reveal_picture
+            && let Some((pic, _)) = pictures.iter().find(|(p, _)| p.range.start == forced_pic)
+            && !revealed.contains(&pic.range)
+        {
+            revealed.push(pic.range.clone());
+        }
         let collapse_whitespace = self.markdown_settings.ignore_line_break;
         let whitespace_caret = collapse_whitespace
             .then(|| reveal::active_caret_for_ws(&ctx, freeze, &range))

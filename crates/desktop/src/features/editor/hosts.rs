@@ -67,6 +67,10 @@ impl PictureHost for EditorView {
         }
     }
 
+    fn record_picture_preview_band(&self, start: usize, band: super::picture::PicturePreviewBand) {
+        self.picture.preview_bands.borrow_mut().insert(start, band);
+    }
+
     fn select_picture(
         &mut self,
         start: usize,
@@ -79,9 +83,13 @@ impl PictureHost for EditorView {
         }
         // 图片预览和图标自行处理点击，需要结束旧拖选并激活正文选区。
         self.end_text_drag();
+        let was_revealed = !self.editor.source && self.active_picture_start(true) == Some(start);
         self.typewriter.focus_scroll_suspended = false;
         self.editor.preferred_x.set(None);
         self.editor.caret_on = true;
+        self.picture.dismissed = None;
+        self.picture.collapse_anchor = None;
+        self.picture.deferred_caret_reveal = None;
         self.picture.selected = Some(start);
         let range = alt_range.unwrap_or(start..start);
         self.editor.selection = Selection {
@@ -89,6 +97,11 @@ impl PictureHost for EditorView {
             head: range.end,
         };
         self.editor.focus.focus(window);
+        if !self.editor.source && !was_revealed {
+            // 首次点击展开：当帧建立 220ms 展开补间，并在首帧测量后按需平滑滚入源码与光标（Q6/Q7）。
+            self.sync_source_reveals_for(super::source_reveal::RevealKind::Picture, Some(start));
+            self.picture.pending_expand_reveal = Some(start);
+        }
         cx.notify();
     }
 

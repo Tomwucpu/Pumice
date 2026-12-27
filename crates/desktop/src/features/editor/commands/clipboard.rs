@@ -146,7 +146,9 @@ impl EditorView {
         }
         if plan.range.is_empty() && plan.replacement.is_empty() {
             self.editor.selection = plan.selection;
+            self.editor.caret_on = true;
             self.editor.reveal(plan.selection.head);
+            cx.emit(EditorEvent::Interacted);
             cx.notify();
         } else {
             self.replace_with_selection(plan.range, &plan.replacement, plan.selection, cx);
@@ -586,7 +588,14 @@ impl EditorView {
         }
         if plain {
             if let Some(text) = cx.read_from_clipboard().and_then(|data| data.text()) {
-                self.replace(self.editor.selection.range(), &text, cx);
+                let range = self.editor.selection.range();
+                if let Some((inserted, after)) =
+                    self.protect_empty_closed_block_insert(&range, &text)
+                {
+                    self.replace_with_selection(range, &inserted, after, cx);
+                } else {
+                    self.replace(range, &text, cx);
+                }
             }
         } else {
             self.clipboard_paste(cx);
@@ -607,6 +616,19 @@ impl EditorView {
                 cx.emit(EditorEvent::PasteImage(image.bytes().to_vec()));
             } else if let Some(text) = data.text() {
                 let sel_range = self.editor.selection.range();
+                if let Some(span) = self.active_cell_span_containing(&sel_range) {
+                    let range = sel_range.start.clamp(span.start, span.end)
+                        ..sel_range.end.clamp(span.start, span.end);
+                    let prev = if range.start > span.start {
+                        self.editor.doc.slice(span.start..range.start)
+                    } else {
+                        String::new()
+                    };
+                    let escaped = pumice_core::Table::escape_cell_input(&text, &prev, true);
+                    let after = Selection::caret(range.start + escaped.len());
+                    self.replace_cell_span(range, &escaped, after, cx);
+                    return;
+                }
                 if let Some(table_range) = self.single_table_for_range(&sel_range)
                     && self.active_cell_span_containing(&sel_range).is_none()
                 {
@@ -615,6 +637,12 @@ impl EditorView {
                 }
                 if self.collapsed_html_selection_edit(&sel_range).is_some() {
                     self.replace(sel_range, &text, cx);
+                    return;
+                }
+                if let Some((inserted, after)) =
+                    self.protect_empty_closed_block_insert(&sel_range, &text)
+                {
+                    self.replace_with_selection(sel_range, &inserted, after, cx);
                     return;
                 }
                 if self

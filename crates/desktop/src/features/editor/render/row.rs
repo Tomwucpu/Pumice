@@ -47,6 +47,62 @@ impl EditorView {
         window: &mut Window,
         cx: &App,
     ) -> AnyElement {
+        self.editor_row_inner(
+            row,
+            width,
+            consumed_list_depth,
+            false,
+            None,
+            theme,
+            entity,
+            measure_only,
+            window,
+            cx,
+        )
+    }
+
+    /// 供块级图片展开/收起动画容器渲染纯源码行（跳过行尾重复预览，并在收起补间期间保持源码可见）。
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn editor_row_for_block_image_source(
+        &self,
+        row: usize,
+        width: Pixels,
+        consumed_list_depth: usize,
+        pic_start: usize,
+        theme: Theme,
+        entity: &Entity<Self>,
+        measure_only: bool,
+        window: &mut Window,
+        cx: &App,
+    ) -> AnyElement {
+        self.editor_row_inner(
+            row,
+            width,
+            consumed_list_depth,
+            true,
+            Some(pic_start),
+            theme,
+            entity,
+            measure_only,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn editor_row_inner(
+        &self,
+        row: usize,
+        width: Pixels,
+        consumed_list_depth: usize,
+        suppress_block_preview: bool,
+        force_reveal_picture: Option<usize>,
+        theme: Theme,
+        entity: &Entity<Self>,
+        measure_only: bool,
+        window: &mut Window,
+        cx: &App,
+    ) -> AnyElement {
         let (doc, _) = self.editor.view();
         let rows = self.editor.view_rows();
         if row >= rows.count(doc) {
@@ -82,6 +138,7 @@ impl EditorView {
                 physical_line.clone(),
                 width,
                 consumed_list_depth,
+                force_reveal_picture,
                 md,
                 theme,
                 window,
@@ -106,6 +163,8 @@ impl EditorView {
                         range,
                         line_text: &plan.text,
                         picture_wrap: Some(&plan.key),
+                        suppress_block_preview,
+                        force_reveal_picture,
                     };
                     self.render_editor_row_span(
                         &span,
@@ -127,6 +186,8 @@ impl EditorView {
             range: r,
             line_text: &line_text,
             picture_wrap: None,
+            suppress_block_preview,
+            force_reveal_picture,
         };
         self.render_editor_row_span(
             &span,
@@ -161,6 +222,8 @@ impl EditorView {
             line,
             line_text,
             picture_wrap,
+            suppress_block_preview,
+            force_reveal_picture,
             ..
         } = *row_span;
         let prewrapped = picture_wrap.is_some();
@@ -202,7 +265,7 @@ impl EditorView {
             span = start..start;
         }
 
-        let revealed = picture_wrap.map_or_else(
+        let mut revealed = picture_wrap.map_or_else(
             || {
                 self.resolve_revealed_spans(
                     line,
@@ -216,8 +279,20 @@ impl EditorView {
             },
             |wrap| wrap.revealed.clone(),
         );
+        if let Some(forced_pic) = force_reveal_picture
+            && let Some(md) = syntax_live
+            && let Some(pic) = md
+                .pictures_in(line_start..line_end)
+                .find(|p| p.range.start == forced_pic)
+            && !revealed.contains(&pic.range)
+        {
+            revealed.push(pic.range.clone());
+        }
         let collapsed_block_picture = syntax_live.filter(|_| !segmented).and_then(|md| {
             let picture = md.pictures_in(line_start..line_end).find(|p| p.block)?;
+            if force_reveal_picture == Some(picture.range.start) {
+                return None;
+            }
             let ctx = self.reveal_context(md, editor_focused);
             (!reveal::is_picture_revealed(&ctx, self.active_reveal_freeze(), picture))
                 .then_some(picture)
@@ -917,7 +992,7 @@ impl EditorView {
                 .into_any_element()
         };
 
-        let row_slot: AnyElement = if !mode.is_source() && !segmented {
+        let row_slot: AnyElement = if !mode.is_source() && !segmented && !suppress_block_preview {
             let mut col = div().flex().flex_col().w(text_width).child(stack);
             if let Some(syntax) = syntax_live {
                 col = picture::append_picture_decorations(

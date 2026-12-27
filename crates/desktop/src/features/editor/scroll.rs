@@ -285,6 +285,25 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
             })
     }
 
+    /// 估算块级图片展开后的源码区域自然高度（用于首帧测量前的补间高度兜底与高度表同步）。
+    pub(super) fn estimate_picture_source_height(
+        &self,
+        pic: &pumice_core::Picture,
+        max_w: f32,
+    ) -> f32 {
+        let body_size = self.scale.body_size();
+        let body_line = self.scale.body_line();
+        let (doc, _) = self.editor.view();
+        let line = doc.line_at(pic.range.start.min(doc.len()));
+        let ls = doc.line_start(line);
+        let le = doc.line_end(line);
+        let chars_per_line = (max_w / (body_size * 0.56).max(1.0)).max(12.0);
+        let lines = ((le.saturating_sub(ls) as f32) / chars_per_line)
+            .ceil()
+            .max(1.0);
+        lines * body_line
+    }
+
     /// 估算单个列表条目（Live 顶层块或 Source 显示行）的像素高度。
     pub(super) fn estimate_item_height(&self, ix: usize, content_width: f32) -> f32 {
         let (doc, _) = self.editor.view();
@@ -330,7 +349,7 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
             &self.editor.open_details,
             &|pic, max_w| {
                 let size = self.resolved_picture_size(&pic.target);
-                layout::picture_box_sized(
+                let mut h = layout::picture_box_sized(
                     size,
                     pic.sizing,
                     max_w,
@@ -338,7 +357,19 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
                     !pic.block,
                     self.scale.zoom_scale,
                 )
-                .1
+                .1;
+                if pic.block
+                    && let Some(snap) = self
+                        .source_reveals
+                        .borrow()
+                        .snapshot(super::source_reveal::RevealKind::Picture, pic.range.start)
+                {
+                    let src_h = snap
+                        .measured_height
+                        .unwrap_or_else(|| self.estimate_picture_source_height(pic, max_w));
+                    h += src_h * snap.progress + 4.0 * snap.progress;
+                }
+                h
             },
             &|code, max_w| {
                 if code.is_math_fence_with(self.markdown_options.code_block_math) {

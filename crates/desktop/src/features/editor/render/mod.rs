@@ -32,4 +32,6 @@ pub(self) struct EditorRowSpan<'a> {
     pub(self) range: Range<usize>,
     pub(self) line_text: &'a str,
     pub(self) picture_wrap: Option<&'a PictureWrapKey>,
+    pub(self) suppress_block_preview: bool,
+    pub(self) force_reveal_picture: Option<usize>,
 }

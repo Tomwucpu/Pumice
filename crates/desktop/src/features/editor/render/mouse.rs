@@ -65,6 +65,33 @@ impl EditorView {
                 this.typewriter.focus_scroll_suspended = false;
                 let readonly = this.readonly;
                 let anchor = this.editor.selection.anchor;
+                // 点击已展开块级图片预览行左右的空白留白区域时，直接原位平滑收起而不误命中顶部源码行。
+                let margin_dismiss_pic = if !readonly && !this.editor.source {
+                    this.active_picture_start(this.is_edit_focused(window))
+                        .and_then(|active_pic| {
+                            let band = this
+                                .picture
+                                .preview_bands
+                                .borrow()
+                                .get(&active_pic)
+                                .copied()?;
+                            (event.position.y >= band.row_bounds.top()
+                                && event.position.y <= band.row_bounds.bottom()
+                                && (event.position.x < band.frame_left
+                                    || event.position.x > band.frame_right))
+                                .then_some(active_pic)
+                        })
+                } else {
+                    None
+                };
+                if let Some(active_pic) = margin_dismiss_pic {
+                    this.editor.focus.focus(window);
+                    this.dismiss_picture_edit(active_pic, cx);
+                    return;
+                }
+                let prev_active_picture = (!readonly && !this.editor.source)
+                    .then(|| this.active_picture_start(this.is_edit_focused(window)))
+                    .flatten();
                 let mut offset = this.hit_document_offset(event.position, anchor, true);
                 // 页边距命中折叠 HTML 时，与卡片内按下一样，等松手后再判定是否打开源码。
                 if !this.editor.source
@@ -93,6 +120,9 @@ impl EditorView {
                 }
                 this.editor.expanded_inline = None;
                 this.picture.selected = None;
+                this.picture.dismissed = None;
+                this.picture.pending_expand_reveal = None;
+                this.picture.deferred_caret_reveal = None;
                 this.html.press = None;
                 if !readonly
                     && !this.editor.source
@@ -309,6 +339,24 @@ impl EditorView {
                 if prev_html != cur_html {
                     this.sync_source_reveals_for(super::super::source_reveal::RevealKind::Html, cur_html);
                 }
+                if let Some(prev_pic) = prev_active_picture {
+                    let (pic_item, span_end_item) = this.picture_item_span(prev_pic);
+                    let clicked_item = this.editor.item_at(this.editor.selection.head);
+                    if clicked_item > span_end_item {
+                        this.picture.collapse_anchor =
+                            Some(super::super::source_reveal::RevealAnchorIntent::KeepBelowContentStable {
+                                clicked_item,
+                            });
+                    } else if clicked_item < pic_item {
+                        this.picture.collapse_anchor =
+                            Some(super::super::source_reveal::RevealAnchorIntent::AnchorPicture {
+                                picture_item: pic_item,
+                                span_end_item,
+                            });
+                    } else {
+                        this.picture.collapse_anchor = None;
+                    }
+                }
                 cx.notify();
             }),
         )
@@ -407,19 +455,33 @@ impl EditorView {
                     this.prune_stale_inline_edits();
                 }
                 if had_freeze {
+                    let cur_pic = (!this.editor.source)
+                        .then(|| this.active_picture_start(this.is_edit_focused(window)))
+                        .flatten();
+                    if cur_pic.is_some() {
+                        this.picture.collapse_anchor = None;
+                    }
+                    this.sync_source_reveals_for(super::super::source_reveal::RevealKind::Picture, cur_pic);
                     cx.notify();
                 }
             }),
         )
         .on_mouse_up_out(
             MouseButton::Left,
-            cx.listener(|this, _, _window, cx| {
+            cx.listener(|this, _, window, cx| {
                 this.html.press = None;
                 let had_freeze = this.end_text_drag();
                 this.math.press = None;
                 this.suggest.emoji_press = None;
                 this.prune_stale_inline_edits();
                 if had_freeze {
+                    let cur_pic = (!this.editor.source)
+                        .then(|| this.active_picture_start(this.is_edit_focused(window)))
+                        .flatten();
+                    if cur_pic.is_some() {
+                        this.picture.collapse_anchor = None;
+                    }
+                    this.sync_source_reveals_for(super::super::source_reveal::RevealKind::Picture, cur_pic);
                     cx.notify();
                 }
             }),

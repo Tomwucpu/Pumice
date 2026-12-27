@@ -245,7 +245,9 @@ impl EditorView {
             }))
             .on_action(cx.listener(|this, _: &Copy, _, cx| this.clipboard_copy(false, cx)))
             .on_action(cx.listener(|this, _: &Cut, _, cx| this.clipboard_copy(true, cx)))
-            .on_action(cx.listener(|this, _: &Paste, _, cx| this.clipboard_paste(cx)))
+            .on_action(cx.listener(|this, _: &Paste, window, cx| {
+                this.paste_from_toolbar(false, window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &Undo, window, cx| this.edit_history(false, window, cx)),
             )

@@ -1,6 +1,9 @@
 //! 行内与块级格式化命令状态机。
 
-use super::{EditOptions, EditPlan, edit, effective_newline, inline::plain_text_slice, replace, wrap};
+use super::{
+    EditOptions, EditPlan, edit, effective_newline, inline::plain_text_slice,
+    next_line_is_non_empty, noop, plan_visible_blank_paragraph_before, replace, wrap,
+};
 use crate::list::ops::{plan_item_split_paragraph_after, plan_list_format_toggle};
 use crate::{
     AlertKind, BlockKind, CodeBlock, HeadingStyle, HtmlBlock, IndentOptions, ListItemKind,
@@ -143,6 +146,11 @@ fn enclosing_top_block_range(text: &str, md: &Markdown, at: usize) -> Span {
 
 fn plan_horizontal_rule(text: &str, start: usize, end: usize, nl: &str) -> EditPlan {
     let value = &text[start..end];
+    let sep_after = if next_line_is_non_empty(text, end) {
+        nl
+    } else {
+        ""
+    };
     if value.trim().is_empty() {
         let prev_non_empty = start > 0 && {
             let before = text[..start].strip_suffix('\n').unwrap_or(&text[..start]);
@@ -151,12 +159,12 @@ fn plan_horizontal_rule(text: &str, start: usize, end: usize, nl: &str) -> EditP
             !before[prev_start..].trim().is_empty()
         };
         let prefix = if prev_non_empty { nl } else { "" };
-        let replacement = format!("{prefix}---{nl}{nl}");
-        let caret = start + replacement.len();
+        let replacement = format!("{prefix}---{nl}{nl}{sep_after}");
+        let caret = start + prefix.len() + 3 + 2 * nl.len();
         return edit(start..end, replacement, caret);
     }
-    let replacement = format!("{nl}{nl}---{nl}{nl}");
-    let caret = end + replacement.len();
+    let replacement = format!("{nl}{nl}---{nl}{nl}{sep_after}");
+    let caret = end + 2 * nl.len() + 3 + 2 * nl.len();
     edit(end..end, replacement, caret)
 }
 
@@ -398,7 +406,7 @@ fn ensure_strict_block_spacing(text: &str, mut plan: EditPlan, nl: &str, active:
 fn plan_fence_or_math_block(
     text: &str,
     md: &Markdown,
-    selected: Span,
+    sel: Selection,
     start: usize,
     end: usize,
     nl: &str,
@@ -406,6 +414,7 @@ fn plan_fence_or_math_block(
     default_lang: Option<&str>,
     indent_opts: IndentOptions,
 ) -> EditPlan {
+    let selected = sel.range();
     let at = selected.start;
     let close_delim = if is_math { "$$" } else { "```" };
     let open_delim = if is_math {
@@ -498,7 +507,7 @@ fn plan_fence_or_math_block(
             .as_ref()
             .is_some_and(|r| span_contains_caret(text, r, at))
     {
-        return edit(selected.clone(), "", selected.start);
+        return noop(sel);
     }
 
     // 4. 有选区：将选中内容包裹为独立块，行中部分选区前后自动补换行。
@@ -965,20 +974,7 @@ fn plan_indent_or_outdent(
 
 fn plan_insert_paragraph_before(text: &str, md: &Markdown, at: usize, nl: &str) -> EditPlan {
     let block = enclosing_top_block_range(text, md, at);
-    if block.start == 0 {
-        return edit(0..0, format!("{nl}{nl}"), 0);
-    }
-    let double_nl = format!("{nl}{nl}");
-    if text[..block.start].ends_with(&double_nl) {
-        edit(block.start..block.start, double_nl, block.start)
-    } else {
-        let replacement = format!("{nl}{nl}{nl}");
-        edit(
-            block.start..block.start,
-            replacement,
-            block.start + nl.len(),
-        )
-    }
+    plan_visible_blank_paragraph_before(text, block.start, nl)
 }
 
 fn strip_leading_newline(s: &str) -> Option<&str> {
@@ -1153,7 +1149,7 @@ pub fn plan_format_with(
     };
     if let Some((a, b, kind)) = markup {
         if literal_or_hr {
-            return edit(selected, "", sel.head);
+            return noop(sel);
         }
         // 空选区自动避让隐藏块级前缀（`# ` / `> ` / `- ` / `1. ` / `- [ ] `），绝不插到前缀之前。
         let mut inline_at = at;
@@ -1250,7 +1246,7 @@ pub fn plan_format_with(
     }
     if cmd == ClearFormat {
         if literal_or_hr {
-            return edit(selected, "", sel.head);
+            return noop(sel);
         }
         for s in &md.inline_spans {
             if s.owner.start <= at && selected.end <= s.owner.end {
@@ -1259,11 +1255,11 @@ pub fn plan_format_with(
             }
         }
         if r.is_empty() {
-            return edit(selected, "", sel.head);
+            return noop(sel);
         }
         let plain = plain_text_slice(text, md, r.clone());
         if plain == text[r.clone()] {
-            return edit(selected, "", sel.head);
+            return noop(sel);
         }
         return replace(r, &plain);
     }
@@ -1283,7 +1279,7 @@ pub fn plan_format_with(
         let plan = plan_fence_or_math_block(
             text,
             md,
-            selected,
+            sel,
             start,
             end,
             nl,
@@ -1298,7 +1294,7 @@ pub fn plan_format_with(
         let plan = plan_fence_or_math_block(
             text,
             md,
-            selected,
+            sel,
             start,
             end,
             nl,
@@ -1318,13 +1314,13 @@ pub fn plan_format_with(
     }
     if cmd == HorizontalRule {
         if literal_or_hr || enclosing_table(text, md, at).is_some() {
-            return edit(selected, "", sel.head);
+            return noop(sel);
         }
         return plan_horizontal_rule(text, start, end, nl);
     }
     if let Alert(kind) = cmd {
         if literal_or_hr || enclosing_table(text, md, at).is_some() {
-            return edit(selected, "", sel.head);
+            return noop(sel);
         }
         let plan = plan_alert(text, md, at, start, end, nl, kind);
         return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode);
@@ -1368,7 +1364,7 @@ pub fn plan_format_with(
             return plan_fence_or_math_block(
                 text,
                 md,
-                selected,
+                sel,
                 start,
                 end,
                 nl,
@@ -1381,7 +1377,7 @@ pub fn plan_format_with(
             return plan_fence_or_math_block(
                 text,
                 md,
-                selected,
+                sel,
                 start,
                 end,
                 nl,
@@ -1392,7 +1388,7 @@ pub fn plan_format_with(
         }
     }
     if literal_or_hr || enclosing_table(text, md, at).is_some() {
-        return edit(selected, "", sel.head);
+        return noop(sel);
     }
     if cmd == Quote {
         let was_quoted = selected.is_empty() && enclosing_quote_block(text, md, selected.start).is_some();
@@ -1870,7 +1866,7 @@ mod tests {
         assert_valid_crlf(&out, sel);
 
         let (out, sel) = apply(doc, Selection::caret(0), FormatCmd::HorizontalRule);
-        assert_eq!(out, "正文\r\n\r\n---\r\n\r\n\r\n下段");
+        assert_eq!(out, "正文\r\n\r\n---\r\n\r\n\r\n\r\n下段");
         assert_valid_crlf(&out, sel);
 
         let (out, sel) = apply(doc, Selection::caret(0), FormatCmd::CodeFence);
@@ -2119,5 +2115,81 @@ mod tests {
         let (out, caret) = apply(cont, Selection::caret(cont.len()), FormatCmd::MathBlock);
         assert_eq!(out, "- a\n  - b\n    $$\n    \n    $$");
         assert_eq!(caret, Selection::caret("- a\n  - b\n    $$\n    ".len()));
+    }
+
+    #[test]
+    fn noop_format_commands_never_delete_selection_or_corrupt_head() {
+        // 1. 纯文本选区执行 ClearFormat：必须是真正的 no-op，不能删除选区或越界。
+        let plain = "hello world";
+        let sel = Selection { anchor: 0, head: plain.len() };
+        let (out, next) = apply(plain, sel, FormatCmd::ClearFormat);
+        assert_eq!(out, plain);
+        assert_eq!(next, sel);
+
+        // 2. 代码块内有非空选区执行行内/块级/清除格式/水平线/Alert：全部保留原文与选区。
+        let code = "```rust\nlet x = 1;\n```";
+        let s = code.find("let x").unwrap();
+        let e = code.find(';').unwrap() + 1;
+        let code_sel = Selection { anchor: s, head: e };
+        for cmd in [
+            FormatCmd::Bold,
+            FormatCmd::ClearFormat,
+            FormatCmd::HorizontalRule,
+            FormatCmd::Alert(AlertKind::Note),
+            FormatCmd::Heading(2),
+            FormatCmd::Quote,
+            FormatCmd::UnorderedList,
+        ] {
+            let (out, next) = apply(code, code_sel, cmd);
+            assert_eq!(out, code, "cmd={cmd:?} unexpectedly modified code block");
+            assert_eq!(next, code_sel, "cmd={cmd:?} unexpectedly moved selection");
+        }
+
+        // 3. 表格内有选区执行 CodeFence / MathBlock / HorizontalRule / Alert / Heading：不得删字。
+        let table = "| a | b |\n| --- | --- |\n| foo | bar |";
+        let ts = table.find("foo").unwrap();
+        let table_sel = Selection { anchor: ts, head: ts + 3 };
+        for cmd in [
+            FormatCmd::CodeFence,
+            FormatCmd::MathBlock,
+            FormatCmd::HorizontalRule,
+            FormatCmd::Alert(AlertKind::Tip),
+            FormatCmd::Heading(1),
+        ] {
+            let (out, next) = apply(table, table_sel, cmd);
+            assert_eq!(out, table, "cmd={cmd:?} unexpectedly modified table");
+            assert_eq!(next, table_sel, "cmd={cmd:?} unexpectedly moved selection");
+        }
+    }
+
+    #[test]
+    fn horizontal_rule_and_insert_paragraph_before_always_land_on_visible_line() {
+        let assert_visible = |text: &str, caret: usize, label: &str| {
+            let doc = crate::Document::new(text);
+            let line = doc.line_at(caret);
+            assert!(
+                !crate::blocks::is_live_separator_blank_line(
+                    |i| doc.line(i).1.trim().is_empty(),
+                    line,
+                    doc.line_count(),
+                ),
+                "{label}: caret={caret} line={line} hidden in {text:?}"
+            );
+        };
+
+        // 水平线插入在紧邻下一非空行的段落后，落点必须可见。
+        let (out, sel) = apply("Hello\nWorld", Selection::caret(5), FormatCmd::HorizontalRule);
+        assert_visible(&out, sel.head, "hr_before_non_empty");
+
+        // InsertParagraphBefore 在奇数空行前插入时，落点必须可见。
+        for (label, text, needle) in [
+            ("odd_between", "A\n\n\nB", "B"),
+            ("odd_bof", "\n\n\nB", "B"),
+            ("single_between", "A\nB", "B"),
+        ] {
+            let at = text.find(needle).unwrap();
+            let (out, sel) = apply(text, Selection::caret(at), FormatCmd::InsertParagraphBefore);
+            assert_visible(&out, sel.head, label);
+        }
     }
 }

@@ -27,6 +27,7 @@ pub(super) struct RevealContext<'a> {
     pub expanded_inline: Option<&'a Range<usize>>,
     pub math_edit: Option<(MathKind, usize)>,
     pub selected_picture: Option<usize>,
+    pub dismissed_picture: Option<usize>,
     pub ignore_line_break: bool,
 }
 
@@ -350,6 +351,9 @@ pub(super) fn is_picture_revealed(
 ) -> bool {
     if let Some(snap) = freeze {
         return snap.pictures.contains(&pic.range.start);
+    }
+    if ctx.dismissed_picture == Some(pic.range.start) {
+        return false;
     }
     let sel = ctx.selection.range();
     if ctx.selected_picture == Some(pic.range.start)
@@ -934,6 +938,7 @@ mod tests {
             expanded_inline: None,
             math_edit: None,
             selected_picture: None,
+            dismissed_picture: None,
             ignore_line_break: false,
         }
     }

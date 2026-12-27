@@ -126,9 +126,124 @@ pub(super) fn edit(range: Span, replacement: impl Into<String>, caret: usize) ->
     }
 }
 
+/// 返回不产生任何修改且完整保留当前选区的空编辑计划（避免误传非空 `selected` 造成删字或越界）。
+pub(super) fn noop(sel: Selection) -> EditPlan {
+    EditPlan {
+        range: sel.head..sel.head,
+        replacement: String::new(),
+        selection: sel,
+        expand_owner: None,
+    }
+}
+
 pub(super) fn replace(range: Span, value: &str) -> EditPlan {
     let end = range.start + value.len();
     edit(range, value, end)
+}
+
+/// 判断紧随当前行 `line_end` 之后的下一行是否存在非空内容（用于决定锁定块或分割线后是否补空行分隔）。
+pub(super) fn next_line_is_non_empty(text: &str, line_end: usize) -> bool {
+    let rest = &text[line_end..];
+    let Some(after_nl) = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n')) else {
+        return false;
+    };
+    let next_end = after_nl.find('\n').unwrap_or(after_nl.len());
+    !after_nl[..next_end].trim().is_empty()
+}
+
+/// 统计位于 `line_start` 之前紧邻的连续空行数，以及该空行区间是否直抵文档起点。
+pub(super) fn count_blank_lines_before(text: &str, line_start: usize) -> (bool, usize) {
+    let mut cur = line_start;
+    let mut count = 0usize;
+    while cur > 0 {
+        let before = &text[..cur];
+        let before_nl = before
+            .strip_suffix("\r\n")
+            .or_else(|| before.strip_suffix('\n'))
+            .unwrap_or(before);
+        let prev_start = before_nl.rfind('\n').map_or(0, |i| i + 1);
+        if !before_nl[prev_start..].trim().is_empty() {
+            return (false, count);
+        }
+        count += 1;
+        cur = prev_start;
+    }
+    (true, count)
+}
+
+/// 统计位于 `line_end` 之后紧邻的连续空行数，以及该空行区间是否直抵文档末尾。
+pub(super) fn count_blank_lines_after(text: &str, line_end: usize) -> (bool, usize) {
+    let mut rest = &text[line_end..];
+    let mut count = 0usize;
+    loop {
+        let Some(after_nl) = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n')) else {
+            return (true, count);
+        };
+        let next_nl = after_nl.find('\n');
+        let next_line = match next_nl {
+            Some(pos) => &after_nl[..pos],
+            None => after_nl,
+        };
+        if !next_line.trim().is_empty() {
+            return (false, count);
+        }
+        count += 1;
+        match next_nl {
+            Some(pos) => rest = &after_nl[pos..],
+            None => return (true, count),
+        }
+    }
+}
+
+/// 在非空块起点 `block_start` 上方插入一个严格可见的空段（对齐 `is_blank_line_visible_in_run` 奇偶性）。
+pub(super) fn plan_visible_blank_paragraph_before(
+    text: &str,
+    block_start: usize,
+    nl: &str,
+) -> EditPlan {
+    let (at_bof, blank_before) = count_blank_lines_before(text, block_start);
+    let target_parity = usize::from(!at_bof);
+    if blank_before % 2 == target_parity {
+        edit(block_start..block_start, format!("{nl}{nl}"), block_start)
+    } else {
+        edit(
+            block_start..block_start,
+            format!("{nl}{nl}{nl}"),
+            block_start + nl.len(),
+        )
+    }
+}
+
+/// 在空行（含 `Shift+Enter` 产生的隐藏软换行空行）上按 `Enter` 时，保证落点严格处于实时模式可见空段行。
+pub(super) fn plan_visible_blank_line_enter(
+    text: &str,
+    start: usize,
+    line_raw_end: usize,
+    at: usize,
+    nl: &str,
+) -> EditPlan {
+    let (at_bof, blank_before) = count_blank_lines_before(text, start);
+    let (at_eof, blank_after) = count_blank_lines_after(text, line_raw_end);
+    let target_parity = usize::from(!at_bof);
+    let cur_visible = (blank_before % 2 == target_parity) && (at_eof || blank_after >= 1);
+    let rest = &text[at..];
+    if rest == nl {
+        if cur_visible {
+            // 文末空段后紧跟孤立单换行（如 `"\n"` 或 `"A\n\n\n"`）：规整为 `\n\n` 新增 1 个空段。
+            return edit(at..text.len(), format!("{nl}{nl}"), at + 2 * nl.len());
+        }
+        // 光标位于隐藏分隔行且文末紧跟孤立单换行（如 `"A\n|\n"`）：直接规整到可见新段。
+        return edit(start..text.len(), nl, start + nl.len());
+    }
+    let before_ins = if blank_before % 2 == target_parity {
+        2
+    } else {
+        1
+    };
+    let after_ins = usize::from(!at_eof && blank_after == 0);
+    let replacement = nl.repeat(before_ins + after_ins);
+    let caret = start + before_ins * nl.len();
+    edit(start..line_raw_end, replacement, caret)
 }
 
 pub(super) fn wrap(text: &str, sel: Selection, r: Span, a: &str, b: &str) -> EditPlan {

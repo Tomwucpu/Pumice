@@ -83,13 +83,25 @@ impl EditorView {
         } else if old.block_tree.items.len() == self.editor.block_tree.items.len()
             && !self.editor.block_tree.items.is_empty()
         {
-            let item_ix = self
+            let max_ix = self.editor.block_tree.items.len() - 1;
+            let start_ix = self
                 .editor
                 .block_tree
                 .item_for_offset(old.original.start)
-                .min(self.editor.block_tree.items.len() - 1);
-            self.editor.heights.invalidate(item_ix, None);
-            self.editor.list.splice(item_ix..item_ix + 1, 1);
+                .min(max_ix);
+            let end_probe = old.original.end.saturating_sub(1).max(old.original.start);
+            let end_ix = self
+                .editor
+                .block_tree
+                .item_for_offset(end_probe)
+                .min(max_ix)
+                .max(start_ix);
+            for ix in start_ix..=end_ix {
+                self.editor.heights.invalidate(ix, None);
+            }
+            self.editor
+                .list
+                .splice(start_ix..end_ix + 1, end_ix + 1 - start_ix);
         } else {
             let scroll = self.editor.list.logical_scroll_top();
             self.rebuild_height_table(self.fallback_content_width());
@@ -196,6 +208,11 @@ impl EntityInputHandler for EditorView {
             self.insert(text, cx);
             return;
         }
+        // 多字符 IME 上屏到空公式块/空代码块/空 Front Matter 时同样保护闭合围栏。
+        if let Some((inserted, after)) = self.protect_empty_closed_block_insert(&range, text) {
+            self.replace_with_selection(range, &inserted, after, cx);
+            return;
+        }
         self.replace(range, text, cx);
     }
 
@@ -280,7 +297,7 @@ impl EntityInputHandler for EditorView {
             last,
             view.line_at(original.start + text.len()) - first,
         );
-        let original_start = original.start;
+        let original_range = original.clone();
         let old_block_len = self.editor.tree().items.len();
         let new_block_len = block_tree.items.len();
         self.editor.composition = Some(Composition {
@@ -292,17 +309,32 @@ impl EntityInputHandler for EditorView {
             selection,
             syntax,
         });
-        // 仅替换预编辑涉及的条目，保留其余已测高度与视口锚点。
+        // 仅替换预编辑涉及的完整块区间（含跨块选区），保留其余已测高度与视口锚点。
         if let Some((old, new)) = source_splice {
             self.splice_composition_source_rows(old, new);
         } else if old_block_len == new_block_len && old_block_len > 0 {
-            let item_ix = self
+            let max_ix = old_block_len - 1;
+            let start_ix = self
                 .editor
                 .block_tree
-                .item_for_offset(original_start)
-                .min(old_block_len - 1);
-            self.editor.heights.invalidate(item_ix, None);
-            self.editor.list.splice(item_ix..item_ix + 1, 1);
+                .item_for_offset(original_range.start)
+                .min(max_ix);
+            let end_probe = original_range
+                .end
+                .saturating_sub(1)
+                .max(original_range.start);
+            let end_ix = self
+                .editor
+                .block_tree
+                .item_for_offset(end_probe)
+                .min(max_ix)
+                .max(start_ix);
+            for ix in start_ix..=end_ix {
+                self.editor.heights.invalidate(ix, None);
+            }
+            self.editor
+                .list
+                .splice(start_ix..end_ix + 1, end_ix + 1 - start_ix);
         } else {
             self.rebuild_height_table(self.fallback_content_width());
             self.editor.reset_items();

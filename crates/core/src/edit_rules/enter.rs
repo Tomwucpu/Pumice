@@ -1,21 +1,14 @@
 //! 回车分块、原子锁定围栏/公式/YAML/分割线/TOC/表格、列表续写与退出容器规则。
 
-use super::{EditOptions, EditPlan, apply_renumber_tail, edit, effective_newline, replace};
+use super::{
+    EditOptions, EditPlan, apply_renumber_tail, edit, effective_newline, next_line_is_non_empty,
+    plan_visible_blank_line_enter, plan_visible_blank_paragraph_before, replace,
+};
 use crate::list::ops::{next_list_item_prefix, plan_empty_item_enter, plan_empty_quote_enter};
 use crate::{
     Continuation, LinePrefix, Markdown, OrderedListStyle, Selection, continuation_with_style,
     parse_prefix,
 };
-
-/// 判断紧随当前行 `line_end` 之后的下一行是否存在非空内容（用于决定锁定块后是否补空行分隔）。
-fn next_line_is_non_empty(text: &str, line_end: usize) -> bool {
-    let rest = &text[line_end..];
-    let Some(after_nl) = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n')) else {
-        return false;
-    };
-    let next_end = after_nl.find('\n').unwrap_or(after_nl.len());
-    !after_nl[..next_end].trim().is_empty()
-}
 
 /// 判断整行（去掉首尾空白后）是否为 CommonMark 水平分割线（3+ 同款 `-`/`*`/`_`，中间允许空格/制表符）。
 fn is_ascii_hr_line(trimmed: &str) -> bool {
@@ -497,13 +490,20 @@ pub fn plan_enter_with(
                     let prev_start = before.rfind('\n').map_or(0, |i| i + 1);
                     !before[prev_start..].trim().is_empty()
                 });
+            let sep_after = if next_line_is_non_empty(text, end) {
+                nl
+            } else {
+                ""
+            };
             if opts.remap_cjk_punctuation && !prev_non_empty && is_cjk_dash_line(t, 3) {
-                let replacement = format!("---{nl}{nl}");
-                let caret = start + replacement.len();
+                let replacement = format!("---{nl}{nl}{sep_after}");
+                let caret = start + 3 + 2 * nl.len();
                 return edit(start..line_raw_end, replacement, caret);
             }
             if is_ascii_hr_line(t) {
-                return replace(r, &format!("{nl}{nl}"));
+                let replacement = format!("{nl}{nl}{sep_after}");
+                let caret = r.start + 2 * nl.len();
+                return edit(r, replacement, caret);
             }
         }
 
@@ -511,8 +511,13 @@ pub fn plan_enter_with(
         if t.eq_ignore_ascii_case("[toc]")
             || (opts.remap_cjk_punctuation && t.eq_ignore_ascii_case("【toc】"))
         {
-            let replacement = format!("[TOC]{nl}{nl}");
-            let caret = start + replacement.len();
+            let sep_after = if next_line_is_non_empty(text, end) {
+                nl
+            } else {
+                ""
+            };
+            let replacement = format!("[TOC]{nl}{nl}{sep_after}");
+            let caret = start + "[TOC]".len() + 2 * nl.len();
             return edit(start..line_raw_end, replacement, caret);
         }
 
@@ -634,18 +639,13 @@ pub fn plan_enter_with(
         }
     }
 
-    // 6. ATX 标题行首回车：在上方插入空段；行中或行尾回车：拆分为普通正文段落（不延续 `#`）。
+    // 6. ATX 标题行首回车：在上方插入可见空段；行中或行尾回车：拆分为普通正文段落（不延续 `#`）。
     if at == md.live_content_start(start, line) && md.heading_prefix_range(start, line).is_some() {
-        return edit(start..start, format!("{nl}{nl}"), start);
+        return plan_visible_blank_paragraph_before(text, start, nl);
     }
-    // 7. Typora 1.14.9 双换行空段 / 文末单换行 / 软折行拆分规则。
+    // 7. Typora 1.14.9 双换行空段 / 软换行退出 / 文末单换行 / 软折行拆分规则。
     if r.is_empty() && line.trim().is_empty() {
-        let rest = &text[at..];
-        if rest == nl {
-            // 文末空段后紧跟孤立单换行（如 `"\n"` 或 `"A\n\n\n"`）：规整为 `\n\n` 新增 1 个空段。
-            return edit(at..text.len(), format!("{nl}{nl}"), at + 2 * nl.len());
-        }
-        return replace(r, &format!("{nl}{nl}"));
+        return plan_visible_blank_line_enter(text, start, line_raw_end, at, nl);
     }
     if r.is_empty() && at == line_raw_end {
         let rest = &text[at..];
@@ -741,6 +741,98 @@ mod tests {
             let code = &markdown.code_blocks[0];
             assert!(code.close_line.is_some(), "{output:?}");
             assert_eq!(markdown.item_depth(caret), 1, "{output:?}");
+        }
+    }
+
+    fn assert_caret_on_visible_blank_line(text: &str, caret: usize, label: &str) {
+        let doc = crate::Document::new(text);
+        let line = doc.line_at(caret);
+        assert!(
+            !crate::blocks::is_live_separator_blank_line(
+                |i| doc.line(i).1.trim().is_empty(),
+                line,
+                doc.line_count(),
+            ),
+            "{label}: caret={caret} on line {line} is hidden in {text:?}"
+        );
+    }
+
+    #[test]
+    fn shift_enter_then_enter_always_lands_on_visible_paragraph() {
+        // 1. 正文末尾 Shift+Enter → Enter：结束软换行直接另起标准新段（不残留多余空段）。
+        let (s1, c1) = apply("abc", 3, true);
+        assert_eq!(s1, "abc\n");
+        let (s2, c2) = apply(&s1, c1, false);
+        assert_eq!(s2, "abc\n\n");
+        assert_eq!(c2, s2.len());
+        assert_caret_on_visible_blank_line(&s2, c2, "paragraph_eof");
+
+        // 2. 两段之间 Shift+Enter → Enter：在两段之间形成可见新段。
+        let (m1, mc1) = apply("abc\n\ndef", 3, true);
+        assert_eq!(m1, "abc\n\n\ndef");
+        let (m2, mc2) = apply(&m1, mc1, false);
+        assert_eq!(m2, "abc\n\n\n\ndef");
+        assert_eq!(mc2, "abc\n\n".len());
+        assert_caret_on_visible_blank_line(&m2, mc2, "between_paragraphs");
+
+        // 3. 软折行正文 Shift+Enter → Enter：确保前后均留分隔，落点可见。
+        let (b1, bc1) = apply("abc\ndef", 3, true);
+        assert_eq!(b1, "abc\n\ndef");
+        let (b2, bc2) = apply(&b1, bc1, false);
+        assert_eq!(b2, "abc\n\n\n\ndef");
+        assert_eq!(bc2, "abc\n\n".len());
+        assert_caret_on_visible_blank_line(&b2, bc2, "soft_broken_paragraph");
+
+        // 4. 空文档 Shift+Enter → Enter。
+        let (e1, ec1) = apply("", 0, true);
+        assert_eq!(e1, "\n");
+        let (e2, ec2) = apply(&e1, ec1, false);
+        assert_eq!(e2, "\n\n");
+        assert_eq!(ec2, 2);
+        assert_caret_on_visible_blank_line(&e2, ec2, "empty_doc");
+
+        // 5. 连续奇数次 Shift+Enter 及空格后按 Enter。
+        let (o1, oc1) = apply("abc\n\n\n", 6, false);
+        assert_eq!(o1, "abc\n\n\n\n");
+        assert_caret_on_visible_blank_line(&o1, oc1, "odd_soft_breaks");
+
+        let (sp, spc) = apply("abc\n   ", 7, false);
+        assert_eq!(sp, "abc\n\n");
+        assert_caret_on_visible_blank_line(&sp, spc, "soft_break_spaces");
+
+        // 6. 已有可见空段继续按 Enter 保持双换行语义。
+        let (v1, vc1) = apply("abc\n\n", 5, false);
+        assert_eq!(v1, "abc\n\n\n\n");
+        assert_eq!(vc1, 7);
+        assert_caret_on_visible_blank_line(&v1, vc1, "visible_empty_para");
+    }
+
+    #[test]
+    fn hr_toc_and_heading_line_start_enter_stay_visible_before_following_or_preceding_blocks() {
+        // HR / CJK HR / [TOC] 后紧跟非空行时按 Enter，落点不能被隐藏。
+        let hr = "Hello\n\n---\nWorld";
+        let (out, caret) = apply(hr, "Hello\n\n---".len(), false);
+        assert_eq!(out, "Hello\n\n---\n\n\n\nWorld");
+        assert_caret_on_visible_blank_line(&out, caret, "ascii_hr_before_text");
+
+        let cjk_hr = "Hello\n\n———\nWorld";
+        let (out, caret) = apply(cjk_hr, "Hello\n\n———".len(), false);
+        assert_eq!(out, "Hello\n\n---\n\n\n\nWorld");
+        assert_caret_on_visible_blank_line(&out, caret, "cjk_hr_before_text");
+
+        let toc = "[TOC]\nWorld";
+        let (out, caret) = apply(toc, "[TOC]".len(), false);
+        assert_eq!(out, "[TOC]\n\n\n\nWorld");
+        assert_caret_on_visible_blank_line(&out, caret, "toc_before_text");
+
+        // ATX 标题行首按 Enter 且上方是单换行 / 奇数空行时，上方新段必须可见。
+        for (label, text, caret) in [
+            ("after_single_nl", "Hello\n# Title", "Hello\n# ".len()),
+            ("bof_single_nl", "\n# Title", "\n# ".len()),
+            ("after_triple_nl", "Hello\n\n\n# Title", "Hello\n\n\n# ".len()),
+        ] {
+            let (out, next) = apply(text, caret, false);
+            assert_caret_on_visible_blank_line(&out, next, label);
         }
     }
 }

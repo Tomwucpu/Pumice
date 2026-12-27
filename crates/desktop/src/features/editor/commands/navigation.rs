@@ -681,7 +681,57 @@ impl EditorView {
         let prev_html = (!self.editor.source)
             .then(|| self.html_block_at(head).map(|b| b.range.start))
             .flatten();
-        self.editor.move_to(endpoint, select);
+        let prev_picture = (!self.editor.source)
+            .then(|| self.active_picture_start(true))
+            .flatten();
+        self.picture.dismissed = None;
+        self.picture.pending_expand_reveal = None;
+        let leaving_picture = prev_picture.filter(|&pic_start| {
+            let still_on = self
+                .editor
+                .view_syntax()
+                .and_then(|s| s.pictures.iter().find(|p| p.range.start == pic_start))
+                .is_some_and(|pic| {
+                    if pic.block {
+                        let line = self.editor.doc.line_at(endpoint.min(self.editor.doc.len()));
+                        pic.range.start < self.editor.doc.line_end(line)
+                            && self.editor.doc.line_start(line) < pic.range.end
+                    } else {
+                        pic.range.start <= endpoint && endpoint <= pic.range.end
+                    }
+                });
+            !still_on
+        });
+        if let Some(pic_start) = leaving_picture {
+            // 方向键离开已展开图片时，不在收起前用过期展开高度调用 `scroll_to_reveal_item`；
+            // 改由 `AnchorPicture` 帧级收起补偿并在收起完成后按需揭示新光标位置。
+            self.editor.place_caret(endpoint, select);
+            self.picture.selected = None;
+            let (picture_item, span_end_item) = self.picture_item_span(pic_start);
+            self.picture.collapse_anchor = Some(
+                super::super::source_reveal::RevealAnchorIntent::AnchorPicture {
+                    picture_item,
+                    span_end_item,
+                },
+            );
+            self.picture.deferred_caret_reveal = Some(endpoint);
+            let next_picture = self.active_picture_start(true);
+            self.sync_source_reveals_for(
+                super::super::source_reveal::RevealKind::Picture,
+                next_picture,
+            );
+        } else {
+            self.editor.move_to(endpoint, select);
+            if !self.editor.source {
+                let next_picture = self.active_picture_start(true);
+                if next_picture != prev_picture {
+                    self.sync_source_reveals_for(
+                        super::super::source_reveal::RevealKind::Picture,
+                        next_picture,
+                    );
+                }
+            }
+        }
         if let Some(emoji_start) = self.suggest.emoji_edit {
             let keep = self.editor.view_syntax().is_some_and(|s| {
                 s.emojis

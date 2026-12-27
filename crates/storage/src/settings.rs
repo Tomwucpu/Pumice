@@ -806,11 +806,77 @@ pub enum LibraryFilterMode {
     Custom,
 }
 
+/// 左侧边栏当前激活的主页签（文件视图或大纲视图）。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarTab {
+    #[default]
+    Files,
+    Outline,
+}
+
+/// 文档主窗口默认与最小逻辑尺寸约束（单位：逻辑像素）。
+pub const WINDOW_DEFAULT_WIDTH: f32 = 1280.0;
+pub const WINDOW_DEFAULT_HEIGHT: f32 = 820.0;
+pub const WINDOW_MIN_WIDTH: f32 = 720.0;
+pub const WINDOW_MIN_HEIGHT: f32 = 480.0;
+
+/// 文档窗口尺寸与最大化状态持久化配置。
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct WindowSettings {
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+}
+
+impl Default for WindowSettings {
+    fn default() -> Self {
+        Self {
+            width: WINDOW_DEFAULT_WIDTH,
+            height: WINDOW_DEFAULT_HEIGHT,
+            maximized: false,
+        }
+    }
+}
+
+impl WindowSettings {
+    /// 将持久化的窗口宽高校验并钳制到 `[min, max]` 安全区间内，过滤 `NaN`/非正值/超出屏幕的异常配置。
+    pub fn clamped_size(&self, max_w: Option<f32>, max_h: Option<f32>) -> (f32, f32) {
+        let mut w = if self.width.is_finite() && self.width > 0.0 {
+            self.width
+        } else {
+            WINDOW_DEFAULT_WIDTH
+        };
+        let mut h = if self.height.is_finite() && self.height > 0.0 {
+            self.height
+        } else {
+            WINDOW_DEFAULT_HEIGHT
+        };
+        if let Some(limit_w) = max_w.filter(|v| v.is_finite() && *v > 0.0) {
+            w = w.min(limit_w);
+        }
+        if let Some(limit_h) = max_h.filter(|v| v.is_finite() && *v > 0.0) {
+            h = h.min(limit_h);
+        }
+        let min_w = max_w
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map_or(WINDOW_MIN_WIDTH, |limit| WINDOW_MIN_WIDTH.min(limit));
+        let min_h = max_h
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map_or(WINDOW_MIN_HEIGHT, |limit| WINDOW_MIN_HEIGHT.min(limit));
+        (w.max(min_w).round(), h.max(min_h).round())
+    }
+}
+
 /// 左侧边栏持久化配置。
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct SidebarSettings {
     pub view_mode: SidebarViewMode,
+    pub active_tab: SidebarTab,
+    #[serde(default = "default_true")]
+    pub visible: bool,
     pub width: f32,
     pub root_folder: Option<PathBuf>,
     pub pinned_folders: Vec<PathBuf>,
@@ -829,6 +895,8 @@ impl Default for SidebarSettings {
     fn default() -> Self {
         Self {
             view_mode: SidebarViewMode::Tree,
+            active_tab: SidebarTab::Files,
+            visible: true,
             width: 268.0,
             root_folder: None,
             pinned_folders: Vec::new(),
@@ -853,8 +921,11 @@ pub struct Settings {
     pub appearance: Appearance,
     /// 遗留表格列宽设置（已改用内容自适应列宽，仅保留字段以兼容旧版 `settings.json` 反序列化）。
     pub table_widths: BTreeMap<String, Vec<f32>>,
-    /// 左侧边栏视图、根目录、排序与过滤设置。
+    /// 左侧边栏视图、页签、展开状态、根目录、排序与过滤设置。
     pub sidebar: SidebarSettings,
+    /// 文档主窗口尺寸与最大化状态。
+    #[serde(default)]
+    pub window: WindowSettings,
     /// Markdown 扩展内联语法偏好设置。
     pub markdown: MarkdownSettings,
     /// 文件管理、启动行为、自动保存与窗口拖放设置。
@@ -879,6 +950,7 @@ struct RawSettings {
     appearance: Appearance,
     table_widths: BTreeMap<String, Vec<f32>>,
     sidebar: SidebarSettings,
+    window: WindowSettings,
     markdown: RawMarkdownSettings,
     file: FileSettings,
     display: AppearanceSettings,
@@ -1070,6 +1142,7 @@ impl From<RawSettings> for Settings {
             appearance: raw.appearance,
             table_widths: raw.table_widths,
             sidebar: raw.sidebar,
+            window: raw.window,
             markdown,
             file: raw.file,
             display: raw.display,
@@ -1212,6 +1285,8 @@ mod tests {
             table_widths: BTreeMap::from([(r"C:\notes\a.md#0".into(), vec![100.0, 200.5])]),
             sidebar: SidebarSettings {
                 view_mode: SidebarViewMode::Library,
+                active_tab: SidebarTab::Outline,
+                visible: false,
                 width: 312.0,
                 root_folder: Some(PathBuf::from(r"C:\notes")),
                 pinned_folders: vec![PathBuf::from(r"C:\notes\sub")],
@@ -1224,6 +1299,11 @@ mod tests {
                 tree_filter_patterns: vec!["*.txt".into()],
                 library_filter_mode: LibraryFilterMode::Custom,
                 library_filter_patterns: vec!["!draft-*.md".into()],
+            },
+            window: WindowSettings {
+                width: 1400.0,
+                height: 860.0,
+                maximized: true,
             },
             markdown: MarkdownSettings {
                 strict_mode: true,
@@ -1492,5 +1572,59 @@ mod tests {
         assert!(parsed.markdown.show_code_line_numbers);
         assert!(parsed.markdown.code_line_wrapping);
         assert!(parsed.markdown.enable_auto_link);
+    }
+
+    #[test]
+    fn sidebar_tab_visibility_and_window_settings_backward_compat_and_clamp() {
+        // 旧版 JSON 缺少 active_tab / visible / window 时回退为默认值。
+        let legacy: Settings = serde_json::from_str(r#"{"sidebar":{"width":300.0}}"#).unwrap();
+        assert_eq!(legacy.sidebar.active_tab, SidebarTab::Files);
+        assert!(legacy.sidebar.visible);
+        assert_eq!(legacy.sidebar.width, 300.0);
+        assert_eq!(legacy.window, WindowSettings::default());
+
+        // 显式序列化与反序列化。
+        let mut custom = Settings::default();
+        custom.sidebar.active_tab = SidebarTab::Outline;
+        custom.sidebar.visible = false;
+        custom.window = WindowSettings {
+            width: 1440.0,
+            height: 900.0,
+            maximized: true,
+        };
+        let encoded = serde_json::to_string(&custom).unwrap();
+        let decoded: Settings = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.sidebar.active_tab, SidebarTab::Outline);
+        assert!(!decoded.sidebar.visible);
+        assert_eq!(decoded.window, custom.window);
+
+        // 窗口尺寸边界钳制（含 NaN、负值、极小值、超大屏）。
+        let bad = WindowSettings {
+            width: f32::NAN,
+            height: -50.0,
+            maximized: false,
+        };
+        assert_eq!(
+            bad.clamped_size(Some(1920.0), Some(1080.0)),
+            (WINDOW_DEFAULT_WIDTH, WINDOW_DEFAULT_HEIGHT)
+        );
+        let tiny = WindowSettings {
+            width: 200.0,
+            height: 100.0,
+            maximized: false,
+        };
+        assert_eq!(
+            tiny.clamped_size(Some(1920.0), Some(1080.0)),
+            (WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT)
+        );
+        let huge = WindowSettings {
+            width: 4000.0,
+            height: 3000.0,
+            maximized: false,
+        };
+        assert_eq!(
+            huge.clamped_size(Some(1920.0), Some(1040.0)),
+            (1920.0, 1040.0)
+        );
     }
 }
