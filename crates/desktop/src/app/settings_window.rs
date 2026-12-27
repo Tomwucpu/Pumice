@@ -7,7 +7,7 @@ use gpui::{
     ModifiersChangedEvent, MouseButton, ParentElement, PromptLevel, Render, Styled, Subscription,
     Task, Window, canvas, div,
 };
-use pumice_storage::{Appearance, Settings, ShortcutSettings, Store, open_folder_in_explorer};
+use pumice_storage::{Appearance, FileSettings, Settings, ShortcutSettings, Store, open_folder_in_explorer};
 
 use super::{AppHub, bindings, toast};
 use crate::{
@@ -45,47 +45,64 @@ impl SettingsWindow {
                     window.remove_window();
                 }
                 SettingsEvent::AppearanceChanged(appearance) => {
-                    this.settings.appearance = *appearance;
-                    this.persist_and_broadcast(cx);
+                    this.save_settings(|settings| settings.appearance = *appearance, cx);
                     let next = theme::resolve_theme(*appearance, window);
                     AppHub::broadcast_theme(None, next, cx);
                 }
                 SettingsEvent::DisplayChanged(display) => {
-                    this.settings.display = *display;
-                    this.persist_and_broadcast(cx);
+                    this.save_settings(|settings| settings.display = *display, cx);
                 }
                 SettingsEvent::EditorChanged(editor_cfg) => {
-                    this.settings.editor = *editor_cfg;
-                    this.persist_and_broadcast(cx);
+                    this.save_settings(|settings| settings.editor = *editor_cfg, cx);
                 }
                 SettingsEvent::DisableTypewriterAndFocusMode => {
-                    this.settings.editor.typewriter_mode = false;
-                    this.settings.editor.focus_mode = false;
-                    this.persist_and_broadcast(cx);
+                    this.save_settings(
+                        |settings| {
+                            settings.editor.typewriter_mode = false;
+                            settings.editor.focus_mode = false;
+                        },
+                        cx,
+                    );
                     let snapshot = this.settings.clone();
                     this.view.update(cx, |sv, cx| sv.sync_all(&snapshot, cx));
                     this.show_toast("打字机模式 / 专注模式 已被关闭。", cx);
                 }
                 SettingsEvent::SidebarChanged(sidebar_cfg) => {
-                    this.settings.sidebar = sidebar_cfg.clone();
-                    this.persist_and_broadcast(cx);
+                    // 设置面板只编辑侧栏过滤选项，窗口各自提交显隐、页签和布局变更。
+                    this.save_settings(
+                        |settings| {
+                            let sidebar = &mut settings.sidebar;
+                            sidebar.show_hidden_files = sidebar_cfg.show_hidden_files;
+                            sidebar.tree_filter_mode = sidebar_cfg.tree_filter_mode;
+                            sidebar.tree_filter_patterns.clone_from(&sidebar_cfg.tree_filter_patterns);
+                            sidebar.library_filter_mode = sidebar_cfg.library_filter_mode;
+                            sidebar.library_filter_patterns.clone_from(&sidebar_cfg.library_filter_patterns);
+                        },
+                        cx,
+                    );
                 }
                 SettingsEvent::ImagesChanged(images_cfg) => {
-                    this.settings.images = images_cfg.clone();
-                    this.persist_and_broadcast(cx);
+                    this.save_settings(|settings| settings.images = images_cfg.clone(), cx);
                 }
                 SettingsEvent::MarkdownChanged(md_cfg) => {
-                    this.settings.markdown = md_cfg.clone();
-                    this.persist_and_broadcast(cx);
+                    this.save_settings(|settings| settings.markdown = md_cfg.clone(), cx);
                 }
                 SettingsEvent::FileChanged(file_cfg) => {
-                    this.settings.file = file_cfg.clone();
-                    this.persist_and_broadcast(cx);
+                    // 保留文档窗口更新的启动标记和最近文件，面板只修改文件偏好。
+                    this.save_settings(
+                        |settings| {
+                            settings.file = FileSettings {
+                                last_opened_file: settings.file.last_opened_file.take(),
+                                has_launched: settings.file.has_launched,
+                                ..file_cfg.clone()
+                            };
+                        },
+                        cx,
+                    );
                 }
                 SettingsEvent::ShortcutsChanged(shortcuts_cfg) => {
-                    this.settings.shortcuts = shortcuts_cfg.clone();
-                    bindings::apply(&this.settings.shortcuts, cx);
-                    this.persist_and_broadcast(cx);
+                    bindings::apply(shortcuts_cfg, cx);
+                    this.save_settings(|settings| settings.shortcuts = shortcuts_cfg.clone(), cx);
                 }
                 SettingsEvent::OpenDraftsFolder => {
                     this.open_drafts_folder(cx);
@@ -178,13 +195,11 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    fn persist_and_broadcast(&mut self, cx: &mut Context<Self>) {
-        if let Some(store) = &self.store
-            && let Err(err) = store.save_settings(&self.settings)
-        {
+    fn save_settings(&mut self, update: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
+        self.settings = AppHub::update_settings(None, update, cx);
+        if let Err(err) = AppHub::flush_settings(cx) {
             self.show_toast(format!("无法保存设置：{err:#}"), cx);
         }
-        AppHub::broadcast_settings_from_settings(self.settings.clone(), cx);
     }
 
     fn show_toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
@@ -249,13 +264,17 @@ impl SettingsWindow {
     }
 
     fn clear_history(&mut self, include_pinned: bool, cx: &mut Context<Self>) {
-        self.settings.recent.clear();
-        self.settings.sidebar.recent_folders.clear();
-        self.settings.file.last_opened_file = None;
-        if include_pinned {
-            self.settings.sidebar.pinned_folders.clear();
-        }
-        self.persist_and_broadcast(cx);
+        self.save_settings(
+            |settings| {
+                settings.recent.clear();
+                settings.sidebar.recent_folders.clear();
+                settings.file.last_opened_file = None;
+                if include_pinned {
+                    settings.sidebar.pinned_folders.clear();
+                }
+            },
+            cx,
+        );
         let snapshot = self.settings.clone();
         self.view.update(cx, |sv, cx| sv.sync_all(&snapshot, cx));
         self.show_toast(
@@ -285,9 +304,9 @@ impl SettingsWindow {
             _ = weak.update_in(cx, |this, _, cx| {
                 this.modal_open = false;
                 if answer == Some(0) {
-                    this.settings.shortcuts = ShortcutSettings::default();
-                    bindings::apply(&this.settings.shortcuts, cx);
-                    this.persist_and_broadcast(cx);
+                    let shortcuts = ShortcutSettings::default();
+                    bindings::apply(&shortcuts, cx);
+                    this.save_settings(|settings| settings.shortcuts = shortcuts, cx);
                     let snapshot = this.settings.clone();
                     this.view.update(cx, |sv, cx| sv.sync_all(&snapshot, cx));
                     this.show_toast("已恢复全部默认快捷键", cx);

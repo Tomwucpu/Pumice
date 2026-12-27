@@ -37,22 +37,33 @@ pub enum Destination {
 }
 
 /// 单窗口草稿后台 I/O 并发闸门：用单调序号淘汰过时任务，并用互斥锁序列化落盘与清理操作。
+#[derive(Default)]
+struct DraftIoGate {
+    latest_seq: AtomicU64,
+    last_written_seq: AtomicU64,
+    io_lock: Mutex<()>,
+}
+
 #[derive(Clone, Default)]
-pub struct DraftIoGate {
-    latest_seq: Arc<AtomicU64>,
-    io_lock: Arc<Mutex<()>>,
+struct DraftDiscard {
+    seq: u64,
+    recovery_paths: Vec<PathBuf>,
 }
 
 impl DraftIoGate {
-    pub fn next_seq(&self) -> u64 {
+    fn next_seq(&self) -> u64 {
         self.latest_seq.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    pub fn is_current(&self, seq: u64) -> bool {
+    fn is_current(&self, seq: u64) -> bool {
         self.latest_seq.load(Ordering::Acquire) == seq
     }
 
-    pub fn lock_io(&self) -> MutexGuard<'_, ()> {
+    fn last_written_seq(&self) -> u64 {
+        self.last_written_seq.load(Ordering::Acquire)
+    }
+
+    fn lock_io(&self) -> MutexGuard<'_, ()> {
         self.io_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -69,7 +80,7 @@ fn execute_draft_write(
     archive_name: Option<&str>,
     handoff_from: Option<&Path>,
 ) -> Result<bool> {
-    let _guard = gate.lock_io();
+    let _io = gate.lock_io();
     if !gate.is_current(seq) {
         return Ok(false);
     }
@@ -78,29 +89,34 @@ fn execute_draft_write(
     } else {
         store.save_window_draft(window_id, draft)?;
     }
+    gate.last_written_seq.store(seq, Ordering::Release);
     if let Some(archive) = archive_name {
         let _ = store.write_draft_archive(archive, &draft.source, draft.bom);
     }
     Ok(true)
 }
 
-/// 持锁执行草稿清理：仅当序号仍为最新时删除本窗口草稿；独立旧恢复来源文件在放弃后无条件清理。
+/// 持锁执行草稿清理，保留已经成功写入的更新草稿，并清理已放弃的独立恢复来源。
 fn execute_draft_discard(
     gate: &DraftIoGate,
     seq: u64,
     store: &Store,
     window_id: u64,
-    extra_cleanup: Option<&Path>,
-) {
-    let _guard = gate.lock_io();
-    if gate.is_current(seq) {
-        let _ = store.clear_window_draft(window_id);
+    recovery_paths: &[PathBuf],
+) -> Result<()> {
+    let _io = gate.lock_io();
+    // 已排队但尚未成功的新写入不会覆盖磁盘上的旧草稿，旧草稿仍需清理。
+    let mut result = if gate.last_written_seq() < seq {
+        store.clear_window_draft(window_id)
+    } else {
+        Ok(())
+    };
+    for path in recovery_paths {
+        if !store.is_window_draft_path(window_id, path) {
+            result = result.and(store.remove_pending_draft(path));
+        }
     }
-    if let Some(extra) = extra_cleanup
-        && !store.is_window_draft_path(window_id, extra)
-    {
-        let _ = store.remove_pending_draft(extra);
-    }
+    result
 }
 
 pub struct DocumentSession {
@@ -118,29 +134,22 @@ pub struct DocumentSession {
     pub notice: Option<String>,
     pub draft_timer: Option<Task<()>>,
     pub draft_archive_name: Option<String>,
-    pub draft_gate: DraftIoGate,
-    pub draft_write_in_flight: bool,
-    pub recovered_draft_path: Option<PathBuf>,
+    draft_gate: Arc<DraftIoGate>,
+    draft_write_in_flight: bool,
+    recovered_draft_path: Option<PathBuf>,
+    last_draft_discard_seq: u64,
+    pending_draft_discard: Option<DraftDiscard>,
     pub auto_save_timer: Option<Task<()>>,
     pub activation_check: Option<Task<()>>,
     pub open_seq: u64,
     pub open_task: Option<Task<()>>,
-    pub settings_dirty: bool,
-    pub settings_save_task: Option<Task<()>>,
-    pub has_draft: bool,
 }
 
 impl DocumentSession {
-    pub fn load_local(window_id: u64) -> Self {
-        let store = Store::local().ok();
-        let mut settings = store
-            .as_ref()
-            .and_then(|s| s.settings().ok())
-            .unwrap_or_default();
-        settings.recent.truncate(MAX_RECENT_FILES);
+    pub fn new(window_id: u64, settings: Settings) -> Self {
         Self {
             window_id,
-            store,
+            store: Store::local().ok(),
             settings,
             path: None,
             bom: false,
@@ -153,16 +162,15 @@ impl DocumentSession {
             notice: None,
             draft_timer: None,
             draft_archive_name: None,
-            draft_gate: DraftIoGate::default(),
+            draft_gate: Arc::default(),
             draft_write_in_flight: false,
             recovered_draft_path: None,
+            last_draft_discard_seq: 0,
+            pending_draft_discard: None,
             auto_save_timer: None,
             activation_check: None,
             open_seq: 0,
             open_task: None,
-            settings_dirty: false,
-            settings_save_task: None,
-            has_draft: false,
         }
     }
 
@@ -198,65 +206,35 @@ impl DocumentSession {
         }
     }
 
-    pub fn persist_settings(&mut self) -> Result<()> {
-        self.settings_save_task.take();
-        self.settings_dirty = false;
-        if let Some(store) = &self.store {
-            store.save_settings(&self.settings)?;
-        }
-        Ok(())
-    }
-
-    /// 500ms 防抖并在后台线程异步保存设置，避免切文件时在主线程触发 `sync_all()` 阻塞。
-    pub fn schedule_save_settings(&mut self, cx: &mut Context<Workspace>) {
-        self.settings_dirty = true;
-        let Some(store) = self.store.clone() else {
-            return;
-        };
-        let snapshot = self.settings.clone();
-        self.settings_save_task = Some(cx.spawn(async move |weak, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(500))
-                .await;
-            let result = cx
-                .background_executor()
-                .spawn(async move { store.save_settings(&snapshot) })
-                .await;
-            _ = weak.update(cx, |this, cx| {
-                this.session.settings_save_task = None;
-                match result {
-                    Ok(()) => this.session.settings_dirty = false,
-                    Err(err) => this.note(format!("无法保存设置：{err:#}"), cx),
-                }
-            });
-        }));
-    }
-
-    /// 窗口退出前同步刷盘尚未落盘的防抖设置。
-    pub fn flush_settings(&mut self) {
-        if self.settings_dirty {
-            let _ = self.persist_settings();
-        }
+    /// 只提交本次操作涉及的字段，并同步当前文档窗口使用的设置。
+    pub fn update_settings(
+        &mut self,
+        update: impl FnOnce(&mut Settings),
+        cx: &mut Context<Workspace>,
+    ) {
+        self.settings = AppHub::update_settings(Some(self.window_id), update, cx);
     }
 
     pub fn add_recent(&mut self, path: &Path, cx: &mut Context<Workspace>) {
         if !self.settings.file.remember_recent {
             return;
         }
-        self.settings.recent.retain(|item| item != path);
-        self.settings.recent.insert(0, path.to_owned());
-        self.settings.recent.truncate(MAX_RECENT_FILES);
-        self.settings.file.last_opened_file = Some(path.to_owned());
-        self.schedule_save_settings(cx);
-        AppHub::broadcast_settings(self.window_id, self.settings.clone(), cx);
+        self.update_settings(
+            |settings| {
+                settings.recent.retain(|item| item != path);
+                settings.recent.insert(0, path.to_owned());
+                settings.recent.truncate(MAX_RECENT_FILES);
+                settings.file.last_opened_file = Some(path.to_owned());
+            },
+            cx,
+        );
+        AppHub::schedule_save_settings(cx);
     }
 
     pub fn remove_recent(&mut self, path: &Path, cx: &mut Context<Workspace>) {
-        let before = self.settings.recent.len();
-        self.settings.recent.retain(|item| item != path);
-        if self.settings.recent.len() != before {
-            self.schedule_save_settings(cx);
-            AppHub::broadcast_settings(self.window_id, self.settings.clone(), cx);
+        if self.settings.recent.iter().any(|item| item == path) {
+            self.update_settings(|settings| settings.recent.retain(|item| item != path), cx);
+            AppHub::schedule_save_settings(cx);
         }
     }
 
@@ -264,55 +242,80 @@ impl DocumentSession {
         if self.settings.recent.is_empty() {
             return;
         }
-        self.settings.recent.clear();
-        self.schedule_save_settings(cx);
-        AppHub::broadcast_settings(self.window_id, self.settings.clone(), cx);
+        self.update_settings(|settings| settings.recent.clear(), cx);
+        AppHub::schedule_save_settings(cx);
+    }
+
+    /// 只有出现新的清理范围时才推进序号，重复清理继续等待原任务。
+    fn prepare_draft_discard(&mut self) -> Option<DraftDiscard> {
+        self.draft_timer.take();
+        self.auto_save_timer.take();
+        self.draft_archive_name = None;
+        // 后台成功写入的序号可直接读到，关窗无需等待写入完成回调更新状态。
+        let has_new_draft = self.draft_gate.last_written_seq() > self.last_draft_discard_seq;
+        if !has_new_draft && !self.draft_write_in_flight && self.recovered_draft_path.is_none() {
+            return None;
+        }
+        self.draft_write_in_flight = false;
+        let mut discard = self.pending_draft_discard.take().unwrap_or_default();
+        discard.seq = self.draft_gate.next_seq();
+        self.last_draft_discard_seq = discard.seq;
+        discard
+            .recovery_paths
+            .extend(self.recovered_draft_path.take());
+        self.pending_draft_discard = Some(discard.clone());
+        Some(discard)
     }
 
     pub fn discard_draft(&mut self, cx: &mut Context<Workspace>) {
-        self.draft_timer.take();
-        self.auto_save_timer.take();
-        self.draft_archive_name = None;
-        let seq = self.draft_gate.next_seq();
-        let extra_cleanup = self.recovered_draft_path.take();
-        let need_cleanup = self.has_draft || self.draft_write_in_flight || extra_cleanup.is_some();
-        self.has_draft = false;
-        self.draft_write_in_flight = false;
-        if !need_cleanup {
+        let Some(discard) = self.prepare_draft_discard() else {
             return;
-        }
+        };
+        let Some(store) = self.store.clone() else {
+            return;
+        };
         let window_id = self.window_id;
         let gate = self.draft_gate.clone();
-        if let Some(store) = self.store.clone() {
-            cx.background_executor()
+        let seq = discard.seq;
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
                 .spawn(async move {
-                    execute_draft_discard(&gate, seq, &store, window_id, extra_cleanup.as_deref());
+                    execute_draft_discard(&gate, seq, &store, window_id, &discard.recovery_paths)
                 })
-                .detach();
-        }
+                .await;
+            _ = weak.update(cx, |this, cx| {
+                let pending_seq = this
+                    .session
+                    .pending_draft_discard
+                    .as_ref()
+                    .map(|pending| pending.seq);
+                if pending_seq != Some(seq) {
+                    return;
+                }
+                match result {
+                    Ok(()) => this.session.pending_draft_discard = None,
+                    Err(error) => this.note(format!("无法清理恢复草稿：{error:#}"), cx),
+                }
+            });
+        })
+        .detach();
     }
 
-    /// 窗口明确放弃并关闭前同步清理草稿，等待在途后台写盘收尾后删档，防止进程退出前复活已放弃草稿。
+    /// 关窗前接手待清理的草稿，等待在途写入结束并删除已保存或已放弃的记录。
     pub fn discard_draft_sync(&mut self) {
-        self.draft_timer.take();
-        self.auto_save_timer.take();
-        self.draft_archive_name = None;
-        let seq = self.draft_gate.next_seq();
-        let extra_cleanup = self.recovered_draft_path.take();
-        let need_cleanup = self.has_draft || self.draft_write_in_flight || extra_cleanup.is_some();
-        self.has_draft = false;
-        self.draft_write_in_flight = false;
-        if !need_cleanup {
-            return;
-        }
-        if let Some(store) = &self.store {
-            execute_draft_discard(
+        self.prepare_draft_discard();
+        if let (Some(discard), Some(store)) = (&self.pending_draft_discard, &self.store)
+            && execute_draft_discard(
                 &self.draft_gate,
-                seq,
+                discard.seq,
                 store,
                 self.window_id,
-                extra_cleanup.as_deref(),
-            );
+                &discard.recovery_paths,
+            )
+            .is_ok()
+        {
+            self.pending_draft_discard = None;
         }
     }
 
@@ -369,7 +372,6 @@ impl DocumentSession {
                     }
                     if this.session.draft_gate.is_current(seq) {
                         this.session.draft_write_in_flight = false;
-                        this.session.has_draft = true;
                     }
                 }
                 Ok(false) => {}
@@ -640,7 +642,7 @@ mod tests {
         let write_seq = gate.next_seq();
         let discard_seq = gate.next_seq();
 
-        execute_draft_discard(&gate, discard_seq, &store, 1, None);
+        execute_draft_discard(&gate, discard_seq, &store, 1, &[]).unwrap();
         let written = execute_draft_write(
             &gate,
             write_seq,
@@ -682,7 +684,7 @@ mod tests {
         assert_eq!(store.list_pending_drafts().unwrap().len(), 1);
 
         let discard_seq = gate.next_seq();
-        execute_draft_discard(&gate, discard_seq, &store, 1, None);
+        execute_draft_discard(&gate, discard_seq, &store, 1, &[]).unwrap();
         assert!(store.list_pending_drafts().unwrap().is_empty());
         let _ = fs::remove_dir_all(root);
     }
@@ -710,12 +712,123 @@ mod tests {
             .unwrap()
         );
         // 晚到的旧清理任务不得删除更新的 session-1.json，但仍应清理已逻辑放弃的旧 legacy 路径。
-        execute_draft_discard(&gate, discard_seq, &store, 1, Some(&legacy_path));
+        execute_draft_discard(
+            &gate,
+            discard_seq,
+            &store,
+            1,
+            std::slice::from_ref(&legacy_path),
+        )
+        .unwrap();
 
         assert!(!legacy_path.exists());
         let pending = store.list_pending_drafts().unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].1.source, "fresh-doc");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn save_then_new_keeps_the_first_discard_pending() {
+        let (root, store) = temp_store("save-then-new");
+        let mut session = DocumentSession::new(1, Settings::default());
+        session.store = Some(store.clone());
+        let write_seq = session.draft_gate.next_seq();
+        assert!(
+            execute_draft_write(
+                &session.draft_gate,
+                write_seq,
+                &store,
+                1,
+                &sample_draft("saved-doc"),
+                None,
+                None,
+            )
+            .unwrap()
+        );
+
+        // 保存先排队清理，新建文档再次请求清理时复用原任务。
+        let discard = session.prepare_draft_discard().unwrap();
+        assert!(session.prepare_draft_discard().is_none());
+        assert!(session.draft_gate.is_current(discard.seq));
+        execute_draft_discard(
+            &session.draft_gate,
+            discard.seq,
+            &store,
+            1,
+            &discard.recovery_paths,
+        )
+        .unwrap();
+
+        assert!(store.list_pending_drafts().unwrap().is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn close_takes_over_cleanup_already_queued_by_save() {
+        let (root, store) = temp_store("save-then-close");
+        store
+            .save_window_draft(1, &sample_draft("saved-doc"))
+            .unwrap();
+        store
+            .save_window_draft(2, &sample_draft("other-window"))
+            .unwrap();
+        store.save_draft(&sample_draft("recovered-source")).unwrap();
+        let mut session = DocumentSession::new(1, Settings::default());
+        session.store = Some(store.clone());
+        session.recovered_draft_path = Some(root.join("draft.json"));
+
+        // 模拟关窗先于后台任务执行，关窗必须接手本窗口草稿和原恢复记录。
+        session.prepare_draft_discard().unwrap();
+        session.discard_draft_sync();
+
+        assert!(session.pending_draft_discard.is_none());
+        let pending = store.list_pending_drafts().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].1.source, "other-window");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn queued_new_write_does_not_keep_old_draft_on_disk() {
+        let (root, store) = temp_store("discard-before-new-write");
+        store
+            .save_window_draft(1, &sample_draft("saved-doc"))
+            .unwrap();
+        let gate = DraftIoGate::default();
+        let discard_seq = gate.next_seq();
+        let new_write_seq = gate.next_seq();
+
+        execute_draft_discard(&gate, discard_seq, &store, 1, &[]).unwrap();
+        assert!(store.list_pending_drafts().unwrap().is_empty());
+        assert!(
+            execute_draft_write(
+                &gate,
+                new_write_seq,
+                &store,
+                1,
+                &sample_draft("fresh-doc"),
+                None,
+                None,
+            )
+            .unwrap()
+        );
+        assert_eq!(store.list_pending_drafts().unwrap()[0].1.source, "fresh-doc");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn closing_untouched_window_preserves_unclaimed_recovery_draft() {
+        let (root, store) = temp_store("unclaimed-draft");
+        store
+            .save_window_draft(1, &sample_draft("previous-run"))
+            .unwrap();
+        let mut session = DocumentSession::new(1, Settings::default());
+        session.store = Some(store.clone());
+
+        session.discard_draft_sync();
+
+        assert_eq!(store.list_pending_drafts().unwrap()[0].1.source, "previous-run");
         let _ = fs::remove_dir_all(root);
     }
 }

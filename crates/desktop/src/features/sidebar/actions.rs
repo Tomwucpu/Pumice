@@ -116,10 +116,11 @@ impl SidebarView {
         self.state.active_anim.reset();
         self.state.reset_footer_hidden();
 
+        let before = self.settings.clone();
         self.settings.root_folder = Some(path.clone());
         self.record_recent_folder(&path);
         if persist {
-            cx.emit(SidebarEvent::SettingsChanged(self.settings.clone()));
+            self.emit_settings_change(before, cx);
         }
 
         self.start_folder_watcher(&path, cx);
@@ -437,6 +438,12 @@ impl SidebarView {
     }
 
     pub fn set_view_mode(&mut self, mode: SidebarViewMode, cx: &mut Context<Self>) {
+        let before = self.settings.clone();
+        self.switch_view_mode(mode, cx);
+        self.emit_settings_change(before, cx);
+    }
+
+    pub(super) fn switch_view_mode(&mut self, mode: SidebarViewMode, cx: &mut Context<Self>) {
         if self.settings.view_mode == mode {
             return;
         }
@@ -454,7 +461,6 @@ impl SidebarView {
         self.state.search_collapsed.clear();
         self.state.clear_hover();
         self.state.active_anim.reset();
-        cx.emit(SidebarEvent::SettingsChanged(self.settings.clone()));
         self.refresh(cx);
     }
 
@@ -467,6 +473,7 @@ impl SidebarView {
     }
 
     pub(super) fn set_sort(&mut self, by: SortBy, cx: &mut Context<Self>) {
+        let before = self.settings.clone();
         if self.settings.sort_by == by {
             self.settings.sort_order = match self.settings.sort_order {
                 SortOrder::Asc => SortOrder::Desc,
@@ -479,31 +486,34 @@ impl SidebarView {
                 SortBy::Natural | SortBy::Name => SortOrder::Asc,
             };
         }
-        cx.emit(SidebarEvent::SettingsChanged(self.settings.clone()));
+        self.emit_settings_change(before, cx);
         self.refresh(cx);
     }
 
     pub(super) fn toggle_group_by_folder(&mut self, cx: &mut Context<Self>) {
+        let before = self.settings.clone();
         self.settings.group_by_folder = !self.settings.group_by_folder;
-        cx.emit(SidebarEvent::SettingsChanged(self.settings.clone()));
+        self.emit_settings_change(before, cx);
         self.refresh(cx);
     }
 
     pub(super) fn toggle_pin_folder(&mut self, folder: &Path, cx: &mut Context<Self>) {
+        let before = self.settings.clone();
         let pinned = &mut self.settings.pinned_folders;
         if let Some(pos) = pinned.iter().position(|p| p == folder) {
             pinned.remove(pos);
         } else {
             pinned.push(folder.to_path_buf());
         }
-        cx.emit(SidebarEvent::SettingsChanged(self.settings.clone()));
+        self.emit_settings_change(before, cx);
         cx.notify();
     }
 
     pub(super) fn remove_folder_from_list(&mut self, folder: &Path, cx: &mut Context<Self>) {
+        let before = self.settings.clone();
         self.settings.pinned_folders.retain(|p| p != folder);
         self.settings.recent_folders.retain(|p| p != folder);
-        cx.emit(SidebarEvent::SettingsChanged(self.settings.clone()));
+        self.emit_settings_change(before, cx);
         cx.notify();
     }
 
@@ -1022,8 +1032,9 @@ impl SidebarView {
         if self.state.resizing.take().is_none() {
             return false;
         }
+        let before = self.settings.clone();
         self.settings.width = self.state.width;
-        cx.emit(SidebarEvent::SettingsChanged(self.settings.clone()));
+        self.emit_settings_change(before, cx);
         cx.notify();
         true
     }

@@ -33,12 +33,53 @@ pub enum SidebarEvent {
     OpenFile(PathBuf),
     OpenFileAt { path: PathBuf, offset: usize },
     NewDocument,
-    SettingsChanged(SidebarSettings),
+    SettingsChanged(Box<SidebarSettingsChange>),
     FileRenamed { from: PathBuf, to: PathBuf, is_dir: bool },
     FileTrashed(PathBuf),
     Toast(String),
     Notice(String),
     FocusEditor,
+}
+
+/// 记录一次侧栏操作的前后值，避免把窗口内未修改的旧设置一并提交。
+#[derive(Clone, Debug)]
+pub struct SidebarSettingsChange {
+    before: SidebarSettings,
+    after: SidebarSettings,
+}
+
+impl SidebarSettingsChange {
+    pub fn new(before: SidebarSettings, after: SidebarSettings) -> Self {
+        Self { before, after }
+    }
+
+    pub fn apply_to(&self, settings: &mut SidebarSettings) {
+        let after = self.after.clone();
+        macro_rules! apply_changed_fields {
+            ($($field:ident),+ $(,)?) => {
+                $(if self.before.$field != after.$field {
+                    settings.$field = after.$field;
+                })+
+            };
+        }
+        apply_changed_fields!(
+            view_mode,
+            active_tab,
+            visible,
+            width,
+            root_folder,
+            pinned_folders,
+            recent_folders,
+            sort_by,
+            sort_order,
+            group_by_folder,
+            show_hidden_files,
+            tree_filter_mode,
+            tree_filter_patterns,
+            library_filter_mode,
+            library_filter_patterns,
+        );
+    }
 }
 
 pub struct SidebarView {
@@ -165,6 +206,7 @@ impl SidebarView {
     }
 
     pub fn toggle_visible(&mut self, cx: &mut Context<Self>) {
+        let before = self.settings.clone();
         self.generation += 1;
         self.visible = !self.visible;
         self.settings.visible = self.visible;
@@ -179,8 +221,15 @@ impl SidebarView {
             self.state.reset_footer_hidden();
             self.outline.update(cx, |o, cx| o.clear_hover(cx));
         }
-        cx.emit(SidebarEvent::SettingsChanged(self.settings.clone()));
+        self.emit_settings_change(before, cx);
         cx.notify();
+    }
+
+    fn emit_settings_change(&self, before: SidebarSettings, cx: &mut Context<Self>) {
+        if before != self.settings {
+            let change = SidebarSettingsChange::new(before, self.settings.clone());
+            cx.emit(SidebarEvent::SettingsChanged(Box::new(change)));
+        }
     }
 
     pub fn dismiss_menu(&mut self, cx: &mut Context<Self>) -> bool {
@@ -235,26 +284,21 @@ impl SidebarView {
             self.close_search(cx);
         }
         if tab_pref_changed {
+            let before = self.settings.clone();
             self.settings.active_tab = next_tab;
-            cx.emit(SidebarEvent::SettingsChanged(self.settings.clone()));
+            self.emit_settings_change(before, cx);
         }
         cx.notify();
     }
 
-    fn ensure_visible(&mut self) -> bool {
+    fn ensure_visible(&mut self) {
         if !self.visible {
             self.generation += 1;
             self.visible = true;
-            self.settings.visible = true;
             self.width_anim_until =
                 Some(Instant::now() + anim::SIDEBAR + Duration::from_millis(32));
-            return true;
         }
-        if !self.settings.visible {
-            self.settings.visible = true;
-            return true;
-        }
-        false
+        self.settings.visible = true;
     }
 
     /// 静默退出跨文件搜索，避免像 `close_search` 那样误发 `FocusEditor` 事件。
@@ -269,7 +313,8 @@ impl SidebarView {
 
     /// 幂等展开侧栏并直达大纲面板。
     pub fn show_outline_panel(&mut self, cx: &mut Context<Self>) {
-        let mut settings_changed = self.ensure_visible();
+        let before = self.settings.clone();
+        self.ensure_visible();
         self.clear_search_silent();
         self.close_context_menu(cx);
         self.set_footer_menu_open(false, cx);
@@ -280,19 +325,15 @@ impl SidebarView {
             self.state.scroll.reset();
             self.state.clear_hover();
         }
-        if self.settings.active_tab != SidebarTab::Outline {
-            self.settings.active_tab = SidebarTab::Outline;
-            settings_changed = true;
-        }
-        if settings_changed {
-            cx.emit(SidebarEvent::SettingsChanged(self.settings.clone()));
-        }
+        self.settings.active_tab = SidebarTab::Outline;
+        self.emit_settings_change(before, cx);
         cx.notify();
     }
 
     /// 幂等展开侧栏并直达指定文件面板模式（文档列表 / 文件树）。
     pub fn show_files_panel(&mut self, mode: SidebarViewMode, cx: &mut Context<Self>) {
-        let mut settings_changed = self.ensure_visible();
+        let before = self.settings.clone();
+        self.ensure_visible();
         self.clear_search_silent();
         self.close_context_menu(cx);
         self.set_footer_menu_open(false, cx);
@@ -303,18 +344,10 @@ impl SidebarView {
             self.state.scroll.reset();
             self.outline.update(cx, |o, cx| o.clear_hover(cx));
         }
-        if self.settings.active_tab != SidebarTab::Files {
-            self.settings.active_tab = SidebarTab::Files;
-            settings_changed = true;
-        }
-        if self.settings.view_mode != mode {
-            self.set_view_mode(mode, cx);
-        } else {
-            if settings_changed {
-                cx.emit(SidebarEvent::SettingsChanged(self.settings.clone()));
-            }
-            cx.notify();
-        }
+        self.settings.active_tab = SidebarTab::Files;
+        self.switch_view_mode(mode, cx);
+        self.emit_settings_change(before, cx);
+        cx.notify();
     }
 
     fn render_top_bar(&self, cx: &mut Context<Self>) -> AnyElement {

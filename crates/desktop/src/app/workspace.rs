@@ -8,8 +8,8 @@ use std::{
 use gpui::{prelude::*, *};
 use pumice_core::Selection;
 use pumice_storage::{
-    Appearance, DEFAULT_ZOOM_FACTOR, Draft, DropFolderAction, DropMarkdownAction, DropOtherAction,
-    SUPPORTED_EXTENSIONS, Settings, StartupAction, format_image_markdown_destination,
+    Appearance, AppearanceSettings, DEFAULT_ZOOM_FACTOR, Draft, DropFolderAction, DropMarkdownAction,
+    DropOtherAction, SUPPORTED_EXTENSIONS, Settings, StartupAction, format_image_markdown_destination,
     read_document, rename_entry, reveal_in_explorer,
 };
 
@@ -92,7 +92,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let session = DocumentSession::load_local(window_id);
+        let session = DocumentSession::new(window_id, AppHub::settings(cx).clone());
         let resolved = theme::resolve_theme(session.settings.appearance, window);
         cx.set_global(resolved);
 
@@ -187,16 +187,8 @@ impl Workspace {
                 SidebarEvent::NewDocument => {
                     this.visit(Destination::New, window, cx);
                 }
-                SidebarEvent::SettingsChanged(next_sidebar) => {
-                    this.session.settings.sidebar = next_sidebar.clone();
-                    if let Err(err) = this.session.persist_settings() {
-                        this.note(format!("无法保存设置：{err:#}"), cx);
-                    }
-                    AppHub::broadcast_settings(
-                        this.session.window_id,
-                        this.session.settings.clone(),
-                        cx,
-                    );
+                SidebarEvent::SettingsChanged(change) => {
+                    this.save_settings(|settings| change.apply_to(&mut settings.sidebar), cx);
                     let w = if this.sidebar.read(cx).visible {
                         this.sidebar.read(cx).state.width
                     } else {
@@ -278,8 +270,9 @@ impl Workspace {
                 this.editor.update(cx, |ed, cx| table::grid_commit(ed, window, cx));
                 let dirty = this.editor.read(cx).editor.doc.is_dirty();
                 if this.session.closing || !dirty {
+                    this.session.discard_draft_sync();
                     this.capture_window_bounds(window, false, cx);
-                    this.session.flush_settings();
+                    let _ = AppHub::flush_settings(cx);
                     AppHub::unregister_window(this.session.window_id, cx);
                     return true;
                 }
@@ -382,11 +375,7 @@ impl Workspace {
         } else {
             Appearance::Dark
         };
-        self.session.settings.appearance = appearance;
-        if let Err(err) = self.session.persist_settings() {
-            self.note(format!("无法保存设置：{err:#}"), cx);
-        }
-        AppHub::broadcast_settings(self.session.window_id, self.session.settings.clone(), cx);
+        self.save_settings(|settings| settings.appearance = appearance, cx);
         let resolved = match appearance {
             Appearance::Dark => theme::dark(),
             _ => theme::light(),
@@ -413,33 +402,32 @@ impl Workspace {
                 None,
             ),
         };
-        let current = &mut self.session.settings.window;
-        let mut changed = false;
-        if w.is_finite()
+        let current = &AppHub::settings(cx).window;
+        let new_size = (w.is_finite()
             && h.is_finite()
             && w >= pumice_storage::WINDOW_MIN_WIDTH
             && h >= pumice_storage::WINDOW_MIN_HEIGHT
-            && ((current.width - w).abs() > 0.5 || (current.height - h).abs() > 0.5)
-        {
-            current.width = w.round();
-            current.height = h.round();
-            changed = true;
-        }
-        if let Some(maximized) = next_maximized
-            && current.maximized != maximized
-        {
-            current.maximized = maximized;
-            changed = true;
-        }
-        if !changed {
+            && ((current.width - w).abs() > 0.5 || (current.height - h).abs() > 0.5))
+            .then(|| (w.round(), h.round()));
+        let new_maximized = next_maximized.filter(|maximized| current.maximized != *maximized);
+        if new_size.is_none() && new_maximized.is_none() {
             return;
         }
+        self.session.update_settings(
+            |settings| {
+                if let Some((width, height)) = new_size {
+                    settings.window.width = width;
+                    settings.window.height = height;
+                }
+                if let Some(maximized) = new_maximized {
+                    settings.window.maximized = maximized;
+                }
+            },
+            cx,
+        );
         if debounced {
-            self.session.schedule_save_settings(cx);
-        } else {
-            let _ = self.session.persist_settings();
+            AppHub::schedule_save_settings(cx);
         }
-        AppHub::broadcast_settings(self.session.window_id, self.session.settings.clone(), cx);
     }
 
     /// 接收来自其他窗口的配置广播，保持多窗口配置、历史与开关实时一致。
@@ -528,12 +516,20 @@ impl Workspace {
         }
     }
 
-    fn apply_display_and_broadcast(&mut self, cx: &mut Context<Self>) {
-        self.sync_display_settings(cx);
-        if let Err(err) = self.session.persist_settings() {
+    fn save_settings(&mut self, update: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
+        self.session.update_settings(update, cx);
+        if let Err(err) = AppHub::flush_settings(cx) {
             self.note(format!("无法保存设置：{err:#}"), cx);
         }
-        AppHub::broadcast_settings(self.session.window_id, self.session.settings.clone(), cx);
+    }
+
+    fn change_display(
+        &mut self,
+        update: impl FnOnce(&mut AppearanceSettings),
+        cx: &mut Context<Self>,
+    ) {
+        self.save_settings(|settings| update(&mut settings.display), cx);
+        self.sync_display_settings(cx);
         cx.notify();
     }
 
@@ -547,38 +543,30 @@ impl Workspace {
     }
 
     fn set_zoom_factor(&mut self, factor: f32, cx: &mut Context<Self>) {
-        self.session.settings.display.zoom_factor = factor;
+        self.change_display(|display| display.zoom_factor = factor, cx);
         let pct = self.session.settings.display.zoom_percent();
-        self.apply_display_and_broadcast(cx);
         self.toast.show(format!("缩放：{pct}%"), cx);
     }
 
     pub fn toggle_status_bar(&mut self, cx: &mut Context<Self>) {
-        self.session.settings.display.show_status_bar =
-            !self.session.settings.display.show_status_bar;
-        self.apply_display_and_broadcast(cx);
+        self.change_display(|display| display.show_status_bar = !display.show_status_bar, cx);
     }
 
     pub fn toggle_toolbar(&mut self, cx: &mut Context<Self>) {
         let next = !self.session.settings.display.show_toolbar;
-        self.session.settings.display.show_toolbar = next;
         if next {
             self.editor_toolbar.reset_hint_mode();
         }
-        self.apply_display_and_broadcast(cx);
+        self.change_display(|display| display.show_toolbar = next, cx);
     }
 
     pub fn toggle_focus_mode(&mut self, cx: &mut Context<Self>) {
         let next = !self.session.settings.editor.focus_mode;
-        self.session.settings.editor.focus_mode = next;
+        self.save_settings(|settings| settings.editor.focus_mode = next, cx);
         let edit_opts = self.session.edit_options();
         let cfg = self.session.settings.editor;
         self.editor
             .update(cx, |ed, cx| ed.apply_editor_settings(cfg, edit_opts, cx));
-        if let Err(err) = self.session.persist_settings() {
-            self.note(format!("无法保存设置：{err:#}"), cx);
-        }
-        AppHub::broadcast_settings(self.session.window_id, self.session.settings.clone(), cx);
         self.note(
             if next {
                 "已开启专注模式"
@@ -591,15 +579,11 @@ impl Workspace {
 
     pub fn toggle_typewriter_mode(&mut self, cx: &mut Context<Self>) {
         let next = !self.session.settings.editor.typewriter_mode;
-        self.session.settings.editor.typewriter_mode = next;
+        self.save_settings(|settings| settings.editor.typewriter_mode = next, cx);
         let edit_opts = self.session.edit_options();
         let cfg = self.session.settings.editor;
         self.editor
             .update(cx, |ed, cx| ed.apply_editor_settings(cfg, edit_opts, cx));
-        if let Err(err) = self.session.persist_settings() {
-            self.note(format!("无法保存设置：{err:#}"), cx);
-        }
-        AppHub::broadcast_settings(self.session.window_id, self.session.settings.clone(), cx);
         self.note(
             if next {
                 "已开启打字机模式"
@@ -614,15 +598,13 @@ impl Workspace {
         self.editor_toolbar.reset_hint_mode();
         self.editor_toolbar.close_menus(cx);
         if self.session.settings.display.show_toolbar {
-            self.session.settings.display.show_toolbar = false;
-            self.apply_display_and_broadcast(cx);
+            self.change_display(|display| display.show_toolbar = false, cx);
         } else {
             cx.notify();
         }
     }
 
     pub fn open_new_window(&mut self, cx: &mut Context<Self>) {
-        self.session.flush_settings();
         AppHub::open_workspace_window(WindowLaunch::NewBlank, cx);
     }
 
@@ -635,8 +617,9 @@ impl Workspace {
     ) {
         let first_launch = !self.session.settings.file.has_launched;
         if first_launch {
-            self.session.settings.file.has_launched = true;
-            self.session.schedule_save_settings(cx);
+            self.session
+                .update_settings(|settings| settings.file.has_launched = true, cx);
+            AppHub::schedule_save_settings(cx);
         }
 
         if let Some(path) = initial {
@@ -845,7 +828,7 @@ impl Workspace {
                 self.session.open_task = None;
                 self.session.discard_draft_sync();
                 self.capture_window_bounds(window, false, cx);
-                self.session.flush_settings();
+                let _ = AppHub::flush_settings(cx);
                 self.session.closing = true;
                 AppHub::unregister_window(self.session.window_id, cx);
                 window.remove_window();
@@ -1554,27 +1537,23 @@ impl Workspace {
             self.update_title(window);
         }
 
-        let mut settings_changed = false;
-        for item in &mut self.session.settings.recent {
-            if let Some(next) = remap(item) {
-                *item = next;
-                settings_changed = true;
-            }
-        }
-        if let Some(next) = self
-            .session
-            .settings
-            .file
-            .last_opened_file
-            .as_deref()
-            .and_then(remap)
-        {
-            self.session.settings.file.last_opened_file = Some(next);
-            settings_changed = true;
-        }
-        if settings_changed {
-            self.session.schedule_save_settings(cx);
-            AppHub::broadcast_settings(self.session.window_id, self.session.settings.clone(), cx);
+        let settings = AppHub::settings(cx);
+        let next_last_opened = settings.file.last_opened_file.as_deref().and_then(remap);
+        if next_last_opened.is_some() || settings.recent.iter().any(|item| remap(item).is_some()) {
+            self.session.update_settings(
+                |settings| {
+                    for item in &mut settings.recent {
+                        if let Some(next) = remap(item) {
+                            *item = next;
+                        }
+                    }
+                    if let Some(next) = next_last_opened {
+                        settings.file.last_opened_file = Some(next);
+                    }
+                },
+                cx,
+            );
+            AppHub::schedule_save_settings(cx);
         }
         let active = self.session.path.clone();
         let recent = self.session.settings.recent.clone();
@@ -1886,8 +1865,7 @@ impl Workspace {
             self.close_editor_context_menu(false, window, cx);
         }
         self.sidebar.update(cx, |sb, cx| sb.dismiss_menu(cx));
-        self.session.flush_settings();
-        AppHub::open_settings_window(Some(self.session.settings.clone()), cx);
+        AppHub::open_settings_window(cx);
     }
 
     pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {

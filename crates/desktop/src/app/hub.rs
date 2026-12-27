@@ -1,12 +1,17 @@
 //! 应用级多窗口管理中心 `AppHub`（GPUI `Global`）：负责文档窗口、独立设置窗口与跨窗口配置/主题同步。
 
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
+use anyhow::Result;
 use gpui::{
-    App, AppContext, Bounds, Global, Point, TitlebarOptions, WeakEntity, WindowBounds,
+    App, AppContext, Bounds, Context, Global, Point, Task, TitlebarOptions, WeakEntity, WindowBounds,
     WindowDecorations, WindowHandle, WindowOptions, px, size,
 };
-use pumice_storage::{Settings, Store, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH};
+use pumice_storage::{MAX_RECENT_FILES, Settings, Store, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH};
 
 use super::{SettingsWindow, Workspace};
 use crate::ui::theme::Theme;
@@ -18,11 +23,44 @@ pub enum WindowLaunch {
     NewBlank,
 }
 
-#[derive(Default)]
 pub struct AppHub {
     next_window_id: u64,
     windows: Vec<(u64, WeakEntity<Workspace>)>,
     settings_window: Option<(WindowHandle<SettingsWindow>, WeakEntity<SettingsWindow>)>,
+    settings: Settings,
+    settings_writer: Arc<SettingsWriter>,
+    settings_save_task: Option<Task<()>>,
+}
+
+/// 所有窗口共用一个待写快照与写入锁。快照在应用修改合并后生成，后台只领取最新的一份。
+struct SettingsWriter {
+    store: Option<Store>,
+    pending: Mutex<Option<Settings>>,
+    io: Mutex<()>,
+}
+
+impl SettingsWriter {
+    fn queue(&self, settings: &Settings) {
+        if self.store.is_some() {
+            *self.pending.lock().unwrap() = Some(settings.clone());
+        }
+    }
+
+    fn flush(&self) -> Result<()> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        let _io = self.io.lock().unwrap();
+        let snapshot = self.pending.lock().unwrap().take();
+        if let Some(snapshot) = snapshot
+            && let Err(error) = store.save_settings(&snapshot)
+        {
+            // 写盘期间可以接收新设置。失败时仅在没有更新快照的情况下保留旧快照供下次重试。
+            self.pending.lock().unwrap().get_or_insert(snapshot);
+            return Err(error);
+        }
+        Ok(())
+    }
 }
 
 impl Global for AppHub {}
@@ -31,12 +69,76 @@ impl AppHub {
     /// 初始化全局 `AppHub`（在 `main.rs` 启动回调中调用一次）。
     pub fn init(cx: &mut App) {
         if cx.try_global::<Self>().is_none() {
-            cx.set_global(Self {
-                next_window_id: 1,
-                windows: Vec::new(),
-                settings_window: None,
-            });
+            cx.set_global(Self::new(Store::local().ok()));
         }
+    }
+
+    fn new(store: Option<Store>) -> Self {
+        let mut settings = store
+            .as_ref()
+            .and_then(|s| s.settings().ok())
+            .unwrap_or_default();
+        settings.recent.truncate(MAX_RECENT_FILES);
+        Self {
+            next_window_id: 1,
+            windows: Vec::new(),
+            settings_window: None,
+            settings,
+            settings_writer: Arc::new(SettingsWriter {
+                store,
+                pending: Mutex::new(None),
+                io: Mutex::new(()),
+            }),
+            settings_save_task: None,
+        }
+    }
+
+    pub fn settings(cx: &App) -> &Settings {
+        &cx.global::<Self>().settings
+    }
+
+    fn apply_settings(&mut self, update: impl FnOnce(&mut Settings)) -> Settings {
+        update(&mut self.settings);
+        self.settings_writer.queue(&self.settings);
+        self.settings.clone()
+    }
+
+    /// 在应用的最新设置上应用本次变更，再同步其他窗口。
+    pub fn update_settings(
+        source_id: Option<u64>,
+        update: impl FnOnce(&mut Settings),
+        cx: &mut App,
+    ) -> Settings {
+        let settings = cx.global_mut::<Self>().apply_settings(update);
+        Self::broadcast_settings(source_id, &settings, cx);
+        settings
+    }
+
+    /// 频繁变更共用一个防抖任务。后台开始写入时才读取待保存的设置。
+    pub fn schedule_save_settings(cx: &mut Context<Workspace>) {
+        let writer = cx.global::<Self>().settings_writer.clone();
+        let task = cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let result = cx
+                .background_executor()
+                .spawn(async move { writer.flush() })
+                .await;
+            if let Err(err) = result {
+                _ = weak.update(cx, |workspace, cx| {
+                    workspace.note(format!("无法保存设置：{err:#}"), cx);
+                });
+            }
+        });
+        cx.global_mut::<Self>().settings_save_task = Some(task);
+    }
+
+    /// 即时保存和关窗都通过同一写入锁，等待已经开始的后台写入。
+    pub fn flush_settings(cx: &mut App) -> Result<()> {
+        let hub = cx.global_mut::<Self>();
+        hub.settings_save_task.take();
+        hub.settings_writer.flush()
     }
 
     pub fn alloc_window_id(cx: &mut App) -> u64 {
@@ -81,11 +183,7 @@ impl AppHub {
     pub fn open_workspace_window(launch: WindowLaunch, cx: &mut App) {
         Self::init(cx);
         let existing_count = Self::live_windows(cx).len();
-        let saved_window = Store::local()
-            .ok()
-            .and_then(|s| s.settings().ok())
-            .unwrap_or_default()
-            .window;
+        let saved_window = Self::settings(cx).window.clone();
         let primary_bounds = cx.primary_display().map(|d| d.bounds());
         let (max_w, max_h) = primary_bounds.map_or((None, None), |b| {
             (Some(f32::from(b.size.width)), Some(f32::from(b.size.height)))
@@ -133,7 +231,7 @@ impl AppHub {
     }
 
     /// 打开或激活全局单例独立设置窗口（`860 × 640`，支持缩放与最小尺寸约束）。
-    pub fn open_settings_window(initial: Option<Settings>, cx: &mut App) {
+    pub fn open_settings_window(cx: &mut App) {
         Self::init(cx);
         let existing = cx
             .global::<Self>()
@@ -152,12 +250,7 @@ impl AppHub {
             Self::unregister_settings_window(cx);
         }
 
-        let snapshot = initial.unwrap_or_else(|| {
-            Store::local()
-                .ok()
-                .and_then(|s| s.settings().ok())
-                .unwrap_or_default()
-        });
+        let snapshot = Self::settings(cx).clone();
         let bounds = Bounds::centered(None, size(px(860.), px(640.)), cx);
         if let Ok(handle) = cx.open_window(
             WindowOptions {
@@ -198,30 +291,20 @@ impl AppHub {
     }
 
     /// 将任一文档窗口修改后的设置实时同步到所有其他活跃文档窗口及独立设置窗口。
-    pub fn broadcast_settings(source_id: u64, settings: Settings, cx: &mut App) {
+    fn broadcast_settings(source_id: Option<u64>, settings: &Settings, cx: &mut App) {
         let targets = Self::live_windows(cx);
         for (id, weak) in targets {
-            if id == source_id {
+            if Some(id) == source_id {
                 continue;
             }
             let snapshot = settings.clone();
             _ = weak.update(cx, |ws, cx| ws.apply_external_settings(snapshot, cx));
         }
-        let settings_target = cx
-            .try_global::<Self>()
-            .and_then(|hub| hub.settings_window.as_ref().map(|(_, weak)| weak.clone()));
-        if let Some(weak) = settings_target {
-            let snapshot = settings;
-            _ = weak.update(cx, |sw, cx| sw.sync_external_settings(snapshot, cx));
-        }
-    }
-
-    /// 将独立设置窗口修改后的设置实时广播到全部活跃文档窗口。
-    pub fn broadcast_settings_from_settings(settings: Settings, cx: &mut App) {
-        let targets = Self::live_windows(cx);
-        for (_, weak) in targets {
+        if source_id.is_some()
+            && let Some((_, weak)) = cx.global::<Self>().settings_window.clone()
+        {
             let snapshot = settings.clone();
-            _ = weak.update(cx, |ws, cx| ws.apply_external_settings(snapshot, cx));
+            _ = weak.update(cx, |sw, cx| sw.sync_external_settings(snapshot, cx));
         }
     }
 
@@ -238,5 +321,76 @@ impl AppHub {
             });
         }
         cx.refresh_windows();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::PathBuf, time::SystemTime};
+
+    use pumice_storage::{SidebarTab, Store};
+
+    use super::AppHub;
+    use crate::features::sidebar::SidebarSettingsChange;
+
+    fn test_root() -> PathBuf {
+        let timestamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("pumice-settings-{}-{timestamp}", std::process::id()))
+    }
+
+    #[test]
+    fn delayed_resize_save_preserves_settings_from_other_windows() {
+        let root = test_root();
+        let store = Store::from_root(root.clone());
+        let mut hub = AppHub::new(Some(store.clone()));
+        let old_sidebar = hub.settings.sidebar.clone();
+
+        // 窗口 A 调整尺寸，等待防抖；窗口 B 随后用自己的侧栏状态提交显隐变更。
+        hub.apply_settings(|settings| {
+            settings.window.width = 1420.0;
+            settings.window.height = 860.0;
+        });
+        let delayed_writer = hub.settings_writer.clone();
+        hub.apply_settings(|settings| settings.sidebar.active_tab = SidebarTab::Outline);
+        let changed_sidebar = pumice_storage::SidebarSettings {
+            visible: false,
+            ..old_sidebar.clone()
+        };
+        let change = SidebarSettingsChange::new(old_sidebar, changed_sidebar);
+        hub.apply_settings(|settings| change.apply_to(&mut settings.sidebar));
+        hub.settings_writer.flush().unwrap();
+        delayed_writer.flush().unwrap();
+
+        let saved = store.settings().unwrap();
+        assert_eq!((saved.window.width, saved.window.height), (1420.0, 860.0));
+        assert_eq!(saved.sidebar.active_tab, SidebarTab::Outline);
+        assert!(!saved.sidebar.visible);
+        fs::remove_file(root.join("settings.json")).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn failed_settings_save_can_retry_with_new_changes() {
+        let root = test_root();
+        let store = Store::from_root(root.clone());
+        let mut hub = AppHub::new(Some(store.clone()));
+        fs::write(&root, b"blocked settings directory").unwrap();
+
+        // 写入失败后仍可刷盘，期间修改的设置和之前的修改一起保存。
+        hub.apply_settings(|settings| settings.window.width = 1350.0);
+        assert!(hub.settings_writer.flush().is_err());
+        assert!(hub.settings_writer.pending.lock().unwrap().is_some());
+        hub.apply_settings(|settings| settings.sidebar.visible = false);
+        fs::remove_file(&root).unwrap();
+        hub.settings_writer.flush().unwrap();
+
+        let saved = store.settings().unwrap();
+        assert_eq!(saved.window.width, 1350.0);
+        assert!(!saved.sidebar.visible);
+        fs::remove_file(root.join("settings.json")).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 }
