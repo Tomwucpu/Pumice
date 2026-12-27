@@ -1,9 +1,12 @@
-//! 将内置 MathJax 脚本按 deflate 压缩后编入可执行文件，运行时按需解压。
+//! 构建脚本：
+//! 1. 将内置 MathJax 脚本按 deflate 压缩后编入可执行文件，运行时按需解压；
+//! 2. 在 Windows 目标上用 Windows SDK `rc.exe` 编译应用图标资源（ID 1），供资源管理器与 GPUI 窗口类自动加载。
 
 use std::{
     env, fs,
     io::Write,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 use flate2::{Compression, write::DeflateEncoder};
@@ -55,5 +58,92 @@ fn main() -> std::io::Result<()> {
         ));
     }
     table.push_str("_ => None,\n}\n");
-    fs::write(out_dir.join("math_assets.rs"), table)
+    fs::write(out_dir.join("math_assets.rs"), table)?;
+
+    compile_windows_icon(Path::new(&manifest), &out_dir)?;
+    Ok(())
+}
+
+fn find_rc_exe() -> Option<PathBuf> {
+    if let Ok(output) = Command::new("where.exe").arg("rc.exe").output()
+        && output.status.success()
+    {
+        if let Some(first) = String::from_utf8_lossy(&output.stdout).lines().next() {
+            let path = PathBuf::from(first.trim());
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+
+    let arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("x86_64") => "x64",
+        Ok("x86") => "x86",
+        Ok("aarch64") => "arm64",
+        _ => "x64",
+    };
+
+    if let (Some(sdk_dir), Some(sdk_ver)) = (
+        env::var_os("WindowsSdkDir"),
+        env::var_os("WindowsSDKVersion"),
+    ) {
+        let ver = sdk_ver.to_string_lossy();
+        let ver = ver.trim_end_matches(['\\', '/']);
+        let candidate = PathBuf::from(sdk_dir)
+            .join("bin")
+            .join(ver)
+            .join(arch)
+            .join("rc.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    let mut candidates = Vec::new();
+    for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
+        let Some(base) = env::var_os(env_key) else {
+            continue;
+        };
+        let bin_dir = PathBuf::from(base).join("Windows Kits/10/bin");
+        let Ok(entries) = fs::read_dir(bin_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let candidate = entry.path().join(arch).join("rc.exe");
+            if candidate.is_file() {
+                candidates.push(candidate);
+            }
+        }
+    }
+    candidates.sort();
+    candidates.pop()
+}
+
+fn compile_windows_icon(manifest: &Path, out_dir: &Path) -> std::io::Result<()> {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return Ok(());
+    }
+
+    let app_assets = manifest.join("assets/app");
+    let rc_file = app_assets.join("pumice.rc");
+    let ico_file = app_assets.join("pumice.ico");
+    println!("cargo:rerun-if-changed=assets/app/pumice.rc");
+    println!("cargo:rerun-if-changed=assets/app/pumice.ico");
+
+    let rc_exe = find_rc_exe().expect("未找到 Windows SDK rc.exe，请安装 Windows 10/11 SDK");
+    let res_path = out_dir.join("pumice.res");
+    let status = Command::new(&rc_exe)
+        .current_dir(&app_assets)
+        .args(["/nologo", "/fo"])
+        .arg(&res_path)
+        .arg(&rc_file)
+        .status()?;
+    assert!(
+        status.success(),
+        "编译应用图标资源失败（rc.exe: {}，ico: {}）",
+        rc_exe.display(),
+        ico_file.display()
+    );
+    println!("cargo:rustc-link-arg-bins={}", res_path.display());
+    Ok(())
 }

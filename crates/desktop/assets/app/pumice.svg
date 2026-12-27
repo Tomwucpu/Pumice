@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2E3E56"/>
+      <stop offset="100%" stop-color="#222E40"/>
+    </linearGradient>
+    <linearGradient id="stoneTop" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F6F5F1"/>
+      <stop offset="100%" stop-color="#EAE8E2"/>
+    </linearGradient>
+    <linearGradient id="stoneMid" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#CBD4E1"/>
+      <stop offset="100%" stop-color="#B9C4D4"/>
+    </linearGradient>
+    <linearGradient id="stoneBot" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#7E92AE"/>
+      <stop offset="100%" stop-color="#6B7E9A"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#bg)"/>
+  <rect x="8.75" y="8.75" width="238.5" height="238.5" rx="53.25" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="1.5"/>
+  <rect x="64" y="72" width="84" height="28" rx="14" fill="url(#stoneTop)"/>
+  <rect x="64" y="114" width="128" height="28" rx="14" fill="url(#stoneMid)"/>
+  <rect x="64" y="156" width="102" height="28" rx="14" fill="url(#stoneBot)"/>
+</svg>
