@@ -7,8 +7,8 @@ use super::{
 };
 use crate::list::ops::{next_list_item_prefix, plan_empty_item_enter, plan_empty_quote_enter};
 use crate::{
-    Continuation, LinePrefix, Markdown, OrderedListStyle, Selection, continuation_with_style,
-    parse_prefix,
+    BlockKind, Continuation, LinePrefix, Markdown, OrderedListStyle, Selection,
+    continuation_with_style, parse_prefix,
 };
 
 /// 判断整行（去掉首尾空白后）是否为 CommonMark 水平分割线（3+ 同款 `-`/`*`/`_`，中间允许空格/制表符）。
@@ -346,6 +346,186 @@ fn plan_list_continuation_enter(
     Some(plan)
 }
 
+/// 判断单行是否属于应排除在段落软折行拆段之外的特殊块行。
+fn is_non_paragraph_soft_break_line(
+    md: &Markdown,
+    line_start: usize,
+    line_raw_end: usize,
+    line: &str,
+) -> bool {
+    line.trim().is_empty()
+        || md.heading_prefix_range(line_start, line).is_some()
+        || md.alert_on_line(line_start, line_raw_end).is_some()
+        || md.link_def_on_line(line_start, line_raw_end).is_some()
+        || md.footnote_def_at(line_start).is_some()
+        || md.setext_underline(line_start)
+        || md.html_block_at(line_start).is_some()
+        || md.code_block_at(line_start).is_some()
+        || md.tables.iter().any(|t| t.start <= line_start && line_start < t.end)
+        || md.math.iter().any(|m| {
+            m.kind == crate::MathKind::Display
+                && m.range.start <= line_start
+                && line_start < m.range.end
+        })
+}
+
+/// 返回某一行在所属段落内的 `(内容起点偏移, 拆段分隔符, 引用深度, 是否为列表项首行)`。
+fn paragraph_line_break_meta(
+    start: usize,
+    line: &str,
+    md: &Markdown,
+    nl: &str,
+    opts: &EditOptions,
+) -> (usize, String, usize, bool) {
+    if let Some(prefix) = parse_prefix(line) {
+        if !prefix.marker.is_empty() {
+            let cont_indent = prefix.item_continuation_indent(opts.indent);
+            return (
+                start + prefix.body_start(),
+                format!("{nl}{cont_indent}"),
+                prefix.quote_depth(),
+                true,
+            );
+        }
+        if !prefix.quote.is_empty() {
+            let qdepth = prefix.quote_depth();
+            if !prefix.indent.is_empty() && md.item_depth_on_line(start, line) > 0 {
+                return (
+                    start + prefix.quote.len() + prefix.indent.len(),
+                    format!("{nl}{}{}", prefix.quote, prefix.indent),
+                    qdepth,
+                    false,
+                );
+            }
+            return (
+                start + prefix.quote.len(),
+                format!("{nl}{}", prefix.quote.trim_end()),
+                qdepth,
+                false,
+            );
+        }
+    }
+    let lead_len = line
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    if lead_len > 0 && md.item_depth_on_line(start, line) > 0 {
+        return (
+            start + lead_len,
+            format!("{nl}{}", &line[..lead_len]),
+            0,
+            false,
+        );
+    }
+    (start, nl.to_owned(), 0, false)
+}
+
+/// 计算某一行在紧邻下一段行内跳过容器前缀/前导缩进后的正文起点字节偏移。
+fn neighbor_content_start(line_start: usize, line: &str) -> usize {
+    if let Some(prefix) = parse_prefix(line)
+        && prefix.marker.is_empty()
+        && !prefix.quote.is_empty()
+    {
+        return line_start + prefix.quote.len() + prefix.indent.len();
+    }
+    let lead_len = line
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    line_start + lead_len
+}
+
+/// 1:1 对标 Typora 1.14.9 `breakOn` / `h()`：
+/// 在多行软折行段落（含引用块与列表项续行）中，当光标紧邻段内 `\n`（行尾 `dasa|` 或下一行行首 `|dasd`）
+/// 按 `Shift+Enter` 时，不插入临时空行或 `\`，直接将段落拆为两段并将光标落至下一段正文起点。
+#[allow(clippy::too_many_arguments)]
+fn plan_adjacent_paragraph_soft_break(
+    text: &str,
+    r: std::ops::Range<usize>,
+    start: usize,
+    end: usize,
+    line: &str,
+    line_raw_end: usize,
+    nl: &str,
+    md: &Markdown,
+    opts: &EditOptions,
+) -> Option<EditPlan> {
+    if r.start < start || r.end > line_raw_end {
+        return None;
+    }
+    if is_non_paragraph_soft_break_line(md, start, line_raw_end, line) {
+        return None;
+    }
+    let cur_line = text[..start].bytes().filter(|&b| b == b'\n').count();
+    let owner = md.blocks_at_line(cur_line).next()?;
+    let valid_owner = matches!(
+        owner.kind,
+        BlockKind::Paragraph | BlockKind::ListItem { .. }
+    );
+    if !valid_owner || owner.first_line >= owner.last_line {
+        return None;
+    }
+
+    let (content_start, sep, cur_qdepth, is_list_item_head) =
+        paragraph_line_break_meta(start, line, md, nl, opts);
+
+    // 情形 A：行尾（或同行选区末尾贴合行尾），且下一行仍属于同一段落。
+    if r.end == line_raw_end && cur_line < owner.last_line && end < text.len() {
+        let next_start = end + 1;
+        let next_end = text[next_start..]
+            .find('\n')
+            .map_or(text.len(), |i| next_start + i);
+        let next_line = text[next_start..next_end].trim_end_matches('\r');
+        let next_raw_end = next_start + next_line.len();
+        if !is_non_paragraph_soft_break_line(md, next_start, next_raw_end, next_line) {
+            let next_pre = parse_prefix(next_line);
+            let next_starts_item = next_pre.as_ref().is_some_and(|p| !p.marker.is_empty());
+            let next_qdepth = next_pre.as_ref().map_or(0, LinePrefix::quote_depth);
+            let next_owner = md.blocks_at_line(cur_line + 1).next();
+            let same_owner = next_owner.is_some_and(|b| {
+                b.kind == owner.kind && b.first_line == owner.first_line && b.last_line == owner.last_line
+            });
+            if !next_starts_item && next_qdepth == cur_qdepth && same_owner {
+                let next_caret = neighbor_content_start(next_start, next_line);
+                let between = &text[line_raw_end..next_caret];
+                let replacement = format!("{sep}{between}");
+                let caret = r.start + replacement.len();
+                return Some(edit(r.start..next_caret, replacement, caret));
+            }
+        }
+    }
+
+    // 情形 B：非首行正文起点（或同行选区起点贴合正文起点），且上一行仍属于同一段落。
+    if !is_list_item_head && r.start == content_start && cur_line > owner.first_line && start > 0 {
+        let prev_end = start - 1;
+        let prev_start = text[..prev_end].rfind('\n').map_or(0, |i| i + 1);
+        let prev_line = text[prev_start..prev_end].trim_end_matches('\r');
+        let prev_raw_end = prev_start + prev_line.len();
+        if !is_non_paragraph_soft_break_line(md, prev_start, prev_raw_end, prev_line) {
+            let prev_pre = parse_prefix(prev_line);
+            let prev_qdepth = prev_pre.as_ref().map_or(0, LinePrefix::quote_depth);
+            let prev_owner = md.blocks_at_line(cur_line - 1).next();
+            let same_owner = prev_owner.is_some_and(|b| {
+                b.kind == owner.kind && b.first_line == owner.first_line && b.last_line == owner.last_line
+            });
+            if prev_qdepth == cur_qdepth && same_owner {
+                let effective_sep = match prev_pre.as_ref() {
+                    Some(pre) if !pre.marker.is_empty() => {
+                        format!("{nl}{}", pre.item_continuation_indent(opts.indent))
+                    }
+                    _ => sep,
+                };
+                let between = &text[prev_raw_end..r.start];
+                let replacement = format!("{effective_sep}{between}");
+                let caret = prev_raw_end + replacement.len();
+                return Some(edit(prev_raw_end..r.end, replacement, caret));
+            }
+        }
+    }
+
+    None
+}
+
 pub fn plan_enter(text: &str, sel: Selection, md: &Markdown, soft: bool) -> EditPlan {
     plan_enter_with(text, sel, md, soft, EditOptions::default())
 }
@@ -402,8 +582,22 @@ pub fn plan_enter_with(
         return replace(r, &format!("{nl}{container_prefix}{user_indent}"));
     }
 
-    // 3. 软换行（Shift+Enter）：列表项与列表续行保留内容列缩进，使换行后内容仍归属当前列表项。
+    // 3. 软换行（Shift+Enter）：紧邻段内 `\n` 时对标 Typora 1.14.9 直接拆段并跳至下一段起点；
+    //    其余场景（行中/段末）保持软换行，列表项与列表续行保留内容列缩进。
     if soft {
+        if let Some(plan) = plan_adjacent_paragraph_soft_break(
+            text,
+            r.clone(),
+            start,
+            end,
+            line,
+            line_raw_end,
+            nl,
+            md,
+            &opts,
+        ) {
+            return plan;
+        }
         if let Some(prefix) = parse_prefix(line) {
             if !prefix.marker.is_empty() {
                 let cont_indent = prefix.item_continuation_indent(opts.indent);
@@ -785,13 +979,13 @@ mod tests {
         assert_eq!(mc2, "abc\n\n".len());
         assert_caret_on_visible_blank_line(&m2, mc2, "between_paragraphs");
 
-        // 3. 软折行正文 Shift+Enter → Enter：确保前后均留分隔，落点可见。
+        // 3. 软折行正文行尾 Shift+Enter：对标 Typora 1.14.9，直接拆段并将光标落至 `|def`。
         let (b1, bc1) = apply("abc\ndef", 3, true);
         assert_eq!(b1, "abc\n\ndef");
+        assert_eq!(bc1, "abc\n\n".len());
         let (b2, bc2) = apply(&b1, bc1, false);
         assert_eq!(b2, "abc\n\n\n\ndef");
-        assert_eq!(bc2, "abc\n\n".len());
-        assert_caret_on_visible_blank_line(&b2, bc2, "soft_broken_paragraph");
+        assert_eq!(bc2, "abc\n\n\n\n".len());
 
         // 4. 空文档 Shift+Enter → Enter。
         let (e1, ec1) = apply("", 0, true);
@@ -947,5 +1141,142 @@ mod tests {
                 "不应触发: {text:?}"
             );
         }
+    }
+
+    #[test]
+    fn typora_shift_enter_splits_paragraph_at_adjacent_newline() {
+        use crate::{BlockTree, TopBlockKind, blocks::LIST_ITEM_GAP, blocks::PARAGRAPH_GAP};
+
+        let apply_sel = |text: &str, sel: Selection, nl: crate::edit_rules::LineEnding| {
+            let opts = EditOptions {
+                default_line_ending: nl,
+                ..EditOptions::default()
+            };
+            let md = Markdown::parse_live(text, MarkdownOptions::all(), None);
+            let plan = plan_enter_with(text, sel, &md, true, opts);
+            let mut out = text.to_owned();
+            out.replace_range(plan.range, &plan.replacement);
+            (out, plan.selection.head)
+        };
+
+        // 1. 截图精确场景（LF & CRLF）：行尾 `dasa|` 与下一行行首 `|dasd` 均拆段并跳至 `|dasd`。
+        for (ending, nl) in [
+            (crate::edit_rules::LineEnding::Lf, "\n"),
+            (crate::edit_rules::LineEnding::Crlf, "\r\n"),
+        ] {
+            let src = format!("asd{nl}dasa{nl}dasd{nl}dadsad");
+            let eol = format!("asd{nl}dasa").len();
+            let sol = format!("asd{nl}dasa{nl}").len();
+            let expected = format!("asd{nl}dasa{nl}{nl}dasd{nl}dadsad");
+            let expected_caret = format!("asd{nl}dasa{nl}{nl}").len();
+
+            let (out_eol, caret_eol) = apply_sel(&src, Selection::caret(eol), ending);
+            assert_eq!(out_eol, expected, "EOL 拆段失败: {ending:?}");
+            assert_eq!(caret_eol, expected_caret, "EOL 光标落点错误: {ending:?}");
+
+            let (out_sol, caret_sol) = apply_sel(&src, Selection::caret(sol), ending);
+            assert_eq!(out_sol, expected, "SOL 拆段失败: {ending:?}");
+            assert_eq!(caret_sol, expected_caret, "SOL 光标落点错误: {ending:?}");
+
+            let tree = BlockTree::build(&out_eol, &Markdown::parse(&out_eol));
+            assert_eq!(
+                tree.items.iter().map(|b| b.kind).collect::<Vec<_>>(),
+                vec![TopBlockKind::Paragraph, TopBlockKind::Paragraph]
+            );
+            assert_eq!(tree.items[1].gap_before, PARAGRAPH_GAP);
+        }
+
+        // 2. 行中与段末保持软换行（不拆段）。
+        let (mid, mid_c) = apply("asd\ndasa\ndasd", "asd\nda".len(), true);
+        assert_eq!(mid, "asd\nda\nsa\ndasd");
+        assert_eq!(mid_c, "asd\nda\n".len());
+
+        let (eof, eof_c) = apply("asd\ndasa\ndasd\ndadsad", "asd\ndasa\ndasd\ndadsad".len(), true);
+        assert_eq!(eof, "asd\ndasa\ndasd\ndadsad\n");
+        assert_eq!(eof_c, eof.len());
+
+        // 3. 同行非空选区：先删选区再拆段，光标落至下一段正文起点。
+        let src = "asd\ndasa\ndasd\ndadsad";
+        let (sel_eol, sel_eol_c) = apply_sel(
+            src,
+            Selection { anchor: 6, head: 8 }, // 选中 "sa"
+            crate::edit_rules::LineEnding::Lf,
+        );
+        assert_eq!(sel_eol, "asd\nda\n\ndasd\ndadsad");
+        assert_eq!(sel_eol_c, "asd\nda\n\n".len());
+
+        let (sel_sol, sel_sol_c) = apply_sel(
+            src,
+            Selection { anchor: 9, head: 11 }, // 选中 "da"
+            crate::edit_rules::LineEnding::Lf,
+        );
+        assert_eq!(sel_sol, "asd\ndasa\n\nsd\ndadsad");
+        assert_eq!(sel_sol_c, "asd\ndasa\n\n".len());
+
+        // 4. 引用块多行段落（含行尾与行首）。
+        let q = "> asd\n> dasa\n> dasd";
+        let (q_eol, q_eol_c) = apply(q, "> asd\n> dasa".len(), true);
+        assert_eq!(q_eol, "> asd\n> dasa\n>\n> dasd");
+        assert_eq!(q_eol_c, "> asd\n> dasa\n>\n> ".len());
+
+        let (q_sol, q_sol_c) = apply(q, "> asd\n> dasa\n> ".len(), true);
+        assert_eq!(q_sol, "> asd\n> dasa\n>\n> dasd");
+        assert_eq!(q_sol_c, "> asd\n> dasa\n>\n> ".len());
+
+        let q_tree = BlockTree::build(&q_eol, &Markdown::parse(&q_eol));
+        assert_eq!(q_tree.items[0].children.len(), 2);
+        assert_eq!(q_tree.items[0].children[1].gap_before, PARAGRAPH_GAP);
+
+        // 5. 列表项首行与续行（保持同一列表项内拆段，不拆断列表）。
+        let l1 = "- asd\n  dasd";
+        let (l1_eol, l1_eol_c) = apply(l1, "- asd".len(), true);
+        assert_eq!(l1_eol, "- asd\n  \n  dasd");
+        assert_eq!(l1_eol_c, "- asd\n  \n  ".len());
+
+        let (l1_sol, l1_sol_c) = apply(l1, "- asd\n  ".len(), true);
+        assert_eq!(l1_sol, "- asd\n  \n  dasd");
+        assert_eq!(l1_sol_c, "- asd\n  \n  ".len());
+
+        let l2 = "- asd\n  dasa\n  dasd";
+        let (l2_eol, l2_eol_c) = apply(l2, "- asd\n  dasa".len(), true);
+        assert_eq!(l2_eol, "- asd\n  dasa\n  \n  dasd");
+        assert_eq!(l2_eol_c, "- asd\n  dasa\n  \n  ".len());
+
+        let (l2_sol, l2_sol_c) = apply(l2, "- asd\n  dasa\n  ".len(), true);
+        assert_eq!(l2_sol, "- asd\n  dasa\n  \n  dasd");
+        assert_eq!(l2_sol_c, "- asd\n  dasa\n  \n  ".len());
+
+        let l_tree = BlockTree::build(&l2_eol, &Markdown::parse(&l2_eol));
+        assert_eq!(l_tree.items.len(), 1);
+        assert_eq!(l_tree.items[0].children[0].children.len(), 2);
+        assert_eq!(l_tree.items[0].children[0].children[1].gap_before, LIST_ITEM_GAP);
+
+        // 6. 嵌套引用与引用内列表续行。
+        let nq = "> > asd\n> > dasa\n> > dasd";
+        let (nq_out, nq_c) = apply(nq, "> > asd\n> > dasa".len(), true);
+        assert_eq!(nq_out, "> > asd\n> > dasa\n> >\n> > dasd");
+        assert_eq!(nq_c, "> > asd\n> > dasa\n> >\n> > ".len());
+
+        let ql = "> - asd\n>   dasa\n>   dasd";
+        let (ql_out, ql_c) = apply(ql, "> - asd\n>   dasa".len(), true);
+        assert_eq!(ql_out, "> - asd\n>   dasa\n>   \n>   dasd");
+        assert_eq!(ql_c, "> - asd\n>   dasa\n>   \n>   ".len());
+
+        // 7. 负例防护：相邻项/标题/分割线/Alert 首行不误拆。
+        let (sib, sib_c) = apply("- a\n- b", "- a".len(), true);
+        assert_eq!(sib, "- a\n  \n- b");
+        assert_eq!(sib_c, "- a\n  ".len());
+
+        let (hd, hd_c) = apply("abc\n# H1", 3, true);
+        assert_eq!(hd, "abc\n\n# H1");
+        assert_eq!(hd_c, 4);
+
+        let (hr, hr_c) = apply("abc\n---", 3, true);
+        assert_eq!(hr, "abc\n\n---");
+        assert_eq!(hr_c, 4);
+
+        let (al, al_c) = apply("> [!NOTE]\n> body", "> [!NOTE]".len(), true);
+        assert_eq!(al, "> [!NOTE]\n> \n> body");
+        assert_eq!(al_c, "> [!NOTE]\n> ".len());
     }
 }
