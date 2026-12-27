@@ -6,10 +6,10 @@ use gpui::{prelude::*, *};
 
 use super::super::{
     geometry::Geometry,
-    projection::{Projection, RichSubline, RowLayout, shape_rich_row},
+    projection::{Projection, RichSubline, RowLayout, shape_rich_row, shape_unwrapped_line},
     state::ShapeEntry,
 };
-use crate::ui::theme::Theme;
+use crate::ui::theme::{Theme, fade};
 #[allow(clippy::too_many_arguments)]
 pub(in super::super) fn render_rich_cell(
     table_start: usize,
@@ -158,37 +158,119 @@ pub(super) fn paint_rich_subline_text(
     }
 }
 
-pub(super) fn render_text_layer(shape: &Rc<ShapeEntry>, line_height: Pixels) -> AnyElement {
+fn shape_space_marker(
+    text: &'static str,
+    font_size: Pixels,
+    color: Hsla,
+    theme: &Theme,
+    window: &Window,
+) -> WrappedLine {
+    shape_unwrapped_line(
+        window.text_system(),
+        text.into(),
+        font_size,
+        &[TextRun {
+            len: text.len(),
+            font: font(theme.mono()),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }],
+    )
+}
+
+/// 对齐 Typora 源码视图，把箭头画在真实空格的排版坐标上，不注册独立命中区域。
+pub(super) fn paint_source_space_marker(
+    origin: Point<Pixels>,
+    font_size: Pixels,
+    line_height: Pixels,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let arrow = shape_space_marker("↓", font_size, fade(theme.text.primary, 0.3), theme, window);
+    let _ = arrow.paint(origin, line_height, TextAlign::Left, None, window, cx);
+}
+
+pub(super) fn render_text_layer(
+    shape: &Rc<ShapeEntry>,
+    line_height: Pixels,
+    theme: Theme,
+) -> AnyElement {
     let shape = Rc::clone(shape);
     canvas(
         |_, _, _| (),
-        move |bounds, _, window, cx| match &shape.layout {
-            RowLayout::Rich(sublines) => {
-                let mut sub_y = bounds.top();
-                for sub in sublines {
-                    paint_rich_subline_text(
-                        sub,
-                        point(bounds.left(), sub_y),
-                        line_height,
-                        false,
-                        window,
-                        cx,
-                    );
-                    sub_y += sub.height(line_height);
-                }
-            }
-            RowLayout::Wrapped(lines) => {
-                let mut y = bounds.top();
-                for line in lines {
-                    let _ = line.paint(
-                        point(bounds.left(), y),
+        move |bounds, _, window, cx| {
+            let projection = &shape.projection;
+            let arrow_ends = &projection.space_hard_break_ends;
+            // 独立绘制行尾提示，保持文字排版、选区与光标的字节映射。
+            let arrow = (!arrow_ends.is_empty()).then(|| {
+                shape_space_marker(
+                    "↓",
+                    projection.font_size,
+                    fade(theme.text.muted, 0.72),
+                    &theme,
+                    window,
+                )
+            });
+            let paint_arrow = |origin: Point<Pixels>, window: &mut Window, cx: &mut App| {
+                if let Some(arrow) = &arrow {
+                    // 行宽用满时借用右边距，靠近视口裁切边界时仍保留完整字形。
+                    let right = window.content_mask().bounds.right();
+                    let x = origin.x.min(right - arrow.width());
+                    let _ = arrow.paint(
+                        point(x, origin.y),
                         line_height,
                         TextAlign::Left,
                         None,
                         window,
                         cx,
                     );
-                    y += line.size(line_height).height;
+                }
+            };
+            match &shape.layout {
+                RowLayout::Rich(sublines) => {
+                    let mut breaks = projection.hard_breaks.iter()
+                        .zip(&projection.hard_break_sources)
+                        .peekable();
+                    let mut sub_y = bounds.top();
+                    for (index, sub) in sublines.iter().enumerate() {
+                        paint_rich_subline_text(
+                            sub,
+                            point(bounds.left(), sub_y),
+                            line_height,
+                            false,
+                            window,
+                            cx,
+                        );
+                        let line_end = breaks
+                            .next_if(|(display, _)| **display == sub.display_range.end)
+                            .map(|(_, source)| source.start)
+                            .or_else(|| (index + 1 == sublines.len()).then_some(projection.source_end));
+                        if line_end.is_some_and(|end| arrow_ends.binary_search(&end).is_ok()) {
+                            paint_arrow(
+                                point(bounds.left() + sub.width(), sub_y + sub.extra_top),
+                                window,
+                                cx,
+                            );
+                        }
+                        sub_y += sub.height(line_height);
+                    }
+                }
+                RowLayout::Wrapped(lines) => {
+                    let mut y = bounds.top();
+                    for (index, line) in lines.iter().enumerate() {
+                        let origin = point(bounds.left(), y);
+                        let _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
+                        if index + 1 == lines.len()
+                            && arrow_ends.binary_search(&projection.source_end).is_ok()
+                            && let Some(end) = line.position_for_index(line.len(), line_height)
+                        {
+                            paint_arrow(origin + end, window, cx);
+                        }
+                        y += line.size(line_height).height;
+                    }
                 }
             }
         },

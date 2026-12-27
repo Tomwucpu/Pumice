@@ -2461,7 +2461,7 @@ impl Workspace {
         });
         cx.notify();
         self.active_editor()
-            .update(cx, |ed, cx| ed.handle_mouse_up(window, cx));
+            .update(cx, |ed, cx| ed.handle_mouse_up(position, window, cx));
     }
 }
 

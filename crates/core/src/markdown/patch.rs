@@ -634,7 +634,7 @@ impl Markdown {
             .extend(fresh.markers.into_iter().map(|mark| Mark {
                 owner: mark.owner.start + shift..mark.owner.end + shift,
                 token: mark.token.start + shift..mark.token.end + shift,
-                block: mark.block,
+                ..mark
             }));
         self.styles.retain(|item| !hit(&item.range));
         self.styles

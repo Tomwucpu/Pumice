@@ -3,7 +3,9 @@
 use std::ops::Range;
 
 use gpui::*;
-use pumice_core::{HighlightToken, Markdown, RubySegment, Style as MarkdownStyle, TokenKind};
+use pumice_core::{
+    HardBreakKind, HighlightToken, Markdown, RubySegment, Style as MarkdownStyle, TokenKind,
+};
 
 use super::{layout::RenderMode, math_render::FormulaImage};
 use crate::ui::{
@@ -69,6 +71,8 @@ struct ProjectedRange {
     source: Range<usize>,
     display: Range<usize>,
     collapsed_replacement: bool,
+    /// 展开实体的解码预览占用的显示字节数，源码光标从其后开始。
+    preview_len: usize,
 }
 
 #[derive(Clone)]
@@ -96,6 +100,8 @@ pub struct Projection {
     pub(crate) hard_breaks: Vec<usize>,
     /// 与 `hard_breaks` 一一对应的源码字节区间（`<br>` / `<br/>` / `<br />` 或硬换行 `\n`）。
     pub(crate) hard_break_sources: Vec<Range<usize>>,
+    /// 空格硬换行的源码行末位置，用于定位箭头和换行前的光标。
+    pub(crate) space_hard_break_ends: Vec<usize>,
     /// 首个视觉折行的水平缩进（`2em` 首行缩进）。
     pub(crate) first_line_indent: Pixels,
     pub(crate) font_size: Pixels,
@@ -194,6 +200,7 @@ impl Projection {
             .copied()
             .filter(|mark| {
                 mode.show_markers()
+                    && mark.hard_break != Some(HardBreakKind::Spaces)
                     && !revealed_pics.iter().any(|(picture, _)| {
                         picture.range.start <= mark.token.start
                             && mark.token.end <= picture.range.end
@@ -356,6 +363,10 @@ impl Projection {
         for item in &replacements {
             points.push(item.range.start.clamp(span.start, span.end));
             points.push(item.range.end.clamp(span.start, span.end));
+            // 转义占用两个 ASCII 字节；单独切出反斜杠，以保留字面字符的正文颜色。
+            if !source && !in_code && item.range.len() == 2 && revealed.contains(&item.range) {
+                points.push((item.range.start + 1).clamp(span.start, span.end));
+            }
         }
         for emoji in &emojis {
             points.push(emoji.range.start.clamp(span.start, span.end));
@@ -508,6 +519,15 @@ impl Projection {
             collapsed_emojis: Vec::new(),
             hard_breaks: Vec::new(),
             hard_break_sources: Vec::new(),
+            space_hard_break_ends: marks
+                .iter()
+                .filter(|mark| {
+                    !source && !in_code
+                        && mark.hard_break == Some(HardBreakKind::Spaces)
+                        && mark.token.end <= span.end
+                })
+                .map(|mark| mark.token.end)
+                .collect(),
             first_line_indent: if !source && !in_code {
                 proj_opts.first_line_indent
             } else {
@@ -595,6 +615,7 @@ impl Projection {
                     source: ruby.range.clone(),
                     display: d_start..d_end,
                     collapsed_replacement: true,
+                    preview_len: 0,
                 });
                 result.runs.push(run);
                 result.run_scales.push(RunScale::NORMAL);
@@ -630,9 +651,15 @@ impl Projection {
             } else {
                 theme.text.primary
             };
+            // 行尾硬换行空格按真实字节排版，光标和选区都能逐个经过。
+            let hard_break_space = !source
+                && marks.iter().any(|mark| {
+                    mark.hard_break == Some(HardBreakKind::Spaces)
+                        && mark.token.contains(&range.start)
+                });
             let mut run = TextRun {
                 len: text.len(),
-                font: font(if source || in_code {
+                font: font(if source || in_code || hard_break_space {
                     theme.mono()
                 } else {
                     theme.font()
@@ -658,26 +685,24 @@ impl Projection {
                 .flatten();
             let br_revealed = raw_br.is_some() && revealed.contains(&range);
             let br_collapsed = raw_br.is_some() && !br_revealed;
-            let replacement =
-                (!source && !in_code && revealed_pic.is_none() && !revealed.contains(&range))
-                    .then(|| {
-                        replacements
-                            .iter()
-                            .find(|item| item.range == range && !item.line_break)
+            let inline_replacement = (!source && !in_code && revealed_pic.is_none())
+                .then(|| {
+                    replacements.iter().copied().find(|item| {
+                        !item.line_break
+                            && item.range.start <= range.start
+                            && range.end <= item.range.end
                     })
-                    .flatten();
+                })
+                .flatten();
+            let revealed_replacement =
+                inline_replacement.filter(|item| revealed.contains(&item.range));
+            let replacement = inline_replacement
+                .filter(|item| revealed_replacement.is_none() && item.range == range);
             if newline_spans.contains(&range) {
                 collapsed_ws = true;
                 // 若换行前紧邻 `HardBreak` 块级标记（行尾两空格或 `\`），保持强制折行；否则合并软换行。
                 let preceded_by_hard_break = marks.iter().any(|m| {
-                    m.block
-                        && m.token.end == range.start
-                        && raw
-                            .get(
-                                m.token.start.saturating_sub(start)
-                                    ..m.token.end.saturating_sub(start),
-                            )
-                            .is_some_and(|tok| tok == "\\" || tok.bytes().all(|b| b == b' '))
+                    m.hard_break.is_some() && m.token.end == range.start && m.owner.end == range.end
                 });
                 if preceded_by_hard_break {
                     display_text = "";
@@ -1089,6 +1114,26 @@ impl Projection {
                 }
             }
             let style_bg = (!source && !in_code).then_some(run.background_color).flatten();
+            let d_start = display.len();
+            let mut preview_len = 0;
+            if let Some(item) = revealed_replacement.filter(|_| !display_text.is_empty()) {
+                // HTML 实体的源码比两字节的转义更长。只在首段添加解码预览，
+                // 即使检索或输入法在实体中间切分，也保留整段源码样式。
+                let is_entity = item.range.len() > 2;
+                if is_entity && range.start == item.range.start {
+                    preview_len = item.text.len();
+                    let mut preview_run = run.clone();
+                    preview_run.len = preview_len;
+                    display.push_str(&item.text);
+                    result.runs.push(preview_run);
+                    result.run_scales.push(run_scale);
+                }
+                if is_entity || range.start == item.range.start {
+                    run.color = theme.text.muted.into();
+                    run.underline = None;
+                    run.strikethrough = None;
+                }
+            }
             let mut is_hit = false;
             if let Some(hit) = hits.iter().find(|hit| hit.contains(&range.start)) {
                 let color = if current == Some(hit) {
@@ -1107,8 +1152,8 @@ impl Projection {
                 });
             }
             run.len = display_text.len();
-            let d_start = display.len();
-            let d_end = d_start + run.len;
+            let editable_start = display.len();
+            let d_end = editable_start + run.len;
             let mut in_code_pill = false;
             if run.len > 0
                 && let Some(src) = inline_code_source
@@ -1201,13 +1246,13 @@ impl Projection {
                     result.bg_pill_spans.push((d_start..d_end, bg));
                 }
             }
-            if d_start < d_end && is_hit {
+            if editable_start < d_end && is_hit {
                 if let Some(last) = result.hit_spans.last_mut()
-                    && last.end == d_start
+                    && last.end == editable_start
                 {
                     last.end = d_end;
                 } else {
-                    result.hit_spans.push(d_start..d_end);
+                    result.hit_spans.push(editable_start..d_end);
                 }
             }
             if let Some(src) = collapsed_emoji_source
@@ -1221,6 +1266,7 @@ impl Projection {
                 collapsed_replacement: (replacement.is_some() && d_start < d_end)
                     || br_collapsed
                     || collapsed_ws,
+                preview_len,
             });
             display.push_str(display_text);
             if raw_br.is_some() || merged_nl_hard_break {
@@ -1279,17 +1325,8 @@ impl Projection {
                 !sel.is_empty() && sel.end > self.source_start && sel.start < self.source_end
             })
             .and_then(|sel| {
-                let d_start = if sel.start <= self.source_start {
-                    0
-                } else {
-                    self.display_index(sel.start)
-                };
-                let d_end = if sel.end >= self.source_end {
-                    self.display.len()
-                } else {
-                    self.display_index(sel.end)
-                };
-                (d_start < d_end).then_some(d_start..d_end)
+                let display = self.display_range(sel);
+                (!display.is_empty()).then_some(display)
             });
 
         let prev_runs = std::mem::take(&mut self.runs);
@@ -1384,28 +1421,54 @@ impl Projection {
     }
 
     pub(crate) fn display_index(&self, source: usize) -> usize {
-        for entry in &self.ranges {
+        self.display_index_at(source, true)
+    }
+
+    /// 区间右边界停在下一实体预览前，避免选区覆盖未选中的显示字形。
+    pub(crate) fn display_range(&self, source: &Range<usize>) -> Range<usize> {
+        let start = self.display_index(source.start);
+        let end = self.display_index_at(source.end, false);
+        start..end.max(start)
+    }
+
+    fn display_index_at(&self, source: usize, after_preview: bool) -> usize {
+        let mut ranges = self.ranges.iter().peekable();
+        while let Some(entry) = ranges.next() {
             let ProjectedRange {
                 source: range,
                 display,
                 collapsed_replacement,
+                preview_len,
             } = entry;
-            if source <= range.start {
+            let editable_start = display.start + preview_len;
+            if source < range.start || (source == range.start && !after_preview) {
                 return display.start;
             }
+            if source == range.start {
+                return editable_start;
+            }
             if source <= range.end {
+                // 相邻源码段共用一个光标位置，实体开头应定位到预览后的 `&`。
+                if after_preview
+                    && source == range.end
+                    && let Some(next) = ranges.peek()
+                    && next.source.start == source
+                    && next.preview_len > 0
+                {
+                    return next.display.start + next.preview_len;
+                }
                 if !collapsed_replacement
-                    && range.len() == display.len()
+                    && range.len() == display.end - editable_start
                     && self
                         .display
-                        .is_char_boundary(display.start + source - range.start)
+                        .is_char_boundary(editable_start + source - range.start)
                 {
-                    return display.start + source - range.start;
+                    return editable_start + source - range.start;
                 }
                 return if source == range.end {
                     display.end
                 } else {
-                    display.start
+                    editable_start
                 };
             }
         }
@@ -1418,14 +1481,17 @@ impl Projection {
                 source: range,
                 display: visible,
                 collapsed_replacement,
+                preview_len,
             } = entry;
             if display < visible.end {
+                let editable_start = visible.start + preview_len;
                 // 实体即使解码后的字节数相等，折叠态也只映射到原文边界。
                 return if !collapsed_replacement
-                    && range.len() == visible.len()
+                    && range.len() == visible.end - editable_start
                     && self.display.is_char_boundary(display)
                 {
-                    range.start + display.saturating_sub(visible.start)
+                    // 展开实体的预览字形不占源码位置，点击预览落在 `&` 前。
+                    range.start + display.saturating_sub(editable_start)
                 } else {
                     range.start
                 };
@@ -1542,6 +1608,7 @@ pub(super) fn display_formula_shape(
                 source,
                 display: 0..1,
                 collapsed_replacement: false,
+                preview_len: 0,
             }],
             code_spans: vec![],
             key_spans: vec![],
@@ -1558,6 +1625,7 @@ pub(super) fn display_formula_shape(
             collapsed_emojis: vec![],
             hard_breaks: vec![],
             hard_break_sources: vec![],
+            space_hard_break_ends: vec![],
             first_line_indent: px(0.),
             font_size: height,
             line_height: height,
@@ -2542,17 +2610,98 @@ mod tests {
         assert_eq!(collapsed.source_index(displayed.start + 3), caps.start);
         assert_eq!(collapsed.source_index(displayed.end), caps.end);
 
-        for mode in [RenderMode::Live, RenderMode::Source] {
-            let expanded = project(text, mode, &raw_ranges);
-            assert_eq!(expanded.display.as_ref(), text);
-            assert_eq!(expanded.collapsed_replacements().count(), 0);
-            for (index, _) in text.char_indices() {
-                assert_eq!(expanded.display_index(index), index);
-                assert_eq!(expanded.source_index(index), index);
+        let expanded = project(text, RenderMode::Live, &raw_ranges);
+        assert_eq!(
+            expanded.display.as_ref(),
+            "前\\*©&copy;中&#20013;🚀&#x1F680;≂\u{0338}&NotEqualTilde;∩\u{fe00}&caps;后"
+        );
+        assert_eq!(expanded.collapsed_replacements().count(), 0);
+        for item in &md.replacements[1..] {
+            let editable = expanded.display_index(item.range.start);
+            let preview = editable - item.text.len();
+            let end = editable + item.range.len();
+            assert_eq!(&expanded.display[preview..editable], item.text);
+            assert_eq!(&expanded.display[editable..end], &text[item.range.clone()]);
+            assert_eq!(expanded.source_index(end), item.range.end);
+            assert_eq!(expanded.display_range(&item.range), editable..end);
+            assert_eq!(expanded.display_range(&(0..item.range.start)).end, preview);
+            // 多码点预览的每个字节都命中同一个源码起点，包含和 `&` 相接的边界。
+            for display in preview..=editable {
+                assert_eq!(expanded.source_index(display), item.range.start);
             }
         }
+        for source in text.char_indices().map(|(source, _)| source).chain([text.len()]) {
+            assert_eq!(expanded.source_index(expanded.display_index(source)), source);
+        }
+
+        let source = project(text, RenderMode::Source, &raw_ranges);
+        assert_eq!(source.display.as_ref(), text);
+        assert_eq!(source.collapsed_replacements().count(), 0);
+        for (index, _) in text.char_indices() {
+            assert_eq!(source.display_index(index), index);
+            assert_eq!(source.source_index(index), index);
+        }
         let one = project(text, RenderMode::Live, &raw_ranges[1..2]);
-        assert_eq!(one.display.as_ref(), "前*&copy;中🚀≂\u{0338}∩\u{fe00}后");
+        assert_eq!(one.display.as_ref(), "前*©&copy;中🚀≂\u{0338}∩\u{fe00}后");
+    }
+
+    #[test]
+    fn revealed_replacement_source_keeps_its_color_across_find_and_ime_boundaries() {
+        let text = "前\\*&copy;后";
+        let md = Markdown::parse(text);
+        let revealed: Vec<_> = md
+            .replacements
+            .iter()
+            .map(|item| item.range.clone())
+            .collect();
+        let entity = &revealed[1];
+        let hit = entity.start..entity.start + 3;
+        let marked = entity.start + 2..entity.end - 1;
+
+        for theme in [theme::light(), theme::dark()] {
+            let projection = Projection::new(
+                text,
+                0,
+                Some(&md),
+                &revealed,
+                Some(&marked),
+                RenderMode::Live,
+                false,
+                &[],
+                None,
+                None,
+                None,
+                &theme,
+                EditorScale::default(),
+                std::slice::from_ref(&hit),
+                Some(&hit),
+            );
+            assert_eq!(projection.display.as_ref(), "前\\*©&copy;后");
+            let primary = Hsla::from(theme.text.primary);
+            let muted = Hsla::from(theme.text.muted);
+            assert_eq!(
+                runs_of(&projection),
+                [
+                    ("前".into(), primary, false),
+                    ("\\".into(), muted, false),
+                    ("*".into(), primary, false),
+                    ("©".into(), primary, false),
+                    ("&c".into(), muted, false),
+                    ("o".into(), muted, true),
+                    ("py".into(), muted, true),
+                    (";".into(), muted, false),
+                    ("后".into(), primary, false),
+                ]
+            );
+            assert_eq!(projection.runs[3].background_color, None);
+            assert_eq!(
+                projection.runs[4].background_color,
+                Some(theme.states.find_current.into())
+            );
+            assert_eq!(projection.hit_spans, ["前\\*©".len().."前\\*©&co".len()]);
+            assert_eq!(projection.display_index(marked.start), "前\\*©&c".len());
+            assert_eq!(projection.display_index(marked.end), "前\\*©&copy".len());
+        }
     }
 
     #[test]
@@ -3502,6 +3651,61 @@ mod tests {
     }
 
     #[test]
+    fn space_hard_break_decoration_preserves_physical_and_merged_line_mapping() {
+        let text = "甲   \r\n乙<br/>丙\\\r\n丁";
+        let md = Markdown::parse(text);
+        let space_start = "甲".len();
+        let line_end = "甲   ".len();
+        let make_projection = |raw: &str, mode, merge_soft_breaks, show_br_tags| {
+            Projection::new_with_options(
+                raw,
+                0,
+                Some(&md),
+                &[],
+                None,
+                mode,
+                false,
+                &[],
+                None,
+                None,
+                None,
+                &theme::light(),
+                EditorScale::default(),
+                &[],
+                None,
+                super::ProjectionOptions {
+                    show_br_tags,
+                    collapse_whitespace: true,
+                    merge_soft_breaks,
+                    ..Default::default()
+                },
+            )
+        };
+
+        for show_br in [false, true] {
+            let physical = make_projection(&text[..line_end], RenderMode::Live, false, show_br);
+            assert_eq!(physical.display.as_ref(), "甲   ");
+            assert_eq!(physical.space_hard_break_ends, [line_end]);
+            for offset in space_start..=line_end {
+                assert_eq!(physical.display_index(offset), offset);
+                assert_eq!(physical.source_index(offset), offset);
+            }
+
+            let merged = make_projection(text, RenderMode::Live, true, show_br);
+            assert_eq!(merged.display.as_ref(), if show_br { "甲   乙<br/>丙丁" } else { "甲   乙丙丁" });
+            assert_eq!(merged.space_hard_break_ends, [line_end]);
+            assert_eq!(merged.hard_break_sources.len(), 3);
+            assert_eq!(merged.hard_break_sources[0], line_end..line_end + "\r\n".len());
+            assert_eq!(merged.display_range(&(space_start..line_end)), space_start..line_end);
+            assert_eq!(merged.display_index(line_end + "\r\n".len()), line_end);
+        }
+
+        let source = make_projection(&text[..line_end], RenderMode::Source, false, true);
+        assert_eq!(source.display.as_ref(), "甲   ");
+        assert!(source.space_hard_break_ends.is_empty());
+    }
+
+    #[test]
     fn show_br_tags_collapse_whitespace_and_merge_soft_breaks_keep_mapping() {
         use super::ProjectionOptions;
         let theme = crate::ui::theme::presets::preset(crate::ui::theme::presets::ThemeId::Light);
@@ -3590,8 +3794,8 @@ mod tests {
                 ..ProjectionOptions::default()
             },
         );
-        assert_eq!(merged.display.as_ref(), "hello world 中文段落硬换");
-        assert_eq!(merged.hard_breaks, vec!["hello world 中文段落".len()]);
+        assert_eq!(merged.display.as_ref(), "hello world 中文段落  硬换");
+        assert_eq!(merged.hard_breaks, vec!["hello world 中文段落  ".len()]);
         assert!(merged.needs_rich_layout());
         assert_eq!(
             merged.source_index(merged.display.find("硬换").unwrap()),

@@ -28,7 +28,7 @@ impl EditorView {
         let focus = self.editor.focus.clone();
         self.editor.layouts.borrow_mut().clear();
         self.editor.active_picture_wraps.borrow_mut().clear();
-        self.picture.preview_bands.borrow_mut().clear();
+        self.picture.preview_bounds.borrow_mut().clear();
         // 保留上一帧测量供当前渲染参考，淘汰已滚出视口的旧坐标。
         self.table
             .metrics

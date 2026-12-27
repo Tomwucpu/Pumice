@@ -196,11 +196,12 @@ impl EditorView {
         }
         self.editor.expanded_inline = None;
         self.editor.reveal_freeze = None;
+        self.picture.clear_selection_retention();
         self.picture.dismissed = None;
         self.picture.collapse_anchor = None;
         self.picture.pending_expand_reveal = None;
         self.picture.deferred_caret_reveal = None;
-        self.picture.preview_bands.borrow_mut().clear();
+        self.picture.preview_bounds.borrow_mut().clear();
         self.editor.selection = after;
         let after_line = self.editor.doc.line_at(after.head);
         if self.editor.source {

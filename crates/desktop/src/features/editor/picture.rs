@@ -15,19 +15,36 @@ use gpui::{http_client::Inner as HttpBodyInner, prelude::*, *};
 use pumice_core::{Markdown, PictureSizing, Selection};
 use pumice_storage::{ResolvedPicture, image_size_of};
 
-use super::{layout, lightbox::Lightbox};
+use super::{layout, lightbox::Lightbox, reveal::PictureEdit};
 
-/// 块级图片预览行在屏幕上的几何带（用于区分点击图片本身与点击左右留白收起）。
+/// 图片预览的实测绘制框，用于拖选命中及顶层块级图片的左右留白检测。
 #[derive(Clone, Copy, Debug)]
-pub struct PicturePreviewBand {
-    pub(super) row_bounds: Bounds<Pixels>,
-    pub(super) frame_left: Pixels,
-    pub(super) frame_right: Pixels,
+pub struct PicturePreviewBounds {
+    pub(super) frame: Bounds<Pixels>,
+    pub(super) dismiss_in_margin: bool,
+}
+
+impl PicturePreviewBounds {
+    pub(super) fn drag_endpoint(
+        self,
+        position: Point<Pixels>,
+        anchor: usize,
+        source: &Range<usize>,
+    ) -> Option<usize> {
+        // 命中预览时取拖选方向上较远的源码边界，让图片的源码包含在选区内。
+        self.frame
+            .contains(&position)
+            .then_some(if anchor >= source.end {
+                source.start
+            } else {
+                source.end
+            })
+    }
 }
 
 /// 编辑器内图片选中、尺寸探测、真实绘制框、解码缓存与灯箱的统一运行态容器。
 pub(super) struct PictureRuntimeState {
-    pub(super) selected: Option<usize>,
+    pub(super) selected: Option<PictureEdit>,
     /// 用户通过 `Esc` 或点击左右留白显式收起的图片起点（在下次点击该图或移动光标/编辑时清除）。
     pub(super) dismissed: Option<usize>,
     pub(super) sizes: RefCell<HashMap<PathBuf, Option<(u32, u32)>>>,
@@ -35,7 +52,7 @@ pub(super) struct PictureRuntimeState {
     pub(super) pending_probes: RefCell<Vec<PathBuf>>,
     pub(super) probe_scheduled: Cell<bool>,
     pub(super) boxes: RefCell<HashMap<usize, (f32, f32)>>,
-    pub(super) preview_bands: RefCell<HashMap<usize, PicturePreviewBand>>,
+    pub(super) preview_bounds: RefCell<HashMap<usize, PicturePreviewBounds>>,
     pub(super) pending_relayouts: RefCell<Vec<usize>>,
     /// 图片收起过程中的视口锚定策略（点下方正文钉住下方正文；其余锚定图片原位归位）。
     pub(super) collapse_anchor: Option<super::source_reveal::RevealAnchorIntent>,
@@ -57,7 +74,7 @@ impl PictureRuntimeState {
             pending_probes: RefCell::new(Vec::new()),
             probe_scheduled: Cell::new(false),
             boxes: RefCell::new(HashMap::new()),
-            preview_bands: RefCell::new(HashMap::new()),
+            preview_bounds: RefCell::new(HashMap::new()),
             pending_relayouts: RefCell::new(Vec::new()),
             collapse_anchor: None,
             pending_expand_reveal: None,
@@ -67,12 +84,22 @@ impl PictureRuntimeState {
         }
     }
 
+    pub(super) fn select_explicitly(&mut self, start: usize) {
+        self.selected = Some(PictureEdit::Explicit(start));
+    }
+
+    pub(super) fn clear_selection_retention(&mut self) {
+        if matches!(self.selected, Some(PictureEdit::Selection(_))) {
+            self.selected = None;
+        }
+    }
+
     /// 文档路径变更时清空本地尺寸与框缓存，供重新探测。
     pub(super) fn clear_for_path_change(&self) {
         self.sizes.borrow_mut().clear();
         self.probing.borrow_mut().clear();
         self.boxes.borrow_mut().clear();
-        self.preview_bands.borrow_mut().clear();
+        self.preview_bounds.borrow_mut().clear();
     }
 
     /// 切换/重载文档时清空全部文档级图片选中、探测与解码缓存（调用方需先关闭灯箱）。
@@ -83,7 +110,7 @@ impl PictureRuntimeState {
         self.probing.borrow_mut().clear();
         self.pending_probes.borrow_mut().clear();
         self.boxes.borrow_mut().clear();
-        self.preview_bands.borrow_mut().clear();
+        self.preview_bounds.borrow_mut().clear();
         self.pending_relayouts.borrow_mut().clear();
         self.collapse_anchor = None;
         self.pending_expand_reveal = None;
@@ -108,7 +135,7 @@ pub trait PictureHost: Sized + 'static {
     fn slice_doc(&self, range: Range<usize>) -> String;
     fn zoom_scale(&self) -> f32;
     fn record_picture_box(&self, start: usize, w: f32, h: f32);
-    fn record_picture_preview_band(&self, _start: usize, _band: PicturePreviewBand) {}
+    fn record_picture_preview_bounds(&self, _start: usize, _bounds: PicturePreviewBounds) {}
     fn select_picture(
         &mut self,
         start: usize,
@@ -602,33 +629,38 @@ pub(super) fn render_block_picture_preview<H: PictureHost>(
         })
         .child(image);
 
-    let mut row = div()
+    div()
         .relative()
         .w_full()
         .flex()
         .justify_center()
-        .child(frame);
-    if !measure_only {
-        let band_owner = entity.clone();
-        row = row.child(
-            canvas(
-                move |bounds, _, cx| {
-                    let frame_w = px(w);
-                    let margin = ((bounds.size.width - frame_w) * 0.5).max(px(0.));
-                    let band = PicturePreviewBand {
-                        row_bounds: bounds,
-                        frame_left: bounds.left() + margin,
-                        frame_right: bounds.left() + margin + frame_w,
-                    };
-                    band_owner.read(cx).record_picture_preview_band(start, band);
+        .child(frame.when(!measure_only, |el| {
+            el.child(picture_preview_measurement(entity, start, true))
+        }))
+        .into_any_element()
+}
+
+/// 在绘制框内部测量，避免用整行坐标误判预览左右的正文。
+fn picture_preview_measurement<H: PictureHost>(
+    entity: &Entity<H>,
+    start: usize,
+    dismiss_in_margin: bool,
+) -> impl IntoElement {
+    let owner = entity.clone();
+    canvas(
+        move |frame, _, cx| {
+            owner.read(cx).record_picture_preview_bounds(
+                start,
+                PicturePreviewBounds {
+                    frame,
+                    dismiss_in_margin,
                 },
-                |_, (), _, _| (),
-            )
-            .absolute()
-            .inset_0(),
-        );
-    }
-    row.into_any_element()
+            );
+        },
+        |_, (), _, _| (),
+    )
+    .absolute()
+    .inset_0()
 }
 
 pub fn append_picture_decorations<H: PictureHost>(
@@ -692,7 +724,12 @@ pub fn append_picture_decorations<H: PictureHost>(
                 });
             });
 
-        let frame = frame.child(image).into_any_element();
+        let frame = frame
+            .child(image)
+            .when(!measure_only, |el| {
+                el.child(picture_preview_measurement(entity, start, false))
+            })
+            .into_any_element();
         line = line.child(if picture.block {
             div().w_full().flex().justify_center().child(frame)
         } else if inline_flow {
@@ -718,9 +755,28 @@ fn data_uri_resource(mime: &str, bytes: &[u8]) -> Resource {
 
 #[cfg(test)]
 mod tests {
+    use gpui::{Bounds, point, px, size};
     use pumice_core::{Document, Markdown, ROW_CHUNK_BYTES, Rows};
 
-    use super::preview_belongs_to_span;
+    use super::{PicturePreviewBounds, preview_belongs_to_span};
+
+    #[test]
+    fn drag_over_preview_uses_far_source_boundary_in_both_directions() {
+        let preview = PicturePreviewBounds {
+            frame: Bounds::new(point(px(100.), px(20.)), size(px(40.), px(40.))),
+            dismiss_in_margin: true,
+        };
+        let picture = 10..35;
+        let inside = point(px(110.), px(30.));
+        let margin = point(px(90.), px(30.));
+        for anchor in [2, 10, 20] {
+            assert_eq!(preview.drag_endpoint(inside, anchor, &picture), Some(picture.end));
+        }
+        for anchor in [35, 40] {
+            assert_eq!(preview.drag_endpoint(inside, anchor, &picture), Some(picture.start));
+        }
+        assert_eq!(preview.drag_endpoint(margin, 2, &picture), None);
+    }
 
     #[test]
     fn picture_preview_has_one_owner_across_row_chunks() {

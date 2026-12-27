@@ -67,8 +67,12 @@ impl PictureHost for EditorView {
         }
     }
 
-    fn record_picture_preview_band(&self, start: usize, band: super::picture::PicturePreviewBand) {
-        self.picture.preview_bands.borrow_mut().insert(start, band);
+    fn record_picture_preview_bounds(
+        &self,
+        start: usize,
+        bounds: super::picture::PicturePreviewBounds,
+    ) {
+        self.picture.preview_bounds.borrow_mut().insert(start, bounds);
     }
 
     fn select_picture(
@@ -90,7 +94,7 @@ impl PictureHost for EditorView {
         self.picture.dismissed = None;
         self.picture.collapse_anchor = None;
         self.picture.deferred_caret_reveal = None;
-        self.picture.selected = Some(start);
+        self.picture.select_explicitly(start);
         let range = alt_range.unwrap_or(start..start);
         self.editor.selection = Selection {
             anchor: range.start,

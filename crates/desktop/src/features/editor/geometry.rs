@@ -224,14 +224,12 @@ impl Geometry {
 
     /// 计算源偏移区间在当前行中对应的屏幕矩形列表（供悬浮卡片锚定使用）。
     pub fn source_span_bounds(&self, source_span: &Range<usize>) -> Option<Bounds<Pixels>> {
-        let projection = self.projection();
-        let d_start = projection.display_index(source_span.start);
-        let d_end = projection.display_index(source_span.end);
-        if d_start >= d_end {
+        let display = self.projection().display_range(source_span);
+        if display.is_empty() {
             return None;
         }
         let mut union: Option<Bounds<Pixels>> = None;
-        self.for_each_display_span(&(d_start..d_end), |rect| {
+        self.for_each_display_span(&display, |rect| {
             union = Some(match union {
                 Some(acc) => acc.union(&rect),
                 None => rect,
@@ -565,6 +563,27 @@ impl Geometry {
         None
     }
 
+    fn rich_subline_for_caret(
+        &self,
+        sublines: &[RichSubline],
+        source: usize,
+        display: usize,
+    ) -> Option<usize> {
+        // 合并段落里换行前后的显示偏移相同，按源偏移把硬换行前的光标留在空格之后。
+        let at_space_break = self
+            .projection()
+            .space_hard_break_ends
+            .binary_search(&source)
+            .is_ok();
+        sublines
+            .iter()
+            .position(|sub| {
+                display < sub.display_range.end
+                    || at_space_break && display == sub.display_range.end
+            })
+            .or_else(|| sublines.len().checked_sub(1))
+    }
+
     pub fn position(&self, source: usize) -> Option<Point<Pixels>> {
         let projection = self.projection();
         if projection.display.is_empty() {
@@ -581,16 +600,13 @@ impl Geometry {
                 Some(point(caret.x + self.bounds.left(), top + caret.y))
             }
             RowLayout::Rich(sublines) => {
-                let last = sublines.len().checked_sub(1)?;
-                let mut y = self.bounds.top();
-                for (sub_ix, sub) in sublines.iter().enumerate() {
-                    if display < sub.display_range.end || sub_ix == last {
-                        let x = Self::rich_caret_x(sub, display, projection);
-                        return Some(point(self.bounds.left() + x, y + sub.extra_top));
-                    }
-                    y += sub.height(self.line_height);
-                }
-                None
+                let index = self.rich_subline_for_caret(sublines, source, display)?;
+                let sub = &sublines[index];
+                let x = Self::rich_caret_x(sub, display, projection);
+                let y = sublines[..index].iter().fold(self.bounds.top(), |y, line| {
+                    y + line.height(self.line_height)
+                });
+                Some(point(self.bounds.left() + x, y + sub.extra_top))
             }
         }
     }
@@ -647,7 +663,25 @@ impl Geometry {
                     || if local.x >= (target_chunk.x_start + target_chunk.x_end) / 2. { target_chunk.display_range.len() } else { 0 },
                     |text| text.unwrapped_layout.closest_index_for_x((local.x - target_chunk.x_start).max(px(0.))),
                 );
-                projection.source_index(target_chunk.display_range.start + within)
+                let display = target_chunk.display_range.start + within;
+                // 点击行尾右侧时停在换行符之前，下一行仍用其自己的源码起点。
+                if display == sub.display_range.end
+                    && !projection.space_hard_break_ends.is_empty()
+                    && let Some((_, source)) = projection
+                        .hard_breaks
+                        .iter()
+                        .zip(&projection.hard_break_sources)
+                        .find(|(end, source)| {
+                            **end == display
+                                && projection
+                                    .space_hard_break_ends
+                                    .binary_search(&source.start)
+                                    .is_ok()
+                        })
+                {
+                    return source.start;
+                }
+                projection.source_index(display)
             }
         }
     }
@@ -669,14 +703,7 @@ impl Geometry {
                     return None;
                 }
                 let display = projection.display_index(source);
-                let last = sublines.len() - 1;
-                let mut cur_ix = last;
-                for (ix, sub) in sublines.iter().enumerate() {
-                    if display < sub.display_range.end || ix == last {
-                        cur_ix = ix;
-                        break;
-                    }
-                }
+                let cur_ix = self.rich_subline_for_caret(sublines, source, display)?;
                 let target_ix = if forward {
                     (cur_ix + 1 < sublines.len()).then_some(cur_ix + 1)?
                 } else {
@@ -841,7 +868,7 @@ impl Geometry {
         {
             return;
         }
-        let display = projection.display_index(range.start)..projection.display_index(range.end);
+        let display = projection.display_range(&range);
         // 按已排版子行求交，避免用浮点行高累加来判断选区是否到达末行。
         if !display.is_empty() {
             self.for_each_display_span(&display, &mut paint);
@@ -1163,12 +1190,13 @@ mod tests {
     use std::rc::Rc;
 
     use gpui::{Bounds, SharedString, point, px, size};
-    use pumice_core::{Markdown, MarkdownOptions, Selection};
+    use pumice_core::{Document, Markdown, MarkdownOptions, Selection};
 
     use super::Geometry;
     use crate::features::editor::{
         layout::RenderMode,
-        projection::{Projection, RichChunk, RichSubline, RowLayout},
+        projection::{Projection, ProjectionOptions, RichChunk, RichSubline, RowLayout},
+        reveal::{VisualStep, step_visual_selection},
         state::{ShapeEntry, ShapeKey},
     };
     use crate::ui::theme::{self, EditorScale};
@@ -1240,6 +1268,100 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn merged_hard_break_spaces_keep_distinct_caret_and_selection_positions() {
+        let text = "**甲**   \r\n乙";
+        let doc = Document::new(text);
+        let md = Markdown::parse(text);
+        let theme = theme::light();
+        let projection = Projection::new_with_options(
+            text,
+            0,
+            Some(&md),
+            &[],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+            ProjectionOptions {
+                merge_soft_breaks: true,
+                ..Default::default()
+            },
+        );
+        let space_start = "**甲**".len();
+        let line_end = doc.line_end(0);
+        let display_break = projection.display_index(line_end);
+        let line_height = px(20.);
+        let glyph_width = px(8.);
+        let sublines = [0..display_break, display_break..projection.display.len()]
+            .into_iter()
+            .map(|range| RichSubline {
+                display_range: range.clone(),
+                extra_top: px(0.),
+                extra_bottom: px(0.),
+                code_pills: Vec::new(),
+                trailing_pad: px(0.),
+                chunks: projection.display[range.clone()]
+                    .char_indices()
+                    .enumerate()
+                    .map(|(index, (offset, ch))| RichChunk {
+                        display_range: range.start + offset..range.start + offset + ch.len_utf8(),
+                        x_start: glyph_width * index as f32,
+                        x_end: glyph_width * (index + 1) as f32,
+                        y_offset: px(0.),
+                        shaped: None,
+                        formula: None,
+                        formula_scale: 1.,
+                        ruby: None,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let geometry = Geometry {
+            bounds: Bounds::new(point(px(0.), px(0.)), size(px(80.), line_height * 2.)),
+            shape: Rc::new(ShapeEntry {
+                key: ShapeKey::default(),
+                layout: RowLayout::Rich(sublines),
+                projection,
+                bg_spans: Vec::new(),
+            }),
+            line_height,
+            selection: theme.states.sel.into(),
+        };
+        for offset in space_start..=line_end {
+            let x = glyph_width * (offset - space_start + 1) as f32;
+            assert_eq!(geometry.position(offset), Some(point(x, px(0.))));
+            assert_eq!(geometry.byte_at(point(x, px(10.))), offset);
+            if offset == line_end {
+                break;
+            }
+            assert_eq!(
+                step_visual_selection(&doc, &md, space_start, offset, true, 0, line_end),
+                Some(VisualStep::Offset(offset + 1)),
+            );
+            assert_eq!(
+                step_visual_selection(&doc, &md, line_end, offset + 1, false, 0, line_end),
+                Some(VisualStep::Offset(offset)),
+            );
+            let mut rects = Vec::new();
+            geometry.for_each_selection_rect(
+                Selection { anchor: offset + 1, head: offset },
+                |rect| rects.push(rect),
+            );
+            assert_eq!(rects, [Bounds::new(point(x, px(0.)), size(glyph_width, line_height))]);
+        }
+        assert_eq!(geometry.byte_at(point(px(50.), px(10.))), line_end);
+        assert_eq!(geometry.position(doc.line_start(1)), Some(point(px(0.), line_height)));
+        assert_eq!(geometry.byte_at(point(px(0.), px(30.))), doc.line_start(1));
     }
 
     #[test]
@@ -1373,65 +1495,86 @@ mod tests {
     }
 
     #[test]
-    fn click_inside_collapsed_entity_can_stop_before_hidden_closing_marker() {
+    fn clicking_entity_glyph_uses_its_source_boundaries() {
         let theme = theme::light();
         let text = "**&copy;**";
         let md = Markdown::parse(text);
-        let projection = Projection::new(
-            text,
-            0,
-            Some(&md),
-            &[],
-            None,
-            RenderMode::Live,
-            false,
-            &[],
-            None,
-            None,
-            None,
-            &theme,
-            EditorScale::default(),
-            &[],
-            None,
-        );
-        assert_eq!(projection.display.as_ref(), "©");
-        let line_height = projection.line_height;
-        let displayed = 0..projection.display.len();
-        let geometry = Geometry {
-            bounds: Bounds::new(point(px(0.), px(0.)), size(px(80.), line_height)),
-            shape: Rc::new(ShapeEntry {
-                key: ShapeKey::default(),
-                layout: RowLayout::Rich(vec![RichSubline {
-                    display_range: displayed.clone(),
-                    extra_top: px(0.),
-                    extra_bottom: px(0.),
-                    code_pills: Vec::new(),
-                    trailing_pad: px(0.),
-                    chunks: vec![RichChunk {
-                        display_range: displayed,
-                        x_start: px(0.),
-                        x_end: px(16.),
+        let make_geometry = |revealed: &[std::ops::Range<usize>]| {
+            let projection = Projection::new(
+                text,
+                0,
+                Some(&md),
+                revealed,
+                None,
+                RenderMode::Live,
+                false,
+                &[],
+                None,
+                None,
+                None,
+                &theme,
+                EditorScale::default(),
+                &[],
+                None,
+            );
+            let line_height = projection.line_height;
+            let mut x = px(0.);
+            let chunks = projection
+                .display
+                .char_indices()
+                .map(|(offset, ch)| {
+                    let x_start = x;
+                    x += px(16.);
+                    RichChunk {
+                        display_range: offset..offset + ch.len_utf8(),
+                        x_start,
+                        x_end: x,
                         y_offset: px(0.),
                         shaped: None,
                         formula: None,
                         formula_scale: 1.0,
                         ruby: None,
-                    }],
-                }]),
-                projection,
-                bg_spans: Vec::new(),
-            }),
-            line_height,
-            selection: theme.states.sel.into(),
+                    }
+                })
+                .collect();
+            Geometry {
+                bounds: Bounds::new(point(px(0.), px(0.)), size(x, line_height)),
+                shape: Rc::new(ShapeEntry {
+                    key: ShapeKey::default(),
+                    layout: RowLayout::Rich(vec![RichSubline {
+                        display_range: 0..projection.display.len(),
+                        extra_top: px(0.),
+                        extra_bottom: px(0.),
+                        code_pills: Vec::new(),
+                        trailing_pad: px(0.),
+                        chunks,
+                    }]),
+                    projection,
+                    bg_spans: Vec::new(),
+                }),
+                line_height,
+                selection: theme.states.sel.into(),
+            }
         };
 
+        let collapsed = make_geometry(&[]);
+        assert_eq!(collapsed.projection().display.as_ref(), "©");
         // 字形右半边的一般命中会跳过隐藏的 **，单击时应取实体自己的右边界。
-        let point = point(px(12.), px(6.));
-        let hit_byte = geometry.byte_at(point);
+        let right = point(px(12.), px(6.));
+        let hit_byte = collapsed.byte_at(right);
         assert_eq!(hit_byte, text.len());
-        let range = geometry.replacement_at(point).unwrap();
+        let range = collapsed.replacement_at(right).unwrap();
         assert_eq!(range, 2..8);
         assert_eq!(hit_byte.clamp(range.start, range.end), 8);
+
+        // 展开后点解码预览的任意一侧，光标均落到可编辑的 `&` 前。
+        let expanded = make_geometry(std::slice::from_ref(&range));
+        assert_eq!(expanded.projection().display.as_ref(), "©&copy;");
+        assert_eq!(expanded.position(range.start).unwrap().x, px(16.));
+        for click in [point(px(4.), px(6.)), right] {
+            assert_eq!(expanded.byte_at(click), range.start);
+            assert!(expanded.replacement_at(click).is_none());
+        }
     }
 
     #[test]

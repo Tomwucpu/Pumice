@@ -15,7 +15,7 @@ use super::{
     EditorRowSpan, InlineMathPreview,
     list_marks::{render_list_bullet, resolve_live_list_alignment},
     popovers::render_single_line_footnote_returns,
-    text_layer::render_text_layer,
+    text_layer::{paint_source_space_marker, render_text_layer},
 };
 use super::super::{
     EditorView, alert_meta,
@@ -417,6 +417,9 @@ impl EditorView {
 
         let current = self.editor.current_hit();
         let in_code = mode.is_source() && code_meta.is_some();
+        let source_space_marker = (mode.is_source() && !in_code && last_row_of_line)
+            .then(|| source_space_marker_offset(line_text, line_end, &span))
+            .flatten();
         let list_indent_hide = (!in_code && !empty_placeholder)
             .then_some(live_list_indent_hide)
             .flatten()
@@ -638,7 +641,7 @@ impl EditorView {
                 proj_opts,
             );
             for (range, image) in math_images {
-                let display = projection.display_index(range.start)..projection.display_index(range.end);
+                let display = projection.display_range(&range);
                 if !display.is_empty() {
                     projection.attach_formula(display, image);
                 }
@@ -704,7 +707,7 @@ impl EditorView {
             RowLayout::Rich(sublines) => sublines.first().map_or(px(0.), |sub| sub.extra_top),
             RowLayout::Wrapped(_) => px(0.),
         };
-        let text_el = render_text_layer(&shape_entry, line_height);
+        let text_el = render_text_layer(&shape_entry, line_height, theme);
         let preview_shape = shape_entry.clone();
         let layouts = self.editor.layouts.clone();
         let focus = self.editor.focus.clone();
@@ -728,7 +731,7 @@ impl EditorView {
                     &theme,
                 ),
             },
-            move |bounds, geometry, window, _| {
+            move |bounds, geometry, window, cx| {
                 if !readonly && mode.is_source() && active && focus.is_focused(window) {
                     window.paint_quad(fill(
                         Bounds::new(
@@ -741,6 +744,17 @@ impl EditorView {
                 geometry.paint_code_pills(&theme, window);
                 geometry.paint_bg_spans(window);
                 geometry.paint_selection(selection, window);
+                if let Some(origin) = source_space_marker.and_then(|offset| geometry.position(offset))
+                {
+                    paint_source_space_marker(
+                        origin,
+                        geometry.projection().font_size,
+                        line_height,
+                        &theme,
+                        window,
+                        cx,
+                    );
+                }
                 if rule {
                     window.paint_quad(fill(
                         Bounds::new(
@@ -1217,8 +1231,7 @@ impl EditorView {
                 proj_opts,
             );
             for (range, image) in math_images {
-                let display =
-                    projection.display_index(range.start)..projection.display_index(range.end);
+                let display = projection.display_range(&range);
                 if !display.is_empty() {
                     projection.attach_formula(display, image);
                 }
@@ -1228,7 +1241,7 @@ impl EditorView {
         let line_height = shape_entry.projection.line_height;
         let font_size = shape_entry.projection.font_size;
         let height = shape_entry.layout.height(line_height);
-        let text_el = render_text_layer(&shape_entry, line_height);
+        let text_el = render_text_layer(&shape_entry, line_height, theme);
         let layouts = self.editor.layouts.clone();
         let focus = self.editor.focus.clone();
         let focus_prepaint = focus.clone();
@@ -1413,14 +1426,23 @@ impl EditorView {
         {
             let (_, result) = self.fetch_inline_math(formula, em, dark, !measure_only, false);
             if let Some(Ok(image)) = result {
-                let display = projection.display_index(formula.range.start)
-                    ..projection.display_index(formula.range.end);
+                let display = projection.display_range(&formula.range);
                 if !display.is_empty() {
                     projection.attach_formula(display, image);
                 }
             }
         }
     }
+}
+
+/// 源码模式将箭头叠在物理行最后一个空格上，分片仍按原始字节确定归属。
+fn source_space_marker_offset(text: &str, line_end: usize, span: &Range<usize>) -> Option<usize> {
+    if span.end != line_end || !text.ends_with("  ") || text.trim().is_empty() {
+        return None;
+    }
+    line_end
+        .checked_sub(1)
+        .filter(|offset| span.contains(offset))
 }
 
 fn render_source_row(
@@ -1463,7 +1485,26 @@ fn segment_owns_caret(span: &Range<usize>, row_end: usize, head: usize) -> bool 
 
 #[cfg(test)]
 mod tests {
-    use super::segment_owns_caret;
+    use super::{segment_owns_caret, source_space_marker_offset};
+
+    #[test]
+    fn source_space_marker_uses_only_the_last_real_space() {
+        let start = 10;
+        for (text, show_marker) in [
+            ("汉字  ", true),
+            ("**汉字**   ", true),
+            ("汉字 ", false),
+            ("汉字\t", false),
+            ("   ", false),
+        ] {
+            let end = start + text.len();
+            let expected = show_marker.then_some(end - 1);
+            assert_eq!(source_space_marker_offset(text, end, &(start..end)), expected);
+            // 超长行分片正好从最后一个空格开始时，仍只在该分片绘制一次。
+            assert_eq!(source_space_marker_offset(text, end, &(end - 1..end)), expected);
+            assert_eq!(source_space_marker_offset(text, end, &(start..end - 1)), None);
+        }
+    }
 
     #[test]
     fn inline_picture_segments_have_one_caret_at_each_boundary() {

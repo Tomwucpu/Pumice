@@ -4,7 +4,7 @@ use gpui::*;
 use pumice_core::Selection;
 
 use super::super::{
-    EditorView, layout,
+    EditorView, layout, reveal,
     state::{
         code_block_body_lines, code_block_copy_range, is_hidden_fence_line,
         is_hidden_math_fence_line,
@@ -276,6 +276,7 @@ impl EditorView {
             return;
         }
         self.editor.reveal_freeze = None;
+        self.picture.clear_selection_retention();
         if !self.editor.source && table::grid_select_all(self, cx) {
             return;
         }
@@ -352,6 +353,16 @@ impl EditorView {
         self.editor.cancel_scroll_animations();
         let head = self.editor.selection.head;
         let range = self.editor.selection.range();
+        let prev_picture = self.active_picture_start(true);
+        // 已展开的图片源码按字素扩选，避免在边界处把可见源码当作折叠图片跳过。
+        let extending_picture_source = select
+            && prev_picture
+                .and_then(|start| reveal::picture_by_start(self.editor.view_syntax()?, start))
+                .is_some_and(|pic| match kind {
+                    "left" => pic.range.start < head && head <= pic.range.end,
+                    "right" => pic.range.contains(&head),
+                    _ => false,
+                });
         let prev_math_edit = self.math.edit;
         let line = self.editor.doc.line_at(head);
         let start = self.editor.doc.line_start(line);
@@ -387,6 +398,7 @@ impl EditorView {
                     self.next_visible_line(line, false)
                         .map_or(head, |prev| self.editor.doc.line_end(prev))
                 } else if select
+                    && !extending_picture_source
                     && !self.editor.source
                     && let Some(syntax) = self.editor.view_syntax()
                     && let Some(step) = super::super::reveal::step_visual_selection(
@@ -416,6 +428,7 @@ impl EditorView {
                     self.next_visible_line(line, true)
                         .map_or(head, |next| self.live_content_start(next))
                 } else if select
+                    && !extending_picture_source
                     && !self.editor.source
                     && let Some(syntax) = self.editor.view_syntax()
                     && let Some(step) = super::super::reveal::step_visual_selection(
@@ -681,16 +694,26 @@ impl EditorView {
         let prev_html = (!self.editor.source)
             .then(|| self.html_block_at(head).map(|b| b.range.start))
             .flatten();
-        let prev_picture = (!self.editor.source)
-            .then(|| self.active_picture_start(true))
-            .flatten();
         self.picture.dismissed = None;
         self.picture.pending_expand_reveal = None;
+        let retained_picture = if select {
+            let selection = Selection {
+                anchor: self.editor.selection.anchor,
+                head: endpoint,
+            };
+            self.retain_picture_for_selection(prev_picture, selection)
+        } else {
+            self.picture.clear_selection_retention();
+            None
+        };
         let leaving_picture = prev_picture.filter(|&pic_start| {
+            if retained_picture == Some(pic_start) {
+                return false;
+            }
             let still_on = self
                 .editor
                 .view_syntax()
-                .and_then(|s| s.pictures.iter().find(|p| p.range.start == pic_start))
+                .and_then(|s| reveal::picture_by_start(s, pic_start))
                 .is_some_and(|pic| {
                     if pic.block {
                         let line = self.editor.doc.line_at(endpoint.min(self.editor.doc.len()));

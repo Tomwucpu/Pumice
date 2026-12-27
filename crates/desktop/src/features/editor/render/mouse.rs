@@ -5,11 +5,26 @@ use gpui::{prelude::*, *};
 use super::super::{
     EditorEvent, EditorView, code_block,
     geometry::{hit, nearest_prose_hit},
+    reveal,
     state::{TextDrag, emoji_click_selection},
 };
 use crate::features::table;
 
 impl EditorView {
+    pub(in super::super) fn hit_revealed_picture_preview(&self, pos: Point<Pixels>) -> Option<usize> {
+        let freeze = self.active_reveal_freeze()?;
+        let syntax = self.editor.view_syntax()?;
+        if !self.editor.list.viewport_bounds().contains(&pos) {
+            return None;
+        }
+        let previews = self.picture.preview_bounds.borrow();
+        freeze.pictures.iter().find_map(|start| {
+            let preview = previews.get(start)?;
+            let picture = reveal::picture_by_start(syntax, *start)?;
+            preview.drag_endpoint(pos, self.editor.selection.anchor, &picture.range)
+        })
+    }
+
     /// 跨正文、GFM 表格与 HTML 块（含 HTML `<table>`）的统一文档坐标命中入口。
     ///
     /// 优先按当前可见帧的同行带精确命中（含表格左右页边距同行首/尾定位），
@@ -69,16 +84,17 @@ impl EditorView {
                 let margin_dismiss_pic = if !readonly && !this.editor.source {
                     this.active_picture_start(this.is_edit_focused(window))
                         .and_then(|active_pic| {
-                            let band = this
+                            let preview = this
                                 .picture
-                                .preview_bands
+                                .preview_bounds
                                 .borrow()
                                 .get(&active_pic)
                                 .copied()?;
-                            (event.position.y >= band.row_bounds.top()
-                                && event.position.y <= band.row_bounds.bottom()
-                                && (event.position.x < band.frame_left
-                                    || event.position.x > band.frame_right))
+                            (preview.dismiss_in_margin
+                                && event.position.y >= preview.frame.top()
+                                && event.position.y <= preview.frame.bottom()
+                                && (event.position.x < preview.frame.left()
+                                    || event.position.x > preview.frame.right()))
                                 .then_some(active_pic)
                         })
                 } else {
@@ -361,14 +377,13 @@ impl EditorView {
             }),
         )
         .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-            if event.pressed_button.is_none()
+            if event.pressed_button != Some(MouseButton::Left)
                 && !matches!(this.editor.text_drag, TextDrag::Idle)
             {
                 this.html.press = None;
-                if this.end_text_drag() {
-                    this.prune_stale_inline_edits();
-                    cx.notify();
-                }
+                this.math.press = None;
+                this.suggest.emoji_press = None;
+                this.finish_text_drag(None, window, cx);
             }
             if this
                 .hover_tip.footnote_tip
@@ -404,7 +419,9 @@ impl EditorView {
                 this.html.press = None;
                 let scrolled = table::nudge_table_scroll_for_drag(this, event.position);
                 let anchor = this.editor.selection.anchor;
-                let offset = this.hit_document_offset(event.position, anchor, true);
+                let offset = this
+                    .hit_revealed_picture_preview(event.position)
+                    .or_else(|| this.hit_document_offset(event.position, anchor, true));
                 if let Some(offset) = offset {
                     let head = {
                         let (doc, _) = this.editor.view();
@@ -440,7 +457,7 @@ impl EditorView {
         .on_mouse_up(
             MouseButton::Left,
             cx.listener(|this, event: &MouseUpEvent, window, cx| {
-                let had_freeze = this.end_text_drag();
+                this.finish_text_drag(Some(event.position), window, cx);
                 if this.html.press.is_some() {
                     this.finish_html_press(Some(event.position), window, cx);
                 } else if let Some(start) = this.math.press.take() {
@@ -451,39 +468,16 @@ impl EditorView {
                     this.editor.caret_on = true;
                     this.editor.focus.focus(window);
                     cx.notify();
-                } else {
-                    this.prune_stale_inline_edits();
-                }
-                if had_freeze {
-                    let cur_pic = (!this.editor.source)
-                        .then(|| this.active_picture_start(this.is_edit_focused(window)))
-                        .flatten();
-                    if cur_pic.is_some() {
-                        this.picture.collapse_anchor = None;
-                    }
-                    this.sync_source_reveals_for(super::super::source_reveal::RevealKind::Picture, cur_pic);
-                    cx.notify();
                 }
             }),
         )
         .on_mouse_up_out(
             MouseButton::Left,
-            cx.listener(|this, _, window, cx| {
+            cx.listener(|this, event: &MouseUpEvent, window, cx| {
                 this.html.press = None;
-                let had_freeze = this.end_text_drag();
                 this.math.press = None;
                 this.suggest.emoji_press = None;
-                this.prune_stale_inline_edits();
-                if had_freeze {
-                    let cur_pic = (!this.editor.source)
-                        .then(|| this.active_picture_start(this.is_edit_focused(window)))
-                        .flatten();
-                    if cur_pic.is_some() {
-                        this.picture.collapse_anchor = None;
-                    }
-                    this.sync_source_reveals_for(super::super::source_reveal::RevealKind::Picture, cur_pic);
-                    cx.notify();
-                }
+                this.finish_text_drag(Some(event.position), window, cx);
             }),
         )
     }

@@ -47,6 +47,7 @@ impl EditorView {
             self.editor.doc.undo()
         };
         if let Some(selection) = result {
+            self.picture.clear_selection_retention();
             self.editor.open_details = detail_positions;
             self.diagram.apply_history_previews(shifted_diagram_previews);
             self.math.apply_history_previews(shifted_math_previews);
@@ -142,6 +143,12 @@ impl EditorView {
     }
 
     pub fn toggle_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_text_drag();
+        self.picture.selected = None;
+        self.picture.dismissed = None;
+        self.picture.collapse_anchor = None;
+        self.picture.pending_expand_reveal = None;
+        self.picture.deferred_caret_reveal = None;
         self.math.clear_edit_session();
         self.diagram.clear_edit_session();
         self.html.clear_edit_session(false);

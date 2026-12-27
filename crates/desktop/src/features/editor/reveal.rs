@@ -6,7 +6,7 @@
 //! - 鼠标按下与拖选全过程（`TextDrag::Pressed | TextDrag::Selecting`）严格锁定按下前
 //!   捕获的完整 [`RevealSnapshot`]，彻底消除按下、滑动与命中偏移反馈引发的闪烁；
 //! - 非空选区（拖选松手、双击/三击、`Shift+方向键`、`Ctrl+A`）默认保持行内富文本收起，
-//!   仅在「零不可见选区保护」或显式单元素编辑会话下保留对应单个元素展开。
+//!   仅在「零不可见选区保护」、显式编辑或选区继续覆盖已展开图片时维持对应源码。
 
 use std::ops::Range;
 
@@ -26,9 +26,32 @@ pub(super) struct RevealContext<'a> {
     pub expand_simple_block: bool,
     pub expanded_inline: Option<&'a Range<usize>>,
     pub math_edit: Option<(MathKind, usize)>,
-    pub selected_picture: Option<usize>,
+    pub selected_picture: Option<PictureEdit>,
     pub dismissed_picture: Option<usize>,
     pub ignore_line_break: bool,
+}
+
+/// 预览点击进入属性编辑，拖选或键盘扩选则允许选区跨过图片边界。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PictureEdit {
+    Explicit(usize),
+    Selection(usize),
+}
+
+impl PictureEdit {
+    fn start(self) -> usize {
+        match self {
+            Self::Explicit(start) | Self::Selection(start) => start,
+        }
+    }
+
+    fn retains(self, picture: &Picture, sel: &Range<usize>) -> bool {
+        self.start() == picture.range.start
+            && match self {
+                Self::Explicit(_) => is_explicit_edit_retained(&picture.range, sel),
+                Self::Selection(_) => picture_selection_retains(&picture.range, sel),
+            }
+    }
 }
 
 /// 按下鼠标瞬间捕获的完整展开快照。
@@ -349,16 +372,14 @@ pub(super) fn is_picture_revealed(
     freeze: Option<&RevealSnapshot>,
     pic: &Picture,
 ) -> bool {
-    if let Some(snap) = freeze {
-        return snap.pictures.contains(&pic.range.start);
-    }
     if ctx.dismissed_picture == Some(pic.range.start) {
         return false;
     }
+    if let Some(snap) = freeze {
+        return snap.pictures.contains(&pic.range.start);
+    }
     let sel = ctx.selection.range();
-    if ctx.selected_picture == Some(pic.range.start)
-        && is_explicit_edit_retained(&pic.range, &sel)
-    {
+    if ctx.selected_picture.is_some_and(|edit| edit.retains(pic, &sel)) {
         return true;
     }
     if !ctx.focused {
@@ -377,7 +398,50 @@ pub(super) fn is_picture_revealed(
     }
 }
 
-/// 普通投影和按下快照都按同一组选区端点查找可展开的图片。
+/// 拖选及键盘扩选只需与已展开图片的源码相交。
+fn picture_selection_retains(range: &Range<usize>, sel: &Range<usize>) -> bool {
+    !sel.is_empty() && range.start < sel.end && sel.start < range.end
+}
+
+/// 只从选区变化前已展开的候选中保留图片，完整覆盖折叠图片不会创建编辑态。
+pub(super) fn retain_revealed_picture(
+    syntax: &Markdown,
+    candidates: impl IntoIterator<Item = usize>,
+    selection: Selection,
+    dismissed: Option<usize>,
+) -> Option<usize> {
+    let sel = selection.range();
+    candidates.into_iter().find(|&start| {
+        dismissed != Some(start)
+            && picture_by_start(syntax, start)
+                .is_some_and(|picture| picture_selection_retains(&picture.range, &sel))
+    })
+}
+
+pub(super) fn picture_by_start(syntax: &Markdown, start: usize) -> Option<&Picture> {
+    let index = syntax
+        .pictures
+        .binary_search_by_key(&start, |p| p.range.start)
+        .ok()?;
+    syntax.pictures.get(index)
+}
+
+/// 冻结期间动画目标跟随按下时的图片，选区端点移出图片所在行也不会开始收起。
+pub(super) fn active_picture_start(
+    ctx: &RevealContext<'_>,
+    freeze: Option<&RevealSnapshot>,
+) -> Option<usize> {
+    if let Some(snap) = freeze {
+        return snap
+            .pictures
+            .iter()
+            .copied()
+            .find(|start| ctx.dismissed_picture != Some(*start));
+    }
+    revealed_pictures(ctx).first().map(|pic| pic.range.start)
+}
+
+/// 普通投影和按下快照共用图片查找，包含选区两端都已移出范围的显式展开图片。
 fn revealed_pictures<'a>(ctx: &RevealContext<'a>) -> Vec<&'a Picture> {
     let selection = ctx.selection.range();
     let probes = if ctx.composing || selection.is_empty() {
@@ -387,6 +451,13 @@ fn revealed_pictures<'a>(ctx: &RevealContext<'a>) -> Vec<&'a Picture> {
         [Some(selection.start..=selection.start), Some(selection.end..=selection.end)]
     };
     let mut pictures = Vec::new();
+    if let Some(picture) = ctx
+        .selected_picture
+        .and_then(|edit| picture_by_start(ctx.syntax, edit.start()))
+        && is_picture_revealed(ctx, None, picture)
+    {
+        pictures.push(picture);
+    }
     for probe in probes.into_iter().flatten() {
         let index = ctx.syntax.pictures.partition_point(|p| p.range.end < *probe.start());
         for picture in ctx.syntax.pictures[index..]
@@ -394,7 +465,7 @@ fn revealed_pictures<'a>(ctx: &RevealContext<'a>) -> Vec<&'a Picture> {
             .take_while(|p| p.range.start <= *probe.end())
         {
             if is_picture_revealed(ctx, None, picture)
-                && pictures.last().is_none_or(|last: &&Picture| last.range != picture.range)
+                && !pictures.iter().any(|other| other.range.start == picture.range.start)
             {
                 pictures.push(picture);
             }
@@ -428,7 +499,7 @@ pub(super) fn prune_stale_inline_edits(
     sel: &Range<usize>,
     math_edit: &mut Option<(MathKind, usize)>,
     emoji_edit: &mut Option<usize>,
-    selected_picture: &mut Option<usize>,
+    selected_picture: &mut Option<PictureEdit>,
 ) {
     if let Some((MathKind::Inline, start)) = *math_edit {
         let keep = syntax
@@ -459,10 +530,10 @@ pub(super) fn prune_stale_inline_edits(
             *emoji_edit = None;
         }
     }
-    if let Some(start) = *selected_picture {
+    if let Some(edit) = *selected_picture {
         let keep = syntax
-            .and_then(|s| s.pictures.iter().find(|p| p.range.start == start))
-            .is_some_and(|p| is_explicit_edit_retained(&p.range, sel));
+            .and_then(|s| picture_by_start(s, edit.start()))
+            .is_some_and(|p| edit.retains(p, sel));
         if !keep {
             *selected_picture = None;
         }
@@ -711,7 +782,7 @@ pub(super) fn step_visual_selection(
     }
 }
 
-/// 判断显式打开的行内元素编辑会话（行内公式/图片）在当前选区下是否仍应保留。
+/// 判断显式打开的行内公式编辑会话在当前选区下是否仍应保留。
 #[inline]
 fn is_explicit_edit_retained(range: &Range<usize>, sel: &Range<usize>) -> bool {
     sel.start >= range.start && sel.end <= range.end
@@ -920,10 +991,10 @@ mod tests {
     use pumice_core::{Document, Markdown, MarkdownOptions, MathKind, Selection};
 
     use super::{
-        RevealContext, TextDrag, VisualStep, active_caret_for_ws, active_freeze,
-        capture_press_snapshot, is_def_block_focused, is_inline_math_revealed, is_picture_revealed,
-        is_toc_editing, prune_stale_inline_edits, resolve_cell_reveals, resolve_line_reveals,
-        step_visual_selection,
+        PictureEdit, RevealContext, TextDrag, VisualStep, active_caret_for_ws, active_freeze,
+        active_picture_start, capture_press_snapshot, is_def_block_focused, is_inline_math_revealed,
+        is_picture_revealed, is_toc_editing, prune_stale_inline_edits, resolve_cell_reveals,
+        resolve_line_reveals, retain_revealed_picture, step_visual_selection,
     };
 
     fn make_ctx<'a>(doc: &'a Document, syntax: &'a Markdown, selection: Selection) -> RevealContext<'a> {
@@ -1197,7 +1268,7 @@ mod tests {
                 head: pic.range.start + 5,
             },
         );
-        pic_ctx.selected_picture = Some(pic.range.start);
+        pic_ctx.selected_picture = Some(PictureEdit::Explicit(pic.range.start));
         assert!(is_picture_revealed(&pic_ctx, None, pic));
         let pic_snap = capture_press_snapshot(&pic_ctx);
         assert!(pic_snap.pictures.contains(&pic.range.start));
@@ -1216,7 +1287,8 @@ mod tests {
         let mut ctx = make_ctx(&doc, &md, Selection { anchor: alt.start, head: alt.end });
         let span = 0..text.len();
         // 键盘选区、显式选图和保留选图的失焦状态都应冻结相同的图片与链接语法。
-        for (selected, focused) in [(None, true), (Some(picture.range.start), true), (Some(picture.range.start), false)] {
+        let explicit = Some(PictureEdit::Explicit(picture.range.start));
+        for (selected, focused) in [(None, true), (explicit, true), (explicit, false)] {
             ctx.selected_picture = selected;
             ctx.focused = focused;
             let snapshot = capture_press_snapshot(&ctx);
@@ -1225,6 +1297,84 @@ mod tests {
             assert!(initial.contains(&link.range));
             assert_eq!(initial, resolve_line_reveals(&ctx, Some(&snapshot), 0, 0, 0, &span, false));
             assert!(is_picture_revealed(&ctx, Some(&snapshot), picture));
+        }
+    }
+
+    #[test]
+    fn selection_retains_only_an_already_revealed_picture_after_drag() {
+        for (text, block) in [
+            ("前 ![图](local.png) 后", false),
+            ("前 <img src=\"local.png\" alt=\"图\"> 后", false),
+            ("前\n\n![图](local.png)\n\n后", true),
+            ("前\n\n<img src=\"local.png\" alt=\"图\">\n\n后", true),
+        ] {
+            let doc = Document::new(text);
+            let syntax = Markdown::parse(text);
+            let picture = &syntax.pictures[0];
+            let range = &picture.range;
+            let line = doc.line_at(range.start);
+            let line_start = doc.line_start(line);
+            assert_eq!(picture.block, block);
+            let opened = make_ctx(&doc, &syntax, Selection::caret(range.start + 1));
+            let snapshot = capture_press_snapshot(&opened);
+            assert_eq!(snapshot.pictures, [range.start]);
+
+            // 从邻接正文按下，光标先离开图片；动画目标及源码在拖选期间保持不动。
+            let outside = make_ctx(&doc, &syntax, Selection::caret(doc.len()));
+            assert_eq!(
+                active_picture_start(&outside, Some(&snapshot)),
+                Some(range.start)
+            );
+            assert!(is_picture_revealed(&outside, Some(&snapshot), picture));
+
+            for (anchor, head) in [
+                (range.start, range.end),
+                (range.end, range.start),
+                (0, range.end),
+                (doc.len(), range.start),
+                (0, doc.len()),
+                (doc.len(), 0),
+            ] {
+                let selection = Selection { anchor, head };
+                let mut ctx = make_ctx(&doc, &syntax, selection);
+                let retained = retain_revealed_picture(
+                    &syntax,
+                    snapshot.pictures.iter().copied(),
+                    selection,
+                    None,
+                );
+                assert_eq!(retained, Some(range.start));
+                assert!(!is_picture_revealed(&ctx, None, picture));
+                assert_eq!(
+                    retain_revealed_picture(&syntax, None, selection, None),
+                    None
+                );
+                ctx.selected_picture = retained.map(PictureEdit::Selection);
+                assert_eq!(active_picture_start(&ctx, None), Some(range.start));
+                assert!(is_picture_revealed(&ctx, None, picture));
+                assert_eq!(capture_press_snapshot(&ctx).pictures, [range.start]);
+                assert!(
+                    resolve_line_reveals(
+                        &ctx, None, line, range.start, line_start, range, false,
+                    )
+                    .contains(range)
+                );
+                ctx.dismissed_picture = Some(range.start);
+                assert!(!is_picture_revealed(&ctx, Some(&snapshot), picture));
+                assert_eq!(
+                    retain_revealed_picture(&syntax, retained, selection, ctx.dismissed_picture),
+                    None
+                );
+            }
+
+            // 仅接触源码边界的非空选区没有选中图片内容。
+            for (anchor, head) in [(0, range.start), (range.end, doc.len())] {
+                let selection = Selection { anchor, head };
+                assert_eq!(
+                    retain_revealed_picture(&syntax, Some(range.start), selection, None),
+                    None
+                );
+            }
         }
     }
 
@@ -1400,7 +1550,7 @@ mod tests {
         // 选区仍在各元素内部时维持编辑态。
         let mut math_edit = Some((MathKind::Inline, formula.range.start));
         let mut emoji_edit = Some(emoji.range.start);
-        let mut pic_edit = Some(pic.range.start);
+        let mut pic_edit = Some(PictureEdit::Explicit(pic.range.start));
         prune_stale_inline_edits(
             Some(&md),
             &(formula.content.start..formula.content.end),
@@ -1426,7 +1576,7 @@ mod tests {
             &mut None,
             &mut pic_edit,
         );
-        assert_eq!(pic_edit, Some(pic.range.start));
+        assert_eq!(pic_edit, Some(PictureEdit::Explicit(pic.range.start)));
 
         // 跨段选区覆盖整个文档时三者一并清理，避免松手后残留展开。
         prune_stale_inline_edits(

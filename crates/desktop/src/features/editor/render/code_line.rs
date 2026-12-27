@@ -187,7 +187,7 @@ impl EditorView {
             None
         };
 
-        let text_layer = render_text_layer(&shape_entry, line_height);
+        let text_layer = render_text_layer(&shape_entry, line_height, theme);
         let layouts = self.editor.layouts.clone();
         let focus = self.editor.focus.clone();
         let focus_prepaint = focus.clone();

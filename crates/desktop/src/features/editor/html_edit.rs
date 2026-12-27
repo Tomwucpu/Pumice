@@ -548,6 +548,9 @@ impl EditorView {
                 head: hit_src,
             };
             self.editor.selection = sel;
+            if let Some(snapshot) = pre_press_freeze {
+                self.retain_picture_for_selection(snapshot.pictures, sel);
+            }
             self.editor.text_drag = TextDrag::Idle;
             self.editor.reveal_freeze = None;
             self.html.press = None;

@@ -290,6 +290,7 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
 
     pub fn stop_blink(&mut self, cx: &mut Context<Self>) {
         self.blink.take();
+        let active_picture = self.active_picture_start(true);
         self.end_text_drag();
         self.editor.caret_on = true;
         self.suggest.clear_all();
@@ -302,7 +303,7 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
         // 灯箱或右键/浮层菜单打开导致的失焦需保留编辑态与源码展开。
         if !self.editor.source && self.picture.lightbox.is_none() {
             if !self.preserve_active_selection {
-                if let Some(pic_start) = self.active_picture_start(true) {
+                if let Some(pic_start) = active_picture {
                     let (picture_item, span_end_item) = self.picture_item_span(pic_start);
                     self.picture.selected = None;
                     self.picture.pending_expand_reveal = None;
@@ -398,25 +399,7 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
         }
         let syntax = self.editor.view_syntax()?;
         let ctx = self.reveal_context(syntax, true);
-        let freeze = self.active_reveal_freeze();
-        if let Some(start) = self.picture.selected
-            && let Some(pic) = syntax.pictures.iter().find(|p| p.range.start == start)
-            && reveal::is_picture_revealed(&ctx, freeze, pic)
-        {
-            return Some(pic.range.start);
-        }
-        let (doc, selection) = self.editor.view();
-        let head = match self.editor.composition.as_ref() {
-            Some(ime) => ime.original.start,
-            None => selection.head,
-        };
-        let line = doc.line_at(head.min(doc.len()));
-        let ls = doc.line_start(line);
-        let le = doc.line_end(line);
-        syntax
-            .pictures_in(ls..le)
-            .find(|pic| reveal::is_picture_revealed(&ctx, freeze, pic))
-            .map(|pic| pic.range.start)
+        reveal::active_picture_start(&ctx, self.active_reveal_freeze())
     }
 
     /// 计算图片完整语法跨度对应的顶层列表项闭区间 `(first_item, last_item)`（覆盖超长行内图多页拆分）。
@@ -434,6 +417,7 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
     /// 显式退出指定图片的源码展开态（用于 `Esc` 或点击块级图片左右留白），原位锚定收起不跳屏。
     pub(super) fn dismiss_picture_edit(&mut self, start: usize, cx: &mut Context<Self>) {
         let (picture_item, span_end_item) = self.picture_item_span(start);
+        self.end_text_drag();
         self.picture.selected = None;
         self.picture.dismissed = Some(start);
         self.picture.pending_expand_reveal = None;
@@ -591,6 +575,8 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
     pub fn leave_workspace_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let other_focus = window.focused(cx);
         self.commit_workspace_tab(window, cx);
+        self.end_text_drag();
+        self.picture.clear_selection_retention();
         self.close_lightbox(window, cx);
         self.clear_footnote_tip(cx);
         table::grid_leave(self, window, cx);
@@ -736,14 +722,60 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
         Some(reveal::capture_press_snapshot(&ctx))
     }
 
-    /// 结束鼠标拖选并释放冻结快照，返回是否曾持有冻结态（用于决定是否需要刷新视图）。
-    pub(super) fn end_text_drag(&mut self) -> bool {
+    /// 取消鼠标拖选并丢弃冻结快照。
+    pub(super) fn end_text_drag(&mut self) {
         self.editor.text_drag = state::TextDrag::Idle;
-        self.editor.reveal_freeze.take().is_some()
+        self.editor.reveal_freeze = None;
+    }
+
+    /// 将选区仍覆盖的已展开图片交给显式编辑态，供鼠标与键盘选区变化共用。
+    pub(super) fn retain_picture_for_selection(
+        &mut self,
+        candidates: impl IntoIterator<Item = usize>,
+        selection: Selection,
+    ) -> Option<usize> {
+        let retained = self.editor.view_syntax().and_then(|syntax| {
+            reveal::retain_revealed_picture(syntax, candidates, selection, self.picture.dismissed)
+        });
+        self.picture.selected = retained.map(reveal::PictureEdit::Selection);
+        retained
+    }
+
+    /// 在所有鼠标释放路径中移交图片冻结态，再统一同步动画与清理失效的行内编辑态。
+    pub(super) fn finish_text_drag(
+        &mut self,
+        position: Option<Point<Pixels>>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 松手事件可能先于最后一次移动到达，仍按预览实际命中补齐选区端点。
+        if let Some(position) = position
+            && let Some(head) = self.hit_revealed_picture_preview(position)
+            && self.editor.text_drag.should_extend(position)
+        {
+            self.editor.selection.head = head;
+            self.editor.caret_on = true;
+            table::sync_table_after_selection_change(self);
+            self.html.press = None;
+            self.math.press = None;
+            self.suggest.emoji_press = None;
+        }
+        self.editor.text_drag = state::TextDrag::Idle;
+        let Some(snapshot) = self.editor.reveal_freeze.take() else {
+            return;
+        };
+        self.retain_picture_for_selection(snapshot.pictures, self.editor.selection);
+        self.prune_stale_inline_edits();
+        let active = self.active_picture_start(self.is_edit_focused(window));
+        if active.is_some() {
+            self.picture.collapse_anchor = None;
+        }
+        self.sync_source_reveals_for(source_reveal::RevealKind::Picture, active);
+        cx.notify();
     }
 
     /// 拖选松手后清理已越界的行内公式/Emoji/图片显式编辑态，避免残留展开。
-    pub(super) fn prune_stale_inline_edits(&mut self) {
+    fn prune_stale_inline_edits(&mut self) {
         let sel = self.editor.selection.range();
         let syntax = self.editor.view_syntax();
         reveal::prune_stale_inline_edits(

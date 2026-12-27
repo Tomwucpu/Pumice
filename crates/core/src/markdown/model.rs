@@ -52,13 +52,23 @@ pub struct Replacement {
     pub line_break: bool,
 }
 
+/// Markdown 硬换行的行尾写法。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HardBreakKind {
+    Spaces,
+    Backslash,
+    OtherWhitespace,
+}
+
 #[derive(Clone, Debug)]
 pub struct Mark {
     pub owner: Span,
     pub token: Span,
-    /// 块级标记（`#`、`>`、`-`、`1.`、`---`、Setext、FrontMatter、硬换行尾缀）在实时模式下
-    /// 始终隐藏，不随单光标或选区展开；行内标记仅在单光标停留时展开。
+    /// `#`、`>`、列表与硬换行尾缀等属于块级标记。空格硬换行的尾缀保留可编辑宽度，
+    /// 其余块级标记由各块的实时投影规则决定是否显示。
     pub block: bool,
+    /// 仅解析器实际产生硬换行事件时存在，`owner` 包含换行符。
+    pub hard_break: Option<HardBreakKind>,
 }
 
 #[derive(Clone, Debug)]

@@ -3,9 +3,9 @@
 use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
 
 use super::model::{
-    AbbrSpan, AlertSpan, Block, BlockKind, CodeBlock, FootnoteDefSpan, FootnoteRefSpan, Heading,
-    HtmlBlock, InlineSpan, ItemMark, Link, LinkDefSpan, Mark, Markdown, MarkdownOptions, MathKind,
-    Picture, PictureSizing, Replacement, Span, Style, Styled, Task, normalize_footnote_key,
+    AbbrSpan, AlertSpan, Block, BlockKind, CodeBlock, FootnoteDefSpan, FootnoteRefSpan, HardBreakKind,
+    Heading, HtmlBlock, InlineSpan, ItemMark, Link, LinkDefSpan, Mark, Markdown, MarkdownOptions,
+    MathKind, Picture, PictureSizing, Replacement, Span, Style, Styled, Task, normalize_footnote_key,
 };
 use crate::blocks::{AlertKind, visible_gap_lines};
 use super::scanners::{
@@ -27,6 +27,7 @@ fn push_marks(
                 owner: owner.clone(),
                 token,
                 block,
+                hard_break: None,
             }),
     );
 }
@@ -1978,10 +1979,21 @@ impl Markdown {
                     None
                 }
                 Event::HardBreak => {
-                    // 行尾的 `\\` 或两个空格：隐藏标记，换行本身由行模型负责。
-                    let token =
-                        range.start..range.start + source.trim_end_matches(['\r', '\n']).len();
-                    add_block_marks(&mut result, &range, [token]);
+                    // 只给紧邻换行的两个以上 ASCII 空格标注箭头所需的类型。
+                    let suffix = source.trim_end_matches(['\r', '\n']);
+                    let kind = if suffix.ends_with("  ") {
+                        HardBreakKind::Spaces
+                    } else if suffix == "\\" {
+                        HardBreakKind::Backslash
+                    } else {
+                        HardBreakKind::OtherWhitespace
+                    };
+                    result.markers.push(Mark {
+                        token: range.start..range.start + suffix.len(),
+                        owner: range.clone(),
+                        block: true,
+                        hard_break: Some(kind),
+                    });
                     None
                 }
                 Event::FootnoteReference(_) => {
@@ -2532,6 +2544,60 @@ mod tests {
             .map(|r| &src[r.range.clone()])
             .collect();
         assert_eq!(brs, vec!["<br>", "<BR/>", "<br />"]);
+    }
+
+    #[test]
+    fn hard_break_marks_identify_only_parsed_line_breaks() {
+        for (text, expected) in [
+            ("甲  \n乙", Some(("  ", "\n", HardBreakKind::Spaces))),
+            ("甲   \r\n乙", Some(("   ", "\r\n", HardBreakKind::Spaces))),
+            ("甲\\\n乙", Some(("\\", "\n", HardBreakKind::Backslash))),
+            ("甲 \t\n乙", Some((" \t", "\n", HardBreakKind::OtherWhitespace))),
+            ("甲 \n乙", None),
+            ("甲  ", None),
+            ("甲  \n", None),
+            ("甲  \n\n乙", None),
+            ("甲  \n# 乙", None),
+            ("甲<br/>\n乙", None),
+            ("反引号：\x60甲  \n乙\x60", None),
+            ("\x60\x60\x60\n甲  \n乙\n\x60\x60\x60", None),
+        ] {
+            let parsed = Markdown::parse(text);
+            let marks: Vec<_> = parsed
+                .markers
+                .iter()
+                .filter_map(|mark| mark.hard_break.map(|kind| {
+                    (&text[mark.token.clone()], &text[mark.token.end..mark.owner.end], kind)
+                }))
+                .collect();
+            assert_eq!(marks, expected.into_iter().collect::<Vec<_>>(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn hard_break_metadata_survives_patch_and_block_merge() {
+        let prefix = "首段\r\n\r\n";
+        let start = prefix.len();
+        let block = "甲  \r\n乙";
+        let text = format!("{prefix}{block}");
+        let mut parsed = Markdown::parse(&text);
+        let insertion = "新".len();
+        let token = start + "甲".len() + insertion..start + "甲  ".len() + insertion;
+        parsed.patch(0..0, insertion, true, 0, None);
+        let mark = parsed.markers_in(token.clone()).next().unwrap();
+        assert_eq!(mark.hard_break, Some(HardBreakKind::Spaces));
+        assert_eq!(mark.token, token);
+        assert_eq!(mark.owner, token.start..token.end + "\r\n".len());
+
+        parsed.patch(token.start..token.start + 1, 0, true, 0, None);
+        assert!(parsed.markers.iter().all(|mark| mark.hard_break.is_none()));
+        let block = "甲   \r\n乙";
+        let start = start + insertion;
+        parsed.merge_block(block, start..start + block.len(), 2);
+        let mark = parsed.markers.iter().find(|mark| mark.hard_break.is_some()).unwrap();
+        assert_eq!(mark.hard_break, Some(HardBreakKind::Spaces));
+        assert_eq!(mark.token, start + "甲".len()..start + "甲   ".len());
+        assert_eq!(mark.owner.end, start + "甲   \r\n".len());
     }
 
     #[test]

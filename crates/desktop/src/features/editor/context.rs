@@ -335,7 +335,7 @@ impl EditorView {
             Some(ExplicitRightClickTarget::Picture(start)) => {
                 if !self.readonly {
                     table::grid_leave(self, window, cx);
-                    self.picture.selected = Some(*start);
+                    self.picture.select_explicitly(*start);
                     self.editor.selection = Selection::caret((*start).min(self.editor.doc.len()));
                 }
                 *start

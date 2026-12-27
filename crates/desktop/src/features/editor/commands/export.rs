@@ -312,7 +312,7 @@ impl EditorView {
                 Selection::caret(range.start + updated.len()),
                 cx,
             );
-            self.picture.selected = Some(range.start);
+            self.picture.select_explicitly(range.start);
         }
         self.editor.focus.focus(window);
     }
@@ -338,7 +338,7 @@ impl EditorView {
                 Selection::caret(range.start + updated.len()),
                 cx,
             );
-            self.picture.selected = Some(range.start);
+            self.picture.select_explicitly(range.start);
         }
         self.editor.focus.focus(window);
     }
@@ -364,7 +364,7 @@ impl EditorView {
                 Selection::caret(range.start + updated.len()),
                 cx,
             );
-            self.picture.selected = Some(range.start);
+            self.picture.select_explicitly(range.start);
         }
         self.editor.focus.focus(window);
     }

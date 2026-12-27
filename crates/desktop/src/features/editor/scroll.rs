@@ -509,12 +509,14 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
         }
     }
 
-    pub fn handle_mouse_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn handle_mouse_up(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.end_scrollbar_drag(cx);
         table::handle_grid_mouse_up(self, window, cx);
-        if self.end_text_drag() {
-            self.prune_stale_inline_edits();
-            cx.notify();
-        }
+        self.finish_text_drag(Some(position), window, cx);
     }
 }
