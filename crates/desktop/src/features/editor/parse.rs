@@ -225,6 +225,7 @@ impl EditorView {
             || mermaid_theme_changed
             || prev_cfg.show_code_line_numbers != settings.show_code_line_numbers
             || prev_cfg.code_line_wrapping != settings.code_line_wrapping
+            || prev_cfg.code_indent_size != settings.code_indent_size
             || prev_cfg.indent_first_line != settings.indent_first_line
             || prev_cfg.show_br_tags != settings.show_br_tags
             || prev_cfg.ignore_line_break != settings.ignore_line_break;

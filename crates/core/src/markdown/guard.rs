@@ -539,6 +539,25 @@ fn empty_bold_content_offset(body: &str) -> Option<usize> {
     (rest[indent..].trim_end_matches([' ', '\t']) == "****").then_some(content_offset)
 }
 
+/// 判断切片（已剥离前导 0–3 空格）是否为 CommonMark ASCII 水平分割线（3+ 同款 `-`/`*`/`_`，中间仅允许空格或 Tab）。
+fn is_ascii_thematic_break(after_indent: &str) -> bool {
+    let Some(&first) = after_indent.as_bytes().first() else {
+        return false;
+    };
+    if !matches!(first, b'-' | b'*' | b'_') {
+        return false;
+    }
+    let mut count = 0usize;
+    for b in after_indent.bytes() {
+        if b == first {
+            count += 1;
+        } else if !matches!(b, b' ' | b'\t') {
+            return false;
+        }
+    }
+    count >= 3
+}
+
 /// 判断行首（剥离可选引用 `> ` 与已有带空白列表前缀后）是否为裸列表标记（无尾随空白的 `-`/`*`/`+`/`1.`/`1)`）。
 /// 返回需要替换为 `,` 以阻止早产为列表项的标记字节偏移。
 fn bare_list_marker_byte_offset(body: &str) -> Option<usize> {
@@ -550,6 +569,9 @@ fn bare_list_marker_byte_offset(body: &str) -> Option<usize> {
             return None;
         }
         let after = &rest[indent..];
+        if is_ascii_thematic_break(after) {
+            return None;
+        }
         if let Some(after_gt) = after.strip_prefix('>') {
             pos += indent + 1;
             if after_gt.starts_with([' ', '\t']) {
@@ -607,10 +629,66 @@ fn is_empty_bold_candidate(body: &str) -> bool {
     empty_bold_content_offset(body).is_some()
 }
 
-/// 判断当前编辑行是否需要启用编辑行守护（待提交围栏、孤立 `$$`、空加粗 `****` 或非空行下方 Setext 候选）。
+/// 剥离可选引用前缀与 0–3 空格缩进后，若正文恰好是两个同款无序标记（`-`/`*`）加尾随空白（如 `* * ` / `- - `），
+/// 返回第二个标记的字节偏移，避免在编辑/逐字符退格期间（如 `* * *` 删至 `* * `）将整行吞为二级空圆点。
+fn nested_empty_bullet_mask_offset(body: &str) -> Option<usize> {
+    let mut pos = 0usize;
+    loop {
+        let rest = &body[pos..];
+        let indent = rest.bytes().take_while(|&b| b == b' ').count();
+        if indent > 3 {
+            return None;
+        }
+        let after = &rest[indent..];
+        if let Some(after_gt) = after.strip_prefix('>') {
+            pos += indent + 1;
+            if after_gt.starts_with([' ', '\t']) {
+                pos += 1;
+            }
+            continue;
+        }
+        break;
+    }
+
+    let rest = &body[pos..];
+    let indent = rest.bytes().take_while(|&b| b == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let after = &rest[indent..];
+    let first = after.as_bytes().first().copied()?;
+    if !matches!(first, b'-' | b'*') {
+        return None;
+    }
+    let ws1 = after[1..]
+        .bytes()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count();
+    if ws1 == 0 {
+        return None;
+    }
+    let second_rel = 1 + ws1;
+    let tail = &after[second_rel..];
+    if tail.as_bytes().first().copied() != Some(first) {
+        return None;
+    }
+    let ws2 = tail[1..]
+        .bytes()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count();
+    if ws2 == 0 || second_rel + 1 + ws2 != after.len() {
+        return None;
+    }
+    Some(pos + indent + second_rel)
+}
+
+/// 判断当前编辑行是否需要启用编辑行守护（待提交围栏、孤立 `$$`、空加粗 `****`、双同款空列表标记 `* * `/` - - ` 或非空行下方 Setext 候选）。
 pub fn needs_editing_line_guard(prev_line: Option<&str>, current_line: &str) -> bool {
     let body = current_line.trim_end_matches(['\r', '\n']);
-    if looks_like_editing_fence_or_math(prev_line, body) || is_empty_bold_candidate(body) {
+    if looks_like_editing_fence_or_math(prev_line, body)
+        || is_empty_bold_candidate(body)
+        || nested_empty_bullet_mask_offset(body).is_some()
+    {
         return true;
     }
     if let Some(prev) = prev_line
@@ -799,12 +877,17 @@ pub(super) fn prepare_fences_and_edit_line<'a>(
     });
 
     // 5. 行首裸列表标记防早产（无尾随空白的 `-` / `*` / `+` / `1.` / `1)` 不触发列表圆点/编号）。
+    //    编辑态下的 `* * ` / `- - ` 也掩码第二个标记，避免从 `* * *` / `- - -` 逐字符退格时整行被吞为二级空圆点。
     let mut bare_list_masks: Vec<usize> = Vec::new();
     for (rel_line, &(rel_start, body)) in lines.iter().enumerate() {
         if in_closed_code(rel_line) || setext_mask_lines.contains(&rel_line) {
             continue;
         }
-        if let Some(local_byte) = bare_list_marker_byte_offset(body) {
+        if let Some(local_byte) = bare_list_marker_byte_offset(body).or_else(|| {
+            (editing_line == Some(base_line + rel_line))
+                .then(|| nested_empty_bullet_mask_offset(body))
+                .flatten()
+        }) {
             bare_list_masks.push(rel_start + local_byte);
         }
     }
@@ -971,6 +1054,114 @@ mod tests {
         let stats = crate::count_doc_stats("-", MarkdownOptions::all());
         assert_eq!(stats.words, 0);
         assert_eq!(stats.chars, 1);
+    }
+
+    #[test]
+    fn spaced_thematic_breaks_are_not_masked_as_nested_bare_lists() {
+        for sample in [
+            "---",
+            "***",
+            "___",
+            "- - -",
+            "- - - -",
+            "* * *",
+            "* * * *",
+            "_ _ _",
+            "  - - - -",
+            "-\t-\t-",
+            "-  -  -  ",
+            "> - - - -",
+            "> > * * * *",
+            "1. - - -",
+            "- * * *",
+        ] {
+            for editing in [None, Some(0)] {
+                let md = Markdown::parse_live(sample, MarkdownOptions::all(), editing);
+                assert!(
+                    md.blocks.iter().any(|b| b.kind == BlockKind::Rule),
+                    "`{sample}` 应解析为水平分割线 (editing={editing:?})"
+                );
+                assert!(
+                    md.styles.iter().any(|s| s.style == Style::Rule),
+                    "`{sample}` 应生成 Style::Rule (editing={editing:?})"
+                );
+                let expected_marks = usize::from(matches!(sample, "1. - - -" | "- * * *"));
+                assert_eq!(
+                    md.item_marks.len(),
+                    expected_marks,
+                    "`{sample}` 列表标记数量不符 (editing={editing:?})"
+                );
+                if expected_marks == 0 {
+                    assert!(
+                        !md.styles.iter().any(|s| s.style == Style::Bullet),
+                        "`{sample}` 不应生成圆点样式 (editing={editing:?})"
+                    );
+                }
+            }
+        }
+
+        // 反向边界：不足 3 个的 `- -` / `* *` 与混合符号 `- * -` 仍保持裸列表守护。
+        for (sample, expected_marks) in [("- -", 1), ("* *", 1), ("- * -", 2)] {
+            let md = Markdown::parse_live(sample, MarkdownOptions::all(), Some(0));
+            assert!(
+                !md.blocks.iter().any(|b| b.kind == BlockKind::Rule),
+                "`{sample}` 不应解析为水平分割线"
+            );
+            assert_eq!(
+                md.item_marks.len(),
+                expected_marks,
+                "`{sample}` 列表标记数量不符"
+            );
+        }
+
+        // 4 空格缩进仍按代码块处理，不视为水平分割线。
+        let indented = Markdown::parse_live("    - - - -", MarkdownOptions::all(), None);
+        assert!(!indented.blocks.iter().any(|b| b.kind == BlockKind::Rule));
+        assert!(indented.blocks.iter().any(|b| b.kind == BlockKind::Code));
+
+        // 确认 HTML 导出也统一输出 <hr />，且 `+ + +` 保持 CommonMark 语义（不误判为分割线）。
+        let html = crate::markdown_to_html("- - - -\n\n* * * *", MarkdownOptions::all());
+        assert_eq!(html.matches("<hr />").count(), 2, "html={html:?}");
+        let plus_md = Markdown::parse_live("+ + +", MarkdownOptions::all(), None);
+        assert!(!plus_md.blocks.iter().any(|b| b.kind == BlockKind::Rule));
+    }
+
+    #[test]
+    fn deleting_spaced_rule_character_by_character_never_swallows_nested_empty_bullet() {
+        for (rule_line, ch) in [("* * * *", '*'), ("- - - -", '-')] {
+            let mut text = rule_line.to_owned();
+            while !text.is_empty() {
+                let guard = needs_editing_line_guard(None, &text).then_some(0);
+                let md = Markdown::parse_live(&text, MarkdownOptions::all(), guard);
+                let expected_markers = usize::from((2..=4).contains(&text.len()));
+                if text.len() >= 5 {
+                    assert!(
+                        md.blocks.iter().any(|b| b.kind == BlockKind::Rule),
+                        "`{text}` 应保持水平分割线"
+                    );
+                } else {
+                    assert_eq!(
+                        md.item_marks.len(),
+                        expected_markers,
+                        "`{text}` 编辑退格期间不应被吞为二级空列表"
+                    );
+                    if text.len() >= 3 {
+                        let visible_mark = md.item_marks[0].marker.clone();
+                        assert!(
+                            text[visible_mark.end..].contains(ch),
+                            "`{text}` 的第二个 `{ch}` 必须保持可见正文"
+                        );
+                    }
+                }
+                text.pop();
+            }
+        }
+
+        // 带正文的嵌套列表不受影响。
+        let nested_with_text = Markdown::parse_live("* * item", MarkdownOptions::all(), Some(0));
+        assert_eq!(nested_with_text.item_marks.len(), 2);
+        let settled = Markdown::parse_live("* * ", MarkdownOptions::all(), None);
+        assert_eq!(settled.item_marks.len(), 2);
     }
 
     #[test]

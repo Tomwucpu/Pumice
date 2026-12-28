@@ -685,30 +685,29 @@ pub fn plan_enter_with(
             return edit(start..line_raw_end, replacement, 3 + nl.len());
         }
 
-        // (d) 非首行水平分割线（`---` / `***` / `___` 或中文 `———`）。
-        if start > 0 {
-            let prev_non_empty = text[..start]
+        // (d) 水平分割线（`---` / `***` / `___` / `****` 或非首行中文 `———`；首行 `---` 与 `——` 已在 (c) 走 YAML）。
+        let prev_non_empty = start > 0
+            && text[..start]
                 .strip_suffix("\r\n")
                 .or_else(|| text[..start].strip_suffix('\n'))
                 .is_some_and(|before| {
                     let prev_start = before.rfind('\n').map_or(0, |i| i + 1);
                     !before[prev_start..].trim().is_empty()
                 });
-            let sep_after = if next_line_is_non_empty(text, end) {
-                nl
-            } else {
-                ""
-            };
-            if opts.remap_cjk_punctuation && !prev_non_empty && is_cjk_dash_line(t, 3) {
-                let replacement = format!("---{nl}{nl}{sep_after}");
-                let caret = start + 3 + 2 * nl.len();
-                return edit(start..line_raw_end, replacement, caret);
-            }
-            if is_ascii_hr_line(t) {
-                let replacement = format!("{nl}{nl}{sep_after}");
-                let caret = r.start + 2 * nl.len();
-                return edit(r, replacement, caret);
-            }
+        let sep_after = if next_line_is_non_empty(text, end) {
+            nl
+        } else {
+            ""
+        };
+        if start > 0 && opts.remap_cjk_punctuation && !prev_non_empty && is_cjk_dash_line(t, 3) {
+            let replacement = format!("---{nl}{nl}{sep_after}");
+            let caret = start + 3 + 2 * nl.len();
+            return edit(start..line_raw_end, replacement, caret);
+        }
+        if is_ascii_hr_line(t) {
+            let replacement = format!("{nl}{nl}{sep_after}");
+            let caret = r.start + 2 * nl.len();
+            return edit(r, replacement, caret);
         }
 
         // (e) `[TOC]` / 中文 `【TOC】` 目录块锁定。
@@ -1018,6 +1017,20 @@ mod tests {
         let (out, caret) = apply(hr, "Hello\n\n---".len(), false);
         assert_eq!(out, "Hello\n\n---\n\n\n\nWorld");
         assert_caret_on_visible_blank_line(&out, caret, "ascii_hr_before_text");
+
+        let four_star_bof = "****\nWorld";
+        let (out, caret) = apply(four_star_bof, "****".len(), false);
+        assert_eq!(out, "****\n\n\n\nWorld");
+        assert_caret_on_visible_blank_line(&out, caret, "four_star_bof_before_text");
+
+        let (out, caret) = apply("****", "****".len(), false);
+        assert_eq!(out, "****\n\n");
+        assert_caret_on_visible_blank_line(&out, caret, "four_star_bof_eof");
+
+        // 首行 --- 仍保持 YAML Front Matter 行为。
+        let (yaml, yaml_caret) = apply("---", "---".len(), false);
+        assert_eq!(yaml, "---\n\n---");
+        assert_eq!(yaml_caret, 4);
 
         let cjk_hr = "Hello\n\n———\nWorld";
         let (out, caret) = apply(cjk_hr, "Hello\n\n———".len(), false);

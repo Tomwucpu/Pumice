@@ -63,6 +63,7 @@ impl EditorView {
         let current = self.editor.current_hit();
         let marked = self.editor.composition.as_ref().map(|ime| &ime.marked);
 
+        let tab_size = self.markdown_settings.effective_code_indent_size();
         let row_hash = {
             let mut hasher = DefaultHasher::new();
             0xfdu8.hash(&mut hasher);
@@ -74,6 +75,7 @@ impl EditorView {
             ctx.empty_placeholder.hash(&mut hasher);
             ctx.no_wrap.hash(&mut hasher);
             ctx.highlight.hash(&mut hasher);
+            tab_size.hash(&mut hasher);
             hasher.finish()
         };
 
@@ -138,6 +140,7 @@ impl EditorView {
                 active_caret: None,
                 picture_alt_fallback: false,
                 table_picture_placeholders: false,
+                tab_size,
             };
             let projection = Projection::new_with_options(
                 raw.as_str(),

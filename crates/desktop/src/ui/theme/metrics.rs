@@ -2,6 +2,7 @@
 
 pub const UI_FONT: &str = "Segoe UI Variable Text";
 pub const MONO_FONT: &str = "Cascadia Code";
+pub const EMOJI_FONT: &str = "Segoe UI Emoji";
 
 pub const TITLEBAR_H: f32 = 40.;
 pub const SIDEBAR_MIN_W: f32 = 200.;

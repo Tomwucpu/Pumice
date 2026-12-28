@@ -26,6 +26,8 @@ pub(crate) struct ProjectionOptions {
     pub picture_alt_fallback: bool,
     /// 为 `true` 时，折叠态图片输出原子占位符供表格单元格内嵌渲染（对标 Typora）。
     pub table_picture_placeholders: bool,
+    /// 制表符 `\t` 展开宽度（对齐 `code_indent_size`，默认 4 列）。
+    pub tab_size: u8,
 }
 
 impl Default for ProjectionOptions {
@@ -38,8 +40,158 @@ impl Default for ProjectionOptions {
             active_caret: None,
             picture_alt_fallback: false,
             table_picture_placeholders: false,
+            tab_size: 4,
         }
     }
+}
+
+fn is_emoji_extend(ch: char) -> bool {
+    matches!(ch, '\u{FE0F}' | '\u{20E3}' | '\u{1F3FB}'..='\u{1F3FF}')
+}
+
+fn is_keycap_base(ch: char) -> bool {
+    ch.is_ascii_digit() || matches!(ch, '#' | '*')
+}
+
+/// 识别需强制使用 `EMOJI_FONT` 的按键序列与 VS16（`U+FE0F`）序列，
+/// 避免 Windows 上 `Segoe UI Variable Text` 用自带的黑白轮廓字形抢占渲染。
+/// 遇到 ZWJ（`U+200D`）连字时向前后扩展至整段序列，防止切分 `TextRun` 拆断连字。
+fn emoji_presentation_spans(text: &str) -> Vec<Range<usize>> {
+    if !text.contains('\u{FE0F}') && !text.contains('\u{20E3}') {
+        return Vec::new();
+    }
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let (_, ch) = chars[i];
+        let keycap_len = if is_keycap_base(ch) {
+            match (
+                chars.get(i + 1).map(|c| c.1),
+                chars.get(i + 2).map(|c| c.1),
+            ) {
+                (Some('\u{FE0F}'), Some('\u{20E3}')) => Some(3),
+                (Some('\u{20E3}'), _) => Some(2),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let is_vs16 = keycap_len.is_none()
+            && !ch.is_ascii_alphanumeric()
+            && !ch.is_whitespace()
+            && !ch.is_control()
+            && !is_cjk_char(ch)
+            && ch != '\u{FE0F}'
+            && ch != '\u{200D}'
+            && chars.get(i + 1).is_some_and(|c| c.1 == '\u{FE0F}');
+        if let Some(len) = keycap_len.or(is_vs16.then_some(2)) {
+            let mut s = i;
+            let mut e = i + len;
+            loop {
+                while e < chars.len() && is_emoji_extend(chars[e].1) {
+                    e += 1;
+                }
+                if chars.get(e).is_some_and(|c| c.1 == '\u{200D}') && e + 1 < chars.len() {
+                    e += 2;
+                    continue;
+                }
+                break;
+            }
+            while s >= 2 && chars[s - 1].1 == '\u{200D}' {
+                s -= 2;
+                while s > 0 && is_emoji_extend(chars[s].1) {
+                    s -= 1;
+                }
+            }
+            let byte_start = chars[s].0;
+            let byte_end = chars.get(e).map_or(text.len(), |c| c.0);
+            if let Some(last) = spans.last_mut()
+                && byte_start <= last.end
+            {
+                last.end = last.end.max(byte_end);
+            } else {
+                spans.push(byte_start..byte_end);
+            }
+            i = e;
+            continue;
+        }
+        i += 1;
+    }
+    spans
+}
+
+fn apply_emoji_font_runs(
+    display: &str,
+    runs: &mut Vec<TextRun>,
+    run_scales: &mut Vec<RunScale>,
+) {
+    let spans = emoji_presentation_spans(display);
+    if spans.is_empty() {
+        return;
+    }
+    let old_runs = std::mem::take(runs);
+    let old_scales = std::mem::take(run_scales);
+    let mut offset = 0usize;
+    let mut span_ix = 0usize;
+    for (run, scale) in old_runs
+        .into_iter()
+        .zip(old_scales.into_iter().chain(std::iter::repeat(RunScale::NORMAL)))
+    {
+        let r_start = offset;
+        let r_end = offset + run.len;
+        offset = r_end;
+        if run.len == 0 {
+            runs.push(run);
+            run_scales.push(scale);
+            continue;
+        }
+        while span_ix < spans.len() && spans[span_ix].end <= r_start {
+            span_ix += 1;
+        }
+        let mut cursor = r_start;
+        let mut idx = span_ix;
+        while idx < spans.len() && spans[idx].start < r_end {
+            let em = &spans[idx];
+            let s = em.start.max(cursor);
+            let e = em.end.min(r_end);
+            if cursor < s {
+                let mut plain = run.clone();
+                plain.len = s - cursor;
+                runs.push(plain);
+                run_scales.push(scale);
+            }
+            if s < e {
+                let mut emoji_run = run.clone();
+                emoji_run.len = e - s;
+                emoji_run.font.family = metrics::EMOJI_FONT.into();
+                emoji_run.font.weight = FontWeight::NORMAL;
+                emoji_run.font.style = FontStyle::Normal;
+                runs.push(emoji_run);
+                run_scales.push(scale);
+            }
+            cursor = e;
+            if em.end <= r_end {
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        if cursor < r_end {
+            let mut tail = run;
+            tail.len = r_end - cursor;
+            runs.push(tail);
+            run_scales.push(scale);
+        }
+    }
+}
+
+fn display_char_width(ch: char) -> usize {
+    if is_cjk_char(ch) { 2 } else { 1 }
+}
+
+fn display_text_cols(text: &str) -> usize {
+    text.chars().map(display_char_width).sum()
 }
 
 fn is_cjk_char(ch: char) -> bool {
@@ -133,6 +285,7 @@ pub struct Projection {
 }
 
 impl Projection {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         raw: &str,
@@ -476,6 +629,16 @@ impl Projection {
             points.push((start + token.range.end).clamp(span.start, span.end));
         }
 
+        // 制表符按单字节切分，便于逐个按当前显示列宽展开为空格，同时保留源码字节映射。
+        if raw.as_bytes().contains(&b'\t') {
+            for (i, &b) in raw.as_bytes().iter().enumerate() {
+                if b == b'\t' {
+                    points.push(start + i);
+                    points.push(start + i + 1);
+                }
+            }
+        }
+
         // 段内单换行合并：在每个 `\r\n` 或 `\n` 边界切分，便于区分软换行与硬换行。
         let mut newline_spans: Vec<Range<usize>> = Vec::new();
         if proj_opts.merge_soft_breaks && !source && !in_code {
@@ -643,7 +806,10 @@ impl Projection {
         }
         let fn_focused = footnote_def.is_some_and(|def| revealed.contains(&def.range));
         let link_def_focused = link_def.is_some_and(|def| revealed.contains(&def.range));
+        let tab_width = usize::from(proj_opts.tab_size.clamp(1, 8));
+        const TAB_SPACES: &str = "        ";
         let mut display = String::new();
+        let mut display_col = 0usize;
         let mut last_code_source: Option<Range<usize>> = None;
         let mut last_footnote_source: Option<Range<usize>> = None;
         let mut last_def_label_source: Option<Range<usize>> = None;
@@ -698,6 +864,7 @@ impl Projection {
                 });
                 result.runs.push(run);
                 result.run_scales.push(RunScale::NORMAL);
+                display_col += 1;
                 last_code_source = None;
                 last_footnote_source = None;
                 last_def_label_source = None;
@@ -733,6 +900,7 @@ impl Projection {
                 });
                 result.runs.push(run);
                 result.run_scales.push(RunScale::NORMAL);
+                display_col += display_text_cols(&ruby.display_text);
                 last_code_source = None;
                 last_footnote_source = None;
                 last_def_label_source = None;
@@ -1242,6 +1410,7 @@ impl Projection {
                     let mut preview_run = run.clone();
                     preview_run.len = preview_len;
                     display.push_str(&item.text);
+                    display_col += display_text_cols(&item.text);
                     result.runs.push(preview_run);
                     result.run_scales.push(run_scale);
                 }
@@ -1267,6 +1436,10 @@ impl Projection {
                     thickness: px(1.),
                     wavy: false,
                 });
+            }
+            if display_text == "\t" {
+                let pad = tab_width - (display_col % tab_width);
+                display_text = &TAB_SPACES[..pad];
             }
             run.len = display_text.len();
             let editable_start = display.len();
@@ -1387,13 +1560,16 @@ impl Projection {
                 preview_len,
             });
             display.push_str(display_text);
+            display_col += display_text_cols(display_text);
             if raw_br.is_some() || merged_nl_hard_break {
                 result.hard_breaks.push(display.len());
                 result.hard_break_sources.push(range);
+                display_col = 0;
             }
             result.runs.push(run);
             result.run_scales.push(run_scale);
         }
+        apply_emoji_font_runs(&display, &mut result.runs, &mut result.run_scales);
         result.display = display.into();
         result
     }
@@ -2091,6 +2267,39 @@ fn inline_inset_for_piece(
     InlineInset::default()
 }
 
+fn is_gpui_word_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric()
+        || matches!(
+            ch,
+            '\u{00C0}'..='\u{00FF}'
+                | '\u{0100}'..='\u{017F}'
+                | '\u{0180}'..='\u{024F}'
+                | '\u{0400}'..='\u{04FF}'
+                | '-'
+                | '_'
+                | '.'
+                | '\''
+                | '$'
+                | '%'
+                | '@'
+                | '#'
+                | '^'
+                | '~'
+                | ','
+                | '='
+                | ':'
+                | '⋯'
+        )
+}
+
+fn wrap_token_start(text: &str, at: usize) -> usize {
+    text[..at]
+        .char_indices()
+        .rev()
+        .find(|&(_, ch)| ch.is_whitespace() || is_cjk_char(ch))
+        .map_or(0, |(idx, ch)| idx + ch.len_utf8())
+}
+
 fn wrap_word_end(text: &str, start: usize) -> usize {
     text[start..]
         .find(|ch: char| ch.is_whitespace() || is_cjk_char(ch))
@@ -2103,9 +2312,25 @@ fn overlong_word_at_break(
     line_width: Pixels,
     x_for_index: impl Fn(usize) -> Pixels,
 ) -> bool {
-    start > 0
-        && text.as_bytes()[start - 1] == b' '
-        && x_for_index(wrap_word_end(text, start)) - x_for_index(start) > line_width
+    let Some(prev) = text[..start].chars().next_back() else {
+        return false;
+    };
+    let Some(cur) = text[start..].chars().next() else {
+        return false;
+    };
+    if cur.is_whitespace() || is_cjk_char(cur) {
+        return false;
+    }
+    if prev.is_whitespace() || is_cjk_char(prev) {
+        return x_for_index(wrap_word_end(text, start)) - x_for_index(start) > line_width;
+    }
+    // GPUI LineWrapper 未将 `/`、`?` 等 URL 标点视作词内字符，遇到超长无空格串会在标点处提前折行。
+    if !is_gpui_word_char(cur) {
+        let token_start = wrap_token_start(text, start);
+        let token_end = wrap_word_end(text, start);
+        return x_for_index(token_end) - x_for_index(token_start) > line_width;
+    }
+    false
 }
 
 /// GPUI 会优先在空格处折行，即使后面的词本身也放不进一整行。
@@ -2712,6 +2937,233 @@ mod tests {
         assert!(!overlong(text, 12));
         assert!(!overlong("short paragraphs", 6));
         assert!(!overlong("short word中文正文内容", 6));
+        let url_line = "标签：https://example.com/api/v2/very/long/segment/abcdefghijklmnopqrstuvwxyz";
+        let url_start = url_line.find("https://").unwrap();
+        let slash_at = url_line.find("/api").unwrap();
+        assert!(overlong(url_line, url_start));
+        assert!(overlong(url_line, slash_at));
+        assert!(!overlong("说明 a/b 结束", "说明 a/b".find('/').unwrap()));
+    }
+
+    #[test]
+    fn emoji_keycap_and_vs16_sequences_use_emoji_font_without_breaking_zwj() {
+        let src = "**序列**：1️⃣、#️⃣、*️⃣、1\u{20E3}、©️、®️、™️、©、1、#、👨🏻‍⚖️、❤️‍🔥";
+        let md = Markdown::parse(src);
+        let theme = theme::light();
+        let scale = EditorScale::default();
+        for mode in [RenderMode::Live, RenderMode::Source] {
+            let proj = Projection::new_with_options(
+                src,
+                0,
+                Some(&md),
+                &[],
+                None,
+                mode,
+                false,
+                &[],
+                None,
+                None,
+                None,
+                &theme,
+                scale,
+                &[],
+                None,
+                ProjectionOptions::default(),
+            );
+            let font_of = |needle: &str| {
+                let target = proj.display.find(needle).unwrap();
+                let mut pos = 0;
+                for run in &proj.runs {
+                    let end = pos + run.len;
+                    if pos <= target && target < end {
+                        return (run.font.family.to_string(), &proj.display[pos..end]);
+                    }
+                    pos = end;
+                }
+                panic!("missing run for {needle}");
+            };
+            for seq in ["1️⃣", "#️⃣", "*️⃣", "1\u{20E3}", "©️", "®️", "™️", "👨🏻‍⚖️", "❤️‍🔥"] {
+                let (family, slice) = font_of(seq);
+                assert_eq!(family, metrics::EMOJI_FONT, "{mode:?} {seq:?}");
+                assert_eq!(slice, seq, "{mode:?} {seq:?} should stay in one run");
+            }
+            for plain in ["、©、", "、1、", "、#、"] {
+                let at = proj.display.find(plain).unwrap() + "、".len();
+                let mut pos = 0;
+                let mut found = None;
+                for run in &proj.runs {
+                    let end = pos + run.len;
+                    if pos <= at && at < end {
+                        found = Some(run.font.family.to_string());
+                        break;
+                    }
+                    pos = end;
+                }
+                assert_ne!(found.as_deref(), Some(metrics::EMOJI_FONT), "{mode:?} {plain:?}");
+            }
+        }
+        // 单独星号与代码内按键序列对照。
+        let plain_star = Projection::new_with_options(
+            "a * b",
+            0,
+            None,
+            &[],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            scale,
+            &[],
+            None,
+            ProjectionOptions::default(),
+        );
+        assert!(plain_star.runs.iter().all(|r| r.font.family.as_ref() != metrics::EMOJI_FONT));
+        // 代码块同样适用。
+        let code = Projection::new_with_options(
+            "let x = \"1️⃣ #️⃣\";",
+            0,
+            None,
+            &[],
+            None,
+            RenderMode::Live,
+            true,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            scale,
+            &[],
+            None,
+            ProjectionOptions::default(),
+        );
+        let mut pos = 0;
+        let mut emoji_slices = Vec::new();
+        for run in &code.runs {
+            let end = pos + run.len;
+            if run.font.family.as_ref() == metrics::EMOJI_FONT {
+                emoji_slices.push(&code.display[pos..end]);
+            }
+            pos = end;
+        }
+        assert_eq!(emoji_slices, vec!["1️⃣", "#️⃣"]);
+    }
+
+    #[test]
+    fn tab_expansion_aligns_display_columns_and_preserves_source_mapping() {
+        let src = "Tab 分隔：`colA\tcolB\tcolC\tcolD`";
+        let md = Markdown::parse(src);
+        let theme = theme::light();
+        let scale = EditorScale::default();
+        let opts = ProjectionOptions {
+            tab_size: 4,
+            ..ProjectionOptions::default()
+        };
+        let live = Projection::new_with_options(
+            src,
+            0,
+            Some(&md),
+            &[],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            scale,
+            &[],
+            None,
+            opts,
+        );
+        // Live: `Tab ` (4) + `分隔：` (6) + `colA` (4) = 14 → 补 2 格到 16；colB/colC 均停在 4 的倍数 → 各补 4 格。
+        assert_eq!(live.display.as_ref(), "Tab 分隔：colA  colB    colC    colD");
+        assert_eq!(live.collapsed_replacements().count(), 0);
+        let first_tab = src.find('\t').unwrap();
+        let d_start = live.display_index(first_tab);
+        let d_end = live.display_index(first_tab + 1);
+        assert_eq!(d_end - d_start, 2);
+        assert_eq!(live.source_index(d_start), first_tab);
+        assert_eq!(live.source_index(d_start + 1), first_tab);
+        assert_eq!(live.source_index(d_end), first_tab + 1);
+        assert_eq!(live.code_spans().len(), 1);
+        assert_eq!(
+            &live.display[live.code_spans()[0].clone()],
+            "colA  colB    colC    colD"
+        );
+
+        let source = Projection::new_with_options(
+            src,
+            0,
+            Some(&md),
+            &[],
+            None,
+            RenderMode::Source,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            scale,
+            &[],
+            None,
+            opts,
+        );
+        // Source: `Tab ` (4) + `分隔：` (6) + `` ` `` (1) + `colA` (4) = 15 → 补 1 格到 16；后续各补 4 格。
+        assert_eq!(source.display.as_ref(), "Tab 分隔：`colA colB    colC    colD`");
+        let src_tab = src.find('\t').unwrap();
+        let s_d_start = source.display_index(src_tab);
+        assert_eq!(source.display_index(src_tab + 1) - s_d_start, 1);
+        assert_eq!(source.source_index(s_d_start), src_tab);
+
+        let code = Projection::new_with_options(
+            "a\tb\tcd\te",
+            0,
+            None,
+            &[],
+            None,
+            RenderMode::Live,
+            true,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            scale,
+            &[],
+            None,
+            opts,
+        );
+        assert_eq!(code.display.as_ref(), "a   b   cd  e");
+
+        let custom = Projection::new_with_options(
+            "a\tb",
+            0,
+            None,
+            &[],
+            None,
+            RenderMode::Source,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            scale,
+            &[],
+            None,
+            ProjectionOptions {
+                tab_size: 2,
+                ..ProjectionOptions::default()
+            },
+        );
+        assert_eq!(custom.display.as_ref(), "a b");
     }
 
     fn project_with(

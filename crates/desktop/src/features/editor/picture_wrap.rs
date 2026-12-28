@@ -352,7 +352,7 @@ mod tests {
 
     #[test]
     fn picture_source_wraps_without_breaking_at_byte_pages() {
-        let data = "+/+A".repeat(1100);
+        let data = "+/+A".repeat(ROW_CHUNK_BYTES + 256);
         for text in [
             format!(
                 "<img src=\"data:image/png;base64,{data}\" alt=\"中e\u{301}&amp;\" style=\"zoom:75%;\" />"

@@ -9,8 +9,9 @@ use super::model::{
 };
 use crate::blocks::{AlertKind, visible_gap_lines};
 use super::scanners::{
-    build_skip_ranges, scan_bare_urls, scan_cjk_emphasis, scan_emoji, scan_escapes,
-    scan_highlights, scan_ruby_tags, scan_sup_sub, scan_undefined_footnotes, text_replacement,
+    build_skip_ranges, merge_spans, scan_bare_urls, scan_cjk_emphasis, scan_emoji, scan_escapes,
+    scan_highlights, scan_ruby_tags, scan_sup_sub, scan_typora_emphasis, scan_undefined_footnotes,
+    text_replacement,
 };
 
 fn push_marks(
@@ -1284,6 +1285,7 @@ impl Markdown {
         let mut picture: Option<Picture> = None;
         let mut link: Option<Link> = None;
         let mut blocks: Vec<Block> = Vec::new();
+        let mut table_cells: Vec<Span> = Vec::new();
         let mut open: Vec<(BlockKind, usize)> = Vec::new();
         let mut lists: Vec<OpenList> = Vec::new();
         let mut html_stack = Vec::new();
@@ -1473,16 +1475,24 @@ impl Markdown {
                     None
                 }
                 Event::Start(Tag::Emphasis) => {
-                    if let Some(tokens) = paired(text, &range, 1, b"*_") {
-                        add_marks(&mut result, &range, tokens);
+                    if markdown_options.strict_mode {
+                        if let Some(tokens) = paired(text, &range, 1, b"*_") {
+                            add_marks(&mut result, &range, tokens);
+                        }
+                        Some(Style::Emphasis)
+                    } else {
+                        None
                     }
-                    Some(Style::Emphasis)
                 }
                 Event::Start(Tag::Strong) => {
-                    if let Some(tokens) = paired(text, &range, 2, b"*_") {
-                        add_marks(&mut result, &range, tokens);
+                    if markdown_options.strict_mode {
+                        if let Some(tokens) = paired(text, &range, 2, b"*_") {
+                            add_marks(&mut result, &range, tokens);
+                        }
+                        Some(Style::Strong)
+                    } else {
+                        None
                     }
-                    Some(Style::Strong)
                 }
                 Event::Start(Tag::Strikethrough) => {
                     let count = source.bytes().take_while(|b| *b == b'~').count();
@@ -2072,6 +2082,10 @@ impl Markdown {
                     result.tables.push(range);
                     continue;
                 }
+                Event::Start(Tag::TableCell) => {
+                    table_cells.push(range);
+                    continue;
+                }
                 Event::End(TagEnd::Table) => {
                     close_block(&mut open, &mut blocks, range.end, &starts);
                     None
@@ -2265,17 +2279,6 @@ impl Markdown {
                     }
                     continue;
                 }
-                Event::Rule if source.trim() == "****" => {
-                    // 空加粗对与四星分割线有歧义，编辑器优先保留可编辑的标记。
-                    push_block(
-                        &mut blocks,
-                        BlockKind::Paragraph,
-                        range.start,
-                        range.end,
-                        &starts,
-                    );
-                    None
-                }
                 Event::Rule => {
                     let token =
                         range.start..range.start + source.trim_end_matches(['\r', '\n']).len();
@@ -2401,6 +2404,12 @@ impl Markdown {
         blocks.sort_by(block_sort_cmp);
         merge_adjacent_unordered_lists(text, &starts, &mut blocks);
         result.blocks = blocks;
+        if !markdown_options.strict_mode {
+            let containers = collect_emphasis_containers(&result, &table_cells);
+            scan_typora_emphasis(text, &containers, &mut result);
+            result.markers.sort_by_key(|mark| mark.token.start);
+            result.styles.sort_by_key(|item| item.range.start);
+        }
         result.setext_lines.sort_by_key(|line| line.start);
         result.math_index = super::math::build_doc_index(
             text,
@@ -2481,10 +2490,22 @@ impl Markdown {
         for pair in ["****", "``", "~~ ~~", "====", "<u></u>", "[]()"] {
             for (pos, _) in text.match_indices(pair) {
                 let owner = pos..pos + pair.len();
-                if !self
-                    .front_matter
-                    .as_ref()
-                    .is_some_and(|span| span.contains(&pos))
+                let in_rule = pair == "****"
+                    && self
+                        .styles
+                        .iter()
+                        .any(|s| s.style == Style::Rule && s.range.start <= pos && pos < s.range.end);
+                let overlaps_paired_delim = self.inline_spans.iter().any(|s| {
+                    !s.content.is_empty()
+                        && ((s.open.start < owner.end && owner.start < s.open.end)
+                            || (s.close.start < owner.end && owner.start < s.close.end))
+                });
+                if !in_rule
+                    && !overlaps_paired_delim
+                    && !self
+                        .front_matter
+                        .as_ref()
+                        .is_some_and(|span| span.contains(&pos))
                     && self.code_block_at(pos).is_none()
                     && !self
                         .inline_spans
@@ -2521,6 +2542,61 @@ impl Markdown {
             &mut self.inline_owner_ends,
         );
     }
+}
+
+/// 收集需要按 Typora 规则扫描强调/粗体的独立行内容器（段落、标题、脚注首段、表格单元格及紧凑列表项正文）。
+fn collect_emphasis_containers(result: &Markdown, table_cells: &[Span]) -> Vec<Span> {
+    let mut containers = Vec::new();
+    for (idx, block) in result.blocks.iter().enumerate() {
+        match block.kind {
+            BlockKind::Paragraph | BlockKind::Heading(_) => {
+                containers.push(block.range.clone());
+            }
+            BlockKind::FootnoteDef => {
+                if let Some(def) = result
+                    .footnote_defs
+                    .iter()
+                    .find(|d| d.range.start == block.range.start)
+                {
+                    let end = result.blocks[idx + 1..]
+                        .iter()
+                        .take_while(|child| child.range.start < def.content.end)
+                        .find(|child| child.range.start >= def.content.start)
+                        .map_or(def.content.end, |child| child.range.start);
+                    if def.content.start < end {
+                        containers.push(def.content.start..end);
+                    }
+                }
+            }
+            BlockKind::ListItem { .. } => {
+                let mut children = Vec::new();
+                for child in &result.blocks[idx + 1..] {
+                    if child.range.start >= block.range.end {
+                        break;
+                    }
+                    if child.range.start >= block.range.start && child.range.end <= block.range.end
+                    {
+                        children.push(child.range.clone());
+                    }
+                }
+                let children = merge_spans(children);
+                let mut pos = block.range.start;
+                for child in children {
+                    if pos < child.start {
+                        containers.push(pos..child.start);
+                    }
+                    pos = pos.max(child.end);
+                }
+                if pos < block.range.end {
+                    containers.push(pos..block.range.end);
+                }
+            }
+            _ => {}
+        }
+    }
+    containers.extend(table_cells.iter().cloned());
+    containers.sort_unstable_by_key(|s| (s.start, s.end));
+    containers
 }
 
 #[cfg(test)]
@@ -2721,5 +2797,139 @@ mod tests {
             .map(|e| (&src[e.range.clone()], e.glyph))
             .collect();
         assert_eq!(found, vec![(":smile:", "😄"), (":rocket:", "🚀")]);
+    }
+
+    #[test]
+    fn four_star_line_becomes_rule_after_leaving_edit_line_while_keeping_empty_bold_editable() {
+        // 仍在编辑该行时，编辑行守护保留空加粗占位，不提前变成水平分割线。
+        let editing = Markdown::parse_live("****", MarkdownOptions::all(), Some(0));
+        assert!(!editing.blocks.iter().any(|b| b.kind == BlockKind::Rule));
+        assert!(!editing.styles.iter().any(|s| s.style == Style::Rule));
+        assert!(editing.empty_pairs.contains(&(0..4)));
+
+        // 按 Enter 离开编辑行或直接加载文件时，**** 对齐 Typora 解析为水平分割线且不写入 empty_pairs。
+        for (doc, edit_line) in [
+            ("****\n\n", Some(2)),
+            ("****\n\n", None),
+            ("Hello\n\n****\n\n", Some(4)),
+            ("> ****\n> ", Some(1)),
+            ("- ****\n- ", Some(1)),
+        ] {
+            let md = Markdown::parse_live(doc, MarkdownOptions::all(), edit_line);
+            assert!(
+                md.blocks.iter().any(|b| b.kind == BlockKind::Rule),
+                "`{doc:?}` 应解析为水平分割线"
+            );
+            assert!(
+                md.styles.iter().any(|s| s.style == Style::Rule),
+                "`{doc:?}` 应生成 Style::Rule"
+            );
+            let pos = doc.find("****").unwrap();
+            assert!(
+                !md.empty_pairs.iter().any(|r| r.start <= pos && pos < r.end),
+                "`{doc:?}` 的 **** 已是分割线，不应残留 empty_pairs 阻止隐藏标记"
+            );
+        }
+
+        // 行内空加粗仍保留在 empty_pairs 中。
+        let inline = Markdown::parse_live("前文 **** 后文", MarkdownOptions::all(), None);
+        assert!(!inline.blocks.iter().any(|b| b.kind == BlockKind::Rule));
+        let inline_pos = "前文 ".len();
+        assert!(inline.empty_pairs.contains(&(inline_pos..inline_pos + 4)));
+    }
+
+    #[test]
+    fn typora_emphasis_matches_reference_lines_and_strict_mode_keeps_commonmark() {
+        fn styles_of(doc: &str, opts: MarkdownOptions) -> (Markdown, Vec<(&str, Style)>) {
+            let md = Markdown::parse_live(doc, opts, None);
+            let list: Vec<_> = md
+                .styles
+                .iter()
+                .filter(|s| matches!(s.style, Style::Strong | Style::Emphasis))
+                .map(|s| (&doc[s.range.clone()], s.style))
+                .collect();
+            (md, list)
+        }
+
+        // 1. Typora 1.14.9：多重星号切分（整行）。
+        let line1 = "多重星号切分（CommonMark Rule of 3）：***a***、****a****、*****a*****、******a******";
+        let (md1, s1) = styles_of(line1, MarkdownOptions::all());
+        assert_eq!(
+            s1,
+            vec![
+                ("***a***", Style::Emphasis),
+                ("**a**", Style::Strong),
+                ("****", Style::Strong),
+                ("****", Style::Strong),
+                ("*****", Style::Strong),
+                ("*****", Style::Strong),
+                ("******", Style::Strong),
+                ("******", Style::Strong),
+            ]
+        );
+        // `****a****` 的两个空粗体进入 empty_pairs，`*****a*****` 与 `******a******` 的外层定界符正常隐藏。
+        let empty1: Vec<_> = md1.empty_pairs.iter().map(|r| &line1[r.clone()]).collect();
+        assert_eq!(empty1, vec!["****", "****"]);
+
+        // 2. Typora 1.14.9：不对称交叉（整行）。
+        let line2 = "不对称交叉：a*b**c***d、foo**bar*baz*、*foo**bar**、*foo**bar***、**foo*bar***";
+        let (md2, s2) = styles_of(line2, MarkdownOptions::all());
+        assert_eq!(
+            s2,
+            vec![
+                ("*b**c***", Style::Emphasis),
+                ("**c**", Style::Strong),
+                ("**bar*baz*、*foo**", Style::Strong),
+                ("*baz*", Style::Emphasis),
+                ("**、*foo**", Style::Strong),
+                ("***、**foo*", Style::Emphasis),
+                ("**、**", Style::Strong),
+            ]
+        );
+        assert!(md2.empty_pairs.is_empty());
+
+        // 3. Typora 1.14.9：英文引号边界对照（整行）。
+        let line3 = "英文边界对照：a**\"b\"**c、a**\"b\"c**d、a**b\"c\"**d";
+        let (md3, s3) = styles_of(line3, MarkdownOptions::all());
+        assert_eq!(
+            s3,
+            vec![
+                ("**\"b\"**", Style::Strong),
+                ("**\"b\"c**", Style::Strong),
+                ("**b\"c\"**", Style::Strong),
+            ]
+        );
+        assert!(md3.empty_pairs.is_empty());
+
+        // 4. 词内下划线、通配符、乘法星号、嵌套代码/链接与转义。
+        for plain in [
+            "foo_bar_baz",
+            "MAX_RETRY_COUNT_V2",
+            "2 * 3 * 4 = 24",
+            "*.md 和 *.txt",
+            r"\*not italic\*",
+        ] {
+            let (_, styles) = styles_of(plain, MarkdownOptions::all());
+            assert!(styles.is_empty(), "`{plain}` 不应产生强调，实际: {styles:?}");
+        }
+        let (_, nested) = styles_of("**foo_bar_** 与 **粗体 `a*b` [链接](https://x.com/a*b)**", MarkdownOptions::all());
+        assert_eq!(
+            nested,
+            vec![
+                ("**foo_bar_**", Style::Strong),
+                ("**粗体 `a*b` [链接](https://x.com/a*b)**", Style::Strong),
+            ]
+        );
+
+        // 5. strict_mode 下保留 CommonMark 0.31.2 Rule of 3，且不让 empty_pairs 误伤。
+        let strict = MarkdownOptions {
+            strict_mode: true,
+            ..MarkdownOptions::all()
+        };
+        for doc in ["***a***", "****a****", "*****a*****", "******a******"] {
+            let md = Markdown::parse_live(doc, strict, None);
+            assert!(md.empty_pairs.is_empty(), "strict `{doc}` 不应产生 empty_pairs");
+            assert!(md.markers.iter().all(|m| md.is_hidden_inline_mark(m)));
+        }
     }
 }

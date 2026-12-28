@@ -207,10 +207,11 @@ fn scan_delimiter_pair(
     }
 }
 
-/// 兼容 Typora 风格的标点紧跟星号/删除线写法（`**加粗！**后续文本`、`*斜体！*后续`、`~~删除！~~后续`）。
+/// 兼容 Typora 风格的标点紧跟删除线写法（`~~删除！~~后续`）。
+/// 非严格模式下的 `*` / `**` / `_` / `__` 已由 `scan_typora_emphasis` 按 Typora 规则统一解析。
 pub(super) fn scan_cjk_emphasis(text: &str, run: Span, result: &mut Markdown) {
     let raw = &text[run.clone()];
-    if !raw.contains('*') && !raw.contains("~~") {
+    if !raw.contains("~~") {
         return;
     }
     let mut skip = Vec::new();
@@ -237,9 +238,388 @@ pub(super) fn scan_cjk_emphasis(text: &str, run: Span, result: &mut Markdown) {
     }
     skip = merge_spans(skip);
 
-    scan_delimiter_pair(text, &run, "**", Style::Strong, &mut skip, result);
     scan_delimiter_pair(text, &run, "~~", Style::Strike, &mut skip, result);
-    scan_delimiter_pair(text, &run, "*", Style::Emphasis, &mut skip, result);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EmUnit {
+    Char { ch: char, start: usize, end: usize },
+    /// 原子遮蔽单元（代码、公式、图片、转义、链接定界符、词内下划线等）：视作非空白、非定界符字符。
+    Masked,
+    /// 对齐 Typora `\uE031\uE031` 的虚拟粗体定界符（由 `***X**` 转换而来，保留原始 `**` 字节范围）。
+    Sentinel { start: usize, end: usize },
+}
+
+impl EmUnit {
+    #[inline]
+    fn is_ws(self) -> bool {
+        matches!(self, Self::Char { ch, .. } if ch.is_whitespace())
+    }
+
+    #[inline]
+    fn is_char(self, target: char) -> bool {
+        matches!(self, Self::Char { ch, .. } if ch == target)
+    }
+
+    #[inline]
+    fn is_star_or_under(self) -> bool {
+        matches!(self, Self::Char { ch: '*' | '_', .. })
+    }
+
+    #[inline]
+    fn is_ascii_alnum(self) -> bool {
+        matches!(self, Self::Char { ch, .. } if ch.is_ascii_alphanumeric())
+    }
+
+    #[inline]
+    fn span(self) -> Option<(usize, usize)> {
+        match self {
+            Self::Char { start, end, .. } | Self::Sentinel { start, end } => Some((start, end)),
+            Self::Masked => None,
+        }
+    }
+}
+
+/// 严格对齐本地 Typora 1.14.9 `frame.js` 的 `strong` 正则：
+/// `/^(\*\*|__)(?=\S)([^\r]*?\S?[*_]?)\1/`
+fn match_typora_strong(units: &[EmUnit], i: usize) -> Option<(usize, usize)> {
+    let delim = match units.get(i)? {
+        EmUnit::Char { ch: ch @ ('*' | '_'), .. } => *ch,
+        _ => return None,
+    };
+    if !units.get(i + 1).is_some_and(|u| u.is_char(delim)) {
+        return None;
+    }
+    if !units.get(i + 2).is_some_and(|u| !u.is_ws()) {
+        return None;
+    }
+    let len = units.len();
+    let is_close = |pos: usize| {
+        pos + 1 < len && units[pos].is_char(delim) && units[pos + 1].is_char(delim)
+    };
+    for p in i + 2..len {
+        // 模拟 Lazy `[^\r]*?` 后紧接贪婪 `\S?` 与贪婪 `[*_]?` 再匹配 `\1` 的回溯顺序。
+        if p + 2 <= len
+            && !units[p].is_ws()
+            && units.get(p + 1).is_some_and(|u| u.is_star_or_under())
+            && is_close(p + 2)
+        {
+            return Some((p + 2, p + 4));
+        }
+        if p + 1 <= len && !units[p].is_ws() && is_close(p + 1) {
+            return Some((p + 1, p + 3));
+        }
+        if units[p].is_star_or_under() && is_close(p + 1) {
+            return Some((p + 1, p + 3));
+        }
+        if is_close(p) {
+            return Some((p, p + 2));
+        }
+    }
+    None
+}
+
+/// 匹配 Typora `frame.js` 中的 `E = /^\*\*\*([^\*]*[^\s*\s])\*\*/`。
+fn match_typora_triple_star_strong(units: &[EmUnit], i: usize, close_end: usize) -> Option<usize> {
+    if i + 5 >= close_end {
+        return None;
+    }
+    if !(units[i].is_char('*') && units[i + 1].is_char('*') && units[i + 2].is_char('*')) {
+        return None;
+    }
+    let mut k = i + 3;
+    while k < close_end && !units[k].is_char('*') {
+        k += 1;
+    }
+    if k > i + 3
+        && !units[k - 1].is_ws()
+        && k + 1 < close_end
+        && units[k].is_char('*')
+        && units[k + 1].is_char('*')
+    {
+        Some(k)
+    } else {
+        None
+    }
+}
+
+/// 匹配 Typora `frame.js` 中的 `em1 = /^(\_)(?=\S)([^\r]*?[^\s_])\1(?!\1)/`。
+fn match_typora_em1(units: &[EmUnit], i: usize) -> Option<usize> {
+    if !units.get(i).is_some_and(|u| u.is_char('_')) {
+        return None;
+    }
+    if !units.get(i + 1).is_some_and(|u| !u.is_ws()) {
+        return None;
+    }
+    let len = units.len();
+    for close in i + 2..len {
+        if units[close].is_char('_')
+            && !units[close - 1].is_ws()
+            && !units[close - 1].is_char('_')
+            && !units.get(close + 1).is_some_and(|u| u.is_char('_'))
+        {
+            return Some(close);
+        }
+    }
+    None
+}
+
+/// 匹配 Typora `frame.js` 中的 `em2 = /^(\*)(?=\S)([^\r]*?[^\s*])(\1{1}|\1{3})(?!\1)/`。
+fn match_typora_em2(units: &[EmUnit], i: usize) -> Option<(usize, usize)> {
+    if !units.get(i).is_some_and(|u| u.is_char('*')) {
+        return None;
+    }
+    if !units.get(i + 1).is_some_and(|u| !u.is_ws()) {
+        return None;
+    }
+    let len = units.len();
+    for close in i + 2..len {
+        if !units[close].is_char('*') || units[close - 1].is_ws() || units[close - 1].is_char('*') {
+            continue;
+        }
+        let mut run_end = close;
+        while run_end < len && units[run_end].is_char('*') {
+            run_end += 1;
+        }
+        let run_len = run_end - close;
+        if run_len == 1 || run_len == 3 {
+            return Some((run_end - 1, run_end));
+        }
+    }
+    None
+}
+
+fn parse_typora_emphasis_units(units: &mut [EmUnit], result: &mut Markdown) {
+    let mut i = 0;
+    while i < units.len() {
+        // 1. `^\uE031\uE031([^\uE031]+)\uE031\uE031`
+        if let EmUnit::Sentinel { start: open_s, end: open_e } = units[i] {
+            let mut j = i + 1;
+            while j < units.len() && !matches!(units[j], EmUnit::Sentinel { .. }) {
+                j += 1;
+            }
+            if j > i + 1
+                && let Some(EmUnit::Sentinel { start: close_s, end: close_e }) = units.get(j).copied()
+            {
+                let owner = open_s..close_e;
+                add_marks(result, &owner, [open_s..open_e, close_s..close_e]);
+                result.styles.push(Styled {
+                    range: owner,
+                    style: Style::Strong,
+                });
+                parse_typora_emphasis_units(&mut units[i + 1..j], result);
+                i = j + 1;
+                continue;
+            }
+        }
+        // 2. `strong`（遇到 `***X**` 时原地改为 `*` + `Sentinel` + `X` + `Sentinel` 后重扫当前位点）
+        if let Some((close_start, close_end)) = match_typora_strong(units, i) {
+            if let Some(k) = match_typora_triple_star_strong(units, i, close_end) {
+                if let (Some((s1, _)), Some((_, e1)), Some((s2, _)), Some((_, e2))) = (
+                    units[i + 1].span(),
+                    units[i + 2].span(),
+                    units[k].span(),
+                    units[k + 1].span(),
+                ) {
+                    units[i + 1] = EmUnit::Sentinel { start: s1, end: e1 };
+                    units[i + 2] = EmUnit::Masked;
+                    units[k] = EmUnit::Sentinel { start: s2, end: e2 };
+                    units[k + 1] = EmUnit::Masked;
+                    continue;
+                }
+            } else if let (Some((open_s, _)), Some((_, open_e)), Some((close_s, _)), Some((_, close_e))) = (
+                units[i].span(),
+                units[i + 1].span(),
+                units[close_start].span(),
+                units[close_end - 1].span(),
+            ) {
+                let owner = open_s..close_e;
+                add_marks(result, &owner, [open_s..open_e, close_s..close_e]);
+                result.styles.push(Styled {
+                    range: owner,
+                    style: Style::Strong,
+                });
+                parse_typora_emphasis_units(&mut units[i + 2..close_start], result);
+                i = close_end;
+                continue;
+            }
+        }
+        // 3. `em1`（`_..._`）
+        if let Some(close) = match_typora_em1(units, i)
+            && let (Some((open_s, open_e)), Some((close_s, close_e))) =
+                (units[i].span(), units[close].span())
+        {
+            let owner = open_s..close_e;
+            add_marks(result, &owner, [open_s..open_e, close_s..close_e]);
+            result.styles.push(Styled {
+                range: owner,
+                style: Style::Emphasis,
+            });
+            parse_typora_emphasis_units(&mut units[i + 1..close], result);
+            i = close + 1;
+            continue;
+        }
+        // 4. `em2`（`*...*` 或 `*...***`，若内层含 `\s\*(?!\*)` 则把前导 `*+` 作为普通文本跳过）
+        if let Some((inner_end, close_end)) = match_typora_em2(units, i) {
+            let has_inner_space_star = (i + 1..inner_end).any(|k| {
+                k + 1 < inner_end
+                    && units[k].is_ws()
+                    && units[k + 1].is_char('*')
+                    && !(k + 2 < inner_end && units[k + 2].is_char('*'))
+            });
+            if has_inner_space_star {
+                while i < units.len() && units[i].is_char('*') {
+                    i += 1;
+                }
+                continue;
+            }
+            if let (Some((open_s, open_e)), Some((close_s, close_e))) =
+                (units[i].span(), units[inner_end].span())
+            {
+                let owner = open_s..close_e;
+                add_marks(result, &owner, [open_s..open_e, close_s..close_e]);
+                result.styles.push(Styled {
+                    range: owner,
+                    style: Style::Emphasis,
+                });
+                parse_typora_emphasis_units(&mut units[i + 1..inner_end], result);
+                i = close_end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// 构造单个行内容器在 `scan_typora_emphasis` 内的单元序列（跳过块级前缀，原子遮蔽代码/公式/链接/转义等）。
+fn build_emphasis_units(
+    text: &str,
+    range: &Span,
+    transparent: &[Span],
+    opaque: &[Span],
+) -> Vec<EmUnit> {
+    let mut units = Vec::new();
+    let mut pos = range.start;
+    let mut t_idx = transparent.partition_point(|s| s.end <= pos);
+    let mut o_idx = opaque.partition_point(|s| s.end <= pos);
+    while pos < range.end {
+        while t_idx < transparent.len() && transparent[t_idx].end <= pos {
+            t_idx += 1;
+        }
+        if t_idx < transparent.len() && transparent[t_idx].start <= pos {
+            pos = transparent[t_idx].end.min(range.end);
+            continue;
+        }
+        while o_idx < opaque.len() && opaque[o_idx].end <= pos {
+            o_idx += 1;
+        }
+        if o_idx < opaque.len() && opaque[o_idx].start <= pos {
+            units.push(EmUnit::Masked);
+            pos = opaque[o_idx].end.min(range.end);
+            continue;
+        }
+        let next_t = transparent
+            .get(t_idx)
+            .map_or(range.end, |s| s.start.min(range.end));
+        let next_o = opaque
+            .get(o_idx)
+            .map_or(range.end, |s| s.start.min(range.end));
+        let limit = next_t.min(next_o);
+        for (rel, ch) in text[pos..limit].char_indices() {
+            if ch != '\r' {
+                let s = pos + rel;
+                units.push(EmUnit::Char {
+                    ch,
+                    start: s,
+                    end: s + ch.len_utf8(),
+                });
+            }
+        }
+        pos = limit;
+    }
+    // 对齐 Typora 预处理 `/([a-z0-9])_([a-z0-9])/gi`：将 ASCII 字母数字间的单个 `_` 遮蔽为普通字符。
+    if units.len() >= 3 {
+        let mut intraword = Vec::new();
+        for k in 1..units.len() - 1 {
+            if units[k].is_char('_')
+                && units[k - 1].is_ascii_alnum()
+                && units[k + 1].is_ascii_alnum()
+            {
+                intraword.push(k);
+            }
+        }
+        for k in intraword {
+            units[k] = EmUnit::Masked;
+        }
+    }
+    units
+}
+
+/// 按本地 Typora 1.14.9 `frame.js` 规则统一扫描 `*` / `**` / `_` / `__` 强调与粗体。
+pub(super) fn scan_typora_emphasis(
+    text: &str,
+    containers: &[Span],
+    result: &mut Markdown,
+) {
+    if containers.is_empty() || (!text.contains('*') && !text.contains('_')) {
+        return;
+    }
+    let mut transparent: Vec<Span> = result
+        .markers
+        .iter()
+        .filter(|m| m.block)
+        .map(|m| m.token.clone())
+        .collect();
+    transparent = merge_spans(transparent);
+
+    let mut opaque: Vec<Span> = Vec::new();
+    opaque.extend(result.code_blocks.iter().map(|b| b.range.clone()));
+    opaque.extend(
+        result
+            .styles
+            .iter()
+            .filter(|s| matches!(s.style, Style::Code | Style::FrontMatter))
+            .map(|s| s.range.clone()),
+    );
+    opaque.extend(result.math.iter().map(|m| m.range.clone()));
+    opaque.extend(result.html_blocks.iter().map(|b| b.range.clone()));
+    opaque.extend(result.link_defs.iter().map(|d| d.range.clone()));
+    opaque.extend(result.pending_fences.iter().map(|f| f.line.clone()));
+    opaque.extend(result.pictures.iter().map(|p| p.range.clone()));
+    opaque.extend(result.rubies.iter().map(|r| r.range.clone()));
+    opaque.extend(result.emojis.iter().map(|e| e.range.clone()));
+    opaque.extend(result.replacements.iter().map(|r| r.range.clone()));
+    opaque.extend(result.tasks.iter().map(|t| t.range.clone()));
+    opaque.extend(result.footnote_refs.iter().map(|f| f.range.clone()));
+    opaque.extend(result.alerts.iter().map(|a| a.tag.clone()));
+    for link in &result.links {
+        if link.destination.as_ref() == Some(&link.range) {
+            opaque.push(link.range.clone());
+        } else if let Some(dest) = &link.destination {
+            opaque.push(dest.clone());
+        }
+    }
+    opaque.extend(
+        result
+            .markers
+            .iter()
+            .filter(|m| !m.block)
+            .map(|m| m.token.clone()),
+    );
+    opaque = merge_spans(opaque);
+
+    for range in containers {
+        let Some(slice) = text.get(range.clone()) else {
+            continue;
+        };
+        if !slice.contains('*') && !slice.contains('_') {
+            continue;
+        }
+        let mut units = build_emphasis_units(text, range, &transparent, &opaque);
+        if !units.is_empty() {
+            parse_typora_emphasis_units(&mut units, result);
+        }
+    }
 }
 
 /// 解码 HTML 常用实体（用于 `<ruby>` 注音文本等轻量提取场景）。

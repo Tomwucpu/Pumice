@@ -1,4 +1,4 @@
-//! 源码行与超长行的 768B UTF-8 分段显示索引。
+//! 源码行与超长行的 8 KiB UTF-8 分段显示索引。
 
 use crate::{Document, ROW_CHUNK_BYTES as CHUNK_BYTES};
 
@@ -143,7 +143,13 @@ mod tests {
 
     #[test]
     fn long_line_rows_keep_utf8_offsets_after_line_insertion() {
-        let text = format!("a{}\nend", "中".repeat(1024));
+        let mid_line = format!("[img-badge]: data:image/png;base64,{}\nend", "A".repeat(1600));
+        let mid_doc = Document::new(&mid_line);
+        let mid_rows = Rows::new(&mid_doc);
+        assert_eq!(mid_rows.count(&mid_doc), 2);
+        assert_eq!(mid_rows.range(&mid_doc, 0).1, 0..mid_doc.line_end(0));
+
+        let text = format!("a{}\nend", "中".repeat(CHUNK_BYTES / 3 + 64));
         let mut doc = Document::new(&text);
         let mut rows = Rows::new(&doc);
         let (_, first) = rows.range(&doc, 0);

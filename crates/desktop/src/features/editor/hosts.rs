@@ -625,6 +625,7 @@ impl TableHost for EditorView {
             None,
             ProjectionOptions {
                 table_picture_placeholders: true,
+                tab_size: self.markdown_settings.effective_code_indent_size(),
                 ..ProjectionOptions::default()
             },
         );

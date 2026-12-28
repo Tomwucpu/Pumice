@@ -73,11 +73,17 @@ pub fn plan_erase_with(
                 b.content.start <= at && at <= b.editable_content_end(text)
             }
         });
+    let on_rule = !in_code_block
+        && md
+            .blocks
+            .iter()
+            .any(|b| b.kind == BlockKind::Rule && b.range.start <= at && at < b.range.end);
     let before = &text[..at];
     let after = &text[at..];
     if !forward {
-        // 代码块内部禁用 Markdown 成对语法自动消除，仅保留括号/引号成对消除（对齐 Typora CodeMirror）。
-        if !in_code_block && opts.effective_auto_pair_markdown() {
+        // 代码块内部与水平分割线（如 `* * * *` / `***` / `___`）禁用 Markdown 成对符号自动消除，
+        // 避免退格一次吞掉两个字符（编辑态 `****` 已被守护掩码，不是 Rule，仍正常成对消除）。
+        if !in_code_block && !on_rule && opts.effective_auto_pair_markdown() {
             for (left, right) in [
                 ("**", "**"),
                 ("~~", "~~"),
@@ -501,6 +507,15 @@ pub fn plan_erase_with(
                     return Some(replace(at - task.byte_len..at, ""));
                 }
                 if at == start + p.content {
+                    // 水平分割线（如 `* * * *` / `- - - -`）内部不按列表标记整段吞删前两个字符；
+                    // 仅对严格落在 Rule 内部的位置生效，避免影响 `1. - - -` / `- * * *` 等真实前置列表标记。
+                    if !p.marker.is_empty()
+                        && md.blocks.iter().any(|b| {
+                            b.kind == BlockKind::Rule && b.range.start < at && at < b.range.end
+                        })
+                    {
+                        return None;
+                    }
                     let line_end = start + line_no_cr.len();
                     if !p.marker.is_empty() {
                         let is_empty_item = p.is_empty_item(line_no_cr);
@@ -1146,5 +1161,46 @@ mod tests {
         let mut out = manual.to_owned();
         out.replace_range(plan.range, &plan.replacement);
         assert_eq!(out, "abc\n\\\n");
+    }
+
+    #[test]
+    fn backspace_inside_rule_never_swallows_two_chars_while_preserving_empty_bold_and_real_lists() {
+        // 1. `* * * *` / `- - - -` 在偏移 2（假列表前缀后）退格仅回退单个字符（返回 None 走默认字素删除）。
+        for rule in ["* * * *", "- - - -", "> * * * *"] {
+            let at = rule.len() - 5;
+            let md = Markdown::parse_live(rule, crate::MarkdownOptions::all(), None);
+            assert!(
+                plan_erase(rule, Selection::caret(at), &md, false).is_none(),
+                "`{rule}` 在偏移 {at} 退格不应整段吞删前缀"
+            );
+        }
+
+        // 2. 分割线内部 `* ** *`（偏移 3）、`***`（偏移 1）与 `___`（偏移 1）仅删除单个字符，不触发成对自动消除。
+        for (rule, at) in [("* ** *", 3), ("***", 1), ("___", 1)] {
+            let md = Markdown::parse_live(rule, crate::MarkdownOptions::all(), None);
+            let plan = plan_erase(rule, Selection::caret(at), &md, false);
+            assert!(
+                plan.as_ref().is_none_or(|p| p.range == (at - 1..at)
+                    && p.replacement.is_empty()
+                    && p.selection == Selection::caret(at - 1)),
+                "`{rule}` 在偏移 {at} 退格应仅删单个符号: plan={plan:?}"
+            );
+        }
+
+        // 3. 真实前置列表标记 `1. - - -` 在偏移 3 退格仍正常剥离 `1. `。
+        let ol_rule = "1. - - -";
+        let md_ol = Markdown::parse_live(ol_rule, crate::MarkdownOptions::all(), None);
+        let plan_ol = plan_erase(ol_rule, Selection::caret(3), &md_ol, false)
+            .expect("真实有序列表标记后应保留退格剥离");
+        assert_eq!(plan_ol.range, 0..3);
+        assert_eq!(plan_ol.replacement, "");
+
+        // 4. 编辑态空加粗 `****`（偏移 2）被守护掩码，不是 Rule，仍正常成对消除。
+        let empty_bold = "****";
+        let md_bold = Markdown::parse_live(empty_bold, crate::MarkdownOptions::all(), Some(0));
+        let plan_bold = plan_erase(empty_bold, Selection::caret(2), &md_bold, false)
+            .expect("编辑态空加粗应保持成对退格消除");
+        assert_eq!(plan_bold.range, 0..4);
+        assert_eq!(plan_bold.replacement, "");
     }
 }

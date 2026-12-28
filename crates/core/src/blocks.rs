@@ -2,8 +2,8 @@
 use std::collections::BTreeSet;
 
 use crate::{BlockKind, Markdown, Span};
-/// 源码行与超长段落的分页共享字节步长，避免重复排版同一片文字。
-pub const ROW_CHUNK_BYTES: usize = 768;
+/// 源码行与超长段落的分页共享字节步长（8 KiB），避免常见 base64/长链接被拆块，同时限制极端巨型单行的排版开销。
+pub const ROW_CHUNK_BYTES: usize = 8192;
 /// 单个列表分片最多保留的直接子项数。
 pub const LIST_CHUNK_ITEMS: usize = 64;
 /// 单个虚拟列表项允许的最大源文行数，超出时对列表、引用与展开详情块做递归拆分。

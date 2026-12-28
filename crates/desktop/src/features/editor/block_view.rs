@@ -1885,6 +1885,7 @@ impl EditorView {
             active_caret: None,
             picture_alt_fallback: true,
             table_picture_placeholders: false,
+            tab_size: self.markdown_settings.effective_code_indent_size(),
         };
         for h in &syntax.headings {
             let owner = entity.clone();

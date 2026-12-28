@@ -403,6 +403,7 @@ impl EditorView {
                         show_br_tags: key.show_br_tags,
                         collapse_whitespace,
                         active_caret: whitespace_caret,
+                        tab_size: self.markdown_settings.effective_code_indent_size(),
                         ..ProjectionOptions::default()
                     },
                 );

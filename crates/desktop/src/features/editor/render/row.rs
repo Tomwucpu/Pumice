@@ -247,6 +247,8 @@ impl EditorView {
         };
         let caret_on = !self.readonly && self.editor.caret_on;
         let mode = self.editor.mode();
+        // 源码模式当前行高亮覆盖整条物理行（即使超长行被分片），光标仍只由 active 所在分片绘制。
+        let source_line_active = mode.is_source() && doc.line_at(selection.head) == line;
         let syntax = self.editor.view_syntax();
         let syntax_live = (!mode.is_source()).then_some(syntax).flatten();
         let line_start = doc.line_start(line);
@@ -469,6 +471,7 @@ impl EditorView {
         } else {
             None
         };
+        let tab_size = self.markdown_settings.effective_code_indent_size();
         let proj_opts = ProjectionOptions {
             show_br_tags: show_br,
             collapse_whitespace: collapse_ws,
@@ -477,6 +480,7 @@ impl EditorView {
             active_caret,
             picture_alt_fallback: false,
             table_picture_placeholders: false,
+            tab_size,
         };
         let mut math_images = Vec::new();
         let mut math_previews: Vec<InlineMathPreview> = Vec::new();
@@ -578,6 +582,7 @@ impl EditorView {
             task_strike_from.hash(&mut hasher);
             show_br.hash(&mut hasher);
             collapse_ws.hash(&mut hasher);
+            tab_size.hash(&mut hasher);
             f32::from(first_line_indent).to_bits().hash(&mut hasher);
             if collapse_ws {
                 active_caret.hash(&mut hasher);
@@ -738,7 +743,7 @@ impl EditorView {
                 ),
             },
             move |bounds, geometry, window, cx| {
-                if !readonly && mode.is_source() && active && focus.is_focused(window) {
+                if !readonly && source_line_active && focus.is_focused(window) {
                     window.paint_quad(fill(
                         Bounds::new(
                             point(bounds.left() - gutter_w, bounds.top()),
@@ -1135,6 +1140,7 @@ impl EditorView {
             let reveal_ctx = self.reveal_context(md, editor_focused);
             reveal::active_caret_for_ws(&reveal_ctx, self.active_reveal_freeze(), &span)
         });
+        let tab_size = self.markdown_settings.effective_code_indent_size();
         let proj_opts = ProjectionOptions {
             show_br_tags: show_br,
             collapse_whitespace: true,
@@ -1143,6 +1149,7 @@ impl EditorView {
             active_caret,
             picture_alt_fallback: false,
             table_picture_placeholders: false,
+            tab_size,
         };
         let current = self.editor.current_hit();
         let mut math_images = Vec::new();
@@ -1184,6 +1191,7 @@ impl EditorView {
                 image.image.id.hash(&mut hasher);
             }
             show_br.hash(&mut hasher);
+            tab_size.hash(&mut hasher);
             f32::from(first_line_indent).to_bits().hash(&mut hasher);
             active_caret.hash(&mut hasher);
             hasher.finish()
@@ -1371,8 +1379,7 @@ impl EditorView {
                     None,
                 )
                 .unwrap_or_default();
-            if !shape_key.source
-                && !shape_key.in_code
+            if !shape_key.in_code
                 && let Some(width) = wrap_width
                 && let [line] = lines.as_slice()
                 && wraps_before_overlong_word(line, width)

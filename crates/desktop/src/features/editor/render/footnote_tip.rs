@@ -176,7 +176,7 @@ impl EditorView {
                 let raw = self.editor.doc.slice(def.content.clone());
                 let mut tip_scale = self.scale;
                 tip_scale.text_scale *= 13.0 / metrics::BODY_SIZE;
-                let mut proj = Projection::new(
+                let mut proj = Projection::new_with_options(
                     raw.as_str(),
                     def.content.start,
                     syntax,
@@ -192,6 +192,10 @@ impl EditorView {
                     tip_scale,
                     &[],
                     None,
+                    super::super::projection::ProjectionOptions {
+                        tab_size: self.markdown_settings.effective_code_indent_size(),
+                        ..Default::default()
+                    },
                 );
                 proj.apply_cell_styling(theme.text.primary, false, None, &theme);
                 let links: Vec<(Range<usize>, String)> = syntax
