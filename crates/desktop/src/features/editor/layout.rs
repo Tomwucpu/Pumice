@@ -612,8 +612,31 @@ pub fn estimate_live_block_height(
             body_line * 2.0
         }
         TopBlockKind::Toc => {
-            let count = syntax.map_or(1, |s| s.headings.len().max(1)) as f32;
-            20.0 + count * body_line
+            if let Some(s) = syntax
+                && !s.headings.is_empty()
+            {
+                let mut lines = 0.0f32;
+                for h in &s.headings {
+                    let indent = (h.level.saturating_sub(1) as f32) * 2.0 * scale.body_size();
+                    let avail_w = (content_width - 32.0 - indent).max(1.0);
+                    let end = h
+                        .underline
+                        .as_ref()
+                        .map_or(h.range.end, |u| u.start)
+                        .min(doc.len());
+                    let start = h.range.start.min(end);
+                    lines += estimate_wrapped_lines_in_range(
+                        doc,
+                        start..end,
+                        avail_w,
+                        scale.body_size(),
+                        false,
+                    );
+                }
+                20.0 + lines.max(1.0) * body_line
+            } else {
+                20.0 + body_line
+            }
         }
         TopBlockKind::FrontMatter => {
             let fm_font = 13.6 * scale.text_scale;

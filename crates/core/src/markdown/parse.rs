@@ -1953,7 +1953,42 @@ impl Markdown {
                 }
                 Event::Text(value) => {
                     let first_math = result.math.partition_point(|formula| formula.range.end <= range.start);
-                    let value = if result.math.get(first_math).is_some_and(|formula| formula.range.start < range.end) {
+                    let overlaps_math = result
+                        .math
+                        .get(first_math)
+                        .is_some_and(|formula| formula.range.start < range.end);
+                    let value = if overlaps_math {
+                        let in_raw_block = matches!(
+                            open.last(),
+                            Some((BlockKind::Code | BlockKind::FrontMatter, _))
+                        );
+                        if !in_raw_block
+                            && masked.as_ref().get(mapped.clone()) == Some(value.as_ref())
+                        {
+                            // `math::prepare` 会掩码公式字节导致 `literal` 为 false；
+                            // 仅跳过公式区间本身，避免同行 `$E=mc^2$` 连带跳过公式前后的 `:emoji:`。
+                            let mut cursor = range.start;
+                            let mut idx = first_math;
+                            while let Some(formula) = result.math.get(idx) {
+                                let formula_start = formula.range.start;
+                                let formula_end = formula.range.end;
+                                if formula_start >= range.end {
+                                    break;
+                                }
+                                if cursor < formula_start
+                                    && let Some(gap) = text.get(cursor..formula_start)
+                                {
+                                    scan_emoji(gap, cursor, &mut result);
+                                }
+                                cursor = cursor.max(formula_end);
+                                idx += 1;
+                            }
+                            if cursor < range.end
+                                && let Some(gap) = text.get(cursor..range.end)
+                            {
+                                scan_emoji(gap, cursor, &mut result);
+                            }
+                        }
                         source
                     } else {
                         if literal {
@@ -2667,5 +2702,24 @@ mod tests {
         // 标记后 5 空格按 CommonMark 仅消费 1 空格，其余 4 空格留给缩进代码块。
         assert_eq!(&src[md.item_marks[2].marker.clone()], "- ");
         assert_eq!(&src[md.item_marks[3].marker.clone()], "-\t");
+    }
+
+    #[test]
+    fn emoji_next_to_inline_math_in_heading_is_scanned_while_math_content_is_skipped() {
+        let opts = MarkdownOptions {
+            highlight: true,
+            superscript: true,
+            subscript: true,
+            inline_math: true,
+            ..MarkdownOptions::default()
+        };
+        let src = "#### [样本] :smile:、$E=mc^2$ 与 :rocket: 的标题 $:tada:$";
+        let md = Markdown::parse_with(src, opts);
+        let found: Vec<_> = md
+            .emojis
+            .iter()
+            .map(|e| (&src[e.range.clone()], e.glyph))
+            .collect();
+        assert_eq!(found, vec![(":smile:", "😄"), (":rocket:", "🚀")]);
     }
 }

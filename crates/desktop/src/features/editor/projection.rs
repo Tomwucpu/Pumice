@@ -22,6 +22,8 @@ pub(crate) struct ProjectionOptions {
     pub first_line_indent: Pixels,
     /// 当前折叠光标偏移（若落在某段连续空格内，保持该段空格展开以便编辑）。
     pub active_caret: Option<usize>,
+    /// 为 `true` 时，折叠态图片回退显示其 `alt` 文本（供 `[TOC]` 卡片使用）。
+    pub picture_alt_fallback: bool,
 }
 
 impl Default for ProjectionOptions {
@@ -32,6 +34,7 @@ impl Default for ProjectionOptions {
             merge_soft_breaks: false,
             first_line_indent: px(0.),
             active_caret: None,
+            picture_alt_fallback: false,
         }
     }
 }
@@ -195,6 +198,17 @@ impl Projection {
             .into_iter()
             .flatten()
             .collect();
+        let collapsed_pics: Vec<_> = (proj_opts.picture_alt_fallback && !source && !in_code)
+            .then(|| {
+                syntax.into_iter().flat_map(|syntax| {
+                    syntax.pictures_in(span.clone()).filter(|picture| {
+                        !revealed.contains(&picture.range) && !picture.alt.is_empty()
+                    })
+                })
+            })
+            .into_iter()
+            .flatten()
+            .collect();
         let hidden: Vec<_> = marks
             .iter()
             .copied()
@@ -202,6 +216,10 @@ impl Projection {
                 mode.show_markers()
                     && mark.hard_break != Some(HardBreakKind::Spaces)
                     && !revealed_pics.iter().any(|(picture, _)| {
+                        picture.range.start <= mark.token.start
+                            && mark.token.end <= picture.range.end
+                    })
+                    && !collapsed_pics.iter().any(|picture| {
                         picture.range.start <= mark.token.start
                             && mark.token.end <= picture.range.end
                     })
@@ -357,6 +375,10 @@ impl Projection {
             points.push(url.end.clamp(span.start, span.end));
         }
         for (pic, _) in &revealed_pics {
+            points.push(pic.range.start.clamp(span.start, span.end));
+            points.push(pic.range.end.clamp(span.start, span.end));
+        }
+        for pic in &collapsed_pics {
             points.push(pic.range.start.clamp(span.start, span.end));
             points.push(pic.range.end.clamp(span.start, span.end));
         }
@@ -585,11 +607,22 @@ impl Projection {
         let mut last_def_label_source: Option<Range<usize>> = None;
         let mut last_abbr_source: Option<Range<usize>> = None;
         let mut emitted_rubies: Vec<usize> = Vec::new();
+        let mut emitted_pics: Vec<usize> = Vec::new();
         for pair in points.windows(2) {
             let range = pair[0]..pair[1];
             let revealed_pic = revealed_pics
                 .iter()
                 .find(|(pic, _)| pic.range.contains(&range.start));
+            let collapsed_pic = collapsed_pics
+                .iter()
+                .copied()
+                .find(|pic| pic.range.contains(&range.start));
+            if let Some(pic) = collapsed_pic {
+                if emitted_pics.contains(&pic.range.start) {
+                    continue;
+                }
+                emitted_pics.push(pic.range.start);
+            }
             // 折叠态 `<ruby>`：整个区间合并为一个原子注音片段，绕过单标签隐藏逻辑。
             if let Some(ruby) = rubies
                 .iter()
@@ -669,13 +702,13 @@ impl Projection {
                 underline: None,
                 strikethrough: None,
             };
-            let mut display_text = text;
+            let mut display_text = collapsed_pic.map_or(text, |pic| pic.alt.as_str());
             let mut collapsed_emoji_source: Option<Range<usize>> = None;
             let mut emoji_delimiter = false;
             let mut collapsed_ws = false;
             let mut merged_nl_hard_break = false;
             let mut br_badge = false;
-            let raw_br = (!source && !in_code && revealed_pic.is_none())
+            let raw_br = (!source && !in_code && revealed_pic.is_none() && collapsed_pic.is_none())
                 .then(|| {
                     replacements
                         .iter()
@@ -685,15 +718,16 @@ impl Projection {
                 .flatten();
             let br_revealed = raw_br.is_some() && revealed.contains(&range);
             let br_collapsed = raw_br.is_some() && !br_revealed;
-            let inline_replacement = (!source && !in_code && revealed_pic.is_none())
-                .then(|| {
-                    replacements.iter().copied().find(|item| {
-                        !item.line_break
-                            && item.range.start <= range.start
-                            && range.end <= item.range.end
+            let inline_replacement =
+                (!source && !in_code && revealed_pic.is_none() && collapsed_pic.is_none())
+                    .then(|| {
+                        replacements.iter().copied().find(|item| {
+                            !item.line_break
+                                && item.range.start <= range.start
+                                && range.end <= item.range.end
+                        })
                     })
-                })
-                .flatten();
+                    .flatten();
             let revealed_replacement =
                 inline_replacement.filter(|item| revealed.contains(&item.range));
             let replacement = inline_replacement
@@ -748,6 +782,7 @@ impl Projection {
                 display_text = replacement.text.as_str();
             } else if !source
                 && revealed_pic.is_none()
+                && collapsed_pic.is_none()
                 && let Some(emoji) = emojis
                     .iter()
                     .find(|emoji| emoji.range == range && !revealed.contains(&emoji.range))
@@ -1025,6 +1060,7 @@ impl Projection {
                     wavy: false,
                 });
             } else if !source
+                && collapsed_pic.is_none()
                 && (in_link_marker
                     || marks
                         .iter()
@@ -1261,9 +1297,10 @@ impl Projection {
                 result.collapsed_emojis.push((src, d_start..d_end));
             }
             result.ranges.push(ProjectedRange {
-                source: range.clone(),
+                source: collapsed_pic.map_or_else(|| range.clone(), |pic| pic.range.clone()),
                 display: d_start..d_end,
-                collapsed_replacement: (replacement.is_some() && d_start < d_end)
+                collapsed_replacement: ((replacement.is_some() || collapsed_pic.is_some())
+                    && d_start < d_end)
                     || br_collapsed
                     || collapsed_ws,
                 preview_len,
@@ -1393,6 +1430,139 @@ impl Projection {
         }
         self.runs = styled_runs;
         sel_display
+    }
+
+    /// 将标题行的投影适配为 `[TOC]` 卡片条目样式（对齐本地 Typora 1.14.9 `base.css` 与 `github.css`）：
+    /// - 统一正文基准字号与行高，并在 `code_spans` 上恢复 `INLINE_CODE` 缩放；
+    /// - H1 全段加粗，H2–H6 仅显式 `**strong**` 加粗；
+    /// - 默认与嵌套链接去下划线，保留 `<u>`（1.5px）与 `<del>`（归一化 1px）；
+    /// - 悬停时对非键盘/非脚注文本补 `1px` 下划线；
+    /// - 保留 `HtmlTextColor`、`Highlight`、`Keyboard`、`Footnote` 的显式颜色，其余统一继承强调色。
+    pub(crate) fn apply_toc_styling(
+        &mut self,
+        level: u8,
+        hovered: bool,
+        syntax: Option<&Markdown>,
+        theme: &Theme,
+        scale: EditorScale,
+    ) {
+        self.font_size = px(scale.body_size());
+        self.line_height = px(scale.body_line());
+        self.code_padding_y = inline_code::padding_y(scale.text_scale);
+
+        let mut strong_spans = Vec::new();
+        let mut underline_spans = Vec::new();
+        let mut explicit_color_spans = Vec::new();
+        if let Some(md) = syntax {
+            for style in md.styles_in(self.source_start..self.source_end) {
+                let d_range = self.display_range(&style.range);
+                if d_range.is_empty() {
+                    continue;
+                }
+                match style.style {
+                    MarkdownStyle::Strong => strong_spans.push(d_range),
+                    MarkdownStyle::Underline => underline_spans.push(d_range),
+                    MarkdownStyle::HtmlTextColor(_)
+                    | MarkdownStyle::Highlight
+                    | MarkdownStyle::Keyboard
+                    | MarkdownStyle::Footnote => explicit_color_spans.push(d_range),
+                    _ => {}
+                }
+            }
+        }
+
+        let contains_range = |spans: &[Range<usize>], p0: usize, p1: usize| {
+            spans.iter().any(|s| s.start <= p0 && p1 <= s.end)
+        };
+        let accent: Hsla = theme.accent.primary.into();
+        let prev_runs = std::mem::take(&mut self.runs);
+        let prev_scales = std::mem::take(&mut self.run_scales);
+        let mut styled_runs = Vec::with_capacity(prev_runs.len());
+        let mut offset = 0;
+
+        for (run, orig_scale) in prev_runs
+            .into_iter()
+            .zip(prev_scales.into_iter().chain(std::iter::repeat(RunScale::NORMAL)))
+        {
+            let r_start = offset;
+            let r_end = offset + run.len;
+            offset = r_end;
+            if run.len == 0 {
+                continue;
+            }
+            let mut pts = vec![r_start, r_end];
+            for span in self
+                .code_spans
+                .iter()
+                .chain(self.key_spans.iter())
+                .chain(self.footnote_spans.iter())
+                .chain(strong_spans.iter())
+                .chain(underline_spans.iter())
+                .chain(explicit_color_spans.iter())
+            {
+                if r_start < span.start && span.start < r_end {
+                    pts.push(span.start);
+                }
+                if r_start < span.end && span.end < r_end {
+                    pts.push(span.end);
+                }
+            }
+            pts.sort_unstable();
+            pts.dedup();
+
+            for pair in pts.windows(2) {
+                let p0 = pair[0];
+                let p1 = pair[1];
+                let mut sub = run.clone();
+                sub.len = p1 - p0;
+                let is_code = contains_range(&self.code_spans, p0, p1);
+                let is_key = contains_range(&self.key_spans, p0, p1);
+                let is_footnote = contains_range(&self.footnote_spans, p0, p1);
+                let is_strong = contains_range(&strong_spans, p0, p1);
+                let is_underline = contains_range(&underline_spans, p0, p1);
+                let has_explicit_color = contains_range(&explicit_color_spans, p0, p1);
+
+                if !has_explicit_color {
+                    sub.color = accent;
+                }
+                sub.font.weight = if level == 1 || is_strong {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::NORMAL
+                };
+                if is_code {
+                    // 代码背景由独立圆角胶囊绘制，避免文本背景占满整行。
+                    sub.background_color = None;
+                }
+                sub.underline = if is_underline {
+                    Some(UnderlineStyle {
+                        thickness: px(1.5),
+                        color: Some(sub.color),
+                        wavy: false,
+                    })
+                } else if hovered && !is_key && !is_footnote {
+                    Some(UnderlineStyle {
+                        thickness: px(1.),
+                        color: Some(sub.color),
+                        wavy: false,
+                    })
+                } else {
+                    None
+                };
+                if let Some(mut st) = sub.strikethrough {
+                    st.thickness = px(1.);
+                    st.color = Some(sub.color);
+                    sub.strikethrough = Some(st);
+                }
+                styled_runs.push(sub);
+                self.run_scales.push(if is_code {
+                    RunScale::INLINE_CODE
+                } else {
+                    orig_scale
+                });
+            }
+        }
+        self.runs = styled_runs;
     }
 
     pub(super) fn use_table_typography(&mut self, scale: EditorScale) {
@@ -2303,12 +2473,12 @@ pub(crate) fn shape_rich_row(
 mod tests {
     use std::ops::Range;
 
-    use gpui::{Hsla, px};
+    use gpui::{FontWeight, Hsla, TextRun, px, rgb};
     use pumice_core::{Markdown, MarkdownOptions};
 
-    use super::{Projection, should_draw_heading_underline};
+    use super::{Projection, ProjectionOptions, RunScale, should_draw_heading_underline};
     use crate::features::editor::layout::RenderMode;
-    use crate::ui::theme::{self, EditorScale, metrics};
+    use crate::ui::theme::{self, EditorScale, Theme, metrics};
 
     fn project_with(
         text: &str,
@@ -3801,5 +3971,207 @@ mod tests {
             merged.source_index(merged.display.find("硬换").unwrap()),
             merged_src.find("硬换").unwrap()
         );
+    }
+
+    fn build_toc_projection(
+        raw: &str,
+        md: &Markdown,
+        level: u8,
+        hovered: bool,
+        theme: &Theme,
+    ) -> Projection {
+        let mut proj = Projection::new_with_options(
+            raw,
+            0,
+            Some(md),
+            &[],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            theme,
+            EditorScale::default(),
+            &[],
+            None,
+            ProjectionOptions {
+                picture_alt_fallback: true,
+                ..ProjectionOptions::default()
+            },
+        );
+        proj.apply_toc_styling(level, hovered, Some(md), theme, EditorScale::default());
+        proj
+    }
+
+    fn run_at<'a>(proj: &'a Projection, needle: &str) -> (&'a TextRun, RunScale) {
+        let start = proj.display.find(needle).unwrap_or_else(|| {
+            panic!("missing {needle:?} in {:?}", proj.display.as_ref())
+        });
+        let mut offset = 0;
+        for (run, scale) in proj.runs.iter().zip(&proj.run_scales) {
+            if offset <= start && start < offset + run.len {
+                return (run, *scale);
+            }
+            offset += run.len;
+        }
+        panic!("no run covering {needle:?} at {start}");
+    }
+
+    #[test]
+    fn toc_styling_aligns_heading_weights_and_code_inheritance() {
+        let theme = crate::ui::theme::light();
+        let accent: Hsla = theme.accent.primary.into();
+        let scale = EditorScale::default();
+
+        let h1_src = "# 标题 `code`";
+        let h1_md = Markdown::parse(h1_src);
+        let h1 = build_toc_projection(h1_src, &h1_md, 1, false, &theme);
+        assert_eq!(h1.font_size, px(scale.body_size()));
+        assert_eq!(h1.line_height, px(scale.body_line()));
+        let (h1_text, h1_text_scale) = run_at(&h1, "标题");
+        assert_eq!(h1_text.font.weight, FontWeight::BOLD);
+        assert_eq!(h1_text.color, accent);
+        assert_eq!(h1_text_scale, RunScale::NORMAL);
+        let (h1_code, h1_code_scale) = run_at(&h1, "code");
+        assert_eq!(h1_code.font.weight, FontWeight::BOLD);
+        assert_eq!(h1_code.color, accent);
+        assert_eq!(h1_code.background_color, None);
+        assert_eq!(h1_code_scale, RunScale::INLINE_CODE);
+
+        let h2_src = "## 普通 **加粗** `code`";
+        let h2_md = Markdown::parse(h2_src);
+        let h2 = build_toc_projection(h2_src, &h2_md, 2, false, &theme);
+        assert_eq!(run_at(&h2, "普通").0.font.weight, FontWeight::NORMAL);
+        assert_eq!(run_at(&h2, "加粗").0.font.weight, FontWeight::BOLD);
+        let (h2_code, h2_code_scale) = run_at(&h2, "code");
+        assert_eq!(h2_code.font.weight, FontWeight::NORMAL);
+        assert_eq!(h2_code.color, accent);
+        assert_eq!(h2_code_scale, RunScale::INLINE_CODE);
+
+        let h6_src = "###### 六级标题";
+        let h6_md = Markdown::parse(h6_src);
+        let h6 = build_toc_projection(h6_src, &h6_md, 6, false, &theme);
+        let (h6_text, _) = run_at(&h6, "六级标题");
+        assert_eq!(h6_text.font.weight, FontWeight::NORMAL);
+        assert_eq!(h6_text.color, accent);
+    }
+
+    #[test]
+    fn toc_styling_handles_links_underlines_strike_and_explicit_colors() {
+        let theme = crate::ui::theme::light();
+        let accent: Hsla = theme.accent.primary.into();
+        let src = r##"# [链接](https://example.com) <u>下划线</u> ~~删除~~ ==高亮== <span style="color: #e74c3c;">红字</span> <kbd>Ctrl</kbd> [^1]"##;
+        let md = Markdown::parse_with(
+            src,
+            MarkdownOptions {
+                highlight: true,
+                ..MarkdownOptions::default()
+            },
+        );
+        let idle = build_toc_projection(src, &md, 1, false, &theme);
+        assert!(run_at(&idle, "链接").0.underline.is_none());
+        assert_eq!(run_at(&idle, "下划线").0.underline.unwrap().thickness, px(1.5));
+        let strike = run_at(&idle, "删除").0.strikethrough.unwrap();
+        assert_eq!(strike.thickness, px(1.));
+        assert_eq!(strike.color, Some(accent));
+        assert_eq!(run_at(&idle, "高亮").0.color, Hsla::from(theme.markdown.mark_fg));
+        assert_eq!(idle.bg_pill_spans().len(), 1);
+        assert_eq!(
+            &idle.display[idle.bg_pill_spans()[0].0.clone()],
+            "高亮"
+        );
+        assert_eq!(run_at(&idle, "红字").0.color, Hsla::from(rgb(0xe74c3c)));
+        assert_eq!(run_at(&idle, "Ctrl").0.color, Hsla::from(theme.markdown.kbd_fg));
+        assert_eq!(
+            run_at(&idle, "1").0.color,
+            Hsla::from(theme.markdown.footnote_fg)
+        );
+
+        let hovered = build_toc_projection(src, &md, 1, true, &theme);
+        assert_eq!(run_at(&hovered, "链接").0.underline.unwrap().thickness, px(1.));
+        assert_eq!(run_at(&hovered, "下划线").0.underline.unwrap().thickness, px(1.5));
+        assert!(run_at(&hovered, "Ctrl").0.underline.is_none());
+        assert!(run_at(&hovered, "1").0.underline.is_none());
+    }
+
+    #[test]
+    fn toc_styling_inline_image_falls_back_to_alt_text() {
+        let theme = crate::ui::theme::light();
+        let src = "## 前 **![图标](a.png)** ![](empty.png) 后";
+        let md = Markdown::parse(src);
+
+        let default_proj = Projection::new_with_options(
+            src,
+            0,
+            Some(&md),
+            &[],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+            ProjectionOptions::default(),
+        );
+        assert!(!default_proj.display.contains("图标"));
+
+        let toc_proj = build_toc_projection(src, &md, 2, false, &theme);
+        assert!(toc_proj.display.contains("图标"));
+        assert!(!toc_proj.display.contains("empty.png"));
+        assert_eq!(run_at(&toc_proj, "图标").0.font.weight, FontWeight::BOLD);
+        assert_eq!(
+            run_at(&toc_proj, "图标").0.color,
+            Hsla::from(theme.accent.primary)
+        );
+
+        let linked_src = "## [![外链图](b.png)](https://example.com)";
+        let linked_md = Markdown::parse(linked_src);
+        let linked = build_toc_projection(linked_src, &linked_md, 2, false, &theme);
+        assert_eq!(linked.display.as_ref(), "外链图");
+        assert!(run_at(&linked, "外链图").0.underline.is_none());
+    }
+
+    #[test]
+    fn toc_styling_renders_emoji_sub_sup_replacements_and_ruby() {
+        let theme = crate::ui::theme::light();
+        let accent: Hsla = theme.accent.primary.into();
+        let src = "## :rocket: H~2~O x^2^ &amp; <ruby>汉<rt>hàn</rt></ruby>";
+        let md = Markdown::parse_with(
+            src,
+            MarkdownOptions {
+                superscript: true,
+                subscript: true,
+                ..MarkdownOptions::default()
+            },
+        );
+        let proj = build_toc_projection(src, &md, 2, false, &theme);
+
+        assert!(proj.display.contains('🚀'));
+        assert!(proj.display.contains('&'));
+        assert!(!proj.display.contains("&amp;"));
+        let (_, sub_scale) = run_at(&proj, "2");
+        assert_eq!(sub_scale.scale, metrics::SUP_SUB_SCALE);
+        assert!(sub_scale.y_shift > 0.);
+        let sup_idx = proj.display.rfind('2').unwrap();
+        let mut offset = 0;
+        let mut sup_scale = RunScale::NORMAL;
+        for (run, scale) in proj.runs.iter().zip(&proj.run_scales) {
+            if offset <= sup_idx && sup_idx < offset + run.len {
+                sup_scale = *scale;
+                break;
+            }
+            offset += run.len;
+        }
+        assert_eq!(sup_scale.scale, metrics::SUP_SUB_SCALE);
+        assert!(sup_scale.y_shift < 0.);
+        assert_eq!(proj.ruby_spans.len(), 1);
+        assert_eq!(run_at(&proj, "汉").0.color, accent);
     }
 }

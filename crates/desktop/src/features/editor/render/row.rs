@@ -471,6 +471,7 @@ impl EditorView {
             merge_soft_breaks: false,
             first_line_indent,
             active_caret,
+            picture_alt_fallback: false,
         };
         let mut math_images = Vec::new();
         let mut math_previews: Vec<InlineMathPreview> = Vec::new();
@@ -1135,6 +1136,7 @@ impl EditorView {
             merge_soft_breaks: true,
             first_line_indent,
             active_caret,
+            picture_alt_fallback: false,
         };
         let current = self.editor.current_hit();
         let mut math_images = Vec::new();

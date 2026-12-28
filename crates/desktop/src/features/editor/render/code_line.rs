@@ -136,6 +136,7 @@ impl EditorView {
                 merge_soft_breaks: false,
                 first_line_indent: px(0.),
                 active_caret: None,
+                picture_alt_fallback: false,
             };
             let projection = Projection::new_with_options(
                 raw.as_str(),

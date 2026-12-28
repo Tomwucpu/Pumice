@@ -16,7 +16,7 @@ use std::ops::Range;
 use super::picture_wrap::PictureWrapKey;
 
 pub(super) use list_marks::{render_list_bullet, soft_break_list_alignment};
-pub(super) use text_layer::render_rich_cell;
+pub(super) use text_layer::{paint_rich_subline_text, render_rich_cell};
 
 /// 行内公式的浮动预览内容（实时渲染图像、错误文字或空块提示）。
 pub(self) struct InlineMathPreview {

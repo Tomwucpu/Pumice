@@ -109,7 +109,7 @@ pub(in super::super) fn render_rich_cell(
     .into_any_element()
 }
 
-pub(super) fn paint_rich_subline_text(
+pub(in super::super) fn paint_rich_subline_text(
     sub: &RichSubline,
     origin: Point<Pixels>,
     line_height: Pixels,

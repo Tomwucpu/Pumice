@@ -57,6 +57,20 @@ enum BlockListLayout {
     BlockContainer,
 }
 
+/// 提取标题块的可渲染内容区间（去除 Setext 下划线行及末尾换行符）。
+fn heading_content_span(
+    doc: &pumice_core::Document,
+    heading: &pumice_core::Heading,
+) -> std::ops::Range<usize> {
+    let start = heading.range.start;
+    let raw_end = heading
+        .underline
+        .as_ref()
+        .map_or(heading.range.end, |u| u.start);
+    let end = start + doc.slice(start..raw_end).trim_end_matches(['\r', '\n']).len();
+    start..end
+}
+
 #[inline]
 fn block_list_layout(kind: K) -> BlockListLayout {
     match kind {
@@ -1388,7 +1402,9 @@ impl EditorView {
                 }
             }
             K::Toc => {
-                if let Some(toc_body) = self.render_toc_card(body, node, theme, entity, window) {
+                if let Some(toc_body) =
+                    self.render_toc_card(body, node, width, measure_only, theme, entity, window)
+                {
                     body = toc_body;
                     first_content = end_content;
                 } else {
@@ -1753,21 +1769,28 @@ impl EditorView {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn render_toc_card(
         &self,
         mut body: Div,
         node: &TopBlock,
+        width: Pixels,
+        measure_only: bool,
         theme: Theme,
         entity: &Entity<Self>,
         window: &Window,
     ) -> Option<Div> {
         let editor_focused = self.is_edit_focused(window);
-        let editing_toc = self.editor.view_syntax().is_some_and(|syntax| {
+        let syntax = self.editor.view_syntax();
+        let editing_toc = syntax.is_some_and(|syntax| {
             let ctx = self.reveal_context(syntax, editor_focused);
             super::reveal::is_toc_editing(&ctx, self.active_reveal_freeze(), node.first_line)
         });
         if editing_toc {
             return None;
+        }
+        if !measure_only {
+            self.math.renderer.set_scale_factor(window.scale_factor());
         }
         let card_owner = entity.clone();
         let toc_start = node.range.start;
@@ -1783,7 +1806,66 @@ impl EditorView {
                     ed.focus_toc_source(toc_start, win, cx);
                 });
             });
-        if self.editor.outline.is_empty() {
+        let Some(syntax) = syntax else {
+            if self.editor.outline.is_empty() {
+                body = body.child(
+                    div()
+                        .text_size(px(self.scale.body_size()))
+                        .line_height(px(self.scale.body_line()))
+                        .text_color(theme.text.muted)
+                        .child("暂无标题"),
+                );
+            } else {
+                for h in &self.editor.outline {
+                    let owner = entity.clone();
+                    let hover_owner = entity.clone();
+                    let offset = h.start;
+                    let item_key = (toc_start, offset);
+                    let hovered = self.hover_tip.hovered_toc == Some(item_key);
+                    let indent =
+                        px((h.level.saturating_sub(1) as f32) * 2.0 * self.scale.body_size());
+                    let item_id: SharedString = format!("toc-{toc_start}-{offset}").into();
+                    body = body.child(
+                        div().flex().w_full().pl(indent).child(
+                            div()
+                                .id(item_id)
+                                .text_size(px(self.scale.body_size()))
+                                .line_height(px(self.scale.body_line()))
+                                .text_color(theme.accent.primary)
+                                .when(h.level == 1, |el| el.font_weight(FontWeight::BOLD))
+                                .when(hovered, |el| el.underline())
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_hover(move |is_hovered, _, cx| {
+                                    hover_owner.update(cx, |ed, cx| {
+                                        let next = if *is_hovered {
+                                            Some(item_key)
+                                        } else if ed.hover_tip.hovered_toc == Some(item_key) {
+                                            None
+                                        } else {
+                                            ed.hover_tip.hovered_toc
+                                        };
+                                        if ed.hover_tip.hovered_toc != next {
+                                            ed.hover_tip.hovered_toc = next;
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .child(h.title.clone())
+                                .on_click(move |_, win, cx| {
+                                    owner.update(cx, |ed, cx| {
+                                        ed.jump_from_toc(toc_line, offset, win, cx);
+                                    });
+                                }),
+                        ),
+                    );
+                }
+            }
+            return Some(body);
+        };
+        if syntax.headings.is_empty() {
             body = body.child(
                 div()
                     .text_size(px(self.scale.body_size()))
@@ -1791,32 +1873,139 @@ impl EditorView {
                     .text_color(theme.text.muted)
                     .child("暂无标题"),
             );
-        } else {
-            for h in &self.editor.outline {
-                let owner = entity.clone();
-                let offset = h.start;
-                let item_id: SharedString = format!("toc-{}-{offset}", node.range.start).into();
-                body = body.child(
+            return Some(body);
+        }
+        let (doc, _) = self.editor.view();
+        let body_size = self.scale.body_size();
+        let proj_opts = super::projection::ProjectionOptions {
+            show_br_tags: self.markdown_settings.show_br_tags,
+            collapse_whitespace: self.markdown_settings.ignore_line_break,
+            merge_soft_breaks: false,
+            first_line_indent: px(0.),
+            active_caret: None,
+            picture_alt_fallback: true,
+        };
+        for h in &syntax.headings {
+            let owner = entity.clone();
+            let hover_owner = entity.clone();
+            let offset = h.range.start;
+            let item_key = (toc_start, offset);
+            let hovered = self.hover_tip.hovered_toc == Some(item_key);
+            let indent = px((h.level.saturating_sub(1) as f32) * 2.0 * body_size);
+            let avail_width = (width - px(32.) - indent).max(px(1.));
+            let span = heading_content_span(doc, h);
+            let raw = doc.slice(span.clone());
+            let mut projection = super::projection::Projection::new_with_options(
+                raw.as_str(),
+                span.start,
+                Some(syntax),
+                &[],
+                None,
+                layout::RenderMode::Live,
+                false,
+                &[],
+                None,
+                None,
+                None,
+                &theme,
+                self.scale,
+                &[],
+                None,
+                proj_opts,
+            );
+            self.attach_inline_math_images(
+                &mut projection,
+                Some(syntax),
+                &span,
+                px(body_size),
+                theme.dark,
+                measure_only,
+            );
+            projection.apply_toc_styling(h.level, hovered, Some(syntax), &theme, self.scale);
+            let sublines = super::projection::shape_rich_row(&projection, avail_width, window);
+            let line_height = projection.line_height;
+            let height = if sublines.is_empty() {
+                line_height
+            } else {
+                sublines
+                    .iter()
+                    .fold(px(0.), |total, sub| total + sub.height(line_height))
+            };
+            let bg_pad_x = if projection.bg_pill_spans().is_empty() {
+                px(0.)
+            } else {
+                let text_scale = (f32::from(projection.font_size) / metrics::BODY_SIZE).max(0.5);
+                px(metrics::INLINE_BG_PAD_X * text_scale)
+            };
+            let content_w = if sublines.is_empty() {
+                px(0.)
+            } else {
+                (sublines.iter().map(|s| s.width()).fold(px(0.), Pixels::max) + bg_pad_x)
+                    .min(avail_width)
+            };
+            let item_id: SharedString = format!("toc-{toc_start}-{offset}").into();
+            body = body.child(
+                div().flex().w_full().pl(indent).child(
                     div()
                         .id(item_id)
-                        .pl(px(
-                            (h.level.saturating_sub(1) as f32) * 14. * self.scale.text_scale,
-                        ))
-                        .text_size(px(self.scale.body_size()))
-                        .line_height(px(self.scale.body_line()))
-                        .text_color(theme.accent.primary)
+                        .w(content_w)
+                        .h(height)
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
-                        .child(h.title.clone())
+                        .on_hover(move |is_hovered, _, cx| {
+                            hover_owner.update(cx, |ed, cx| {
+                                let next = if *is_hovered {
+                                    Some(item_key)
+                                } else if ed.hover_tip.hovered_toc == Some(item_key) {
+                                    None
+                                } else {
+                                    ed.hover_tip.hovered_toc
+                                };
+                                if ed.hover_tip.hovered_toc != next {
+                                    ed.hover_tip.hovered_toc = next;
+                                    cx.notify();
+                                }
+                            });
+                        })
                         .on_click(move |_, win, cx| {
                             owner.update(cx, |ed, cx| {
                                 ed.jump_from_toc(toc_line, offset, win, cx);
                             });
-                        }),
-                );
-            }
+                        })
+                        .child(
+                            canvas(
+                                |_, _, _| (),
+                                move |bounds, _, window, cx| {
+                                    let mut y = bounds.top();
+                                    for sub in &sublines {
+                                        let origin = point(bounds.left(), y);
+                                        super::geometry::Geometry::paint_subline_pills(
+                                            sub,
+                                            &projection,
+                                            origin,
+                                            line_height,
+                                            None,
+                                            &theme,
+                                            window,
+                                        );
+                                        super::render::paint_rich_subline_text(
+                                            sub,
+                                            origin,
+                                            line_height,
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                        y += sub.height(line_height);
+                                    }
+                                },
+                            )
+                            .size_full(),
+                        ),
+                ),
+            );
         }
         Some(body)
     }

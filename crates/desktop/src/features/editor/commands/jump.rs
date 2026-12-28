@@ -139,6 +139,7 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         let (doc, sel) = self.editor.view();
+        self.hover_tip.hovered_toc = None;
         let move_caret = doc.line_at(sel.head) == toc_line;
         self.jump_with(offset, true, move_caret, window, cx);
     }
