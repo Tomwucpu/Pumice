@@ -572,6 +572,7 @@ fn grid_view<H: TableHost>(
                         measure_only,
                         &theme,
                         window,
+                        cx,
                     ))
                 })
                 .collect()
@@ -605,6 +606,7 @@ fn grid_view<H: TableHost>(
                 true,
                 &theme,
                 window,
+                cx,
             );
             measure_col_widths(
                 host,
@@ -618,7 +620,12 @@ fn grid_view<H: TableHost>(
         } else {
             measure_col_widths(host, &table, &projected, None, min_table_w, theme, window)
         };
-        if selected.is_some() && !measure_only {
+        let has_pending_image = projected.iter().flatten().flatten().any(|proj| {
+            proj.rich
+                .as_ref()
+                .is_some_and(|rich| host.rich_cell_has_pending_image(rich))
+        });
+        if selected.is_some() && !measure_only && !has_pending_image {
             *grid.locked_widths.borrow_mut() = Some(LockedColWidths {
                 table_start: start,
                 available_width: f32::from(min_table_w),
@@ -833,6 +840,7 @@ fn grid_view<H: TableHost>(
                 theme,
                 entity,
                 window,
+                cx,
             );
 
             if row_index == 0 && !measure_only {
@@ -1249,6 +1257,7 @@ fn render_cell<H: TableHost>(
     theme: Theme,
     entity: &Entity<H>,
     window: &Window,
+    cx: &App,
 ) -> Stateful<Div> {
     let start = range.start;
     let (row_index, column) = cell_id;
@@ -1272,6 +1281,9 @@ fn render_cell<H: TableHost>(
         .relative()
         .w(cell_width)
         .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .justify_center()
         .min_h(px(row_line_h + cell_pad_y * 2.))
         .when(column > 0, |el| el.border_l_1().border_color(theme.borders.subtle))
         .px(px(cell_pad_x))
@@ -1365,7 +1377,9 @@ fn render_cell<H: TableHost>(
                     alignment,
                     record_layout,
                     theme,
+                    entity,
                     window,
+                    cx,
                 ));
             } else if !proj.display.is_empty() {
                 box_el = box_el.child(StyledText::new(proj.display.clone()).with_runs(proj.runs.clone()));

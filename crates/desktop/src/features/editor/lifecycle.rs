@@ -621,6 +621,20 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
             if self.dismiss_emoji_suggest(cx) {
                 return true;
             }
+            if let Some(active_span) = self.table.active_span.clone()
+                && let Some(pic_start) = self.active_picture_start(true)
+                && self.picture.dismissed != Some(pic_start)
+                && active_span.start <= pic_start
+                && pic_start < active_span.end
+            {
+                self.end_text_drag();
+                self.picture.selected = None;
+                self.picture.dismissed = Some(pic_start);
+                self.picture.pending_expand_reveal = None;
+                self.picture.deferred_caret_reveal = None;
+                cx.notify();
+                return true;
+            }
             table::grid_escape(self, window, cx);
             return true;
         }

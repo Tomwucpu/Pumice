@@ -2,7 +2,7 @@
 
 use std::{ops::Range, path::Path};
 
-use gpui::*;
+use gpui::{prelude::FluentBuilder, *};
 use pumice_core::{Markdown, Selection};
 use pumice_storage::{ResolvedPicture, resolve_picture_source};
 
@@ -10,8 +10,8 @@ use super::{
     EditorView,
     code_block::{CodeBlockHost, CodeBlockState},
     context, geometry, layout,
-    picture::{EditorImageCache, PictureHost},
-    projection::{self, Projection},
+    picture::{self, EditorImageCache, PictureHost},
+    projection::{self, InlinePictureMeta, Projection, ProjectionOptions},
     render, reveal, state,
 };
 use crate::features::table::{self, TableHost, TableState};
@@ -122,6 +122,194 @@ impl PictureHost for EditorView {
             window,
             cx,
         );
+    }
+}
+
+impl EditorView {
+    fn attach_table_pictures(
+        &self,
+        projection: &mut Projection,
+        syntax: Option<&Markdown>,
+        span: &Range<usize>,
+        revealed: &[Range<usize>],
+        cx: &App,
+    ) {
+        let Some(md) = syntax else {
+            return;
+        };
+        let (doc, _) = self.editor.view();
+        for pic in md.pictures_in(span.clone()) {
+            let (probed_size, is_pending) =
+                picture::peek_picture_effective_size(self, &pic.target, cx);
+            let alt_range = pic.alt_range(&doc.slice(pic.range.clone()));
+            let is_revealed = revealed.contains(&pic.range);
+            let meta = InlinePictureMeta {
+                pic_range: pic.range.clone(),
+                alt_range,
+                target: pic.target.clone(),
+                alt: pic.alt.clone(),
+                sizing: pic.sizing,
+                probed_size,
+                zoom_scale: self.scale.zoom_scale,
+                is_pending,
+            };
+            projection.attach_table_picture(&pic.range, meta, is_revealed);
+        }
+    }
+
+    pub(super) fn select_table_picture(
+        &mut self,
+        table_start: usize,
+        cell_id: table::Cell,
+        pic_start: usize,
+        alt_range: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.readonly {
+            return;
+        }
+        let Some(table_range) = self
+            .editor
+            .view_syntax()
+            .and_then(|s| s.tables.iter().find(|t| t.start == table_start).cloned())
+        else {
+            return;
+        };
+        let source = self.editor.doc.slice(table_range.clone());
+        let spans = pumice_core::Table::raw_cell_spans(&source);
+        let cell_span = spans
+            .get(cell_id.0)
+            .and_then(|r| r.get(cell_id.1))
+            .map(|rel| (table_range.start + rel.start)..(table_range.start + rel.end))
+            .unwrap_or(table_range.start..table_range.start);
+        let is_new_table = self
+            .table
+            .selected
+            .is_none_or(|cur| cur.start != table_start);
+        if is_new_table {
+            self.table.toolbar_gen += 1;
+            self.table.unlock_widths();
+        }
+        self.end_text_drag();
+        self.typewriter.focus_scroll_suspended = false;
+        self.editor.preferred_x.set(None);
+        self.editor.caret_on = true;
+        self.table.selected = Some(table::TableState::selection_for(table_range, cell_id));
+        self.table.active_span = Some(cell_span);
+        self.table.preferred_x = None;
+        self.picture.dismissed = None;
+        self.picture.collapse_anchor = None;
+        self.picture.deferred_caret_reveal = None;
+        self.picture.select_explicitly(pic_start);
+        let sel_range = alt_range.unwrap_or(pic_start..pic_start);
+        self.editor.selection = Selection {
+            anchor: sel_range.start,
+            head: sel_range.end,
+        };
+        self.editor.focus.focus(window);
+        cx.notify();
+    }
+
+    pub(super) fn open_table_picture_context_menu(
+        &mut self,
+        table_start: usize,
+        cell_id: table::Cell,
+        pic_start: usize,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(table_range) = self
+            .editor
+            .view_syntax()
+            .and_then(|s| s.tables.iter().find(|t| t.start == table_start).cloned())
+        else {
+            return;
+        };
+        if !self.readonly {
+            let source = self.editor.doc.slice(table_range.clone());
+            let spans = pumice_core::Table::raw_cell_spans(&source);
+            let cell_span = spans
+                .get(cell_id.0)
+                .and_then(|r| r.get(cell_id.1))
+                .map(|rel| (table_range.start + rel.start)..(table_range.start + rel.end))
+                .unwrap_or(table_range.start..table_range.start);
+            let is_new_table = self
+                .table
+                .selected
+                .is_none_or(|cur| cur.start != table_start);
+            if is_new_table {
+                self.table.toolbar_gen += 1;
+                self.table.unlock_widths();
+            }
+            self.table.selected = Some(table::TableState::selection_for(table_range.clone(), cell_id));
+            self.table.active_span = Some(cell_span);
+            self.table.preferred_x = None;
+        }
+        self.handle_editor_right_click(
+            pos,
+            Some(context::ExplicitRightClickTarget::TableCell {
+                table_range,
+                cell: cell_id,
+                picture_start: Some(pic_start),
+            }),
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_table_picture_element(
+        &self,
+        id_prefix: &'static str,
+        table_start: usize,
+        cell_id: table::Cell,
+        meta: &InlinePictureMeta,
+        w: f32,
+        h: f32,
+        theme: Theme,
+        entity: &Entity<Self>,
+        measure_only: bool,
+    ) -> AnyElement {
+        let pic_start = meta.pic_range.start;
+        let alt_range = meta.alt_range.clone();
+        let owner_left = entity.clone();
+        let owner_right = entity.clone();
+        let img_el = picture::render_embedded_picture_sized(
+            self,
+            pic_start,
+            &meta.target,
+            &meta.alt,
+            w,
+            h,
+            theme,
+            measure_only,
+        );
+        div()
+            .id((id_prefix, pic_start))
+            .w(px(w))
+            .h(px(h))
+            .rounded(px(4.))
+            .overflow_hidden()
+            .flex_shrink_0()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                cx.stop_propagation();
+                let pos = event.position;
+                owner_right.update(cx, |this, cx| {
+                    this.open_table_picture_context_menu(table_start, cell_id, pic_start, pos, window, cx);
+                });
+            })
+            .on_click(move |_, window, cx| {
+                let alt = alt_range.clone();
+                owner_left.update(cx, |this, cx| {
+                    this.select_table_picture(table_start, cell_id, pic_start, alt, window, cx);
+                });
+            })
+            .child(img_el)
+            .into_any_element()
     }
 }
 
@@ -403,6 +591,7 @@ impl TableHost for EditorView {
         measure_only: bool,
         theme: &Theme,
         window: &Window,
+        cx: &App,
     ) -> table::ProjectedCell<Self::RichCellProjection> {
         if !measure_only {
             self.math.renderer.set_scale_factor(window.scale_factor());
@@ -418,7 +607,7 @@ impl TableHost for EditorView {
             Vec::new()
         };
         let marked = self.editor.composition.as_ref().map(|ime| &ime.marked);
-        let mut projection = Projection::new(
+        let mut projection = Projection::new_with_options(
             &raw,
             span.start,
             syntax,
@@ -434,6 +623,10 @@ impl TableHost for EditorView {
             self.scale,
             &[],
             None,
+            ProjectionOptions {
+                table_picture_placeholders: true,
+                ..ProjectionOptions::default()
+            },
         );
         self.attach_inline_math_images(
             &mut projection,
@@ -443,8 +636,13 @@ impl TableHost for EditorView {
             theme.dark,
             measure_only,
         );
+        self.attach_table_pictures(&mut projection, syntax, &span, &revealed, cx);
         let selection_display = projection.apply_cell_styling(text_color, is_header, doc_sel, theme);
-        if !force_rich && !projection.needs_rich_layout() && selection_display.is_none() {
+        if !force_rich
+            && !projection.needs_rich_layout()
+            && projection.revealed_pictures.is_empty()
+            && selection_display.is_none()
+        {
             table::ProjectedCell {
                 display: projection.display,
                 runs: projection.runs,
@@ -473,6 +671,10 @@ impl TableHost for EditorView {
             .unwrap_or(px(0.))
     }
 
+    fn rich_cell_has_pending_image(&self, cell: &Projection) -> bool {
+        cell.has_pending_table_image()
+    }
+
     fn render_rich_cell(
         &self,
         table_start: usize,
@@ -485,11 +687,13 @@ impl TableHost for EditorView {
         alignment: pumice_core::Alignment,
         record_layout: bool,
         theme: Theme,
+        entity: &Entity<Self>,
         window: &Window,
+        _cx: &App,
     ) -> AnyElement {
         let cell_layouts = record_layout.then(|| self.cell_layouts.clone());
         let sel_color = self.selection_paint_color(&theme, window);
-        render::render_rich_cell(
+        let rendered = render::render_rich_cell(
             table_start,
             cell_id,
             cell,
@@ -502,7 +706,77 @@ impl TableHost for EditorView {
             self.render_epoch,
             theme,
             window,
-        )
+        );
+        let measure_only = !record_layout;
+        if rendered.pictures.is_empty() && cell.revealed_pictures.is_empty() {
+            return rendered.element;
+        }
+        let mut text_layer = div()
+            .relative()
+            .w_full()
+            .h(rendered.height)
+            .child(rendered.element);
+        for pic in &rendered.pictures {
+            let el = self.build_table_picture_element(
+                "table-pic",
+                table_start,
+                cell_id,
+                &pic.meta,
+                f32::from(pic.width),
+                f32::from(pic.height),
+                theme,
+                entity,
+                measure_only,
+            );
+            text_layer = text_layer.child(
+                div()
+                    .absolute()
+                    .left(pic.origin.x)
+                    .top(pic.origin.y)
+                    .child(el),
+            );
+        }
+        if cell.revealed_pictures.is_empty() {
+            return text_layer.into_any_element();
+        }
+        let mut container = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(text_layer);
+        for meta in &cell.revealed_pictures {
+            let (pw, ph) = layout::table_picture_box_sized(
+                meta.probed_size,
+                meta.sizing,
+                f32::from(width),
+                meta.zoom_scale,
+            );
+            let el = self.build_table_picture_element(
+                "table-pic-preview",
+                table_start,
+                cell_id,
+                meta,
+                pw,
+                ph,
+                theme,
+                entity,
+                measure_only,
+            );
+            container = container.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .when(alignment == pumice_core::Alignment::Center, |d| {
+                        d.justify_center()
+                    })
+                    .when(alignment == pumice_core::Alignment::Right, |d| {
+                        d.justify_end()
+                    })
+                    .child(el),
+            );
+        }
+        container.into_any_element()
     }
 
     fn cell_hit_offset(
@@ -574,7 +848,11 @@ impl TableHost for EditorView {
     ) {
         self.handle_editor_right_click(
             pos,
-            Some(context::ExplicitRightClickTarget::TableCell { table_range, cell }),
+            Some(context::ExplicitRightClickTarget::TableCell {
+                table_range,
+                cell,
+                picture_start: None,
+            }),
             window,
             cx,
         );

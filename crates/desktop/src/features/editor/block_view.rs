@@ -1884,6 +1884,7 @@ impl EditorView {
             first_line_indent: px(0.),
             active_caret: None,
             picture_alt_fallback: true,
+            table_picture_placeholders: false,
         };
         for h in &syntax.headings {
             let owner = entity.clone();

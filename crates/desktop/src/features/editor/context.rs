@@ -23,6 +23,7 @@ pub enum ExplicitRightClickTarget {
     TableCell {
         table_range: Range<usize>,
         cell: table::Cell,
+        picture_start: Option<usize>,
     },
     MathBlock(usize),
     DiagramBlock(usize),
@@ -340,15 +341,23 @@ impl EditorView {
                 }
                 *start
             }
-            Some(ExplicitRightClickTarget::TableCell { table_range, cell }) => {
-                self.picture.selected = None;
-                let source = self.editor.doc.slice(table_range.clone());
-                let spans = Table::raw_cell_spans(&source);
-                spans
-                    .get(cell.0)
-                    .and_then(|r| r.get(cell.1))
-                    .map(|rel| table_range.start + rel.start)
-                    .unwrap_or(table_range.start)
+            Some(ExplicitRightClickTarget::TableCell {
+                table_range,
+                cell,
+                picture_start,
+            }) => {
+                if let Some(pic_start) = picture_start {
+                    *pic_start
+                } else {
+                    self.picture.selected = None;
+                    let source = self.editor.doc.slice(table_range.clone());
+                    let spans = Table::raw_cell_spans(&source);
+                    spans
+                        .get(cell.0)
+                        .and_then(|r| r.get(cell.1))
+                        .map(|rel| table_range.start + rel.start)
+                        .unwrap_or(table_range.start)
+                }
             }
             Some(ExplicitRightClickTarget::MathBlock(start))
             | Some(ExplicitRightClickTarget::DiagramBlock(start))
@@ -439,6 +448,7 @@ impl EditorView {
         if let Some(ExplicitRightClickTarget::TableCell {
             ref table_range,
             cell,
+            ..
         }) = explicit
         {
             if let Some(tbl) = full_text
@@ -478,10 +488,11 @@ impl EditorView {
 
         // 2. 图片检测
         let matched_pic = match &explicit {
-            Some(ExplicitRightClickTarget::Picture(start)) => md
-                .pictures
-                .iter()
-                .find(|p| p.range.start == *start),
+            Some(ExplicitRightClickTarget::Picture(start))
+            | Some(ExplicitRightClickTarget::TableCell {
+                picture_start: Some(start),
+                ..
+            }) => md.pictures.iter().find(|p| p.range.start == *start),
             _ => md
                 .pictures
                 .iter()

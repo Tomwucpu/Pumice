@@ -24,6 +24,8 @@ pub(crate) struct ProjectionOptions {
     pub active_caret: Option<usize>,
     /// 为 `true` 时，折叠态图片回退显示其 `alt` 文本（供 `[TOC]` 卡片使用）。
     pub picture_alt_fallback: bool,
+    /// 为 `true` 时，折叠态图片输出原子占位符供表格单元格内嵌渲染（对标 Typora）。
+    pub table_picture_placeholders: bool,
 }
 
 impl Default for ProjectionOptions {
@@ -35,6 +37,7 @@ impl Default for ProjectionOptions {
             first_line_indent: px(0.),
             active_caret: None,
             picture_alt_fallback: false,
+            table_picture_placeholders: false,
         }
     }
 }
@@ -78,6 +81,19 @@ struct ProjectedRange {
     preview_len: usize,
 }
 
+/// 表格单元格内嵌图片的元数据（支持折叠态原子占位与展开态下方预览）。
+#[derive(Clone, Debug)]
+pub(crate) struct InlinePictureMeta {
+    pub pic_range: Range<usize>,
+    pub alt_range: Option<Range<usize>>,
+    pub target: String,
+    pub alt: String,
+    pub sizing: pumice_core::PictureSizing,
+    pub probed_size: Option<(u32, u32)>,
+    pub zoom_scale: f32,
+    pub is_pending: bool,
+}
+
 #[derive(Clone)]
 pub struct Projection {
     pub(crate) source_start: usize,
@@ -98,6 +114,10 @@ pub struct Projection {
     pub(crate) runs: Vec<TextRun>,
     run_scales: Vec<RunScale>,
     pub(super) formulas: Vec<(Range<usize>, FormulaImage)>,
+    /// 表格折叠态内嵌图片槽位：`(display_range, source_range, meta)`。
+    pub(crate) inline_pictures: Vec<(Range<usize>, Range<usize>, Option<InlinePictureMeta>)>,
+    /// 表格展开态图片预览列表（在源码下方保留预览）。
+    pub(crate) revealed_pictures: Vec<InlinePictureMeta>,
     pub(crate) collapsed_emojis: Vec<(Range<usize>, Range<usize>)>,
     /// 必须强制换行的显示字节偏移（已排序；连续 `<br><br>` 可出现重复偏移）。
     pub(crate) hard_breaks: Vec<usize>,
@@ -209,6 +229,18 @@ impl Projection {
             .into_iter()
             .flatten()
             .collect();
+        let collapsed_table_pics: Vec<_> =
+            (proj_opts.table_picture_placeholders && !source && !in_code)
+                .then(|| {
+                    syntax.into_iter().flat_map(|syntax| {
+                        syntax
+                            .pictures_in(span.clone())
+                            .filter(|picture| !revealed.contains(&picture.range))
+                    })
+                })
+                .into_iter()
+                .flatten()
+                .collect();
         let hidden: Vec<_> = marks
             .iter()
             .copied()
@@ -220,6 +252,10 @@ impl Projection {
                             && mark.token.end <= picture.range.end
                     })
                     && !collapsed_pics.iter().any(|picture| {
+                        picture.range.start <= mark.token.start
+                            && mark.token.end <= picture.range.end
+                    })
+                    && !collapsed_table_pics.iter().any(|picture| {
                         picture.range.start <= mark.token.start
                             && mark.token.end <= picture.range.end
                     })
@@ -382,6 +418,10 @@ impl Projection {
             points.push(pic.range.start.clamp(span.start, span.end));
             points.push(pic.range.end.clamp(span.start, span.end));
         }
+        for pic in &collapsed_table_pics {
+            points.push(pic.range.start.clamp(span.start, span.end));
+            points.push(pic.range.end.clamp(span.start, span.end));
+        }
         for item in &replacements {
             points.push(item.range.start.clamp(span.start, span.end));
             points.push(item.range.end.clamp(span.start, span.end));
@@ -538,6 +578,8 @@ impl Projection {
             runs: Vec::new(),
             run_scales: Vec::new(),
             formulas: Vec::new(),
+            inline_pictures: Vec::new(),
+            revealed_pictures: Vec::new(),
             collapsed_emojis: Vec::new(),
             hard_breaks: Vec::new(),
             hard_break_sources: Vec::new(),
@@ -622,6 +664,45 @@ impl Projection {
                     continue;
                 }
                 emitted_pics.push(pic.range.start);
+            }
+            // 表格折叠态图片：整段语法折叠为原子占位字符，由排版层按原图比例内嵌渲染。
+            if let Some(pic) = collapsed_table_pics
+                .iter()
+                .copied()
+                .find(|pic| pic.range.contains(&range.start))
+            {
+                if emitted_pics.contains(&pic.range.start) {
+                    continue;
+                }
+                emitted_pics.push(pic.range.start);
+                let d_start = display.len();
+                let token = "\u{FFFC}";
+                let d_end = d_start + token.len();
+                display.push_str(token);
+                let run = TextRun {
+                    len: token.len(),
+                    font: font(theme.font()),
+                    color: theme.text.primary.into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                result
+                    .inline_pictures
+                    .push((d_start..d_end, pic.range.clone(), None));
+                result.ranges.push(ProjectedRange {
+                    source: pic.range.clone(),
+                    display: d_start..d_end,
+                    collapsed_replacement: true,
+                    preview_len: 0,
+                });
+                result.runs.push(run);
+                result.run_scales.push(RunScale::NORMAL);
+                last_code_source = None;
+                last_footnote_source = None;
+                last_def_label_source = None;
+                last_abbr_source = None;
+                continue;
             }
             // 折叠态 `<ruby>`：整个区间合并为一个原子注音片段，绕过单标签隐藏逻辑。
             if let Some(ruby) = rubies
@@ -1331,6 +1412,33 @@ impl Projection {
         self.formulas.push((display, image));
     }
 
+    pub(super) fn attach_table_picture(
+        &mut self,
+        pic_range: &Range<usize>,
+        meta: InlinePictureMeta,
+        revealed: bool,
+    ) {
+        if revealed {
+            self.revealed_pictures.push(meta);
+        } else if let Some(slot) = self
+            .inline_pictures
+            .iter_mut()
+            .find(|(_, src, _)| src == pic_range)
+        {
+            let disp = slot.0.clone();
+            self.bg_pill_spans
+                .retain(|(r, _)| !(disp.start < r.end && r.start < disp.end));
+            slot.2 = Some(meta);
+        }
+    }
+
+    pub(super) fn has_pending_table_image(&self) -> bool {
+        self.inline_pictures
+            .iter()
+            .any(|(_, _, meta)| meta.as_ref().is_some_and(|m| m.is_pending))
+            || self.revealed_pictures.iter().any(|m| m.is_pending)
+    }
+
     pub(crate) fn has_scaled_runs(&self) -> bool {
         self.run_scales.iter().any(|s| *s != RunScale::NORMAL)
     }
@@ -1338,6 +1446,7 @@ impl Projection {
     pub(crate) fn needs_rich_layout(&self) -> bool {
         self.has_scaled_runs()
             || !self.formulas.is_empty()
+            || !self.inline_pictures.is_empty()
             || !self.code_spans.is_empty()
             || !self.key_spans.is_empty()
             || !self.footnote_spans.is_empty()
@@ -1711,6 +1820,7 @@ pub(crate) struct RichChunk {
     pub(super) formula: Option<FormulaImage>,
     pub formula_scale: f32,
     pub(crate) ruby: Option<Vec<ShapedRubySeg>>,
+    pub(crate) inline_picture: Option<(InlinePictureMeta, Pixels, Pixels)>,
 }
 
 #[derive(Clone)]
@@ -1769,6 +1879,7 @@ pub(super) fn display_formula_shape(
                 formula: Some(image),
                 formula_scale: 1.0,
                 ruby: None,
+                inline_picture: None,
             }],
         }]),
         projection: Projection {
@@ -1792,6 +1903,8 @@ pub(super) fn display_formula_shape(
             runs: vec![],
             run_scales: vec![],
             formulas: vec![],
+            inline_pictures: vec![],
+            revealed_pictures: vec![],
             collapsed_emojis: vec![],
             hard_breaks: vec![],
             hard_break_sources: vec![],
@@ -2103,6 +2216,10 @@ pub(crate) fn shape_rich_row(
         cut_points.push(formula.start.min(display.len()));
         cut_points.push(formula.end.min(display.len()));
     }
+    for (pic_range, _, _) in &projection.inline_pictures {
+        cut_points.push(pic_range.start.min(display.len()));
+        cut_points.push(pic_range.end.min(display.len()));
+    }
     for (ruby_range, _) in &projection.ruby_spans {
         cut_points.push(ruby_range.start.min(display.len()));
         cut_points.push(ruby_range.end.min(display.len()));
@@ -2138,6 +2255,7 @@ pub(crate) fn shape_rich_row(
         RunScale,
         Option<FormulaImage>,
         Option<&[RubySegment]>,
+        Option<&InlinePictureMeta>,
         InlineInset,
     )> = Vec::new();
     for pair in cut_points.windows(2) {
@@ -2159,8 +2277,13 @@ pub(crate) fn shape_rich_row(
             .iter()
             .find(|(r, _)| r.start <= seg.start && seg.end <= r.end)
             .map(|(_, segs)| segs.as_slice());
+        let inline_pic = projection
+            .inline_pictures
+            .iter()
+            .find(|(r, _, _)| r.start <= seg.start && seg.end <= r.end)
+            .and_then(|(_, _, meta)| meta.as_ref());
         let inset = inline_inset_for_piece(projection, &seg, formula.is_some());
-        pieces.push((seg, rs, formula, ruby, inset));
+        pieces.push((seg, rs, formula, ruby, inline_pic, inset));
     }
 
     let mut sublines = Vec::new();
@@ -2187,6 +2310,13 @@ pub(crate) fn shape_rich_row(
                     for seg in ruby_segs {
                         let need_top = (-seg.rt_y).max(px(0.));
                         top = top.max(need_top);
+                    }
+                }
+                if let Some((_, _, pic_h)) = &chunk.inline_picture {
+                    let overflow = (*pic_h - projection.line_height) * 0.5;
+                    if overflow > px(0.) {
+                        top = top.max(overflow);
+                        bottom = bottom.max(overflow);
                     }
                 }
                 let code_index = projection
@@ -2230,7 +2360,7 @@ pub(crate) fn shape_rich_row(
                 rect.origin.x -= padding;
                 rect.size.width = (rect.size.width + padding * 2.).max(px(6.));
             }
-            let trailing_pad = if last.formula.is_some() {
+            let trailing_pad = if last.formula.is_some() || last.inline_picture.is_some() {
                 px(0.)
             } else {
                 inline_inset_for_piece(projection, &last.display_range, false).pad_x
@@ -2257,7 +2387,7 @@ pub(crate) fn shape_rich_row(
         });
     };
 
-    for (group_range, rs, formula, ruby, inset) in pieces {
+    for (group_range, rs, formula, ruby, inline_pic, inset) in pieces {
         while let Some(&br) = projection.hard_breaks.get(break_idx) {
             if br <= group_range.start {
                 if !cur_chunks.is_empty() {
@@ -2350,8 +2480,42 @@ pub(crate) fn shape_rich_row(
                 formula: None,
                 formula_scale: 1.0,
                 ruby: Some(shaped_segs),
+                inline_picture: None,
             });
             cur_x += total_w;
+            continue;
+        }
+        if let Some(meta) = inline_pic {
+            let max_w = if text_width == Pixels::MAX {
+                10_000.
+            } else {
+                f32::from(text_width)
+            };
+            let (pw, ph) = super::layout::table_picture_box_sized(
+                meta.probed_size,
+                meta.sizing,
+                max_w,
+                meta.zoom_scale,
+            );
+            let pic_w = px(pw);
+            let pic_h = px(ph);
+            if !cur_chunks.is_empty() && cur_x + pic_w > text_width {
+                flush_subline(&mut sublines, &mut cur_chunks);
+                cur_x = px(0.);
+            }
+            let x_start = cur_x;
+            cur_chunks.push(RichChunk {
+                display_range: group_range,
+                x_start,
+                x_end: x_start + pic_w,
+                y_offset: (projection.line_height - pic_h) * 0.5,
+                shaped: None,
+                formula: None,
+                formula_scale: 1.0,
+                ruby: None,
+                inline_picture: Some((meta.clone(), pic_w, pic_h)),
+            });
+            cur_x = x_start + pic_w;
             continue;
         }
         if let Some(image) = formula {
@@ -2378,6 +2542,7 @@ pub(crate) fn shape_rich_row(
                 formula: Some(image),
                 formula_scale: scale,
                 ruby: None,
+                inline_picture: None,
             });
             cur_x = x_start
                 + width
@@ -2446,6 +2611,7 @@ pub(crate) fn shape_rich_row(
                     formula: None,
                     formula_scale: 1.0,
                     ruby: None,
+                    inline_picture: None,
                 });
                 cur_x = x_end + right_pad + right_outer;
                 break;
@@ -2486,6 +2652,7 @@ pub(crate) fn shape_rich_row(
                 formula: None,
                 formula_scale: 1.0,
                 ruby: None,
+                inline_picture: None,
             });
             flush_subline(&mut sublines, &mut cur_chunks);
             cur_x = px(0.);
@@ -4240,5 +4407,68 @@ mod tests {
         assert!(sup_scale.y_shift < 0.);
         assert_eq!(proj.ruby_spans.len(), 1);
         assert_eq!(run_at(&proj, "汉").0.color, accent);
+    }
+
+    #[test]
+    fn table_picture_placeholders_collapse_to_atom_and_reveal_source() {
+        let theme = crate::ui::theme::light();
+        let src = "| 图 |\n| --- |\n| 前 ![示例](a.png) 后 |";
+        let md = Markdown::parse(src);
+        let pic = &md.pictures[0];
+        let cell_start = src.find("前 ").unwrap();
+        let cell_end = cell_start + src[cell_start..].find(" |").unwrap();
+        let cell = &src[cell_start..cell_end];
+
+        let collapsed = Projection::new_with_options(
+            cell,
+            cell_start,
+            Some(&md),
+            &[],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+            ProjectionOptions {
+                table_picture_placeholders: true,
+                ..ProjectionOptions::default()
+            },
+        );
+        assert_eq!(collapsed.display.as_ref(), "前 \u{FFFC} 后");
+        assert!(collapsed.needs_rich_layout());
+        assert_eq!(collapsed.inline_pictures.len(), 1);
+        assert_eq!(collapsed.inline_pictures[0].1, pic.range);
+        assert_eq!(collapsed.source_index(collapsed.inline_pictures[0].0.start), pic.range.start);
+        assert_eq!(collapsed.source_index(collapsed.inline_pictures[0].0.end), pic.range.end);
+
+        let revealed = Projection::new_with_options(
+            cell,
+            cell_start,
+            Some(&md),
+            std::slice::from_ref(&pic.range),
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+            ProjectionOptions {
+                table_picture_placeholders: true,
+                ..ProjectionOptions::default()
+            },
+        );
+        assert_eq!(revealed.display.as_ref(), cell);
+        assert!(revealed.inline_pictures.is_empty());
     }
 }

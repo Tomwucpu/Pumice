@@ -130,6 +130,10 @@ impl EditorView {
         ) {
             return table;
         }
+        // 在行内图片分片包装前先拦截实时模式隐藏行（如表格续行），避免图片在表格下方重复渲染。
+        if !self.editor.source && self.is_live_hidden_line(line) {
+            return div().h_0().into_any_element();
+        }
         let physical_line = doc.line_start(line)..doc.line_end(line);
         if !self.editor.source
             && let Some(md) = self.editor.view_syntax()
@@ -472,6 +476,7 @@ impl EditorView {
             first_line_indent,
             active_caret,
             picture_alt_fallback: false,
+            table_picture_placeholders: false,
         };
         let mut math_images = Vec::new();
         let mut math_previews: Vec<InlineMathPreview> = Vec::new();
@@ -1137,6 +1142,7 @@ impl EditorView {
             first_line_indent,
             active_caret,
             picture_alt_fallback: false,
+            table_picture_placeholders: false,
         };
         let current = self.editor.current_hit();
         let mut math_images = Vec::new();

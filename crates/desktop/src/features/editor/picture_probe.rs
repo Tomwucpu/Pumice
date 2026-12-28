@@ -87,14 +87,25 @@ impl EditorView {    pub(super) fn resolved_picture_size(&self, target: &str) ->
         }
         if !self.editor.source {
             let mut affected_items = Vec::new();
+            let mut touches_table = false;
             if let Some(syntax) = self.editor.analysis() {
                 for pic in &syntax.pictures {
                     if let Some(ResolvedPicture::Local(path)) = self.resolve_picture(&pic.target)
                         && changed_paths.contains(&path)
                     {
+                        if syntax
+                            .tables
+                            .iter()
+                            .any(|t| t.start <= pic.range.start && pic.range.end <= t.end)
+                        {
+                            touches_table = true;
+                        }
                         affected_items.push(self.editor.item_at(pic.range.start));
                     }
                 }
+            }
+            if touches_table {
+                self.table.unlock_widths();
             }
             affected_items.sort_unstable();
             affected_items.dedup();

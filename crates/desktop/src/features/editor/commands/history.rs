@@ -125,6 +125,7 @@ impl EditorView {
                     self.editor.soft_break_line,
                 );
             }
+            self.table.unlock_widths();
             table::sync_table_after_selection_change(self);
             self.normalize_live_caret();
             self.rebuild_height_table(self.fallback_content_width());

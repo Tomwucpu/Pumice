@@ -402,6 +402,7 @@ fn picture_placeholder(
     } else {
         alt.to_owned()
     };
+    let compact = f32::from(w) < 130. || f32::from(h) < 76.;
     div()
         .w(w)
         .h(h)
@@ -413,23 +414,173 @@ fn picture_placeholder(
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(4.))
-        .px(px(10.))
-        .text_size(px(12.5))
+        .gap(px(if compact { 2. } else { 4. }))
+        .px(px(if compact { 6. } else { 10. }))
+        .overflow_hidden()
+        .text_size(px(if compact { 11. } else { 12.5 }))
         .text_color(theme.text.muted)
-        .child(icons::icon(icons::FILE, 20., theme.text.muted))
-        .child(label)
-        .child(
-            div()
-                .max_w_full()
-                .overflow_hidden()
-                .text_ellipsis()
-                .whitespace_nowrap()
-                .text_size(px(11.5))
-                .text_color(theme.text.muted)
-                .child(target.to_owned()),
-        )
+        .child(icons::icon(
+            icons::FILE,
+            if compact { 15. } else { 20. },
+            theme.text.muted,
+        ))
+        .when(f32::from(h) >= 40., |el| {
+            el.child(
+                div()
+                    .max_w_full()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(label),
+            )
+        })
+        .when(f32::from(h) >= 64., |el| {
+            el.child(
+                div()
+                    .max_w_full()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_size(px(11.5))
+                    .text_color(theme.text.muted)
+                    .child(target.to_owned()),
+            )
+        })
         .into_any_element()
+}
+
+/// 查询图片当前有效逻辑尺寸及是否仍处于异步探测/解码中。
+pub fn peek_picture_effective_size<H: PictureHost>(
+    host: &H,
+    target: &str,
+    cx: &App,
+) -> (Option<(u32, u32)>, bool) {
+    let resolved = host.resolve_picture(target);
+    let probed_size = match &resolved {
+        Some(ResolvedPicture::Local(path)) => host.picture_size(path),
+        Some(ResolvedPicture::DataUri { bytes, .. }) => image_size_of(bytes),
+        _ => None,
+    };
+    let cache = host.image_cache();
+    let cached_state = match &resolved {
+        Some(ResolvedPicture::Local(path)) => {
+            let res = Resource::Path(Arc::from(path.as_path()));
+            cache.read(cx).peek(&res)
+        }
+        Some(ResolvedPicture::Remote(uri)) => {
+            let res = Resource::Uri(SharedUri::from(uri.clone()));
+            cache.read(cx).peek(&res)
+        }
+        Some(ResolvedPicture::DataUri { mime, bytes }) => {
+            let res = data_uri_resource(mime, bytes);
+            cache.read(cx).peek(&res)
+        }
+        None => None,
+    };
+    let effective_size = match &cached_state {
+        Some(PictureCacheState::Ready(decoded)) => Some(decoded.logical_size),
+        _ => probed_size,
+    };
+    let is_pending = match &resolved {
+        Some(ResolvedPicture::Local(_)) => {
+            effective_size.is_none()
+                && !matches!(cached_state, Some(PictureCacheState::Failed))
+        }
+        Some(ResolvedPicture::Remote(_)) => {
+            matches!(cached_state, None | Some(PictureCacheState::Loading))
+        }
+        Some(ResolvedPicture::DataUri { .. }) | None => false,
+    };
+    (effective_size, is_pending)
+}
+
+/// 按给定显示框尺寸渲染单张嵌入式图片（复用 `EditorImageCache` 与占位卡片）。
+#[allow(clippy::too_many_arguments)]
+pub fn render_embedded_picture_sized<H: PictureHost>(
+    host: &H,
+    id_seed: usize,
+    target: &str,
+    alt: &str,
+    w: f32,
+    h: f32,
+    theme: Theme,
+    measure_only: bool,
+) -> AnyElement {
+    if measure_only {
+        return div().w(px(w)).h(px(h)).into_any_element();
+    }
+    let resolved = host.resolve_picture(target);
+    let cache = host.image_cache();
+    let data_resource = match &resolved {
+        Some(ResolvedPicture::DataUri { mime, bytes }) => Some(data_uri_resource(mime, bytes)),
+        _ => None,
+    };
+    match resolved {
+        Some(ResolvedPicture::Local(path)) => {
+            let path_arc: Arc<Path> = Arc::from(path.as_path());
+            let resource = Resource::Path(path_arc.clone());
+            let cache_handle = cache.clone();
+            render_cached_img(
+                id_seed,
+                w,
+                h,
+                theme,
+                alt,
+                target,
+                move |window, cx| {
+                    ensure_cached_image(&cache_handle, &resource, window, cx, |window, cx| {
+                        window.use_asset::<AssetLogger<LocalPictureAsset>>(&path_arc, cx)
+                    })
+                },
+            )
+        }
+        Some(ResolvedPicture::Remote(uri)) => {
+            let uri_shared = SharedUri::from(uri);
+            let resource = Resource::Uri(uri_shared.clone());
+            let cache_handle = cache.clone();
+            render_cached_img(
+                id_seed,
+                w,
+                h,
+                theme,
+                alt,
+                target,
+                move |window, cx| {
+                    ensure_cached_image(&cache_handle, &resource, window, cx, |window, cx| {
+                        match window.use_asset::<AssetLogger<RemoteFetchAsset>>(&uri_shared, cx)? {
+                            Ok(bytes) => {
+                                let decode_key = BytesDecodeSource { mime: None, bytes };
+                                window.use_asset::<AssetLogger<BytesDecodeAsset>>(&decode_key, cx)
+                            }
+                            Err(err) => Some(Err(err)),
+                        }
+                    })
+                },
+            )
+        }
+        Some(ResolvedPicture::DataUri { mime, bytes }) => {
+            let resource = data_resource.unwrap_or_else(|| data_uri_resource(&mime, &bytes));
+            let key = BytesDecodeSource {
+                mime: Some(mime),
+                bytes: Arc::new(bytes),
+            };
+            let cache_handle = cache.clone();
+            render_cached_img(
+                id_seed,
+                w,
+                h,
+                theme,
+                alt,
+                target,
+                move |window, cx| {
+                    ensure_cached_image(&cache_handle, &resource, window, cx, |window, cx| {
+                        window.use_asset::<AssetLogger<BytesDecodeAsset>>(&key, cx)
+                    })
+                },
+            )
+        }
+        None => picture_placeholder(theme, "图片无法显示", alt, target, px(w), px(h)),
+    }
 }
 
 /// 渲染单张嵌入式图片（支持本地路径、HTTP(S) 与 Data URI，复用 `EditorImageCache`）。
@@ -447,35 +598,7 @@ pub fn render_embedded_picture<H: PictureHost>(
     measure_only: bool,
     cx: &App,
 ) -> (f32, f32, AnyElement) {
-    let resolved = host.resolve_picture(target);
-    let probed_size = match &resolved {
-        Some(ResolvedPicture::Local(path)) => host.picture_size(path),
-        Some(ResolvedPicture::DataUri { bytes, .. }) => image_size_of(bytes),
-        _ => None,
-    };
-    let cache = host.image_cache();
-    let data_resource = match &resolved {
-        Some(ResolvedPicture::DataUri { mime, bytes }) => Some(data_uri_resource(mime, bytes)),
-        _ => None,
-    };
-    let cached_state = match &resolved {
-        Some(ResolvedPicture::Local(path)) => {
-            let res = Resource::Path(Arc::from(path.as_path()));
-            cache.read(cx).peek(&res)
-        }
-        Some(ResolvedPicture::Remote(uri)) => {
-            let res = Resource::Uri(SharedUri::from(uri.clone()));
-            cache.read(cx).peek(&res)
-        }
-        Some(ResolvedPicture::DataUri { .. }) => {
-            data_resource.as_ref().and_then(|res| cache.read(cx).peek(res))
-        }
-        None => None,
-    };
-    let effective_size = match &cached_state {
-        Some(PictureCacheState::Ready(decoded)) => Some(decoded.logical_size),
-        _ => probed_size,
-    };
+    let (effective_size, _) = peek_picture_effective_size(host, target, cx);
     let (w, h) = layout::picture_box_sized(
         effective_size,
         sizing,
@@ -484,77 +607,16 @@ pub fn render_embedded_picture<H: PictureHost>(
         inline,
         host.zoom_scale(),
     );
-    let image = if measure_only {
-        div().w(px(w)).h(px(h)).into_any_element()
-    } else {
-        match resolved {
-            Some(ResolvedPicture::Local(path)) => {
-                let path_arc: Arc<Path> = Arc::from(path.as_path());
-                let resource = Resource::Path(path_arc.clone());
-                let cache_handle = cache.clone();
-                render_cached_img(
-                    id_seed,
-                    w,
-                    h,
-                    theme,
-                    alt,
-                    target,
-                    move |window, cx| {
-                        ensure_cached_image(&cache_handle, &resource, window, cx, |window, cx| {
-                            window.use_asset::<AssetLogger<LocalPictureAsset>>(&path_arc, cx)
-                        })
-                    },
-                )
-            }
-            Some(ResolvedPicture::Remote(uri)) => {
-                let uri_shared = SharedUri::from(uri);
-                let resource = Resource::Uri(uri_shared.clone());
-                let cache_handle = cache.clone();
-                render_cached_img(
-                    id_seed,
-                    w,
-                    h,
-                    theme,
-                    alt,
-                    target,
-                    move |window, cx| {
-                        ensure_cached_image(&cache_handle, &resource, window, cx, |window, cx| {
-                            match window.use_asset::<AssetLogger<RemoteFetchAsset>>(&uri_shared, cx)?
-                            {
-                                Ok(bytes) => {
-                                    let decode_key = BytesDecodeSource { mime: None, bytes };
-                                    window.use_asset::<AssetLogger<BytesDecodeAsset>>(&decode_key, cx)
-                                }
-                                Err(err) => Some(Err(err)),
-                            }
-                        })
-                    },
-                )
-            }
-            Some(ResolvedPicture::DataUri { mime, bytes }) => {
-                let resource = data_resource.unwrap_or_else(|| data_uri_resource(&mime, &bytes));
-                let key = BytesDecodeSource {
-                    mime: Some(mime),
-                    bytes: Arc::new(bytes),
-                };
-                let cache_handle = cache.clone();
-                render_cached_img(
-                    id_seed,
-                    w,
-                    h,
-                    theme,
-                    alt,
-                    target,
-                    move |window, cx| {
-                        ensure_cached_image(&cache_handle, &resource, window, cx, |window, cx| {
-                            window.use_asset::<AssetLogger<BytesDecodeAsset>>(&key, cx)
-                        })
-                    },
-                )
-            }
-            None => picture_placeholder(theme, "图片无法显示", alt, target, px(w), px(h)),
-        }
-    };
+    let image = render_embedded_picture_sized(
+        host,
+        id_seed,
+        target,
+        alt,
+        w,
+        h,
+        theme,
+        measure_only,
+    );
     (w, h, image)
 }
 

@@ -123,12 +123,14 @@ pub(super) fn update_table_after_edit(
     } else {
         updated_table
     };
+    let mut should_unlock = false;
     if let Some(ref next_table) = cell_updated_table
         && !source_mode
         && let Some(sel) = &mut table.selected
         && sel.start == next_table.start
     {
         sel.end = next_table.end;
+        should_unlock = true;
         if let Some(span) = &mut table.active_span
             && range.start >= span.start
             && range.end <= span.end
@@ -136,6 +138,10 @@ pub(super) fn update_table_after_edit(
             let delta = inserted_len as isize - range.len() as isize;
             span.end = (span.end as isize + delta).max(span.start as isize) as usize;
         }
+    }
+    if should_unlock {
+        // 内容增删后解锁列宽快照，让表格按未展开定界符/图片尺寸实时自适应。
+        table.unlock_widths();
     }
     cell_updated_table
 }
@@ -204,12 +210,19 @@ mod tests {
         let mut table = TableState::default();
         table.selected = Some(TableState::selection_for(100..200, (1, 0)));
         table.active_span = Some(120..130);
+        *table.locked_widths.borrow_mut() = Some(crate::features::table::LockedColWidths {
+            table_start: 100,
+            available_width: 600.0,
+            col_count: 2,
+            widths: vec![gpui::px(300.), gpui::px(300.)],
+        });
 
-        // Live 模式在 active_span 内插入 5 字节：推导新表范围 100..205，且同步伸缩 selected 与 active_span
+        // Live 模式在 active_span 内插入 5 字节：推导新表范围 100..205，同步伸缩并解锁列宽
         let next = update_table_after_edit(&mut table, false, None, &(122..122), 5);
         assert_eq!(next, Some(100..205));
         assert_eq!(table.selected.unwrap().end, 205);
         assert_eq!(table.active_span, Some(120..135));
+        assert!(table.locked_widths.borrow().is_none());
 
         // 删除超过单元格末尾长度时保持无下溢（受限到 span.start / sel.start）
         let next2 = update_table_after_edit(&mut table, false, None, &(120..135), 0);

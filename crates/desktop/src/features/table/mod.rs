@@ -8,7 +8,7 @@ mod toolbar;
 
 use std::ops::Range;
 
-use gpui::{AnyElement, Bounds, Context, Pixels, Point, Rgba, SharedString, TextRun, Window};
+use gpui::{AnyElement, App, Bounds, Context, Entity, Pixels, Point, Rgba, SharedString, TextRun, Window};
 use pumice_core::{Alignment, Markdown, Selection};
 
 use crate::ui::theme::{EditorScale, Theme};
@@ -25,6 +25,8 @@ pub use actions::{
 };
 pub use render::{grid_for_row, hit_table_at, nearest_table_hit, nudge_table_scroll_for_drag};
 pub use state::{Cell, TableState};
+#[cfg(test)]
+pub use state::LockedColWidths;
 
 pub struct ProjectedCell<C> {
     pub(crate) display: SharedString,
@@ -101,8 +103,12 @@ pub trait TableHost: Sized + 'static {
         measure_only: bool,
         theme: &Theme,
         window: &Window,
+        cx: &App,
     ) -> ProjectedCell<Self::RichCellProjection>;
     fn rich_cell_width(&self, cell: &Self::RichCellProjection, window: &Window) -> Pixels;
+    fn rich_cell_has_pending_image(&self, _cell: &Self::RichCellProjection) -> bool {
+        false
+    }
     #[allow(clippy::too_many_arguments)]
     fn render_rich_cell(
         &self,
@@ -116,7 +122,9 @@ pub trait TableHost: Sized + 'static {
         alignment: Alignment,
         record_layout: bool,
         theme: Theme,
+        entity: &Entity<Self>,
         window: &Window,
+        cx: &App,
     ) -> AnyElement;
     fn cell_hit_offset(&self, table_start: usize, cell_id: Cell, pos: Point<Pixels>) -> Option<usize>;
     fn cell_caret_bounds(&self, table_start: usize, cell_id: Cell, offset: usize) -> Option<Bounds<Pixels>>;

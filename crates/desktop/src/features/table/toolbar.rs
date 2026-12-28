@@ -23,7 +23,11 @@ pub fn render_floating_toolbar<H: TableHost>(
         return None;
     }
     let theme = *cx.theme();
-    let ov = &theme.overlay;
+    let surface_bg = if theme.dark {
+        theme.surfaces.panel_bg
+    } else {
+        theme.surfaces.window_bg
+    };
     let column = selected.head.1.min(table.alignment.len().saturating_sub(1));
     let current_align = table.alignment.get(column).copied().unwrap_or(Alignment::None);
     let can_del_row = table.rows.len() > 2;
@@ -37,7 +41,6 @@ pub fn render_floating_toolbar<H: TableHost>(
         IconButton::new(id, icon)
             .size(IconButtonSize::Md)
             .icon_size(14.)
-            .floating_dark()
             .active(is_active)
             .stop_propagation()
             .on_click(move |_, window, cx| {
@@ -61,7 +64,7 @@ pub fn render_floating_toolbar<H: TableHost>(
                     action: fn(&mut H, &mut Window, &mut Context<H>)| {
         let o = owner.clone();
         Button::new(id, label)
-            .variant(ButtonVariant::FloatingDark)
+            .variant(ButtonVariant::Ghost)
             .size(ButtonSize::Xs)
             .disabled(!enabled)
             .stop_propagation()
@@ -75,7 +78,6 @@ pub fn render_floating_toolbar<H: TableHost>(
     let delete_table_btn = IconButton::new("grid-delete-table", icons::TRASH)
         .size(IconButtonSize::Md)
         .icon_size(14.)
-        .floating_dark()
         .danger(true)
         .stop_propagation()
         .on_click(move |_, window, cx| {
@@ -92,10 +94,10 @@ pub fn render_floating_toolbar<H: TableHost>(
         .gap(px(2.))
         .p(px(4.))
         .rounded(px(8.))
-        .bg(ov.floating_bar_bg)
+        .bg(surface_bg)
         .border_1()
-        .border_color(ov.floating_bar_border)
-        .shadow(theme.shadow_floating_bar())
+        .border_color(theme.borders.subtle)
+        .shadow(theme.shadow_popover())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(align_btn("grid-align-left", icons::ALIGN_LEFT, Alignment::Left))
         .child(align_btn(
@@ -104,10 +106,10 @@ pub fn render_floating_toolbar<H: TableHost>(
             Alignment::Center,
         ))
         .child(align_btn("grid-align-right", icons::ALIGN_RIGHT, Alignment::Right))
-        .child(Divider::vertical(14.).mx(2.).floating_dark())
+        .child(Divider::vertical(14.).mx(2.))
         .child(text_btn("grid-add-row", "+行", true, actions::grid_insert_row))
         .child(text_btn("grid-add-col", "+列", true, actions::grid_insert_column))
-        .child(Divider::vertical(14.).mx(2.).floating_dark())
+        .child(Divider::vertical(14.).mx(2.))
         .child(text_btn(
             "grid-del-row",
             "删行",
@@ -120,7 +122,7 @@ pub fn render_floating_toolbar<H: TableHost>(
             can_del_col,
             actions::grid_remove_column,
         ))
-        .child(Divider::vertical(14.).mx(2.).floating_dark())
+        .child(Divider::vertical(14.).mx(2.))
         .child(delete_table_btn);
 
     let toolbar_gen = host.table_state().toolbar_gen;

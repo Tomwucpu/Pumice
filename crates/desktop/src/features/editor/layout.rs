@@ -21,6 +21,7 @@ pub const SOURCE_BOTTOM_PAD: f32 = 64.;
 const SOURCE_GUTTER_MIN: f32 = 30.;
 const SOURCE_GUTTER_DIGIT: f32 = 6.9;
 const PICTURE_FALLBACK_W: f32 = 640.;
+const TABLE_PICTURE_FALLBACK_W: f32 = 200.;
 const PICTURE_FALLBACK_RATIO: f32 = 0.625;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,6 +213,69 @@ pub fn picture_box_sized(
                 } else {
                     max_w.min(PICTURE_FALLBACK_W)
                 };
+                (w, w * PICTURE_FALLBACK_RATIO)
+            }
+        },
+    };
+
+    if let Some(zoom) = sizing.zoom
+        && zoom.is_finite()
+        && zoom > 0.0
+    {
+        w *= zoom;
+        h *= zoom;
+    }
+
+    w *= zoom_scale;
+    h *= zoom_scale;
+
+    if w > max_w {
+        let scale = max_w / w;
+        w *= scale;
+        h *= scale;
+    }
+    if h > max_h {
+        let scale = max_h / h;
+        w *= scale;
+        h *= scale;
+    }
+    (w.max(16.), h.max(16.))
+}
+
+/// 表格单元格图片尺寸计算：对标 Typora（无 48px 行内限高，宽不超过列宽，最大高度 `PICTURE_MAX_H`），
+/// 未探测到尺寸时采用紧凑占位框（`TABLE_PICTURE_FALLBACK_W` × 16:10）。
+pub fn table_picture_box_sized(
+    size: Option<(u32, u32)>,
+    sizing: PictureSizing,
+    max_w: f32,
+    zoom_scale: f32,
+) -> (f32, f32) {
+    let zoom_scale = if zoom_scale.is_finite() {
+        zoom_scale.max(0.25)
+    } else {
+        1.0
+    };
+    let max_w = max_w.max(16.);
+    let max_h = (PICTURE_MAX_H * zoom_scale).max(64.);
+    let ratio = match size {
+        Some((w, h)) if w > 0 && h > 0 => Some(h as f32 / w as f32),
+        _ => None,
+    };
+
+    let (mut w, mut h) = match (sizing.width, sizing.height) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => {
+            let r = ratio.unwrap_or(PICTURE_FALLBACK_RATIO);
+            (w, w * r)
+        }
+        (None, Some(h)) => {
+            let r = ratio.unwrap_or(PICTURE_FALLBACK_RATIO);
+            (h / r, h)
+        }
+        (None, None) => match size {
+            Some((w, h)) if w > 0 && h > 0 => (w as f32, h as f32),
+            _ => {
+                let w = max_w.min(TABLE_PICTURE_FALLBACK_W);
                 (w, w * PICTURE_FALLBACK_RATIO)
             }
         },
@@ -940,6 +1004,39 @@ mod tests {
             2.0,
         );
         assert_eq!((w, h), (600., 300.));
+    }
+
+    #[test]
+    fn table_picture_box_sized_uses_compact_fallback_and_full_height_cap() {
+        use pumice_core::PictureSizing;
+
+        // 无尺寸时采用 200px 紧凑 16:10 占位框，并受列宽约束。
+        assert_eq!(
+            super::table_picture_box_sized(None, PictureSizing::default(), 320., 1.0),
+            (200., 125.)
+        );
+        assert_eq!(
+            super::table_picture_box_sized(None, PictureSizing::default(), 120., 1.0),
+            (120., 75.)
+        );
+        // 取消 48px 行内限高，按原图等比缩放并受列宽与 520px 最大高度约束。
+        assert_eq!(
+            super::table_picture_box_sized(Some((400, 300)), PictureSizing::default(), 500., 1.0),
+            (400., 300.)
+        );
+        assert_eq!(
+            super::table_picture_box_sized(Some((1000, 500)), PictureSizing::default(), 300., 1.0),
+            (300., 150.)
+        );
+        assert_eq!(
+            super::table_picture_box_sized(Some((400, 1040)), PictureSizing::default(), 500., 1.0),
+            (200., 520.)
+        );
+        // 窄列不强制放大到 64px。
+        assert_eq!(
+            super::table_picture_box_sized(Some((24, 24)), PictureSizing::default(), 32., 1.0),
+            (24., 24.)
+        );
     }
 
     #[test]

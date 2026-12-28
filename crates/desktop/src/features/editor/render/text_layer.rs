@@ -6,10 +6,26 @@ use gpui::{prelude::*, *};
 
 use super::super::{
     geometry::Geometry,
-    projection::{Projection, RichSubline, RowLayout, shape_rich_row, shape_unwrapped_line},
+    projection::{
+        InlinePictureMeta, Projection, RichSubline, RowLayout, shape_rich_row, shape_unwrapped_line,
+    },
     state::ShapeEntry,
 };
 use crate::ui::theme::{Theme, fade};
+
+pub(in super::super) struct RichCellPicturePlacement {
+    pub origin: Point<Pixels>,
+    pub width: Pixels,
+    pub height: Pixels,
+    pub meta: InlinePictureMeta,
+}
+
+pub(in super::super) struct RichCellRender {
+    pub element: AnyElement,
+    pub height: Pixels,
+    pub pictures: Vec<RichCellPicturePlacement>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in super::super) fn render_rich_cell(
     table_start: usize,
@@ -24,7 +40,7 @@ pub(in super::super) fn render_rich_cell(
     render_epoch: u64,
     theme: Theme,
     window: &Window,
-) -> AnyElement {
+) -> RichCellRender {
     let sublines = shape_rich_row(projection, width, window);
     let line_height = projection.line_height;
     let height = if sublines.is_empty() {
@@ -34,6 +50,22 @@ pub(in super::super) fn render_rich_cell(
             .iter()
             .fold(px(0.), |total, sub| total + sub.height(line_height))
     };
+    let mut pictures = Vec::new();
+    let mut pic_y = px(0.);
+    for sub in &sublines {
+        let indent = super::super::geometry::aligned_subline_indent(width, sub.width(), alignment);
+        for chunk in &sub.chunks {
+            if let Some((meta, pic_w, pic_h)) = &chunk.inline_picture {
+                pictures.push(RichCellPicturePlacement {
+                    origin: point(indent + chunk.x_start, pic_y + sub.extra_top + chunk.y_offset),
+                    width: *pic_w,
+                    height: *pic_h,
+                    meta: meta.clone(),
+                });
+            }
+        }
+        pic_y += sub.height(line_height);
+    }
     let scale_factor = window.scale_factor();
     let selected_code_bg =
         Hsla::from(theme.markdown.inline_code_bg).blend(sel_color.opacity(0.65));
@@ -41,7 +73,7 @@ pub(in super::super) fn render_rich_cell(
     let projection = projection.clone();
     let sublines_for_prepaint = sublines.clone();
     let proj_for_prepaint = projection.clone();
-    canvas(
+    let element = canvas(
         move |bounds, _, _| {
             if let Some(cache) = &cell_layouts {
                 cache.borrow_mut().insert(
@@ -106,7 +138,12 @@ pub(in super::super) fn render_rich_cell(
     )
     .w_full()
     .h(height)
-    .into_any_element()
+    .into_any_element();
+    RichCellRender {
+        element,
+        height,
+        pictures,
+    }
 }
 
 pub(in super::super) fn paint_rich_subline_text(
