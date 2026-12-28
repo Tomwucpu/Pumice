@@ -23,7 +23,7 @@ use super::super::{
     layout, picture,
     projection::{
         Projection, ProjectionOptions, RowLayout, extract_bg_spans, shape_rich_row,
-        shape_unwrapped_line, should_draw_heading_underline,
+        shape_unwrapped_line, should_draw_heading_underline, wraps_before_overlong_word,
     },
     reveal,
     state::{ShapeEntry, ShapeKey},
@@ -1364,9 +1364,18 @@ impl EditorView {
                     wrap_width,
                     None,
                 )
-                .map(|lines| lines.into_iter().collect::<Vec<_>>())
                 .unwrap_or_default();
-            RowLayout::Wrapped(lines)
+            if !shape_key.source
+                && !shape_key.in_code
+                && let Some(width) = wrap_width
+                && let [line] = lines.as_slice()
+                && wraps_before_overlong_word(line, width)
+            {
+                // 复用富文本排版的超长词折行策略，同时更新绘制与光标命中几何。
+                RowLayout::Rich(shape_rich_row(&projection, width, window))
+            } else {
+                RowLayout::Wrapped(lines.into_vec())
+            }
         };
         let entry = Rc::new(ShapeEntry {
             key: shape_key,

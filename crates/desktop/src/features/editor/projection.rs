@@ -1978,6 +1978,67 @@ fn inline_inset_for_piece(
     InlineInset::default()
 }
 
+fn wrap_word_end(text: &str, start: usize) -> usize {
+    text[start..]
+        .find(|ch: char| ch.is_whitespace() || is_cjk_char(ch))
+        .map_or(text.len(), |index| start + index)
+}
+
+fn overlong_word_at_break(
+    text: &str,
+    start: usize,
+    line_width: Pixels,
+    x_for_index: impl Fn(usize) -> Pixels,
+) -> bool {
+    start > 0
+        && text.as_bytes()[start - 1] == b' '
+        && x_for_index(wrap_word_end(text, start)) - x_for_index(start) > line_width
+}
+
+/// GPUI 会优先在空格处折行，即使后面的词本身也放不进一整行。
+pub(super) fn wraps_before_overlong_word(line: &WrappedLine, line_width: Pixels) -> bool {
+    let layout = &line.unwrapped_layout;
+    line.wrap_boundaries().iter().any(|boundary| {
+        let start = layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index;
+        overlong_word_at_break(&line.text, start, line_width, |index| {
+            layout.x_for_index(index)
+        })
+    })
+}
+
+fn rich_wrap_split(
+    text: &str,
+    available: Pixels,
+    line_width: Pixels,
+    x_for_index: impl Fn(usize) -> Pixels,
+) -> usize {
+    let mut best_fit = 0;
+    let mut word_fit = 0;
+    for (idx, ch) in text.char_indices() {
+        let cjk = is_cjk_char(ch);
+        // 中文字符前后都有自然折行机会，避免空格后的中文被当成一个词。
+        if cjk {
+            word_fit = idx;
+        }
+        let next_idx = idx + ch.len_utf8();
+        if x_for_index(next_idx) > available {
+            break;
+        }
+        best_fit = next_idx;
+        if ch.is_whitespace() || cjk {
+            word_fit = next_idx;
+        }
+    }
+    // 超出整行的单词按字符折行，避免在其前面的空白处过早换行。
+    if word_fit > 0 && word_fit < best_fit {
+        let word_end = wrap_word_end(text, word_fit);
+        if x_for_index(word_end) - x_for_index(word_fit) <= line_width {
+            return word_fit;
+        }
+    }
+    best_fit
+}
+
 pub(crate) fn shape_rich_row(
     projection: &Projection,
     text_width: Pixels,
@@ -2390,36 +2451,9 @@ pub(crate) fn shape_rich_row(
                 break;
             }
             let avail = (text_width - cur_x - left_gap - inset.pad_x).max(px(0.));
-            let mut best_fit = 0;
-            let mut word_fit = 0;
-            let mut prev_space = false;
-            for (idx, ch) in slice.char_indices() {
-                let next_idx = idx + ch.len_utf8();
-                if shaped_layout.x_for_index(next_idx) > avail {
-                    break;
-                }
-                best_fit = next_idx;
-                if ch.is_whitespace() {
-                    word_fit = next_idx;
-                    prev_space = true;
-                } else if prev_space {
-                    word_fit = idx;
-                    prev_space = false;
-                }
-            }
-            // 若空白后的下一个词本身超出一整行（如长 data: URL），不在前导空白处强行换行，
-            // 直接按字符边界填满当前行（对齐 Typora `a.url { word-break: break-all }`）。
-            let use_word_fit = if word_fit > 0 {
-                let next_ws_rel = slice[word_fit..]
-                    .find(char::is_whitespace)
-                    .map_or(slice.len(), |i| word_fit + i);
-                let next_word_w =
-                    shaped_layout.x_for_index(next_ws_rel) - shaped_layout.x_for_index(word_fit);
-                next_word_w <= text_width
-            } else {
-                false
-            };
-            let mut split = if use_word_fit { word_fit } else { best_fit };
+            let mut split = rich_wrap_split(slice, avail, text_width, |index| {
+                shaped_layout.x_for_index(index)
+            });
             if split == 0 && !cur_chunks.is_empty() {
                 flush_subline(&mut sublines, &mut cur_chunks);
                 cur_x = px(0.);
@@ -2476,9 +2510,42 @@ mod tests {
     use gpui::{FontWeight, Hsla, TextRun, px, rgb};
     use pumice_core::{Markdown, MarkdownOptions};
 
-    use super::{Projection, ProjectionOptions, RunScale, should_draw_heading_underline};
+    use super::{
+        Projection, ProjectionOptions, RunScale, overlong_word_at_break, rich_wrap_split,
+        should_draw_heading_underline,
+    };
     use crate::features::editor::layout::RenderMode;
     use crate::ui::theme::{self, EditorScale, Theme, metrics};
+
+    #[test]
+    fn rich_wrap_fills_line_after_space_in_chinese_paragraph() {
+        let text = format!("{} {}", "中".repeat(12), "文".repeat(24));
+        let split = rich_wrap_split(&text, px(30.), px(30.), |index| {
+            px(text[..index].chars().count() as f32)
+        });
+        assert_eq!(
+            &text[..split],
+            format!("{} {}", "中".repeat(12), "文".repeat(17))
+        );
+    }
+
+    #[test]
+    fn rich_wrap_keeps_words_that_fit_and_splits_overlong_words() {
+        let split_at = |text| rich_wrap_split(text, px(12.), px(12.), |index| px(index as f32));
+        assert_eq!(split_at("short paragraphs"), "short ".len());
+        assert_eq!(split_at("aaa aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 12);
+    }
+
+    #[test]
+    fn plain_wrap_falls_back_only_before_an_overlong_word() {
+        let overlong =
+            |text, start| overlong_word_at_break(text, start, px(12.), |index| px(index as f32));
+        let text = "aaa aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert!(overlong(text, 4));
+        assert!(!overlong(text, 12));
+        assert!(!overlong("short paragraphs", 6));
+        assert!(!overlong("short word中文正文内容", 6));
+    }
 
     fn project_with(
         text: &str,
