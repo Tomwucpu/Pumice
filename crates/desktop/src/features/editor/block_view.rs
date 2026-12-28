@@ -644,8 +644,11 @@ impl EditorView {
                         && self.editor.view_syntax().is_some_and(|md| {
                             let ctx = self.reveal_context(md, self.is_edit_focused(window));
                             let freeze = self.active_reveal_freeze();
-                            !md.pictures_in(node.range.clone())
-                                .any(|pic| super::reveal::is_picture_revealed(&ctx, freeze, pic))
+                            !md.pictures_in(node.range.clone()).any(|pic| {
+                                super::reveal::is_picture_revealed(&ctx, freeze, pic)
+                                    || super::picture::peek_picture_status(self, &pic.target, cx)
+                                        .is_source_only()
+                            })
                                 && (node.first_line..=node.last_line).all(|line| {
                                     let ls = doc.line_start(line);
                                     let le = doc.line_end(line);
@@ -2891,6 +2894,33 @@ impl EditorView {
         let indent = px(indent_px);
         let preview_w = px(preview_w_px);
         let start = picture.range.start;
+
+        let status = super::picture::peek_picture_status(self, &picture.target, cx);
+        if status.is_source_only() {
+            // 加载中与失败的独立块级图收起居中预览区，退化为单行左对齐的「图标 + 源文本」。
+            let visible_rows = rows.row(doc, node.range.start)
+                ..rows.row(doc, node.range.end.saturating_sub(1).max(node.range.start)) + 1;
+            let mut source_col = div().flex().flex_col().w(ctx.width);
+            for row in rows.first(line).max(visible_rows.start)
+                ..rows.first(line + 1).min(visible_rows.end)
+            {
+                source_col = source_col.child(self.editor_row_for_block_image_source(
+                    row,
+                    ctx.width,
+                    ctx.consumed_list_depth,
+                    start,
+                    theme,
+                    entity,
+                    measure_only,
+                    window,
+                    cx,
+                ));
+            }
+            if !measure_only {
+                super::picture::PictureHost::record_picture_box(self, start, 0.0, 0.0);
+            }
+            return Some(source_col.into_any_element());
+        }
 
         let focused = self.is_edit_focused(window);
         let editing_focus = !self.readonly && (focused || self.picture.lightbox.is_some());

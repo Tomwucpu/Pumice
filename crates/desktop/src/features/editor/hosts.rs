@@ -1,6 +1,6 @@
 //! 编辑器宿主接口实现：PictureHost、CodeBlockHost 与 TableHost。
 
-use std::{ops::Range, path::Path};
+use std::ops::Range;
 
 use gpui::{prelude::FluentBuilder, *};
 use pumice_core::{Markdown, Selection};
@@ -33,18 +33,6 @@ impl PictureHost for EditorView {
 
     fn image_cache(&self) -> &Entity<EditorImageCache> {
         &self.picture.image_cache
-    }
-
-    fn picture_size(&self, path: &Path) -> Option<(u32, u32)> {
-        if let Some(size) = self.picture.sizes.borrow().get(path).copied() {
-            return size;
-        }
-        if self.picture.probing.borrow_mut().insert(path.to_path_buf()) {
-            self.picture.pending_probes
-                .borrow_mut()
-                .push(path.to_path_buf());
-        }
-        None
     }
 
     fn slice_doc(&self, range: Range<usize>) -> String {
@@ -139,8 +127,11 @@ impl EditorView {
         };
         let (doc, _) = self.editor.view();
         for pic in md.pictures_in(span.clone()) {
-            let (probed_size, is_pending) =
-                picture::peek_picture_effective_size(self, &pic.target, cx);
+            let status = picture::peek_picture_status(self, &pic.target, cx);
+            let is_source_only = status.is_source_only();
+            let is_failed = matches!(status, picture::PictureStatus::Failed);
+            let is_pending = matches!(status, picture::PictureStatus::Loading);
+            let in_link = md.links_enclosing(&pic.range).next().is_some();
             let alt_range = pic.alt_range(&doc.slice(pic.range.clone()));
             let is_revealed = revealed.contains(&pic.range);
             let meta = InlinePictureMeta {
@@ -149,9 +140,12 @@ impl EditorView {
                 target: pic.target.clone(),
                 alt: pic.alt.clone(),
                 sizing: pic.sizing,
-                probed_size,
+                probed_size: status.ready_size(),
                 zoom_scale: self.scale.zoom_scale,
                 is_pending,
+                is_source_only,
+                is_failed,
+                in_link,
             };
             projection.attach_table_picture(&pic.range, meta, is_revealed);
         }
@@ -268,14 +262,72 @@ impl EditorView {
         meta: &InlinePictureMeta,
         w: f32,
         h: f32,
+        icon_only: bool,
         theme: Theme,
         entity: &Entity<Self>,
         measure_only: bool,
+        cx: &App,
     ) -> AnyElement {
         let pic_start = meta.pic_range.start;
         let alt_range = meta.alt_range.clone();
         let owner_left = entity.clone();
         let owner_right = entity.clone();
+        if icon_only {
+            let font_size = self.scale.grid_font_size();
+            let icon_size = (font_size * 0.95).round();
+            let icon_color = if meta.in_link {
+                theme.accent.primary
+            } else {
+                theme.text.primary
+            };
+            let icon_path = if meta.is_failed {
+                crate::ui::icons::IMAGE_OFF
+            } else {
+                crate::ui::icons::IMAGE
+            };
+            let loader = (!measure_only && meta.is_pending)
+                .then(|| picture::picture_loader_element(self, &meta.target))
+                .flatten();
+            return div()
+                .id((id_prefix, pic_start))
+                .relative()
+                .w(px(w))
+                .h(px(h))
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                    cx.stop_propagation();
+                    let pos = event.position;
+                    owner_right.update(cx, |this, cx| {
+                        this.open_table_picture_context_menu(table_start, cell_id, pic_start, pos, window, cx);
+                    });
+                })
+                .on_click(move |_, window, cx| {
+                    let alt = alt_range.clone();
+                    owner_left.update(cx, |this, cx| {
+                        this.select_table_picture(table_start, cell_id, pic_start, alt, window, cx);
+                    });
+                })
+                .when_some(loader, |el, l| el.child(l))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .h(px(font_size * 1.15))
+                        .when(meta.in_link, |el| {
+                            el.border_b_1().border_color(theme.accent.primary)
+                        })
+                        .child(crate::ui::icons::icon(
+                            icon_path,
+                            icon_size,
+                            icon_color,
+                        )),
+                )
+                .into_any_element();
+        }
         let img_el = picture::render_embedded_picture_sized(
             self,
             pic_start,
@@ -285,13 +337,13 @@ impl EditorView {
             h,
             theme,
             measure_only,
+            cx,
         );
+        // 避免外层未取整 `overflow_hidden` 与 `paint_image` 的 `floor/ceil` 对齐冲突而裁掉 1px 描边。
         div()
             .id((id_prefix, pic_start))
             .w(px(w))
             .h(px(h))
-            .rounded(px(4.))
-            .overflow_hidden()
             .flex_shrink_0()
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -598,7 +650,7 @@ impl TableHost for EditorView {
         }
         let (doc, _) = self.editor.view();
         let raw = doc.slice(span.clone());
-        let revealed = if reveal_for_caret && let Some(md) = syntax {
+        let mut revealed = if reveal_for_caret && let Some(md) = syntax {
             let focused = self.is_edit_focused(window);
             let ctx = self.reveal_context(md, focused);
             let freeze = self.active_reveal_freeze();
@@ -606,6 +658,15 @@ impl TableHost for EditorView {
         } else {
             Vec::new()
         };
+        if let Some(md) = syntax {
+            for pic in md.pictures_in(span.clone()) {
+                if picture::peek_picture_status(self, &pic.target, cx).is_source_only()
+                    && !revealed.contains(&pic.range)
+                {
+                    revealed.push(pic.range.clone());
+                }
+            }
+        }
         let marked = self.editor.composition.as_ref().map(|ime| &ime.marked);
         let mut projection = Projection::new_with_options(
             &raw,
@@ -719,15 +780,17 @@ impl TableHost for EditorView {
             .child(rendered.element);
         for pic in &rendered.pictures {
             let el = self.build_table_picture_element(
-                "table-pic",
+                if pic.icon_only { "table-pic-icon" } else { "table-pic" },
                 table_start,
                 cell_id,
                 &pic.meta,
                 f32::from(pic.width),
                 f32::from(pic.height),
+                pic.icon_only,
                 theme,
                 entity,
                 measure_only,
+                _cx,
             );
             text_layer = text_layer.child(
                 div()
@@ -760,9 +823,11 @@ impl TableHost for EditorView {
                 meta,
                 pw,
                 ph,
+                false,
                 theme,
                 entity,
                 measure_only,
+                _cx,
             );
             container = container.child(
                 div()

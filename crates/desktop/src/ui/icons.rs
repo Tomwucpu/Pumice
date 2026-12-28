@@ -27,6 +27,7 @@ pub const CHEVRON_RIGHT: &str = "icons/chevron-right.svg";
 pub const CHEVRONS_UP_DOWN: &str = "icons/chevrons-up-down.svg";
 pub const APPEARANCE: &str = "icons/appearance.svg";
 pub const IMAGE: &str = "icons/image.svg";
+pub const IMAGE_OFF: &str = "icons/image-off.svg";
 pub const MARKDOWN: &str = "icons/markdown.svg";
 pub const KEYBOARD: &str = "icons/keyboard.svg";
 pub const FOLDER: &str = "icons/folder.svg";

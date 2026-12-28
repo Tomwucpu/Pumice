@@ -11,12 +11,12 @@ use super::{
 };
 use super::super::{
     EditorView, layout,
-    picture::{self, PictureHost},
+    picture,
     picture_wrap::{CachedPictureWrap, PictureWrap, PictureWrapBuilder, PictureWrapKey},
     projection::{Projection, ProjectionOptions},
     reveal,
 };
-use crate::ui::{icons, theme::Theme};
+use crate::ui::theme::Theme;
 
 impl EditorView {
     #[allow(clippy::too_many_arguments)]
@@ -65,10 +65,13 @@ impl EditorView {
             let mut flow = div().flex().flex_wrap().items_center().w(flow_width);
             let mut mixed = false;
             for pic in md.pictures_in(r.clone()).filter(|p| !p.block) {
-                let is_revealed = span.picture_wrap.map_or_else(
-                    || reveal::is_picture_revealed(&reveal_ctx, reveal_freeze, pic),
-                    |wrap| wrap.revealed.contains(&pic.range),
-                );
+                let status = picture::peek_picture_status(self, &pic.target, cx);
+                let source_only = status.is_source_only();
+                let is_revealed = source_only
+                    || span.picture_wrap.map_or_else(
+                        || reveal::is_picture_revealed(&reveal_ctx, reveal_freeze, pic),
+                        |wrap| wrap.revealed.contains(&pic.range),
+                    );
                 let picture_span = r.start.max(pic.range.start)..r.end.min(pic.range.end);
                 mixed = true;
                 if cursor < picture_span.start {
@@ -85,42 +88,27 @@ impl EditorView {
                     ));
                 }
                 if is_revealed && r.contains(&pic.range.start) {
-                    // 对标 Typora：展开态行内图片在语法前保留图片图标，在链接内随链接着色并加下划线。
+                    // 对标 Typora：展开态与未就绪（加载中/失败）行内图片在语法前保留图标，在链接内随链接着色并加下划线。
                     let in_link = md.links_enclosing(&pic.range).next().is_some();
                     let (font_size, line_height, icon_size) =
                         self.picture_icon_metrics(md, &pic.range);
-                    let icon_color = if in_link {
-                        theme.accent.primary
-                    } else {
-                        theme.text.muted
-                    };
                     let start = pic.range.start;
                     let alt_range = pic.alt_range(&doc.slice(pic.range.clone()));
-                    let owner = entity.clone();
-                    let icon_inner = div()
-                        .flex()
-                        .items_center()
-                        .h(px(font_size * 1.15))
-                        .when(in_link, |el| el.border_b_1().border_color(theme.accent.primary))
-                        .child(icons::icon(icons::IMAGE, icon_size, icon_color));
-                    flow = flow.child(
-                        div()
-                            .id(("pic-icon", start))
-                            .flex()
-                            .items_center()
-                            .flex_shrink_0()
-                            .h(px(line_height))
-                            .pr(px(2.))
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |_, window, cx| {
-                                let alt = alt_range.clone();
-                                owner.update(cx, |this, cx| {
-                                    this.select_picture(start, alt, window, cx);
-                                });
-                            })
-                            .child(icon_inner),
-                    );
+                    flow = flow.child(picture::render_picture_source_icon(
+                        self,
+                        ("pic-icon", start).into(),
+                        &pic.target,
+                        &status,
+                        start,
+                        alt_range,
+                        font_size,
+                        line_height,
+                        icon_size,
+                        in_link,
+                        theme,
+                        entity,
+                        measure_only,
+                    ));
                 }
                 if is_revealed {
                     flow = flow.child(self.render_segment(
@@ -135,7 +123,9 @@ impl EditorView {
                         Some(picture_span.clone()),
                     ));
                 }
-                if picture::preview_belongs_to_span(&pic.range, &r, is_revealed) {
+                if !source_only
+                    && picture::preview_belongs_to_span(&pic.range, &r, is_revealed)
+                {
                     let frame = picture::append_picture_decorations(
                         self,
                         div().flex_shrink_0().when(is_revealed, |el| el.pl(px(2.))),
@@ -234,7 +224,7 @@ impl EditorView {
         )
     }
 
-    fn picture_icon_metrics(&self, md: &Markdown, range: &Range<usize>) -> (f32, f32, f32) {
+    pub(super) fn picture_icon_metrics(&self, md: &Markdown, range: &Range<usize>) -> (f32, f32, f32) {
         let (font_size, line_height) = md
             .styles_in(range.clone())
             .find_map(|style| match style.style {
@@ -265,12 +255,15 @@ impl EditorView {
         let freeze = self.active_reveal_freeze();
         let pictures: Vec<_> = pictures
             .map(|pic| {
-                let expanded = force_reveal_picture == Some(pic.range.start)
+                let status = picture::peek_picture_status(self, &pic.target, cx);
+                let source_only = status.is_source_only();
+                let expanded = source_only
+                    || force_reveal_picture == Some(pic.range.start)
                     || reveal::is_picture_revealed(&ctx, freeze, pic);
-                (pic, expanded)
+                (pic, expanded, source_only)
             })
             .collect();
-        if !pictures.iter().any(|(_, expanded)| *expanded) {
+        if !pictures.iter().any(|(_, expanded, _)| *expanded) {
             return None;
         }
         let (doc, _) = self.editor.view();
@@ -283,8 +276,13 @@ impl EditorView {
             Some(md),
             focused,
         );
+        for (pic, expanded, _) in &pictures {
+            if *expanded && !revealed.contains(&pic.range) {
+                revealed.push(pic.range.clone());
+            }
+        }
         if let Some(forced_pic) = force_reveal_picture
-            && let Some((pic, _)) = pictures.iter().find(|(p, _)| p.range.start == forced_pic)
+            && let Some((pic, _, _)) = pictures.iter().find(|(p, _, _)| p.range.start == forced_pic)
             && !revealed.contains(&pic.range)
         {
             revealed.push(pic.range.clone());
@@ -302,7 +300,7 @@ impl EditorView {
                     .any(|at| bytes.byte(at) == b' ' && bytes.byte(at + 1) == b' ')
                     && !pictures
                         .iter()
-                        .any(|(pic, expanded)| *expanded && pic.range.contains(&caret))
+                        .any(|(pic, expanded, _)| *expanded && pic.range.contains(&caret))
             });
         let key = PictureWrapKey {
             generation: self.editor.generation,
@@ -414,7 +412,7 @@ impl EditorView {
         };
 
         let mut cursor = range.start;
-        for (pic, expanded) in pictures {
+        for (pic, expanded, source_only) in pictures {
             let start = pic.range.start.max(cursor);
             let end = pic.range.end.min(range.end);
             add_text(&mut builder, cursor..start, false, px(0.));
@@ -426,7 +424,10 @@ impl EditorView {
                 };
                 add_text(&mut builder, start..end, true, icon);
             }
-            if !pic.block && picture::preview_belongs_to_span(&pic.range, &range, expanded) {
+            if !pic.block
+                && !source_only
+                && picture::preview_belongs_to_span(&pic.range, &range, expanded)
+            {
                 let (width, _, _) = picture::render_embedded_picture(
                     self,
                     pic.range.start,

@@ -562,6 +562,7 @@ fn parse_html_img(raw: &str) -> Option<ParsedHtmlImg> {
     cursor += name_len;
 
     let mut src: Option<String> = None;
+    let mut has_src = false;
     let mut alt = String::new();
     let mut sizing = PictureSizing::default();
     let mut alt_value_span = None;
@@ -626,11 +627,10 @@ fn parse_html_img(raw: &str) -> Option<ParsedHtmlImg> {
         cursor = next_cursor;
         let raw_val = &raw[val_start..val_end];
         if attr_name.eq_ignore_ascii_case("src") {
+            has_src = true;
             let decoded = unescape_html_attr(raw_val).trim().to_owned();
-            if !decoded.is_empty() {
-                src = Some(decoded);
-                src_value_span = Some(val_start..val_end);
-            }
+            src = Some(decoded);
+            src_value_span = Some(val_start..val_end);
         } else if attr_name.eq_ignore_ascii_case("alt") {
             alt = unescape_html_attr(raw_val);
             alt_value_span = Some(val_start..val_end);
@@ -659,8 +659,12 @@ fn parse_html_img(raw: &str) -> Option<ParsedHtmlImg> {
         }
     }
 
+    if !has_src && alt.is_empty() {
+        return None;
+    }
+
     Some(ParsedHtmlImg {
-        src: src?,
+        src: src.unwrap_or_default(),
         alt,
         sizing,
         alt_value_span,
@@ -2404,6 +2408,12 @@ impl Markdown {
         blocks.sort_by(block_sort_cmp);
         merge_adjacent_unordered_lists(text, &starts, &mut blocks);
         result.blocks = blocks;
+        if scan_relaxed_images(text, &table_cells, &mut result) {
+            result.pictures.sort_by_key(|item| item.range.start);
+            result.markers.sort_by_key(|mark| mark.token.start);
+            result.styles.sort_by_key(|item| item.range.start);
+            result.links.sort_by_key(|link| link.range.start);
+        }
         if !markdown_options.strict_mode {
             let containers = collect_emphasis_containers(&result, &table_cells);
             scan_typora_emphasis(text, &containers, &mut result);
@@ -2542,6 +2552,167 @@ impl Markdown {
             &mut self.inline_owner_ends,
         );
     }
+}
+
+/// 补扫 CommonMark 因未加 `<...>` 且路径含空格而遗漏的 Markdown 图片（对齐 Typora），
+/// 支持转义 `alt`（如 `![alt\[1\]](...)`）、配对括号与可选尾部标题。
+fn scan_relaxed_images(text: &str, table_cells: &[Span], result: &mut Markdown) -> bool {
+    let bytes = text.as_bytes();
+    let mut added = false;
+    let mut newly_added: Vec<Span> = Vec::new();
+    let mut pos = 0usize;
+
+    while pos + 4 <= bytes.len() {
+        let Some(rel) = text[pos..].find("![") else {
+            break;
+        };
+        let start = pos + rel;
+        pos = start + 2;
+
+        // 跳过被反斜杠转义的 `\![`。
+        let mut backslashes = 0usize;
+        let mut check = start;
+        while check > 0 && bytes[check - 1] == b'\\' {
+            backslashes += 1;
+            check -= 1;
+        }
+        if backslashes % 2 == 1 {
+            continue;
+        }
+
+        // 跳过 Front Matter、代码块、HTML 块、引用定义、公式、行内代码与 HTML 注释。
+        if result
+            .front_matter
+            .as_ref()
+            .is_some_and(|r| r.start <= start && start < r.end)
+            || result.code_blocks.iter().any(|b| b.range.start <= start && start < b.range.end)
+            || result.html_blocks.iter().any(|b| b.range.start <= start && start < b.range.end)
+            || result.link_defs.iter().any(|d| d.range.start <= start && start < d.range.end)
+            || result.math.iter().any(|m| m.range.start <= start && start < m.range.end)
+            || result.styles.iter().any(|s| {
+                s.style == Style::Code && s.range.start <= start && start < s.range.end
+            })
+            || result.markers.iter().any(|m| {
+                m.owner.start <= start
+                    && start < m.owner.end
+                    && text.get(m.owner.clone()).is_some_and(|s| s.starts_with("<!--"))
+            })
+            || result.pictures.iter().any(|p| p.range.start <= start && start < p.range.end)
+            || newly_added.iter().any(|r| r.start <= start && start < r.end)
+        {
+            continue;
+        }
+
+        let Some(label_end_rel) = link_label_end(&text[start + 1..]) else {
+            continue;
+        };
+        let alt_close = start + 1 + label_end_rel;
+        if bytes.get(alt_close + 1) != Some(&b'(') {
+            continue;
+        }
+        let dest_start = alt_close + 2;
+        if text[start + 2..alt_close].contains('\n') {
+            continue;
+        }
+
+        // 限制单行扫描上界；位于表格单元格内时不得越过单元格边界。
+        let mut line_limit = text[dest_start..]
+            .find(['\r', '\n'])
+            .map_or(text.len(), |i| dest_start + i);
+        if let Some(cell) = table_cells
+            .iter()
+            .find(|c| c.start <= start && start < c.end)
+        {
+            line_limit = line_limit.min(cell.end);
+        } else if let Some(tbl) = result
+            .tables
+            .iter()
+            .find(|t| t.start <= start && start < t.end)
+        {
+            line_limit = line_limit.min(tbl.end);
+        }
+        if dest_start > line_limit {
+            continue;
+        }
+        let tail = &text[dest_start..line_limit];
+        if tail.trim_start().starts_with('<') {
+            continue;
+        }
+
+        let mut paren_depth = 0usize;
+        let mut esc = false;
+        let mut close_rel = None;
+        for (i, ch) in tail.char_indices() {
+            if esc {
+                esc = false;
+                continue;
+            }
+            match ch {
+                '\\' => esc = true,
+                '(' => paren_depth += 1,
+                ')' => {
+                    if paren_depth == 0 {
+                        close_rel = Some(i);
+                        break;
+                    }
+                    paren_depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        let Some(close_rel) = close_rel else {
+            continue;
+        };
+        let img_end = dest_start + close_rel + 1;
+        let img_range = start..img_end;
+
+        // 避免覆盖已有图片或代码块/公式等原子区间。
+        if result
+            .pictures
+            .iter()
+            .any(|p| p.range.start < img_range.end && img_range.start < p.range.end)
+            || result
+                .math
+                .iter()
+                .any(|m| m.range.start < img_range.end && img_range.start < m.range.end)
+            || result.styles.iter().any(|s| {
+                s.style == Style::Code && s.range.start < img_range.end && img_range.start < s.range.end
+            })
+        {
+            continue;
+        }
+
+        let raw_alt = &text[start + 2..alt_close];
+        let raw_dest = &text[dest_start..dest_start + close_rel];
+        let (target, _) = super::image_syntax::split_relaxed_dest_and_title(raw_dest);
+        let alt = super::image_syntax::unescape_md_label(raw_alt);
+        let block = picture_is_block(text, &img_range);
+
+        // 移除完全落在该图片源码内部的误判行内样式/标记/链接（如路径里的 `_foo_` 或 `http://...`）。
+        result
+            .styles
+            .retain(|s| !(img_range.start <= s.range.start && s.range.end <= img_range.end));
+        result.markers.retain(|m| {
+            m.block || !(img_range.start <= m.token.start && m.token.end <= img_range.end)
+        });
+        result
+            .links
+            .retain(|l| !(img_range.start <= l.range.start && l.range.end <= img_range.end));
+
+        push_marks(result, &img_range, [img_range.clone()], block);
+        result.pictures.push(Picture {
+            range: img_range.clone(),
+            target,
+            alt,
+            block,
+            sizing: PictureSizing::default(),
+        });
+        newly_added.push(img_range);
+        added = true;
+        pos = img_end;
+    }
+
+    added
 }
 
 /// 收集需要按 Typora 规则扫描强调/粗体的独立行内容器（段落、标题、脚注首段、表格单元格及紧凑列表项正文）。
@@ -2931,5 +3102,57 @@ mod tests {
             assert!(md.empty_pairs.is_empty(), "strict `{doc}` 不应产生 empty_pairs");
             assert!(md.markers.iter().all(|m| md.is_hidden_inline_mark(m)));
         }
+    }
+
+    #[test]
+    fn relaxed_images_and_empty_html_src_parse_consistently() {
+        // 1. 行内未加尖括号且含中文、空格、配对括号的本地路径。
+        let inline_doc = "不存在的本地图：![缺失本地图片](./assets/不存在的 中文 (1).png)";
+        let md = Markdown::parse(inline_doc);
+        assert_eq!(md.pictures.len(), 1);
+        assert_eq!(md.pictures[0].alt, "缺失本地图片");
+        assert_eq!(md.pictures[0].target, "./assets/不存在的 中文 (1).png");
+        assert!(!md.pictures[0].block);
+        assert_eq!(
+            &inline_doc[md.pictures[0].range.clone()],
+            "![缺失本地图片](./assets/不存在的 中文 (1).png)"
+        );
+
+        // 2. 独立块级图 + 转义 alt + 尾部 title。
+        let block_doc = "![alt\\[1\\]](./a b/c (2).png \"标题\")\n";
+        let md_block = Markdown::parse(block_doc);
+        assert_eq!(md_block.pictures.len(), 1);
+        assert_eq!(md_block.pictures[0].alt, "alt[1]");
+        assert_eq!(md_block.pictures[0].target, "./a b/c (2).png");
+        assert!(md_block.pictures[0].block);
+
+        // 3. 路径内下划线不应误判为强调样式。
+        let under_doc = "![图](./assets/my_dir _v2_ file.png)";
+        let md_under = Markdown::parse(under_doc);
+        assert_eq!(md_under.pictures.len(), 1);
+        assert!(
+            md_under.styles.iter().all(|s| !matches!(s.style, Style::Emphasis | Style::Strong)),
+            "图片路径内不应残留强调样式: {:?}",
+            md_under.styles
+        );
+
+        // 4. 代码块、行内代码与转义 `\![` 不应触发放宽图片解析。
+        let ignored = "`![code](./a b.png)`\n\\![esc](./a b.png)\n\n```\n![fence](./a b.png)\n```\n";
+        assert!(Markdown::parse(ignored).pictures.is_empty());
+
+        // 5. 表格单元格内的未转义空格图片不得越过 `|`。
+        let tbl = "| 图 | 后 |\n| --- | --- |\n| ![缺失](./a b.png) | 文本 |\n";
+        let md_tbl = Markdown::parse(tbl);
+        assert_eq!(md_tbl.pictures.len(), 1);
+        assert_eq!(md_tbl.pictures[0].target, "./a b.png");
+
+        // 6. 空 `src=""` 或仅含 `alt` 的 HTML `<img>` 统一纳入 `pictures`。
+        let html_doc = "<img src=\"\" alt=\"空地址\" /> 和 <img alt=\"仅alt\" />";
+        let md_html = Markdown::parse(html_doc);
+        assert_eq!(md_html.pictures.len(), 2);
+        assert_eq!(md_html.pictures[0].target, "");
+        assert_eq!(md_html.pictures[0].alt, "空地址");
+        assert_eq!(md_html.pictures[1].target, "");
+        assert_eq!(md_html.pictures[1].alt, "仅alt");
     }
 }

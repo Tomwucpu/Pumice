@@ -97,6 +97,7 @@ pub(super) type HtmlBlockSegments = Rc<RefCell<Vec<HtmlTextSegmentLayout>>>;
 struct RenderCtx<'a> {
     editor: &'a EditorView,
     entity: &'a Entity<EditorView>,
+    raw_src: &'a str,
     theme: Theme,
     avail_w: f32,
     measure_only: bool,
@@ -122,6 +123,7 @@ pub(super) fn render_html_tree(
     editor: &EditorView,
     entity: &Entity<EditorView>,
     tree: &HtmlTree,
+    raw_src: &str,
     block_start: usize,
     avail_w: f32,
     theme: Theme,
@@ -135,6 +137,7 @@ pub(super) fn render_html_tree(
     let mut ctx = RenderCtx {
         editor,
         entity,
+        raw_src,
         theme,
         avail_w: avail_w.max(64.0),
         measure_only,
@@ -247,7 +250,7 @@ fn flush_inline_run(
         .iter()
         .any(|n| node_contains_tag(n, "img") || node_contains_tag(n, "ruby"));
     if contains_embedded {
-        let mut row = div().w_full().flex().flex_wrap().items_end().gap(px(2.));
+        let mut row = div().w_full().flex().flex_wrap().items_center().gap(px(2.));
         if inherit.align == Some(HtmlAlign::Center) {
             row = row.justify_center();
         } else if inherit.align == Some(HtmlAlign::Right) {
@@ -263,7 +266,7 @@ fn flush_inline_run(
                 }
                 text_seg.clear();
                 if el.tag == "img" {
-                    row = row.child(render_html_img(el, true, ctx, cx));
+                    row = row.child(render_html_img(el, inherit, true, ctx, cx));
                 } else {
                     row = row.child(render_html_ruby(el, inherit));
                 }
@@ -1645,14 +1648,36 @@ fn render_html_table(
 
 fn render_html_img(
     el: &HtmlElement,
+    inherit: TextInherit,
     inline: bool,
     ctx: &mut RenderCtx<'_>,
     cx: &App,
 ) -> AnyElement {
     let target = el.attr("src").unwrap_or("");
     let alt = el.attr("alt").unwrap_or("");
+    let status = picture::peek_picture_status(ctx.editor, target, cx);
+    if status.is_source_only() {
+        let raw_tag = ctx
+            .raw_src
+            .get(el.source.clone())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("<img src=\"{target}\" />"));
+        let font_size = inherit.font_size;
+        let line_height = (font_size * 1.45).max(ctx.editor.scale.body_line());
+        return picture::render_picture_source_fallback(
+            ctx.editor,
+            target,
+            raw_tag,
+            &status,
+            font_size,
+            line_height,
+            ctx.theme,
+            ctx.measure_only,
+        );
+    }
     let sizing = PictureSizing {
-        zoom: None,
+        zoom: el.style.zoom,
         width: match el.style.width {
             Some(CssLength::Px(w)) => Some(w),
             _ => None,
@@ -1673,7 +1698,8 @@ fn render_html_img(
         ctx.measure_only,
         cx,
     );
-    div().rounded(px(4.)).overflow_hidden().child(image).into_any_element()
+    // 直接返回图片元素，避免外层未取整 `overflow_hidden` 裁掉 `paint_image` 边缘 1px 描边。
+    image
 }
 
 fn extract_media_src<'a>(el: &'a HtmlElement) -> &'a str {
@@ -1711,54 +1737,73 @@ fn render_video_card(el: &HtmlElement, ctx: &mut RenderCtx<'_>, cx: &App) -> Any
         chips.push(format!("{w}×{h}"));
     }
 
+    let mut poster_loader = None;
     let poster_el = if !poster.trim().is_empty() {
-        let seed = ctx.next_seed();
-        let (pw, ph, img) = picture::render_embedded_picture(
-            ctx.editor,
-            seed,
-            poster,
-            "video poster",
-            PictureSizing::default(),
-            (ctx.avail_w - 24.0).max(120.0),
-            260.0,
-            false,
-            ctx.theme,
-            ctx.measure_only,
-            cx,
-        );
-        Some(
-            div()
-                .relative()
-                .w(px(pw))
-                .h(px(ph))
-                .rounded(px(6.))
-                .overflow_hidden()
-                .child(img)
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            div()
-                                .px(px(12.))
-                                .py(px(6.))
-                                .rounded(px(999.))
-                                .bg(hsla(0.0, 0.0, 0.08, 0.72))
-                                .text_size(px(13.))
-                                .text_color(gpui::white())
-                                .child("▶ 视频"),
-                        ),
-                )
-                .into_any_element(),
-        )
+        let status = picture::peek_picture_status(ctx.editor, poster, cx);
+        if status.is_source_only() {
+            if !ctx.measure_only && matches!(status, picture::PictureStatus::Loading) {
+                poster_loader = picture::picture_loader_element(ctx.editor, poster);
+            }
+            None
+        } else {
+            let seed = ctx.next_seed();
+            let (pw, ph, img) = picture::render_embedded_picture(
+                ctx.editor,
+                seed,
+                poster,
+                "video poster",
+                PictureSizing::default(),
+                (ctx.avail_w - 24.0).max(120.0),
+                260.0,
+                false,
+                ctx.theme,
+                ctx.measure_only,
+                cx,
+            );
+            Some(
+                div()
+                    .relative()
+                    .w(px(pw))
+                    .h(px(ph))
+                    .rounded(px(6.))
+                    .overflow_hidden()
+                    .child(img)
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .px(px(12.))
+                                    .py(px(6.))
+                                    .rounded(px(999.))
+                                    .bg(hsla(0.0, 0.0, 0.08, 0.72))
+                                    .text_size(px(13.))
+                                    .text_color(gpui::white())
+                                    .child("▶ 视频"),
+                            ),
+                    )
+                    .into_any_element(),
+            )
+        }
     } else {
         None
     };
 
-    render_media_shell("VIDEO", src, None, chips, poster_el, "打开视频", ctx)
+    let shell = render_media_shell("VIDEO", src, None, chips, poster_el, "打开视频", ctx);
+    if let Some(loader) = poster_loader {
+        div()
+            .relative()
+            .w_full()
+            .child(loader)
+            .child(shell)
+            .into_any_element()
+    } else {
+        shell
+    }
 }
 
 fn render_audio_card(el: &HtmlElement, ctx: &mut RenderCtx<'_>) -> AnyElement {

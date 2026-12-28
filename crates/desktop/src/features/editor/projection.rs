@@ -244,6 +244,9 @@ pub(crate) struct InlinePictureMeta {
     pub probed_size: Option<(u32, u32)>,
     pub zoom_scale: f32,
     pub is_pending: bool,
+    pub is_source_only: bool,
+    pub is_failed: bool,
+    pub in_link: bool,
 }
 
 #[derive(Clone)]
@@ -270,6 +273,8 @@ pub struct Projection {
     pub(crate) inline_pictures: Vec<(Range<usize>, Range<usize>, Option<InlinePictureMeta>)>,
     /// 表格展开态图片预览列表（在源码下方保留预览）。
     pub(crate) revealed_pictures: Vec<InlinePictureMeta>,
+    /// 表格内未就绪（加载中/失败）图片的源码前置图标槽位：`(display_range, meta)`。
+    pub(crate) source_picture_icons: Vec<(Range<usize>, InlinePictureMeta)>,
     pub(crate) collapsed_emojis: Vec<(Range<usize>, Range<usize>)>,
     /// 必须强制换行的显示字节偏移（已排序；连续 `<br><br>` 可出现重复偏移）。
     pub(crate) hard_breaks: Vec<usize>,
@@ -743,6 +748,7 @@ impl Projection {
             formulas: Vec::new(),
             inline_pictures: Vec::new(),
             revealed_pictures: Vec::new(),
+            source_picture_icons: Vec::new(),
             collapsed_emojis: Vec::new(),
             hard_breaks: Vec::new(),
             hard_break_sources: Vec::new(),
@@ -1266,7 +1272,7 @@ impl Projection {
             let in_link_marker = link_marks
                 .iter()
                 .any(|mark| mark.token.contains(&range.start));
-            if let Some((pic, in_link)) = revealed_pic {
+            if let Some((_pic, in_link)) = revealed_pic {
                 run.strikethrough = None;
                 run.font.style = FontStyle::Normal;
                 run.font.family = theme.mono().into();
@@ -1276,8 +1282,7 @@ impl Projection {
                 if footnote_ref_source.is_none() {
                     run_scale = RunScale::NORMAL;
                 }
-                // 链接内展开态图片语法继承链接色与下划线（对齐 Typora .md-image>.md-meta），
-                // 独立行内图片则弱化且无下划线。
+                // 链接内展开态图片语法继承链接色与下划线；其余（行内/块级/HTML/SVG）使用等宽字体与正文主色。
                 if *in_link {
                     if !task_done_content {
                         run.color = theme.accent.primary.into();
@@ -1287,8 +1292,8 @@ impl Projection {
                         thickness: px(1.),
                         wavy: false,
                     });
-                } else if !pic.block {
-                    run.color = theme.text.muted.into();
+                } else {
+                    run.color = theme.text.primary.into();
                     run.underline = None;
                 }
             } else if in_linked_pic_url {
@@ -1594,8 +1599,32 @@ impl Projection {
         meta: InlinePictureMeta,
         revealed: bool,
     ) {
-        if revealed {
-            self.revealed_pictures.push(meta);
+        if meta.is_source_only || revealed {
+            let disp_start = self
+                .ranges
+                .iter()
+                .find(|r| r.source.start < pic_range.end && pic_range.start < r.source.end)
+                .map(|r| {
+                    let offset = pic_range.start.saturating_sub(r.source.start);
+                    (r.display.start + offset).min(r.display.end)
+                });
+            let disp_end = self
+                .ranges
+                .iter()
+                .rev()
+                .find(|r| r.source.start < pic_range.end && pic_range.start < r.source.end)
+                .map(|r| {
+                    let offset = pic_range.end.min(r.source.end).saturating_sub(r.source.start);
+                    (r.display.start + offset).min(r.display.end)
+                });
+            if let (Some(s), Some(e)) = (disp_start, disp_end)
+                && s <= e
+            {
+                self.source_picture_icons.push((s..e, meta.clone()));
+            }
+            if !meta.is_source_only && revealed {
+                self.revealed_pictures.push(meta);
+            }
         } else if let Some(slot) = self
             .inline_pictures
             .iter_mut()
@@ -1613,6 +1642,7 @@ impl Projection {
             .iter()
             .any(|(_, _, meta)| meta.as_ref().is_some_and(|m| m.is_pending))
             || self.revealed_pictures.iter().any(|m| m.is_pending)
+            || self.source_picture_icons.iter().any(|(_, m)| m.is_pending)
     }
 
     pub(crate) fn has_scaled_runs(&self) -> bool {
@@ -1623,6 +1653,7 @@ impl Projection {
         self.has_scaled_runs()
             || !self.formulas.is_empty()
             || !self.inline_pictures.is_empty()
+            || !self.source_picture_icons.is_empty()
             || !self.code_spans.is_empty()
             || !self.key_spans.is_empty()
             || !self.footnote_spans.is_empty()
@@ -1997,6 +2028,7 @@ pub(crate) struct RichChunk {
     pub formula_scale: f32,
     pub(crate) ruby: Option<Vec<ShapedRubySeg>>,
     pub(crate) inline_picture: Option<(InlinePictureMeta, Pixels, Pixels)>,
+    pub(crate) source_pic_icon: Option<(InlinePictureMeta, Pixels)>,
 }
 
 #[derive(Clone)]
@@ -2056,6 +2088,7 @@ pub(super) fn display_formula_shape(
                 formula_scale: 1.0,
                 ruby: None,
                 inline_picture: None,
+                source_pic_icon: None,
             }],
         }]),
         projection: Projection {
@@ -2081,6 +2114,7 @@ pub(super) fn display_formula_shape(
             formulas: vec![],
             inline_pictures: vec![],
             revealed_pictures: vec![],
+            source_picture_icons: vec![],
             collapsed_emojis: vec![],
             hard_breaks: vec![],
             hard_break_sources: vec![],
@@ -2445,6 +2479,10 @@ pub(crate) fn shape_rich_row(
         cut_points.push(pic_range.start.min(display.len()));
         cut_points.push(pic_range.end.min(display.len()));
     }
+    for (icon_range, _) in &projection.source_picture_icons {
+        cut_points.push(icon_range.start.min(display.len()));
+        cut_points.push(icon_range.end.min(display.len()));
+    }
     for (ruby_range, _) in &projection.ruby_spans {
         cut_points.push(ruby_range.start.min(display.len()));
         cut_points.push(ruby_range.end.min(display.len()));
@@ -2706,6 +2744,7 @@ pub(crate) fn shape_rich_row(
                 formula_scale: 1.0,
                 ruby: Some(shaped_segs),
                 inline_picture: None,
+                source_pic_icon: None,
             });
             cur_x += total_w;
             continue;
@@ -2739,6 +2778,7 @@ pub(crate) fn shape_rich_row(
                 formula_scale: 1.0,
                 ruby: None,
                 inline_picture: Some((meta.clone(), pic_w, pic_h)),
+                source_pic_icon: None,
             });
             cur_x = x_start + pic_w;
             continue;
@@ -2768,6 +2808,7 @@ pub(crate) fn shape_rich_row(
                 formula_scale: scale,
                 ruby: None,
                 inline_picture: None,
+                source_pic_icon: None,
             });
             cur_x = x_start
                 + width
@@ -2778,11 +2819,25 @@ pub(crate) fn shape_rich_row(
                 };
             continue;
         }
+        let chunk_source_icon = projection
+            .source_picture_icons
+            .iter()
+            .find(|(r, _)| r.start == group_range.start)
+            .map(|(_, meta)| {
+                let slot_w = px((f32::from(projection.font_size) * 0.95).round() + 2.);
+                (meta, slot_w)
+            });
         let chunk_font_size = projection.font_size * rs.scale;
         let mut rem_start = group_range.start;
         let group_end = group_range.end;
         while rem_start < group_end {
             let at_piece_start = rem_start == group_range.start;
+            let piece_icon = if at_piece_start {
+                chunk_source_icon
+            } else {
+                None
+            };
+            let icon_w = piece_icon.map_or(px(0.), |(_, w)| w);
             let left_pad = if (at_piece_start && inset.has_left_edge)
                 || (cur_chunks.is_empty() && inset.pad_x > px(0.))
             {
@@ -2795,7 +2850,7 @@ pub(crate) fn shape_rich_row(
             } else {
                 px(0.)
             };
-            let left_gap = left_outer + left_pad;
+            let left_gap = icon_w + left_outer + left_pad;
             if !cur_chunks.is_empty() && cur_x + left_gap >= text_width {
                 flush_subline(&mut sublines, &mut cur_chunks);
                 cur_x = px(0.);
@@ -2837,6 +2892,7 @@ pub(crate) fn shape_rich_row(
                     formula_scale: 1.0,
                     ruby: None,
                     inline_picture: None,
+                    source_pic_icon: piece_icon.map(|(m, w)| (m.clone(), w)),
                 });
                 cur_x = x_end + right_pad + right_outer;
                 break;
@@ -2878,6 +2934,7 @@ pub(crate) fn shape_rich_row(
                 formula_scale: 1.0,
                 ruby: None,
                 inline_picture: None,
+                source_pic_icon: piece_icon.map(|(m, w)| (m.clone(), w)),
             });
             flush_subline(&mut sublines, &mut cur_chunks);
             cur_x = px(0.);
@@ -3383,7 +3440,7 @@ mod tests {
     #[test]
     fn revealed_standalone_inline_image_has_no_underline() {
         let theme = theme::light();
-        let dim: Hsla = theme.text.muted.into();
+        let primary: Hsla = theme.text.primary.into();
         let text = "前 ![徽章](https://example.com/a.png) 后";
         let md = Markdown::parse(text);
         let pic = md.pictures[0].range.clone();
@@ -3394,8 +3451,21 @@ mod tests {
             .iter()
             .find(|(s, _, _)| s.contains("![徽章]"))
             .expect("独立行内图片展开态语法应保留");
-        assert_eq!(img_syntax.1, dim);
+        assert_eq!(img_syntax.1, primary);
         assert!(!img_syntax.2);
+        let img_offset = projection.display.find("![徽章]").unwrap();
+        let mut cur = 0;
+        let img_run = projection
+            .runs
+            .iter()
+            .find(|r| {
+                let hit = cur <= img_offset && img_offset < cur + r.len;
+                cur += r.len;
+                hit
+            })
+            .expect("应存在图片语法 run");
+        assert_eq!(img_run.color, primary);
+        assert_eq!(img_run.font.family.as_ref(), theme.mono());
     }
 
     #[test]
@@ -4922,5 +4992,105 @@ mod tests {
         );
         assert_eq!(revealed.display.as_ref(), cell);
         assert!(revealed.inline_pictures.is_empty());
+    }
+
+    #[test]
+    fn table_source_only_picture_keeps_source_and_registers_icon_slot() {
+        let theme = crate::ui::theme::light();
+        let src = "| 图 |\n| --- |\n| 前 ![缺失](./a b.png) 后 |";
+        let md = Markdown::parse(src);
+        let pic = &md.pictures[0];
+        let cell_start = src.find("前 ").unwrap();
+        let cell_end = cell_start + src[cell_start..].find(" |").unwrap();
+        let cell = &src[cell_start..cell_end];
+
+        let mut proj = Projection::new_with_options(
+            cell,
+            cell_start,
+            Some(&md),
+            std::slice::from_ref(&pic.range),
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+            ProjectionOptions {
+                table_picture_placeholders: true,
+                ..ProjectionOptions::default()
+            },
+        );
+        proj.attach_table_picture(
+            &pic.range,
+            super::InlinePictureMeta {
+                pic_range: pic.range.clone(),
+                alt_range: pic.alt_range(&src[pic.range.clone()]),
+                target: pic.target.clone(),
+                alt: pic.alt.clone(),
+                sizing: pic.sizing,
+                probed_size: None,
+                zoom_scale: 1.0,
+                is_pending: true,
+                is_source_only: true,
+                is_failed: false,
+                in_link: false,
+            },
+            true,
+        );
+        assert_eq!(proj.display.as_ref(), cell);
+        assert!(proj.inline_pictures.is_empty());
+        assert!(proj.revealed_pictures.is_empty());
+        assert_eq!(proj.source_picture_icons.len(), 1);
+        assert_eq!(&cell[proj.source_picture_icons[0].0.clone()], "![缺失](./a b.png)");
+        assert!(proj.needs_rich_layout());
+        assert!(proj.has_pending_table_image());
+
+        // 已就绪且展开态的表格图片同时保留前置图标槽位与下方预览。
+        let mut ready_revealed = Projection::new_with_options(
+            cell,
+            cell_start,
+            Some(&md),
+            std::slice::from_ref(&pic.range),
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+            ProjectionOptions {
+                table_picture_placeholders: true,
+                ..ProjectionOptions::default()
+            },
+        );
+        ready_revealed.attach_table_picture(
+            &pic.range,
+            super::InlinePictureMeta {
+                pic_range: pic.range.clone(),
+                alt_range: pic.alt_range(&src[pic.range.clone()]),
+                target: pic.target.clone(),
+                alt: pic.alt.clone(),
+                sizing: pic.sizing,
+                probed_size: Some((100, 60)),
+                zoom_scale: 1.0,
+                is_pending: false,
+                is_source_only: false,
+                is_failed: false,
+                in_link: false,
+            },
+            true,
+        );
+        assert_eq!(ready_revealed.source_picture_icons.len(), 1);
+        assert_eq!(ready_revealed.revealed_pictures.len(), 1);
+        assert!(!ready_revealed.has_pending_table_image());
     }
 }

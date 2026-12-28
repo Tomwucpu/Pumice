@@ -69,6 +69,7 @@ icons! {
     "icons/chevrons-up-down.svg" => "chevrons-up-down.svg",
     "icons/appearance.svg" => "appearance.svg",
     "icons/image.svg" => "image.svg",
+    "icons/image-off.svg" => "image-off.svg",
     "icons/markdown.svg" => "markdown.svg",
     "icons/keyboard.svg" => "keyboard.svg",
     "icons/folder.svg" => "folder.svg",

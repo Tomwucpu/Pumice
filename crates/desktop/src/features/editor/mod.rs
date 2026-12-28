@@ -270,7 +270,13 @@ impl EditorView {
         let editor = EditorState::new(cx);
         let focus = editor.focus.clone();
         let on_focus = cx.on_focus(&focus, window, |this, _, cx| this.start_blink(cx));
-        let on_blur = cx.on_blur(&focus, window, |this, _, cx| this.stop_blink(cx));
+        let on_blur = cx.on_blur(&focus, window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.pause_blink_for_inactive_window(cx);
+            } else {
+                this.stop_blink(cx);
+            }
+        });
         Self {
             editor,
             table: TableState::default(),

@@ -294,9 +294,31 @@ impl EditorView {
         {
             revealed.push(pic.range.clone());
         }
+        let mut revealed_block_pic = None;
+        if let Some(md) = syntax_live {
+            for pic in md.pictures_in(span.clone()) {
+                let status = picture::peek_picture_status(self, &pic.target, cx);
+                let source_only = status.is_source_only();
+                if source_only && !revealed.contains(&pic.range) {
+                    revealed.push(pic.range.clone());
+                }
+                let is_revealed = source_only
+                    || force_reveal_picture == Some(pic.range.start)
+                    || revealed.contains(&pic.range);
+                if pic.block
+                    && is_revealed
+                    && span.contains(&pic.range.start)
+                    && revealed_block_pic.is_none()
+                {
+                    revealed_block_pic = Some((pic, status));
+                }
+            }
+        }
         let collapsed_block_picture = syntax_live.filter(|_| !segmented).and_then(|md| {
             let picture = md.pictures_in(line_start..line_end).find(|p| p.block)?;
-            if force_reveal_picture == Some(picture.range.start) {
+            if force_reveal_picture == Some(picture.range.start)
+                || picture::peek_picture_status(self, &picture.target, cx).is_source_only()
+            {
                 return None;
             }
             let ctx = self.reveal_context(md, editor_focused);
@@ -401,6 +423,11 @@ impl EditorView {
         let text_width = (width - indent - gutter_w).max(px(1.));
         let mut shape_width = if alert_line.is_some() {
             (text_width - px(96. * self.scale.text_scale)).max(px(40.))
+        } else if let Some((pic, _)) = &revealed_block_pic
+            && let Some(md) = syntax_live
+        {
+            let (_, _, icon_size) = self.picture_icon_metrics(md, &pic.range);
+            (text_width - px(icon_size + 2.)).max(px(40.))
         } else {
             text_width
         };
@@ -1003,6 +1030,35 @@ impl EditorView {
                     .w(text_width)
                     .child(badge)
                     .child(inner)
+                    .into_any_element()
+            } else if let Some((pic, status)) = &revealed_block_pic
+                && let Some(md) = syntax_live
+            {
+                let in_link = md.links_enclosing(&pic.range).next().is_some();
+                let (pic_font_size, pic_line_height, icon_size) =
+                    self.picture_icon_metrics(md, &pic.range);
+                let alt_range = pic.alt_range(&doc.slice(pic.range.clone()));
+                let icon_el = picture::render_picture_source_icon(
+                    self,
+                    ("pic-block-icon", pic.range.start).into(),
+                    &pic.target,
+                    status,
+                    pic.range.start,
+                    alt_range,
+                    pic_font_size,
+                    pic_line_height,
+                    icon_size,
+                    in_link,
+                    theme,
+                    entity,
+                    measure_only,
+                );
+                div()
+                    .flex()
+                    .items_start()
+                    .w(text_width)
+                    .child(icon_el)
+                    .child(div().flex_1().min_w_0().child(inner))
                     .into_any_element()
             } else {
                 inner.into_any_element()

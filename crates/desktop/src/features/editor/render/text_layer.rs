@@ -18,6 +18,7 @@ pub(in super::super) struct RichCellPicturePlacement {
     pub width: Pixels,
     pub height: Pixels,
     pub meta: InlinePictureMeta,
+    pub icon_only: bool,
 }
 
 pub(in super::super) struct RichCellRender {
@@ -61,6 +62,16 @@ pub(in super::super) fn render_rich_cell(
                     width: *pic_w,
                     height: *pic_h,
                     meta: meta.clone(),
+                    icon_only: false,
+                });
+            }
+            if let Some((meta, icon_slot_w)) = &chunk.source_pic_icon {
+                pictures.push(RichCellPicturePlacement {
+                    origin: point(indent + chunk.x_start - *icon_slot_w, pic_y + sub.extra_top),
+                    width: *icon_slot_w,
+                    height: line_height,
+                    meta: meta.clone(),
+                    icon_only: true,
                 });
             }
         }

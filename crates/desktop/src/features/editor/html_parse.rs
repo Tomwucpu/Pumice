@@ -74,6 +74,7 @@ pub(super) struct HtmlStyle {
     pub width: Option<CssLength>,
     pub max_width: Option<CssLength>,
     pub height: Option<f32>,
+    pub zoom: Option<f32>,
     pub display: Option<HtmlDisplay>,
     pub gap: Option<f32>,
 }
@@ -581,6 +582,17 @@ fn apply_inline_css(style: &mut HtmlStyle, css: &str) {
             "width" => style.width = parse_css_length(val).or(style.width),
             "max-width" => style.max_width = parse_css_length(val).or(style.max_width),
             "height" => style.height = parse_px_value(val).or(style.height),
+            "zoom" => {
+                let v = val.trim();
+                let parsed = if let Some(num) = v.strip_suffix('%') {
+                    num.trim().parse::<f32>().ok().map(|p| p / 100.0)
+                } else {
+                    v.parse::<f32>().ok()
+                };
+                if let Some(z) = parsed.filter(|z| z.is_finite() && *z > 0.0) {
+                    style.zoom = Some(z.clamp(0.01, 10.0));
+                }
+            }
             "gap" => style.gap = parse_px_value(val).or(style.gap),
             "display" => {
                 style.display = match val.to_ascii_lowercase().as_str() {

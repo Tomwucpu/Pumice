@@ -288,6 +288,16 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
         }));
     }
 
+    /// 窗口失活（切换至其他系统窗口）时仅暂停光标闪烁与拖选，保留展开的图片/公式/Mermaid/HTML 源码态，
+    /// 避免 GPUI 失焦后仍保留 `window.focus` 导致鼠标回到窗口时重新从 0 触发展开动画。
+    pub(super) fn pause_blink_for_inactive_window(&mut self, cx: &mut Context<Self>) {
+        self.blink.take();
+        self.end_text_drag();
+        self.editor.caret_on = true;
+        self.suggest.clear_all();
+        cx.notify();
+    }
+
     pub fn stop_blink(&mut self, cx: &mut Context<Self>) {
         self.blink.take();
         let active_picture = self.active_picture_start(true);

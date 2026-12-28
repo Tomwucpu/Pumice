@@ -258,7 +258,7 @@ fn update_style_zoom(existing_style: Option<&str>, percent: u16) -> Option<Strin
     }
 }
 
-fn unescape_md_label(raw: &str) -> String {
+pub(super) fn unescape_md_label(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -273,6 +273,63 @@ fn unescape_md_label(raw: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+/// 在不含 `<...>` 的 Markdown 图片/链接目标内部拆出 `(target, title)`，
+/// 对齐 Typora 允许未转义空格与配对括号（例如 `./assets/不存在的 中文 (1).png`）。
+pub(super) fn split_relaxed_dest_and_title(inner: &str) -> (String, Option<String>) {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return (String::new(), None);
+    }
+    let bytes = trimmed.as_bytes();
+    if let Some(&close_q @ (b'"' | b'\'')) = bytes.last() {
+        // 寻找末尾成对引号标题前的 `[ \t]+`，要求引号本身未转义且闭合在末尾。
+        let mut paren_depth = 0usize;
+        let mut esc = false;
+        for (pos, ch) in trimmed.char_indices() {
+            if esc {
+                esc = false;
+                continue;
+            }
+            match ch {
+                '\\' => esc = true,
+                '(' => paren_depth += 1,
+                ')' => paren_depth = paren_depth.saturating_sub(1),
+                c if c.is_ascii_whitespace() && paren_depth == 0 => {
+                    let after_ws = trimmed[pos..].trim_start_matches(|w: char| w.is_ascii_whitespace());
+                    if after_ws.len() >= 2 && after_ws.as_bytes()[0] == close_q {
+                        let title_body = &after_ws[1..];
+                        let mut out = String::new();
+                        let mut t_esc = false;
+                        let mut closed_at = None;
+                        for (t_pos, t_ch) in title_body.char_indices() {
+                            if t_esc {
+                                out.push(t_ch);
+                                t_esc = false;
+                                continue;
+                            }
+                            if t_ch == '\\' {
+                                t_esc = true;
+                                continue;
+                            }
+                            if t_ch == close_q as char {
+                                closed_at = Some(t_pos);
+                                break;
+                            }
+                            out.push(t_ch);
+                        }
+                        if closed_at == Some(title_body.len() - 1) {
+                            let dest = trimmed[..pos].trim_end();
+                            return (unescape_md_label(dest), Some(out));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (unescape_md_label(trimmed), None)
 }
 
 fn parse_markdown_image(raw: &str) -> Option<ImageParts> {
@@ -323,9 +380,8 @@ fn parse_markdown_image(raw: &str) -> Option<ImageParts> {
         });
     }
 
-    let (src, after_dest) = if let Some(inner) = rest.strip_prefix('<') {
+    let (src, title) = if let Some(inner) = rest.strip_prefix('<') {
         let mut out = String::new();
-        let mut idx = 0usize;
         let mut esc = false;
         let mut closed = None;
         for (pos, ch) in inner.char_indices() {
@@ -343,16 +399,50 @@ fn parse_markdown_image(raw: &str) -> Option<ImageParts> {
                 break;
             }
             out.push(ch);
-            idx = pos + ch.len_utf8();
         }
         let close = closed?;
-        let _ = idx;
-        (out, inner[close + 1..].trim())
+        let after_dest = inner[close + 1..].trim();
+        let title = if after_dest.is_empty() {
+            None
+        } else {
+            let close_ch = match after_dest.as_bytes()[0] {
+                b'"' => '"',
+                b'\'' => '\'',
+                b'(' => ')',
+                _ => return None,
+            };
+            let title_inner = &after_dest[1..];
+            let mut t_out = String::new();
+            let mut t_esc = false;
+            let mut t_closed = None;
+            for (pos, ch) in title_inner.char_indices() {
+                if t_esc {
+                    t_out.push(ch);
+                    t_esc = false;
+                    continue;
+                }
+                if ch == '\\' {
+                    t_esc = true;
+                    continue;
+                }
+                if ch == close_ch {
+                    t_closed = Some(pos);
+                    break;
+                }
+                t_out.push(ch);
+            }
+            let t_close = t_closed?;
+            if !title_inner[t_close + 1..].trim().is_empty() {
+                return None;
+            }
+            Some(t_out)
+        };
+        (out, title)
     } else {
+        // 先校验括号平衡，随后按 Typora 规则允许未加尖括号的空格与配对括号。
         let mut paren_depth = 0usize;
         let mut esc = false;
-        let mut end = rest.len();
-        for (pos, ch) in rest.char_indices() {
+        for ch in rest.chars() {
             if esc {
                 esc = false;
                 continue;
@@ -366,53 +456,13 @@ fn parse_markdown_image(raw: &str) -> Option<ImageParts> {
                     }
                     paren_depth -= 1;
                 }
-                c if c.is_ascii_whitespace() && paren_depth == 0 => {
-                    end = pos;
-                    break;
-                }
                 _ => {}
             }
         }
         if paren_depth != 0 {
             return None;
         }
-        (unescape_md_label(&rest[..end]), rest[end..].trim())
-    };
-
-    let title = if after_dest.is_empty() {
-        None
-    } else {
-        let close_ch = match after_dest.as_bytes()[0] {
-            b'"' => '"',
-            b'\'' => '\'',
-            b'(' => ')',
-            _ => return None,
-        };
-        let inner = &after_dest[1..];
-        let mut out = String::new();
-        let mut esc = false;
-        let mut closed = None;
-        for (pos, ch) in inner.char_indices() {
-            if esc {
-                out.push(ch);
-                esc = false;
-                continue;
-            }
-            if ch == '\\' {
-                esc = true;
-                continue;
-            }
-            if ch == close_ch {
-                closed = Some(pos);
-                break;
-            }
-            out.push(ch);
-        }
-        let close = closed?;
-        if !inner[close + 1..].trim().is_empty() {
-            return None;
-        }
-        Some(out)
+        split_relaxed_dest_and_title(rest)
     };
 
     Some(ImageParts {
@@ -581,5 +631,18 @@ mod tests {
             replace_image_src(html, "./assets/new.png").unwrap(),
             "<img src=\"./assets/new.png\" alt=\"a&amp;b\" style=\"zoom:80%;\" loading=\"lazy\" />"
         );
+    }
+
+    #[test]
+    fn parse_markdown_image_accepts_unangled_spaces_parens_and_title() {
+        let parts = parse_image_parts("![缺失本地图片](./assets/不存在的 中文 (1).png)").unwrap();
+        assert_eq!(parts.alt, "缺失本地图片");
+        assert_eq!(parts.src, "./assets/不存在的 中文 (1).png");
+        assert_eq!(parts.title, None);
+
+        let with_title = parse_image_parts("![alt\\[1\\]](./a b/c (2).png \"说明\")").unwrap();
+        assert_eq!(with_title.alt, "alt[1]");
+        assert_eq!(with_title.src, "./a b/c (2).png");
+        assert_eq!(with_title.title.as_deref(), Some("说明"));
     }
 }

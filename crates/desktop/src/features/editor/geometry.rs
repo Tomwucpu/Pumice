@@ -1239,6 +1239,7 @@ mod tests {
                     formula_scale: 1.,
                     ruby: None,
                     inline_picture: None,
+                    source_pic_icon: None,
                 }],
             })
             .collect();
@@ -1324,6 +1325,7 @@ mod tests {
                         formula_scale: 1.,
                         ruby: None,
                         inline_picture: None,
+                    source_pic_icon: None,
                     })
                     .collect(),
             })
@@ -1452,6 +1454,7 @@ mod tests {
                     formula_scale: 1.0,
                     ruby: None,
                     inline_picture: None,
+                    source_pic_icon: None,
                 })
                 .collect();
             let width = glyph_width * chunks.len() as f32;
@@ -1538,6 +1541,7 @@ mod tests {
                         formula_scale: 1.0,
                         ruby: None,
                         inline_picture: None,
+                    source_pic_icon: None,
                     }
                 })
                 .collect();
@@ -1621,6 +1625,7 @@ mod tests {
                     formula_scale: 1.0,
                     ruby: None,
                     inline_picture: None,
+                    source_pic_icon: None,
                 },
                 RichChunk {
                     display_range: 1..5,
@@ -1632,6 +1637,7 @@ mod tests {
                     formula_scale: 1.0,
                     ruby: None,
                     inline_picture: None,
+                    source_pic_icon: None,
                 },
                 RichChunk {
                     display_range: 5..proj.display.len(),
@@ -1643,6 +1649,7 @@ mod tests {
                     formula_scale: 1.0,
                     ruby: None,
                     inline_picture: None,
+                    source_pic_icon: None,
                 },
             ],
         };

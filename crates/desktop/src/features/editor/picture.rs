@@ -131,7 +131,6 @@ const SVG_SCALE_FACTOR: f32 = 2.0;
 pub trait PictureHost: Sized + 'static {
     fn resolve_picture(&self, target: &str) -> Option<ResolvedPicture>;
     fn image_cache(&self) -> &Entity<EditorImageCache>;
-    fn picture_size(&self, path: &Path) -> Option<(u32, u32)>;
     fn slice_doc(&self, range: Range<usize>) -> String;
     fn zoom_scale(&self) -> f32;
     fn record_picture_box(&self, start: usize, w: f32, h: f32);
@@ -163,6 +162,35 @@ pub enum PictureCacheState {
     Loading,
     Ready(DecodedPicture),
     Failed,
+}
+
+/// 图片当前展示状态（作为正文/块级/表格/HTML `<img>`/`<video poster>` 的单一真相源）。
+#[derive(Clone)]
+pub enum PictureStatus {
+    Ready(DecodedPicture),
+    Loading,
+    Failed,
+}
+
+impl PictureStatus {
+    /// 加载中与失败态均不渲染占位卡片，仅展示图标与源文本（对齐 Typora）。
+    pub fn is_source_only(&self) -> bool {
+        !matches!(self, Self::Ready(_))
+    }
+
+    pub fn icon_path(&self) -> &'static str {
+        match self {
+            Self::Failed => icons::IMAGE_OFF,
+            Self::Ready(_) | Self::Loading => icons::IMAGE,
+        }
+    }
+
+    pub fn ready_size(&self) -> Option<(u32, u32)> {
+        match self {
+            Self::Ready(decoded) => Some(decoded.logical_size),
+            Self::Loading | Self::Failed => None,
+        }
+    }
 }
 
 enum CacheEntry {
@@ -389,201 +417,272 @@ fn decode_picture_bytes(
     })
 }
 
-fn picture_placeholder(
-    theme: Theme,
-    message: &str,
-    alt: &str,
-    target: &str,
-    w: Pixels,
-    h: Pixels,
-) -> AnyElement {
-    let label = if alt.trim().is_empty() {
-        message.to_owned()
-    } else {
-        alt.to_owned()
+/// 查询图片当前解码状态，不做任何阻塞 I/O；未缓存且可解析时返回 `Loading`。
+pub fn peek_picture_status<H: PictureHost>(host: &H, target: &str, cx: &App) -> PictureStatus {
+    let Some(resolved) = host.resolve_picture(target) else {
+        return PictureStatus::Failed;
     };
-    let compact = f32::from(w) < 130. || f32::from(h) < 76.;
-    div()
-        .w(w)
-        .h(h)
-        .rounded(px(6.))
-        .border_1()
-        .border_color(theme.borders.subtle)
-        .bg(theme.surfaces.panel_bg)
+    let cache = host.image_cache().read(cx);
+    let state = match &resolved {
+        ResolvedPicture::Local(path) => cache.peek(&Resource::Path(Arc::from(path.as_path()))),
+        ResolvedPicture::Remote(uri) => cache.peek(&Resource::Uri(SharedUri::from(uri.clone()))),
+        ResolvedPicture::DataUri { mime, bytes } => cache.peek(&data_uri_resource(mime, bytes)),
+    };
+    match state {
+        Some(PictureCacheState::Ready(decoded)) => PictureStatus::Ready(decoded),
+        Some(PictureCacheState::Failed) => PictureStatus::Failed,
+        Some(PictureCacheState::Loading) | None => PictureStatus::Loading,
+    }
+}
+
+/// 零尺寸异步加载触发元素：用于在仅显示源文本（不挂载 `img(...)`）期间驱动 `EditorImageCache` 拉取与解码。
+pub fn picture_loader_element<H: PictureHost>(host: &H, target: &str) -> Option<AnyElement> {
+    let resolved = host.resolve_picture(target)?;
+    let cache = host.image_cache().clone();
+    Some(
+        PictureLoader { cache, resolved }
+            .into_any_element(),
+    )
+}
+
+struct PictureLoader {
+    cache: Entity<EditorImageCache>,
+    resolved: ResolvedPicture,
+}
+
+impl IntoElement for PictureLoader {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for PictureLoader {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let style = gpui::Style {
+            position: Position::Absolute,
+            size: size(px(0.), px(0.)).map(Into::into),
+            ..Default::default()
+        };
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let cache = &self.cache;
+        match &self.resolved {
+            ResolvedPicture::Local(path) => {
+                let path_arc: Arc<Path> = Arc::from(path.as_path());
+                let resource = Resource::Path(path_arc.clone());
+                let _ = ensure_cached_image(cache, &resource, window, cx, |window, cx| {
+                    window.use_asset::<AssetLogger<LocalPictureAsset>>(&path_arc, cx)
+                });
+            }
+            ResolvedPicture::Remote(uri) => {
+                let uri_shared = SharedUri::from(uri.clone());
+                let resource = Resource::Uri(uri_shared.clone());
+                let _ = ensure_cached_image(cache, &resource, window, cx, |window, cx| {
+                    match window.use_asset::<AssetLogger<RemoteFetchAsset>>(&uri_shared, cx)? {
+                        Ok(bytes) => {
+                            let decode_key = BytesDecodeSource { mime: None, bytes };
+                            window.use_asset::<AssetLogger<BytesDecodeAsset>>(&decode_key, cx)
+                        }
+                        Err(err) => Some(Err(err)),
+                    }
+                });
+            }
+            ResolvedPicture::DataUri { mime, bytes } => {
+                let resource = data_uri_resource(mime, bytes);
+                let key = BytesDecodeSource {
+                    mime: Some(mime.clone()),
+                    bytes: Arc::new(bytes.clone()),
+                };
+                let _ = ensure_cached_image(cache, &resource, window, cx, |window, cx| {
+                    window.use_asset::<AssetLogger<BytesDecodeAsset>>(&key, cx)
+                });
+            }
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
+}
+
+/// 渲染图片源文本前置图标（无悬停提示，加载中为图片图标、失败为斜线破损图标）。
+#[allow(clippy::too_many_arguments)]
+pub fn render_picture_source_icon<H: PictureHost>(
+    host: &H,
+    id: ElementId,
+    target: &str,
+    status: &PictureStatus,
+    start: usize,
+    alt_range: Option<Range<usize>>,
+    font_size: f32,
+    line_height: f32,
+    icon_size: f32,
+    in_link: bool,
+    theme: Theme,
+    entity: &Entity<H>,
+    measure_only: bool,
+) -> AnyElement {
+    let icon_color = if in_link {
+        theme.accent.primary
+    } else {
+        theme.text.primary
+    };
+    let owner_left = entity.clone();
+    let owner_right = entity.clone();
+    let loader = (!measure_only && matches!(status, PictureStatus::Loading))
+        .then(|| picture_loader_element(host, target))
+        .flatten();
+    let icon_inner = div()
         .flex()
-        .flex_col()
         .items_center()
-        .justify_center()
-        .gap(px(if compact { 2. } else { 4. }))
-        .px(px(if compact { 6. } else { 10. }))
-        .overflow_hidden()
-        .text_size(px(if compact { 11. } else { 12.5 }))
-        .text_color(theme.text.muted)
-        .child(icons::icon(
-            icons::FILE,
-            if compact { 15. } else { 20. },
-            theme.text.muted,
-        ))
-        .when(f32::from(h) >= 40., |el| {
-            el.child(
-                div()
-                    .max_w_full()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .child(label),
-            )
+        .h(px(font_size * 1.15))
+        .when(in_link, |el| el.border_b_1().border_color(theme.accent.primary))
+        .child(icons::icon(status.icon_path(), icon_size, icon_color));
+    div()
+        .id(id)
+        .relative()
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .h(px(line_height))
+        .pr(px(2.))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            cx.stop_propagation();
+            let pos = event.position;
+            owner_right.update(cx, |this, cx| {
+                this.open_picture_context_menu(start, pos, window, cx);
+            });
         })
-        .when(f32::from(h) >= 64., |el| {
-            el.child(
-                div()
-                    .max_w_full()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .text_size(px(11.5))
-                    .text_color(theme.text.muted)
-                    .child(target.to_owned()),
-            )
+        .on_click(move |_, window, cx| {
+            let alt = alt_range.clone();
+            owner_left.update(cx, |this, cx| {
+                this.select_picture(start, alt, window, cx);
+            });
         })
+        .when_some(loader, |el, l| el.child(l))
+        .child(icon_inner)
         .into_any_element()
 }
 
-/// 查询图片当前有效逻辑尺寸及是否仍处于异步探测/解码中。
-pub fn peek_picture_effective_size<H: PictureHost>(
+/// 渲染非编辑态（如 HTML 块内 `<img>`）使用的「图标 + 源文本」回退元素。
+#[allow(clippy::too_many_arguments)]
+pub fn render_picture_source_fallback<H: PictureHost>(
     host: &H,
     target: &str,
-    cx: &App,
-) -> (Option<(u32, u32)>, bool) {
-    let resolved = host.resolve_picture(target);
-    let probed_size = match &resolved {
-        Some(ResolvedPicture::Local(path)) => host.picture_size(path),
-        Some(ResolvedPicture::DataUri { bytes, .. }) => image_size_of(bytes),
-        _ => None,
-    };
-    let cache = host.image_cache();
-    let cached_state = match &resolved {
-        Some(ResolvedPicture::Local(path)) => {
-            let res = Resource::Path(Arc::from(path.as_path()));
-            cache.read(cx).peek(&res)
-        }
-        Some(ResolvedPicture::Remote(uri)) => {
-            let res = Resource::Uri(SharedUri::from(uri.clone()));
-            cache.read(cx).peek(&res)
-        }
-        Some(ResolvedPicture::DataUri { mime, bytes }) => {
-            let res = data_uri_resource(mime, bytes);
-            cache.read(cx).peek(&res)
-        }
-        None => None,
-    };
-    let effective_size = match &cached_state {
-        Some(PictureCacheState::Ready(decoded)) => Some(decoded.logical_size),
-        _ => probed_size,
-    };
-    let is_pending = match &resolved {
-        Some(ResolvedPicture::Local(_)) => {
-            effective_size.is_none()
-                && !matches!(cached_state, Some(PictureCacheState::Failed))
-        }
-        Some(ResolvedPicture::Remote(_)) => {
-            matches!(cached_state, None | Some(PictureCacheState::Loading))
-        }
-        Some(ResolvedPicture::DataUri { .. }) | None => false,
-    };
-    (effective_size, is_pending)
+    source_text: String,
+    status: &PictureStatus,
+    font_size: f32,
+    line_height: f32,
+    theme: Theme,
+    measure_only: bool,
+) -> AnyElement {
+    let icon_size = (font_size * 0.95).round();
+    let loader = (!measure_only && matches!(status, PictureStatus::Loading))
+        .then(|| picture_loader_element(host, target))
+        .flatten();
+    div()
+        .relative()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .max_w_full()
+        .when_some(loader, |el, l| el.child(l))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .h(px(line_height))
+                .pr(px(2.))
+                .child(icons::icon(status.icon_path(), icon_size, theme.text.primary)),
+        )
+        .child(
+            div()
+                .font_family(theme.mono())
+                .text_size(px(font_size))
+                .line_height(px(line_height))
+                .text_color(theme.text.primary)
+                .child(source_text),
+        )
+        .into_any_element()
 }
 
-/// 按给定显示框尺寸渲染单张嵌入式图片（复用 `EditorImageCache` 与占位卡片）。
+fn render_ready_image(id_seed: usize, image: Arc<RenderImage>, w: f32, h: f32) -> AnyElement {
+    img(ImageSource::Render(image))
+        .id(("pic-img", id_seed))
+        .w(px(w))
+        .h(px(h))
+        .object_fit(ObjectFit::Contain)
+        .into_any_element()
+}
+
+/// 按给定显示框尺寸渲染单张已就绪图片；未就绪时绝不渲染占位卡片，仅挂载必要的异步加载器。
 #[allow(clippy::too_many_arguments)]
 pub fn render_embedded_picture_sized<H: PictureHost>(
     host: &H,
     id_seed: usize,
     target: &str,
-    alt: &str,
+    _alt: &str,
     w: f32,
     h: f32,
-    theme: Theme,
+    _theme: Theme,
     measure_only: bool,
+    cx: &App,
 ) -> AnyElement {
     if measure_only {
         return div().w(px(w)).h(px(h)).into_any_element();
     }
-    let resolved = host.resolve_picture(target);
-    let cache = host.image_cache();
-    let data_resource = match &resolved {
-        Some(ResolvedPicture::DataUri { mime, bytes }) => Some(data_uri_resource(mime, bytes)),
-        _ => None,
-    };
-    match resolved {
-        Some(ResolvedPicture::Local(path)) => {
-            let path_arc: Arc<Path> = Arc::from(path.as_path());
-            let resource = Resource::Path(path_arc.clone());
-            let cache_handle = cache.clone();
-            render_cached_img(
-                id_seed,
-                w,
-                h,
-                theme,
-                alt,
-                target,
-                move |window, cx| {
-                    ensure_cached_image(&cache_handle, &resource, window, cx, |window, cx| {
-                        window.use_asset::<AssetLogger<LocalPictureAsset>>(&path_arc, cx)
-                    })
-                },
-            )
-        }
-        Some(ResolvedPicture::Remote(uri)) => {
-            let uri_shared = SharedUri::from(uri);
-            let resource = Resource::Uri(uri_shared.clone());
-            let cache_handle = cache.clone();
-            render_cached_img(
-                id_seed,
-                w,
-                h,
-                theme,
-                alt,
-                target,
-                move |window, cx| {
-                    ensure_cached_image(&cache_handle, &resource, window, cx, |window, cx| {
-                        match window.use_asset::<AssetLogger<RemoteFetchAsset>>(&uri_shared, cx)? {
-                            Ok(bytes) => {
-                                let decode_key = BytesDecodeSource { mime: None, bytes };
-                                window.use_asset::<AssetLogger<BytesDecodeAsset>>(&decode_key, cx)
-                            }
-                            Err(err) => Some(Err(err)),
-                        }
-                    })
-                },
-            )
-        }
-        Some(ResolvedPicture::DataUri { mime, bytes }) => {
-            let resource = data_resource.unwrap_or_else(|| data_uri_resource(&mime, &bytes));
-            let key = BytesDecodeSource {
-                mime: Some(mime),
-                bytes: Arc::new(bytes),
-            };
-            let cache_handle = cache.clone();
-            render_cached_img(
-                id_seed,
-                w,
-                h,
-                theme,
-                alt,
-                target,
-                move |window, cx| {
-                    ensure_cached_image(&cache_handle, &resource, window, cx, |window, cx| {
-                        window.use_asset::<AssetLogger<BytesDecodeAsset>>(&key, cx)
-                    })
-                },
-            )
-        }
-        None => picture_placeholder(theme, "图片无法显示", alt, target, px(w), px(h)),
+    match peek_picture_status(host, target, cx) {
+        PictureStatus::Ready(decoded) => render_ready_image(id_seed, decoded.image, w, h),
+        PictureStatus::Loading => div()
+            .relative()
+            .when_some(picture_loader_element(host, target), |el, l| el.child(l))
+            .into_any_element(),
+        PictureStatus::Failed => div().into_any_element(),
     }
 }
 
 /// 渲染单张嵌入式图片（支持本地路径、HTTP(S) 与 Data URI，复用 `EditorImageCache`）。
+/// 调用方应先通过 `peek_picture_status` 判断是否 `Ready`，非 `Ready` 场景需改为展示图标 + 源文本。
 #[allow(clippy::too_many_arguments)]
 pub fn render_embedded_picture<H: PictureHost>(
     host: &H,
@@ -598,25 +697,35 @@ pub fn render_embedded_picture<H: PictureHost>(
     measure_only: bool,
     cx: &App,
 ) -> (f32, f32, AnyElement) {
-    let (effective_size, _) = peek_picture_effective_size(host, target, cx);
+    let status = peek_picture_status(host, target, cx);
     let (w, h) = layout::picture_box_sized(
-        effective_size,
+        status.ready_size(),
         sizing,
         max_width,
         max_height,
         inline,
         host.zoom_scale(),
     );
-    let image = render_embedded_picture_sized(
-        host,
-        id_seed,
-        target,
-        alt,
-        w,
-        h,
-        theme,
-        measure_only,
-    );
+    let image = match status {
+        PictureStatus::Ready(decoded) => {
+            if measure_only {
+                div().w(px(w)).h(px(h)).into_any_element()
+            } else {
+                render_ready_image(id_seed, decoded.image, w, h)
+            }
+        }
+        PictureStatus::Loading | PictureStatus::Failed => render_embedded_picture_sized(
+            host,
+            id_seed,
+            target,
+            alt,
+            w,
+            h,
+            theme,
+            measure_only,
+            cx,
+        ),
+    };
     (w, h, image)
 }
 
@@ -667,13 +776,13 @@ pub(super) fn render_block_picture_preview<H: PictureHost>(
     let owner_right = entity.clone();
     let alt = picture.alt_range(&host.slice_doc(picture.range.clone()));
 
+    // 不在外层包裹 `.rounded().overflow_hidden()`：GPUI 0.2.2 的 `overflow_mask` 为未取整矩形且忽略圆角，
+    // 会与 `paint_image` 的 `floor/ceil` 像素对齐冲突，在非整数 DPI 或垂直偏移下裁掉图片边缘 1px 描边。
     let frame = div()
         .id(("picture", start))
         .relative()
         .w(px(w))
         .h(px(h))
-        .rounded(px(6.))
-        .overflow_hidden()
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, move |event, window, cx| {
@@ -739,6 +848,9 @@ pub fn append_picture_decorations<H: PictureHost>(
     cx: &App,
 ) -> Div {
     for picture in syntax.pictures_in(span.clone()) {
+        if peek_picture_status(host, &picture.target, cx).is_source_only() {
+            continue;
+        }
         if !preview_belongs_to_span(&picture.range, &span, revealed.contains(&picture.range)) {
             continue;
         }
@@ -763,13 +875,12 @@ pub fn append_picture_decorations<H: PictureHost>(
         let owner_right = entity.clone();
         let alt = picture.alt_range(&host.slice_doc(picture.range.clone()));
 
+        // 同上：避免外层未取整 `overflow_hidden` 裁剪 `paint_image` 边缘 1px 描边。
         let frame = div()
             .id(("picture", start))
             .relative()
             .w(px(w))
             .h(px(h))
-            .rounded(px(6.))
-            .overflow_hidden()
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, move |event, window, cx| {
@@ -864,33 +975,6 @@ mod tests {
             }
         }
     }
-}
-
-fn render_cached_img(
-    start: usize,
-    w: f32,
-    h: f32,
-    theme: Theme,
-    alt: &str,
-    target: &str,
-    loader: impl Fn(&mut Window, &mut App) -> Option<Result<Arc<RenderImage>, ImageCacheError>> + 'static,
-) -> AnyElement {
-    let alt_ld = alt.to_owned();
-    let target_ld = target.to_owned();
-    let alt_fb = alt.to_owned();
-    let target_fb = target.to_owned();
-    img(ImageSource::Custom(Arc::new(loader)))
-        .id(("pic-img", start))
-        .w(px(w))
-        .h(px(h))
-        .object_fit(ObjectFit::Contain)
-        .with_loading(move || {
-            picture_placeholder(theme, "加载图片中...", &alt_ld, &target_ld, px(w), px(h))
-        })
-        .with_fallback(move || {
-            picture_placeholder(theme, "图片无法显示", &alt_fb, &target_fb, px(w), px(h))
-        })
-        .into_any_element()
 }
 
 fn ensure_cached_image(
