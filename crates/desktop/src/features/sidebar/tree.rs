@@ -241,19 +241,19 @@ impl SidebarView {
             .h(px(metrics::TREE_ROW_H))
             .pl(px(indent))
             .pr(px(8.))
-            .rounded(px(5.))
+            .rounded(px(6.))
             .cursor_pointer()
             .text_size(px(12.5))
             .when(!is_dir && !entry.editable, |el| el.opacity(0.65))
             .bg(fade(theme.states.hover, hover_t * (1.0 - active_t)))
-            .when(kb_selected && !active, |el| {
+            .when(kb_selected && !active && !is_renaming, |el| {
                 el.child(
                     div()
                         .absolute()
                         .inset_0()
-                        .rounded(px(5.))
-                        .border_1()
-                        .border_color(theme.accent.primary),
+                        .rounded(px(6.))
+                        .border(px(1.5))
+                        .border_color(fade(theme.accent.primary, 0.85)),
                 )
             })
             .when(active_t > SETTLED_EPSILON, |el| {
@@ -301,7 +301,7 @@ impl SidebarView {
                     })
                 })
                 .drag_over::<DraggedEntry>(move |style, _, _, _| {
-                    style.bg(theme.accent.soft).rounded(px(5.))
+                    style.bg(theme.accent.soft).rounded(px(6.))
                 })
                 .on_drop(cx.listener(move |this, drag: &DraggedEntry, window, cx| {
                     cx.stop_propagation();
@@ -316,7 +316,7 @@ impl SidebarView {
         let mut wrap = div()
             .id(tip_id.clone())
             .relative()
-            .rounded(px(5.))
+            .rounded(px(6.))
             .bg(fade(theme.states.selected, active_t));
         if !is_dir && !is_renaming {
             let path_tip: SharedString = path.display().to_string().into();

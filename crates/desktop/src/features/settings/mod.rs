@@ -127,7 +127,10 @@ impl SettingsView {
                 &settings.display.effective_custom_font_size().to_string(),
                 cx,
             )
-            .placeholder("9–24")
+            .suffix("px")
+            .integer_max(100)
+            .centered()
+            .borderless_idle()
             .compact()
         });
         let content_width_field = cx.new(|cx| {
@@ -135,7 +138,10 @@ impl SettingsView {
                 &settings.display.effective_content_width_percent().to_string(),
                 cx,
             )
-            .placeholder("40–100")
+            .suffix("%")
+            .integer_max(100)
+            .centered()
+            .borderless_idle()
             .compact()
         });
         let wpm_field = cx.new(|cx| {
@@ -763,13 +769,13 @@ impl Render for SettingsView {
         let search_box = div()
             .w_full()
             .h(px(30.))
-            .pl(px(9.))
-            .pr(px(6.))
-            .rounded(px(7.))
+            .pl(px(if search_focused { 8.5 } else { 9. }))
+            .pr(px(if search_focused { 5.5 } else { 6. }))
+            .rounded(px(8.))
             .bg(search_bg)
-            .border_1()
+            .when(search_focused, |el| el.border(px(1.5)))
+            .when(!search_focused, |el| el.border_1())
             .border_color(search_border)
-            .when(search_focused, |el| el.shadow(theme.shadow_focus_ring()))
             .occlude()
             .flex()
             .items_center()

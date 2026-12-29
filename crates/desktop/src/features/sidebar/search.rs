@@ -25,8 +25,8 @@ impl SidebarView {
         );
 
         let back_btn = IconButton::new("search-back", icons::BACK)
-            .size(IconButtonSize::Sm)
-            .icon_size(13.)
+            .size(IconButtonSize::Lg)
+            .icon_size(15.)
             .tooltip("返回文件列表  Esc")
             .on_click(cx.listener(|this, _, _, cx| this.close_search(cx)));
 
@@ -41,8 +41,8 @@ impl SidebarView {
             .child(search_input)
             .child(
                 IconButton::new("opt-case", icons::CASE_SENSITIVE)
-                    .size(IconButtonSize::Sm)
-                    .icon_size(12.5)
+                    .size(IconButtonSize::Lg)
+                    .icon_size(14.5)
                     .active(opts.case_sensitive)
                     .tooltip("区分大小写")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -53,8 +53,8 @@ impl SidebarView {
             )
             .child(
                 IconButton::new("opt-word", icons::WHOLE_WORD)
-                    .size(IconButtonSize::Sm)
-                    .icon_size(12.5)
+                    .size(IconButtonSize::Lg)
+                    .icon_size(14.5)
                     .active(opts.whole_word)
                     .tooltip("全字匹配")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -65,8 +65,8 @@ impl SidebarView {
             )
             .child(
                 IconButton::new("opt-regex", icons::REGEX)
-                    .size(IconButtonSize::Sm)
-                    .icon_size(12.5)
+                    .size(IconButtonSize::Lg)
+                    .icon_size(14.5)
                     .active(opts.use_regex)
                     .tooltip("正则表达式")
                     .on_click(cx.listener(|this, _, _, cx| {

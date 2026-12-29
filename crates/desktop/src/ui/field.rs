@@ -56,7 +56,10 @@ pub struct Field {
     layout: Option<(Bounds<Pixels>, ShapedLine)>,
     mono: bool,
     placeholder: Option<SharedString>,
+    suffix: Option<SharedString>,
+    integer_max: Option<u32>,
     plain: bool,
+    borderless_idle: bool,
     large: bool,
     inline: bool,
     compact: bool,
@@ -91,7 +94,10 @@ impl Field {
             layout: None,
             mono,
             placeholder: None,
+            suffix: None,
+            integer_max: None,
             plain: false,
+            borderless_idle: false,
             large: false,
             inline: false,
             compact: false,
@@ -161,9 +167,43 @@ impl Field {
         }
     }
 
+    /// 输入框右侧内置单位后缀（仅在非 `plain` 形态下显示）。
+    pub fn suffix(mut self, text: impl Into<SharedString>) -> Self {
+        self.suffix = Some(text.into());
+        self
+    }
+
+    /// 限制为 `0..=max` 的纯数字整数（允许临时清空以便重新输入），超界或非数字直接拦截。
+    pub fn integer_max(mut self, max: u32) -> Self {
+        self.integer_max = Some(max);
+        self
+    }
+
+    fn allows_edit(&self, range: &Range<usize>, text: &str) -> bool {
+        let Some(max) = self.integer_max else {
+            return true;
+        };
+        let current = self.text();
+        let start = range.start.min(current.len());
+        let end = range.end.min(current.len()).max(start);
+        let mut candidate = String::with_capacity(current.len() - (end - start) + text.len());
+        candidate.push_str(&current[..start]);
+        candidate.push_str(text);
+        candidate.push_str(&current[end..]);
+        candidate.is_empty()
+            || (candidate.bytes().all(|b| b.is_ascii_digit())
+                && candidate.parse::<u32>().is_ok_and(|n| n <= max))
+    }
+
     /// 无边框形态：用于查找条与命令面板的内嵌输入。
     pub fn plain(mut self) -> Self {
         self.plain = true;
+        self
+    }
+
+    /// 失焦时隐藏描边与背景，仅在聚焦时显示聚焦描边与面板底色。
+    pub fn borderless_idle(mut self) -> Self {
+        self.borderless_idle = true;
         self
     }
 
@@ -226,6 +266,9 @@ impl Field {
         selection: Selection,
         cx: &mut Context<Self>,
     ) {
+        if !self.allows_edit(&range, replacement) {
+            return;
+        }
         let changed = !range.is_empty() || !replacement.is_empty();
         self.text.edit(range, replacement, self.selection, selection);
         if changed {
@@ -332,6 +375,9 @@ impl Field {
     }
 
     fn modify(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        if !self.allows_edit(&range, text) {
+            return;
+        }
         let changed = !range.is_empty() || !text.is_empty();
         let after = Selection::caret(range.start + text.len());
         self.text.edit(range, text, self.selection, after);
@@ -411,6 +457,8 @@ impl Render for Field {
         let text: SharedString = self.text().into();
         let empty = text.is_empty();
         let placeholder = self.placeholder.clone().unwrap_or_default();
+        let suffix = (!self.plain).then(|| self.suffix.clone()).flatten();
+        let has_suffix = suffix.is_some();
         let mark = self.marked.clone();
         let theme = *cx.theme();
         let font_size = if self.large {
@@ -418,13 +466,26 @@ impl Render for Field {
         } else {
             self.font_size()
         };
+        let focused = self.focus.is_focused(window);
+        self.sync_blink(focused, cx);
+        let caret_on = self.caret_on;
         let line_height = self.line_height_override.unwrap_or_else(|| {
             if self.large {
                 px(44.)
             } else if self.compact {
-                px(20.)
+                if self.plain {
+                    px(24.)
+                } else if focused || self.borderless_idle {
+                    px(21.)
+                } else {
+                    px(22.)
+                }
+            } else if self.plain {
+                px(metrics::FIELD_H)
+            } else if focused || self.borderless_idle {
+                px(metrics::FIELD_H - 3.)
             } else {
-                px(30.)
+                px(metrics::FIELD_H - 2.)
             }
         });
         let height = if self.large {
@@ -432,20 +493,18 @@ impl Render for Field {
         } else if self.inline {
             line_height
         } else if self.compact {
-            px(22.)
+            px(24.)
         } else {
             px(metrics::FIELD_H)
         };
         let plain = self.plain;
+        let borderless_idle = self.borderless_idle;
         let inline = self.inline;
         let compact = self.compact;
         let weight = self.weight;
         let alignment = self.alignment;
         let text_color = self.text_color_override.unwrap_or(theme.text.primary);
         let family = self.font_family();
-        let focused = self.focus.is_focused(window);
-        self.sync_blink(focused, cx);
-        let caret_on = self.caret_on;
         let line_color = if focused {
             theme.accent.primary
         } else {
@@ -469,13 +528,47 @@ impl Render for Field {
                 el.px(px(0.)).py(px(0.)).bg(transparent_black()).rounded(px(0.))
             })
             .when(!plain, |el| {
-                el.border_1()
-                    .border_color(line_color)
-                    .rounded(px(if compact { 4. } else { 6. }))
-                    .px(px(if compact { 6. } else { 10. }))
-                    .bg(theme.surfaces.panel_bg)
+                // 聚焦态加粗至 1.5px 并加大圆角以削弱边缘锯齿；水平内边距同步补偿 0.5px 防止文字跳动。
+                let radius = px(if compact { 6. } else { 8. });
+                let use_thick_border = focused || borderless_idle;
+                let pad_x = if compact {
+                    if has_suffix {
+                        if use_thick_border { px(5.5) } else { px(6.) }
+                    } else if use_thick_border {
+                        px(7.5)
+                    } else {
+                        px(8.)
+                    }
+                } else if use_thick_border {
+                    px(9.5)
+                } else {
+                    px(10.)
+                };
+                let bg_color = if borderless_idle && !focused {
+                    transparent_black()
+                } else {
+                    theme.surfaces.panel_bg.into()
+                };
+                let border_color = if borderless_idle && !focused {
+                    transparent_black()
+                } else {
+                    line_color.into()
+                };
+                let hover_bg = crate::ui::theme::fade(
+                    theme.text.primary,
+                    if theme.dark { 0.06 } else { 0.045 },
+                );
+                el.when(use_thick_border, |el| el.border(px(1.5)))
+                    .when(!use_thick_border, |el| el.border_1())
+                    .border_color(border_color)
+                    .rounded(radius)
+                    .px(pad_x)
+                    .bg(bg_color)
+                    .when(borderless_idle && !focused, |el| {
+                        el.hover(move |s| s.bg(hover_bg))
+                    })
+                    .when(has_suffix, |el| el.flex().items_center().gap(px(2.)))
             })
-            .when(focused && !plain, |el| el.shadow(theme.shadow_focus_ring()))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -673,7 +766,12 @@ impl Render for Field {
                         }
                         let _ = line.paint(shifted.origin, line_height, window, cx);
                         if let Some(hint) = hint {
-                            let _ = hint.paint(shifted.origin, line_height, window, cx);
+                            let hint_origin = if focus.is_focused(window) {
+                                point(shifted.origin.x + px(4.), shifted.origin.y)
+                            } else {
+                                shifted.origin
+                            };
+                            let _ = hint.paint(hint_origin, line_height, window, cx);
                         }
                         if let Some(mark) = mark {
                             let left = shifted.left() + line.x_for_index(mark.start);
@@ -689,8 +787,18 @@ impl Render for Field {
                         entity.update(cx, |this, _| this.layout = Some((shifted, line)));
                     },
                 )
-                .size_full(),
+                .when(has_suffix, |el| el.flex_1().min_w(px(0.)).h_full())
+                .when(!has_suffix, |el| el.size_full()),
             )
+            .when_some(suffix, |el, unit| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .text_color(theme.text.muted)
+                        .child(unit),
+                )
+            })
     }
 }
 

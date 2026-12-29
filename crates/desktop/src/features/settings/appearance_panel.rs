@@ -3,7 +3,8 @@
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled, div,
+    AnyElement, App, ClickEvent, Context, ElementId, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _,
     px,
 };
 use pumice_storage::{
@@ -15,7 +16,9 @@ use pumice_storage::{
 use super::{SettingsEvent, SettingsView, catalog::SettingId, state::SettingsDropdown};
 use crate::ui::{
     Button, ButtonSize, ButtonVariant, DropdownOption, SegmentedControl, SegmentedOption,
-    SelectRow, SwitchRow, bind_submit_cancel, menu::DropdownSelect, theme::ActiveTheme,
+    SelectRow, SwitchRow, bind_submit_cancel, icons,
+    menu::DropdownSelect,
+    theme::{ActiveTheme, mix},
 };
 
 /// 根据 `SettingId` 渲染「外观」分组下的单项设置行。
@@ -80,6 +83,42 @@ fn render_theme_appearance(view: &SettingsView, cx: &mut Context<SettingsView>) 
     .detail("选择跟随系统外观，或手动固定为浅色、深色主题")
     .options(options)
     .into_any_element()
+}
+
+fn render_stepper_button(
+    id: impl Into<ElementId>,
+    icon_path: &'static str,
+    disabled: bool,
+    theme: crate::ui::theme::Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let icon_color = if disabled {
+        theme.text.muted
+    } else {
+        theme.text.primary
+    };
+    let hover_bg = if theme.dark {
+        mix(theme.surfaces.panel_bg, theme.text.primary, 0.14)
+    } else {
+        mix(theme.surfaces.window_bg, theme.text.primary, 0.09)
+    };
+    div()
+        .id(id.into())
+        .w(px(24.))
+        .h(px(24.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .when(disabled, |el| el.opacity(0.42))
+        .when(!disabled, |el| {
+            el.cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(on_click)
+        })
+        .child(icons::icon(icon_path, 12., icon_color))
+        .into_any_element()
 }
 
 fn render_font_size(view: &SettingsView, cx: &mut Context<SettingsView>) -> AnyElement {
@@ -172,7 +211,8 @@ fn render_font_size(view: &SettingsView, cx: &mut Context<SettingsView>) -> AnyE
 
     let size_input = bind_submit_cancel(
         div()
-            .w(px(62.))
+            .w(px(56.))
+            .flex_shrink_0()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(view.font_size_field.clone()),
         move |_, cx| {
@@ -197,63 +237,59 @@ fn render_font_size(view: &SettingsView, cx: &mut Context<SettingsView>) -> AnyE
         .pb(px(13.))
         .child(
             div()
+                .flex_1()
+                .min_w(px(0.))
                 .text_size(px(12.))
                 .text_color(theme.text.muted)
-                .child("自定义基准字号（9–24 px，不影响图片与图表）"),
+                .child("基准字号（9–24 px）"),
         )
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(4.))
                 .flex_shrink_0()
-                .child(
-                    Button::new("font-size-dec", "−")
-                        .variant(ButtonVariant::Secondary)
-                        .size(ButtonSize::Sm)
-                        .disabled(current_px <= MIN_CUSTOM_FONT_SIZE)
-                        .on_click(move |_, _, cx| {
-                            dec_entity.update(cx, |this, cx| {
-                                let next = this
-                                    .display
-                                    .effective_custom_font_size()
-                                    .saturating_sub(1)
-                                    .max(MIN_CUSTOM_FONT_SIZE);
-                                this.display.custom_font_size = next;
-                                let text = next.to_string();
-                                this.font_size_field.update(cx, |f, cx| f.set(&text, cx));
-                                cx.emit(SettingsEvent::DisplayChanged(this.display));
-                                cx.notify();
-                            });
-                        }),
-                )
+                .child(render_stepper_button(
+                    "font-size-dec",
+                    icons::MINUS,
+                    current_px <= MIN_CUSTOM_FONT_SIZE,
+                    theme,
+                    move |_, _, cx| {
+                        dec_entity.update(cx, |this, cx| {
+                            let next = this
+                                .display
+                                .effective_custom_font_size()
+                                .saturating_sub(1)
+                                .max(MIN_CUSTOM_FONT_SIZE);
+                            this.display.custom_font_size = next;
+                            let text = next.to_string();
+                            this.font_size_field.update(cx, |f, cx| f.set(&text, cx));
+                            cx.emit(SettingsEvent::DisplayChanged(this.display));
+                            cx.notify();
+                        });
+                    },
+                ))
                 .child(size_input)
-                .child(
-                    Button::new("font-size-inc", "+")
-                        .variant(ButtonVariant::Secondary)
-                        .size(ButtonSize::Sm)
-                        .disabled(current_px >= MAX_CUSTOM_FONT_SIZE)
-                        .on_click(move |_, _, cx| {
-                            inc_entity.update(cx, |this, cx| {
-                                let next = this
-                                    .display
-                                    .effective_custom_font_size()
-                                    .saturating_add(1)
-                                    .min(MAX_CUSTOM_FONT_SIZE);
-                                this.display.custom_font_size = next;
-                                let text = next.to_string();
-                                this.font_size_field.update(cx, |f, cx| f.set(&text, cx));
-                                cx.emit(SettingsEvent::DisplayChanged(this.display));
-                                cx.notify();
-                            });
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(theme.text.muted)
-                        .child("px"),
-                ),
+                .child(render_stepper_button(
+                    "font-size-inc",
+                    icons::PLUS,
+                    current_px >= MAX_CUSTOM_FONT_SIZE,
+                    theme,
+                    move |_, _, cx| {
+                        inc_entity.update(cx, |this, cx| {
+                            let next = this
+                                .display
+                                .effective_custom_font_size()
+                                .saturating_add(1)
+                                .min(MAX_CUSTOM_FONT_SIZE);
+                            this.display.custom_font_size = next;
+                            let text = next.to_string();
+                            this.font_size_field.update(cx, |f, cx| f.set(&text, cx));
+                            cx.emit(SettingsEvent::DisplayChanged(this.display));
+                            cx.notify();
+                        });
+                    },
+                )),
         );
 
     div()
@@ -357,8 +393,8 @@ fn render_content_width(view: &SettingsView, cx: &mut Context<SettingsView>) -> 
     let comfort_entity = entity.clone();
     let full_entity = entity.clone();
     let custom_entity = entity.clone();
-    let mode_control = div().w(px(240.)).flex_shrink_0().child(
-        SegmentedControl::new("appearance-content-width-mode", active_idx, 240.)
+    let mode_control = div().w(px(210.)).flex_shrink_0().child(
+        SegmentedControl::new("appearance-content-width-mode", active_idx, 210.)
             .option(SegmentedOption::new(
                 "content-width-comfortable",
                 "适合",
@@ -436,7 +472,7 @@ fn render_content_width(view: &SettingsView, cx: &mut Context<SettingsView>) -> 
                         .text_size(px(12.))
                         .line_height(px(17.))
                         .text_color(theme.text.muted)
-                        .child("适合为 68%（窄屏保底 640 px），铺满占满可用宽，或自定义 40%–100% 占比"),
+                        .child("适合、铺满或自定义占比（40%–100%）"),
                 ),
         )
         .child(mode_control);
@@ -452,7 +488,8 @@ fn render_content_width(view: &SettingsView, cx: &mut Context<SettingsView>) -> 
 
     let pct_input = bind_submit_cancel(
         div()
-            .w(px(62.))
+            .w(px(54.))
+            .flex_shrink_0()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(view.content_width_field.clone()),
         move |_, cx| {
@@ -478,65 +515,61 @@ fn render_content_width(view: &SettingsView, cx: &mut Context<SettingsView>) -> 
         .pb(px(13.))
         .child(
             div()
+                .flex_1()
+                .min_w(px(0.))
                 .text_size(px(12.))
                 .text_color(theme.text.muted)
-                .child("自定义正文占编辑区可用宽度的百分比（40%–100%，同时作用于实时与源码模式）"),
+                .child("正文占比（40%–100%）"),
         )
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(4.))
                 .flex_shrink_0()
-                .child(
-                    Button::new("content-width-dec", "−")
-                        .variant(ButtonVariant::Secondary)
-                        .size(ButtonSize::Sm)
-                        .disabled(current_pct <= MIN_CONTENT_WIDTH_PERCENT)
-                        .on_click(move |_, _, cx| {
-                            dec_entity.update(cx, |this, cx| {
-                                let next = this
-                                    .display
-                                    .effective_content_width_percent()
-                                    .saturating_sub(CONTENT_WIDTH_STEP)
-                                    .max(MIN_CONTENT_WIDTH_PERCENT);
-                                this.display.content_width_percent = next;
-                                let text = next.to_string();
-                                this.content_width_field
-                                    .update(cx, |f, cx| f.set(&text, cx));
-                                cx.emit(SettingsEvent::DisplayChanged(this.display));
-                                cx.notify();
-                            });
-                        }),
-                )
+                .child(render_stepper_button(
+                    "content-width-dec",
+                    icons::MINUS,
+                    current_pct <= MIN_CONTENT_WIDTH_PERCENT,
+                    theme,
+                    move |_, _, cx| {
+                        dec_entity.update(cx, |this, cx| {
+                            let next = this
+                                .display
+                                .effective_content_width_percent()
+                                .saturating_sub(CONTENT_WIDTH_STEP)
+                                .max(MIN_CONTENT_WIDTH_PERCENT);
+                            this.display.content_width_percent = next;
+                            let text = next.to_string();
+                            this.content_width_field
+                                .update(cx, |f, cx| f.set(&text, cx));
+                            cx.emit(SettingsEvent::DisplayChanged(this.display));
+                            cx.notify();
+                        });
+                    },
+                ))
                 .child(pct_input)
-                .child(
-                    Button::new("content-width-inc", "+")
-                        .variant(ButtonVariant::Secondary)
-                        .size(ButtonSize::Sm)
-                        .disabled(current_pct >= MAX_CONTENT_WIDTH_PERCENT)
-                        .on_click(move |_, _, cx| {
-                            inc_entity.update(cx, |this, cx| {
-                                let next = this
-                                    .display
-                                    .effective_content_width_percent()
-                                    .saturating_add(CONTENT_WIDTH_STEP)
-                                    .min(MAX_CONTENT_WIDTH_PERCENT);
-                                this.display.content_width_percent = next;
-                                let text = next.to_string();
-                                this.content_width_field
-                                    .update(cx, |f, cx| f.set(&text, cx));
-                                cx.emit(SettingsEvent::DisplayChanged(this.display));
-                                cx.notify();
-                            });
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(theme.text.muted)
-                        .child("%"),
-                ),
+                .child(render_stepper_button(
+                    "content-width-inc",
+                    icons::PLUS,
+                    current_pct >= MAX_CONTENT_WIDTH_PERCENT,
+                    theme,
+                    move |_, _, cx| {
+                        inc_entity.update(cx, |this, cx| {
+                            let next = this
+                                .display
+                                .effective_content_width_percent()
+                                .saturating_add(CONTENT_WIDTH_STEP)
+                                .min(MAX_CONTENT_WIDTH_PERCENT);
+                            this.display.content_width_percent = next;
+                            let text = next.to_string();
+                            this.content_width_field
+                                .update(cx, |f, cx| f.set(&text, cx));
+                            cx.emit(SettingsEvent::DisplayChanged(this.display));
+                            cx.notify();
+                        });
+                    },
+                )),
         );
 
     div()

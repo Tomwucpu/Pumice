@@ -211,7 +211,7 @@ pub struct SidebarState {
 
 impl SidebarState {
     pub fn new(settings: &SidebarSettings, cx: &mut Context<super::SidebarView>) -> Self {
-        let search_field = cx.new(|cx| Field::new("", cx).placeholder("搜索文件内容…").compact());
+        let search_field = cx.new(|cx| Field::new("", cx).placeholder("搜索文件内容…"));
         let raw_w = if settings.width.is_finite() && settings.width > 0.0 {
             settings.width
         } else {
