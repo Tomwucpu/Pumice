@@ -356,6 +356,26 @@ impl EditorView {
             if reveal_running {
                 window.request_animation_frame();
             }
+            if let Some(gap_anim) = self.editor.layout_gap_anim {
+                let (_, running) = gap_anim.sample(now);
+                let line = gap_anim.line;
+                if !running {
+                    self.editor.layout_gap_anim = None;
+                }
+                if !self.editor.source && line < self.editor.doc.line_count() {
+                    let offset = self.editor.doc.line_start(line);
+                    let item_ix = self.editor.item_at(offset);
+                    if item_ix < self.editor.list_len() {
+                        let width = self.fallback_content_width();
+                        let estimate = self.estimate_item_height(item_ix, width);
+                        self.editor.heights.splice(item_ix..item_ix + 1, vec![estimate]);
+                        self.editor.list.splice(item_ix..item_ix + 1, 1);
+                    }
+                }
+                if running {
+                    window.request_animation_frame();
+                }
+            }
         }
         if let Some(scroll_anim) = self.editor.scroll_anim.clone() {
             let max_scroll = self.editor.estimated_max_scroll(viewport_h);

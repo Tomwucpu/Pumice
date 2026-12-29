@@ -215,6 +215,29 @@ impl EntityInputHandler for EditorView {
             self.replace_with_selection(range, &inserted, after, cx);
             return;
         }
+        // 实时模式多字符 IME 落字到可见空段且下一行非空时，自动补 1 个同容器分隔空行。
+        if !self.editor.source
+            && !self.editor.is_large_plain_mode()
+            && range.is_empty()
+            && !text.trim().is_empty()
+            && !text.ends_with(['\r', '\n'])
+        {
+            let full_text = self.editor.doc.snapshot().to_string();
+            if let Some(sep) = pumice_core::empty_paragraph_trailing_separator(
+                &full_text,
+                range.start,
+                Some(&self.editor.parsed),
+                self.effective_edit_options(),
+            ) {
+                self.replace_with_selection(
+                    range.clone(),
+                    &format!("{text}{sep}"),
+                    Selection::caret(range.start + text.len()),
+                    cx,
+                );
+                return;
+            }
+        }
         self.replace(range, text, cx);
     }
 

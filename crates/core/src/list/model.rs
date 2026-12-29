@@ -255,12 +255,16 @@ pub struct ListEdit {
     pub selection: Selection,
 }
 
-/// 列表项在当前层级中的位置分类（供退格级联决定：退出/上移还是转为前驱续段）。
+/// 列表项在当前层级中的位置分类（供退格级联决定：前驱空兄弟删除、解包或转前驱子段）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ListItemPosition {
     TopFirst,
     NestedFirst,
-    NonFirst { prev_content_indent: String },
+    NonFirst {
+        prev_content_indent: String,
+        /// 前驱同级兄弟是否为无子树的空列表项（对齐 Typora `v()` 优先删除空兄弟项）。
+        prev_is_empty_leaf: bool,
+    },
 }
 
 /// 计算字符串中 `>` 引用标记的层数。
@@ -589,10 +593,12 @@ pub(crate) struct DocLine {
     pub(crate) raw_end: usize,
     /// 位于围栏代码块或 YAML Front Matter 内部。
     pub(crate) in_literal: bool,
-    /// 顶层空白行（`quote_depth == 0` 且仅含空白）。
+    /// 顶层裸空白行（`quote_depth == 0` 且无缩进内容）。
     pub(crate) is_blank: bool,
-    /// 引用内空白分隔行（`quote_depth > 0` 且 `>` 之后仅含空白）。
+    /// 引用内裸空白分隔行（`quote_depth > 0` 且 `>` 后无缩进内容）。
     pub(crate) is_quote_blank: bool,
+    /// 列表项内的纯缩进空续行/空子段（如 `"  "` 或 `">   "`），归属列表项内部而非顶层块间隔。
+    pub(crate) is_indented_blank: bool,
     /// 行首引用前缀（含每级后的空白）。
     pub(crate) quote: String,
     /// 行首引用层数（`>` 个数）。
@@ -906,7 +912,9 @@ impl<'a> ListDoc<'a> {
                 }
             }
 
-            let is_blank = no_cr.trim().is_empty();
+            let is_blank = no_cr.is_empty();
+            let is_top_indented_blank =
+                !in_literal && !is_blank && no_cr.bytes().all(|b| b == b' ' || b == b'\t');
             let line = if in_literal || is_blank {
                 DocLine {
                     start: pos,
@@ -915,6 +923,7 @@ impl<'a> ListDoc<'a> {
                     in_literal,
                     is_blank,
                     is_quote_blank: false,
+                    is_indented_blank: false,
                     quote: String::new(),
                     quote_depth: 0,
                     indent_str: String::new(),
@@ -926,6 +935,29 @@ impl<'a> ListDoc<'a> {
                     delimiter: '.',
                     body_byte: 0,
                     content_col: 0,
+                    is_heading_or_rule: false,
+                }
+            } else if is_top_indented_blank {
+                let ws_cols = indent_columns_cm(no_cr);
+                DocLine {
+                    start: pos,
+                    end,
+                    raw_end,
+                    in_literal: false,
+                    is_blank: false,
+                    is_quote_blank: false,
+                    is_indented_blank: true,
+                    quote: String::new(),
+                    quote_depth: 0,
+                    indent_str: no_cr.to_owned(),
+                    indent_cols: ws_cols,
+                    marker: String::new(),
+                    kind: None,
+                    task: None,
+                    ordered_num: None,
+                    delimiter: '.',
+                    body_byte: no_cr.len(),
+                    content_col: ws_cols,
                     is_heading_or_rule: false,
                 }
             } else if let Some(pre) = parse_prefix(no_cr) {
@@ -942,6 +974,7 @@ impl<'a> ListDoc<'a> {
                         in_literal: false,
                         is_blank: false,
                         is_quote_blank: false,
+                        is_indented_blank: false,
                         quote: pre.quote,
                         quote_depth: q_depth,
                         indent_str: pre.indent,
@@ -957,14 +990,16 @@ impl<'a> ListDoc<'a> {
                     }
                 } else {
                     let after_q = &no_cr[pre.quote.len()..];
-                    let is_quote_blank = q_depth > 0 && after_q.trim().is_empty();
+                    let ws_only = after_q.trim().is_empty();
+                    let is_indented_blank = q_depth > 0 && ws_only && !after_q.is_empty();
+                    let is_quote_blank = q_depth > 0 && ws_only && after_q.is_empty();
                     let ws_len = after_q
                         .bytes()
                         .take_while(|b| matches!(b, b' ' | b'\t'))
                         .count();
                     let ws_str = after_q[..ws_len].to_owned();
                     let ws_cols = indent_columns_cm(&ws_str);
-                    let hr = !is_quote_blank && is_heading_or_rule_line(&after_q[ws_len..]);
+                    let hr = !ws_only && is_heading_or_rule_line(&after_q[ws_len..]);
                     DocLine {
                         start: pos,
                         end,
@@ -972,6 +1007,7 @@ impl<'a> ListDoc<'a> {
                         in_literal: false,
                         is_blank: false,
                         is_quote_blank,
+                        is_indented_blank,
                         quote: pre.quote,
                         quote_depth: q_depth,
                         indent_str: ws_str,
@@ -1001,6 +1037,7 @@ impl<'a> ListDoc<'a> {
                     in_literal: false,
                     is_blank: false,
                     is_quote_blank: false,
+                    is_indented_blank: false,
                     quote: String::new(),
                     quote_depth: 0,
                     indent_str: ws_str,
@@ -1029,6 +1066,7 @@ impl<'a> ListDoc<'a> {
                 in_literal: in_fence.is_some(),
                 is_blank: true,
                 is_quote_blank: false,
+                is_indented_blank: false,
                 quote: String::new(),
                 quote_depth: 0,
                 indent_str: String::new(),
@@ -1374,6 +1412,65 @@ impl<'a> ListDoc<'a> {
         }
         (first, end)
     }
+
+    /// 判断 `line_idx` 是否位于所属列表项 `owner_idx` 的第 1 个段落内
+    ///（用于精准区分“第 1 段软换行续行”与“第 2+ 松散子段落”）。
+    pub(crate) fn is_first_paragraph_in_item(&self, owner_idx: usize, line_idx: usize) -> bool {
+        if line_idx < owner_idx || line_idx >= self.lines.len() {
+            return false;
+        }
+        if line_idx == owner_idx {
+            return true;
+        }
+        let qd = self.lines[owner_idx].quote_depth;
+        !(owner_idx + 1..line_idx).any(|i| {
+            let l = &self.lines[i];
+            l.is_gap_for(qd) || l.is_indented_blank || l.is_item() || l.in_literal
+        })
+    }
+
+    /// 判断 `line_idx` 是否位于当前 `quote_depth` 引用块的第 1 个子块首行
+    ///（仅首段首行按 `Backspace` 解除一层引用，第 2+ 段首行与软换行续行均合并回上行并留在引用内）。
+    pub(crate) fn is_first_paragraph_in_quote(&self, line_idx: usize, quote_depth: usize) -> bool {
+        if quote_depth == 0 || line_idx >= self.lines.len() {
+            return false;
+        }
+        let (q_first, _) = self.quote_block_bounds(line_idx, quote_depth);
+        if line_idx == q_first {
+            return true;
+        }
+        line_idx == q_first + 1 && self.lines[q_first].is_gap_for(quote_depth)
+    }
+
+    /// 判断纯空引用行 `> ` 是否为紧贴上方非空同层引用段落的软换行空行（由 `Shift+Enter` 产生），
+    /// 区别于真正独立的空引用段（如 `> a\n>\n> ` 或孤立 `> `）。
+    pub(crate) fn is_quote_soft_break_blank(&self, line_idx: usize) -> bool {
+        let Some(cur) = self.lines.get(line_idx) else {
+            return false;
+        };
+        if line_idx == 0 || cur.in_literal || !cur.is_quote_blank || cur.quote_depth == 0 {
+            return false;
+        }
+        let prev = &self.lines[line_idx - 1];
+        !prev.in_literal
+            && !prev.is_blank
+            && !prev.is_quote_blank
+            && !prev.is_indented_blank
+            && !prev.is_item()
+            && prev.quote_depth == cur.quote_depth
+    }
+
+    /// 统一计算列表项 `owner_idx` 子段落/续行的源文前缀（含引用前缀与 CommonMark 正文列缩进）。
+    pub(crate) fn list_item_child_indent(&self, owner_idx: usize, opts: IndentOptions) -> String {
+        let owner = &self.lines[owner_idx];
+        let raw = &self.text[owner.start..owner.end];
+        if let Some(pre) = parse_prefix(raw)
+            && !pre.marker.is_empty()
+        {
+            return pre.item_continuation_indent(opts);
+        }
+        format!("{}{}", owner.quote, " ".repeat(owner.content_col))
+    }
 }
 
 /// 单行前缀改写记录：把 `line.start..line.start + old_prefix_len` 替换为 `new_prefix`。
@@ -1565,8 +1662,11 @@ pub(crate) fn classify_list_item_position(
         } else {
             " ".repeat(doc.lines[prev].content_col)
         };
+        let prev_is_empty_leaf =
+            doc.lines[prev].is_empty_item(text) && doc.subtree_end(prev) == prev;
         Some(ListItemPosition::NonFirst {
             prev_content_indent,
+            prev_is_empty_leaf,
         })
     } else if doc.find_parent_item(idx).is_some() {
         Some(ListItemPosition::NestedFirst)

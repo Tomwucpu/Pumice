@@ -634,7 +634,8 @@ impl EditorView {
                         return;
                     };
                     if include_own_gap {
-                        frame.pending_gap += node.gap_before;
+                        frame.pending_gap +=
+                            self.animated_gap_for_line(node.first_line, node.gap_before);
                     }
                     // 开启「忽略连续空格与单个换行」时，实时模式将普通多行正文段落合并为单一流式排版块。
                     let can_merge_paragraph = !self.editor.source
@@ -1075,7 +1076,8 @@ impl EditorView {
         frames: &mut Vec<RenderFrame<'a>>,
         root_el: &mut Option<AnyElement>,
     ) {
-        let effective_gap = node.gap_before + extra_gap;
+        let effective_gap =
+            self.animated_gap_for_line(node.first_line, node.gap_before + extra_gap);
         match block_list_layout(node.kind) {
             BlockListLayout::FlatTransparent => {
                 tasks.push(RenderTask::EnterFlat {
@@ -1140,6 +1142,18 @@ impl EditorView {
                 );
             }
         }
+    }
+
+    /// 返回某行在叠加轻量垂直过渡动画后的瞬时段前距。
+    #[inline]
+    pub(super) fn animated_gap_for_line(&self, line: usize, base_gap: f32) -> f32 {
+        let Some(gap_anim) = self.editor.layout_gap_anim else {
+            return base_gap;
+        };
+        if gap_anim.line != line {
+            return base_gap;
+        }
+        (base_gap + gap_anim.sample(std::time::Instant::now()).0).max(0.0)
     }
 
     /// 展开单个非扁平块本体（引用块链、叶子卡片或通用容器）；所有子节点一律压入显式工作栈。

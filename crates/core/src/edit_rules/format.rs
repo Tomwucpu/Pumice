@@ -1005,15 +1005,20 @@ fn plan_insert_paragraph_after(
     }
     if let Some(after_first) = strip_leading_newline(tail) {
         if after_first.is_empty() {
-            // 文末孤立单换行（如 `"- a\n"`）：补齐 1 个换行，使新空段按 `\n\n` 规则可见。
+            // 文末孤立单换行（如 `"- a\n"`）：补齐 1 个换行，使新空段在线性 `k - 1` 规则下可见。
             let end = text.len();
             return edit(end..end, nl, end + nl.len());
         }
+        let first_nl_len = tail.len() - after_first.len();
         if strip_leading_newline(after_first).is_some() {
-            let replacement = format!("{nl}{nl}");
-            let caret = block.end + replacement.len();
-            return edit(block.end..block.end, replacement, caret);
+            // 块后已有 `\n\n` 分隔：在线性 `k - 1` 模型下只需补 1 个换行即新增 1 个可见空段。
+            let caret = block.end + nl.len() + first_nl_len;
+            return edit(block.end..block.end, nl, caret);
         }
+        // 块后紧接单换行与下一非空行：插入 2 个换行（共 3 个换行 = 1 个隐藏分隔 + 1 个可见空段）。
+        let replacement = format!("{nl}{nl}");
+        let caret = block.end + replacement.len();
+        return edit(block.end..block.end, replacement, caret);
     }
     let replacement = format!("{nl}{nl}{nl}");
     let caret = block.end + nl.len() * 2;
@@ -1635,7 +1640,7 @@ mod tests {
         // 多行代码块下方插入段落时跳过整块而不是插进代码中间。
         let code = "```rust\nlet a = 1;\n```\n\n下一段";
         let (out, sel) = apply(code, Selection::caret(10), FormatCmd::InsertParagraphAfter);
-        assert_eq!(out, "```rust\nlet a = 1;\n```\n\n\n\n下一段");
+        assert_eq!(out, "```rust\nlet a = 1;\n```\n\n\n下一段");
         assert_eq!(sel, Selection::caret("```rust\nlet a = 1;\n```\n\n".len()));
 
         // 有序/无序/嵌套列表内按 Ctrl+Enter（InsertParagraphAfter）在列表下方新建独立段落块，

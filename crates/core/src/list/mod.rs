@@ -29,7 +29,7 @@ pub use visibility::{
     plan_exit_to_visible_empty_paragraph,
 };
 
-pub(crate) use model::{ListItemPosition, classify_list_item_position};
+pub(crate) use model::{ListDoc, ListItemPosition, classify_list_item_position};
 
 #[cfg(test)]
 mod tests {
@@ -517,7 +517,7 @@ mod tests {
         assert!(is_quote_separator_visible_in_run(2, 1, 3, 0, 3));
         assert!(!is_quote_separator_visible_in_run(1, 1, 4, 0, 5));
         assert!(is_quote_separator_visible_in_run(2, 1, 4, 0, 5));
-        assert!(!is_quote_separator_visible_in_run(3, 1, 4, 0, 5));
+        assert!(is_quote_separator_visible_in_run(3, 1, 4, 0, 5));
 
         let eof = plan_exit_to_visible_empty_paragraph("- a\n- ", 4..6, "", "\n");
         let mut out_eof = String::from("- a\n- ");
@@ -528,13 +528,13 @@ mod tests {
         let mid = plan_exit_to_visible_empty_paragraph("- a\n- \n- b", 4..6, "", "\n");
         let mut out_mid = String::from("- a\n- \n- b");
         out_mid.replace_range(mid.range, &mid.replacement);
-        assert_eq!(out_mid, "- a\n\n\n\n- b");
+        assert_eq!(out_mid, "- a\n\n\n- b");
         assert_eq!(mid.selection, Selection::caret(5));
 
         let q_mid = plan_exit_to_visible_empty_paragraph("> - a\n> - \n> - b", 6..10, "> ", "\n");
         let mut out_q = String::from("> - a\n> - \n> - b");
         out_q.replace_range(q_mid.range, &q_mid.replacement);
-        assert_eq!(out_q, "> - a\n>\n> \n>\n> - b");
+        assert_eq!(out_q, "> - a\n>\n> \n> - b");
         assert_eq!(q_mid.selection, Selection::caret("> - a\n>\n> ".len()));
     }
 
@@ -559,24 +559,29 @@ mod tests {
             "- 宽松项 1 第一段\n\n  宽松项 1 第二段\n\n- 缩进 4 空格的子项"
         );
 
-        // 2. 行首 Backspace 识别为 NestedFirst 并退级到一级。
+        // 2. 行首 Backspace 识别为 NestedFirst，严格按 Typora upStream 解包为父项松散子段落。
         let md = crate::Markdown::parse(loose);
         let erase = crate::plan_erase(loose, Selection::caret(sub_body), &md, false)
-            .expect("行首退格应退级 4 空格子项");
+            .expect("行首退格应解包 4 空格子项为父项子段");
         let mut erased = loose.to_owned();
         erased.replace_range(erase.range, &erase.replacement);
         assert_eq!(
             erased,
-            "- 宽松项 1 第一段\n\n  宽松项 1 第二段\n\n- 缩进 4 空格的子项"
+            "- 宽松项 1 第一段\n\n  宽松项 1 第二段\n\n  缩进 4 空格的子项"
         );
 
-        // 3. 空 4 空格子项按 Enter 退级为一级空项而非直接退出列表。
+        // 3. 空 4 空格子项按 Enter 严格按 Typora upStream 先变为父项可见空子段，再按 Enter 升为一级空项。
         let empty_sub = "- 宽松项 1 第一段\n\n  宽松项 1 第二段\n\n    - ";
         let md_empty = crate::Markdown::parse(empty_sub);
-        let enter = crate::plan_enter(empty_sub, Selection::caret(empty_sub.len()), &md_empty, false);
-        let mut entered = empty_sub.to_owned();
-        entered.replace_range(enter.range, &enter.replacement);
-        assert_eq!(entered, "- 宽松项 1 第一段\n\n  宽松项 1 第二段\n\n- ");
+        let enter1 = crate::plan_enter(empty_sub, Selection::caret(empty_sub.len()), &md_empty, false);
+        let mut entered1 = empty_sub.to_owned();
+        entered1.replace_range(enter1.range, &enter1.replacement);
+        assert_eq!(entered1, "- 宽松项 1 第一段\n\n  宽松项 1 第二段\n\n  ");
+        let md_empty2 = crate::Markdown::parse(&entered1);
+        let enter2 = crate::plan_enter(&entered1, enter1.selection, &md_empty2, false);
+        let mut entered2 = entered1.clone();
+        entered2.replace_range(enter2.range, &enter2.replacement);
+        assert_eq!(entered2, "- 宽松项 1 第一段\n\n  宽松项 1 第二段\n- ");
 
         // 4. 从深层嵌套退回一级续段后再起 4 空格子项：父项是一级而非已结束的二级。
         let deep_return = "- L1\n  - L2\n    - L3\n\n  L1 续段\n\n    - 子项";

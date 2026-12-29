@@ -1,15 +1,27 @@
 //! 回车分块、原子锁定围栏/公式/YAML/分割线/TOC/表格、列表续写与退出容器规则。
 
 use super::{
-    EditOptions, EditPlan, apply_renumber_tail, count_blank_lines_before, edit, effective_newline,
+    EditOptions, EditPlan, apply_renumber_tail, edit, effective_newline,
     next_line_is_non_empty, plan_visible_blank_line_enter, plan_visible_blank_paragraph_before,
     replace,
 };
-use crate::list::ops::{next_list_item_prefix, plan_empty_item_enter, plan_empty_quote_enter};
+use crate::list::ListDoc;
+use crate::list::ops::{
+    next_list_item_prefix, plan_empty_quote_enter, plan_list_subparagraph_enter,
+    plan_upstream_item,
+};
 use crate::{
     BlockKind, Continuation, LinePrefix, Markdown, OrderedListStyle, Selection,
     continuation_with_style, parse_prefix,
 };
+
+/// 回车触发模式：普通回车、软换行（`Shift+Enter`）与项内/引用内分段（`Ctrl+Enter`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnterMode {
+    Normal,
+    Soft,
+    Ctrl,
+}
 
 /// 判断整行（去掉首尾空白后）是否为 CommonMark 水平分割线（3+ 同款 `-`/`*`/`_`，中间允许空格/制表符）。
 fn is_ascii_hr_line(trimmed: &str) -> bool {
@@ -370,29 +382,30 @@ fn is_non_paragraph_soft_break_line(
 }
 
 /// 返回某一行在所属段落内的 `(内容起点偏移, 拆段分隔符, 引用深度, 是否为列表项首行)`。
+/// 列表与引用内拆段统一使用无脏尾随空格的标准分隔行（顶层 `\n`、引用内 `\n>`）。
 fn paragraph_line_break_meta(
     start: usize,
     line: &str,
     md: &Markdown,
     nl: &str,
-    opts: &EditOptions,
+    _opts: &EditOptions,
 ) -> (usize, String, usize, bool) {
     if let Some(prefix) = parse_prefix(line) {
         if !prefix.marker.is_empty() {
-            let cont_indent = prefix.item_continuation_indent(opts.indent);
-            return (
-                start + prefix.body_start(),
-                format!("{nl}{cont_indent}"),
-                prefix.quote_depth(),
-                true,
-            );
+            let qdepth = prefix.quote_depth();
+            let sep = if qdepth == 0 {
+                nl.to_owned()
+            } else {
+                format!("{nl}{}", prefix.quote.trim_end())
+            };
+            return (start + prefix.body_start(), sep, qdepth, true);
         }
         if !prefix.quote.is_empty() {
             let qdepth = prefix.quote_depth();
             if !prefix.indent.is_empty() && md.item_depth_on_line(start, line) > 0 {
                 return (
                     start + prefix.quote.len() + prefix.indent.len(),
-                    format!("{nl}{}{}", prefix.quote, prefix.indent),
+                    format!("{nl}{}", prefix.quote.trim_end()),
                     qdepth,
                     false,
                 );
@@ -410,12 +423,7 @@ fn paragraph_line_break_meta(
         .take_while(|&b| b == b' ' || b == b'\t')
         .count();
     if lead_len > 0 && md.item_depth_on_line(start, line) > 0 {
-        return (
-            start + lead_len,
-            format!("{nl}{}", &line[..lead_len]),
-            0,
-            false,
-        );
+        return (start + lead_len, nl.to_owned(), 0, false);
     }
     (start, nl.to_owned(), 0, false)
 }
@@ -511,7 +519,11 @@ fn plan_adjacent_paragraph_soft_break(
             if prev_qdepth == cur_qdepth && same_owner {
                 let effective_sep = match prev_pre.as_ref() {
                     Some(pre) if !pre.marker.is_empty() => {
-                        format!("{nl}{}", pre.item_continuation_indent(opts.indent))
+                        if pre.quote_depth() == 0 {
+                            nl.to_owned()
+                        } else {
+                            format!("{nl}{}", pre.quote.trim_end())
+                        }
                     }
                     _ => sep,
                 };
@@ -526,16 +538,69 @@ fn plan_adjacent_paragraph_soft_break(
     None
 }
 
+/// 在引用块内按 `Ctrl+Enter` 新建引用内段落（不跳出引用块；支持行中拆分、文末与中段可见空段）。
+fn plan_quote_ctrl_enter(
+    text: &str,
+    r: std::ops::Range<usize>,
+    start: usize,
+    line_raw_end: usize,
+    nl: &str,
+    md: &Markdown,
+) -> Option<EditPlan> {
+    let doc = ListDoc::parse_around(text, r.clone());
+    let idx = doc.line_at_offset(r.start);
+    let cur = doc.lines.get(idx)?;
+    if cur.in_literal || cur.quote_depth == 0 {
+        return None;
+    }
+    if md.alert_on_line(start, line_raw_end).is_some() {
+        let q_prefix = cur.normalized_quote_prefix();
+        return Some(replace(r, &format!("{nl}{q_prefix}")));
+    }
+    let qd = cur.quote_depth;
+    let q_prefix = cur.normalized_quote_prefix();
+    let q_sep = cur.quote_sep();
+    if r.end >= cur.end && doc.line_at_offset(r.end) == idx {
+        let (_, bound_end) = doc.quote_block_bounds(idx, qd);
+        let next_nonblank = (idx + 1..bound_end).find(|&i| !doc.lines[i].is_gap_for(qd));
+        if let Some(next_idx) = next_nonblank {
+            let replace_end = doc.lines[next_idx].start;
+            let head = format!("{nl}{q_sep}{nl}{q_prefix}");
+            let caret = r.start + head.len();
+            let replacement = format!("{head}{nl}{q_sep}{nl}");
+            return Some(edit(r.start..replace_end, replacement, caret));
+        }
+    }
+    Some(replace(r, &format!("{nl}{q_sep}{nl}{q_prefix}")))
+}
+
 pub fn plan_enter(text: &str, sel: Selection, md: &Markdown, soft: bool) -> EditPlan {
     plan_enter_with(text, sel, md, soft, EditOptions::default())
 }
 
-/// 统一回车编辑规划：覆盖 FrontMatter、代码块缩进继承、围栏/公式/YAML/HR/TOC/表格锁定、列表与标题拆分。
+/// 兼容旧签名的回车编辑规划（`soft = true` 等价于 `EnterMode::Soft`，`false` 等价于 `EnterMode::Normal`）。
 pub fn plan_enter_with(
     text: &str,
     sel: Selection,
     md: &Markdown,
     soft: bool,
+    opts: EditOptions,
+) -> EditPlan {
+    let mode = if soft {
+        EnterMode::Soft
+    } else {
+        EnterMode::Normal
+    };
+    plan_enter_mode(text, sel, md, mode, opts)
+}
+
+/// 统一回车编辑规划：支持 `Normal` / `Soft`（`Shift+Enter`）/ `Ctrl`（`Ctrl+Enter`），
+/// 覆盖 FrontMatter、代码块缩进继承、围栏/公式/YAML/HR/TOC/表格锁定、列表项内多段、`upStream` 与引用块分段。
+pub fn plan_enter_mode(
+    text: &str,
+    sel: Selection,
+    md: &Markdown,
+    mode: EnterMode,
     opts: EditOptions,
 ) -> EditPlan {
     let r = sel.range();
@@ -582,9 +647,24 @@ pub fn plan_enter_with(
         return replace(r, &format!("{nl}{container_prefix}{user_indent}"));
     }
 
-    // 3. 软换行（Shift+Enter）：紧邻段内 `\n` 时对标 Typora 1.14.9 直接拆段并跳至下一段起点；
+    // 2.5 `Ctrl+Enter`（对标 Typora 1.14.18 `pressReturn(ctrl=true)`）：
+    // 列表/任务项内新建子段落（不跳出列表）；引用块内新建引用段落（不跳出引用）；普通段落按标准 `\n\n` 分段。
+    if mode == EnterMode::Ctrl {
+        if let Some(plan) = plan_list_subparagraph_enter(text, sel, opts.clone(), nl) {
+            return plan;
+        }
+        if let Some(plan) = plan_quote_ctrl_enter(text, r.clone(), start, line_raw_end, nl, md) {
+            return plan;
+        }
+        if r.is_empty() && line.trim().is_empty() {
+            return plan_visible_blank_line_enter(text, start, line_raw_end, at, nl);
+        }
+        return replace(r, &format!("{nl}{nl}"));
+    }
+
+    // 3. 软换行（Shift+Enter）：紧邻段内 `\n` 时对标 Typora 1.14.18 直接拆段并跳至下一段起点；
     //    其余场景（行中/段末）保持软换行，列表项与列表续行保留内容列缩进。
-    if soft {
+    if mode == EnterMode::Soft {
         if let Some(plan) = plan_adjacent_paragraph_soft_break(
             text,
             r.clone(),
@@ -597,6 +677,28 @@ pub fn plan_enter_with(
             &opts,
         ) {
             return plan;
+        }
+        // 引用块内软换行空行（如 `> a\n> |`）连按第 2 次 `Shift+Enter`：干净拆出引用内新段（无尾随空格分隔行）。
+        if r.is_empty()
+            && let Some(prefix) = parse_prefix(line)
+            && prefix.marker.is_empty()
+            && !prefix.has_content
+            && !prefix.quote.is_empty()
+        {
+            let doc = ListDoc::parse_around(text, at..at);
+            let idx = doc.line_at_offset(at);
+            if doc.is_quote_soft_break_blank(idx)
+                && idx > 0
+                && md
+                    .alert_on_line(doc.lines[idx - 1].start, doc.lines[idx - 1].raw_end)
+                    .is_none()
+            {
+                let q_prefix = doc.lines[idx].normalized_quote_prefix();
+                let q_sep = doc.lines[idx].quote_sep();
+                let replacement = format!("{q_sep}{nl}{q_prefix}");
+                let caret = start + replacement.len();
+                return edit(start..line_raw_end, replacement, caret);
+            }
         }
         if let Some(prefix) = parse_prefix(line) {
             if !prefix.marker.is_empty() {
@@ -621,15 +723,6 @@ pub fn plan_enter_with(
             .count();
         if lead_len > 0 && (md.item_depth_on_line(start, line) > 0 || lead_len == line.len()) {
             return replace(r, &format!("{nl}{}", &line[..lead_len]));
-        }
-        // 段前分隔后的非空行首（如 `abc\ndef` 经 `Enter` 得 `abc\n\n|def` 再按 `Shift+Enter`）：
-        // 下一行已有正文，直接插入 `\` 硬换行标记，使 `def` 留在新段落内且与上方空行 0px 贴合。
-        if r.is_empty() && at == start && !line.trim().is_empty() {
-            let (at_bof, blank_before) = count_blank_lines_before(text, start);
-            let target_parity = usize::from(!at_bof);
-            if blank_before > 0 && blank_before % 2 == target_parity {
-                return edit(r, format!("\\{nl}"), at + 1 + nl.len());
-            }
         }
         return replace(r, nl);
     }
@@ -694,18 +787,13 @@ pub fn plan_enter_with(
                     let prev_start = before.rfind('\n').map_or(0, |i| i + 1);
                     !before[prev_start..].trim().is_empty()
                 });
-        let sep_after = if next_line_is_non_empty(text, end) {
-            nl
-        } else {
-            ""
-        };
         if start > 0 && opts.remap_cjk_punctuation && !prev_non_empty && is_cjk_dash_line(t, 3) {
-            let replacement = format!("---{nl}{nl}{sep_after}");
+            let replacement = format!("---{nl}{nl}");
             let caret = start + 3 + 2 * nl.len();
             return edit(start..line_raw_end, replacement, caret);
         }
         if is_ascii_hr_line(t) {
-            let replacement = format!("{nl}{nl}{sep_after}");
+            let replacement = format!("{nl}{nl}");
             let caret = r.start + 2 * nl.len();
             return edit(r, replacement, caret);
         }
@@ -714,12 +802,7 @@ pub fn plan_enter_with(
         if t.eq_ignore_ascii_case("[toc]")
             || (opts.remap_cjk_punctuation && t.eq_ignore_ascii_case("【toc】"))
         {
-            let sep_after = if next_line_is_non_empty(text, end) {
-                nl
-            } else {
-                ""
-            };
-            let replacement = format!("[TOC]{nl}{nl}{sep_after}");
+            let replacement = format!("[TOC]{nl}{nl}");
             let caret = start + "[TOC]".len() + 2 * nl.len();
             return edit(start..line_raw_end, replacement, caret);
         }
@@ -746,7 +829,7 @@ pub fn plan_enter_with(
         }
     }
 
-    // 5. 列表与引用续写 / 退出（含列表内 Shift+Enter 续行按 Enter 创建同级下一项）。
+    // 5. 列表与引用续写 / 退出（区分“第 1 段软换行续行”与“第 2+ 松散子段落”，严格对齐 Typora 1.14.18）。
     let parsed_prefix = parse_prefix(line);
     if parsed_prefix
         .as_ref()
@@ -762,6 +845,33 @@ pub fn plan_enter_with(
                 ("", &line[..lead])
             }
         };
+        if !cur_indent.is_empty() {
+            let doc = ListDoc::parse_around(text, r.clone());
+            let idx = doc.line_at_offset(at);
+            // 紧贴在更深列表项下方的无空行懒续行（如 `- outer\n  - inner\n  lazy cont`）在 CommonMark 中
+            // 属于 `inner` 第 1 段落，交由 `plan_list_continuation_enter`（优先查 `md.item_mark_on_line`）处理。
+            let is_tight_lazy_cont = idx > 0
+                && !doc.lines[idx - 1].is_gap_for(doc.lines[idx].quote_depth)
+                && !doc.lines[idx - 1].is_indented_blank
+                && doc.lines[idx - 1].indent_cols >= doc.lines[idx].indent_cols
+                && !doc.lines[idx].is_indented_blank;
+            if !is_tight_lazy_cont
+                && let Some(owner_idx) = doc.owning_item(idx)
+                && !doc.is_first_paragraph_in_item(owner_idx, idx)
+            {
+                // 第 2+ 子段落：空子段走 `upStream` 升为同级新列表项，非空子段继续在项内建新子段落。
+                let is_empty_subpara = doc.lines[idx].is_indented_blank
+                    || line[cur_quote.len() + cur_indent.len()..].trim().is_empty();
+                if is_empty_subpara {
+                    if let Some(plan) = plan_upstream_item(text, sel, opts.clone(), nl) {
+                        return plan;
+                    }
+                } else if let Some(plan) = plan_list_subparagraph_enter(text, sel, opts.clone(), nl)
+                {
+                    return plan;
+                }
+            }
+        }
         if let Some(plan) = plan_list_continuation_enter(
             text,
             r.clone(),
@@ -778,15 +888,40 @@ pub fn plan_enter_with(
         }
     }
     if let Some(pre) = parsed_prefix {
-        // 空列表/任务项（顶层/嵌套/引用内）：统一交由核心引擎退级或退出至可见空段。
+        // 空列表/任务项（顶层/嵌套/引用内）：严格按 Typora `upStream` 逐层解包（嵌套先变父项可见空子段）。
         if !pre.marker.is_empty() && pre.is_empty_item(line) {
-            if let Some(plan) = plan_empty_item_enter(text, sel, opts, nl) {
+            if let Some(plan) = plan_upstream_item(text, sel, opts, nl) {
                 return plan;
             }
             return replace(start..line_raw_end, &pre.quote);
         }
-        // 纯空引用行：逐层退出至外层引用或顶层可见空段。
+        // 纯空引用行：先区分由 `Shift+Enter` 产生的软换行空行（结束软换行并在引用内另起新段）
+        // 与真正独立的空引用段（逐层退出引用至可见空段）。
         if pre.marker.is_empty() && !pre.has_content && !pre.quote.is_empty() {
+            let doc = ListDoc::parse_around(text, at..at);
+            let idx = doc.line_at_offset(at);
+            if doc.is_quote_soft_break_blank(idx)
+                && idx > 0
+                && md
+                    .alert_on_line(doc.lines[idx - 1].start, doc.lines[idx - 1].raw_end)
+                    .is_none()
+            {
+                let qd = doc.lines[idx].quote_depth;
+                let q_prefix = doc.lines[idx].normalized_quote_prefix();
+                let q_sep = doc.lines[idx].quote_sep();
+                let (_, bound_end) = doc.quote_block_bounds(idx, qd);
+                let next_nonblank =
+                    (idx + 1..bound_end).find(|&i| !doc.lines[i].is_gap_for(qd));
+                if let Some(next_idx) = next_nonblank {
+                    // 线性 k-1 模型：1 行分隔 `>` + 1 行可见空引用段 `> ` 即精确显示 1 个空段。
+                    let replacement = format!("{q_sep}{nl}{q_prefix}{nl}");
+                    let caret = start + q_sep.len() + nl.len() + q_prefix.len();
+                    return edit(start..doc.lines[next_idx].start, replacement, caret);
+                }
+                let replacement = format!("{q_sep}{nl}{q_prefix}");
+                let caret = start + replacement.len();
+                return edit(start..line_raw_end, replacement, caret);
+            }
             if let Some(plan) = plan_empty_quote_enter(text, sel, nl) {
                 return plan;
             }
@@ -812,6 +947,22 @@ pub fn plan_enter_with(
             if md.alert_on_line(start, line_raw_end).is_some() {
                 return replace(r, &format!("{nl}{}", pre.quote));
             }
+            // 若行尾下方紧邻同层纯空引用分隔行（如 `> a|\n>\n> b`），按线性 k-1 模型仅追加 1 行可见空引用段。
+            if r.is_empty() && at == line_raw_end && line_raw_end < text.len() {
+                let next_start = line_raw_end + 1;
+                let next_raw_end = text[next_start..]
+                    .find('\n')
+                    .map_or(text.len(), |i| next_start + i);
+                let next_line = text[next_start..next_raw_end].trim_end_matches('\r');
+                if crate::list::is_pure_quote_blank_line(next_line)
+                    && crate::list::quote_depth_of(next_line) == pre.quote_depth()
+                {
+                    let q_sep = pre.quote.trim_end();
+                    let replacement = format!("{nl}{q_sep}{nl}{}", pre.quote);
+                    let caret = at + replacement.len();
+                    return edit(at..next_start + next_line.len(), replacement, caret);
+                }
+            }
             return replace(
                 r,
                 &format!("{nl}{}{nl}{}", pre.quote.trim_end(), pre.quote),
@@ -820,8 +971,14 @@ pub fn plan_enter_with(
         if let Some(Continuation::Prefix(next)) =
             continuation_with_style(line, opts.indent, opts.ol_style)
         {
-            let task_suffix = if pre.task.is_some_and(|t| t.has_trailing_space) {
-                "[ ] "
+            // 对标 Typora 1.14.18 `splitAt`：任务项行中拆分继承原勾选态，行尾新建未勾选任务 `[ ] `。
+            let task_suffix = if let Some(task) = pre.task.filter(|t| t.has_trailing_space) {
+                let mid_line_split = r.start > start + pre.body_start() && r.end < line_raw_end;
+                if mid_line_split && task.checked {
+                    "[x] "
+                } else {
+                    "[ ] "
+                }
             } else {
                 ""
             };
@@ -855,6 +1012,10 @@ pub fn plan_enter_with(
         if rest == nl {
             return edit(at..text.len(), format!("{nl}{nl}"), at + 2 * nl.len());
         }
+        // 下方已有至少 1 个分隔空行（如 `a|\n\nb`）：线性 k-1 模型下仅追加 1 个换行，精确新建 1 个可见空段。
+        if rest.starts_with(&format!("{nl}{nl}")) {
+            return edit(at..at, nl, at + 2 * nl.len());
+        }
         if next_line_is_non_empty(text, end) {
             let existing_nl_len = if rest.starts_with("\r\n") {
                 2
@@ -865,6 +1026,10 @@ pub fn plan_enter_with(
             };
             return edit(at..at, nl, at + nl.len() + existing_nl_len);
         }
+    }
+    // 非空段首行行首且上方已有至少 1 个分隔空行（如 `abc\n\n|def`）：线性 k-1 下仅插入 1 个换行，严格 +1 个可见空段。
+    if r.is_empty() && at == start && !line.trim().is_empty() && text[..start].ends_with(&format!("{nl}{nl}")) {
+        return edit(at..at, nl, at + nl.len());
     }
     replace(r, &format!("{nl}{nl}"))
 }
@@ -970,7 +1135,7 @@ mod tests {
         assert_eq!(c2, s2.len());
         assert_caret_on_visible_blank_line(&s2, c2, "paragraph_eof");
 
-        // 2. 两段之间 Shift+Enter → Enter：在两段之间形成可见新段。
+        // 2. 两段之间 Shift+Enter → Enter：在两段之间形成 1 个可见空段（线性 k-1）。
         let (m1, mc1) = apply("abc\n\ndef", 3, true);
         assert_eq!(m1, "abc\n\n\ndef");
         let (m2, mc2) = apply(&m1, mc1, false);
@@ -978,23 +1143,23 @@ mod tests {
         assert_eq!(mc2, "abc\n\n".len());
         assert_caret_on_visible_blank_line(&m2, mc2, "between_paragraphs");
 
-        // 3. 软折行正文行尾 Shift+Enter：对标 Typora 1.14.9，直接拆段并将光标落至 `|def`。
+        // 3. 软折行正文行尾 Shift+Enter：直接拆段并将光标落至 `|def`，再按 Enter 严格新增 1 个可见空段。
         let (b1, bc1) = apply("abc\ndef", 3, true);
         assert_eq!(b1, "abc\n\ndef");
         assert_eq!(bc1, "abc\n\n".len());
         let (b2, bc2) = apply(&b1, bc1, false);
-        assert_eq!(b2, "abc\n\n\n\ndef");
-        assert_eq!(bc2, "abc\n\n\n\n".len());
+        assert_eq!(b2, "abc\n\n\ndef");
+        assert_eq!(bc2, "abc\n\n\n".len());
 
         // 4. 空文档 Shift+Enter → Enter。
         let (e1, ec1) = apply("", 0, true);
         assert_eq!(e1, "\n");
         let (e2, ec2) = apply(&e1, ec1, false);
         assert_eq!(e2, "\n\n");
-        assert_eq!(ec2, 2);
+        assert_eq!(ec2, 1);
         assert_caret_on_visible_blank_line(&e2, ec2, "empty_doc");
 
-        // 5. 连续奇数次 Shift+Enter 及空格后按 Enter。
+        // 5. 连续空行及空格后按 Enter：单换行步进。
         let (o1, oc1) = apply("abc\n\n\n", 6, false);
         assert_eq!(o1, "abc\n\n\n\n");
         assert_caret_on_visible_blank_line(&o1, oc1, "odd_soft_breaks");
@@ -1003,10 +1168,10 @@ mod tests {
         assert_eq!(sp, "abc\n\n");
         assert_caret_on_visible_blank_line(&sp, spc, "soft_break_spaces");
 
-        // 6. 已有可见空段继续按 Enter 保持双换行语义。
+        // 6. 已有可见空段继续按 Enter 按单换行步进新增 1 个可见空段。
         let (v1, vc1) = apply("abc\n\n", 5, false);
-        assert_eq!(v1, "abc\n\n\n\n");
-        assert_eq!(vc1, 7);
+        assert_eq!(v1, "abc\n\n\n");
+        assert_eq!(vc1, 6);
         assert_caret_on_visible_blank_line(&v1, vc1, "visible_empty_para");
     }
 
@@ -1015,12 +1180,12 @@ mod tests {
         // HR / CJK HR / [TOC] 后紧跟非空行时按 Enter，落点不能被隐藏。
         let hr = "Hello\n\n---\nWorld";
         let (out, caret) = apply(hr, "Hello\n\n---".len(), false);
-        assert_eq!(out, "Hello\n\n---\n\n\n\nWorld");
+        assert_eq!(out, "Hello\n\n---\n\n\nWorld");
         assert_caret_on_visible_blank_line(&out, caret, "ascii_hr_before_text");
 
         let four_star_bof = "****\nWorld";
         let (out, caret) = apply(four_star_bof, "****".len(), false);
-        assert_eq!(out, "****\n\n\n\nWorld");
+        assert_eq!(out, "****\n\n\nWorld");
         assert_caret_on_visible_blank_line(&out, caret, "four_star_bof_before_text");
 
         let (out, caret) = apply("****", "****".len(), false);
@@ -1034,12 +1199,12 @@ mod tests {
 
         let cjk_hr = "Hello\n\n———\nWorld";
         let (out, caret) = apply(cjk_hr, "Hello\n\n———".len(), false);
-        assert_eq!(out, "Hello\n\n---\n\n\n\nWorld");
+        assert_eq!(out, "Hello\n\n---\n\n\nWorld");
         assert_caret_on_visible_blank_line(&out, caret, "cjk_hr_before_text");
 
         let toc = "[TOC]\nWorld";
         let (out, caret) = apply(toc, "[TOC]".len(), false);
-        assert_eq!(out, "[TOC]\n\n\n\nWorld");
+        assert_eq!(out, "[TOC]\n\n\nWorld");
         assert_caret_on_visible_blank_line(&out, caret, "toc_before_text");
 
         // ATX 标题行首按 Enter 且上方是单换行 / 奇数空行时，上方新段必须可见。
@@ -1069,7 +1234,7 @@ mod tests {
             (out, plan.selection.head)
         };
 
-        // 1. 正文末尾 Enter → Shift+Enter 保持单换行软续行（0px），输入首字时在上一空行补 `\` 硬换行。
+        // 线性 k - 1 模型下，Enter → Shift+Enter 后输入首字无需插入 `\` 硬换行，上方可见空段天然保留。
         for (ending, nl) in [
             (crate::edit_rules::LineEnding::Lf, "\n"),
             (crate::edit_rules::LineEnding::Crlf, "\r\n"),
@@ -1078,67 +1243,72 @@ mod tests {
             assert_eq!(s1, format!("abc{nl}{nl}"));
             let (s2, c2) = apply_with_nl(&s1, c1, true, ending);
             assert_eq!(s2, format!("abc{nl}{nl}{nl}"));
+            assert_eq!(soft_break_hard_break_anchor(&s2, &(c2..c2)), None);
 
-            let anchor = soft_break_hard_break_anchor(&s2, &(c2..c2)).expect("应识别为待补硬换行的活跃软换行");
-            assert_eq!(anchor, format!("abc{nl}{nl}").len());
-            let mut typed = s2.clone();
-            let mid = typed[anchor..c2].to_owned();
-            typed.replace_range(anchor..c2, &format!("\\{mid}x"));
-            assert_eq!(typed, format!("abc{nl}{nl}\\{nl}x"));
-
+            let typed = format!("{s2}x");
             let md = Markdown::parse(&typed);
             let tree = BlockTree::build(&typed, &md);
             let kinds: Vec<_> = tree.items.iter().map(|b| b.kind).collect();
-            assert_eq!(kinds, vec![TopBlockKind::Paragraph, TopBlockKind::Paragraph]);
-            assert_eq!(tree.items[1].first_line, 2);
-            assert_eq!(tree.items[1].last_line, 3);
-            assert!(
-                md.markers.iter().any(|m| m.block && &typed[m.token.clone()] == "\\"),
-                "硬换行反斜杠应作为隐藏块级标记"
+            assert_eq!(
+                kinds,
+                vec![
+                    TopBlockKind::Paragraph,
+                    TopBlockKind::Empty,
+                    TopBlockKind::Paragraph
+                ]
             );
         }
 
-        // 2. 两段之间 Enter → Shift+Enter → 补 `\` 输入正文，保持在同一段落内。
+        // 2. 两段之间 Enter → Shift+Enter：线性 k-1 下无需 `\`，输入首字自动补分隔空行并保留空段。
         let (m1, mc1) = apply("abc\n\ndef", 3, false);
-        assert_eq!(m1, "abc\n\n\n\ndef");
+        assert_eq!(m1, "abc\n\n\ndef");
         let (m2, mc2) = apply(&m1, mc1, true);
-        assert_eq!(m2, "abc\n\n\n\n\ndef");
-        let m_anchor = soft_break_hard_break_anchor(&m2, &(mc2..mc2)).unwrap();
+        assert_eq!(m2, "abc\n\n\n\ndef");
+        let sep = crate::empty_paragraph_trailing_separator(
+            &m2,
+            mc2,
+            Some(&Markdown::parse(&m2)),
+            EditOptions::default(),
+        )
+        .expect("两段间末空段输字应自动补分隔换行");
         let mut m_typed = m2.clone();
-        let m_mid = m_typed[m_anchor..mc2].to_owned();
-        m_typed.replace_range(m_anchor..mc2, &format!("\\{m_mid}x"));
-        assert_eq!(m_typed, "abc\n\n\\\nx\n\ndef");
+        m_typed.insert_str(mc2, &format!("x{sep}"));
+        assert_eq!(m_typed, "abc\n\n\nx\n\ndef");
         let m_tree = BlockTree::build(&m_typed, &Markdown::parse(&m_typed));
         let m_kinds: Vec<_> = m_tree.items.iter().map(|b| b.kind).collect();
         assert_eq!(
             m_kinds,
             vec![
                 TopBlockKind::Paragraph,
+                TopBlockKind::Empty,
                 TopBlockKind::Paragraph,
                 TopBlockKind::Paragraph,
             ]
         );
-        assert_eq!(m_tree.items[1].first_line, 2);
-        assert_eq!(m_tree.items[1].last_line, 3);
 
-        // 3. 软折行正文 Enter → Shift+Enter：下一行已有正文，直接插入 `\` 硬换行。
+        // 3. 软折行正文 Enter → Shift+Enter：线性 k-1 直接产生可见空段，不注入 `\`。
         let (b1, bc1) = apply("abc\ndef", 3, false);
         assert_eq!(b1, "abc\n\ndef");
         let (b2, bc2) = apply(&b1, bc1, true);
-        assert_eq!(b2, "abc\n\n\\\ndef");
-        assert_eq!(bc2, "abc\n\n\\\n".len());
+        assert_eq!(b2, "abc\n\n\ndef");
+        assert_eq!(bc2, "abc\n\n\n".len());
         let b_tree = BlockTree::build(&b2, &Markdown::parse(&b2));
         let b_kinds: Vec<_> = b_tree.items.iter().map(|b| b.kind).collect();
-        assert_eq!(b_kinds, vec![TopBlockKind::Paragraph, TopBlockKind::Paragraph]);
-        assert_eq!(b_tree.items[1].first_line, 2);
-        assert_eq!(b_tree.items[1].last_line, 3);
+        assert_eq!(
+            b_kinds,
+            vec![
+                TopBlockKind::Paragraph,
+                TopBlockKind::Empty,
+                TopBlockKind::Paragraph,
+            ]
+        );
 
-        // 4. 空文档 Enter → Shift+Enter 锚点检测。
+        // 4. 空文档 Enter → Shift+Enter：线性 k-1 模型不再依赖 `\` 锚点。
         let (e1, ec1) = apply("", 0, false);
         assert_eq!(e1, "\n\n");
         let (e2, ec2) = apply(&e1, ec1, true);
         assert_eq!(e2, "\n\n\n");
-        assert_eq!(soft_break_hard_break_anchor(&e2, &(ec2..ec2)), Some(2));
+        assert_eq!(soft_break_hard_break_anchor(&e2, &(ec2..ec2)), None);
 
         // 5. 普通软换行、空段自身与文档头部单/双换行不误触发硬换行锚点。
         for (text, caret) in [
@@ -1240,24 +1410,24 @@ mod tests {
         assert_eq!(q_tree.items[0].children.len(), 2);
         assert_eq!(q_tree.items[0].children[1].gap_before, PARAGRAPH_GAP);
 
-        // 5. 列表项首行与续行（保持同一列表项内拆段，不拆断列表）。
+        // 5. 列表项首行与续行（保持同一列表项内拆段，不拆断列表，分隔空行无尾随空格）。
         let l1 = "- asd\n  dasd";
         let (l1_eol, l1_eol_c) = apply(l1, "- asd".len(), true);
-        assert_eq!(l1_eol, "- asd\n  \n  dasd");
-        assert_eq!(l1_eol_c, "- asd\n  \n  ".len());
+        assert_eq!(l1_eol, "- asd\n\n  dasd");
+        assert_eq!(l1_eol_c, "- asd\n\n  ".len());
 
         let (l1_sol, l1_sol_c) = apply(l1, "- asd\n  ".len(), true);
-        assert_eq!(l1_sol, "- asd\n  \n  dasd");
-        assert_eq!(l1_sol_c, "- asd\n  \n  ".len());
+        assert_eq!(l1_sol, "- asd\n\n  dasd");
+        assert_eq!(l1_sol_c, "- asd\n\n  ".len());
 
         let l2 = "- asd\n  dasa\n  dasd";
         let (l2_eol, l2_eol_c) = apply(l2, "- asd\n  dasa".len(), true);
-        assert_eq!(l2_eol, "- asd\n  dasa\n  \n  dasd");
-        assert_eq!(l2_eol_c, "- asd\n  dasa\n  \n  ".len());
+        assert_eq!(l2_eol, "- asd\n  dasa\n\n  dasd");
+        assert_eq!(l2_eol_c, "- asd\n  dasa\n\n  ".len());
 
         let (l2_sol, l2_sol_c) = apply(l2, "- asd\n  dasa\n  ".len(), true);
-        assert_eq!(l2_sol, "- asd\n  dasa\n  \n  dasd");
-        assert_eq!(l2_sol_c, "- asd\n  dasa\n  \n  ".len());
+        assert_eq!(l2_sol, "- asd\n  dasa\n\n  dasd");
+        assert_eq!(l2_sol_c, "- asd\n  dasa\n\n  ".len());
 
         let l_tree = BlockTree::build(&l2_eol, &Markdown::parse(&l2_eol));
         assert_eq!(l_tree.items.len(), 1);
@@ -1272,8 +1442,8 @@ mod tests {
 
         let ql = "> - asd\n>   dasa\n>   dasd";
         let (ql_out, ql_c) = apply(ql, "> - asd\n>   dasa".len(), true);
-        assert_eq!(ql_out, "> - asd\n>   dasa\n>   \n>   dasd");
-        assert_eq!(ql_c, "> - asd\n>   dasa\n>   \n>   ".len());
+        assert_eq!(ql_out, "> - asd\n>   dasa\n>\n>   dasd");
+        assert_eq!(ql_c, "> - asd\n>   dasa\n>\n>   ".len());
 
         // 7. 负例防护：相邻项/标题/分割线/Alert 首行不误拆。
         let (sib, sib_c) = apply("- a\n- b", "- a".len(), true);

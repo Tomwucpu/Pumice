@@ -8,23 +8,23 @@
 //! 7. `plan_list_format_toggle`: 松散列表感知的格式切换、子项缩进同步与取消列表拆段。
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use crate::document::Selection;
-use crate::edit_rules::{EditOptions, EditPlan, effective_newline};
+use crate::edit_rules::{EditOptions, EditPlan, edit, effective_newline};
 use crate::markdown::{BlockKind, Markdown, MathKind, OrderedListStyle};
 
-use super::indent::plan_list_outdent;
 use super::model::{
     DocLine, IndentOptions, ListDoc, ListEdit, ListFormatCtx, ListItemKind, ListStyle,
     OrderedLevel, PrefixRewrite, adjust_indent_by_delta, apply_prefix_rewrites, format_ol_prefix,
-    format_task_prefix_with, format_ul_prefix_with, indent_columns_cm_from, parse_prefix,
-    strip_innermost_quote,
+    format_ordered_marker, format_task_prefix_with, format_ul_prefix_with, indent_columns_cm,
+    indent_columns_cm_from, is_pure_quote_blank_line, parse_prefix, strip_innermost_quote,
 };
 use super::renumber::collect_renumber_rewrites;
 use super::visibility::{
     build_quote_empty_gap, is_quote_separator_visible_in_run,
     plan_insert_visible_empty_paragraph_after, plan_insert_visible_quote_paragraph_after,
-    plan_replace_lines_with_visible_empty_paragraph,
+    plan_list_empty_subparagraph_gap, plan_replace_lines_with_visible_empty_paragraph,
     plan_replace_lines_with_visible_quote_paragraph, top_level_empty_newlines,
 };
 
@@ -253,8 +253,289 @@ fn combine_split_with_tail(
     base
 }
 
-/// 1. 内部版：空列表/任务项（顶层/嵌套/引用内）按 `Enter`（亦供一级空项 `Shift+Tab` 与 `Backspace` 复用）。
-pub(crate) fn plan_empty_item_enter_edit(
+/// 将单个非空一级列表项（及其非列表续行）脱离为独立普通段落，
+/// 自动补齐前后 `\n\n`（或引用层 `\n>\n`）分隔、提升下方嵌套子项并重排剩余有序兄弟。
+/// 供 `plan_upstream_item`（一级首项 `Backspace`）与 `plan_list_outdent`（一级项 `Shift+Tab`）共用。
+pub(crate) fn outdent_single_level1_nonempty_item(
+    doc: &ListDoc<'_>,
+    item_idx: usize,
+    sel: Selection,
+    opts: IndentOptions,
+    ol_style: OrderedListStyle,
+    nl: &str,
+) -> ListEdit {
+    let text = doc.text;
+    let lines = &doc.lines;
+    let cur = &lines[item_idx];
+    let qd = cur.quote_depth;
+    let own_end = doc.own_continuation_end(item_idx);
+
+    let (quote_first, quote_end) = doc.quote_block_bounds(item_idx, qd);
+    let prev_nonblank = (quote_first..item_idx)
+        .rev()
+        .find(|&i| !lines[i].is_gap_for(qd));
+    let next_nonblank = (own_end + 1..quote_end).find(|&i| !lines[i].is_gap_for(qd));
+
+    let gap_before = match prev_nonblank {
+        Some(p) => item_idx.saturating_sub(p + 1),
+        None => 0,
+    };
+    let gap_after = match next_nonblank {
+        Some(n) => n.saturating_sub(own_end + 1),
+        None => 0,
+    };
+
+    // 前后若紧邻同引用层非空内容（0 间隔行），补齐标准段落分隔（顶层 `\n\n`、引用层 `\n>\n`）。
+    let para_sep = if qd == 0 {
+        format!("{nl}{nl}")
+    } else {
+        format!("{nl}{}{nl}", cur.quote_sep())
+    };
+    let need_sep_before = prev_nonblank.is_some() && gap_before == 0;
+    let need_sep_after = next_nonblank.is_some() && gap_after == 0;
+
+    // 单个无前后粘连、无续行且无尾部重排的孤立一级项：走最小前缀删除区间，避免整行替换。
+    let tail_end_line = next_nonblank.and_then(|n| split_tail_end_line(doc, n, qd));
+    if !need_sep_before && !need_sep_after && own_end == item_idx && tail_end_line.is_none() {
+        let strip_start = cur.start + cur.quote.len();
+        let strip_end = cur.start + cur.body_byte;
+        let map_off = |off: usize| -> usize {
+            if off >= strip_end {
+                off - (strip_end - strip_start)
+            } else {
+                off.min(strip_start)
+            }
+        };
+        return ListEdit {
+            range: strip_start..strip_end,
+            replacement: String::new(),
+            selection: Selection {
+                anchor: map_off(sel.anchor),
+                head: map_off(sel.head),
+            },
+        };
+    }
+
+    let range_start = if need_sep_before {
+        lines[prev_nonblank.unwrap()].end
+    } else {
+        cur.start
+    };
+
+    // 若下方存在嵌套子项或有序列表，连带尾部一起纳入单次原子编辑以同步提升子项并从 1. 重排。
+    let range_end = if let Some(te) = tail_end_line {
+        lines[te].raw_end
+    } else if need_sep_after {
+        lines[next_nonblank.unwrap()].start
+    } else {
+        lines[own_end].raw_end
+    };
+
+    let mut out = String::with_capacity(range_end - range_start + 16);
+    if need_sep_before {
+        out.push_str(&para_sep);
+    }
+
+    let map_offset_in_line = |off: usize,
+                              line: &DocLine,
+                              old_prefix_len: usize,
+                              new_prefix_len: usize,
+                              out_line_start: usize,
+                              mapped: &mut Option<usize>| {
+        if mapped.is_some() || off < line.start || off > line.raw_end {
+            return;
+        }
+        let rel = off - line.start;
+        let new_rel = if rel >= old_prefix_len {
+            rel - old_prefix_len + new_prefix_len
+        } else {
+            rel.min(new_prefix_len)
+        };
+        *mapped = Some(out_line_start + new_rel);
+    };
+
+    let mut new_anchor: Option<usize> = None;
+    let mut new_head: Option<usize> = None;
+
+    // 1. 输出当前脱离项及其自有非列表续行。
+    for idx in item_idx..=own_end {
+        if idx > item_idx {
+            out.push_str(nl);
+        }
+        let l = &lines[idx];
+        let out_line_start = range_start + out.len();
+        let line_body_all = &text[l.start..l.end];
+        if idx == item_idx {
+            let old_prefix_len = l.body_byte;
+            let new_prefix = &l.quote;
+            map_offset_in_line(
+                sel.anchor,
+                l,
+                old_prefix_len,
+                new_prefix.len(),
+                out_line_start,
+                &mut new_anchor,
+            );
+            map_offset_in_line(
+                sel.head,
+                l,
+                old_prefix_len,
+                new_prefix.len(),
+                out_line_start,
+                &mut new_head,
+            );
+            out.push_str(new_prefix);
+            out.push_str(&line_body_all[old_prefix_len..]);
+        } else if l.is_gap_for(qd) {
+            map_offset_in_line(sel.anchor, l, 0, 0, out_line_start, &mut new_anchor);
+            map_offset_in_line(sel.head, l, 0, 0, out_line_start, &mut new_head);
+            out.push_str(line_body_all);
+        } else {
+            let new_indent = adjust_indent_by_delta(
+                &l.indent_str,
+                l.indent_cols,
+                -(cur.content_col as isize),
+                None,
+            );
+            let old_prefix_len = l.quote.len() + l.indent_str.len();
+            let new_prefix = format!("{}{}", l.quote, new_indent);
+            map_offset_in_line(
+                sel.anchor,
+                l,
+                old_prefix_len,
+                new_prefix.len(),
+                out_line_start,
+                &mut new_anchor,
+            );
+            map_offset_in_line(
+                sel.head,
+                l,
+                old_prefix_len,
+                new_prefix.len(),
+                out_line_start,
+                &mut new_head,
+            );
+            out.push_str(&new_prefix);
+            out.push_str(&line_body_all[old_prefix_len..]);
+        }
+    }
+
+    // 2. 追加下方段落分隔与提升/重排后的尾部。
+    if let Some(te) = tail_end_line {
+        let next_idx = next_nonblank.unwrap();
+        if need_sep_after {
+            out.push_str(&para_sep);
+        } else {
+            out.push_str(&text[lines[own_end].end..lines[next_idx].start]);
+        }
+        let orig_tail = &text[lines[next_idx].start..lines[te].raw_end];
+        let orig_delim = (cur.kind == Some(ListItemKind::Ordered)).then_some(cur.delimiter);
+        let transformed_tail =
+            lift_and_renumber_split_tail(orig_tail, qd, orig_delim, opts, ol_style);
+        out.push_str(&transformed_tail);
+        if range_end > lines[te].end && !out.ends_with('\r') && orig_tail.ends_with('\r') {
+            out.push('\r');
+        }
+    } else if need_sep_after {
+        out.push_str(&para_sep);
+    } else if lines[own_end].raw_end > lines[own_end].end {
+        out.push('\r');
+    }
+
+    let fallback_caret = range_start
+        + if need_sep_before { para_sep.len() } else { 0 }
+        + cur.quote.len();
+    ListEdit {
+        range: range_start..range_end,
+        replacement: out,
+        selection: Selection {
+            anchor: new_anchor.unwrap_or(fallback_caret),
+            head: new_head.unwrap_or(fallback_caret),
+        },
+    }
+}
+
+/// 将 `first_tail..=last_tail` 范围内属于 `item_idx` 孙子项与后续兄弟的缩进与有序编号规整为字符串。
+/// - `sub_end`: 原 `item_idx` 的子树末行；
+/// - `target_grand_col`: 若 `sub_end > own_end`，将孙子项最小缩进列对齐到此列宽（若为 `None` 则保持原样）；
+/// - `renumber_level`: 若需重排 `sub_end + 1` 之后的有序兄弟，指定 `(OrderedLevel, start_num)`。
+fn rewrite_tail_subtree_and_siblings(
+    doc: &ListDoc<'_>,
+    first_tail: usize,
+    last_tail: usize,
+    sub_end: usize,
+    target_grand_col: Option<usize>,
+    renumber_level: Option<(OrderedLevel, u64)>,
+    qd: usize,
+    style: ListStyle,
+) -> String {
+    let text = doc.text;
+    let lines = &doc.lines;
+    let mut rewrites: BTreeMap<usize, PrefixRewrite> = BTreeMap::new();
+
+    if let Some(target_col) = target_grand_col
+        && sub_end >= first_tail
+    {
+        let grand_end = sub_end.min(last_tail);
+        let min_grand_cols = lines[first_tail..=grand_end]
+            .iter()
+            .filter(|l| !l.is_gap_for(qd) && !l.in_literal && l.quote_depth == qd)
+            .map(|l| l.indent_cols)
+            .min();
+        if let Some(min_g) = min_grand_cols {
+            let delta = target_col as isize - min_g as isize;
+            if delta != 0 {
+                for k in first_tail..=grand_end {
+                    let desc = &lines[k];
+                    if desc.is_gap_for(qd) || desc.in_literal || desc.quote_depth != qd {
+                        continue;
+                    }
+                    let ni =
+                        adjust_indent_by_delta(&desc.indent_str, desc.indent_cols, delta, None);
+                    if ni != desc.indent_str {
+                        rewrites.insert(
+                            k,
+                            PrefixRewrite {
+                                old_prefix_len: desc.quote.len() + desc.indent_str.len(),
+                                new_prefix: format!("{}{}", desc.quote, ni),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((level, start_num)) = renumber_level {
+        let sib_start = (sub_end + 1).max(first_tail);
+        if sib_start <= last_tail {
+            collect_renumber_rewrites(doc, sib_start, level, start_num, style, &[], &mut rewrites);
+        }
+    }
+
+    let span_start = lines[first_tail].start;
+    let span_end = lines[last_tail].raw_end;
+    let mut rebuilt = text[span_start..span_end].to_owned();
+    if let Some(edit) = apply_prefix_rewrites(text, lines, Selection::caret(0), &rewrites)
+        && edit.range.start >= span_start
+        && edit.range.end <= span_end
+    {
+        let rel_s = edit.range.start - span_start;
+        let rel_e = edit.range.end - span_start;
+        rebuilt.replace_range(rel_s..rel_e, &edit.replacement);
+    }
+    rebuilt
+}
+
+/// 1. 内部版：严格对标 Typora 1.14.18 `Node.upStream` 的统一解包原语。
+///
+/// 覆盖三种核心场景：
+/// - 场景 A（空子段按 `Enter`）：将列表项内第 2+ 个空缩进子段落提升为同级新列表项并重排有序编号；
+/// - 场景 B（嵌套空项按 `Enter` / 嵌套首子项按 `Backspace`）：将当前嵌套子项解包为父项子段落
+///   （空子项呈可见无圆点缩进空行，非空保留正文并补段间分隔，保护自带孙子项缩进并重排剩余兄弟）；
+/// - 场景 C（一级空项按 `Enter` / 一级首项按 `Backspace`）：解包出列表到顶层或外层引用可见段，
+///   同步提升嵌套子项并重置下方有序列表。
+pub(crate) fn plan_upstream_item_edit(
     text: &str,
     sel: Selection,
     opts: IndentOptions,
@@ -262,42 +543,1488 @@ pub(crate) fn plan_empty_item_enter_edit(
     nl: &str,
 ) -> Option<ListEdit> {
     let doc = ListDoc::parse_around(text, sel.range());
+    let lines = &doc.lines;
     let r = sel.range();
     let idx = doc.line_at_offset(r.start);
-    let line = doc.lines.get(idx)?;
-    if line.in_literal || !line.is_empty_item(text) {
+    let cur = lines.get(idx)?;
+    if cur.in_literal {
         return None;
     }
 
-    // 嵌套空项（L2+）：委托反缩进逐级退一级，原后续同级兄弟自然归为子项并重排。
-    if doc.find_parent_item(idx).is_some()
-        && let Some(outdented) = plan_list_outdent(text, sel, opts, ol_style)
-    {
-        return Some(outdented);
+    // 场景 A：列表项内的空缩进子段落（如 `- p\n\n  |` 或 `- p\n\n  |\n\n  - c2`）→ 提升为同级新列表项。
+    if cur.is_indented_blank {
+        let owner_idx = doc.owning_item(idx)?;
+        let owner = &lines[owner_idx];
+        let qd = owner.quote_depth;
+        let owner_pre = parse_prefix(&text[owner.start..owner.end])?;
+        let next_prefix = next_list_item_prefix(&owner_pre, opts, ol_style);
+        let (bound_first, bound_end) = doc.quote_block_bounds(owner_idx, qd);
+        let prev_nonblank = (bound_first..idx)
+            .rev()
+            .find(|&i| !lines[i].is_gap_for(qd))
+            .unwrap_or(owner_idx);
+        let next_nonblank = (idx + 1..bound_end).find(|&i| !lines[i].is_gap_for(qd));
+
+        let replace_start = lines[prev_nonblank].end;
+        let mut replacement = format!("{nl}{next_prefix}");
+        let caret = replace_start + replacement.len();
+
+        let tail_end = next_nonblank.and_then(|n| split_tail_end_line(&doc, n, qd));
+        let replace_end = if let Some(next_idx) = next_nonblank {
+            replacement.push_str(nl);
+            if let Some(te) = tail_end {
+                let mut rewrites: BTreeMap<usize, PrefixRewrite> = BTreeMap::new();
+                // 若新提升的同级项为有序列表，重排其后同级有序兄弟；若其下方紧邻原属 owner 的更深子项且因进位缩进不足则补齐。
+                if owner.kind == Some(ListItemKind::Ordered)
+                    && ol_style == OrderedListStyle::Increment
+                {
+                    let next_num = owner.ordered_num.unwrap_or(1).saturating_add(1);
+                    let new_marker =
+                        format_ordered_marker(next_num, owner.delimiter, &owner.marker, opts);
+                    let new_content_col = indent_columns_cm_from(owner.indent_cols, &new_marker);
+                    // 若紧随其后的是更深嵌套项且缩进不足新内容列，补齐其缩进防止脱离。
+                    let mut child_scan = next_idx;
+                    let mut min_child_cols: Option<usize> = None;
+                    let mut child_end = next_idx;
+                    while child_scan <= te {
+                        let l = &lines[child_scan];
+                        if l.is_gap_for(qd) {
+                            child_scan += 1;
+                            continue;
+                        }
+                        if l.quote_depth == qd && l.indent_cols > owner.indent_cols {
+                            min_child_cols =
+                                Some(min_child_cols.map_or(l.indent_cols, |m| m.min(l.indent_cols)));
+                            child_end = child_scan;
+                            child_scan += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(min_c) = min_child_cols
+                        && min_c < new_content_col
+                    {
+                        let pad = new_content_col - min_c;
+                        for k in next_idx..=child_end {
+                            let l = &lines[k];
+                            if l.is_gap_for(qd) || l.in_literal || l.quote_depth != qd {
+                                continue;
+                            }
+                            let ni = adjust_indent_by_delta(
+                                &l.indent_str,
+                                l.indent_cols,
+                                pad as isize,
+                                None,
+                            );
+                            rewrites.insert(
+                                k,
+                                PrefixRewrite {
+                                    old_prefix_len: l.quote.len() + l.indent_str.len(),
+                                    new_prefix: format!("{}{}", l.quote, ni),
+                                },
+                            );
+                        }
+                    }
+                    collect_renumber_rewrites(
+                        &doc,
+                        next_idx,
+                        OrderedLevel::new(qd, owner.indent_cols, owner.delimiter),
+                        next_num.saturating_add(1),
+                        ListStyle::new(opts, ol_style),
+                        &[],
+                        &mut rewrites,
+                    );
+                }
+                let span_start = lines[next_idx].start;
+                let span_end = lines[te].raw_end;
+                let mut rebuilt = text[span_start..span_end].to_owned();
+                if let Some(edit) =
+                    apply_prefix_rewrites(text, lines, Selection::caret(0), &rewrites)
+                    && edit.range.start >= span_start
+                    && edit.range.end <= span_end
+                {
+                    rebuilt.replace_range(
+                        (edit.range.start - span_start)..(edit.range.end - span_start),
+                        &edit.replacement,
+                    );
+                }
+                replacement.push_str(&rebuilt);
+                span_end
+            } else {
+                lines[next_idx].start
+            }
+        } else if qd == 0 {
+            text.len()
+        } else {
+            lines[bound_end - 1].end
+        };
+
+        return Some(ListEdit {
+            range: replace_start..replace_end,
+            replacement,
+            selection: Selection::caret(caret),
+        });
     }
 
-    // 一级空项（顶层或引用内一级）：退出到可见空段，同步提升嵌套子项并重置下方有序列表。
-    let qd = line.quote_depth;
-    let orig_delim = (line.kind == Some(ListItemKind::Ordered)).then_some(line.delimiter);
-    let base = if qd == 0 {
-        plan_replace_lines_with_visible_empty_paragraph(&doc, idx, idx, nl)
-    } else {
-        let quote_prefix = line.normalized_quote_prefix();
-        plan_replace_lines_with_visible_quote_paragraph(&doc, idx, idx, &quote_prefix, nl)
-    };
-    Some(combine_split_with_tail(
-        &doc, base, qd, orig_delim, opts, ol_style,
+    if !cur.is_item() {
+        return None;
+    }
+
+    let qd = cur.quote_depth;
+    let is_empty = cur.is_empty_item(text);
+    let own_end = doc.own_continuation_end(idx);
+    let sub_end = doc.subtree_end(idx);
+
+    // 场景 B：嵌套列表项（存在父级列表项）→ 解包为父项下的子段落（严格复刻 Typora upStream）。
+    if let Some(parent_idx) = doc.find_parent_item(idx) {
+        let parent = &lines[parent_idx];
+        let child_indent = doc.list_item_child_indent(parent_idx, opts);
+        let style = ListStyle::new(opts, ol_style);
+        let (bound_first, bound_end) = doc.quote_block_bounds(parent_idx, qd);
+
+        // B1：空嵌套子项（无非列表续行）→ 父项下可见缩进空子段（保护孙子项并重排剩余有序兄弟）。
+        if is_empty && own_end == idx {
+            let mut base =
+                plan_list_empty_subparagraph_gap(&doc, parent_idx, idx..idx + 1, &child_indent, nl);
+            let next_nonblank = (idx + 1..bound_end).find(|&i| !lines[i].is_gap_for(qd));
+            if let Some(next_idx) = next_nonblank
+                && let Some(last_tail) = split_tail_end_line(&doc, next_idx, qd)
+            {
+                let target_grand_col = (sub_end > idx)
+                    .then_some(cur.indent_cols.clamp(parent.content_col, parent.content_col + 3));
+                let renumber_level = (cur.kind == Some(ListItemKind::Ordered)
+                    && ol_style == OrderedListStyle::Increment)
+                    .then_some((OrderedLevel::new(qd, cur.indent_cols, cur.delimiter), 1));
+                let orig_tail = &text[lines[next_idx].start..lines[last_tail].raw_end];
+                let rebuilt = rewrite_tail_subtree_and_siblings(
+                    &doc,
+                    next_idx,
+                    last_tail,
+                    sub_end,
+                    target_grand_col,
+                    renumber_level,
+                    qd,
+                    style,
+                );
+                if rebuilt != orig_tail {
+                    base.replacement.push_str(&rebuilt);
+                    base.range.end = lines[last_tail].raw_end;
+                }
+            }
+            return Some(base);
+        }
+
+        // B2：非空嵌套子项（如嵌套首子项行首 Backspace）→ 转为父项下松散子段落。
+        let prev_nonblank = (bound_first..idx)
+            .rev()
+            .find(|&i| !lines[i].is_gap_for(qd))
+            .unwrap_or(parent_idx);
+        let next_nonblank = (own_end + 1..bound_end).find(|&i| !lines[i].is_gap_for(qd));
+        let gap_before = idx.saturating_sub(prev_nonblank + 1);
+        let para_sep = if qd == 0 {
+            format!("{nl}{nl}")
+        } else {
+            format!("{nl}{}{nl}", cur.quote_sep())
+        };
+        let need_sep_before = gap_before == 0;
+        let range_start = if need_sep_before {
+            lines[prev_nonblank].end
+        } else {
+            cur.start
+        };
+        let tail_end = next_nonblank.and_then(|n| split_tail_end_line(&doc, n, qd));
+        let range_end = if let Some(te) = tail_end {
+            lines[te].raw_end
+        } else {
+            lines[own_end].raw_end
+        };
+
+        let mut out = String::with_capacity(range_end - range_start + 16);
+        if need_sep_before {
+            out.push_str(&para_sep);
+        }
+        let body_caret = range_start + out.len() + child_indent.len();
+
+        let cont_shift = parent.content_col as isize - cur.content_col as isize;
+        for line_i in idx..=own_end {
+            if line_i > idx {
+                out.push_str(nl);
+            }
+            let l = &lines[line_i];
+            let raw = &text[l.start..l.end];
+            if line_i == idx {
+                out.push_str(&child_indent);
+                out.push_str(&raw[l.body_byte..]);
+            } else if l.is_gap_for(qd) {
+                out.push_str(raw);
+            } else {
+                let ni = adjust_indent_by_delta(&l.indent_str, l.indent_cols, cont_shift, None);
+                out.push_str(&l.quote);
+                out.push_str(&ni);
+                out.push_str(&raw[l.quote.len() + l.indent_str.len()..]);
+            }
+        }
+
+        if let Some(te) = tail_end {
+            let next_idx = next_nonblank.unwrap();
+            out.push_str(&text[lines[own_end].end..lines[next_idx].start]);
+            let target_grand_col = (sub_end > own_end)
+                .then_some(cur.indent_cols.clamp(parent.content_col, parent.content_col + 3));
+            let renumber_level = (cur.kind == Some(ListItemKind::Ordered)
+                && ol_style == OrderedListStyle::Increment)
+                .then_some((OrderedLevel::new(qd, cur.indent_cols, cur.delimiter), 1));
+            let rebuilt = rewrite_tail_subtree_and_siblings(
+                &doc,
+                next_idx,
+                te,
+                sub_end,
+                target_grand_col,
+                renumber_level,
+                qd,
+                style,
+            );
+            out.push_str(&rebuilt);
+        } else if lines[own_end].raw_end > lines[own_end].end {
+            out.push('\r');
+        }
+
+        return Some(ListEdit {
+            range: range_start..range_end,
+            replacement: out,
+            selection: Selection::caret(body_caret),
+        });
+    }
+
+    // 场景 C：一级列表项（顶层或引用内一级）→ 退出为顶层/引用内段落。
+    if is_empty && own_end == idx {
+        let orig_delim = (cur.kind == Some(ListItemKind::Ordered)).then_some(cur.delimiter);
+        let base = if qd == 0 {
+            plan_replace_lines_with_visible_empty_paragraph(&doc, idx, idx, nl)
+        } else {
+            let quote_prefix = cur.normalized_quote_prefix();
+            plan_replace_lines_with_visible_quote_paragraph(&doc, idx, idx, &quote_prefix, nl)
+        };
+        return Some(combine_split_with_tail(
+            &doc, base, qd, orig_delim, opts, ol_style,
+        ));
+    }
+    Some(outdent_single_level1_nonempty_item(
+        &doc, idx, sel, opts, ol_style, nl,
     ))
 }
 
-/// 1. 公开版：空列表/任务项按 `Enter`。
+/// 1. 公开版：统一 `upStream`（空子段升同级项 / 嵌套项解包为父项子段 / 一级项退出列表）。
+pub fn plan_upstream_item(
+    text: &str,
+    sel: Selection,
+    opts: EditOptions,
+    nl: &str,
+) -> Option<EditPlan> {
+    plan_upstream_item_edit(text, sel, opts.indent, opts.ol_style, nl).map(to_edit_plan)
+}
+
+/// 1b. 内部版：空列表/任务项退出（供 `indent.rs` 一级空项 `Shift+Tab` 复用）。
+pub(crate) fn plan_empty_item_enter_edit(
+    text: &str,
+    sel: Selection,
+    opts: IndentOptions,
+    ol_style: OrderedListStyle,
+    nl: &str,
+) -> Option<ListEdit> {
+    plan_upstream_item_edit(text, sel, opts, ol_style, nl)
+}
+
+/// 1c. 公开版：空列表/任务项按 `Enter`（委托至 `plan_upstream_item`）。
 pub fn plan_empty_item_enter(
     text: &str,
     sel: Selection,
     opts: EditOptions,
     nl: &str,
 ) -> Option<EditPlan> {
-    plan_empty_item_enter_edit(text, sel, opts.indent, opts.ol_style, nl).map(to_edit_plan)
+    plan_upstream_item(text, sel, opts, nl)
+}
+
+/// 1d. 列表项内新建子段落（对标 Typora `Ctrl+Enter` 及第 2+ 非空子段按 `Enter`）：
+/// 拆分当前行后半段至同项新子段落，行尾时按可见空子段不变量补齐干净分隔空行，不跳出列表。
+pub fn plan_list_subparagraph_enter(
+    text: &str,
+    sel: Selection,
+    opts: EditOptions,
+    nl: &str,
+) -> Option<EditPlan> {
+    let doc = ListDoc::parse_around(text, sel.range());
+    let lines = &doc.lines;
+    let r = sel.range();
+    let idx = doc.line_at_offset(r.start);
+    let cur = lines.get(idx)?;
+    if cur.in_literal {
+        return None;
+    }
+    let owner_idx = doc.owning_item(idx)?;
+    let owner = &lines[owner_idx];
+    let qd = owner.quote_depth;
+    let child_indent = doc.list_item_child_indent(owner_idx, opts.indent);
+    let sep_line = if qd == 0 {
+        String::new()
+    } else {
+        owner.quote_sep()
+    };
+
+    // 选区仅在同行且光标/选区末尾贴合行尾（后半段为空）→ 在当前行之后插入严格可见的缩进空子段。
+    if r.end >= cur.end && doc.line_at_offset(r.end) == idx {
+        let (_, bound_end) = doc.quote_block_bounds(owner_idx, qd);
+        let next_nonblank = (idx + 1..bound_end).find(|&i| !lines[i].is_gap_for(qd));
+        let replace_end = next_nonblank.map_or_else(
+            || {
+                if qd == 0 {
+                    text.len()
+                } else {
+                    lines[bound_end - 1].end
+                }
+            },
+            |n| lines[n].start,
+        );
+        let mut replacement = format!("{nl}{sep_line}{nl}{child_indent}");
+        let caret = r.start + replacement.len();
+        if next_nonblank.is_some() {
+            replacement.push_str(nl);
+            replacement.push_str(&sep_line);
+            replacement.push_str(nl);
+        }
+        return Some(EditPlan {
+            range: r.start..replace_end,
+            replacement,
+            selection: Selection::caret(caret),
+            expand_owner: None,
+        });
+    }
+
+    // 行首或行中拆分：后半段非空，天然可见，仅需在拆分点插入干净段落分隔 + 项内缩进前缀。
+    let replacement = format!("{nl}{sep_line}{nl}{child_indent}");
+    let caret = r.start + replacement.len();
+    Some(EditPlan {
+        range: r,
+        replacement,
+        selection: Selection::caret(caret),
+        expand_owner: None,
+    })
+}
+
+/// 1e. 非首列表项行首退格转为前驱兄弟项的子段落（对标 Typora `tryConvertListItemToUpperParagraph`）：
+/// 空项与非空项均先变为前驱项子段落（空项呈可见无圆点缩进空行），同步校准自带孙子项并重排后续有序兄弟。
+pub fn plan_convert_item_to_prev_subparagraph(
+    text: &str,
+    sel: Selection,
+    opts: EditOptions,
+    nl: &str,
+) -> Option<EditPlan> {
+    let doc = ListDoc::parse_around(text, sel.range());
+    let lines = &doc.lines;
+    let idx = doc.line_at_offset(sel.range().start);
+    let cur = lines.get(idx)?;
+    if cur.in_literal || !cur.is_item() {
+        return None;
+    }
+    let prev_sib = doc.find_prev_sibling(idx)?;
+    let prev = &lines[prev_sib];
+    let qd = cur.quote_depth;
+    let prev_child_indent = doc.list_item_child_indent(prev_sib, opts.indent);
+    let style = ListStyle::new(opts.indent, opts.ol_style);
+    let own_end = doc.own_continuation_end(idx);
+    let sub_end = doc.subtree_end(idx);
+    let (bound_first, bound_end) = doc.quote_block_bounds(prev_sib, qd);
+
+    // 计算孙子项校准目标列：仅当孙子项缩进超出前驱项合法范围 `[prev.content_col, prev.content_col + 3]` 时对齐。
+    let grand_target_col = if sub_end > own_end {
+        let min_g = lines[(own_end + 1)..=sub_end]
+            .iter()
+            .filter(|l| !l.is_gap_for(qd) && !l.in_literal && l.quote_depth == qd)
+            .map(|l| l.indent_cols)
+            .min();
+        min_g.and_then(|mc| {
+            if mc < prev.content_col || mc > prev.content_col + 3 {
+                Some(prev.content_col)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    let renumber_level = (cur.kind == Some(ListItemKind::Ordered)
+        && opts.ol_style == OrderedListStyle::Increment)
+        .then_some((
+            OrderedLevel::new(qd, cur.indent_cols, cur.delimiter),
+            cur.ordered_num.unwrap_or(1),
+        ));
+
+    // 情况 1：空非首项（如 `- a\n- |` 或 `1. a\n2. |\n3. c`）→ 转为前驱项可见缩进空子段。
+    if cur.is_empty_item(text) && own_end == idx {
+        let mut base = plan_list_empty_subparagraph_gap(
+            &doc,
+            prev_sib,
+            idx..idx + 1,
+            &prev_child_indent,
+            nl,
+        );
+        let next_nonblank = (idx + 1..bound_end).find(|&i| !lines[i].is_gap_for(qd));
+        if let Some(next_idx) = next_nonblank
+            && let Some(last_tail) = split_tail_end_line(&doc, next_idx, qd)
+        {
+            let orig_tail = &text[lines[next_idx].start..lines[last_tail].raw_end];
+            let rebuilt = rewrite_tail_subtree_and_siblings(
+                &doc,
+                next_idx,
+                last_tail,
+                sub_end,
+                grand_target_col,
+                renumber_level,
+                qd,
+                style,
+            );
+            if rebuilt != orig_tail {
+                base.replacement.push_str(&rebuilt);
+                base.range.end = lines[last_tail].raw_end;
+            }
+        }
+        return Some(to_edit_plan(base));
+    }
+
+    // 情况 2：非空非首项（如 `1. A\n2. |B\n3. C`）→ 转为前驱项松散子段落（`1. A\n\n   |B\n2. C`）。
+    let prev_nonblank = (bound_first..idx)
+        .rev()
+        .find(|&i| !lines[i].is_gap_for(qd))
+        .unwrap_or(prev_sib);
+    let next_nonblank = (own_end + 1..bound_end).find(|&i| !lines[i].is_gap_for(qd));
+    let gap_before = idx.saturating_sub(prev_nonblank + 1);
+    let para_sep = if qd == 0 {
+        format!("{nl}{nl}")
+    } else {
+        format!("{nl}{}{nl}", cur.quote_sep())
+    };
+    let need_sep_before = gap_before == 0;
+    let range_start = if need_sep_before {
+        lines[prev_nonblank].end
+    } else {
+        cur.start
+    };
+    let tail_end = next_nonblank.and_then(|n| split_tail_end_line(&doc, n, qd));
+    let range_end = if let Some(te) = tail_end {
+        lines[te].raw_end
+    } else {
+        lines[own_end].raw_end
+    };
+
+    let mut out = String::with_capacity(range_end - range_start + 16);
+    if need_sep_before {
+        out.push_str(&para_sep);
+    }
+    let body_caret = range_start + out.len() + prev_child_indent.len();
+
+    let cont_shift = prev.content_col as isize - cur.content_col as isize;
+    for line_i in idx..=own_end {
+        if line_i > idx {
+            out.push_str(nl);
+        }
+        let l = &lines[line_i];
+        let raw = &text[l.start..l.end];
+        if line_i == idx {
+            out.push_str(&prev_child_indent);
+            out.push_str(&raw[l.body_byte..]);
+        } else if l.is_gap_for(qd) {
+            out.push_str(raw);
+        } else {
+            let ni = adjust_indent_by_delta(&l.indent_str, l.indent_cols, cont_shift, None);
+            out.push_str(&l.quote);
+            out.push_str(&ni);
+            out.push_str(&raw[l.quote.len() + l.indent_str.len()..]);
+        }
+    }
+
+    if let Some(te) = tail_end {
+        let next_idx = next_nonblank.unwrap();
+        out.push_str(&text[lines[own_end].end..lines[next_idx].start]);
+        let rebuilt = rewrite_tail_subtree_and_siblings(
+            &doc,
+            next_idx,
+            te,
+            sub_end,
+            grand_target_col,
+            renumber_level,
+            qd,
+            style,
+        );
+        out.push_str(&rebuilt);
+    } else if lines[own_end].raw_end > lines[own_end].end {
+        out.push('\r');
+    }
+
+    Some(EditPlan {
+        range: range_start..range_end,
+        replacement: out,
+        selection: Selection::caret(body_caret),
+        expand_owner: None,
+    })
+}
+
+/// 1f. 删除无子树的前驱空兄弟列表项（对标 Typora `v()`）：
+/// 如 `- \n- |b` → `- |b`，`1. \n2. |b\n3. c` → `1. |b\n2. c`。
+pub fn plan_delete_prev_empty_sibling(
+    text: &str,
+    sel: Selection,
+    opts: EditOptions,
+) -> Option<EditPlan> {
+    let doc = ListDoc::parse_around(text, sel.range());
+    let lines = &doc.lines;
+    let idx = doc.line_at_offset(sel.range().start);
+    let cur = lines.get(idx)?;
+    if cur.in_literal || !cur.is_item() {
+        return None;
+    }
+    let prev_sib = doc.find_prev_sibling(idx)?;
+    let prev = &lines[prev_sib];
+    if !prev.is_empty_item(text) || doc.subtree_end(prev_sib) != prev_sib {
+        return None;
+    }
+    let del_start = prev.start;
+    let del_end = cur.start;
+    let qd = cur.quote_depth;
+
+    if cur.kind == Some(ListItemKind::Ordered)
+        && opts.ol_style == OrderedListStyle::Increment
+        && let Some(tail_end) = split_tail_end_line(&doc, idx, qd)
+    {
+        let start_num = if prev.kind == Some(ListItemKind::Ordered) && prev.delimiter == cur.delimiter
+        {
+            prev.ordered_num.unwrap_or(1)
+        } else {
+            cur.ordered_num.unwrap_or(1)
+        };
+        let mut rewrites = BTreeMap::new();
+        collect_renumber_rewrites(
+            &doc,
+            idx,
+            OrderedLevel::new(qd, cur.indent_cols, cur.delimiter),
+            start_num,
+            ListStyle::new(opts.indent, opts.ol_style),
+            &[],
+            &mut rewrites,
+        );
+        let new_cur_body = if let Some(rw) = rewrites.get(&idx) {
+            cur.body_byte - rw.old_prefix_len + rw.new_prefix.len()
+        } else {
+            cur.body_byte
+        };
+        let span_start = cur.start;
+        let span_end = lines[tail_end].raw_end;
+        let mut rebuilt = text[span_start..span_end].to_owned();
+        if let Some(edit) = apply_prefix_rewrites(text, lines, Selection::caret(0), &rewrites)
+            && edit.range.start >= span_start
+            && edit.range.end <= span_end
+        {
+            rebuilt.replace_range(
+                (edit.range.start - span_start)..(edit.range.end - span_start),
+                &edit.replacement,
+            );
+        }
+        return Some(EditPlan {
+            range: del_start..span_end,
+            replacement: rebuilt,
+            selection: Selection::caret(del_start + new_cur_body),
+            expand_owner: None,
+        });
+    }
+
+    Some(EditPlan {
+        range: del_start..del_end,
+        replacement: String::new(),
+        selection: Selection::caret(del_start + cur.body_byte),
+        expand_owner: None,
+    })
+}
+
+/// 1g. 空列表/任务项按 `Delete`（对标 Typora `k()`）：
+/// 若下方存在后继块/兄弟项/子项，删除当前空项自身并跳至下一块正文起点（同步提升孙子项并重排有序）；
+/// 若位于容器末尾无后继块，则走 `plan_upstream_item` 退化为段落/父项空子段。
+pub fn plan_empty_item_delete(
+    text: &str,
+    sel: Selection,
+    opts: EditOptions,
+    nl: &str,
+) -> Option<EditPlan> {
+    let doc = ListDoc::parse_around(text, sel.range());
+    let lines = &doc.lines;
+    let idx = doc.line_at_offset(sel.range().start);
+    let cur = lines.get(idx)?;
+    if cur.in_literal || !cur.is_empty_item(text) {
+        return None;
+    }
+    let qd = cur.quote_depth;
+    let (bound_first, bound_end) = doc.quote_block_bounds(idx, qd);
+    let next_nonblank = (idx + 1..bound_end).find(|&i| !lines[i].is_gap_for(qd));
+    let Some(next_idx) = next_nonblank else {
+        return plan_upstream_item(text, sel, opts, nl);
+    };
+
+    let prev_nonblank = (bound_first..idx)
+        .rev()
+        .find(|&i| !lines[i].is_gap_for(qd));
+    let next = &lines[next_idx];
+    let sub_end = doc.subtree_end(idx);
+    let style = ListStyle::new(opts.indent, opts.ol_style);
+
+    // 若下一行是普通段落（非列表且非缩进续行）且上方有同层内容，删除当前空项后保留段落分隔。
+    let next_is_detached_block = !next.is_item() && next.indent_cols == 0;
+    if next_is_detached_block && let Some(prev_idx) = prev_nonblank {
+        let para_sep = if qd == 0 {
+            format!("{nl}{nl}")
+        } else {
+            format!("{nl}{}{nl}", cur.quote_sep())
+        };
+        let del_start = lines[prev_idx].end;
+        let del_end = next.start;
+        let caret = del_start + para_sep.len() + next.body_byte;
+        return Some(EditPlan {
+            range: del_start..del_end,
+            replacement: para_sep,
+            selection: Selection::caret(caret),
+            expand_owner: None,
+        });
+    }
+
+    let del_start = cur.start;
+    let tail_end = split_tail_end_line(&doc, next_idx, qd);
+    if let Some(te) = tail_end {
+        let target_grand_col = (sub_end > idx).then_some(cur.indent_cols);
+        let renumber_level = (cur.kind == Some(ListItemKind::Ordered)
+            && opts.ol_style == OrderedListStyle::Increment)
+            .then_some((
+                OrderedLevel::new(qd, cur.indent_cols, cur.delimiter),
+                cur.ordered_num.unwrap_or(1),
+            ));
+        let rebuilt = rewrite_tail_subtree_and_siblings(
+            &doc,
+            next_idx,
+            te,
+            sub_end,
+            target_grand_col,
+            renumber_level,
+            qd,
+            style,
+        );
+        let first_rebuilt_line = rebuilt.split('\n').next().unwrap_or("").trim_end_matches('\r');
+        let next_body_byte = parse_prefix(first_rebuilt_line)
+            .map_or(0, |p| p.body_start());
+        return Some(EditPlan {
+            range: del_start..lines[te].raw_end,
+            replacement: rebuilt,
+            selection: Selection::caret(del_start + next_body_byte),
+            expand_owner: None,
+        });
+    }
+
+    Some(EditPlan {
+        range: del_start..next.start,
+        replacement: String::new(),
+        selection: Selection::caret(del_start + next.body_byte),
+        expand_owner: None,
+    })
+}
+
+/// 1h. 剥离引用块当前段落（含多行软折行续行）最内层一层 `>`（对标 Typora `T()`）：
+/// 若前后紧邻同层引用内容，自动补齐外层段落分隔空行（`\n\n` 或外层 `\n>\n`），
+/// 供引用首段首行 `Backspace` 与引用块 `Shift+Tab` 共用。
+pub(crate) fn plan_quote_unwrap_paragraph_edit(
+    text: &str,
+    sel: Selection,
+    nl: &str,
+) -> Option<ListEdit> {
+    let doc = ListDoc::parse_around(text, sel.range());
+    let lines = &doc.lines;
+    let r = sel.range();
+    let idx = doc.line_at_offset(r.start);
+    let cur = lines.get(idx)?;
+    if cur.in_literal || cur.quote_depth == 0 || cur.is_item() {
+        return None;
+    }
+    if cur.is_quote_blank {
+        return plan_empty_quote_enter_edit(text, sel, nl);
+    }
+
+    let qd = cur.quote_depth;
+    let (q_first, q_end) = doc.quote_block_bounds(idx, qd);
+    let is_same_para_line = |i: usize| -> bool {
+        let l = &lines[i];
+        !l.in_literal
+            && !l.is_blank
+            && !l.is_quote_blank
+            && !l.is_indented_blank
+            && !l.is_item()
+            && l.quote_depth == qd
+    };
+
+    // 定位当前引用段落（含软折行续行）的起止行；选区跨越同段多行时合并覆盖。
+    let mut para_first = idx;
+    while para_first > q_first && is_same_para_line(para_first - 1) {
+        para_first -= 1;
+    }
+    let end_idx = doc.line_at_offset(r.end.min(text.len())).min(q_end - 1);
+    let mut para_last = end_idx.max(idx);
+    while para_last + 1 < q_end && is_same_para_line(para_last + 1) {
+        para_last += 1;
+    }
+
+    let prev_in_quote = (q_first..para_first)
+        .rev()
+        .find(|&i| !lines[i].is_gap_for(qd));
+    let next_in_quote = (para_last + 1..q_end).find(|&i| !lines[i].is_gap_for(qd));
+
+    let outer_qd = qd - 1;
+    let outer_quote_prefix = strip_innermost_quote(&cur.quote);
+    let outer_sep = if outer_qd == 0 {
+        format!("{nl}{nl}")
+    } else {
+        format!("{nl}{}{nl}", outer_quote_prefix.trim_end())
+    };
+
+    let range_start = if let Some(prev_i) = prev_in_quote {
+        lines[prev_i].end
+    } else {
+        lines[para_first].start
+    };
+    let range_end = if let Some(next_i) = next_in_quote {
+        lines[next_i].start
+    } else {
+        lines[para_last].raw_end
+    };
+
+    let mut out = String::with_capacity(range_end - range_start + 8);
+    if prev_in_quote.is_some() {
+        out.push_str(&outer_sep);
+    }
+
+    let mut new_anchor: Option<usize> = None;
+    let mut new_head: Option<usize> = None;
+
+    for line_i in para_first..=para_last {
+        if line_i > para_first {
+            out.push_str(nl);
+        }
+        let l = &lines[line_i];
+        let raw = &text[l.start..l.end];
+        let out_line_start = range_start + out.len();
+        let (old_pre, new_pre) = if l.quote_depth >= qd {
+            if let Some(gt_rel) = raw[..l.quote.len()].rfind('>') {
+                let mut strip_end = gt_rel + 1;
+                if strip_end < l.quote.len() {
+                    let ws = raw[strip_end..l.quote.len()]
+                        .bytes()
+                        .take_while(|b| matches!(b, b' ' | b'\t'))
+                        .count();
+                    strip_end += ws;
+                }
+                (strip_end, raw[..gt_rel].to_owned())
+            } else {
+                (0, String::new())
+            }
+        } else {
+            (0, String::new())
+        };
+
+        let map_off = |off: usize, slot: &mut Option<usize>| {
+            if slot.is_some() || off < l.start || off > l.raw_end {
+                return;
+            }
+            let rel = off - l.start;
+            let mapped = if rel >= old_pre {
+                rel - old_pre + new_pre.len()
+            } else {
+                rel.min(new_pre.len())
+            };
+            *slot = Some(out_line_start + mapped);
+        };
+        map_off(sel.anchor, &mut new_anchor);
+        map_off(sel.head, &mut new_head);
+
+        out.push_str(&new_pre);
+        out.push_str(&raw[old_pre..]);
+    }
+
+    if next_in_quote.is_some() {
+        out.push_str(&outer_sep);
+    } else if lines[para_last].raw_end > lines[para_last].end {
+        out.push('\r');
+    }
+
+    let fallback = range_start
+        + if prev_in_quote.is_some() {
+            outer_sep.len()
+        } else {
+            0
+        }
+        + outer_quote_prefix.len();
+    Some(ListEdit {
+        range: range_start..range_end,
+        replacement: out,
+        selection: Selection {
+            anchor: new_anchor.unwrap_or(fallback),
+            head: new_head.unwrap_or(fallback),
+        },
+    })
+}
+
+/// 1h 公开版：剥离引用当前段一层 `>` 并补齐前后分隔空行。
+pub fn plan_quote_unwrap_paragraph(text: &str, sel: Selection, nl: &str) -> Option<EditPlan> {
+    plan_quote_unwrap_paragraph_edit(text, sel, nl).map(to_edit_plan)
+}
+
+/// 将容器前缀解析为各 `>` 分隔段对应的最小缩进列宽序列，例如：
+/// - `"  "` -> `[2]`（0 层引用 + 2 列缩进）
+/// - `"> "` -> `[0, 0]`（1 层引用）
+/// - `">   "` -> `[0, 2]`（1 层引用 + 2 列列表缩进）
+/// - `"  > "` -> `[2, 0]`（2 列列表缩进 + 1 层引用）
+fn parse_container_prefix_requirements(prefix: &str) -> Vec<usize> {
+    let mut reqs = Vec::new();
+    let bytes = prefix.as_bytes();
+    let mut i = 0;
+    let mut col = 0usize;
+    loop {
+        let ws_start = i;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        let next_col = indent_columns_cm_from(col, &prefix[ws_start..i]);
+        reqs.push(next_col - col);
+        col = next_col;
+        if i < bytes.len() && bytes[i] == b'>' {
+            i += 1;
+            col += 1;
+            // `>` 后的单个空格属于引用标记本身，不计入后续列表缩进。
+            if i < bytes.len() && bytes[i] == b' ' {
+                i += 1;
+                col += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    reqs
+}
+
+/// 判断源码行 `line` 是否已满足容器前缀要求 `reqs`（由 `parse_container_prefix_requirements` 生成）。
+fn line_satisfies_container_prefix(line: &str, reqs: &[usize]) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut col = 0usize;
+    for (seg_idx, &min_indent) in reqs.iter().enumerate() {
+        let ws_start = i;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        let next_col = indent_columns_cm_from(col, &line[ws_start..i]);
+        if next_col - col < min_indent {
+            return false;
+        }
+        col = next_col;
+        if seg_idx + 1 < reqs.len() {
+            if bytes.get(i) != Some(&b'>') {
+                return false;
+            }
+            i += 1;
+            col += 1;
+            if bytes.get(i) == Some(&b' ') {
+                i += 1;
+                col += 1;
+            }
+        }
+    }
+    true
+}
+
+/// 剥离行首可能残缺的容器前缀（空格、Tab、`>`），返回剩余正文切片。
+fn strip_partial_container_prefix(line: &str) -> &str {
+    let trimmed_len = line
+        .bytes()
+        .take_while(|&b| matches!(b, b' ' | b'\t' | b'>'))
+        .count();
+    &line[trimmed_len..]
+}
+
+/// 计算包裹 `line_start` 的外层容器链（无序/有序列表、GFM 任务列表、引用块、GitHub Alerts 及嵌套组合）
+/// 对应的规范续行前缀，以及最内层容器的结束字节偏移。
+fn enclosing_container_continuation_prefix(
+    text: &str,
+    line_start: usize,
+    md: &Markdown,
+    opts: EditOptions,
+) -> Option<(String, usize)> {
+    let mut containers: Vec<&crate::Block> = md
+        .blocks
+        .iter()
+        .filter(|b| {
+            matches!(b.kind, BlockKind::Quote | BlockKind::ListItem { .. })
+                && b.range.start < line_start
+                && line_start < b.range.end
+        })
+        .collect();
+    if containers.is_empty() {
+        return None;
+    }
+    containers.sort_by_key(|b| (b.range.start, std::cmp::Reverse(b.range.end)));
+    let inner_end = containers.last()?.range.end;
+
+    // 常见情形（纯引用/Alert、纯列表/任务列表、引用/Alert 内嵌列表/任务列表）：无“列表内嵌引用”。
+    let mut seen_item = false;
+    let mut has_quote_inside_item = false;
+    for c in &containers {
+        match c.kind {
+            BlockKind::ListItem { .. } => seen_item = true,
+            BlockKind::Quote if seen_item => {
+                has_quote_inside_item = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    if !has_quote_inside_item {
+        let last = containers.last()?;
+        let prefix = match last.kind {
+            BlockKind::Quote => "> ".repeat(containers.len()),
+            BlockKind::ListItem { .. } => {
+                let owner_ls = text[..last.range.start].rfind('\n').map_or(0, |i| i + 1);
+                let owner_le = text[last.range.start..]
+                    .find('\n')
+                    .map_or(text.len(), |i| last.range.start + i);
+                let owner_line = text[owner_ls..owner_le].trim_end_matches('\r');
+                let pre = parse_prefix(owner_line)?;
+                if pre.marker.is_empty() {
+                    return None;
+                }
+                pre.item_continuation_indent(opts.indent)
+            }
+            _ => return None,
+        };
+        return Some((prefix, inner_end));
+    }
+
+    // 复合嵌套情形（如 `- > a`、`- > - a`）：沿外到内容器链逐层拼接续行前缀。
+    let mut prefix = String::new();
+    for c in &containers {
+        match c.kind {
+            BlockKind::Quote => prefix.push_str("> "),
+            BlockKind::ListItem { .. } => {
+                let c_ls = text[..c.range.start].rfind('\n').map_or(0, |i| i + 1);
+                let c_le = text[c.range.start..]
+                    .find('\n')
+                    .map_or(text.len(), |i| c.range.start + i);
+                let c_line = text[c_ls..c_le].trim_end_matches('\r');
+                let rel = c.range.start.saturating_sub(c_ls).min(c_line.len());
+                let slice = &c_line[rel..];
+                let pre = parse_prefix(slice)?;
+                if pre.marker.is_empty() {
+                    return None;
+                }
+                let indent_col = indent_columns_cm(&pre.indent);
+                let width = indent_columns_cm_from(indent_col, &pre.marker);
+                prefix.push_str(&" ".repeat(width.max(2)));
+            }
+            _ => {}
+        }
+    }
+    (!prefix.is_empty()).then_some((prefix, inner_end))
+}
+
+/// Live 模式下删空容器（无序/有序列表、GFM 任务列表、引用块、GitHub Alerts 及嵌套组合）内的
+/// 懒续行（或紧邻懒续行的前缀行）时，自动补齐当前行与紧随同段懒续行的容器前缀，
+/// 合并为单次可撤销原子编辑，防止后续行掉出容器。
+pub(crate) fn plan_lazy_continuation_empty_erase(
+    text: &str,
+    del_range: Range<usize>,
+    md: &Markdown,
+    opts: EditOptions,
+) -> Option<EditPlan> {
+    if del_range.is_empty() || del_range.end > text.len() {
+        return None;
+    }
+    let line_start = text[..del_range.start].rfind('\n').map_or(0, |i| i + 1);
+    if line_start == 0 {
+        return None;
+    }
+    let line_raw_end = text[del_range.start..]
+        .find('\n')
+        .map_or(text.len(), |i| del_range.start + i);
+    if del_range.end > line_raw_end {
+        return None;
+    }
+    let line_no_cr = text[line_start..line_raw_end].trim_end_matches('\r');
+    let line_end = line_start + line_no_cr.len();
+    if del_range.end > line_end {
+        return None;
+    }
+
+    // 跳过字面块、表格、公式块、分割线、标题与 Alert 标题行。
+    let is_special = |pos: usize| -> bool {
+        md.code_block_at(pos).is_some()
+            || md.html_block_at(pos).is_some()
+            || md.tables.iter().any(|t| t.start <= pos && pos < t.end)
+            || md
+                .math
+                .iter()
+                .any(|m| m.kind == MathKind::Display && m.range.start <= pos && pos < m.range.end)
+            || md
+                .front_matter
+                .as_ref()
+                .is_some_and(|f| f.start <= pos && pos < f.end)
+            || md.blocks.iter().any(|b| {
+                matches!(b.kind, BlockKind::Rule | BlockKind::Heading(_))
+                    && b.range.start <= pos
+                    && pos < b.range.end
+            })
+    };
+    if is_special(line_start)
+        || is_special(del_range.start)
+        || md.alert_on_line(line_start, line_raw_end).is_some()
+    {
+        return None;
+    }
+    // 列表项首行（`- a` / `- [ ] a`）自身已带标记，不属于懒续行。
+    if parse_prefix(line_no_cr).is_some_and(|p| !p.marker.is_empty()) {
+        return None;
+    }
+    // 仅当删除前确有正文内容且删除后该行正文被清空时触发。
+    if strip_partial_container_prefix(line_no_cr).is_empty() {
+        return None;
+    }
+    let rem = format!(
+        "{}{}",
+        &text[line_start..del_range.start],
+        &text[del_range.end..line_end]
+    );
+    if !strip_partial_container_prefix(&rem).is_empty() {
+        return None;
+    }
+
+    let (req_prefix, inner_end) =
+        enclosing_container_continuation_prefix(text, line_start, md, opts)?;
+    let reqs = parse_container_prefix_requirements(&req_prefix);
+    let cur_satisfied = line_satisfies_container_prefix(&rem, &reqs);
+
+    // 向后扫描同段落内紧随的续行，直到空行、新块起点或最内层容器结束。
+    let mut following: Vec<(usize, usize, usize, String, bool)> = Vec::new();
+    let mut scan = if line_raw_end < text.len() {
+        line_raw_end + 1
+    } else {
+        text.len()
+    };
+    let mut any_following_lazy = false;
+    while scan < inner_end && scan < text.len() {
+        let next_raw_end = text[scan..].find('\n').map_or(text.len(), |i| scan + i);
+        let next_no_cr = text[scan..next_raw_end].trim_end_matches('\r');
+        let next_end = scan + next_no_cr.len();
+        if next_no_cr.trim().is_empty() || is_pure_quote_blank_line(next_no_cr) {
+            break;
+        }
+        if md
+            .blocks
+            .iter()
+            .any(|b| b.range.start >= scan && b.range.start < next_raw_end)
+        {
+            break;
+        }
+        let sat = line_satisfies_container_prefix(next_no_cr, &reqs);
+        if !sat {
+            any_following_lazy = true;
+        }
+        let normalized = if sat {
+            next_no_cr.to_owned()
+        } else {
+            format!("{req_prefix}{}", strip_partial_container_prefix(next_no_cr))
+        };
+        following.push((scan, next_end, next_raw_end, normalized, !sat));
+        scan = if next_raw_end < text.len() {
+            next_raw_end + 1
+        } else {
+            text.len()
+        };
+    }
+
+    if cur_satisfied && !any_following_lazy {
+        return None;
+    }
+
+    let new_cur_line = if cur_satisfied {
+        rem
+    } else {
+        req_prefix.clone()
+    };
+    let last_dirty_idx = following.iter().rposition(|(_, _, _, _, dirty)| *dirty);
+    let mut replacement = new_cur_line.clone();
+    let edit_end = if let Some(last_ix) = last_dirty_idx {
+        // 保留当前行末尾与各中间行的原始换行符（`\n` / `\r\n`）。
+        replacement.push_str(&text[line_end..following[0].0]);
+        for (i, (_, orig_end, _, norm, _)) in following[..=last_ix].iter().enumerate() {
+            replacement.push_str(norm);
+            if i < last_ix {
+                replacement.push_str(&text[*orig_end..following[i + 1].0]);
+            }
+        }
+        following[last_ix].1
+    } else {
+        line_end
+    };
+
+    let caret = line_start + new_cur_line.len();
+    Some(edit(line_start..edit_end, replacement, caret))
+}
+
+/// 1i. 结构感知非空选区删除（兼顾可选覆写文本 `insert_text`，供 Backspace / Delete / Cut / 键入覆写共用）：
+/// - 跨列表项/跨引用删除时剥离尾行容器前缀与标记合并入首行，不残留孤立空壳前缀；
+/// - 若选区删除了带嵌套后代的父项，自动提升/对齐选区后悬空的残余子项，杜绝产生 ≥4 空格缩进代码块；
+/// - 自动重排受影响的同级有序列表编号，且保护 Alert 标题行与字面块/表格不受破坏。
+pub fn plan_selection_erase(
+    text: &str,
+    sel: Selection,
+    md: &Markdown,
+    opts: EditOptions,
+    insert_text: &str,
+) -> Option<EditPlan> {
+    let r = sel.range();
+    if r.is_empty() {
+        return None;
+    }
+    // 全选清空/替换直接走原子全文替换。
+    if r.start == 0 && r.end == text.len() {
+        return None;
+    }
+    // 字面块与表格交由各自专属处理器。
+    let probe_end = r.end.saturating_sub(1);
+    let in_special = |pos: usize| -> bool {
+        md.code_block_at(pos).is_some()
+            || md.html_block_at(pos).is_some()
+            || md.tables.iter().any(|t| t.start <= pos && pos < t.end)
+            || md
+                .math
+                .iter()
+                .any(|m| m.kind == MathKind::Display && m.range.start <= pos && pos < m.range.end)
+            || md
+                .front_matter
+                .as_ref()
+                .is_some_and(|f| f.start <= pos && pos < f.end)
+    };
+    if in_special(r.start) || in_special(probe_end) {
+        return None;
+    }
+
+    // 单行选区删切清空容器内懒续行时，自动补齐当前行与紧随懒续行前缀，防止后续行掉出容器。
+    if insert_text.is_empty()
+        && let Some(plan) = plan_lazy_continuation_empty_erase(text, r.clone(), md, opts.clone())
+    {
+        return Some(plan);
+    }
+
+    let doc = ListDoc::parse_around(text, r.clone());
+    let lines = &doc.lines;
+    if lines.is_empty() {
+        return None;
+    }
+    let first_idx = doc.line_at_offset(r.start);
+    let last_idx = doc.line_at_offset(probe_end);
+
+    // 单行普通选区直接走常规替换；仅跨行选区或整行覆盖带子树/有序兄弟的列表项才进入结构感知路径。
+    let first = &lines[first_idx];
+    let last = &lines[last_idx];
+    let involves_container = (first_idx..=last_idx).any(|i| {
+        let l = &lines[i];
+        l.is_item() || l.quote_depth > 0 || l.indent_cols > 0
+    }) || lines
+        .get(last_idx + 1)
+        .is_some_and(|n| n.is_item() || n.indent_cols > 0);
+    if !involves_container {
+        return None;
+    }
+    if first_idx == last_idx {
+        // 单行选区未涵盖行首标记或未触及整个列表项时，普通替换即足够。
+        if !first.is_item() || r.start > first.start || r.end < first.end {
+            return None;
+        }
+    }
+    // Alert 标题行受保护：仅允许 Alert 正文内部跨段删除，不把正文误并入 `[!KIND]` 标题行。
+    if md.alert_on_line(first.start, first.raw_end).is_some() && first_idx < last_idx {
+        return None;
+    }
+
+    // 情况 A：整行选择（`r.start == first.start` 且 `r.end == lines[after_idx].start`，如删除完整列表项行）。
+    let ends_at_line_boundary = r.end > r.start
+        && last_idx + 1 < lines.len()
+        && r.end == lines[last_idx + 1].start;
+    if r.start == first.start && ends_at_line_boundary && insert_text.is_empty() {
+        let after_idx = last_idx + 1;
+        let qd = lines[after_idx].quote_depth;
+        let mut range_end = r.end;
+        let mut replacement = String::new();
+        let style = ListStyle::new(opts.indent, opts.ol_style);
+
+        // 查找删区之前最近存活的祖先/同级项，用于对齐悬空子项与重排有序编号。
+        let mut rewrites: BTreeMap<usize, PrefixRewrite> = BTreeMap::new();
+        if let Some(te) = split_tail_end_line(&doc, after_idx, qd) {
+            let after_line = &lines[after_idx];
+            if after_line.indent_cols > 0 {
+                // 检查删区上方是否仍有能合法容纳 `after_line` 的父项。
+                let surviving_parent = (0..first_idx).rev().find_map(|i| {
+                    let l = &lines[i];
+                    if l.is_gap_for(qd) || l.in_literal {
+                        return None;
+                    }
+                    if l.quote_depth == qd && l.is_item() && l.indent_cols < after_line.indent_cols
+                    {
+                        Some(i)
+                    } else {
+                        None
+                    }
+                });
+                let max_allowed =
+                    surviving_parent.map_or(0, |p| lines[p].content_col + 3);
+                if after_line.indent_cols > max_allowed {
+                    let target_col =
+                        surviving_parent.map_or(0, |p| lines[p].content_col);
+                    let sub_end = doc.subtree_end(last_idx).min(te);
+                    let lift_end = sub_end.max(after_idx);
+                    let min_c = lines[after_idx..=lift_end]
+                        .iter()
+                        .filter(|l| !l.is_gap_for(qd) && !l.in_literal && l.quote_depth == qd)
+                        .map(|l| l.indent_cols)
+                        .min()
+                        .unwrap_or(after_line.indent_cols);
+                    let delta = target_col as isize - min_c as isize;
+                    if delta != 0 {
+                        for k in after_idx..=lift_end {
+                            let l = &lines[k];
+                            if l.is_gap_for(qd) || l.in_literal || l.quote_depth != qd {
+                                continue;
+                            }
+                            let ni = adjust_indent_by_delta(
+                                &l.indent_str,
+                                l.indent_cols,
+                                delta,
+                                None,
+                            );
+                            rewrites.insert(
+                                k,
+                                PrefixRewrite {
+                                    old_prefix_len: l.quote.len() + l.indent_str.len(),
+                                    new_prefix: format!("{}{}", l.quote, ni),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            if after_line.kind == Some(ListItemKind::Ordered)
+                && opts.ol_style == OrderedListStyle::Increment
+            {
+                let prev_sib = doc.find_prev_sibling(first_idx).filter(|&p| {
+                    lines[p].indent_cols == after_line.indent_cols
+                        && lines[p].kind == Some(ListItemKind::Ordered)
+                        && lines[p].delimiter == after_line.delimiter
+                });
+                let start_num = prev_sib
+                    .and_then(|p| lines[p].ordered_num)
+                    .map_or(1, |n| n.saturating_add(1));
+                collect_renumber_rewrites(
+                    &doc,
+                    after_idx,
+                    OrderedLevel::new(qd, after_line.indent_cols, after_line.delimiter),
+                    start_num,
+                    style,
+                    &[],
+                    &mut rewrites,
+                );
+            }
+            if !rewrites.is_empty() {
+                let span_start = lines[after_idx].start;
+                let span_end = lines[te].raw_end;
+                let mut rebuilt = text[span_start..span_end].to_owned();
+                if let Some(edit) =
+                    apply_prefix_rewrites(text, lines, Selection::caret(0), &rewrites)
+                    && edit.range.start >= span_start
+                    && edit.range.end <= span_end
+                {
+                    rebuilt.replace_range(
+                        (edit.range.start - span_start)..(edit.range.end - span_start),
+                        &edit.replacement,
+                    );
+                }
+                replacement = rebuilt;
+                range_end = span_end;
+            }
+        }
+        let caret_line = if replacement.is_empty() {
+            &text[lines[after_idx].start..lines[after_idx].end]
+        } else {
+            replacement.split('\n').next().unwrap_or("").trim_end_matches('\r')
+        };
+        let body_off = parse_prefix(caret_line).map_or(0, |p| p.body_start());
+        return Some(EditPlan {
+            range: r.start..range_end,
+            replacement,
+            selection: Selection::caret(r.start + body_off),
+            expand_owner: None,
+        });
+    }
+
+    // 情况 B：一般跨行/跨项选区：保留首行选区前部分 + 覆写文本 + 剥离尾行容器前缀后的剩余部分。
+    let head_prefix_kept = &text[first.start..r.start];
+    let tail_start = if first_idx < last_idx && r.end <= last.start + last.body_byte {
+        (last.start + last.body_byte).min(last.end)
+    } else {
+        r.end.min(last.end)
+    };
+    let tail_str = &text[tail_start..last.end];
+    let merged_line = format!("{head_prefix_kept}{insert_text}{tail_str}");
+    let caret = first.start + head_prefix_kept.len() + insert_text.len();
+
+    let mut out = merged_line;
+    let mut range_end = last.raw_end;
+    if last.raw_end > last.end {
+        // 保留尾行原有的 `\r`，若后续拼接尾部则会通过原文连接保持一致。
+    }
+
+    // 检查尾行之后的悬空子项提升与有序列表重排。
+    let qd = first.quote_depth;
+    let style = ListStyle::new(opts.indent, opts.ol_style);
+    let after_start = last_idx + 1;
+    let next_nonblank = (after_start..lines.len()).find(|&i| !lines[i].is_gap_for(qd));
+    if let Some(next_idx) = next_nonblank
+        && let Some(te) = split_tail_end_line(&doc, next_idx, qd)
+    {
+        let last_sub_end = doc.subtree_end(last_idx);
+        let merged_owner = if first.is_item() && r.start >= first.start + first.body_byte {
+            Some(first_idx)
+        } else if r.start > first.start {
+            doc.owning_item(first_idx)
+        } else {
+            None
+        };
+
+        let mut rewrites: BTreeMap<usize, PrefixRewrite> = BTreeMap::new();
+        // 1. 若 `last` 带有嵌套子树（`last_sub_end > last_idx`），按合并后宿主 `merged_owner` 对齐/提升。
+        if last_sub_end >= next_idx {
+            let lift_end = last_sub_end.min(te);
+            let min_c = lines[next_idx..=lift_end]
+                .iter()
+                .filter(|l| !l.is_gap_for(qd) && !l.in_literal && l.quote_depth == qd)
+                .map(|l| l.indent_cols)
+                .min();
+            if let Some(mc) = min_c {
+                let delta: isize = match merged_owner {
+                    None => -(mc as isize),
+                    Some(owner_i) => {
+                        let owner = &lines[owner_i];
+                        if last.indent_cols > owner.indent_cols {
+                            let target = last
+                                .indent_cols
+                                .clamp(owner.content_col, owner.content_col + 3);
+                            target as isize - mc as isize
+                        } else if mc < owner.content_col || mc > owner.content_col + 3 {
+                            owner.content_col as isize - mc as isize
+                        } else {
+                            0
+                        }
+                    }
+                };
+                if delta != 0 {
+                    for k in next_idx..=lift_end {
+                        let l = &lines[k];
+                        if l.is_gap_for(qd) || l.in_literal || l.quote_depth != qd {
+                            continue;
+                        }
+                        let ni = adjust_indent_by_delta(&l.indent_str, l.indent_cols, delta, None);
+                        if ni != l.indent_str {
+                            rewrites.insert(
+                                k,
+                                PrefixRewrite {
+                                    old_prefix_len: l.quote.len() + l.indent_str.len(),
+                                    new_prefix: format!("{}{}", l.quote, ni),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. 若合并后宿主为有序列表项，顺延重排其后同级有序兄弟。
+        if let Some(owner_i) = merged_owner
+            && lines[owner_i].kind == Some(ListItemKind::Ordered)
+            && opts.ol_style == OrderedListStyle::Increment
+        {
+            let owner = &lines[owner_i];
+            let next_num = owner.ordered_num.unwrap_or(1).saturating_add(1);
+            let renum_from = if last_sub_end >= next_idx && last.indent_cols > owner.indent_cols {
+                (last_sub_end + 1).min(te + 1)
+            } else {
+                next_idx
+            };
+            if renum_from <= te {
+                collect_renumber_rewrites(
+                    &doc,
+                    renum_from,
+                    OrderedLevel::new(qd, owner.indent_cols, owner.delimiter),
+                    next_num,
+                    style,
+                    &[],
+                    &mut rewrites,
+                );
+            }
+        } else if last.kind == Some(ListItemKind::Ordered)
+            && opts.ol_style == OrderedListStyle::Increment
+        {
+            // 若选区起止位于不同列表层级（如首行是普通段，尾行是有序项），重排尾行之后剩余有序兄弟从 1. 起算。
+            let renum_from = (last_sub_end + 1).max(next_idx);
+            if renum_from <= te {
+                collect_renumber_rewrites(
+                    &doc,
+                    renum_from,
+                    OrderedLevel::new(last.quote_depth, last.indent_cols, last.delimiter),
+                    1,
+                    style,
+                    &[],
+                    &mut rewrites,
+                );
+            }
+        }
+
+        if !rewrites.is_empty() {
+            let span_start = lines[next_idx].start;
+            let span_end = lines[te].raw_end;
+            let mut rebuilt = text[span_start..span_end].to_owned();
+            if let Some(edit) = apply_prefix_rewrites(text, lines, Selection::caret(0), &rewrites)
+                && edit.range.start >= span_start
+                && edit.range.end <= span_end
+            {
+                rebuilt.replace_range(
+                    (edit.range.start - span_start)..(edit.range.end - span_start),
+                    &edit.replacement,
+                );
+            }
+            out.push_str(&text[last.end..span_start]);
+            out.push_str(&rebuilt);
+            range_end = span_end;
+        } else if last.raw_end > last.end {
+            out.push('\r');
+        }
+    } else if last.raw_end > last.end {
+        out.push('\r');
+    }
+
+    Some(EditPlan {
+        range: first.start..range_end,
+        replacement: out,
+        selection: Selection::caret(caret),
+        expand_owner: None,
+    })
 }
 
 /// 2. 内部版：纯空引用行按 `Enter` 逐层退出至外层引用或顶层可见空段。
@@ -628,7 +2355,7 @@ pub fn plan_collapse_empty_paragraph_between_lists(
         return None;
     };
     let mut nearby_lines = text.get(gap_start..)?.split('\n');
-    for _ in 0..3 {
+    for _ in 0..2 {
         let raw = nearby_lines.next()?;
         let is_gap = if quote_depth == 0 {
             raw.trim().is_empty()
@@ -673,10 +2400,10 @@ pub fn plan_collapse_empty_paragraph_between_lists(
         while run_end < bound_end && lines[run_end].is_gap_for(qd) {
             run_end += 1;
         }
-        // 严格匹配夹在两块之间的唯一可见空段（恰 3 行间隔且光标位于中间可见行）。
+        // 严格匹配夹在两块之间的唯一可见空段（线性 k-1 模型：恰 2 行间隔且光标位于第 2 行可见空段）。
         if run_first > bound_first
             && run_end < bound_end
-            && run_end - run_first == 3
+            && run_end - run_first == 2
             && idx == run_first + 1
         {
             let upper_line_idx = run_first - 1;
@@ -702,7 +2429,7 @@ pub fn plan_collapse_empty_paragraph_between_lists(
     }
 
     // 路径 B：前向 `Delete` 且光标位于上半列表末行行尾（`1. a|\n\n\n\n1. b` 或 `> 1. a|\n>\n> \n>\n> 1. b`）。
-    if forward && at == cur.end && !cur.is_blank && !cur.is_quote_blank {
+    if forward && at == cur.end && !cur.is_blank && !cur.is_quote_blank && !cur.is_indented_blank {
         let qd = cur.quote_depth;
         let upper_l1_idx = doc.enclosing_level1_item(idx)?;
         if lines[upper_l1_idx].quote_depth != qd {
@@ -714,7 +2441,7 @@ pub fn plan_collapse_empty_paragraph_between_lists(
         while run_end < bound_end && lines[run_end].is_gap_for(qd) {
             run_end += 1;
         }
-        if run_end - run_first == 3 && run_end < bound_end {
+        if run_end - run_first == 2 && run_end < bound_end {
             let lower = &lines[run_end];
             if lower.is_item()
                 && lower.indent_cols == 0
@@ -1308,7 +3035,7 @@ pub fn plan_list_format_toggle(
         } else if span_first == span_last {
             true
         } else {
-            !l.is_blank && !l.is_quote_blank
+            !l.is_blank && !l.is_quote_blank && !l.is_indented_blank
         }
     };
 

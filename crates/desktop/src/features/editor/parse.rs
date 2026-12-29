@@ -408,6 +408,11 @@ impl EditorView {
             Some(cur_line)
         } else if self.editor.selection.range().is_empty()
             && self.is_owned_indented_list_blank_line(cur_line)
+            && super::layout::is_live_hidden_line(
+                self.editor.analysis(),
+                &self.editor.doc,
+                cur_line,
+            )
         {
             Some(cur_line)
         } else {
@@ -645,7 +650,7 @@ impl EditorView {
     pub(super) fn rebuild_block_tree_after_details(
         &mut self,
         details_start: usize,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         if self.editor.source {
             return;
@@ -662,6 +667,19 @@ impl EditorView {
         );
         self.editor.mark_block_tree_synced();
         let new_items = &self.editor.block_tree.items;
+        let anchor_line = self
+            .editor
+            .doc
+            .line_at(details_start.min(self.editor.doc.len()));
+        self.editor.layout_gap_anim = super::state::detect_layout_gap_anim(
+            &old_items,
+            new_items,
+            anchor_line,
+            0,
+            self.scale.body_line(),
+            self.editor.layout_gap_anim,
+            std::time::Instant::now(),
+        );
         let anchor_range = details_start..details_start;
         let (old_splice, new_count) =
             diff_block_splice(&old_items, new_items, &anchor_range, 0);
@@ -671,6 +689,9 @@ impl EditorView {
             .collect();
         self.editor.heights.splice(old_splice.clone(), new_estimates);
         self.editor.list.splice(old_splice, new_count);
+        if self.editor.layout_gap_anim.is_some() {
+            cx.notify();
+        }
     }
 }
 

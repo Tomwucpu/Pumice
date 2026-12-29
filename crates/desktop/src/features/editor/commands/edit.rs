@@ -263,15 +263,21 @@ impl EditorView {
         if !self.editor.source
             && self.editor.soft_break_line.is_none()
             && after.range().is_empty()
-            && (self.is_owned_indented_list_blank_line(after_line)
-                || (Self::line_is_soft_break_blank(&self.editor.doc, after_line)
-                    && super::super::layout::is_live_hidden_line(
-                        self.editor.analysis(),
-                        &self.editor.doc,
-                        after_line,
-                    )))
+            && Self::line_is_soft_break_blank(&self.editor.doc, after_line)
         {
-            self.editor.soft_break_line = Some(after_line);
+            let emptied_before_nonblank = !range.is_empty()
+                && after_line + 1 < self.editor.doc.line_count()
+                && !Self::line_is_soft_break_blank(&self.editor.doc, after_line + 1);
+            if self.is_owned_indented_list_blank_line(after_line)
+                || emptied_before_nonblank
+                || super::super::layout::is_live_hidden_line(
+                    self.editor.analysis(),
+                    &self.editor.doc,
+                    after_line,
+                )
+            {
+                self.editor.soft_break_line = Some(after_line);
+            }
         }
         if large_plain {
             if !self.editor.source {
@@ -317,6 +323,16 @@ impl EditorView {
             }
             self.editor.mark_block_tree_synced();
             let new_items = &self.editor.block_tree.items;
+            let line_delta = new_count as isize - old_count as isize;
+            self.editor.layout_gap_anim = super::super::state::detect_layout_gap_anim(
+                &old_items,
+                new_items,
+                after_line,
+                line_delta,
+                self.scale.body_line(),
+                self.editor.layout_gap_anim,
+                std::time::Instant::now(),
+            );
             let (old_splice, new_count) =
                 diff_block_splice(&old_items, new_items, &range, text.len());
             self.splice_list_preserving_top(
@@ -554,8 +570,74 @@ impl EditorView {
                 anchor: plan.selection.anchor + ctx_start,
                 head: plan.selection.head + ctx_start,
             };
+            // 非包裹型的跨行/容器非空选区覆写输入：走结构感知选区删除再插入，与退格后打字保持 100% 一致。
+            if !range.is_empty()
+                && !self.editor.is_large_plain_mode()
+                && plan.range == range
+                && plan.replacement == text
+            {
+                let full_text = self.editor.doc.snapshot().to_string();
+                if let Some(struct_plan) = pumice_core::plan_selection_erase(
+                    &full_text,
+                    self.editor.selection,
+                    &self.editor.parsed,
+                    self.effective_edit_options(),
+                    text,
+                ) {
+                    self.apply_plan(struct_plan, cx);
+                    return;
+                }
+            }
+            // 空段首次输字：若下一行非空自动补 1 个同容器分隔空行（下一行已是空行则自然向下截取）。
+            if range.is_empty()
+                && !in_literal_block
+                && !self.editor.is_large_plain_mode()
+                && !plan.replacement.trim().is_empty()
+                && !plan.replacement.ends_with(['\r', '\n'])
+            {
+                let full_text = self.editor.doc.snapshot().to_string();
+                if let Some(sep) = pumice_core::empty_paragraph_trailing_separator(
+                    &full_text,
+                    range.start,
+                    Some(&self.editor.parsed),
+                    self.effective_edit_options(),
+                ) {
+                    plan.replacement.push_str(&sep);
+                }
+            }
             self.apply_plan(plan, cx);
         } else {
+            if !self.editor.source && !self.editor.is_large_plain_mode() {
+                if !range.is_empty() {
+                    let full_text = self.editor.doc.snapshot().to_string();
+                    if let Some(struct_plan) = pumice_core::plan_selection_erase(
+                        &full_text,
+                        self.editor.selection,
+                        &self.editor.parsed,
+                        self.effective_edit_options(),
+                        text,
+                    ) {
+                        self.apply_plan(struct_plan, cx);
+                        return;
+                    }
+                } else if !text.trim().is_empty() && !text.ends_with(['\r', '\n']) {
+                    let full_text = self.editor.doc.snapshot().to_string();
+                    if let Some(sep) = pumice_core::empty_paragraph_trailing_separator(
+                        &full_text,
+                        range.start,
+                        Some(&self.editor.parsed),
+                        self.effective_edit_options(),
+                    ) {
+                        self.replace_with_selection(
+                            range.clone(),
+                            &format!("{text}{sep}"),
+                            Selection::caret(range.start + text.len()),
+                            cx,
+                        );
+                        return;
+                    }
+                }
+            }
             self.replace(range, text, cx);
         }
     }

@@ -260,6 +260,7 @@ pub(in super::super) fn soft_break_list_alignment(
     }
 
     let mut scan = line;
+    let mut bare_blanks = 0usize;
     while scan > 0 {
         scan -= 1;
         let ps = doc.line_start(scan);
@@ -272,10 +273,15 @@ pub(in super::super) fn soft_break_list_alignment(
         if cur_quote_depth == 0 {
             if ptext.trim().is_empty() {
                 if ptext.is_empty() {
-                    break;
+                    // 允许跨至多 1 行顶层裸分隔空行（如 `- p\n\n  |`），与 `find_owning_list_item` 保持同构。
+                    bare_blanks += 1;
+                    if bare_blanks >= 2 {
+                        break;
+                    }
                 }
                 continue;
             }
+            bare_blanks = 0;
             if p_quote_depth != 0 {
                 break;
             }
@@ -288,10 +294,14 @@ pub(in super::super) fn soft_break_list_alignment(
                 && !pre.has_content
             {
                 if pre.indent.is_empty() {
-                    break;
+                    bare_blanks += 1;
+                    if bare_blanks >= 2 {
+                        break;
+                    }
                 }
                 continue;
             }
+            bare_blanks = 0;
         }
         let depth = syntax.item_depth_on_line(ps, &ptext);
         if depth == 0 {
@@ -443,6 +453,49 @@ mod tests {
         let le = doc_ce.line_end(2);
         assert_eq!(
             soft_break_list_alignment(&doc_ce, &md_ce, 2, &doc_ce.slice(ls..le), ls, le, None),
+            None
+        );
+
+        // 5. 松散列表项内可见空子段（跨至多 1 行裸空行或引用 `>` 分隔行）准确继承所属父项深度。
+        let loose_empty = "- p\n\n  ";
+        let doc_le = pumice_core::Document::new(loose_empty);
+        let md_le = pumice_core::Markdown::parse(loose_empty);
+        let ls = doc_le.line_start(2);
+        let le = doc_le.line_end(2);
+        assert_eq!(
+            soft_break_list_alignment(&doc_le, &md_le, 2, &doc_le.slice(ls..le), ls, le, None),
+            Some((1, ls..le))
+        );
+
+        let quoted_loose_empty = "> - p\n>\n>   ";
+        let doc_qle = pumice_core::Document::new(quoted_loose_empty);
+        let md_qle = pumice_core::Markdown::parse(quoted_loose_empty);
+        let ls = doc_qle.line_start(2);
+        let le = doc_qle.line_end(2);
+        assert_eq!(
+            soft_break_list_alignment(&doc_qle, &md_qle, 2, &doc_qle.slice(ls..le), ls, le, None),
+            Some((1, (ls + 2)..le))
+        );
+
+        // 嵌套子项退包回外层父项空子段（`- a\n  - b\n\n  `）：跳过 `  - b` 继承父项深度 1。
+        let parent_empty = "- a\n  - b\n\n  ";
+        let doc_pe = pumice_core::Document::new(parent_empty);
+        let md_pe = pumice_core::Markdown::parse(parent_empty);
+        let ls = doc_pe.line_start(3);
+        let le = doc_pe.line_end(3);
+        assert_eq!(
+            soft_break_list_alignment(&doc_pe, &md_pe, 3, &doc_pe.slice(ls..le), ls, le, None),
+            Some((1, ls..le))
+        );
+
+        // 被可见顶层空段（3 行裸空行）隔断后不误继承列表深度。
+        let detached = "- a\n\n\n\n  ";
+        let doc_det = pumice_core::Document::new(detached);
+        let md_det = pumice_core::Markdown::parse(detached);
+        let ls = doc_det.line_start(4);
+        let le = doc_det.line_end(4);
+        assert_eq!(
+            soft_break_list_alignment(&doc_det, &md_det, 4, &doc_det.slice(ls..le), ls, le, None),
             None
         );
     }

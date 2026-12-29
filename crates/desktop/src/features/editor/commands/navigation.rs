@@ -387,22 +387,57 @@ impl EditorView {
             return;
         }
         let head = self.editor.selection.head;
-        if let Some(formula) = self.math_at(head)
-            && formula.kind == pumice_core::MathKind::Display
-        {
+        let in_display_math = self
+            .math_at(head)
+            .is_some_and(|formula| formula.kind == pumice_core::MathKind::Display);
+        let in_mermaid = self.mermaid_block_at(head).is_some();
+        let in_html = self.html_block_at(head).is_some();
+        if in_display_math {
             self.math.edit = None;
             self.sync_source_reveals_for(super::super::source_reveal::RevealKind::Math, None);
-        } else if self.mermaid_block_at(head).is_some() {
+        } else if in_mermaid {
             self.diagram.edit = None;
             self.sync_source_reveals_for(super::super::source_reveal::RevealKind::Mermaid, None);
-        } else if self.html_block_at(head).is_some() {
+        } else if in_html {
             self.html.edit = None;
             self.sync_source_reveals_for(super::super::source_reveal::RevealKind::Html, None);
         }
-        // 统一走 `InsertParagraphAfter`（按 `\n\n` 双换行模型在当前顶层块下方新建可见段落块）：
-        // 覆盖列表（有序/无序/任务）、引用、标题、段落、代码块、公式块、HTML 块与 Front Matter，
-        // 保证新建段落块始终可见且光标正常显示。
-        self.apply_format(pumice_core::FormatCmd::InsertParagraphAfter, cx);
+        let in_special_exit_block = in_display_math
+            || in_mermaid
+            || in_html
+            || self.editor.analysis().is_some_and(|md| {
+                let doc = &self.editor.doc;
+                let probe = head.min(doc.len());
+                md.code_block_at(probe).is_some()
+                    || probe
+                        .checked_sub(1)
+                        .and_then(|p| md.code_block_at(p))
+                        .is_some_and(|b| b.content.start <= probe && probe <= b.range.end)
+                    || md
+                        .front_matter
+                        .as_ref()
+                        .is_some_and(|r| r.start <= probe && probe <= r.end)
+                    || md.blocks.iter().any(|b| {
+                        b.kind == pumice_core::BlockKind::Rule
+                            && b.range.start <= probe
+                            && probe < b.range.end
+                    })
+            });
+        if in_special_exit_block {
+            // 代码块 / 公式块 / HTML 块 / Front Matter / 分割线：保持退出并在下方新建可见段落块。
+            self.apply_format(pumice_core::FormatCmd::InsertParagraphAfter, cx);
+            return;
+        }
+        // 对标 Typora 1.14.18 `Ctrl+Enter`：列表/任务项内新建同项子段落，引用块内新建引用段落，不跳出容器。
+        let text = self.editor.doc.snapshot().to_string();
+        let plan = pumice_core::plan_enter_mode(
+            &text,
+            self.editor.selection,
+            &self.editor.parsed,
+            pumice_core::EnterMode::Ctrl,
+            self.effective_edit_options(),
+        );
+        self.apply_plan(plan, cx);
     }
 
     pub(in super::super) fn select_all_smart(&mut self, cx: &mut Context<Self>) {
@@ -1059,7 +1094,7 @@ impl EditorView {
             self.replace_selection_in_single_table(table_range, range, "", cx);
             return;
         }
-        if !self.editor.source && !self.editor.is_large_plain_mode() && range.is_empty() {
+        if !self.editor.source && !self.editor.is_large_plain_mode() {
             let text = self.editor.doc.snapshot().to_string();
             if let Some(plan) = pumice_core::plan_erase_with(
                 &text,
@@ -1068,13 +1103,20 @@ impl EditorView {
                 forward,
                 self.effective_edit_options(),
             ) {
-                let ordinary = self.editor.doc.grapheme(range.start, forward);
-                let normal = ordinary.min(range.start)..ordinary.max(range.start);
-                if plan.range != normal
-                    || !plan.replacement.is_empty()
-                    || plan.selection != Selection::caret(normal.start)
-                    || plan.expand_owner.is_some()
-                {
+                let is_custom = if range.is_empty() {
+                    let ordinary = self.editor.doc.grapheme(range.start, forward);
+                    let normal = ordinary.min(range.start)..ordinary.max(range.start);
+                    plan.range != normal
+                        || !plan.replacement.is_empty()
+                        || plan.selection != Selection::caret(normal.start)
+                        || plan.expand_owner.is_some()
+                } else {
+                    plan.range != range
+                        || !plan.replacement.is_empty()
+                        || plan.selection != Selection::caret(range.start)
+                        || plan.expand_owner.is_some()
+                };
+                if is_custom {
                     let moved_only = plan.range.is_empty() && plan.replacement.is_empty();
                     let next_head = plan.selection.head;
                     self.apply_plan(plan, cx);
@@ -1245,6 +1287,19 @@ impl EditorView {
             return;
         }
         if !range.is_empty() {
+            if !self.editor.source && !self.editor.is_large_plain_mode() {
+                let text = self.editor.doc.snapshot().to_string();
+                if let Some(plan) = pumice_core::plan_selection_erase(
+                    &text,
+                    self.editor.selection,
+                    &self.editor.parsed,
+                    self.effective_edit_options(),
+                    "",
+                ) {
+                    self.apply_plan(plan, cx);
+                    return;
+                }
+            }
             self.replace(range, "", cx);
             return;
         }

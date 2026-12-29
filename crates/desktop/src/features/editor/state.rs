@@ -587,6 +587,117 @@ pub(super) struct CodeLineContext {
     pub highlight: SourceCardHighlight,
 }
 
+/// 空行收拢/空段展开/输字向下截取时的轻量垂直间距过渡动画（160ms ease_out_quint，可随时打断）。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LayoutGapAnim {
+    /// 动画所附着的目标行号（该行顶部段前距叠加从 `start_delta` 归零的插值偏移）。
+    pub line: usize,
+    /// 相对目标 `gap_before` 的起始附加像素（正值表示收拢，负值表示展开）。
+    pub start_delta: f32,
+    pub started: Instant,
+    pub duration: Duration,
+}
+
+impl LayoutGapAnim {
+    pub fn sample(&self, now: Instant) -> (f32, bool) {
+        let total = self.duration.as_secs_f32();
+        let progress = if total <= f32::EPSILON {
+            1.0
+        } else {
+            (now.saturating_duration_since(self.started).as_secs_f32() / total).clamp(0.0, 1.0)
+        };
+        let eased = anim::ease_out(progress);
+        let delta = self.start_delta * (1.0 - eased);
+        if progress >= 1.0 || delta.abs() <= 0.15 {
+            (0.0, false)
+        } else {
+            (delta, true)
+        }
+    }
+}
+
+/// 扁平提取块树叶子节点 `(first_line, kind, gap_before)`，用于计算空行收拢与段距展开的精确动画差值。
+fn collect_leaf_gaps(nodes: &[TopBlock], out: &mut Vec<(usize, pumice_core::blocks::TopBlockKind, f32)>) {
+    for n in nodes {
+        if n.children.is_empty() {
+            out.push((n.first_line, n.kind, n.gap_before));
+        } else {
+            collect_leaf_gaps(&n.children, out);
+        }
+    }
+}
+
+/// 对比编辑或光标离开前后的 `BlockTree`，在空行收拢/展开/输字截取时生成 160ms 可中断垂直过渡动画。
+pub(super) fn detect_layout_gap_anim(
+    old_items: &[TopBlock],
+    new_items: &[TopBlock],
+    anchor_line: usize,
+    line_delta: isize,
+    line_h: f32,
+    prev_anim: Option<LayoutGapAnim>,
+    now: Instant,
+) -> Option<LayoutGapAnim> {
+    use pumice_core::blocks::TopBlockKind as K;
+    let mut old_leaves = Vec::new();
+    let mut new_leaves = Vec::new();
+    collect_leaf_gaps(old_items, &mut old_leaves);
+    collect_leaf_gaps(new_items, &mut new_leaves);
+
+    let target_ix = new_leaves
+        .iter()
+        .position(|&(fl, kind, _)| fl > anchor_line && kind != K::Empty)?;
+    let (target_line, _, new_target_gap) = new_leaves[target_ix];
+    let old_target_line = target_line.checked_add_signed(-line_delta)?;
+    let old_ix = old_leaves
+        .iter()
+        .position(|&(fl, kind, _)| fl == old_target_line && kind != K::Empty)?;
+
+    let anchor_still_present = new_leaves.iter().any(|&(fl, _, _)| fl == anchor_line);
+    let min_empty_line = if anchor_still_present {
+        anchor_line + 1
+    } else {
+        anchor_line
+    };
+
+    let sum_space = |leaves: &[(usize, K, f32)], ix: usize, min_line: usize| -> f32 {
+        let mut space = leaves[ix].2;
+        let mut i = ix;
+        while i > 0 {
+            i -= 1;
+            let (fl, kind, gap) = leaves[i];
+            if kind == K::Empty && fl >= min_line {
+                space += gap + line_h;
+            } else {
+                break;
+            }
+        }
+        space
+    };
+
+    let mut old_space = sum_space(&old_leaves, old_ix, min_empty_line);
+    if let Some(prev) = prev_anim
+        && prev.line == old_target_line
+    {
+        old_space += prev.sample(now).0;
+    }
+    let new_space = sum_space(&new_leaves, target_ix, min_empty_line);
+    let raw_delta = old_space - new_space;
+    if raw_delta.abs() < 1.0 {
+        return None;
+    }
+    // 展开方向钳制在 `-new_target_gap` 以内，保证首帧即刻从 0px 起步无死区。
+    let start_delta = raw_delta.clamp(-new_target_gap, line_h * 2.5);
+    if start_delta.abs() < 1.0 {
+        return None;
+    }
+    Some(LayoutGapAnim {
+        line: target_line,
+        start_delta,
+        started: now,
+        duration: anim::HOVER,
+    })
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct ScrollAnim {
     pub start_y: f32,
@@ -756,6 +867,8 @@ pub struct EditorState {
     pub(super) keyboard_reveal: Option<KeyboardReveal>,
     /// `Shift+Enter` 软换行后光标停留的临时空续行号（尚未输入首字符前保持可见且零段距）。
     pub(super) soft_break_line: Option<usize>,
+    /// 空行收拢/段距展开/输字向下截取的轻量垂直过渡动画。
+    pub(super) layout_gap_anim: Option<LayoutGapAnim>,
     pub(super) scroll_anim: Option<ScrollAnim>,
     pub(super) wheel_scroll: SmoothScroller,
     pub(super) last_scroll_probe: Option<(ListOffset, f32)>,
@@ -824,6 +937,7 @@ impl EditorState {
             pending_reveal: None,
             keyboard_reveal: None,
             soft_break_line: None,
+            layout_gap_anim: None,
             scroll_anim: None,
             wheel_scroll: SmoothScroller::default(),
             last_scroll_probe: None,
@@ -980,6 +1094,7 @@ impl EditorState {
         self.expanded_inline = None;
         self.reveal_freeze = None;
         self.soft_break_line = None;
+        self.layout_gap_anim = None;
         self.text_drag = TextDrag::Idle;
         self.open_details.clear();
         self.doc = Document::new(text);
@@ -1049,6 +1164,7 @@ impl EditorState {
         self.expanded_inline = None;
         self.reveal_freeze = None;
         self.soft_break_line = None;
+        self.layout_gap_anim = None;
         self.text_drag = TextDrag::Idle;
         self.open_details.clear();
         self.doc = prebuilt.doc;
@@ -2248,5 +2364,89 @@ mod tests {
                 .iter()
                 .any(|item| item.kind == TopBlockKind::Html)
         );
+    }
+
+    #[test]
+    fn layout_gap_anim_detects_collapse_expand_consume_and_pad_transitions() {
+        use std::collections::BTreeSet;
+        use std::time::Instant;
+        use pumice_core::{BlockMetrics, BlockTree, Markdown, PARAGRAPH_GAP};
+
+        let metrics = BlockMetrics::default();
+        let details = BTreeSet::new();
+        let line_h = 26.0_f32;
+        let now = Instant::now();
+
+        // 1. k=1 离开光标：活跃占位行 L1 从 H 收拢为 PARAGRAPH_GAP（start_delta = H - G > 0）。
+        let s1 = "a\n\na";
+        let md1 = Markdown::parse(s1);
+        let old1 = BlockTree::build_with_active_blank(s1, &md1, &metrics, &details, Some(1));
+        let new1 = BlockTree::build_with_active_blank(s1, &md1, &metrics, &details, None);
+        let anim1 = super::detect_layout_gap_anim(
+            &old1.items,
+            &new1.items,
+            1,
+            0,
+            line_h,
+            None,
+            now,
+        )
+        .expect("k=1 离开光标应生成收拢动画");
+        assert_eq!(anim1.line, 2);
+        assert!((anim1.start_delta - (line_h - PARAGRAPH_GAP)).abs() < 0.05);
+
+        // 2. k=2 离开光标：L3 段前距从 0 平滑展开至 PARAGRAPH_GAP（start_delta = -G < 0）。
+        let s2 = "a\n\n\na";
+        let md2 = Markdown::parse(s2);
+        let old2 = BlockTree::build_with_active_blank(s2, &md2, &metrics, &details, Some(2));
+        let new2 = BlockTree::build_with_active_blank(s2, &md2, &metrics, &details, None);
+        let anim2 = super::detect_layout_gap_anim(
+            &old2.items,
+            &new2.items,
+            2,
+            0,
+            line_h,
+            None,
+            now,
+        )
+        .expect("k=2 离开光标应生成展开动画");
+        assert_eq!(anim2.line, 3);
+        assert!((anim2.start_delta + PARAGRAPH_GAP).abs() < 0.05);
+
+        // 3. k=3 在空段 1（L2）输字向下截取 L3：L4 平滑上移收拢（start_delta = H + G）。
+        let before_consume = "a\n\n\n\na";
+        let after_consume = "a\n\nx\n\na";
+        let old3 = BlockTree::build(before_consume, &Markdown::parse(before_consume));
+        let new3 = BlockTree::build(after_consume, &Markdown::parse(after_consume));
+        let anim3 = super::detect_layout_gap_anim(
+            &old3.items,
+            &new3.items,
+            2,
+            0,
+            line_h,
+            None,
+            now,
+        )
+        .expect("空段输字向下截取应生成平滑收拢动画");
+        assert_eq!(anim3.line, 4);
+        assert!((anim3.start_delta - (line_h + PARAGRAPH_GAP)).abs() < 0.05);
+
+        // 4. 引用块内 k=2 离开光标：同样对子段 L3 生成 0 -> PARAGRAPH_GAP 展开动画。
+        let q2 = "> a\n> \n> \n> a";
+        let md_q2 = Markdown::parse(q2);
+        let old_q = BlockTree::build_with_active_blank(q2, &md_q2, &metrics, &details, Some(2));
+        let new_q = BlockTree::build_with_active_blank(q2, &md_q2, &metrics, &details, None);
+        let anim_q = super::detect_layout_gap_anim(
+            &old_q.items,
+            &new_q.items,
+            2,
+            0,
+            line_h,
+            None,
+            now,
+        )
+        .expect("引用块内 k=2 离开光标应生成展开动画");
+        assert_eq!(anim_q.line, 3);
+        assert!((anim_q.start_delta + PARAGRAPH_GAP).abs() < 0.05);
     }
 }

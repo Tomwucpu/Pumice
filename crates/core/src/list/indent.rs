@@ -12,13 +12,13 @@ use crate::document::Selection;
 use crate::markdown::{OrderedListStyle, UnorderedListStyle};
 
 use super::model::{
-    DocLine, IndentOptions, IndentSize, ListDoc, ListEdit, ListFormatCtx, ListItemKind, ListStyle,
+    IndentOptions, IndentSize, ListDoc, ListEdit, ListFormatCtx, ListItemKind, ListStyle,
     OrderedLevel, PrefixRewrite, adjust_indent_by_delta, apply_prefix_rewrites,
     compute_child_indent, format_ordered_marker, indent_columns_cm_from, parse_prefix,
 };
 use super::ops::{
-    lift_and_renumber_split_tail, plan_empty_item_enter_edit, plan_empty_quote_enter_edit,
-    split_tail_end_line,
+    outdent_single_level1_nonempty_item, plan_empty_item_enter_edit,
+    plan_empty_quote_enter_edit, plan_quote_unwrap_paragraph_edit,
 };
 use super::renumber::{collect_renumber_rewrites, pad_subtree_if_needed};
 
@@ -159,7 +159,12 @@ pub fn plan_list_indent(
     if targets.is_empty() {
         // 紧随列表之后的普通段落按 Tab：缩进至前驱列表项内容列，纳入子段落。
         let cur = &lines[first];
-        if cur.is_blank || cur.is_quote_blank || cur.is_heading_or_rule || cur.in_literal {
+        if cur.is_blank
+            || cur.is_quote_blank
+            || cur.is_indented_blank
+            || cur.is_heading_or_rule
+            || cur.in_literal
+        {
             return None;
         }
         let qd = cur.quote_depth;
@@ -204,7 +209,12 @@ pub fn plan_list_indent(
         let mut rewrites = BTreeMap::new();
         for idx in first..=last {
             let l = &lines[idx];
-            if l.is_blank || l.is_quote_blank || l.in_literal || l.quote_depth != qd {
+            if l.is_blank
+                || l.is_quote_blank
+                || l.is_indented_blank
+                || l.in_literal
+                || l.quote_depth != qd
+            {
                 continue;
             }
             let old_prefix_len = l.quote.len() + l.indent_str.len();
@@ -458,185 +468,7 @@ pub fn plan_list_indent(
     apply_prefix_rewrites(text, lines, sel, &rewrites)
 }
 
-/// 将单个非空一级列表项（及其非列表续行）脱离为独立普通段落，
-/// 自动补齐前后 `\n\n`（或引用层 `\n>\n`）分隔、提升下方嵌套子项并重排剩余有序兄弟。
-fn outdent_single_level1_nonempty_item(
-    doc: &ListDoc<'_>,
-    item_idx: usize,
-    sel: Selection,
-    opts: IndentOptions,
-    ol_style: OrderedListStyle,
-    nl: &str,
-) -> ListEdit {
-    let text = doc.text;
-    let lines = &doc.lines;
-    let cur = &lines[item_idx];
-    let qd = cur.quote_depth;
-    let own_end = doc.own_continuation_end(item_idx);
-
-    let (quote_first, quote_end) = doc.quote_block_bounds(item_idx, qd);
-    let prev_nonblank = (quote_first..item_idx).rev().find(|&i| !lines[i].is_gap_for(qd));
-    let next_nonblank = (own_end + 1..quote_end).find(|&i| !lines[i].is_gap_for(qd));
-
-    let gap_before = match prev_nonblank {
-        Some(p) => item_idx.saturating_sub(p + 1),
-        None => 0,
-    };
-    let gap_after = match next_nonblank {
-        Some(n) => n.saturating_sub(own_end + 1),
-        None => 0,
-    };
-
-    // 前后若紧邻同引用层非空内容（0 间隔行），补齐标准段落分隔（顶层 `\n\n`、引用层 `\n>\n`）。
-    let para_sep = if qd == 0 {
-        format!("{nl}{nl}")
-    } else {
-        format!("{nl}{}{nl}", cur.quote_sep())
-    };
-    let need_sep_before = prev_nonblank.is_some() && gap_before == 0;
-    let need_sep_after = next_nonblank.is_some() && gap_after == 0;
-
-    let range_start = if need_sep_before {
-        lines[prev_nonblank.unwrap()].end
-    } else {
-        cur.start
-    };
-
-    // 若下方存在嵌套子项或有序列表，连带尾部一起纳入单次原子编辑以同步提升子项并从 1. 重排。
-    let tail_end_line = next_nonblank.and_then(|n| split_tail_end_line(doc, n, qd));
-    let range_end = if let Some(te) = tail_end_line {
-        lines[te].raw_end
-    } else if need_sep_after {
-        lines[next_nonblank.unwrap()].start
-    } else {
-        lines[own_end].raw_end
-    };
-
-    let mut out = String::with_capacity(range_end - range_start + 16);
-    if need_sep_before {
-        out.push_str(&para_sep);
-    }
-
-    let map_offset_in_line = |off: usize,
-                              line: &DocLine,
-                              old_prefix_len: usize,
-                              new_prefix_len: usize,
-                              out_line_start: usize,
-                              mapped: &mut Option<usize>| {
-        if mapped.is_some() || off < line.start || off > line.raw_end {
-            return;
-        }
-        let rel = off - line.start;
-        let new_rel = if rel >= old_prefix_len {
-            rel - old_prefix_len + new_prefix_len
-        } else {
-            rel.min(new_prefix_len)
-        };
-        *mapped = Some(out_line_start + new_rel);
-    };
-
-    let mut new_anchor: Option<usize> = None;
-    let mut new_head: Option<usize> = None;
-
-    // 1. 输出当前脱离项及其自有非列表续行。
-    for idx in item_idx..=own_end {
-        if idx > item_idx {
-            out.push_str(nl);
-        }
-        let l = &lines[idx];
-        let out_line_start = range_start + out.len();
-        let line_body_all = &text[l.start..l.end];
-        if idx == item_idx {
-            let old_prefix_len = l.body_byte;
-            let new_prefix = &l.quote;
-            map_offset_in_line(
-                sel.anchor,
-                l,
-                old_prefix_len,
-                new_prefix.len(),
-                out_line_start,
-                &mut new_anchor,
-            );
-            map_offset_in_line(
-                sel.head,
-                l,
-                old_prefix_len,
-                new_prefix.len(),
-                out_line_start,
-                &mut new_head,
-            );
-            out.push_str(new_prefix);
-            out.push_str(&line_body_all[old_prefix_len..]);
-        } else if l.is_gap_for(qd) {
-            map_offset_in_line(sel.anchor, l, 0, 0, out_line_start, &mut new_anchor);
-            map_offset_in_line(sel.head, l, 0, 0, out_line_start, &mut new_head);
-            out.push_str(line_body_all);
-        } else {
-            let new_indent = adjust_indent_by_delta(
-                &l.indent_str,
-                l.indent_cols,
-                -(cur.content_col as isize),
-                None,
-            );
-            let old_prefix_len = l.quote.len() + l.indent_str.len();
-            let new_prefix = format!("{}{}", l.quote, new_indent);
-            map_offset_in_line(
-                sel.anchor,
-                l,
-                old_prefix_len,
-                new_prefix.len(),
-                out_line_start,
-                &mut new_anchor,
-            );
-            map_offset_in_line(
-                sel.head,
-                l,
-                old_prefix_len,
-                new_prefix.len(),
-                out_line_start,
-                &mut new_head,
-            );
-            out.push_str(&new_prefix);
-            out.push_str(&line_body_all[old_prefix_len..]);
-        }
-    }
-
-    // 2. 追加下方段落分隔与提升/重排后的尾部。
-    if let Some(te) = tail_end_line {
-        let next_idx = next_nonblank.unwrap();
-        if need_sep_after {
-            out.push_str(&para_sep);
-        } else {
-            out.push_str(&text[lines[own_end].end..lines[next_idx].start]);
-        }
-        let orig_tail = &text[lines[next_idx].start..lines[te].raw_end];
-        let orig_delim = (cur.kind == Some(ListItemKind::Ordered)).then_some(cur.delimiter);
-        let transformed_tail =
-            lift_and_renumber_split_tail(orig_tail, qd, orig_delim, opts, ol_style);
-        out.push_str(&transformed_tail);
-        if range_end > lines[te].end && !out.ends_with('\r') && orig_tail.ends_with('\r') {
-            out.push('\r');
-        }
-    } else if need_sep_after {
-        out.push_str(&para_sep);
-    } else if lines[own_end].raw_end > lines[own_end].end {
-        out.push('\r');
-    }
-
-    let fallback_caret = range_start
-        + if need_sep_before { para_sep.len() } else { 0 }
-        + cur.quote.len();
-    ListEdit {
-        range: range_start..range_end,
-        replacement: out,
-        selection: Selection {
-            anchor: new_anchor.unwrap_or(fallback_caret),
-            head: new_head.unwrap_or(fallback_caret),
-        },
-    }
-}
-
-/// 规划文档级列表反缩进（对齐 Typora 1.14.9 模块 `60` `lessIndent`，并修复一级项退出分隔）。
+/// 规划文档级列表反缩进（对齐 Typora 1.14.18 模块 `60` `lessIndent`，并修复一级项与引用块退出分隔）。
 ///
 /// - 嵌套列表项连带自有子树左移至父项层级；原排在其后的同级兄弟自然成为子项并从 `1.` 起重排有序编号；
 /// - 一级空列表项直接退出为可见空段（文末/块前/中段/引用内全对称）；
@@ -908,14 +740,30 @@ pub fn plan_list_outdent(
         return apply_prefix_rewrites(text, lines, sel, &rewrites);
     }
 
-    // 引用行反缩进：单行空引用走可见空段退出，非空引用剥离最内层一层 `>` 前缀。
+    // 引用行反缩进：单行空引用走可见空段退出，单段引用走 Typora `T()` 拆段补齐前后分隔空行；
+    // 跨多段引用选区仍逐行剥离一层 `>`。
     if first == last && !lines[first].in_literal && lines[first].is_quote_blank {
         return plan_empty_quote_enter_edit(text, sel, nl);
     }
 
-    let mut rewrites = BTreeMap::new();
     let any_quoted = (first..=last).any(|i| !lines[i].in_literal && !lines[i].quote.is_empty());
     if any_quoted {
+        // 若选区全部位于同一引用段落内，走完整 Typora `T()` 剥离一层 `>` 并补齐前后分隔空行。
+        let same_quote_para = !lines[first].in_literal
+            && lines[first].quote_depth > 0
+            && (first..=last).all(|i| {
+                let l = &lines[i];
+                !l.in_literal
+                    && !l.is_blank
+                    && !l.is_quote_blank
+                    && !l.is_indented_blank
+                    && !l.is_item()
+                    && l.quote_depth == lines[first].quote_depth
+            });
+        if same_quote_para && let Some(edit) = plan_quote_unwrap_paragraph_edit(text, sel, nl) {
+            return Some(edit);
+        }
+        let mut rewrites = BTreeMap::new();
         for idx in first..=last {
             let l = &lines[idx];
             if l.in_literal || l.quote.is_empty() {
@@ -943,10 +791,11 @@ pub fn plan_list_outdent(
         return apply_prefix_rewrites(text, lines, sel, &rewrites);
     }
 
+    let mut rewrites = BTreeMap::new();
     // 普通段落/标题前导空白反缩进（剥离 1 个 `\t` 或至多 2 个空格）。
     for idx in first..=last {
         let l = &lines[idx];
-        if l.in_literal || l.is_blank {
+        if l.in_literal || l.is_blank || l.is_indented_blank {
             continue;
         }
         let orig = &text[l.start..l.end];

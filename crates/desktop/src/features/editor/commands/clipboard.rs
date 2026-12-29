@@ -131,6 +131,23 @@ impl EditorView {
 
         cx.write_to_clipboard(ClipboardItem::new_string(payload));
         if cut {
+            if !self.editor.source && !self.editor.is_large_plain_mode() {
+                let text = self.editor.doc.snapshot().to_string();
+                let cut_sel = Selection {
+                    anchor: del_range.start,
+                    head: del_range.end,
+                };
+                if let Some(plan) = pumice_core::plan_selection_erase(
+                    &text,
+                    cut_sel,
+                    &self.editor.parsed,
+                    self.effective_edit_options(),
+                    "",
+                ) {
+                    self.apply_plan(plan, cx);
+                    return;
+                }
+            }
             self.replace_with_selection(
                 del_range.clone(),
                 "",

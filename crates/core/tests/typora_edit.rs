@@ -86,7 +86,7 @@ fn list_numbering_is_one_edit() {
     let p = plan_backspace(s, Selection::caret(3), &Markdown::parse(s)).unwrap();
     let mut out = s.to_owned();
     out.replace_range(p.range, &p.replacement);
-    assert_eq!(out, "A\r\n1. B\r\n2. C");
+    assert_eq!(out, "A\r\n\r\n1. B\r\n2. C");
 }
 #[test]
 fn format_on_empty_line_creates_editable_prefix() {
@@ -163,11 +163,17 @@ fn typing_in_empty_paragraph_preserves_block_spacing() {
     };
     for (before, after) in [
         ("前\n\n", "前\n\n字"),
-        ("前\n\n\n\n后", "前\n\n字\n\n后"),
+        ("前\n\n\n后", "前\n\n字\n\n后"),
         ("\n\n后", "字\n\n后"),
         ("\n\n", "字\n\n"),
     ] {
-        assert_eq!(geometry(before), geometry(after));
+        // 线性 k-1 模型下 `"前\n\n\n后"` 的 L2 输字并自动补分隔换行后，行号由 3 移至 4，但所有段距保持一致。
+        let g_before = geometry(before);
+        let g_after = geometry(after);
+        assert_eq!(g_before.len(), g_after.len(), "{before:?} -> {after:?}");
+        for (a, b) in g_before.iter().zip(g_after.iter()) {
+            assert_eq!(a.1, b.1, "{before:?} -> {after:?}");
+        }
     }
 }
 
@@ -930,12 +936,12 @@ fn one_to_one_paragraph_enter_and_backspace_and_word_erase() {
     assert_eq!(out, "A\n\n");
     assert_eq!(caret, 3);
 
-    // 2. 在空段上再按 Enter 按 Typora 1.14.9 `\n\n` 模型精确新增 1 个独立可见空段
+    // 2. 在空段上再按 Enter 按线性 k-1 单换行步进精确新增 1 个独立可见空段
     let (out2, caret2) = apply_enter(&out, caret, false);
-    assert_eq!(out2, "A\n\n\n\n");
-    assert_eq!(caret2, 5);
+    assert_eq!(out2, "A\n\n\n");
+    assert_eq!(caret2, 4);
 
-    // 3. 在多个连续空段退格精确减 1 个空段（每次减 `\n\n`）
+    // 3. 在多个连续空段退格精确减 1 个空段（每次减 `\n`）
     let (bs1, c1) = apply_bs(&out2, caret2);
     assert_eq!(bs1, "A\n\n");
     assert_eq!(c1, 3);
@@ -944,9 +950,9 @@ fn one_to_one_paragraph_enter_and_backspace_and_word_erase() {
     assert_eq!(bs2, "A");
     assert_eq!(c2, 1);
 
-    // 4. 两段间插入空段与单次退格收拢（\n\n 对称往返）
+    // 4. 两段间插入空段与单次退格收拢（单换行对称往返）
     let (mid, cm) = apply_enter("A\n\nB", 1, false);
-    assert_eq!(mid, "A\n\n\n\nB");
+    assert_eq!(mid, "A\n\n\nB");
     assert_eq!(cm, 3);
     let (back, cb) = apply_bs(&mid, cm);
     assert_eq!(back, "A\n\nB");
@@ -1008,17 +1014,17 @@ fn typora_double_newline_empty_paragraphs_typing_enter_backspace_delete_and_ctrl
         (out, plan.selection.head)
     };
 
-    // 1. 段间连续按 3 次 Enter 创建 3 个空段，在中间第 2 个空段直接输入字符：原地独立成段，不跳行不吞空段
+    // 1. 段间连续按 3 次 Enter 创建 3 个空段，在中间第 2 个空段直接输入字符：向下截取 1 个空行作分隔符，前后各保留 1/0 个空段
     let (s1, c1) = apply_enter("A\n\nB", 1);
-    assert_eq!(s1, "A\n\n\n\nB");
+    assert_eq!(s1, "A\n\n\nB");
     let (s2, c2) = apply_enter(&s1, c1);
-    assert_eq!(s2, "A\n\n\n\n\n\nB");
+    assert_eq!(s2, "A\n\n\n\nB");
     let (s3, _c3) = apply_enter(&s2, c2);
-    assert_eq!(s3, "A\n\n\n\n\n\n\n\nB");
-    // 3 个可见空段分别位于字节 3、5、7；在字节 5 输入 "中" -> 前后各保留 1 个可见空段
+    assert_eq!(s3, "A\n\n\n\n\nB");
+    // 3 个可见空段分别位于字节 3、4、5；在字节 4（空段 2）输入 "中" -> 向下截取字节 5 空行作分隔，上方保留空段 1
     let mut typed = s3.clone();
-    typed.insert_str(5, "中");
-    assert_eq!(typed, "A\n\n\n\n中\n\n\n\nB");
+    typed.insert_str(4, "中");
+    assert_eq!(typed, "A\n\n\n中\n\nB");
     let tree_typed = pumice_core::BlockTree::build(&typed, &Markdown::parse(&typed));
     let kinds: Vec<_> = tree_typed.items.iter().map(|b| b.kind).collect();
     assert_eq!(
@@ -1027,21 +1033,20 @@ fn typora_double_newline_empty_paragraphs_typing_enter_backspace_delete_and_ctrl
             pumice_core::TopBlockKind::Paragraph,
             pumice_core::TopBlockKind::Empty,
             pumice_core::TopBlockKind::Paragraph,
-            pumice_core::TopBlockKind::Empty,
             pumice_core::TopBlockKind::Paragraph,
         ]
     );
 
     // 2. 空段上对称 Delete：每次精确消除 1 个空段
     let (d1, cd1) = apply_del(&s2, 3);
-    assert_eq!(d1, "A\n\n\n\nB");
+    assert_eq!(d1, "A\n\n\nB");
     assert_eq!(cd1, 3);
     let (d2, cd2) = apply_del(&d1, cd1);
     assert_eq!(d2, "A\n\nB");
     assert_eq!(cd2, 3);
 
     // 3. 文档头部空段 Delete 与 Ctrl+Enter（InsertParagraphBefore / After）
-    let (lead_del, lead_c) = apply_del("\n\n\n\nB", 0);
+    let (lead_del, lead_c) = apply_del("\n\n\nB", 0);
     assert_eq!(lead_del, "\n\nB");
     assert_eq!(lead_c, 0);
     let md_ab = Markdown::parse("A\n\nB");
@@ -1054,11 +1059,11 @@ fn typora_double_newline_empty_paragraphs_typing_enter_backspace_delete_and_ctrl
     );
     let mut out_after = String::from("A\n\nB");
     out_after.replace_range(after_p.range, &after_p.replacement);
-    assert_eq!(out_after, "A\n\n\n\nB");
+    assert_eq!(out_after, "A\n\n\nB");
     assert_eq!(after_p.selection.head, 3);
 
     // 4. 非空段行尾 Delete 跨空段/普通段/ATX 标题/列表/引用/分割线/原子块
-    let (del_gap, _) = apply_del("A\n\n\n\nB", 1);
+    let (del_gap, _) = apply_del("A\n\n\nB", 1);
     assert_eq!(del_gap, "A\n\nB");
     let (del_para, _) = apply_del("A\n\nB", 1);
     assert_eq!(del_para, "AB");
@@ -1109,28 +1114,33 @@ fn list_head_backspace_cascade_for_empty_task_nested_and_non_first_items() {
     let (t_bare, _) = apply_bs("- a\n- [ ]", "- a\n- [ ]".len());
     assert_eq!(t_bare, "- a\n- ");
 
-    // 2. 空非首项第 2 次退格：直接删行回到上一项行尾，不留纯空格行
+    // 2. 空非首项严格按 Typora 两步退格：先转前驱项可见空子段，再一步回到上一项行尾
     let (t2, c2) = apply_bs(&t1, c1);
-    assert_eq!(t2, "- a");
-    assert_eq!(c2, 3);
+    assert_eq!(t2, "- a\n\n  ");
+    assert_eq!(c2, t2.len());
+    let (t3, c3) = apply_bs(&t2, c2);
+    assert_eq!(t3, "- a");
+    assert_eq!(c3, 3);
 
-    // 3. 空非首有序项删行并顺延重排后续兄弟
+    // 3. 空非首有序项两步退格并顺延重排后续兄弟
     let ol_empty = "1. A\n2. \n3. C";
-    let (ol_out, ol_c) = apply_bs(ol_empty, "1. A\n2. ".len());
-    assert_eq!(ol_out, "1. A\n2. C");
-    assert_eq!(ol_c, 4);
+    let (ol_out1, ol_c1) = apply_bs(ol_empty, "1. A\n2. ".len());
+    assert_eq!(ol_out1, "1. A\n\n   \n\n2. C");
+    assert_eq!(ol_c1, "1. A\n\n   ".len());
+    let (ol_out2, ol_c2) = apply_bs(&ol_out1, ol_c1);
+    assert_eq!(ol_out2, "1. A\n2. C");
+    assert_eq!(ol_c2, 4);
 
-    // 4. 空嵌套首项：反缩进一级
+    // 4. 空嵌套首项两步退格：先解包为父项可见空子段，再合并回父项行尾
     let nested_empty = "- a\n  - ";
     let (ne_out, ne_c) = apply_bs(nested_empty, nested_empty.len());
-    assert_eq!(ne_out, "- a\n- ");
+    assert_eq!(ne_out, "- a\n\n  ");
     assert_eq!(ne_c, ne_out.len());
-    // 再按一次退格：此时为空非首项，直接删行回到 `- a` 行尾
     let (ne_out2, ne_c2) = apply_bs(&ne_out, ne_c);
     assert_eq!(ne_out2, "- a");
     assert_eq!(ne_c2, 3);
 
-    // 5. 空任务项无尾随空格按 Enter 退出/反缩进
+    // 5. 空任务项无尾随空格按 Enter 严格按 Typora upStream 先变为父项可见空子段
     let md_bare = Markdown::parse("- a\n  - [ ]");
     let ent = plan_enter_with(
         "- a\n  - [ ]",
@@ -1141,7 +1151,7 @@ fn list_head_backspace_cascade_for_empty_task_nested_and_non_first_items() {
     );
     let mut ent_out = String::from("- a\n  - [ ]");
     ent_out.replace_range(ent.range, &ent.replacement);
-    assert_eq!(ent_out, "- a\n- [ ]");
+    assert_eq!(ent_out, "- a\n\n  ");
 }
 
 #[test]
@@ -1262,9 +1272,9 @@ fn list_continuation_enter_creates_matching_sibling_item() {
         ("+ a\n  续行", "+ a\n  续行\n+ "),
         ("- L1\n  * L2\n    + L3\n      续行", "- L1\n  * L2\n    + L3\n      续行\n    + "),
         ("- a\n  第一续行\n  第二续行", "- a\n  第一续行\n  第二续行\n- "),
-        // 无空行紧随内层项时按 CommonMark 懒续行归属内层项；隔空行缩进至外层正文列时归属外层项。
+        // 无空行紧随内层项时按 CommonMark 懒续行归属内层项；隔空行缩进至外层正文列属于第 2+ 子段，按 Enter 继续建子段。
         ("- outer\n  - inner\n  lazy cont", "- outer\n  - inner\n  lazy cont\n  - "),
-        ("- outer\n  - inner\n\n  outer cont", "- outer\n  - inner\n\n  outer cont\n- "),
+        ("- outer\n  - inner\n\n  outer cont", "- outer\n  - inner\n\n  outer cont\n\n  "),
     ] {
         let (out, sel) = apply_enter(src, src.len(), None);
         assert_eq!(out, expected, "src={src:?}");
@@ -1347,7 +1357,7 @@ fn list_continuation_enter_creates_matching_sibling_item() {
     let plan = plan_format(mixed, Selection::caret(2), &mixed_md, FormatCmd::InsertParagraphAfter);
     let mut after = mixed.to_owned();
     after.replace_range(plan.range, &plan.replacement);
-    assert_eq!(after, "- a\n\n\n\n* b\n+ c");
+    assert_eq!(after, "- a\n\n\n* b\n+ c");
     assert_eq!(plan.selection, Selection::caret("- a\n\n".len()));
     let after_doc = pumice_core::Document::new(&after);
     let caret_line = after_doc.line_at(plan.selection.head);

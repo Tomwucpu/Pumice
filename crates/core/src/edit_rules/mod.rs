@@ -7,12 +7,15 @@ mod format;
 mod inline;
 
 pub use code_indent::auto_indent_code_block;
-pub use enter::{plan_enter, plan_enter_with};
-pub use erase::{plan_backspace, plan_delete, plan_erase, plan_erase_with, plan_erase_word_with};
+pub use enter::{EnterMode, plan_enter, plan_enter_mode, plan_enter_with};
+pub use erase::{
+    plan_backspace, plan_delete, plan_erase, plan_erase_with, plan_erase_word_with,
+    plan_selection_erase,
+};
 pub use format::{FormatCmd, is_in_literal_or_hr, plan_format, plan_format_with, span_contains_caret};
 pub use inline::{
-    plain_text_slice, plan_paste, plan_paste_in_prose, plan_paste_in_prose_with, plan_text_input,
-    plan_text_input_with,
+    empty_paragraph_trailing_separator, plain_text_slice, plan_paste, plan_paste_in_prose,
+    plan_paste_in_prose_with, plan_text_input, plan_text_input_with,
 };
 
 use crate::{
@@ -195,87 +198,59 @@ pub(super) fn count_blank_lines_after(text: &str, line_end: usize) -> (bool, usi
     }
 }
 
-/// 判断在活跃软换行空行上键入非空白正文前，是否需在上一行可见空段补入 `\`（CommonMark 硬换行）
-/// 以避免 `A\n\n\nx` 被解析器与实时模式吞并成普通段落。
-/// 返回上一空行的起始字节偏移（即 `\` 的插入位置）。
-pub fn soft_break_hard_break_anchor(text: &str, range: &Span) -> Option<usize> {
-    if !range.is_empty() {
-        return None;
-    }
-    let at = range.start.min(text.len());
-    let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
-    let line_raw_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
-    let line = text[line_start..line_raw_end].trim_end_matches('\r');
-    if !line.trim().is_empty() {
-        return None;
-    }
-    // 跳过带前导缩进的列表空白续行。
-    if !line.is_empty() {
-        return None;
-    }
-    let (at_bof, blank_before) = count_blank_lines_before(text, line_start);
-    if blank_before < 2 || blank_before % 2 != usize::from(at_bof) {
-        return None;
-    }
-    let before_line = text[..line_start]
-        .strip_suffix("\r\n")
-        .or_else(|| text[..line_start].strip_suffix('\n'))?;
-    let prev_start = before_line.rfind('\n').map_or(0, |i| i + 1);
-    if !before_line[prev_start..].is_empty() {
-        return None;
-    }
-    Some(prev_start)
+/// 在线性 `k - 1` 空段模型下，连续空行后的输入天然保留上方可见空段，不再需要插入 `\` 硬换行锚点。
+pub fn soft_break_hard_break_anchor(_text: &str, _range: &Span) -> Option<usize> {
+    None
 }
 
-/// 在非空块起点 `block_start` 上方插入一个严格可见的空段（对齐 `is_blank_line_visible_in_run` 奇偶性）。
+/// 在非空块起点 `block_start` 上方插入一个严格可见的空段（对齐线性 `k - 1` 可见空段模型）。
 pub(super) fn plan_visible_blank_paragraph_before(
     text: &str,
     block_start: usize,
     nl: &str,
 ) -> EditPlan {
     let (at_bof, blank_before) = count_blank_lines_before(text, block_start);
-    let target_parity = usize::from(!at_bof);
-    if blank_before % 2 == target_parity {
-        edit(block_start..block_start, format!("{nl}{nl}"), block_start)
+    if blank_before == 0 {
+        let caret = if at_bof {
+            block_start
+        } else {
+            block_start + nl.len()
+        };
+        edit(block_start..block_start, format!("{nl}{nl}"), caret)
     } else {
-        edit(
-            block_start..block_start,
-            format!("{nl}{nl}{nl}"),
-            block_start + nl.len(),
-        )
+        let caret = if at_bof {
+            block_start.saturating_sub(nl.len())
+        } else {
+            block_start
+        };
+        edit(block_start..block_start, nl, caret)
     }
 }
 
-/// 在空行（含 `Shift+Enter` 产生的隐藏软换行空行）上按 `Enter` 时，保证落点严格处于实时模式可见空段行。
+/// 在空行（含 `Shift+Enter` 产生的隐藏软换行空行）上按 `Enter` 时，按单换行步进严格新增 1 个可见空段。
 pub(super) fn plan_visible_blank_line_enter(
     text: &str,
     start: usize,
     line_raw_end: usize,
-    at: usize,
+    _at: usize,
     nl: &str,
 ) -> EditPlan {
     let (at_bof, blank_before) = count_blank_lines_before(text, start);
     let (at_eof, blank_after) = count_blank_lines_after(text, line_raw_end);
-    let target_parity = usize::from(!at_bof);
-    let cur_visible = (blank_before % 2 == target_parity) && (at_eof || blank_after >= 1);
-    let rest = &text[at..];
-    if rest == nl {
-        if cur_visible {
-            // 文末空段后紧跟孤立单换行（如 `"\n"` 或 `"A\n\n\n"`）：规整为 `\n\n` 新增 1 个空段。
-            return edit(at..text.len(), format!("{nl}{nl}"), at + 2 * nl.len());
-        }
-        // 光标位于隐藏分隔行且文末紧跟孤立单换行（如 `"A\n|\n"`）：直接规整到可见新段。
-        return edit(start..text.len(), nl, start + nl.len());
+    // 全空文档 `""` 或仅含单换行 `"\n"`（光标在 L0）时，首按回车扩展为 `"\n\n"`（2 个可见空段，光标落 L1）。
+    if at_bof && at_eof && blank_before == 0 && blank_after <= 1 {
+        return edit(start..text.len(), format!("{nl}{nl}"), start + nl.len());
     }
-    let before_ins = if blank_before % 2 == target_parity {
-        2
-    } else {
-        1
-    };
-    let after_ins = usize::from(!at_eof && blank_after == 0);
-    let replacement = nl.repeat(before_ins + after_ins);
-    let caret = start + before_ins * nl.len();
-    edit(start..line_raw_end, replacement, caret)
+    // 全空文档末隐藏行（如 `""` 按 Shift+Enter 得 `"\n"` 后光标在 L1）或文首隐藏分隔行（`"\na"` 的 L0）：
+    // 补 1 个换行并让当前行直接升为可见空段。
+    if at_bof
+        && blank_after == 0
+        && ((at_eof && blank_before >= 1) || (!at_eof && blank_before == 0))
+    {
+        return edit(start..line_raw_end, nl, start);
+    }
+    // 其余场景（文末/段间/多空段内）清除行内多余空白并追加 1 个换行，严格 +1 个可见空段。
+    edit(start..line_raw_end, nl, start + nl.len())
 }
 
 pub(super) fn wrap(text: &str, sel: Selection, r: Span, a: &str, b: &str) -> EditPlan {
