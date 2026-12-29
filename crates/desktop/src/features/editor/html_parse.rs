@@ -47,6 +47,13 @@ pub(super) enum HtmlAlign {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HtmlVAlign {
+    Top,
+    Middle,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HtmlDisplay {
     None,
     Block,
@@ -71,6 +78,7 @@ pub(super) struct HtmlStyle {
     pub underline: Option<bool>,
     pub strikethrough: Option<bool>,
     pub text_align: Option<HtmlAlign>,
+    pub vertical_align: Option<HtmlVAlign>,
     pub width: Option<CssLength>,
     pub max_width: Option<CssLength>,
     pub height: Option<f32>,
@@ -352,6 +360,14 @@ pub(super) fn parse_html_fragment(input: &str) -> Result<HtmlTree, String> {
                         _ => style.text_align,
                     };
                 }
+                "valign" => {
+                    style.vertical_align = match v.trim().to_ascii_lowercase().as_str() {
+                        "top" => Some(HtmlVAlign::Top),
+                        "middle" | "center" => Some(HtmlVAlign::Middle),
+                        "bottom" => Some(HtmlVAlign::Bottom),
+                        _ => style.vertical_align,
+                    };
+                }
                 "width" => {
                     if let Some(len) = parse_attr_length(v) {
                         style.width = Some(len);
@@ -577,6 +593,14 @@ fn apply_inline_css(style: &mut HtmlStyle, css: &str) {
                     "right" | "end" => Some(HtmlAlign::Right),
                     "left" | "start" => Some(HtmlAlign::Left),
                     _ => style.text_align,
+                };
+            }
+            "vertical-align" => {
+                style.vertical_align = match val.to_ascii_lowercase().as_str() {
+                    "top" | "text-top" => Some(HtmlVAlign::Top),
+                    "middle" => Some(HtmlVAlign::Middle),
+                    "bottom" | "text-bottom" => Some(HtmlVAlign::Bottom),
+                    _ => style.vertical_align,
                 };
             }
             "width" => style.width = parse_css_length(val).or(style.width),
@@ -932,5 +956,27 @@ mod tests {
             .filter(|n| matches!(n, HtmlNode::Element(el) if el.tag == "rt"))
             .count();
         assert_eq!(rt_count, 3);
+    }
+
+    #[test]
+    fn parses_table_span_and_vertical_align_attributes() {
+        let html = r#"<table><tr><td colspan="2" rowspan="3" valign="top">A</td><td style="vertical-align: bottom;">B</td></tr></table>"#;
+        let tree = parse_html_fragment(html).expect("应成功解析带 span 与垂直对齐的表格");
+        let HtmlNode::Element(table) = &tree.nodes[0] else {
+            panic!("expected table");
+        };
+        let HtmlNode::Element(tr) = &table.children[0] else {
+            panic!("expected tr");
+        };
+        let HtmlNode::Element(td_a) = &tr.children[0] else {
+            panic!("expected td A");
+        };
+        let HtmlNode::Element(td_b) = &tr.children[1] else {
+            panic!("expected td B");
+        };
+        assert_eq!(td_a.attr("colspan"), Some("2"));
+        assert_eq!(td_a.attr("rowspan"), Some("3"));
+        assert_eq!(td_a.style.vertical_align, Some(HtmlVAlign::Top));
+        assert_eq!(td_b.style.vertical_align, Some(HtmlVAlign::Bottom));
     }
 }

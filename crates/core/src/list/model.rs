@@ -980,13 +980,15 @@ impl<'a> ListDoc<'a> {
         None
     }
 
-    /// 查找包裹 `item` 的最近父级列表项（同引用层且 `indent_cols < item.indent_cols`，遇可见空段断开）。
+    /// 查找包裹 `item` 的最近父级列表项（同引用层且 `indent_cols < item.indent_cols`，
+    /// 允许跳过缩进更浅的非列表续段并同步收窄最小缩进阈值，遇 0 缩进非列表行或可见空段断开）。
     pub(crate) fn find_parent_item(&self, item: usize) -> Option<usize> {
         let cur = &self.lines[item];
         if cur.indent_cols == 0 {
             return None;
         }
         let qd = cur.quote_depth;
+        let mut min_cols = cur.indent_cols;
         let mut i = item;
         let mut gap_run = 0usize;
         while i > 0 {
@@ -1006,11 +1008,14 @@ impl<'a> ListDoc<'a> {
             if !prev.same_quote(cur) {
                 return None;
             }
-            if prev.indent_cols < cur.indent_cols {
+            if prev.indent_cols < min_cols {
                 if prev.is_item() {
                     return Some(i);
                 }
-                return None;
+                if prev.indent_cols == 0 {
+                    return None;
+                }
+                min_cols = prev.indent_cols;
             }
         }
         None

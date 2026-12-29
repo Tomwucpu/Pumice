@@ -145,8 +145,10 @@ impl EditorView {
         let after = selection_override.unwrap_or_else(|| Selection::caret(range.start + text.len()));
         let prev_top_offset = self.editor.top_offset();
         let prev_scroll = self.editor.list.logical_scroll_top();
-        let top_was_deleted =
-            !range.is_empty() && prev_top_offset >= range.start && prev_top_offset <= range.end;
+        let top_was_deleted = !range.is_empty()
+            && text.len() < range.len()
+            && prev_top_offset >= range.start
+            && prev_top_offset <= range.end;
         let before_pad = if self.editor.source {
             0.
         } else {
@@ -336,7 +338,7 @@ impl EditorView {
             }
         }
         if !tw_auto_center {
-            self.anchor_scroll_after_edit(before_pad, cx);
+            self.anchor_scroll_after_edit(before_pad, range.start, cx);
         }
         self.schedule_parse(cx);
         cx.emit(EditorEvent::DocEdited);
@@ -563,17 +565,44 @@ impl EditorView {
     }
 
     pub(in super::super) fn toggle_task(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
-        if self.readonly {
+        if self.readonly || range.end > self.editor.doc.len() {
             return;
         }
-        let checked = self.editor.doc.slice(range.clone()).contains(['x', 'X']);
+        let raw = self.editor.doc.slice(range.clone());
+        let checked = raw.contains(['x', 'X']);
         let next_checked = !checked;
+        let replacement = if next_checked { "[x]" } else { "[ ]" };
         let selection = self.editor.selection;
         self.editor.task_toggle_seq = self.editor.task_toggle_seq.wrapping_add(1);
         self.editor.task_anim = Some((range.start, next_checked, self.editor.task_toggle_seq));
+
+        // 实时模式下 `[ ]` ↔ `[x]` 是等长原地切换，不改变行数、块结构与项高度：
+        // 直接原地改文档并更新解析态，跳过 `ListState::splice`、高度表估算覆盖、
+        // `anchor_scroll_after_edit` 与后台整表重解析，彻底避免点击复选框时视口跳屏。
+        if !self.editor.source && matches!(raw.as_str(), "[ ]" | "[x]" | "[X]") {
+            self.clear_composition(cx);
+            self.editor.cancel_scroll_animations();
+            let prev_revision = self.editor.doc.revision();
+            self.editor
+                .doc
+                .edit(range.clone(), replacement, selection, selection);
+            if self.editor.parsed_generation == self.editor.generation {
+                self.editor.parsed.set_task_checked(&range, next_checked);
+                if self.editor.parsed_revision == prev_revision {
+                    self.editor.parsed_revision = self.editor.doc.revision();
+                }
+            }
+            self.editor.shapes.borrow_mut().clear();
+            self.typewriter.last_caret = Some(selection.head);
+            cx.emit(EditorEvent::Interacted);
+            cx.emit(EditorEvent::DocEdited);
+            cx.notify();
+            return;
+        }
+
         self.replace_with(
             range.clone(),
-            if next_checked { "[x]" } else { "[ ]" },
+            replacement,
             None,
             Some(selection),
             false,

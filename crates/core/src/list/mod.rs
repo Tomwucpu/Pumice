@@ -537,4 +537,76 @@ mod tests {
         assert_eq!(out_q, "> - a\n>\n> \n>\n> - b");
         assert_eq!(q_mid.selection, Selection::caret("> - a\n>\n> ".len()));
     }
+
+    #[test]
+    fn loose_list_four_space_subitem_outdent_and_parent_lookup() {
+        let opts = IndentOptions::default();
+        let loose = "- 宽松项 1 第一段\n\n  宽松项 1 第二段\n\n    - 缩进 4 空格的子项";
+        let sub_body = loose.find("缩进 4 空格的子项").unwrap();
+
+        // 1. Shift+Tab 退级到一级兄弟项（不误当顶层剥离 `- `）。
+        let out = plan_list_outdent(
+            loose,
+            Selection::caret(sub_body),
+            opts,
+            OrderedListStyle::Increment,
+        )
+        .expect("4 空格子项应识别外层父项并退级");
+        let mut out_text = loose.to_owned();
+        out_text.replace_range(out.range, &out.replacement);
+        assert_eq!(
+            out_text,
+            "- 宽松项 1 第一段\n\n  宽松项 1 第二段\n\n- 缩进 4 空格的子项"
+        );
+
+        // 2. 行首 Backspace 识别为 NestedFirst 并退级到一级。
+        let md = crate::Markdown::parse(loose);
+        let erase = crate::plan_erase(loose, Selection::caret(sub_body), &md, false)
+            .expect("行首退格应退级 4 空格子项");
+        let mut erased = loose.to_owned();
+        erased.replace_range(erase.range, &erase.replacement);
+        assert_eq!(
+            erased,
+            "- 宽松项 1 第一段\n\n  宽松项 1 第二段\n\n- 缩进 4 空格的子项"
+        );
+
+        // 3. 空 4 空格子项按 Enter 退级为一级空项而非直接退出列表。
+        let empty_sub = "- 宽松项 1 第一段\n\n  宽松项 1 第二段\n\n    - ";
+        let md_empty = crate::Markdown::parse(empty_sub);
+        let enter = crate::plan_enter(empty_sub, Selection::caret(empty_sub.len()), &md_empty, false);
+        let mut entered = empty_sub.to_owned();
+        entered.replace_range(enter.range, &enter.replacement);
+        assert_eq!(entered, "- 宽松项 1 第一段\n\n  宽松项 1 第二段\n\n- ");
+
+        // 4. 从深层嵌套退回一级续段后再起 4 空格子项：父项是一级而非已结束的二级。
+        let deep_return = "- L1\n  - L2\n    - L3\n\n  L1 续段\n\n    - 子项";
+        let deep_pos = deep_return.find("子项").unwrap();
+        let out_deep = plan_list_outdent(
+            deep_return,
+            Selection::caret(deep_pos),
+            opts,
+            OrderedListStyle::Increment,
+        )
+        .unwrap();
+        let mut out_deep_text = deep_return.to_owned();
+        out_deep_text.replace_range(out_deep.range, &out_deep.replacement);
+        assert_eq!(
+            out_deep_text,
+            "- L1\n  - L2\n    - L3\n\n  L1 续段\n\n- 子项"
+        );
+
+        // 5. 被 0 缩进普通段落隔开的顶层 2 空格列表项仍无父项（Shift+Tab 退出为普通段落）。
+        let detached = "- 旧项\n\n普通段落\n\n  - 顶层缩进项";
+        let det_pos = detached.find("顶层缩进项").unwrap();
+        let out_det = plan_list_outdent(
+            detached,
+            Selection::caret(det_pos),
+            opts,
+            OrderedListStyle::Increment,
+        )
+        .unwrap();
+        let mut out_det_text = detached.to_owned();
+        out_det_text.replace_range(out_det.range, &out_det.replacement);
+        assert_eq!(out_det_text, "- 旧项\n\n普通段落\n\n顶层缩进项");
+    }
 }

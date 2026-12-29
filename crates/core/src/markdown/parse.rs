@@ -1716,13 +1716,20 @@ impl Markdown {
                     None
                 }
                 Event::Start(Tag::List(start)) => {
+                    // 父项部分消费制表符 `\t` 时，pulldown-cmark 的 `container_start - outer_indent`
+                    // 可能回退 1 字节落到前一行末尾的 `\n`，归一化回本行行首以避免首行号错位。
+                    let list_start = range.start
+                        + source
+                            .bytes()
+                            .take_while(|&b| matches!(b, b'\r' | b'\n'))
+                            .count();
                     lists.push(OpenList {
                         next_number: start,
                         last_item_line: None,
                     });
                     open.push((
                         BlockKind::List { ordered: start.is_some() },
-                        range.start,
+                        list_start,
                     ));
                     None
                 }
@@ -1733,9 +1740,15 @@ impl Markdown {
                 }
                 Event::Start(Tag::Item) => {
                     let outer_quotes = open.iter().filter(|(k, _)| *k == BlockKind::Quote).count();
+                    let nl_lead = source
+                        .bytes()
+                        .take_while(|&b| matches!(b, b'\r' | b'\n'))
+                        .count();
+                    let item_start = range.start + nl_lead;
+                    let item_source = &source[nl_lead..];
                     let item_end =
-                        trim_trailing_blank_or_quote_lines(text, range.start, range.end, outer_quotes);
-                    let item_range = range.start..item_end;
+                        trim_trailing_blank_or_quote_lines(text, item_start, range.end, outer_quotes);
+                    let item_range = item_start..item_end;
                     open.push((
                         BlockKind::ListItem {
                             ordered: lists.last().is_some_and(|list| list.next_number.is_some()),
@@ -1743,7 +1756,16 @@ impl Markdown {
                         item_range.start,
                     ));
                     result.items.push(item_range.clone());
-                    let prefix = prefix_marker(source, "-+*.");
+                    // pulldown-cmark 会将标记前 1..=3 个 outer_indent 空白并入 Tag::Item 起点
+                    // （如宽松列表续段后的 4 空格子项、顶层 1–3 空格列表或引用内缩进列表），
+                    // 定位标记与编号前需先跳过这段行首水平空白。
+                    let lead = item_source
+                        .bytes()
+                        .take_while(|&b| matches!(b, b' ' | b'\t'))
+                        .count();
+                    let marker_start = item_start + lead;
+                    let marker_source = &item_source[lead..];
+                    let prefix = prefix_marker(marker_source, "-+*.");
                     if let Some(list) = lists.last_mut()
                         && let Some(counter) = &mut list.next_number
                     {
@@ -1756,19 +1778,19 @@ impl Markdown {
                             && visible_gap_lines(
                                 text,
                                 &starts,
-                                previous + 1..line_of(&starts, range.start),
+                                previous + 1..line_of(&starts, marker_start),
                                 0..starts.len(),
                                 outer_quotes,
                             )
                             .next()
                             .is_some()
-                            && let Ok(number) = source[..prefix - 1].trim().parse()
+                            && let Ok(number) = marker_source[..prefix - 1].trim().parse()
                         {
                             *counter = number;
                         }
                     }
                     let trailing = if prefix > 0 {
-                        let after = &source.as_bytes()[prefix..];
+                        let after = &marker_source.as_bytes()[prefix..];
                         match after.first().copied() {
                             Some(b'\t') => 1,
                             Some(b' ') => {
@@ -1784,14 +1806,14 @@ impl Markdown {
                     };
                     // 仅当标记后紧跟空白时才视为有效列表标记，裸 `-` / `*` / `+` / `1.` 不触发圆点渲染。
                     if prefix > 0 && trailing > 0 {
-                        if prefix == 1 && source.starts_with(['-', '+', '*']) {
+                        if prefix == 1 && marker_source.starts_with(['-', '+', '*']) {
                             result.styles.push(Styled {
-                                range: range.start..range.start + 1,
+                                range: marker_start..marker_start + 1,
                                 style: Style::Bullet,
                             });
                         }
-                        let marker = range.start..range.start + prefix + trailing;
-                        let last = source.as_bytes()[prefix - 1];
+                        let marker = marker_start..marker_start + prefix + trailing;
+                        let last = marker_source.as_bytes()[prefix - 1];
                         let ordered = matches!(last, b'.' | b')');
                         let visual_num = if ordered {
                             if let Some(counter) =
@@ -1801,7 +1823,7 @@ impl Markdown {
                                 *counter = counter.saturating_add(1);
                                 Some(current)
                             } else {
-                                source[..prefix - 1].trim().parse().ok()
+                                marker_source[..prefix - 1].trim().parse().ok()
                             }
                         } else {
                             None
@@ -1813,7 +1835,7 @@ impl Markdown {
                             ordered,
                             number: visual_num,
                             delimiter: if ordered { last as char } else { '.' },
-                            content: range.start + prefix + trailing,
+                            content: marker_start + prefix + trailing,
                         });
                     }
                     None
@@ -3429,5 +3451,115 @@ mod tests {
         assert_eq!(md_html.pictures[0].alt, "空地址");
         assert_eq!(md_html.pictures[1].target, "");
         assert_eq!(md_html.pictures[1].alt, "仅alt");
+    }
+
+    #[test]
+    fn outer_indent_list_items_emit_item_marks_styles_and_numbers() {
+        // 1. 宽松列表 2 空格续段后的 4 空格子项：严格与非严格模式均对齐 Typora 1.14.9 为二级列表而非代码块。
+        let loose = "- 宽松项 1 第一段\n\n  宽松项 1 第二段（2 空格缩进；严格模式 vs 4 空格对齐）\n\n    - 缩进 4 空格的子项（注意不要误判成代码块）";
+        let line4_start = loose.rfind('\n').unwrap() + 1;
+        let line4 = &loose[line4_start..];
+        let body_start = loose.find("缩进 4 空格的子项").unwrap();
+        for strict in [false, true] {
+            let opts = MarkdownOptions {
+                strict_mode: strict,
+                ..MarkdownOptions::all()
+            };
+            let md = Markdown::parse_with(loose, opts);
+            assert!(md.code_blocks.is_empty(), "strict={strict}: 不得误判为代码块");
+            assert_eq!(md.item_marks.len(), 2, "strict={strict}: 应生成外层与子项两个 ItemMark");
+            assert_eq!(md.item_depth_on_line(line4_start, line4), 2);
+            let sub_mark = md
+                .item_mark_on_line(line4_start, line4)
+                .expect("4 空格子项应命中 ItemMark");
+            assert_eq!(&loose[sub_mark.marker.clone()], "- ");
+            assert_eq!(sub_mark.content, body_start);
+            assert_eq!(
+                md.list_indent_hide_range(line4_start, line4),
+                Some(line4_start..line4_start + 4)
+            );
+            assert_eq!(md.live_content_start(line4_start, line4), body_start);
+            let bullet_count = md
+                .styles
+                .iter()
+                .filter(|s| s.style == Style::Bullet)
+                .count();
+            assert_eq!(bullet_count, 2);
+            let tree = crate::BlockTree::build(loose, &md);
+            assert_eq!(tree.items.len(), 1);
+            assert!(matches!(tree.items[0].kind, crate::TopBlockKind::List { ordered: false }));
+        }
+
+        // 2. 紧凑 4 空格子项、有序列表 5 空格子项、顶层 1–3 空格有序/无序列表、引用内缩进列表与 Tab 子项。
+        let tight_4sp = "- 父项\n    - 紧凑四空格子项";
+        let md_tight = Markdown::parse(tight_4sp);
+        let t_ls = tight_4sp.find('\n').unwrap() + 1;
+        assert_eq!(md_tight.item_marks.len(), 2);
+        assert_eq!(md_tight.item_depth_on_line(t_ls, &tight_4sp[t_ls..]), 2);
+        assert_eq!(
+            &tight_4sp[md_tight.item_mark_on_line(t_ls, &tight_4sp[t_ls..]).unwrap().marker.clone()],
+            "- "
+        );
+
+        let ol_5sp = "1. 有序一\n\n   续段\n\n     1. 五空格有序子一\n     1. 五空格有序子二";
+        let md_ol = Markdown::parse(ol_5sp);
+        assert!(md_ol.code_blocks.is_empty());
+        let nums: Vec<Option<u64>> = md_ol.item_marks.iter().map(|m| m.number).collect();
+        assert_eq!(nums, vec![Some(1), Some(1), Some(2)]);
+
+        let top_indented = "  - 顶层两空格\n\n   3. 顶层三空格有序一\n   1. 顶层三空格有序二";
+        let md_top = Markdown::parse(top_indented);
+        assert_eq!(md_top.item_marks.len(), 3);
+        assert_eq!(md_top.item_depth_on_line(0, "  - 顶层两空格"), 1);
+        assert_eq!(
+            md_top.item_marks.iter().map(|m| m.number).collect::<Vec<_>>(),
+            vec![None, Some(3), Some(4)]
+        );
+
+        let quoted = ">   - 引用缩进一级\n>     - 引用缩进二级";
+        let md_q = Markdown::parse(quoted);
+        let q_l2 = quoted.find('\n').unwrap() + 1;
+        assert_eq!(md_q.item_marks.len(), 2);
+        assert_eq!(md_q.item_depth_on_line(0, &quoted[..q_l2 - 1]), 1);
+        assert_eq!(md_q.item_depth_on_line(q_l2, &quoted[q_l2..]), 2);
+        assert_eq!(
+            md_q.live_content_start(q_l2, &quoted[q_l2..]),
+            quoted.find("引用缩进二级").unwrap()
+        );
+
+        let task_sub = "- 父项\n\n  续段\n\n    - [x] 四空格子任务";
+        let md_task = Markdown::parse(task_sub);
+        let task_ls = task_sub.rfind('\n').unwrap() + 1;
+        assert_eq!(md_task.item_marks.len(), 2);
+        assert_eq!(md_task.tasks.len(), 1);
+        assert!(md_task.tasks[0].checked);
+        assert_eq!(
+            md_task.live_content_start(task_ls, &task_sub[task_ls..]),
+            task_sub.find("四空格子任务").unwrap()
+        );
+        assert_eq!(
+            md_task
+                .styles
+                .iter()
+                .filter(|s| s.style == Style::Bullet)
+                .count(),
+            2
+        );
+
+        let tab_sub = "- 父项\n\n  续段\n\n\t- 制表子项";
+        let md_tab = Markdown::parse(tab_sub);
+        let tab_ls = tab_sub.rfind('\n').unwrap() + 1;
+        assert_eq!(md_tab.item_marks.len(), 2);
+        assert_eq!(md_tab.item_depth_on_line(tab_ls, &tab_sub[tab_ls..]), 2);
+        assert_eq!(
+            &tab_sub[md_tab.item_mark_on_line(tab_ls, &tab_sub[tab_ls..]).unwrap().marker.clone()],
+            "- "
+        );
+
+        // 3. CommonMark 边界反向验证：`- ` 下 6 空格（扣除父项 2 列后仍余 4 空格）保持为缩进代码块。
+        let six_sp_code = "- 项 1\n\n  第二段\n\n      - 缩进 6 空格";
+        let md_code = Markdown::parse(six_sp_code);
+        assert_eq!(md_code.item_marks.len(), 1);
+        assert_eq!(md_code.code_blocks.len(), 1);
     }
 }

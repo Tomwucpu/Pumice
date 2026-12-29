@@ -175,18 +175,9 @@ pub(super) fn prepare<'a>(
                 });
             }
         } else if math_opts.latex_delimiters
-            && let Some((open, content, close, end)) = single_line_bracket_block(start, line)
+            && let Some(formula) = scan_single_line_bracket(line, start, &excluded)
         {
-            if !excluded_at(open.start) && !excluded_at(close.start) {
-                math.push(MathSpan {
-                    range: start..end,
-                    content,
-                    open,
-                    close,
-                    kind: MathKind::Display,
-                    delimiter: MathDelimiter::Bracket,
-                });
-            }
+            math.push(formula);
         } else if (math_opts.inline_math && line.contains('$'))
             || (math_opts.latex_delimiters && line.contains("\\("))
         {
@@ -303,35 +294,6 @@ fn preceding_backslashes(s: &str, pos: usize) -> usize {
         .count()
 }
 
-/// 识别独立单行 `\[ ... \]` 块级公式（行首 0–3 空格，闭合 `\]` 后仅允许空白，中间无提前闭合的 `\]`）。
-fn single_line_bracket_block(start: usize, line: &str) -> Option<(Span, Span, Span, usize)> {
-    let body = line.trim_end_matches(['\r', '\n']);
-    let prefix = body.bytes().take_while(|byte| *byte == b' ').count();
-    if prefix > 3 {
-        return None;
-    }
-    let trimmed = body[prefix..].trim_end_matches([' ', '\t']);
-    if trimmed.len() < 4 || !trimmed.starts_with("\\[") || !trimmed.ends_with("\\]") {
-        return None;
-    }
-    // 查找从 `\[` 之后第一个未转义的 `\]`，确保整行仅此一处闭合。
-    let mut search = 2;
-    while let Some(rel) = trimmed[search..].find("\\]") {
-        let close_pos = search + rel;
-        if preceding_backslashes(trimmed, close_pos).is_multiple_of(2) {
-            if close_pos + 2 != trimmed.len() {
-                return None;
-            }
-            let open = start + prefix..start + prefix + 2;
-            let close = start + prefix + close_pos..start + prefix + close_pos + 2;
-            let content = open.end..close.start;
-            return Some((open, content, close, start + body.len()));
-        }
-        search = close_pos + 2;
-    }
-    None
-}
-
 fn is_excluded(excluded: &[Span], token: &Span) -> bool {
     let idx = excluded.partition_point(|span| span.end <= token.start);
     excluded
@@ -390,9 +352,31 @@ fn find_closing_dollar(
     None
 }
 
-fn find_closing_paren(line: &str, start: usize, from: usize, excluded: &[Span]) -> Option<Span> {
+/// 仅当方括号公式占据整条物理行时，才复用圆括号公式的行内扫描。
+fn scan_single_line_bracket(line: &str, start: usize, excluded: &[Span]) -> Option<MathSpan> {
+    let line = line.trim_end_matches([' ', '\t', '\r', '\n']);
+    let left = line.bytes().take_while(|byte| *byte == b' ').count();
+    if left > 3 || !line[left..].starts_with("\\[") || !line.ends_with("\\]") {
+        return None;
+    }
+    let formula = scan_latex_inline(line, start, left, excluded)?;
+    (formula.range.end == start + line.len()).then_some(formula)
+}
+
+/// 两种 LaTeX 行内定界符共用转义、排除区间和正文边界规则。
+fn scan_latex_inline(line: &str, start: usize, left: usize, excluded: &[Span]) -> Option<MathSpan> {
+    let from = left + 2;
+    let (ending, delimiter) = match line.get(left..from)? {
+        "\\(" => ("\\)", MathDelimiter::Paren),
+        "\\[" => ("\\]", MathDelimiter::Bracket),
+        _ => return None,
+    };
+    let open = start + left..start + from;
+    if !preceding_backslashes(line, left).is_multiple_of(2) || is_excluded(excluded, &open) {
+        return None;
+    }
     let mut cursor = from;
-    while let Some(rel) = line[cursor..].find("\\)") {
+    while let Some(rel) = line[cursor..].find(ending) {
         let left = cursor + rel;
         cursor = left + 2;
         if !preceding_backslashes(line, left).is_multiple_of(2) {
@@ -404,7 +388,14 @@ fn find_closing_paren(line: &str, start: usize, from: usize, excluded: &[Span]) 
             return None;
         }
         if from < left {
-            return Some(token);
+            return Some(MathSpan {
+                range: open.start..token.end,
+                content: open.end..token.start,
+                open,
+                close: token,
+                kind: MathKind::Inline,
+                delimiter,
+            });
         }
         return None;
     }
@@ -444,28 +435,11 @@ fn scan_inline(
         };
 
         if is_paren {
-            let after = left + 2;
-            if !preceding_backslashes(line, left).is_multiple_of(2) {
-                cursor = after;
-                continue;
-            }
-            let open = start + left..start + after;
-            if is_excluded(excluded, &open) {
-                cursor = after;
-                continue;
-            }
-            if let Some(close) = find_closing_paren(line, start, after, excluded) {
-                math.push(MathSpan {
-                    range: open.start..close.end,
-                    content: open.end..close.start,
-                    open,
-                    close: close.clone(),
-                    kind: MathKind::Inline,
-                    delimiter: MathDelimiter::Paren,
-                });
-                cursor = close.end - start;
+            if let Some(formula) = scan_latex_inline(line, start, left, excluded) {
+                cursor = formula.range.end - start;
+                math.push(formula);
             } else {
-                cursor = after;
+                cursor = left + 2;
             }
             continue;
         }

@@ -108,7 +108,7 @@ fn latex_paren_and_bracket_delimiters_match_typora_1_14_9() {
                 MathDelimiter::Bracket,
                 "\\int_{-\\infty}^{+\\infty} e^{-x^2} \\, dx = \\sqrt{\\pi}\n"
             ),
-            (MathKind::Display, MathDelimiter::Bracket, " a_1 + a_2 = b "),
+            (MathKind::Inline, MathDelimiter::Bracket, " a_1 + a_2 = b "),
         ]
     );
     // 禁用行内 `$...$` 但保留 LaTeX 定界符时：`\(...\)` 与 `\[...\]` 仍独立解析，`$...$` 不解析。
@@ -138,6 +138,35 @@ fn latex_paren_and_bracket_delimiters_match_typora_1_14_9() {
         !md.styles.iter().any(|s| s.style == Style::Emphasis),
         "公式内下划线不应泄露为普通强调"
     );
+}
+
+#[test]
+fn standalone_brackets_use_the_same_inline_rendering_as_parentheses() {
+    let tex = r"\int_{-\infty}^{+\infty} e^{-x^2}\,dx = \sqrt{\pi}";
+    let bracket = format!("说明\r\n\r\n  \\[{tex}\\] \t\r\n");
+    let paren = format!("说明\r\n\r\n  \\({tex}\\) \t\r\n");
+    let options = MarkdownOptions::default();
+    let md = Markdown::parse_live(&bracket, options, Some(2));
+    let [formula] = md.math.as_slice() else {
+        panic!("独立单行应解析出一个公式");
+    };
+    assert_eq!(formula.kind, MathKind::Inline);
+    assert_eq!(formula.delimiter, MathDelimiter::Bracket);
+    assert_eq!(&bracket[formula.range.clone()], format!("\\[{tex}\\]"));
+    assert_eq!(&bracket[formula.content.clone()], tex);
+    assert!(md.math_index.blocks.is_empty());
+    assert!(
+        BlockTree::build(&bracket, &md)
+            .items
+            .iter()
+            .all(|block| block.kind != TopBlockKind::Math)
+    );
+    assert_eq!(markdown_to_html(&bracket, options), markdown_to_html(&paren, options));
+
+    // 保留独立单行的识别范围，代码中的定界符仍按原文处理。
+    for literal in ["正文 \\[x\\]", "\\[x\\] 正文", "    \\[x\\]", "\x60\\[x\\]\x60", "\\[\\]"] {
+        assert!(Markdown::parse_with(literal, options).math.is_empty(), "{literal}");
+    }
 }
 
 #[test]

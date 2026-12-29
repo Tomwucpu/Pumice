@@ -5153,4 +5153,41 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn live_projection_hides_outer_indent_and_marker_on_loose_four_space_subitem() {
+        let src = "- 宽松项 1 第一段\n\n  宽松项 1 第二段（2 空格缩进；严格模式 vs 4 空格对齐）\n\n    - 缩进 4 空格的子项（注意不要误判成代码块）";
+        let md = pumice_core::Markdown::parse(src);
+        let line_start = src.rfind('\n').unwrap() + 1;
+        let line_text = &src[line_start..];
+        let indent_hide = md.list_indent_hide_range(line_start, line_text);
+        assert_eq!(indent_hide, Some(line_start..line_start + 4));
+        assert_eq!(md.item_depth_on_line(line_start, line_text), 2);
+        let mark = md
+            .item_mark_on_line(line_start, line_text)
+            .expect("二级 4 空格子项应命中 ItemMark 以绘制空心圆项目符号");
+        assert_eq!(&src[mark.marker.clone()], "- ");
+
+        let proj = Projection::new(
+            line_text,
+            line_start,
+            Some(&md),
+            &[],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            indent_hide.as_ref(),
+            None,
+            &crate::ui::theme::light(),
+            EditorScale::default(),
+            &[],
+            None,
+        );
+        assert_eq!(
+            proj.display.as_ref(),
+            "缩进 4 空格的子项（注意不要误判成代码块）"
+        );
+    }
 }

@@ -53,8 +53,8 @@ impl EmptyListSentinelMap {
     }
 }
 
-/// 校验缩进超过 3 列的空列表项是否归属有效祖先列表链（逐级满足 `parent.content_col <= child <= parent.content_col + 3` 直到 `<= 3`），
-/// 避免将 4 空格缩进代码块内的 `- ` 误识别为嵌套列表项。
+/// 校验缩进超过 3 列的空/裸列表项是否归属有效祖先列表链（逐级满足 `parent.content_col <= child <= parent.content_col + 3` 直到 `<= 3`），
+/// 允许跳过松散列表的单个空行，避免将 4 空格缩进代码块内的 `- ` 误识别为嵌套列表项。
 fn has_valid_list_ancestor_chain(
     lines: &[(usize, &str)],
     rel_line: usize,
@@ -64,6 +64,7 @@ fn has_valid_list_ancestor_chain(
     let mut scan = rel_line;
     while target_cols > 3 {
         let mut found_parent = false;
+        let mut bare_blanks = 0usize;
         while scan > 0 {
             scan -= 1;
             let body = lines[scan].1;
@@ -71,15 +72,21 @@ fn has_valid_list_ancestor_chain(
                 body
             } else if let Some(r) = body.strip_prefix(quote) {
                 r
+            } else if body.trim_end() == quote.trim_end() {
+                ""
             } else {
                 return false;
             };
             if rest.trim().is_empty() {
                 if rest.is_empty() {
-                    return false;
+                    bare_blanks += 1;
+                    if bare_blanks >= 2 {
+                        return false;
+                    }
                 }
                 continue;
             }
+            bare_blanks = 0;
             if let Some(pre) = crate::list::parse_prefix(body)
                 && !pre.marker.is_empty()
                 && pre.quote == quote
@@ -558,15 +565,22 @@ fn is_ascii_thematic_break(after_indent: &str) -> bool {
     count >= 3
 }
 
-/// 判断行首（剥离可选引用 `> ` 与已有带空白列表前缀后）是否为裸列表标记（无尾随空白的 `-`/`*`/`+`/`1.`/`1)`）。
+/// 判断行首（剥离可选引用 `> ` 与已有带空白列表前缀后，或处于有效祖先列表链的深缩进子项中）
+/// 是否为裸列表标记（无尾随空白的 `-`/`*`/`+`/`1.`/`1)`）。
 /// 返回需要替换为 `,` 以阻止早产为列表项的标记字节偏移。
-fn bare_list_marker_byte_offset(body: &str) -> Option<usize> {
+fn bare_list_marker_byte_offset(
+    lines: &[(usize, &str)],
+    rel_line: usize,
+    body: &str,
+) -> Option<usize> {
     let mut pos = 0usize;
+    let mut quote_end = 0usize;
+    let mut saw_list_prefix = false;
     loop {
         let rest = &body[pos..];
         let indent = rest.bytes().take_while(|&b| b == b' ').count();
         if indent > 3 {
-            return None;
+            break;
         }
         let after = &rest[indent..];
         if is_ascii_thematic_break(after) {
@@ -577,6 +591,9 @@ fn bare_list_marker_byte_offset(body: &str) -> Option<usize> {
             if after_gt.starts_with([' ', '\t']) {
                 pos += 1;
             }
+            if !saw_list_prefix {
+                quote_end = pos;
+            }
             continue;
         }
         if let Some(first) = after.as_bytes().first().copied()
@@ -585,6 +602,7 @@ fn bare_list_marker_byte_offset(body: &str) -> Option<usize> {
         {
             let ws = after[1..].bytes().take_while(|b| matches!(b, b' ' | b'\t')).count();
             pos += indent + 1 + ws;
+            saw_list_prefix = true;
             continue;
         }
         let digits = after.bytes().take_while(u8::is_ascii_digit).count();
@@ -600,26 +618,38 @@ fn bare_list_marker_byte_offset(body: &str) -> Option<usize> {
                 .take_while(|b| matches!(b, b' ' | b'\t'))
                 .count();
             pos += indent + digits + 1 + ws;
+            saw_list_prefix = true;
             continue;
         }
         break;
     }
 
     let rest = &body[pos..];
-    let indent = rest.bytes().take_while(|&b| b == b' ').count();
-    if indent > 3 {
+    let ws_len = rest
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    let ws_str = &rest[..ws_len];
+    let indent_cols = crate::list::indent_columns_cm(ws_str);
+    if indent_cols > 3 {
+        if saw_list_prefix
+            || !has_valid_list_ancestor_chain(lines, rel_line, &body[..quote_end], indent_cols)
+        {
+            return None;
+        }
+    } else if ws_str.contains('\t') {
         return None;
     }
-    let tail = &rest[indent..];
+    let tail = &rest[ws_len..];
     if matches!(tail, "-" | "*" | "+") {
-        return Some(pos + indent);
+        return Some(pos + ws_len);
     }
     let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
     if (1..=9).contains(&digits)
         && tail.len() == digits + 1
         && matches!(tail.as_bytes()[digits], b'.' | b')')
     {
-        return Some(pos + indent + digits);
+        return Some(pos + ws_len + digits);
     }
     None
 }
@@ -883,7 +913,7 @@ pub(super) fn prepare_fences_and_edit_line<'a>(
         if in_closed_code(rel_line) || setext_mask_lines.contains(&rel_line) {
             continue;
         }
-        if let Some(local_byte) = bare_list_marker_byte_offset(body).or_else(|| {
+        if let Some(local_byte) = bare_list_marker_byte_offset(&lines, rel_line, body).or_else(|| {
             (editing_line == Some(base_line + rel_line))
                 .then(|| nested_empty_bullet_mask_offset(body))
                 .flatten()
@@ -1354,5 +1384,35 @@ mod tests {
         assert_eq!(md.code_blocks.len(), 1);
         assert_eq!(md.code_blocks[0].language.as_deref(), Some("rust"));
         assert!(md.code_blocks[0].close_line.is_some());
+    }
+
+    #[test]
+    fn loose_list_nested_empty_and_bare_markers_respect_ancestor_chain() {
+        // 1. 宽松列表 2 空格续段后紧跟空 4 空格子项：跨单空行回溯有效祖先链，注入占位并生成二级 ItemMark。
+        let empty_sub = "- 宽松项\n\n  续段\n    - ";
+        let md_empty = Markdown::parse_live(empty_sub, MarkdownOptions::all(), Some(3));
+        let ls = empty_sub.rfind('\n').unwrap() + 1;
+        assert_eq!(md_empty.item_marks.len(), 2);
+        assert_eq!(md_empty.item_depth_on_line(ls, &empty_sub[ls..]), 2);
+        assert_eq!(&empty_sub[md_empty.item_marks[1].marker.clone()], "- ");
+
+        // 2. 宽松列表 2 空格续段后的 4 空格裸 `-`（无尾随空格）：不触发二级列表项或圆点。
+        let bare_sub = "- 宽松项\n\n  续段\n\n    -";
+        let md_bare = Markdown::parse_live(bare_sub, MarkdownOptions::all(), Some(4));
+        let bare_ls = bare_sub.rfind('\n').unwrap() + 1;
+        assert_eq!(md_bare.item_marks.len(), 1);
+        assert_eq!(md_bare.item_depth_on_line(bare_ls, &bare_sub[bare_ls..]), 1);
+        assert!(md_bare.code_blocks.is_empty());
+
+        // 3. 顶层 4 空格 `    -` 与 `- ` 下 6 空格 `      -` 不归属有效列表祖先链，保持缩进代码块。
+        let top_code = "段落\n\n    -";
+        let md_top_code = Markdown::parse_live(top_code, MarkdownOptions::all(), None);
+        assert_eq!(md_top_code.code_blocks.len(), 1);
+        assert!(md_top_code.item_marks.is_empty());
+
+        let six_code = "- 宽松项\n\n  续段\n\n      -";
+        let md_six_code = Markdown::parse_live(six_code, MarkdownOptions::all(), None);
+        assert_eq!(md_six_code.code_blocks.len(), 1);
+        assert_eq!(md_six_code.item_marks.len(), 1);
     }
 }

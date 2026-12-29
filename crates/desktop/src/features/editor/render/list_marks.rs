@@ -119,8 +119,21 @@ impl EditorView {
                             if this.readonly {
                                 return;
                             }
-                            this.editor.caret_on = true;
+                            let was_focused = this.is_edit_focused(window);
                             table::grid_leave(this, window, cx);
+                            if !was_focused && click_range.end <= this.editor.doc.len() {
+                                // 未聚焦态（如刚打开文档滚动后直接勾选）避免把焦点落回视口外旧光标
+                                // 导致打字机居中跳屏或展开上方折叠块，将光标温和落到当前任务行末。
+                                let line = this.editor.doc.line_at(click_range.start);
+                                let line_end = this.editor.doc.line_end(line);
+                                this.editor.selection = pumice_core::Selection::caret(line_end);
+                                this.typewriter.last_caret = Some(line_end);
+                                this.math.edit = None;
+                                this.diagram.edit = None;
+                                this.html.edit = None;
+                                this.picture.selected = None;
+                            }
+                            this.editor.caret_on = true;
                             this.toggle_task(click_range.clone(), cx);
                             this.editor.focus.focus(window);
                         });

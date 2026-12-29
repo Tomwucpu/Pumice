@@ -13,7 +13,7 @@ use super::{
     EditorView,
     html_parse::{
         CssLength, HtmlAlign, HtmlDisplay, HtmlElement, HtmlNode, HtmlStyle, HtmlText,
-        HtmlTextSpan, HtmlTree,
+        HtmlTextSpan, HtmlTree, HtmlVAlign,
     },
     picture::{self, PictureHost},
 };
@@ -1559,91 +1559,319 @@ fn render_html_list(
         .into_any_element()
 }
 
+const MAX_HTML_TABLE_SPAN: usize = 1000;
+
+/// HTML5 表格网格中单个单元格的精确落位信息（0-indexed 行/列与跨行/跨列数）。
+#[derive(Clone, Debug)]
+struct PlacedTableCell<'a> {
+    el: &'a HtmlElement,
+    tr_style: &'a HtmlStyle,
+    row: usize,
+    col: usize,
+    rowspan: usize,
+    colspan: usize,
+    is_th: bool,
+    border_top: bool,
+    border_right: bool,
+    border_bottom: bool,
+    border_left: bool,
+}
+
+struct HtmlTableLayout<'a> {
+    caption: Option<&'a HtmlElement>,
+    rows: usize,
+    cols: usize,
+    cells: Vec<PlacedTableCell<'a>>,
+}
+
+/// 按 HTML5 非负整数解析规则提取前导 ASCII 数字（忽略首部空白与尾随非数字字符）。
+fn parse_html_non_negative_int(raw: &str) -> Option<usize> {
+    let trimmed = raw.trim_start();
+    let digits = trimmed
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    (digits > 0)
+        .then(|| trimmed[..digits].parse::<usize>().ok())
+        .flatten()
+}
+
+/// 按 HTML5 规范解析 `colspan`（缺失、非法或 `0` 回退为 `1`，限制上限避免异常超大值）。
+fn parse_html_colspan(el: &HtmlElement) -> usize {
+    el.attr("colspan")
+        .and_then(parse_html_non_negative_int)
+        .filter(|&n| n >= 1)
+        .unwrap_or(1)
+        .min(MAX_HTML_TABLE_SPAN)
+}
+
+/// 按 HTML5 规范解析 `rowspan`：
+/// - 缺失或非法回退为 `1`；
+/// - `0` 跨至当前行组（`thead` / `tbody` / `tfoot`）末行；
+/// - 正整数自动截断至当前行组剩余行数，防止跨行组溢出产生空幽灵行。
+fn parse_html_rowspan(el: &HtmlElement, remaining_in_group: usize) -> usize {
+    let remaining = remaining_in_group.max(1);
+    match el.attr("rowspan").and_then(parse_html_non_negative_int) {
+        Some(0) => remaining,
+        Some(n) => n.min(remaining).min(MAX_HTML_TABLE_SPAN),
+        None => 1,
+    }
+}
+
+/// 按 HTML5 §4.9.12「Forming a table」算法解析 `<thead>`/`<tbody>`/`<tfoot>`/直接 `<tr>`
+/// 与 `colspan`/`rowspan`，输出无重叠冲突的二维网格布局与折叠边框标记。
+fn build_html_table_layout<'a>(table: &'a HtmlElement) -> HtmlTableLayout<'a> {
+    let mut caption: Option<&'a HtmlElement> = None;
+    let mut thead_groups: Vec<Vec<&'a HtmlElement>> = Vec::new();
+    let mut body_groups: Vec<Vec<&'a HtmlElement>> = Vec::new();
+    let mut tfoot_groups: Vec<Vec<&'a HtmlElement>> = Vec::new();
+    let mut loose_trs: Vec<&'a HtmlElement> = Vec::new();
+
+    let flush_loose = |loose: &mut Vec<&'a HtmlElement>, bodies: &mut Vec<Vec<&'a HtmlElement>>| {
+        if !loose.is_empty() {
+            bodies.push(std::mem::take(loose));
+        }
+    };
+
+    for child in &table.children {
+        let HtmlNode::Element(sec) = child else {
+            continue;
+        };
+        match sec.tag.as_str() {
+            "caption" => {
+                if caption.is_none() {
+                    caption = Some(sec);
+                }
+            }
+            "tr" => loose_trs.push(sec),
+            "thead" | "tbody" | "tfoot" => {
+                flush_loose(&mut loose_trs, &mut body_groups);
+                let rows: Vec<&'a HtmlElement> = sec
+                    .children
+                    .iter()
+                    .filter_map(|sub| match sub {
+                        HtmlNode::Element(tr) if tr.tag == "tr" => Some(tr),
+                        _ => None,
+                    })
+                    .collect();
+                if !rows.is_empty() {
+                    match sec.tag.as_str() {
+                        "thead" => thead_groups.push(rows),
+                        "tbody" => body_groups.push(rows),
+                        _ => tfoot_groups.push(rows),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    flush_loose(&mut loose_trs, &mut body_groups);
+
+    let ordered_groups: Vec<(bool, Vec<&'a HtmlElement>)> = thead_groups
+        .into_iter()
+        .map(|g| (true, g))
+        .chain(body_groups.into_iter().map(|g| (false, g)))
+        .chain(tfoot_groups.into_iter().map(|g| (false, g)))
+        .collect();
+
+    let total_rows: usize = ordered_groups.iter().map(|(_, g)| g.len()).sum();
+    if total_rows == 0 {
+        return HtmlTableLayout {
+            caption,
+            rows: 0,
+            cols: 0,
+            cells: Vec::new(),
+        };
+    }
+
+    let mut occupied: Vec<Vec<bool>> = vec![Vec::new(); total_rows];
+    let mut cells: Vec<PlacedTableCell<'a>> = Vec::new();
+    let mut total_cols = 0usize;
+    let mut global_row = 0usize;
+
+    for (in_thead, group) in ordered_groups {
+        let group_len = group.len();
+        for (group_row_idx, tr) in group.into_iter().enumerate() {
+            let remaining = group_len - group_row_idx;
+            let mut col = 0usize;
+            for cell_node in &tr.children {
+                let HtmlNode::Element(cell) = cell_node else {
+                    continue;
+                };
+                if !matches!(cell.tag.as_str(), "th" | "td") {
+                    continue;
+                }
+                while col < occupied[global_row].len() && occupied[global_row][col] {
+                    col += 1;
+                }
+                let colspan = parse_html_colspan(cell);
+                let rowspan = parse_html_rowspan(cell, remaining);
+                let col_end = col + colspan;
+                total_cols = total_cols.max(col_end);
+                for occ_row in &mut occupied[global_row..global_row + rowspan] {
+                    if occ_row.len() < col_end {
+                        occ_row.resize(col_end, false);
+                    }
+                    occ_row[col..col_end].fill(true);
+                }
+                cells.push(PlacedTableCell {
+                    el: cell,
+                    tr_style: &tr.style,
+                    row: global_row,
+                    col,
+                    rowspan,
+                    colspan,
+                    is_th: in_thead || cell.tag == "th",
+                    border_top: false,
+                    border_right: false,
+                    border_bottom: false,
+                    border_left: false,
+                });
+                col = col_end;
+            }
+            global_row += 1;
+        }
+    }
+
+    for row in &mut occupied {
+        if row.len() < total_cols {
+            row.resize(total_cols, false);
+        }
+    }
+
+    // 保留外层 `border_1()` 边框，单元格仅绘制内部格线（以及残缺空槽紧邻的边）。
+    for cell in &mut cells {
+        cell.border_right = cell.col + cell.colspan < total_cols;
+        cell.border_bottom = cell.row + cell.rowspan < total_rows;
+        cell.border_top = cell.row > 0
+            && (cell.col..cell.col + cell.colspan).any(|c| !occupied[cell.row - 1][c]);
+        cell.border_left = cell.col > 0
+            && (cell.row..cell.row + cell.rowspan).any(|r| !occupied[r][cell.col - 1]);
+    }
+
+    HtmlTableLayout {
+        caption,
+        rows: total_rows,
+        cols: total_cols,
+        cells,
+    }
+}
+
 fn render_html_table(
     el: &HtmlElement,
     inherit: TextInherit,
     ctx: &mut RenderCtx<'_>,
     cx: &App,
 ) -> AnyElement {
-    let mut tr_nodes: Vec<(&HtmlElement, bool)> = Vec::new();
-    for child in &el.children {
-        if let HtmlNode::Element(sec) = child {
-            match sec.tag.as_str() {
-                "tr" => tr_nodes.push((sec, false)),
-                "thead" => {
-                    for sub in &sec.children {
-                        if let HtmlNode::Element(tr) = sub
-                            && tr.tag == "tr"
-                        {
-                            tr_nodes.push((tr, true));
-                        }
-                    }
-                }
-                "tbody" | "tfoot" => {
-                    for sub in &sec.children {
-                        if let HtmlNode::Element(tr) = sub
-                            && tr.tag == "tr"
-                        {
-                            tr_nodes.push((tr, false));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+    let layout = build_html_table_layout(el);
+    if layout.rows == 0 || layout.cols == 0 || layout.cells.is_empty() {
+        return div().h_0().into_any_element();
     }
 
-    let mut row_els = Vec::new();
+    let table_inherit = inherit.merge_block(&el.style);
+    let pad_x = 10.0;
+    let pad_y = 6.0;
+    let min_cell_h = (table_inherit.font_size * 1.55).max(20.0) + pad_y * 2.0;
+    let border_color = ctx.theme.borders.subtle;
+    let grid_cols = layout.cols.min(u16::MAX as usize) as u16;
+
+    let mut cell_els = Vec::with_capacity(layout.cells.len());
     let prev_cell = ctx.current_table_cell;
-    for (row_idx, (tr, in_thead)) in tr_nodes.into_iter().enumerate() {
-        let mut cell_els = Vec::new();
-        let mut col_idx = 0usize;
-        for cell_node in &tr.children {
-            let HtmlNode::Element(cell) = cell_node else {
-                continue;
-            };
-            if !matches!(cell.tag.as_str(), "th" | "td") {
-                continue;
-            }
-            let is_th = in_thead || cell.tag == "th";
-            let mut cell_inherit = inherit.merge_block(&cell.style);
-            if is_th && cell.style.bold.is_none() {
-                cell_inherit.bold = true;
-            }
-            ctx.current_table_cell = Some((row_idx, col_idx));
-            let inner = render_node_list(&cell.children, cell_inherit, ctx, cx);
-            col_idx += 1;
-            let mut box_el = div()
-                .flex_1()
-                .px(px(10.))
-                .py(px(6.))
-                .border_1()
-                .border_color(ctx.theme.borders.subtle);
-            if is_th && cell.style.background.is_none() {
-                box_el = box_el.bg(ctx.theme.surfaces.panel_bg);
-            }
-            box_el = apply_box_style(box_el, &cell.style, ctx.avail_w);
-            cell_els.push(box_el.children(inner).into_any_element());
+    let prev_avail_w = ctx.avail_w;
+
+    for placed in &layout.cells {
+        let cell = placed.el;
+        let row_inherit = table_inherit.merge_block(placed.tr_style);
+        let mut cell_inherit = row_inherit.merge_block(&cell.style);
+        if placed.is_th && cell.style.bold.is_none() {
+            cell_inherit.bold = true;
         }
-        if !cell_els.is_empty() {
-            row_els.push(div().w_full().flex().children(cell_els).into_any_element());
+        ctx.current_table_cell = Some((placed.row, placed.col));
+        ctx.avail_w = (prev_avail_w * (placed.colspan as f32 / layout.cols as f32) - pad_x * 2.0)
+            .max(32.0);
+        let inner = render_node_list(&cell.children, cell_inherit, ctx, cx);
+
+        let mut box_el = div()
+            .col_start((placed.col + 1) as i16)
+            .col_end((placed.col + placed.colspan + 1) as i16)
+            .row_start((placed.row + 1) as i16)
+            .row_end((placed.row + placed.rowspan + 1) as i16)
+            .min_w_0()
+            .min_h(px(min_cell_h))
+            .flex()
+            .flex_col()
+            .px(px(pad_x))
+            .py(px(pad_y))
+            .when(placed.border_top, |d| d.border_t_1())
+            .when(placed.border_right, |d| d.border_r_1())
+            .when(placed.border_bottom, |d| d.border_b_1())
+            .when(placed.border_left, |d| d.border_l_1())
+            .border_color(border_color);
+
+        if let Some(bg) = cell.style.background.or(placed.tr_style.background) {
+            box_el = box_el.bg(bg.to_gpui());
+        } else if placed.is_th {
+            box_el = box_el.bg(ctx.theme.surfaces.panel_bg);
         }
+
+        // HTML 表格单元格默认 `vertical-align: middle`，跨行合并单元格自然垂直居中。
+        let valign = cell
+            .style
+            .vertical_align
+            .or(placed.tr_style.vertical_align)
+            .unwrap_or(HtmlVAlign::Middle);
+        box_el = match valign {
+            HtmlVAlign::Top => box_el.justify_start(),
+            HtmlVAlign::Middle => box_el.justify_center(),
+            HtmlVAlign::Bottom => box_el.justify_end(),
+        };
+
+        box_el = apply_box_style(box_el, &cell.style, ctx.avail_w);
+        cell_els.push(box_el.children(inner).into_any_element());
     }
+
     ctx.current_table_cell = prev_cell;
-    apply_box_style(
+    ctx.avail_w = prev_avail_w;
+
+    let grid = apply_box_style(
+        div()
+            .w_full()
+            .grid()
+            .grid_cols(grid_cols)
+            .rounded(px(4.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(border_color),
+        &el.style,
+        ctx.avail_w,
+    )
+    .children(cell_els);
+
+    if let Some(cap) = layout.caption {
+        let mut cap_inherit = table_inherit.merge_block(&cap.style);
+        if cap.style.text_align.is_none() {
+            cap_inherit.align = Some(HtmlAlign::Center);
+        }
+        let cap_children = render_node_list(&cap.children, cap_inherit, ctx, cx);
         div()
             .w_full()
             .flex()
             .flex_col()
-            .rounded(px(4.))
-            .overflow_hidden()
-            .border_1()
-            .border_color(ctx.theme.borders.subtle),
-        &el.style,
-        ctx.avail_w,
-    )
-    .children(row_els)
-    .into_any_element()
+            .gap(px(4.))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .text_color(ctx.theme.text.secondary)
+                    .children(cap_children),
+            )
+            .child(grid)
+            .into_any_element()
+    } else {
+        grid.into_any_element()
+    }
 }
 
 fn render_html_img(
@@ -2108,5 +2336,128 @@ mod tests {
         assert_eq!(&html[(word.start - base)..(word.end - base)], "Alpha");
         let full = html_segment_full_source_range(&segs[1], base).unwrap();
         assert_eq!(&html[(full.start - base)..(full.end - base)], "Beta");
+    }
+
+    #[test]
+    fn html_table_layout_places_colspan_and_rowspan_matching_typora_html5_grid() {
+        let html = r#"<table>
+  <thead>
+    <tr>
+      <th>模块</th>
+      <th colspan="2">跨列合并表头</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td rowspan="2">跨行合并</td>
+      <td>单元格 A</td>
+      <td>单元格 B</td>
+    </tr>
+    <tr>
+      <td>单元格 C</td>
+      <td>单元格 D</td>
+    </tr>
+  </tbody>
+</table>"#;
+        let tree = parse_html_fragment(html).expect("应成功解析 HTML 表格");
+        let HtmlNode::Element(table) = &tree.nodes[0] else {
+            panic!("expected table");
+        };
+        let layout = super::build_html_table_layout(table);
+        assert_eq!((layout.rows, layout.cols), (3, 3));
+        let summary: Vec<(String, usize, usize, usize, usize, bool, bool, bool, bool, bool)> = layout
+            .cells
+            .iter()
+            .map(|c| {
+                let mut text = String::new();
+                for ch in &c.el.children {
+                    super::collect_html_node_text(ch, &mut text);
+                }
+                (
+                    text.trim().to_owned(),
+                    c.row,
+                    c.col,
+                    c.rowspan,
+                    c.colspan,
+                    c.is_th,
+                    c.border_top,
+                    c.border_right,
+                    c.border_bottom,
+                    c.border_left,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("模块".into(), 0, 0, 1, 1, true, false, true, true, false),
+                ("跨列合并表头".into(), 0, 1, 1, 2, true, false, false, true, false),
+                ("跨行合并".into(), 1, 0, 2, 1, false, false, true, false, false),
+                ("单元格 A".into(), 1, 1, 1, 1, false, false, true, true, false),
+                ("单元格 B".into(), 1, 2, 1, 1, false, false, false, true, false),
+                ("单元格 C".into(), 2, 1, 1, 1, false, false, true, false, false),
+                ("单元格 D".into(), 2, 2, 1, 1, false, false, false, false, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn html_table_layout_handles_combined_spans_rowspan_zero_row_groups_and_ragged_borders() {
+        // 1. 同时跨行列 + tfoot 源码前置重排 + thead 超大 rowspan 不溢出 tbody + rowspan="0" 跨到行组末尾。
+        let html = r#"<table>
+  <caption>汇总表</caption>
+  <tfoot><tr><td colspan="3">表尾</td></tr></tfoot>
+  <thead><tr><th rowspan="9">表头</th><th colspan="2">双列</th></tr></thead>
+  <tbody>
+    <tr><td rowspan="0">通栏</td><td colspan="2">第一行</td></tr>
+    <tr><td>左下</td><td>右下</td></tr>
+  </tbody>
+</table>"#;
+        let tree = parse_html_fragment(html).unwrap();
+        let HtmlNode::Element(table) = &tree.nodes[0] else {
+            panic!("expected table");
+        };
+        let layout = super::build_html_table_layout(table);
+        assert!(layout.caption.is_some());
+        assert_eq!((layout.rows, layout.cols), (4, 3));
+        // thead 的 rowspan="9" 被截断为 1；tbody 的 rowspan="0" 跨 2 行；tfoot 排在第 3 行（末行）。
+        let coords: Vec<(usize, usize, usize, usize)> = layout
+            .cells
+            .iter()
+            .map(|c| (c.row, c.col, c.rowspan, c.colspan))
+            .collect();
+        assert_eq!(
+            coords,
+            vec![
+                (0, 0, 1, 1),
+                (0, 1, 1, 2),
+                (1, 0, 2, 1),
+                (1, 1, 1, 2),
+                (2, 1, 1, 1),
+                (2, 2, 1, 1),
+                (3, 0, 1, 3),
+            ]
+        );
+
+        // 2. 残缺行表格：第 1 行仅 1 列，第 2 行第 2 列上方为空槽，应补画顶边。
+        let ragged = "<table><tr><td>A</td></tr><tr><td>B</td><td>C</td></tr></table>";
+        let tree_r = parse_html_fragment(ragged).unwrap();
+        let HtmlNode::Element(table_r) = &tree_r.nodes[0] else {
+            panic!("expected table");
+        };
+        let layout_r = super::build_html_table_layout(table_r);
+        assert_eq!((layout_r.rows, layout_r.cols), (2, 2));
+        assert!(layout_r.cells[2].border_top, "上方为空槽的单元格应补画顶边");
+        assert!(!layout_r.cells[2].border_left);
+
+        // 3. 空表格安全返回 0×0，不触发 panic。
+        let empty = "<table></table>";
+        let tree_e = parse_html_fragment(empty).unwrap();
+        let HtmlNode::Element(table_e) = &tree_e.nodes[0] else {
+            panic!("expected table");
+        };
+        let layout_e = super::build_html_table_layout(table_e);
+        assert_eq!((layout_e.rows, layout_e.cols), (0, 0));
+        assert!(layout_e.cells.is_empty());
     }
 }

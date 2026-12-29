@@ -507,13 +507,18 @@ impl EditorView {
             .merge_block_with(&slice, start..end, first_line, options);
     }
 
-    pub(super) fn anchor_scroll_after_edit(&mut self, before_pad: f32, cx: &mut Context<Self>) {
+    pub(super) fn anchor_scroll_after_edit(
+        &mut self,
+        before_pad: f32,
+        edited_offset: usize,
+        cx: &mut Context<Self>,
+    ) {
         if self.editor.source {
             return;
         }
         let scroll = self.editor.list.logical_scroll_top();
         let tree = self.editor.tree();
-        let edited_item = tree.item_for_offset(self.editor.selection.head);
+        let edited_item = tree.item_for_offset(edited_offset.min(self.editor.doc.len()));
         if edited_item > scroll.item_ix {
             return;
         }
