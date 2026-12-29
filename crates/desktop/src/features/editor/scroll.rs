@@ -8,8 +8,8 @@ use pumice_core::BlockTree;
 use super::{
     EditorEvent, EditorView, layout, math_edit,
     state::{
-        self, EditorState, SCROLLBAR_HOLD, ScrollAnim, ScrollbarDrag, ViewportAnchor,
-        compute_scrollbar_metrics, list_offset_for_y,
+        self, EditorState, HEIGHT_RECOMPUTE_BUDGET, RESIZE_SETTLE_DELAY, SCROLLBAR_HOLD,
+        ScrollAnim, ScrollbarDrag, ViewportAnchor, compute_scrollbar_metrics, list_offset_for_y,
     },
 };
 use crate::features::table;
@@ -298,10 +298,9 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
             .unwrap_or_else(|| {
                 let vp_w = f32::from(self.editor.list.viewport_bounds().size.width);
                 if vp_w > 1.0 {
-                    vp_w.min(metrics::doc_max_width(vp_w + self.sidebar_reserved_w) - metrics::DOC_PAD_X * 2.)
-                        .max(200.)
+                    self.resolve_content_width_for_pane(vp_w)
                 } else {
-                    860. - metrics::DOC_PAD_X * 2.
+                    self.resolve_content_width_for_pane(1280.0)
                 }
             })
     }
@@ -416,12 +415,88 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
 
     /// 结合给定正文列宽重建整篇高度表。
     pub(super) fn rebuild_height_table(&mut self, content_width: f32) {
+        self.editor.clear_resize_state();
         let len = self.editor.list_len();
         let mut estimates = Vec::with_capacity(len);
         for ix in 0..len {
             estimates.push(self.estimate_item_height(ix, content_width));
         }
         self.editor.heights = state::HeightTable::from_estimates(estimates);
+    }
+
+    /// 窗口缩放过程中仅同步更新当前滚动点附近 `center ± radius` 局部窗口的高度估算（< 0.2ms）。
+    pub(super) fn update_local_height_estimates(
+        &mut self,
+        center: usize,
+        radius: usize,
+        content_width: f32,
+    ) {
+        let len = self.editor.list_len();
+        if len == 0 {
+            return;
+        }
+        let center = center.min(len - 1);
+        let lo = center.saturating_sub(radius);
+        let hi = (center + radius).min(len - 1);
+        let mut estimates = Vec::with_capacity(hi - lo + 1);
+        for ix in lo..=hi {
+            estimates.push(self.estimate_item_height(ix, content_width));
+        }
+        self.editor.heights.set_estimates_range(lo, &estimates, false);
+    }
+
+    /// 安排缩放稳定防抖定时唤醒（120ms 后若无新宽度变更，触发离屏高度表分片校准）。
+    pub(super) fn schedule_resize_settle(&mut self, cx: &mut Context<Self>) {
+        self.editor.resize_settle_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(RESIZE_SETTLE_DELAY + std::time::Duration::from_millis(12))
+                .await;
+            _ = weak.update(cx, |this, cx| {
+                this.editor.resize_settle_task = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    /// 在 2.5ms 帧预算内分片推进离屏高度表重估，返回 `true` 表示尚有剩余片段需下一帧继续。
+    pub(super) fn step_height_recompute(&mut self) -> bool {
+        let Some(mut job) = self.editor.height_recompute else {
+            return false;
+        };
+        let len = self.editor.list_len();
+        let stale = job.generation != self.editor.generation
+            || job.revision != self.editor.doc.revision()
+            || job.source != self.editor.source
+            || job.text_scale_bits != self.scale.text_scale.to_bits()
+            || job.zoom_bits != self.scale.zoom_scale.to_bits()
+            || len == 0;
+        if stale {
+            self.editor.height_recompute = None;
+            self.editor.resize_anchor = None;
+            return false;
+        }
+        const CHUNK: usize = 32;
+        let started = Instant::now();
+        let mut buf = Vec::with_capacity(CHUNK);
+        while job.next_ix < len {
+            let chunk_start = job.next_ix;
+            let chunk_end = (chunk_start + CHUNK).min(len);
+            buf.clear();
+            for ix in chunk_start..chunk_end {
+                buf.push(self.estimate_item_height(ix, job.width));
+            }
+            self.editor
+                .heights
+                .set_estimates_range(chunk_start, &buf, true);
+            job.next_ix = chunk_end;
+            if job.next_ix < len && started.elapsed() >= HEIGHT_RECOMPUTE_BUDGET {
+                self.editor.height_recompute = Some(job);
+                return true;
+            }
+        }
+        self.editor.height_recompute = None;
+        self.editor.resize_anchor = None;
+        false
     }
 
     /// 将当前视口已由 GPUI 测量的条目实际像素高度回写到 `HeightTable`。
@@ -501,11 +576,8 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
         let cur_y = self.editor.heights.scroll_y_for(cur).clamp(0.0, max_scroll);
         let next_y = (cur_y + delta).clamp(0.0, max_scroll);
         let target = self.editor.heights.list_offset_for_y(next_y);
-        let all_measured_in_list = self.editor.is_tier1_full_measure()
-            && self.editor.measured_width_bits.is_some()
-            && self.editor.heights.unmeasured_count() == 0;
-        let within_current_or_down_bounds = all_measured_in_list
-            || (delta >= 0.0 && self.editor.list.bounds_for_item(target.item_ix).is_some())
+        let within_current_or_down_bounds = (delta >= 0.0
+            && self.editor.list.bounds_for_item(target.item_ix).is_some())
             || (delta < 0.0
                 && target.item_ix == cur.item_ix
                 && f32::from(cur.offset_in_item) + delta >= 0.0);

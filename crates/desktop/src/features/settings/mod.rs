@@ -20,9 +20,10 @@ use gpui::{
 };
 use pumice_storage::{
     Appearance, AppearanceSettings, DEFAULT_CODE_LANG_LAST_USED, DefaultExtensionPreset,
-    EditorSettings, FileSettings, ImageMode, ImageSettings, MAX_CUSTOM_FONT_SIZE,
-    MAX_WORDS_PER_MINUTE, MIN_CUSTOM_FONT_SIZE, MIN_WORDS_PER_MINUTE, MarkdownSettings,
-    ResolvedShortcuts, Settings, ShortcutSettings, SidebarSettings, normalize_default_extension,
+    EditorSettings, FileSettings, ImageMode, ImageSettings, MAX_CONTENT_WIDTH_PERCENT,
+    MAX_CUSTOM_FONT_SIZE, MAX_WORDS_PER_MINUTE, MIN_CONTENT_WIDTH_PERCENT, MIN_CUSTOM_FONT_SIZE,
+    MIN_WORDS_PER_MINUTE, MarkdownSettings, ResolvedShortcuts, Settings, ShortcutSettings,
+    SidebarSettings, normalize_default_extension,
 };
 
 use catalog::{SettingGroupSlice, SettingId, count_group_items, groups_for_section, search_settings};
@@ -70,6 +71,7 @@ pub struct SettingsView {
     pub(super) path_field: Entity<Field>,
     pub(super) ext_field: Entity<Field>,
     pub(super) font_size_field: Entity<Field>,
+    pub(super) content_width_field: Entity<Field>,
     pub(super) wpm_field: Entity<Field>,
     pub(super) default_code_lang_field: Entity<Field>,
     _subscriptions: Vec<Subscription>,
@@ -126,6 +128,14 @@ impl SettingsView {
                 cx,
             )
             .placeholder("9–24")
+            .compact()
+        });
+        let content_width_field = cx.new(|cx| {
+            Field::new_mono(
+                &settings.display.effective_content_width_percent().to_string(),
+                cx,
+            )
+            .placeholder("40–100")
             .compact()
         });
         let wpm_field = cx.new(|cx| {
@@ -201,6 +211,7 @@ impl SettingsView {
             path_field,
             ext_field,
             font_size_field,
+            content_width_field,
             wpm_field,
             default_code_lang_field,
             _subscriptions: vec![search_sub, shortcut_search_sub, code_lang_sub],
@@ -233,6 +244,9 @@ impl SettingsView {
         let font_px = self.display.effective_custom_font_size().to_string();
         self.font_size_field
             .update(cx, |field, cx| field.set(&font_px, cx));
+        let width_pct = self.display.effective_content_width_percent().to_string();
+        self.content_width_field
+            .update(cx, |field, cx| field.set(&width_pct, cx));
         let wpm = self.display.effective_words_per_minute().to_string();
         self.wpm_field.update(cx, |field, cx| field.set(&wpm, cx));
         self.sync_default_code_lang_field(cx);
@@ -354,6 +368,26 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// 规范化并提交「自定义文本宽度百分比」（裁剪至 40–100）。
+    pub(super) fn commit_content_width_percent(&mut self, cx: &mut Context<Self>) {
+        let raw = self.content_width_field.read(cx).text();
+        let parsed = raw
+            .trim()
+            .parse::<u8>()
+            .map(|n| n.clamp(MIN_CONTENT_WIDTH_PERCENT, MAX_CONTENT_WIDTH_PERCENT))
+            .unwrap_or_else(|_| self.display.effective_content_width_percent());
+        let normalized = parsed.to_string();
+        if raw != normalized {
+            self.content_width_field
+                .update(cx, |field, cx| field.set(&normalized, cx));
+        }
+        if self.display.content_width_percent != parsed {
+            self.display.content_width_percent = parsed;
+            cx.emit(SettingsEvent::DisplayChanged(self.display));
+        }
+        cx.notify();
+    }
+
     /// 规范化并提交「阅读速度」（裁剪至 1–999 词每分钟）。
     pub(super) fn commit_reading_speed(&mut self, cx: &mut Context<Self>) {
         let raw = self.wpm_field.read(cx).text();
@@ -377,6 +411,7 @@ impl SettingsView {
     /// 切组或失焦时静默提交未落盘的文本输入（字号、阅读速度、扩展名、默认代码语言与非空图片路径）。
     pub(super) fn commit_pending_inputs_silent(&mut self, cx: &mut Context<Self>) {
         self.commit_custom_font_size(cx);
+        self.commit_content_width_percent(cx);
         self.commit_reading_speed(cx);
         self.commit_custom_extension(cx);
         self.commit_default_code_lang(cx);
@@ -389,6 +424,7 @@ impl SettingsView {
             return false;
         }
         self.commit_custom_font_size(cx);
+        self.commit_content_width_percent(cx);
         self.commit_reading_speed(cx);
         self.commit_custom_extension(cx);
         self.commit_default_code_lang(cx);
@@ -543,6 +579,8 @@ impl SettingsView {
             | SettingId::FontSize
             | SettingId::ZoomLevel
             | SettingId::ZoomByMouse
+            | SettingId::ContentWidth
+            | SettingId::ShowLiveLineNumbers
             | SettingId::ShowStatusBar
             | SettingId::ReadingSpeed
             | SettingId::ShowToolbar => appearance_panel::render_appearance_item(self, id, cx),

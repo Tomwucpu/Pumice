@@ -18,13 +18,14 @@ use crate::ui::theme::{Theme, fade, metrics};
 /// 视觉嵌套引用块的安全最大 Div 嵌套层数，超出部分扁平化发射以根治深嵌套栈溢出。
 const MAX_VISUAL_QUOTE_DEPTH: usize = 8;
 
-/// 实时模式顶层块渲染上下文（集中管理可用宽度、引用深度、已由外层槽位消化的列表深度与水平外扩开关）。
+/// 实时模式顶层块渲染上下文（集中管理可用宽度、引用深度、已由外层槽位消化的列表深度、水平外扩开关与行号槽左偏移）。
 #[derive(Clone, Copy, Debug)]
 struct BlockRenderCtx {
     width: Pixels,
     quote_depth: usize,
     consumed_list_depth: usize,
     allow_outer_bleed: bool,
+    gutter_inset_x: f32,
 }
 
 impl BlockRenderCtx {
@@ -35,12 +36,17 @@ impl BlockRenderCtx {
             quote_depth: 0,
             consumed_list_depth: 0,
             allow_outer_bleed: true,
+            gutter_inset_x: 0.0,
         }
     }
 
     #[inline]
-    fn with_width(self, width: Pixels) -> Self {
-        Self { width, ..self }
+    fn with_width_and_inset(self, width: Pixels, extra_inset_x: f32) -> Self {
+        Self {
+            width,
+            gutter_inset_x: self.gutter_inset_x + extra_inset_x,
+            ..self
+        }
     }
 }
 
@@ -229,6 +235,7 @@ enum RenderTask<'a> {
         visible_rows: std::ops::Range<usize>,
         width: Pixels,
         consumed_list_depth: usize,
+        gutter_inset_x: f32,
         insert_hidden_break_spacer: bool,
     },
     GenericLines {
@@ -237,6 +244,7 @@ enum RenderTask<'a> {
         visible_rows: std::ops::Range<usize>,
         width: Pixels,
         consumed_list_depth: usize,
+        gutter_inset_x: f32,
         skip_blank_before_node: Option<usize>,
         skip_blank_after_node_last: Option<usize>,
         editing_line: usize,
@@ -420,6 +428,7 @@ impl EditorView {
                     visible_rows,
                     width,
                     consumed_list_depth,
+                    gutter_inset_x,
                     insert_hidden_break_spacer,
                 } => {
                     if let Some(frame) = frames.last_mut() {
@@ -429,6 +438,7 @@ impl EditorView {
                             visible_rows,
                             width,
                             consumed_list_depth,
+                            gutter_inset_x,
                             insert_hidden_break_spacer,
                             theme,
                             entity,
@@ -445,6 +455,7 @@ impl EditorView {
                     visible_rows,
                     width,
                     consumed_list_depth,
+                    gutter_inset_x,
                     skip_blank_before_node,
                     skip_blank_after_node_last,
                     editing_line,
@@ -456,6 +467,7 @@ impl EditorView {
                             visible_rows,
                             width,
                             consumed_list_depth,
+                            gutter_inset_x,
                             skip_blank_before_node,
                             skip_blank_after_node_last,
                             editing_line,
@@ -594,6 +606,7 @@ impl EditorView {
                                 row,
                                 ctx.width,
                                 ctx.consumed_list_depth,
+                                ctx.gutter_inset_x,
                                 theme,
                                 entity,
                                 measure_only,
@@ -666,6 +679,7 @@ impl EditorView {
                             node.first_line,
                             node.last_line,
                             frame.ctx.width,
+                            frame.ctx.gutter_inset_x,
                             theme,
                             entity,
                             measure_only,
@@ -882,6 +896,7 @@ impl EditorView {
             quote_depth: ctx.quote_depth,
             consumed_list_depth: ctx.consumed_list_depth.max(block_depth),
             allow_outer_bleed: ctx.allow_outer_bleed && block_depth == 0 && ctx.quote_depth == 0,
+            gutter_inset_x: ctx.gutter_inset_x + indent_px,
         };
         let is_continuation_chunk = matches!(
             node.kind,
@@ -1029,6 +1044,7 @@ impl EditorView {
                             row,
                             inner_ctx.width,
                             inner_ctx.consumed_list_depth,
+                            inner_ctx.gutter_inset_x,
                             theme,
                             entity,
                             measure_only,
@@ -1257,6 +1273,7 @@ impl EditorView {
                 quote_depth: MAX_VISUAL_QUOTE_DEPTH,
                 consumed_list_depth: ctx.consumed_list_depth,
                 allow_outer_bleed: false,
+                gutter_inset_x: ctx.gutter_inset_x + 12.0,
             };
             frames.push(RenderFrame::DeepQuote(DeepQuoteFrame {
                 inner_ctx,
@@ -1282,6 +1299,7 @@ impl EditorView {
             quote_depth: next_quote_depth,
             consumed_list_depth: ctx.consumed_list_depth,
             allow_outer_bleed: false,
+            gutter_inset_x: ctx.gutter_inset_x + 19.0 * visual_layers as f32,
         };
         let rows = self.editor.view_rows();
         let (doc, _) = self.editor.view();
@@ -1298,6 +1316,7 @@ impl EditorView {
                     visible_rows: visible_rows.clone(),
                     width: inner_width,
                     consumed_list_depth: inner_ctx.consumed_list_depth,
+                    gutter_inset_x: inner_ctx.gutter_inset_x,
                     insert_hidden_break_spacer: false,
                 });
             }
@@ -1325,6 +1344,7 @@ impl EditorView {
                 visible_rows,
                 width: inner_width,
                 consumed_list_depth: inner_ctx.consumed_list_depth,
+                gutter_inset_x: inner_ctx.gutter_inset_x,
                 insert_hidden_break_spacer: true,
             });
         }
@@ -1338,6 +1358,42 @@ impl EditorView {
         }));
         tasks.push(RenderTask::FinishQuote);
         tasks.extend(pending.into_iter().rev());
+    }
+
+    /// 为实时模式下的复合块卡片（代码块、表格、公式、图表、HTML、目录、图片块、折叠块）挂载光学垂直居中的首行物理行号。
+    #[allow(clippy::too_many_arguments)]
+    fn attach_block_live_line_number(
+        &self,
+        node: &TopBlock,
+        ctx: BlockRenderCtx,
+        el: AnyElement,
+        center_y: Pixels,
+        active_end_line: usize,
+        theme: Theme,
+        window: &Window,
+    ) -> AnyElement {
+        let live_gutter_w = self.live_gutter_width_px();
+        if live_gutter_w <= 0.0 {
+            return el;
+        }
+        let (doc, selection) = self.editor.view();
+        let caret_line = doc.line_at(selection.head.min(doc.len()));
+        let active = self.is_edit_focused(window)
+            && (node.first_line..=active_end_line).contains(&caret_line);
+        div()
+            .relative()
+            .w(ctx.width)
+            .child(super::render::render_live_line_number(
+                node.first_line + 1,
+                active,
+                live_gutter_w,
+                ctx.gutter_inset_x,
+                center_y,
+                self.scale,
+                theme,
+            ))
+            .child(el)
+            .into_any_element()
     }
 
     /// 独立分派非引用块外壳与叶子卡片（`Details`/`FootnoteDef`/`Code`/`Math`/`Html`/`Toc`/`FrontMatter`/`ImageBlock`）。
@@ -1360,7 +1416,33 @@ impl EditorView {
         match node.kind {
             K::DetailsFooter => return BlockLeafOutcome::Done(div().h_0().into_any_element()),
             K::Details | K::DetailsHeader => {
-                let (next_body, expanded) = self.apply_details_container(body, node, theme, entity);
+                let (mut next_body, expanded) =
+                    self.apply_details_container(body, node, theme, entity);
+                let live_gutter_w = self.live_gutter_width_px();
+                if live_gutter_w > 0.0 {
+                    let (doc, selection) = self.editor.view();
+                    let caret_line = doc.line_at(selection.head.min(doc.len()));
+                    let active_end = if node.kind == K::Details && expanded {
+                        (node.first_line + 1).min(node.last_line)
+                    } else {
+                        node.last_line
+                    };
+                    let active = self.is_edit_focused(window)
+                        && (node.first_line..=active_end).contains(&caret_line);
+                    let summary_center_y =
+                        px(9.0 + self.scale.body_line() * 0.5 + self.scale.body_size() * 0.06);
+                    next_body = next_body.relative().child(
+                        super::render::render_live_line_number(
+                            node.first_line + 1,
+                            active,
+                            live_gutter_w,
+                            ctx.gutter_inset_x,
+                            summary_center_y,
+                            self.scale,
+                            theme,
+                        ),
+                    );
+                }
                 body = next_body;
                 if node.kind == K::DetailsHeader || !expanded {
                     return BlockLeafOutcome::Done(body.into_any_element());
@@ -1392,7 +1474,9 @@ impl EditorView {
                 }
             }
             K::Code if self.is_mermaid_top_block(node) => {
-                return BlockLeafOutcome::Done(self.render_mermaid_block(
+                let (top_offset, line_h) = self.block_marker_alignment(node, window);
+                let border_pad = if top_offset > px(0.) { px(1.) } else { px(0.) };
+                let el = self.render_mermaid_block(
                     node,
                     ctx,
                     theme,
@@ -1400,6 +1484,15 @@ impl EditorView {
                     measure_only,
                     window,
                     cx,
+                );
+                return BlockLeafOutcome::Done(self.attach_block_live_line_number(
+                    node,
+                    ctx,
+                    el,
+                    top_offset + border_pad + line_h * 0.5,
+                    node.last_line,
+                    theme,
+                    window,
                 ));
             }
             K::Code if self.is_math_top_block(node) => {
@@ -1412,7 +1505,17 @@ impl EditorView {
                     window,
                     cx,
                 ) {
-                    return BlockLeafOutcome::Done(el);
+                    let (top_offset, line_h) = self.block_marker_alignment(node, window);
+                    let border_pad = if top_offset > px(0.) { px(1.) } else { px(0.) };
+                    return BlockLeafOutcome::Done(self.attach_block_live_line_number(
+                        node,
+                        ctx,
+                        el,
+                        top_offset + border_pad + line_h * 0.5,
+                        node.last_line,
+                        theme,
+                        window,
+                    ));
                 }
             }
             K::Code | K::CodeChunk { .. } => {
@@ -1425,7 +1528,22 @@ impl EditorView {
                     window,
                     cx,
                 ) {
-                    return BlockLeafOutcome::Done(el);
+                    let is_first_chunk = !matches!(node.kind, K::CodeChunk { first: false, .. });
+                    let wrapped = if is_first_chunk {
+                        let (top_offset, line_h) = self.block_marker_alignment(node, window);
+                        self.attach_block_live_line_number(
+                            node,
+                            ctx,
+                            el,
+                            top_offset + px(1.) + line_h * 0.5,
+                            node.last_line,
+                            theme,
+                            window,
+                        )
+                    } else {
+                        el
+                    };
+                    return BlockLeafOutcome::Done(wrapped);
                 }
             }
             K::Table => {
@@ -1439,7 +1557,18 @@ impl EditorView {
                     window,
                     cx,
                 ) {
-                    return BlockLeafOutcome::Done(el);
+                    let header_h = self.scale.grid_row_line_h() + self.scale.cell_pad_y() * 2.0;
+                    let center_y =
+                        px(1.0 + header_h * 0.5 + self.scale.grid_font_size() * 0.06);
+                    return BlockLeafOutcome::Done(self.attach_block_live_line_number(
+                        node,
+                        ctx,
+                        el,
+                        center_y,
+                        node.last_line,
+                        theme,
+                        window,
+                    ));
                 }
             }
             K::TableChunk {
@@ -1462,15 +1591,42 @@ impl EditorView {
                     window,
                     cx,
                 ) {
-                    return BlockLeafOutcome::Done(el);
+                    let wrapped = if first {
+                        let header_h =
+                            self.scale.grid_row_line_h() + self.scale.cell_pad_y() * 2.0;
+                        let center_y =
+                            px(1.0 + header_h * 0.5 + self.scale.grid_font_size() * 0.06);
+                        self.attach_block_live_line_number(
+                            node,
+                            ctx,
+                            el,
+                            center_y,
+                            node.last_line,
+                            theme,
+                            window,
+                        )
+                    } else {
+                        el
+                    };
+                    return BlockLeafOutcome::Done(wrapped);
                 }
             }
             K::Toc => {
                 if let Some(toc_body) =
                     self.render_toc_card(body, node, width, measure_only, theme, entity, window)
                 {
-                    body = toc_body;
-                    first_content = end_content;
+                    let center_y =
+                        px(10.0 + self.scale.body_line() * 0.5 + self.scale.body_size() * 0.06);
+                    let el = self.attach_block_live_line_number(
+                        node,
+                        ctx,
+                        toc_body.into_any_element(),
+                        center_y,
+                        node.last_line,
+                        theme,
+                        window,
+                    );
+                    return BlockLeafOutcome::Done(el);
                 } else {
                     body = div().flex().flex_col().w(width);
                 }
@@ -1488,7 +1644,17 @@ impl EditorView {
                     window,
                     cx,
                 ) {
-                    return BlockLeafOutcome::Done(el);
+                    let (top_offset, line_h) = self.block_marker_alignment(node, window);
+                    let border_pad = if top_offset > px(0.) { px(1.) } else { px(0.) };
+                    return BlockLeafOutcome::Done(self.attach_block_live_line_number(
+                        node,
+                        ctx,
+                        el,
+                        top_offset + border_pad + line_h * 0.5,
+                        node.last_line,
+                        theme,
+                        window,
+                    ));
                 }
             }
             K::Html => {
@@ -1501,7 +1667,17 @@ impl EditorView {
                     window,
                     cx,
                 ) {
-                    return BlockLeafOutcome::Done(el);
+                    let (top_offset, line_h) = self.block_marker_alignment(node, window);
+                    let border_pad = if top_offset > px(0.) { px(1.) } else { px(0.) };
+                    return BlockLeafOutcome::Done(self.attach_block_live_line_number(
+                        node,
+                        ctx,
+                        el,
+                        top_offset + border_pad + line_h * 0.5,
+                        node.last_line,
+                        theme,
+                        window,
+                    ));
                 }
             }
             K::ImageBlock => {
@@ -1514,7 +1690,17 @@ impl EditorView {
                     window,
                     cx,
                 ) {
-                    return BlockLeafOutcome::Done(el);
+                    let center_y =
+                        px(self.scale.body_line() * 0.5 + self.scale.body_size() * 0.06);
+                    return BlockLeafOutcome::Done(self.attach_block_live_line_number(
+                        node,
+                        ctx,
+                        el,
+                        center_y,
+                        node.last_line,
+                        theme,
+                        window,
+                    ));
                 }
             }
             _ => {}
@@ -1543,18 +1729,20 @@ impl EditorView {
         let rows = self.editor.view_rows();
         let is_footnote_def = node.kind == K::FootnoteDef;
         let width = ctx.width;
-        let inner = if node.kind == K::FrontMatter {
-            (width - px(32. * self.scale.text_scale)).max(px(1.))
+        let (inner, extra_inset) = if node.kind == K::FrontMatter {
+            let pad = 16. * self.scale.text_scale;
+            ((width - px(pad * 2.)).max(px(1.)), pad)
         } else if node.kind == K::Details {
-            (width - px(26.)).max(px(80.))
+            ((width - px(26.)).max(px(80.)), 13.0)
         } else {
-            width
+            (width, 0.0)
         };
         let child_ctx = BlockRenderCtx {
             width: inner,
             quote_depth: ctx.quote_depth,
             consumed_list_depth: ctx.consumed_list_depth,
             allow_outer_bleed: ctx.allow_outer_bleed && node.kind != K::Details && !is_footnote_def,
+            gutter_inset_x: ctx.gutter_inset_x + extra_inset,
         };
         let (doc, selection) = self.editor.view();
         let editing_line = doc.line_at(selection.head);
@@ -1570,16 +1758,18 @@ impl EditorView {
                     visible_rows: visible_rows.clone(),
                     width: inner,
                     consumed_list_depth: child_ctx.consumed_list_depth,
+                    gutter_inset_x: child_ctx.gutter_inset_x,
                     skip_blank_before_node: is_footnote_def.then_some(node.first_line),
                     skip_blank_after_node_last: None,
                     editing_line,
                 });
             }
             if is_footnote_def && child.kind != K::Paragraph {
-                let indent = px(16. * self.scale.text_scale);
+                let indent_px = 16. * self.scale.text_scale;
+                let indent = px(indent_px);
                 pending.push(RenderTask::EnterBlock {
                     node: child,
-                    ctx: child_ctx.with_width((inner - indent).max(px(80.))),
+                    ctx: child_ctx.with_width_and_inset((inner - indent).max(px(80.)), indent_px),
                     extra_gap: 0.0,
                 });
                 pending.push(RenderTask::WrapIndentLast { indent });
@@ -1599,6 +1789,7 @@ impl EditorView {
                 visible_rows,
                 width: inner,
                 consumed_list_depth: child_ctx.consumed_list_depth,
+                gutter_inset_x: child_ctx.gutter_inset_x,
                 skip_blank_before_node: None,
                 skip_blank_after_node_last: is_footnote_def.then_some(node.last_line),
                 editing_line,
@@ -1626,6 +1817,7 @@ impl EditorView {
         visible_rows: std::ops::Range<usize>,
         width: Pixels,
         consumed_list_depth: usize,
+        gutter_inset_x: f32,
         insert_hidden_break_spacer: bool,
         theme: Theme,
         entity: &Entity<Self>,
@@ -1653,6 +1845,7 @@ impl EditorView {
                     row,
                     width,
                     consumed_list_depth,
+                    gutter_inset_x,
                     theme,
                     entity,
                     measure_only,
@@ -1672,6 +1865,7 @@ impl EditorView {
         visible_rows: std::ops::Range<usize>,
         width: Pixels,
         consumed_list_depth: usize,
+        gutter_inset_x: f32,
         skip_blank_before_node: Option<usize>,
         skip_blank_after_node_last: Option<usize>,
         editing_line: usize,
@@ -1706,6 +1900,7 @@ impl EditorView {
                     row,
                     width,
                     consumed_list_depth,
+                    gutter_inset_x,
                     theme,
                     entity,
                     measure_only,
@@ -1805,6 +2000,7 @@ impl EditorView {
             .flex()
             .items_center()
             .gap(px(6.))
+            .line_height(px(self.scale.body_line()))
             .cursor_pointer()
             .font_weight(FontWeight::BOLD)
             .text_color(theme.text.primary)
@@ -2582,6 +2778,8 @@ impl EditorView {
                                 .flex()
                                 .items_center()
                                 .text_size(px(11.5))
+                                .line_height(built.line_height)
+                                .whitespace_nowrap()
                                 .font_family(theme.mono())
                                 .text_color(fade(theme.text.muted, 0.7))
                                 .when_some(built.line_number, |el, num| el.child(num.to_string())),
@@ -3036,6 +3234,7 @@ impl EditorView {
                     row,
                     ctx.width,
                     ctx.consumed_list_depth,
+                    ctx.gutter_inset_x,
                     start,
                     theme,
                     entity,
@@ -3093,6 +3292,7 @@ impl EditorView {
                 row,
                 ctx.width,
                 ctx.consumed_list_depth,
+                ctx.gutter_inset_x,
                 start,
                 theme,
                 entity,

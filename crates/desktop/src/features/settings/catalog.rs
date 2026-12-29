@@ -10,6 +10,8 @@ pub enum SettingId {
     FontSize,
     ZoomLevel,
     ZoomByMouse,
+    ContentWidth,
+    ShowLiveLineNumbers,
     ShowStatusBar,
     ReadingSpeed,
     ShowToolbar,
@@ -185,6 +187,45 @@ pub const CATALOG: &[SettingMeta] = &[
             "鼠标",
             "滑轮",
             "滚轮",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::ContentWidth,
+        section: SettingsSection::Appearance,
+        group: "排版与行号",
+        title: "文本展示宽度",
+        detail: "设置正文占编辑区可用宽度的比例：适合（68%）、铺满（100%）或 40%–100% 自定义百分比",
+        keywords: &[
+            "width",
+            "content width",
+            "reading width",
+            "full",
+            "comfortable",
+            "percent",
+            "宽度",
+            "占比",
+            "排版",
+            "铺满",
+            "适合",
+            "百分比",
+            "自定义",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::ShowLiveLineNumbers,
+        section: SettingsSection::Appearance,
+        group: "排版与行号",
+        title: "实时模式显示行号",
+        detail: "在实时渲染模式正文左侧显示源文件物理行号，光标所在行自动高亮提示",
+        keywords: &[
+            "line number",
+            "line numbers",
+            "gutter",
+            "live",
+            "行号",
+            "显示行号",
+            "实时模式",
+            "物理行号",
         ],
     },
     SettingMeta {
@@ -1222,6 +1263,15 @@ mod tests {
             }
         }
         assert_eq!(grouped_total, CATALOG.len());
-        assert_eq!(seen.len(), 69);
+        assert_eq!(seen.len(), 71);
+
+        let width_hits = search_settings("铺满");
+        assert!(width_hits
+            .iter()
+            .any(|g| g.items.contains(&SettingId::ContentWidth)));
+        let line_num_hits = search_settings("实时模式 行号");
+        assert!(line_num_hits
+            .iter()
+            .any(|g| g.items.contains(&SettingId::ShowLiveLineNumbers)));
     }
 }

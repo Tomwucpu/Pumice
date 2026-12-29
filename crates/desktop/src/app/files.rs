@@ -307,6 +307,15 @@ impl WindowSession {
         self.settings = AppHub::update_settings(Some(self.window_id), update, cx);
     }
 
+    /// 仅记录窗口尺寸与最大化状态，跳过跨窗口广播，避免拖拽缩放时引发全应用冗余重绘。
+    pub fn update_window_bounds_settings(
+        &mut self,
+        update: impl FnOnce(&mut Settings),
+        cx: &mut Context<Workspace>,
+    ) {
+        self.settings = AppHub::update_window_bounds_settings(update, cx);
+    }
+
     pub fn add_recent(&mut self, path: &Path, cx: &mut Context<Workspace>) {
         if !self.settings.file.remember_recent {
             return;

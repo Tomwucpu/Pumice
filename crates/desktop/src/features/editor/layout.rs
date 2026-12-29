@@ -20,6 +20,8 @@ pub const SOURCE_BOTTOM_PAD: f32 = 64.;
 
 const SOURCE_GUTTER_MIN: f32 = 30.;
 const SOURCE_GUTTER_DIGIT: f32 = 6.9;
+/// 实时模式行号右缘到正文列左缘的净距基准（大于顶层代码块 `CODE_PAD_OUTER = 10px` 的外扩量）。
+pub const LIVE_GUTTER_PAD_RIGHT: f32 = 16.;
 const PICTURE_FALLBACK_W: f32 = 640.;
 const TABLE_PICTURE_FALLBACK_W: f32 = 200.;
 const PICTURE_FALLBACK_RATIO: f32 = 0.625;
@@ -77,6 +79,21 @@ pub fn shift_scroll(
 pub fn source_gutter_width(lines: usize) -> f32 {
     let digits = (lines.max(1) as f32).log10().floor() + 1.;
     (digits * SOURCE_GUTTER_DIGIT + 16.).max(SOURCE_GUTTER_MIN)
+}
+
+/// 实时模式物理行号槽宽度（至少两位、随总行数与文本缩放自适应扩展，并预留大于代码块外扩的安全净距）。
+pub fn live_gutter_width(lines: usize, scale: EditorScale) -> f32 {
+    let ts = scale.text_scale.max(0.5);
+    let digits = ((lines.max(1).ilog10() + 1).max(2)) as f32;
+    ((digits * SOURCE_GUTTER_DIGIT + 6.0 + LIVE_GUTTER_PAD_RIGHT) * ts)
+        .ceil()
+        .max((36.0 * ts).ceil())
+}
+
+/// 实时模式行号槽右侧净距（随文本缩放）。
+#[inline]
+pub fn live_gutter_pad_right(scale: EditorScale) -> f32 {
+    LIVE_GUTTER_PAD_RIGHT * scale.text_scale.max(0.5)
 }
 
 /// 代码/公式源码卡片的行号槽宽度（至少两位，与代码卡片保持一致）。
@@ -671,6 +688,10 @@ pub fn estimate_live_block_height(
         .map_or(0, |s| {
             let ls = doc.line_start(block.first_line);
             let le = doc.line_end(block.first_line);
+            let probe_end = le.saturating_sub(1).max(ls);
+            if s.item_depth(ls) == 0 && s.item_depth(probe_end) == 0 {
+                return 0;
+            }
             let lt = doc.slice(ls..le);
             s.item_depth_on_line(ls, &lt)
         });
@@ -806,12 +827,18 @@ pub fn estimate_live_block_height(
                 && (block.range.len() as f32) * (body_size * 0.60)
                     <= content_width.max(80.0)
                 && syntax.is_none_or(|s| {
-                    s.pictures.is_empty()
-                        && s.items.is_empty()
-                        && !s.has_setext_lines()
-                        && s.code_blocks.is_empty()
-                        && s.tables.is_empty()
-                        && s.math.is_empty()
+                    let probe_end = block.range.end.saturating_sub(1).max(block.range.start);
+                    (s.pictures.is_empty() || s.pictures_in(block.range.clone()).next().is_none())
+                        && (s.items.is_empty()
+                            || (s.item_depth(block.range.start) == 0
+                                && s.item_depth(probe_end) == 0))
+                        && (!s.has_setext_lines() || !s.setext_underline(block.range.start))
+                        && (s.code_blocks.is_empty()
+                            || s.code_block_at(block.range.start).is_none())
+                        && (s.tables.is_empty()
+                            || s.table_continuation_at(block.range.start).is_none())
+                        && (s.math.is_empty()
+                            || s.math_overlapping(block.range.start, block.range.end).is_none())
                 }) =>
         {
             body_line
@@ -856,6 +883,10 @@ pub fn estimate_live_block_height(
                 let indent = syntax
                     .filter(|s| !s.items.is_empty())
                     .map_or(0, |s| {
+                        let probe_end = line_end.saturating_sub(1).max(line_start);
+                        if s.item_depth(line_start) == 0 && s.item_depth(probe_end) == 0 {
+                            return 0;
+                        }
                         let line_text = doc.slice(line_start..line_end);
                         s.item_depth_on_line(line_start, &line_text)
                     }) as f32
@@ -1091,6 +1122,15 @@ mod tests {
         assert!(source_gutter_width(10_000) > source_gutter_width(10));
         assert_eq!(super::code_gutter_width(1), super::code_gutter_width(9));
         assert!(super::code_gutter_width(100) > super::code_gutter_width(9));
+
+        let scale = super::EditorScale::default();
+        assert_eq!(
+            super::live_gutter_width(1, scale),
+            super::live_gutter_width(99, scale)
+        );
+        assert!(super::live_gutter_width(1_000, scale) > super::live_gutter_width(99, scale));
+        assert!(super::live_gutter_width(100_000, scale) > super::live_gutter_width(1_000, scale));
+        assert!(super::live_gutter_pad_right(scale) > super::metrics::CODE_PAD_OUTER);
     }
 
     #[test]

@@ -453,7 +453,7 @@ impl Workspace {
         if new_size.is_none() && new_maximized.is_none() {
             return;
         }
-        self.session.update_settings(
+        self.session.update_window_bounds_settings(
             |settings| {
                 if let Some((width, height)) = new_size {
                     settings.window.width = width;
@@ -548,6 +548,12 @@ impl Workspace {
             tab.editor.update(cx, |ed, cx| {
                 ed.set_scale(scale, cx);
                 ed.set_zoom_by_mouse(display.zoom_by_mouse);
+                ed.apply_layout_display_settings(
+                    display.show_live_line_numbers,
+                    display.content_width_mode,
+                    display.effective_content_width_percent(),
+                    cx,
+                );
                 ed.set_bottom_inset(bottom_inset, cx);
             });
         }
@@ -605,6 +611,13 @@ impl Workspace {
             self.editor_toolbar.reset_hint_mode();
         }
         self.change_display(|display| display.show_toolbar = next, cx);
+    }
+
+    pub fn toggle_live_line_numbers(&mut self, cx: &mut Context<Self>) {
+        self.change_display(
+            |display| display.show_live_line_numbers = !display.show_live_line_numbers,
+            cx,
+        );
     }
 
     pub fn toggle_focus_mode(&mut self, cx: &mut Context<Self>) {
@@ -3462,6 +3475,7 @@ impl Render for Workspace {
                 typewriter_mode: self.session.settings.editor.typewriter_mode,
                 show_status_bar,
                 show_toolbar_active: show_toolbar && !self.editor_toolbar.hint_mode,
+                show_live_line_numbers: self.session.settings.display.show_live_line_numbers,
                 is_actual_size: self.session.settings.display.zoom_percent() == 100,
             },
             &entity,

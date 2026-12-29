@@ -37,6 +37,25 @@ pub const DEFAULT_WORDS_PER_MINUTE: u16 = 382;
 pub const MIN_WORDS_PER_MINUTE: u16 = 1;
 pub const MAX_WORDS_PER_MINUTE: u16 = 999;
 
+/// 文本展示宽度占比默认值与有效区间（百分比）。
+pub const DEFAULT_CONTENT_WIDTH_PERCENT: u8 = 68;
+pub const MIN_CONTENT_WIDTH_PERCENT: u8 = 40;
+pub const MAX_CONTENT_WIDTH_PERCENT: u8 = 100;
+pub const CONTENT_WIDTH_STEP: u8 = 5;
+
+/// 编辑器正文展示宽度模式。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentWidthMode {
+    /// 适合阅读（68%，窄屏与双栏分屏保底 640px）。
+    #[default]
+    Comfortable,
+    /// 铺满编辑区（100%，保留两侧留白与行号槽空间）。
+    Full,
+    /// 自定义百分比（40%–100%）。
+    Custom,
+}
+
 /// 缩放档位预设（对齐 Typora 10 档缩放选项）。
 pub const ZOOM_PRESETS: &[f32] = &[0.5, 0.67, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
 
@@ -74,11 +93,15 @@ fn default_words_per_minute() -> u16 {
     DEFAULT_WORDS_PER_MINUTE
 }
 
+fn default_content_width_percent() -> u8 {
+    DEFAULT_CONTENT_WIDTH_PERCENT
+}
+
 fn default_extension() -> String {
     "md".into()
 }
 
-/// 外观扩展显示设置（字号、缩放、状态栏、阅读速度与编辑器工具栏），保持字段级向后兼容。
+/// 外观扩展显示设置（字号、缩放、状态栏、阅读速度、工具栏、实时模式行号与文本展示宽度），保持字段级向后兼容。
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct AppearanceSettings {
@@ -93,6 +116,13 @@ pub struct AppearanceSettings {
     #[serde(default = "default_words_per_minute")]
     pub words_per_minute: u16,
     pub show_toolbar: bool,
+    /// 实时渲染模式下在正文左侧显示源文件物理行号（默认关闭）。
+    pub show_live_line_numbers: bool,
+    /// 文本展示宽度模式（默认适合）。
+    pub content_width_mode: ContentWidthMode,
+    /// 自定义模式下的文本展示宽度百分比（40–100，默认 68）。
+    #[serde(default = "default_content_width_percent")]
+    pub content_width_percent: u8,
 }
 
 impl Default for AppearanceSettings {
@@ -105,6 +135,9 @@ impl Default for AppearanceSettings {
             show_status_bar: true,
             words_per_minute: DEFAULT_WORDS_PER_MINUTE,
             show_toolbar: false,
+            show_live_line_numbers: false,
+            content_width_mode: ContentWidthMode::Comfortable,
+            content_width_percent: DEFAULT_CONTENT_WIDTH_PERCENT,
         }
     }
 }
@@ -138,6 +171,12 @@ impl AppearanceSettings {
     pub fn effective_words_per_minute(&self) -> u16 {
         self.words_per_minute
             .clamp(MIN_WORDS_PER_MINUTE, MAX_WORDS_PER_MINUTE)
+    }
+
+    /// 返回裁剪后的自定义文本宽度百分比（40–100）。
+    pub fn effective_content_width_percent(&self) -> u8 {
+        self.content_width_percent
+            .clamp(MIN_CONTENT_WIDTH_PERCENT, MAX_CONTENT_WIDTH_PERCENT)
     }
 
     /// 返回当前缩放倍率对应的整数百分比（如 `125`）。
@@ -1403,6 +1442,9 @@ mod tests {
                 show_status_bar: false,
                 words_per_minute: 240,
                 show_toolbar: true,
+                show_live_line_numbers: true,
+                content_width_mode: ContentWidthMode::Custom,
+                content_width_percent: 85,
             },
             editor: EditorSettings {
                 indent_size: IndentSize::Spaces4,
@@ -1488,6 +1530,9 @@ mod tests {
         assert!(partial.display.show_status_bar);
         assert_eq!(partial.display.words_per_minute, 382);
         assert!(!partial.display.show_toolbar);
+        assert!(!partial.display.show_live_line_numbers);
+        assert_eq!(partial.display.content_width_mode, ContentWidthMode::Comfortable);
+        assert_eq!(partial.display.content_width_percent, 68);
 
         // 越界值应被有效裁剪，非有限缩放值回退 1.0。
         let clamped = AppearanceSettings {
@@ -1498,18 +1543,23 @@ mod tests {
             show_status_bar: true,
             words_per_minute: 0,
             show_toolbar: false,
+            show_live_line_numbers: false,
+            content_width_mode: ContentWidthMode::Custom,
+            content_width_percent: 10,
         };
         assert_eq!(clamped.effective_custom_font_size(), 9);
         assert_eq!(clamped.effective_base_font_px(), 9.0);
         assert_eq!(clamped.effective_zoom_factor(), 1.0);
         assert_eq!(clamped.zoom_percent(), 100);
         assert_eq!(clamped.effective_words_per_minute(), 1);
+        assert_eq!(clamped.effective_content_width_percent(), 40);
 
         let high = AppearanceSettings {
             use_custom_font_size: true,
             custom_font_size: 99,
             zoom_factor: 5.0,
             words_per_minute: 5000,
+            content_width_percent: 150,
             ..Default::default()
         };
         assert_eq!(high.effective_custom_font_size(), 24);
@@ -1517,6 +1567,7 @@ mod tests {
         assert_eq!(high.effective_zoom_factor(), 2.0);
         assert_eq!(high.zoom_percent(), 200);
         assert_eq!(high.effective_words_per_minute(), 999);
+        assert_eq!(high.effective_content_width_percent(), 100);
 
         let auto_font = AppearanceSettings {
             use_custom_font_size: false,

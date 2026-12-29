@@ -146,15 +146,45 @@ impl EditorScale {
     }
 }
 
-/// 窗口宽度决定正文列宽，侧栏仍可进一步限制可用空间。
-pub fn doc_max_width(width: f32) -> f32 {
-    if width >= 1800. {
-        1200.
-    } else if width >= 1400. {
-        1024.
+pub const COMFORTABLE_WIDTH_RATIO: f32 = 0.68;
+pub const COMFORTABLE_MIN_PX: f32 = 640.0;
+pub const MIN_CONTENT_PX: f32 = 200.0;
+
+/// 根据编辑区可用宽度、展示宽度模式、自定义百分比与左侧预留行号槽宽度计算整数像素的正文列宽。
+/// 始终确保 `DOC_PAD_X * 2 + reserved_gutter_w + text_col_w <= pane_width`（在最小安全宽之上），
+/// 保证铺满与窄分屏下开启实时行号时行号槽绝不被裁切。
+pub fn resolve_doc_content_width(
+    pane_width: f32,
+    mode: pumice_storage::ContentWidthMode,
+    custom_percent: u8,
+    reserved_gutter_w: f32,
+) -> f32 {
+    let gutter = if reserved_gutter_w.is_finite() {
+        reserved_gutter_w.max(0.0)
     } else {
-        860.
-    }
+        0.0
+    };
+    let pane = if pane_width.is_finite() {
+        pane_width.max(0.0)
+    } else {
+        0.0
+    };
+    let max_text_w = (pane - DOC_PAD_X * 2.0 - gutter).max(MIN_CONTENT_PX);
+    let raw = match mode {
+        pumice_storage::ContentWidthMode::Full => max_text_w,
+        pumice_storage::ContentWidthMode::Comfortable => (max_text_w * COMFORTABLE_WIDTH_RATIO)
+            .max(max_text_w.min(COMFORTABLE_MIN_PX))
+            .min(max_text_w),
+        pumice_storage::ContentWidthMode::Custom => {
+            let ratio = custom_percent.clamp(
+                pumice_storage::MIN_CONTENT_WIDTH_PERCENT,
+                pumice_storage::MAX_CONTENT_WIDTH_PERCENT,
+            ) as f32
+                / 100.0;
+            (max_text_w * ratio).max(MIN_CONTENT_PX).min(max_text_w)
+        }
+    };
+    raw.round()
 }
 
 #[cfg(test)]
@@ -162,15 +192,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn responsive_width_matches_spec() {
-        for (w, expected) in [
-            (1399., 860.),
-            (1400., 1024.),
-            (1799., 1024.),
-            (1800., 1200.),
-        ] {
-            assert_eq!(doc_max_width(w), expected);
-        }
+    fn content_width_resolution_covers_presets_custom_and_live_gutter() {
+        use pumice_storage::ContentWidthMode as Mode;
+
+        // 1920px 单栏窗口：可用最大正文宽 = 1920 - 72 = 1848px
+        assert_eq!(resolve_doc_content_width(1920., Mode::Full, 68, 0.), 1848.);
+        assert_eq!(
+            resolve_doc_content_width(1920., Mode::Comfortable, 68, 0.),
+            (1848.0 * 0.68_f32).round()
+        );
+        assert_eq!(
+            resolve_doc_content_width(1920., Mode::Custom, 50, 0.),
+            924.
+        );
+        assert_eq!(
+            resolve_doc_content_width(1920., Mode::Custom, 100, 0.),
+            1848.
+        );
+
+        // 越界自定义百分比裁剪至 40%–100%。
+        assert_eq!(
+            resolve_doc_content_width(1072., Mode::Custom, 10, 0.),
+            400.
+        );
+        assert_eq!(
+            resolve_doc_content_width(1072., Mode::Custom, 150, 0.),
+            1000.
+        );
+
+        // 窄屏 / 双栏分屏下「适合」保底 640px（不超过可用宽）。
+        assert_eq!(
+            resolve_doc_content_width(800., Mode::Comfortable, 68, 0.),
+            640.
+        );
+        assert_eq!(
+            resolve_doc_content_width(600., Mode::Comfortable, 68, 0.),
+            528.
+        );
+
+        // 铺满 + 开启实时模式行号槽（如 52px）：自动扣除行号槽宽度，保证行号绝不被窗口裁切。
+        let gutter = 52.0;
+        let full_with_gutter = resolve_doc_content_width(1200., Mode::Full, 68, gutter);
+        assert_eq!(full_with_gutter, 1200. - 72. - gutter);
+        assert!(full_with_gutter + gutter + DOC_PAD_X * 2. <= 1200. + 0.5);
+
+        // 极窄视口仍守住 200px 最小正文宽。
+        assert_eq!(resolve_doc_content_width(220., Mode::Full, 68, 48.), 200.);
     }
 
     #[test]

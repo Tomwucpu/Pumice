@@ -7,7 +7,8 @@ use gpui::{prelude::*, *};
 use super::super::{
     EditorEvent, EditorView,
     state::{
-        EditorState, MEASURE_FRAME_BUDGET, SCROLLBAR_HOLD, ScrollAnim, compute_scrollbar_metrics,
+        HeightRecomputeState, MEASURE_FRAME_BUDGET, RESIZE_SETTLE_DELAY, SCROLLBAR_HOLD,
+        ScrollAnim, compute_scrollbar_metrics,
     },
 };
 use crate::ui::{
@@ -234,35 +235,55 @@ impl EditorView {
         self.render_epoch = self.render_epoch.wrapping_add(1).max(1);
         self.table.render_epoch = self.render_epoch;
 
+        let now = Instant::now();
         let width_px = f32::from(width);
         let width_bits = width_px.to_bits();
         let text_scale_bits = self.scale.text_scale.to_bits();
         let zoom_bits = self.scale.zoom_scale.to_bits();
+        let had_prev = self.editor.measured_width_bits.is_some();
         let width_changed = self
             .editor
             .measured_width_bits
             .map_or(true, |prev| (f32::from_bits(prev) - width_px).abs() >= 1.0);
-        // 切换明暗主题不改变字体度量与块高度，不再触发全量 HeightTable 重建。
-        let layout_changed = width_changed
-            || self.editor.measured_source != Some(self.editor.source)
+        let mode_or_scale_changed = self.editor.measured_source != Some(self.editor.source)
             || self.editor.measured_text_scale_bits != Some(text_scale_bits)
             || self.editor.measured_zoom_bits != Some(zoom_bits);
+        // 切换明暗主题不改变字体度量与块高度，不再触发全量 HeightTable 重建。
         self.editor.measured_dark = Some(theme.dark);
-        if layout_changed {
-            let had_prev = self.editor.measured_width_bits.is_some();
+        if !had_prev || mode_or_scale_changed {
             let anchor = had_prev.then(|| self.capture_viewport_anchor());
             self.editor.measured_width_bits = Some(width_bits);
             self.editor.measured_source = Some(self.editor.source);
             self.editor.measured_text_scale_bits = Some(text_scale_bits);
             self.editor.measured_zoom_bits = Some(zoom_bits);
             self.rebuild_height_table(width_px);
-            if had_prev && self.editor.is_tier1_full_measure() {
-                self.editor.list =
-                    EditorState::build_list_mode(self.editor.list_len(), true, cx);
-            }
             if let Some(anchor) = anchor {
                 self.restore_viewport_anchor(anchor);
             }
+        } else if width_changed {
+            // 窗口拖拽缩放/最大化/向下还原快路径：可见区即刻按新宽度重排，仅同步重估视口附近 ±48 项；
+            // 全篇离屏高度表延后至缩放稳定 120ms 后按 2.5ms 帧预算分片校准，避免大文本主线程卡顿。
+            let anchor = self
+                .editor
+                .resize_anchor
+                .unwrap_or_else(|| self.capture_viewport_anchor());
+            self.editor.resize_anchor = Some(anchor);
+            self.editor.measured_width_bits = Some(width_bits);
+            self.editor.heights.mark_all_unmeasured();
+            let center = self.editor.list.logical_scroll_top().item_ix;
+            self.update_local_height_estimates(center, 48, width_px);
+            self.editor.resize_settle_until = Some(now + RESIZE_SETTLE_DELAY);
+            self.editor.height_recompute = Some(HeightRecomputeState {
+                width: width_px,
+                next_ix: 0,
+                generation: self.editor.generation,
+                revision: self.editor.doc.revision(),
+                source: self.editor.source,
+                text_scale_bits,
+                zoom_bits,
+            });
+            self.schedule_resize_settle(cx);
+            self.restore_viewport_anchor(anchor);
         }
 
         let viewport_h = f32::from(self.editor.list.viewport_bounds().size.height);
@@ -270,10 +291,32 @@ impl EditorView {
             let prev_vp_h = self.typewriter.cached_viewport_h.get();
             self.typewriter.cached_viewport_h.set(viewport_h);
             if self.effective_typewriter_mode() && (viewport_h - prev_vp_h).abs() > 2.0 {
-                self.rebuild_height_table(f32::from(width));
+                // 打字机模式仅首尾两项依赖视口高度留白，O(1) 局部更新即可，避免高度拖动时全篇重建。
+                let len = self.editor.list_len();
+                if len > 0 {
+                    let first_h = self.estimate_item_height(0, width_px);
+                    self.editor.heights.set_estimates_range(0, &[first_h], false);
+                    if len > 1 {
+                        let last_h = self.estimate_item_height(len - 1, width_px);
+                        self.editor
+                            .heights
+                            .set_estimates_range(len - 1, &[last_h], false);
+                    }
+                }
             }
         }
-        let now = Instant::now();
+        if let Some(until) = self.editor.resize_settle_until
+            && now >= until
+        {
+            self.editor.resize_settle_until = None;
+            self.editor.resize_settle_task = None;
+        }
+        if self.editor.resize_settle_until.is_none()
+            && self.editor.height_recompute.is_some()
+            && self.step_height_recompute()
+        {
+            window.request_animation_frame();
+        }
         if !self.editor.source {
             let focused = self.is_edit_focused(window);
             self.sync_emoji_suggest(focused);
@@ -641,13 +684,15 @@ impl EditorView {
                         let Some(entity) = measure_weak.upgrade() else {
                             return;
                         };
-                        let (is_tier1, unmeasured, dragging, center, avail_w) = {
+                        let (is_tier1, unmeasured, paused, center, avail_w) = {
                             let ed = entity.read(cx);
                             let vp_w = f32::from(ed.editor.list.viewport_bounds().size.width);
+                            let resizing = ed.editor.resize_settle_until.is_some()
+                                || ed.editor.height_recompute.is_some();
                             (
                                 ed.editor.is_tier1_full_measure(),
                                 ed.editor.heights.unmeasured_count(),
-                                ed.editor.scrollbar_drag.is_some(),
+                                ed.editor.scrollbar_drag.is_some() || resizing,
                                 ed.editor.list.logical_scroll_top().item_ix,
                                 vp_w.max(f32::from(width)),
                             )
@@ -655,7 +700,7 @@ impl EditorView {
                         entity.update(cx, |this, _| {
                             this.sync_visible_heights();
                         });
-                        if unmeasured == 0 || dragging {
+                        if unmeasured == 0 || paused {
                             return;
                         }
                         let batch_cap = if is_tier1 { unmeasured } else { 64 };
@@ -771,7 +816,7 @@ impl EditorView {
             let dimmed = self.editor_settings.focus_mode
                 && !self.typewriter.focus_scroll_suspended
                 && is_dimmed_in_source(doc, rows, row, focus_range.as_ref());
-            let row_el = self.editor_row(row, width, 0, theme, entity, measure_only, window, cx);
+            let row_el = self.editor_row(row, width, 0, 0.0, theme, entity, measure_only, window, cx);
             if is_last || dimmed {
                 return div()
                     .w_full()
@@ -795,6 +840,7 @@ impl EditorView {
         let dimmed = self.editor_settings.focus_mode
             && !self.typewriter.focus_scroll_suspended
             && is_dimmed_in_live(doc, tree, row, focus_range.as_ref());
+        let live_gutter_w = self.live_gutter_width_px();
         div()
             .w_full()
             .flex()
@@ -803,7 +849,12 @@ impl EditorView {
             .when(row == 0, |el| el.pt(px(top_pad)))
             .when(row + 1 == tree.items.len(), |el| el.pb(px(bottom_pad)))
             .when(dimmed, |el| el.opacity(FOCUS_DIM_OPACITY))
-            .child(self.render_block(block, width, theme, entity, measure_only, window, cx))
+            .child(
+                div()
+                    .w(width + px(live_gutter_w))
+                    .pl(px(live_gutter_w))
+                    .child(self.render_block(block, width, theme, entity, measure_only, window, cx)),
+            )
             .into_any_element()
     }
 }

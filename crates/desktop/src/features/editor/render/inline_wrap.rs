@@ -8,6 +8,7 @@ use pumice_core::{Markdown, Style as MarkdownStyle};
 use super::{
     EditorRowSpan,
     list_marks::{render_list_bullet, resolve_live_list_alignment},
+    render_live_line_number,
 };
 use super::super::{
     EditorView, layout,
@@ -194,10 +195,32 @@ impl EditorView {
                 } else {
                     None
                 };
-                if indent > px(0.) || marker_el.is_some() {
+                let live_gutter_w = self.live_gutter_width_px();
+                let live_line_number = (!span.suppress_live_line_number
+                    && r.start == line_start
+                    && live_gutter_w > 0.0)
+                    .then(|| {
+                        let (_, selection) = self.editor.view();
+                        let caret_line = doc.line_at(selection.head.min(doc.len()));
+                        let active_line = editor_focused && caret_line == line;
+                        let center_y =
+                            px(self.scale.body_line() * 0.5 + self.scale.body_size() * 0.06);
+                        render_live_line_number(
+                            line + 1,
+                            active_line,
+                            live_gutter_w,
+                            span.gutter_inset_x,
+                            center_y,
+                            self.scale,
+                            theme,
+                        )
+                    });
+                if indent > px(0.) || marker_el.is_some() || live_line_number.is_some() {
                     return div()
+                        .relative()
                         .flex()
                         .w(width)
+                        .when_some(live_line_number, |el, num| el.child(num))
                         .child(div().w(indent).flex_shrink_0())
                         .child(
                             div()

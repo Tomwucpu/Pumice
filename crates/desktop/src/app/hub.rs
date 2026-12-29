@@ -107,6 +107,14 @@ impl AppHub {
         self.settings.clone()
     }
 
+    /// 仅更新当前窗口几何状态并排队防抖落盘，不向其他文档窗口或设置窗口广播冗余重绘。
+    pub fn update_window_bounds_settings(
+        update: impl FnOnce(&mut Settings),
+        cx: &mut App,
+    ) -> Settings {
+        cx.global_mut::<Self>().apply_settings(update)
+    }
+
     /// 在应用的最新设置上应用本次变更，再同步其他窗口。
     pub fn update_settings(
         source_id: Option<u64>,

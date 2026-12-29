@@ -24,6 +24,7 @@ pub struct ViewMenuProps {
     pub typewriter_mode: bool,
     pub show_status_bar: bool,
     pub show_toolbar_active: bool,
+    pub show_live_line_numbers: bool,
     pub is_actual_size: bool,
 }
 
@@ -108,6 +109,7 @@ impl ViewMenuState {
         // 组 4：辅助界面显隐
         let e_status_bar = entity.clone();
         let e_toolbar = entity.clone();
+        let e_live_line_numbers = entity.clone();
         // 组 5：缩放
         let e_zoom_reset = entity.clone();
         let e_zoom_in = entity.clone();
@@ -255,6 +257,17 @@ impl ViewMenuState {
                         e_toolbar.update(cx, |this, cx| {
                             this.close_view_menu(cx);
                             this.toggle_toolbar(cx);
+                        });
+                    }),
+            )
+            .child(
+                MenuItem::new("vm-live-line-numbers", "实时模式行号")
+                    .checkmark(props.show_live_line_numbers)
+                    .selected(props.show_live_line_numbers)
+                    .on_click(move |_, _, cx| {
+                        e_live_line_numbers.update(cx, |this, cx| {
+                            this.close_view_menu(cx);
+                            this.toggle_live_line_numbers(cx);
                         });
                     }),
             )

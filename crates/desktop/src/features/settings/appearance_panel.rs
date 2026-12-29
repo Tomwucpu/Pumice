@@ -7,8 +7,9 @@ use gpui::{
     px,
 };
 use pumice_storage::{
-    Appearance, DEFAULT_WORDS_PER_MINUTE, DEFAULT_ZOOM_FACTOR, MAX_CUSTOM_FONT_SIZE,
-    MIN_CUSTOM_FONT_SIZE, WPM_PRESETS, ZOOM_PRESETS,
+    Appearance, CONTENT_WIDTH_STEP, ContentWidthMode, DEFAULT_WORDS_PER_MINUTE,
+    DEFAULT_ZOOM_FACTOR, MAX_CONTENT_WIDTH_PERCENT, MAX_CUSTOM_FONT_SIZE,
+    MIN_CONTENT_WIDTH_PERCENT, MIN_CUSTOM_FONT_SIZE, WPM_PRESETS, ZOOM_PRESETS,
 };
 
 use super::{SettingsEvent, SettingsView, catalog::SettingId, state::SettingsDropdown};
@@ -28,6 +29,8 @@ pub(super) fn render_appearance_item(
         SettingId::FontSize => render_font_size(view, cx),
         SettingId::ZoomLevel => render_zoom_level(view, cx),
         SettingId::ZoomByMouse => render_zoom_by_mouse(view, cx),
+        SettingId::ContentWidth => render_content_width(view, cx),
+        SettingId::ShowLiveLineNumbers => render_show_live_line_numbers(view, cx),
         SettingId::ShowStatusBar => render_show_status_bar(view, cx),
         SettingId::ReadingSpeed => render_reading_speed(view, cx),
         SettingId::ShowToolbar => render_show_toolbar(view, cx),
@@ -332,6 +335,239 @@ fn render_zoom_by_mouse(view: &SettingsView, cx: &mut Context<SettingsView>) -> 
                     false,
                 );
                 this.display.zoom_by_mouse = !this.display.zoom_by_mouse;
+                cx.emit(SettingsEvent::DisplayChanged(this.display));
+                cx.notify();
+            });
+        },
+    )
+    .into_any_element()
+}
+
+fn render_content_width(view: &SettingsView, cx: &mut Context<SettingsView>) -> AnyElement {
+    let theme = *cx.theme();
+    let entity = cx.entity();
+    let mode = view.display.content_width_mode;
+    let current_pct = view.display.effective_content_width_percent();
+    let active_idx = match mode {
+        ContentWidthMode::Comfortable => 0,
+        ContentWidthMode::Full => 1,
+        ContentWidthMode::Custom => 2,
+    };
+
+    let comfort_entity = entity.clone();
+    let full_entity = entity.clone();
+    let custom_entity = entity.clone();
+    let mode_control = div().w(px(240.)).flex_shrink_0().child(
+        SegmentedControl::new("appearance-content-width-mode", active_idx, 240.)
+            .option(SegmentedOption::new(
+                "content-width-comfortable",
+                "适合",
+                move |_, _, cx| {
+                    comfort_entity.update(cx, |this, cx| {
+                        this.commit_pending_inputs_silent(cx);
+                        if this.display.content_width_mode != ContentWidthMode::Comfortable {
+                            this.display.content_width_mode = ContentWidthMode::Comfortable;
+                            cx.emit(SettingsEvent::DisplayChanged(this.display));
+                            cx.notify();
+                        }
+                    });
+                },
+            ))
+            .option(SegmentedOption::new(
+                "content-width-full",
+                "铺满",
+                move |_, _, cx| {
+                    full_entity.update(cx, |this, cx| {
+                        this.commit_pending_inputs_silent(cx);
+                        if this.display.content_width_mode != ContentWidthMode::Full {
+                            this.display.content_width_mode = ContentWidthMode::Full;
+                            cx.emit(SettingsEvent::DisplayChanged(this.display));
+                            cx.notify();
+                        }
+                    });
+                },
+            ))
+            .option(SegmentedOption::new(
+                "content-width-custom",
+                "自定义",
+                move |_, window, cx| {
+                    custom_entity.update(cx, |this, cx| {
+                        this.commit_pending_inputs_silent(cx);
+                        if this.display.content_width_mode != ContentWidthMode::Custom {
+                            this.display.content_width_mode = ContentWidthMode::Custom;
+                            let val = this.display.effective_content_width_percent().to_string();
+                            this.content_width_field.update(cx, |f, cx| {
+                                f.set(&val, cx);
+                                f.select_all(cx);
+                            });
+                            this.content_width_field.read(cx).focus().focus(window);
+                            cx.emit(SettingsEvent::DisplayChanged(this.display));
+                            cx.notify();
+                        }
+                    });
+                },
+            )),
+    );
+
+    let main_row = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(16.))
+        .px(px(16.))
+        .py(px(13.))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .line_height(px(19.))
+                        .text_color(theme.text.primary)
+                        .child("文本展示宽度"),
+                )
+                .child(
+                    div()
+                        .mt(px(3.))
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(theme.text.muted)
+                        .child("适合为 68%（窄屏保底 640 px），铺满占满可用宽，或自定义 40%–100% 占比"),
+                ),
+        )
+        .child(mode_control);
+
+    if mode != ContentWidthMode::Custom {
+        return main_row.into_any_element();
+    }
+
+    let submit_entity = entity.clone();
+    let cancel_entity = entity.clone();
+    let dec_entity = entity.clone();
+    let inc_entity = entity;
+
+    let pct_input = bind_submit_cancel(
+        div()
+            .w(px(62.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(view.content_width_field.clone()),
+        move |_, cx| {
+            submit_entity.update(cx, |this, cx| this.commit_content_width_percent(cx));
+        },
+        move |_, cx| {
+            cancel_entity.update(cx, |this, cx| {
+                let current = this.display.effective_content_width_percent().to_string();
+                this.content_width_field
+                    .update(cx, |f, cx| f.set(&current, cx));
+                cx.notify();
+            });
+        },
+    );
+
+    let sub_row = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .px(px(16.))
+        .pb(px(13.))
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(theme.text.muted)
+                .child("自定义正文占编辑区可用宽度的百分比（40%–100%，同时作用于实时与源码模式）"),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .flex_shrink_0()
+                .child(
+                    Button::new("content-width-dec", "−")
+                        .variant(ButtonVariant::Secondary)
+                        .size(ButtonSize::Sm)
+                        .disabled(current_pct <= MIN_CONTENT_WIDTH_PERCENT)
+                        .on_click(move |_, _, cx| {
+                            dec_entity.update(cx, |this, cx| {
+                                let next = this
+                                    .display
+                                    .effective_content_width_percent()
+                                    .saturating_sub(CONTENT_WIDTH_STEP)
+                                    .max(MIN_CONTENT_WIDTH_PERCENT);
+                                this.display.content_width_percent = next;
+                                let text = next.to_string();
+                                this.content_width_field
+                                    .update(cx, |f, cx| f.set(&text, cx));
+                                cx.emit(SettingsEvent::DisplayChanged(this.display));
+                                cx.notify();
+                            });
+                        }),
+                )
+                .child(pct_input)
+                .child(
+                    Button::new("content-width-inc", "+")
+                        .variant(ButtonVariant::Secondary)
+                        .size(ButtonSize::Sm)
+                        .disabled(current_pct >= MAX_CONTENT_WIDTH_PERCENT)
+                        .on_click(move |_, _, cx| {
+                            inc_entity.update(cx, |this, cx| {
+                                let next = this
+                                    .display
+                                    .effective_content_width_percent()
+                                    .saturating_add(CONTENT_WIDTH_STEP)
+                                    .min(MAX_CONTENT_WIDTH_PERCENT);
+                                this.display.content_width_percent = next;
+                                let text = next.to_string();
+                                this.content_width_field
+                                    .update(cx, |f, cx| f.set(&text, cx));
+                                cx.emit(SettingsEvent::DisplayChanged(this.display));
+                                cx.notify();
+                            });
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme.text.muted)
+                        .child("%"),
+                ),
+        );
+
+    div()
+        .flex()
+        .flex_col()
+        .child(main_row)
+        .child(sub_row)
+        .into_any_element()
+}
+
+fn render_show_live_line_numbers(
+    view: &SettingsView,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let on = view.display.show_live_line_numbers;
+    let entity = cx.entity();
+    SwitchRow::new(
+        "appearance-show-live-line-numbers-switch",
+        "实时模式显示行号",
+        "在实时渲染模式正文左侧显示源文件物理行号，光标所在行自动高亮提示",
+        view.ui
+            .switch_progress("appearance-show-live-line-numbers-switch", on),
+        move |_, _, cx| {
+            entity.update(cx, |this, cx| {
+                this.ui.set_switch(
+                    "appearance-show-live-line-numbers-switch",
+                    on,
+                    Instant::now(),
+                    false,
+                );
+                this.display.show_live_line_numbers = !this.display.show_live_line_numbers;
                 cx.emit(SettingsEvent::DisplayChanged(this.display));
                 cx.notify();
             });

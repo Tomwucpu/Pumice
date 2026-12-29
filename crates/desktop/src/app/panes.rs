@@ -75,6 +75,12 @@ pub(super) fn build_tab(
         ed.set_sidebar_reserved_width(sidebar_width);
         ed.set_scale(EditorScale::from_settings(&display), cx);
         ed.set_zoom_by_mouse(display.zoom_by_mouse);
+        ed.apply_layout_display_settings(
+            display.show_live_line_numbers,
+            display.content_width_mode,
+            display.effective_content_width_percent(),
+            cx,
+        );
         ed.set_bottom_inset(
             if display.show_status_bar {
                 metrics::CONTENT_FOOTER_H + 8.

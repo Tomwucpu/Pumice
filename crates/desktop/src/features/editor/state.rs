@@ -39,6 +39,10 @@ pub const FULL_PARSE_MAX_LINES: usize = 120_000;
 pub const MEASURE_ALL_MAX_ITEMS: usize = 1000;
 pub const MEASURE_ALL_MAX_BYTES: usize = 256 * 1024;
 pub const MEASURE_FRAME_BUDGET: Duration = Duration::from_millis(4);
+/// 窗口缩放/最大化/还原后的防抖稳定窗口，期间仅实时重排可见区，暂停离屏全量测高。
+pub const RESIZE_SETTLE_DELAY: Duration = Duration::from_millis(120);
+/// 缩放稳定后每帧推进离屏高度表重估的时间预算（2.5ms，确保 60–144Hz 不掉帧）。
+pub const HEIGHT_RECOMPUTE_BUDGET: Duration = Duration::from_micros(2500);
 pub const SCROLLBAR_HOLD: Duration = Duration::from_millis(1200);
 pub const SCROLLBAR_MIN_THUMB: f32 = 28.0;
 
@@ -328,6 +332,47 @@ impl HeightTable {
             self.recompute_block(b);
         }
         changed
+    }
+
+    /// 将全表标记为未实测（保留现有高度值，微秒级 `fill(false)`），供宽度变化后按需重测。
+    pub fn mark_all_unmeasured(&mut self) {
+        self.measured.fill(false);
+        self.unmeasured_count = self.heights.len();
+        self.next_probe_cursor = 0;
+    }
+
+    /// 按区间 `[start..start + estimates.len()]` 批量更新估算高度，仅 $O(1)$ 重算受影响的 64 项块汇总。
+    /// 当 `keep_measured` 为真时跳过已实测条目，避免覆写视口内刚回写的精确高度。
+    pub fn set_estimates_range(
+        &mut self,
+        start: usize,
+        estimates: &[f32],
+        keep_measured: bool,
+    ) {
+        if estimates.is_empty() || start >= self.heights.len() {
+            return;
+        }
+        let end = (start + estimates.len()).min(self.heights.len());
+        let mut first_dirty: Option<usize> = None;
+        let mut last_dirty = 0usize;
+        for (offset, &raw_h) in estimates[..end - start].iter().enumerate() {
+            let ix = start + offset;
+            if keep_measured && self.measured[ix] {
+                continue;
+            }
+            let h = raw_h.max(0.0);
+            if (self.heights[ix] - h).abs() > 0.05 {
+                self.heights[ix] = h;
+                let b = ix / HEIGHT_BLOCK_SIZE;
+                first_dirty = Some(first_dirty.map_or(b, |f| f.min(b)));
+                last_dirty = last_dirty.max(b);
+            }
+        }
+        if let Some(first_b) = first_dirty {
+            for b in first_b..=last_dirty.min(self.block_sums.len().saturating_sub(1)) {
+                self.recompute_block(b);
+            }
+        }
     }
 
     /// 将指定条目重新标为未实测并回填新的估算高度，用于异步图片加载导致高度变更时重测。
@@ -740,6 +785,18 @@ pub(super) struct ViewportAnchor {
     pub fallback_scroll: ListOffset,
 }
 
+/// 窗口缩放稳定后的离屏高度表增量重建状态（按 2.5ms 帧预算分片推进，彻底告别 $O(N)$ 主线程阻塞）。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct HeightRecomputeState {
+    pub width: f32,
+    pub next_ix: usize,
+    pub generation: u64,
+    pub revision: u64,
+    pub source: bool,
+    pub text_scale_bits: u32,
+    pub zoom_bits: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct ScrollbarMetrics {
     pub track_height: f32,
@@ -885,6 +942,10 @@ pub struct EditorState {
     pub(super) measured_text_scale_bits: Option<u32>,
     pub(super) measured_zoom_bits: Option<u32>,
     pub(super) pending_anchor: Option<ViewportAnchor>,
+    pub(super) resize_settle_until: Option<Instant>,
+    pub(super) resize_settle_task: Option<Task<()>>,
+    pub(super) resize_anchor: Option<ViewportAnchor>,
+    pub(super) height_recompute: Option<HeightRecomputeState>,
 }
 
 impl EditorState {
@@ -954,7 +1015,19 @@ impl EditorState {
             measured_text_scale_bits: None,
             measured_zoom_bits: None,
             pending_anchor: None,
+            resize_settle_until: None,
+            resize_settle_task: None,
+            resize_anchor: None,
+            height_recompute: None,
         }
+    }
+
+    /// 清理进行中的窗口缩放防抖与分片高度重建状态。
+    pub(super) fn clear_resize_state(&mut self) {
+        self.resize_settle_until = None;
+        self.resize_settle_task = None;
+        self.resize_anchor = None;
+        self.height_recompute = None;
     }
 
     pub(super) fn mark_block_tree_synced(&mut self) {
@@ -984,13 +1057,12 @@ impl EditorState {
 
     pub(super) fn build_list_mode(
         count: usize,
-        full_measure: bool,
+        _full_measure: bool,
         cx: &mut Context<super::EditorView>,
     ) -> ListState {
-        let mut list = ListState::new(count, ListAlignment::Top, px(360.));
-        if full_measure {
-            list = list.measure_all();
-        }
+        // 严禁启用 GPUI `ListState::measure_all()`：它在窗口缩放/最大化/还原时会同步 layout+shape 全部项导致主线程冻结；
+        // 离屏测高统一交由 4ms 帧预算后台测量与增量 `HeightTable` 承担。
+        let list = ListState::new(count, ListAlignment::Top, px(360.));
         let weak = cx.weak_entity();
         list.set_scroll_handler(move |_, _, cx| {
             let _ = weak.update(cx, |ed, cx| {
@@ -1146,6 +1218,7 @@ impl EditorState {
         self.keyboard_reveal = None;
         self.cancel_scroll_animations();
         self.scrollbar_drag = None;
+        self.clear_resize_state();
         self.rows = Rows::new(&self.doc);
         self.block_tree = if text.len() <= FAST_OPEN_BYTES && self.doc.line_count() <= FAST_OPEN_LINES
         {
@@ -1199,6 +1272,7 @@ impl EditorState {
         self.keyboard_reveal = None;
         self.cancel_scroll_animations();
         self.scrollbar_drag = None;
+        self.clear_resize_state();
         self.rows = prebuilt.rows;
         self.block_tree = prebuilt.block_tree;
         self.heights = prebuilt.heights;
@@ -2448,5 +2522,40 @@ mod tests {
         .expect("引用块内 k=2 离开光标应生成展开动画");
         assert_eq!(anim_q.line, 3);
         assert!((anim_q.start_delta + PARAGRAPH_GAP).abs() < 0.05);
+    }
+
+    #[test]
+    fn height_table_incremental_range_estimates_preserve_measured_and_block_sums() {
+        let mut table = super::HeightTable::from_estimates(vec![20.0; 200]);
+        assert!((table.total_height() - 4000.0).abs() < 0.01);
+        assert_eq!(table.unmeasured_count(), 200);
+
+        // 模拟视口内 60..70 已实测为 40px。
+        let measured: Vec<(usize, f32)> = (60..70).map(|i| (i, 40.0)).collect();
+        table.set_measured_batch(&measured);
+        assert_eq!(table.unmeasured_count(), 190);
+        assert!((table.total_height() - 4200.0).abs() < 0.01);
+
+        // 增量更新 50..130 为 30px 且 keep_measured=true：60..70 仍保留 40px，其余 70 项变为 30px。
+        table.set_estimates_range(50, &vec![30.0; 80], true);
+        assert_eq!(table.height(50), Some(30.0));
+        assert_eq!(table.height(65), Some(40.0));
+        assert_eq!(table.height(129), Some(30.0));
+        assert_eq!(table.height(130), Some(20.0));
+        let expected_total = 120.0 * 20.0 + 70.0 * 30.0 + 10.0 * 40.0;
+        assert!((table.total_height() - expected_total).abs() < 0.05);
+        assert!((table.item_top(130).unwrap() - (50.0 * 20.0 + 70.0 * 30.0 + 10.0 * 40.0)).abs() < 0.05);
+
+        // mark_all_unmeasured 仅清空实测标志而不破坏高度汇总。
+        table.mark_all_unmeasured();
+        assert_eq!(table.unmeasured_count(), 200);
+        assert!((table.total_height() - expected_total).abs() < 0.05);
+        assert!(!table.is_measured(65));
+
+        // keep_measured=false 时覆盖全部指定区间。
+        table.set_estimates_range(60, &vec![25.0; 10], false);
+        assert_eq!(table.height(65), Some(25.0));
+        let expected_after = expected_total - 10.0 * 15.0;
+        assert!((table.total_height() - expected_after).abs() < 0.05);
     }
 }

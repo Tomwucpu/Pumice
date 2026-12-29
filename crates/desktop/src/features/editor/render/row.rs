@@ -41,6 +41,7 @@ impl EditorView {
         row: usize,
         width: Pixels,
         consumed_list_depth: usize,
+        gutter_inset_x: f32,
         theme: Theme,
         entity: &Entity<Self>,
         measure_only: bool,
@@ -51,6 +52,8 @@ impl EditorView {
             row,
             width,
             consumed_list_depth,
+            gutter_inset_x,
+            false,
             false,
             None,
             theme,
@@ -61,13 +64,14 @@ impl EditorView {
         )
     }
 
-    /// 供块级图片展开/收起动画容器渲染纯源码行（跳过行尾重复预览，并在收起补间期间保持源码可见）。
+    /// 供块级图片展开/收起动画容器渲染纯源码行（跳过行尾重复预览与重复行号，并在收起补间期间保持源码可见）。
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn editor_row_for_block_image_source(
         &self,
         row: usize,
         width: Pixels,
         consumed_list_depth: usize,
+        gutter_inset_x: f32,
         pic_start: usize,
         theme: Theme,
         entity: &Entity<Self>,
@@ -79,6 +83,8 @@ impl EditorView {
             row,
             width,
             consumed_list_depth,
+            gutter_inset_x,
+            true,
             true,
             Some(pic_start),
             theme,
@@ -95,7 +101,9 @@ impl EditorView {
         row: usize,
         width: Pixels,
         consumed_list_depth: usize,
+        gutter_inset_x: f32,
         suppress_block_preview: bool,
+        suppress_live_line_number: bool,
         force_reveal_picture: Option<usize>,
         theme: Theme,
         entity: &Entity<Self>,
@@ -169,6 +177,8 @@ impl EditorView {
                         picture_wrap: Some(&plan.key),
                         suppress_block_preview,
                         force_reveal_picture,
+                        gutter_inset_x,
+                        suppress_live_line_number,
                     };
                     self.render_editor_row_span(
                         &span,
@@ -192,6 +202,8 @@ impl EditorView {
             picture_wrap: None,
             suppress_block_preview,
             force_reveal_picture,
+            gutter_inset_x,
+            suppress_live_line_number,
         };
         self.render_editor_row_span(
             &span,
@@ -228,6 +240,8 @@ impl EditorView {
             picture_wrap,
             suppress_block_preview,
             force_reveal_picture,
+            gutter_inset_x,
+            suppress_live_line_number,
             ..
         } = *row_span;
         let prewrapped = picture_wrap.is_some();
@@ -752,6 +766,8 @@ impl EditorView {
         };
         let text_el = render_text_layer(&shape_entry, line_height, theme);
         let preview_shape = shape_entry.clone();
+        let first_line_center_y =
+            first_visual_line_optical_center_y(&shape_entry.layout, font_size, line_height);
         let layouts = self.editor.layouts.clone();
         let focus = self.editor.focus.clone();
         let focus_prepaint = focus.clone();
@@ -1105,9 +1121,31 @@ impl EditorView {
             stack
         };
 
+        let live_gutter_w = self.live_gutter_width_px();
+        let live_line_number = (!mode.is_source()
+            && !segmented
+            && !suppress_live_line_number
+            && first_row_of_line
+            && live_gutter_w > 0.0)
+            .then(|| {
+                let caret_line = doc.line_at(selection.head.min(doc.len()));
+                let active_line = editor_focused && caret_line == line;
+                render_live_line_number(
+                    line + 1,
+                    active_line,
+                    live_gutter_w,
+                    gutter_inset_x,
+                    pad_top + first_line_center_y,
+                    self.scale,
+                    theme,
+                )
+            });
+
         let line_row = div()
+            .relative()
             .flex()
             .w(width)
+            .when_some(live_line_number, |el, num| el.child(num))
             .child(div().w(indent).flex_shrink_0())
             .child(row_slot);
         let top_pad = if mode.is_source() && row == 0 && !segmented {
@@ -1161,6 +1199,7 @@ impl EditorView {
         first_line: usize,
         last_line: usize,
         width: Pixels,
+        gutter_inset_x: f32,
         theme: Theme,
         entity: &Entity<Self>,
         measure_only: bool,
@@ -1327,6 +1366,8 @@ impl EditorView {
         let line_height = shape_entry.projection.line_height;
         let font_size = shape_entry.projection.font_size;
         let height = shape_entry.layout.height(line_height);
+        let first_line_center_y =
+            first_visual_line_optical_center_y(&shape_entry.layout, font_size, line_height);
         let text_el = render_text_layer(&shape_entry, line_height, theme);
         let layouts = self.editor.layouts.clone();
         let focus = self.editor.focus.clone();
@@ -1392,6 +1433,21 @@ impl EditorView {
         .absolute()
         .inset_0();
 
+        let live_gutter_w = self.live_gutter_width_px();
+        let live_line_number = (live_gutter_w > 0.0).then(|| {
+            let caret_line = doc.line_at(selection.head.min(doc.len()));
+            let active_line = editor_focused && (first_line..=last_line).contains(&caret_line);
+            render_live_line_number(
+                first_line + 1,
+                active_line,
+                live_gutter_w,
+                gutter_inset_x,
+                first_line_center_y,
+                self.scale,
+                theme,
+            )
+        });
+
         let inner = div()
             .id(("merged-para", span.start))
             .relative()
@@ -1399,6 +1455,7 @@ impl EditorView {
             .h(height)
             .text_size(font_size)
             .line_height(line_height)
+            .when_some(live_line_number, |el, num| el.child(num))
             .child(bg_canvas)
             .child(text_el)
             .child(caret_canvas);
@@ -1544,6 +1601,80 @@ fn source_space_marker_offset(text: &str, line_end: usize, span: &Range<usize>) 
         .filter(|offset| span.contains(offset))
 }
 
+/// 从首视觉行实测 DirectWrite 字形度量计算可见正文（中西文/大写字符）的光学垂直中心偏移。
+/// 结合 GPUI `paint_line` 的基线公式 `baseline = (line_height - ascent - descent) / 2 + ascent`，
+/// 抵消 `Segoe UI` 与等宽数字字体的 ascent 差异，确保行号与正文/标题光学垂直居中对齐。
+fn first_visual_line_optical_center_y(
+    layout: &RowLayout,
+    font_size: Pixels,
+    line_height: Pixels,
+) -> Pixels {
+    let metrics = match layout {
+        RowLayout::Wrapped(lines) => lines
+            .first()
+            .map(|l| (px(0.), l.unwrapped_layout.ascent, l.unwrapped_layout.descent)),
+        RowLayout::Rich(sublines) => sublines.first().and_then(|sub| {
+            sub.chunks
+                .iter()
+                .find_map(|c| c.shaped.as_ref())
+                .map(|s| {
+                    (
+                        sub.extra_top,
+                        s.unwrapped_layout.ascent,
+                        s.unwrapped_layout.descent,
+                    )
+                })
+        }),
+    };
+    if let Some((extra_top, ascent, descent)) = metrics
+        && ascent > px(0.)
+    {
+        let baseline = (line_height - ascent - descent) * 0.5 + ascent;
+        extra_top + baseline - font_size * 0.355
+    } else {
+        line_height * 0.5
+    }
+}
+
+/// 渲染实时模式左侧独立槽列中的单个源文件物理行号（右对齐等宽字体，光学垂直居中于 `center_y`，光标所在行提亮、不绘制背景条）。
+#[allow(clippy::too_many_arguments)]
+pub(in super::super) fn render_live_line_number(
+    line_number: usize,
+    active: bool,
+    gutter_w: f32,
+    inset_x: f32,
+    center_y: Pixels,
+    scale: crate::ui::theme::EditorScale,
+    theme: Theme,
+) -> AnyElement {
+    let ts = scale.text_scale.max(0.5);
+    let font_size = px(11.5 * ts);
+    let box_h = (font_size * 1.4).ceil();
+    let color = if active {
+        fade(theme.text.primary, 0.88)
+    } else {
+        fade(theme.text.muted, 0.56)
+    };
+    div()
+        .absolute()
+        .left(px(-inset_x - gutter_w))
+        .top((center_y - box_h * 0.5).round())
+        .w(px(gutter_w))
+        .h(box_h)
+        .flex()
+        .items_center()
+        .justify_end()
+        .pr(px(layout::live_gutter_pad_right(scale)))
+        .font_family(theme.mono())
+        .text_size(font_size)
+        .line_height(box_h)
+        .whitespace_nowrap()
+        .when(active, |el| el.font_weight(FontWeight::MEDIUM))
+        .text_color(color)
+        .child(line_number.to_string())
+        .into_any_element()
+}
+
 fn render_source_row(
     number: Option<usize>,
     gutter_w: Pixels,
@@ -1562,6 +1693,8 @@ fn render_source_row(
         .justify_end()
         .pr(px(12.))
         .text_size(px(11.5))
+        .line_height(line_height)
+        .whitespace_nowrap()
         .font_family(theme.mono())
         .text_color(fade(theme.text.muted, 0.85))
         .when_some(number, |el, num| el.child(num.to_string()));

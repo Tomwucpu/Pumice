@@ -270,6 +270,9 @@ pub struct EditorView {
     pane_width_override: Option<f32>,
     pub scale: EditorScale,
     pub zoom_by_mouse: bool,
+    pub show_live_line_numbers: bool,
+    pub content_width_mode: pumice_storage::ContentWidthMode,
+    pub content_width_percent: u8,
     pub bottom_inset: f32,
     pub overlay_blocked: bool,
     /// 依附编辑区的非抢占浮层（右键菜单、浮动工具栏菜单、字数统计、文件/视图菜单）是否打开。
@@ -333,6 +336,9 @@ impl EditorView {
             pane_width_override: None,
             scale: EditorScale::default(),
             zoom_by_mouse: false,
+            show_live_line_numbers: false,
+            content_width_mode: pumice_storage::ContentWidthMode::Comfortable,
+            content_width_percent: pumice_storage::DEFAULT_CONTENT_WIDTH_PERCENT,
             bottom_inset: metrics::CONTENT_FOOTER_H + 8.0,
             overlay_blocked: false,
             preserve_active_selection: false,
@@ -449,6 +455,50 @@ impl EditorView {
         self.sidebar_reserved_w = width;
     }
 
+    /// 实时模式下当前文档生效的物理行号槽宽度（关闭或源码模式返回 `0.0`）。
+    #[inline]
+    pub(super) fn live_gutter_width_px(&self) -> f32 {
+        if !self.editor.source && self.show_live_line_numbers {
+            layout::live_gutter_width(self.editor.doc.line_count(), self.scale)
+        } else {
+            0.0
+        }
+    }
+
+    /// 结合编辑区可用宽度、宽度档位/自定义百分比及实时行号槽计算正文列宽（整数像素）。
+    pub(super) fn resolve_content_width_for_pane(&self, pane_width: f32) -> f32 {
+        metrics::resolve_doc_content_width(
+            pane_width,
+            self.content_width_mode,
+            self.content_width_percent,
+            self.live_gutter_width_px(),
+        )
+    }
+
+    /// 热更新实时模式行号开关与文本展示宽度设置。
+    pub fn apply_layout_display_settings(
+        &mut self,
+        show_live_line_numbers: bool,
+        mode: pumice_storage::ContentWidthMode,
+        percent: u8,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped_pct = percent.clamp(
+            pumice_storage::MIN_CONTENT_WIDTH_PERCENT,
+            pumice_storage::MAX_CONTENT_WIDTH_PERCENT,
+        );
+        if self.show_live_line_numbers == show_live_line_numbers
+            && self.content_width_mode == mode
+            && self.content_width_percent == clamped_pct
+        {
+            return;
+        }
+        self.show_live_line_numbers = show_live_line_numbers;
+        self.content_width_mode = mode;
+        self.content_width_percent = clamped_pct;
+        cx.notify();
+    }
+
     /// 双屏以实际分栏宽度计算正文列宽，单屏沿用窗口宽度。
     pub fn set_pane_width(&mut self, width: Option<f32>, cx: &mut Context<Self>) {
         if self.pane_width_override != width {
@@ -458,11 +508,8 @@ impl EditorView {
     }
 
     fn pane_content_width(&self) -> Option<f32> {
-        self.pane_width_override.map(|width| {
-            (width - metrics::DOC_PAD_X * 2.)
-                .max(200.)
-                .min(metrics::doc_max_width(width) - metrics::DOC_PAD_X * 2.)
-        })
+        self.pane_width_override
+            .map(|width| self.resolve_content_width_for_pane(width))
     }
 
     pub fn set_preserve_active_selection(&mut self, preserve: bool, cx: &mut Context<Self>) {
@@ -522,11 +569,8 @@ impl Render for EditorView {
         self.suggest.emoji.scroll.advance(window);
         let vp_w = window.viewport_size().width;
         let width = self.pane_content_width().map(px).unwrap_or_else(|| {
-            (vp_w - px(self.sidebar_reserved_w) - px(metrics::DOC_PAD_X * 2.))
-            .max(px(200.))
-            .min(px(
-                metrics::doc_max_width(f32::from(vp_w)) - metrics::DOC_PAD_X * 2.,
-            ))
+            let pane_w = (f32::from(vp_w) - self.sidebar_reserved_w).max(0.0);
+            px(self.resolve_content_width_for_pane(pane_w))
         });
         if self.picture.lightbox.is_some() {
             let dark = cx.theme().dark;
