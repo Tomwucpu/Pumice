@@ -1,10 +1,11 @@
-//! 标题栏胶囊、横向滚动、分栏拖放与标签菜单。
+//! 标题栏胶囊、横向滚动、跨分屏顶栏互拖、侧边栏拖放与标签菜单。
 
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    path::PathBuf,
     rc::Rc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use gpui::{prelude::*, *};
@@ -14,12 +15,15 @@ use super::{
     files::{CloseSequence, PaneId, TabId},
     titlebar::{LEFT_CONTROLS_W, WINDOW_CONTROLS_W, drag_area, title_spacer_width},
 };
-use crate::ui::{
-    MenuItem, MenuSurface,
-    anim::{self, Tween},
-    icons,
-    theme::{ActiveTheme, Theme, fade, metrics},
-    tooltip::attach_anchored_tooltip,
+use crate::{
+    features::sidebar::DraggedEntry,
+    ui::{
+        MenuItem, MenuSurface,
+        anim::{self, Tween},
+        icons,
+        theme::{ActiveTheme, Theme, fade, metrics},
+        tooltip::attach_anchored_tooltip,
+    },
 };
 
 const BAR_H: f32 = metrics::TITLEBAR_H;
@@ -38,6 +42,35 @@ const TOOL_SPACING: f32 = 11.;
 const SPLIT_RIGHT_LEAD: f32 = 10.;
 const OVERFLOW_FADE: f32 = 32.;
 const AUTO_SCROLL_EDGE: f32 = 36.;
+const STAGE_SPLIT_EDGE_RATIO: f32 = 0.28;
+const PULSE_DURATION: Duration = Duration::from_millis(420);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum StageDropZone {
+    Full,
+    SplitLeft,
+    SplitRight,
+    Pane(PaneId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BarDragEffect {
+    None,
+    SamePane {
+        from: usize,
+        to: usize,
+        distance: f32,
+    },
+    Leaving {
+        from: usize,
+        distance: f32,
+    },
+    Entering {
+        to: usize,
+        width: f32,
+        distance: f32,
+    },
+}
 
 #[derive(Clone)]
 struct TabLabel {
@@ -70,6 +103,11 @@ struct PaneBarAnim {
     hovered_tab: Option<TabId>,
     close_fade: HashMap<TabId, Tween>,
     shifts: HashMap<TabId, Tween>,
+    enter: HashMap<TabId, Tween>,
+    pulse: HashMap<TabId, Tween>,
+    insert_x: Tween,
+    insert_w: Tween,
+    insert_alpha: Tween,
     trigger_right: f32,
 }
 
@@ -90,6 +128,11 @@ impl Default for PaneBarAnim {
             hovered_tab: None,
             close_fade: HashMap::new(),
             shifts: HashMap::new(),
+            enter: HashMap::new(),
+            pulse: HashMap::new(),
+            insert_x: Tween::settled(0., anim::TAB_REORDER),
+            insert_w: Tween::settled(0., anim::TAB_REORDER),
+            insert_alpha: Tween::settled(0., anim::HOVER),
             trigger_right: 0.,
         }
     }
@@ -114,28 +157,34 @@ impl PaneBarAnim {
         slots: Vec<TabSlot>,
         width: f32,
         viewport: f32,
-        active: TabId,
+        active: Option<TabId>,
         now: Instant,
     ) {
         let geometry_changed = (self.viewport_w - viewport).abs() > 0.01;
-        let active_changed = self.active != Some(active);
+        let active_changed = self.active != active;
         let initial = self.active.is_none();
-        let previous_slot = self.slots.iter().find(|slot| slot.id == active).copied();
+        let previous_slot = active.and_then(|id| self.slots.iter().find(|slot| slot.id == id).copied());
         self.slots = slots;
         self.tab_bounds
             .borrow_mut()
             .retain(|id, _| self.slots.iter().any(|slot| slot.id == *id));
         self.track_content_w = width;
         self.viewport_w = viewport;
-        self.active = Some(active);
+        self.active = active;
         self.close_fade
             .retain(|id, _| self.slots.iter().any(|slot| slot.id == *id));
         self.shifts
             .retain(|id, _| self.slots.iter().any(|slot| slot.id == *id));
+        self.enter
+            .retain(|id, _| self.slots.iter().any(|slot| slot.id == *id));
+        self.pulse
+            .retain(|id, _| self.slots.iter().any(|slot| slot.id == *id));
         if self.scroll_x.target() > self.scroll_limit() {
             self.scroll_to(self.scroll_x.target(), now, geometry_changed);
         }
-        if let Some(slot) = self.slots.iter().find(|slot| slot.id == active).copied() {
+        if let Some(active) = active
+            && let Some(slot) = self.slots.iter().find(|slot| slot.id == active).copied()
+        {
             let instant = initial || geometry_changed && !active_changed;
             if active_changed || geometry_changed || previous_slot != Some(slot) {
                 let scroll =
@@ -144,21 +193,17 @@ impl PaneBarAnim {
             }
             self.pill_x.set_target(slot.x, now, instant);
             self.pill_w.set_target(slot.width, now, instant);
+        } else {
+            self.pill_w.set_target(0., now, true);
+            self.scroll_to(0., now, true);
         }
     }
 
-    fn animate(&mut self, inline: Option<(TabId, usize, usize)>, now: Instant) -> bool {
+    fn animate(&mut self, effect: BarDragEffect, interactive: bool, now: Instant) -> bool {
         let mut running =
             self.scroll_x.advance(now) | self.pill_x.advance(now) | self.pill_w.advance(now);
-        let distance = inline
-            .and_then(|(id, _, _)| self.slots.iter().find(|slot| slot.id == id))
-            .map_or(0., |slot| slot.width + PILL_GAP);
         for (index, slot) in self.slots.iter().enumerate() {
-            let dx = match inline {
-                Some((_, from, to)) if from < index && index <= to => -distance,
-                Some((_, from, to)) if to <= index && index < from => distance,
-                _ => 0.,
-            };
+            let dx = slot_shift(index, effect);
             if dx != 0. || self.shifts.contains_key(&slot.id) {
                 let shift = self
                     .shifts
@@ -167,7 +212,7 @@ impl PaneBarAnim {
                 shift.set_target(dx, now, false);
                 running |= shift.advance(now);
             }
-            let hovered = self.hovered_tab == Some(slot.id) && inline.is_none();
+            let hovered = interactive && self.hovered_tab == Some(slot.id);
             if hovered || self.close_fade.contains_key(&slot.id) {
                 let opacity = self
                     .close_fade
@@ -177,6 +222,37 @@ impl PaneBarAnim {
                 running |= opacity.advance(now);
             }
         }
+        for tween in self.enter.values_mut() {
+            running |= tween.advance(now);
+        }
+        self.enter.retain(|_, tween| tween.is_running());
+        for tween in self.pulse.values_mut() {
+            running |= tween.advance(now);
+        }
+        self.pulse.retain(|_, tween| !tween.is_idle_zero());
+
+        match effect {
+            BarDragEffect::Entering { to, width, .. } => {
+                let slot_x = self.slots.get(to).map_or_else(
+                    || {
+                        self.slots
+                            .last()
+                            .map_or(0., |last| last.x + last.width + PILL_GAP)
+                    },
+                    |slot| slot.x,
+                );
+                let fresh = self.insert_alpha.target() <= 0.01;
+                self.insert_x.set_target(slot_x, now, fresh);
+                self.insert_w.set_target(width, now, fresh);
+                self.insert_alpha.set_target(1., now, false);
+            }
+            _ => {
+                self.insert_alpha.set_target(0., now, false);
+            }
+        }
+        running |= self.insert_x.advance(now)
+            | self.insert_w.advance(now)
+            | self.insert_alpha.advance(now);
         running
     }
 }
@@ -188,6 +264,7 @@ struct DragTab {
     start: Point<Pixels>,
     grab_offset_x: f32,
     orig_index: usize,
+    width: f32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -195,8 +272,9 @@ enum TabDragPhase {
     #[default]
     Idle,
     Pending(DragTab),
-    InlineDrag {
+    BarDrag {
         tab: DragTab,
+        target_pane: PaneId,
         pointer: Point<Pixels>,
         target_index: usize,
     },
@@ -211,15 +289,29 @@ impl TabDragPhase {
     fn tab(self) -> Option<DragTab> {
         match self {
             Self::Idle => None,
-            Self::Pending(tab) | Self::InlineDrag { tab, .. } | Self::SplitDrop { tab, .. } => {
+            Self::Pending(tab) | Self::BarDrag { tab, .. } | Self::SplitDrop { tab, .. } => {
                 Some(tab)
             }
         }
     }
 
     fn dragging(self) -> bool {
-        matches!(self, Self::InlineDrag { .. } | Self::SplitDrop { .. })
+        matches!(self, Self::BarDrag { .. } | Self::SplitDrop { .. })
     }
+}
+
+#[derive(Clone, Debug)]
+enum SidebarDropTarget {
+    TabBar { pane: PaneId, index: usize },
+    Stage { zone: StageDropZone },
+}
+
+#[derive(Clone, Debug)]
+struct SidebarDropPreview {
+    path: PathBuf,
+    pill_width: f32,
+    pointer: Point<Pixels>,
+    target: SidebarDropTarget,
 }
 
 #[derive(Clone, Copy)]
@@ -236,10 +328,16 @@ pub struct TabsBarState {
     left: PaneBarAnim,
     right: PaneBarAnim,
     drag: TabDragPhase,
+    sidebar_drop: Option<SidebarDropPreview>,
     menu: Option<TabMenu>,
     list_hovered: Option<TabId>,
     drop_x: Tween,
     drop_w: Tween,
+    drop_alpha: Tween,
+    ghost_y: Tween,
+    wrapper_left: f32,
+    wrapper_width: f32,
+    split_rule_x: f32,
     last_frame: Option<Instant>,
 }
 
@@ -249,10 +347,16 @@ impl Default for TabsBarState {
             left: PaneBarAnim::default(),
             right: PaneBarAnim::default(),
             drag: TabDragPhase::Idle,
+            sidebar_drop: None,
             menu: None,
             list_hovered: None,
             drop_x: Tween::settled(0., anim::SPLIT_DROP),
             drop_w: Tween::settled(0., anim::SPLIT_DROP),
+            drop_alpha: Tween::settled(0., anim::HOVER),
+            ghost_y: Tween::settled(PILL_TOP, anim::TAB_REORDER),
+            wrapper_left: 0.,
+            wrapper_width: 0.,
+            split_rule_x: 0.,
             last_frame: None,
         }
     }
@@ -273,6 +377,35 @@ impl TabsBarState {
         }
     }
 
+    pub fn mark_tab_entered(&mut self, id: TabId) {
+        let now = Instant::now();
+        for bar in [&mut self.left, &mut self.right] {
+            let mut tween = Tween::settled(0., anim::TAB_REORDER);
+            tween.set_target(1., now, false);
+            bar.enter.insert(id, tween);
+        }
+    }
+
+    pub fn pulse_tab(&mut self, id: TabId) {
+        let now = Instant::now();
+        for bar in [&mut self.left, &mut self.right] {
+            if bar.slots.iter().any(|slot| slot.id == id) {
+                let mut tween = Tween::settled(1., PULSE_DURATION);
+                tween.set_target(0., now, false);
+                bar.pulse.insert(id, tween);
+            }
+        }
+    }
+
+    pub fn clear_sidebar_drop(&mut self) -> bool {
+        if self.sidebar_drop.take().is_some() {
+            self.drop_alpha.set_target(0., Instant::now(), false);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn close_context(&mut self) -> bool {
         matches!(self.menu, Some(TabMenu::Context { .. })) && self.close_menu()
     }
@@ -287,7 +420,11 @@ impl TabsBarState {
     }
 
     pub fn cancel_drag(&mut self) -> bool {
-        std::mem::take(&mut self.drag).tab().is_some()
+        let had = std::mem::take(&mut self.drag).tab().is_some();
+        if had {
+            self.drop_alpha.set_target(0., Instant::now(), false);
+        }
+        had
     }
 
     fn set_menu(&mut self, menu: TabMenu) {
@@ -301,7 +438,7 @@ impl TabsBarState {
 
     fn update_hover(&mut self, pointer: Point<Pixels>) -> bool {
         let mut changed = false;
-        let interactive = !self.drag.dragging();
+        let interactive = !self.drag.dragging() && self.sidebar_drop.is_none();
         for bar in [&mut self.left, &mut self.right] {
             let hovered =
                 interactive && bar.viewport_w > 0. && bar.viewport_bounds.get().contains(&pointer);
@@ -325,14 +462,85 @@ impl TabsBarState {
         changed
     }
 
+    fn incoming_width_for(&self, pane: PaneId) -> f32 {
+        match self.drag {
+            TabDragPhase::BarDrag {
+                tab, target_pane, ..
+            } if target_pane == pane && tab.pane != pane => tab.width,
+            _ => match &self.sidebar_drop {
+                Some(SidebarDropPreview {
+                    pill_width,
+                    target: SidebarDropTarget::TabBar { pane: target, .. },
+                    ..
+                }) if *target == pane => *pill_width,
+                _ => 0.,
+            },
+        }
+    }
+
+    fn effect_for(&self, pane: PaneId) -> BarDragEffect {
+        match self.drag {
+            TabDragPhase::BarDrag {
+                tab,
+                target_pane,
+                target_index,
+                ..
+            } => {
+                let distance = tab.width + PILL_GAP;
+                if tab.pane == pane && target_pane == pane {
+                    BarDragEffect::SamePane {
+                        from: tab.orig_index,
+                        to: target_index,
+                        distance,
+                    }
+                } else if tab.pane == pane {
+                    BarDragEffect::Leaving {
+                        from: tab.orig_index,
+                        distance,
+                    }
+                } else if target_pane == pane {
+                    BarDragEffect::Entering {
+                        to: target_index,
+                        width: tab.width,
+                        distance,
+                    }
+                } else {
+                    BarDragEffect::None
+                }
+            }
+            TabDragPhase::SplitDrop { tab, .. } if tab.pane == pane => BarDragEffect::Leaving {
+                from: tab.orig_index,
+                distance: tab.width + PILL_GAP,
+            },
+            _ => match &self.sidebar_drop {
+                Some(SidebarDropPreview {
+                    pill_width,
+                    target: SidebarDropTarget::TabBar { pane: target, index },
+                    ..
+                }) if *target == pane => BarDragEffect::Entering {
+                    to: *index,
+                    width: *pill_width,
+                    distance: *pill_width + PILL_GAP,
+                },
+                _ => BarDragEffect::None,
+            },
+        }
+    }
+
     fn advance(&mut self, now: Instant) -> bool {
         let dt = self
             .last_frame
             .replace(now)
             .map_or(0., |last| (now - last).as_secs_f32().min(0.034));
         let mut auto_scroll = false;
-        if let TabDragPhase::InlineDrag { tab, pointer, .. } = self.drag {
-            let bar = self.bar_mut(tab.pane);
+        if let TabDragPhase::BarDrag {
+            tab,
+            target_pane,
+            pointer,
+            ..
+        } = self.drag
+        {
+            let bar = self.bar_mut(target_pane);
             let rect = bar.viewport_bounds.get();
             let x = f32::from(pointer.x - rect.left());
             let edge = AUTO_SCROLL_EDGE.min(bar.viewport_w / 2.);
@@ -344,26 +552,90 @@ impl TabsBarState {
                 auto_scroll = next != scroll;
                 if auto_scroll {
                     bar.scroll_to(next, now, true);
-                    let target_index = inline_index(&bar.slots, tab, x, next);
-                    self.drag = TabDragPhase::InlineDrag {
+                    let target_index = if target_pane == tab.pane {
+                        inline_index(&bar.slots, tab, x, next)
+                    } else {
+                        insert_index(&bar.slots, tab.width, x, next, tab.grab_offset_x)
+                    };
+                    self.drag = TabDragPhase::BarDrag {
                         tab,
+                        target_pane,
                         pointer,
                         target_index,
                     };
                 }
             }
+        } else if let Some(preview) = self.sidebar_drop.clone()
+            && let SidebarDropTarget::TabBar { pane, .. } = preview.target
+        {
+            let bar = self.bar_mut(pane);
+            let rect = bar.viewport_bounds.get();
+            let x = f32::from(preview.pointer.x - rect.left());
+            let edge = AUTO_SCROLL_EDGE.min(bar.viewport_w / 2.);
+            if edge > 0. {
+                let left = (1. - x / edge).clamp(0., 1.);
+                let right = (1. - (bar.viewport_w - x) / edge).clamp(0., 1.);
+                let scroll = bar.scroll_x.value();
+                let next = (scroll + (right - left) * 500. * dt).clamp(0., bar.scroll_limit());
+                auto_scroll = next != scroll;
+                if auto_scroll {
+                    bar.scroll_to(next, now, true);
+                    let next_index = insert_index(
+                        &bar.slots,
+                        preview.pill_width,
+                        x,
+                        next,
+                        preview.pill_width * 0.5,
+                    );
+                    if let Some(active_preview) = self.sidebar_drop.as_mut() {
+                        active_preview.target = SidebarDropTarget::TabBar {
+                            pane,
+                            index: next_index,
+                        };
+                    }
+                }
+            }
         }
-        let inline = |pane| match self.drag {
-            TabDragPhase::InlineDrag {
-                tab, target_index, ..
-            } if tab.pane == pane => Some((tab.id, tab.orig_index, target_index)),
-            _ => None,
-        };
+
+        let interactive = !self.drag.dragging() && self.sidebar_drop.is_none();
+        let left_effect = self.effect_for(PaneId::Left);
+        let right_effect = self.effect_for(PaneId::Right);
         auto_scroll
-            | self.left.animate(inline(PaneId::Left), now)
-            | self.right.animate(inline(PaneId::Right), now)
+            | self.left.animate(left_effect, interactive, now)
+            | self.right.animate(right_effect, interactive, now)
             | self.drop_x.advance(now)
             | self.drop_w.advance(now)
+            | self.drop_alpha.advance(now)
+            | self.ghost_y.advance(now)
+    }
+}
+
+fn slot_shift(index: usize, effect: BarDragEffect) -> f32 {
+    match effect {
+        BarDragEffect::None => 0.,
+        BarDragEffect::SamePane { from, to, distance } => {
+            if from < index && index <= to {
+                -distance
+            } else if to <= index && index < from {
+                distance
+            } else {
+                0.
+            }
+        }
+        BarDragEffect::Leaving { from, distance } => {
+            if index > from {
+                -distance
+            } else {
+                0.
+            }
+        }
+        BarDragEffect::Entering { to, distance, .. } => {
+            if index >= to {
+                distance
+            } else {
+                0.
+            }
+        }
     }
 }
 
@@ -382,12 +654,57 @@ fn overflow_edges(scroll: f32, limit: f32) -> (bool, bool) {
 }
 
 fn inline_index(slots: &[TabSlot], tab: DragTab, rail_x: f32, scroll: f32) -> usize {
-    let width = slots.get(tab.orig_index).map_or(0., |slot| slot.width);
+    let width = slots.get(tab.orig_index).map_or(tab.width, |slot| slot.width);
     let center = rail_x + scroll - tab.grab_offset_x + width * 0.5;
     slots
         .iter()
         .filter(|slot| slot.id != tab.id && center > slot.x + slot.width * 0.5)
         .count()
+}
+
+fn insert_index(
+    slots: &[TabSlot],
+    dragged_width: f32,
+    rail_x: f32,
+    scroll: f32,
+    grab_offset_x: f32,
+) -> usize {
+    let center = rail_x + scroll - grab_offset_x + dragged_width * 0.5;
+    slots
+        .iter()
+        .filter(|slot| center > slot.x + slot.width * 0.5)
+        .count()
+}
+
+/// 编辑区拖放热区判定：0 标签全区、双栏按左/右半区、单栏按 28% 边缘分屏与中部整区打开。
+pub(in crate::app) fn classify_stage_drop_zone(
+    rel_x: f32,
+    width: f32,
+    split: bool,
+    left_w: f32,
+    has_tabs: bool,
+) -> (StageDropZone, f32, f32) {
+    let width = width.max(0.);
+    if !has_tabs {
+        return (StageDropZone::Full, 0., width);
+    }
+    if split {
+        let left_w = left_w.clamp(0., width);
+        if rel_x < left_w {
+            (StageDropZone::Pane(PaneId::Left), 0., left_w)
+        } else {
+            (StageDropZone::Pane(PaneId::Right), left_w, (width - left_w).max(0.))
+        }
+    } else {
+        let edge = width * STAGE_SPLIT_EDGE_RATIO;
+        if rel_x < edge {
+            (StageDropZone::SplitLeft, 0., width * 0.5)
+        } else if rel_x > width - edge {
+            (StageDropZone::SplitRight, width * 0.5, width * 0.5)
+        } else {
+            (StageDropZone::Full, 0., width)
+        }
+    }
 }
 
 fn split_bar_layout(divider_x: f32, wrapper_x: f32, wrapper_w: f32, min_group: f32) -> (f32, f32) {
@@ -429,6 +746,16 @@ fn label_width(name: SharedString, window: &Window, theme: Theme) -> f32 {
     .ceil()
 }
 
+fn pill_width_for_name(name: SharedString, dirty: bool, window: &Window, theme: Theme) -> f32 {
+    label_width(name, window, theme)
+        + PAD_LEFT
+        + PAD_RIGHT
+        + FILE_ICON
+        + CLOSE_SIDE
+        + PART_GAP * 2.
+        + if dirty { DIRTY_DOT + PART_GAP } else { 0. }
+}
+
 impl Workspace {
     fn tab_labels(&self, pane: PaneId, window: &Window, cx: &App) -> Vec<TabLabel> {
         let theme = *cx.theme();
@@ -438,13 +765,7 @@ impl Workspace {
             .map(|tab| {
                 let name = SharedString::from(tab.doc.display_name());
                 let dirty = tab.editor.read(cx).editor.doc.is_dirty();
-                let width = label_width(name.clone(), window, theme)
-                    + PAD_LEFT
-                    + PAD_RIGHT
-                    + FILE_ICON
-                    + CLOSE_SIDE
-                    + PART_GAP * 2.
-                    + if dirty { DIRTY_DOT + PART_GAP } else { 0. };
+                let width = pill_width_for_name(name.clone(), dirty, window, theme);
                 TabLabel {
                     id: tab.id,
                     name,
@@ -478,6 +799,10 @@ impl Workspace {
         } else {
             (width, 0.)
         };
+        self.tabs_bar.wrapper_left = wrapper_x;
+        self.tabs_bar.wrapper_width = width;
+        self.tabs_bar.split_rule_x = wrapper_x + left_w;
+
         let prepared_left =
             self.layout_tab_group(PaneId::Left, wrapper_x, left_w, split, window, cx, now);
         let prepared_right = if split {
@@ -540,6 +865,7 @@ impl Workspace {
         now: Instant,
     ) -> TabGroup {
         let labels = self.tab_labels(pane, window, cx);
+        let has_any_tabs = self.has_tabs();
         let mut content = 0.;
         let slots = labels
             .iter()
@@ -554,23 +880,38 @@ impl Workspace {
             })
             .collect::<Vec<_>>();
         content = (content - PILL_GAP).max(0.);
-        let active = self.pane(pane).active_id;
+        let incoming_w = self.tabs_bar.incoming_width_for(pane);
+        let effective_content = if incoming_w > 0. {
+            if slots.is_empty() {
+                incoming_w
+            } else {
+                content + PILL_GAP + incoming_w
+            }
+        } else {
+            content
+        };
+        let active = self.pane(pane).active().map(|tab| tab.id);
         let lead = if split && pane == PaneId::Right {
             SPLIT_RIGHT_LEAD
         } else {
             0.
         };
-        let tools = TOOL_W * 3. + TOOL_SPACING;
+        let show_secondary_tools = split || has_any_tabs;
+        let tools = if show_secondary_tools {
+            TOOL_W * 3. + TOOL_SPACING
+        } else {
+            TOOL_W + 7.
+        };
         let drag_min = if split { 8. } else { 24. };
         let max_rail = (width - lead - tools - drag_min).max(0.);
-        let badge = (content > max_rail).then(|| labels.len().to_string());
+        let badge = (show_secondary_tools && content > max_rail).then(|| labels.len().to_string());
         let badge_w = badge
             .as_ref()
             .map_or(0., |count| 10. + count.len() as f32 * 6.);
-        let rail_w = content.min((max_rail - badge_w).max(0.));
+        let rail_w = effective_content.min((max_rail - badge_w).max(0.));
         let bar = self.tabs_bar.bar_mut(pane);
         bar.trigger_right = x + lead + rail_w + 7. + TOOL_W * 2. + badge_w;
-        bar.sync_track(slots, content, rail_w, active, now);
+        bar.sync_track(slots, effective_content, rail_w, active, now);
         TabGroup {
             pane,
             width,
@@ -578,6 +919,7 @@ impl Workspace {
             labels,
             badge,
             badge_w,
+            show_secondary_tools,
         }
     }
 
@@ -589,6 +931,7 @@ impl Workspace {
             labels,
             badge,
             badge_w,
+            show_secondary_tools,
         } = group;
         let theme = *cx.theme();
         let bar = self.tabs_bar.bar(pane);
@@ -620,20 +963,43 @@ impl Workspace {
                 cx.stop_propagation();
                 cx.notify();
             }));
-        let active = self.pane(pane).active_id;
+        let active = self.pane(pane).active().map(|tab| tab.id);
         let drag = self.tabs_bar.drag;
         let drag_id = drag.tab().filter(|_| drag.dragging()).map(|tab| tab.id);
         let scroll = bar.scroll_x.value();
-        if drag_id != Some(active) && bar.pill_w.value() > 0. {
-            let dx = bar.shifts.get(&active).map_or(0., Tween::value);
+
+        // 跨分屏拖入或侧边栏拖入顶栏时，在目标让位空隙展示平滑滑移的柔和占位胶囊。
+        let insert_alpha = bar.insert_alpha.value();
+        if insert_alpha > 0.01 && bar.insert_w.value() > 4. {
             track = track.child(
                 div()
                     .absolute()
                     .top(px(PILL_TOP))
+                    .left(px(bar.insert_x.value() - scroll))
+                    .h(px(PILL_H))
+                    .w(px(bar.insert_w.value()))
+                    .rounded_full()
+                    .bg(fade(theme.accent.soft, insert_alpha * 0.9))
+                    .border_1()
+                    .border_color(fade(theme.accent.primary, insert_alpha * 0.55)),
+            );
+        }
+
+        if let Some(active_id) = active
+            && drag_id != Some(active_id)
+            && bar.pill_w.value() > 0.
+        {
+            let dx = bar.shifts.get(&active_id).map_or(0., Tween::value);
+            let enter_t = bar.enter.get(&active_id).map_or(1., Tween::value);
+            track = track.child(
+                div()
+                    .absolute()
+                    .top(px(PILL_TOP + (1. - enter_t) * 4.))
                     .left(px(bar.pill_x.value() + dx - scroll))
                     .h(px(PILL_H))
                     .w(px(bar.pill_w.value()))
                     .rounded_full()
+                    .opacity(enter_t)
                     .bg(theme.surfaces.tab_active_bg),
             );
         }
@@ -644,9 +1010,21 @@ impl Workspace {
             let hovered = bar.hovered_tab == Some(id);
             let dx = bar.shifts.get(&id).map_or(0., Tween::value);
             let mut x = slot.x + dx - scroll;
-            let inline = matches!(drag, TabDragPhase::InlineDrag { tab, .. } if tab.id == id);
-            if let TabDragPhase::InlineDrag { tab, pointer, .. } = drag
-                && inline
+            let same_pane_inline = matches!(
+                drag,
+                TabDragPhase::BarDrag {
+                    tab,
+                    target_pane,
+                    ..
+                } if tab.id == id && target_pane == pane
+            );
+            let floating_elsewhere = drag_source && !same_pane_inline;
+            if floating_elsewhere {
+                // 已跨出源栏或进入分屏拖放区：源槽位已由相邻标签收口，不再留下残影。
+                continue;
+            }
+            if let TabDragPhase::BarDrag { tab, pointer, .. } = drag
+                && same_pane_inline
             {
                 x = f32::from(pointer.x - bar.viewport_bounds.get().left()) - tab.grab_offset_x;
             }
@@ -654,8 +1032,8 @@ impl Workspace {
                 .checked_sub(1)
                 .and_then(|i| labels.get(i))
                 .is_some_and(|prev| {
-                    id != active
-                        && prev.id != active
+                    Some(id) != active
+                        && Some(prev.id) != active
                         && !hovered
                         && bar.hovered_tab != Some(prev.id)
                         && !drag_source
@@ -672,20 +1050,24 @@ impl Workspace {
                         .bg(theme.borders.tab_divider),
                 );
             }
-            let opacity = bar.close_fade.get(&id).map_or(0., Tween::value);
+            let close_opacity = bar.close_fade.get(&id).map_or(0., Tween::value);
+            let enter_t = bar.enter.get(&id).map_or(1., Tween::value);
+            let pulse_t = bar.pulse.get(&id).map_or(0., Tween::value);
             let pill = render_pill(
                 label,
                 pane,
                 x,
-                id == active,
+                Some(id) == active,
                 hovered,
-                opacity,
+                close_opacity,
+                enter_t,
+                pulse_t,
                 drag_source,
-                inline,
+                same_pane_inline,
                 bar,
                 cx,
             );
-            if inline {
+            if same_pane_inline {
                 inline_pill = Some(pill);
             } else {
                 track = track.child(pill);
@@ -730,49 +1112,51 @@ impl Workspace {
                                 this.new_tab(pane, window, cx)
                             })),
                     )
-                    .child(
-                        tool_button(
-                            ("tab-more", pane_key),
-                            icons::CHEVRON_DOWN,
-                            "更多标签",
-                            TOOL_W + badge_w,
-                            cx,
-                        )
-                        .when(list_open, |el| el.bg(theme.accent.soft))
-                        .when_some(badge, |el, count| {
-                            el.child(
-                                div()
-                                    .px(px(4.))
-                                    .rounded_full()
-                                    .bg(theme.accent.soft)
-                                    .text_color(theme.accent.primary)
-                                    .text_size(px(10.))
-                                    .child(count),
+                    .when(show_secondary_tools, |el| {
+                        el.child(
+                            tool_button(
+                                ("tab-more", pane_key),
+                                icons::CHEVRON_DOWN,
+                                "更多标签",
+                                TOOL_W + badge_w,
+                                cx,
                             )
-                        })
-                        .child(
-                            canvas(move |bounds, _, _| trigger.set(bounds), |_, _, _, _| ())
-                                .absolute()
-                                .inset_0(),
+                            .when(list_open, |el| el.bg(theme.accent.soft))
+                            .when_some(badge, |el, count| {
+                                el.child(
+                                    div()
+                                        .px(px(4.))
+                                        .rounded_full()
+                                        .bg(theme.accent.soft)
+                                        .text_color(theme.accent.primary)
+                                        .text_size(px(10.))
+                                        .child(count),
+                                )
+                            })
+                            .child(
+                                canvas(move |bounds, _, _| trigger.set(bounds), |_, _, _, _| ())
+                                    .absolute()
+                                    .inset_0(),
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.tabs_bar.set_menu(TabMenu::List(pane));
+                                    this.workspace_focus.focus(window);
+                                    cx.notify();
+                                },
+                            )),
                         )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.tabs_bar.set_menu(TabMenu::List(pane));
-                                this.workspace_focus.focus(window);
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        tool_button(("tab-split", pane_key), split_icon, split_tip, TOOL_W, cx)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if split {
-                                    this.merge_pane_into_other(pane, window, cx);
-                                } else {
-                                    this.toggle_split(window, cx);
-                                }
-                            })),
-                    ),
+                        .child(
+                            tool_button(("tab-split", pane_key), split_icon, split_tip, TOOL_W, cx)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if split {
+                                        this.merge_pane_into_other(pane, window, cx);
+                                    } else {
+                                        this.toggle_split(window, cx);
+                                    }
+                                })),
+                        )
+                    }),
             )
             .child(drag_area(("tabs-drag-area", pane_key), &owner).flex_1())
             .into_any_element()
@@ -798,13 +1182,19 @@ impl Workspace {
             .borrow()
             .get(&id)
             .map_or(0., |bounds| f32::from(event.position.x - bounds.left()));
+        let width = bar
+            .slots
+            .get(orig_index)
+            .map_or(110., |slot| slot.width);
         self.tabs_bar.close_menu();
+        self.tabs_bar.ghost_y.set_target(PILL_TOP, Instant::now(), true);
         self.tabs_bar.drag = TabDragPhase::Pending(DragTab {
             pane,
             id,
             start: event.position,
             grab_offset_x,
             orig_index,
+            width,
         });
         self.workspace_focus.focus(window);
         cx.notify();
@@ -832,8 +1222,10 @@ impl Workspace {
         {
             return true;
         }
+        let now = Instant::now();
         let stage = self.split.stage_bounds.get();
-        if pointer.y >= stage.top() + px(8.) && stage.contains(&pointer) {
+        let can_split_drop = self.split.enabled || self.left.tabs.len() > 1;
+        if can_split_drop && pointer.y >= stage.top() + px(8.) && stage.contains(&pointer) {
             let width = f32::from(stage.size.width);
             let left = width
                 * if self.split.enabled {
@@ -852,20 +1244,40 @@ impl Workspace {
                 (left, width - left)
             };
             let fresh = !matches!(self.tabs_bar.drag, TabDragPhase::SplitDrop { .. });
-            let now = Instant::now();
             self.tabs_bar.drop_x.set_target(x, now, fresh);
             self.tabs_bar.drop_w.set_target(w, now, fresh);
+            self.tabs_bar.drop_alpha.set_target(1., now, false);
+            self.tabs_bar
+                .ghost_y
+                .set_target(f32::from(pointer.y) - PILL_H * 0.5, now, false);
             self.tabs_bar.drag = TabDragPhase::SplitDrop {
                 tab,
                 pointer,
                 target_side,
             };
         } else {
-            let bar = self.tabs_bar.bar(tab.pane);
-            let x = f32::from(pointer.x - bar.viewport_bounds.get().left());
-            let target_index = inline_index(&bar.slots, tab, x, bar.scroll_x.value());
-            self.tabs_bar.drag = TabDragPhase::InlineDrag {
+            let target_pane = if self.split.enabled {
+                if f32::from(pointer.x) < self.tabs_bar.split_rule_x {
+                    PaneId::Left
+                } else {
+                    PaneId::Right
+                }
+            } else {
+                PaneId::Left
+            };
+            let bar = self.tabs_bar.bar(target_pane);
+            let rail_left = f32::from(bar.viewport_bounds.get().left());
+            let x = f32::from(pointer.x) - rail_left;
+            let target_index = if target_pane == tab.pane {
+                inline_index(&bar.slots, tab, x, bar.scroll_x.value())
+            } else {
+                insert_index(&bar.slots, tab.width, x, bar.scroll_x.value(), tab.grab_offset_x)
+            };
+            self.tabs_bar.drop_alpha.set_target(0., now, false);
+            self.tabs_bar.ghost_y.set_target(PILL_TOP, now, false);
+            self.tabs_bar.drag = TabDragPhase::BarDrag {
                 tab,
+                target_pane,
                 pointer,
                 target_index,
             };
@@ -881,6 +1293,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> bool {
         let drag = std::mem::take(&mut self.tabs_bar.drag);
+        self.tabs_bar.drop_alpha.set_target(0., Instant::now(), false);
         match drag {
             TabDragPhase::Idle => return false,
             TabDragPhase::Pending(tab) => {
@@ -895,12 +1308,20 @@ impl Workspace {
                     self.activate_tab(tab.id, window, cx);
                 }
             }
-            TabDragPhase::InlineDrag {
-                tab, target_index, ..
+            TabDragPhase::BarDrag {
+                tab,
+                target_pane,
+                target_index,
+                ..
             } => {
-                self.move_tab_to_pane(tab.id, tab.pane, target_index, window, cx);
-                // 已按预览的槽位提交，清除旧顺序的偏移。
-                self.tabs_bar.bar_mut(tab.pane).shifts.clear();
+                self.move_tab_to_pane(tab.id, target_pane, target_index, window, cx);
+                // 已按预览槽位提交，清除旧顺序的偏移。
+                self.tabs_bar.left.shifts.clear();
+                self.tabs_bar.right.shifts.clear();
+                self.tabs_bar
+                    .bar_mut(target_pane)
+                    .insert_alpha
+                    .set_target(0., Instant::now(), true);
             }
             TabDragPhase::SplitDrop {
                 tab, target_side, ..
@@ -918,11 +1339,8 @@ impl Workspace {
                         .map(|tab| tab.id);
                     if let Some(neighbor) = neighbor {
                         self.move_tab_to_pane(neighbor, PaneId::Right, 0, window, cx);
-                    } else {
-                        self.enable_split();
-                        self.create_tab(PaneId::Right, window, cx);
+                        self.activate_tab(tab.id, window, cx);
                     }
-                    self.activate_tab(tab.id, window, cx);
                 } else if tab.pane != target_side {
                     self.move_tab_to_pane(
                         tab.id,
@@ -932,36 +1350,187 @@ impl Workspace {
                         cx,
                     );
                 }
+                self.tabs_bar.left.shifts.clear();
+                self.tabs_bar.right.shifts.clear();
             }
         }
         cx.notify();
         true
     }
 
+    pub(super) fn handle_sidebar_drag_move(
+        &mut self,
+        event: &DragMoveEvent<DraggedEntry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pointer = event.event.position;
+        // 指针移出当前 Pumice 窗口边界时，无缝交接给 Windows 原生 OLE 拖放（支持文件与文件夹）。
+        if event.event.pressed_button == Some(MouseButton::Left)
+            && crate::ui::external_drag::is_outside_viewport(pointer, window.viewport_size())
+        {
+            let path = event.drag(cx).path.clone();
+            self.begin_external_file_drag(path, window, cx);
+            return;
+        }
+        let drag = event.drag(cx);
+        if drag.is_dir || !drag.editable {
+            if self.tabs_bar.clear_sidebar_drop() {
+                cx.notify();
+            }
+            return;
+        }
+        let sb_bounds = self.sidebar.read(cx).state.sidebar_bounds.get();
+        if self.sidebar.read(cx).visible && sb_bounds.contains(&pointer) {
+            if self.tabs_bar.clear_sidebar_drop() {
+                cx.notify();
+            }
+            return;
+        }
+        let now = Instant::now();
+        let stage = self.split.stage_bounds.get();
+        let theme = *cx.theme();
+        let pill_width = pill_width_for_name(drag.name.clone().into(), false, window, theme);
+        let wrapper_left = self.tabs_bar.wrapper_left;
+        let wrapper_right = wrapper_left + self.tabs_bar.wrapper_width;
+
+        if pointer.y < stage.top() + px(8.)
+            && f32::from(pointer.x) >= wrapper_left
+            && f32::from(pointer.x) <= wrapper_right
+        {
+            let pane = if self.split.enabled {
+                if f32::from(pointer.x) < self.tabs_bar.split_rule_x {
+                    PaneId::Left
+                } else {
+                    PaneId::Right
+                }
+            } else {
+                PaneId::Left
+            };
+            let bar = self.tabs_bar.bar(pane);
+            let rail_left = if f32::from(bar.viewport_bounds.get().size.width) > 0. {
+                f32::from(bar.viewport_bounds.get().left())
+            } else if pane == PaneId::Right && self.split.enabled {
+                self.tabs_bar.split_rule_x + SPLIT_RIGHT_LEAD
+            } else {
+                wrapper_left
+            };
+            let rel_x = f32::from(pointer.x) - rail_left;
+            let index = insert_index(&bar.slots, pill_width, rel_x, bar.scroll_x.value(), pill_width * 0.5);
+            self.tabs_bar.drop_alpha.set_target(0., now, false);
+            self.tabs_bar.sidebar_drop = Some(SidebarDropPreview {
+                path: drag.path.clone(),
+                pill_width,
+                pointer,
+                target: SidebarDropTarget::TabBar { pane, index },
+            });
+            cx.notify();
+        } else if stage.contains(&pointer) {
+            let width = f32::from(stage.size.width);
+            let rel_x = f32::from(pointer.x - stage.left());
+            let left_w = width * self.split.ratio.value() / 100.;
+            let (zone, x, w) =
+                classify_stage_drop_zone(rel_x, width, self.split.enabled, left_w, self.has_tabs());
+            let fresh = !matches!(
+                self.tabs_bar.sidebar_drop.as_ref().map(|p| &p.target),
+                Some(SidebarDropTarget::Stage { .. })
+            );
+            self.tabs_bar.drop_x.set_target(x, now, fresh);
+            self.tabs_bar.drop_w.set_target(w, now, fresh);
+            self.tabs_bar.drop_alpha.set_target(1., now, false);
+            self.tabs_bar.sidebar_drop = Some(SidebarDropPreview {
+                path: drag.path.clone(),
+                pill_width,
+                pointer,
+                target: SidebarDropTarget::Stage { zone },
+            });
+            cx.notify();
+        } else if self.tabs_bar.clear_sidebar_drop() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn handle_sidebar_drop(
+        &mut self,
+        drag: &DraggedEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let preview = self.tabs_bar.sidebar_drop.take();
+        self.tabs_bar.drop_alpha.set_target(0., Instant::now(), false);
+        self.tabs_bar.left.shifts.clear();
+        self.tabs_bar.right.shifts.clear();
+        self.tabs_bar.left.insert_alpha.set_target(0., Instant::now(), true);
+        self.tabs_bar.right.insert_alpha.set_target(0., Instant::now(), true);
+        if drag.is_dir || !drag.editable {
+            cx.notify();
+            return;
+        }
+        let Some(preview) = preview else {
+            cx.notify();
+            return;
+        };
+        let path = if preview.path == drag.path {
+            preview.path
+        } else {
+            drag.path.clone()
+        };
+        match preview.target {
+            SidebarDropTarget::TabBar { pane, index } => {
+                self.open_or_move_file_to_pane_at(path, pane, index, window, cx);
+            }
+            SidebarDropTarget::Stage { zone } => {
+                self.open_or_move_file_to_stage_zone(path, zone, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn render_split_drop_zone(&self, cx: &App) -> Option<AnyElement> {
-        matches!(self.tabs_bar.drag, TabDragPhase::SplitDrop { .. }).then(|| {
+        let alpha = self.tabs_bar.drop_alpha.value();
+        let active = matches!(self.tabs_bar.drag, TabDragPhase::SplitDrop { .. })
+            || matches!(
+                self.tabs_bar.sidebar_drop.as_ref().map(|p| &p.target),
+                Some(SidebarDropTarget::Stage { .. })
+            );
+        if !active && alpha <= 0.01 {
+            return None;
+        }
+        let theme = *cx.theme();
+        Some(
             div()
                 .absolute()
                 .top_0()
                 .bottom_0()
                 .left(px(self.tabs_bar.drop_x.value()))
                 .w(px(self.tabs_bar.drop_w.value()))
-                .bg(cx.theme().states.drop_zone_bg)
-                .into_any_element()
-        })
+                .opacity(alpha)
+                .bg(theme.states.drop_zone_bg)
+                .border_1()
+                .border_color(fade(theme.accent.primary, 0.35))
+                .into_any_element(),
+        )
     }
 
     pub(super) fn render_drag_ghost(&self, cx: &App) -> Option<AnyElement> {
-        let TabDragPhase::SplitDrop { tab, pointer, .. } = self.tabs_bar.drag else {
-            return None;
+        let (tab, pointer) = match self.tabs_bar.drag {
+            TabDragPhase::SplitDrop { tab, pointer, .. } => (tab, pointer),
+            TabDragPhase::BarDrag {
+                tab,
+                target_pane,
+                pointer,
+                ..
+            } if target_pane != tab.pane => (tab, pointer),
+            _ => return None,
         };
         let document = self.tab_by_id(tab.id)?;
         let theme = *cx.theme();
+        let top = self.tabs_bar.ghost_y.value();
         Some(
             div()
                 .absolute()
                 .left(pointer.x - px(tab.grab_offset_x))
-                .top(pointer.y - px(PILL_H * 0.5))
+                .top(px(top))
                 .h(px(PILL_H))
                 .px(px(PAD_LEFT))
                 .flex()
@@ -969,9 +1538,13 @@ impl Workspace {
                 .gap(px(PART_GAP))
                 .rounded_full()
                 .bg(theme.surfaces.tab_active_bg)
+                .border_1()
+                .border_color(fade(theme.accent.primary, 0.45))
+                .shadow(theme.shadow_card())
                 .text_size(px(TAB_FONT))
+                .text_color(theme.text.primary)
                 .whitespace_nowrap()
-                .opacity(0.92)
+                .opacity(0.95)
                 .child(icons::icon(icons::FILE, FILE_ICON, theme.accent.primary))
                 .child(document.doc.display_name())
                 .into_any_element(),
@@ -986,6 +1559,7 @@ struct TabGroup {
     labels: Vec<TabLabel>,
     badge: Option<String>,
     badge_w: f32,
+    show_secondary_tools: bool,
 }
 
 fn tool_button(
@@ -1027,7 +1601,9 @@ fn render_pill(
     x: f32,
     active: bool,
     hovered: bool,
-    opacity: f32,
+    close_opacity: f32,
+    enter_t: f32,
+    pulse_t: f32,
     drag_source: bool,
     inline: bool,
     bar: &PaneBarAnim,
@@ -1040,7 +1616,7 @@ fn render_pill(
     let pill = div()
         .id(element_id.clone())
         .absolute()
-        .top(px(PILL_TOP))
+        .top(px(PILL_TOP + (1. - enter_t) * 4.))
         .left(px(x))
         .w(px(label.width))
         .h(px(PILL_H))
@@ -1053,6 +1629,7 @@ fn render_pill(
         .rounded_full()
         .whitespace_nowrap()
         .text_size(px(TAB_FONT))
+        .opacity(enter_t)
         .text_color(if active || hovered {
             theme.text.primary
         } else {
@@ -1060,12 +1637,17 @@ fn render_pill(
         })
         .when(inline, |el| {
             el.bg(theme.surfaces.tab_active_bg)
+                .shadow(theme.shadow_card())
                 .cursor(CursorStyle::ClosedHand)
         })
         .when(hovered && !active && !drag_source, |el| {
             el.bg(theme.states.tab_hover)
         })
-        .when(drag_source && !inline, |el| el.opacity(0.32))
+        .when(pulse_t > 0.01, |el| {
+            el.bg(fade(theme.accent.soft, pulse_t))
+                .border_1()
+                .border_color(fade(theme.accent.primary, pulse_t * 0.65))
+        })
         .child(
             canvas(
                 move |rect, _, _| {
@@ -1117,7 +1699,7 @@ fn render_pill(
         .child(close_slot(
             id,
             hovered && !drag_source,
-            opacity,
+            close_opacity,
             "tab-close",
             cx,
         ));
@@ -1291,7 +1873,7 @@ impl Workspace {
         } else {
             (TOOL_W - BAR_H) * 0.5
         };
-        let active = self.pane(pane).active_id;
+        let active = self.pane(pane).active().map(|tab| tab.id);
         let inner = div()
             .id("tab-list-scroll")
             .w(px(width - 10.))
@@ -1316,7 +1898,7 @@ impl Workspace {
                     .text_size(px(TAB_FONT))
                     .text_color(theme.text.primary)
                     .cursor(CursorStyle::PointingHand)
-                    .when(id == active, |el| el.bg(theme.accent.soft))
+                    .when(Some(id) == active, |el| el.bg(theme.accent.soft))
                     .hover(move |s| s.bg(theme.states.tab_hover))
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         if *hovered {
@@ -1452,8 +2034,9 @@ mod tests {
     use gpui::{point, px};
 
     use super::{
-        DragTab, LEFT_CONTROLS_W, PaneId, TabId, TabSlot, WINDOW_CONTROLS_W, inline_index,
-        overflow_edges, split_bar_layout, title_spacer_width, visible_scroll,
+        BarDragEffect, DragTab, LEFT_CONTROLS_W, PaneId, StageDropZone, TabId, TabSlot,
+        WINDOW_CONTROLS_W, classify_stage_drop_zone, inline_index, insert_index, overflow_edges,
+        slot_shift, split_bar_layout, title_spacer_width, visible_scroll,
     };
 
     #[test]
@@ -1503,10 +2086,88 @@ mod tests {
             orig_index: 0,
             start: point(px(0.), px(0.)),
             grab_offset_x: 25.,
+            width: 50.,
         };
         assert_eq!(inline_index(&slots, tab, 116., 0.), 0);
         assert_eq!(inline_index(&slots, tab, 117., 0.), 1);
         assert_eq!(inline_index(&slots, tab, 165., 60.), 2);
+    }
+
+    #[test]
+    fn cross_pane_insert_index_and_slot_shifts_handle_leaving_and_entering() {
+        let slots = [
+            TabSlot {
+                id: TabId(10),
+                x: 0.,
+                width: 80.,
+            },
+            TabSlot {
+                id: TabId(11),
+                x: 84.,
+                width: 100.,
+            },
+            TabSlot {
+                id: TabId(12),
+                x: 188.,
+                width: 70.,
+            },
+        ];
+        // 指针中点分别落在第 0、1、2、3 槽位。
+        assert_eq!(insert_index(&slots, 90., 20., 0., 45.), 0);
+        assert_eq!(insert_index(&slots, 90., 45., 0., 45.), 1);
+        assert_eq!(insert_index(&slots, 90., 140., 0., 45.), 2);
+        assert_eq!(insert_index(&slots, 90., 240., 0., 45.), 3);
+        assert_eq!(insert_index(&slots, 90., 140., 100., 45.), 3);
+
+        // 源栏收口：原索引之后的胶囊左移。
+        let leaving = BarDragEffect::Leaving {
+            from: 1,
+            distance: 94.,
+        };
+        assert_eq!(slot_shift(0, leaving), 0.);
+        assert_eq!(slot_shift(1, leaving), 0.);
+        assert_eq!(slot_shift(2, leaving), -94.);
+
+        // 目标栏让位：目标索引及之后的胶囊右移。
+        let entering = BarDragEffect::Entering {
+            to: 1,
+            width: 90.,
+            distance: 94.,
+        };
+        assert_eq!(slot_shift(0, entering), 0.);
+        assert_eq!(slot_shift(1, entering), 94.);
+        assert_eq!(slot_shift(2, entering), 94.);
+    }
+
+    #[test]
+    fn stage_drop_zone_splits_edges_in_single_pane_and_halves_in_split_mode() {
+        // 0 标签时任意位置均为整区打开。
+        assert_eq!(
+            classify_stage_drop_zone(10., 1000., false, 500., false),
+            (StageDropZone::Full, 0., 1000.)
+        );
+        // 单栏三区：左 28% 分左，中间 44% 整区，右 28% 分右。
+        assert_eq!(
+            classify_stage_drop_zone(200., 1000., false, 500., true),
+            (StageDropZone::SplitLeft, 0., 500.)
+        );
+        assert_eq!(
+            classify_stage_drop_zone(500., 1000., false, 500., true),
+            (StageDropZone::Full, 0., 1000.)
+        );
+        assert_eq!(
+            classify_stage_drop_zone(800., 1000., false, 500., true),
+            (StageDropZone::SplitRight, 500., 500.)
+        );
+        // 双栏模式按实际分屏宽度划分左右半区。
+        assert_eq!(
+            classify_stage_drop_zone(350., 1000., true, 400., true),
+            (StageDropZone::Pane(PaneId::Left), 0., 400.)
+        );
+        assert_eq!(
+            classify_stage_drop_zone(450., 1000., true, 400., true),
+            (StageDropZone::Pane(PaneId::Right), 400., 600.)
+        );
     }
 
     #[test]

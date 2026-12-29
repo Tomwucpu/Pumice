@@ -373,7 +373,7 @@ pub fn render_word_count_popover(
                 .on_click(move |_, window, cx| {
                     owner_select.update(cx, |this, cx| {
                         this.content_footer.select_metric(metric, cx);
-                        this.active_editor().read(cx).focus_view(window);
+                        this.focus_active_editor(window, cx);
                     });
                 })
                 .child(

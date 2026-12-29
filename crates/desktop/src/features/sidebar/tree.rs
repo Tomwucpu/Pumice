@@ -219,6 +219,7 @@ impl SidebarView {
             path: path.clone(),
             name: entry.name.clone(),
             is_dir,
+            editable: entry.editable,
         };
         let target_ctx = if is_dir {
             ContextTarget::Folder(path.clone())
@@ -227,6 +228,7 @@ impl SidebarView {
         };
         let click_entry = entry.clone();
         let row_path = path.clone();
+        let mid_path = path.clone();
         let drop_dir = if is_dir { path.clone() } else { item.parent.clone() };
         let hover_key = key.clone();
 
@@ -283,9 +285,19 @@ impl SidebarView {
                     this.state.focus.focus(window);
                     this.open_entry(&click_entry, cx);
                 }))
+                .when(!is_dir && entry.editable, |el| {
+                    el.on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |_, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(SidebarEvent::OpenFileSilent(mid_path.clone()));
+                        }),
+                    )
+                })
                 .on_drag(drag_payload, move |drag, _, _, cx| {
                     cx.new(|_| DragBadge {
                         label: drag.name.clone().into(),
+                        is_dir: drag.is_dir,
                     })
                 })
                 .drag_over::<DraggedEntry>(move |style, _, _, _| {
@@ -408,6 +420,13 @@ impl SidebarView {
                 let lit = active_t.max(hover_t);
                 let hover_key = key.clone();
                 let click_path = path.clone();
+                let mid_path = path.clone();
+                let drag_payload = DraggedEntry {
+                    path: path.clone(),
+                    name: name.clone(),
+                    is_dir: false,
+                    editable: true,
+                };
                 let recent_tip_id = ElementId::from(("recent-doc-tip", index));
                 let path_tip: SharedString = path.display().to_string().into();
 
@@ -426,6 +445,19 @@ impl SidebarView {
                     .on_hover(cx.listener(move |this, &hovered, _, cx| {
                         this.set_item_hover(hover_key.clone(), hovered, cx);
                     }))
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |_, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(SidebarEvent::OpenFileSilent(mid_path.clone()));
+                        }),
+                    )
+                    .on_drag(drag_payload, move |drag, _, _, cx| {
+                        cx.new(|_| DragBadge {
+                            label: drag.name.clone().into(),
+                            is_dir: false,
+                        })
+                    })
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(SidebarEvent::OpenFile(click_path.clone()));
                     }))

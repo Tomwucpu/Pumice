@@ -42,13 +42,16 @@ impl SidebarView {
         }
     }
 
-    pub(super) fn sync_hover_from_window(&mut self, window: &Window) {
+    pub fn sync_hover_from_window(&mut self, window: &Window) {
         let bounds = self.state.sidebar_bounds.get();
         let inside = self.visible
             && bounds.size.width > px(0.)
             && bounds.size.height > px(0.)
             && bounds.contains(&window.mouse_position());
         self.state.hovered = inside;
+        if !inside {
+            self.state.footer_hovered = false;
+        }
     }
 
     fn clear_background_hovers(&mut self, cx: &mut Context<Self>) {

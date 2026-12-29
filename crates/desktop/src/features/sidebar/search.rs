@@ -174,6 +174,7 @@ impl SidebarView {
         for (g_idx, group) in groups.iter().enumerate() {
             let collapsed = self.state.search_collapsed.contains(&group.path);
             let group_path = group.path.clone();
+            let mid_group_path = group.path.clone();
             let head_key: SharedString = format!("search-group:{g_idx}").into();
             let head_t = self.state.item_hover.progress(&head_key);
             let hover_head_key = head_key.clone();
@@ -192,6 +193,13 @@ impl SidebarView {
                 .on_hover(cx.listener(move |this, &hovered, _, cx| {
                     this.set_item_hover(hover_head_key.clone(), hovered, cx);
                 }))
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(SidebarEvent::OpenFileSilent(mid_group_path.clone()));
+                    }),
+                )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if !this.state.search_collapsed.remove(&group_path) {
                         this.state.search_collapsed.insert(group_path.clone());
@@ -233,6 +241,7 @@ impl SidebarView {
                     let hit_t = self.state.item_hover.progress(&hit_key);
                     let hover_hit_key = hit_key.clone();
                     let target_path = group.path.clone();
+                    let mid_target_path = group.path.clone();
                     let byte_offset = hit.byte_offset;
                     let styled = styled_search_line(&hit.line_text, &hit.highlight, theme);
 
@@ -251,6 +260,16 @@ impl SidebarView {
                             .on_hover(cx.listener(move |this, &hovered, _, cx| {
                                 this.set_item_hover(hover_hit_key.clone(), hovered, cx);
                             }))
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(move |_, _, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.emit(SidebarEvent::OpenFileAtSilent {
+                                        path: mid_target_path.clone(),
+                                        offset: byte_offset,
+                                    });
+                                }),
+                            )
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.emit(SidebarEvent::OpenFileAt {
                                     path: target_path.clone(),

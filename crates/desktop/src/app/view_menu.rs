@@ -13,6 +13,7 @@ const MENU_LEFT_FALLBACK: f32 = 74.;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ViewMenuProps {
+    pub has_doc: bool,
     pub sidebar_visible: bool,
     pub sidebar_outline: bool,
     pub sidebar_search: bool,
@@ -181,8 +182,9 @@ impl ViewMenuState {
             // 组 2
             .child(
                 MenuItem::new("vm-source", "源代码模式")
-                    .checkmark(props.source_mode)
-                    .selected(props.source_mode)
+                    .disabled(!props.has_doc)
+                    .checkmark(props.has_doc && props.source_mode)
+                    .selected(props.has_doc && props.source_mode)
                     .shortcut(cx.shortcut_text(ShortcutCommandId::ViewToggleSource))
                     .on_click(move |_, window, cx| {
                         e_source.update(cx, |this, cx| {
@@ -193,8 +195,9 @@ impl ViewMenuState {
             )
             .child(
                 MenuItem::new("vm-readonly", "只读模式")
-                    .checkmark(props.readonly)
-                    .selected(props.readonly)
+                    .disabled(!props.has_doc)
+                    .checkmark(props.has_doc && props.readonly)
+                    .selected(props.has_doc && props.readonly)
                     .shortcut(cx.shortcut_text(ShortcutCommandId::ViewTogglePreviewMode))
                     .on_click(move |_, window, cx| {
                         e_readonly.update(cx, |this, cx| {

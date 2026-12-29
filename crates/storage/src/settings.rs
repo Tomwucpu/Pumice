@@ -926,6 +926,9 @@ pub struct WorkspaceSessionSettings {
     pub active_left: Option<usize>,
     pub active_right: Option<usize>,
     pub split_ratio: f32,
+    /// 上次正常关窗时是否显式处于 0 标签空工作区（旧配置缺失时默认为 `false`）。
+    #[serde(default)]
+    pub empty_session: bool,
 }
 
 impl Default for WorkspaceSessionSettings {
@@ -936,6 +939,7 @@ impl Default for WorkspaceSessionSettings {
             active_left: None,
             active_right: None,
             split_ratio: DEFAULT_SPLIT_RATIO,
+            empty_session: false,
         }
     }
 }
@@ -1668,5 +1672,20 @@ mod tests {
             huge.clamped_size(Some(1920.0), Some(1040.0)),
             (1920.0, 1040.0)
         );
+    }
+
+    #[test]
+    fn workspace_session_empty_flag_is_backward_compatible() {
+        let legacy: Settings = serde_json::from_str(
+            r#"{"workspace_session":{"left_tabs":[],"right_tabs":[],"split_ratio":50.0}}"#,
+        )
+        .unwrap();
+        assert!(!legacy.workspace_session.empty_session);
+
+        let mut empty = Settings::default();
+        empty.workspace_session.empty_session = true;
+        let encoded = serde_json::to_string(&empty).unwrap();
+        let decoded: Settings = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.workspace_session.empty_session);
     }
 }

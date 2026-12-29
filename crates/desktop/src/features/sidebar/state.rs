@@ -18,6 +18,7 @@ use pumice_storage::{
 use crate::ui::{
     Field, SmoothScrollHandle,
     anim::{self, ActiveAnimator, HoverAnimator},
+    icons,
     theme::{ActiveTheme, metrics},
 };
 
@@ -34,25 +35,41 @@ pub struct DraggedEntry {
     pub path: PathBuf,
     pub name: String,
     pub is_dir: bool,
+    pub editable: bool,
 }
 
 pub(super) struct DragBadge {
     pub(super) label: SharedString,
+    pub(super) is_dir: bool,
 }
 
 impl Render for DragBadge {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         div()
-            .px(px(10.))
-            .py(px(5.))
-            .rounded(px(6.))
-            .bg(theme.surfaces.panel_bg)
+            .h(px(28.))
+            .px(px(11.))
+            .rounded_full()
+            .bg(theme.surfaces.tab_active_bg)
             .border_1()
             .border_color(theme.accent.primary)
-            .text_size(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .whitespace_nowrap()
+            .text_size(px(12.2))
             .text_color(theme.text.primary)
             .shadow(theme.shadow_card())
+            .opacity(0.95)
+            .child(icons::icon(
+                if self.is_dir {
+                    icons::FOLDER
+                } else {
+                    icons::FILE
+                },
+                13.,
+                theme.accent.primary,
+            ))
             .child(self.label.clone())
     }
 }
@@ -159,6 +176,7 @@ pub struct SidebarState {
     pub(super) library_heights_width: Cell<f32>,
     pub library_loading: bool,
     pub hovered: bool,
+    pub footer_hovered: bool,
     pub footer_menu_open: bool,
     pub context_menu: Option<ContextMenuState>,
     pub inline_edit: Option<InlineEdit>,
@@ -209,6 +227,7 @@ impl SidebarState {
             library_heights_width: Cell::new(0.0),
             library_loading: false,
             hovered: false,
+            footer_hovered: false,
             footer_menu_open: false,
             context_menu: None,
             inline_edit: None,
@@ -248,6 +267,7 @@ impl SidebarState {
 
     pub fn footer_visible(&self) -> bool {
         self.hovered
+            || self.footer_hovered
             || self.footer_menu_open
             || self.context_menu.is_some()
             || self.root.is_none()

@@ -5,6 +5,7 @@ mod content_footer;
 mod drop;
 mod editor_context_menu;
 mod editor_toolbar;
+mod empty_workspace;
 mod file_menu;
 mod files;
 mod find_bar;

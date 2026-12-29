@@ -214,7 +214,7 @@ pub fn merge_pane_tabs<T>(
 #[derive(Debug, PartialEq, Eq)]
 pub enum EmptyPaneAction {
     Keep,
-    NewBlank,
+    ClearEmpty,
     Collapse(PaneId),
 }
 
@@ -222,7 +222,7 @@ pub fn after_tab_removal(split: bool, left_empty: bool, right_empty: bool) -> Em
     match (split, left_empty, right_empty) {
         (true, true, false) => EmptyPaneAction::Collapse(PaneId::Right),
         (true, false, true) => EmptyPaneAction::Collapse(PaneId::Left),
-        (_, true, true) => EmptyPaneAction::NewBlank,
+        (_, true, true) => EmptyPaneAction::ClearEmpty,
         _ => EmptyPaneAction::Keep,
     }
 }
@@ -985,9 +985,9 @@ mod tests {
     }
 
     #[test]
-    fn files_collapse_only_the_empty_side_and_keep_the_last_window() {
+    fn files_collapse_only_the_empty_side_and_clear_when_all_tabs_closed() {
         use EmptyPaneAction::*;
-        assert_eq!(after_tab_removal(false, true, true), NewBlank);
+        assert_eq!(after_tab_removal(false, true, true), ClearEmpty);
         assert_eq!(after_tab_removal(false, false, true), Keep);
         assert_eq!(
             after_tab_removal(true, true, false),

@@ -86,7 +86,7 @@ pub(super) fn build_tab(
     });
 
     let events = cx.subscribe_in(&editor, window, move |this, _, event, window, cx| {
-        let active = this.active_tab().id == id;
+        let active = this.active_tab_id() == Some(id);
         match event {
             EditorEvent::OutlineChanged(entries) if active => {
                 this.outline.update(cx, |o, cx| o.sync(entries.clone(), cx));
@@ -140,7 +140,7 @@ pub(super) fn build_tab(
             EditorEvent::Notice(msg) if active => this.note(msg.clone(), cx),
             EditorEvent::OpenContextMenu(req) => {
                 this.focus_editor_tab(id, window, cx);
-                if this.active_tab().id == id {
+                if this.active_tab_id() == Some(id) {
                     this.open_editor_context_menu(req.clone(), window, cx);
                 }
             }
@@ -148,7 +148,7 @@ pub(super) fn build_tab(
         }
     });
     let observer = cx.observe(&editor, move |this, ed, cx| {
-        if this.active_tab().id == id
+        if this.active_tab_id() == Some(id)
             && this.session.settings.display.show_toolbar
             && !this.editor_toolbar.hint_mode
         {
@@ -188,19 +188,33 @@ impl Workspace {
         }
     }
 
-    pub(in crate::app) fn active_tab(&self) -> &DocumentTab {
-        self.pane(self.split.focused)
-            .active()
-            .expect("焦点分屏至少有一个标签")
+    pub(in crate::app) fn has_tabs(&self) -> bool {
+        !self.left.tabs.is_empty() || !self.right.tabs.is_empty()
     }
 
-    pub(super) fn active_tab_mut(&mut self) -> &mut DocumentTab {
-        let id = self.active_tab().id;
-        self.tab_by_id_mut(id).expect("激活标签有效")
+    pub(in crate::app) fn active_tab(&self) -> Option<&DocumentTab> {
+        self.pane(self.split.focused).active()
     }
 
-    pub(in crate::app) fn active_editor(&self) -> &Entity<EditorView> {
-        &self.active_tab().editor
+    pub(super) fn active_tab_mut(&mut self) -> Option<&mut DocumentTab> {
+        let id = self.active_tab_id()?;
+        self.tab_by_id_mut(id)
+    }
+
+    pub(in crate::app) fn active_tab_id(&self) -> Option<TabId> {
+        self.active_tab().map(|tab| tab.id)
+    }
+
+    pub(in crate::app) fn active_editor(&self) -> Option<&Entity<EditorView>> {
+        self.active_tab().map(|tab| &tab.editor)
+    }
+
+    pub(in crate::app) fn focus_active_editor(&self, window: &mut Window, cx: &App) {
+        if let Some(ed) = self.active_editor() {
+            ed.read(cx).focus_view(window);
+        } else {
+            self.workspace_focus.focus(window);
+        }
     }
 
     pub(in crate::app) fn all_tabs(&self) -> impl Iterator<Item = &DocumentTab> {
@@ -243,6 +257,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> TabId {
+        let index = self.pane(pane).tabs.len();
+        self.create_tab_at(pane, index, window, cx)
+    }
+
+    pub(in crate::app) fn create_tab_at(
+        &mut self,
+        pane: PaneId,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> TabId {
         let id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
         let sidebar = self.sidebar.read(cx);
@@ -260,10 +285,12 @@ impl Workspace {
             cx,
         );
         let target = self.pane_mut(pane);
-        if target.tabs.is_empty() {
+        let was_empty = target.tabs.is_empty();
+        let insert_at = index.min(target.tabs.len());
+        target.tabs.insert(insert_at, tab);
+        if was_empty {
             target.active_id = id;
         }
-        target.tabs.push(tab);
         id
     }
 
@@ -276,12 +303,21 @@ impl Workspace {
         if self.session.modal || self.close_sequence.is_some() {
             return;
         }
+        let was_empty = !self.has_tabs();
+        let pane = if was_empty { PaneId::Left } else { pane };
         if pane == PaneId::Right && !self.split.enabled {
             self.enable_split();
         }
         let id = self.create_tab(pane, window, cx);
-        self.switch_tab(pane, id, false, window, cx);
-        self.active_editor().read(cx).focus_view(window);
+        self.tabs_bar.mark_tab_entered(id);
+        if was_empty {
+            self.pane_mut(pane).active_id = id;
+            self.split.focused = pane;
+            self.sync_active_tab(window, cx);
+        } else {
+            self.switch_tab(pane, id, false, window, cx);
+        }
+        self.focus_active_editor(window, cx);
     }
 
     pub(super) fn check_tab_disk(&mut self, id: TabId, cx: &mut Context<Self>) {
@@ -298,7 +334,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_tab().id == id || self.session.modal || self.close_sequence.is_some() {
+        if self.active_tab_id() == Some(id) || self.session.modal || self.close_sequence.is_some() {
             return;
         }
         let Some((pane, _)) = self.pane_of(id) else {
@@ -324,26 +360,31 @@ impl Workspace {
     }
 
     fn leave_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let previous = self.active_tab().id;
-        self.active_editor()
-            .update(cx, |ed, cx| ed.leave_workspace_tab(window, cx));
+        let Some(previous) = self.active_tab_id() else {
+            return;
+        };
+        if let Some(ed) = self.active_editor().cloned() {
+            ed.update(cx, |ed, cx| ed.leave_workspace_tab(window, cx));
+        }
         self.close_editor_context_menu(false, window, cx);
         self.editor_toolbar.close_menus(cx);
         self.content_footer.close_word_count(cx);
         let auto =
             self.session.settings.file.auto_save || self.session.settings.file.auto_save_on_switch;
-        let tab = self.active_tab();
-        if self.close_sequence.is_none()
-            && auto
-            && !tab.doc.conflict
-            && tab.editor.read(cx).editor.doc.is_dirty()
-            && let Some(target) = tab.doc.path.clone()
-        {
+        let auto_save_target = self.active_tab().and_then(|tab| {
+            (self.close_sequence.is_none()
+                && auto
+                && !tab.doc.conflict
+                && tab.editor.read(cx).editor.doc.is_dirty())
+            .then(|| tab.doc.path.clone())
+            .flatten()
+        });
+        if let Some(target) = auto_save_target {
             self.silent_auto_save_to(previous, target, cx);
         }
     }
 
-    fn switch_tab(
+    pub(super) fn switch_tab(
         &mut self,
         pane: PaneId,
         id: TabId,
@@ -351,7 +392,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_tab().id != id {
+        if self.active_tab_id() != Some(id) {
             self.leave_active_tab(window, cx);
             self.pane_mut(pane).active_id = id;
             self.split.focused = pane;
@@ -362,11 +403,43 @@ impl Workspace {
         }
     }
 
+    pub(super) fn sync_empty_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.selection_stats_cache = None;
+        self.selection_stats_pending = None;
+        self.selection_stats_task.take();
+        self.find.close(cx);
+        self.content_footer.close_word_count(cx);
+        self.editor_toolbar.close_menus(cx);
+        self.editor_toolbar.last_snapshot = None;
+        if self.editor_context_menu.open {
+            self.close_editor_context_menu(false, window, cx);
+        }
+        self.rename_modal.close(cx);
+        self.table_modal.close(cx);
+        self.tabs_bar.close_list();
+        self.outline.update(cx, |view, cx| {
+            view.prepare_reset(cx);
+            view.sync(Vec::new(), cx);
+        });
+        let recent = self.session.settings.recent.clone();
+        self.sidebar
+            .update(cx, |view, cx| view.set_active_file(None, recent, cx));
+        self.sync_overlay_blocks(cx);
+        self.update_title(window);
+        cx.notify();
+    }
+
     pub(super) fn sync_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.active_tab().id;
+        let Some(id) = self.active_tab_id() else {
+            self.sync_empty_workspace(window, cx);
+            return;
+        };
         self.check_tab_disk(id, cx);
         self.selection_stats_cache = None;
-        let tab = self.active_tab();
+        let Some(tab) = self.active_tab() else {
+            self.sync_empty_workspace(window, cx);
+            return;
+        };
         let editor = &tab.editor.read(cx).editor;
         let entries = editor.outline.clone();
         let offset = editor.top_offset();
@@ -390,7 +463,7 @@ impl Workspace {
     }
 
     pub(in crate::app) fn toggle_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.modal || self.split.enabled || self.close_sequence.is_some() {
+        if self.session.modal || self.split.enabled || self.close_sequence.is_some() || !self.has_tabs() {
             return;
         }
         if let Some((_, active)) = self.pane_of(self.left.active_id)
@@ -404,6 +477,182 @@ impl Workspace {
         } else {
             self.enable_split();
             self.new_tab(PaneId::Right, window, cx);
+        }
+    }
+
+    /// 侧边栏中键静默打开：在当前焦点分屏末尾追加标签而不切换焦点；
+    /// 若文件已打开则原地轻柔高亮不跳转；若当前为 0 标签空工作区则作为首个标签激活。
+    pub(in crate::app) fn open_file_silent(
+        &mut self,
+        path: PathBuf,
+        caret: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.modal || self.close_sequence.is_some() {
+            return;
+        }
+        let path = std::path::absolute(&path).unwrap_or(path);
+        if let Some(existing_id) = self.find_open_tab(&path) {
+            self.tabs_bar.pulse_tab(existing_id);
+            cx.notify();
+            return;
+        }
+        let was_empty = !self.has_tabs();
+        let pane = if was_empty {
+            PaneId::Left
+        } else {
+            self.split.focused
+        };
+        let id = self.create_tab(pane, window, cx);
+        self.tabs_bar.mark_tab_entered(id);
+        if was_empty {
+            self.pane_mut(pane).active_id = id;
+            self.split.focused = pane;
+            self.workspace_focus.focus(window);
+        }
+        self.start_open(id, path, caret, false, window, cx);
+    }
+
+    /// 侧边栏文件拖放到顶部标签栏指定分屏与槽位：已打开则移动现有标签，未打开则就地插入并激活。
+    pub(in crate::app) fn open_or_move_file_to_pane_at(
+        &mut self,
+        path: PathBuf,
+        target_pane: PaneId,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.modal || self.close_sequence.is_some() {
+            return;
+        }
+        let path = std::path::absolute(&path).unwrap_or(path);
+        if let Some(existing_id) = self.find_open_tab(&path) {
+            if target_pane == PaneId::Right && !self.split.enabled && self.left.tabs.len() <= 1 {
+                self.activate_tab(existing_id, window, cx);
+                return;
+            }
+            self.move_tab_to_pane(existing_id, target_pane, index, window, cx);
+            self.activate_tab(existing_id, window, cx);
+            return;
+        }
+        let was_empty = !self.has_tabs();
+        let pane = if was_empty { PaneId::Left } else { target_pane };
+        if pane == PaneId::Right && !self.split.enabled {
+            self.enable_split();
+        }
+        let id = self.create_tab_at(pane, index, window, cx);
+        self.tabs_bar.mark_tab_entered(id);
+        if was_empty {
+            self.pane_mut(pane).active_id = id;
+            self.split.focused = pane;
+            self.workspace_focus.focus(window);
+            self.sync_active_tab(window, cx);
+        } else {
+            self.switch_tab(pane, id, true, window, cx);
+        }
+        self.start_open(id, path, None, false, window, cx);
+    }
+
+    /// 侧边栏文件拖放到编辑区热区（单栏整区/左分屏/右分屏，双栏左/右半区，0 标签整区）。
+    pub(in crate::app) fn open_or_move_file_to_stage_zone(
+        &mut self,
+        path: PathBuf,
+        zone: crate::app::tabs_bar::StageDropZone,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::app::tabs_bar::StageDropZone;
+        if self.session.modal || self.close_sequence.is_some() {
+            return;
+        }
+        let path = std::path::absolute(&path).unwrap_or(path);
+        match zone {
+            StageDropZone::Full => {
+                self.open_file_in_pane(PaneId::Left, path, None, window, cx);
+            }
+            StageDropZone::Pane(pane) => {
+                if let Some(existing_id) = self.find_open_tab(&path) {
+                    if self.pane_of(existing_id).is_some_and(|(p, _)| p == pane) {
+                        self.activate_tab(existing_id, window, cx);
+                    } else {
+                        let idx = self.pane(pane).tabs.len();
+                        self.move_tab_to_pane(existing_id, pane, idx, window, cx);
+                        self.activate_tab(existing_id, window, cx);
+                    }
+                } else if let Some(reuse) = self.reusable_tab(pane, cx) {
+                    self.switch_tab(pane, reuse, true, window, cx);
+                    self.start_open(reuse, path, None, false, window, cx);
+                } else {
+                    let idx = self.pane(pane).tabs.len();
+                    self.open_or_move_file_to_pane_at(path, pane, idx, window, cx);
+                }
+            }
+            StageDropZone::SplitRight => {
+                if !self.has_tabs() {
+                    self.open_file_in_pane(PaneId::Left, path, None, window, cx);
+                    return;
+                }
+                let idx = self.right.tabs.len();
+                self.open_or_move_file_to_pane_at(path, PaneId::Right, idx, window, cx);
+            }
+            StageDropZone::SplitLeft => {
+                if !self.has_tabs() {
+                    self.open_file_in_pane(PaneId::Left, path, None, window, cx);
+                    return;
+                }
+                if self.split.enabled {
+                    let idx = self.left.tabs.len();
+                    self.open_or_move_file_to_pane_at(path, PaneId::Left, idx, window, cx);
+                    return;
+                }
+                if let Some(existing_id) = self.find_open_tab(&path) {
+                    if self.left.tabs.len() <= 1 {
+                        self.activate_tab(existing_id, window, cx);
+                        return;
+                    }
+                    // 将其余标签迁往右侧分屏，保留目标标签在左侧分屏。
+                    self.leave_active_tab(window, cx);
+                    let mut kept = Vec::with_capacity(1);
+                    let mut moved = Vec::with_capacity(self.left.tabs.len().saturating_sub(1));
+                    let prev_active = self.left.active_id;
+                    for tab in self.left.tabs.drain(..) {
+                        if tab.id == existing_id {
+                            kept.push(tab);
+                        } else {
+                            moved.push(tab);
+                        }
+                    }
+                    let right_active = moved
+                        .iter()
+                        .find(|t| t.id == prev_active)
+                        .or_else(|| moved.first())
+                        .map_or(TabId::default(), |t| t.id);
+                    self.left.tabs = kept;
+                    self.left.active_id = existing_id;
+                    self.right.tabs = moved;
+                    self.right.active_id = right_active;
+                    self.enable_split();
+                    self.split.focused = PaneId::Left;
+                    self.workspace_focus.focus(window);
+                    self.sync_active_tab(window, cx);
+                } else {
+                    // 原左侧已有标签全部迁至右侧，拖入的新文件置入左侧分屏。
+                    self.leave_active_tab(window, cx);
+                    let prev_active = self.left.active_id;
+                    self.right.tabs = std::mem::take(&mut self.left.tabs);
+                    self.right.active_id = prev_active;
+                    self.left.active_id = TabId::default();
+                    let id = self.create_tab_at(PaneId::Left, 0, window, cx);
+                    self.tabs_bar.mark_tab_entered(id);
+                    self.left.active_id = id;
+                    self.enable_split();
+                    self.split.focused = PaneId::Left;
+                    self.workspace_focus.focus(window);
+                    self.sync_active_tab(window, cx);
+                    self.start_open(id, path, None, false, window, cx);
+                }
+            }
         }
     }
 
@@ -646,13 +895,17 @@ impl Workspace {
                 return;
             };
             self.switch_tab(pane, id, true, window, cx);
-            let editor = &self.active_editor().read(cx).editor;
+            let Some(tab) = self.active_tab() else {
+                return;
+            };
+            let editor = &tab.editor.read(cx).editor;
             let version = (editor.generation, editor.doc.revision());
+            let doc_name = tab.doc.display_name();
             self.session.modal = true;
             let reply = window.prompt(
                 PromptLevel::Warning,
                 "保存对文档的修改？",
-                Some(&self.active_tab().doc.display_name()),
+                Some(&doc_name),
                 &["保存并关闭", "不保存", "取消"],
                 cx,
             );
@@ -684,7 +937,7 @@ impl Workspace {
             self.finish_close_window(window, cx);
             return;
         }
-        let old_active = self.active_tab().id;
+        let old_active = self.active_tab_id();
         for id in self.close_ids(closing.target) {
             if let Some((pane, index)) = self.pane_of(id) {
                 let mut tab = self.pane_mut(pane).remove(index);
@@ -698,8 +951,13 @@ impl Workspace {
             self.right.tabs.is_empty(),
         ) {
             EmptyPaneAction::Collapse(keep) => self.collapse_split(keep),
-            EmptyPaneAction::NewBlank => {
-                self.create_tab(PaneId::Left, window, cx);
+            EmptyPaneAction::ClearEmpty => {
+                self.split.enabled = false;
+                self.split.focused = PaneId::Left;
+                self.split.divider_dragging = None;
+                self.split.visibility.set_target(0.0, Instant::now(), true);
+                self.left.active_id = TabId::default();
+                self.right.active_id = TabId::default();
             }
             EmptyPaneAction::Keep => {}
         }
@@ -708,7 +966,7 @@ impl Workspace {
         {
             self.switch_tab(pane, keep, true, window, cx);
         }
-        if self.active_tab().id != old_active {
+        if self.active_tab_id() != old_active {
             self.workspace_focus.focus(window);
             self.sync_active_tab(window, cx);
         }
@@ -732,6 +990,7 @@ impl Workspace {
         let (left_tabs, active_left) = pane_session(&self.left);
         let (right_tabs, active_right) = pane_session(&self.right);
         let split_ratio = self.split.ratio.target();
+        let empty_session = !self.has_tabs();
         self.session.update_settings(
             move |settings| {
                 settings.workspace_session = WorkspaceSessionSettings {
@@ -740,6 +999,7 @@ impl Workspace {
                     active_left,
                     active_right,
                     split_ratio,
+                    empty_session,
                 };
             },
             cx,
@@ -763,12 +1023,23 @@ impl Workspace {
         let left_has_files = session.left_tabs.iter().any(|path| path.is_file());
         let right_has_files = session.right_tabs.iter().any(|path| path.is_file());
         if !left_has_files && !right_has_files {
+            if session.empty_session {
+                // 记住用户上次关闭所有标签后留下的 0 标签空工作区。
+                self.left.tabs.clear();
+                self.right.tabs.clear();
+                self.left.active_id = TabId::default();
+                self.right.active_id = TabId::default();
+                self.split.enabled = false;
+                self.split.focused = PaneId::Left;
+                self.sync_empty_workspace(window, cx);
+                return true;
+            }
             return false;
         }
         self.split
             .ratio
             .set_target(session.clamped_split_ratio(), Instant::now(), true);
-        let initial = self.left.active_id;
+        let initial = self.left.tabs.first().map(|tab| tab.id);
         for (original, paths, active) in [
             (PaneId::Left, session.left_tabs, session.active_left),
             (PaneId::Right, session.right_tabs, session.active_right),
@@ -784,8 +1055,11 @@ impl Workspace {
                 if !path.is_file() || self.find_open_tab(&path).is_some() {
                     continue;
                 }
-                let id = if pane == PaneId::Left && first.is_none() {
-                    initial
+                let id = if pane == PaneId::Left
+                    && first.is_none()
+                    && let Some(existing) = initial
+                {
+                    existing
                 } else {
                     self.create_tab(pane, window, cx)
                 };

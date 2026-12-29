@@ -79,6 +79,7 @@ impl FileMenuState {
 
     pub fn render(
         &self,
+        has_doc: bool,
         has_path: bool,
         conflict: bool,
         recent_files: &[PathBuf],
@@ -240,6 +241,7 @@ impl FileMenuState {
             .child(
                 MenuItem::new("fm-save", "保存")
                     .leading_icon(icons::SAVE)
+                    .disabled(!has_doc)
                     .shortcut(cx.shortcut_text(ShortcutCommandId::FileSave))
                     .on_hover(close_recent_hover(entity.clone()))
                     .on_click(move |_, window, cx| {
@@ -252,6 +254,7 @@ impl FileMenuState {
             .child(
                 MenuItem::new("fm-save-as", "另存为…")
                     .leading_icon(icons::SAVE_AS)
+                    .disabled(!has_doc)
                     .shortcut(cx.shortcut_text(ShortcutCommandId::FileSaveAs))
                     .on_hover(close_recent_hover(entity.clone()))
                     .on_click(move |_, window, cx| {

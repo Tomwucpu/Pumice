@@ -18,9 +18,9 @@ use std::{
 use gpui::{prelude::*, *};
 use pumice_storage::{SidebarSettings, SidebarTab, SidebarViewMode};
 
-pub use state::{SidebarState, segmented_metrics};
+pub use state::{DraggedEntry, SidebarState, segmented_metrics};
 
-use self::state::{ContextTarget, DraggedEntry};
+use self::state::ContextTarget;
 use super::outline::OutlineView;
 use crate::ui::{
     ResizeHandle, SegmentedControl, SegmentedOption, anim, icons,
@@ -31,9 +31,11 @@ use crate::ui::{
 #[derive(Clone, Debug)]
 pub enum SidebarEvent {
     OpenFile(PathBuf),
+    OpenFileSilent(PathBuf),
     OpenFileInOtherPane(PathBuf),
     OpenFileInNewWindow(PathBuf),
     OpenFileAt { path: PathBuf, offset: usize },
+    OpenFileAtSilent { path: PathBuf, offset: usize },
     NewDocument,
     SettingsChanged(Box<SidebarSettingsChange>),
     FileRenamed { from: PathBuf, to: PathBuf, is_dir: bool },
@@ -229,6 +231,7 @@ impl SidebarView {
         self.width_visibility.set_target(if self.visible { 1. } else { 0. }, Instant::now(), false);
         if !self.visible {
             self.state.hovered = false;
+            self.state.footer_hovered = false;
             self.state.clear_hover();
             self.state.scroll.reset();
             self.state.footer_menu_scroll.reset();
@@ -438,6 +441,9 @@ impl Render for SidebarView {
         let now = Instant::now();
         let show = self.visible;
         let show_footer = show && !self.show_outline && !self.state.search_open;
+        if !show_footer {
+            self.state.footer_hovered = false;
+        }
         self.state.sync_footer_anim(show_footer, now);
         if self.state.advance_animations(self.active_path.as_deref(), now) {
             window.request_animation_frame();
@@ -529,7 +535,7 @@ impl Render for SidebarView {
             })
             .child(scroll)
             .when(mount_footer, |el| {
-                let footer = self.render_footer(cx);
+                let footer = self.render_footer(footer_visible, cx);
                 let footer_anim = if footer_visible {
                     anim::eased(anim::HOVER)
                 } else {

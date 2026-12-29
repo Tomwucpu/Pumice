@@ -10,7 +10,7 @@ use crate::ui::{
 };
 
 impl SidebarView {
-    pub(super) fn render_footer(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(super) fn render_footer(&self, occlude: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = *cx.theme();
         let has_root = self.state.root.is_some();
         let root_name: SharedString = self
@@ -26,8 +26,10 @@ impl SidebarView {
         let plus_btn = has_root.then(|| {
             IconButton::new("footer-plus", icons::PLUS)
                 .size(IconButtonSize::Md)
+                .stop_propagation()
                 .tooltip("新建文件")
                 .on_click(cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
                     if let Some(root) = this.state.root.clone() {
                         this.start_inline_create(root, false, window, cx);
                     }
@@ -92,8 +94,12 @@ impl SidebarView {
             },
         )
         .size(IconButtonSize::Md)
+        .stop_propagation()
         .tooltip(view_tip)
-        .on_click(cx.listener(|this, _, _, cx| this.toggle_view_mode(cx)));
+        .on_click(cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            this.toggle_view_mode(cx);
+        }));
 
         div()
             .id("sidebar-footer")
@@ -112,6 +118,32 @@ impl SidebarView {
                 blur_radius: px(8.),
                 spread_radius: px(-2.),
             }])
+            // 底部栏为绝对定位浮层，可见时显式遮挡并阻断指针事件，防止点击/悬停/右键穿透到底层文件列表；
+            // 同时自身跟踪悬停态，避免 `.occlude()` 遮挡父级侧栏命中区导致底栏显隐来回闪烁。
+            .when(occlude, |el| el.occlude())
+            .on_hover(cx.listener(|this, &hovered, window, cx| {
+                if hovered && this.state.overlay_open() {
+                    return;
+                }
+                if !hovered
+                    && this.state.overlay_open()
+                    && this
+                        .state
+                        .sidebar_bounds
+                        .get()
+                        .contains(&window.mouse_position())
+                {
+                    return;
+                }
+                if this.state.footer_hovered != hovered {
+                    this.state.footer_hovered = hovered;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .flex()
             .items_center()
             .gap(px(4.))

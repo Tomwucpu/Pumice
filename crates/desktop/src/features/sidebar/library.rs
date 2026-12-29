@@ -4,8 +4,8 @@ use gpui::{prelude::*, *};
 use pumice_storage::{LibraryItem, LibraryScanResult, SidebarViewMode};
 
 use super::{
-    SidebarView,
-    state::{ContextTarget, InlineEdit},
+    SidebarEvent, SidebarView,
+    state::{ContextTarget, DragBadge, DraggedEntry, InlineEdit},
     time::format_relative_time,
 };
 use crate::ui::{
@@ -215,6 +215,13 @@ impl SidebarView {
 
         let click_entry = entry.clone();
         let ctx_path = path.clone();
+        let mid_path = path.clone();
+        let drag_payload = DraggedEntry {
+            path: path.clone(),
+            name: entry.name.clone(),
+            is_dir: false,
+            editable: entry.editable,
+        };
         let hover_key = key.clone();
 
         let card = div()
@@ -273,6 +280,21 @@ impl SidebarView {
                     this.state.focus.focus(window);
                     this.open_entry(&click_entry, cx);
                 }))
+                .on_drag(drag_payload, move |drag, _, _, cx| {
+                    cx.new(|_| DragBadge {
+                        label: drag.name.clone().into(),
+                        is_dir: false,
+                    })
+                })
+                .when(entry.editable, |el| {
+                    el.on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |_, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(SidebarEvent::OpenFileSilent(mid_path.clone()));
+                        }),
+                    )
+                })
             })
             .when(show_dir || !time_label.is_empty(), |el| {
                 el.child(
