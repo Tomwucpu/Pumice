@@ -11,7 +11,7 @@ use std::{
 use gpui::{prelude::*, *};
 use pumice_core::{FindOptions, Markdown, find_matches_with};
 
-use super::Workspace;
+use super::{Workspace, files::TabId};
 use crate::ui::{
     Field, IconButton, IconButtonSize, anim, icons,
     theme::{ActiveTheme, metrics},
@@ -19,14 +19,40 @@ use crate::ui::{
 
 const FIND_LIMIT: usize = 2000;
 
-pub struct FindBarState {
+/// 命中区间仅适用于发起查找时的标签、文档版本和显示模式。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct FindDocument {
+    pub tab_id: TabId,
+    pub generation: u64,
+    pub revision: u64,
+    pub source_mode: bool,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct FindRequest {
+    pub document: FindDocument,
     pub query: String,
+    pub options: FindOptions,
+}
+
+impl FindRequest {
+    pub(super) fn matches(
+        &self,
+        document: FindDocument,
+        query: Option<&str>,
+        options: FindOptions,
+    ) -> bool {
+        self.document == document && Some(self.query.as_str()) == query && self.options == options
+    }
+}
+
+pub struct FindBarState {
     pub submitted_query: Option<String>,
     pub options: FindOptions,
     pub error: Option<String>,
     pub hits: Vec<Range<usize>>,
     pub current: usize,
-    pub revision: u64,
+    pub(super) result_for: Option<FindRequest>,
     pub open: bool,
     pub gen_id: usize,
     pub search_seq: u64,
@@ -39,13 +65,12 @@ impl FindBarState {
     pub fn new(cx: &mut Context<Workspace>) -> Self {
         let field = cx.new(|cx| Field::new("", cx).placeholder("在文档中查找（按回车搜索）").plain());
         Self {
-            query: String::new(),
             submitted_query: None,
             options: FindOptions::default(),
             error: None,
             hits: Vec::new(),
             current: 0,
-            revision: 0,
+            result_for: None,
             open: false,
             gen_id: 0,
             search_seq: 0,
@@ -55,7 +80,7 @@ impl FindBarState {
         }
     }
 
-    pub fn cancel_pending(&mut self) {
+    fn cancel_pending(&mut self) {
         self.search_cancel.store(true, Ordering::Relaxed);
         self.search_task.take();
         self.search_seq = self.search_seq.wrapping_add(1);
@@ -70,14 +95,17 @@ impl FindBarState {
         self.field.read(cx).focus().focus(window);
     }
 
-    pub fn clear_results(&mut self) {
+    pub(super) fn invalidate_results(&mut self) -> Option<TabId> {
         self.cancel_pending();
-        self.query.clear();
-        self.submitted_query = None;
         self.error = None;
         self.hits.clear();
         self.current = 0;
-        self.revision = 0;
+        self.result_for.take().map(|request| request.document.tab_id)
+    }
+
+    pub fn clear_results(&mut self) {
+        self.invalidate_results();
+        self.submitted_query = None;
     }
 
     pub fn close(&mut self, cx: &mut Context<Workspace>) -> bool {
@@ -139,14 +167,13 @@ impl FindBarState {
     }
 
     /// 供后台搜索返回后回填 UI 状态，返回 `(hits, active_hit, first_offset)`。
-    pub fn apply_async_result(
+    pub(super) fn apply_async_result(
         &mut self,
-        query: String,
-        revision: u64,
+        request: FindRequest,
         result: Result<Vec<Range<usize>>, String>,
     ) -> (Vec<Range<usize>>, Option<usize>, Option<usize>) {
-        self.query = query;
-        self.revision = revision;
+        self.search_task.take();
+        self.result_for = Some(request);
         match result {
             Ok(hits) => {
                 self.error = None;
@@ -165,7 +192,11 @@ impl FindBarState {
         }
     }
 
-    pub fn step(&mut self, forward: bool) -> Option<(usize, usize)> {
+    pub(super) fn step(&mut self, document: FindDocument, forward: bool) -> Option<(usize, usize)> {
+        let result_for = self.result_for.as_ref()?;
+        if !result_for.matches(document, self.submitted_query.as_deref(), self.options) {
+            return None;
+        }
         let count = self.hits.len();
         if count == 0 {
             return None;
@@ -195,7 +226,7 @@ impl FindBarState {
         let has_error = self.error.is_some();
         let count_text = if has_error {
             "正则错误".to_string()
-        } else if self.submitted_query.is_none() {
+        } else if self.result_for.is_none() {
             String::new()
         } else if self.hits.is_empty() {
             "0/0".to_string()
@@ -330,5 +361,57 @@ impl FindBarState {
                 ))
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FindDocument, FindOptions, FindRequest, TabId};
+
+    #[test]
+    fn find_result_matches_only_its_document_and_search() {
+        let document = FindDocument {
+            tab_id: TabId(1),
+            generation: 1,
+            revision: 1,
+            source_mode: false,
+        };
+        let request = FindRequest {
+            document,
+            query: "旧关键词".to_owned(),
+            options: FindOptions::default(),
+        };
+        let query = Some(request.query.as_str());
+
+        assert!(request.matches(document, query, request.options));
+        for stale in [
+            FindDocument {
+                tab_id: TabId(2),
+                ..document
+            },
+            FindDocument {
+                generation: 2,
+                ..document
+            },
+            FindDocument {
+                revision: 2,
+                ..document
+            },
+            FindDocument {
+                source_mode: true,
+                ..document
+            },
+        ] {
+            assert!(!request.matches(stale, query, request.options));
+        }
+        assert!(!request.matches(document, Some("新关键词"), request.options));
+        assert!(!request.matches(
+            document,
+            query,
+            FindOptions {
+                case_sensitive: true,
+                ..request.options
+            },
+        ));
     }
 }

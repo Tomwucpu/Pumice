@@ -212,6 +212,45 @@ impl TableMetrics {
             None => bounds,
         });
     }
+
+    pub fn row_drag_slots(
+        &self,
+        fallback: Option<&TableLayoutFallback>,
+    ) -> Option<Vec<(f32, f32)>> {
+        if fallback.is_some_and(|layout| layout.row_count != self.rows.len()) {
+            return None;
+        }
+        let mut measured = self.rows.iter().enumerate().filter_map(|(row, bounds)| {
+            let height = f32::from(bounds.size.height);
+            (height > 0.5).then(|| (row, f32::from(bounds.top()), height))
+        });
+        let (first_row, first_top, first_height) = measured.next()?;
+        let default_height = fallback.map_or(first_height, |layout| layout.default_row_h.max(24.0));
+        let mut slots = Vec::with_capacity(self.rows.len());
+        // 屏外行沿用可见行的窗口坐标。两段实测区间之间的缺口由缺测行均分。
+        slots.extend((0..first_row).map(|row| {
+            let offset = (first_row - row) as f32 * default_height;
+            (first_top - offset, default_height)
+        }));
+        slots.push((first_top, first_height));
+        let mut bottom = first_top + first_height;
+        for (row, top, height) in measured {
+            let missing = row - slots.len();
+            if missing > 0 {
+                let estimated_height = (top - bottom).max(0.0) / missing as f32;
+                slots.extend(
+                    (0..missing).map(|i| (bottom + i as f32 * estimated_height, estimated_height)),
+                );
+            }
+            slots.push((top, height));
+            bottom = top + height;
+        }
+        slots.extend(
+            (0..self.rows.len() - slots.len())
+                .map(|i| (bottom + i as f32 * default_height, default_height)),
+        );
+        Some(slots)
+    }
 }
 
 /// 渲染阶段同步记录的兜底几何参数，确保 `metrics` 尚未采样时仍可稳定计算拖拽槽位。
@@ -458,9 +497,65 @@ impl TableState {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{px, point};
+    use gpui::{Bounds, point, px, size};
 
-    use super::{DragAxis, ReorderDrag, SlotAnim};
+    use super::{DragAxis, ReorderDrag, SlotAnim, TableLayoutFallback, TableMetrics};
+
+    #[test]
+    fn row_drag_slots_keep_measured_rows_and_fill_offscreen_gaps() {
+        let measured =
+            |top, height| Bounds::new(point(px(0.), px(top)), size(px(200.), px(height)));
+        let metrics = TableMetrics {
+            rows: vec![
+                Bounds::default(),
+                measured(180., 80.),
+                measured(260., 32.),
+                Bounds::default(),
+                Bounds::default(),
+                measured(372., 36.),
+                Bounds::default(),
+            ],
+            ..Default::default()
+        };
+        let fallback = TableLayoutFallback {
+            row_count: metrics.rows.len(),
+            default_row_h: 32.,
+            ..Default::default()
+        };
+        let slots = metrics.row_drag_slots(Some(&fallback)).unwrap();
+        assert_eq!(
+            slots,
+            vec![
+                (148., 32.),
+                (180., 80.),
+                (260., 32.),
+                (292., 40.),
+                (332., 40.),
+                (372., 36.),
+                (408., 32.)
+            ]
+        );
+
+        // 可见行的实测中心决定跨位阈值，拖动高行时也按实测高度让位。
+        let mut drag = ReorderDrag {
+            table: 0,
+            axis: DragAxis::Row,
+            from: 1,
+            target: 1,
+            anchor_row: 1,
+            start_pos: point(px(0.), px(220.)),
+            current_pos: point(px(0.), px(220.)),
+            row_heights: slots.iter().map(|&(_, height)| height).collect(),
+            anims: vec![SlotAnim::at_rest(0.); slots.len()],
+            slots,
+            table_width: 200.,
+        };
+        drag.update_position(point(px(0.), px(260.)));
+        assert_eq!(drag.target, 1);
+        drag.update_position(point(px(0.), px(277.)));
+        assert_eq!(drag.target, 2);
+        assert_eq!(drag.anims[2].to, -80.);
+    }
 
     #[test]
     fn reorder_drag_computes_target_and_residual() {

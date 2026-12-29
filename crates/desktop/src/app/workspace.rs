@@ -24,10 +24,10 @@ use super::{
     editor_toolbar::{EditorToolbarState, render_editor_toolbar},
     file_menu::FileMenuState,
     files::{
-        CloseSequence, Destination, DocumentTab, PaneId, PaneState, TabDocState, TabId,
-        WindowSession,
+        AutoSaveCommit, CloseSequence, Destination, DocumentTab, PaneId, PaneState,
+        TabDocState, TabId, WindowSession,
     },
-    find_bar::FindBarState,
+    find_bar::{FindBarState, FindDocument, FindRequest},
     palette::{Command, PaletteState},
     quick_open::QuickOpenState,
     rename_modal::RenameModalState,
@@ -63,12 +63,32 @@ use crate::ui::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct SelectionStatsCache {
+struct SelectionStatsKey {
+    tab_id: TabId,
     generation: u64,
     revision: u64,
     selection: Selection,
     source_mode: bool,
     markdown_options: pumice_core::MarkdownOptions,
+}
+
+impl SelectionStatsKey {
+    fn new(tab_id: TabId, view: &EditorView) -> Self {
+        let ed = &view.editor;
+        Self {
+            tab_id,
+            generation: ed.generation,
+            revision: ed.doc.revision(),
+            selection: ed.selection,
+            source_mode: ed.source,
+            markdown_options: view.markdown_options,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SelectionStatsCache {
+    key: SelectionStatsKey,
     stats: Option<SelectionStats>,
 }
 
@@ -99,7 +119,7 @@ pub struct Workspace {
     last_window_title: String,
     selection_stats_cache: Option<SelectionStatsCache>,
     selection_stats_task: Option<Task<()>>,
-    selection_stats_pending: Option<(u64, u64, Selection, bool, pumice_core::MarkdownOptions)>,
+    selection_stats_pending: Option<SelectionStatsKey>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -862,6 +882,8 @@ impl Workspace {
         let Some(tab) = self.tab_by_id_mut(id) else {
             return;
         };
+        tab.doc.auto_save_timer.take();
+        tab.finish_auto_save(cx);
         let content_width = tab.editor.read(cx).fallback_content_width();
         let ed = &tab.editor.read(cx).editor;
         let (generation, revision) = (ed.generation, ed.doc.revision());
@@ -975,6 +997,8 @@ impl Workspace {
     ) {
         self.active_tab_mut().doc.open_seq += 1;
         self.active_tab_mut().doc.open_task = None;
+        self.active_tab_mut().doc.auto_save_timer.take();
+        self.active_tab_mut().finish_auto_save(cx);
         if !recovered {
             self.active_tab_mut().doc.discard_draft(cx);
         }
@@ -1088,8 +1112,7 @@ impl Workspace {
                 self.visit(next, window, cx);
             }
         } else if matches!(next, Some(Destination::ContinueClose)) {
-            self.close_sequence = None;
-            cx.notify();
+            self.cancel_close(cx);
         }
     }
 
@@ -1109,6 +1132,7 @@ impl Workspace {
             return false;
         }
         self.active_tab_mut().doc.saving = true;
+        self.active_tab_mut().finish_auto_save(cx);
         cx.notify();
         let current = self
             .active_editor()
@@ -1186,75 +1210,114 @@ impl Workspace {
             }
             Err(error) => {
                 self.check_tab_disk(id, cx);
+                let auto_save = self.session.settings.file.auto_save;
+                self.active_tab_mut().ensure_auto_save(auto_save, cx);
                 self.note(format!("{error:#}"), cx);
                 false
             }
         }
     }
 
-    /// 防抖与离开标签共用静默保存入口：全文拷贝、流式 SHA-256 与写盘全部离主线程执行，始终按 `TabId` + `generation` 回填。
+    /// 防抖与离开标签共用静默保存入口，单标签仅允许一个写盘任务。
     pub fn silent_auto_save_to(&mut self, id: TabId, target: PathBuf, cx: &mut Context<Self>) {
         // 多份恢复草稿可保留同一原路径，只允许首个标签自动写回。
-        if self.find_open_tab(&target) != Some(id) {
+        if self.close_sequence.is_some() || self.find_open_tab(&target) != Some(id) {
             return;
         }
         let images = self.session.settings.images.clone();
         let Some(tab) = self.tab_by_id_mut(id) else {
             return;
         };
-        tab.doc.auto_save_timer.take();
-        let (snapshot, saved_rev, generation) = {
+        let (snapshot, save_point, saved_rev, generation) = {
             let ed = &tab.editor.read(cx).editor;
-            (ed.doc.snapshot(), ed.doc.revision(), ed.generation)
+            if tab.doc.path.as_ref() != Some(&target) || tab.doc.conflict || !ed.doc.is_dirty() {
+                return;
+            }
+            (
+                ed.doc.snapshot(),
+                ed.doc.save_point(),
+                ed.doc.revision(),
+                ed.generation,
+            )
         };
-        let orig_path = tab.doc.path.clone();
+        let Some(write) = tab.doc.begin_auto_save() else {
+            return;
+        };
         let orig_hash = tab.doc.hash;
         let bom = tab.doc.bom;
         let pending = tab.doc.pending.clone();
         let bg_target = target.clone();
-        let bg_orig_path = orig_path.clone();
+        let bg_write = write.clone();
 
         cx.spawn(async move |weak, cx| {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
                     let current = snapshot.to_string();
-                    let (prepared, hash) = super::files::save_snapshot_detached(
-                        bg_orig_path.as_deref(),
-                        orig_hash,
-                        bom,
-                        &pending,
-                        &images,
-                        &current,
-                        &bg_target,
-                    )?;
-                    anyhow::Ok((current, prepared, hash))
+                    let result = bg_write.run(|| {
+                        let (prepared, hash) = super::files::save_snapshot_detached(
+                            Some(&bg_target),
+                            orig_hash,
+                            bom,
+                            &pending,
+                            &images,
+                            &current,
+                            &bg_target,
+                        )?;
+                        let commit =
+                            AutoSaveCommit::new(hash, (prepared == current).then_some(save_point));
+                        Ok((prepared, commit))
+                    });
+                    (current, result)
                 })
                 .await;
             _ = weak.update(cx, |this, cx| {
+                let (current, Some(outcome)) = outcome else {
+                    return;
+                };
+                let auto_save = this.session.settings.file.auto_save;
+                let auto_save_on_switch = this.session.settings.file.auto_save_on_switch;
+                let closing = this.close_sequence.is_some();
                 let Some(tab) = this.tab_by_id_mut(id) else {
                     return;
                 };
+                let Some(queued) = tab.doc.complete_auto_save(&write) else {
+                    return;
+                };
                 if tab.editor.read(cx).editor.generation != generation
-                    || tab.doc.path != orig_path
+                    || tab.doc.path.as_ref() != Some(&target)
                 {
                     return;
                 }
                 match outcome {
-                    Ok((current, prepared, hash)) => {
-                        tab.doc.hash = Some(hash);
+                    Ok((prepared, commit)) => {
+                        tab.doc.hash = Some(commit.hash);
                         tab.doc.conflict = false;
                         let same_rev = tab.editor.read(cx).editor.doc.revision() == saved_rev;
-                        if same_rev {
-                            tab.editor.update(cx, |ed, cx| {
+                        let dirty = tab.editor.update(cx, |ed, cx| {
+                            if same_rev {
                                 if prepared != current {
                                     let len = ed.editor.doc.len();
                                     ed.replace(0..len, &prepared, cx);
                                 }
                                 ed.editor.doc.mark_saved();
-                                cx.notify();
-                            });
+                            } else {
+                                // 撤销可能已回到旧的干净状态，仍以实际落盘版本为准。
+                                commit.apply_save_point(&mut ed.editor.doc);
+                            }
+                            cx.notify();
+                            ed.editor.doc.is_dirty()
+                        });
+                        if !dirty {
                             tab.doc.discard_draft(cx);
+                        } else if !closing {
+                            tab.doc.schedule_draft(cx);
+                            if queued && (auto_save || auto_save_on_switch) {
+                                // 已到期的请求直接使用最新版本和刚提交的哈希继续保存。
+                                this.silent_auto_save_to(id, target, cx);
+                            } else {
+                                tab.ensure_auto_save(auto_save, cx);
+                            }
                         }
                         cx.notify();
                     }
@@ -1345,6 +1408,7 @@ impl Workspace {
             self.toast.show("当前文档尚未保存到磁盘", cx);
             return;
         };
+        self.active_tab_mut().finish_auto_save(cx);
         if !self.active_editor().read(cx).editor.doc.is_dirty() {
             self.force_reload_path(path, window, cx);
             return;
@@ -1363,6 +1427,9 @@ impl Workspace {
                 this.session.modal = false;
                 if answer == Some(0) {
                     this.force_reload_path(path, window, cx);
+                } else {
+                    let auto_save = this.session.settings.file.auto_save;
+                    this.active_tab_mut().ensure_auto_save(auto_save, cx);
                 }
             });
         })
@@ -1674,6 +1741,8 @@ impl Workspace {
                 tab.doc.opening_path = None;
             }
             if let Some(path) = tab.doc.path.as_deref().and_then(remap) {
+                tab.doc.auto_save_timer.take();
+                tab.finish_auto_save(cx);
                 tab.doc.path = Some(path.clone());
                 tab.editor
                     .update(cx, |ed, cx| ed.set_document_path(Some(path), cx));
@@ -1707,6 +1776,8 @@ impl Workspace {
             tab.doc.open_seq += 1;
             tab.doc.open_task.take();
             tab.doc.opening_path = None;
+            tab.doc.auto_save_timer.take();
+            tab.finish_auto_save(cx);
             tab.doc.path = None;
             tab.doc.hash = None;
             tab.doc.conflict = false;
@@ -2212,6 +2283,17 @@ impl Workspace {
         }
     }
 
+    fn active_find_document(&self, cx: &App) -> FindDocument {
+        let tab = self.active_tab();
+        let ed = &tab.editor.read(cx).editor;
+        FindDocument {
+            tab_id: tab.id,
+            generation: ed.generation,
+            revision: ed.doc.revision(),
+            source_mode: ed.source,
+        }
+    }
+
     pub fn refresh_find(&mut self, force: bool, reveal_hit: bool, cx: &mut Context<Self>) {
         if !self.find.open {
             return;
@@ -2219,24 +2301,35 @@ impl Workspace {
         let Some(query) = self.find.submitted_query.clone() else {
             return;
         };
-        let tab_id = self.active_tab().id;
-        let (snapshot, generation, revision, fenced_skip) = {
+        let request = FindRequest {
+            document: self.active_find_document(cx),
+            query,
+            options: self.find.options,
+        };
+        if !force && self.find.result_for.as_ref() == Some(&request) {
+            return;
+        }
+        // 等待新结果期间，旧标签的高亮和查找导航都立即失效。
+        if let Some(old_tab) = self.find.invalidate_results()
+            && let Some(tab) = self.tab_by_id(old_tab)
+        {
+            tab.editor.update(cx, |ed, cx| {
+                ed.editor.hits.clear();
+                ed.editor.hit = None;
+                cx.notify();
+            });
+        }
+        let (snapshot, fenced_skip) = {
             let ed = self.active_editor().read(cx);
             (
                 ed.editor.doc.snapshot(),
-                ed.editor.generation,
-                ed.editor.doc.revision(),
                 FindBarState::collect_fenced_skip_lines(ed.editor.source, ed.editor.analysis()),
             )
         };
-        if !force && self.find.query == query && self.find.revision == revision {
-            return;
-        }
-        self.find.cancel_pending();
         let seq = self.find.search_seq;
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.find.search_cancel = cancel.clone();
-        let options = self.find.options;
+        let options = request.options;
         let debounce_ms = if force { 0 } else { 80 };
 
         self.find.search_task = Some(cx.spawn(async move |weak, cx| {
@@ -2249,7 +2342,7 @@ impl Workspace {
                 return;
             }
             let bg_cancel = cancel.clone();
-            let bg_query = query.clone();
+            let bg_query = request.query.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -2274,19 +2367,16 @@ impl Workspace {
             _ = weak.update(cx, |this, cx| {
                 if !this.find.open
                     || this.find.search_seq != seq
-                    || this.active_tab().id != tab_id
+                    || !request.matches(
+                        this.active_find_document(cx),
+                        this.find.submitted_query.as_deref(),
+                        this.find.options,
+                    )
                 {
                     return;
                 }
-                let still_fresh = {
-                    let ed = this.active_editor().read(cx);
-                    ed.editor.generation == generation && ed.editor.doc.revision() == revision
-                };
-                if !still_fresh {
-                    return;
-                }
                 let (hits, active, first_offset) =
-                    this.find.apply_async_result(query, revision, result);
+                    this.find.apply_async_result(request, result);
                 this.active_editor().update(cx, |ed, cx| {
                     ed.editor.hits = hits;
                     ed.editor.hit = active;
@@ -2298,10 +2388,12 @@ impl Workspace {
                 cx.notify();
             });
         }));
+        cx.notify();
     }
 
     pub fn find_step(&mut self, forward: bool, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((hit_ix, offset)) = self.find.step(forward) {
+        let document = self.active_find_document(cx);
+        if let Some((hit_ix, offset)) = self.find.step(document, forward) {
             self.active_editor().update(cx, |ed, cx| {
                 ed.editor.hit = Some(hit_ix);
                 ed.editor.reveal(offset);
@@ -2603,30 +2695,29 @@ impl Render for Workspace {
         let theme = *cx.theme();
         let entity = cx.entity().clone();
 
-        let (doc_dirty, stats, lines, source_mode, sel_gen, sel_rev, selection, md_opts) = {
-            let ed = self.active_editor().read(cx);
+        let (doc_dirty, stats, lines, selection_key) = {
+            let tab = self.active_tab();
+            let ed = tab.editor.read(cx);
             (
                 ed.editor.doc.is_dirty(),
                 ed.editor.stats,
                 ed.editor.doc.line_count(),
-                ed.editor.source,
-                ed.editor.generation,
-                ed.editor.doc.revision(),
-                ed.editor.selection,
-                ed.markdown_options,
+                SelectionStatsKey::new(tab.id, ed),
             )
         };
+        let SelectionStatsKey {
+            selection,
+            source_mode,
+            markdown_options: md_opts,
+            ..
+        } = selection_key;
         let selection_stats = if selection.range().is_empty() {
             self.selection_stats_cache = None;
             self.selection_stats_pending = None;
             self.selection_stats_task.take();
             None
         } else if let Some(cached) = self.selection_stats_cache
-            && cached.generation == sel_gen
-            && cached.revision == sel_rev
-            && cached.selection == selection
-            && cached.source_mode == source_mode
-            && cached.markdown_options == md_opts
+            && cached.key == selection_key
         {
             cached.stats
         } else {
@@ -2639,19 +2730,14 @@ impl Render for Workspace {
                     count_selection_stats(&ed.editor.doc, selection, source_mode, md_opts)
                 };
                 self.selection_stats_cache = Some(SelectionStatsCache {
-                    generation: sel_gen,
-                    revision: sel_rev,
-                    selection,
-                    source_mode,
-                    markdown_options: md_opts,
+                    key: selection_key,
                     stats: computed,
                 });
                 computed
             } else {
                 // 大选区（如 4 MiB 全选 Ctrl+A）改为 120ms 防抖后台统计，不阻塞渲染帧。
-                let pending_key = (sel_gen, sel_rev, selection, source_mode, md_opts);
-                if self.selection_stats_pending != Some(pending_key) {
-                    self.selection_stats_pending = Some(pending_key);
+                if self.selection_stats_pending != Some(selection_key) {
+                    self.selection_stats_pending = Some(selection_key);
                     let snapshot = self.active_editor().read(cx).editor.doc.snapshot();
                     let range = sel_range.clone();
                     self.selection_stats_task = Some(cx.spawn(async move |weak, cx| {
@@ -2682,22 +2768,25 @@ impl Render for Workspace {
                             })
                             .await;
                         _ = weak.update(cx, |this, cx| {
-                            if this.selection_stats_pending == Some(pending_key) {
-                                this.selection_stats_pending = None;
-                                this.selection_stats_cache = Some(SelectionStatsCache {
-                                    generation: sel_gen,
-                                    revision: sel_rev,
-                                    selection,
-                                    source_mode,
-                                    markdown_options: md_opts,
-                                    stats: computed,
-                                });
-                                cx.notify();
+                            if this.selection_stats_pending != Some(selection_key) {
+                                return;
                             }
+                            this.selection_stats_pending = None;
+                            let tab = this.active_tab();
+                            // 标签可在防抖或计算期间切换，回填前重新核对实际选区。
+                            if SelectionStatsKey::new(tab.id, tab.editor.read(cx)) != selection_key
+                            {
+                                return;
+                            }
+                            this.selection_stats_cache = Some(SelectionStatsCache {
+                                key: selection_key,
+                                stats: computed,
+                            });
+                            cx.notify();
                         });
                     }));
                 }
-                self.selection_stats_cache.and_then(|c| c.stats)
+                None
             }
         };
         let now = std::time::Instant::now();

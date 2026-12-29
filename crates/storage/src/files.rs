@@ -4,7 +4,8 @@ use std::{
     collections::HashSet,
     env, fs,
     io::{self, Read, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
+    sync::Mutex,
     time::SystemTime,
 };
 
@@ -16,6 +17,10 @@ use crate::{PendingPicture, Settings, normalize_default_extension};
 
 /// 可读草稿归档文件最大保留份数。
 pub const MAX_DRAFT_ARCHIVES: usize = 30;
+const MAX_ARCHIVE_BASENAME_LENGTH: usize = 255;
+const MAX_ARCHIVE_REVISION_LENGTH: usize = 20;
+
+static DOCUMENT_WRITE_COMMIT: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Draft {
@@ -24,7 +29,7 @@ pub struct Draft {
     pub disk_hash: Option<[u8; 32]>,
     #[serde(default)]
     pub source: String,
-    /// 可选指向 `drafts/` 内同名可读原文 `.md` 归档文件；存在时元数据 JSON 免于转义存储整篇正文，
+    /// 可选指向 `drafts/` 内的可读原文归档；存在时元数据 JSON 免于转义存储整篇正文，
     /// 同时完整向后兼容旧版内联 `source` 的 `draft.json` / `session-*.json`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_file: Option<String>,
@@ -108,7 +113,10 @@ pub fn write_document(
     temp.write_all(source.as_bytes())?;
     temp.as_file().sync_all()?;
 
-    // 将内容校验放在提交之前，避免覆盖已经发现的外部变更。
+    // 多个标签可以并行准备临时文件，同一进程内将校验与提交放在一个临界区。
+    let _commit = DOCUMENT_WRITE_COMMIT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     if disk_hash(path)? != expected {
         bail!("磁盘文件已更改。请重新载入或另存为。");
     }
@@ -136,6 +144,17 @@ fn prepare_file_with_sync(path: &Path, bytes: &[u8], sync: bool) -> Result<tempf
 
 fn prepare_file(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
     prepare_file_with_sync(path, bytes, true)
+}
+
+fn prepare_draft_archive(dir: &Path, source: &str, bom: bool) -> Result<tempfile::NamedTempFile> {
+    let mut file = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("无法写入 {}", dir.display()))?;
+    if bom {
+        file.write_all(b"\xef\xbb\xbf")?;
+    }
+    file.write_all(source.as_bytes())?;
+    file.as_file().sync_all()?;
+    Ok(file)
 }
 
 #[derive(Clone)]
@@ -168,6 +187,17 @@ impl Store {
         Ok(dir)
     }
 
+    fn open_draft_lock(&self) -> Result<fs::File> {
+        fs::create_dir_all(&self.root)?;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join("drafts.lock"))
+            .context("无法打开草稿锁文件")
+    }
+
     fn read<T: serde::de::DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
         match fs::read(self.root.join(name)) {
             Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
@@ -193,6 +223,8 @@ impl Store {
         self.read("draft.json")
     }
     pub fn save_draft(&self, draft: &Draft) -> Result<()> {
+        let lock = self.open_draft_lock()?;
+        lock.lock()?;
         self.write("draft.json", draft)
     }
 
@@ -215,6 +247,8 @@ impl Store {
 
     /// 原子写入多窗口独立崩溃恢复草稿 `drafts/session-{window_id}.json`。
     pub fn save_window_draft(&self, window_id: u64, draft: &Draft) -> Result<()> {
+        let lock = self.open_draft_lock()?;
+        lock.lock()?;
         let dir = self.ensure_drafts_dir()?;
         let path = dir.join(format!("session-{window_id}.json"));
         prepare_file(&path, &serde_json::to_vec(draft)?)?.persist(&path)?;
@@ -252,6 +286,8 @@ impl Store {
     }
 
     pub fn save_tab_draft(&self, window_id: u64, tab_id: u64, draft: &Draft) -> Result<()> {
+        let lock = self.open_draft_lock()?;
+        lock.lock()?;
         self.ensure_drafts_dir()?;
         let path = self.tab_draft_path(window_id, tab_id);
         prepare_file(&path, &serde_json::to_vec(draft)?)?.persist(&path)?;
@@ -268,20 +304,88 @@ impl Store {
         draft: &Draft,
         archive_name: &str,
     ) -> Result<()> {
-        self.write_draft_archive_inner(archive_name, &draft.source, draft.bom, true)?;
+        self.save_split_tab_draft(window_id, tab_id, draft, archive_name, false)
+    }
+
+    fn save_split_tab_draft(
+        &self,
+        window_id: u64,
+        tab_id: u64,
+        draft: &Draft,
+        archive_name: &str,
+        sync_metadata: bool,
+    ) -> Result<()> {
+        if !is_draft_archive_basename(archive_name) {
+            bail!("无效的草稿归档文件名：{archive_name}");
+        }
+        let stem = Path::new(archive_name)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .context("草稿归档缺少文件名")?;
+        let extension = &archive_name[stem.len()..];
+        let tab_tag = format!(" [{window_id:x}-{tab_id:x}-");
+        // 为标签标识、版本号和末尾方括号预留长度；Windows 按 UTF-16 码元限制单个文件名。
+        let available = MAX_ARCHIVE_BASENAME_LENGTH - tab_tag.len() - MAX_ARCHIVE_REVISION_LENGTH - 1;
+        let stem = truncate_archive_name(stem, available - archive_name_len(extension).min(64));
+        let extension = truncate_archive_name(extension, available - archive_name_len(stem));
+        let prefix = format!("{stem}{tab_tag}");
+        let suffix = format!("]{}", extension.trim_end_matches([' ', '.']));
+        let path = self.tab_draft_path(window_id, tab_id);
+
+        // 归档发布、元数据切换与淘汰共用此锁，避免其他窗口读到半次提交或清理正在提交的正文。
+        let lock = self.open_draft_lock()?;
+        lock.lock()?;
+        let dir = self.ensure_drafts_dir()?;
+        // tempfile 在 Windows 上直接调用移动文件 API，使用扩展长度路径保留长归档名。
+        #[cfg(windows)]
+        let dir = dir.canonicalize()?;
+        let previous = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Draft>(&bytes).ok())
+            .and_then(|draft| draft.content_file);
+        let mut revision = previous
+            .as_deref()
+            .and_then(|name| name.strip_prefix(&prefix))
+            .and_then(|rest| rest.strip_suffix(&suffix))
+            .and_then(|revision| revision.parse::<u64>().ok())
+            .and_then(|revision| revision.checked_add(1))
+            .unwrap_or(1);
+        let mut archive = prepare_draft_archive(&dir, &draft.source, draft.bom)?;
+        let (content_file, archive_path) = loop {
+            let name = format!("{prefix}{revision}{suffix}");
+            let archive_path = dir.join(&name);
+            // 旧正文可能被手动删去，仍保留原编号直到完成元数据切换。
+            if previous.as_ref() != Some(&name) {
+                match archive.persist_noclobber(&archive_path) {
+                    Ok(_) => break (name, archive_path),
+                    Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                        archive = error.file;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            revision = revision.checked_add(1).context("草稿归档版本号已用尽")?;
+        };
         let meta = Draft {
             path: draft.path.clone(),
             bom: draft.bom,
             disk_hash: draft.disk_hash,
             source: String::new(),
-            content_file: Some(archive_name.to_owned()),
+            content_file: Some(content_file),
             pictures: draft.pictures.clone(),
             caret: draft.caret,
         };
-        let path = self.tab_draft_path(window_id, tab_id);
-        // 正文归档已完成 `sync_all` 持久化，此处仅原子替换轻量元数据文件避免双次强刷。
-        prepare_file_with_sync(&path, &serde_json::to_vec(&meta)?, false)?.persist(&path)?;
-        let _ = self.prune_draft_archives(MAX_DRAFT_ARCHIVES);
+        // 普通更新只强刷正文，交接时还需在删除旧恢复记录前强刷新元数据。
+        let publish = || -> Result<()> {
+            prepare_file_with_sync(&path, &serde_json::to_vec(&meta)?, sync_metadata)?
+                .persist(&path)?;
+            Ok(())
+        };
+        if let Err(error) = publish() {
+            let _ = fs::remove_file(archive_path);
+            return Err(error);
+        }
+        let _ = self.prune_draft_archives(previous.as_deref());
         Ok(())
     }
 
@@ -309,8 +413,9 @@ impl Store {
         draft: &Draft,
         archive_name: &str,
     ) -> Result<()> {
-        self.save_tab_draft_with_archive(window_id, tab_id, draft, archive_name)?;
-        if !self.is_tab_draft_path(window_id, tab_id, old_path) {
+        let remove_original = !self.is_tab_draft_path(window_id, tab_id, old_path);
+        self.save_split_tab_draft(window_id, tab_id, draft, archive_name, remove_original)?;
+        if remove_original {
             let _ = self.remove_pending_draft(old_path);
         }
         Ok(())
@@ -332,27 +437,28 @@ impl Store {
         if let Some(ref content_file) = draft.content_file
             && draft.source.is_empty()
         {
-            if content_file.is_empty()
-                || content_file.contains(['/', '\\'])
-                || content_file == "."
-                || content_file == ".."
-            {
+            if !is_draft_archive_basename(content_file) {
                 return None;
             }
             let content_path = self.drafts_dir().join(content_file);
             let bytes = fs::read(&content_path).ok()?;
-            let text = if let Some(rest) = bytes.strip_prefix(b"\xef\xbb\xbf") {
-                std::str::from_utf8(rest).ok()?.to_owned()
+            // 只有元数据标记了 BOM 时，开头的 U+FEFF 才是编码前缀。
+            draft.source = if draft.bom && bytes.starts_with(b"\xef\xbb\xbf") {
+                std::str::from_utf8(&bytes[3..]).ok()?.to_owned()
             } else {
                 String::from_utf8(bytes).ok()?
             };
-            draft.source = text;
         }
         Some(draft)
     }
 
     /// 启动时收集所有待恢复草稿（包含新版拆分式 `drafts/session-*.json`、旧版内联 `session-*.json` 与遗留 `draft.json`），按修改时间倒序排列。
     pub fn list_pending_drafts(&self) -> Result<Vec<(PathBuf, Draft)>> {
+        if !self.root.is_dir() {
+            return Ok(Vec::new());
+        }
+        let lock = self.open_draft_lock()?;
+        lock.lock_shared()?;
         let mut items: Vec<(SystemTime, PathBuf, Draft)> = Vec::new();
         let legacy = self.root.join("draft.json");
         if let Ok(bytes) = fs::read(&legacy)
@@ -401,35 +507,6 @@ impl Store {
         format_draft_archive_name_at(doc_stem, ext, local_date_time())
     }
 
-    fn write_draft_archive_inner(
-        &self,
-        archive_name: &str,
-        source: &str,
-        bom: bool,
-        sync: bool,
-    ) -> Result<PathBuf> {
-        if archive_name.is_empty()
-            || archive_name.contains(['/', '\\'])
-            || archive_name == "."
-            || archive_name == ".."
-        {
-            bail!("无效的草稿归档文件名：{archive_name}");
-        }
-        let dir = self.ensure_drafts_dir()?;
-        let path = dir.join(archive_name);
-        let mut file = tempfile::NamedTempFile::new_in(&dir)
-            .with_context(|| format!("无法写入 {}", dir.display()))?;
-        if bom {
-            file.write_all(b"\xef\xbb\xbf")?;
-        }
-        file.write_all(source.as_bytes())?;
-        if sync {
-            file.as_file().sync_all()?;
-        }
-        file.persist(&path)?;
-        Ok(path)
-    }
-
     /// 原子写入可读草稿归档文件并按修改时间淘汰超过 30 份的最旧归档。
     pub fn write_draft_archive(
         &self,
@@ -437,36 +514,54 @@ impl Store {
         source: &str,
         bom: bool,
     ) -> Result<PathBuf> {
-        let path = self.write_draft_archive_inner(archive_name, source, bom, true)?;
-        self.prune_draft_archives(MAX_DRAFT_ARCHIVES)?;
+        if !is_draft_archive_basename(archive_name) {
+            bail!("无效的草稿归档文件名：{archive_name}");
+        }
+        let lock = self.open_draft_lock()?;
+        lock.lock()?;
+        let dir = self.ensure_drafts_dir()?;
+        let path = dir.join(archive_name);
+        if self
+            .active_draft_content_files()?
+            .contains(&archive_name_key(archive_name))
+        {
+            bail!("草稿归档已被恢复记录引用：{archive_name}");
+        }
+        prepare_draft_archive(&dir, source, bom)?.persist(&path)?;
+        self.prune_draft_archives(None)?;
         Ok(path)
     }
 
-    fn active_draft_content_files(&self) -> HashSet<String> {
+    fn active_draft_content_files(&self) -> Result<HashSet<String>> {
         let mut protected = HashSet::new();
-        let dir = self.drafts_dir();
-        let Ok(entries) = fs::read_dir(&dir) else {
-            return protected;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !is_session_draft_name(name) {
-                continue;
-            }
-            if let Ok(bytes) = fs::read(&path)
-                && let Ok(draft) = serde_json::from_slice::<Draft>(&bytes)
-                && let Some(content_file) = draft.content_file
+        let mut metadata_paths = vec![self.root.join("draft.json")];
+        for entry in fs::read_dir(self.drafts_dir())? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(is_session_draft_name)
+                && !entry.file_type()?.is_dir()
             {
-                protected.insert(content_file);
+                metadata_paths.push(entry.path());
             }
         }
-        protected
+        for path in metadata_paths {
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if let Ok(draft) = serde_json::from_slice::<Draft>(&bytes)
+                && let Some(content_file) = draft.content_file
+            {
+                protected.insert(archive_name_key(&content_file));
+            }
+        }
+        Ok(protected)
     }
 
-    fn prune_draft_archives(&self, max_keep: usize) -> Result<()> {
+    fn prune_draft_archives(&self, previous: Option<&str>) -> Result<()> {
         let dir = self.drafts_dir();
         let Ok(entries) = fs::read_dir(&dir) else {
             return Ok(());
@@ -489,14 +584,18 @@ impl Store {
                 .unwrap_or(SystemTime::UNIX_EPOCH);
             archives.push((modified, name.to_owned(), path));
         }
-        if archives.len() <= max_keep {
+        if archives.len() <= MAX_DRAFT_ARCHIVES {
             return Ok(());
         }
-        let protected = self.active_draft_content_files();
+        let mut protected = self.active_draft_content_files()?;
+        if let Some(name) = previous {
+            // 本次元数据原子切换后保留上一份正文，后续按正常归档规则淘汰。
+            protected.insert(archive_name_key(name));
+        }
         // 最新修改的排在前面，同时用文件名倒序做同时间戳确定性排序。
         archives.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        for (_, name, old_path) in archives.into_iter().skip(max_keep) {
-            if !protected.contains(&name) {
+        for (_, name, old_path) in archives.into_iter().skip(MAX_DRAFT_ARCHIVES) {
+            if !protected.contains(&archive_name_key(&name)) {
                 let _ = fs::remove_file(old_path);
             }
         }
@@ -512,6 +611,48 @@ impl Store {
 
 fn is_session_draft_name(name: &str) -> bool {
     name.starts_with("session-") && name.ends_with(".json")
+}
+
+fn is_draft_archive_basename(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::Normal(_)), None)
+    ) && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        && !name.ends_with([' ', '.'])
+        && !name.chars().any(char::is_control)
+        && !is_session_draft_name(&archive_name_key(name))
+}
+
+fn archive_name_key(name: &str) -> String {
+    if cfg!(windows) {
+        name.to_lowercase()
+    } else {
+        name.to_owned()
+    }
+}
+
+fn archive_name_len(name: &str) -> usize {
+    if cfg!(windows) {
+        name.encode_utf16().count()
+    } else {
+        name.len()
+    }
+}
+
+fn truncate_archive_name(name: &str, limit: usize) -> &str {
+    let mut length = 0;
+    for (offset, ch) in name.char_indices() {
+        length += if cfg!(windows) {
+            ch.len_utf16()
+        } else {
+            ch.len_utf8()
+        };
+        if length > limit {
+            return &name[..offset];
+        }
+    }
+    name
 }
 
 fn normalized_path_key(path: &Path) -> Option<PathBuf> {
@@ -677,6 +818,32 @@ mod tests {
     }
 
     #[test]
+    fn document_writes_with_same_expected_hash_commit_only_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("notes.md");
+        fs::write(&path, "初始内容").unwrap();
+        let expected = disk_hash(&path).unwrap();
+        let ready = std::sync::Barrier::new(2);
+
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                ready.wait();
+                write_document(&path, "第一个标签", false, expected)
+            });
+            let second = scope.spawn(|| {
+                ready.wait();
+                write_document(&path, "第二个标签", false, expected)
+            });
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        let committed = match (first, second) {
+            (Ok(hash), Err(_)) | (Err(_), Ok(hash)) => hash,
+            results => panic!("应只有一个标签成功提交：{results:?}"),
+        };
+        assert_eq!(disk_hash(&path).unwrap(), Some(committed));
+    }
+
+    #[test]
     fn tab_drafts_coexist_and_handoff_by_identity() {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::from_root(temp.path().to_path_buf());
@@ -752,6 +919,28 @@ mod tests {
     }
 
     #[test]
+    fn split_draft_handoff_keeps_source_when_metadata_publish_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::from_root(temp.path().to_path_buf());
+        let draft = sample_draft("待交接正文");
+        store.save_tab_draft(1, 1, &draft).unwrap();
+        let original = store.tab_draft_path(1, 1);
+        fs::create_dir(store.tab_draft_path(2, 1)).unwrap();
+
+        let name = "2026-04-05 草稿 000000.md";
+        assert!(
+            store
+                .handoff_pending_tab_draft_with_archive(2, 1, &original, &draft, name)
+                .is_err()
+        );
+        let pending = store.list_pending_drafts().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0, original);
+        assert_eq!(pending[0].1.source, draft.source);
+        assert_eq!(fs::read_dir(store.drafts_dir()).unwrap().count(), 2);
+    }
+
+    #[test]
     fn draft_archive_naming_sanitizes_and_prunes_to_limit() {
         assert_eq!(
             format_draft_archive_name_at("项目:规划/v1*?", ".MARKDOWN", (2026, 4, 5, 9, 8, 7)),
@@ -808,15 +997,19 @@ mod tests {
         // 元数据 JSON 必须远小于正文且包含 content_file。
         let meta_bytes = fs::read(store.tab_draft_path(1, 2)).unwrap();
         assert!(meta_bytes.len() < 512);
+        let content_file = serde_json::from_slice::<Draft>(&meta_bytes)
+            .unwrap()
+            .content_file
+            .unwrap();
 
-        // 即使后续写入 35 份新归档，被活跃会话引用的 archive_name 也不得被淘汰。
+        // 即使后续写入 35 份新归档，被活跃会话引用的正文也不得被淘汰。
         for i in 0..35 {
             let name = format!("2026-04-05 较新归档 0001{i:02}.md");
             store
                 .write_draft_archive(&name, &format!("归档 {i}"), false)
                 .unwrap();
         }
-        assert!(store.drafts_dir().join(archive_name).exists());
+        assert!(store.drafts_dir().join(&content_file).exists());
 
         // 再放入一份不含 content_file 字段的旧版内联草稿 JSON，校验新旧双兼容恢复。
         let legacy_json = br#"{"path":null,"bom":false,"disk_hash":null,"source":"legacy-inline","pictures":[],"caret":3}"#;
@@ -826,7 +1019,7 @@ mod tests {
         assert_eq!(pending.len(), 2);
         let split_recovered = pending
             .iter()
-            .find(|(_, d)| d.content_file.as_deref() == Some(archive_name))
+            .find(|(_, d)| d.content_file.as_deref() == Some(content_file.as_str()))
             .expect("应成功还原拆分式草稿");
         assert_eq!(split_recovered.1.source, big_body);
         assert!(split_recovered.1.bom);
@@ -839,8 +1032,93 @@ mod tests {
         assert_eq!(legacy_recovered.1.source, "legacy-inline");
 
         // 流式 disk_hash 与整文件 digest 完全一致。
-        let archive_path = store.drafts_dir().join(archive_name);
+        let archive_path = store.drafts_dir().join(content_file);
         let raw = fs::read(&archive_path).unwrap();
         assert_eq!(disk_hash(&archive_path).unwrap(), Some(digest(&raw)));
+    }
+
+    #[test]
+    fn split_drafts_publish_separate_payloads_for_the_same_readable_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::from_root(temp.path().to_owned());
+        let name = "2026-04-05 未命名 000000.md";
+        let mut bom_draft = sample_draft("\u{feff}窗口二正文");
+        bom_draft.bom = true;
+        let cases = [
+            (1, 1, sample_draft("\u{feff}标签一正文")),
+            (1, 2, sample_draft("标签二正文")),
+            (2, 1, bom_draft),
+        ];
+        std::thread::scope(|scope| {
+            for (window_id, tab_id, draft) in &cases {
+                scope.spawn(|| {
+                    store
+                        .save_tab_draft_with_archive(*window_id, *tab_id, draft, name)
+                        .unwrap();
+                });
+            }
+        });
+
+        let original = store.list_pending_drafts().unwrap();
+        let mut names = HashSet::new();
+        for (window_id, tab_id, draft) in cases {
+            let path = store.tab_draft_path(window_id, tab_id);
+            let (_, recovered) = original.iter().find(|(entry, _)| *entry == path).unwrap();
+            assert_eq!(recovered.source, draft.source);
+            assert_eq!(recovered.bom, draft.bom);
+            assert!(names.insert(recovered.content_file.as_deref().unwrap()));
+        }
+
+        let path = store.tab_draft_path(1, 1);
+        let (_, first) = original.iter().find(|(entry, _)| *entry == path).unwrap();
+        let first_name = first.content_file.as_deref().unwrap();
+        let updated = sample_draft("修改后的正文");
+        store
+            .save_tab_draft_with_archive(1, 1, &updated, name)
+            .unwrap();
+        let pending = store.list_pending_drafts().unwrap();
+        let (_, next) = pending.iter().find(|(entry, _)| *entry == path).unwrap();
+        assert_eq!(next.source, updated.source);
+        assert_ne!(next.content_file.as_deref(), Some(first_name));
+        assert!(store.drafts_dir().join(first_name).exists());
+        for (path, draft) in pending.iter().filter(|(entry, _)| *entry != path) {
+            let (_, previous) = original.iter().find(|(entry, _)| entry == path).unwrap();
+            assert_eq!(draft.content_file, previous.content_file);
+            assert_eq!(draft.source, previous.source);
+        }
+    }
+
+    #[test]
+    fn split_draft_reads_legacy_shared_archive_basename() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::from_root(temp.path().to_owned());
+        let name = "2026-04-05 旧版草稿 000000.md";
+        store.write_draft_archive(name, "旧版正文", true).unwrap();
+        let mut meta = sample_draft("");
+        meta.bom = true;
+        meta.content_file = Some(name.to_owned());
+        store.save_tab_draft(1, 1, &meta).unwrap();
+
+        let pending = store.list_pending_drafts().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].1.source, "旧版正文");
+    }
+
+    #[test]
+    fn split_draft_truncates_long_unicode_archive_stems_to_fit_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::from_root(temp.path().to_owned());
+        let name = format!("{}.md", "📝".repeat(120));
+        let draft = sample_draft("正文");
+        store
+            .save_tab_draft_with_archive(u64::MAX, u64::MAX, &draft, &name)
+            .unwrap();
+
+        let pending = store.list_pending_drafts().unwrap();
+        let restored = &pending[0].1;
+        let content_file = restored.content_file.as_deref().unwrap();
+        assert!(archive_name_len(content_file) <= MAX_ARCHIVE_BASENAME_LENGTH);
+        assert!(content_file.ends_with(".md"));
+        assert_eq!(restored.source, draft.source);
     }
 }

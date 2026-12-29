@@ -589,11 +589,20 @@ pub fn extract_visible_text(
     out
 }
 
+/// 按未启用编辑行守护的事件流统计 Typora 口径可见词数。
+pub(super) fn count_visible_words(
+    text: &str,
+    document_start: bool,
+    markdown_options: MarkdownOptions,
+) -> usize {
+    let visible = extract_visible_text(text, document_start, markdown_options);
+    count_typora_words(&visible)
+}
+
 /// 统计整篇文档的 Typora 口径词数与字符数。
 pub fn count_doc_stats(text: &str, markdown_options: MarkdownOptions) -> DocStats {
-    let visible = extract_visible_text(text, true, markdown_options);
     DocStats {
-        words: count_typora_words(&visible),
+        words: count_visible_words(text, true, markdown_options),
         chars: count_markdown_chars(text),
     }
 }
@@ -675,6 +684,7 @@ mod tests {
         let samples = [
             "---\ntitle: Demo\nauthor: Pumice\n---\n\n# 1. 标题\n\n- [x] [Typora](https://typora.io \"官网\")\n\n![图片](https://placehold.co/600x150)\n\n<kbd>Ctrl</kbd> + <span style=\"color: #e74c3c;\">警告</span>\n\n欧拉公式 $e^{i\\pi} + 1 = 0$ 与 don't well-known。\n\n$$\n\\sum_{i=1}^n x_i\n$$\n\n```math\na + b\n```\n\n```rust\nfn main() {}\n```\n\n脚注[^1]。\n\n[^1]: 脚注正文。\n",
             "段落含 <div>块内文本<br>换行</div>、HTML <!-- 注释不计词 --> 与 `inline_code`。",
+            "word\n1. \n\nsomething",
         ];
         let opts = MarkdownOptions::all();
         for text in samples {
@@ -682,6 +692,30 @@ mod tests {
             assert_eq!(
                 count_doc_stats_from_markdown(text, &md),
                 count_doc_stats(text, opts)
+            );
+        }
+    }
+
+    #[test]
+    fn stats_from_guarded_markdown_match_full_count_doc_stats() {
+        let opts = MarkdownOptions::all();
+        let text = "word\n---\n\nsomething";
+        let guarded = Markdown::parse_live(text, opts, Some(1));
+        let expected = count_doc_stats(text, opts);
+        assert!(guarded.headings.is_empty());
+        assert_eq!(expected.words, 2);
+        assert_eq!(count_doc_stats_from_markdown(text, &guarded), expected);
+
+        for (text, line) in [
+            ("****\n\nword", 0),
+            ("```rust\nfn main() {}\n```\n", 2),
+            ("$$\na + b\n$$\n", 0),
+        ] {
+            let guarded = Markdown::parse_live(text, opts, Some(line));
+            assert_eq!(
+                count_doc_stats_from_markdown(text, &guarded),
+                count_doc_stats(text, opts),
+                "text={text:?}, line={line}"
             );
         }
     }

@@ -12,7 +12,7 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use gpui::{AnyView, Context, Entity, Subscription, Task};
-use pumice_core::{EditOptions, MarkdownOptions};
+use pumice_core::{Document, DocumentSavePoint, EditOptions, MarkdownOptions};
 use pumice_storage::{
     Draft, ImageSettings, MAX_RECENT_FILES, PendingPicture, Settings, Store, disk_hash,
     format_image_reference, prepare_pictures, stage, write_document,
@@ -169,6 +169,26 @@ pub struct DocumentTab {
     pub editor_view: AnyView,
     pub doc: TabDocState,
     pub _subscriptions: Vec<Subscription>,
+}
+
+impl DocumentTab {
+    pub(super) fn finish_auto_save(&mut self, cx: &mut Context<Workspace>) {
+        if let Some(commit) = self.doc.finish_auto_save_write() {
+            self.editor.update(cx, |ed, cx| {
+                commit.apply_save_point(&mut ed.editor.doc);
+                cx.notify();
+            });
+        }
+    }
+
+    pub(super) fn ensure_auto_save(&mut self, enabled: bool, cx: &mut Context<Workspace>) {
+        if enabled
+            && self.doc.auto_save_timer.is_none()
+            && self.editor.read(cx).editor.doc.is_dirty()
+        {
+            self.doc.schedule_auto_save(true, cx);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -340,12 +360,71 @@ pub struct TabDocState {
     last_draft_discard_seq: u64,
     pending_draft_discard: Option<DraftDiscard>,
     pub auto_save_timer: Option<Task<()>>,
+    auto_save_write: Option<Arc<AutoSaveWrite>>,
+    auto_save_queued: bool,
     activation_check: Option<Task<()>>,
     pub open_seq: u64,
     pub open_task: Option<Task<()>>,
 }
 
-/// 供手动保存与后台异步自动保存共用的无锁快照写盘函数（单次流式冲突校验 + 单次 SHA-256）。
+#[derive(Default)]
+enum AutoSaveWriteState {
+    #[default]
+    Pending,
+    Cancelled,
+    Finished(Option<AutoSaveCommit>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct AutoSaveCommit {
+    pub(super) hash: [u8; 32],
+    save_point: Option<DocumentSavePoint>,
+}
+
+impl AutoSaveCommit {
+    pub(super) fn new(hash: [u8; 32], save_point: Option<DocumentSavePoint>) -> Self {
+        Self { hash, save_point }
+    }
+
+    pub(super) fn apply_save_point(self, doc: &mut Document) {
+        if let Some(point) = self.save_point {
+            doc.mark_saved_at(point);
+        } else {
+            // 图片地址被重写，磁盘正文暂时不对应任何编辑历史状态。
+            doc.mark_recovered();
+        }
+    }
+}
+
+/// 手动保存可取消尚未落盘的任务，或取得已经提交的新哈希，无需等待 UI 回调。
+#[derive(Default)]
+pub(super) struct AutoSaveWrite(Mutex<AutoSaveWriteState>);
+
+impl AutoSaveWrite {
+    pub(super) fn run(
+        &self,
+        save: impl FnOnce() -> Result<(String, AutoSaveCommit)>,
+    ) -> Option<Result<(String, AutoSaveCommit)>> {
+        let mut state = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        if !matches!(*state, AutoSaveWriteState::Pending) {
+            return None;
+        }
+        let result = save();
+        *state = AutoSaveWriteState::Finished(result.as_ref().ok().map(|(_, commit)| *commit));
+        Some(result)
+    }
+
+    fn cancel_or_committed(&self) -> Option<AutoSaveCommit> {
+        let mut state = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        if let AutoSaveWriteState::Finished(commit) = *state {
+            return commit;
+        }
+        *state = AutoSaveWriteState::Cancelled;
+        None
+    }
+}
+
+/// 供手动保存与后台自动保存共用的快照写盘函数。
 pub fn save_snapshot_detached(
     orig_path: Option<&Path>,
     orig_hash: Option<[u8; 32]>,
@@ -393,6 +472,8 @@ impl TabDocState {
             last_draft_discard_seq: 0,
             pending_draft_discard: None,
             auto_save_timer: None,
+            auto_save_write: None,
+            auto_save_queued: false,
             activation_check: None,
             open_seq: 0,
             open_task: None,
@@ -483,6 +564,7 @@ impl TabDocState {
 
     /// 关窗前接手待清理的草稿，等待在途写入结束并删除已保存或已放弃的记录。
     pub fn discard_draft_sync(&mut self) {
+        self.finish_auto_save_write();
         self.prepare_draft_discard();
         if let (Some(discard), Some(store)) = (&self.pending_draft_discard, &self.store)
             && execute_draft_discard(
@@ -707,31 +789,74 @@ impl TabDocState {
         let Some(target) = self.path.clone() else {
             return;
         };
-        let expected = self.hash;
         let tab_id = self.tab_id;
         self.auto_save_timer = Some(cx.spawn(async move |weak, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(1500))
                 .await;
             _ = weak.update(cx, |this, cx| {
-                if !this.session.settings.file.auto_save || this.session.modal {
+                if !this.session.settings.file.auto_save {
                     return;
                 }
-                let Some(tab) = this.tab_by_id(tab_id) else {
+                let modal = this.session.modal;
+                let Some(tab) = this.tab_by_id_mut(tab_id) else {
                     return;
                 };
+                tab.doc.auto_save_timer.take();
                 if tab.doc.path.as_ref() == Some(&target)
-                    && tab.doc.hash == expected
                     && !tab.doc.conflict
                     && tab.editor.read(cx).editor.doc.is_dirty()
                 {
-                    this.silent_auto_save_to(tab_id, target, cx);
+                    if modal {
+                        tab.doc.schedule_auto_save(true, cx);
+                    } else {
+                        this.silent_auto_save_to(tab_id, target, cx);
+                    }
                 }
             });
         }));
     }
 
+    pub(super) fn begin_auto_save(&mut self) -> Option<Arc<AutoSaveWrite>> {
+        self.auto_save_timer.take();
+        if self.auto_save_write.is_some() {
+            // 已在写盘，完成后再读取最新的文档和磁盘基准。
+            self.auto_save_queued = true;
+            return None;
+        }
+        self.activation_check.take();
+        let write = Arc::new(AutoSaveWrite::default());
+        self.auto_save_write = Some(write.clone());
+        Some(write)
+    }
+
+    /// 仅当前后台任务可以回填，返回是否还有已到期的保存请求。
+    pub(super) fn complete_auto_save(&mut self, write: &Arc<AutoSaveWrite>) -> Option<bool> {
+        if !self
+            .auto_save_write
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, write))
+        {
+            return None;
+        }
+        self.auto_save_write.take();
+        Some(std::mem::take(&mut self.auto_save_queued))
+    }
+
+    /// 手动保存或更换文档前接管后台任务的磁盘状态。
+    fn finish_auto_save_write(&mut self) -> Option<AutoSaveCommit> {
+        self.activation_check.take();
+        self.auto_save_queued = false;
+        let commit = self.auto_save_write.take()?.cancel_or_committed()?;
+        self.hash = Some(commit.hash);
+        self.conflict = false;
+        Some(commit)
+    }
+
     pub fn check_disk(&mut self, generation: u64, revision: u64, cx: &mut Context<Workspace>) {
+        if self.auto_save_write.is_some() {
+            return;
+        }
         let Some(path) = self.path.clone() else {
             return;
         };
@@ -907,6 +1032,54 @@ mod tests {
             pictures: Vec::new(),
             caret: 0,
         }
+    }
+
+    #[test]
+    fn manual_save_supersedes_an_auto_save_that_has_not_started() {
+        let mut tab = TabDocState::new(1, TabId(1), None, 1);
+        let queued = tab.begin_auto_save().unwrap();
+
+        tab.finish_auto_save_write();
+
+        assert!(queued.run(|| panic!("手动保存已取消这次写入")).is_none());
+        assert_eq!(tab.complete_auto_save(&queued), None);
+    }
+
+    #[test]
+    fn manual_save_adopts_the_committed_hash_before_the_auto_save_callback() {
+        let (root, _) = temp_store("manual-after-auto");
+        let target = root.join("document.md");
+        let mut tab = TabDocState::new(1, TabId(1), None, 1);
+        tab.path = Some(target.clone());
+        tab.hash = Some(write_document(&target, "原文", false, None).unwrap());
+        let write = tab.begin_auto_save().unwrap();
+        let images = ImageSettings::default();
+        let (_, commit) = write
+            .run(|| {
+                let (text, hash) = tab.save_snapshot(&images, "自动保存", &target)?;
+                Ok((text, AutoSaveCommit::new(hash, None)))
+            })
+            .unwrap()
+            .unwrap();
+
+        tab.finish_auto_save_write();
+
+        assert_eq!(tab.hash, Some(commit.hash));
+        assert_eq!(tab.complete_auto_save(&write), None);
+        assert!(tab.save_snapshot(&images, "手动保存", &target).is_ok());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "手动保存");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn auto_save_coalesces_a_request_that_arrives_during_a_write() {
+        let mut tab = TabDocState::new(1, TabId(1), None, 1);
+        let first = tab.begin_auto_save().unwrap();
+        assert!(tab.begin_auto_save().is_none());
+
+        assert_eq!(tab.complete_auto_save(&first), Some(true));
+        assert!(tab.begin_auto_save().is_some());
+        assert_eq!(tab.complete_auto_save(&first), None);
     }
 
     #[test]

@@ -643,14 +643,15 @@ pub struct Markdown {
     pub blocks: Vec<Block>,
     /// YAML front matter 的整块范围。
     pub front_matter: Option<Span>,
-    /// 与本次解析同步计算完成的 Typora 1.14.9 口径可见词数，供 `count_doc_stats_from_markdown` 直接复用。
+    /// 本次解析对应的 Typora 1.14.9 口径可见词数，不受编辑守护影响。
     pub word_count: usize,
     // 任意行内区间的上界索引支持从视口第一行开始查找。
     pub(super) marker_ends: Vec<usize>,
     pub(super) style_ends: Vec<usize>,
-    // 列表项、引用块、列表标记与块级模型的前缀最大终点/最大行索引，消除回溯硬截断。
+    // 列表项、引用块、警告框、列表标记与块级模型的前缀最大终点/最大行索引。
     pub(super) item_ends: Vec<usize>,
     pub(super) quote_ends: Vec<usize>,
+    pub(super) alert_ends: Vec<usize>,
     pub(super) item_mark_ends: Vec<usize>,
     pub(super) block_ends: Vec<usize>,
     pub(super) block_max_lines: Vec<usize>,

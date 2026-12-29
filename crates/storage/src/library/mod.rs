@@ -290,18 +290,31 @@ mod tests {
     }
 
     #[test]
-    fn watcher_ignores_noisy_build_and_vcs_dirs() {
-        assert!(watcher::is_ignored_watch_path(Path::new(
-            "repo/.git/objects/pack"
-        )));
-        assert!(watcher::is_ignored_watch_path(Path::new(
-            "repo/target/debug/pumice.exe"
-        )));
-        assert!(watcher::is_ignored_watch_path(Path::new(
-            "repo/node_modules/pkg/index.js"
-        )));
-        assert!(!watcher::is_ignored_watch_path(Path::new(
-            "repo/docs/notes.md"
-        )));
+    fn watcher_uses_mounted_root_and_keeps_refreshes_for_visible_folders() {
+        use notify::{Event, EventKind, event::AccessKind};
+
+        let root = std::path::absolute("target/mounted").unwrap();
+        for path in [
+            "docs/notes.md",
+            "target/notes.md",
+            "node_modules/notes.md",
+            ".git/notes.md",
+        ] {
+            let event = Event::new(EventKind::Any).add_path(root.join(path));
+            assert!(watcher::should_refresh(&root, &event));
+        }
+        let outside = root.with_file_name("other").join("notes.md");
+        let event = Event::new(EventKind::Any).add_path(outside.clone());
+        assert!(!watcher::should_refresh(&root, &event));
+        let escape = Event::new(EventKind::Any).add_path(root.join("../notes.md"));
+        assert!(!watcher::should_refresh(&root, &escape));
+        let rename = event.add_path(root.join("notes.md"));
+        assert!(watcher::should_refresh(&root, &rename));
+        let access = Event::new(EventKind::Access(AccessKind::Any)).add_path(root.join("notes.md"));
+        assert!(!watcher::should_refresh(&root, &access));
+        assert!(watcher::should_refresh(
+            &root,
+            &Event::new(EventKind::Other)
+        ));
     }
 }

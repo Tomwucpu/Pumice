@@ -1,5 +1,7 @@
 //! pulldown-cmark 事件翻译、front matter 边界、首屏切分与行内对索引构建。
 
+use std::borrow::Cow;
+
 use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
 
 use super::model::{
@@ -13,6 +15,7 @@ use super::scanners::{
     scan_emoji, scan_escapes, scan_highlights, scan_ruby_tags, scan_sup_sub, scan_typora_emphasis,
     scan_undefined_footnotes, text_replacement,
 };
+use super::stats::{VisibleWordCollector, count_visible_words};
 
 fn push_marks(
     analysis: &mut Markdown,
@@ -1332,17 +1335,14 @@ impl Markdown {
         // 跟踪正在解析的脚注定义（首行号、首段消耗状态），对齐 Typora 单块模型。
         let mut active_fn_def: Option<(usize, usize, Option<usize>)> = None;
         // 单独识别文档头，使刚创建的空块和以空行起始的元数据也能编辑。
-        let mut word_collector =
-            super::stats::VisibleWordCollector::new(markdown_options.code_block_math);
+        let mut front_matter_body = None;
         let mut offset = 0;
         if document_start && let Some((body_start, close_start)) = front_matter_bounds(text) {
             let close_len = text[close_start..]
                 .find('\n')
                 .map_or(text.len() - close_start, |i| i + 1);
             offset = close_start + close_len;
-            let fm_body = text[body_start..close_start].trim_end_matches(['\r', '\n']);
-            word_collector.push_piece(fm_body);
-            word_collector.mark_sep();
+            front_matter_body = Some(text[body_start..close_start].trim_end_matches(['\r', '\n']));
             let block = 0..offset;
             let fences = [
                 0..text[..body_start].trim_end_matches('\n').len(),
@@ -1399,6 +1399,16 @@ impl Markdown {
             &guarded.closed_code_ranges,
             options,
         );
+        // 编辑守护和列表占位符会改变事件流，只有常规解析可以直接复用事件统计词数。
+        let mut word_collector = (editing_line.is_none() && matches!(parser_input, Cow::Borrowed(_)))
+            .then(|| {
+                let mut collector = VisibleWordCollector::new(markdown_options.code_block_math);
+                if let Some(body) = front_matter_body {
+                    collector.push_piece(body);
+                    collector.mark_sep();
+                }
+                collector
+            });
         let parser = Parser::new_ext(parser_input.as_ref(), options);
         // 引用定义由解析器收集，不出现在普通事件流中。
         for (_, def) in parser.reference_definitions().iter() {
@@ -1443,7 +1453,9 @@ impl Markdown {
                 continue;
             }
             let range = offset + mapped.start..offset + mapped.end;
-            word_collector.feed_event(&event, &range, text, &result.math);
+            if let Some(collector) = &mut word_collector {
+                collector.feed_event(&event, &range, text, &result.math);
+            }
             if in_raw_html_paragraph {
                 if matches!(event, Event::End(TagEnd::Paragraph)) {
                     in_raw_html_paragraph = false;
@@ -2375,7 +2387,10 @@ impl Markdown {
         {
             scan_cjk_emphasis(text, run, &mut cjk_cursor, &mut result);
         }
-        result.word_count = word_collector.finish(text, &result.math);
+        result.word_count = word_collector.map_or_else(
+            || count_visible_words(text, document_start, markdown_options),
+            |collector| collector.finish(text, &result.math),
+        );
 
         // CommonMark 规定引用定义不能打断段落；当某条引用定义被删掉必要符号退化为普通段落时，
         // 紧随其后且无空行的合法引用定义/脚注定义会被 pulldown-cmark 一并吞入该段落。
@@ -2619,6 +2634,7 @@ impl Markdown {
         self.style_ends = prefix_ends(self.styles.iter().map(|item| item.range.end));
         self.item_ends = prefix_ends(self.items.iter().map(|span| span.end));
         self.quote_ends = prefix_ends(self.quotes.iter().map(|span| span.end));
+        self.alert_ends = prefix_ends(self.alerts.iter().map(|alert| alert.quote.end));
         self.item_mark_ends = prefix_ends(self.item_marks.iter().map(|mark| mark.item.end));
         self.block_ends = prefix_ends(self.blocks.iter().map(|block| block.range.end));
         self.block_max_lines = prefix_ends(self.blocks.iter().map(|block| block.last_line));

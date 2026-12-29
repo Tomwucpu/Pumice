@@ -354,25 +354,20 @@ pub fn start_reorder<H: TableHost>(
     let metrics = host.table_state().metrics.borrow().get(&table).cloned();
     let fallback = host.table_state().layouts.borrow().get(&table).cloned();
 
-    let metrics_slots: Option<Vec<(f32, f32)>> = metrics.as_ref().and_then(|m| {
-        let s: Vec<(f32, f32)> = match axis {
-            DragAxis::Row => m
-                .rows
-                .iter()
-                .map(|b| (f32::from(b.top()), f32::from(b.size.height)))
-                .collect(),
-            DragAxis::Column => m
+    let metrics_slots = metrics.as_ref().and_then(|m| match axis {
+        DragAxis::Row => m.row_drag_slots(fallback.as_ref()),
+        DragAxis::Column => {
+            let slots: Vec<_> = m
                 .cols
                 .iter()
                 .map(|b| (f32::from(b.left()), f32::from(b.size.width)))
-                .collect(),
-        };
-        let expected_len = fallback.as_ref().map(|f| match axis {
-            DragAxis::Row => f.row_count,
-            DragAxis::Column => f.col_widths.len(),
-        });
-        let len_ok = expected_len.is_none_or(|len| s.len() == len);
-        (!s.is_empty() && len_ok && s.iter().all(|(_, sz)| *sz > 0.5)).then_some(s)
+                .collect();
+            let len_ok = fallback
+                .as_ref()
+                .is_none_or(|f| f.col_widths.len() == slots.len());
+            (!slots.is_empty() && len_ok && slots.iter().all(|(_, width)| *width > 0.5))
+                .then_some(slots)
+        }
     });
 
     let Some(slots) = metrics_slots.or_else(|| {
@@ -388,15 +383,18 @@ pub fn start_reorder<H: TableHost>(
         return;
     }
 
-    let row_heights: Vec<f32> = metrics
-        .as_ref()
-        .and_then(|m| {
-            let h: Vec<f32> = m.rows.iter().map(|b| f32::from(b.size.height)).collect();
-            let len_ok = fallback.as_ref().is_none_or(|f| h.len() == f.row_count);
-            (!h.is_empty() && len_ok && h.iter().all(|&v| v > 0.5)).then_some(h)
-        })
-        .or_else(|| fallback.as_ref().map(|f| f.row_heights()))
-        .unwrap_or_default();
+    let row_heights = match axis {
+        DragAxis::Row => slots.iter().map(|&(_, height)| height).collect(),
+        DragAxis::Column => metrics
+            .as_ref()
+            .and_then(|m| {
+                let h: Vec<f32> = m.rows.iter().map(|b| f32::from(b.size.height)).collect();
+                let len_ok = fallback.as_ref().is_none_or(|f| h.len() == f.row_count);
+                (!h.is_empty() && len_ok && h.iter().all(|&v| v > 0.5)).then_some(h)
+            })
+            .or_else(|| fallback.as_ref().map(|f| f.row_heights()))
+            .unwrap_or_default(),
+    };
 
     let table_width = metrics
         .as_ref()

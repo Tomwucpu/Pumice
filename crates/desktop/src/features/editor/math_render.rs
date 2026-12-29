@@ -71,11 +71,17 @@ fn fnv1a_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
-pub(super) fn hash_preamble(preamble: Option<&str>) -> u64 {
+fn hash_preamble(preamble: Option<&str>) -> u64 {
     let Some(text) = preamble.filter(|s| !s.is_empty()) else {
         return 0;
     };
-    fnv1a_bytes(0xcbf2_9ce4_8422_2325, text.as_bytes())
+    extend_preamble_hash(None, text)
+}
+
+/// 在此前的宏文本后追加换行和新定义，保持与完整文本的哈希一致。
+pub(super) fn extend_preamble_hash(previous: Option<u64>, tex: &str) -> u64 {
+    let hash = previous.map_or(0xcbf2_9ce4_8422_2325, |hash| fnv1a_bytes(hash, b"\n"));
+    fnv1a_bytes(hash, tex.as_bytes())
 }
 
 pub(super) fn hash_labels(labels: Option<&[(String, String)]>) -> u64 {
@@ -114,6 +120,13 @@ pub(super) struct Key {
 }
 
 impl Key {
+    /// 查找已生成的图像只需要渲染键；缓存键无需延长宏与标签文本的生命周期。
+    pub(super) fn without_context(mut self) -> Self {
+        self.macro_preamble = None;
+        self.known_labels = None;
+        self
+    }
+
     #[cfg(test)]
     pub(super) fn simple(tex: String, kind: MathKind, em_x10: u16, dark: bool) -> Self {
         Self {
@@ -546,7 +559,7 @@ impl MathRenderer {
                             cache.size_hints.clear();
                         }
                         cache.size_hints.insert(
-                            key.clone(),
+                            key.clone().without_context(),
                             (
                                 f32::from(image.width),
                                 f32::from(image.ascent + image.descent),
@@ -572,14 +585,16 @@ impl MathRenderer {
                     }
                     match cache.values.get(&key) {
                         Some(Entry::Pending { .. }) => {
-                            cache.insert_entry(key.clone(), Entry::Finished(result));
+                            let key = key.without_context();
+                            cache.finish(key.clone(), result);
                             changed.push(key);
                         }
                         None => {
                             // 已被队列覆盖/淘汰的在途帧结果仍入缓存，供 `peek_ok` 晋升保底预览。
                             if result.is_ok() {
+                                let key = key.without_context();
                                 cache.order.push_back(key.clone());
-                                cache.insert_entry(key.clone(), Entry::Finished(result));
+                                cache.finish(key.clone(), result);
                                 changed.push(key);
                             }
                         }
@@ -605,9 +620,7 @@ impl MathRenderer {
             if !pending.is_empty() {
                 let notify = cache.notify.clone();
                 let scale = cache.display_scale;
-                let worker = cache
-                    .worker
-                    .get_or_insert_with(|| Worker::start(notify));
+                let worker = cache.worker.get_or_insert_with(|| Worker::start(notify));
                 for (key, job_id) in pending {
                     if matches!(worker.send(key, job_id, scale), SendResult::Closed) {
                         cache.failure = Some("数学渲染器无法启动".to_owned());
@@ -618,15 +631,22 @@ impl MathRenderer {
         }
 
         let failure = cache.failure.clone();
-        for (key, entry) in &mut cache.values {
-            if let Entry::Pending { started, .. } = entry
-                && (failure.is_some() || started.elapsed() > DEADLINE)
-            {
-                *entry = Entry::Finished(Err(failure
-                    .clone()
-                    .unwrap_or_else(|| "公式渲染超时".to_owned())));
-                changed.push(key.clone());
-            }
+        let failed: Vec<_> = cache
+            .values
+            .iter()
+            .filter_map(|(key, entry)| match entry {
+                Entry::Pending { started, .. }
+                    if failure.is_some() || started.elapsed() > DEADLINE =>
+                {
+                    Some(key.clone().without_context())
+                }
+                _ => None,
+            })
+            .collect();
+        for key in failed {
+            let reason = failure.clone().unwrap_or_else(|| "公式渲染超时".to_owned());
+            cache.finish(key.clone(), Err(reason));
+            changed.push(key);
         }
 
         cache.evict_to_limit(None);
@@ -643,6 +663,12 @@ impl MathRenderer {
 }
 
 impl Cache {
+    fn finish(&mut self, key: Key, result: Rendered) {
+        // HashMap 原地替换值时会保留旧键，先移除等待项才能释放渲染上下文。
+        self.remove_entry(&key);
+        self.insert_entry(key, Entry::Finished(result));
+    }
+
     fn insert_entry(&mut self, key: Key, entry: Entry) {
         let added = entry_bytes(&entry);
         if let Some(old) = self.values.insert(key, entry) {
@@ -658,9 +684,10 @@ impl Cache {
     }
 
     fn touch(&mut self, key: &Key) {
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            self.order.remove(pos);
-            self.order.push_back(key.clone());
+        if let Some(pos) = self.order.iter().position(|k| k == key)
+            && let Some(stored) = self.order.remove(pos)
+        {
+            self.order.push_back(stored);
         }
     }
 
@@ -724,7 +751,7 @@ impl Cache {
         if let Some(pos) = self.order.iter().position(|k| k == key) {
             self.order.remove(pos);
         }
-        self.order.push_back(key.clone());
+        self.order.push_back(key.clone().without_context());
         self.insert_entry(
             key.clone(),
             Entry::Pending {

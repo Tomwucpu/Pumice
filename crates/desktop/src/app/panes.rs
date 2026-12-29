@@ -575,7 +575,8 @@ impl Workspace {
         }
         let ids = self.close_ids(target);
         for id in &ids {
-            if let Some(tab) = self.tab_by_id(*id) {
+            if let Some(tab) = self.tab_by_id_mut(*id) {
+                tab.finish_auto_save(cx);
                 tab.editor
                     .update(cx, |ed, cx| ed.commit_workspace_tab(window, cx));
             }
@@ -630,6 +631,15 @@ impl Workspace {
         next
     }
 
+    pub(super) fn cancel_close(&mut self, cx: &mut Context<Self>) {
+        self.close_sequence = None;
+        let auto_save = self.session.settings.file.auto_save;
+        for tab in self.all_tabs_mut() {
+            tab.ensure_auto_save(auto_save, cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn advance_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.next_close_confirmation(cx) {
             let Some((pane, _)) = self.pane_of(id) else {
@@ -659,8 +669,7 @@ impl Workspace {
                             this.advance_close(window, cx);
                         }
                         _ => {
-                            this.close_sequence = None;
-                            cx.notify();
+                            this.cancel_close(cx);
                         }
                     }
                 });

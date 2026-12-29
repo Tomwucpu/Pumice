@@ -689,7 +689,12 @@ impl Markdown {
         retain_mut_from(&mut self.quotes, quote_lo, |q| {
             patch_span(q, &edit, delta, true)
         });
-        let alert_lo = self.alerts.partition_point(|a| a.quote.end <= edit.start);
+        // 嵌套警告框按起点排序，外层警告框的终点可能比内层更晚。
+        let alert_lo = if self.alert_ends.len() == self.alerts.len() {
+            self.alert_ends.partition_point(|&e| e <= edit.start)
+        } else {
+            0
+        };
         retain_mut_from(&mut self.alerts, alert_lo, |a| {
             patch_span(&mut a.quote, &edit, delta, true)
                 && patch_span(&mut a.tag, &edit, delta, false)
@@ -1173,8 +1178,9 @@ impl Markdown {
             |q| q.clone(),
             |a, b| a.start.cmp(&b.start),
         );
-        splice_sorted_disjoint(
+        splice_sorted_with_ends(
             &mut self.alerts,
+            &self.alert_ends,
             &range,
             fresh
                 .alerts
@@ -1186,7 +1192,7 @@ impl Markdown {
                 })
                 .collect(),
             |a| a.quote.clone(),
-            |a| a.quote.start,
+            |a, b| a.quote.start.cmp(&b.quote.start),
         );
         splice_sorted_with_ends(
             &mut self.items,
@@ -1313,5 +1319,39 @@ impl Markdown {
         }
         self.set_task_checked(range, checked);
         self.style_ends = prefix_ends(self.styles.iter().map(|item| item.range.end));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NESTED_ALERTS: &str = "> [!NOTE]\n>\n> > [!TIP]\n> > nested\n>\n> tail\n";
+
+    #[test]
+    fn patch_stretches_outer_alert_after_nested_alert_ends() {
+        let mut parsed = Markdown::parse(NESTED_ALERTS);
+        let edit = NESTED_ALERTS.find("tail").unwrap() + 2;
+        let mut edited = NESTED_ALERTS.to_owned();
+        edited.insert(edit, 'x');
+
+        parsed.patch(edit..edit, 1, true, 0, None);
+
+        assert_eq!(parsed.alerts[0].quote.end, edited.len());
+        assert_eq!(parsed.alerts, Markdown::parse(&edited).alerts);
+    }
+
+    #[test]
+    fn merge_block_replaces_outer_alert_after_nested_alert_ends() {
+        let text = format!("{NESTED_ALERTS}\n> [!WARNING]\n> next\n");
+        let mut parsed = Markdown::parse(&text);
+        assert_eq!(parsed.alerts.len(), 3);
+        let expected = parsed.alerts[1..].to_vec();
+        let start = text.find("> tail").unwrap();
+        let range = start..NESTED_ALERTS.len();
+
+        parsed.merge_block(&text[range.clone()], range, 5);
+
+        assert_eq!(parsed.alerts, expected);
     }
 }

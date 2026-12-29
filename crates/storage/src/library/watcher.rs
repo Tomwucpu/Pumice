@@ -1,18 +1,25 @@
-//! 递归目录文件变更监听器（过滤高频构建/版本目录并支持事件驱动阻塞唤醒）。
+//! 递归目录文件变更监听器，支持事件驱动阻塞唤醒。
 
-use std::{path::Path, sync::mpsc, time::Duration};
+use std::{
+    path::{Component, Path},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result};
-use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
-/// 过滤无需触发侧栏刷新的高频构建或版本控制目录。
-pub(super) fn is_ignored_watch_path(path: &Path) -> bool {
-    path.components().any(|component| {
-        matches!(
-            component.as_os_str().to_str(),
-            Some(".git" | "target" | "node_modules" | ".svn" | ".hg")
-        )
-    })
+pub(super) fn should_refresh(root: &Path, event: &Event) -> bool {
+    // 文件树可以显示构建目录和隐藏目录，因此目录名不能作为通用排除规则。
+    !matches!(event.kind, EventKind::Access(_))
+        && (event.paths.is_empty()
+            || event.paths.iter().any(|path| {
+                path.strip_prefix(root).is_ok_and(|relative| {
+                    relative
+                        .components()
+                        .all(|component| matches!(component, Component::Normal(_)))
+                })
+            }))
 }
 
 /// 递归目录监听器句柄：保持系统监听存活，释放时自动关闭对应接收端。
@@ -28,37 +35,41 @@ pub struct FolderWatchReceiver {
 impl FolderWatcher {
     /// 开始监听指定根目录及其子目录的文件增删改/重命名，并返回监听句柄与事件接收端。
     pub fn watch_split(root: &Path) -> Result<(Self, FolderWatchReceiver)> {
-        let (tx, rx) = mpsc::channel();
+        let root = std::path::absolute(root).context("无法解析目录监听路径")?;
+        let watched_root = root.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if let Ok(event) = res
-                && !matches!(event.kind, EventKind::Access(_))
-                && (event.paths.is_empty()
-                    || event.paths.iter().any(|p| !is_ignored_watch_path(p)))
+                && should_refresh(&watched_root, &event)
             {
-                let _ = tx.send(());
+                // 已有待处理信号时合并后续事件，避免高频变更累积无界队列。
+                let _ = tx.try_send(());
             }
         })
         .context("无法初始化目录监听")?;
         watcher
-            .watch(root, RecursiveMode::Recursive)
+            .watch(&root, RecursiveMode::Recursive)
             .with_context(|| format!("无法监听目录 {}", root.display()))?;
         Ok((Self { _watcher: watcher }, FolderWatchReceiver { rx }))
     }
 }
 
 impl FolderWatchReceiver {
-    /// 阻塞等待至少一次变更，并在 `debounce` 静默期内合并连续事件；
+    /// 阻塞等待至少一次变更，并在 `debounce` 静默期内合并连续事件；持续写入时最多再等待四个静默期。
     /// 监听句柄释放导致通道断开时返回 `false`。
     pub fn wait_debounced(&self, debounce: Duration) -> bool {
         if self.rx.recv().is_err() {
             return false;
         }
-        loop {
-            match self.rx.recv_timeout(debounce) {
+        let start = Instant::now();
+        let max_delay = debounce.saturating_mul(4);
+        while let Some(remaining) = max_delay.checked_sub(start.elapsed()) {
+            match self.rx.recv_timeout(debounce.min(remaining)) {
                 Ok(()) => continue,
                 Err(mpsc::RecvTimeoutError::Timeout) => return true,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return false,
             }
         }
+        true
     }
 }

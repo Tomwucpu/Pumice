@@ -159,6 +159,10 @@ struct Edit {
     after_state: u64,
 }
 
+/// 对应当前文档历史中的一个文本状态，可在异步保存完成后确认。
+#[derive(Clone, Copy)]
+pub struct DocumentSavePoint(u64);
+
 pub struct Document {
     text: Rope,
     undo: Vec<Edit>,
@@ -213,7 +217,13 @@ impl Document {
         self.saved_state != Some(self.state)
     }
     pub fn mark_saved(&mut self) {
-        self.saved_state = Some(self.state);
+        self.mark_saved_at(self.save_point());
+    }
+    pub fn save_point(&self) -> DocumentSavePoint {
+        DocumentSavePoint(self.state)
+    }
+    pub fn mark_saved_at(&mut self, point: DocumentSavePoint) {
+        self.saved_state = Some(point.0);
     }
     pub fn mark_recovered(&mut self) {
         self.saved_state = None;
@@ -486,5 +496,25 @@ mod tests {
         assert_eq!(redone.inserted_len, 0);
         assert!(redone.inserted_single_line);
         assert_eq!(doc.snapshot().to_string(), "alpha\ngamma");
+    }
+
+    #[test]
+    fn marking_an_older_snapshot_saved_updates_the_dirty_state_after_undo() {
+        let mut doc = Document::new("原文");
+        let end = doc.len();
+        doc.edit(
+            end..end,
+            "修改",
+            Selection::caret(end),
+            Selection::caret(end + "修改".len()),
+        );
+        let saved = doc.save_point();
+        doc.undo().unwrap();
+        assert!(!doc.is_dirty());
+
+        doc.mark_saved_at(saved);
+        assert!(doc.is_dirty());
+        doc.redo().unwrap();
+        assert!(!doc.is_dirty());
     }
 }
