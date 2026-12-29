@@ -446,50 +446,39 @@ impl EditorView {
         false
     }
 
-    pub(super) fn math_navigation_exit(&mut self, head: usize, direction: &str) -> Option<usize> {
-        let formula = self.math_at(head)?;
-        if formula.kind != MathKind::Display {
-            return None;
-        }
+    /// 方向键只能定位到公式正文，正文末尾的换行仍归闭合围栏。
+    pub(super) fn math_navigation_span(&self, formula: &MathSpan) -> Range<usize> {
+        math_navigation_span(&self.editor.doc, formula)
+    }
+
+    pub(super) fn math_navigation_exit(&self, head: usize, direction: &str) -> Option<usize> {
+        let formula = self.editing_display_math()?;
         let doc = &self.editor.doc;
+        let span = self.math_navigation_span(&formula);
         let row = doc.line_at(head);
         let open = doc.line_at(formula.open.start);
         let close = doc.line_at(formula.close.start);
-        let target = if open == close {
-            match direction {
-                "up" => open.checked_sub(1).map(|line| doc.line_end(line)),
-                "left" if head <= formula.range.start => {
-                    open.checked_sub(1).map(|line| doc.line_end(line))
-                }
-                "down" => (close + 1 < doc.line_count()).then(|| doc.line_start(close + 1)),
-                "right" if head >= formula.range.end => {
-                    (close + 1 < doc.line_count()).then(|| doc.line_start(close + 1))
-                }
-                _ => return None,
-            }
-        } else {
-            let last_body = close.saturating_sub(1).max(open);
-            match direction {
-                "up" if row <= open + 1 => open.checked_sub(1).map(|line| doc.line_end(line)),
-                "left" if head <= formula.content.start => {
-                    open.checked_sub(1).map(|line| doc.line_end(line))
-                }
-                "down" if row >= last_body => {
-                    (close + 1 < doc.line_count()).then(|| doc.line_start(close + 1))
-                }
-                "right" if head >= doc.line_end(last_body) => {
-                    (close + 1 < doc.line_count()).then(|| doc.line_start(close + 1))
-                }
-                _ => return None,
-            }
+        let forward = match direction {
+            "up" if row <= doc.line_at(span.start) => false,
+            "left" if head <= span.start => false,
+            "down" if row >= doc.line_at(span.end) => true,
+            "right" if head >= span.end => true,
+            _ => return None,
         };
-        let edge = if direction == "up" || direction == "left" {
-            formula.range.start
-        } else {
-            formula.range.end
-        };
-        self.math.edit = None;
-        Some(target.unwrap_or(edge))
+        if matches!(direction, "up" | "down")
+            && self.keyboard_visual_subline(head, forward)
+                .is_some_and(|offset| (span.start..=span.end).contains(&offset))
+        {
+            return None;
+        }
+        let edge = if forward { close } else { open };
+        Some(self.next_keyboard_line(edge, forward).map_or(head, |line| {
+            if forward {
+                self.live_content_start(line)
+            } else {
+                doc.line_end(line)
+            }
+        }))
     }
 
     pub(super) fn finish_math_block(&mut self, start: usize, cx: &mut Context<Self>) {
@@ -1100,4 +1089,29 @@ pub(super) fn math_message(message: impl Into<SharedString>, theme: Theme, error
             theme.text.secondary
         })
         .child(message.into())
+}
+
+fn math_navigation_span(doc: &Document, formula: &MathSpan) -> Range<usize> {
+    let start = formula.content.start;
+    let last = doc.line_at(formula.content.end.saturating_sub(1).max(start));
+    start..formula.content.end.min(doc.line_end(last)).max(start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::math_navigation_span;
+    use pumice_core::{Document, Markdown};
+
+    #[test]
+    fn keyboard_math_landing_uses_formula_body_and_empty_insertion_point() {
+        let source = "上方\r\n\r\n$$\r\nα+1\r\n$$\r\n\r\n下方";
+        let doc = Document::new(source);
+        let md = Markdown::parse(source);
+        assert_eq!(doc.slice(math_navigation_span(&doc, &md.math[0])), "α+1");
+
+        let source = "$$\n$$";
+        let doc = Document::new(source);
+        let md = Markdown::parse(source);
+        assert_eq!(math_navigation_span(&doc, &md.math[0]), 3..3);
+    }
 }

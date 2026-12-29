@@ -553,6 +553,12 @@ impl TableHost for EditorView {
         self.editor.reveal(offset);
     }
 
+    fn reveal_keyboard_cell(&mut self, table_start: usize, cell: table::Cell) {
+        self.typewriter.focus_scroll_suspended = false;
+        self.editor.cancel_scroll_animations();
+        self.editor.request_keyboard_reveal(Some((table_start, cell)));
+    }
+
     fn focus_editor(&self, window: &mut Window) {
         self.editor.focus.focus(window);
     }
@@ -604,37 +610,11 @@ impl TableHost for EditorView {
         &mut self,
         table_range: Range<usize>,
         forward: bool,
+        vertical: bool,
         extend: bool,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let doc_len = self.editor.doc.len();
-        let target = if forward {
-            if table_range.end < doc_len {
-                let line = self.editor.doc.line_at(table_range.end);
-                self.editor.doc.line_start(line)
-            } else {
-                doc_len
-            }
-        } else if table_range.start > 0 {
-            let prev_end = table_range.start.saturating_sub(1);
-            let line = self.editor.doc.line_at(prev_end);
-            self.editor.doc.line_end(line)
-        } else {
-            0
-        };
-        self.editor.selection = if extend {
-            Selection {
-                anchor: self.editor.selection.anchor,
-                head: target,
-            }
-        } else {
-            Selection::caret(target)
-        };
-        self.editor.caret_on = true;
-        self.editor.reveal(target);
-        self.editor.focus.focus(window);
-        cx.notify();
+        self.navigate_out_of_grid(table_range, forward, vertical, extend, cx);
     }
 
     fn project_cell_text(

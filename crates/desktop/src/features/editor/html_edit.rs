@@ -250,20 +250,23 @@ impl EditorView {
         if !self.editing_html(&block, true) {
             return None;
         }
+        if matches!(direction, "up" | "down")
+            && self.keyboard_visual_subline(head, direction == "down")
+                .is_some_and(|offset| block.range.contains(&offset))
+        {
+            return None;
+        }
         let doc = &self.editor.doc;
         let row = doc.line_at(head);
         let first_line = doc.line_at(block.range.start);
         let last_line = doc.line_at(block.range.end.saturating_sub(1).max(block.range.start));
         let first_visible = self.live_content_start(first_line);
         let prev_line_end = || {
-            self.next_visible_line(first_line, false)
-                .map(|line| doc.line_end(line))
-                .unwrap_or(block.range.start)
+            self.next_keyboard_line(first_line, false).map(|line| doc.line_end(line))
         };
         let next_line_start = || {
-            self.next_visible_line(last_line, true)
+            self.next_keyboard_line(last_line, true)
                 .map(|line| self.live_content_start(line))
-                .unwrap_or(block.range.end)
         };
         let target = match direction {
             "up" if row <= first_line => prev_line_end(),
@@ -272,8 +275,10 @@ impl EditorView {
             "right" if row >= last_line && head >= doc.line_end(last_line) => next_line_start(),
             _ => return None,
         };
-        self.html.edit = None;
-        Some(target)
+        if target.is_some() {
+            self.html.edit = None;
+        }
+        Some(target.unwrap_or(head))
     }
 
     pub(super) fn finish_html(&mut self, block_start: usize, cx: &mut Context<Self>) {

@@ -1,7 +1,9 @@
 //! 编辑器光标导航、可见行规范化、智能全选、块退出与退格/删除命令。
 
+use std::ops::Range;
+
 use gpui::*;
-use pumice_core::Selection;
+use pumice_core::{Document, Selection};
 
 use super::super::{
     EditorView, layout, reveal,
@@ -86,6 +88,142 @@ impl EditorView {
                 return Some(line);
             }
         }
+    }
+
+    pub(in super::super) fn next_keyboard_line(&self, line: usize, forward: bool) -> Option<usize> {
+        let doc = &self.editor.doc;
+        find_keyboard_line(line, self.editor.doc.line_count(), forward, |line| {
+            if let Some(range) = self
+                .editor
+                .view_syntax()
+                .and_then(|syntax| syntax.table_continuation_at(doc.line_start(line)))
+                && table::rendered_table(self, range).is_some()
+            {
+                // 网格续行共用表头位置，上下键只解析一次整张表。
+                return if forward {
+                    KeyboardLine::SkipThrough(doc.line_at(range.end.saturating_sub(1)))
+                } else {
+                    KeyboardLine::Landing(doc.line_at(range.start))
+                };
+            }
+            if self.is_keyboard_hidden_line(line) {
+                KeyboardLine::SkipThrough(line)
+            } else {
+                KeyboardLine::Landing(line)
+            }
+        })
+    }
+
+    fn is_keyboard_hidden_line(&self, line: usize) -> bool {
+        if !self.is_live_hidden_line(line) {
+            return false;
+        }
+        let doc = &self.editor.doc;
+        // 空公式没有正文行，允许方向键借开启围栏进入其空编辑区。
+        !self.math_at(doc.line_end(line)).is_some_and(|formula| {
+            formula.kind == pumice_core::MathKind::Display
+                && formula.content.is_empty()
+                && doc.line_at(formula.open.start) == line
+        })
+    }
+
+    fn grid_navigation_target(
+        &self,
+        kind: &str,
+        offset: usize,
+        select: bool,
+    ) -> Option<table::GridCaret> {
+        if self.editor.source {
+            return None;
+        }
+        let tables = &self.editor.view_syntax()?.tables;
+        let range = table_at_keyboard_landing(&self.editor.doc, tables, offset)?;
+        let collapse = !select
+            && !self.editor.selection.range().is_empty()
+            && matches!(kind, "left" | "right");
+        let entry = if collapse {
+            table::GridEntry::Nearest
+        } else {
+            match kind {
+                "right" | "down" | "start" => table::GridEntry::First,
+                "up" => table::GridEntry::LastStart,
+                "left" | "finish" => table::GridEntry::LastEnd,
+                _ => table::GridEntry::Nearest,
+            }
+        };
+        let mut target = table::grid_entry(self, range.clone(), offset, entry)?;
+        if select && matches!(kind, "left" | "right") {
+            target.extend_into_cell(self, kind == "right");
+        }
+        Some(target)
+    }
+
+    pub(in super::super) fn navigate_out_of_grid(
+        &mut self,
+        range: Range<usize>,
+        forward: bool,
+        vertical: bool,
+        select: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let doc = &self.editor.doc;
+        let edge = if forward { range.end.saturating_sub(1) } else { range.start };
+        let Some(line) = self.next_keyboard_line(doc.line_at(edge), forward) else {
+            // 文档边界外没有可编辑位置时保留当前单元格。
+            self.editor.caret_on = true;
+            self.editor.request_keyboard_reveal(self.table.selected.map(|grid| (grid.start, grid.head)));
+            cx.notify();
+            return;
+        };
+        let kind = match (forward, vertical) {
+            (true, true) => "down",
+            (false, true) => "up",
+            (true, false) => "right",
+            (false, false) => "left",
+        };
+        let min = self.live_content_start(line);
+        let end = doc.line_end(line);
+        let x = self.table.preferred_x.map(px).filter(|_| vertical);
+        self.editor.preferred_x.set(x);
+        let endpoint = if let Some(x) = x {
+            let layouts = self.editor.layouts.borrow();
+            let geometry = if forward {
+                layouts.range(doc.line_start(line)..=end).next()
+            } else {
+                layouts.range(..=end).next_back()
+            };
+            geometry
+                .filter(|(_, geometry)| geometry.projection().source_end >= min)
+                .map_or(if forward { min } else { end }, |(_, geometry)| {
+                    geometry.byte_at_edge_subline(x, forward).clamp(min, end)
+                })
+        } else if forward {
+            min
+        } else {
+            end
+        };
+        let grid = self.grid_navigation_target(kind, endpoint, select);
+        let endpoint = if grid.is_none() && select && !vertical {
+            let step = self.editor.view_syntax().and_then(|syntax| {
+                reveal::step_visual_selection(
+                    doc,
+                    syntax,
+                    self.editor.selection.anchor,
+                    endpoint,
+                    forward,
+                    min,
+                    end,
+                )
+            });
+            match step {
+                Some(reveal::VisualStep::Offset(offset)) => offset.clamp(min, end),
+                Some(_) => endpoint,
+                None => doc.grapheme(endpoint, forward).clamp(min, end),
+            }
+        } else {
+            endpoint
+        };
+        self.apply_navigation_landing(endpoint, grid, select, cx);
     }
 
     pub(in super::super) fn normalize_live_caret(&mut self) {
@@ -327,6 +465,42 @@ impl EditorView {
         cx.notify();
     }
 
+    /// 上下键优先走同一源码行的视觉子行和相邻分页，块级退出也遵守这个顺序。
+    pub(in super::super) fn keyboard_visual_subline(&self, head: usize, forward: bool) -> Option<usize> {
+        let layouts = self.editor.layouts.borrow();
+        let current = layouts.range(..=head).next_back().filter(|(_, geometry)| {
+            let projection = geometry.projection();
+            (projection.source_start..=projection.source_end).contains(&head)
+        });
+        let x = self.editor.preferred_x.get()
+            .or_else(|| current.and_then(|(_, geometry)| geometry.position(head).map(|position| position.x)));
+        if let Some(offset) = current.and_then(|(_, geometry)| geometry.step_visual_subline(head, x?, forward))
+            && offset != head
+        {
+            return Some(offset);
+        }
+        let doc = &self.editor.doc;
+        if let Some(wrap) = self.editor.active_picture_wrap(head) {
+            return wrap.step_vertical(doc, &layouts, head, x, forward)
+                .filter(|&offset| offset != head);
+        }
+        let (&key, _) = current?;
+        let x = x?;
+        let line = doc.line_at(head);
+        let sibling = if forward {
+            layouts.range((std::ops::Bound::Excluded(key), std::ops::Bound::Included(doc.line_end(line))))
+                .next()
+        } else {
+            let start = doc.line_start(line);
+            if start >= key {
+                return None;
+            }
+            layouts.range(start..key).next_back()
+        };
+        sibling.map(|(_, geometry)| geometry.byte_at_edge_subline(x, forward))
+            .filter(|&offset| offset != head)
+    }
+
     pub(in super::super) fn navigate(&mut self, kind: &str, select: bool, cx: &mut Context<Self>) {
         if self.readonly {
             if !select {
@@ -357,25 +531,36 @@ impl EditorView {
             }
         }
         self.editor.cancel_scroll_animations();
+        if !matches!(kind, "up" | "down") {
+            self.editor.preferred_x.set(None);
+            self.table.preferred_x = None;
+        }
+        if !self.editor.source
+            && match kind {
+                "left" | "right" => table::grid_step_horizontal(self, kind == "right", select, cx),
+                "up" | "down" => {
+                    table::grid_step_vertical(self, if kind == "up" { -1 } else { 1 }, select, cx)
+                }
+                "home" | "end" => table::grid_line_edge(self, kind == "end", select, cx),
+                _ => false,
+            }
+        {
+            return;
+        }
         let head = self.editor.selection.head;
         let range = self.editor.selection.range();
-        let prev_picture = self.active_picture_start(true);
         // 已展开的图片源码按字素扩选，避免在边界处把可见源码当作折叠图片跳过。
         let extending_picture_source = select
-            && prev_picture
+            && self.active_picture_start(true)
                 .and_then(|start| reveal::picture_by_start(self.editor.view_syntax()?, start))
                 .is_some_and(|pic| match kind {
                     "left" => pic.range.start < head && head <= pic.range.end,
                     "right" => pic.range.contains(&head),
                     _ => false,
                 });
-        let prev_math_edit = self.math.edit;
         let line = self.editor.doc.line_at(head);
         let start = self.editor.doc.line_start(line);
         let live_min = self.live_content_start(line);
-        if !matches!(kind, "up" | "down") {
-            self.editor.preferred_x.set(None);
-        }
         let math_exit = if !select && !self.editor.source && range.is_empty() {
             self.math_navigation_exit(head, kind)
         } else {
@@ -401,7 +586,7 @@ impl EditorView {
             "right" if !select && !range.is_empty() => range.end,
             "left" => {
                 if !self.editor.source && head <= live_min {
-                    self.next_visible_line(line, false)
+                    self.next_keyboard_line(line, false)
                         .map_or(head, |prev| self.editor.doc.line_end(prev))
                 } else if select
                     && !extending_picture_source
@@ -420,7 +605,7 @@ impl EditorView {
                     match step {
                         super::super::reveal::VisualStep::Offset(next) => next,
                         super::super::reveal::VisualStep::PrevLine => self
-                            .next_visible_line(line, false)
+                            .next_keyboard_line(line, false)
                             .map_or(live_min, |prev| self.editor.doc.line_end(prev)),
                         super::super::reveal::VisualStep::NextLine => head,
                     }
@@ -431,7 +616,7 @@ impl EditorView {
             "right" => {
                 let line_end = self.editor.doc.line_end(line);
                 if !self.editor.source && head >= line_end {
-                    self.next_visible_line(line, true)
+                    self.next_keyboard_line(line, true)
                         .map_or(head, |next| self.live_content_start(next))
                 } else if select
                     && !extending_picture_source
@@ -450,7 +635,7 @@ impl EditorView {
                     match step {
                         super::super::reveal::VisualStep::Offset(next) => next,
                         super::super::reveal::VisualStep::NextLine => self
-                            .next_visible_line(line, true)
+                            .next_keyboard_line(line, true)
                             .map_or(line_end, |next| self.live_content_start(next)),
                         super::super::reveal::VisualStep::PrevLine => head,
                     }
@@ -483,8 +668,8 @@ impl EditorView {
                 }
             }
             "start" => {
-                if !self.editor.source && self.is_live_hidden_line(0) {
-                    self.next_visible_line(0, true)
+                if !self.editor.source && self.is_keyboard_hidden_line(0) {
+                    self.next_keyboard_line(0, true)
                         .map_or(0, |first| self.live_content_start(first))
                 } else {
                     self.live_content_start(0)
@@ -494,8 +679,8 @@ impl EditorView {
                 let end = self.editor.doc.len();
                 if !self.editor.source {
                     let last = self.editor.doc.line_at(end);
-                    if self.is_live_hidden_line(last) {
-                        self.next_visible_line(last, false)
+                    if self.is_keyboard_hidden_line(last) {
+                        self.next_keyboard_line(last, false)
                             .map_or(end, |prev| self.editor.doc.line_end(prev))
                     } else {
                         end
@@ -520,90 +705,62 @@ impl EditorView {
                     }
                     computed
                 };
-                // 1. 先尝试在当前行的软折行视觉子行内按 preferred_x 步进。
-                let in_row = cur_entry.and_then(|(_, g)| {
-                    let x = pref_x?;
-                    g.step_visual_subline(head, x, forward)
-                });
-                if let Some(next_off) = in_row.filter(|&o| o != head) {
+                if let Some(next_off) = self.keyboard_visual_subline(head, forward) {
                     next_off
                 } else {
-                    let line_end = self.editor.doc.line_end(line);
-                    // 2. 若当前源行被分页为多个渲染分段，先跨到同一源行的相邻分段。
-                    let sibling_chunk = if let Some(wrap) = self.editor.active_picture_wrap(head) {
-                        wrap.step_vertical(&self.editor.doc, &layouts, head, pref_x, forward)
-                    } else {
-                        cur_entry.and_then(|(&cur_key, _)| {
-                            let x = pref_x?;
-                            let next_geom = if forward {
-                                layouts
-                                    .range((
-                                        std::ops::Bound::Excluded(cur_key),
-                                        std::ops::Bound::Included(line_end),
-                                    ))
-                                    .next()
-                                    .map(|(_, g)| g)
-                            } else {
-                                layouts.range(start..cur_key).next_back().map(|(_, g)| g)
-                            }?;
-                            Some(next_geom.byte_at_edge_subline(x, forward))
-                        })
-                    };
-                    if let Some(next_off) = sibling_chunk.filter(|&o| o != head) {
-                        next_off
-                    } else {
-                        // 兼容忽略单换行合并段落：离开时以该合并段落的首/末源行作为跨行起点。
-                        let exit_line = cur_entry.map_or(line, |(_, g)| {
-                            let p = g.projection();
-                            if forward {
-                                self.editor.doc.line_at(p.source_end)
-                            } else {
-                                self.editor.doc.line_at(p.source_start)
-                            }
-                        });
-                        if let Some(target) = self.next_visible_line(exit_line, forward) {
-                            let target_start = self.editor.doc.line_start(target);
-                            let target_end = self.editor.doc.line_end(target);
-                            let target_min = self.live_content_start(target);
-                            // 3. 跨源行直接查找目标行 Geometry，向下取首视觉子行、向上取末视觉子行，
-                            //    彻底避开 gap_before 段间距盲区。
-                            let target_geom = if forward {
-                                layouts
-                                    .range(target_start..=target_end)
-                                    .next()
-                                    .or_else(|| {
-                                        layouts
-                                            .range(..target_start)
-                                            .next_back()
-                                            .filter(|(_, g)| g.projection().source_end >= target_start)
-                                    })
-                                    .map(|(_, g)| g)
-                            } else {
-                                layouts
-                                    .range(..=target_end)
-                                    .next_back()
-                                    .filter(|(_, g)| g.projection().source_end >= target_start)
-                                    .map(|(_, g)| g)
-                            };
-                            if let (Some(geom), Some(x)) = (target_geom, pref_x) {
-                                geom.byte_at_edge_subline(x, forward)
-                                    .clamp(target_min, target_end)
-                            } else {
-                                let col = head.saturating_sub(live_min);
-                                self.editor
-                                    .doc
-                                    .floor_boundary((target_min + col).min(target_end))
-                                    .max(target_min)
-                            }
+                    // 兼容忽略单换行合并段落：离开时以该合并段落的首/末源行作为跨行起点。
+                    let exit_line = cur_entry.map_or(line, |(_, g)| {
+                        let p = g.projection();
+                        if forward {
+                            self.editor.doc.line_at(p.source_end)
                         } else {
-                            head
+                            self.editor.doc.line_at(p.source_start)
                         }
+                    });
+                    if let Some(target) = self.next_keyboard_line(exit_line, forward) {
+                        let target_start = self.editor.doc.line_start(target);
+                        let target_end = self.editor.doc.line_end(target);
+                        let target_min = self.live_content_start(target);
+                        // 3. 跨源行直接查找目标行 Geometry，向下取首视觉子行、向上取末视觉子行，
+                        //    彻底避开 gap_before 段间距盲区。
+                        let target_geom = if forward {
+                            layouts
+                                .range(target_start..=target_end)
+                                .next()
+                                .or_else(|| {
+                                    layouts
+                                        .range(..target_start)
+                                        .next_back()
+                                        .filter(|(_, g)| g.projection().source_end >= target_start)
+                                })
+                                .map(|(_, g)| g)
+                        } else {
+                            layouts
+                                .range(..=target_end)
+                                .next_back()
+                                .filter(|(_, g)| g.projection().source_end >= target_start)
+                                .map(|(_, g)| g)
+                        };
+                        if let (Some(geom), Some(x)) = (target_geom, pref_x) {
+                            geom.byte_at_edge_subline(x, forward)
+                                .clamp(target_min, target_end)
+                        } else {
+                            let col = head.saturating_sub(live_min);
+                            self.editor
+                                .doc
+                                .floor_boundary((target_min + col).min(target_end))
+                                .max(target_min)
+                        }
+                    } else {
+                        head
                     }
                 }
             }
             _ => head,
         });
-        let endpoint = if !self.editor.source
+        let grid_target = self.grid_navigation_target(kind, endpoint, select);
+        let endpoint = if grid_target.is_none()
+            && !self.editor.source
             && let Some(syntax) = self.editor.analysis()
         {
             let doc = &self.editor.doc;
@@ -618,7 +775,7 @@ impl EditorView {
                 match kind {
                     "left" => {
                         if landed_line == open_line {
-                            self.next_visible_line(open_line, false)
+                            self.next_keyboard_line(open_line, false)
                                 .map_or(head, |prev| doc.line_end(prev))
                         } else {
                             doc.line_end(last_body)
@@ -627,7 +784,7 @@ impl EditorView {
                     "right" => {
                         if Some(landed_line) == close_line {
                             let c_line = close_line.unwrap();
-                            self.next_visible_line(c_line, true)
+                            self.next_keyboard_line(c_line, true)
                                 .map_or(head, |next| self.live_content_start(next))
                         } else if !block.content.is_empty() {
                             self.live_content_start(first_body)
@@ -637,7 +794,7 @@ impl EditorView {
                     }
                     "up" => {
                         if landed_line == open_line {
-                            self.next_visible_line(open_line, false).map_or(head, |t| {
+                            self.next_keyboard_line(open_line, false).map_or(head, |t| {
                                 doc.floor_boundary((doc.line_start(t) + col).min(doc.line_end(t)))
                                     .max(self.live_content_start(t))
                             })
@@ -661,7 +818,7 @@ impl EditorView {
                                 close_line.map_or(head, |c| doc.line_start(c))
                             }
                         } else if let Some(c_line) = close_line {
-                            self.next_visible_line(c_line, true).map_or(head, |t| {
+                            self.next_keyboard_line(c_line, true).map_or(head, |t| {
                                 doc.floor_boundary((doc.line_start(t) + col).min(doc.line_end(t)))
                                     .max(self.live_content_start(t))
                             })
@@ -671,12 +828,12 @@ impl EditorView {
                     }
                     _ => endpoint,
                 }
-            } else if self.is_live_hidden_line(landed_line) {
+            } else if self.is_keyboard_hidden_line(landed_line) {
                 let forward = matches!(kind, "right" | "down" | "start");
-                self.next_visible_line(landed_line, forward)
+                self.next_keyboard_line(landed_line, forward)
                     .or_else(|| {
                         (!matches!(kind, "left" | "right" | "up" | "down"))
-                            .then(|| self.next_visible_line(landed_line, !forward))
+                            .then(|| self.next_keyboard_line(landed_line, !forward))
                             .flatten()
                     })
                     .map_or(head, |target| {
@@ -694,6 +851,37 @@ impl EditorView {
         } else {
             endpoint
         };
+        let grid_target = grid_target.or_else(|| self.grid_navigation_target(kind, endpoint, select));
+        self.apply_navigation_landing(endpoint, grid_target, select, cx);
+    }
+
+    fn apply_navigation_landing(
+        &mut self,
+        endpoint: usize,
+        grid_target: Option<table::GridCaret>,
+        select: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let head = self.editor.selection.head;
+        let prev_picture = self.active_picture_start(true);
+        let prev_math_edit = self.math.edit;
+        let formula = (!self.editor.source && grid_target.is_none())
+            .then(|| self.math_at(endpoint))
+            .flatten()
+            .filter(|formula| {
+                formula.kind == pumice_core::MathKind::Display
+                    && (!select || formula.range.contains(&self.editor.selection.anchor))
+                    && (endpoint < formula.range.end || self.editor.doc.line_at(endpoint)
+                        == self.editor.doc.line_at(formula.range.end.saturating_sub(1)))
+            });
+        let endpoint = if let Some(target) = &grid_target {
+            target.offset
+        } else if let Some(formula) = &formula {
+            let span = self.math_navigation_span(formula);
+            endpoint.clamp(span.start, span.end)
+        } else {
+            endpoint
+        };
         let prev_mermaid = (!self.editor.source)
             .then(|| self.mermaid_block_at(head).map(|b| b.range.start))
             .flatten();
@@ -702,6 +890,7 @@ impl EditorView {
             .flatten();
         self.picture.dismissed = None;
         self.picture.pending_expand_reveal = None;
+        self.picture.deferred_caret_reveal = None;
         let retained_picture = if select {
             let selection = Selection {
                 anchor: self.editor.selection.anchor,
@@ -750,7 +939,7 @@ impl EditorView {
                 next_picture,
             );
         } else {
-            self.editor.move_to(endpoint, select);
+            self.editor.place_caret(endpoint, select);
             if !self.editor.source {
                 let next_picture = self.active_picture_start(true);
                 if next_picture != prev_picture {
@@ -772,7 +961,22 @@ impl EditorView {
                 self.suggest.emoji_edit = None;
             }
         }
-        if let Some((kind, start)) = prev_math_edit {
+        if let Some(target) = grid_target {
+            self.table.preferred_x = self.editor.preferred_x.get().map(f32::from);
+            table::set_keyboard_cell(self, target);
+        } else {
+            if self.table.is_active() {
+                table::sync_table_after_selection_change(self);
+            }
+            self.editor.request_keyboard_reveal(None);
+        }
+        if let Some(formula) = formula {
+            self.math.edit = Some((pumice_core::MathKind::Display, formula.range.start));
+            self.sync_source_reveals_for(
+                super::super::source_reveal::RevealKind::Math,
+                Some(formula.range.start),
+            );
+        } else if let Some((kind, start)) = prev_math_edit {
             let still_editing = self.math.edit == Some((kind, start))
                 && self.math_by_start(start).is_some_and(|formula| {
                     let selection = self.editor.selection.range();
@@ -781,8 +985,7 @@ impl EditorView {
                             selection.start >= formula.range.start
                                 && selection.end <= formula.range.end
                         } else {
-                            selection.start <= formula.range.end
-                                && selection.end >= formula.range.start
+                            formula.range.contains(&endpoint)
                         }
                 });
             if !still_editing {
@@ -1062,6 +1265,107 @@ impl EditorView {
             self.effective_edit_options(),
         ) {
             self.apply_plan(plan, cx);
+        }
+    }
+}
+
+enum KeyboardLine {
+    Landing(usize),
+    SkipThrough(usize),
+}
+
+fn find_keyboard_line(
+    mut line: usize,
+    line_count: usize,
+    forward: bool,
+    mut classify: impl FnMut(usize) -> KeyboardLine,
+) -> Option<usize> {
+    loop {
+        let next = if forward {
+            (line + 1 < line_count).then_some(line + 1)?
+        } else {
+            line.checked_sub(1)?
+        };
+        match classify(next) {
+            KeyboardLine::Landing(target) => return Some(target),
+            KeyboardLine::SkipThrough(target) => line = target,
+        }
+    }
+}
+
+fn table_at_keyboard_landing<'a>(
+    doc: &Document,
+    tables: &'a [Range<usize>],
+    offset: usize,
+) -> Option<&'a Range<usize>> {
+    let line = doc.line_at(offset);
+    // 容器内的表头可以从源行中部开始，续行则同属一个网格。
+    let index = tables.partition_point(|table| table.start <= doc.line_end(line).max(offset));
+    let range = tables.get(index.checked_sub(1)?)?;
+    (offset < range.end || line == doc.line_at(range.end.saturating_sub(1))).then_some(range)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{KeyboardLine, find_keyboard_line, layout, table_at_keyboard_landing};
+    use pumice_core::{Document, Markdown};
+    use std::collections::HashSet;
+
+    #[test]
+    fn keyboard_table_exit_skips_hidden_rows_and_respects_table_source_mode() {
+        let source = "上方\n\n| Header |\n| --- |\n| 下 |\n\n底部";
+        let doc = Document::new(source);
+        let md = Markdown::parse(source);
+        let header = 2;
+        let body = 4;
+        let visible = |line| visibility(&md, &doc, line, None);
+        assert_eq!(find_keyboard_line(header, doc.line_count(), false, visible), Some(0));
+        assert_eq!(find_keyboard_line(body, doc.line_count(), true, visible), Some(6));
+        assert_eq!(find_keyboard_line(header, doc.line_count(), true, visible), Some(6));
+
+        let source_tables = HashSet::from([md.tables[0].start]);
+        let visible = |line| visibility(&md, &doc, line, Some(&source_tables));
+        assert_eq!(find_keyboard_line(header, doc.line_count(), true, visible), Some(3));
+    }
+
+    #[test]
+    fn keyboard_table_landing_handles_container_prefix_and_document_edges() {
+        let source = "> | Header |\n> | --- |\n> | 下 |";
+        let doc = Document::new(source);
+        let md = Markdown::parse(source);
+        let table = &md.tables[0];
+        assert_eq!(table_at_keyboard_landing(&doc, &md.tables, 0), Some(table));
+        assert_eq!(table_at_keyboard_landing(&doc, &md.tables, doc.len()), Some(table));
+        let visible = |line| visibility(&md, &doc, line, None);
+        assert_eq!(find_keyboard_line(0, doc.line_count(), false, visible), None);
+        assert_eq!(find_keyboard_line(2, doc.line_count(), true, visible), None);
+
+        let source = "| Header |\n| --- |\n\n正文";
+        let doc = Document::new(source);
+        let md = Markdown::parse(source);
+        assert!(table_at_keyboard_landing(&doc, &md.tables, source.find("正文").unwrap()).is_none());
+    }
+
+    #[test]
+    fn keyboard_table_navigation_skips_a_grid_in_one_step() {
+        let mut checked = Vec::new();
+        let next = find_keyboard_line(2, 300, true, |line| {
+            checked.push(line);
+            if line == 3 {
+                KeyboardLine::SkipThrough(298)
+            } else {
+                KeyboardLine::Landing(line)
+            }
+        });
+        assert_eq!(next, Some(299));
+        assert_eq!(checked, [3, 299]);
+    }
+
+    fn visibility(md: &Markdown, doc: &Document, line: usize, tables: Option<&HashSet<usize>>) -> KeyboardLine {
+        if layout::is_live_hidden_line_with(Some(md), doc, line, tables, false) {
+            KeyboardLine::SkipThrough(line)
+        } else {
+            KeyboardLine::Landing(line)
         }
     }
 }

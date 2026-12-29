@@ -1078,175 +1078,245 @@ pub fn grid_tab<H: TableHost>(
     if host.is_readonly() {
         return;
     }
-    let Some((mut selection, range, table)) = grid_data(host) else {
+    let Some((selection, mut range, table)) = grid_data(host) else {
         return;
     };
     let columns = table.alignment.len();
     let total = table.rows.len() * columns;
     let index = selection.head.0 * columns + selection.head.1;
-    if !backward && index + 1 >= total {
+    let cell = if !backward && index + 1 >= total {
         grid_change(host, window, cx, |t, sel| {
             let pos = t.insert_row(t.rows.len());
             sel.head = (pos, 0);
         });
-        focus_selected_cell_start(host, window, cx);
+        let Some(selected) = host.table_state().selected else {
+            return;
+        };
+        range = selected.start..selected.end;
+        selected.head
     } else {
         let next = if backward {
             index.saturating_sub(1)
         } else {
             index + 1
         };
-        selection.head = (next / columns, next % columns);
-        focus_cell_with_selection(
-            host,
-            range,
-            selection.head,
-            |s| Selection::caret(if backward { s.end } else { s.start }),
-            window,
-            cx,
-        );
+        (next / columns, next % columns)
+    };
+    let Some(span) = raw_cell_span_for(host, &range, cell) else {
+        return;
+    };
+    let offset = if backward { span.end } else { span.start };
+    host.table_state_mut().preferred_x = None;
+    move_keyboard_cell(host, GridCaret { offset, table: range, cell, span }, false, cx);
+    host.focus_editor(window);
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum GridEntry {
+    First,
+    LastStart,
+    LastEnd,
+    Nearest,
+}
+
+pub(crate) struct GridCaret {
+    pub offset: usize,
+    table: Range<usize>,
+    cell: Cell,
+    span: Range<usize>,
+}
+
+impl GridCaret {
+    pub(crate) fn extend_into_cell<H: TableHost>(&mut self, host: &H, forward: bool) {
+        self.offset = host.doc_grapheme_step(self.offset, forward).clamp(self.span.start, self.span.end);
     }
+
+    fn editing_selection(&self, selection: Range<usize>) -> (Option<GridSelection>, Option<Range<usize>>) {
+        let within_table = selection.start >= self.table.start && selection.end <= self.table.end;
+        let within_cell = selection.start >= self.span.start && selection.end <= self.span.end;
+        (
+            within_table.then(|| super::TableState::selection_for(self.table.clone(), self.cell)),
+            (within_table && within_cell).then(|| self.span.clone()),
+        )
+    }
+}
+
+/// 将跨块跳转解析为可编辑的格内位置，避免落到竖线、填充或分隔行。
+pub(crate) fn grid_entry<H: TableHost>(
+    host: &H,
+    range: Range<usize>,
+    offset: usize,
+    entry: GridEntry,
+) -> Option<GridCaret> {
+    let (source, _) = super::rendered_table(host, &range)?;
+    let spans = Table::raw_cell_spans_with(&source, host.inline_math_enabled());
+    grid_caret_in_spans(range, &spans, offset, entry)
+}
+
+fn grid_caret_in_spans(
+    range: Range<usize>,
+    spans: &[Vec<Range<usize>>],
+    offset: usize,
+    entry: GridEntry,
+) -> Option<GridCaret> {
+    let (cell, span, offset) = match entry {
+        GridEntry::Nearest => {
+            let (cell, span) = cell_at_or_nearest_offset(range.start, spans, offset)?;
+            (cell, span.clone(), offset.clamp(span.start, span.end))
+        }
+        GridEntry::First => {
+            let rel = spans.first()?.first()?;
+            let span = (range.start + rel.start)..(range.start + rel.end);
+            ((0, 0), span.clone(), span.start)
+        }
+        GridEntry::LastStart | GridEntry::LastEnd => {
+            let row = spans.last()?;
+            let rel = row.last()?;
+            let span = (range.start + rel.start)..(range.start + rel.end);
+            let offset = if matches!(entry, GridEntry::LastStart) {
+                span.start
+            } else {
+                span.end
+            };
+            ((spans.len() - 1, row.len() - 1), span, offset)
+        }
+    };
+    Some(GridCaret { offset, table: range, cell, span })
+}
+
+/// 跨块选区仍由文档处理，但选区头也需要按网格几何滚入视口。
+pub(crate) fn set_keyboard_cell<H: TableHost>(host: &mut H, target: GridCaret) {
+    let selection = host.doc_selection().range();
+    let (selected, active_span) = target.editing_selection(selection.clone());
+    let state = host.table_state_mut();
+    if selected.is_some() && state.selected.is_none_or(|selected| selected.start != target.table.start) {
+        state.unlock_widths();
+        if selection.is_empty() {
+            state.toolbar_gen += 1;
+        }
+    }
+    state.selected = selected;
+    state.active_span = active_span;
+    host.reveal_keyboard_cell(target.table.start, target.cell);
+}
+
+struct KeyboardGrid {
+    table: Range<usize>,
+    spans: Vec<Vec<Range<usize>>>,
+    cell: Cell,
+    span: Range<usize>,
+}
+
+fn keyboard_grid<H: TableHost>(host: &H, from_head: bool) -> Option<KeyboardGrid> {
+    let selection = host.doc_selection();
+    let range = if let Some(grid) = host.table_state().selected {
+        if selection.head < grid.start || selection.head > grid.end {
+            return None;
+        }
+        grid.start..grid.end
+    } else if from_head {
+        let tables = &host.view_syntax()?.tables;
+        let index = tables.partition_point(|table| table.start <= selection.head);
+        tables.get(index.checked_sub(1)?)?
+            .clone()
+    } else {
+        return None;
+    };
+    let (source, _) = super::rendered_table(host, &range)?;
+    let spans = Table::raw_cell_spans_with(&source, host.inline_math_enabled());
+    let active = host.table_state().selected.and_then(|grid| {
+        let rel = spans.get(grid.head.0)?.get(grid.head.1)?;
+        let span = (range.start + rel.start)..(range.start + rel.end);
+        (span.start <= selection.head && selection.head <= span.end)
+            .then_some((grid.head, span))
+    });
+    let (cell, span) =
+        active.or_else(|| cell_at_or_nearest_offset(range.start, &spans, selection.head))?;
+    // 有明确单元格时只接受真实格内位置；失去同步的空光标交回正文导航修正。
+    if selection.head < span.start || selection.head > span.end {
+        return None;
+    }
+    Some(KeyboardGrid { table: range, spans, cell, span })
+}
+
+fn move_keyboard_cell<H: TableHost>(
+    host: &mut H,
+    target: GridCaret,
+    extend: bool,
+    cx: &mut Context<H>,
+) {
+    let selection = Selection {
+        anchor: if extend { host.doc_selection().anchor } else { target.offset },
+        head: target.offset,
+    };
+    host.set_selection(selection, false);
+    set_keyboard_cell(host, target);
+    cx.notify();
+}
+
+pub(crate) fn grid_line_edge<H: TableHost>(
+    host: &mut H,
+    end: bool,
+    extend: bool,
+    cx: &mut Context<H>,
+) -> bool {
+    let Some(KeyboardGrid { table, cell, span, .. }) = keyboard_grid(host, extend) else {
+        return false;
+    };
+    host.table_state_mut().preferred_x = None;
+    let offset = if end { span.end } else { span.start };
+    move_keyboard_cell(host, GridCaret { offset, table, cell, span }, extend, cx);
+    true
 }
 
 pub fn grid_step_horizontal<H: TableHost>(
     host: &mut H,
     forward: bool,
     extend: bool,
-    window: &mut Window,
     cx: &mut Context<H>,
 ) -> bool {
-    let Some((mut selection, range, table)) = grid_data(host) else {
+    let Some(KeyboardGrid { table, spans, cell, span }) = keyboard_grid(host, extend) else {
         return false;
     };
-    let source = host.doc_slice(range.clone());
-    let spans = Table::raw_cell_spans_with(&source, host.inline_math_enabled());
-    let cur = host.doc_selection();
-    let columns = table.alignment.len();
-    let total = table.rows.len() * columns;
     host.table_state_mut().preferred_x = None;
-
-    if extend {
-        let (cur_cell, cur_span) =
-            cell_at_or_nearest_offset(range.start, &spans, cur.head).unwrap_or((
-                selection.head,
-                raw_cell_span_for(host, &range, selection.head).unwrap_or(range.start..range.start),
-            ));
-        let head = cur.head.clamp(cur_span.start, cur_span.end);
-        let at_edge = if forward {
-            head >= cur_span.end
-        } else {
-            head <= cur_span.start
+    let selection = host.doc_selection();
+    let range = selection.range();
+    if !extend && !range.is_empty() {
+        let offset = if forward { range.end } else { range.start };
+        let Some(target) = grid_entry(host, table, offset, GridEntry::Nearest) else {
+            return false;
         };
-        if !at_edge {
-            let next_head = host
-                .doc_grapheme_step(head, forward)
-                .clamp(cur_span.start, cur_span.end);
-            host.set_selection(
-                Selection {
-                    anchor: cur.anchor,
-                    head: next_head,
-                },
-                true,
-            );
-            sync_table_after_selection_change(host);
-            cx.notify();
-            return true;
-        }
-
-        let index = cur_cell.0 * columns + cur_cell.1;
-        if forward && index + 1 >= total {
-            clear_grid_selection_preserving_drag(host);
-            host.move_out_of_table(range, true, true, window, cx);
-            return true;
-        }
-        if !forward && index == 0 {
-            clear_grid_selection_preserving_drag(host);
-            host.move_out_of_table(range, false, true, window, cx);
-            return true;
-        }
-        let next_idx = if forward { index + 1 } else { index - 1 };
-        let next_cell = (next_idx / columns, next_idx % columns);
-        let next_span = spans
-            .get(next_cell.0)
-            .and_then(|r| r.get(next_cell.1))
-            .map(|rel| (range.start + rel.start)..(range.start + rel.end))
-            .unwrap_or(range.start..range.start);
-        let next_head = if forward {
-            if next_span.is_empty() {
-                next_span.start
-            } else {
-                host.doc_grapheme_step(next_span.start, true)
-                    .clamp(next_span.start, next_span.end)
-            }
-        } else if next_span.is_empty() {
-            next_span.end
-        } else {
-            host.doc_grapheme_step(next_span.end, false)
-                .clamp(next_span.start, next_span.end)
-        };
-        host.set_selection(
-            Selection {
-                anchor: cur.anchor,
-                head: next_head,
-            },
-            true,
-        );
-        sync_table_after_selection_change(host);
-        cx.notify();
+        move_keyboard_cell(host, target, false, cx);
         return true;
     }
 
-    if !cur.range().is_empty() {
-        let collapsed = if forward {
-            cur.range().end
-        } else {
-            cur.range().start
-        };
-        host.set_selection(Selection::caret(collapsed), true);
-        sync_table_after_selection_change(host);
-        cx.notify();
+    let head = selection.head;
+    if (forward && head < span.end) || (!forward && head > span.start) {
+        let offset = host.doc_grapheme_step(head, forward).clamp(span.start, span.end);
+        move_keyboard_cell(host, GridCaret { offset, table, cell, span }, extend, cx);
         return true;
     }
 
-    let Some(span) = sync_active_span(host) else {
-        return false;
-    };
-    let head = cur.head.clamp(span.start, span.end);
-    let at_edge = if forward {
-        head >= span.end
+    let columns = spans[0].len();
+    let index = cell.0 * columns + cell.1;
+    let next = if forward {
+        (index + 1 < spans.len() * columns).then_some(index + 1)
     } else {
-        head <= span.start
+        index.checked_sub(1)
     };
-    if !at_edge {
-        let next = host
-            .doc_grapheme_step(head, forward)
-            .clamp(span.start, span.end);
-        host.set_selection(Selection::caret(next), true);
-        cx.notify();
+    let Some(next) = next else {
+        host.move_out_of_table(table, forward, false, extend, cx);
         return true;
+    };
+    let cell = (next / columns, next % columns);
+    let rel = &spans[cell.0][cell.1];
+    let span = (table.start + rel.start)..(table.start + rel.end);
+    let edge = if forward { span.start } else { span.end };
+    let mut target = GridCaret { offset: edge, table, cell, span };
+    if extend {
+        target.extend_into_cell(host, forward);
     }
-
-    let index = selection.head.0 * columns + selection.head.1;
-    if forward && index + 1 >= total {
-        clear_grid_selection(host);
-        host.move_out_of_table(range, true, false, window, cx);
-        return true;
-    }
-    if !forward && index == 0 {
-        clear_grid_selection(host);
-        host.move_out_of_table(range, false, false, window, cx);
-        return true;
-    }
-    let next = if forward { index + 1 } else { index - 1 };
-    selection.head = (next / columns, next % columns);
-    focus_cell_with_selection(
-        host,
-        range,
-        selection.head,
-        |s| Selection::caret(if forward { s.start } else { s.end }),
-        window,
-        cx,
-    );
+    move_keyboard_cell(host, target, extend, cx);
     true
 }
 
@@ -1254,99 +1324,42 @@ pub fn grid_step_vertical<H: TableHost>(
     host: &mut H,
     dir: isize,
     extend: bool,
-    window: &mut Window,
     cx: &mut Context<H>,
 ) -> bool {
-    let Some((mut selection, range, table)) = grid_data(host) else {
+    let Some(KeyboardGrid { table, spans, cell, span }) =
+        keyboard_grid(host, extend || !host.doc_selection().range().is_empty())
+    else {
         return false;
     };
-    let source = host.doc_slice(range.clone());
-    let spans = Table::raw_cell_spans_with(&source, host.inline_math_enabled());
-    let cur = host.doc_selection();
-    let (cur_cell, span) =
-        cell_at_or_nearest_offset(range.start, &spans, cur.head).unwrap_or((
-            selection.head,
-            raw_cell_span_for(host, &range, selection.head).unwrap_or(range.start..range.start),
-        ));
-    let head = cur.head.clamp(span.start, span.end);
+    let head = host.doc_selection().head;
     let preferred_x = host.table_state().preferred_x.or_else(|| {
-        host.cell_caret_bounds(selection.start, cur_cell, head)
-            .map(|b| f32::from(b.left()))
+        host.cell_caret_bounds(table.start, cell, head).map(|b| f32::from(b.left()))
     });
     host.table_state_mut().preferred_x = preferred_x;
 
-    if let Some(next_offset) =
-        host.cell_vertical_step(selection.start, cur_cell, head, preferred_x, dir)
-    {
-        let next_head = next_offset.clamp(span.start, span.end);
-        let next_sel = if extend {
-            Selection {
-                anchor: cur.anchor,
-                head: next_head,
-            }
-        } else {
-            Selection::caret(next_head)
-        };
-        host.set_selection(next_sel, true);
-        sync_table_after_selection_change(host);
-        cx.notify();
-        return true;
+    if let Some(offset) = host.cell_vertical_step(table.start, cell, head, preferred_x, dir) {
+        let offset = offset.clamp(span.start, span.end);
+        if offset != head {
+            move_keyboard_cell(host, GridCaret { offset, table, cell, span }, extend, cx);
+            return true;
+        }
     }
 
-    let next_row_isize = cur_cell.0 as isize + dir;
-    if next_row_isize < 0 {
-        if extend {
-            clear_grid_selection_preserving_drag(host);
-        } else {
-            clear_grid_selection(host);
-        }
-        host.move_out_of_table(range, false, extend, window, cx);
+    let Some(row) = cell.0.checked_add_signed(dir).filter(|&row| row < spans.len()) else {
+        host.move_out_of_table(table, dir > 0, true, extend, cx);
         return true;
-    }
-    if next_row_isize >= table.rows.len() as isize {
-        if extend {
-            clear_grid_selection_preserving_drag(host);
-        } else {
-            clear_grid_selection(host);
-        }
-        host.move_out_of_table(range, true, extend, window, cx);
-        return true;
-    }
-    let next_cell = (next_row_isize as usize, cur_cell.1);
-    let next_span = spans
-        .get(next_cell.0)
-        .and_then(|r| r.get(next_cell.1))
-        .map(|rel| (range.start + rel.start)..(range.start + rel.end))
-        .unwrap_or(range.start..range.start);
-    let target_offset = preferred_x
+    };
+    let cell = (row, cell.1);
+    let rel = &spans[row][cell.1];
+    let span = (table.start + rel.start)..(table.start + rel.end);
+    let offset = preferred_x
         .and_then(|x| {
             let probe_y = if dir < 0 { f32::MAX } else { 0.0 };
-            host.cell_hit_offset(selection.start, next_cell, point(px(x), px(probe_y)))
+            host.cell_hit_offset(table.start, cell, point(px(x), px(probe_y)))
         })
-        .map(|o| o.clamp(next_span.start, next_span.end))
-        .unwrap_or(if dir < 0 {
-            next_span.end
-        } else {
-            next_span.start
-        });
-
-    if extend {
-        host.set_selection(
-            Selection {
-                anchor: cur.anchor,
-                head: target_offset,
-            },
-            true,
-        );
-        sync_table_after_selection_change(host);
-    } else {
-        selection.head = next_cell;
-        host.table_state_mut().selected = Some(selection);
-        host.table_state_mut().active_span = Some(next_span);
-        host.set_selection(Selection::caret(target_offset), true);
-    }
-    host.focus_editor(window);
-    cx.notify();
+        .map(|offset| offset.clamp(span.start, span.end))
+        .unwrap_or(if dir < 0 { span.end } else { span.start });
+    move_keyboard_cell(host, GridCaret { offset, table, cell, span }, extend, cx);
     true
 }
 
@@ -1469,9 +1482,49 @@ pub fn grid_paste_text<H: TableHost>(
 
 #[cfg(test)]
 mod tests {
-    use pumice_core::{Selection, Table};
+    use pumice_core::{Document, Markdown, Selection, Table};
 
-    use super::{cell_at_or_nearest_offset, next_progressive_table_select_all};
+    use super::{GridEntry, cell_at_or_nearest_offset, grid_caret_in_spans, next_progressive_table_select_all};
+
+    #[test]
+    fn keyboard_table_entry_uses_cell_boundaries_in_nested_crlf_tables() {
+        let source = "上方\r\n\r\n> | 甲 | 乙 |\r\n> | --- | --- |\r\n> | 丙 | 🐈 |\r\n\r\n下方";
+        let syntax = Markdown::parse(source);
+        let table = syntax.tables[0].clone();
+        let spans = Table::raw_cell_spans(&source[table.clone()]);
+        let first = grid_caret_in_spans(table.clone(), &spans, table.start, GridEntry::First).unwrap();
+        let last_start = grid_caret_in_spans(table.clone(), &spans, table.start, GridEntry::LastStart).unwrap();
+        let last_end = grid_caret_in_spans(table.clone(), &spans, table.end, GridEntry::LastEnd).unwrap();
+        assert_eq!((first.cell, first.offset), ((0, 0), source.find('甲').unwrap()));
+        assert_eq!((last_start.cell, last_start.offset), ((1, 1), source.find('🐈').unwrap()));
+        assert_eq!(last_end.offset, last_start.offset + '🐈'.len_utf8());
+
+        let (selected, span) = first.editing_selection(first.offset..first.offset);
+        assert_eq!(selected.unwrap().head, (0, 0));
+        assert_eq!(span.unwrap(), first.offset..first.offset + '甲'.len_utf8());
+        let (selected, span) = first.editing_selection(0..first.offset);
+        assert!(selected.is_none());
+        assert!(span.is_none());
+    }
+
+    #[test]
+    fn keyboard_table_entry_can_edit_and_undo_in_empty_header_cell() {
+        let source = "| 甲 |  |\n| --- | --- |";
+        let spans = Table::raw_cell_spans(source);
+        let target = grid_caret_in_spans(0..source.len(), &spans, source.len(), GridEntry::LastEnd).unwrap();
+        assert_eq!(target.cell, (0, 1));
+        assert!(target.span.is_empty());
+        let selection = Selection::caret(target.offset);
+        let mut doc = Document::new(source);
+        let insert = Table::escape_cell_input("|", "", true);
+        doc.edit(selection.range(), &insert, selection, Selection::caret(target.offset + insert.len()));
+        let changed = doc.slice(0..doc.len());
+        let table = Table::parse(&changed).unwrap();
+        assert_eq!(table.rows[0][1], "\\|");
+        assert!(changed.ends_with("| --- | --- |"));
+        assert_eq!(doc.undo(), Some(selection));
+        assert_eq!(doc.slice(0..doc.len()), source);
+    }
 
     #[test]
     fn cell_at_or_nearest_offset_maps_exact_and_separator_offsets() {

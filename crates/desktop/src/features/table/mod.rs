@@ -24,6 +24,7 @@ pub use actions::{
     handle_grid_mouse_up, sync_table_after_selection_change,
 };
 pub use render::{grid_for_row, hit_table_at, nearest_table_hit, nudge_table_scroll_for_drag};
+pub(crate) use actions::{GridCaret, GridEntry, grid_entry, grid_line_edge, set_keyboard_cell};
 pub use state::{Cell, TableState};
 #[cfg(test)]
 pub use state::LockedColWidths;
@@ -81,6 +82,7 @@ pub trait TableHost: Sized + 'static {
     fn set_caret(&mut self, offset: usize);
     fn set_selection(&mut self, selection: Selection, reveal: bool);
     fn reveal_offset(&mut self, offset: usize);
+    fn reveal_keyboard_cell(&mut self, table_start: usize, cell: Cell);
     fn focus_editor(&self, window: &mut Window);
     fn start_cell_text_drag(&mut self, pos: Point<Pixels>, window: &Window, cx: &mut Context<Self>);
     fn cancel_text_drag(&mut self);
@@ -89,8 +91,8 @@ pub trait TableHost: Sized + 'static {
         &mut self,
         table_range: Range<usize>,
         forward: bool,
+        vertical: bool,
         extend: bool,
-        window: &mut Window,
         cx: &mut Context<Self>,
     );
     #[allow(clippy::too_many_arguments)]
@@ -148,4 +150,20 @@ pub trait TableHost: Sized + 'static {
         _cx: &mut Context<Self>,
     ) {
     }
+}
+
+/// 同一套解析条件决定一段源码是否会显示为可导航网格。
+pub(crate) fn rendered_table<H: TableHost>(
+    host: &H,
+    range: &Range<usize>,
+) -> Option<(String, pumice_core::Table)> {
+    if host.editor_source()
+        || range.end > host.doc_len()
+        || host.table_state().source_tables.contains(&range.start)
+    {
+        return None;
+    }
+    let source = host.doc_slice(range.clone());
+    let table = pumice_core::Table::parse_with(&source, host.inline_math_enabled())?;
+    Some((source, table))
 }

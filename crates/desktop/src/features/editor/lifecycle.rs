@@ -300,6 +300,10 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
 
     pub fn stop_blink(&mut self, cx: &mut Context<Self>) {
         self.blink.take();
+        if self.editor.keyboard_reveal.is_some() {
+            self.cancel_caret_scroll();
+        }
+        self.picture.deferred_caret_reveal = None;
         let active_picture = self.active_picture_start(true);
         self.end_text_drag();
         self.editor.caret_on = true;
@@ -565,9 +569,8 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
             .is_running_kind(source_reveal::RevealKind::Picture)
         {
             self.picture.collapse_anchor = None;
-            if let Some(deferred) = self.picture.deferred_caret_reveal.take() {
-                self.editor.pending_reveal = Some(deferred);
-            }
+            // 收起结束后让视口消费仍有效的键盘请求，旧光标不会重新排队。
+            self.picture.deferred_caret_reveal = None;
         }
     }
 

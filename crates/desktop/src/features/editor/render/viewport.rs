@@ -14,8 +14,205 @@ use crate::ui::{
     anim, capture_scroll_wheel,
     theme::{ActiveTheme, Theme, fade},
 };
+use crate::features::table::{self, TableHost};
 
 impl EditorView {
+    /// 只使用当帧覆盖活动端的文字或格内光标几何。
+    fn measured_caret(
+        &self,
+        head: usize,
+        cell: Option<(usize, table::Cell)>,
+        scale_factor: f32,
+    ) -> Option<Bounds<Pixels>> {
+        if let Some((start, cell)) = cell {
+            let measured = self.cell_layouts.borrow().get(&(start, cell))
+                .is_some_and(|layout| layout.render_epoch == self.render_epoch);
+            return measured.then(|| self.cell_caret_bounds(start, cell, head)).flatten();
+        }
+        let layouts = self.editor.layouts.borrow();
+        let (_, geometry) = layouts.range(..=head).next_back()?;
+        let projection = geometry.projection();
+        if !(projection.source_start..=projection.source_end).contains(&head) {
+            return None;
+        }
+        let position = geometry.position(head)?;
+        Some(crate::ui::caret::caret_bounds(
+            position.x,
+            position.y,
+            projection.font_size,
+            geometry.line_height,
+            scale_factor,
+        ))
+    }
+
+    fn reveal_table_caret_x(&self, start: usize, caret: Bounds<Pixels>) -> bool {
+        let Some(viewport) = self.table.metrics.borrow().get(&start)
+            .filter(|entry| entry.render_epoch == self.render_epoch)
+            .and_then(|entry| entry.viewport_bounds)
+        else {
+            return false;
+        };
+        let Some(scroll) = self.table.scrolls.borrow().get(&start).cloned() else {
+            return false;
+        };
+        let delta = reveal_delta(caret.left(), caret.right(), viewport.left(), viewport.right());
+        let offset = scroll.offset();
+        let x = (offset.x - delta).clamp(-scroll.max_offset().width, px(0.));
+        if (x - offset.x).abs() <= px(0.5) {
+            return false;
+        }
+        scroll.set_offset(point(x, offset.y));
+        true
+    }
+
+    /// 先让未绘制的目标项参与布局，实测后再相对原视口校正。
+    fn prime_caret_item(&mut self, head: usize, item: usize, viewport: Bounds<Pixels>) {
+        // 高条目即使与视口相交，光标所在行也可能已被裁掉，仍需按行估算落点。
+        self.sync_visible_heights();
+        let Some(top) = self.editor.heights.item_top(item) else {
+            return;
+        };
+        let height = self.editor.heights.height(item).unwrap_or(self.scale.body_line());
+        let (doc, _) = self.editor.view();
+        let fraction = if self.editor.source {
+            let (_, span) = self.editor.view_rows().range(doc, item);
+            head.saturating_sub(span.start) as f32 / span.len().max(1) as f32
+        } else if let Some(block) = self.editor.tree().items.get(item) {
+            let lines = block.last_line.saturating_sub(block.first_line);
+            if lines == 0 {
+                let start = doc.line_start(block.first_line);
+                let len = doc.line_end(block.first_line).saturating_sub(start).max(1);
+                head.saturating_sub(start) as f32 / len as f32
+            } else {
+                doc.line_at(head).saturating_sub(block.first_line) as f32 / lines as f32
+            }
+        } else {
+            0.0
+        };
+        let line = self.scale.body_line().min(height);
+        let caret_y = top + fraction.clamp(0.0, 1.0) * (height - line);
+        let current_y = self.editor.estimated_scroll_y();
+        let viewport_h = f32::from(viewport.size.height);
+        let target_y = estimated_caret_viewport_top(current_y, viewport_h, caret_y, line);
+        let offset = self.editor.list_offset_for_estimated_y(target_y);
+        self.editor.list.scroll_to(offset);
+    }
+
+    /// 使用同一帧的坐标处理一次纵向滚动，键盘落点优先于旧编辑锚点。
+    fn reconcile_viewport_scroll(&mut self, focused: bool, scale_factor: f32) -> bool {
+        if (!focused || self.readonly) && self.editor.keyboard_reveal.is_some() {
+            self.cancel_caret_scroll();
+        }
+        if self.editor.scrollbar_drag.is_some() || self.editor.scroll_anim.is_some() {
+            return false;
+        }
+        let viewport = self.editor.list.viewport_bounds();
+        if viewport.size.height <= px(0.) {
+            return false;
+        }
+
+        let keyboard = self.editor.keyboard_reveal_for_current();
+        self.editor.keyboard_reveal = keyboard;
+        let head = self.editor.selection.head;
+        let caret_moved = self.typewriter.last_caret != Some(head);
+        let center = self.effective_typewriter_mode()
+            && if keyboard.is_some() {
+                self.editor_settings.always_keep_caret_in_middle
+            } else {
+                self.typewriter.pending_center
+                    || (self.editor_settings.always_keep_caret_in_middle && caret_moved)
+            };
+
+        if keyboard.is_none() && !center {
+            if self.editor.pending_reveal.take()
+                .filter(|&offset| offset == self.editor.view().1.head)
+                .is_some_and(|offset| self.editor.ensure_offset_visible(offset))
+            {
+                return true;
+            }
+            if let Some(anchor) = self.editor.pending_anchor.take()
+                && let Some(target_dy) = anchor.screen_dy
+            {
+                let delta = self.editor.layouts.borrow().range(..=anchor.top_offset).next_back()
+                    .and_then(|(_, geometry)| geometry.position(anchor.top_offset))
+                    .map(|position| f32::from(position.y - viewport.top()) - target_dy);
+                if let Some(delta) = delta.filter(|delta| delta.abs() > 0.5) {
+                    self.scroll_by_stable(delta);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        self.editor.pending_reveal = None;
+        self.editor.pending_anchor = None;
+        if keyboard.is_some() {
+            use super::super::source_reveal::RevealKind;
+            let reveals = self.source_reveals.borrow();
+            let opening_target = (reveals.is_running_kind(RevealKind::Math)
+                && self.active_display_math_start(focused).is_some())
+                || (reveals.is_running_kind(RevealKind::Mermaid)
+                    && self.active_mermaid_start(focused).is_some())
+                || (reveals.is_running_kind(RevealKind::Html)
+                    && self.active_html_start(focused).is_some())
+                || (reveals.is_running_kind(RevealKind::Picture)
+                    && self.active_picture_start(focused).is_some());
+            if self.picture.deferred_caret_reveal == Some(head) || opening_target {
+                return false;
+            }
+        }
+        let cell = keyboard.and_then(|request| request.cell).or_else(|| {
+            (!self.editor.source)
+                .then(|| self.table.selected.map(|grid| (grid.start, grid.head)))
+                .flatten()
+        });
+        if let Some(caret) = self.measured_caret(head, cell, scale_factor) {
+            self.editor.keyboard_reveal = None;
+            self.typewriter.pending_center = false;
+            self.typewriter.last_caret = Some(head);
+            self.typewriter.reveal_budget = 0;
+            let horizontal = keyboard.is_some()
+                && cell.is_some_and(|(start, _)| self.reveal_table_caret_x(start, caret));
+            let delta = if let Some(previous) = keyboard.filter(|_| !center) {
+                let shift = px(self.editor.estimated_scroll_y()
+                    - self.editor.heights.scroll_y_for(previous.original_top));
+                caret_reveal_delta(caret, viewport, shift)
+            } else {
+                caret.center().y - viewport.center().y
+            };
+            if delta.abs() > px(0.5) {
+                self.scroll_by_stable(f32::from(delta));
+                return true;
+            }
+            return horizontal;
+        }
+
+        let item = self.editor.item_for_caret(cell.map_or(head, |(start, _)| start));
+        if let Some(mut request) = keyboard {
+            if request.attempts >= 2 {
+                self.editor.keyboard_reveal = None;
+                self.typewriter.pending_center = false;
+                self.typewriter.last_caret = Some(head);
+                return false;
+            }
+            request.attempts += 1;
+            self.editor.keyboard_reveal = Some(request);
+        } else {
+            if caret_moved && self.typewriter.reveal_budget == 0 {
+                self.typewriter.reveal_budget = 2;
+            }
+            self.typewriter.last_caret = Some(head);
+            if self.typewriter.reveal_budget == 0 {
+                self.typewriter.pending_center = false;
+                return false;
+            }
+            self.typewriter.pending_center = true;
+            self.typewriter.reveal_budget -= 1;
+        }
+        self.prime_caret_item(head, item, viewport);
+        true
+    }
+
     pub(in super::super) fn render_editor_viewport(
         &mut self,
         width: Pixels,
@@ -507,209 +704,13 @@ impl EditorView {
                             ElementInputHandler::new(bounds, input.clone()),
                             cx,
                         );
-                        if let Some(offset) = input.read(cx).editor.pending_reveal {
-                            let adjusted = input.update(cx, |this, _| {
-                                this.editor.pending_reveal = None;
-                                this.editor.ensure_offset_visible(offset)
-                            });
-                            if adjusted {
-                                let next_input = input.clone();
-                                window.on_next_frame(move |_, cx| {
-                                    let _ = next_input.update(cx, |_, cx| cx.notify());
-                                });
-                            }
-                        }
-                        if let Some(anchor) =
-                            input.update(cx, |this, _| this.editor.pending_anchor.take())
-                            && let Some(target_dy) = anchor.screen_dy
-                        {
-                            let cur_dy = {
-                                let ed = input.read(cx);
-                                let vp_top = f32::from(ed.editor.list.viewport_bounds().top());
-                                ed.editor
-                                    .layouts
-                                    .borrow()
-                                    .range(..=anchor.top_offset)
-                                    .next_back()
-                                    .and_then(|(_, g)| g.position(anchor.top_offset))
-                                    .map(|pos| f32::from(pos.y) - vp_top)
-                            };
-                            if let Some(cur_dy) = cur_dy
-                                && (cur_dy - target_dy).abs() > 0.5
-                            {
-                                let next_input = input.clone();
-                                let delta = cur_dy - target_dy;
-                                window.on_next_frame(move |_, cx| {
-                                    let _ = next_input.update(cx, |this, cx| {
-                                        this.scroll_by_stable(delta);
-                                        cx.notify();
-                                    });
-                                });
-                            }
-                        }
-                        // 打字机模式居中：直接使用 GPUI 实测行/块几何与 list.scroll_by，避免估算高度回退导致的跳跃闪烁。
-                        let tw_plan = {
-                            let ed = input.read(cx);
-                            if !ed.effective_typewriter_mode()
-                                || ed.editor.scrollbar_drag.is_some()
-                                || ed.editor.scroll_anim.is_some()
-                            {
-                                None
-                            } else {
-                                let head = ed.editor.selection.head;
-                                let caret_moved = ed.typewriter.last_caret != Some(head);
-                                let should_center = ed.typewriter.pending_center
-                                    || (ed.editor_settings.always_keep_caret_in_middle
-                                        && caret_moved);
-                                if should_center {
-                                    let vp = ed.editor.list.viewport_bounds();
-                                    let vp_top = f32::from(vp.top());
-                                    let vp_h = f32::from(vp.size.height);
-                                    if vp_h > 1.0 {
-                                        let total_items = ed.editor.list_len();
-                                        let item = ed.editor.item_for_caret(head);
-                                        let max_up = ed
-                                            .editor
-                                            .list
-                                            .bounds_for_item(0)
-                                            .map(|b| (vp_top - f32::from(b.top())).max(0.0));
-                                        let max_down = total_items
-                                            .checked_sub(1)
-                                            .and_then(|last| ed.editor.list.bounds_for_item(last))
-                                            .map(|b| {
-                                                (f32::from(b.bottom()) - (vp_top + vp_h)).max(0.0)
-                                            });
-                                        // 仅在源区间确实覆盖 `head` 时才信任 `layouts`，防止表格/代码块误取上一段坐标导致大幅跳跃。
-                                        let from_layout = ed
-                                            .editor
-                                            .layouts
-                                            .borrow()
-                                            .range(..=head)
-                                            .next_back()
-                                            .and_then(|(_, g)| {
-                                                let proj = g.projection();
-                                                (proj.source_start <= head
-                                                    && head <= proj.source_end)
-                                                    .then(|| {
-                                                        g.position(head).map(|p| {
-                                                            f32::from(p.y)
-                                                                + f32::from(g.line_height) * 0.5
-                                                        })
-                                                    })
-                                                    .flatten()
-                                            });
-                                        let from_cell = if from_layout.is_none()
-                                            && !ed.editor.source
-                                            && let Some(sel) = ed.table.selected
-                                        {
-                                            ed.cell_layouts
-                                                .borrow()
-                                                .get(&(sel.start, sel.head))
-                                                .map(|cl| {
-                                                    f32::from(cl.bounds.top())
-                                                        + f32::from(cl.bounds.size.height) * 0.5
-                                                })
-                                        } else {
-                                            None
-                                        };
-                                        let from_item_bounds = if from_layout.is_none()
-                                            && from_cell.is_none()
-                                        {
-                                            ed.editor.list.bounds_for_item(item).map(|b| {
-                                                let bh = f32::from(b.size.height);
-                                                let btop = f32::from(b.top());
-                                                if !ed.editor.source && bh > vp_h * 0.5 {
-                                                    let doc = &ed.editor.doc;
-                                                    if let Some(block) =
-                                                        ed.editor.tree().items.get(item)
-                                                    {
-                                                        let line =
-                                                            doc.line_at(head.min(doc.len()));
-                                                        let span_lines = block
-                                                            .last_line
-                                                            .saturating_sub(block.first_line)
-                                                            .saturating_add(1)
-                                                            as f32;
-                                                        let rel = line
-                                                            .saturating_sub(block.first_line)
-                                                            as f32
-                                                            + 0.5;
-                                                        btop + (bh * (rel / span_lines))
-                                                            .clamp(0.0, bh)
-                                                    } else {
-                                                        btop + bh * 0.5
-                                                    }
-                                                } else {
-                                                    btop + bh * 0.5
-                                                }
-                                            })
-                                        } else {
-                                            None
-                                        };
-                                        let center_y =
-                                            from_layout.or(from_cell).or(from_item_bounds);
-                                        Some((
-                                            head,
-                                            caret_moved,
-                                            center_y,
-                                            vp_top + vp_h * 0.5,
-                                            max_up,
-                                            max_down,
-                                        ))
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            }
-                        };
-                        if let Some((head, caret_moved, center_y, vp_mid, max_up, max_down)) =
-                            tw_plan
-                        {
+                        let focused = focus.is_focused(window);
+                        let scale_factor = window.scale_factor();
+                        if input.update(cx, |this, _| this.reconcile_viewport_scroll(focused, scale_factor)) {
                             let next_input = input.clone();
-                            let can_retry = input.update(cx, |this, _| {
-                                if caret_moved && this.typewriter.reveal_budget == 0 {
-                                    this.typewriter.reveal_budget = 2;
-                                }
-                                this.typewriter.pending_center = false;
-                                this.typewriter.last_caret = Some(head);
-                                if center_y.is_some() {
-                                    this.typewriter.reveal_budget = 0;
-                                    false
-                                } else if this.typewriter.reveal_budget > 0 {
-                                    this.typewriter.reveal_budget -= 1;
-                                    true
-                                } else {
-                                    false
-                                }
+                            window.on_next_frame(move |_, cx| {
+                                let _ = next_input.update(cx, |_, cx| cx.notify());
                             });
-                            if let Some(y) = center_y {
-                                let mut delta = y - vp_mid;
-                                if let Some(limit_up) = max_up {
-                                    delta = delta.max(-limit_up);
-                                }
-                                if let Some(limit_down) = max_down {
-                                    delta = delta.min(limit_down);
-                                }
-                                if delta.abs() > 2.0 {
-                                    window.on_next_frame(move |_, cx| {
-                                        let _ = next_input.update(cx, |this, cx| {
-                                            this.editor.list.scroll_by(px(delta));
-                                            cx.notify();
-                                        });
-                                    });
-                                }
-                            } else if can_retry {
-                                // 目标项不在视口内时最多有限次揭示，杜绝无坐标情况下的无限重绘循环。
-                                window.on_next_frame(move |_, cx| {
-                                    let _ = next_input.update(cx, |this, cx| {
-                                        this.editor.ensure_offset_visible(head);
-                                        this.typewriter.pending_center = true;
-                                        cx.notify();
-                                    });
-                                });
-                            }
                         }
                     },
                 )
@@ -784,6 +785,34 @@ impl EditorView {
     }
 }
 
+fn reveal_delta(start: Pixels, end: Pixels, visible_start: Pixels, visible_end: Pixels) -> Pixels {
+    if start < visible_start {
+        start - visible_start
+    } else if end > visible_end {
+        end - visible_end
+    } else {
+        px(0.)
+    }
+}
+
+fn caret_reveal_delta(caret: Bounds<Pixels>, viewport: Bounds<Pixels>, shift: Pixels) -> Pixels {
+    // 临时定位换了测量原点，目标仍取原视口能完整露出光标的最近位置。
+    reveal_delta(
+        caret.top() + shift,
+        caret.bottom() + shift,
+        viewport.top(),
+        viewport.bottom(),
+    ) - shift
+}
+
+fn estimated_caret_viewport_top(current: f32, height: f32, caret: f32, line: f32) -> f32 {
+    if caret < current {
+        caret
+    } else {
+        current.max(caret + line - height)
+    }
+}
+
 /// 源码模式下按空行分隔的段落判定某视觉行是否应在专注模式下淡化。
 /// `focus_range` 为 `None`（例如预览模式尚未指定焦点目标）时不淡化任何行。
 pub(in super::super) fn is_dimmed_in_source(
@@ -832,6 +861,39 @@ pub(in super::super) fn is_dimmed_in_live(
 
 #[cfg(test)]
 mod tests {
+    use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn keyboard_caret_reveal_scrolls_only_by_the_clipped_distance() {
+        assert_eq!(super::reveal_delta(px(18.), px(19.), px(20.), px(160.)), px(-2.));
+        assert_eq!(super::reveal_delta(px(45.), px(46.), px(20.), px(160.)), px(0.));
+        assert_eq!(super::reveal_delta(px(155.), px(175.), px(20.), px(160.)), px(15.));
+    }
+
+    #[test]
+    fn keyboard_caret_reveal_keeps_visible_rows_inside_a_tall_item_still() {
+        let viewport = Bounds::new(point(px(0.), px(80.)), size(px(900.), px(600.)));
+        let caret = |y| Bounds::new(point(px(300.), px(y)), size(px(2.), px(20.)));
+        assert_eq!(super::caret_reveal_delta(caret(230.), viewport, px(0.)), px(0.));
+        assert_eq!(super::caret_reveal_delta(caret(667.), viewport, px(0.)), px(7.));
+        assert_eq!(super::caret_reveal_delta(caret(73.), viewport, px(0.)), px(-7.));
+    }
+
+    #[test]
+    fn keyboard_caret_reveal_corrects_a_provisional_scroll_from_either_edge() {
+        let viewport = Bounds::new(point(px(0.), px(80.)), size(px(900.), px(600.)));
+        let caret = Bounds::new(point(px(300.), px(300.)), size(px(2.), px(20.)));
+        assert_eq!(super::caret_reveal_delta(caret, viewport, px(450.)), px(-360.));
+        assert_eq!(super::caret_reveal_delta(caret, viewport, px(-400.)), px(220.));
+    }
+
+    #[test]
+    fn keyboard_caret_reveal_primes_a_clipped_row_inside_the_current_item() {
+        assert_eq!(super::estimated_caret_viewport_top(1500., 600., 480., 20.), 480.);
+        assert_eq!(super::estimated_caret_viewport_top(400., 600., 1050., 20.), 470.);
+        assert_eq!(super::estimated_caret_viewport_top(400., 600., 600., 20.), 400.);
+    }
+
     #[test]
     fn focus_dimming_in_source_handles_none_and_paragraph_boundaries() {
         let doc = pumice_core::Document::new("first line\nsecond line\n\nthird line\n");

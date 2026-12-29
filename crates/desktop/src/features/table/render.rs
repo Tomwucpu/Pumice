@@ -381,10 +381,7 @@ pub fn grid_for_row<H: TableHost>(
                 && table.end <= host.doc_len()
         })?
         .clone();
-    if host.table_state().source_tables.contains(&range.start) {
-        return None;
-    }
-    let table = Table::parse_with(&host.doc_slice(range.clone()), host.inline_math_enabled())?;
+    let (_, table) = super::rendered_table(host, &range)?;
     let selected = host
         .table_state()
         .selected

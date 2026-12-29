@@ -260,6 +260,12 @@ impl EditorView {
         if !self.editing_diagram(&block, true) {
             return None;
         }
+        if matches!(direction, "up" | "down")
+            && self.keyboard_visual_subline(head, direction == "down")
+                .is_some_and(|offset| (block.content.start..=block.content.end).contains(&offset))
+        {
+            return None;
+        }
         let doc = &self.editor.doc;
         let row = doc.line_at(head);
         let open = doc.line_at(block.open_line.start);
@@ -268,15 +274,12 @@ impl EditorView {
         let first_visible = self.live_content_start(first_body);
         let empty = block.content.is_empty();
         let prev_line_end = || {
-            self.next_visible_line(open, false)
-                .map(|line| doc.line_end(line))
-                .unwrap_or(block.range.start)
+            self.next_keyboard_line(open, false).map(|line| doc.line_end(line))
         };
         let next_line_start = || {
             close
-                .and_then(|close_line| self.next_visible_line(close_line, true))
+                .and_then(|close_line| self.next_keyboard_line(close_line, true))
                 .map(|line| self.live_content_start(line))
-                .unwrap_or(block.range.end)
         };
         let target = match direction {
             "up" if row <= first_body => prev_line_end(),
@@ -294,8 +297,10 @@ impl EditorView {
             }
             _ => return None,
         };
-        self.diagram.edit = None;
-        Some(target)
+        if target.is_some() {
+            self.diagram.edit = None;
+        }
+        Some(target.unwrap_or(head))
     }
 
     pub(super) fn finish_diagram(&mut self, block_start: usize, cx: &mut Context<Self>) {

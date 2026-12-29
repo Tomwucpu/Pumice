@@ -171,11 +171,14 @@ impl EditorView {
         } else {
             f32::from(text_width)
         };
+        let keyboard_follow = self.editor.keyboard_reveal_for_current().is_some();
+        let input_follow = selection.range().is_empty()
+            && (self.editor.pending_reveal == Some(selection.head) || self.typewriter.pending_center);
         let active_caret_x = if ctx.no_wrap
             && !self.readonly
             && editor_focused
             && active
-            && selection.range().is_empty()
+            && (keyboard_follow || input_follow)
             && !measure_only
         {
             let probe = Geometry {

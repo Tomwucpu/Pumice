@@ -16,78 +16,14 @@ use crate::ui::actions::{
 
 impl EditorView {
     pub(super) fn bind_editor_actions(&self, el: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
-        el.on_action(cx.listener(|this, _: &Left, window, cx| {
-            if !this.editor.source
-                && this.table.is_active()
-                && table::grid_step_horizontal(this, false, false, window, cx)
-            {
-                return;
-            }
-            this.navigate("left", false, cx);
-        }))
-            .on_action(cx.listener(|this, _: &Right, window, cx| {
-                if !this.editor.source
-                    && this.table.is_active()
-                    && table::grid_step_horizontal(this, true, false, window, cx)
-                {
-                    return;
-                }
-                this.navigate("right", false, cx);
-            }))
-            .on_action(cx.listener(|this, _: &Up, window, cx| {
-                if !this.editor.source
-                    && this.table.is_active()
-                    && table::grid_step_vertical(this, -1, false, window, cx)
-                {
-                    return;
-                }
-                this.navigate("up", false, cx);
-            }))
-            .on_action(cx.listener(|this, _: &Down, window, cx| {
-                if !this.editor.source
-                    && this.table.is_active()
-                    && table::grid_step_vertical(this, 1, false, window, cx)
-                {
-                    return;
-                }
-                this.navigate("down", false, cx);
-            }))
-            .on_action(cx.listener(|this, _: &SelectLeft, window, cx| {
-                if !this.editor.source
-                    && this.table.is_active()
-                    && table::grid_step_horizontal(this, false, true, window, cx)
-                {
-                    return;
-                }
-                this.navigate("left", true, cx);
-            }))
-            .on_action(cx.listener(|this, _: &SelectRight, window, cx| {
-                if !this.editor.source
-                    && this.table.is_active()
-                    && table::grid_step_horizontal(this, true, true, window, cx)
-                {
-                    return;
-                }
-                this.navigate("right", true, cx);
-            }))
-            .on_action(cx.listener(|this, _: &SelectUp, window, cx| {
-                if !this.editor.source
-                    && this.table.is_active()
-                    && table::grid_step_vertical(this, -1, true, window, cx)
-                {
-                    return;
-                }
-                this.navigate("up", true, cx);
-            }))
-            .on_action(cx.listener(|this, _: &SelectDown, window, cx| {
-                if !this.editor.source
-                    && this.table.is_active()
-                    && table::grid_step_vertical(this, 1, true, window, cx)
-                {
-                    return;
-                }
-                this.navigate("down", true, cx);
-            }))
+        el.on_action(cx.listener(|this, _: &Left, _, cx| this.navigate("left", false, cx)))
+            .on_action(cx.listener(|this, _: &Right, _, cx| this.navigate("right", false, cx)))
+            .on_action(cx.listener(|this, _: &Up, _, cx| this.navigate("up", false, cx)))
+            .on_action(cx.listener(|this, _: &Down, _, cx| this.navigate("down", false, cx)))
+            .on_action(cx.listener(|this, _: &SelectLeft, _, cx| this.navigate("left", true, cx)))
+            .on_action(cx.listener(|this, _: &SelectRight, _, cx| this.navigate("right", true, cx)))
+            .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.navigate("up", true, cx)))
+            .on_action(cx.listener(|this, _: &SelectDown, _, cx| this.navigate("down", true, cx)))
             .on_action(cx.listener(|this, _: &Home, _, cx| this.navigate("home", false, cx)))
             .on_action(cx.listener(|this, _: &End, _, cx| this.navigate("end", false, cx)))
             .on_action(cx.listener(|this, _: &SelectHome, _, cx| this.navigate("home", true, cx)))

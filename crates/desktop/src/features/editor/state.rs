@@ -637,6 +637,7 @@ pub struct EditorState {
     pub task_toggle_seq: u64,
     pub task_anim: Option<(usize, bool, u64)>,
     pub(super) pending_reveal: Option<usize>,
+    pub(super) keyboard_reveal: Option<KeyboardReveal>,
     /// `Shift+Enter` 软换行后光标停留的临时空续行号（尚未输入首字符前保持可见且零段距）。
     pub(super) soft_break_line: Option<usize>,
     pub(super) scroll_anim: Option<ScrollAnim>,
@@ -698,6 +699,7 @@ impl EditorState {
             task_toggle_seq: 0,
             task_anim: None,
             pending_reveal: None,
+            keyboard_reveal: None,
             soft_break_line: None,
             scroll_anim: None,
             wheel_scroll: SmoothScroller::default(),
@@ -888,6 +890,7 @@ impl EditorState {
         self.composition = None;
         self.task_anim = None;
         self.pending_reveal = None;
+        self.keyboard_reveal = None;
         self.cancel_scroll_animations();
         self.scrollbar_drag = None;
         self.rows = Rows::new(&self.doc);
@@ -935,6 +938,7 @@ impl EditorState {
         self.composition = None;
         self.task_anim = None;
         self.pending_reveal = None;
+        self.keyboard_reveal = None;
         self.cancel_scroll_animations();
         self.scrollbar_drag = None;
         self.rows = prebuilt.rows;
@@ -1100,6 +1104,30 @@ impl EditorState {
         self.list.reset(self.list_len());
     }
 
+    pub(super) fn keyboard_reveal_for_current(&self) -> Option<KeyboardReveal> {
+        self.keyboard_reveal.filter(|request| {
+            self.composition.is_none()
+                && request.head == self.selection.head
+                && request.generation == self.generation
+                && request.revision == self.doc.revision()
+                && request.source == self.source
+        })
+    }
+
+    pub(super) fn request_keyboard_reveal(&mut self, cell: Option<(usize, crate::features::table::Cell)>) {
+        let mut request = KeyboardReveal::new(self, cell);
+        // 连续按键可能发生在一次临时定位之后，仍从定位前的视口计算最小滚动量。
+        if let Some(previous) = self.keyboard_reveal
+            && previous.generation == request.generation
+            && previous.revision == request.revision
+            && previous.source == request.source
+        {
+            request.original_top = previous.original_top;
+        }
+        self.pending_reveal = None;
+        self.keyboard_reveal = Some(request);
+    }
+
     /// 在列表完成测量后检查目标偏移是否在当前视口内；若已在视野中则保持不动，仅在溢出时最小幅度揭示。
     pub fn ensure_offset_visible(&self, offset: usize) -> bool {
         let item = self.item_for_caret(offset);
@@ -1183,6 +1211,31 @@ impl EditorState {
             self.selection.anchor = offset;
         }
         self.caret_on = true;
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct KeyboardReveal {
+    pub head: usize,
+    pub cell: Option<(usize, crate::features::table::Cell)>,
+    pub original_top: ListOffset,
+    pub attempts: u8,
+    generation: u64,
+    revision: u64,
+    source: bool,
+}
+
+impl KeyboardReveal {
+    pub(super) fn new(editor: &EditorState, cell: Option<(usize, crate::features::table::Cell)>) -> Self {
+        Self {
+            head: editor.selection.head,
+            cell,
+            original_top: editor.list.logical_scroll_top(),
+            attempts: 0,
+            generation: editor.generation,
+            revision: editor.doc.revision(),
+            source: editor.source,
+        }
     }
 }
 

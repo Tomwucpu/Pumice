@@ -59,6 +59,7 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
         };
         cx.stop_propagation();
         self.editor.cancel_scroll_animations();
+        self.cancel_caret_scroll();
         let local_y = f32::from(event.position.y - track_bounds.top());
         let start_scroll_y = if local_y >= m.thumb_top && local_y <= m.thumb_top + m.thumb_height {
             m.scroll_y
@@ -178,6 +179,7 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
         match self.editor.wheel_scroll.ingest_wheel(event.delta, now) {
             WheelOutcome::Ignore => false,
             WheelOutcome::Direct(px_delta) => {
+                self.cancel_caret_scroll();
                 if px_delta.abs() >= 4.0 {
                     self.suspend_focus_on_scroll(cx);
                 }
@@ -189,6 +191,7 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
                 true
             }
             WheelOutcome::Smooth => {
+                self.cancel_caret_scroll();
                 let dy = match event.delta {
                     ScrollDelta::Lines(pt) => f32::from(pt.y) * self.scale.body_line(),
                     ScrollDelta::Pixels(pt) => f32::from(pt.y),
@@ -209,6 +212,7 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
         if self.overlay_blocked || direction.abs() <= 1e-4 {
             return;
         }
+        self.cancel_caret_scroll();
         self.suspend_focus_on_scroll(cx);
         let viewport_h = f32::from(self.editor.list.viewport_bounds().size.height);
         let dist = direction.signum() * (viewport_h * 0.85).max(120.0);
@@ -222,7 +226,19 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
 
     pub fn on_list_scrolled(&mut self, cx: &mut Context<Self>) {
         self.editor.cancel_scroll_animations();
+        self.cancel_caret_scroll();
         self.wake_scrollbar(cx);
+    }
+
+    /// 手动滚动只调整视口，取消之前尚未执行的光标滚动。
+    pub(super) fn cancel_caret_scroll(&mut self) {
+        self.editor.keyboard_reveal = None;
+        self.editor.pending_reveal = None;
+        self.editor.pending_anchor = None;
+        self.picture.deferred_caret_reveal = None;
+        self.typewriter.pending_center = false;
+        self.typewriter.last_caret = Some(self.editor.selection.head);
+        self.typewriter.reveal_budget = 0;
     }
 
     pub fn wake_scrollbar(&mut self, cx: &mut Context<Self>) {
@@ -253,6 +269,7 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
                 return;
             }
             self.editor.cancel_scroll_animations();
+            self.cancel_caret_scroll();
             let offset = {
                 let drag = self.editor.scrollbar_drag.as_mut().unwrap();
                 let travel = (drag.track_height - drag.thumb_height).max(1.0);

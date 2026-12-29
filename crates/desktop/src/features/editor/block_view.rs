@@ -2431,11 +2431,8 @@ impl EditorView {
                 .unwrap_or(0.0)
                 .clamp(0.0, max_scroll);
             if let Some(cx_pos) = active_caret_x {
-                if cx_pos < sx + 12.0 {
-                    sx = (cx_pos - 24.0).clamp(0.0, max_scroll);
-                } else if cx_pos > sx + vp_w - 24.0 {
-                    sx = (cx_pos - vp_w + 36.0).clamp(0.0, max_scroll);
-                }
+                // 按活动端实际被裁切的距离滚动，保留该代码块的手动横向偏移。
+                sx = code_caret_scroll_x(sx, cx_pos, vp_w, max_scroll);
                 self.code_scroll.scroll_x.borrow_mut().insert(block_start, sx);
             }
             (sx, content_w, max_scroll)
@@ -2519,6 +2516,7 @@ impl EditorView {
                                 .unwrap_or(0.0);
                             let limit = (cw - vw).max(0.0);
                             if limit > 0.5 {
+                                this.cancel_caret_scroll();
                                 let mut map = this.code_scroll.scroll_x.borrow_mut();
                                 let cur = map.get(&block_start).copied().unwrap_or(0.0);
                                 let next = (cur + horiz).clamp(0.0, limit);
@@ -3696,11 +3694,30 @@ impl EditorView {
     }
 }
 
+fn code_caret_scroll_x(scroll: f32, caret: f32, width: f32, max_scroll: f32) -> f32 {
+    let caret_right = caret + crate::ui::caret::CARET_WIDTH_PX;
+    if caret < scroll {
+        caret.clamp(0.0, max_scroll)
+    } else if caret_right > scroll + width {
+        (caret_right - width).clamp(0.0, max_scroll)
+    } else {
+        scroll
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use pumice_core::TopBlockKind as K;
 
-    use super::quote_list_depth;
+    use super::{code_caret_scroll_x, quote_list_depth};
+
+    #[test]
+    fn keyboard_code_caret_scrolls_only_when_clipped() {
+        assert_eq!(code_caret_scroll_x(200.0, 240.0, 100.0, 900.0), 200.0);
+        assert_eq!(code_caret_scroll_x(200.0, 180.0, 100.0, 900.0), 180.0);
+        assert_eq!(code_caret_scroll_x(200.0, 310.0, 100.0, 900.0), 212.0);
+        assert_eq!(code_caret_scroll_x(200.0, 999.0, 100.0, 900.0), 900.0);
+    }
 
     #[test]
     fn quote_uses_ancestor_list_depth_instead_of_first_line_child_depth() {
