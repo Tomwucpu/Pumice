@@ -6,7 +6,11 @@ use gpui::{
     Window, div, prelude::FluentBuilder as _, px,
 };
 
-use crate::ui::{icons, theme::ActiveTheme, tooltip::attach_anchored_tooltip};
+use crate::ui::{
+    icons,
+    theme::{ActiveTheme, fade, mix},
+    tooltip::attach_anchored_tooltip,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonVariant {
@@ -137,6 +141,17 @@ impl RenderOnce for Button {
             .when(self.full_width, |el| el.w_full())
             .when(!self.full_width, |el| el.flex_shrink_0());
 
+        let neutral_bg = if theme.dark {
+            mix(theme.surfaces.panel_bg, theme.text.primary, 0.12)
+        } else {
+            mix(theme.surfaces.window_bg, theme.text.primary, 0.105)
+        };
+        let neutral_hover_bg = if theme.dark {
+            mix(theme.surfaces.panel_bg, theme.text.primary, 0.18)
+        } else {
+            mix(theme.surfaces.window_bg, theme.text.primary, 0.155)
+        };
+
         match self.variant {
             ButtonVariant::Primary => {
                 el = el
@@ -146,16 +161,13 @@ impl RenderOnce for Button {
             }
             ButtonVariant::Secondary => {
                 el = el
-                    .bg(theme.surfaces.window_bg)
-                    .border_1()
-                    .border_color(theme.borders.strong)
+                    .bg(neutral_bg)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.text.primary);
             }
             ButtonVariant::Soft => {
                 el = el
                     .bg(theme.accent.soft)
-                    .border_1()
-                    .border_color(crate::ui::theme::fade(theme.accent.primary, 0.35))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.accent.primary);
             }
@@ -178,10 +190,8 @@ impl RenderOnce for Button {
         } else {
             el = el.cursor(CursorStyle::PointingHand).hover(move |style| match self.variant {
                 ButtonVariant::Primary => style.opacity(0.92),
-                ButtonVariant::Secondary => style.bg(theme.states.hover),
-                ButtonVariant::Soft => {
-                    style.bg(crate::ui::theme::fade(theme.accent.primary, 0.18))
-                }
+                ButtonVariant::Secondary => style.bg(neutral_hover_bg),
+                ButtonVariant::Soft => style.bg(fade(theme.accent.primary, 0.18)),
                 ButtonVariant::Ghost => style.bg(theme.states.hover).text_color(theme.text.primary),
                 ButtonVariant::Danger => style.opacity(0.92),
                 ButtonVariant::FloatingDark => style

@@ -2819,8 +2819,7 @@ impl Workspace {
         let focused = self.split.focused == pane;
         let id = tab.id;
         let entity = cx.entity().clone();
-        let show_toolbar =
-            self.session.settings.display.show_toolbar || self.editor_toolbar.hint_mode;
+        let show_toolbar = self.editor_toolbar.should_render();
         div()
             .id(match pane {
                 PaneId::Left => "left-editor-pane",
@@ -2846,7 +2845,9 @@ impl Workspace {
             )
             .when(focused && show_toolbar, |el| {
                 el.child(render_editor_toolbar(
-                    toolbar_snapshot.unwrap_or_default(),
+                    toolbar_snapshot
+                        .or(self.editor_toolbar.last_snapshot)
+                        .unwrap_or_default(),
                     &self.editor_toolbar,
                     width,
                     &entity,
@@ -3105,6 +3106,33 @@ impl Render for Workspace {
             .flatten();
         if let Some(snap) = toolbar_snapshot {
             self.editor_toolbar.last_snapshot = Some(snap);
+        }
+        let right_w_preview = content_w - left_w;
+        let collapsed_right_preview =
+            !self.split.enabled && self.split.collapse_keep == PaneId::Right;
+        let main_w_preview = if collapsed_right_preview {
+            content_w - divider_w * split_visibility
+        } else {
+            left_w
+        };
+        let focused_pane_w = if self.split.enabled && self.split.focused == PaneId::Right {
+            right_w_preview
+        } else {
+            main_w_preview
+        };
+        let toolbar_visible = has_tabs && (show_toolbar || self.editor_toolbar.hint_mode);
+        self.editor_toolbar.sync_frame(
+            toolbar_visible,
+            toolbar_snapshot
+                .or(self.editor_toolbar.last_snapshot)
+                .unwrap_or_default(),
+            focused_pane_w,
+            now,
+            window,
+            theme,
+        );
+        if self.editor_toolbar.advance(now) {
+            window.request_animation_frame();
         }
 
         let main_area: AnyElement = {

@@ -1,11 +1,18 @@
 //! 编辑器底部居中浮动胶囊工具栏（完整对标 Typora 1.14.9 布局、上弹/二级菜单、上下文启用态、窄宽折叠与隐藏提示态）。
 
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::Cell,
+    collections::{HashMap, hash_map::Entry},
+    f32::consts::PI,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, Entity, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Pixels, Point, SharedString,
-    StatefulInteractiveElement, Styled, Window, canvas, div, prelude::FluentBuilder as _, px,
+    IntoElement, MouseButton, ParentElement, Pixels, Point, Radians, SharedString,
+    StatefulInteractiveElement, Styled, TextRun, Window, canvas, div, font,
+    prelude::FluentBuilder as _, px,
 };
 use pumice_core::{AlertKind, FormatCmd};
 use pumice_storage::ShortcutCommandId;
@@ -15,8 +22,10 @@ use crate::{
     features::editor::{EditorToolbarSnapshot, ToolbarBlockKind, ToolbarListKind},
     ui::{
         AppShortcuts, DeferredPopoverPin, Divider, IconButton, IconButtonSize, MenuItem,
-        MenuSurface, PopoverAlign, PopoverPlacement, anim, attach_anchored_tooltip, icons,
-        theme::{ActiveTheme, fade},
+        MenuSurface, PopoverAlign, PopoverPlacement,
+        anim::{self, HoverAnimator, Tween},
+        attach_anchored_tooltip, icons,
+        theme::{ActiveTheme, Theme, fade, mix},
     },
 };
 
@@ -143,7 +152,91 @@ pub fn compute_toolbar_layout(content_w: f32) -> ToolbarLayout {
     }
 }
 
-#[derive(Default)]
+const BLOCK_BTN_MIN_W: f32 = 62.0;
+const BLOCK_BTN_MAX_W: f32 = 128.0;
+const BLOCK_BTN_FONT_SIZE: f32 = 12.5;
+const BLOCK_BTN_CHROME_W: f32 = 8.0 * 2.0 + 4.0 + 10.0 + 4.0;
+const LIST_BTN_W: f32 = 38.0;
+const ICON_BTN_W: f32 = 28.0;
+const DIVIDER_ENTRY_W: f32 = 7.0;
+const PILL_GAP_W: f32 = 2.0;
+const PILL_CHROME_W: f32 = 6.0 * 2.0 + 2.0;
+const LABEL_TRANSITION: Duration = Duration::from_millis(180);
+const CHEVRON_ROTATE: Duration = Duration::from_millis(180);
+const HINT_FADE: Duration = Duration::from_millis(180);
+
+const KEY_BLOCK_STYLE: &str = "tb-block-style";
+const KEY_BOLD: &str = "tb-bold";
+const KEY_ITALIC: &str = "tb-italic";
+const KEY_CODE: &str = "tb-code";
+const KEY_LINK: &str = "tb-link";
+const KEY_IMAGE: &str = "tb-image";
+const KEY_QUOTE: &str = "tb-quote";
+const KEY_LIST: &str = "tb-list";
+const KEY_MORE: &str = "tb-more";
+const KEY_HINT_SETTINGS: &str = "toolbar-hint-open-settings";
+
+const HINT_PREFIX: &str = "工具栏已隐藏，可从视图菜单、";
+const HINT_LINK: &str = "偏好设置 → 外观";
+const HINT_SUFFIX: &str = "或命令面板重新打开";
+
+fn measure_text_width(
+    text: &str,
+    font_size: f32,
+    weight: FontWeight,
+    window: &Window,
+    theme: Theme,
+) -> f32 {
+    let mut font_desc = font(theme.font());
+    font_desc.weight = weight;
+    let run = TextRun {
+        len: text.len(),
+        font: font_desc,
+        color: theme.text.primary.into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    f32::from(
+        window
+            .text_system()
+            .shape_line(text.to_owned().into(), px(font_size), &[run], None)
+            .width,
+    )
+    .ceil()
+}
+
+fn measure_block_style_width(block: ToolbarBlockKind, window: &Window, theme: Theme) -> f32 {
+    let text_w = measure_text_width(block.label(), BLOCK_BTN_FONT_SIZE, FontWeight::MEDIUM, window, theme);
+    (text_w + BLOCK_BTN_CHROME_W).clamp(BLOCK_BTN_MIN_W, BLOCK_BTN_MAX_W)
+}
+
+fn measure_capsule_width(entries: &[BarEntry], block_btn_w: f32) -> f32 {
+    let items_w: f32 = entries
+        .iter()
+        .copied()
+        .map(|entry| match entry {
+            BarEntry::BlockStyle => block_btn_w,
+            BarEntry::Divider => DIVIDER_ENTRY_W,
+            BarEntry::Button(ToolbarButton::List) => LIST_BTN_W,
+            BarEntry::Button(_) => ICON_BTN_W,
+            BarEntry::More => ICON_BTN_W,
+        })
+        .sum();
+    let gaps_w = entries.len().saturating_sub(1) as f32 * PILL_GAP_W;
+    items_w + gaps_w + PILL_CHROME_W
+}
+
+fn measure_hint_width(content_w: f32, window: &Window, theme: Theme) -> f32 {
+    let prefix_w = measure_text_width(HINT_PREFIX, 12.5, FontWeight::NORMAL, window, theme);
+    let link_w = measure_text_width(HINT_LINK, 12.5, FontWeight::SEMIBOLD, window, theme) + 8.0;
+    let suffix_w = measure_text_width(HINT_SUFFIX, 12.5, FontWeight::NORMAL, window, theme);
+    // 左 16 + 右 6 + 边框 2 + 3 段 6px 间距 + 20px 关闭按钮 + 4px 余量
+    let ideal = prefix_w + link_w + suffix_w + 16.0 + 6.0 + 2.0 + 6.0 * 3.0 + 20.0 + 4.0;
+    let max_w = (content_w - 24.0).max(200.0);
+    ideal.min(max_w)
+}
+
 pub struct EditorToolbarState {
     pub open_menu: Option<ToolbarMenu>,
     pub open_submenu: Option<ToolbarSubmenu>,
@@ -153,9 +246,224 @@ pub struct EditorToolbarState {
     pub submenu_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub menu_gen: usize,
     pub last_snapshot: Option<EditorToolbarSnapshot>,
+    block_w: Tween,
+    pill_w: Tween,
+    layout_initialized: bool,
+    last_block_kind: Option<ToolbarBlockKind>,
+    prev_block_label: Option<&'static str>,
+    block_label_t: Tween,
+    hover: HoverAnimator,
+    active_tweens: HashMap<&'static str, Tween>,
+    block_chevron_t: Tween,
+    list_chevron_t: Tween,
+    visibility: Tween,
+    visibility_initialized: bool,
+    hint_fade_t: Tween,
+    last_hint_mode: bool,
+}
+
+impl Default for EditorToolbarState {
+    fn default() -> Self {
+        Self {
+            open_menu: None,
+            open_submenu: None,
+            hint_mode: false,
+            bar_bounds: Rc::default(),
+            menu_bounds: Rc::default(),
+            submenu_bounds: Rc::default(),
+            menu_gen: 0,
+            last_snapshot: None,
+            block_w: Tween::settled(BLOCK_BTN_MIN_W, anim::TOOLBAR_MORPH),
+            pill_w: Tween::settled(0.0, anim::TOOLBAR_MORPH),
+            layout_initialized: false,
+            last_block_kind: None,
+            prev_block_label: None,
+            block_label_t: Tween::settled(1.0, LABEL_TRANSITION),
+            hover: HoverAnimator::default(),
+            active_tweens: HashMap::new(),
+            block_chevron_t: Tween::settled(0.0, CHEVRON_ROTATE),
+            list_chevron_t: Tween::settled(0.0, CHEVRON_ROTATE),
+            visibility: Tween::settled(0.0, anim::OVERLAY),
+            visibility_initialized: false,
+            hint_fade_t: Tween::settled(1.0, HINT_FADE),
+            last_hint_mode: false,
+        }
+    }
 }
 
 impl EditorToolbarState {
+    /// 是否需要继续挂载工具栏节点（包含隐藏滑出动画期间）。
+    pub fn should_render(&self) -> bool {
+        self.visibility.target() > 0.5 || !self.visibility.is_idle_zero()
+    }
+
+    pub fn set_hover(&mut self, key: &'static str, hovered: bool, cx: &mut Context<Workspace>) {
+        if self.hover.set_hover(key.into(), hovered, Instant::now()) {
+            cx.notify();
+        }
+    }
+
+    fn hover_progress(&self, key: &str) -> f32 {
+        self.hover.progress(key)
+    }
+
+    fn active_progress(&self, key: &'static str, active: bool) -> f32 {
+        self.active_tweens
+            .get(key)
+            .map_or(if active { 1.0 } else { 0.0 }, Tween::value)
+    }
+
+    fn set_active_target(
+        &mut self,
+        key: &'static str,
+        active: bool,
+        now: Instant,
+        instant: bool,
+    ) {
+        let target = if active { 1.0 } else { 0.0 };
+        match self.active_tweens.entry(key) {
+            Entry::Occupied(mut entry) => entry.get_mut().set_target(target, now, instant),
+            Entry::Vacant(entry) => {
+                let mut tween = Tween::settled(if instant { target } else { 0.0 }, anim::HOVER);
+                tween.set_target(target, now, instant);
+                entry.insert(tween);
+            }
+        }
+    }
+
+    /// 每帧同步工具栏可见性、文字/布局目标宽度、块样式切换与按钮激活态补间。
+    pub fn sync_frame(
+        &mut self,
+        visible: bool,
+        snapshot: EditorToolbarSnapshot,
+        content_w: f32,
+        now: Instant,
+        window: &Window,
+        theme: Theme,
+    ) {
+        let layout = compute_toolbar_layout(content_w);
+        let target_block_w = measure_block_style_width(snapshot.block, window, theme);
+        let target_pill_w = if self.hint_mode {
+            measure_hint_width(content_w, window, theme)
+        } else {
+            measure_capsule_width(&layout.visible, target_block_w)
+        };
+        self.sync_targets(visible, snapshot, target_block_w, target_pill_w, now);
+    }
+
+    /// 无窗口纯状态同步入口，供 `sync_frame` 与纯单元测试共用。
+    pub(crate) fn sync_targets(
+        &mut self,
+        visible: bool,
+        snapshot: EditorToolbarSnapshot,
+        target_block_w: f32,
+        target_pill_w: f32,
+        now: Instant,
+    ) {
+        let vis_instant = !self.visibility_initialized;
+        self.visibility_initialized = true;
+        let was_hidden = self.visibility.is_idle_zero();
+        self.visibility
+            .set_target(if visible { 1.0 } else { 0.0 }, now, vis_instant);
+
+        if !visible {
+            self.hover.clear(false, now);
+            self.block_chevron_t.set_target(0.0, now, false);
+            self.list_chevron_t.set_target(0.0, now, false);
+            return;
+        }
+
+        let snap_layout = !self.layout_initialized || was_hidden;
+        self.layout_initialized = true;
+        self.block_w.set_target(target_block_w, now, snap_layout);
+        self.pill_w.set_target(target_pill_w, now, snap_layout);
+
+        if self.hint_mode != self.last_hint_mode {
+            self.last_hint_mode = self.hint_mode;
+            if self.hint_mode {
+                self.hint_fade_t = Tween::settled(0.0, HINT_FADE);
+                self.hint_fade_t.set_target(1.0, now, false);
+            } else {
+                self.hint_fade_t = Tween::settled(1.0, HINT_FADE);
+            }
+        }
+
+        if snap_layout {
+            self.last_block_kind = Some(snapshot.block);
+            self.prev_block_label = None;
+            self.block_label_t = Tween::settled(1.0, LABEL_TRANSITION);
+        } else if self.last_block_kind != Some(snapshot.block) {
+            self.prev_block_label = self.last_block_kind.map(ToolbarBlockKind::label);
+            self.last_block_kind = Some(snapshot.block);
+            self.block_label_t = Tween::settled(0.0, LABEL_TRANSITION);
+            self.block_label_t.set_target(1.0, now, false);
+        }
+
+        let block_open = !snapshot.readonly && self.open_menu == Some(ToolbarMenu::BlockStyle);
+        let list_disabled = is_button_disabled(ToolbarButton::List, snapshot);
+        let list_open = !list_disabled && self.open_menu == Some(ToolbarMenu::List);
+        let list_active = !list_disabled && (snapshot.list.is_some() || list_open);
+        let more_open = self.open_menu == Some(ToolbarMenu::More);
+
+        self.block_chevron_t
+            .set_target(if block_open { 1.0 } else { 0.0 }, now, snap_layout);
+        self.list_chevron_t
+            .set_target(if list_open { 1.0 } else { 0.0 }, now, snap_layout);
+
+        let pairs = [
+            (KEY_BLOCK_STYLE, block_open),
+            (
+                KEY_BOLD,
+                !is_button_disabled(ToolbarButton::Bold, snapshot) && snapshot.bold,
+            ),
+            (
+                KEY_ITALIC,
+                !is_button_disabled(ToolbarButton::Italic, snapshot) && snapshot.italic,
+            ),
+            (
+                KEY_CODE,
+                !is_button_disabled(ToolbarButton::Code, snapshot) && snapshot.code,
+            ),
+            (
+                KEY_LINK,
+                !is_button_disabled(ToolbarButton::Link, snapshot) && snapshot.link,
+            ),
+            (KEY_IMAGE, false),
+            (
+                KEY_QUOTE,
+                !is_button_disabled(ToolbarButton::Quote, snapshot) && snapshot.quote,
+            ),
+            (KEY_LIST, list_active),
+            (KEY_MORE, more_open),
+        ];
+        for (key, active) in pairs {
+            self.set_active_target(key, active, now, snap_layout);
+        }
+    }
+
+    /// 推进所有运行中的补间；返回 `true` 时外部需请求下一动画帧。
+    pub fn advance(&mut self, now: Instant) -> bool {
+        let mut running = false;
+        running |= self.visibility.advance(now);
+        running |= self.block_w.advance(now);
+        running |= self.pill_w.advance(now);
+        running |= self.block_label_t.advance(now);
+        running |= self.block_chevron_t.advance(now);
+        running |= self.list_chevron_t.advance(now);
+        running |= self.hint_fade_t.advance(now);
+        running |= self.hover.advance(now);
+        for tween in self.active_tweens.values_mut() {
+            running |= tween.advance(now);
+        }
+        if !self.block_label_t.is_running() {
+            self.prev_block_label = None;
+        }
+        if self.visibility.is_idle_zero() && self.visibility.target() <= 0.0 {
+            self.layout_initialized = false;
+        }
+        running
+    }
+
     pub fn toggle_menu(&mut self, menu: ToolbarMenu, cx: &mut Context<Workspace>) {
         self.menu_bounds.set(Bounds::default());
         self.submenu_bounds.set(Bounds::default());
@@ -212,10 +520,13 @@ pub fn render_editor_toolbar(
     window: &Window,
     cx: &mut App,
 ) -> AnyElement {
+    let vis = state.visibility.value().clamp(0.0, 1.0);
+    let interactive = state.visibility.target() > 0.5;
+    let bottom_offset = 14.0 - 12.0 * (1.0 - vis);
     let inner = if state.hint_mode {
-        render_hidden_hint(entity, cx)
+        render_hidden_hint(state, interactive, entity, cx)
     } else {
-        render_capsule_bar(snapshot, state, content_w, entity, window, cx)
+        render_capsule_bar(snapshot, state, content_w, interactive, entity, window, cx)
     };
 
     div()
@@ -223,20 +534,31 @@ pub fn render_editor_toolbar(
         .absolute()
         .left_0()
         .right_0()
-        .bottom(px(14.0))
+        .bottom(px(bottom_offset))
+        .opacity(vis)
         .flex()
         .justify_center()
         .child(inner)
         .into_any_element()
 }
 
-fn render_hidden_hint(entity: &Entity<Workspace>, cx: &mut App) -> AnyElement {
+fn render_hidden_hint(
+    state: &EditorToolbarState,
+    interactive: bool,
+    entity: &Entity<Workspace>,
+    cx: &mut App,
+) -> AnyElement {
     let theme = *cx.theme();
     let owner_settings = entity.clone();
+    let owner_settings_hover = entity.clone();
     let owner_close = entity.clone();
+    let cur_pill_w = state.pill_w.value().max(180.0);
+    let fade_t = state.hint_fade_t.value().clamp(0.0, 1.0);
+    let link_hover = state.hover_progress(KEY_HINT_SETTINGS);
 
     div()
         .id("editor-toolbar-hidden-hint")
+        .w(px(cur_pill_w))
         .h(px(34.))
         .pl(px(16.))
         .pr(px(6.))
@@ -245,45 +567,71 @@ fn render_hidden_hint(entity: &Entity<Workspace>, cx: &mut App) -> AnyElement {
         .border_1()
         .border_color(theme.borders.subtle)
         .shadow(theme.shadow_popover())
-        .occlude()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .overflow_hidden()
+        .when(interactive, |el| {
+            el.occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        })
         .flex()
         .items_center()
-        .gap(px(6.))
-        .text_size(px(12.5))
-        .text_color(theme.text.secondary)
-        .child("工具栏已隐藏，可从视图菜单、")
         .child(
             div()
-                .id("toolbar-hint-open-settings")
-                .px(px(4.))
-                .py(px(1.))
-                .rounded(px(4.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.accent.primary)
-                .cursor(CursorStyle::PointingHand)
-                .hover(move |s| s.bg(theme.states.hover))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, window, cx| {
-                    owner_settings.update(cx, |this, cx| {
-                        this.dismiss_toolbar_hint_and_hide(cx);
-                        this.open_settings(window, cx);
-                    });
-                })
-                .child("偏好设置 → 外观"),
-        )
-        .child("或命令面板重新打开")
-        .child(
-            IconButton::new("toolbar-hint-close", icons::CLOSE)
-                .size(IconButtonSize::Xs)
-                .icon_size(11.)
-                .tooltip("关闭")
-                .on_click(move |_, window, cx| {
-                    owner_close.update(cx, |this, cx| {
-                        this.dismiss_toolbar_hint_and_hide(cx);
-                        this.focus_active_editor(window, cx);
-                    });
-                }),
+                .flex_1()
+                .min_w_0()
+                .opacity(fade_t)
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_size(px(12.5))
+                .text_color(theme.text.secondary)
+                .whitespace_nowrap()
+                .child(div().flex_shrink_0().child(HINT_PREFIX))
+                .child(
+                    div()
+                        .id(KEY_HINT_SETTINGS)
+                        .flex_shrink_0()
+                        .px(px(4.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(fade(theme.states.hover, link_hover))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.accent.primary)
+                        .when(interactive, |el| {
+                            el.cursor(CursorStyle::PointingHand)
+                                .on_hover(move |&hovered, _, cx| {
+                                    owner_settings_hover.update(cx, |this, cx| {
+                                        this.editor_toolbar
+                                            .set_hover(KEY_HINT_SETTINGS, hovered, cx);
+                                    });
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, window, cx| {
+                                    owner_settings.update(cx, |this, cx| {
+                                        this.dismiss_toolbar_hint_and_hide(cx);
+                                        this.open_settings(window, cx);
+                                    });
+                                })
+                        })
+                        .child(HINT_LINK),
+                )
+                .child(div().flex_shrink_0().child(HINT_SUFFIX))
+                .child(
+                    div().flex_shrink_0().child(
+                        IconButton::new("toolbar-hint-close", icons::CLOSE)
+                            .size(IconButtonSize::Xs)
+                            .icon_size(11.)
+                            .tooltip("关闭")
+                            .on_click(move |_, window, cx| {
+                                if !interactive {
+                                    return;
+                                }
+                                owner_close.update(cx, |this, cx| {
+                                    this.dismiss_toolbar_hint_and_hide(cx);
+                                    this.focus_active_editor(window, cx);
+                                });
+                            }),
+                    ),
+                ),
         )
         .into_any_element()
 }
@@ -292,6 +640,7 @@ fn render_capsule_bar(
     snapshot: EditorToolbarSnapshot,
     state: &EditorToolbarState,
     content_w: f32,
+    interactive: bool,
     entity: &Entity<Workspace>,
     window: &Window,
     cx: &mut App,
@@ -299,10 +648,12 @@ fn render_capsule_bar(
     let theme = *cx.theme();
     let layout = compute_toolbar_layout(content_w);
     let bar_bounds = state.bar_bounds.clone();
+    let cur_pill_w = state.pill_w.value();
 
     let mut pill = div()
         .id("editor-toolbar-pill")
         .relative()
+        .when(cur_pill_w > 1.0, |el| el.w(px(cur_pill_w)))
         .h(px(34.))
         .px(px(6.))
         .rounded(px(18.))
@@ -310,12 +661,15 @@ fn render_capsule_bar(
         .border_1()
         .border_color(theme.borders.subtle)
         .shadow(theme.shadow_popover())
-        .occlude()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .overflow_hidden()
+        .when(interactive, |el| {
+            el.occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        })
         .flex()
         .items_center()
-        .gap(px(2.))
+        .gap(px(PILL_GAP_W))
         .child(
             canvas(
                 move |bounds, _, _| {
@@ -330,12 +684,20 @@ fn render_capsule_bar(
     for (idx, entry) in layout.visible.iter().copied().enumerate() {
         match entry {
             BarEntry::BlockStyle => {
-                pill = pill.child(render_block_style_button(snapshot, state, entity, window, cx));
+                pill = pill.child(render_block_style_button(
+                    snapshot,
+                    state,
+                    interactive,
+                    entity,
+                    window,
+                    cx,
+                ));
             }
             BarEntry::Divider => {
                 pill = pill.child(
                     div()
                         .id(("tb-sep", idx))
+                        .flex_shrink_0()
                         .w(px(1.))
                         .h(px(18.))
                         .mx(px(3.))
@@ -343,13 +705,22 @@ fn render_capsule_bar(
                 );
             }
             BarEntry::Button(btn) => {
-                pill = pill.child(render_toolbar_button(btn, snapshot, state, entity, window, cx));
+                pill = pill.child(render_toolbar_button(
+                    btn,
+                    snapshot,
+                    state,
+                    interactive,
+                    entity,
+                    window,
+                    cx,
+                ));
             }
             BarEntry::More => {
                 pill = pill.child(render_more_button(
                     snapshot,
                     state,
                     &layout.collapsed,
+                    interactive,
                     entity,
                     window,
                     cx,
@@ -364,27 +735,84 @@ fn render_capsule_bar(
 fn render_block_style_button(
     snapshot: EditorToolbarSnapshot,
     state: &EditorToolbarState,
+    interactive: bool,
     entity: &Entity<Workspace>,
     window: &Window,
     cx: &mut App,
 ) -> AnyElement {
     let theme = *cx.theme();
-    let disabled = snapshot.readonly;
+    let disabled = snapshot.readonly || !interactive;
     let open = !disabled && state.open_menu == Some(ToolbarMenu::BlockStyle);
     let toggle_owner = entity.clone();
+    let hover_owner = entity.clone();
+    let cur_w = state.block_w.value().clamp(BLOCK_BTN_MIN_W, BLOCK_BTN_MAX_W);
+    let active_t = state.active_progress(KEY_BLOCK_STYLE, open);
+    let hover_t = if disabled {
+        0.0
+    } else {
+        state.hover_progress(KEY_BLOCK_STYLE) * (1.0 - active_t)
+    };
+    let chevron_rot = Radians(PI * state.block_chevron_t.value());
+
+    let label_t = state.block_label_t.value().clamp(0.0, 1.0);
+    let label_slot: AnyElement = if let Some(prev_label) = state.prev_block_label
+        && label_t < 0.999
+    {
+        let out_opacity = (1.0 - label_t * 1.45).clamp(0.0, 1.0);
+        let in_opacity = ((label_t - 0.12) / 0.88).clamp(0.0, 1.0);
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .mt(px(-4.0 * label_t))
+                    .opacity(out_opacity)
+                    .whitespace_nowrap()
+                    .child(prev_label),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .mt(px(4.0 * (1.0 - label_t)))
+                    .opacity(in_opacity)
+                    .whitespace_nowrap()
+                    .child(snapshot.block.label()),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .child(snapshot.block.label())
+            .into_any_element()
+    };
 
     let trigger = div()
-        .id("tb-block-style")
+        .id(KEY_BLOCK_STYLE)
+        .relative()
+        .flex_shrink_0()
+        .w(px(cur_w))
         .h(px(26.))
         .px(px(8.))
-        .min_w(px(62.))
-        .max_w(px(120.))
         .rounded(px(7.))
+        .bg(fade(theme.states.selected, active_t))
         .flex()
         .items_center()
         .justify_between()
         .gap(px(4.))
-        .text_size(px(12.5))
+        .text_size(px(BLOCK_BTN_FONT_SIZE))
         .font_weight(FontWeight::MEDIUM)
         .when(disabled, |el| {
             el.opacity(0.45)
@@ -394,8 +822,6 @@ fn render_block_style_button(
         .when(!disabled, |el| {
             el.cursor(CursorStyle::PointingHand)
                 .text_color(theme.text.primary)
-                .when(open, |el| el.bg(theme.states.selected))
-                .when(!open, |el| el.hover(move |s| s.bg(theme.states.hover)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
@@ -404,13 +830,31 @@ fn render_block_style_button(
                     });
                 })
         })
-        .child(div().truncate().child(snapshot.block.label()))
-        .child(icons::icon(icons::CHEVRON_DOWN, 10., theme.text.muted));
+        .when(hover_t > 0.01, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(7.))
+                    .bg(fade(theme.states.hover, hover_t)),
+            )
+        })
+        .child(label_slot)
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .child(
+                    icons::icon(icons::CHEVRON_DOWN, 10., theme.text.muted)
+                        .with_rotation(chevron_rot),
+                ),
+        );
 
-    let trigger_el: AnyElement = if open {
+    let trigger_el: AnyElement = if open || !interactive {
         trigger.into_any_element()
     } else {
-        attach_anchored_tooltip(trigger, "tb-block-style".into(), "块样式".into(), cx)
+        attach_anchored_tooltip(trigger, KEY_BLOCK_STYLE.into(), "块样式".into(), cx)
             .into_any_element()
     };
 
@@ -424,9 +868,19 @@ fn render_block_style_button(
     });
 
     div()
+        .id("tb-block-style-hover")
         .relative()
+        .flex_shrink_0()
         .flex()
         .items_center()
+        .when(!disabled, |el| {
+            el.on_hover(move |&hovered, _, cx| {
+                hover_owner.update(cx, |this, cx| {
+                    this.editor_toolbar
+                        .set_hover(KEY_BLOCK_STYLE, hovered, cx);
+                });
+            })
+        })
         .child(trigger_el)
         .children(popover)
         .into_any_element()
@@ -474,47 +928,48 @@ fn render_toolbar_button(
     btn: ToolbarButton,
     snapshot: EditorToolbarSnapshot,
     state: &EditorToolbarState,
+    interactive: bool,
     entity: &Entity<Workspace>,
     window: &Window,
     cx: &mut App,
 ) -> AnyElement {
     if btn == ToolbarButton::List {
-        return render_list_button(snapshot, state, entity, cx);
+        return render_list_button(snapshot, state, interactive, entity, cx);
     }
 
     let (id, icon_path, tip, active): (&'static str, &'static str, SharedString, bool) = match btn {
         ToolbarButton::Bold => (
-            "tb-bold",
+            KEY_BOLD,
             icons::BOLD,
             cx.tooltip_with_shortcut("**加粗**", ShortcutCommandId::FormatBold),
             snapshot.bold,
         ),
         ToolbarButton::Italic => (
-            "tb-italic",
+            KEY_ITALIC,
             icons::ITALIC,
             cx.tooltip_with_shortcut("*斜体*", ShortcutCommandId::FormatItalic),
             snapshot.italic,
         ),
         ToolbarButton::Code => (
-            "tb-code",
+            KEY_CODE,
             icons::CODE,
             cx.tooltip_with_shortcut("`代码`", ShortcutCommandId::FormatInlineCode),
             snapshot.code,
         ),
         ToolbarButton::Link => (
-            "tb-link",
+            KEY_LINK,
             icons::LINK,
             cx.tooltip_with_shortcut("[超链接]()", ShortcutCommandId::FormatInsertLink),
             snapshot.link,
         ),
         ToolbarButton::Image => (
-            "tb-image",
+            KEY_IMAGE,
             icons::IMAGE,
             cx.tooltip_with_shortcut("![图像]()", ShortcutCommandId::InsertPicture),
             false,
         ),
         ToolbarButton::Quote => (
-            "tb-quote",
+            KEY_QUOTE,
             icons::QUOTE,
             cx.tooltip_with_shortcut("> 引用", ShortcutCommandId::FormatQuote),
             snapshot.quote,
@@ -522,15 +977,31 @@ fn render_toolbar_button(
         ToolbarButton::List => unreachable!(),
     };
 
-    let disabled = is_button_disabled(btn, snapshot);
+    let disabled = is_button_disabled(btn, snapshot) || !interactive;
     let theme = *cx.theme();
     let owner = entity.clone();
+    let hover_owner = entity.clone();
     let _ = window;
+    let active_t = state.active_progress(id, !disabled && active);
+    let hover_t = if disabled {
+        0.0
+    } else {
+        state.hover_progress(id) * (1.0 - active_t)
+    };
+    let fg = mix(
+        mix(theme.text.secondary, theme.text.primary, hover_t),
+        theme.accent.primary,
+        active_t,
+    );
+
     let button = div()
         .id(id)
-        .w(px(28.))
+        .relative()
+        .flex_shrink_0()
+        .w(px(ICON_BTN_W))
         .h(px(26.))
         .rounded(px(7.))
+        .bg(fade(theme.states.selected, active_t))
         .flex()
         .items_center()
         .justify_center()
@@ -541,13 +1012,7 @@ fn render_toolbar_button(
         })
         .when(!disabled, |el| {
             el.cursor(CursorStyle::PointingHand)
-                .when(active, |el| {
-                    el.bg(theme.states.selected).text_color(theme.accent.primary)
-                })
-                .when(!active, |el| {
-                    el.text_color(theme.text.secondary)
-                        .hover(move |s| s.bg(theme.states.hover).text_color(theme.text.primary))
-                })
+                .text_color(fg)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
@@ -575,19 +1040,46 @@ fn render_toolbar_button(
                     });
                 })
         })
+        .when(hover_t > 0.01, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(7.))
+                    .bg(fade(theme.states.hover, hover_t)),
+            )
+        })
         .child(icons::inherit(icon_path, 14.));
 
-    attach_anchored_tooltip(button, id.into(), tip, cx).into_any_element()
+    let button_el: AnyElement = if interactive {
+        attach_anchored_tooltip(button, id.into(), tip, cx).into_any_element()
+    } else {
+        button.into_any_element()
+    };
+
+    div()
+        .id((id, 1usize))
+        .flex_shrink_0()
+        .when(!disabled, |el| {
+            el.on_hover(move |&hovered, _, cx| {
+                hover_owner.update(cx, |this, cx| {
+                    this.editor_toolbar.set_hover(id, hovered, cx);
+                });
+            })
+        })
+        .child(button_el)
+        .into_any_element()
 }
 
 fn render_list_button(
     snapshot: EditorToolbarSnapshot,
     state: &EditorToolbarState,
+    interactive: bool,
     entity: &Entity<Workspace>,
     cx: &mut App,
 ) -> AnyElement {
     let theme = *cx.theme();
-    let disabled = is_button_disabled(ToolbarButton::List, snapshot);
+    let disabled = is_button_disabled(ToolbarButton::List, snapshot) || !interactive;
     let open = !disabled && state.open_menu == Some(ToolbarMenu::List);
     let active = !disabled && (snapshot.list.is_some() || open);
     let icon_path = match snapshot.list {
@@ -596,14 +1088,32 @@ fn render_list_button(
         _ => icons::LIST_BULLET,
     };
     let toggle_owner = entity.clone();
+    let hover_owner = entity.clone();
+    let active_t = state.active_progress(KEY_LIST, active);
+    let hover_t = if disabled {
+        0.0
+    } else {
+        state.hover_progress(KEY_LIST) * (1.0 - active_t)
+    };
+    let fg = mix(
+        mix(theme.text.secondary, theme.text.primary, hover_t),
+        theme.accent.primary,
+        active_t,
+    );
+    let chevron_rot = Radians(PI * state.list_chevron_t.value());
 
     let trigger = div()
-        .id("tb-list")
+        .id(KEY_LIST)
+        .relative()
+        .flex_shrink_0()
+        .w(px(LIST_BTN_W))
         .h(px(26.))
         .px(px(6.))
         .rounded(px(7.))
+        .bg(fade(theme.states.selected, active_t))
         .flex()
         .items_center()
+        .justify_center()
         .gap(px(3.))
         .when(disabled, |el| {
             el.opacity(0.35)
@@ -612,13 +1122,7 @@ fn render_list_button(
         })
         .when(!disabled, |el| {
             el.cursor(CursorStyle::PointingHand)
-                .when(active, |el| {
-                    el.bg(theme.states.selected).text_color(theme.accent.primary)
-                })
-                .when(!active, |el| {
-                    el.text_color(theme.text.secondary)
-                        .hover(move |s| s.bg(theme.states.hover).text_color(theme.text.primary))
-                })
+                .text_color(fg)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
@@ -627,13 +1131,30 @@ fn render_list_button(
                     });
                 })
         })
+        .when(hover_t > 0.01, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(7.))
+                    .bg(fade(theme.states.hover, hover_t)),
+            )
+        })
         .child(icons::inherit(icon_path, 14.))
-        .child(icons::icon(icons::CHEVRON_DOWN, 9., theme.text.muted));
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .child(
+                    icons::icon(icons::CHEVRON_DOWN, 9., theme.text.muted)
+                        .with_rotation(chevron_rot),
+                ),
+        );
 
-    let trigger_el: AnyElement = if open {
+    let trigger_el: AnyElement = if open || !interactive {
         trigger.into_any_element()
     } else {
-        attach_anchored_tooltip(trigger, "tb-list".into(), "列表样式／移除块".into(), cx)
+        attach_anchored_tooltip(trigger, KEY_LIST.into(), "列表样式／移除块".into(), cx)
             .into_any_element()
     };
 
@@ -647,9 +1168,18 @@ fn render_list_button(
     });
 
     div()
+        .id("tb-list-hover")
         .relative()
+        .flex_shrink_0()
         .flex()
         .items_center()
+        .when(!disabled, |el| {
+            el.on_hover(move |&hovered, _, cx| {
+                hover_owner.update(cx, |this, cx| {
+                    this.editor_toolbar.set_hover(KEY_LIST, hovered, cx);
+                });
+            })
+        })
         .child(trigger_el)
         .children(popover)
         .into_any_element()
@@ -659,43 +1189,60 @@ fn render_more_button(
     snapshot: EditorToolbarSnapshot,
     state: &EditorToolbarState,
     collapsed: &[ToolbarButton],
+    interactive: bool,
     entity: &Entity<Workspace>,
     window: &Window,
     cx: &mut App,
 ) -> AnyElement {
     let theme = *cx.theme();
-    let open = state.open_menu == Some(ToolbarMenu::More);
+    let open = interactive && state.open_menu == Some(ToolbarMenu::More);
     let toggle_owner = entity.clone();
+    let hover_owner = entity.clone();
+    let active_t = state.active_progress(KEY_MORE, open);
+    let hover_t = if !interactive {
+        0.0
+    } else {
+        state.hover_progress(KEY_MORE) * (1.0 - active_t)
+    };
+    let fg = mix(theme.text.secondary, theme.text.primary, (hover_t + active_t).min(1.0));
 
     let trigger = div()
-        .id("tb-more")
-        .w(px(28.))
+        .id(KEY_MORE)
+        .relative()
+        .flex_shrink_0()
+        .w(px(ICON_BTN_W))
         .h(px(26.))
         .rounded(px(7.))
-        .cursor(CursorStyle::PointingHand)
+        .bg(fade(theme.states.selected, active_t))
+        .text_color(fg)
         .flex()
         .items_center()
         .justify_center()
-        .when(open, |el| {
-            el.bg(theme.states.selected).text_color(theme.text.primary)
+        .when(interactive, |el| {
+            el.cursor(CursorStyle::PointingHand)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    toggle_owner.update(cx, |this, cx| {
+                        this.editor_toolbar.toggle_menu(ToolbarMenu::More, cx);
+                    });
+                })
         })
-        .when(!open, |el| {
-            el.text_color(theme.text.secondary)
-                .hover(move |s| s.bg(theme.states.hover).text_color(theme.text.primary))
-        })
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, _, cx| {
-            cx.stop_propagation();
-            toggle_owner.update(cx, |this, cx| {
-                this.editor_toolbar.toggle_menu(ToolbarMenu::More, cx);
-            });
+        .when(hover_t > 0.01, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(7.))
+                    .bg(fade(theme.states.hover, hover_t)),
+            )
         })
         .child(icons::inherit(icons::MORE_HORIZONTAL, 14.));
 
-    let trigger_el: AnyElement = if open {
+    let trigger_el: AnyElement = if open || !interactive {
         trigger.into_any_element()
     } else {
-        attach_anchored_tooltip(trigger, "tb-more".into(), "更多操作".into(), cx).into_any_element()
+        attach_anchored_tooltip(trigger, KEY_MORE.into(), "更多操作".into(), cx).into_any_element()
     };
 
     let popover = open.then(|| {
@@ -708,9 +1255,18 @@ fn render_more_button(
     });
 
     div()
+        .id("tb-more-hover")
         .relative()
+        .flex_shrink_0()
         .flex()
         .items_center()
+        .when(interactive, |el| {
+            el.on_hover(move |&hovered, _, cx| {
+                hover_owner.update(cx, |this, cx| {
+                    this.editor_toolbar.set_hover(KEY_MORE, hovered, cx);
+                });
+            })
+        })
         .child(trigger_el)
         .children(popover)
         .into_any_element()
@@ -2103,5 +2659,69 @@ mod tests {
             can_cut: true,
             ..Default::default()
         }));
+    }
+
+    #[test]
+    fn toolbar_animation_settles_first_frame_morphs_width_and_handles_visibility() {
+        let t0 = Instant::now();
+        let mut state = EditorToolbarState::default();
+        let paragraph = EditorToolbarSnapshot {
+            block: ToolbarBlockKind::Paragraph,
+            ..Default::default()
+        };
+
+        // 首帧静默落位，不从 0 弹开。
+        state.sync_targets(true, paragraph, 62.0, 310.0, t0);
+        assert!(state.should_render());
+        assert!(!state.advance(t0));
+        assert_eq!(state.block_w.value(), 62.0);
+        assert_eq!(state.pill_w.value(), 310.0);
+        assert_eq!(state.visibility.value(), 1.0);
+        assert!(state.prev_block_label.is_none());
+
+        // 切换至「水平分割线」与加粗激活：宽度与标签过渡同时平滑启动。
+        let t1 = t0 + Duration::from_millis(20);
+        let rule = EditorToolbarSnapshot {
+            block: ToolbarBlockKind::Rule,
+            bold: true,
+            ..Default::default()
+        };
+        state.sync_targets(true, rule, 100.0, 348.0, t1);
+        assert_eq!(state.prev_block_label, Some("段落"));
+        assert!(state.advance(t1 + Duration::from_millis(80)));
+        assert!(state.block_w.value() > 62.0 && state.block_w.value() < 100.0);
+        assert!(state.pill_w.value() > 310.0 && state.pill_w.value() < 348.0);
+        let bold_mid = state.active_progress(KEY_BOLD, true);
+        assert!(bold_mid > 0.0 && bold_mid < 1.0);
+
+        // 中途反向切回段落：从当前插值宽度平滑折返，无跳变。
+        let t2 = t1 + Duration::from_millis(80);
+        let mid_w = state.pill_w.value();
+        state.sync_targets(true, paragraph, 62.0, 310.0, t2);
+        assert!((state.pill_w.value() - mid_w).abs() < 1e-4);
+        assert!(!state.advance(t2 + Duration::from_millis(300)));
+        assert_eq!(state.block_w.value(), 62.0);
+        assert_eq!(state.pill_w.value(), 310.0);
+        assert!(state.prev_block_label.is_none());
+
+        // 展开块样式菜单驱动箭头旋转。
+        let t3 = t2 + Duration::from_millis(320);
+        state.open_menu = Some(ToolbarMenu::BlockStyle);
+        state.sync_targets(true, paragraph, 62.0, 310.0, t3);
+        assert!(state.advance(t3 + Duration::from_millis(60)));
+        assert!(state.block_chevron_t.value() > 0.0 && state.block_chevron_t.value() < 1.0);
+        assert!(!state.advance(t3 + Duration::from_millis(250)));
+        assert_eq!(state.block_chevron_t.value(), 1.0);
+
+        // 隐藏工具栏：滑出动画期间继续渲染，收敛后安全卸载并重置布局初始化标记。
+        let t4 = t3 + Duration::from_millis(260);
+        state.open_menu = None;
+        state.sync_targets(false, paragraph, 62.0, 310.0, t4);
+        assert!(state.should_render());
+        assert!(state.advance(t4 + Duration::from_millis(70)));
+        assert!(state.visibility.value() > 0.0 && state.visibility.value() < 1.0);
+        assert!(!state.advance(t4 + Duration::from_millis(280)));
+        assert!(!state.should_render());
+        assert!(!state.layout_initialized);
     }
 }

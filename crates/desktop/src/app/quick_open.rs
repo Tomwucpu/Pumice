@@ -15,7 +15,7 @@ use super::Workspace;
 use crate::ui::{
     Backdrop, EmptyState, Field, ListRow, SmoothScrollHandle, SplitFilename, anim, icons,
     smooth_scroll_box,
-    theme::{ActiveTheme, fade, metrics},
+    theme::{ActiveTheme, fade, metrics, mix},
 };
 
 const QUICK_OPEN_MAX_SCAN: usize = 5000;
@@ -352,17 +352,23 @@ impl QuickOpenState {
             return None;
         }
         let theme = *cx.theme();
+        let card_bg = if theme.dark {
+            theme.surfaces.panel_bg
+        } else {
+            theme.surfaces.window_bg
+        };
         let items = self.filtered(cx);
         let active_cursor = self.cursor.min(items.len().saturating_sub(1));
         let owner_dismiss = entity.clone();
         let owner_keys = entity.clone();
 
+        // 8 条完整条目：8*44 + 7*2 + 上下 8*2 = 382px，避免最近列表底部出现半行截断。
         let mut list = div()
             .id("quick-open-list")
-            .max_h(px(360.))
+            .max_h(px(382.))
             .overflow_y_scroll()
             .track_scroll(self.scroll.handle())
-            .p(px(6.))
+            .p(px(8.))
             .flex()
             .flex_col()
             .gap(px(2.));
@@ -373,17 +379,40 @@ impl QuickOpenState {
             } else {
                 "没有匹配的文件"
             };
-            list = list.child(EmptyState::new(empty_msg).padding(16., 24.));
+            list = list.child(EmptyState::new(empty_msg).padding(16., 28.));
         } else {
             for (idx, item) in items.into_iter().enumerate() {
                 let selected = idx == active_cursor;
                 let open_path = item.path.clone();
                 let owner_exec = entity.clone();
+                let filename = SplitFilename::new(item.stem.clone(), item.ext.clone())
+                    .font_size(13.)
+                    .lit(if selected { 1. } else { 0. }, selected, &theme);
+                let filename = if selected {
+                    filename.font_weight(FontWeight::MEDIUM)
+                } else {
+                    filename
+                };
+                let (badge_bg, badge_fg) = if selected {
+                    (
+                        fade(theme.accent.primary, if theme.dark { 0.22 } else { 0.12 }),
+                        theme.accent.primary,
+                    )
+                } else {
+                    (
+                        fade(
+                            mix(card_bg, theme.text.primary, if theme.dark { 0.09 } else { 0.06 }),
+                            1.0,
+                        ),
+                        theme.text.muted,
+                    )
+                };
                 list = list.child(
                     ListRow::new(("quick-open-item", idx))
                         .height(44.)
                         .padding(10., 0.)
-                        .gap(9.)
+                        .gap(10.)
+                        .radius(8.)
                         .active(selected)
                         .on_click(move |_, window, cx| {
                             let path = open_path.clone();
@@ -391,30 +420,35 @@ impl QuickOpenState {
                                 this.open_from_quick_open(path, window, cx);
                             });
                         })
-                        .child(icons::icon(
-                            icons::FILE,
-                            14.,
-                            if selected {
-                                theme.accent.primary
-                            } else {
-                                theme.text.muted
-                            },
-                        ))
+                        .child(
+                            div()
+                                .w(px(18.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icons::icon(
+                                    icons::FILE,
+                                    14.,
+                                    if selected {
+                                        theme.accent.primary
+                                    } else {
+                                        theme.text.muted
+                                    },
+                                )),
+                        )
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .gap(px(1.))
-                                .child(
-                                    SplitFilename::new(item.stem.clone(), item.ext.clone())
-                                        .font_size(13.)
-                                        .lit(if selected { 1. } else { 0. }, selected, &theme),
-                                )
+                                .gap(px(2.))
+                                .child(div().line_height(px(18.)).child(filename))
                                 .child(
                                     div()
-                                        .text_size(px(11.))
+                                        .text_size(px(11.5))
+                                        .line_height(px(15.))
                                         .text_color(theme.text.muted)
                                         .truncate()
                                         .child(item.subtitle.clone()),
@@ -424,14 +458,13 @@ impl QuickOpenState {
                             el.child(
                                 div()
                                     .flex_shrink_0()
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .bg(theme.surfaces.seg_bg)
-                                    .border_1()
-                                    .border_color(fade(theme.borders.subtle, 0.7))
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .bg(badge_bg)
                                     .text_size(px(10.5))
-                                    .text_color(theme.text.muted)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(badge_fg)
                                     .child("最近"),
                             )
                         }),
@@ -443,10 +476,8 @@ impl QuickOpenState {
             .id("quick-open-card")
             .w(px(540.))
             .max_w(px(540.))
-            .rounded(px(12.))
-            .bg(theme.surfaces.window_bg)
-            .border_1()
-            .border_color(theme.borders.subtle)
+            .rounded(px(14.))
+            .bg(card_bg)
             .shadow(theme.shadow_modal())
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -485,15 +516,19 @@ impl QuickOpenState {
             })
             .child(
                 div()
-                    .px(px(14.))
-                    .py(px(10.))
-                    .border_b_1()
-                    .border_color(fade(theme.borders.subtle, 0.7))
+                    .px(px(16.))
+                    .py(px(4.))
                     .flex()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(4.))
                     .child(icons::icon(icons::SEARCH, 15., theme.text.muted))
                     .child(div().flex_1().min_w_0().child(self.field.clone())),
+            )
+            .child(
+                div()
+                    .mx(px(14.))
+                    .h(px(1.))
+                    .bg(fade(theme.borders.subtle, 0.55)),
             )
             .child(smooth_scroll_box(list, &self.scroll));
 

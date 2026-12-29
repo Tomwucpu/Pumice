@@ -15,7 +15,7 @@ use super::{SettingsEvent, SettingsView, catalog::SettingId, state::SettingsDrop
 use crate::ui::{
     DeferredPopoverPin, DropdownOption, MenuItem, MenuSurface, PopoverAlign, PopoverPlacement,
     SegmentedControl, SegmentedOption, SelectRow, SwitchRow, bind_submit_cancel, icons,
-    theme::{ActiveTheme, fade},
+    theme::{ActiveTheme, mix},
 };
 
 const HEADING_STYLE_OPTIONS: &[(HeadingStyle, &str)] = &[
@@ -600,19 +600,23 @@ fn render_default_code_lang(view: &SettingsView, cx: &mut Context<SettingsView>)
     );
 
     let toggle_entity = entity.clone();
+    let trigger_bg = if theme.dark {
+        mix(theme.surfaces.panel_bg, theme.text.primary, 0.12)
+    } else {
+        mix(theme.surfaces.window_bg, theme.text.primary, 0.105)
+    };
+    let trigger_hover_bg = if theme.dark {
+        mix(theme.surfaces.panel_bg, theme.text.primary, 0.18)
+    } else {
+        mix(theme.surfaces.window_bg, theme.text.primary, 0.155)
+    };
     let trigger_btn = div()
         .id("md-default-code-lang-toggle")
         .w(px(28.))
         .h(px(28.))
         .rounded(px(6.))
-        .border_1()
-        .border_color(fade(theme.borders.subtle, 0.9))
-        .bg(if open {
-            theme.states.active
-        } else {
-            theme.surfaces.window_bg
-        })
-        .hover(move |s| s.bg(theme.states.hover))
+        .bg(if open { trigger_hover_bg } else { trigger_bg })
+        .hover(move |s| s.bg(trigger_hover_bg))
         .cursor(CursorStyle::PointingHand)
         .flex()
         .items_center()

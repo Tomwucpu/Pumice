@@ -418,11 +418,17 @@ impl Render for Field {
         } else {
             self.font_size()
         };
-        let line_height = self
-            .line_height_override
-            .unwrap_or_else(|| if self.compact { px(20.) } else { px(30.) });
+        let line_height = self.line_height_override.unwrap_or_else(|| {
+            if self.large {
+                px(44.)
+            } else if self.compact {
+                px(20.)
+            } else {
+                px(30.)
+            }
+        });
         let height = if self.large {
-            px(46.)
+            px(44.)
         } else if self.inline {
             line_height
         } else if self.compact {
@@ -651,7 +657,10 @@ impl Render for Field {
                                 let (sel_top, sel_h) = if inline || compact {
                                     (shifted.top() + px(2.), (line_height - px(4.)).max(px(14.)))
                                 } else {
-                                    (shifted.top() + px(4.), px(24.))
+                                    let h = (font_size * 1.55)
+                                        .min(line_height - px(4.))
+                                        .max(px(16.));
+                                    (shifted.top() + (line_height - h) * 0.5, h)
                                 };
                                 window.paint_quad(fill(
                                     Bounds::new(

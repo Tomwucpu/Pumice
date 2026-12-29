@@ -32,6 +32,8 @@ pub const FOLD: Duration = Duration::from_millis(220);
 pub const CHECK: Duration = Duration::from_millis(180);
 /// 表格悬浮工具栏出入。
 pub const TOOLBAR: Duration = Duration::from_millis(160);
+/// 编辑器底部胶囊工具栏宽度伸缩与提示态变形。
+pub const TOOLBAR_MORPH: Duration = Duration::from_millis(220);
 /// 表格行列拖拽让位与松手归位。
 pub const REORDER: Duration = Duration::from_millis(200);
 /// 保存状态点呼吸周期。

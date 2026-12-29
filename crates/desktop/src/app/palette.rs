@@ -206,23 +206,29 @@ impl PaletteState {
             return None;
         }
         let theme = *cx.theme();
+        let card_bg = if theme.dark {
+            theme.surfaces.panel_bg
+        } else {
+            theme.surfaces.window_bg
+        };
         let items = self.filtered_items(cx);
         let active_cursor = self.cursor.min(items.len().saturating_sub(1));
         let owner_dismiss = entity.clone();
         let owner_keys = entity.clone();
 
+        // 10 条完整命令：10*34 + 9*2 + 上下 8*2 = 374px，消除底部半行截断。
         let mut list = div()
             .id("palette-list")
-            .max_h(px(340.))
+            .max_h(px(374.))
             .overflow_y_scroll()
             .track_scroll(self.scroll.handle())
-            .p(px(6.))
+            .p(px(8.))
             .flex()
             .flex_col()
             .gap(px(2.));
 
         if items.is_empty() {
-            list = list.child(EmptyState::new("没有匹配的命令").padding(16., 24.));
+            list = list.child(EmptyState::new("没有匹配的命令").padding(16., 28.));
         } else {
             for (idx, (cmd, name, shortcut_id)) in items.into_iter().enumerate() {
                 let selected = idx == active_cursor;
@@ -230,28 +236,39 @@ impl PaletteState {
                 let shortcut = shortcut_id.and_then(|id| cx.shortcut_display(id));
                 list = list.child(
                     ListRow::new(("palette-item", idx))
-                        .height(32.)
+                        .height(34.)
                         .padding(10., 0.)
-                        .gap(8.)
+                        .gap(10.)
+                        .radius(8.)
                         .active(selected)
                         .on_click(move |_, window, cx| {
                             owner_exec.update(cx, |this, cx| this.execute_command(cmd, window, cx));
                         })
-                        .child(icons::icon(
-                            command_icon(cmd),
-                            14.,
-                            if selected {
-                                theme.accent.primary
-                            } else {
-                                theme.text.muted
-                            },
-                        ))
+                        .child(
+                            div()
+                                .w(px(18.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icons::icon(
+                                    command_icon(cmd),
+                                    14.,
+                                    if selected {
+                                        theme.accent.primary
+                                    } else {
+                                        theme.text.muted
+                                    },
+                                )),
+                        )
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .text_size(px(13.))
+                                .when(selected, |el| el.font_weight(FontWeight::MEDIUM))
                                 .text_color(theme.text.primary)
+                                .truncate()
                                 .child(name),
                         )
                         .when_some(shortcut, |el, shortcut| {
@@ -272,10 +289,8 @@ impl PaletteState {
             .id("palette-card")
             .w(px(540.))
             .max_w(px(540.))
-            .rounded(px(12.))
-            .bg(theme.surfaces.window_bg)
-            .border_1()
-            .border_color(theme.borders.subtle)
+            .rounded(px(14.))
+            .bg(card_bg)
             .shadow(theme.shadow_modal())
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -310,15 +325,19 @@ impl PaletteState {
             })
             .child(
                 div()
-                    .px(px(14.))
-                    .py(px(10.))
-                    .border_b_1()
-                    .border_color(fade(theme.borders.subtle, 0.7))
+                    .px(px(16.))
+                    .py(px(4.))
                     .flex()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(4.))
                     .child(icons::icon(icons::SEARCH, 15., theme.text.muted))
                     .child(div().flex_1().min_w_0().child(self.field.clone())),
+            )
+            .child(
+                div()
+                    .mx(px(14.))
+                    .h(px(1.))
+                    .bg(fade(theme.borders.subtle, 0.55)),
             )
             .child(smooth_scroll_box(list, &self.scroll));
 
