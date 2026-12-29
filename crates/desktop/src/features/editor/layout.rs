@@ -346,11 +346,26 @@ fn is_hidden_code_fence(doc: &Document, syntax: &Markdown, line: usize) -> bool 
         .is_some_and(|block| super::state::is_hidden_fence_line(doc, block, line))
 }
 
-fn is_hidden_table_continuation(syntax: &Markdown, doc: &Document, line: usize) -> bool {
+fn is_hidden_table_continuation_with(
+    syntax: &Markdown,
+    doc: &Document,
+    line: usize,
+    source_tables: Option<&std::collections::HashSet<usize>>,
+    inline_math: bool,
+) -> bool {
     if syntax.tables.is_empty() {
         return false;
     }
-    syntax.is_table_continuation_at(doc.line_start(line))
+    let Some(table) = syntax.table_continuation_at(doc.line_start(line)) else {
+        return false;
+    };
+    if source_tables.is_some_and(|st| st.contains(&table.start)) {
+        return false;
+    }
+    if table.end > doc.len() {
+        return false;
+    }
+    pumice_core::Table::parse_with(&doc.slice(table.clone()), inline_math).is_some()
 }
 
 fn is_hidden_math_fence(doc: &Document, syntax: &Markdown, line: usize) -> bool {
@@ -458,6 +473,18 @@ fn is_hidden_quote_separator_line(doc: &Document, syntax: &Markdown, line: usize
 }
 
 pub fn is_live_hidden_line(syntax: Option<&Markdown>, doc: &Document, line: usize) -> bool {
+    is_live_hidden_line_with(syntax, doc, line, None, false)
+}
+
+/// 结合表格源码切换集与行内公式开关判定实时模式下某行是否应隐藏：
+/// 处于源码态或无法解析为网格的表格绝不隐藏续行，杜绝吞行。
+pub fn is_live_hidden_line_with(
+    syntax: Option<&Markdown>,
+    doc: &Document,
+    line: usize,
+    source_tables: Option<&std::collections::HashSet<usize>>,
+    inline_math: bool,
+) -> bool {
     let Some(syntax) = syntax else {
         return false;
     };
@@ -470,7 +497,9 @@ pub fn is_live_hidden_line(syntax: Option<&Markdown>, doc: &Document, line: usiz
     if !syntax.math.is_empty() && is_hidden_math_fence(doc, syntax, line) {
         return true;
     }
-    if !syntax.tables.is_empty() && is_hidden_table_continuation(syntax, doc, line) {
+    if !syntax.tables.is_empty()
+        && is_hidden_table_continuation_with(syntax, doc, line, source_tables, inline_math)
+    {
         return true;
     }
     if syntax.has_setext_lines() && syntax.setext_underline(doc.line_start(line)) {
@@ -1416,5 +1445,69 @@ mod tests {
         let (indent, content_w) = list_slot_widths(200.0, 10, scale);
         assert_eq!(indent, 120.0);
         assert_eq!(content_w, 80.0);
+    }
+
+    #[test]
+    fn table_continuation_hiding_respects_nested_tables_source_mode_and_never_swallows() {
+        use std::collections::HashSet;
+        use super::is_live_hidden_line_with;
+
+        let src = "> | 列1 | 列2 |\n> | --- | --- |\n> | 引用表 | OK |\n\n\
+| 表头1 | 表头2 | 表头3 |\n| --- | --- | --- |\n| 少一列 | 仅两列 |\n| 多一列 | 2 | 3 | 溢出第4列 |\n\n\
+| 列1 | 列2 |\n| --- | --- |\n| \\\\| 会拆列 |\n| `x | y` | 结束 |\n";
+        let doc = Document::new(src);
+        let md = Markdown::parse(src);
+        assert_eq!(md.tables.len(), 3);
+
+        // 实时网格态：三张表均可正常解析，首行可见，续行隐藏。
+        let empty_sources = HashSet::new();
+        for tbl in &md.tables {
+            let first_line = doc.line_at(tbl.start);
+            let last_line = doc.line_at(tbl.end.saturating_sub(1));
+            assert!(!is_live_hidden_line_with(
+                Some(&md),
+                &doc,
+                first_line,
+                Some(&empty_sources),
+                false
+            ));
+            for line in (first_line + 1)..=last_line {
+                assert!(
+                    is_live_hidden_line_with(
+                        Some(&md),
+                        &doc,
+                        line,
+                        Some(&empty_sources),
+                        false
+                    ),
+                    "expected continuation line {line} to be hidden in grid mode"
+                );
+            }
+        }
+
+        // 表格切到源码态（source_tables）后，所有续行均不得被隐藏。
+        let mut source_tables = HashSet::new();
+        source_tables.insert(md.tables[0].start);
+        assert!(!is_live_hidden_line_with(
+            Some(&md),
+            &doc,
+            0,
+            Some(&source_tables),
+            false
+        ));
+        assert!(!is_live_hidden_line_with(
+            Some(&md),
+            &doc,
+            1,
+            Some(&source_tables),
+            false
+        ));
+        assert!(!is_live_hidden_line_with(
+            Some(&md),
+            &doc,
+            2,
+            Some(&source_tables),
+            false
+        ));
     }
 }

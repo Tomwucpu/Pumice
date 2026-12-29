@@ -62,7 +62,13 @@ impl EditorView {
         {
             return false;
         }
-        layout::is_live_hidden_line(self.editor.analysis(), &self.editor.doc, line)
+        layout::is_live_hidden_line_with(
+            self.editor.analysis(),
+            &self.editor.doc,
+            line,
+            Some(&self.table.source_tables),
+            self.markdown_options.inline_math,
+        )
     }
 
     pub(in super::super) fn next_visible_line(&self, mut line: usize, forward: bool) -> Option<usize> {

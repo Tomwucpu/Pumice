@@ -45,7 +45,10 @@ fn table_round_trips_pipes_empty_cells_and_alignment() {
     table.grow(3, 3);
     table.rows[2][2] = Table::cell_text("a|中");
     assert_eq!(Table::parse(&table.encode("\r\n")), Some(table));
-    assert!(Table::parse("| a |\n| --- |\n| b | 丢失 |\n").is_none());
+    // 对标 Typora 1.14.9：超列行按表头列数截断显示，不再拒绝整表解析。
+    let overflow = Table::parse("| a |\n| --- |\n| b | 丢失 |\n").expect("超列行应按表头列数解析");
+    assert_eq!(overflow.alignment.len(), 1);
+    assert_eq!(overflow.rows, vec![vec!["a"], vec!["b"]]);
 }
 
 #[test]

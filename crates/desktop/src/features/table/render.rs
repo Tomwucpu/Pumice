@@ -161,7 +161,8 @@ fn hit_single_table<H: TableHost>(
     let vb = entry.viewport_bounds.or(entry.table_bounds)?;
     let row_ix = valid_row_index_for_y(&entry.rows, pos.y)?;
     let col_ix = visible_col_index_for_x(&entry.cols, vb, pos.x)?;
-    let raw_spans = Table::raw_cell_spans(&host.doc_slice(table_range.clone()));
+    let raw_spans =
+        Table::raw_cell_spans_with(&host.doc_slice(table_range.clone()), host.inline_math_enabled());
     let rel = raw_spans.get(row_ix).and_then(|row| row.get(col_ix))?;
     let abs_start = (table_range.start + rel.start).min(table_range.end);
     let abs_end = (table_range.start + rel.end).min(table_range.end);
@@ -383,7 +384,7 @@ pub fn grid_for_row<H: TableHost>(
     if host.table_state().source_tables.contains(&range.start) {
         return None;
     }
-    let table = Table::parse(&host.doc_slice(range.clone()))?;
+    let table = Table::parse_with(&host.doc_slice(range.clone()), host.inline_math_enabled())?;
     let selected = host
         .table_state()
         .selected
@@ -536,7 +537,8 @@ fn grid_view<H: TableHost>(
     let doc_sel = (!host.editor_source())
         .then(|| full_sel.range())
         .filter(|sel| !sel.is_empty() && sel.start < range.end && range.start < sel.end);
-    let raw_spans = Table::raw_cell_spans(&host.doc_slice(range.clone()));
+    let raw_spans =
+        Table::raw_cell_spans_with(&host.doc_slice(range.clone()), host.inline_math_enabled());
     let active_cell_id: Option<Cell> = (!readonly).then(|| selected.map(|s| s.head)).flatten();
 
     let projected: Vec<Vec<Option<ProjectedCell<H::RichCellProjection>>>> = table
@@ -766,6 +768,7 @@ fn grid_view<H: TableHost>(
             .when(row_index == 0, |el| {
                 el.bg(theme.surfaces.head_bg)
                     .rounded_t(px(7.))
+                    .when(is_last_row, |el| el.rounded_b(px(7.)))
                     .text_color(theme.text.primary)
                     .font_weight(FontWeight::BOLD)
             })

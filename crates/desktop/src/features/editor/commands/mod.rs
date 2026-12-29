@@ -130,11 +130,12 @@ impl EditorView {
             return;
         }
         let source = self.editor.doc.slice(table_range.clone());
-        let Some((next_src, next_caret)) = pumice_core::Table::replace_selection_in_table(
+        let Some((next_src, next_caret)) = pumice_core::Table::replace_selection_in_table_with(
             &source,
             table_range.start,
             range,
             replacement,
+            self.markdown_options.inline_math,
         ) else {
             return;
         };

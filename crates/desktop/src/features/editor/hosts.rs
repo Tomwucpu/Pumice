@@ -171,7 +171,8 @@ impl EditorView {
             return;
         };
         let source = self.editor.doc.slice(table_range.clone());
-        let spans = pumice_core::Table::raw_cell_spans(&source);
+        let spans =
+            pumice_core::Table::raw_cell_spans_with(&source, self.markdown_options.inline_math);
         let cell_span = spans
             .get(cell_id.0)
             .and_then(|r| r.get(cell_id.1))
@@ -223,7 +224,8 @@ impl EditorView {
         };
         if !self.readonly {
             let source = self.editor.doc.slice(table_range.clone());
-            let spans = pumice_core::Table::raw_cell_spans(&source);
+            let spans =
+                pumice_core::Table::raw_cell_spans_with(&source, self.markdown_options.inline_math);
             let cell_span = spans
                 .get(cell_id.0)
                 .and_then(|r| r.get(cell_id.1))
@@ -480,6 +482,10 @@ impl TableHost for EditorView {
 
     fn is_editor_focused(&self, window: &Window) -> bool {
         self.is_edit_focused(window)
+    }
+
+    fn inline_math_enabled(&self) -> bool {
+        self.markdown_options.inline_math
     }
 
     fn caret_visible(&self) -> bool {

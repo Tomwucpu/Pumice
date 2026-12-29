@@ -205,7 +205,7 @@ pub(super) fn prepare<'a>(
             {
                 continue;
             }
-            for row in crate::Table::cell_spans(table_src) {
+            for row in crate::Table::cell_spans_with(table_src, math_opts.inline_math) {
                 for rel in row {
                     let abs_start = table_range.start + rel.start;
                     let abs_end = table_range.start + rel.end;

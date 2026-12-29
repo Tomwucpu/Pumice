@@ -2347,6 +2347,9 @@ impl Markdown {
         // 此处按行拆分恢复独立块，对齐 Typora 独立编辑块语义。
         split_swallowed_defs(text, &starts, &mut blocks, &mut result);
 
+        // 对齐 Typora 1.14.9：修补与 pulldown-cmark 拆列结果不一致的表格行行内语法（如 `` `x | y` ``、`\\|`、`$a | b$`）。
+        reconcile_typora_table_cells(text, markdown_options, &mut table_cells, &mut result);
+
         let base_skip = build_skip_ranges(&result);
         scan_ruby_tags(text, &base_skip, &mut result);
         let skip = build_skip_ranges(&result);
@@ -2768,6 +2771,278 @@ fn collect_emphasis_containers(result: &Markdown, table_cells: &[Span]) -> Vec<S
     containers.extend(table_cells.iter().cloned());
     containers.sort_unstable_by_key(|s| (s.start, s.end));
     containers
+}
+
+/// 对标 Typora 1.14.9 补齐与 `pulldown-cmark` 拆列结果不一致的表格行行内语法（如 `` `x | y` ``、`\\|`、`$a | b$`）。
+fn reconcile_typora_table_cells(
+    text: &str,
+    options: MarkdownOptions,
+    table_cells: &mut Vec<Span>,
+    result: &mut Markdown,
+) {
+    if result.tables.is_empty() {
+        return;
+    }
+
+    let shift = |span: &Span, base: usize, limit: usize| -> Option<Span> {
+        if span.start < 2 || span.end < span.start {
+            return None;
+        }
+        let s = base + (span.start - 2);
+        let e = (base + (span.end - 2)).min(limit);
+        (s <= e).then_some(s..e)
+    };
+
+    let cell_opts = MarkdownOptions {
+        auto_link: false,
+        highlight: false,
+        superscript: false,
+        subscript: false,
+        alert: false,
+        diagram: false,
+        ..options
+    };
+
+    let tables = result.tables.clone();
+    for tbl_range in tables {
+        let Some(tbl_src) = text.get(tbl_range.clone()) else {
+            continue;
+        };
+        let typora_rows = crate::Table::cell_spans_with(tbl_src, options.inline_math);
+        if typora_rows.is_empty() {
+            continue;
+        }
+
+        // 收集当前表格的物理行边界（跳过第 1 行分隔行），逐行比对是否与 pulldown-cmark 分歧。
+        let mut line_bounds: Vec<(usize, usize)> = Vec::new();
+        let bytes = tbl_src.as_bytes();
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let rel_end = bytes[pos..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .unwrap_or(bytes.len() - pos);
+            let mut end = pos + rel_end;
+            if end > pos && bytes[end - 1] == b'\r' {
+                end -= 1;
+            }
+            line_bounds.push((tbl_range.start + pos, tbl_range.start + end));
+            pos += rel_end + usize::from(pos + rel_end < bytes.len());
+        }
+        if line_bounds.len() < 2 {
+            continue;
+        }
+
+        for (row_idx, row_spans) in typora_rows.into_iter().enumerate() {
+            let phys_idx = if row_idx == 0 { 0 } else { row_idx + 1 };
+            let Some(&(line_start, line_end)) = line_bounds.get(phys_idx) else {
+                break;
+            };
+            let typora_non_empty: Vec<Span> = row_spans
+                .into_iter()
+                .filter(|r| !r.is_empty())
+                .map(|r| (tbl_range.start + r.start)..(tbl_range.start + r.end))
+                .collect();
+
+            let pulldown_non_empty: Vec<Span> = table_cells
+                .iter()
+                .filter(|c| c.start >= line_start && c.end <= line_end)
+                .filter_map(|c| {
+                    let raw = text.get(c.clone())?;
+                    let lead = raw.len() - raw.trim_start().len();
+                    let trail = raw.len() - raw.trim_end().len();
+                    let s = c.start + lead;
+                    let e = c.end.saturating_sub(trail).max(s);
+                    (s < e).then_some(s..e)
+                })
+                .collect();
+
+            if typora_non_empty == pulldown_non_empty {
+                continue;
+            }
+
+            // 仅清理当前行单元格正文区域（严格跳过行首引用 `>` 标记），保留外层块级结构标记。
+            let row_content_start = typora_non_empty
+                .first()
+                .map(|s| s.start)
+                .into_iter()
+                .chain(pulldown_non_empty.first().map(|s| s.start))
+                .min()
+                .unwrap_or(line_start);
+            let row_region = row_content_start..line_end;
+
+            result.styles.retain(|s| {
+                matches!(s.style, Style::Quote | Style::Bullet | Style::Task(_))
+                    || s.range.end <= row_region.start
+                    || s.range.start >= row_region.end
+            });
+            result.markers.retain(|m| {
+                m.block || m.token.end <= row_region.start || m.token.start >= row_region.end
+            });
+            result
+                .links
+                .retain(|l| l.range.end <= row_region.start || l.range.start >= row_region.end);
+            result
+                .pictures
+                .retain(|p| p.range.end <= row_region.start || p.range.start >= row_region.end);
+            result
+                .footnote_refs
+                .retain(|f| f.range.end <= row_region.start || f.range.start >= row_region.end);
+            result
+                .abbrs
+                .retain(|a| a.range.end <= row_region.start || a.range.start >= row_region.end);
+            result
+                .replacements
+                .retain(|r| r.range.end <= row_region.start || r.range.start >= row_region.end);
+            result
+                .emojis
+                .retain(|e| e.range.end <= row_region.start || e.range.start >= row_region.end);
+            result.math.retain(|m| {
+                m.kind != MathKind::Inline
+                    || m.range.end <= row_region.start
+                    || m.range.start >= row_region.end
+            });
+            table_cells.retain(|c| c.end <= line_start || c.start >= line_end);
+
+            for cell_span in typora_non_empty {
+                table_cells.push(cell_span.clone());
+                let Some(cell_text) = text.get(cell_span.clone()) else {
+                    continue;
+                };
+                if cell_text.is_empty() || cell_text.contains('\n') {
+                    continue;
+                }
+                let mut padded = String::with_capacity(2 + cell_text.len());
+                padded.push_str("a ");
+                padded.push_str(cell_text);
+                let parsed = Markdown::parse_with(&padded, cell_opts);
+                let base = cell_span.start;
+                let limit = cell_span.end;
+
+                for style in parsed.styles {
+                    if matches!(
+                        style.style,
+                        Style::Quote
+                            | Style::Bullet
+                            | Style::Task(_)
+                            | Style::Heading(_)
+                            | Style::Rule
+                            | Style::FrontMatter
+                    ) {
+                        continue;
+                    }
+                    if let Some(range) = shift(&style.range, base, limit) {
+                        result.styles.push(Styled {
+                            range,
+                            style: style.style,
+                        });
+                    }
+                }
+                for mark in parsed.markers {
+                    if mark.block {
+                        continue;
+                    }
+                    if let (Some(owner), Some(token)) =
+                        (shift(&mark.owner, base, limit), shift(&mark.token, base, limit))
+                        && !token.is_empty()
+                    {
+                        result.markers.push(Mark {
+                            owner,
+                            token,
+                            block: false,
+                            hard_break: mark.hard_break,
+                        });
+                    }
+                }
+                for link in parsed.links {
+                    if let Some(range) = shift(&link.range, base, limit) {
+                        result.links.push(Link {
+                            range,
+                            target: link.target,
+                            label: link.label,
+                            destination: link
+                                .destination
+                                .as_ref()
+                                .and_then(|d| shift(d, base, limit)),
+                        });
+                    }
+                }
+                for pic in parsed.pictures {
+                    if let Some(range) = shift(&pic.range, base, limit) {
+                        result.pictures.push(Picture {
+                            range,
+                            target: pic.target,
+                            alt: pic.alt,
+                            block: false,
+                            sizing: pic.sizing,
+                        });
+                    }
+                }
+                for fref in parsed.footnote_refs {
+                    if let (Some(range), Some(open), Some(label), Some(close)) = (
+                        shift(&fref.range, base, limit),
+                        shift(&fref.open, base, limit),
+                        shift(&fref.label, base, limit),
+                        shift(&fref.close, base, limit),
+                    ) {
+                        result.footnote_refs.push(FootnoteRefSpan {
+                            range,
+                            open,
+                            label,
+                            close,
+                            key: fref.key,
+                        });
+                    }
+                }
+                for abbr in parsed.abbrs {
+                    if let Some(range) = shift(&abbr.range, base, limit) {
+                        result.abbrs.push(AbbrSpan {
+                            range,
+                            title: abbr.title,
+                        });
+                    }
+                }
+                for rep in parsed.replacements {
+                    if let Some(range) = shift(&rep.range, base, limit) {
+                        result.replacements.push(Replacement {
+                            range,
+                            text: rep.text,
+                            line_break: rep.line_break,
+                        });
+                    }
+                }
+                for emoji in parsed.emojis {
+                    if let Some(range) = shift(&emoji.range, base, limit) {
+                        result.emojis.push(super::model::EmojiSpan {
+                            range,
+                            glyph: emoji.glyph,
+                        });
+                    }
+                }
+                for math in parsed.math {
+                    if math.kind != MathKind::Inline {
+                        continue;
+                    }
+                    if let (Some(range), Some(open), Some(close), Some(content)) = (
+                        shift(&math.range, base, limit),
+                        shift(&math.open, base, limit),
+                        shift(&math.close, base, limit),
+                        shift(&math.content, base, limit),
+                    ) {
+                        result.math.push(super::model::MathSpan {
+                            range,
+                            open,
+                            close,
+                            content,
+                            kind: MathKind::Inline,
+                            delimiter: math.delimiter,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    result.math.sort_by_key(|m| m.range.start);
 }
 
 #[cfg(test)]

@@ -203,7 +203,7 @@ pub fn grid_copy_table<H: TableHost>(
         if range.end > host.doc_len() {
             return None;
         }
-        Table::parse(&host.doc_slice(range))
+        Table::parse_with(&host.doc_slice(range), host.inline_math_enabled())
     });
     let Some(table) = table else {
         return false;
@@ -230,15 +230,12 @@ pub fn grid_reformat_table<H: TableHost>(
     };
     let source = host.doc_slice(range.clone());
     let newline = if source.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut pretty = table.encode_pretty(newline);
-    if !source.ends_with('\n') && pretty.ends_with(newline) {
-        pretty.truncate(pretty.len() - newline.len());
-    }
+    let pretty = table.encode_pretty_for_source(&source, newline);
     if pretty == source {
         host.focus_editor(window);
         return false;
     }
-    if Table::parse(&pretty).as_ref() != Some(&table) {
+    if Table::parse_with(&pretty, host.inline_math_enabled()).as_ref() != Some(&table) {
         return false;
     }
     host.replace_table(range, &pretty, cx);
@@ -535,7 +532,7 @@ fn grid_data<H: TableHost>(host: &H) -> Option<(GridSelection, Range<usize>, Tab
     if range.end > host.doc_len() {
         return None;
     }
-    let table = Table::parse(&host.doc_slice(range.clone()))?;
+    let table = Table::parse_with(&host.doc_slice(range.clone()), host.inline_math_enabled())?;
     Some((selection, range, table))
 }
 
@@ -544,7 +541,7 @@ fn raw_cell_span_for<H: TableHost>(host: &H, table_range: &Range<usize>, cell: C
         return None;
     }
     let source = host.doc_slice(table_range.clone());
-    let spans = Table::raw_cell_spans(&source);
+    let spans = Table::raw_cell_spans_with(&source, host.inline_math_enabled());
     let rel = spans.get(cell.0)?.get(cell.1)?;
     Some((table_range.start + rel.start)..(table_range.start + rel.end))
 }
@@ -620,7 +617,7 @@ pub fn sync_table_after_selection_change<H: TableHost>(host: &mut H) {
         return;
     }
     let source = host.doc_slice(table_range.clone());
-    let spans = Table::raw_cell_spans(&source);
+    let spans = Table::raw_cell_spans_with(&source, host.inline_math_enabled());
     let Some((cell, abs)) = cell_at_or_nearest_offset(table_range.start, &spans, full.head) else {
         clear_grid_selection_preserving_drag(host);
         return;
@@ -968,7 +965,7 @@ pub fn grid_select_all<H: TableHost>(host: &mut H, cx: &mut Context<H>) -> bool 
         return false;
     }
     let source = host.doc_slice(table_range.clone());
-    let spans = Table::raw_cell_spans(&source);
+    let spans = Table::raw_cell_spans_with(&source, host.inline_math_enabled());
     let Some((next_sel, cell, active_span)) =
         next_progressive_table_select_all(&table_range, &spans, full)
     else {
@@ -1054,12 +1051,12 @@ pub fn grid_change<H: TableHost>(
     update(&mut table, &mut selected);
     let source = host.doc_slice(range.clone());
     let newline = if source.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut encoded = table.encode(newline);
-    if !source.ends_with('\n') {
-        encoded.truncate(encoded.len() - newline.len());
-    }
+    let encoded = table.encode_for_source(&source, newline);
     let col_count_changed = original.alignment.len() != table.alignment.len();
-    if original != table && Table::parse(&encoded).as_ref() == Some(&table) && source != encoded {
+    if original != table
+        && Table::parse_with(&encoded, host.inline_math_enabled()).as_ref() == Some(&table)
+        && source != encoded
+    {
         host.replace_table(range, &encoded, cx);
         selected.end = selected.start + encoded.len();
     }
@@ -1122,7 +1119,7 @@ pub fn grid_step_horizontal<H: TableHost>(
         return false;
     };
     let source = host.doc_slice(range.clone());
-    let spans = Table::raw_cell_spans(&source);
+    let spans = Table::raw_cell_spans_with(&source, host.inline_math_enabled());
     let cur = host.doc_selection();
     let columns = table.alignment.len();
     let total = table.rows.len() * columns;
@@ -1264,7 +1261,7 @@ pub fn grid_step_vertical<H: TableHost>(
         return false;
     };
     let source = host.doc_slice(range.clone());
-    let spans = Table::raw_cell_spans(&source);
+    let spans = Table::raw_cell_spans_with(&source, host.inline_math_enabled());
     let cur = host.doc_selection();
     let (cur_cell, span) =
         cell_at_or_nearest_offset(range.start, &spans, cur.head).unwrap_or((

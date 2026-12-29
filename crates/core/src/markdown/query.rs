@@ -62,13 +62,16 @@ impl Markdown {
         (offset < block.range.end).then_some(block)
     }
 
+    /// 查找 `line_start` 所在续行对应的 GFM 表格范围（首行返回 `None`，二分查找，O(log T)）。
+    pub fn table_continuation_at(&self, line_start: usize) -> Option<&Span> {
+        let index = self.tables.partition_point(|table| table.start < line_start);
+        let table = index.checked_sub(1).and_then(|i| self.tables.get(i))?;
+        (line_start > table.start && line_start < table.end).then_some(table)
+    }
+
     /// 判断 `line_start` 是否落在某张 GFM 表格的首行之后（二分查找，O(log T)）。
     pub fn is_table_continuation_at(&self, line_start: usize) -> bool {
-        let index = self.tables.partition_point(|table| table.start < line_start);
-        let Some(table) = index.checked_sub(1).and_then(|i| self.tables.get(i)) else {
-            return false;
-        };
-        line_start > table.start && line_start < table.end
+        self.table_continuation_at(line_start).is_some()
     }
 
     /// 查找与 `[line_start, line_end]` 相交的公式，供隐藏 `$$` 围栏行做 O(log M) 判定。

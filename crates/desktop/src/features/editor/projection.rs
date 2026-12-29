@@ -5070,4 +5070,87 @@ mod tests {
         assert_eq!(ready_revealed.revealed_pictures.len(), 1);
         assert!(!ready_revealed.has_pending_table_image());
     }
+
+    #[test]
+    fn table_cells_project_typora_1_14_9_display_for_quote_overflow_backslash_and_code_pipe() {
+        let theme = crate::ui::theme::light();
+        let src = concat!(
+            "> 一级引用\n>\n> | 列1 | 列2 |\n> | --- | --- |\n> | 引用表 | OK |\n\n",
+            "a | b\n- | -\n1 | 2\n紧跟表格无空行的段落（GFM 应正确收束表格并另起段落）。\n\n",
+            "| 表头1 | 表头2 | 表头3 |\n| --- | --- | --- |\n| 少一列 | 仅两列 |\n| 多一列 | 2 | 3 | 溢出第4列 |\n\n",
+            "| H1 | H2 |\n| --- | --- |\n\n",
+            "| A | B | C |\n| --- | --- |\n\n",
+            "| 列1 | 列2 |\n| --- | --- |\n| \\\\| 会拆列 |\n| `x | y` | 结束 |\n",
+        );
+        let md = Markdown::parse_with(src, pumice_core::MarkdownOptions::all());
+        // 共 5 张有效表格，第 5 段列数不匹配保持普通文本。
+        assert_eq!(md.tables.len(), 5);
+
+        let project_grid = |range: &std::ops::Range<usize>| -> Vec<Vec<String>> {
+            let slice = &src[range.clone()];
+            let table = pumice_core::Table::parse_with(slice, true).expect("表格必须可解析");
+            let spans = pumice_core::Table::raw_cell_spans_with(slice, true);
+            assert_eq!(spans.len(), table.rows.len());
+            spans
+                .into_iter()
+                .map(|row| {
+                    row.into_iter()
+                        .map(|rel| {
+                            let abs = (range.start + rel.start)..(range.start + rel.end);
+                            let raw = &src[abs.clone()];
+                            let proj = Projection::new_with_options(
+                                raw,
+                                abs.start,
+                                Some(&md),
+                                &[],
+                                None,
+                                RenderMode::Live,
+                                false,
+                                &[],
+                                None,
+                                None,
+                                None,
+                                &theme,
+                                EditorScale::default(),
+                                &[],
+                                None,
+                                ProjectionOptions::default(),
+                            );
+                            proj.display.to_string()
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+
+        assert_eq!(
+            project_grid(&md.tables[0]),
+            vec![vec!["列1", "列2"], vec!["引用表", "OK"]]
+        );
+        assert_eq!(
+            project_grid(&md.tables[1]),
+            vec![
+                vec!["a", "b"],
+                vec!["1", "2"],
+                vec!["紧跟表格无空行的段落（GFM 应正确收束表格并另起段落）。", ""],
+            ]
+        );
+        assert_eq!(
+            project_grid(&md.tables[2]),
+            vec![
+                vec!["表头1", "表头2", "表头3"],
+                vec!["少一列", "仅两列", ""],
+                vec!["多一列", "2", "3"],
+            ]
+        );
+        assert_eq!(project_grid(&md.tables[3]), vec![vec!["H1", "H2"]]);
+        assert_eq!(
+            project_grid(&md.tables[4]),
+            vec![
+                vec!["列1", "列2"],
+                vec!["\\", "会拆列"],
+                vec!["x | y", "结束"],
+            ]
+        );
+    }
 }

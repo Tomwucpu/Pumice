@@ -131,7 +131,7 @@ impl EditorView {
             return table;
         }
         // 在行内图片分片包装前先拦截实时模式隐藏行（如表格续行），避免图片在表格下方重复渲染。
-        if !self.editor.source && self.is_live_hidden_line(line) {
+        if !self.editor.source && self.is_view_hidden_line(doc, line) {
             return div().h_0().into_any_element();
         }
         let physical_line = doc.line_start(line)..doc.line_end(line);

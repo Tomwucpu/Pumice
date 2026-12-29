@@ -51,6 +51,9 @@ pub trait TableHost: Sized + 'static {
     fn is_text_dragging(&self) -> bool {
         false
     }
+    fn inline_math_enabled(&self) -> bool {
+        false
+    }
     fn render_epoch(&self) -> u64 {
         0
     }

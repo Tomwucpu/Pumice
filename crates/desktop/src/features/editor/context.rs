@@ -351,7 +351,8 @@ impl EditorView {
                 } else {
                     self.picture.selected = None;
                     let source = self.editor.doc.slice(table_range.clone());
-                    let spans = Table::raw_cell_spans(&source);
+                    let spans =
+                        Table::raw_cell_spans_with(&source, self.markdown_options.inline_math);
                     spans
                         .get(cell.0)
                         .and_then(|r| r.get(cell.1))
@@ -453,7 +454,7 @@ impl EditorView {
         {
             if let Some(tbl) = full_text
                 .get(table_range.clone())
-                .and_then(Table::parse)
+                .and_then(|s| Table::parse_with(s, self.markdown_options.inline_math))
             {
                 snap.table = Some(ContextTable {
                     range: table_range.clone(),
@@ -468,7 +469,9 @@ impl EditorView {
             .iter()
             .find(|t| span_contains_caret(&full_text, t, at))
             .cloned()
-            && let Some(tbl) = full_text.get(tbl_span.clone()).and_then(Table::parse)
+            && let Some(tbl) = full_text
+                .get(tbl_span.clone())
+                .and_then(|s| Table::parse_with(s, self.markdown_options.inline_math))
         {
             let (row, col) = if let Some(sel) = self.table.selected
                 && sel.start == tbl_span.start

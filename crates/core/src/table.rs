@@ -3,7 +3,6 @@
 use std::ops::Range;
 
 pub use pulldown_cmark::Alignment;
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 use crate::{
     FormatCmd, Markdown, MarkdownOptions, Selection, markdown_to_html, plain_text_slice,
@@ -47,43 +46,72 @@ pub struct Table {
 
 impl Table {
     pub fn parse(source: &str) -> Option<Self> {
-        let mut table = None;
-        let mut row = None;
-        for (event, range) in Parser::new_ext(source, Options::ENABLE_TABLES).into_offset_iter() {
-            match event {
-                Event::Start(Tag::Table(alignment)) if range == (0..source.len()) => {
-                    table = Some(Self {
-                        alignment,
-                        rows: Vec::new(),
-                    });
-                }
-                Event::Start(Tag::TableHead | Tag::TableRow) => row = Some(Vec::new()),
-                Event::Start(Tag::TableCell) => {
-                    row.as_mut()?.push(source.get(range)?.trim().to_string());
-                }
-                Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
-                    let table = table.as_mut()?;
-                    let mut row = row.take()?;
-                    row.resize(table.alignment.len(), String::new());
-                    table.rows.push(row);
-                }
-                _ => {}
+        Self::parse_with(source, false)
+    }
+
+    /// 对标 Typora 1.14.9 解析 GFM 表格：
+    /// - 自动剥离引用块（`> ` / `> > `）与列表缩进等续行容器前缀；
+    /// - 拆列前保护行内代码（`` `...` ``）与可选行内公式（`$...$`）；
+    /// - 按先 `\\` 后 `\|` 的规则处理转义管道符（`\\|` 拆列，`\|` 保留在格内）；
+    /// - 超列行按表头列数截断显示、欠列行补空，不再因超列拒绝解析。
+    pub fn parse_with(source: &str, inline_math: bool) -> Option<Self> {
+        let parsed = parse_table_layout(source, inline_math)?;
+        let cols = parsed.alignment.len();
+        let mut rows = Vec::with_capacity(parsed.rows.len());
+        for segs in parsed.rows {
+            let mut row = Vec::with_capacity(cols);
+            for (s, e) in segs.into_iter().take(cols) {
+                row.push(source.get(s..e)?.trim().to_string());
             }
+            row.resize(cols, String::new());
+            rows.push(row);
         }
-        let table = table?;
-        // 屏蔽重新序列化可能丢弃超出列数的内容的表格。
-        if physical_rows_fit(source, table.alignment.len()) {
-            Some(table)
+        Some(Self {
+            alignment: parsed.alignment,
+            rows,
+        })
+    }
+
+    /// 提取表格首行与续行（分隔行及数据行）的容器前缀（如 `""` / `"> "` / `"> > "` / `"  "`）。
+    pub fn container_prefixes(source: &str) -> (&str, &str) {
+        let lines = split_line_bounds(source);
+        if lines.len() < 2 {
+            return ("", "");
+        }
+        let (l0_s, l0_e) = lines[0];
+        let (l1_s, l1_e) = lines[1];
+        let line0 = &source[l0_s..l0_e];
+        let line1 = &source[l1_s..l1_e];
+        let (cont_len, quote_depth) = scan_delimiter_container_prefix(line1);
+        let first_len = if quote_depth > 0 {
+            strip_leading_quote_markers(line0, quote_depth)
         } else {
-            None
-        }
+            0
+        };
+        (&line0[..first_len], &line1[..cont_len])
     }
 
     pub fn encode(&self, newline: &str) -> String {
+        self.encode_with_prefixes("", "", newline)
+    }
+
+    /// 结合原表格切片的容器前缀编码，保留嵌套在引用块或列表中的行首前缀与末尾换行习惯。
+    pub fn encode_for_source(&self, original_source: &str, newline: &str) -> String {
+        let (first_prefix, cont_prefix) = Self::container_prefixes(original_source);
+        let mut encoded = self.encode_with_prefixes(first_prefix, cont_prefix, newline);
+        if !original_source.ends_with('\n') && encoded.ends_with(newline) {
+            encoded.truncate(encoded.len() - newline.len());
+        }
+        encoded
+    }
+
+    fn encode_with_prefixes(&self, first_prefix: &str, cont_prefix: &str, newline: &str) -> String {
         let mut text = String::new();
         for (index, row) in self.rows.iter().enumerate() {
+            text.push_str(if index == 0 { first_prefix } else { cont_prefix });
             append_row(&mut text, row.iter().map(String::as_str), newline);
             if index == 0 {
+                text.push_str(cont_prefix);
                 append_row(
                     &mut text,
                     self.alignment.iter().map(|value| match value {
@@ -101,6 +129,25 @@ impl Table {
 
     /// 按东亚字符显示列宽美化表格源码，使所有列的 `|` 竖线垂直对齐。
     pub fn encode_pretty(&self, newline: &str) -> String {
+        self.encode_pretty_with_prefixes("", "", newline)
+    }
+
+    /// 结合原表格切片的容器前缀美化源码，保留引用块/列表前缀与末尾换行习惯。
+    pub fn encode_pretty_for_source(&self, original_source: &str, newline: &str) -> String {
+        let (first_prefix, cont_prefix) = Self::container_prefixes(original_source);
+        let mut pretty = self.encode_pretty_with_prefixes(first_prefix, cont_prefix, newline);
+        if !original_source.ends_with('\n') && pretty.ends_with(newline) {
+            pretty.truncate(pretty.len() - newline.len());
+        }
+        pretty
+    }
+
+    fn encode_pretty_with_prefixes(
+        &self,
+        first_prefix: &str,
+        cont_prefix: &str,
+        newline: &str,
+    ) -> String {
         let cols = self.alignment.len();
         if cols == 0 {
             return String::new();
@@ -124,6 +171,7 @@ impl Table {
 
         let mut text = String::new();
         for (index, row) in self.rows.iter().enumerate() {
+            text.push_str(if index == 0 { first_prefix } else { cont_prefix });
             text.push('|');
             for (c, &width) in col_widths.iter().enumerate() {
                 let cell = row.get(c).map(String::as_str).unwrap_or("");
@@ -138,6 +186,7 @@ impl Table {
             }
             text.push_str(newline);
             if index == 0 {
+                text.push_str(cont_prefix);
                 text.push('|');
                 for (c, &width) in col_widths.iter().enumerate() {
                     text.push(' ');
@@ -264,34 +313,32 @@ impl Table {
 
     /// 解析每个单元格内容在 `source` 中的相对字节范围（与 `rows` 行列下标一一对应）。
     pub fn cell_spans(source: &str) -> Vec<Vec<std::ops::Range<usize>>> {
-        let mut rows = Vec::new();
-        let mut row: Option<Vec<std::ops::Range<usize>>> = None;
-        let mut cols = 0;
-        for (event, range) in Parser::new_ext(source, Options::ENABLE_TABLES).into_offset_iter() {
-            match event {
-                Event::Start(Tag::Table(alignment)) if range == (0..source.len()) => {
-                    cols = alignment.len();
-                }
-                Event::Start(Tag::TableHead | Tag::TableRow) => row = Some(Vec::new()),
-                Event::Start(Tag::TableCell) => {
-                    if let Some(current) = row.as_mut() {
-                        let raw = source.get(range.clone()).unwrap_or("");
-                        let lead = raw.len() - raw.trim_start().len();
-                        let trail = raw.len() - raw.trim_end().len();
-                        let start = range.start + lead;
-                        let end = range.end.saturating_sub(trail).max(start);
-                        current.push(start..end);
-                    }
-                }
-                Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
-                    if let Some(mut current) = row.take() {
-                        let fallback = current.last().map_or(0, |r| r.end);
-                        current.resize(cols, fallback..fallback);
-                        rows.push(current);
-                    }
-                }
-                _ => {}
+        Self::cell_spans_with(source, false)
+    }
+
+    /// 结合行内公式开关解析每个单元格内容在 `source` 中的裁剪后字节范围。
+    pub fn cell_spans_with(source: &str, inline_math: bool) -> Vec<Vec<std::ops::Range<usize>>> {
+        let Some(parsed) = parse_table_layout(source, inline_math) else {
+            return Vec::new();
+        };
+        let cols = parsed.alignment.len();
+        let mut rows = Vec::with_capacity(parsed.rows.len());
+        for (row_idx, segs) in parsed.rows.into_iter().enumerate() {
+            let line_end = parsed.row_line_ends[row_idx];
+            let mut current = Vec::with_capacity(cols);
+            for (s, e) in segs.into_iter().take(cols) {
+                let raw = source.get(s..e).unwrap_or("");
+                let lead = raw.len() - raw.trim_start().len();
+                let trail = raw.len() - raw.trim_end().len();
+                let start = s + lead;
+                let end = e.saturating_sub(trail).max(start);
+                current.push(start..end);
             }
+            if current.len() < cols {
+                let fallback = current.last().map_or(line_end, |r| r.end);
+                current.resize(cols, fallback..fallback);
+            }
+            rows.push(current);
         }
         rows
     }
@@ -301,68 +348,24 @@ impl Table {
     /// 与 [`Table::cell_spans`] 不同，本函数仅剥离管道符两侧各 1 个标准填充空格，
     /// 保留用户正在键入的前导/尾随空格，避免输入空格后光标掉出单元格区间。
     pub fn raw_cell_spans(source: &str) -> Vec<Vec<std::ops::Range<usize>>> {
-        let mut rows = Vec::new();
-        let mut cols = 0;
+        Self::raw_cell_spans_with(source, false)
+    }
+
+    /// 结合行内公式开关解析每个单元格在 `source` 中的编辑期字节范围（支持容器嵌套与 Typora 拆列）。
+    pub fn raw_cell_spans_with(
+        source: &str,
+        inline_math: bool,
+    ) -> Vec<Vec<std::ops::Range<usize>>> {
+        let Some(parsed) = parse_table_layout(source, inline_math) else {
+            return Vec::new();
+        };
+        let cols = parsed.alignment.len();
         let bytes = source.as_bytes();
-        let mut line_start = 0;
-        let mut row_idx = 0usize;
-
-        while line_start < bytes.len() {
-            let rel_end = bytes[line_start..]
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(bytes.len() - line_start, |p| p);
-            let mut line_end = line_start + rel_end;
-            if line_end > line_start && bytes[line_end - 1] == b'\r' {
-                line_end -= 1;
-            }
-            let line = &source[line_start..line_end];
-            // 跳过 GFM 分隔行（第 1 物理行）。
-            if row_idx == 1 {
-                line_start += rel_end + usize::from(line_start + rel_end < bytes.len());
-                row_idx += 1;
-                continue;
-            }
-
-            let mut pipes = Vec::new();
-            let mut escaped = false;
-            for (rel, ch) in line.char_indices() {
-                if ch == '|' && !escaped {
-                    pipes.push(line_start + rel);
-                }
-                escaped = ch == '\\';
-            }
-            let trim_rel_start = line.len() - line.trim_start().len();
-            let leading_pipe = line[trim_rel_start..].starts_with('|');
-            let trim_rel_end = line.trim_end().len();
-            let trailing_pipe = pipes
-                .last()
-                .is_some_and(|&pipe| pipe + 1 == line_start + trim_rel_end);
-
-            let mut seg_bounds = Vec::new();
-            if leading_pipe {
-                let first_pipe = pipes[0];
-                let mut prev = first_pipe + 1;
-                for &pipe in &pipes[1..] {
-                    seg_bounds.push((prev, pipe));
-                    prev = pipe + 1;
-                }
-                if !trailing_pipe {
-                    seg_bounds.push((prev, line_start + trim_rel_end));
-                }
-            } else {
-                let mut prev = line_start + trim_rel_start;
-                for &pipe in &pipes {
-                    seg_bounds.push((prev, pipe));
-                    prev = pipe + 1;
-                }
-                if !trailing_pipe {
-                    seg_bounds.push((prev, line_start + trim_rel_end));
-                }
-            }
-
-            let mut current = Vec::with_capacity(seg_bounds.len());
-            for (mut s, mut e) in seg_bounds {
+        let mut rows = Vec::with_capacity(parsed.rows.len());
+        for (row_idx, segs) in parsed.rows.into_iter().enumerate() {
+            let line_end = parsed.row_line_ends[row_idx];
+            let mut current = Vec::with_capacity(cols);
+            for (mut s, mut e) in segs.into_iter().take(cols) {
                 if s < e && bytes[s] == b' ' {
                     s += 1;
                 }
@@ -371,19 +374,11 @@ impl Table {
                 }
                 current.push(s..e);
             }
-
-            if row_idx == 0 {
-                cols = current.len();
-            } else if current.len() < cols {
-                let fallback = current.last().map_or(line_start + trim_rel_end, |r| r.end);
+            if current.len() < cols {
+                let fallback = current.last().map_or(line_end, |r| r.end);
                 current.resize(cols, fallback..fallback);
-            } else if current.len() > cols {
-                current.truncate(cols);
             }
             rows.push(current);
-
-            line_start += rel_end + usize::from(line_start + rel_end < bytes.len());
-            row_idx += 1;
         }
         rows
     }
@@ -482,10 +477,20 @@ impl Table {
         table_start: usize,
         sel: Range<usize>,
     ) -> Vec<TableCellSelectionSlice> {
+        Self::selection_slices_with(source, table_start, sel, false)
+    }
+
+    /// 结合行内公式开关按阅读顺序返回选区落入表格各单元格的有效切片。
+    pub fn selection_slices_with(
+        source: &str,
+        table_start: usize,
+        sel: Range<usize>,
+        inline_math: bool,
+    ) -> Vec<TableCellSelectionSlice> {
         if sel.is_empty() {
             return Vec::new();
         }
-        let spans = Self::raw_cell_spans(source);
+        let spans = Self::raw_cell_spans_with(source, inline_math);
         let mut out = Vec::new();
         for (row, cells) in spans.into_iter().enumerate() {
             for (col, rel) in cells.into_iter().enumerate() {
@@ -527,11 +532,23 @@ impl Table {
         sel: Range<usize>,
         replacement: &str,
     ) -> Option<(String, usize)> {
+        Self::replace_selection_in_table_with(source, table_start, sel, replacement, false)
+    }
+
+    /// 结合行内公式开关替换表内跨格或单格选区文本，自动保留引用/列表容器前缀。
+    pub fn replace_selection_in_table_with(
+        source: &str,
+        table_start: usize,
+        sel: Range<usize>,
+        replacement: &str,
+        inline_math: bool,
+    ) -> Option<(String, usize)> {
         let table_end = table_start + source.len();
         if sel.is_empty() || sel.start < table_start || sel.end > table_end {
             return None;
         }
-        let slices = Self::selection_slices(source, table_start, sel);
+        let quote_depth = table_quote_depth(source);
+        let slices = Self::selection_slices_with(source, table_start, sel, inline_math);
         let first = slices.first()?;
         let mut caret = first.selected.start;
         let mut next = source.to_owned();
@@ -550,6 +567,7 @@ impl Table {
                 line_end -= 1;
             }
             let original = source.get(line_start..line_end)?;
+            let prefix_len = strip_row_container_prefix(original, quote_depth);
             let mut line = original.to_owned();
             for slice in row.iter().rev() {
                 let start = slice.selected.start - table_start - line_start;
@@ -562,10 +580,10 @@ impl Table {
                 let prefix = original.get(..start)?;
                 let suffix = original.get(end..)?;
                 let mut escaped = Self::escape_cell_input(input, prefix, true);
-                let joined_backslash =
-                    escaped.ends_with('\\') || (escaped.is_empty() && prefix.ends_with('\\'));
-                let escaped_pipe = original[..end].ends_with('\\');
-                // GFM 将反斜杠紧邻的管道符视为格内文字，即使前面已有反斜杠。
+                let joined_bs = trailing_backslashes(prefix, &escaped);
+                let joined_backslash = joined_bs % 2 == 1;
+                let escaped_pipe = trailing_backslashes(&original[..end], "") % 2 == 1;
+                // 反斜杠奇数连写后紧邻 `|` 视为转义管道符；偶数连写后 `|` 视为列分隔符。
                 if suffix.starts_with('|') && escaped_pipe && !joined_backslash {
                     escaped.push('\\');
                 }
@@ -580,17 +598,18 @@ impl Table {
             if line == original {
                 continue;
             }
-            // 清空首尾格后补上缺失的外侧管道符，保留其余行原有的写法。
-            let original_content = original.trim();
-            let updated_content = line.trim();
+            // 清空首尾格后补上缺失的外侧管道符，保留容器前缀及其余行原有的写法。
+            let original_content = original.get(prefix_len..).unwrap_or("").trim();
+            let updated_content = line.get(prefix_len..).unwrap_or("").trim();
+            let orig_ends_pipe =
+                original_content.ends_with('|') && !ends_with_escaped_pipe(original_content);
+            let upd_ends_pipe =
+                updated_content.ends_with('|') && !ends_with_escaped_pipe(updated_content);
             let add_left = !original_content.starts_with('|')
                 && (updated_content.is_empty() || updated_content.starts_with('|'));
-            let add_right = (!original_content.ends_with('|') || original_content.ends_with("\\|"))
-                && (updated_content.is_empty()
-                    || (updated_content.ends_with('|') && !updated_content.ends_with("\\|")));
+            let add_right = !orig_ends_pipe && (updated_content.is_empty() || upd_ends_pipe);
             if add_left {
-                let indent = original.len() - original.trim_start().len();
-                line.insert_str(indent, "| ");
+                line.insert_str(prefix_len, "| ");
                 if first_in_row.row == first.row {
                     caret += 2;
                 }
@@ -600,7 +619,7 @@ impl Table {
             }
             next.replace_range(line_start..line_end, &line);
         }
-        if Self::parse(&next).is_none() {
+        if Self::parse_with(&next, inline_math).is_none() {
             return None;
         }
         Some((next, caret))
@@ -636,10 +655,11 @@ impl Table {
         if sel.is_empty() || sel.start < table_start || sel.end > table_end {
             return None;
         }
-        let slices: Vec<TableCellSelectionSlice> = Self::selection_slices(source, table_start, sel)
-            .into_iter()
-            .filter(|s| !s.selected.is_empty())
-            .collect();
+        let slices: Vec<TableCellSelectionSlice> =
+            Self::selection_slices_with(source, table_start, sel, md_opts.inline_math)
+                .into_iter()
+                .filter(|s| !s.selected.is_empty())
+                .collect();
         if slices.is_empty() {
             return None;
         }
@@ -693,7 +713,7 @@ impl Table {
         for item in planned.iter().rev() {
             next.replace_range(item.cell_rel.clone(), &item.replacement);
         }
-        if Self::parse(&next).is_none() {
+        if Self::parse_with(&next, md_opts.inline_math).is_none() {
             return None;
         }
 
@@ -718,7 +738,7 @@ impl Table {
         if sel.is_empty() || sel.start < table_start || sel.end > table_end {
             return None;
         }
-        let slices = Self::selection_slices(source, table_start, sel);
+        let slices = Self::selection_slices_with(source, table_start, sel, md_opts.inline_math);
         if slices.is_empty() {
             return None;
         }
@@ -738,7 +758,7 @@ impl Table {
             });
         }
 
-        let parsed = Self::parse(source)?;
+        let parsed = Self::parse_with(source, md_opts.inline_math)?;
         let min_r = slices.iter().map(|s| s.row).min()?;
         let max_r = slices.iter().map(|s| s.row).max()?;
         let min_c = slices.iter().map(|s| s.col).min()?;
@@ -885,20 +905,414 @@ fn append_row<'a>(text: &mut String, cells: impl Iterator<Item = &'a str>, newli
     text.push_str(newline);
 }
 
-fn physical_rows_fit(source: &str, columns: usize) -> bool {
-    source.lines().all(|line| {
-        let line = line.trim();
-        let mut n: usize = 1;
-        let mut escaped = false;
-        for ch in line.chars() {
-            if ch == '|' && !escaped {
-                n += 1;
-            }
-            escaped = ch == '\\';
+struct ParsedTableLayout {
+    alignment: Vec<Alignment>,
+    /// 每行（表头行 + 各数据行）按管道符切分后的原始分段 `(start, end)`（相对于 `source`）。
+    rows: Vec<Vec<(usize, usize)>>,
+    /// 每行去除尾部空白后的行末偏移（供欠列补空定位）。
+    row_line_ends: Vec<usize>,
+}
+
+fn split_line_bounds(source: &str) -> Vec<(usize, usize)> {
+    let bytes = source.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < bytes.len() {
+        let rel_end = bytes[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .unwrap_or(bytes.len() - start);
+        let mut end = start + rel_end;
+        if end > start && bytes[end - 1] == b'\r' {
+            end -= 1;
         }
-        let edges = usize::from(line.starts_with('|'))
-            + usize::from(line.ends_with('|') && !line.ends_with("\\|"));
-        n.saturating_sub(edges) <= columns
+        out.push((start, end));
+        start += rel_end + usize::from(start + rel_end < bytes.len());
+    }
+    out
+}
+
+/// 剥离行首最多 `max_quotes` 层引用前缀（`[ ]{0,3}>[ \t]?`）。
+fn strip_leading_quote_markers(line: &str, max_quotes: usize) -> usize {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    for _ in 0..max_quotes {
+        let mut spaces = 0;
+        let mut j = i;
+        while j < bytes.len() && bytes[j] == b' ' && spaces < 3 {
+            j += 1;
+            spaces += 1;
+        }
+        if bytes.get(j) != Some(&b'>') {
+            break;
+        }
+        j += 1;
+        if matches!(bytes.get(j), Some(b' ' | b'\t')) {
+            j += 1;
+        }
+        i = j;
+    }
+    i
+}
+
+/// 扫描分隔行的容器前缀（引用标记序列 + 列表/缩进空白），返回 `(前缀字节长度, 引用层数)`。
+fn scan_delimiter_container_prefix(line: &str) -> (usize, usize) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut quotes = 0;
+    loop {
+        let mut spaces = 0;
+        let mut j = i;
+        while j < bytes.len() && bytes[j] == b' ' && spaces < 3 {
+            j += 1;
+            spaces += 1;
+        }
+        if bytes.get(j) != Some(&b'>') {
+            break;
+        }
+        j += 1;
+        if matches!(bytes.get(j), Some(b' ' | b'\t')) {
+            j += 1;
+        }
+        i = j;
+        quotes += 1;
+    }
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    (i, quotes)
+}
+
+fn table_quote_depth(source: &str) -> usize {
+    let lines = split_line_bounds(source);
+    if lines.len() < 2 {
+        return 0;
+    }
+    let (l1_s, l1_e) = lines[1];
+    scan_delimiter_container_prefix(&source[l1_s..l1_e]).1
+}
+
+/// 剥离表格单行的容器前缀（最多 `max_quotes` 层 `>` 与前导缩进空白）。
+fn strip_row_container_prefix(line: &str, max_quotes: usize) -> usize {
+    let mut i = strip_leading_quote_markers(line, max_quotes);
+    let bytes = line.as_bytes();
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    i
+}
+
+fn parse_delimiter_row(stripped: &str) -> Option<Vec<Alignment>> {
+    let trimmed = stripped.trim_matches([' ', '\t']);
+    if trimmed.is_empty() || !trimmed.contains('|') {
+        return None;
+    }
+    let inner = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed)
+        .strip_suffix('|')
+        .unwrap_or(trimmed.strip_prefix('|').unwrap_or(trimmed));
+    let mut alignment = Vec::new();
+    for raw in inner.split('|') {
+        let cell = raw.trim_matches([' ', '\t']);
+        if cell.is_empty() {
+            return None;
+        }
+        let left = cell.starts_with(':');
+        let right = cell.ends_with(':') && cell.len() > usize::from(left);
+        let core_start = usize::from(left);
+        let core_end = cell.len() - usize::from(right);
+        if core_start >= core_end {
+            return None;
+        }
+        if !cell.as_bytes()[core_start..core_end]
+            .iter()
+            .all(|&b| b == b'-')
+        {
+            return None;
+        }
+        alignment.push(match (left, right) {
+            (true, true) => Alignment::Center,
+            (true, false) => Alignment::Left,
+            (false, true) => Alignment::Right,
+            (false, false) => Alignment::None,
+        });
+    }
+    (!alignment.is_empty()).then_some(alignment)
+}
+
+fn trailing_backslashes(prefix: &str, extra: &str) -> usize {
+    let extra_bs = extra.bytes().rev().take_while(|&b| b == b'\\').count();
+    if extra_bs == extra.len() {
+        extra_bs + prefix.bytes().rev().take_while(|&b| b == b'\\').count()
+    } else {
+        extra_bs
+    }
+}
+
+fn ends_with_escaped_pipe(s: &str) -> bool {
+    let Some(before) = s.strip_suffix('|') else {
+        return false;
+    };
+    trailing_backslashes(before, "") % 2 == 1
+}
+
+/// 扫描行内代码跨度（对齐 Typora `/(^|[^\\])((`+)([\s\S]*?[^`])\3(?!`))/g`）。
+fn find_inline_code_spans(line: &str) -> Vec<Range<usize>> {
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'`' {
+            i += 1;
+            continue;
+        }
+        let bs = bytes[..i].iter().rev().take_while(|&&b| b == b'\\').count();
+        if bs % 2 == 1 {
+            i += 1;
+            continue;
+        }
+        let mut ticks = 1;
+        while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
+            ticks += 1;
+        }
+        let mut j = i + ticks;
+        let mut found = None;
+        while j < bytes.len() {
+            if bytes[j] == b'`' {
+                let mut close_ticks = 1;
+                while j + close_ticks < bytes.len() && bytes[j + close_ticks] == b'`' {
+                    close_ticks += 1;
+                }
+                if close_ticks == ticks && j > i + ticks {
+                    found = Some(j + close_ticks);
+                    break;
+                }
+                j += close_ticks;
+            } else {
+                j += 1;
+            }
+        }
+        if let Some(end) = found {
+            spans.push(i..end);
+            i = end;
+        } else {
+            i += ticks;
+        }
+    }
+    spans
+}
+
+/// 扫描行内公式跨度（对齐 Typora `/(^|[^\\])((\$+)([\s\S]*?[^$])\3(?!\$))/g`），跳过代码跨度与 `\$`。
+fn find_inline_math_spans(line: &str, code_spans: &[Range<usize>]) -> Vec<Range<usize>> {
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    let mut code_idx = 0;
+    while i < bytes.len() {
+        while code_idx < code_spans.len() && code_spans[code_idx].end <= i {
+            code_idx += 1;
+        }
+        if code_idx < code_spans.len() && code_spans[code_idx].start <= i {
+            i = code_spans[code_idx].end;
+            continue;
+        }
+        if bytes[i] != b'$' {
+            i += 1;
+            continue;
+        }
+        let bs = bytes[..i].iter().rev().take_while(|&&b| b == b'\\').count();
+        if bs % 2 == 1 {
+            i += 1;
+            continue;
+        }
+        let mut dollars = 1;
+        while i + dollars < bytes.len() && bytes[i + dollars] == b'$' {
+            dollars += 1;
+        }
+        let mut j = i + dollars;
+        let mut c_idx = code_idx;
+        let mut found = None;
+        while j < bytes.len() {
+            while c_idx < code_spans.len() && code_spans[c_idx].end <= j {
+                c_idx += 1;
+            }
+            if c_idx < code_spans.len() && code_spans[c_idx].start <= j {
+                j = code_spans[c_idx].end;
+                continue;
+            }
+            if bytes[j] == b'$' {
+                let cbs = bytes[..j].iter().rev().take_while(|&&b| b == b'\\').count();
+                if cbs % 2 == 1 {
+                    j += 1;
+                    continue;
+                }
+                let mut close_dollars = 1;
+                while j + close_dollars < bytes.len() && bytes[j + close_dollars] == b'$' {
+                    close_dollars += 1;
+                }
+                if close_dollars == dollars && j > i + dollars {
+                    found = Some(j + close_dollars);
+                    break;
+                }
+                j += close_dollars;
+            } else {
+                j += 1;
+            }
+        }
+        if let Some(end) = found {
+            spans.push(i..end);
+            i = end;
+        } else {
+            i += dollars;
+        }
+    }
+    spans
+}
+
+fn split_row_segments_with_protected(
+    line: &str,
+    content_offset: usize,
+    protected: &[Range<usize>],
+) -> Option<Vec<(usize, usize)>> {
+    let trim_rel_start = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let trim_rel_end = line.trim_end_matches([' ', '\t']).len();
+    if trim_rel_start >= trim_rel_end {
+        return None;
+    }
+    if &line[trim_rel_start..trim_rel_end] == "|" {
+        return None;
+    }
+
+    let bytes = line.as_bytes();
+    let mut pipes = Vec::new();
+    let mut backslashes = 0usize;
+    let mut i = 0usize;
+    let mut prot_idx = 0usize;
+    while i < bytes.len() {
+        while prot_idx < protected.len() && protected[prot_idx].end <= i {
+            prot_idx += 1;
+        }
+        if prot_idx < protected.len() && protected[prot_idx].start <= i {
+            i = protected[prot_idx].end;
+            backslashes = 0;
+            continue;
+        }
+        match bytes[i] {
+            b'\\' => backslashes += 1,
+            b'|' => {
+                if backslashes % 2 == 0 {
+                    pipes.push(content_offset + i);
+                }
+                backslashes = 0;
+            }
+            _ => backslashes = 0,
+        }
+        i += 1;
+    }
+
+    let leading_pipe = pipes.first() == Some(&(content_offset + trim_rel_start));
+    let trailing_pipe = pipes.last() == Some(&(content_offset + trim_rel_end - 1));
+
+    let mut seg_bounds = Vec::new();
+    if leading_pipe {
+        let mut prev = pipes[0] + 1;
+        for &pipe in &pipes[1..] {
+            seg_bounds.push((prev, pipe));
+            prev = pipe + 1;
+        }
+        if !trailing_pipe {
+            seg_bounds.push((prev, content_offset + trim_rel_end));
+        }
+    } else {
+        let mut prev = content_offset + trim_rel_start;
+        for &pipe in &pipes {
+            seg_bounds.push((prev, pipe));
+            prev = pipe + 1;
+        }
+        if !trailing_pipe {
+            seg_bounds.push((prev, content_offset + trim_rel_end));
+        }
+    }
+    Some(seg_bounds)
+}
+
+fn split_row_segments(
+    line: &str,
+    content_offset: usize,
+    inline_math: bool,
+    expected_cols: Option<usize>,
+) -> Option<Vec<(usize, usize)>> {
+    let code_spans = find_inline_code_spans(line);
+    if !inline_math || !line.contains('$') {
+        return split_row_segments_with_protected(line, content_offset, &code_spans);
+    }
+    let math_spans = find_inline_math_spans(line, &code_spans);
+    if math_spans.is_empty() {
+        return split_row_segments_with_protected(line, content_offset, &code_spans);
+    }
+    let mut combined = Vec::with_capacity(code_spans.len() + math_spans.len());
+    combined.extend(code_spans.iter().cloned());
+    combined.extend(math_spans);
+    combined.sort_unstable_by_key(|r| r.start);
+    let segs = split_row_segments_with_protected(line, content_offset, &combined)?;
+    // 对齐 Typora：开启行内公式时若保护 `$...$` 导致列数不足，且放开 `$...$` 后恰好等于表头列数，则回退为仅保护行内代码。
+    if let Some(cols) = expected_cols
+        && segs.len() < cols
+        && let Some(fallback) = split_row_segments_with_protected(line, content_offset, &code_spans)
+        && fallback.len() == cols
+    {
+        return Some(fallback);
+    }
+    Some(segs)
+}
+
+fn parse_table_layout(source: &str, inline_math: bool) -> Option<ParsedTableLayout> {
+    let lines = split_line_bounds(source);
+    if lines.len() < 2 {
+        return None;
+    }
+    let (l1_s, l1_e) = lines[1];
+    let line1 = &source[l1_s..l1_e];
+    let (delim_prefix_len, quote_depth) = scan_delimiter_container_prefix(line1);
+    let alignment = parse_delimiter_row(&line1[delim_prefix_len..])?;
+    let cols = alignment.len();
+
+    let (l0_s, l0_e) = lines[0];
+    let line0 = &source[l0_s..l0_e];
+    let header_prefix_len = strip_row_container_prefix(line0, quote_depth);
+    let header_segs = split_row_segments(
+        &line0[header_prefix_len..],
+        l0_s + header_prefix_len,
+        inline_math,
+        None,
+    )?;
+    if header_segs.len() != cols {
+        return None;
+    }
+
+    let mut rows = Vec::with_capacity(lines.len() - 1);
+    let mut row_line_ends = Vec::with_capacity(lines.len() - 1);
+    rows.push(header_segs);
+    row_line_ends.push(l0_s + line0.trim_end_matches([' ', '\t']).len());
+
+    for &(ls, le) in &lines[2..] {
+        let line = &source[ls..le];
+        let prefix_len = strip_row_container_prefix(line, quote_depth);
+        let segs = split_row_segments(
+            &line[prefix_len..],
+            ls + prefix_len,
+            inline_math,
+            Some(cols),
+        )?;
+        rows.push(segs);
+        row_line_ends.push(ls + line.trim_end_matches([' ', '\t']).len());
+    }
+
+    Some(ParsedTableLayout {
+        alignment,
+        rows,
+        row_line_ends,
     })
 }
 
@@ -1109,5 +1523,161 @@ mod tests {
         assert!(multi.markdown.starts_with("| **甲** | 乙 |"));
         assert!(multi.html.contains("<table"));
         assert!(multi.html.contains("<strong>甲</strong>"));
+    }
+
+    #[test]
+    fn parses_and_roundtrips_tables_nested_in_blockquotes_and_lists() {
+        let doc = "> | 列1 | 列2 |\n> | --- | --- |\n> | 引用表 | OK |\n";
+        let md = crate::Markdown::parse(doc);
+        assert_eq!(md.tables.len(), 1);
+        let range = md.tables[0].clone();
+        let slice = &doc[range.clone()];
+        let mut table = Table::parse(slice).expect("引用块内表格应可解析");
+        assert_eq!(table.rows, vec![vec!["列1", "列2"], vec!["引用表", "OK"]]);
+
+        let raw_spans = Table::raw_cell_spans(slice);
+        assert_eq!(&slice[raw_spans[0][0].clone()], "列1");
+        assert_eq!(&slice[raw_spans[0][1].clone()], "列2");
+        assert_eq!(&slice[raw_spans[1][0].clone()], "引用表");
+        assert_eq!(&slice[raw_spans[1][1].clone()], "OK");
+
+        // 结构化增行并按原容器前缀写回，必须保留续行 `> `。
+        table.insert_row(2);
+        table.rows[2] = vec!["新增".into(), "行".into()];
+        let encoded = table.encode_for_source(slice, "\n");
+        assert_eq!(
+            encoded,
+            "| 列1 | 列2 |\n> | --- | --- |\n> | 引用表 | OK |\n> | 新增 | 行 |\n"
+        );
+        assert_eq!(Table::parse(&encoded), Some(table.clone()));
+
+        // 美化写回同样保留续行 `> `。
+        let pretty = table.encode_pretty_for_source(slice, "\n");
+        assert!(pretty.lines().skip(1).all(|l| l.starts_with("> |")));
+        assert_eq!(Table::parse(&pretty), Some(table));
+
+        // 跨格选区替换保留引用前缀。
+        let s = range.start + slice.find("引用表").unwrap();
+        let e = range.start + slice.find("OK").unwrap() + 2;
+        let (replaced, _) =
+            Table::replace_selection_in_table(slice, range.start, s..e, "改写").unwrap();
+        assert!(replaced.contains("\n> | 改写 |  |"));
+        assert!(Table::parse(&replaced).is_some());
+
+        // 多级引用与列表嵌套表格。
+        let deep_quote = "> > | A | B |\n> > | --- | --- |\n> > | 1 | 2 |\n";
+        let deep_md = crate::Markdown::parse(deep_quote);
+        let deep_slice = &deep_quote[deep_md.tables[0].clone()];
+        let mut deep_tbl = Table::parse(deep_slice).expect("多级引用表格应可解析");
+        assert_eq!(deep_tbl.rows, vec![vec!["A", "B"], vec!["1", "2"]]);
+        deep_tbl.insert_row(2);
+        let deep_enc = deep_tbl.encode_for_source(deep_slice, "\n");
+        assert!(deep_enc.lines().skip(1).all(|l| l.starts_with("> > |")));
+
+        let list_doc = "- | A | B |\n  | --- | --- |\n  | 1 | 2 |\n";
+        let list_md = crate::Markdown::parse(list_doc);
+        let list_slice = &list_doc[list_md.tables[0].clone()];
+        let mut list_tbl = Table::parse(list_slice).expect("列表内表格应可解析");
+        assert_eq!(list_tbl.rows, vec![vec!["A", "B"], vec!["1", "2"]]);
+        list_tbl.insert_row(2);
+        let list_enc = list_tbl.encode_for_source(list_slice, "\n");
+        assert!(list_enc.lines().skip(1).all(|l| l.starts_with("  |")));
+    }
+
+    #[test]
+    fn matches_typora_1_14_9_on_asymmetric_header_only_minimal_and_edge_tables() {
+        // 1. 最简无外竖线表格 + 无空行普通续行（对标 Typora 1.14.9 与 GFM §4.10）。
+        let minimal = "a | b\n- | -\n1 | 2\n紧跟表格无空行的段落。\n";
+        let md_min = crate::Markdown::parse(minimal);
+        assert_eq!(md_min.tables.len(), 1);
+        let t_min = Table::parse(&minimal[md_min.tables[0].clone()]).unwrap();
+        assert_eq!(
+            t_min.rows,
+            vec![
+                vec!["a", "b"],
+                vec!["1", "2"],
+                vec!["紧跟表格无空行的段落。", ""],
+            ]
+        );
+
+        // 2. 欠列与超列行：按表头 3 列渲染，不拒绝解析也不吞行；就地单格编辑不影响未触及溢出列。
+        let asym = "| 表头1 | 表头2 | 表头3 |\n| --- | --- | --- |\n| 少一列 | 仅两列 |\n| 多一列 | 2 | 3 | 溢出第4列 |\n";
+        let t_asym = Table::parse(asym).expect("超列行表格应按表头列数解析");
+        assert_eq!(
+            t_asym.rows,
+            vec![
+                vec!["表头1", "表头2", "表头3"],
+                vec!["少一列", "仅两列", ""],
+                vec!["多一列", "2", "3"],
+            ]
+        );
+        let spans = Table::raw_cell_spans(asym);
+        assert_eq!(spans[2].len(), 3);
+        assert_eq!(&asym[spans[2][0].clone()], "多一列");
+        assert_eq!(&asym[spans[2][2].clone()], "3");
+
+        // 3. 仅表头无数据行。
+        let header_only = "| H1 | H2 |\n| --- | --- |\n";
+        let t_head = Table::parse(header_only).expect("仅表头表格应可解析");
+        assert_eq!(t_head.rows, vec![vec!["H1", "H2"]]);
+
+        // 4. 列数不匹配不是表格。
+        let mismatch = "| A | B | C |\n| --- | --- |\n";
+        assert!(Table::parse(mismatch).is_none());
+        assert!(crate::Markdown::parse(mismatch).tables.is_empty());
+    }
+
+    #[test]
+    fn matches_typora_1_14_9_pipe_splitting_for_escaped_backslash_inline_code_and_math() {
+        let src = "| 列1 | 列2 |\n| --- | --- |\n| \\\\| 会拆列 |\n| `x | y` | **结束** |\n";
+        let md = crate::Markdown::parse_with(src, crate::MarkdownOptions::all());
+        assert_eq!(md.tables.len(), 1);
+        let tbl = Table::parse_with(&src[md.tables[0].clone()], true).unwrap();
+        assert_eq!(
+            tbl.rows,
+            vec![
+                vec!["列1", "列2"],
+                vec!["\\\\", "会拆列"],
+                vec!["`x | y`", "**结束**"],
+            ]
+        );
+
+        // 行内样式与替换同步修正：`\\` 转义为 `\`、`` `x | y` `` 拥有行内代码样式、`**结束**` 拥有加粗样式。
+        let bs_pos = src.find("\\\\").unwrap();
+        assert!(
+            md.replacements
+                .iter()
+                .any(|r| r.range == (bs_pos..bs_pos + 2) && r.text == "\\"),
+            "replacements={:?}",
+            md.replacements
+        );
+        let code_pos = src.find("`x | y`").unwrap();
+        assert!(
+            md.styles
+                .iter()
+                .any(|s| s.range == (code_pos..code_pos + "`x | y`".len()) && s.style == crate::Style::Code),
+            "styles={:?}",
+            md.styles
+        );
+        let bold_pos = src.find("**结束**").unwrap();
+        assert!(
+            md.styles
+                .iter()
+                .any(|s| s.range == (bold_pos..bold_pos + "**结束**".len()) && s.style == crate::Style::Strong),
+            "styles={:?}",
+            md.styles
+        );
+
+        // 行内公式开启时保护 `$a | b$` 不拆列，且支持 Typora 欠列回退（`$1 | $2` 仍拆成两列）。
+        let math_tbl = "| 列1 | 列2 |\n| --- | --- |\n| $a | b$ | 结束 |\n| $1 | $2 |\n";
+        let parsed_math = Table::parse_with(math_tbl, true).unwrap();
+        assert_eq!(
+            parsed_math.rows,
+            vec![
+                vec!["列1", "列2"],
+                vec!["$a | b$", "结束"],
+                vec!["$1", "$2"],
+            ]
+        );
     }
 }

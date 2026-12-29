@@ -712,14 +712,20 @@ impl EditorView {
     }
 
     /// 结合当前渲染视图（含 IME 预编辑视图）与活跃软换行判定该行在实时模式下是否隐藏。
-    fn is_view_hidden_line(&self, doc: &pumice_core::Document, line: usize) -> bool {
+    pub(super) fn is_view_hidden_line(&self, doc: &pumice_core::Document, line: usize) -> bool {
         if self.editor.source {
             return false;
         }
         if self.editor.soft_break_line == Some(line) && Self::line_is_soft_break_blank(doc, line) {
             return false;
         }
-        layout::is_live_hidden_line(self.editor.view_syntax(), doc, line)
+        layout::is_live_hidden_line_with(
+            self.editor.view_syntax(),
+            doc,
+            line,
+            Some(&self.table.source_tables),
+            self.markdown_options.inline_math,
+        )
     }
 
     /// 探测任意顶层块所属的列表嵌套层级（对跨分片代码块/公式/HTML 回退到所属块首行，确保跨分片缩进完全一致）。
