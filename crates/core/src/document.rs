@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use ropey::Rope;
+pub use ropey::Rope;
 use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
 
 /// Unicode 定义的行终止符，`ropey` 的行切片会把它们带在末尾。
@@ -126,6 +126,27 @@ impl Selection {
     pub fn range(self) -> Range<usize> {
         self.anchor.min(self.head)..self.anchor.max(self.head)
     }
+}
+
+/// 撤销/重做操作对应的精确字节变更描述，供编辑器执行增量更新。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryChange {
+    pub selection: Selection,
+    /// 变更前文档中被替换的字节区间。
+    pub range: Range<usize>,
+    /// 写回新文本的字节长度。
+    pub inserted_len: usize,
+    /// 写回新文本是否不含换行符。
+    pub inserted_single_line: bool,
+}
+
+/// 撤销/重做前的只读预检信息（不拷贝正文）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryPreview {
+    pub range: Range<usize>,
+    pub inserted_len: usize,
+    pub inserted_single_line: bool,
+    pub may_contain_picture: bool,
 }
 
 struct Edit {
@@ -345,22 +366,62 @@ impl Document {
         }
     }
 
-    pub fn undo(&mut self) -> Option<Selection> {
+    /// 在执行 `undo` / `redo` 前预检将要发生的替换区间与特征（零正文拷贝）。
+    pub fn peek_history(&self, redo: bool) -> Option<HistoryPreview> {
+        let edit = if redo { self.redo.last()? } else { self.undo.last()? };
+        let (old_len, new_text) = if redo {
+            (edit.removed.len(), edit.inserted.as_str())
+        } else {
+            (edit.inserted.len(), edit.removed.as_str())
+        };
+        Some(HistoryPreview {
+            range: edit.start..edit.start + old_len,
+            inserted_len: new_text.len(),
+            inserted_single_line: !new_text.contains('\n') && !new_text.contains('\r'),
+            may_contain_picture: new_text.contains("![") || new_text.contains("<img"),
+        })
+    }
+
+    pub fn undo_with_change(&mut self) -> Option<HistoryChange> {
         let edit = self.undo.pop()?;
-        self.replace_bytes(edit.start..edit.start + edit.inserted.len(), &edit.removed);
+        let range = edit.start..edit.start + edit.inserted.len();
+        let inserted_len = edit.removed.len();
+        let inserted_single_line = !edit.removed.contains('\n') && !edit.removed.contains('\r');
+        self.replace_bytes(range.clone(), &edit.removed);
         self.state = edit.before_state;
         let selection = edit.before;
         self.redo.push(edit);
-        Some(selection)
+        Some(HistoryChange {
+            selection,
+            range,
+            inserted_len,
+            inserted_single_line,
+        })
     }
 
-    pub fn redo(&mut self) -> Option<Selection> {
+    pub fn redo_with_change(&mut self) -> Option<HistoryChange> {
         let edit = self.redo.pop()?;
-        self.replace_bytes(edit.start..edit.start + edit.removed.len(), &edit.inserted);
+        let range = edit.start..edit.start + edit.removed.len();
+        let inserted_len = edit.inserted.len();
+        let inserted_single_line = !edit.inserted.contains('\n') && !edit.inserted.contains('\r');
+        self.replace_bytes(range.clone(), &edit.inserted);
         self.state = edit.after_state;
         let selection = edit.after;
         self.undo.push(edit);
-        Some(selection)
+        Some(HistoryChange {
+            selection,
+            range,
+            inserted_len,
+            inserted_single_line,
+        })
+    }
+
+    pub fn undo(&mut self) -> Option<Selection> {
+        self.undo_with_change().map(|c| c.selection)
+    }
+
+    pub fn redo(&mut self) -> Option<Selection> {
+        self.redo_with_change().map(|c| c.selection)
     }
 }
 
@@ -396,5 +457,34 @@ mod tests {
         // Line edges step across newline grapheme
         assert_eq!(doc.word_boundary(l1, false), end_line0);
         assert_eq!(doc.word_boundary(end_line0, true), l1);
+    }
+
+    #[test]
+    fn undo_and_redo_with_change_report_exact_ranges() {
+        let mut doc = Document::new("alpha\nbeta\ngamma");
+        doc.edit(
+            6..11,
+            "",
+            Selection { anchor: 6, head: 11 },
+            Selection::caret(6),
+        );
+        assert_eq!(doc.snapshot().to_string(), "alpha\ngamma");
+
+        let preview = doc.peek_history(false).unwrap();
+        assert_eq!(preview.range, 6..6);
+        assert_eq!(preview.inserted_len, 5);
+        assert!(!preview.inserted_single_line);
+
+        let undone = doc.undo_with_change().unwrap();
+        assert_eq!(undone.range, 6..6);
+        assert_eq!(undone.inserted_len, 5);
+        assert_eq!(undone.selection, Selection { anchor: 6, head: 11 });
+        assert_eq!(doc.snapshot().to_string(), "alpha\nbeta\ngamma");
+
+        let redone = doc.redo_with_change().unwrap();
+        assert_eq!(redone.range, 6..11);
+        assert_eq!(redone.inserted_len, 0);
+        assert!(redone.inserted_single_line);
+        assert_eq!(doc.snapshot().to_string(), "alpha\ngamma");
     }
 }

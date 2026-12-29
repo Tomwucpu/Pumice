@@ -87,15 +87,48 @@ pub(super) struct FootnoteTipState {
     pub focus: FocusHandle,
 }
 
+/// `[TOC]` 目录块帧间排版缓存：避免 500+ 标题文档在滚动/重绘时每帧全量重塑形。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct TocCacheKey {
+    pub toc_start: usize,
+    pub generation: u64,
+    pub parsed_revision: u64,
+    pub width_bits: u32,
+    pub dark: bool,
+    pub text_scale_bits: u32,
+    pub zoom_scale_bits: u32,
+    pub show_br_tags: bool,
+    pub ignore_line_break: bool,
+    pub tab_size: u8,
+}
+
+pub(super) struct CachedTocRow {
+    pub offset: usize,
+    pub indent: Pixels,
+    pub content_w: Pixels,
+    pub height: Pixels,
+    pub line_height: Pixels,
+    pub hovered: bool,
+    pub projection: Rc<Projection>,
+    pub sublines: Rc<Vec<projection::RichSubline>>,
+}
+
+pub(super) struct TocRenderCache {
+    pub key: TocCacheKey,
+    pub rows: Vec<CachedTocRow>,
+}
+
 /// 表格单元格最近一次渲染的富文本排版快照，用于精准点击命中、光标绘制与 IME 定位。
 pub(super) struct CachedCellLayout {
     pub bounds: Bounds<Pixels>,
-    pub sublines: Vec<projection::RichSubline>,
+    pub sublines: Rc<Vec<projection::RichSubline>>,
     pub projection: Projection,
     pub alignment: pumice_core::Alignment,
     pub scale_factor: f32,
     pub render_epoch: u64,
 }
+
+const MAX_CELL_SHAPE_CACHE: usize = 4096;
 
 #[derive(Clone, Debug)]
 pub enum EditorEvent {
@@ -249,10 +282,13 @@ pub struct EditorView {
     source_reveals: Rc<RefCell<source_reveal::SourceRevealAnimator>>,
     picture: picture::PictureRuntimeState,
     cell_layouts: Rc<RefCell<HashMap<(usize, table::Cell), CachedCellLayout>>>,
+    cell_shapes: RefCell<HashMap<projection::RichShapeCacheKey, Rc<Vec<projection::RichSubline>>>>,
+    toc_cache: RefCell<Option<TocRenderCache>>,
+    caret_slot: crate::ui::caret::CaretSlot,
+    caret_overlay: Entity<crate::ui::caret::CaretOverlay>,
     render_epoch: u64,
     last_outline_sync: Option<Option<usize>>,
     hover: HoverAnimator,
-    blink: Option<Task<()>>,
     _focus_subs: [Subscription; 2],
 }
 
@@ -268,6 +304,8 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) -> Self {
         let editor = EditorState::new(cx);
+        let caret_slot: crate::ui::caret::CaretSlot = Rc::new(RefCell::new(None));
+        let caret_overlay = cx.new(|_| crate::ui::caret::CaretOverlay::new(caret_slot.clone()));
         let focus = editor.focus.clone();
         let on_focus = cx.on_focus(&focus, window, |this, _, cx| this.start_blink(cx));
         let on_blur = cx.on_blur(&focus, window, |this, window, cx| {
@@ -306,12 +344,37 @@ impl EditorView {
             source_reveals: Rc::new(RefCell::new(source_reveal::SourceRevealAnimator::default())),
             picture: picture::PictureRuntimeState::new(cx),
             cell_layouts: Rc::new(RefCell::new(HashMap::new())),
+            cell_shapes: RefCell::new(HashMap::new()),
+            toc_cache: RefCell::new(None),
+            caret_slot,
+            caret_overlay,
             render_epoch: 0,
             last_outline_sync: None,
             hover: HoverAnimator::default(),
-            blink: None,
             _focus_subs: [on_focus, on_blur],
         }
+    }
+
+    /// 复用单元格富文本 `RichSubline` 塑形缓存，避免表格滚屏/悬停/他格输入重复调用 DirectWrite。
+    pub(super) fn shape_cell_cached(
+        &self,
+        cell: &Projection,
+        width: Pixels,
+        window: &Window,
+    ) -> Rc<Vec<projection::RichSubline>> {
+        if let Some(key) = cell.rich_shape_cache_key(width, window.scale_factor()) {
+            if let Some(hit) = self.cell_shapes.borrow().get(&key) {
+                return Rc::clone(hit);
+            }
+            let shaped = Rc::new(projection::shape_rich_row(cell, width, window));
+            let mut cache = self.cell_shapes.borrow_mut();
+            if cache.len() >= MAX_CELL_SHAPE_CACHE {
+                cache.clear();
+            }
+            cache.insert(key, Rc::clone(&shaped));
+            return shaped;
+        }
+        Rc::new(projection::shape_rich_row(cell, width, window))
     }
 
     pub fn newline(&self) -> &'static str {

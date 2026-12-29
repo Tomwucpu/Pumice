@@ -7,7 +7,7 @@ use gpui::{prelude::*, *};
 use super::super::{
     geometry::Geometry,
     projection::{
-        InlinePictureMeta, Projection, RichSubline, RowLayout, shape_rich_row, shape_unwrapped_line,
+        InlinePictureMeta, Projection, RichSubline, RowLayout, shape_unwrapped_line,
     },
     state::ShapeEntry,
 };
@@ -32,9 +32,11 @@ pub(in super::super) fn render_rich_cell(
     table_start: usize,
     cell_id: crate::features::table::Cell,
     projection: &Projection,
+    sublines: Rc<Vec<RichSubline>>,
     selection: Option<Range<usize>>,
     sel_color: Hsla,
     caret: Option<(usize, bool)>,
+    caret_slot: Option<crate::ui::caret::CaretSlot>,
     width: Pixels,
     alignment: pumice_core::Alignment,
     cell_layouts: Option<std::rc::Rc<std::cell::RefCell<std::collections::HashMap<(usize, crate::features::table::Cell), super::super::CachedCellLayout>>>>,
@@ -42,7 +44,6 @@ pub(in super::super) fn render_rich_cell(
     theme: Theme,
     window: &Window,
 ) -> RichCellRender {
-    let sublines = shape_rich_row(projection, width, window);
     let line_height = projection.line_height;
     let height = if sublines.is_empty() {
         line_height
@@ -53,7 +54,7 @@ pub(in super::super) fn render_rich_cell(
     };
     let mut pictures = Vec::new();
     let mut pic_y = px(0.);
-    for sub in &sublines {
+    for sub in sublines.iter() {
         let indent = super::super::geometry::aligned_subline_indent(width, sub.width(), alignment);
         for chunk in &sub.chunks {
             if let Some((meta, pic_w, pic_h)) = &chunk.inline_picture {
@@ -82,7 +83,7 @@ pub(in super::super) fn render_rich_cell(
         Hsla::from(theme.markdown.inline_code_bg).blend(sel_color.opacity(0.65));
     let caret_color: Hsla = theme.accent.primary.into();
     let projection = projection.clone();
-    let sublines_for_prepaint = sublines.clone();
+    let sublines_for_prepaint = Rc::clone(&sublines);
     let proj_for_prepaint = projection.clone();
     let element = canvas(
         move |bounds, _, _| {
@@ -91,7 +92,7 @@ pub(in super::super) fn render_rich_cell(
                     (table_start, cell_id),
                     super::super::CachedCellLayout {
                         bounds,
-                        sublines: sublines_for_prepaint.clone(),
+                        sublines: Rc::clone(&sublines_for_prepaint),
                         projection: proj_for_prepaint.clone(),
                         alignment,
                         scale_factor,
@@ -102,7 +103,7 @@ pub(in super::super) fn render_rich_cell(
         },
         move |bounds, _, window, cx| {
             let mut y = bounds.top();
-            for sub in &sublines {
+            for sub in sublines.iter() {
                 // 对齐对象包含各类胶囊左右内边距，文字与胶囊一起移动。
                 let indent = super::super::geometry::aligned_subline_indent(
                     bounds.size.width,
@@ -143,7 +144,15 @@ pub(in super::super) fn render_rich_cell(
                     offset,
                     scale_factor,
                 );
-                window.paint_quad(fill(rect, caret_color));
+                if let Some(slot) = &caret_slot {
+                    *slot.borrow_mut() = Some(crate::ui::caret::CaretDrawSpec {
+                        bounds: rect,
+                        clip: Some(window.content_mask().bounds),
+                        color: caret_color,
+                    });
+                } else {
+                    window.paint_quad(fill(rect, caret_color));
+                }
             }
         },
     )

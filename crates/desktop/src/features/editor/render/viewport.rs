@@ -52,17 +52,13 @@ impl EditorView {
         else {
             return false;
         };
-        let Some(scroll) = self.table.scrolls.borrow().get(&start).cloned() else {
+        let Some(max_scroll_w) = self.table.table_max_scroll_x(start) else {
             return false;
         };
         let delta = reveal_delta(caret.left(), caret.right(), viewport.left(), viewport.right());
-        let offset = scroll.offset();
-        let x = (offset.x - delta).clamp(-scroll.max_offset().width, px(0.));
-        if (x - offset.x).abs() <= px(0.5) {
-            return false;
-        }
-        scroll.set_offset(point(x, offset.y));
-        true
+        let cur_x = self.table.current_table_scroll_x(start);
+        let x = (cur_x - delta).clamp(-max_scroll_w, px(0.));
+        self.table.set_table_scroll_x(start, x)
     }
 
     /// 先让未绘制的目标项参与布局，实测后再相对原视口校正。
@@ -238,23 +234,28 @@ impl EditorView {
         self.render_epoch = self.render_epoch.wrapping_add(1).max(1);
         self.table.render_epoch = self.render_epoch;
 
-        let width_bits = f32::from(width).to_bits();
+        let width_px = f32::from(width);
+        let width_bits = width_px.to_bits();
         let text_scale_bits = self.scale.text_scale.to_bits();
         let zoom_bits = self.scale.zoom_scale.to_bits();
-        let layout_changed = self.editor.measured_width_bits != Some(width_bits)
-            || self.editor.measured_dark != Some(theme.dark)
+        let width_changed = self
+            .editor
+            .measured_width_bits
+            .map_or(true, |prev| (f32::from_bits(prev) - width_px).abs() >= 1.0);
+        // 切换明暗主题不改变字体度量与块高度，不再触发全量 HeightTable 重建。
+        let layout_changed = width_changed
             || self.editor.measured_source != Some(self.editor.source)
             || self.editor.measured_text_scale_bits != Some(text_scale_bits)
             || self.editor.measured_zoom_bits != Some(zoom_bits);
+        self.editor.measured_dark = Some(theme.dark);
         if layout_changed {
             let had_prev = self.editor.measured_width_bits.is_some();
             let anchor = had_prev.then(|| self.capture_viewport_anchor());
             self.editor.measured_width_bits = Some(width_bits);
-            self.editor.measured_dark = Some(theme.dark);
             self.editor.measured_source = Some(self.editor.source);
             self.editor.measured_text_scale_bits = Some(text_scale_bits);
             self.editor.measured_zoom_bits = Some(zoom_bits);
-            self.rebuild_height_table(f32::from(width));
+            self.rebuild_height_table(width_px);
             if had_prev && self.editor.is_tier1_full_measure() {
                 self.editor.list =
                     EditorState::build_list_mode(self.editor.list_len(), true, cx);
@@ -551,6 +552,9 @@ impl EditorView {
         let measure_weak = cx.weak_entity();
         let list_weak = weak.clone();
         let entity = cx.entity();
+        // 每帧绘制列表前清空光标槽位，仅由实际聚焦且绘制到屏幕的行/代码行/表格格重新写入，
+        // 再交由位于列表之上的独立 `CaretOverlay` 脱离整树单独闪烁绘制。
+        *self.caret_slot.borrow_mut() = None;
         let root = self.bind_editor_actions(root, cx);
         self.bind_editor_mouse(root, cx)
             .child(
@@ -650,10 +654,8 @@ impl EditorView {
                         let started = Instant::now();
                         let mut measured = Vec::with_capacity(batch.len());
                         for ix in batch {
-                            if !is_tier1
-                                && !measured.is_empty()
-                                && started.elapsed() >= MEASURE_FRAME_BUDGET
-                            {
+                            // Tier 1 同样遵守 4ms 帧预算，避免 200 KiB 含多表格文档首帧同步卡顿。
+                            if !measured.is_empty() && started.elapsed() >= MEASURE_FRAME_BUDGET {
                                 break;
                             }
                             let mut item_el = {
@@ -693,6 +695,7 @@ impl EditorView {
                 .absolute()
                 .size_0(),
             )
+            .child(self.caret_overlay.clone())
             .child(wheel_capture)
             .when(max_scroll > 1.0, |el| el.child(scrollbar))
             .child(

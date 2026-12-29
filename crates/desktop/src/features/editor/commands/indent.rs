@@ -8,6 +8,107 @@ use pumice_core::Selection;
 use super::super::{EditorView, state::code_block_body_lines};
 use crate::features::editor::code_block;
 
+/// 在大文档中仅切取当前选区周围的连续列表/引用窗口，避免每次按 `Tab`/`Shift+Tab` 在 UI 线程整文 `to_string()`。
+///
+/// 返回 `(win_start, slice_text, prefix_pad)`，其中 `prefix_pad` 用于在 `win_start > 0` 且首行形如 `---`
+/// 时前置一个 `"\n"` 防止 `front_matter_bounds` 将水平分割线误判为 YAML Front Matter。
+fn extract_list_edit_window(
+    doc: &pumice_core::Document,
+    selection: Selection,
+    syntax: Option<&pumice_core::Markdown>,
+) -> (usize, String, usize) {
+    const WINDOW_THRESHOLD: usize = 16 * 1024;
+    if doc.len() <= WINDOW_THRESHOLD {
+        return (0, doc.snapshot().to_string(), 0);
+    }
+    let sel = selection.range();
+    let Some(md) = syntax else {
+        return (0, doc.snapshot().to_string(), 0);
+    };
+    if md
+        .front_matter
+        .as_ref()
+        .is_some_and(|fm| fm.start < sel.end && sel.start < fm.end)
+        || md.code_block_at(sel.start).is_some()
+    {
+        return (0, doc.snapshot().to_string(), 0);
+    }
+
+    let total_lines = doc.line_count();
+    let first_line = doc.line_at(sel.start.min(doc.len()));
+    let last_line = doc.line_at(sel.end.min(doc.len()));
+
+    let is_hard_boundary = |line_ix: usize| -> bool {
+        let ls = doc.line_start(line_ix);
+        let le = doc.line_end(line_ix);
+        if ls == le {
+            return false;
+        }
+        let line = doc.slice(ls..le);
+        let Some(&first) = line.as_bytes().first() else {
+            return false;
+        };
+        if matches!(first, b' ' | b'\t' | b'>' | b'`' | b'~') {
+            return false;
+        }
+        pumice_core::parse_prefix(&line).is_none()
+    };
+
+    let mut win_first = first_line;
+    let mut blank_run = 0usize;
+    while win_first > 0 {
+        win_first -= 1;
+        let ls = doc.line_start(win_first);
+        let le = doc.line_end(win_first);
+        if doc.slice(ls..le).trim().is_empty() {
+            blank_run += 1;
+            if blank_run >= 4 {
+                break;
+            }
+        } else {
+            blank_run = 0;
+            if is_hard_boundary(win_first) {
+                break;
+            }
+        }
+    }
+
+    let mut win_last = last_line;
+    let mut fwd_blanks = 0usize;
+    while win_last + 1 < total_lines {
+        win_last += 1;
+        let ls = doc.line_start(win_last);
+        let le = doc.line_end(win_last);
+        if doc.slice(ls..le).trim().is_empty() {
+            fwd_blanks += 1;
+            if fwd_blanks >= 4 {
+                break;
+            }
+        } else {
+            fwd_blanks = 0;
+            if is_hard_boundary(win_last) {
+                break;
+            }
+        }
+    }
+
+    let win_start = doc.line_start(win_first);
+    let win_end = if win_last + 1 < total_lines {
+        doc.line_start(win_last + 1)
+    } else {
+        doc.len()
+    };
+    let raw = doc.slice(win_start..win_end);
+    if win_start > 0 && raw.starts_with("---") {
+        let mut padded = String::with_capacity(raw.len() + 1);
+        padded.push('\n');
+        padded.push_str(&raw);
+        (win_start, padded, 1)
+    } else {
+        (win_start, raw, 0)
+    }
+}
+
 impl EditorView {
     pub(in super::super) fn handle_soft_break(&mut self, cx: &mut Context<Self>) {
         if self.readonly {
@@ -209,13 +310,19 @@ impl EditorView {
         }
         let selection = self.editor.selection;
         let opts = self.effective_edit_options();
-        let text = self.editor.doc.snapshot().to_string();
+        let (win_start, slice_text, prefix_pad) =
+            extract_list_edit_window(&self.editor.doc, selection, self.editor.analysis());
+        let shift = win_start as isize - prefix_pad as isize;
+        let local_sel = Selection {
+            anchor: (selection.anchor as isize - shift) as usize,
+            head: (selection.head as isize - shift) as usize,
+        };
         let list_edit = if dedent {
-            pumice_core::plan_list_outdent(&text, selection, opts.indent, opts.ol_style)
+            pumice_core::plan_list_outdent(&slice_text, local_sel, opts.indent, opts.ol_style)
         } else {
             pumice_core::plan_list_indent(
-                &text,
-                selection,
+                &slice_text,
+                local_sel,
                 opts.indent,
                 opts.ol_style,
                 opts.ul_style,
@@ -223,8 +330,14 @@ impl EditorView {
         };
         if let Some(edit) = list_edit {
             // 首项列表 Tab 返回空编辑（拦截回退插空格变成代码块）。
-            if edit.replacement != text[edit.range.clone()] || edit.selection != selection {
-                self.replace_with_selection(edit.range, &edit.replacement, edit.selection, cx);
+            if edit.replacement != slice_text[edit.range.clone()] || edit.selection != local_sel {
+                let abs_range = (edit.range.start as isize + shift) as usize
+                    ..(edit.range.end as isize + shift) as usize;
+                let abs_sel = Selection {
+                    anchor: (edit.selection.anchor as isize + shift) as usize,
+                    head: (edit.selection.head as isize + shift) as usize,
+                };
+                self.replace_with_selection(abs_range, &edit.replacement, abs_sel, cx);
             }
             return;
         }
@@ -517,6 +630,7 @@ fn next_def_field_selection(
 mod tests {
     use super::next_def_field_selection;
     use pumice_core::{Document, Markdown, Selection};
+
     #[test]
     fn def_tab_navigation_aligns_with_typora() {
         let link_text = "[Typora]: https://support.typora.io \"Typora 支持中心\"";

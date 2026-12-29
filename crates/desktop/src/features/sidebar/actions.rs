@@ -100,7 +100,9 @@ impl SidebarView {
         }
         self.state.root = Some(path.clone());
         self.state.folders.clear();
+        self.state.invalidate_tree_cache();
         self.state.library = None;
+        self.state.reset_library_heights();
         self.state.selected_path = None;
         self.state.footer_menu_open = false;
         self.state.context_menu = None;
@@ -146,34 +148,30 @@ impl SidebarView {
     fn start_folder_watcher(&mut self, root: &Path, cx: &mut Context<Self>) {
         self.state.watcher = None;
         self.state.watcher_task = None;
-        match FolderWatcher::watch(root) {
-            Ok(watcher) => {
+        match FolderWatcher::watch_split(root) {
+            Ok((watcher, mut receiver)) => {
                 self.state.watcher = Some(watcher);
                 let watched_root = root.to_path_buf();
                 self.state.watcher_task = Some(cx.spawn(async move |weak, cx| {
-                    let mut pending_since: Option<Instant> = None;
+                    // 事件驱动阻塞等待：空闲时零定时器唤醒与零 CPU，突发变更在 300ms 静默期合并刷新一次。
                     loop {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(180))
+                        let (changed, next_rx) = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let changed = receiver.wait_debounced(Duration::from_millis(300));
+                                (changed, receiver)
+                            })
                             .await;
+                        receiver = next_rx;
+                        if !changed {
+                            break;
+                        }
                         let keep_going = weak
                             .update(cx, |this, cx| {
                                 if this.state.root.as_ref() != Some(&watched_root) {
                                     return false;
                                 }
-                                let changed = this
-                                    .state
-                                    .watcher
-                                    .as_ref()
-                                    .is_some_and(FolderWatcher::take_changed);
-                                if changed {
-                                    pending_since = Some(Instant::now());
-                                } else if let Some(since) = pending_since
-                                    && since.elapsed() >= Duration::from_millis(300)
-                                {
-                                    pending_since = None;
-                                    this.refresh(cx);
-                                }
+                                this.refresh(cx);
                                 true
                             })
                             .unwrap_or(false);
@@ -245,6 +243,7 @@ impl SidebarView {
         for dir in &expanded {
             self.state.folders.insert(dir.clone(), None);
         }
+        self.state.invalidate_tree_cache();
 
         let sort_by = settings.sort_by;
         let sort_order = settings.sort_order;
@@ -277,6 +276,7 @@ impl SidebarView {
                     for (dir, entries) in loaded {
                         this.state.folders.insert(dir, Some(entries));
                     }
+                    this.state.invalidate_tree_cache();
                     cx.notify();
                 }
             });
@@ -287,6 +287,7 @@ impl SidebarView {
             self.refresh_library(generation, cx);
         } else {
             self.state.library = None;
+            self.state.reset_library_heights();
             self.state.library_loading = false;
         }
         cx.notify();
@@ -326,7 +327,10 @@ impl SidebarView {
                 {
                     this.state.library_loading = false;
                     match result {
-                        Ok(res) => this.state.library = Some(res),
+                        Ok(res) => {
+                            this.state.library = Some(res);
+                            this.state.reset_library_heights();
+                        }
                         Err(err) => {
                             cx.emit(SidebarEvent::Notice(format!("扫描文件库失败：{err:#}")));
                         }
@@ -353,6 +357,7 @@ impl SidebarView {
             for key in to_remove {
                 self.state.folders.remove(&key);
             }
+            self.state.invalidate_tree_cache();
             cx.notify();
             return;
         }
@@ -364,6 +369,7 @@ impl SidebarView {
             return;
         }
         self.state.folders.insert(dir.clone(), None);
+        self.state.invalidate_tree_cache();
         let settings = self.settings.clone();
         let filter = FileFilter::compile_tree(&settings).unwrap_or_else(|_| {
             let mut fallback = settings.clone();
@@ -401,6 +407,7 @@ impl SidebarView {
                             cx.emit(SidebarEvent::Notice(format!("无法读取目录：{err:#}")));
                         }
                     }
+                    this.state.invalidate_tree_cache();
                     cx.notify();
                 }
             });
@@ -960,7 +967,7 @@ impl SidebarView {
             }
             "right" if mode == SidebarViewMode::Tree => {
                 if let Some(sel) = self.state.selected_path.clone() {
-                    let items = self.state.visible_tree_items();
+                    let items = self.state.cached_tree_items();
                     if let Some(pos) = items.iter().position(|it| it.entry.path == sel) {
                         let item = &items[pos];
                         if item.entry.is_dir {
@@ -981,7 +988,7 @@ impl SidebarView {
             }
             "left" if mode == SidebarViewMode::Tree => {
                 if let Some(sel) = self.state.selected_path.clone() {
-                    let items = self.state.visible_tree_items();
+                    let items = self.state.cached_tree_items();
                     if let Some(item) = items.iter().find(|it| it.entry.path == sel) {
                         if item.entry.is_dir && item.expanded {
                             self.toggle_tree_folder(sel, cx);

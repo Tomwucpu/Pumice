@@ -8,6 +8,10 @@ pub const ROW_CHUNK_BYTES: usize = 8192;
 pub const LIST_CHUNK_ITEMS: usize = 64;
 /// 单个虚拟列表项允许的最大源文行数，超出时对列表、引用与展开详情块做递归拆分。
 pub const CONTAINER_CHUNK_LINES: usize = 64;
+/// 超过该源文行数的 GFM 表格自动按行拆分为连续 `TableChunk` 接入虚拟列表。
+pub const TABLE_CHUNK_THRESHOLD: usize = 40;
+/// 单个 `TableChunk` 承载的数据行数（首片额外包含表头行）。
+pub const TABLE_CHUNK_ROWS: usize = 32;
 /// 相邻段落之间的默认间距（Typora 默认主题为 0.8em）。
 pub const PARAGRAPH_GAP: f32 = 12.8;
 /// 列表项之间的默认垂直间距（对齐 Typora `li p { margin: 0.5rem 0; }`）。
@@ -275,6 +279,12 @@ pub enum TopBlockKind {
     },
     Code,
     Table,
+    TableChunk {
+        first: bool,
+        last: bool,
+        row_start: usize,
+        row_end: usize,
+    },
     Rule,
     Empty,
     ListChunk { ordered: bool },
@@ -1067,6 +1077,66 @@ impl BlockTree {
             out.push(chunk);
         }
 
+        fn emit_table(
+            mut n: TopBlock,
+            effective_gap: f32,
+            ctx: &BuildCtx<'_>,
+            out: &mut Vec<TopBlock>,
+        ) {
+            let total_lines = span_lines(&n);
+            if total_lines <= TABLE_CHUNK_THRESHOLD {
+                n.gap_before = effective_gap;
+                out.push(n);
+                return;
+            }
+            let total_rows = total_lines.saturating_sub(1);
+            let first_body_rows = TABLE_CHUNK_ROWS.min(total_rows.saturating_sub(1));
+            let first_last_line = (n.first_line + 1 + first_body_rows).min(n.last_line);
+            let first_is_last = first_last_line == n.last_line;
+            let first_row_end = 1 + first_last_line.saturating_sub(n.first_line + 1);
+            let mut first_chunk = ctx.line_node(
+                TopBlockKind::TableChunk {
+                    first: true,
+                    last: first_is_last,
+                    row_start: 0,
+                    row_end: first_row_end,
+                },
+                n.first_line,
+                first_last_line,
+            );
+            first_chunk.range.start = n.range.start;
+            if first_is_last {
+                first_chunk.range.end = n.range.end;
+            }
+            first_chunk.gap_before = effective_gap;
+            out.push(first_chunk);
+
+            let mut line = first_last_line + 1;
+            let mut row = first_row_end;
+            while line <= n.last_line {
+                let chunk_last = (line + TABLE_CHUNK_ROWS - 1).min(n.last_line);
+                let chunk_rows = chunk_last - line + 1;
+                let is_last = chunk_last == n.last_line;
+                let mut chunk = ctx.line_node(
+                    TopBlockKind::TableChunk {
+                        first: false,
+                        last: is_last,
+                        row_start: row,
+                        row_end: row + chunk_rows,
+                    },
+                    line,
+                    chunk_last,
+                );
+                if is_last {
+                    chunk.range.end = n.range.end;
+                }
+                chunk.gap_before = 0.;
+                out.push(chunk);
+                line = chunk_last + 1;
+                row += chunk_rows;
+            }
+        }
+
         fn emit_code(mut n: TopBlock, effective_gap: f32, ctx: &BuildCtx<'_>, out: &mut Vec<TopBlock>) {
             let code = ctx
                 .md
@@ -1318,6 +1388,7 @@ impl BlockTree {
                     out.push(footer);
                 }
                 K::Code => emit_code(n, effective_gap, ctx, out),
+                K::Table => emit_table(n, effective_gap, ctx, out),
                 K::Empty | K::Paragraph => emit_paragraph(n, effective_gap, ctx, out),
                 _ => {
                     n.gap_before = effective_gap;
@@ -1348,6 +1419,9 @@ impl BlockTree {
             if p.last_line == n.first_line
                 || (matches!(n.kind, K::CodeChunk { first: false, .. })
                     && matches!(p.kind, K::CodeChunk { .. })
+                    && p.range.end == n.range.start)
+                || (matches!(n.kind, K::TableChunk { first: false, .. })
+                    && matches!(p.kind, K::TableChunk { .. })
                     && p.range.end == n.range.start)
                 || matches!(n.kind, K::QuoteChunk { first: false, .. })
                 || n.kind == K::DetailsFooter
@@ -1822,6 +1896,58 @@ mod tests {
         let tm = BlockTree::build(&long_mermaid, &Markdown::parse(&long_mermaid));
         assert_eq!(tm.items.len(), 1);
         assert_eq!(tm.items[0].kind, TopBlockKind::Code);
+
+        // 40 行及以内表格保持单一 `TopBlockKind::Table`；超长表格按 32 数据行拆分为连续零缝 `TableChunk`。
+        let small_table = format!(
+            "| A | B |\n| --- | --- |\n{}",
+            "| 1 | 2 |\n".repeat(38)
+        );
+        let ts = BlockTree::build(&small_table, &Markdown::parse(&small_table));
+        assert_eq!(ts.items.len(), 1);
+        assert_eq!(ts.items[0].kind, TopBlockKind::Table);
+
+        let big_table = format!(
+            "| A | B |\n| --- | --- |\n{}",
+            "| 1 | 2 |\n".repeat(100)
+        );
+        let tb = BlockTree::build(&big_table, &Markdown::parse(&big_table));
+        let table_chunks: Vec<_> = tb
+            .items
+            .iter()
+            .filter(|n| matches!(n.kind, TopBlockKind::TableChunk { .. }))
+            .collect();
+        assert_eq!(table_chunks.len(), 4);
+        assert_eq!(
+            table_chunks[0].kind,
+            TopBlockKind::TableChunk {
+                first: true,
+                last: false,
+                row_start: 0,
+                row_end: 33,
+            }
+        );
+        assert_eq!(
+            table_chunks[1].kind,
+            TopBlockKind::TableChunk {
+                first: false,
+                last: false,
+                row_start: 33,
+                row_end: 65,
+            }
+        );
+        assert_eq!(table_chunks[1].gap_before, 0.0);
+        assert_eq!(table_chunks[0].range.end, table_chunks[1].range.start);
+        assert_eq!(
+            table_chunks[3].kind,
+            TopBlockKind::TableChunk {
+                first: false,
+                last: true,
+                row_start: 97,
+                row_end: 101,
+            }
+        );
+        assert_eq!(table_chunks[3].gap_before, 0.0);
+        assert_eq!(table_chunks[3].range.end, big_table.len());
     }
 
     #[test]

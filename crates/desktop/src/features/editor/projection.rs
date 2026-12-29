@@ -289,7 +289,102 @@ pub struct Projection {
     code_padding_y: Pixels,
 }
 
+/// 表格单元格富文本塑形结果的帧间缓存键（仅针对不含动态公式/图片/Ruby 的纯文本与行内样式格）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RichShapeCacheKey {
+    pub hash: u64,
+    pub display_len: usize,
+    pub width_bits: u32,
+    pub scale_bits: u32,
+}
+
+fn hash_hsla(hasher: &mut impl std::hash::Hasher, color: Hsla) {
+    use std::hash::Hash as _;
+    color.h.to_bits().hash(hasher);
+    color.s.to_bits().hash(hasher);
+    color.l.to_bits().hash(hasher);
+    color.a.to_bits().hash(hasher);
+}
+
 impl Projection {
+    /// 生成单元格富文本塑形缓存键；包含公式、图片或 Ruby 注音时返回 `None` 以避免异步媒体陈旧。
+    pub(crate) fn rich_shape_cache_key(
+        &self,
+        text_width: Pixels,
+        scale_factor: f32,
+    ) -> Option<RichShapeCacheKey> {
+        if !self.formulas.is_empty()
+            || !self.inline_pictures.is_empty()
+            || !self.source_picture_icons.is_empty()
+            || !self.ruby_spans.is_empty()
+        {
+            return None;
+        }
+        use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+        let mut h = DefaultHasher::new();
+        self.display.as_ref().hash(&mut h);
+        f32::from(self.font_size).to_bits().hash(&mut h);
+        f32::from(self.line_height).to_bits().hash(&mut h);
+        f32::from(self.first_line_indent).to_bits().hash(&mut h);
+        f32::from(self.code_padding_y).to_bits().hash(&mut h);
+        let width_bits = f32::from(text_width).to_bits();
+        let scale_bits = scale_factor.to_bits();
+        width_bits.hash(&mut h);
+        scale_bits.hash(&mut h);
+        self.runs.len().hash(&mut h);
+        for run in &self.runs {
+            run.len.hash(&mut h);
+            run.font.family.as_ref().hash(&mut h);
+            run.font.weight.0.to_bits().hash(&mut h);
+            run.font.style.hash(&mut h);
+            hash_hsla(&mut h, run.color);
+            run.background_color.is_some().hash(&mut h);
+            if let Some(bg) = run.background_color {
+                hash_hsla(&mut h, bg);
+            }
+            if let Some(ul) = &run.underline {
+                true.hash(&mut h);
+                f32::from(ul.thickness).to_bits().hash(&mut h);
+                ul.wavy.hash(&mut h);
+                if let Some(c) = ul.color {
+                    hash_hsla(&mut h, c);
+                }
+            } else {
+                false.hash(&mut h);
+            }
+            if let Some(st) = &run.strikethrough {
+                true.hash(&mut h);
+                f32::from(st.thickness).to_bits().hash(&mut h);
+                if let Some(c) = st.color {
+                    hash_hsla(&mut h, c);
+                }
+            } else {
+                false.hash(&mut h);
+            }
+        }
+        self.run_scales.len().hash(&mut h);
+        for rs in &self.run_scales {
+            rs.scale.to_bits().hash(&mut h);
+            rs.y_shift.to_bits().hash(&mut h);
+        }
+        self.code_spans.hash(&mut h);
+        self.key_spans.hash(&mut h);
+        self.footnote_spans.hash(&mut h);
+        self.def_label_spans.hash(&mut h);
+        self.bg_pill_spans.len().hash(&mut h);
+        for (span, color) in &self.bg_pill_spans {
+            span.hash(&mut h);
+            hash_hsla(&mut h, *color);
+        }
+        self.hard_breaks.hash(&mut h);
+        Some(RichShapeCacheKey {
+            hash: h.finish(),
+            display_len: self.display.len(),
+            width_bits,
+            scale_bits,
+        })
+    }
+
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(

@@ -95,8 +95,14 @@ pub(super) fn build_tab(
                 if this.editor_context_menu.open {
                     this.close_editor_context_menu(false, window, cx);
                 }
-                this.outline
-                    .update(cx, |o, cx| o.set_active_offset(*offset, cx));
+                let outline_visible = this.sidebar.read(cx).is_outline_visible();
+                this.outline.update(cx, |o, cx| {
+                    if outline_visible {
+                        o.set_active_offset(*offset, cx);
+                    } else {
+                        o.set_active_offset_silent(*offset);
+                    }
+                });
             }
             EditorEvent::DocEdited => {
                 let auto_save = this.session.settings.file.auto_save;

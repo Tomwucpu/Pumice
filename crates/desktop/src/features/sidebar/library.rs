@@ -14,6 +14,26 @@ use crate::ui::{
 };
 
 const SETTLED_EPSILON: f32 = 0.0005;
+const LIBRARY_OVERSCAN_PX: f32 = 320.0;
+const FALLBACK_VIEWPORT_H: f32 = 900.0;
+
+fn estimate_library_card_height(item: &LibraryItem, show_dir: bool, inner_w: f32) -> f32 {
+    let mut h = metrics::LIBRARY_CARD_PAD * 2.0 + 1.0 + 19.0;
+    if show_dir || item.entry.modified.is_some() {
+        h += 16.0 + 3.0;
+    }
+    if !item.summary.is_empty() {
+        // 粗略估算摘要是否换行至 2 行（首帧可见项经 `canvas` 实测后即自动校准）。
+        let approx_px: f32 = item
+            .summary
+            .chars()
+            .map(|ch| if ch.is_ascii() { 6.5 } else { 12.0 })
+            .sum();
+        let lines = if approx_px > inner_w { 2.0 } else { 1.0 };
+        h += 3.0 + lines * 17.0;
+    }
+    h
+}
 
 impl SidebarView {
     pub(super) fn render_library(
@@ -52,9 +72,76 @@ impl SidebarView {
                 let now = std::time::SystemTime::now();
                 let show_dir = self.settings.group_by_folder
                     || items.iter().any(|it| !it.entry.rel_dir.is_empty());
+                let inner_w =
+                    (self.state.width - 16.0 - metrics::LIBRARY_CARD_PAD * 2.0).max(80.0);
+                {
+                    let mut heights = self.state.library_heights.borrow_mut();
+                    let width_changed =
+                        (self.state.library_heights_width.get() - self.state.width).abs() >= 2.0;
+                    if heights.len() != items.len() || width_changed {
+                        heights.clear();
+                        heights.extend(
+                            items
+                                .iter()
+                                .map(|item| estimate_library_card_height(item, show_dir, inner_w)),
+                        );
+                        self.state.library_heights_width.set(self.state.width);
+                    }
+                }
+
+                let handle = self.state.scroll.handle();
+                let scroll_y = (-f32::from(handle.offset().y)).max(0.0);
+                let raw_vp_h = f32::from(handle.bounds().size.height);
+                let vp_h = if raw_vp_h > 1.0 {
+                    raw_vp_h
+                } else {
+                    FALLBACK_VIEWPORT_H
+                };
+                let vis_top = (scroll_y - LIBRARY_OVERSCAN_PX).max(0.0);
+                let vis_bottom = scroll_y + vp_h + LIBRARY_OVERSCAN_PX;
+
+                let (first, last, top_spacer, bottom_spacer) = {
+                    let heights = self.state.library_heights.borrow();
+                    let mut y = 0.0f32;
+                    let mut first = items.len();
+                    let mut last = items.len();
+                    let mut top_spacer = 0.0f32;
+                    let mut rendered_end = 0.0f32;
+                    for (idx, &h) in heights.iter().enumerate() {
+                        let next_y = y + h;
+                        if first == items.len() && next_y >= vis_top {
+                            first = idx;
+                            top_spacer = y;
+                        }
+                        if first < items.len() && y <= vis_bottom {
+                            last = idx + 1;
+                            rendered_end = next_y;
+                        }
+                        y = next_y;
+                    }
+                    if first == items.len() {
+                        (items.len(), items.len(), y, 0.0)
+                    } else {
+                        (first, last, top_spacer, (y - rendered_end).max(0.0))
+                    }
+                };
+
                 let mut list = div().flex().flex_col();
-                for item in items {
-                    list = list.child(self.render_library_card(item, show_dir, now, window, cx));
+                if top_spacer > 0.5 {
+                    list = list.child(div().h(px(top_spacer)).flex_shrink_0());
+                }
+                for (offset, item) in items[first..last].iter().enumerate() {
+                    list = list.child(self.render_library_card(
+                        first + offset,
+                        item,
+                        show_dir,
+                        now,
+                        window,
+                        cx,
+                    ));
+                }
+                if bottom_spacer > 0.5 {
+                    list = list.child(div().h(px(bottom_spacer)).flex_shrink_0());
                 }
                 list.into_any_element()
             }
@@ -63,6 +150,7 @@ impl SidebarView {
 
     fn render_library_card(
         &self,
+        index: usize,
         item: &LibraryItem,
         show_dir: bool,
         now: std::time::SystemTime,
@@ -220,7 +308,25 @@ impl SidebarView {
             let path_tip: SharedString = path.display().to_string().into();
             wrap = attach_anchored_tooltip(wrap, tip_id, path_tip, cx);
         }
-        wrap.child(card).into_any_element()
+        let heights_ref = self.state.library_heights.clone();
+        wrap.child(card)
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        let measured = f32::from(bounds.size.height);
+                        if measured > 1.0
+                            && let Ok(mut heights) = heights_ref.try_borrow_mut()
+                            && let Some(slot) = heights.get_mut(index)
+                        {
+                            *slot = measured;
+                        }
+                    },
+                    |_, (), _, _| (),
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .into_any_element()
     }
 
     fn render_oversize_notice(&self, limit: usize, cx: &mut Context<Self>) -> AnyElement {

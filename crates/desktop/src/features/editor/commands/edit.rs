@@ -239,7 +239,13 @@ impl EditorView {
                 after.head,
             );
         }
-        self.editor.shapes.borrow_mut().clear();
+        let mut invalid_from = self.editor.doc.line_start(first.saturating_sub(1));
+        if let Some(syntax) = self.editor.analysis()
+            && let Some(block) = syntax.blocks_at_line(first).next()
+        {
+            invalid_from = invalid_from.min(block.range.start);
+        }
+        self.editor.invalidate_shapes_from(invalid_from);
         let large_plain = self.editor.is_large_plain_mode();
         if !large_plain {
             if reparse_hard_break && self.editor.doc.len() <= SYNC_PARSE_LIMIT {
@@ -292,12 +298,8 @@ impl EditorView {
                     after.head,
                 );
             }
-        } else {
-            let old_items = if self.editor.source {
-                Vec::new()
-            } else {
-                std::mem::take(&mut self.editor.block_tree.items)
-            };
+        } else if !self.editor.source {
+            let old_items = std::mem::take(&mut self.editor.block_tree.items);
             if self.editor.doc.len() > SYNC_PARSE_LIMIT && same_line {
                 let mut shifted = BlockTree { items: old_items.clone() };
                 shifted.shift_edit(range.clone(), text.len(), first, last, 0);
@@ -312,19 +314,17 @@ impl EditorView {
                     self.editor.soft_break_line,
                 );
             }
-            if !self.editor.source {
-                let new_items = &self.editor.block_tree.items;
-                let (old_splice, new_count) =
-                    diff_block_splice(&old_items, new_items, &range, text.len());
-                self.splice_list_preserving_top(
-                    old_splice,
-                    new_count,
-                    top_was_deleted,
-                    prev_scroll,
-                    prev_top_offset,
-                    after.head,
-                );
-            }
+            let new_items = &self.editor.block_tree.items;
+            let (old_splice, new_count) =
+                diff_block_splice(&old_items, new_items, &range, text.len());
+            self.splice_list_preserving_top(
+                old_splice,
+                new_count,
+                top_was_deleted,
+                prev_scroll,
+                prev_top_offset,
+                after.head,
+            );
         }
         let tw_auto_center =
             self.editor_settings.typewriter_mode && self.editor_settings.always_keep_caret_in_middle;
@@ -345,6 +345,48 @@ impl EditorView {
         cx.notify();
     }
 
+    /// 估算增量插入区间的初始高度；常规局部编辑精确逐项估算，超大批量插入（> 512 项，如全选删除后撤销）
+    /// 走 $O(1)$ 行高快估避免阻塞 UI 主线程，首屏实测与后台解析会自动校准。
+    pub(in super::super) fn estimate_splice_heights(
+        &self,
+        range: Range<usize>,
+        width: f32,
+    ) -> Vec<f32> {
+        const BULK_ESTIMATE_THRESHOLD: usize = 512;
+        if range.len() <= BULK_ESTIMATE_THRESHOLD {
+            return range.map(|ix| self.estimate_item_height(ix, width)).collect();
+        }
+        let total = self.editor.list_len();
+        let (top_doc_pad, bottom_doc_pad) =
+            self.typewriter_padding(self.typewriter.cached_viewport_h.get());
+        let line_h = if self.editor.source {
+            self.scale.code_line_height()
+        } else {
+            self.scale.body_line()
+        };
+        if self.editor.source {
+            return range
+                .map(|ix| {
+                    let top = if ix == 0 { top_doc_pad } else { 0.0 };
+                    let bottom = if ix + 1 == total { bottom_doc_pad } else { 0.0 };
+                    top + line_h + bottom
+                })
+                .collect();
+        }
+        let items = &self.editor.block_tree.items;
+        range
+            .map(|ix| {
+                let top = if ix == 0 { top_doc_pad } else { 0.0 };
+                let bottom = if ix + 1 == total { bottom_doc_pad } else { 0.0 };
+                let body = items.get(ix).map_or(line_h, |block| {
+                    let lines = block.last_line.saturating_sub(block.first_line) + 1;
+                    block.gap_before + lines as f32 * line_h
+                });
+                top + body + bottom
+            })
+            .collect()
+    }
+
     /// 增量更新高度表与虚拟列表，并在视口首行受影响时维持顶部滚动锚点。
     pub(in super::super) fn splice_list_preserving_top(
         &mut self,
@@ -356,9 +398,8 @@ impl EditorView {
         after_head: usize,
     ) {
         let width = self.fallback_content_width();
-        let new_estimates: Vec<f32> = (old_splice.start..old_splice.start + new_count)
-            .map(|ix| self.estimate_item_height(ix, width))
-            .collect();
+        let new_estimates =
+            self.estimate_splice_heights(old_splice.start..old_splice.start + new_count, width);
         self.editor.heights.splice(old_splice.clone(), new_estimates);
         self.editor.list.splice(old_splice.clone(), new_count);
         let restored_top_item = (!top_was_deleted && old_splice.contains(&prev_scroll.item_ix))
@@ -486,15 +527,18 @@ impl EditorView {
                         .is_some_and(|b| head_line_start < b.range.end)
                     || syntax.front_matter.as_ref().is_some_and(|r| r.contains(&head))
                     || syntax.html_block_at(head).is_some()
+                    || {
+                        let idx = syntax.math.partition_point(|f| f.range.start <= head);
+                        idx > 0 && head <= syntax.math[idx - 1].range.end
+                    }
                     || syntax
-                        .math
-                        .iter()
-                        .any(|f| f.range.start <= head && head <= f.range.end)
-                    || syntax.inline_spans.iter().any(|s| {
-                        s.kind == MarkdownStyle::Code
-                            && s.content.start <= head
-                            && head <= s.content.end
-                    })
+                        .inline_spans_enclosing(head, head, false)
+                        .into_iter()
+                        .any(|s| {
+                            s.kind == MarkdownStyle::Code
+                                && s.content.start <= head
+                                && head <= s.content.end
+                        })
             });
             let mut plan = pumice_core::plan_text_input_with(
                 &context,
@@ -592,7 +636,14 @@ impl EditorView {
                     self.editor.parsed_revision = self.editor.doc.revision();
                 }
             }
-            self.editor.shapes.borrow_mut().clear();
+            let task_line = self.editor.doc.line_at(range.start);
+            let mut invalid_from = self.editor.doc.line_start(task_line.saturating_sub(1));
+            if let Some(syntax) = self.editor.analysis()
+                && let Some(block) = syntax.blocks_at_line(task_line).next()
+            {
+                invalid_from = invalid_from.min(block.range.start);
+            }
+            self.editor.invalidate_shapes_from(invalid_from);
             self.typewriter.last_caret = Some(selection.head);
             cx.emit(EditorEvent::Interacted);
             cx.emit(EditorEvent::DocEdited);

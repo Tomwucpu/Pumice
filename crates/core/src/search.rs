@@ -21,6 +21,17 @@ pub fn find_matches_with(
     if query.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
+    // 纯字面量且区分大小写走标准库 SIMD 子串检索快路径，免去每次 Regex 编译开销。
+    if !options.use_regex && !options.whole_word && options.case_sensitive {
+        let mut hits = Vec::new();
+        for (start, matched) in text.match_indices(query) {
+            hits.push(start..start + matched.len());
+            if hits.len() >= limit {
+                break;
+            }
+        }
+        return Ok(hits);
+    }
     let base = if options.use_regex {
         query.to_owned()
     } else {

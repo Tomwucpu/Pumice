@@ -208,8 +208,10 @@ pub fn is_hidden(path: &Path, metadata: Option<&fs::Metadata>) -> bool {
 
 /// 判断文件是否可在编辑器内直接打开编辑。
 ///
-/// 支持扩展名直接返回 `true`；其余文件需满足大小 ≤ 2 MiB、前 8 KiB 无 NUL 字节且全量为有效 UTF-8。
+/// 支持扩展名直接返回 `true`；其余文件需满足大小 ≤ 2 MiB，且仅探测前 8 KiB：
+/// 无 NUL 字节且前缀为有效 UTF-8（允许在 8 KiB 截断处切分多字节字符）。
 pub fn is_editable_text(path: &Path) -> bool {
+    const EDITABLE_PROBE_BYTES: u64 = 8192;
     if is_supported_extension(path) {
         return true;
     }
@@ -219,19 +221,22 @@ pub fn is_editable_text(path: &Path) -> bool {
     if !meta.is_file() || meta.len() > MAX_EDITABLE_BYTES {
         return false;
     }
-    let Ok(mut file) = fs::File::open(path) else {
+    let Ok(file) = fs::File::open(path) else {
         return false;
     };
-    let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
-    if file.read_to_end(&mut bytes).is_err() {
+    let mut bytes = Vec::with_capacity(meta.len().min(EDITABLE_PROBE_BYTES) as usize);
+    if file.take(EDITABLE_PROBE_BYTES).read_to_end(&mut bytes).is_err() {
         return false;
     }
-    let head = &bytes[..bytes.len().min(8192)];
-    if head.contains(&0) {
+    if bytes.contains(&0) {
         return false;
     }
     let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-    std::str::from_utf8(text).is_ok()
+    let truncated = meta.len() > bytes.len() as u64;
+    match std::str::from_utf8(text) {
+        Ok(_) => true,
+        Err(err) => truncated && err.error_len().is_none(),
+    }
 }
 
 /// 将文件名拆分为主体与弱化扩展名（含 `.`）。

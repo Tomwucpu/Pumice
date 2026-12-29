@@ -11,10 +11,7 @@ use super::{
     state::{self, EditorState, PrebuiltDocument},
 };
 use crate::features::{outline::Entry as OutlineEntry, table};
-use crate::ui::{
-    caret::spawn_caret_blink,
-    theme::{ActiveTheme, EditorScale},
-};
+use crate::ui::theme::{ActiveTheme, EditorScale};
 
 impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji 补全、即时渲染、复制行为、换行符、打字机/专注模式）。
     pub fn apply_editor_settings(
@@ -108,6 +105,8 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
         self.doc_path = path;
         self.pending_pictures = pending_pictures;
         self.hover_tip.reset_for_document();
+        self.toc_cache.borrow_mut().take();
+        *self.caret_slot.borrow_mut() = None;
         self.math.reset_for_document();
         self.diagram.reset_for_document();
         self.html.reset_for_document();
@@ -122,6 +121,7 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
         table::clear_grid_selection(self);
         self.table.clear_layout_caches();
         self.cell_layouts.borrow_mut().clear();
+        self.cell_shapes.borrow_mut().clear();
         self.code_block.reset();
         self.code_block.clear_copied();
         self.hover.clear(true, Instant::now());
@@ -281,17 +281,16 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
     }
 
     pub fn start_blink(&mut self, cx: &mut Context<Self>) {
-        self.blink.take();
         self.editor.caret_on = true;
-        self.blink = Some(spawn_caret_blink(cx, |this, _| {
-            this.editor.caret_on = !this.editor.caret_on;
-        }));
+        self.caret_overlay
+            .update(cx, |overlay, cx| overlay.start_blink(cx));
     }
 
     /// 窗口失活（切换至其他系统窗口）时仅暂停光标闪烁与拖选，保留展开的图片/公式/Mermaid/HTML 源码态，
     /// 避免 GPUI 失焦后仍保留 `window.focus` 导致鼠标回到窗口时重新从 0 触发展开动画。
     pub(super) fn pause_blink_for_inactive_window(&mut self, cx: &mut Context<Self>) {
-        self.blink.take();
+        self.caret_overlay
+            .update(cx, |overlay, cx| overlay.stop_blink(cx));
         self.end_text_drag();
         self.editor.caret_on = true;
         self.suggest.clear_all();
@@ -299,7 +298,8 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
     }
 
     pub fn stop_blink(&mut self, cx: &mut Context<Self>) {
-        self.blink.take();
+        self.caret_overlay
+            .update(cx, |overlay, cx| overlay.stop_blink(cx));
         if self.editor.keyboard_reveal.is_some() {
             self.cancel_caret_scroll();
         }

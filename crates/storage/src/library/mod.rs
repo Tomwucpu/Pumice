@@ -251,4 +251,57 @@ mod tests {
         .unwrap();
         assert!(cancelled.is_empty());
     }
+
+    #[test]
+    fn editable_text_probes_only_first_8k_and_handles_split_utf8() {
+        let temp = tempfile::tempdir().unwrap();
+        // 构造恰好在第 8192 字节切分 3 字节中文字符的合法 UTF-8 文件。
+        let mut split_utf8 = vec![b'a'; 8191];
+        split_utf8.extend_from_slice("中".as_bytes());
+        split_utf8.extend_from_slice(b"tail");
+        let split_path = temp.path().join("split.log");
+        fs::write(&split_path, &split_utf8).unwrap();
+        assert!(is_editable_text(&split_path));
+
+        // 头部存在 NUL 字节应判定为不可编辑。
+        let bin_path = temp.path().join("bin.dat");
+        fs::write(&bin_path, b"hello\0world").unwrap();
+        assert!(!is_editable_text(&bin_path));
+
+        // 小于 8 KiB 但末尾存在不完整 UTF-8 序列应判定为不可编辑。
+        let bad_tail = temp.path().join("bad.dat");
+        fs::write(&bad_tail, &[b'a', 0xe4, 0xb8]).unwrap();
+        assert!(!is_editable_text(&bad_tail));
+    }
+
+    #[test]
+    fn clip_search_line_uses_local_window_on_huge_minified_line() {
+        let mut huge = "a".repeat(200_000);
+        let target_start = huge.len();
+        huge.push_str("NEEDLE中文");
+        let target_end = huge.len();
+        huge.push_str(&"b".repeat(200_000));
+
+        let (clipped, hl) = search::clip_search_line(&huge, target_start..target_end);
+        assert!(clipped.starts_with('…'));
+        assert!(clipped.ends_with('…'));
+        assert_eq!(&clipped[hl], "NEEDLE中文");
+        assert!(clipped.chars().count() <= 122);
+    }
+
+    #[test]
+    fn watcher_ignores_noisy_build_and_vcs_dirs() {
+        assert!(watcher::is_ignored_watch_path(Path::new(
+            "repo/.git/objects/pack"
+        )));
+        assert!(watcher::is_ignored_watch_path(Path::new(
+            "repo/target/debug/pumice.exe"
+        )));
+        assert!(watcher::is_ignored_watch_path(Path::new(
+            "repo/node_modules/pkg/index.js"
+        )));
+        assert!(!watcher::is_ignored_watch_path(Path::new(
+            "repo/docs/notes.md"
+        )));
+    }
 }

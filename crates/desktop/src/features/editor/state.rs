@@ -2,16 +2,22 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use gpui::*;
 use pumice_core::{
     BlockTree, CodeBlock, DocStats, Document, HighlightToken, Markdown, MarkdownOptions, MathKind,
-    MathSpan, Rows, Selection, TopBlock, count_doc_stats, highlight_block, prefix_boundary,
+    MathSpan, Rows, Selection, TopBlock, count_doc_stats_from_markdown, highlight_block,
+    prefix_boundary,
 };
 
 use super::{
@@ -51,8 +57,15 @@ pub struct PrebuiltDocument {
 }
 
 impl PrebuiltDocument {
-    /// 在后台线程构建文档模型：小文档全量解析；大文档走渐进式首开（仅解析首屏前缀并按 `\n` 快速建树），同时预计算初始高度表。
+    /// 在后台线程构建文档模型（使用默认栏宽，主要供单测调用）。
+    #[cfg(test)]
     pub fn build(text: &str, options: MarkdownOptions) -> Self {
+        let initial_width = 860.0 - crate::ui::theme::metrics::DOC_PAD_X * 2.0;
+        Self::build_with_width(text, options, initial_width)
+    }
+
+    /// 在后台线程按当前编辑器实际栏宽构建文档模型，避免主线程 `can_reuse_heights` 失败触发双倍高度重建。
+    pub fn build_with_width(text: &str, options: MarkdownOptions, initial_width: f32) -> Self {
         let doc = Document::new(text);
         let rows = Rows::new(&doc);
         let open_details = BTreeSet::new();
@@ -69,7 +82,7 @@ impl PrebuiltDocument {
                     start: heading.range.start,
                 })
                 .collect();
-            let stats = count_doc_stats(text, options);
+            let stats = count_doc_stats_from_markdown(text, &parsed);
             let block_tree =
                 BlockTree::build_with_open_details(text, &parsed, &metrics, &open_details);
             (parsed, outline, stats, block_tree, true, true)
@@ -100,7 +113,6 @@ impl PrebuiltDocument {
             (parsed, outline, stats, block_tree, false, has_prefix_parse)
         };
 
-        let initial_width = 860.0 - crate::ui::theme::metrics::DOC_PAD_X * 2.0;
         let syntax = has_prefix_parse.then_some(&parsed);
         let len = block_tree.items.len();
         let mut estimates = Vec::with_capacity(len);
@@ -137,44 +149,65 @@ impl PrebuiltDocument {
     }
 }
 
-/// 统一条目高度表：支持从初始估算平滑升级为真实像素高度，并维护前缀和以供滚动条与锚点映射。
+const HEIGHT_BLOCK_SIZE: usize = 64;
+
+/// 统一条目高度表：采用 64 项分块汇总加速高度测量与滚动映射（写入 $O(1)$、查询 $O(N/64)$），
+/// 彻底消除大文档滚动测高时每帧 $O(N)$ 重建前缀和的瓶颈。
 #[derive(Clone, Debug, Default)]
 pub(super) struct HeightTable {
     heights: Vec<f32>,
     measured: Vec<bool>,
-    offsets: Vec<f32>,
+    block_sums: Vec<f32>,
+    total: f32,
     unmeasured_count: usize,
     next_probe_cursor: usize,
 }
 
 impl HeightTable {
-    pub fn from_estimates(estimates: Vec<f32>) -> Self {
+    pub fn from_estimates(mut estimates: Vec<f32>) -> Self {
+        for h in &mut estimates {
+            *h = h.max(0.0);
+        }
         let len = estimates.len();
         let mut table = Self {
             heights: estimates,
             measured: vec![false; len],
-            offsets: Vec::with_capacity(len + 1),
+            block_sums: Vec::new(),
+            total: 0.0,
             unmeasured_count: len,
             next_probe_cursor: 0,
         };
-        table.rebuild_offsets_from(0);
+        table.rebuild_blocks_from(0);
         table
     }
 
-    fn rebuild_offsets_from(&mut self, start: usize) {
-        let len = self.heights.len();
-        if self.offsets.len() != len + 1 {
-            self.offsets.resize(len + 1, 0.0);
+    fn rebuild_blocks_from(&mut self, start_block: usize) {
+        let block_count = self.heights.len().div_ceil(HEIGHT_BLOCK_SIZE);
+        let start_block = start_block.min(block_count);
+        self.block_sums.resize(block_count, 0.0);
+        for b in start_block..block_count {
+            let lo = b * HEIGHT_BLOCK_SIZE;
+            let hi = (lo + HEIGHT_BLOCK_SIZE).min(self.heights.len());
+            let mut sum = 0.0f32;
+            for &h in &self.heights[lo..hi] {
+                sum += h.max(0.0);
+            }
+            self.block_sums[b] = sum;
         }
-        let start = start.min(len);
-        if start == 0 {
-            self.offsets[0] = 0.0;
+        self.total = self.block_sums.iter().copied().sum();
+    }
+
+    #[inline]
+    fn recompute_block(&mut self, block_ix: usize) {
+        let lo = block_ix * HEIGHT_BLOCK_SIZE;
+        let hi = (lo + HEIGHT_BLOCK_SIZE).min(self.heights.len());
+        let mut sum = 0.0f32;
+        for &h in &self.heights[lo..hi] {
+            sum += h.max(0.0);
         }
-        let mut acc = self.offsets[start];
-        for i in start..len {
-            acc += self.heights[i].max(0.0);
-            self.offsets[i + 1] = acc;
-        }
+        let old = self.block_sums[block_ix];
+        self.block_sums[block_ix] = sum;
+        self.total = (self.total + (sum - old)).max(0.0);
     }
 
     #[cfg(test)]
@@ -195,32 +228,84 @@ impl HeightTable {
         self.heights.get(ix).copied()
     }
 
-    pub fn offsets(&self) -> &[f32] {
-        &self.offsets
+    /// 仅在滚动条开始拖拽锁定偏移表或单测校验时按需导出完整前缀和数组。
+    pub fn snapshot_offsets(&self) -> Vec<f32> {
+        let mut out = Vec::with_capacity(self.heights.len() + 1);
+        out.push(0.0);
+        let mut acc = 0.0f32;
+        for &h in &self.heights {
+            acc += h.max(0.0);
+            out.push(acc);
+        }
+        out
     }
 
     pub fn total_height(&self) -> f32 {
-        self.offsets.last().copied().unwrap_or(0.0)
+        self.total
     }
 
     pub fn item_top(&self, item: usize) -> Option<f32> {
         if item >= self.heights.len() {
             return None;
         }
-        self.offsets.get(item).copied()
+        let b = item / HEIGHT_BLOCK_SIZE;
+        let mut acc: f32 = self.block_sums[..b].iter().copied().sum();
+        let lo = b * HEIGHT_BLOCK_SIZE;
+        for &h in &self.heights[lo..item] {
+            acc += h.max(0.0);
+        }
+        Some(acc)
     }
 
     pub fn scroll_y_for(&self, scroll: ListOffset) -> f32 {
-        estimated_scroll_y_from(&self.offsets, scroll)
+        let count = self.heights.len();
+        if count == 0 {
+            return 0.0;
+        }
+        let ix = scroll.item_ix.min(count - 1);
+        let top = self.item_top(ix).unwrap_or(0.0);
+        let item_h = self.heights[ix].max(0.0);
+        let in_item = f32::from(scroll.offset_in_item).clamp(0.0, item_h);
+        top + in_item
     }
 
     pub fn list_offset_for_y(&self, y: f32) -> ListOffset {
-        list_offset_for_y(&self.offsets, y)
+        let count = self.heights.len();
+        if count == 0 {
+            return top_aligned(0);
+        }
+        let clamped = y.clamp(0.0, self.total);
+        let mut acc = 0.0f32;
+        let mut target_block = self.block_sums.len().saturating_sub(1);
+        for (b, &sum) in self.block_sums.iter().enumerate() {
+            if clamped < acc + sum || b + 1 == self.block_sums.len() {
+                target_block = b;
+                break;
+            }
+            acc += sum;
+        }
+        let lo = target_block * HEIGHT_BLOCK_SIZE;
+        let hi = (lo + HEIGHT_BLOCK_SIZE).min(count);
+        for ix in lo..hi {
+            let h = self.heights[ix].max(0.0);
+            if clamped < acc + h || ix + 1 == count {
+                return ListOffset {
+                    item_ix: ix,
+                    offset_in_item: px((clamped - acc).max(0.0)),
+                };
+            }
+            acc += h;
+        }
+        ListOffset {
+            item_ix: count - 1,
+            offset_in_item: px(0.0),
+        }
     }
 
-    /// 批量写入实测高度，仅从最小变更下标起重建一次前缀和。
+    /// 批量写入实测高度，仅 $O(1)$ 更新受影响的 64 项块汇总（彻底告别每帧 $O(N)$ 重建）。
     pub fn set_measured_batch(&mut self, updates: &[(usize, f32)]) -> bool {
-        let mut min_dirty = usize::MAX;
+        let mut changed = false;
+        let mut dirty_blocks: Vec<usize> = Vec::new();
         for &(ix, raw_h) in updates {
             if ix >= self.heights.len() {
                 continue;
@@ -232,15 +317,17 @@ impl HeightTable {
             }
             if (self.heights[ix] - h).abs() > 0.05 {
                 self.heights[ix] = h;
-                min_dirty = min_dirty.min(ix);
+                let b = ix / HEIGHT_BLOCK_SIZE;
+                if !dirty_blocks.contains(&b) {
+                    dirty_blocks.push(b);
+                }
+                changed = true;
             }
         }
-        if min_dirty < self.heights.len() {
-            self.rebuild_offsets_from(min_dirty);
-            true
-        } else {
-            false
+        for b in dirty_blocks {
+            self.recompute_block(b);
         }
+        changed
     }
 
     /// 将指定条目重新标为未实测并回填新的估算高度，用于异步图片加载导致高度变更时重测。
@@ -256,15 +343,19 @@ impl HeightTable {
             let h = est.max(0.0);
             if (self.heights[ix] - h).abs() > 0.05 {
                 self.heights[ix] = h;
-                self.rebuild_offsets_from(ix);
+                self.recompute_block(ix / HEIGHT_BLOCK_SIZE);
             }
         }
     }
 
     /// 局部替换 `[old_range]` 为新估算序列，保留未触及前缀与后缀的实测缓存。
-    pub fn splice(&mut self, old_range: Range<usize>, new_estimates: Vec<f32>) {
+    pub fn splice(&mut self, old_range: Range<usize>, mut new_estimates: Vec<f32>) {
+        for h in &mut new_estimates {
+            *h = h.max(0.0);
+        }
         let start = old_range.start.min(self.heights.len());
         let end = old_range.end.clamp(start, self.heights.len());
+        let removed_count = end - start;
         let removed_unmeasured = self.measured[start..end].iter().filter(|&&m| !m).count();
         let added_count = new_estimates.len();
         self.unmeasured_count = self.unmeasured_count - removed_unmeasured + added_count;
@@ -272,7 +363,15 @@ impl HeightTable {
         self.measured
             .splice(start..end, std::iter::repeat_n(false, added_count));
         self.next_probe_cursor = self.next_probe_cursor.min(self.heights.len());
-        self.rebuild_offsets_from(start);
+        if removed_count == added_count {
+            let first_b = start / HEIGHT_BLOCK_SIZE;
+            let last_b = (start + added_count.saturating_sub(1)) / HEIGHT_BLOCK_SIZE;
+            for b in first_b..=last_b.min(self.block_sums.len().saturating_sub(1)) {
+                self.recompute_block(b);
+            }
+        } else {
+            self.rebuild_blocks_from(start / HEIGHT_BLOCK_SIZE);
+        }
     }
 
     /// 优先从当前视口中心附近挑选待测条目；当 `full_scan` 为真时顺序补全其余全篇条目。
@@ -339,18 +438,6 @@ impl HeightTable {
     }
 }
 
-/// 将列表逻辑滚动位置映射为像素坐标。
-pub(super) fn estimated_scroll_y_from(offsets: &[f32], scroll: ListOffset) -> f32 {
-    if offsets.len() <= 1 {
-        return 0.0;
-    }
-    let count = offsets.len() - 1;
-    let ix = scroll.item_ix.min(count - 1);
-    let item_h = (offsets[ix + 1] - offsets[ix]).max(0.0);
-    let in_item = f32::from(scroll.offset_in_item).clamp(0.0, item_h);
-    offsets[ix] + in_item
-}
-
 /// 将像素坐标二分映射为 `ListOffset`。
 pub(super) fn list_offset_for_y(offsets: &[f32], y: f32) -> ListOffset {
     if offsets.len() <= 1 {
@@ -405,7 +492,6 @@ pub(super) fn emoji_click_selection(range: &Range<usize>) -> Selection {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ShapeKey {
-    pub revision: u64,
     pub generation: u64,
     pub parsed_revision: u64,
     pub parsed_generation: u64,
@@ -427,9 +513,33 @@ pub(crate) struct ShapeEntry {
     pub bg_spans: Vec<(Range<usize>, Hsla)>,
 }
 
+pub(super) const MAX_HIGHLIGHT_CACHE: usize = 64;
+pub(super) const MAX_SHAPES_CACHE: usize = 512;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct HighlightCacheKey {
+    pub content_hash: u64,
+    pub content_len: usize,
+    pub fenced: bool,
+    pub language: Option<String>,
+}
+
 pub(super) struct CachedHighlight {
-    pub revision: u64,
+    pub last_use: u64,
     pub lines: Rc<Vec<Vec<HighlightToken>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ToolbarCacheKey {
+    pub doc_revision: u64,
+    pub parsed_revision: u64,
+    pub generation: u64,
+    pub selection: Selection,
+    pub source: bool,
+    pub readonly: bool,
+    pub table_selected_start: Option<usize>,
+    pub line_wise_copy_cut: bool,
+    pub composing: bool,
 }
 
 /// 源码卡片行信息的语言标签：围栏代码块可编辑，mermaid / 公式只读。
@@ -623,9 +733,12 @@ pub struct EditorState {
     pub generation: u64,
     pub parsing: bool,
     pub queued: Option<Task<()>>,
+    pub(super) parse_cancel: Arc<AtomicBool>,
     pub(super) composition: Option<Composition>,
     pub(super) layouts: Rc<RefCell<BTreeMap<usize, Geometry>>>,
-    pub(super) highlights: RefCell<BTreeMap<usize, CachedHighlight>>,
+    pub(super) highlights: RefCell<HashMap<HighlightCacheKey, CachedHighlight>>,
+    pub(super) highlight_clock: Cell<u64>,
+    pub(super) toolbar_cache: RefCell<Option<(ToolbarCacheKey, super::toolbar::EditorToolbarSnapshot)>>,
     pub(super) shapes: RefCell<BTreeMap<usize, Rc<ShapeEntry>>>,
     pub(super) picture_wraps: RefCell<BTreeMap<usize, CachedPictureWrap>>,
     pub(super) active_picture_wraps: RefCell<BTreeMap<usize, CachedPictureWrap>>,
@@ -685,9 +798,12 @@ impl EditorState {
             generation: 0,
             parsing: false,
             queued: None,
+            parse_cancel: Arc::new(AtomicBool::new(false)),
             composition: None,
             layouts: Rc::default(),
             highlights: RefCell::default(),
+            highlight_clock: Cell::new(0),
+            toolbar_cache: RefCell::default(),
             shapes: RefCell::default(),
             picture_wraps: RefCell::default(),
             active_picture_wraps: RefCell::default(),
@@ -874,13 +990,16 @@ impl EditorState {
             self.parsed_revision = u64::MAX;
             cut
         };
+        self.parse_cancel.store(true, Ordering::Relaxed);
+        self.parse_cancel = Arc::new(AtomicBool::new(false));
         self.highlights.borrow_mut().clear();
+        self.toolbar_cache.borrow_mut().take();
         self.shapes.borrow_mut().clear();
         self.outline.clear();
         self.hits.clear();
         self.hit = None;
         self.stats = if self.parsed_revision == self.doc.revision() {
-            count_doc_stats(text, options)
+            count_doc_stats_from_markdown(text, &self.parsed)
         } else {
             DocStats {
                 words: 0,
@@ -929,7 +1048,10 @@ impl EditorState {
         };
         self.parsing = false;
         self.queued = None;
+        self.parse_cancel.store(true, Ordering::Relaxed);
+        self.parse_cancel = Arc::new(AtomicBool::new(false));
         self.highlights.borrow_mut().clear();
+        self.toolbar_cache.borrow_mut().take();
         self.shapes.borrow_mut().clear();
         self.outline = prebuilt.outline;
         self.hits.clear();
@@ -950,6 +1072,65 @@ impl EditorState {
         self.shapes.borrow_mut().clear();
         self.picture_wraps.borrow_mut().clear();
         self.active_picture_wraps.borrow_mut().clear();
+    }
+
+    /// 仅失效 `from_offset` 及之后的排版缓存，保留编辑点上方未受影响行的 `ShapedLine`。
+    pub fn invalidate_shapes_from(&self, from_offset: usize) {
+        let mut shapes = self.shapes.borrow_mut();
+        if from_offset == 0 {
+            shapes.clear();
+        } else {
+            let _ = shapes.split_off(&from_offset);
+        }
+    }
+
+    fn hash_doc_range(doc: &Document, range: Range<usize>) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        let start = range.start.min(doc.len());
+        let end = range.end.min(doc.len()).max(start);
+        for chunk in doc.rope().byte_slice(start..end).chunks() {
+            chunk.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    fn insert_highlight_lru(&self, key: HighlightCacheKey, lines: Rc<Vec<Vec<HighlightToken>>>) {
+        let mut cache = self.highlights.borrow_mut();
+        let tick = self.highlight_clock.get().wrapping_add(1);
+        self.highlight_clock.set(tick);
+        if cache.len() >= MAX_HIGHLIGHT_CACHE
+            && !cache.contains_key(&key)
+            && let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_use)
+                .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest_key);
+        }
+        cache.insert(key, CachedHighlight { last_use: tick, lines });
+    }
+
+    /// 缓存 HTML 展开源码块的词法高亮结果，根除逐行重复调用 `highlight_block` 的 $O(L^2)$ 退化。
+    pub fn html_highlight(&self, range: Range<usize>) -> Rc<Vec<Vec<HighlightToken>>> {
+        let (doc, _) = self.view();
+        let start = range.start.min(doc.len());
+        let end = range.end.min(doc.len()).max(start);
+        let key = HighlightCacheKey {
+            content_hash: Self::hash_doc_range(doc, start..end),
+            content_len: end - start,
+            fenced: false,
+            language: Some("html".to_owned()),
+        };
+        if let Some(entry) = self.highlights.borrow_mut().get_mut(&key) {
+            let tick = self.highlight_clock.get().wrapping_add(1);
+            self.highlight_clock.set(tick);
+            entry.last_use = tick;
+            return entry.lines.clone();
+        }
+        let content = doc.slice(start..end);
+        let lines = Rc::new(highlight_block(Some("html"), &content));
+        self.insert_highlight_lru(key, lines.clone());
+        lines
     }
 
     /// 判断指定 `<details>` 块起点是否被用户切换（与 HTML `open` 属性异或得当前展开态）。
@@ -998,27 +1179,24 @@ impl EditorState {
             }
             lines
         };
-        if let Some(ime) = &self.composition {
-            let content = ime.view.slice(block.content.clone());
-            return Rc::new(highlight_content(&content));
+        let (doc, _) = self.view();
+        let start = block.content.start.min(doc.len());
+        let end = block.content.end.min(doc.len()).max(start);
+        let key = HighlightCacheKey {
+            content_hash: Self::hash_doc_range(doc, start..end),
+            content_len: end - start,
+            fenced: block.fenced,
+            language: block.language.clone(),
+        };
+        if let Some(entry) = self.highlights.borrow_mut().get_mut(&key) {
+            let tick = self.highlight_clock.get().wrapping_add(1);
+            self.highlight_clock.set(tick);
+            entry.last_use = tick;
+            return entry.lines.clone();
         }
-        let revision = self.doc.revision();
-        if let Some(cached) = self.highlights.borrow().get(&block.range.start)
-            && cached.revision == revision
-        {
-            return cached.lines.clone();
-        }
-        let content = self.doc.slice(block.content.clone());
+        let content = doc.slice(start..end);
         let lines = Rc::new(highlight_content(&content));
-        let mut cache = self.highlights.borrow_mut();
-        cache.retain(|_, entry| entry.revision == revision);
-        cache.insert(
-            block.range.start,
-            CachedHighlight {
-                revision,
-                lines: lines.clone(),
-            },
-        );
+        self.insert_highlight_lru(key, lines.clone());
         lines
     }
 
@@ -1555,14 +1733,14 @@ mod tests {
 
         // 空列表边界
         let empty = super::HeightTable::from_estimates(Vec::new());
-        assert_eq!(empty.offsets(), &[0.0]);
+        assert_eq!(empty.snapshot_offsets(), vec![0.0]);
         let empty_mapped = empty.list_offset_for_y(100.0);
         assert_eq!(empty_mapped.item_ix, 0);
         assert_eq!(empty_mapped.offset_in_item, px(0.));
 
         // 前缀和单调性与双向映射
         let mut table = super::HeightTable::from_estimates(vec![60.0, 40.0, 110.0, 90.0]);
-        let offsets = table.offsets().to_vec();
+        let offsets = table.snapshot_offsets();
         assert_eq!(offsets, vec![0.0, 60.0, 100.0, 210.0, 300.0]);
 
         // 负值与超界值均安全钳制，中间值精确回映射
@@ -1589,7 +1767,7 @@ mod tests {
         assert!(!table.is_measured(1));
         assert!(table.is_measured(2));
         assert_eq!(table.height(2), Some(320.0));
-        for w in table.offsets().windows(2) {
+        for w in table.snapshot_offsets().windows(2) {
             assert!(w[1] >= w[0]);
         }
 

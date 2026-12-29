@@ -7,6 +7,7 @@ use pumice_core::{AlertKind, BlockKind, Markdown, MathKind, Style as MarkdownSty
 
 use super::EditorView;
 use crate::features::table;
+
 /// 编辑器工具栏所需的当前块语义种类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolbarBlockKind {
@@ -103,7 +104,11 @@ impl Default for EditorToolbarSnapshot {
 }
 
 /// O(log N) 零拷贝判断光标是否落在文档块级范围内，语义与 `pumice_core::span_contains_caret` 一致。
-pub(super) fn doc_span_contains_caret(doc: &pumice_core::Document, span: &Range<usize>, at: usize) -> bool {
+pub(super) fn doc_span_contains_caret(
+    doc: &pumice_core::Document,
+    span: &Range<usize>,
+    at: usize,
+) -> bool {
     if span.is_empty() {
         return at == span.start;
     }
@@ -115,33 +120,69 @@ pub(super) fn doc_span_contains_caret(doc: &pumice_core::Document, span: &Range<
     }
 }
 
-/// 零拷贝判断光标是否落在字面块（代码块、公式块、HTML 块、Front Matter）或水平分割线内。
+/// 按起点有序的区间表二分探测是否包含光标偏移 `at`（O(log N)）。
+fn sorted_span_contains_caret<'a, T>(
+    doc: &pumice_core::Document,
+    items: &'a [T],
+    at: usize,
+    range_of: impl Fn(&T) -> &Range<usize>,
+) -> Option<&'a T> {
+    let idx = items.partition_point(|item| range_of(item).start <= at);
+    if idx == 0 {
+        return None;
+    }
+    let item = &items[idx - 1];
+    doc_span_contains_caret(doc, range_of(item), at).then_some(item)
+}
+
+/// 在 `md.blocks` 中按行定位包含 `at` 的指定块种类（利用 `blocks_at_line` 的 O(log N) 剪枝）。
+fn block_of_kind_at<'a>(
+    doc: &pumice_core::Document,
+    md: &'a Markdown,
+    at: usize,
+    kind: BlockKind,
+) -> Option<&'a pumice_core::Block> {
+    let line = doc.line_at(at.min(doc.len()));
+    md.blocks_at_line(line)
+        .into_iter()
+        .find(|b| b.kind == kind && doc_span_contains_caret(doc, &b.range, at))
+}
+
+/// O(log N) 判断光标是否落在字面块（代码块、公式块、HTML 块、Front Matter）或水平分割线内。
 fn doc_is_in_literal_or_hr(doc: &pumice_core::Document, md: &Markdown, at: usize) -> bool {
-    md.code_blocks
-        .iter()
-        .any(|cb| doc_span_contains_caret(doc, &cb.range, at))
-        || md
-            .math
-            .iter()
-            .any(|m| m.kind == MathKind::Display && doc_span_contains_caret(doc, &m.range, at))
-        || md
-            .html_blocks
-            .iter()
-            .any(|hb| doc_span_contains_caret(doc, &hb.range, at))
+    sorted_span_contains_caret(doc, &md.code_blocks, at, |cb| &cb.range).is_some()
+        || sorted_span_contains_caret(doc, &md.math, at, |m| &m.range)
+            .is_some_and(|m| m.kind == MathKind::Display)
+        || sorted_span_contains_caret(doc, &md.html_blocks, at, |hb| &hb.range).is_some()
         || md
             .front_matter
             .as_ref()
             .is_some_and(|r| doc_span_contains_caret(doc, r, at))
-        || md
-            .blocks
-            .iter()
-            .any(|b| b.kind == BlockKind::Rule && doc_span_contains_caret(doc, &b.range, at))
+        || block_of_kind_at(doc, md, at, BlockKind::Rule).is_some()
 }
 
 impl EditorView {
     /// 供底部浮动工具栏读取当前光标处的块类型与行内/块级激活态（兼容实时/源码/表格态）。
     pub fn toolbar_snapshot(&self, _cx: &App) -> EditorToolbarSnapshot {
         let (doc, sel) = self.editor.view();
+        let cache_key = super::state::ToolbarCacheKey {
+            doc_revision: self.editor.doc.revision(),
+            parsed_revision: self.editor.parsed_revision,
+            generation: self.editor.generation,
+            selection: sel,
+            source: self.editor.source,
+            readonly: self.readonly,
+            table_selected_start: self.table.selected.as_ref().map(|s| s.start),
+            line_wise_copy_cut: self.editor_settings.line_wise_copy_cut,
+            composing: self.editor.composition.is_some(),
+        };
+        if let Some((key, cached)) = *self.editor.toolbar_cache.borrow()
+            && key == cache_key
+            && !cache_key.composing
+        {
+            return cached;
+        }
+
         let selected = sel.range();
         let at = selected.start.min(doc.len());
         let end = selected.end.min(doc.len());
@@ -163,28 +204,25 @@ impl EditorView {
             snap.in_table = true;
             snap.block_disabled = true;
             if let Some(md) = self.editor.view_syntax() {
-                let end_probe = if end > at { end - 1 } else { at };
-                for span in &md.inline_spans {
-                    let hit = if at == end {
-                        span.owner.start <= at && at <= span.owner.end
-                    } else {
-                        span.owner.start <= at && end_probe < span.owner.end
-                    };
-                    if hit {
-                        match span.kind {
-                            MarkdownStyle::Strong => snap.bold = true,
-                            MarkdownStyle::Emphasis => snap.italic = true,
-                            MarkdownStyle::Underline => snap.underline = true,
-                            MarkdownStyle::Code => snap.code = true,
-                            MarkdownStyle::Strike => snap.strike = true,
-                            MarkdownStyle::Highlight => snap.highlight = true,
-                            MarkdownStyle::Superscript => snap.superscript = true,
-                            MarkdownStyle::Subscript => snap.subscript = true,
-                            MarkdownStyle::Link => snap.link = true,
-                            _ => {}
-                        }
+                let (probe_end, strict_end) =
+                    if end > at { (end - 1, true) } else { (at, false) };
+                for span in md.inline_spans_enclosing(at, probe_end, strict_end) {
+                    match span.kind {
+                        MarkdownStyle::Strong => snap.bold = true,
+                        MarkdownStyle::Emphasis => snap.italic = true,
+                        MarkdownStyle::Underline => snap.underline = true,
+                        MarkdownStyle::Code => snap.code = true,
+                        MarkdownStyle::Strike => snap.strike = true,
+                        MarkdownStyle::Highlight => snap.highlight = true,
+                        MarkdownStyle::Superscript => snap.superscript = true,
+                        MarkdownStyle::Subscript => snap.subscript = true,
+                        MarkdownStyle::Link => snap.link = true,
+                        _ => {}
                     }
                 }
+            }
+            if !cache_key.composing {
+                *self.editor.toolbar_cache.borrow_mut() = Some((cache_key, snap));
             }
             return snap;
         }
@@ -196,73 +234,51 @@ impl EditorView {
                 .front_matter
                 .as_ref()
                 .is_some_and(|r| doc_span_contains_caret(doc, r, at));
-            snap.in_footnote_or_link_def = md
-                .footnote_defs
-                .iter()
-                .any(|d| doc_span_contains_caret(doc, &d.range, at))
-                || md
-                    .link_defs
-                    .iter()
-                    .any(|d| doc_span_contains_caret(doc, &d.range, at));
+            snap.in_footnote_or_link_def =
+                sorted_span_contains_caret(doc, &md.footnote_defs, at, |d| &d.range).is_some()
+                    || sorted_span_contains_caret(doc, &md.link_defs, at, |d| &d.range).is_some();
 
             let end_probe = if end > at { end - 1 } else { at };
             inside_literal_or_hr = doc_is_in_literal_or_hr(doc, md, at)
                 || (end > at && doc_is_in_literal_or_hr(doc, md, end_probe));
             if !inside_literal_or_hr {
-                let check_inline = |kind: MarkdownStyle| -> bool {
-                    md.inline_spans.iter().any(|s| {
-                        s.kind == kind && s.owner.start <= at && end <= s.owner.end
-                    })
-                };
-                snap.bold = check_inline(MarkdownStyle::Strong);
-                snap.italic = check_inline(MarkdownStyle::Emphasis);
-                snap.underline = check_inline(MarkdownStyle::Underline);
-                snap.code = check_inline(MarkdownStyle::Code);
-                snap.strike = check_inline(MarkdownStyle::Strike);
-                snap.highlight = check_inline(MarkdownStyle::Highlight);
-                snap.superscript = check_inline(MarkdownStyle::Superscript);
-                snap.subscript = check_inline(MarkdownStyle::Subscript);
-                snap.link = check_inline(MarkdownStyle::Link);
+                for span in md.inline_spans_enclosing(at, end, false) {
+                    match span.kind {
+                        MarkdownStyle::Strong => snap.bold = true,
+                        MarkdownStyle::Emphasis => snap.italic = true,
+                        MarkdownStyle::Underline => snap.underline = true,
+                        MarkdownStyle::Code => snap.code = true,
+                        MarkdownStyle::Strike => snap.strike = true,
+                        MarkdownStyle::Highlight => snap.highlight = true,
+                        MarkdownStyle::Superscript => snap.superscript = true,
+                        MarkdownStyle::Subscript => snap.subscript = true,
+                        MarkdownStyle::Link => snap.link = true,
+                        _ => {}
+                    }
+                }
             }
 
-            if md
-                .code_blocks
-                .iter()
-                .any(|cb| doc_span_contains_caret(doc, &cb.range, at))
-            {
+            if sorted_span_contains_caret(doc, &md.code_blocks, at, |cb| &cb.range).is_some() {
                 snap.block = ToolbarBlockKind::Code;
-            } else if md.math.iter().any(|m| {
-                m.kind == MathKind::Display && doc_span_contains_caret(doc, &m.range, at)
-            }) {
-                snap.block = ToolbarBlockKind::Math;
-            } else if md
-                .tables
-                .iter()
-                .any(|t| doc_span_contains_caret(doc, t, at))
+            } else if sorted_span_contains_caret(doc, &md.math, at, |m| &m.range)
+                .is_some_and(|m| m.kind == MathKind::Display)
             {
+                snap.block = ToolbarBlockKind::Math;
+            } else if sorted_span_contains_caret(doc, &md.tables, at, |t| t).is_some() {
                 snap.block = ToolbarBlockKind::Table;
                 snap.in_table = true;
                 snap.block_disabled = true;
-            } else if let Some(h) = md
-                .headings
-                .iter()
-                .find(|h| doc_span_contains_caret(doc, &h.range, at))
+            } else if let Some(h) =
+                sorted_span_contains_caret(doc, &md.headings, at, |h| &h.range)
             {
                 snap.block = ToolbarBlockKind::Heading(h.level);
-            } else if md
-                .blocks
-                .iter()
-                .any(|b| b.kind == BlockKind::Rule && doc_span_contains_caret(doc, &b.range, at))
-            {
+            } else if block_of_kind_at(doc, md, at, BlockKind::Rule).is_some() {
                 snap.block = ToolbarBlockKind::Rule;
             }
 
             // 仅在非字面块内检查引用块与 GFM Alert 警告块。
             if !inside_literal_or_hr
-                && let Some(qb) = md
-                    .blocks
-                    .iter()
-                    .find(|b| b.kind == BlockKind::Quote && doc_span_contains_caret(doc, &b.range, at))
+                && let Some(qb) = block_of_kind_at(doc, md, at, BlockKind::Quote)
             {
                 snap.quote = true;
                 if let Some(alert) = md.alert_for_quote(qb.range.start)
@@ -308,6 +324,9 @@ impl EditorView {
             }
         }
 
+        if !cache_key.composing {
+            *self.editor.toolbar_cache.borrow_mut() = Some((cache_key, snap));
+        }
         snap
     }
 

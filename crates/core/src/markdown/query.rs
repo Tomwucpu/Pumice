@@ -289,26 +289,41 @@ impl Markdown {
             .map(|heading| heading.range.start)
     }
 
-    /// 命中包含该偏移的链接。
+    /// 命中包含该偏移的链接（利用 `link_ends` 前缀最大终点剪枝，未命中提前终止）。
     pub fn link_at(&self, offset: usize) -> Option<&Link> {
         let index = self
             .links
             .partition_point(|link| link.range.start <= offset);
-        self.links[..index]
-            .iter()
-            .rev()
-            .find(|link| offset < link.range.end)
+        for k in (0..index).rev() {
+            if self.link_ends.get(k).is_some_and(|&end| end <= offset) {
+                break;
+            }
+            if offset < self.links[k].range.end {
+                return Some(&self.links[k]);
+            }
+        }
+        None
     }
 
-    /// 命中包含该偏移的脚注引用 `[^label]`（半开区间 `[start, end)`，亦兼容末尾命中）。
+    /// 命中包含该偏移的脚注引用 `[^label]`（半开区间 `[start, end)`，利用前缀最大终点剪枝）。
     pub fn footnote_ref_at(&self, offset: usize) -> Option<&FootnoteRefSpan> {
         let index = self
             .footnote_refs
             .partition_point(|r| r.range.start <= offset);
-        self.footnote_refs[..index]
-            .iter()
-            .rev()
-            .find(|r| r.range.start <= offset && offset < r.range.end)
+        for k in (0..index).rev() {
+            if self
+                .footnote_ref_ends
+                .get(k)
+                .is_some_and(|&end| end <= offset)
+            {
+                break;
+            }
+            let r = &self.footnote_refs[k];
+            if r.range.start <= offset && offset < r.range.end {
+                return Some(r);
+            }
+        }
+        None
     }
 
     /// 按归一化标签键查找脚注定义（取首个匹配，对齐 Typora）。
@@ -317,15 +332,59 @@ impl Markdown {
         self.footnote_defs.iter().find(|def| def.key == norm)
     }
 
-    /// 命中包含该偏移的脚注定义块。
+    /// 命中包含该偏移的脚注定义块（利用前缀最大终点剪枝）。
     pub fn footnote_def_at(&self, offset: usize) -> Option<&FootnoteDefSpan> {
         let index = self
             .footnote_defs
             .partition_point(|def| def.range.start <= offset);
-        self.footnote_defs[..index]
-            .iter()
-            .rev()
-            .find(|def| def.range.start <= offset && offset <= def.range.end)
+        for k in (0..index).rev() {
+            if self
+                .footnote_def_ends
+                .get(k)
+                .is_some_and(|&end| end < offset)
+            {
+                break;
+            }
+            let def = &self.footnote_defs[k];
+            if def.range.start <= offset && offset <= def.range.end {
+                return Some(def);
+            }
+        }
+        None
+    }
+
+    /// 利用前缀最大终点剪枝枚举所有包裹 `[start, end]` 的行内定界符（供工具栏 O(log N) 状态探测）。
+    pub fn inline_spans_enclosing(
+        &self,
+        start: usize,
+        end: usize,
+        strict_end: bool,
+    ) -> Vec<&super::model::InlineSpan> {
+        let idx = self
+            .inline_spans
+            .partition_point(|s| s.owner.start <= start);
+        let mut out = Vec::new();
+        for k in (0..idx).rev() {
+            if self.inline_span_ends.get(k).is_some_and(|&max_end| {
+                if strict_end {
+                    max_end <= end
+                } else {
+                    max_end < end
+                }
+            }) {
+                break;
+            }
+            let span = &self.inline_spans[k];
+            let ok = if strict_end {
+                end < span.owner.end
+            } else {
+                end <= span.owner.end
+            };
+            if span.owner.start <= start && ok {
+                out.push(span);
+            }
+        }
+        out
     }
 
     /// 判断 `offset` 是否落在脚注定义块（含多段落续行与内嵌块）内部。
@@ -610,10 +669,20 @@ impl Markdown {
             .take_while(move |picture| !span.is_empty() && picture.range.start < span.end)
     }
 
-    /// 遍历完整包裹该区间的链接（例如行内图片的外层链接）。
+    /// 遍历完整包裹该区间的链接（利用 `link_ends` 前缀最大终点剪枝）。
     pub fn links_enclosing<'a>(&'a self, span: &'a Span) -> impl Iterator<Item = &'a Link> + 'a {
         let end = self.links.partition_point(|link| link.range.start <= span.start);
-        self.links[..end].iter().rev().filter(|link| span.end <= link.range.end)
+        (0..end)
+            .rev()
+            .take_while(move |&k| {
+                self.link_ends
+                    .get(k)
+                    .is_none_or(|&max_end| max_end >= span.end)
+            })
+            .filter_map(move |k| {
+                let link = &self.links[k];
+                (span.end <= link.range.end).then_some(link)
+            })
     }
 
     /// 实时模式下若该行存在由渲染层缩进替代的列表行首缩进空白，返回其绝对字节区间。

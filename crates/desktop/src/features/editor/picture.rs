@@ -42,12 +42,22 @@ impl PicturePreviewBounds {
     }
 }
 
+/// `data:` URI 的解码字节、尺寸与资源键缓存，避免每帧重复执行 Base64 解码与头探测。
+#[derive(Clone)]
+pub struct CachedDataUri {
+    pub mime: String,
+    pub bytes: Arc<Vec<u8>>,
+    pub resource: Resource,
+    pub size: Option<(u32, u32)>,
+}
+
 /// 编辑器内图片选中、尺寸探测、真实绘制框、解码缓存与灯箱的统一运行态容器。
 pub(super) struct PictureRuntimeState {
     pub(super) selected: Option<PictureEdit>,
     /// 用户通过 `Esc` 或点击左右留白显式收起的图片起点（在下次点击该图或移动光标/编辑时清除）。
     pub(super) dismissed: Option<usize>,
     pub(super) sizes: RefCell<HashMap<PathBuf, Option<(u32, u32)>>>,
+    pub(super) data_uris: RefCell<HashMap<u64, Option<CachedDataUri>>>,
     pub(super) probing: RefCell<HashSet<PathBuf>>,
     pub(super) pending_probes: RefCell<Vec<PathBuf>>,
     pub(super) probe_scheduled: Cell<bool>,
@@ -70,6 +80,7 @@ impl PictureRuntimeState {
             selected: None,
             dismissed: None,
             sizes: RefCell::new(HashMap::new()),
+            data_uris: RefCell::new(HashMap::new()),
             probing: RefCell::new(HashSet::new()),
             pending_probes: RefCell::new(Vec::new()),
             probe_scheduled: Cell::new(false),
@@ -97,6 +108,7 @@ impl PictureRuntimeState {
     /// 文档路径变更时清空本地尺寸与框缓存，供重新探测。
     pub(super) fn clear_for_path_change(&self) {
         self.sizes.borrow_mut().clear();
+        self.data_uris.borrow_mut().clear();
         self.probing.borrow_mut().clear();
         self.boxes.borrow_mut().clear();
         self.preview_bounds.borrow_mut().clear();
@@ -107,6 +119,7 @@ impl PictureRuntimeState {
         self.selected = None;
         self.dismissed = None;
         self.sizes.borrow_mut().clear();
+        self.data_uris.borrow_mut().clear();
         self.probing.borrow_mut().clear();
         self.pending_probes.borrow_mut().clear();
         self.boxes.borrow_mut().clear();
@@ -130,6 +143,10 @@ const SVG_SCALE_FACTOR: f32 = 2.0;
 /// 宿主编辑器需提供图片路径解析、尺寸查询、图片缓存与选区聚焦能力。
 pub trait PictureHost: Sized + 'static {
     fn resolve_picture(&self, target: &str) -> Option<ResolvedPicture>;
+    /// 可选的 `data:` URI 缓存查询；返回 `Some(result)` 表示宿主已缓存解码结果与资源键。
+    fn resolve_data_uri(&self, _target: &str) -> Option<Option<CachedDataUri>> {
+        None
+    }
     fn image_cache(&self) -> &Entity<EditorImageCache>;
     fn slice_doc(&self, range: Range<usize>) -> String;
     fn zoom_scale(&self) -> f32;
@@ -193,24 +210,54 @@ impl PictureStatus {
     }
 }
 
-enum CacheEntry {
-    Loading,
-    Loaded(Result<DecodedPicture, ImageCacheError>),
+/// 图片解码缓存的像素字节上限（约 192 MiB）与条目数上限，超出后按 LRU 释放旧图纹理。
+const MAX_IMAGE_CACHE_BYTES: usize = 192 * 1024 * 1024;
+const MAX_IMAGE_CACHE_ITEMS: usize = 256;
+
+fn decoded_picture_bytes(decoded: &DecodedPicture) -> usize {
+    let frames = decoded.image.frame_count().max(1);
+    let sz = decoded.image.size(0);
+    let w = sz.width.0.max(1) as usize;
+    let h = sz.height.0.max(1) as usize;
+    w.saturating_mul(h)
+        .saturating_mul(4)
+        .saturating_mul(frames)
+        .max(4096)
 }
 
-/// 编辑器私有图片缓存：统一缓存本地文件与远程 HTTP(S) 图片的解码结果及真实逻辑尺寸。
+enum CacheEntry {
+    Loading {
+        last_used: Cell<u64>,
+    },
+    Loaded {
+        result: Result<DecodedPicture, ImageCacheError>,
+        bytes: usize,
+        last_used: Cell<u64>,
+    },
+}
+
+/// 编辑器私有图片缓存：统一缓存本地文件与远程 HTTP(S) 图片的解码结果及真实逻辑尺寸，带 LRU 字节预算。
 pub struct EditorImageCache {
     items: HashMap<u64, CacheEntry>,
+    total_bytes: usize,
+    access_clock: Cell<u64>,
 }
 
 impl EditorImageCache {
     pub fn new(cx: &mut App) -> Entity<Self> {
         let entity = cx.new(|_| Self {
             items: HashMap::new(),
+            total_bytes: 0,
+            access_clock: Cell::new(0),
         });
         cx.observe_release(&entity, |cache, cx| {
+            cache.total_bytes = 0;
             for (_, entry) in std::mem::take(&mut cache.items) {
-                if let CacheEntry::Loaded(Ok(decoded)) = entry {
+                if let CacheEntry::Loaded {
+                    result: Ok(decoded),
+                    ..
+                } = entry
+                {
                     cx.drop_image(decoded.image, None);
                 }
             }
@@ -219,9 +266,20 @@ impl EditorImageCache {
         entity
     }
 
+    fn next_stamp(&self) -> u64 {
+        let next = self.access_clock.get().wrapping_add(1);
+        self.access_clock.set(next);
+        next
+    }
+
     pub fn clear(&mut self, window: &mut Window, cx: &mut App) {
+        self.total_bytes = 0;
         for (_, entry) in std::mem::take(&mut self.items) {
-            if let CacheEntry::Loaded(Ok(decoded)) = entry {
+            if let CacheEntry::Loaded {
+                result: Ok(decoded),
+                ..
+            } = entry
+            {
                 cx.drop_image(decoded.image, Some(window));
             }
         }
@@ -229,10 +287,90 @@ impl EditorImageCache {
 
     pub fn peek(&self, resource: &Resource) -> Option<PictureCacheState> {
         let key = resource_hash(resource);
-        match self.items.get(&key)? {
-            CacheEntry::Loading => Some(PictureCacheState::Loading),
-            CacheEntry::Loaded(Ok(decoded)) => Some(PictureCacheState::Ready(decoded.clone())),
-            CacheEntry::Loaded(Err(_)) => Some(PictureCacheState::Failed),
+        let entry = self.items.get(&key)?;
+        let stamp = self.next_stamp();
+        match entry {
+            CacheEntry::Loading { last_used } => {
+                last_used.set(stamp);
+                Some(PictureCacheState::Loading)
+            }
+            CacheEntry::Loaded {
+                result, last_used, ..
+            } => {
+                last_used.set(stamp);
+                match result {
+                    Ok(decoded) => Some(PictureCacheState::Ready(decoded.clone())),
+                    Err(_) => Some(PictureCacheState::Failed),
+                }
+            }
+        }
+    }
+
+    fn mark_loading(&mut self, key: u64) {
+        let stamp = self.next_stamp();
+        self.items.insert(
+            key,
+            CacheEntry::Loading {
+                last_used: Cell::new(stamp),
+            },
+        );
+    }
+
+    fn insert_loaded(
+        &mut self,
+        key: u64,
+        result: Result<DecodedPicture, ImageCacheError>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let bytes = result.as_ref().map_or(0, decoded_picture_bytes);
+        let stamp = self.next_stamp();
+        if let Some(CacheEntry::Loaded {
+            result: old_res,
+            bytes: old_bytes,
+            ..
+        }) = self.items.insert(
+            key,
+            CacheEntry::Loaded {
+                result,
+                bytes,
+                last_used: Cell::new(stamp),
+            },
+        ) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+            if let Ok(decoded) = old_res {
+                cx.drop_image(decoded.image, Some(window));
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.evict_to_budget(key, window, cx);
+    }
+
+    fn evict_to_budget(&mut self, protected: u64, window: &mut Window, cx: &mut App) {
+        while self.total_bytes > MAX_IMAGE_CACHE_BYTES || self.items.len() > MAX_IMAGE_CACHE_ITEMS {
+            let oldest = self
+                .items
+                .iter()
+                .filter_map(|(&key, entry)| match entry {
+                    CacheEntry::Loaded { last_used, .. } if key != protected => {
+                        Some((key, last_used.get()))
+                    }
+                    _ => None,
+                })
+                .min_by_key(|&(_, stamp)| stamp)
+                .map(|(key, _)| key);
+            let Some(evict_key) = oldest else {
+                break;
+            };
+            if let Some(CacheEntry::Loaded {
+                result, bytes, ..
+            }) = self.items.remove(&evict_key)
+            {
+                self.total_bytes = self.total_bytes.saturating_sub(bytes);
+                if let Ok(decoded) = result {
+                    cx.drop_image(decoded.image, Some(window));
+                }
+            }
         }
     }
 }
@@ -279,14 +417,19 @@ impl Asset for LocalPictureAsset {
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
-        let probed = if is_svg {
-            None
-        } else {
-            pumice_storage::image_size(path.as_ref())
-        };
+        // 文件头探测迁移到后台线程并与解码并发执行，避免在 UI 线程触发同步磁盘 I/O。
+        let probe_task = (!is_svg).then(|| {
+            let probe_path = path.clone();
+            cx.background_executor()
+                .spawn(async move { pumice_storage::image_size(probe_path.as_ref()) })
+        });
         let fut = ImageAssetLoader::load(Resource::Path(path), cx);
         async move {
             let image = fut.await?;
+            let probed = match probe_task {
+                Some(task) => task.await,
+                None => None,
+            };
             let logical_size = probed.unwrap_or_else(|| {
                 let sz = image.size(0);
                 let (w, h) = (sz.width.0.max(1) as f32, sz.height.0.max(1) as f32);
@@ -419,6 +562,19 @@ fn decode_picture_bytes(
 
 /// 查询图片当前解码状态，不做任何阻塞 I/O；未缓存且可解析时返回 `Loading`。
 pub fn peek_picture_status<H: PictureHost>(host: &H, target: &str, cx: &App) -> PictureStatus {
+    if target.trim_start().starts_with("data:")
+        && let Some(cached) = host.resolve_data_uri(target)
+    {
+        let Some(entry) = cached else {
+            return PictureStatus::Failed;
+        };
+        let cache = host.image_cache().read(cx);
+        return match cache.peek(&entry.resource) {
+            Some(PictureCacheState::Ready(decoded)) => PictureStatus::Ready(decoded),
+            Some(PictureCacheState::Failed) => PictureStatus::Failed,
+            Some(PictureCacheState::Loading) | None => PictureStatus::Loading,
+        };
+    }
     let Some(resolved) = host.resolve_picture(target) else {
         return PictureStatus::Failed;
     };
@@ -435,19 +591,27 @@ pub fn peek_picture_status<H: PictureHost>(host: &H, target: &str, cx: &App) -> 
     }
 }
 
+enum LoaderSource {
+    Resolved(ResolvedPicture),
+    CachedData(CachedDataUri),
+}
+
 /// 零尺寸异步加载触发元素：用于在仅显示源文本（不挂载 `img(...)`）期间驱动 `EditorImageCache` 拉取与解码。
 pub fn picture_loader_element<H: PictureHost>(host: &H, target: &str) -> Option<AnyElement> {
-    let resolved = host.resolve_picture(target)?;
+    let source = if target.trim_start().starts_with("data:")
+        && let Some(cached) = host.resolve_data_uri(target)
+    {
+        LoaderSource::CachedData(cached?)
+    } else {
+        LoaderSource::Resolved(host.resolve_picture(target)?)
+    };
     let cache = host.image_cache().clone();
-    Some(
-        PictureLoader { cache, resolved }
-            .into_any_element(),
-    )
+    Some(PictureLoader { cache, source }.into_any_element())
 }
 
 struct PictureLoader {
     cache: Entity<EditorImageCache>,
-    resolved: ResolvedPicture,
+    source: LoaderSource,
 }
 
 impl IntoElement for PictureLoader {
@@ -495,15 +659,15 @@ impl Element for PictureLoader {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let cache = &self.cache;
-        match &self.resolved {
-            ResolvedPicture::Local(path) => {
+        match &self.source {
+            LoaderSource::Resolved(ResolvedPicture::Local(path)) => {
                 let path_arc: Arc<Path> = Arc::from(path.as_path());
                 let resource = Resource::Path(path_arc.clone());
                 let _ = ensure_cached_image(cache, &resource, window, cx, |window, cx| {
                     window.use_asset::<AssetLogger<LocalPictureAsset>>(&path_arc, cx)
                 });
             }
-            ResolvedPicture::Remote(uri) => {
+            LoaderSource::Resolved(ResolvedPicture::Remote(uri)) => {
                 let uri_shared = SharedUri::from(uri.clone());
                 let resource = Resource::Uri(uri_shared.clone());
                 let _ = ensure_cached_image(cache, &resource, window, cx, |window, cx| {
@@ -516,13 +680,22 @@ impl Element for PictureLoader {
                     }
                 });
             }
-            ResolvedPicture::DataUri { mime, bytes } => {
+            LoaderSource::Resolved(ResolvedPicture::DataUri { mime, bytes }) => {
                 let resource = data_uri_resource(mime, bytes);
                 let key = BytesDecodeSource {
                     mime: Some(mime.clone()),
                     bytes: Arc::new(bytes.clone()),
                 };
                 let _ = ensure_cached_image(cache, &resource, window, cx, |window, cx| {
+                    window.use_asset::<AssetLogger<BytesDecodeAsset>>(&key, cx)
+                });
+            }
+            LoaderSource::CachedData(cached) => {
+                let key = BytesDecodeSource {
+                    mime: Some(cached.mime.clone()),
+                    bytes: cached.bytes.clone(),
+                };
+                let _ = ensure_cached_image(cache, &cached.resource, window, cx, |window, cx| {
                     window.use_asset::<AssetLogger<BytesDecodeAsset>>(&key, cx)
                 });
             }
@@ -919,7 +1092,7 @@ pub fn append_picture_decorations<H: PictureHost>(
     line
 }
 
-fn data_uri_resource(mime: &str, bytes: &[u8]) -> Resource {
+pub(super) fn data_uri_resource(mime: &str, bytes: &[u8]) -> Resource {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     mime.hash(&mut hasher);
     bytes.hash(&mut hasher);
@@ -985,23 +1158,30 @@ fn ensure_cached_image(
     fetch: impl FnOnce(&mut Window, &mut App) -> Option<Result<DecodedPicture, ImageCacheError>>,
 ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
     let key = resource_hash(resource);
-    if let Some(result) = cache.read(cx).items.get(&key).and_then(|entry| match entry {
-        CacheEntry::Loading => None,
-        CacheEntry::Loaded(res) => Some(res.clone().map(|d| d.image)),
-    }) {
-        return Some(result);
+    {
+        let reader = cache.read(cx);
+        if let Some(CacheEntry::Loaded {
+            result, last_used, ..
+        }) = reader.items.get(&key)
+        {
+            last_used.set(reader.next_stamp());
+            return Some(result.clone().map(|d| d.image));
+        }
     }
 
     let notify_view = window.current_view();
-    if !matches!(cache.read(cx).items.get(&key), Some(CacheEntry::Loading)) {
+    if !matches!(
+        cache.read(cx).items.get(&key),
+        Some(CacheEntry::Loading { .. })
+    ) {
         cache.update(cx, |this, _| {
-            this.items.insert(key, CacheEntry::Loading);
+            this.mark_loading(key);
         });
     }
 
     if let Some(res) = fetch(window, cx) {
-        cache.update(cx, |this, _| {
-            this.items.insert(key, CacheEntry::Loaded(res.clone()));
+        cache.update(cx, |this, cx| {
+            this.insert_loaded(key, res.clone(), window, cx);
         });
         window.on_next_frame(move |_, cx| {
             cx.notify(notify_view);

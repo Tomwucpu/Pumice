@@ -103,15 +103,21 @@ fn execute_draft_write(
     if !gate.is_current(seq) {
         return Ok(false);
     }
-    if let Some(old_path) = handoff_from {
-        store.handoff_pending_tab_draft(key.0, key.1, old_path, draft)?;
-    } else {
-        store.save_tab_draft(key.0, key.1, draft)?;
+    match (handoff_from, archive_name) {
+        (Some(old_path), Some(archive)) => {
+            store.handoff_pending_tab_draft_with_archive(key.0, key.1, old_path, draft, archive)?;
+        }
+        (None, Some(archive)) => {
+            store.save_tab_draft_with_archive(key.0, key.1, draft, archive)?;
+        }
+        (Some(old_path), None) => {
+            store.handoff_pending_tab_draft(key.0, key.1, old_path, draft)?;
+        }
+        (None, None) => {
+            store.save_tab_draft(key.0, key.1, draft)?;
+        }
     }
     gate.last_written_seq.store(seq, Ordering::Release);
-    if let Some(archive) = archive_name {
-        let _ = store.write_draft_archive(archive, &draft.source, draft.bom);
-    }
     Ok(true)
 }
 
@@ -339,6 +345,31 @@ pub struct TabDocState {
     pub open_task: Option<Task<()>>,
 }
 
+/// 供手动保存与后台异步自动保存共用的无锁快照写盘函数（单次流式冲突校验 + 单次 SHA-256）。
+pub fn save_snapshot_detached(
+    orig_path: Option<&Path>,
+    orig_hash: Option<[u8; 32]>,
+    bom: bool,
+    pending: &[PendingPicture],
+    images: &ImageSettings,
+    current_text: &str,
+    target: &Path,
+) -> Result<(String, [u8; 32])> {
+    let expected = if orig_path
+        .is_some_and(|path| document_path_key(path) == document_path_key(target))
+    {
+        orig_hash
+    } else {
+        disk_hash(target)?
+    };
+    if !pending.is_empty() && disk_hash(target)? != expected {
+        anyhow::bail!("磁盘文件已更改。请重新载入或另存为。");
+    }
+    let prepared = prepare_pictures(current_text, orig_path, target, pending, images)?;
+    let hash = write_document(target, &prepared, bom, expected)?;
+    Ok((prepared, hash))
+}
+
 impl TabDocState {
     pub fn new(window_id: u64, tab_id: TabId, store: Option<Store>, untitled_index: u32) -> Self {
         Self {
@@ -479,6 +510,72 @@ impl TabDocState {
         self.spawn_draft_write(draft, None, Some(old_path), cx);
     }
 
+    fn spawn_draft_write_snapshot(
+        &mut self,
+        mut draft: Draft,
+        snapshot: pumice_core::Rope,
+        archive_name: Option<String>,
+        handoff_from: Option<PathBuf>,
+        cx: &mut Context<Workspace>,
+    ) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let tab_id = self.tab_id;
+        let key = (self.window_id, tab_id.0);
+        let gate = self.draft_gate.clone();
+        let seq = gate.next_seq();
+        self.draft_write_in_flight = true;
+
+        cx.spawn(async move |weak, cx| {
+            let bg_gate = gate.clone();
+            let bg_handoff = handoff_from.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if !bg_gate.is_current(seq) {
+                        return Ok(false);
+                    }
+                    draft.source = snapshot.to_string();
+                    execute_draft_write(
+                        &bg_gate,
+                        seq,
+                        &store,
+                        key,
+                        &draft,
+                        archive_name.as_deref(),
+                        bg_handoff.as_deref(),
+                    )
+                })
+                .await;
+            _ = weak.update(cx, |this, cx| {
+                let Some(tab) = this.tab_by_id_mut(tab_id) else {
+                    return;
+                };
+                match result {
+                    Ok(true) => {
+                        if let Some(old) = handoff_from
+                            && tab.doc.recovered_draft_path.as_ref() == Some(&old)
+                        {
+                            tab.doc.recovered_draft_path = None;
+                        }
+                        if tab.doc.draft_gate.is_current(seq) {
+                            tab.doc.draft_write_in_flight = false;
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        if tab.doc.draft_gate.is_current(seq) {
+                            tab.doc.draft_write_in_flight = false;
+                            this.note(format!("无法保存恢复草稿：{error:#}"), cx);
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn spawn_draft_write(
         &mut self,
         draft: Draft,
@@ -559,11 +656,14 @@ impl TabDocState {
                     tab.doc.discard_draft(cx);
                     return;
                 }
-                let draft = Draft {
+                // UI 线程仅 O(1) 克隆 Rope 快照，将 `to_string()` 与落盘全部移至后台线程。
+                let snapshot = ed.doc.snapshot();
+                let draft_meta = Draft {
                     path: tab.doc.path.clone(),
                     bom: tab.doc.bom,
                     disk_hash: tab.doc.hash,
-                    source: ed.doc.snapshot().to_string(),
+                    source: String::new(),
+                    content_file: None,
                     pictures: tab.doc.pending.clone(),
                     caret: ed.selection.head,
                 };
@@ -571,13 +671,13 @@ impl TabDocState {
                     .doc
                     .draft_archive_name
                     .get_or_insert_with(|| {
-                        let stem = draft
+                        let stem = draft_meta
                             .path
                             .as_deref()
                             .and_then(Path::file_stem)
                             .and_then(|v| v.to_str())
                             .unwrap_or("未命名");
-                        let ext = draft
+                        let ext = draft_meta
                             .path
                             .as_deref()
                             .and_then(Path::extension)
@@ -587,8 +687,13 @@ impl TabDocState {
                     })
                     .clone();
                 let handoff_from = tab.doc.recovered_draft_path.clone();
-                tab.doc
-                    .spawn_draft_write(draft, Some(archive_name), handoff_from, cx);
+                tab.doc.spawn_draft_write_snapshot(
+                    draft_meta,
+                    snapshot,
+                    Some(archive_name),
+                    handoff_from,
+                    cx,
+                );
             });
         }));
     }
@@ -662,27 +767,15 @@ impl TabDocState {
         current_text: &str,
         target: &Path,
     ) -> Result<(String, [u8; 32])> {
-        let expected = if self
-            .path
-            .as_deref()
-            .is_some_and(|path| document_path_key(path) == document_path_key(target))
-        {
-            self.hash
-        } else {
-            disk_hash(target)?
-        };
-        if disk_hash(target)? != expected {
-            anyhow::bail!("磁盘文件已更改。请重新载入或另存为。");
-        }
-        let prepared = prepare_pictures(
-            current_text,
+        save_snapshot_detached(
             self.path.as_deref(),
-            target,
+            self.hash,
+            self.bom,
             &self.pending,
             images,
-        )?;
-        let hash = write_document(target, &prepared, self.bom, expected)?;
-        Ok((prepared, hash))
+            current_text,
+            target,
+        )
     }
 
     pub fn prepare_picture_insert(
@@ -810,6 +903,7 @@ mod tests {
             bom: false,
             disk_hash: None,
             source: source.into(),
+            content_file: None,
             pictures: Vec::new(),
             caret: 0,
         }

@@ -16,7 +16,10 @@ use super::{
     EditorView,
     code_block,
     layout,
-    math_render::{FormulaImage, Key, MathRenderer, MathTagsMode, Rendered, TagImage},
+    math_render::{
+        FormulaImage, Key, MathRenderer, MathTagsMode, Rendered, TagImage, hash_labels,
+        hash_preamble,
+    },
     offset::{ShiftRule, remap_offset_map, shift_offset, shift_offset_map},
     preview_state::{ERROR_GRACE_DELAY, PreviewState},
     source_reveal::{PREVIEW_GAP, RevealKind},
@@ -26,6 +29,19 @@ use crate::ui::theme::{Theme, metrics};
 /// 每个公式（块级与行内共用）的编辑期保底预览状态（Stale-While-Revalidate）。
 pub(super) type MathPreviewState = PreviewState<FormulaImage, Key>;
 
+/// 文档级宏定义前缀与标签表的缓存，按 `(generation, parsed_revision)` 复用，
+/// 避免每帧为每个可见公式重复拼接 `macro_defs` 与哈希全篇标签。
+struct MathDocContextCache {
+    generation: u64,
+    revision: u64,
+    /// 各条宏定义所在块的起点，用于按公式位置二分定位可见前缀。
+    macro_block_starts: Vec<usize>,
+    /// 累积宏前缀表：`macro_prefixes[k - 1]` 为前 `k` 条宏拼接后的 `(文本, 哈希, 是否含交叉引用)`。
+    macro_prefixes: Vec<(Arc<str>, u64, bool)>,
+    /// 全篇已编号标签列表及其预计算哈希。
+    known_labels: Option<(Arc<[(String, String)]>, u64)>,
+}
+
 /// 编辑器内公式渲染器、编辑态与预览缓存的统一状态容器。
 pub(super) struct MathFeatureState {
     pub(super) renderer: Rc<MathRenderer>,
@@ -33,6 +49,7 @@ pub(super) struct MathFeatureState {
     pub(super) edit: Option<(MathKind, usize)>,
     pub(super) press: Option<usize>,
     pub(super) previews: RefCell<HashMap<usize, MathPreviewState>>,
+    context_cache: RefCell<Option<MathDocContextCache>>,
     pub(super) error_wake_pending: Cell<bool>,
     pub(super) error_timer: Option<Task<()>>,
 }
@@ -45,6 +62,7 @@ impl MathFeatureState {
             edit: None,
             press: None,
             previews: RefCell::new(HashMap::new()),
+            context_cache: RefCell::new(None),
             error_wake_pending: Cell::new(false),
             error_timer: None,
         }
@@ -89,6 +107,7 @@ impl MathFeatureState {
         self.edit = None;
         self.press = None;
         self.previews.borrow_mut().clear();
+        self.context_cache.borrow_mut().take();
         self.error_wake_pending.set(false);
         self.error_timer = None;
     }
@@ -144,6 +163,56 @@ fn formula_tex(doc: &Document, formula: &MathSpan) -> String {
 }
 
 impl EditorView {
+    fn ensure_math_doc_context(&self, doc: &Document, md: &pumice_core::Markdown) {
+        let generation = self.editor.generation;
+        let revision = self.editor.parsed_revision;
+        {
+            let guard = self.math.context_cache.borrow();
+            if guard
+                .as_ref()
+                .is_some_and(|c| c.generation == generation && c.revision == revision)
+            {
+                return;
+            }
+        }
+        let mut macro_block_starts = Vec::with_capacity(md.math_index.macro_defs.len());
+        let mut macro_prefixes = Vec::with_capacity(md.math_index.macro_defs.len());
+        let mut acc = String::new();
+        let mut acc_uses_ref = false;
+        for def in &md.math_index.macro_defs {
+            if def.range.end > doc.len() {
+                continue;
+            }
+            let piece = doc.slice(def.range.clone());
+            let trimmed = piece.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !acc.is_empty() {
+                acc.push('\n');
+            }
+            acc.push_str(trimmed);
+            acc_uses_ref = acc_uses_ref || tex_uses_eq_ref(trimmed);
+            let arc: Arc<str> = Arc::from(acc.as_str());
+            let hash = hash_preamble(Some(arc.as_ref()));
+            macro_block_starts.push(def.block_start);
+            macro_prefixes.push((arc, hash, acc_uses_ref));
+        }
+        let list = md.math_index.known_labels();
+        let known_labels = (!list.is_empty()).then(|| {
+            let arc: Arc<[(String, String)]> = Arc::from(list);
+            let hash = hash_labels(Some(arc.as_ref()));
+            (arc, hash)
+        });
+        *self.math.context_cache.borrow_mut() = Some(MathDocContextCache {
+            generation,
+            revision,
+            macro_block_starts,
+            macro_prefixes,
+            known_labels,
+        });
+    }
+
     pub(super) fn math_key(&self, formula: &MathSpan, em: Pixels, dark: bool) -> Key {
         let (doc, _) = self.editor.view();
         let tex = formula_tex(doc, formula);
@@ -155,6 +224,46 @@ impl EditorView {
         } else {
             0
         };
+        let em_x10 = (f32::from(em) * 10.0).round() as u16;
+        if self.editor.composition.is_none()
+            && let Some(md) = syntax
+        {
+            self.ensure_math_doc_context(doc, md);
+            let guard = self.math.context_cache.borrow();
+            if let Some(ctx) = guard.as_ref() {
+                let count = ctx
+                    .macro_block_starts
+                    .partition_point(|&start| start < formula.range.start);
+                let (macro_preamble, macro_hash, preamble_uses_ref) = if count > 0 {
+                    let (arc, hash, uses_ref) = &ctx.macro_prefixes[count - 1];
+                    (Some(arc.clone()), *hash, *uses_ref)
+                } else {
+                    (None, 0, false)
+                };
+                let needs_labels = tex_uses_eq_ref(&tex) || preamble_uses_ref;
+                let (known_labels, labels_hash) = if needs_labels {
+                    match &ctx.known_labels {
+                        Some((arc, hash)) => (Some(arc.clone()), *hash),
+                        None => (None, 0),
+                    }
+                } else {
+                    (None, 0)
+                };
+                return Key::with_prehashed_context(
+                    tex,
+                    formula.kind,
+                    em_x10,
+                    dark,
+                    tags_mode,
+                    physics,
+                    eq_seed,
+                    macro_hash,
+                    labels_hash,
+                    macro_preamble,
+                    known_labels,
+                );
+            }
+        }
         let macro_preamble = syntax.and_then(|md| {
             let mut out = String::new();
             for def in &md.math_index.macro_defs {
@@ -189,7 +298,7 @@ impl EditorView {
         Key::with_context(
             tex,
             formula.kind,
-            (f32::from(em) * 10.0).round() as u16,
+            em_x10,
             dark,
             tags_mode,
             physics,

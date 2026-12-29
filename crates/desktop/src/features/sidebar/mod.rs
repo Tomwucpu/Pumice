@@ -115,7 +115,11 @@ impl SidebarView {
         cx: &mut Context<Self>,
     ) -> Self {
         let state = SidebarState::new(settings, cx);
-        let outline_sub = cx.observe(&outline, |_, _, cx| cx.notify());
+        let outline_sub = cx.observe(&outline, |this, _, cx| {
+            if this.is_outline_visible() {
+                cx.notify();
+            }
+        });
         let search_sub = cx.observe(&state.search_field, |_, _, cx| cx.notify());
 
         let show_outline = settings.active_tab == SidebarTab::Outline;
@@ -212,6 +216,11 @@ impl SidebarView {
         self.state.width * self.width_visibility.value()
     }
 
+    /// 当前侧栏是否可见且停留在「大纲」页（非跨文件检索态）。
+    pub fn is_outline_visible(&self) -> bool {
+        self.visible && self.show_outline && !self.state.search_open
+    }
+
     pub fn toggle_visible(&mut self, cx: &mut Context<Self>) {
         let before = self.settings.clone();
         self.generation += 1;
@@ -227,6 +236,8 @@ impl SidebarView {
             self.set_footer_menu_open(false, cx);
             self.state.reset_footer_hidden();
             self.outline.update(cx, |o, cx| o.clear_hover(cx));
+        } else if self.show_outline && !self.state.search_open {
+            self.outline.update(cx, |o, cx| o.wake_for_visible(cx));
         }
         self.emit_settings_change(before, cx);
         cx.notify();
@@ -283,6 +294,7 @@ impl SidebarView {
             self.state.scroll.reset();
             if show_outline {
                 self.state.clear_hover();
+                self.outline.update(cx, |o, cx| o.wake_for_visible(cx));
             } else {
                 self.outline.update(cx, |o, cx| o.clear_hover(cx));
             }
@@ -331,6 +343,7 @@ impl SidebarView {
             self.state.scroll.reset();
             self.state.clear_hover();
         }
+        self.outline.update(cx, |o, cx| o.wake_for_visible(cx));
         self.settings.active_tab = SidebarTab::Outline;
         self.emit_settings_change(before, cx);
         cx.notify();
@@ -440,60 +453,69 @@ impl Render for SidebarView {
         let footer_gen = self.state.footer_anim.gen_id;
         let resize_lit = self.state.resize_hovered || self.state.resizing.is_some();
 
-        let body: AnyElement = if self.state.search_open {
-            self.render_search_panel(cx)
-        } else if self.show_outline {
-            self.outline.clone().into_any_element()
+        let scroll: AnyElement = if self.show_outline && !self.state.search_open {
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(self.outline.clone())
+                .into_any_element()
         } else {
-            self.render_files_panel(window, cx)
-        };
-
-        let scroll_box = div()
-            .id("sidebar-scroll")
-            .track_focus(&self.state.focus)
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scroll()
-            .track_scroll(self.state.scroll.handle())
-            .px(px(8.))
-            .pb(px(if show_footer {
-                metrics::SIDEBAR_FOOTER_H + 8.
+            let body: AnyElement = if self.state.search_open {
+                self.render_search_panel(cx)
             } else {
-                16.
-            }))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                    if !this.show_outline && !this.state.search_open {
-                        cx.stop_propagation();
-                        this.open_context_menu(event.position, ContextTarget::Empty, cx);
-                    }
-                }),
-            )
-            .on_action(cx.listener(|this, _: &PageUp, _, cx| {
-                if this.state.scroll.page_scroll(-1.0) {
-                    cx.notify();
-                }
-            }))
-            .on_action(cx.listener(|this, _: &PageDown, _, cx| {
-                if this.state.scroll.page_scroll(1.0) {
-                    cx.notify();
-                }
-            }))
-            .on_key_down(cx.listener(|this, event, window, cx| {
-                this.handle_key_down(event, window, cx);
-            }))
-            .child(body);
+                self.render_files_panel(window, cx)
+            };
 
-        let scroll = div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .child(scroll_box)
-            .child(self.state.scroll.capture_wheel());
+            let scroll_box = div()
+                .id("sidebar-scroll")
+                .track_focus(&self.state.focus)
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .track_scroll(self.state.scroll.handle())
+                .px(px(8.))
+                .pb(px(if show_footer {
+                    metrics::SIDEBAR_FOOTER_H + 8.
+                } else {
+                    16.
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        if !this.show_outline && !this.state.search_open {
+                            cx.stop_propagation();
+                            this.open_context_menu(event.position, ContextTarget::Empty, cx);
+                        }
+                    }),
+                )
+                .on_action(cx.listener(|this, _: &PageUp, _, cx| {
+                    if this.state.scroll.page_scroll(-1.0) {
+                        cx.notify();
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &PageDown, _, cx| {
+                    if this.state.scroll.page_scroll(1.0) {
+                        cx.notify();
+                    }
+                }))
+                .on_key_down(cx.listener(|this, event, window, cx| {
+                    this.handle_key_down(event, window, cx);
+                }))
+                .child(body);
+
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(scroll_box)
+                .child(self.state.scroll.capture_wheel())
+                .into_any_element()
+        };
 
         let inner = div()
             .id("sidebar-inner")

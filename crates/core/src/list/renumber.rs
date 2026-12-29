@@ -265,7 +265,7 @@ pub fn renumber_following(
     if !first.ordered {
         return None;
     }
-    let doc = ListDoc::parse(text);
+    let doc = ListDoc::parse_around(text, line_end.min(text.len())..line_end.min(text.len()));
     let cur_line = doc.line_at_offset(line_end.min(text.len()));
     let next_line = cur_line + 1;
     if next_line >= doc.lines.len() {
@@ -302,7 +302,7 @@ pub fn renumber_following(
 ///
 /// 支持松散列表（跨 1~2 行隐藏分隔空行），在可见空段（`\n\n\n\n`）或不同层级/块处停止。
 pub fn renumber(text: &str, caret: usize) -> Option<(Span, String)> {
-    let doc = ListDoc::parse(text);
+    let doc = ListDoc::parse_around(text, caret.min(text.len())..caret.min(text.len()));
     let line_idx = doc.line_at_offset(caret.min(text.len()));
     let line_str = &text[doc.lines[line_idx].start..doc.lines[line_idx].end];
     let first = parse_prefix(line_str)?;

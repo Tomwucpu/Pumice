@@ -140,7 +140,7 @@ pub fn plan_list_indent(
     ol_style: OrderedListStyle,
     _ul_style: UnorderedListStyle,
 ) -> Option<ListEdit> {
-    let doc = ListDoc::parse(text);
+    let doc = ListDoc::parse_around(text, sel.range());
     let lines = &doc.lines;
     if lines.is_empty() {
         return None;
@@ -649,7 +649,7 @@ pub fn plan_list_outdent(
     opts: IndentOptions,
     ol_style: OrderedListStyle,
 ) -> Option<ListEdit> {
-    let doc = ListDoc::parse(text);
+    let doc = ListDoc::parse_around(text, sel.range());
     let lines = &doc.lines;
     if lines.is_empty() {
         return None;

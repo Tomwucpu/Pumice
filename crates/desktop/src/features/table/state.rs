@@ -60,6 +60,8 @@ pub struct ReorderDrag {
     pub axis: DragAxis,
     pub from: usize,
     pub target: usize,
+    /// 拖拽预览与捕获画布锚定到的逻辑行号，保证分片表格下仅由对应可见分片挂载一次。
+    pub anchor_row: usize,
     pub start_pos: Point<Pixels>,
     pub current_pos: Point<Pixels>,
     pub slots: Vec<(f32, f32)>,
@@ -167,9 +169,49 @@ pub struct SettleAnim {
 pub struct TableMetrics {
     pub viewport_bounds: Option<Bounds<Pixels>>,
     pub table_bounds: Option<Bounds<Pixels>>,
+    /// 各 `TableChunk` 实测外框（键为分片起始逻辑行 `row_start`），供行拖拽手柄计算局部坐标。
+    pub chunk_bounds: HashMap<usize, Bounds<Pixels>>,
     pub rows: Vec<Bounds<Pixels>>,
     pub cols: Vec<Bounds<Pixels>>,
     pub render_epoch: u64,
+}
+
+impl TableMetrics {
+    /// 切入新渲染帧时先重置旧帧聚合边界，同一帧内允许多分片并发合并边界。
+    pub fn ensure_epoch(&mut self, epoch: u64, row_count: usize, columns: usize) {
+        if self.render_epoch != epoch {
+            self.viewport_bounds = None;
+            self.table_bounds = None;
+            self.chunk_bounds.clear();
+            self.rows.clear();
+            self.rows.resize(row_count, Bounds::default());
+            self.cols.clear();
+            self.cols.resize(columns, Bounds::default());
+            self.render_epoch = epoch;
+        } else {
+            if self.rows.len() < row_count {
+                self.rows.resize(row_count, Bounds::default());
+            }
+            if self.cols.len() < columns {
+                self.cols.resize(columns, Bounds::default());
+            }
+        }
+    }
+
+    pub fn merge_table_bounds(&mut self, bounds: Bounds<Pixels>, chunk_row_start: usize) {
+        self.chunk_bounds.insert(chunk_row_start, bounds);
+        self.table_bounds = Some(match self.table_bounds {
+            Some(prev) => prev.union(&bounds),
+            None => bounds,
+        });
+    }
+
+    pub fn merge_viewport_bounds(&mut self, bounds: Bounds<Pixels>) {
+        self.viewport_bounds = Some(match self.viewport_bounds {
+            Some(prev) => prev.union(&bounds),
+            None => bounds,
+        });
+    }
 }
 
 /// 渲染阶段同步记录的兜底几何参数，确保 `metrics` 尚未采样时仍可稳定计算拖拽槽位。
@@ -222,6 +264,39 @@ pub struct LockedColWidths {
     pub widths: Vec<Pixels>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TableParseCacheKey {
+    pub source_hash: u64,
+    pub source_len: usize,
+    pub inline_math: bool,
+}
+
+#[derive(Clone)]
+pub struct CachedTableParse {
+    pub key: TableParseCacheKey,
+    pub table: Rc<pumice_core::Table>,
+    pub raw_spans: Rc<Vec<Vec<Range<usize>>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TableWidthCacheKey {
+    pub source_hash: u64,
+    pub source_len: usize,
+    pub inline_math: bool,
+    pub min_table_w_bits: u32,
+    pub dark: bool,
+    pub text_scale_bits: u32,
+    pub zoom_scale_bits: u32,
+}
+
+#[derive(Clone)]
+pub struct CachedTableWidths {
+    pub key: TableWidthCacheKey,
+    pub widths: Vec<Pixels>,
+}
+
+pub(crate) const MAX_TABLE_FRAME_CACHE: usize = 16;
+
 #[derive(Default)]
 pub struct TableState {
     pub selected: Option<GridSelection>,
@@ -232,9 +307,15 @@ pub struct TableState {
     /// 格内上下移动与跨行移动时保持的期望 X 坐标（屏幕逻辑像素）。
     pub preferred_x: Option<f32>,
     pub source_tables: HashSet<usize>,
-    pub scrolls: RefCell<HashMap<usize, ScrollHandle>>,
+    /// 各表格（含分片）共享的规范横向滚动偏移，保证超长宽表的所有可见 `TableChunk` 同步滚屏。
+    pub table_scroll_x: RefCell<HashMap<usize, Pixels>>,
+    /// 每个表格分片 `(table_start, row_start)` 对应的独立 `ScrollHandle` 及其上次同步的 `scroll_x`。
+    pub chunk_scrolls: RefCell<HashMap<(usize, usize), (ScrollHandle, Pixels)>>,
     pub metrics: Rc<RefCell<HashMap<usize, TableMetrics>>>,
     pub layouts: RefCell<HashMap<usize, TableLayoutFallback>>,
+    /// 帧间解析与列宽缓存（按源码内容哈希与布局参数校验，上限 16 张表）。
+    pub parsed_cache: RefCell<HashMap<usize, CachedTableParse>>,
+    pub width_cache: RefCell<HashMap<usize, CachedTableWidths>>,
     pub render_epoch: u64,
     pub reorder: Option<ReorderDrag>,
     pub settle: Option<SettleAnim>,
@@ -266,7 +347,97 @@ impl TableState {
     pub fn clear_layout_caches(&mut self) {
         self.metrics.borrow_mut().clear();
         self.layouts.borrow_mut().clear();
+        self.parsed_cache.borrow_mut().clear();
+        self.width_cache.borrow_mut().clear();
+        self.table_scroll_x.borrow_mut().clear();
+        self.chunk_scrolls.borrow_mut().clear();
         *self.locked_widths.borrow_mut() = None;
+    }
+
+    /// 同步获取指定分片的横向滚动句柄：若同表任意分片已被用户横向滚动，自动将其新偏移同步到全部分片。
+    pub fn sync_chunk_scroll(
+        &self,
+        table_start: usize,
+        chunk_row_start: usize,
+    ) -> (ScrollHandle, Pixels) {
+        let mut scrolls = self.chunk_scrolls.borrow_mut();
+        let mut shared_map = self.table_scroll_x.borrow_mut();
+        let mut shared_x = shared_map.get(&table_start).copied().unwrap_or(px(0.));
+        let mut changed = false;
+        for (&(t, _), (handle, last_x)) in scrolls.iter() {
+            if t == table_start {
+                let cur_x = handle.offset().x;
+                if (cur_x - *last_x).abs() > px(0.25) {
+                    shared_x = cur_x;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if changed {
+            shared_map.insert(table_start, shared_x);
+            for (&(t, _), (handle, last_x)) in scrolls.iter_mut() {
+                if t == table_start {
+                    let cur = handle.offset();
+                    if (cur.x - shared_x).abs() > px(0.25) {
+                        handle.set_offset(point(shared_x, cur.y));
+                    }
+                    *last_x = shared_x;
+                }
+            }
+        }
+        let entry = scrolls
+            .entry((table_start, chunk_row_start))
+            .or_insert_with(|| {
+                let h = ScrollHandle::new();
+                if shared_x.abs() > px(0.25) {
+                    h.set_offset(point(shared_x, px(0.)));
+                }
+                (h, shared_x)
+            });
+        let cur = entry.0.offset();
+        if (cur.x - shared_x).abs() > px(0.25) {
+            entry.0.set_offset(point(shared_x, cur.y));
+        }
+        entry.1 = shared_x;
+        (entry.0.clone(), shared_x)
+    }
+
+    /// 读取指定表格当前的规范横向滚动偏移。
+    pub fn current_table_scroll_x(&self, table_start: usize) -> Pixels {
+        self.table_scroll_x
+            .borrow()
+            .get(&table_start)
+            .copied()
+            .unwrap_or(px(0.))
+    }
+
+    /// 读取指定表格当前可用的最大横向可滚动宽度。
+    pub fn table_max_scroll_x(&self, table_start: usize) -> Option<Pixels> {
+        let scrolls = self.chunk_scrolls.borrow();
+        scrolls
+            .iter()
+            .filter_map(|(&(t, _), (handle, _))| (t == table_start).then(|| handle.max_offset().width))
+            .reduce(Pixels::max)
+    }
+
+    /// 将新的横向滚动偏移广播到该表格的全部活动分片，若产生实际位移返回 `true`。
+    pub fn set_table_scroll_x(&self, table_start: usize, next_x: Pixels) -> bool {
+        let mut scrolls = self.chunk_scrolls.borrow_mut();
+        let mut shared_map = self.table_scroll_x.borrow_mut();
+        let prev_x = shared_map.get(&table_start).copied().unwrap_or(px(0.));
+        if (next_x - prev_x).abs() <= px(0.5) {
+            return false;
+        }
+        shared_map.insert(table_start, next_x);
+        for (&(t, _), (handle, last_x)) in scrolls.iter_mut() {
+            if t == table_start {
+                let cur = handle.offset();
+                handle.set_offset(point(next_x, cur.y));
+                *last_x = next_x;
+            }
+        }
+        true
     }
 
     pub fn matched_locked_widths(
@@ -298,6 +469,7 @@ mod tests {
             axis: DragAxis::Row,
             from: 0,
             target: 0,
+            anchor_row: 0,
             start_pos: point(px(10.), px(20.)),
             current_pos: point(px(10.), px(20.)),
             slots: vec![(0., 30.), (30., 30.), (60., 30.)],
@@ -351,5 +523,48 @@ mod tests {
         assert!(state.matched_locked_widths(99, 600.0, 3).is_none());
         state.unlock_widths();
         assert!(state.matched_locked_widths(42, 600.0, 3).is_none());
+    }
+
+    #[test]
+    fn table_metrics_merges_multiple_chunks_in_same_epoch_and_resets_next_epoch() {
+        let mut metrics = super::TableMetrics::default();
+        let b0 = gpui::Bounds::new(point(px(10.), px(20.)), gpui::size(px(400.), px(300.)));
+        let b1 = gpui::Bounds::new(point(px(10.), px(320.)), gpui::size(px(400.), px(300.)));
+        metrics.ensure_epoch(1, 65, 4);
+        metrics.merge_table_bounds(b0, 0);
+        metrics.merge_viewport_bounds(b0);
+        metrics.ensure_epoch(1, 65, 4);
+        metrics.merge_table_bounds(b1, 33);
+        metrics.merge_viewport_bounds(b1);
+
+        assert_eq!(metrics.chunk_bounds.len(), 2);
+        let union = metrics.table_bounds.unwrap();
+        assert_eq!(union.top(), px(20.));
+        assert_eq!(union.bottom(), px(620.));
+
+        // 切入下一帧时自动重置旧分片边界。
+        metrics.ensure_epoch(2, 65, 4);
+        assert!(metrics.table_bounds.is_none());
+        assert!(metrics.chunk_bounds.is_empty());
+    }
+
+    #[test]
+    fn chunk_scroll_syncs_horizontal_offset_across_table_chunks() {
+        let state = super::TableState::default();
+        let (h0, x0) = state.sync_chunk_scroll(100, 0);
+        let (h1, x1) = state.sync_chunk_scroll(100, 33);
+        assert_eq!(x0, px(0.));
+        assert_eq!(x1, px(0.));
+
+        // 模拟用户在第 2 分片横向滚动，第 1 分片应自动对齐到相同 scroll_x。
+        h1.set_offset(point(px(-120.), px(0.)));
+        let (_, synced_x) = state.sync_chunk_scroll(100, 0);
+        assert_eq!(synced_x, px(-120.));
+        assert_eq!(h0.offset().x, px(-120.));
+
+        // 通过广播接口更新后，两片均同步至新偏移。
+        assert!(state.set_table_scroll_x(100, px(-45.)));
+        assert_eq!(h0.offset().x, px(-45.));
+        assert_eq!(h1.offset().x, px(-45.));
     }
 }

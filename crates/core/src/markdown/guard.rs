@@ -136,9 +136,10 @@ pub(super) fn inject_empty_list_sentinels<'a>(
     }
 
     let in_closed_code = |rel_line: usize| -> bool {
+        let i = closed_code_ranges.partition_point(|&(_, close)| close < rel_line);
         closed_code_ranges
-            .iter()
-            .any(|&(open, close)| rel_line >= open && rel_line <= close)
+            .get(i)
+            .is_some_and(|&(open, _)| open <= rel_line)
     };
 
     let mut ins_orig: Vec<usize> = Vec::new();
@@ -910,7 +911,7 @@ pub(super) fn prepare_fences_and_edit_line<'a>(
     //    编辑态下的 `* * ` / `- - ` 也掩码第二个标记，避免从 `* * *` / `- - -` 逐字符退格时整行被吞为二级空圆点。
     let mut bare_list_masks: Vec<usize> = Vec::new();
     for (rel_line, &(rel_start, body)) in lines.iter().enumerate() {
-        if in_closed_code(rel_line) || setext_mask_lines.contains(&rel_line) {
+        if in_closed_code(rel_line) || setext_mask_lines.binary_search(&rel_line).is_ok() {
             continue;
         }
         if let Some(local_byte) = bare_list_marker_byte_offset(&lines, rel_line, body).or_else(|| {

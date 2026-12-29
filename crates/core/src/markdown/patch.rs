@@ -1,11 +1,108 @@
 //! 组合态平移、即时局部修补、分块合并与任务状态同步。
 
+use std::collections::HashSet;
+
 use super::model::{
     AbbrSpan, AlertSpan, Block, CodeBlock, EmojiSpan, FootnoteDefSpan, FootnoteRefSpan, Heading,
     HtmlBlock, ItemMark, Link, LinkDefSpan, Mark, Markdown, MarkdownOptions, PendingFence, Picture,
     Replacement, RubySpan, Span, Style, Styled, Task,
 };
 use super::parse::prefix_ends;
+
+/// 仅从 `start_ix` 起原地执行 `retain_mut`，跳过完全位于编辑点之前的无变更前缀。
+fn retain_mut_from<T>(vec: &mut Vec<T>, start_ix: usize, mut keep: impl FnMut(&mut T) -> bool) {
+    let len = vec.len();
+    if start_ix >= len {
+        return;
+    }
+    let mut write = start_ix;
+    for read in start_ix..len {
+        if keep(&mut vec[read]) {
+            if write != read {
+                vec.swap(write, read);
+            }
+            write += 1;
+        }
+    }
+    vec.truncate(write);
+}
+
+/// 在有序且允许嵌套的表中利用前缀最大终点 `ends` 仅局部替换与 `range` 相交的片段，避免全表扫描与全表重排。
+fn splice_sorted_with_ends<T, FSpan, FCmp>(
+    vec: &mut Vec<T>,
+    ends: &[usize],
+    range: &Span,
+    fresh: Vec<T>,
+    span_of: FSpan,
+    cmp: FCmp,
+) where
+    FSpan: Fn(&T) -> Span,
+    FCmp: Fn(&T, &T) -> std::cmp::Ordering,
+{
+    let lo = if ends.len() == vec.len() {
+        ends.partition_point(|&e| e <= range.start)
+    } else {
+        0
+    };
+    let hi = vec.partition_point(|item| span_of(item).start < range.end);
+    let mut merged = Vec::with_capacity(hi.saturating_sub(lo) + fresh.len());
+    for item in vec.drain(lo..hi) {
+        let s = span_of(&item);
+        if !(s.start < range.end && range.start < s.end) {
+            merged.push(item);
+        }
+    }
+    merged.extend(fresh);
+    merged.sort_by(cmp);
+    vec.splice(lo..lo, merged);
+}
+
+/// 在按起点有序且基本不重叠的表中局部替换与 `range` 相交的片段（无全表 `sort_by_key`）。
+fn splice_sorted_disjoint<T, FSpan, FKey, K>(
+    vec: &mut Vec<T>,
+    range: &Span,
+    fresh: Vec<T>,
+    span_of: FSpan,
+    key_of: FKey,
+) where
+    FSpan: Fn(&T) -> Span,
+    FKey: Fn(&T) -> K,
+    K: Ord,
+{
+    let lo = vec.partition_point(|item| span_of(item).end <= range.start);
+    let hi = vec.partition_point(|item| span_of(item).start < range.end);
+    let mut merged = Vec::with_capacity(hi.saturating_sub(lo) + fresh.len());
+    for item in vec.drain(lo..hi) {
+        let s = span_of(&item);
+        if !(s.start < range.end && range.start < s.end) {
+            merged.push(item);
+        }
+    }
+    merged.extend(fresh);
+    merged.sort_by_key(key_of);
+    vec.splice(lo..lo, merged);
+}
+
+/// 在已按 `key_of` 有序的表中仅插入少量已排序的新元素（用于 `markers`/`item_marks` 局部合并）。
+fn merge_small_sorted<T, FKey, K>(vec: &mut Vec<T>, mut fresh: Vec<T>, key_of: FKey)
+where
+    FKey: Fn(&T) -> K,
+    K: Ord,
+{
+    if fresh.is_empty() {
+        return;
+    }
+    fresh.sort_by_key(&key_of);
+    let first_key = key_of(&fresh[0]);
+    let last_key = key_of(fresh.last().unwrap());
+    let lo = vec.partition_point(|item| key_of(item) < first_key);
+    let hi = vec.partition_point(|item| key_of(item) <= last_key);
+    let mut merged = Vec::with_capacity(hi.saturating_sub(lo) + fresh.len());
+    merged.extend(vec.drain(lo..hi));
+    merged.extend(fresh);
+    merged.sort_by_key(key_of);
+    vec.splice(lo..lo, merged);
+}
 
 /// 组合态平移：完全在编辑区之前的不动，之后整体位移，重叠的按增量拉伸终点。
 fn stretch_span(span: &mut Span, start: usize, end: usize, delta: isize) {
@@ -293,13 +390,69 @@ impl Markdown {
         updated_table: Option<Span>,
     ) {
         let delta = inserted_len as isize - (edit.end - edit.start) as isize;
-        self.math.retain_mut(|formula| {
+        let inline_lo = if self.inline_span_ends.len() == self.inline_spans.len() {
+            self.inline_span_ends.partition_point(|&e| e <= edit.start)
+        } else {
+            0
+        };
+        let marker_lo = if self.marker_ends.len() == self.markers.len() {
+            self.marker_ends.partition_point(|&e| e <= edit.start)
+        } else {
+            0
+        };
+        let style_lo = if self.style_ends.len() == self.styles.len() {
+            self.style_ends.partition_point(|&e| e <= edit.start)
+        } else {
+            0
+        };
+        let link_lo = if self.link_ends.len() == self.links.len() {
+            self.link_ends.partition_point(|&e| e <= edit.start)
+        } else {
+            0
+        };
+        let fn_def_lo = if self.footnote_def_ends.len() == self.footnote_defs.len() {
+            self.footnote_def_ends.partition_point(|&e| e <= edit.start)
+        } else {
+            0
+        };
+        let fn_ref_lo = if self.footnote_ref_ends.len() == self.footnote_refs.len() {
+            self.footnote_ref_ends.partition_point(|&e| e <= edit.start)
+        } else {
+            0
+        };
+        let item_mark_lo = if self.item_mark_ends.len() == self.item_marks.len() {
+            self.item_mark_ends.partition_point(|&e| e <= edit.start)
+        } else {
+            0
+        };
+        let quote_lo = if self.quote_ends.len() == self.quotes.len() {
+            self.quote_ends.partition_point(|&e| e <= edit.start)
+        } else {
+            0
+        };
+        let item_lo = if self.item_ends.len() == self.items.len() {
+            self.item_ends.partition_point(|&e| e <= edit.start)
+        } else {
+            0
+        };
+        let block_lo = if self.block_ends.len() == self.blocks.len() {
+            self.block_ends.partition_point(|&e| e <= edit.start)
+        } else {
+            0
+        };
+
+        let math_lo = self.math.partition_point(|m| m.range.end <= edit.start);
+        retain_mut_from(&mut self.math, math_lo, |formula| {
             patch_span(&mut formula.open, &edit, delta, false)
                 && patch_span(&mut formula.close, &edit, delta, false)
                 && patch_span(&mut formula.range, &edit, delta, true)
                 && patch_span(&mut formula.content, &edit, delta, true)
         });
-        self.math_index.blocks.retain_mut(|entry| {
+        let mblock_lo = self
+            .math_index
+            .blocks
+            .partition_point(|e| e.end <= edit.start);
+        retain_mut_from(&mut self.math_index.blocks, mblock_lo, |entry| {
             let mut span = entry.start..entry.end;
             let keep = patch_span(&mut span, &edit, delta, true)
                 && patch_span(&mut entry.content, &edit, delta, true);
@@ -316,7 +469,7 @@ impl Markdown {
             def.block_start = shift_bound(def.block_start, &edit, delta);
             patch_span(&mut def.range, &edit, delta, false)
         });
-        self.inline_spans.retain_mut(|s| {
+        retain_mut_from(&mut self.inline_spans, inline_lo, |s| {
             let keep = patch_span(&mut s.open, &edit, delta, false)
                 && patch_span(&mut s.close, &edit, delta, false)
                 && patch_span(&mut s.owner, &edit, delta, true)
@@ -326,28 +479,46 @@ impl Markdown {
             }
             keep
         });
-        self.empty_pairs
-            .retain_mut(|s| patch_span(s, &edit, delta, false));
+        let ep_lo = self.empty_pairs.partition_point(|s| s.end <= edit.start);
+        retain_mut_from(&mut self.empty_pairs, ep_lo, |s| {
+            patch_span(s, &edit, delta, false)
+        });
 
         // 编辑落在定界符上（删掉一部分，或在定界符内部插入）时主动失效该元素：
         // 宁可短暂显示源码，也不要错误地继续加粗/保持链接。
         // 边界插入（`**|`）不算，用户仍可继续往元素里追加内容。
-        let touched: Vec<Span> = self
-            .markers
-            .iter()
-            .filter(|mark| {
-                let token = &mark.token;
-                (edit.start < token.end && token.start < edit.end)
-                    || (edit.start == edit.end
-                        && token.start < edit.start
-                        && edit.start < token.end)
-            })
-            .map(|mark| mark.owner.clone())
-            .collect();
+        let mut touched_vec: Vec<Span> = Vec::new();
+        for mark in &self.markers[marker_lo..] {
+            let token = &mark.token;
+            if token.start > edit.end {
+                break;
+            }
+            if (edit.start < token.end && token.start < edit.end)
+                || (edit.start == edit.end && token.start < edit.start && edit.start < token.end)
+            {
+                touched_vec.push(mark.owner.clone());
+            }
+        }
+        let touched_set: Option<HashSet<Span>> = (touched_vec.len() > 4)
+            .then(|| touched_vec.iter().cloned().collect());
+        let is_touched = |span: &Span| -> bool {
+            if touched_vec.is_empty() {
+                false
+            } else if let Some(set) = &touched_set {
+                set.contains(span)
+            } else {
+                touched_vec.contains(span)
+            }
+        };
 
+        // 仅当 owner 跨越 edit.start 时前导 marker 才需要调整 owner，常规同行/后移只扫描受影响区段。
         self.markers.retain_mut(|mark| {
             if mark.token.end <= edit.start {
-                patch_span(&mut mark.owner, &edit, delta, same_line)
+                if mark.owner.end <= edit.start {
+                    true
+                } else {
+                    patch_span(&mut mark.owner, &edit, delta, same_line)
+                }
             } else if mark.token.start >= edit.end {
                 shift_span(&mut mark.token, delta);
                 mark.owner.start = shift_bound(mark.owner.start, &edit, delta);
@@ -359,27 +530,30 @@ impl Markdown {
             }
         });
 
-        self.styles.retain_mut(|item| {
+        retain_mut_from(&mut self.styles, style_lo, |item| {
             let stretch =
                 same_line && !matches!(item.style, Style::Bullet | Style::Task(_) | Style::Rule);
-            !touched.contains(&item.range) && patch_span(&mut item.range, &edit, delta, stretch)
+            !is_touched(&item.range) && patch_span(&mut item.range, &edit, delta, stretch)
         });
 
-        self.headings.retain_mut(|h| {
-            !touched.contains(&h.range) && patch_span(&mut h.range, &edit, delta, same_line)
+        let heading_lo = self.headings.partition_point(|h| h.range.end <= edit.start);
+        retain_mut_from(&mut self.headings, heading_lo, |h| {
+            !is_touched(&h.range) && patch_span(&mut h.range, &edit, delta, same_line)
         });
-        self.pictures
-            .retain_mut(|p| patch_span(&mut p.range, &edit, delta, false));
-        self.links.retain_mut(|link| {
+        let pic_lo = self.pictures.partition_point(|p| p.range.end <= edit.start);
+        retain_mut_from(&mut self.pictures, pic_lo, |p| {
+            patch_span(&mut p.range, &edit, delta, false)
+        });
+        retain_mut_from(&mut self.links, link_lo, |link| {
             if let Some(mut destination) = link.destination.take()
-                && !touched.contains(&link.range)
+                && !is_touched(&link.range)
                 && patch_span(&mut destination, &edit, delta, false)
             {
                 link.destination = Some(destination);
             }
             patch_span(&mut link.range, &edit, delta, same_line)
         });
-        self.footnote_defs.retain_mut(|def| {
+        retain_mut_from(&mut self.footnote_defs, fn_def_lo, |def| {
             if def.range.end <= edit.start {
                 true
             } else if def.range.start >= edit.end {
@@ -405,7 +579,7 @@ impl Markdown {
                 false
             }
         });
-        self.footnote_refs.retain_mut(|fref| {
+        retain_mut_from(&mut self.footnote_refs, fn_ref_lo, |fref| {
             if fref.range.end <= edit.start {
                 true
             } else if fref.range.start >= edit.end {
@@ -433,7 +607,8 @@ impl Markdown {
                 false
             }
         });
-        self.link_defs.retain_mut(|def| {
+        let ldef_lo = self.link_defs.partition_point(|d| d.range.end <= edit.start);
+        retain_mut_from(&mut self.link_defs, ldef_lo, |def| {
             let keep = patch_span(&mut def.range, &edit, delta, same_line)
                 && patch_span(&mut def.open, &edit, delta, false)
                 && patch_span(&mut def.label, &edit, delta, false)
@@ -447,28 +622,51 @@ impl Markdown {
             }
             keep
         });
-        self.abbrs
-            .retain_mut(|abbr| patch_span(&mut abbr.range, &edit, delta, same_line));
-        self.rubies
-            .retain_mut(|ruby| patch_span(&mut ruby.range, &edit, delta, false));
-        self.item_marks.retain_mut(|mark| {
+        let abbr_lo = self.abbrs.partition_point(|a| a.range.end <= edit.start);
+        retain_mut_from(&mut self.abbrs, abbr_lo, |abbr| {
+            patch_span(&mut abbr.range, &edit, delta, same_line)
+        });
+        let ruby_lo = self.rubies.partition_point(|r| r.range.end <= edit.start);
+        retain_mut_from(&mut self.rubies, ruby_lo, |ruby| {
+            patch_span(&mut ruby.range, &edit, delta, false)
+        });
+        retain_mut_from(&mut self.item_marks, item_mark_lo, |mark| {
             // 标记本身被编辑过就整条失效，等后台重解析重新给出槽位。
             let marker = patch_span(&mut mark.marker, &edit, delta, false);
             let item = patch_span(&mut mark.item, &edit, delta, true);
             mark.content = shift_bound(mark.content, &edit, delta);
             marker && item
         });
-        self.replacements
-            .retain_mut(|item| patch_span(&mut item.range, &edit, delta, false));
-        self.emojis
-            .retain_mut(|emoji| patch_span(&mut emoji.range, &edit, delta, false));
-        self.html_blocks
-            .retain_mut(|block| patch_span(&mut block.range, &edit, delta, true));
-        self.tasks
-            .retain_mut(|t| patch_span(&mut t.range, &edit, delta, false));
-        self.code_blocks
-            .retain_mut(|b| patch_code_block(b, &edit, delta));
-        self.pending_fences.retain_mut(|f| {
+        let rep_lo = self
+            .replacements
+            .partition_point(|r| r.range.end <= edit.start);
+        retain_mut_from(&mut self.replacements, rep_lo, |item| {
+            patch_span(&mut item.range, &edit, delta, false)
+        });
+        let emoji_lo = self.emojis.partition_point(|e| e.range.end <= edit.start);
+        retain_mut_from(&mut self.emojis, emoji_lo, |emoji| {
+            patch_span(&mut emoji.range, &edit, delta, false)
+        });
+        let html_lo = self
+            .html_blocks
+            .partition_point(|b| b.range.end <= edit.start);
+        retain_mut_from(&mut self.html_blocks, html_lo, |block| {
+            patch_span(&mut block.range, &edit, delta, true)
+        });
+        let task_lo = self.tasks.partition_point(|t| t.range.end <= edit.start);
+        retain_mut_from(&mut self.tasks, task_lo, |t| {
+            patch_span(&mut t.range, &edit, delta, false)
+        });
+        let code_lo = self
+            .code_blocks
+            .partition_point(|b| b.range.end <= edit.start);
+        retain_mut_from(&mut self.code_blocks, code_lo, |b| {
+            patch_code_block(b, &edit, delta)
+        });
+        let pf_lo = self
+            .pending_fences
+            .partition_point(|f| f.line.end <= edit.start);
+        retain_mut_from(&mut self.pending_fences, pf_lo, |f| {
             if f.line.end <= edit.start {
                 true
             } else if f.line.start >= edit.end {
@@ -488,18 +686,21 @@ impl Markdown {
                 false
             }
         });
-        self.quotes
-            .retain_mut(|q| patch_span(q, &edit, delta, true));
-        self.alerts.retain_mut(|a| {
+        retain_mut_from(&mut self.quotes, quote_lo, |q| {
+            patch_span(q, &edit, delta, true)
+        });
+        let alert_lo = self.alerts.partition_point(|a| a.quote.end <= edit.start);
+        retain_mut_from(&mut self.alerts, alert_lo, |a| {
             patch_span(&mut a.quote, &edit, delta, true)
                 && patch_span(&mut a.tag, &edit, delta, false)
         });
-        self.items
-            .retain_mut(|item| patch_span(item, &edit, delta, true));
+        retain_mut_from(&mut self.items, item_lo, |item| {
+            patch_span(item, &edit, delta, true)
+        });
 
         // 块模型带行号，跨行编辑要把编辑点之后的块整体平移 `line_delta` 行；
         // 跨越编辑点的块行号已不可靠，丢弃后由后台重解析补齐（只影响一帧）。
-        self.blocks.retain_mut(|block| {
+        retain_mut_from(&mut self.blocks, block_lo, |block| {
             if block.range.end <= edit.start {
                 true
             } else if block.range.start >= edit.end {
@@ -570,281 +771,490 @@ impl Markdown {
         let shift = range.start;
         let hit = |span: &Span| span.start < range.end && range.start < span.end;
 
-        self.math.retain(|formula| !hit(&formula.range));
-        self.math.extend(fresh.math.into_iter().map(|mut formula| {
-            for span in [&mut formula.range, &mut formula.open, &mut formula.close, &mut formula.content] {
-                shift_span(span, shift as isize);
-            }
-            formula
-        }));
-        self.math.sort_by_key(|formula| formula.range.start);
-        self.math_index
-            .blocks
-            .retain(|entry| !(entry.start < range.end && range.start < entry.end));
-        self.math_index
-            .blocks
-            .extend(fresh.math_index.blocks.into_iter().map(|mut entry| {
-                entry.start += shift;
-                entry.end += shift;
-                shift_span(&mut entry.content, shift as isize);
-                entry
-            }));
-        self.math_index.blocks.sort_by_key(|entry| entry.start);
-        self.math_index
+        splice_sorted_disjoint(
+            &mut self.math,
+            &range,
+            fresh
+                .math
+                .into_iter()
+                .map(|mut formula| {
+                    for span in [
+                        &mut formula.range,
+                        &mut formula.open,
+                        &mut formula.close,
+                        &mut formula.content,
+                    ] {
+                        shift_span(span, shift as isize);
+                    }
+                    formula
+                })
+                .collect(),
+            |f| f.range.clone(),
+            |f| f.range.start,
+        );
+        splice_sorted_disjoint(
+            &mut self.math_index.blocks,
+            &range,
+            fresh
+                .math_index
+                .blocks
+                .into_iter()
+                .map(|mut entry| {
+                    entry.start += shift;
+                    entry.end += shift;
+                    shift_span(&mut entry.content, shift as isize);
+                    entry
+                })
+                .collect(),
+            |e| e.start..e.end,
+            |e| e.start,
+        );
+        let label_lo = self
+            .math_index
             .labels
-            .retain(|entry| !(entry.block_start >= range.start && entry.block_start < range.end));
-        self.math_index
+            .partition_point(|e| e.block_start < range.start);
+        let label_hi = self
+            .math_index
             .labels
-            .extend(fresh.math_index.labels.into_iter().map(|mut entry| {
+            .partition_point(|e| e.block_start < range.end);
+        let mut fresh_labels: Vec<_> = fresh
+            .math_index
+            .labels
+            .into_iter()
+            .map(|mut entry| {
                 entry.block_start += shift;
                 entry
-            }));
-        self.math_index.labels.sort_by_key(|entry| entry.block_start);
+            })
+            .collect();
+        fresh_labels.sort_by_key(|e| e.block_start);
         self.math_index
-            .macro_defs
-            .retain(|def| !hit(&def.range));
-        self.math_index
-            .macro_defs
-            .extend(fresh.math_index.macro_defs.into_iter().map(|mut def| {
-                def.block_start += shift;
-                shift_span(&mut def.range, shift as isize);
-                def
-            }));
-        self.math_index
-            .macro_defs
-            .sort_by_key(|def| (def.block_start, def.range.start));
-        self.inline_spans.retain(|s| !hit(&s.owner));
-        self.inline_spans
-            .extend(fresh.inline_spans.into_iter().map(|mut s| {
-                for r in [&mut s.owner, &mut s.open, &mut s.close, &mut s.content] {
-                    shift_span(r, shift as isize);
-                }
-                s
-            }));
-        self.empty_pairs.retain(|r| !hit(r));
-        self.empty_pairs.extend(
+            .labels
+            .splice(label_lo..label_hi, fresh_labels);
+
+        splice_sorted_disjoint(
+            &mut self.math_index.macro_defs,
+            &range,
+            fresh
+                .math_index
+                .macro_defs
+                .into_iter()
+                .map(|mut def| {
+                    def.block_start += shift;
+                    shift_span(&mut def.range, shift as isize);
+                    def
+                })
+                .collect(),
+            |d| d.range.clone(),
+            |d| (d.block_start, d.range.start),
+        );
+        splice_sorted_with_ends(
+            &mut self.inline_spans,
+            &self.inline_span_ends,
+            &range,
+            fresh
+                .inline_spans
+                .into_iter()
+                .map(|mut s| {
+                    for r in [&mut s.owner, &mut s.open, &mut s.close, &mut s.content] {
+                        shift_span(r, shift as isize);
+                    }
+                    s
+                })
+                .collect(),
+            |s| s.owner.clone(),
+            |a, b| a.owner.start.cmp(&b.owner.start),
+        );
+        splice_sorted_disjoint(
+            &mut self.empty_pairs,
+            &range,
             fresh
                 .empty_pairs
                 .into_iter()
-                .map(|r| r.start + shift..r.end + shift),
+                .map(|r| r.start + shift..r.end + shift)
+                .collect(),
+            |r| r.clone(),
+            |r| r.start,
         );
+        self.empty_pairs.dedup();
+
+        // markers / item_marks 的删除条件同时涉及 owner/item 与 token/marker，保留精确过滤后仅局部插入新项（免全表 sort）。
         self.markers
             .retain(|mark| !(hit(&mark.token) || hit(&mark.owner)));
-        self.markers
-            .extend(fresh.markers.into_iter().map(|mark| Mark {
-                owner: mark.owner.start + shift..mark.owner.end + shift,
-                token: mark.token.start + shift..mark.token.end + shift,
-                ..mark
-            }));
-        self.styles.retain(|item| !hit(&item.range));
-        self.styles
-            .extend(fresh.styles.into_iter().map(|item| Styled {
-                range: item.range.start + shift..item.range.end + shift,
-                style: item.style,
-            }));
-        self.headings.retain(|item| !hit(&item.range));
-        self.headings
-            .extend(fresh.headings.into_iter().map(|heading| Heading {
-                range: heading.range.start + shift..heading.range.end + shift,
-                level: heading.level,
-                title: heading.title,
-                underline: heading
-                    .underline
-                    .map(|span| span.start + shift..span.end + shift),
-            }));
-        self.pictures.retain(|item| !hit(&item.range));
-        self.pictures
-            .extend(fresh.pictures.into_iter().map(|item| Picture {
-                range: item.range.start + shift..item.range.end + shift,
-                target: item.target,
-                alt: item.alt,
-                block: item.block,
-                sizing: item.sizing,
-            }));
-        self.tasks.retain(|item| !hit(&item.range));
-        self.tasks.extend(fresh.tasks.into_iter().map(|item| Task {
-            range: item.range.start + shift..item.range.end + shift,
-            checked: item.checked,
-        }));
-        self.links.retain(|item| !hit(&item.range));
-        self.links.extend(fresh.links.into_iter().map(|item| Link {
-            range: item.range.start + shift..item.range.end + shift,
-            target: item.target,
-            label: item.label,
-            destination: item.destination.map(|span| span.start + shift..span.end + shift),
-        }));
-        self.footnote_defs.retain(|item| !hit(&item.range));
-        self.footnote_defs
-            .extend(fresh.footnote_defs.into_iter().map(|item| FootnoteDefSpan {
-                range: item.range.start + shift..item.range.end + shift,
-                open: item.open.start + shift..item.open.end + shift,
-                label: item.label.start + shift..item.label.end + shift,
-                close: item.close.start + shift..item.close.end + shift,
-                content: item.content.start + shift..item.content.end + shift,
-                key: item.key,
-            }));
-        self.footnote_refs.retain(|item| !hit(&item.range));
-        self.footnote_refs
-            .extend(fresh.footnote_refs.into_iter().map(|item| FootnoteRefSpan {
-                range: item.range.start + shift..item.range.end + shift,
-                open: item.open.start + shift..item.open.end + shift,
-                label: item.label.start + shift..item.label.end + shift,
-                close: item.close.start + shift..item.close.end + shift,
-                key: item.key,
-            }));
-        self.link_defs.retain(|item| !hit(&item.range));
-        self.link_defs
-            .extend(fresh.link_defs.into_iter().map(|item| LinkDefSpan {
-                range: item.range.start + shift..item.range.end + shift,
-                open: item.open.start + shift..item.open.end + shift,
-                label: item.label.start + shift..item.label.end + shift,
-                close: item.close.start + shift..item.close.end + shift,
-                dest: item.dest.start + shift..item.dest.end + shift,
-                title: item.title.map(|t| t.start + shift..t.end + shift),
-                is_data_url: item.is_data_url,
-            }));
-        self.abbrs.retain(|item| !hit(&item.range));
-        self.abbrs
-            .extend(fresh.abbrs.into_iter().map(|item| AbbrSpan {
-                range: item.range.start + shift..item.range.end + shift,
-                title: item.title,
-            }));
-        self.rubies.retain(|item| !hit(&item.range));
-        self.rubies
-            .extend(fresh.rubies.into_iter().map(|item| RubySpan {
-                range: item.range.start + shift..item.range.end + shift,
-                segments: item.segments,
-                display_text: item.display_text,
-            }));
+        merge_small_sorted(
+            &mut self.markers,
+            fresh
+                .markers
+                .into_iter()
+                .map(|mark| Mark {
+                    owner: mark.owner.start + shift..mark.owner.end + shift,
+                    token: mark.token.start + shift..mark.token.end + shift,
+                    ..mark
+                })
+                .collect(),
+            |mark| mark.token.start,
+        );
+
+        splice_sorted_with_ends(
+            &mut self.styles,
+            &self.style_ends,
+            &range,
+            fresh
+                .styles
+                .into_iter()
+                .map(|item| Styled {
+                    range: item.range.start + shift..item.range.end + shift,
+                    style: item.style,
+                })
+                .collect(),
+            |item| item.range.clone(),
+            |a, b| a.range.start.cmp(&b.range.start),
+        );
+        splice_sorted_disjoint(
+            &mut self.headings,
+            &range,
+            fresh
+                .headings
+                .into_iter()
+                .map(|heading| Heading {
+                    range: heading.range.start + shift..heading.range.end + shift,
+                    level: heading.level,
+                    title: heading.title,
+                    underline: heading
+                        .underline
+                        .map(|span| span.start + shift..span.end + shift),
+                })
+                .collect(),
+            |h| h.range.clone(),
+            |h| h.range.start,
+        );
+        splice_sorted_disjoint(
+            &mut self.pictures,
+            &range,
+            fresh
+                .pictures
+                .into_iter()
+                .map(|item| Picture {
+                    range: item.range.start + shift..item.range.end + shift,
+                    target: item.target,
+                    alt: item.alt,
+                    block: item.block,
+                    sizing: item.sizing,
+                })
+                .collect(),
+            |p| p.range.clone(),
+            |p| p.range.start,
+        );
+        splice_sorted_disjoint(
+            &mut self.tasks,
+            &range,
+            fresh
+                .tasks
+                .into_iter()
+                .map(|item| Task {
+                    range: item.range.start + shift..item.range.end + shift,
+                    checked: item.checked,
+                })
+                .collect(),
+            |t| t.range.clone(),
+            |t| t.range.start,
+        );
+        splice_sorted_with_ends(
+            &mut self.links,
+            &self.link_ends,
+            &range,
+            fresh
+                .links
+                .into_iter()
+                .map(|item| Link {
+                    range: item.range.start + shift..item.range.end + shift,
+                    target: item.target,
+                    label: item.label,
+                    destination: item
+                        .destination
+                        .map(|span| span.start + shift..span.end + shift),
+                })
+                .collect(),
+            |l| l.range.clone(),
+            |a, b| a.range.start.cmp(&b.range.start),
+        );
+        splice_sorted_with_ends(
+            &mut self.footnote_defs,
+            &self.footnote_def_ends,
+            &range,
+            fresh
+                .footnote_defs
+                .into_iter()
+                .map(|item| FootnoteDefSpan {
+                    range: item.range.start + shift..item.range.end + shift,
+                    open: item.open.start + shift..item.open.end + shift,
+                    label: item.label.start + shift..item.label.end + shift,
+                    close: item.close.start + shift..item.close.end + shift,
+                    content: item.content.start + shift..item.content.end + shift,
+                    key: item.key,
+                })
+                .collect(),
+            |d| d.range.clone(),
+            |a, b| a.range.start.cmp(&b.range.start),
+        );
+        splice_sorted_with_ends(
+            &mut self.footnote_refs,
+            &self.footnote_ref_ends,
+            &range,
+            fresh
+                .footnote_refs
+                .into_iter()
+                .map(|item| FootnoteRefSpan {
+                    range: item.range.start + shift..item.range.end + shift,
+                    open: item.open.start + shift..item.open.end + shift,
+                    label: item.label.start + shift..item.label.end + shift,
+                    close: item.close.start + shift..item.close.end + shift,
+                    key: item.key,
+                })
+                .collect(),
+            |r| r.range.clone(),
+            |a, b| a.range.start.cmp(&b.range.start),
+        );
+        splice_sorted_disjoint(
+            &mut self.link_defs,
+            &range,
+            fresh
+                .link_defs
+                .into_iter()
+                .map(|item| LinkDefSpan {
+                    range: item.range.start + shift..item.range.end + shift,
+                    open: item.open.start + shift..item.open.end + shift,
+                    label: item.label.start + shift..item.label.end + shift,
+                    close: item.close.start + shift..item.close.end + shift,
+                    dest: item.dest.start + shift..item.dest.end + shift,
+                    title: item.title.map(|t| t.start + shift..t.end + shift),
+                    is_data_url: item.is_data_url,
+                })
+                .collect(),
+            |d| d.range.clone(),
+            |d| d.range.start,
+        );
+        splice_sorted_disjoint(
+            &mut self.abbrs,
+            &range,
+            fresh
+                .abbrs
+                .into_iter()
+                .map(|item| AbbrSpan {
+                    range: item.range.start + shift..item.range.end + shift,
+                    title: item.title,
+                })
+                .collect(),
+            |a| a.range.clone(),
+            |a| a.range.start,
+        );
+        splice_sorted_disjoint(
+            &mut self.rubies,
+            &range,
+            fresh
+                .rubies
+                .into_iter()
+                .map(|item| RubySpan {
+                    range: item.range.start + shift..item.range.end + shift,
+                    segments: item.segments,
+                    display_text: item.display_text,
+                })
+                .collect(),
+            |r| r.range.clone(),
+            |r| r.range.start,
+        );
+
         self.item_marks
             .retain(|item| !(hit(&item.item) || hit(&item.marker)));
-        self.item_marks
-            .extend(fresh.item_marks.into_iter().map(|item| ItemMark {
-                item: item.item.start + shift..item.item.end + shift,
-                marker: item.marker.start + shift..item.marker.end + shift,
-                ordered: item.ordered,
-                number: item.number,
-                delimiter: item.delimiter,
-                content: item.content + shift,
-            }));
-        self.replacements.retain(|item| !hit(&item.range));
-        self.replacements
-            .extend(fresh.replacements.into_iter().map(|item| Replacement {
-                range: item.range.start + shift..item.range.end + shift,
-                text: item.text,
-                line_break: item.line_break,
-            }));
-        self.emojis.retain(|item| !hit(&item.range));
-        self.emojis
-            .extend(fresh.emojis.into_iter().map(|item| EmojiSpan {
-                range: item.range.start + shift..item.range.end + shift,
-                glyph: item.glyph,
-            }));
-        self.html_blocks.retain(|item| !hit(&item.range));
-        self.html_blocks
-            .extend(fresh.html_blocks.into_iter().map(|item| HtmlBlock {
-                range: item.range.start + shift..item.range.end + shift,
-            }));
-        self.code_blocks.retain(|item| !hit(&item.range));
-        self.code_blocks
-            .extend(fresh.code_blocks.into_iter().map(|item| CodeBlock {
-                range: item.range.start + shift..item.range.end + shift,
-                fenced: item.fenced,
-                language: item.language,
-                open_line: item.open_line.start + shift..item.open_line.end + shift,
-                info_span: item.info_span.start + shift..item.info_span.end + shift,
-                content: item.content.start + shift..item.content.end + shift,
-                close_line: item
-                    .close_line
-                    .map(|span| span.start + shift..span.end + shift),
-            }));
-        self.pending_fences.retain(|item| !hit(&item.line));
-        self.pending_fences
-            .extend(fresh.pending_fences.into_iter().map(|item| PendingFence {
-                line: item.line.start + shift..item.line.end + shift,
-                fence: item.fence.start + shift..item.fence.end + shift,
-                info: item.info.start + shift..item.info.end + shift,
-                fence_char: item.fence_char,
-            }));
-        self.quotes.retain(|item| !hit(item));
-        self.quotes.extend(
+        merge_small_sorted(
+            &mut self.item_marks,
+            fresh
+                .item_marks
+                .into_iter()
+                .map(|item| ItemMark {
+                    item: item.item.start + shift..item.item.end + shift,
+                    marker: item.marker.start + shift..item.marker.end + shift,
+                    ordered: item.ordered,
+                    number: item.number,
+                    delimiter: item.delimiter,
+                    content: item.content + shift,
+                })
+                .collect(),
+            |item| item.item.start,
+        );
+
+        splice_sorted_disjoint(
+            &mut self.replacements,
+            &range,
+            fresh
+                .replacements
+                .into_iter()
+                .map(|item| Replacement {
+                    range: item.range.start + shift..item.range.end + shift,
+                    text: item.text,
+                    line_break: item.line_break,
+                })
+                .collect(),
+            |r| r.range.clone(),
+            |r| r.range.start,
+        );
+        splice_sorted_disjoint(
+            &mut self.emojis,
+            &range,
+            fresh
+                .emojis
+                .into_iter()
+                .map(|item| EmojiSpan {
+                    range: item.range.start + shift..item.range.end + shift,
+                    glyph: item.glyph,
+                })
+                .collect(),
+            |e| e.range.clone(),
+            |e| e.range.start,
+        );
+        splice_sorted_disjoint(
+            &mut self.html_blocks,
+            &range,
+            fresh
+                .html_blocks
+                .into_iter()
+                .map(|item| HtmlBlock {
+                    range: item.range.start + shift..item.range.end + shift,
+                })
+                .collect(),
+            |b| b.range.clone(),
+            |b| b.range.start,
+        );
+        splice_sorted_disjoint(
+            &mut self.code_blocks,
+            &range,
+            fresh
+                .code_blocks
+                .into_iter()
+                .map(|item| CodeBlock {
+                    range: item.range.start + shift..item.range.end + shift,
+                    fenced: item.fenced,
+                    language: item.language,
+                    open_line: item.open_line.start + shift..item.open_line.end + shift,
+                    info_span: item.info_span.start + shift..item.info_span.end + shift,
+                    content: item.content.start + shift..item.content.end + shift,
+                    close_line: item
+                        .close_line
+                        .map(|span| span.start + shift..span.end + shift),
+                })
+                .collect(),
+            |b| b.range.clone(),
+            |b| b.range.start,
+        );
+        splice_sorted_disjoint(
+            &mut self.pending_fences,
+            &range,
+            fresh
+                .pending_fences
+                .into_iter()
+                .map(|item| PendingFence {
+                    line: item.line.start + shift..item.line.end + shift,
+                    fence: item.fence.start + shift..item.fence.end + shift,
+                    info: item.info.start + shift..item.info.end + shift,
+                    fence_char: item.fence_char,
+                })
+                .collect(),
+            |f| f.line.clone(),
+            |f| f.line.start,
+        );
+        splice_sorted_with_ends(
+            &mut self.quotes,
+            &self.quote_ends,
+            &range,
             fresh
                 .quotes
                 .into_iter()
-                .map(|span| span.start + shift..span.end + shift),
+                .map(|span| span.start + shift..span.end + shift)
+                .collect(),
+            |q| q.clone(),
+            |a, b| a.start.cmp(&b.start),
         );
-        self.alerts.retain(|item| !hit(&item.quote));
-        self.alerts
-            .extend(fresh.alerts.into_iter().map(|item| AlertSpan {
-                quote: item.quote.start + shift..item.quote.end + shift,
-                tag: item.tag.start + shift..item.tag.end + shift,
-                kind: item.kind,
-            }));
-        self.items.retain(|item| !hit(item));
-        self.items.extend(
+        splice_sorted_disjoint(
+            &mut self.alerts,
+            &range,
+            fresh
+                .alerts
+                .into_iter()
+                .map(|item| AlertSpan {
+                    quote: item.quote.start + shift..item.quote.end + shift,
+                    tag: item.tag.start + shift..item.tag.end + shift,
+                    kind: item.kind,
+                })
+                .collect(),
+            |a| a.quote.clone(),
+            |a| a.quote.start,
+        );
+        splice_sorted_with_ends(
+            &mut self.items,
+            &self.item_ends,
+            &range,
             fresh
                 .items
                 .into_iter()
-                .map(|span| span.start + shift..span.end + shift),
+                .map(|span| span.start + shift..span.end + shift)
+                .collect(),
+            |i| i.clone(),
+            |a, b| a.start.cmp(&b.start),
         );
-        self.tables.retain(|item| !hit(item));
-        self.tables.extend(
+        splice_sorted_disjoint(
+            &mut self.tables,
+            &range,
             fresh
                 .tables
                 .into_iter()
-                .map(|span| span.start + shift..span.end + shift),
+                .map(|span| span.start + shift..span.end + shift)
+                .collect(),
+            |t| t.clone(),
+            |t| t.start,
         );
-        self.blocks.retain(|item| !hit(&item.range));
-        self.blocks.extend(fresh.blocks.into_iter().map(|item| Block {
-            range: item.range.start + shift..item.range.end + shift,
-            kind: item.kind,
-            first_line: item.first_line + base_line,
-            last_line: item.last_line + base_line,
-        }));
-        self.setext_lines.retain(|item| !hit(item));
-        self.setext_lines.extend(
+        splice_sorted_with_ends(
+            &mut self.blocks,
+            &self.block_ends,
+            &range,
+            fresh
+                .blocks
+                .into_iter()
+                .map(|item| Block {
+                    range: item.range.start + shift..item.range.end + shift,
+                    kind: item.kind,
+                    first_line: item.first_line + base_line,
+                    last_line: item.last_line + base_line,
+                })
+                .collect(),
+            |b| b.range.clone(),
+            super::parse::block_sort_cmp,
+        );
+        splice_sorted_disjoint(
+            &mut self.setext_lines,
+            &range,
             fresh
                 .setext_lines
                 .into_iter()
-                .map(|span| span.start + shift..span.end + shift),
+                .map(|span| span.start + shift..span.end + shift)
+                .collect(),
+            |s| s.clone(),
+            |s| s.start,
         );
-        self.front_matter_lines.retain(|item| !hit(item));
-        self.front_matter_lines.extend(
+        splice_sorted_disjoint(
+            &mut self.front_matter_lines,
+            &range,
             fresh
                 .front_matter_lines
                 .into_iter()
-                .map(|span| span.start + shift..span.end + shift),
+                .map(|span| span.start + shift..span.end + shift)
+                .collect(),
+            |s| s.clone(),
+            |s| s.start,
         );
         if range.start == 0 {
             // 只有文档开头才可能重新识别出 front matter。
             self.front_matter = fresh.front_matter.map(|span| span.start..span.end);
         }
 
-        // 确保分块合并后所有有序表及二分查找索引均保持严格有序。
-        self.inline_spans.sort_by_key(|s| s.owner.start);
-        self.empty_pairs.sort_by_key(|r| r.start);
-        self.empty_pairs.dedup();
-        self.markers.sort_by_key(|mark| mark.token.start);
-        self.styles.sort_by_key(|item| item.range.start);
-        self.headings.sort_by_key(|h| h.range.start);
-        self.pictures.sort_by_key(|item| item.range.start);
-        self.tasks.sort_by_key(|item| item.range.start);
-        self.links.sort_by_key(|item| item.range.start);
-        self.footnote_defs.sort_by_key(|item| item.range.start);
-        self.footnote_refs.sort_by_key(|item| item.range.start);
-        self.item_marks.sort_by_key(|item| item.item.start);
-        self.replacements.sort_by_key(|item| item.range.start);
-        self.emojis.sort_by_key(|item| item.range.start);
-        self.html_blocks.sort_by_key(|b| b.range.start);
-        self.code_blocks.sort_by_key(|b| b.range.start);
-        self.pending_fences.sort_by_key(|f| f.line.start);
-        self.quotes.sort_by_key(|q| q.start);
-        self.alerts.sort_by_key(|a| a.quote.start);
-        self.items.sort_by_key(|i| i.start);
-        self.tables.sort_by_key(|t| t.start);
-        self.setext_lines.sort_by_key(|item| item.start);
-        self.front_matter_lines.sort_by_key(|item| item.start);
-        self.blocks.sort_by(super::parse::block_sort_cmp);
         self.rebuild_indices();
     }
 

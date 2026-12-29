@@ -261,7 +261,7 @@ pub(crate) fn plan_empty_item_enter_edit(
     ol_style: OrderedListStyle,
     nl: &str,
 ) -> Option<ListEdit> {
-    let doc = ListDoc::parse(text);
+    let doc = ListDoc::parse_around(text, sel.range());
     let r = sel.range();
     let idx = doc.line_at_offset(r.start);
     let line = doc.lines.get(idx)?;
@@ -306,7 +306,7 @@ pub(crate) fn plan_empty_quote_enter_edit(
     sel: Selection,
     nl: &str,
 ) -> Option<ListEdit> {
-    let doc = ListDoc::parse(text);
+    let doc = ListDoc::parse_around(text, sel.range());
     let idx = doc.line_at_offset(sel.range().start);
     let line = doc.lines.get(idx)?;
     if line.in_literal || !line.is_quote_blank || line.quote_depth == 0 {
@@ -376,7 +376,7 @@ pub fn plan_item_split_paragraph_after(
     opts: EditOptions,
     nl: &str,
 ) -> Option<EditPlan> {
-    let doc = ListDoc::parse(text);
+    let doc = ListDoc::parse_around(text, sel.range());
     let idx = doc.line_at_offset(sel.range().start);
     let cur = doc.lines.get(idx)?;
     if cur.in_literal {
@@ -452,7 +452,7 @@ pub fn plan_continuation_backspace(
     if at != hide_end {
         return None;
     }
-    let doc = ListDoc::parse(text);
+    let doc = ListDoc::parse_around(text, at..at);
     let idx = doc.line_at_offset(at);
     if idx == 0 {
         return None;
@@ -650,7 +650,7 @@ pub fn plan_collapse_empty_paragraph_between_lists(
         return None;
     }
 
-    let doc = ListDoc::parse(text);
+    let doc = ListDoc::parse_around(text, at..at);
     let nl = effective_newline(text, opts.default_line_ending);
     let lines = &doc.lines;
     let idx = doc.line_at_offset(at);
@@ -745,7 +745,7 @@ pub fn plan_forward_delete_into_list_item(
     next_start: usize,
     opts: EditOptions,
 ) -> Option<EditPlan> {
-    let doc = ListDoc::parse(text);
+    let doc = ListDoc::parse_around(text, at..next_start);
     let lines = &doc.lines;
     let cur_idx = doc.line_at_offset(at);
     let next_idx = doc.line_at_offset(next_start);
@@ -1281,7 +1281,7 @@ pub fn plan_list_format_toggle(
     opts: EditOptions,
     nl: &str,
 ) -> (EditPlan, bool) {
-    let doc = ListDoc::parse(text);
+    let doc = ListDoc::parse_around(text, sel.range());
     let lines = &doc.lines;
     let r = sel.range();
     let at = r.start.min(text.len());

@@ -233,9 +233,8 @@ impl EntityInputHandler for EditorView {
             self.clear_composition(cx);
             return;
         }
-        let original = self
-            .editor
-            .composition
+        let prev_ime = self.editor.composition.take();
+        let original = prev_ime
             .as_ref()
             .map(|ime| ime.original.clone())
             .or_else(|| {
@@ -254,53 +253,70 @@ impl EntityInputHandler for EditorView {
                 head: view.from_utf16(base + selected.end).min(end),
             }
         });
-        let syntax = match self
-            .editor
-            .composition
-            .as_ref()
-            .and_then(|ime| ime.syntax.clone())
-        {
-            Some(mut previous) => {
-                let marked = self
-                    .editor
-                    .composition
-                    .as_ref()
-                    .map_or(0, |ime| ime.marked.len());
-                previous.shift_for_composition(start, marked, text.len());
-                Some(previous)
-            }
-            None => {
-                let mut fresh = self.editor.analysis().cloned().unwrap_or_default();
-                fresh.shift_for_composition(original.start, original.len(), text.len());
-                Some(fresh)
-            }
-        };
-        let scroll = self.editor.list.logical_scroll_top();
-        let rows = Rows::new(&view);
         let marked = start..start + text.len();
+        let scroll = self.editor.list.logical_scroll_top();
+        let first = self.editor.doc.line_at(original.start);
+        let last = self.editor.doc.line_at(original.end);
+        let new_last = view.line_at(original.start + text.len());
+        let old_lines_in_orig = last + 1 - first;
+        let new_lines_in_marked = new_last + 1 - first;
+
+        // 增量更新 Rows（克隆空或极小的长行索引后仅局部 update 受影响行，彻底告别每拼音键全量 Rows::new）。
+        let mut rows = self.editor.rows.clone();
+        rows.update(first, old_lines_in_orig, new_lines_in_marked, &view);
+
         let source_splice = self.editor.source.then(|| {
-            let (old_doc, _) = self.editor.view();
-            let old_range = self
-                .editor
-                .composition
-                .as_ref()
-                .map_or(&original, |ime| &ime.marked);
-            let old = affected_source_rows(old_doc, self.editor.view_rows(), old_range);
+            let (old_doc, old_rows, old_range) = match &prev_ime {
+                Some(ime) => (&ime.view, &ime.rows, &ime.marked),
+                None => (&self.editor.doc, &self.editor.rows, &original),
+            };
+            let old = affected_source_rows(old_doc, old_rows, old_range);
             let new = affected_source_rows(&view, &rows, &marked);
             (old, new)
         });
-        let mut block_tree = self.editor.block_tree.clone();
-        let first = self.editor.doc.line_at(original.start);
-        let last = self.editor.doc.line_at(original.end);
-        block_tree.shift_edit(
-            original.clone(),
-            text.len(),
-            first,
-            last,
-            view.line_at(original.start + text.len()) - first,
-        );
+
+        // 预编辑会话第 2..N 个拼音键直接复用并原地平移上一帧的 syntax 与 block_tree（零深拷贝）；
+        // 源码模式下完全跳过实时块树与语法树克隆。
+        let old_block_len = prev_ime
+            .as_ref()
+            .map_or(self.editor.block_tree.items.len(), |ime| {
+                ime.block_tree.items.len()
+            });
+        let (syntax, block_tree) = if self.editor.source {
+            (None, pumice_core::BlockTree::default())
+        } else if let Some(mut prev) = prev_ime
+            && prev.original == original
+        {
+            let prev_marked = prev.marked.clone();
+            let prev_last = prev.view.line_at(prev_marked.end);
+            if let Some(prev_syntax) = prev.syntax.as_mut() {
+                prev_syntax.shift_for_composition(start, prev_marked.len(), text.len());
+            }
+            prev.block_tree.shift_edit(
+                prev_marked,
+                text.len(),
+                first,
+                prev_last,
+                new_last - first,
+            );
+            (prev.syntax, prev.block_tree)
+        } else {
+            let syntax = self.editor.analysis().map(|s| {
+                let mut fresh = s.clone();
+                fresh.shift_for_composition(original.start, original.len(), text.len());
+                fresh
+            });
+            let mut block_tree = self.editor.block_tree.clone();
+            block_tree.shift_edit(
+                original.clone(),
+                text.len(),
+                first,
+                last,
+                new_last - first,
+            );
+            (syntax, block_tree)
+        };
         let original_range = original.clone();
-        let old_block_len = self.editor.tree().items.len();
         let new_block_len = block_tree.items.len();
         self.editor.composition = Some(Composition {
             block_tree,

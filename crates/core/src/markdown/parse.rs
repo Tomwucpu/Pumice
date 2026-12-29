@@ -9,9 +9,9 @@ use super::model::{
 };
 use crate::blocks::{AlertKind, visible_gap_lines};
 use super::scanners::{
-    build_skip_ranges, merge_spans, scan_bare_urls, scan_cjk_emphasis, scan_emoji, scan_escapes,
-    scan_highlights, scan_ruby_tags, scan_sup_sub, scan_typora_emphasis, scan_undefined_footnotes,
-    text_replacement,
+    CjkEmphasisCursor, build_skip_ranges, merge_spans, scan_bare_urls, scan_cjk_emphasis,
+    scan_emoji, scan_escapes, scan_highlights, scan_ruby_tags, scan_sup_sub, scan_typora_emphasis,
+    scan_undefined_footnotes, text_replacement,
 };
 
 fn push_marks(
@@ -52,7 +52,8 @@ fn rebuild_owner_index(
 ) {
     owners.clear();
     owners.extend(source);
-    owners.sort_unstable_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+    // 标记按 token.start 基本有序，使用稳定 TimSort 在近有序序列上可退化至 O(M)。
+    owners.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
     owners.dedup();
     *owner_ends = owners
         .iter()
@@ -61,6 +62,31 @@ fn rebuild_owner_index(
             Some(*maximum)
         })
         .collect();
+}
+
+/// 判断半开区间 `span` 是否与有序不重叠区间集 `regions` 相交（O(log K)）。
+#[inline]
+fn overlaps_merged(regions: &[Span], span: &Span) -> bool {
+    let idx = regions.partition_point(|r| r.end <= span.start);
+    regions
+        .get(idx)
+        .is_some_and(|r| r.start < span.end && span.start < r.end)
+}
+
+/// 判断字节偏移 `pos` 是否落在有序不重叠区间集 `regions` 内部（O(log K)）。
+#[inline]
+fn contains_merged(regions: &[Span], pos: usize) -> bool {
+    let idx = regions.partition_point(|r| r.end <= pos);
+    regions.get(idx).is_some_and(|r| r.start <= pos)
+}
+
+/// 判断半开区间 `span` 是否被有序不重叠区间集 `regions` 中某个区间完全包含（O(log K)）。
+#[inline]
+fn enclosed_by_merged(regions: &[Span], span: &Span) -> bool {
+    let idx = regions.partition_point(|r| r.end <= span.start);
+    regions
+        .get(idx)
+        .is_some_and(|r| r.start <= span.start && span.end <= r.end)
 }
 
 pub(super) fn prefix_ends(values: impl Iterator<Item = usize>) -> Vec<usize> {
@@ -1091,21 +1117,30 @@ fn split_swallowed_defs(
     blocks: &mut Vec<Block>,
     result: &mut Markdown,
 ) {
-    let protected: Vec<Span> = blocks
+    let protected = merge_spans(
+        blocks
+            .iter()
+            .filter(|b| {
+                matches!(
+                    b.kind,
+                    BlockKind::Code
+                        | BlockKind::Html
+                        | BlockKind::Math
+                        | BlockKind::Table
+                        | BlockKind::FrontMatter
+                        | BlockKind::FootnoteDef
+                )
+            })
+            .map(|b| b.range.clone())
+            .collect(),
+    );
+    let mut existing_fn_starts: std::collections::HashSet<usize> = result
+        .footnote_defs
         .iter()
-        .filter(|b| {
-            matches!(
-                b.kind,
-                BlockKind::Code
-                    | BlockKind::Html
-                    | BlockKind::Math
-                    | BlockKind::Table
-                    | BlockKind::FrontMatter
-                    | BlockKind::FootnoteDef
-            )
-        })
-        .map(|b| b.range.clone())
+        .map(|d| d.range.start)
         .collect();
+    let mut existing_link_starts: std::collections::HashSet<usize> =
+        result.link_defs.iter().map(|d| d.range.start).collect();
 
     let mut extracted_link_ranges: Vec<Span> = Vec::new();
     let mut new_blocks: Vec<Block> = Vec::with_capacity(blocks.len());
@@ -1114,9 +1149,7 @@ fn split_swallowed_defs(
     for block in blocks.drain(..) {
         let is_splittable = block.kind == BlockKind::Paragraph
             && block.first_line < block.last_line
-            && !protected
-                .iter()
-                .any(|p| p.start <= block.range.start && block.range.end <= p.end);
+            && !enclosed_by_merged(&protected, &block.range);
         if !is_splittable {
             new_blocks.push(block);
             continue;
@@ -1141,14 +1174,12 @@ fn split_swallowed_defs(
                 .get(line_start..raw_end)
                 .map_or(raw_end, |s| line_start + s.trim_end_matches(['\r', '\n']).len());
 
-            let item = if let Some((open_span, label_span, close_span, content_span)) =
-                parse_footnote_def_header(text, line_start, trimmed_end)
-                && !result
-                    .footnote_defs
-                    .iter()
-                    .any(|d| d.range.start == line_start)
+            let item = if !existing_fn_starts.contains(&line_start)
+                && let Some((open_span, label_span, close_span, content_span)) =
+                    parse_footnote_def_header(text, line_start, trimmed_end)
             {
                 any_def = true;
+                existing_fn_starts.insert(line_start);
                 let key = normalize_footnote_key(&text[label_span.clone()]);
                 LineDef::Footnote(FootnoteDefSpan {
                     range: line_start..content_span.end.max(close_span.end),
@@ -1158,10 +1189,11 @@ fn split_swallowed_defs(
                     content: content_span,
                     key,
                 })
-            } else if let Some(def) = parse_link_def(text, line_start, trimmed_end)
-                && !result.link_defs.iter().any(|d| d.range.start == line_start)
+            } else if !existing_link_starts.contains(&line_start)
+                && let Some(def) = parse_link_def(text, line_start, trimmed_end)
             {
                 any_def = true;
+                existing_link_starts.insert(line_start);
                 LineDef::Link(def)
             } else {
                 LineDef::Plain
@@ -1223,20 +1255,22 @@ fn split_swallowed_defs(
 
     *blocks = new_blocks;
     if changed && !extracted_link_ranges.is_empty() {
-        let overlaps = |r: &Span| {
-            extracted_link_ranges
-                .iter()
-                .any(|d| r.start < d.end && d.start < r.end)
-        };
-        result.links.retain(|l| !overlaps(&l.range));
-        result.styles.retain(|s| !overlaps(&s.range));
-        result.markers.retain(|m| !overlaps(&m.token));
-        result.replacements.retain(|r| !overlaps(&r.range));
-        result.emojis.retain(|e| !overlaps(&e.range));
-        result.abbrs.retain(|a| !overlaps(&a.range));
-        result.rubies.retain(|r| !overlaps(&r.range));
-        result.pictures.retain(|p| !overlaps(&p.range));
-        result.footnote_refs.retain(|f| !overlaps(&f.range));
+        let merged = merge_spans(extracted_link_ranges);
+        result.links.retain(|l| !overlaps_merged(&merged, &l.range));
+        result.styles.retain(|s| !overlaps_merged(&merged, &s.range));
+        result.markers.retain(|m| !overlaps_merged(&merged, &m.token));
+        result
+            .replacements
+            .retain(|r| !overlaps_merged(&merged, &r.range));
+        result.emojis.retain(|e| !overlaps_merged(&merged, &e.range));
+        result.abbrs.retain(|a| !overlaps_merged(&merged, &a.range));
+        result.rubies.retain(|r| !overlaps_merged(&merged, &r.range));
+        result
+            .pictures
+            .retain(|p| !overlaps_merged(&merged, &p.range));
+        result
+            .footnote_refs
+            .retain(|f| !overlaps_merged(&merged, &f.range));
     }
 }
 
@@ -1298,12 +1332,17 @@ impl Markdown {
         // 跟踪正在解析的脚注定义（首行号、首段消耗状态），对齐 Typora 单块模型。
         let mut active_fn_def: Option<(usize, usize, Option<usize>)> = None;
         // 单独识别文档头，使刚创建的空块和以空行起始的元数据也能编辑。
+        let mut word_collector =
+            super::stats::VisibleWordCollector::new(markdown_options.code_block_math);
         let mut offset = 0;
         if document_start && let Some((body_start, close_start)) = front_matter_bounds(text) {
             let close_len = text[close_start..]
                 .find('\n')
                 .map_or(text.len() - close_start, |i| i + 1);
             offset = close_start + close_len;
+            let fm_body = text[body_start..close_start].trim_end_matches(['\r', '\n']);
+            word_collector.push_piece(fm_body);
+            word_collector.mark_sep();
             let block = 0..offset;
             let fences = [
                 0..text[..body_start].trim_end_matches('\n').len(),
@@ -1380,6 +1419,12 @@ impl Markdown {
                 push_block(&mut blocks, BlockKind::Paragraph, def_start, def_end, &starts);
             }
         }
+        let mut cjk_cursor = CjkEmphasisCursor {
+            pre_styles_len: result.styles.len(),
+            pre_markers_len: result.markers.len(),
+            style_ix: result.styles.len(),
+            marker_ix: result.markers.len(),
+        };
         let mut literal_run: Option<Span> = None;
         let mut skip_sentinel_paragraph = false;
         for (event, raw_range) in parser.into_offset_iter() {
@@ -1398,6 +1443,7 @@ impl Markdown {
                 continue;
             }
             let range = offset + mapped.start..offset + mapped.end;
+            word_collector.feed_event(&event, &range, text, &result.math);
             if in_raw_html_paragraph {
                 if matches!(event, Event::End(TagEnd::Paragraph)) {
                     in_raw_html_paragraph = false;
@@ -1413,7 +1459,7 @@ impl Markdown {
                 && let Some(run) = literal_run.take()
             {
                 if !markdown_options.strict_mode {
-                    scan_cjk_emphasis(text, run, &mut result);
+                    scan_cjk_emphasis(text, run, &mut cjk_cursor, &mut result);
                 }
             }
             if literal {
@@ -2327,8 +2373,9 @@ impl Markdown {
         if let Some(run) = literal_run
             && !markdown_options.strict_mode
         {
-            scan_cjk_emphasis(text, run, &mut result);
+            scan_cjk_emphasis(text, run, &mut cjk_cursor, &mut result);
         }
+        result.word_count = word_collector.finish(text, &result.math);
 
         // CommonMark 规定引用定义不能打断段落；当某条引用定义被删掉必要符号退化为普通段落时，
         // 紧随其后且无空行的合法引用定义/脚注定义会被 pulldown-cmark 一并吞入该段落。
@@ -2388,16 +2435,19 @@ impl Markdown {
         }
 
         // 兜底识别未被 pulldown-cmark 归为 FootnoteDefinition 的空标签脚注定义（如 `[^]: 内容`）。
+        let mut existing_fn_starts: std::collections::HashSet<usize> = result
+            .footnote_defs
+            .iter()
+            .map(|d| d.range.start)
+            .collect();
         for block in &mut blocks {
             if block.kind == BlockKind::Paragraph
-                && !result
-                    .footnote_defs
-                    .iter()
-                    .any(|d| d.range.start == block.range.start)
+                && !existing_fn_starts.contains(&block.range.start)
                 && let Some((open_span, label_span, close_span, content_span)) =
                     parse_footnote_def_header(text, block.range.start, block.range.end)
             {
                 block.kind = BlockKind::FootnoteDef;
+                existing_fn_starts.insert(block.range.start);
                 let key = normalize_footnote_key(&text[label_span.clone()]);
                 result.footnote_defs.push(FootnoteDefSpan {
                     range: block.range.start..content_span.end.max(close_span.end),
@@ -2522,30 +2572,39 @@ impl Markdown {
                 });
             }
         }
+        let rule_spans = merge_spans(
+            self.styles
+                .iter()
+                .filter(|s| s.style == Style::Rule)
+                .map(|s| s.range.clone())
+                .collect(),
+        );
+        let paired_delim_spans = merge_spans(
+            self.inline_spans
+                .iter()
+                .filter(|s| !s.content.is_empty())
+                .flat_map(|s| [s.open.clone(), s.close.clone()])
+                .collect(),
+        );
+        let code_inline_spans = merge_spans(
+            self.inline_spans
+                .iter()
+                .filter(|s| s.kind == Style::Code)
+                .map(|s| s.owner.clone())
+                .collect(),
+        );
         for pair in ["****", "``", "~~ ~~", "====", "<u></u>", "[]()"] {
             for (pos, _) in text.match_indices(pair) {
                 let owner = pos..pos + pair.len();
-                let in_rule = pair == "****"
-                    && self
-                        .styles
-                        .iter()
-                        .any(|s| s.style == Style::Rule && s.range.start <= pos && pos < s.range.end);
-                let overlaps_paired_delim = self.inline_spans.iter().any(|s| {
-                    !s.content.is_empty()
-                        && ((s.open.start < owner.end && owner.start < s.open.end)
-                            || (s.close.start < owner.end && owner.start < s.close.end))
-                });
+                let in_rule = pair == "****" && contains_merged(&rule_spans, pos);
                 if !in_rule
-                    && !overlaps_paired_delim
+                    && !overlaps_merged(&paired_delim_spans, &owner)
                     && !self
                         .front_matter
                         .as_ref()
                         .is_some_and(|span| span.contains(&pos))
                     && self.code_block_at(pos).is_none()
-                    && !self
-                        .inline_spans
-                        .iter()
-                        .any(|s| s.owner.contains(&pos) && s.kind == Style::Code)
+                    && !contains_merged(&code_inline_spans, pos)
                 {
                     self.empty_pairs.push(owner);
                 }
@@ -2563,6 +2622,10 @@ impl Markdown {
         self.item_mark_ends = prefix_ends(self.item_marks.iter().map(|mark| mark.item.end));
         self.block_ends = prefix_ends(self.blocks.iter().map(|block| block.range.end));
         self.block_max_lines = prefix_ends(self.blocks.iter().map(|block| block.last_line));
+        self.link_ends = prefix_ends(self.links.iter().map(|link| link.range.end));
+        self.footnote_ref_ends = prefix_ends(self.footnote_refs.iter().map(|r| r.range.end));
+        self.footnote_def_ends = prefix_ends(self.footnote_defs.iter().map(|d| d.range.end));
+        self.inline_span_ends = prefix_ends(self.inline_spans.iter().map(|s| s.owner.end));
         rebuild_owner_index(
             self.markers.iter().map(|mark| mark.owner.clone()),
             &mut self.owners,
@@ -2582,10 +2645,62 @@ impl Markdown {
 /// 补扫 CommonMark 因未加 `<...>` 且路径含空格而遗漏的 Markdown 图片（对齐 Typora），
 /// 支持转义 `alt`（如 `![alt\[1\]](...)`）、配对括号与可选尾部标题。
 fn scan_relaxed_images(text: &str, table_cells: &[Span], result: &mut Markdown) -> bool {
+    if !text.contains("![") {
+        return false;
+    }
     let bytes = text.as_bytes();
-    let mut added = false;
+    // 一次性合并全部排除区间（Front Matter、代码块、HTML 块、引用定义、公式、行内代码、HTML 注释、已解析图片），
+    // 彻底消除对每个 `"!["` 逐表线性扫描的 O(N^2) 退化。
+    let mut excluded_raw = Vec::with_capacity(
+        result.code_blocks.len()
+            + result.html_blocks.len()
+            + result.link_defs.len()
+            + result.math.len()
+            + result.pictures.len()
+            + 8,
+    );
+    if let Some(fm) = &result.front_matter {
+        excluded_raw.push(fm.clone());
+    }
+    excluded_raw.extend(result.code_blocks.iter().map(|b| b.range.clone()));
+    excluded_raw.extend(result.html_blocks.iter().map(|b| b.range.clone()));
+    excluded_raw.extend(result.link_defs.iter().map(|d| d.range.clone()));
+    excluded_raw.extend(result.math.iter().map(|m| m.range.clone()));
+    excluded_raw.extend(
+        result
+            .styles
+            .iter()
+            .filter(|s| s.style == Style::Code)
+            .map(|s| s.range.clone()),
+    );
+    excluded_raw.extend(
+        result
+            .markers
+            .iter()
+            .filter(|m| text.get(m.owner.clone()).is_some_and(|s| s.starts_with("<!--")))
+            .map(|m| m.owner.clone()),
+    );
+    excluded_raw.extend(result.pictures.iter().map(|p| p.range.clone()));
+    let excluded = merge_spans(excluded_raw);
+
+    let mut blockers_raw = Vec::with_capacity(result.pictures.len() + result.math.len() + 8);
+    blockers_raw.extend(result.pictures.iter().map(|p| p.range.clone()));
+    blockers_raw.extend(result.math.iter().map(|m| m.range.clone()));
+    blockers_raw.extend(
+        result
+            .styles
+            .iter()
+            .filter(|s| s.style == Style::Code)
+            .map(|s| s.range.clone()),
+    );
+    let blockers = merge_spans(blockers_raw);
+
+    let mut sorted_cells = table_cells.to_vec();
+    sorted_cells.sort_unstable_by_key(|c| c.start);
+
     let mut newly_added: Vec<Span> = Vec::new();
     let mut pos = 0usize;
+    let mut excl_ix = 0usize;
 
     while pos + 4 <= bytes.len() {
         let Some(rel) = text[pos..].find("![") else {
@@ -2605,25 +2720,11 @@ fn scan_relaxed_images(text: &str, table_cells: &[Span], result: &mut Markdown) 
             continue;
         }
 
-        // 跳过 Front Matter、代码块、HTML 块、引用定义、公式、行内代码与 HTML 注释。
-        if result
-            .front_matter
-            .as_ref()
-            .is_some_and(|r| r.start <= start && start < r.end)
-            || result.code_blocks.iter().any(|b| b.range.start <= start && start < b.range.end)
-            || result.html_blocks.iter().any(|b| b.range.start <= start && start < b.range.end)
-            || result.link_defs.iter().any(|d| d.range.start <= start && start < d.range.end)
-            || result.math.iter().any(|m| m.range.start <= start && start < m.range.end)
-            || result.styles.iter().any(|s| {
-                s.style == Style::Code && s.range.start <= start && start < s.range.end
-            })
-            || result.markers.iter().any(|m| {
-                m.owner.start <= start
-                    && start < m.owner.end
-                    && text.get(m.owner.clone()).is_some_and(|s| s.starts_with("<!--"))
-            })
-            || result.pictures.iter().any(|p| p.range.start <= start && start < p.range.end)
-            || newly_added.iter().any(|r| r.start <= start && start < r.end)
+        while excl_ix < excluded.len() && excluded[excl_ix].end <= start {
+            excl_ix += 1;
+        }
+        if (excl_ix < excluded.len() && excluded[excl_ix].start <= start)
+            || newly_added.last().is_some_and(|r| start < r.end)
         {
             continue;
         }
@@ -2644,17 +2745,21 @@ fn scan_relaxed_images(text: &str, table_cells: &[Span], result: &mut Markdown) 
         let mut line_limit = text[dest_start..]
             .find(['\r', '\n'])
             .map_or(text.len(), |i| dest_start + i);
-        if let Some(cell) = table_cells
-            .iter()
-            .find(|c| c.start <= start && start < c.end)
+        let cell_idx = sorted_cells.partition_point(|c| c.end <= start);
+        if let Some(cell) = sorted_cells
+            .get(cell_idx)
+            .filter(|c| c.start <= start && start < c.end)
         {
             line_limit = line_limit.min(cell.end);
-        } else if let Some(tbl) = result
-            .tables
-            .iter()
-            .find(|t| t.start <= start && start < t.end)
-        {
-            line_limit = line_limit.min(tbl.end);
+        } else {
+            let tbl_idx = result.tables.partition_point(|t| t.end <= start);
+            if let Some(tbl) = result
+                .tables
+                .get(tbl_idx)
+                .filter(|t| t.start <= start && start < t.end)
+            {
+                line_limit = line_limit.min(tbl.end);
+            }
         }
         if dest_start > line_limit {
             continue;
@@ -2692,18 +2797,7 @@ fn scan_relaxed_images(text: &str, table_cells: &[Span], result: &mut Markdown) 
         let img_range = start..img_end;
 
         // 避免覆盖已有图片或代码块/公式等原子区间。
-        if result
-            .pictures
-            .iter()
-            .any(|p| p.range.start < img_range.end && img_range.start < p.range.end)
-            || result
-                .math
-                .iter()
-                .any(|m| m.range.start < img_range.end && img_range.start < m.range.end)
-            || result.styles.iter().any(|s| {
-                s.style == Style::Code && s.range.start < img_range.end && img_range.start < s.range.end
-            })
-        {
+        if overlaps_merged(&blockers, &img_range) {
             continue;
         }
 
@@ -2713,31 +2807,42 @@ fn scan_relaxed_images(text: &str, table_cells: &[Span], result: &mut Markdown) 
         let alt = super::image_syntax::unescape_md_label(raw_alt);
         let block = picture_is_block(text, &img_range);
 
-        // 移除完全落在该图片源码内部的误判行内样式/标记/链接（如路径里的 `_foo_` 或 `http://...`）。
-        result
-            .styles
-            .retain(|s| !(img_range.start <= s.range.start && s.range.end <= img_range.end));
-        result.markers.retain(|m| {
-            m.block || !(img_range.start <= m.token.start && m.token.end <= img_range.end)
-        });
-        result
-            .links
-            .retain(|l| !(img_range.start <= l.range.start && l.range.end <= img_range.end));
-
-        push_marks(result, &img_range, [img_range.clone()], block);
+        newly_added.push(img_range.clone());
         result.pictures.push(Picture {
-            range: img_range.clone(),
+            range: img_range,
             target,
             alt,
             block,
             sizing: PictureSizing::default(),
         });
-        newly_added.push(img_range);
-        added = true;
         pos = img_end;
     }
 
-    added
+    if newly_added.is_empty() {
+        return false;
+    }
+    // 循环结束后一次性批量清理落在新增图片内部的误判样式/标记/链接，再补充图片自身标记。
+    let added_merged = merge_spans(newly_added.clone());
+    result
+        .styles
+        .retain(|s| !enclosed_by_merged(&added_merged, &s.range));
+    result
+        .markers
+        .retain(|m| m.block || !enclosed_by_merged(&added_merged, &m.token));
+    result
+        .links
+        .retain(|l| !enclosed_by_merged(&added_merged, &l.range));
+    for pic in result
+        .pictures
+        .iter()
+        .rev()
+        .take(newly_added.len())
+        .map(|p| (p.range.clone(), p.block))
+        .collect::<Vec<_>>()
+    {
+        push_marks(result, &pic.0, [pic.0.clone()], pic.1);
+    }
+    true
 }
 
 /// 收集需要按 Typora 规则扫描强调/粗体的独立行内容器（段落、标题、脚注首段、表格单元格及紧凑列表项正文）。
@@ -2749,11 +2854,11 @@ fn collect_emphasis_containers(result: &Markdown, table_cells: &[Span]) -> Vec<S
                 containers.push(block.range.clone());
             }
             BlockKind::FootnoteDef => {
-                if let Some(def) = result
+                if let Ok(def_ix) = result
                     .footnote_defs
-                    .iter()
-                    .find(|d| d.range.start == block.range.start)
+                    .binary_search_by_key(&block.range.start, |d| d.range.start)
                 {
+                    let def = &result.footnote_defs[def_ix];
                     let end = result.blocks[idx + 1..]
                         .iter()
                         .take_while(|child| child.range.start < def.content.end)
@@ -2825,7 +2930,21 @@ fn reconcile_typora_table_cells(
         ..options
     };
 
+    table_cells.sort_unstable_by_key(|c| c.start);
     let tables = result.tables.clone();
+    let mut dirty_row_regions: Vec<Span> = Vec::new();
+    let mut dirty_cell_lines: Vec<Span> = Vec::new();
+    let mut added_cells: Vec<Span> = Vec::new();
+    let mut added_styles: Vec<Styled> = Vec::new();
+    let mut added_markers: Vec<Mark> = Vec::new();
+    let mut added_links: Vec<Link> = Vec::new();
+    let mut added_pictures: Vec<Picture> = Vec::new();
+    let mut added_footnote_refs: Vec<FootnoteRefSpan> = Vec::new();
+    let mut added_abbrs: Vec<AbbrSpan> = Vec::new();
+    let mut added_replacements: Vec<Replacement> = Vec::new();
+    let mut added_emojis: Vec<super::model::EmojiSpan> = Vec::new();
+    let mut added_math: Vec<super::model::MathSpan> = Vec::new();
+
     for tbl_range in tables {
         let Some(tbl_src) = text.get(tbl_range.clone()) else {
             continue;
@@ -2866,9 +2985,11 @@ fn reconcile_typora_table_cells(
                 .map(|r| (tbl_range.start + r.start)..(tbl_range.start + r.end))
                 .collect();
 
-            let pulldown_non_empty: Vec<Span> = table_cells
+            let first_cell = table_cells.partition_point(|c| c.start < line_start);
+            let pulldown_non_empty: Vec<Span> = table_cells[first_cell..]
                 .iter()
-                .filter(|c| c.start >= line_start && c.end <= line_end)
+                .take_while(|c| c.start <= line_end)
+                .filter(|c| c.end <= line_end)
                 .filter_map(|c| {
                     let raw = text.get(c.clone())?;
                     let lead = raw.len() - raw.trim_start().len();
@@ -2891,43 +3012,11 @@ fn reconcile_typora_table_cells(
                 .chain(pulldown_non_empty.first().map(|s| s.start))
                 .min()
                 .unwrap_or(line_start);
-            let row_region = row_content_start..line_end;
-
-            result.styles.retain(|s| {
-                matches!(s.style, Style::Quote | Style::Bullet | Style::Task(_))
-                    || s.range.end <= row_region.start
-                    || s.range.start >= row_region.end
-            });
-            result.markers.retain(|m| {
-                m.block || m.token.end <= row_region.start || m.token.start >= row_region.end
-            });
-            result
-                .links
-                .retain(|l| l.range.end <= row_region.start || l.range.start >= row_region.end);
-            result
-                .pictures
-                .retain(|p| p.range.end <= row_region.start || p.range.start >= row_region.end);
-            result
-                .footnote_refs
-                .retain(|f| f.range.end <= row_region.start || f.range.start >= row_region.end);
-            result
-                .abbrs
-                .retain(|a| a.range.end <= row_region.start || a.range.start >= row_region.end);
-            result
-                .replacements
-                .retain(|r| r.range.end <= row_region.start || r.range.start >= row_region.end);
-            result
-                .emojis
-                .retain(|e| e.range.end <= row_region.start || e.range.start >= row_region.end);
-            result.math.retain(|m| {
-                m.kind != MathKind::Inline
-                    || m.range.end <= row_region.start
-                    || m.range.start >= row_region.end
-            });
-            table_cells.retain(|c| c.end <= line_start || c.start >= line_end);
+            dirty_row_regions.push(row_content_start..line_end);
+            dirty_cell_lines.push(line_start..line_end);
 
             for cell_span in typora_non_empty {
-                table_cells.push(cell_span.clone());
+                added_cells.push(cell_span.clone());
                 let Some(cell_text) = text.get(cell_span.clone()) else {
                     continue;
                 };
@@ -2954,7 +3043,7 @@ fn reconcile_typora_table_cells(
                         continue;
                     }
                     if let Some(range) = shift(&style.range, base, limit) {
-                        result.styles.push(Styled {
+                        added_styles.push(Styled {
                             range,
                             style: style.style,
                         });
@@ -2968,7 +3057,7 @@ fn reconcile_typora_table_cells(
                         (shift(&mark.owner, base, limit), shift(&mark.token, base, limit))
                         && !token.is_empty()
                     {
-                        result.markers.push(Mark {
+                        added_markers.push(Mark {
                             owner,
                             token,
                             block: false,
@@ -2978,7 +3067,7 @@ fn reconcile_typora_table_cells(
                 }
                 for link in parsed.links {
                     if let Some(range) = shift(&link.range, base, limit) {
-                        result.links.push(Link {
+                        added_links.push(Link {
                             range,
                             target: link.target,
                             label: link.label,
@@ -2991,7 +3080,7 @@ fn reconcile_typora_table_cells(
                 }
                 for pic in parsed.pictures {
                     if let Some(range) = shift(&pic.range, base, limit) {
-                        result.pictures.push(Picture {
+                        added_pictures.push(Picture {
                             range,
                             target: pic.target,
                             alt: pic.alt,
@@ -3007,7 +3096,7 @@ fn reconcile_typora_table_cells(
                         shift(&fref.label, base, limit),
                         shift(&fref.close, base, limit),
                     ) {
-                        result.footnote_refs.push(FootnoteRefSpan {
+                        added_footnote_refs.push(FootnoteRefSpan {
                             range,
                             open,
                             label,
@@ -3018,7 +3107,7 @@ fn reconcile_typora_table_cells(
                 }
                 for abbr in parsed.abbrs {
                     if let Some(range) = shift(&abbr.range, base, limit) {
-                        result.abbrs.push(AbbrSpan {
+                        added_abbrs.push(AbbrSpan {
                             range,
                             title: abbr.title,
                         });
@@ -3026,7 +3115,7 @@ fn reconcile_typora_table_cells(
                 }
                 for rep in parsed.replacements {
                     if let Some(range) = shift(&rep.range, base, limit) {
-                        result.replacements.push(Replacement {
+                        added_replacements.push(Replacement {
                             range,
                             text: rep.text,
                             line_break: rep.line_break,
@@ -3035,7 +3124,7 @@ fn reconcile_typora_table_cells(
                 }
                 for emoji in parsed.emojis {
                     if let Some(range) = shift(&emoji.range, base, limit) {
-                        result.emojis.push(super::model::EmojiSpan {
+                        added_emojis.push(super::model::EmojiSpan {
                             range,
                             glyph: emoji.glyph,
                         });
@@ -3051,7 +3140,7 @@ fn reconcile_typora_table_cells(
                         shift(&math.close, base, limit),
                         shift(&math.content, base, limit),
                     ) {
-                        result.math.push(super::model::MathSpan {
+                        added_math.push(super::model::MathSpan {
                             range,
                             open,
                             close,
@@ -3064,7 +3153,56 @@ fn reconcile_typora_table_cells(
             }
         }
     }
-    result.math.sort_by_key(|m| m.range.start);
+
+    if !dirty_row_regions.is_empty() {
+        let dirty_rows = merge_spans(dirty_row_regions);
+        let dirty_lines = merge_spans(dirty_cell_lines);
+
+        result.styles.retain(|s| {
+            matches!(s.style, Style::Quote | Style::Bullet | Style::Task(_))
+                || !overlaps_merged(&dirty_rows, &s.range)
+        });
+        result
+            .markers
+            .retain(|m| m.block || !overlaps_merged(&dirty_rows, &m.token));
+        result
+            .links
+            .retain(|l| !overlaps_merged(&dirty_rows, &l.range));
+        result
+            .pictures
+            .retain(|p| !overlaps_merged(&dirty_rows, &p.range));
+        result
+            .footnote_refs
+            .retain(|f| !overlaps_merged(&dirty_rows, &f.range));
+        result
+            .abbrs
+            .retain(|a| !overlaps_merged(&dirty_rows, &a.range));
+        result
+            .replacements
+            .retain(|r| !overlaps_merged(&dirty_rows, &r.range));
+        result
+            .emojis
+            .retain(|e| !overlaps_merged(&dirty_rows, &e.range));
+        result
+            .math
+            .retain(|m| m.kind != MathKind::Inline || !overlaps_merged(&dirty_rows, &m.range));
+        table_cells.retain(|c| !overlaps_merged(&dirty_lines, c));
+
+        result.styles.extend(added_styles);
+        result.markers.extend(added_markers);
+        result.links.extend(added_links);
+        result.pictures.extend(added_pictures);
+        result.footnote_refs.extend(added_footnote_refs);
+        result.abbrs.extend(added_abbrs);
+        result.replacements.extend(added_replacements);
+        result.emojis.extend(added_emojis);
+        let has_added_math = !added_math.is_empty();
+        result.math.extend(added_math);
+        table_cells.extend(added_cells);
+        if has_added_math {
+            result.math.sort_by_key(|m| m.range.start);
+        }
+    }
 }
 
 #[cfg(test)]

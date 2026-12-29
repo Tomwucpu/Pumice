@@ -250,7 +250,7 @@ pub fn plan_exit_to_visible_empty_paragraph(
     quote_prefix: &str,
     nl: &str,
 ) -> ListEdit {
-    let doc = ListDoc::parse(text);
+    let doc = ListDoc::parse_around(text, replace_range.clone());
     let first_line = doc.line_at_offset(replace_range.start);
     let last_line = if replace_range.end > replace_range.start {
         doc.line_at_offset(replace_range.end.saturating_sub(1))

@@ -1,7 +1,7 @@
 //! 侧栏状态模型、拖拽载荷、可见树快照与动画状态管理。
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     rc::Rc,
@@ -153,7 +153,10 @@ pub struct SidebarState {
     pub width: f32,
     pub root: Option<PathBuf>,
     pub folders: BTreeMap<PathBuf, Option<Vec<FileEntry>>>,
+    pub(super) tree_cache: RefCell<Option<Rc<[VisibleTreeItem]>>>,
     pub library: Option<LibraryScanResult>,
+    pub(super) library_heights: Rc<RefCell<Vec<f32>>>,
+    pub(super) library_heights_width: Cell<f32>,
     pub library_loading: bool,
     pub hovered: bool,
     pub footer_menu_open: bool,
@@ -200,7 +203,10 @@ impl SidebarState {
             width: raw_w.clamp(metrics::SIDEBAR_MIN_W, metrics::SIDEBAR_MAX_W),
             root: None,
             folders: BTreeMap::new(),
+            tree_cache: RefCell::new(None),
             library: None,
+            library_heights: Rc::new(RefCell::new(Vec::new())),
+            library_heights_width: Cell::new(0.0),
             library_loading: false,
             hovered: false,
             footer_menu_open: false,
@@ -281,12 +287,28 @@ impl SidebarState {
         self.footer_anim.reset(visible);
     }
 
-    pub fn visible_tree_items(&self) -> Vec<VisibleTreeItem> {
+    /// 目录展开状态或根目录变更后失效可见树展平缓存。
+    pub fn invalidate_tree_cache(&self) {
+        *self.tree_cache.borrow_mut() = None;
+    }
+
+    /// 文件库扫描结果变更后清空卡片高度缓存。
+    pub fn reset_library_heights(&self) {
+        self.library_heights.borrow_mut().clear();
+    }
+
+    /// 返回缓存的扁平可见树快照，避免滚动每帧重复遍历目录树并克隆 `FileEntry`。
+    pub fn cached_tree_items(&self) -> Rc<[VisibleTreeItem]> {
+        if let Some(cached) = self.tree_cache.borrow().as_ref() {
+            return cached.clone();
+        }
         let mut out = Vec::new();
         if let Some(root) = &self.root {
             self.collect_tree_items(root, 0, &mut out);
         }
-        out
+        let arc: Rc<[VisibleTreeItem]> = Rc::from(out);
+        *self.tree_cache.borrow_mut() = Some(arc.clone());
+        arc
     }
 
     fn collect_tree_items(&self, folder: &Path, depth: usize, out: &mut Vec<VisibleTreeItem>) {
@@ -313,9 +335,9 @@ impl SidebarState {
     pub fn visible_nav_paths(&self, mode: SidebarViewMode) -> Vec<PathBuf> {
         match mode {
             SidebarViewMode::Tree => self
-                .visible_tree_items()
-                .into_iter()
-                .map(|item| item.entry.path)
+                .cached_tree_items()
+                .iter()
+                .map(|item| item.entry.path.clone())
                 .collect(),
             SidebarViewMode::Library => match &self.library {
                 Some(LibraryScanResult::Items(items)) => {

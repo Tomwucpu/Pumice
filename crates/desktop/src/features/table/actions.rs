@@ -406,6 +406,28 @@ pub fn start_reorder<H: TableHost>(
         .or_else(|| fallback.map(|f| f.table_width))
         .unwrap_or(200.0);
 
+    let anchor_row = match axis {
+        DragAxis::Row => index,
+        DragAxis::Column => host
+            .table_state()
+            .hover_cell
+            .filter(|(t, _, _)| *t == table)
+            .map(|(_, r, _)| r)
+            .or_else(|| {
+                host.table_state()
+                    .selected
+                    .filter(|s| s.start == table)
+                    .map(|s| s.head.0)
+            })
+            .or_else(|| {
+                metrics.as_ref().and_then(|m| {
+                    m.rows
+                        .iter()
+                        .position(|b| b.size.height > px(0.5))
+                })
+            })
+            .unwrap_or(0),
+    };
     let anims = vec![SlotAnim::at_rest(0.0); slots.len()];
     let state = host.table_state_mut();
     state.hover_row_handle = None;
@@ -415,6 +437,7 @@ pub fn start_reorder<H: TableHost>(
         axis,
         from: index,
         target: index,
+        anchor_row,
         start_pos: position,
         current_pos: position,
         slots,

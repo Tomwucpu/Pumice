@@ -1,29 +1,51 @@
 //! 文档增量解析、Markdown 开关热刷新与编辑后滚动防抖修正。
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use gpui::*;
 use pumice_core::{
-    BlockTree, EditOptions, Markdown, blocks::BlockMetrics, count_doc_stats,
+    BlockTree, EditOptions, Markdown, blocks::BlockMetrics, count_doc_stats_from_markdown,
     needs_editing_line_guard,
 };
 
 use super::{
     EditorEvent, EditorView, layout,
-    state::{EditorState, SYNC_PARSE_LIMIT, diff_block_splice},
+    state::{EditorState, FAST_OPEN_BYTES, SYNC_PARSE_LIMIT, diff_block_splice},
 };
 use crate::features::outline::Entry as OutlineEntry;
 
 impl EditorView {
     pub fn schedule_parse(&mut self, cx: &mut Context<Self>) {
-        if self.editor.parsing || self.editor.parsed_revision == self.editor.doc.revision() {
+        if self.editor.parsed_revision == self.editor.doc.revision() {
             return;
         }
+        // 新编辑到来时主动标记旧后台任务取消，减少连续输入期间的无用全量解析开销。
+        self.editor.parse_cancel.store(true, Ordering::Relaxed);
+        if self.editor.parsing {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.editor.parse_cancel = cancel.clone();
         let large_plain = self.editor.is_large_plain_mode();
+        let debounce_ms = if self.editor.doc.len() <= FAST_OPEN_BYTES {
+            50
+        } else {
+            150
+        };
         self.editor.queued = Some(cx.spawn(async move |entity, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(30))
+                .timer(Duration::from_millis(debounce_ms))
                 .await;
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
             if large_plain {
                 let snapshot = entity
                     .update(cx, |this, _| {
@@ -91,11 +113,18 @@ impl EditorView {
             else {
                 return;
             };
+            let bg_cancel = cancel.clone();
             let parsed = cx
                 .background_executor()
                 .spawn(async move {
+                    if bg_cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
                     let text = snapshot.to_string();
                     let markdown = Markdown::parse_live(&text, options, guard_line);
+                    if bg_cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
                     let outline = markdown
                         .headings
                         .iter()
@@ -105,7 +134,10 @@ impl EditorView {
                             start: heading.range.start,
                         })
                         .collect::<Vec<_>>();
-                    let stats = count_doc_stats(&text, options);
+                    let stats = count_doc_stats_from_markdown(&text, &markdown);
+                    if bg_cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
                     let tree = BlockTree::build_with_active_blank(
                         &text,
                         &markdown,
@@ -113,11 +145,15 @@ impl EditorView {
                         &open_details,
                         soft_break_line,
                     );
-                    (markdown, outline, stats, tree, open_details)
+                    Some((markdown, outline, stats, tree, open_details))
                 })
                 .await;
             let _ = entity.update(cx, |this, cx| {
                 this.editor.parsing = false;
+                let Some(parsed) = parsed else {
+                    this.schedule_parse(cx);
+                    return;
+                };
                 let current_guard = (!this.editor.source)
                     .then_some(this.editing_guard_line)
                     .flatten();
@@ -164,12 +200,13 @@ impl EditorView {
                         let (old_splice, new_count) =
                             diff_block_splice(&old_items, &this.editor.block_tree.items, &(0..0), 0);
                         let width = this.fallback_content_width();
-                        let new_estimates: Vec<f32> = (old_splice.start
-                            ..old_splice.start + new_count)
-                            .map(|ix| this.estimate_item_height(ix, width))
-                            .collect();
+                        let new_estimates = this.estimate_splice_heights(
+                            old_splice.start..old_splice.start + new_count,
+                            width,
+                        );
                         if old_splice == (0..old_items.len()) && new_count == new_len {
-                            this.rebuild_height_table(width);
+                            this.editor.heights =
+                                super::state::HeightTable::from_estimates(new_estimates);
                             this.editor.list = EditorState::build_list_mode(
                                 new_len,
                                 this.editor.is_tier1_full_measure(),
@@ -179,9 +216,8 @@ impl EditorView {
                             this.editor.heights.splice(old_splice.clone(), new_estimates);
                             this.editor.list.splice(old_splice, new_count);
                         }
-                    } else {
-                        this.rebuild_height_table(this.fallback_content_width());
                     }
+                    // 源码模式的高度表仅依赖 Rows，后台 Markdown 解析完成时不再误触全量 rebuild_height_table。
                     this.editor.last_scroll_probe = None;
                     this.restore_viewport_anchor(anchor);
                     this.relayout_math_for_index_change(&prev_math_index, cx);
@@ -286,7 +322,7 @@ impl EditorView {
                 })
                 .collect();
             self.editor.outline = outline.clone();
-            self.editor.stats = count_doc_stats(&text, options);
+            self.editor.stats = count_doc_stats_from_markdown(&text, &markdown);
             let anchor = self.capture_viewport_anchor();
             self.editor.parsed = markdown;
             self.editor.parsed_revision = self.editor.doc.revision();
@@ -420,7 +456,7 @@ impl EditorView {
             })
             .collect();
         self.editor.outline = outline.clone();
-        self.editor.stats = count_doc_stats(&text, options);
+        self.editor.stats = count_doc_stats_from_markdown(&text, &markdown);
         let prev_math_index = self.editor.parsed.math_index.clone();
         self.editor.parsed = markdown;
         self.editor.parsed_revision = self.editor.doc.revision();
@@ -478,7 +514,7 @@ impl EditorView {
                 })
                 .collect();
             self.editor.outline = outline.clone();
-            self.editor.stats = count_doc_stats(&text, options);
+            self.editor.stats = count_doc_stats_from_markdown(&text, &markdown);
             let prev_math_index = self.editor.parsed.math_index.clone();
             self.editor.parsed = markdown;
             self.editor.parsed_revision = self.editor.doc.revision();

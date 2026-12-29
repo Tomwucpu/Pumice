@@ -129,6 +129,7 @@ pub(super) fn prepare<'a>(
 
     let mut math = Vec::new();
     let mut line_index = 0;
+    let mut no_more_bracket_close = false;
     while let Some(&(start, line)) = lines.get(line_index) {
         if guard_line == Some(line_index) {
             line_index += 1;
@@ -149,8 +150,8 @@ pub(super) fn prepare<'a>(
         } else if math_opts.latex_delimiters
             && let Some(open) = bracket_open_fence(start, line)
         {
-            if !excluded_at(open.start)
-                && let Some((relative, close)) = lines[line_index + 1..]
+            if !no_more_bracket_close && !excluded_at(open.start) {
+                if let Some((relative, close)) = lines[line_index + 1..]
                     .iter()
                     .enumerate()
                     .find_map(|(i, &(start, line))| {
@@ -161,18 +162,22 @@ pub(super) fn prepare<'a>(
                             .filter(|r| !excluded_at(r.start))
                             .map(|range| (i, range))
                     })
-            {
-                line_index += relative + 1;
-                let end =
-                    lines[line_index].0 + lines[line_index].1.trim_end_matches(['\r', '\n']).len();
-                math.push(MathSpan {
-                    range: start..end,
-                    content: start + line.len()..lines[line_index].0,
-                    open,
-                    close,
-                    kind: MathKind::Display,
-                    delimiter: MathDelimiter::Bracket,
-                });
+                {
+                    line_index += relative + 1;
+                    let end = lines[line_index].0
+                        + lines[line_index].1.trim_end_matches(['\r', '\n']).len();
+                    math.push(MathSpan {
+                        range: start..end,
+                        content: start + line.len()..lines[line_index].0,
+                        open,
+                        close,
+                        kind: MathKind::Display,
+                        delimiter: MathDelimiter::Bracket,
+                    });
+                } else {
+                    // 后续已无合法 `\]` 闭合围栏，避免多个未闭合 `\[` 重复扫至 EOF 退化为 O(N^2)。
+                    no_more_bracket_close = true;
+                }
             }
         } else if math_opts.latex_delimiters
             && let Some(formula) = scan_single_line_bracket(line, start, &excluded)

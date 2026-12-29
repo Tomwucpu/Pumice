@@ -1,24 +1,37 @@
-//! 编辑器撤销/重做（edit_history）与实时/源码模式往返切换（	oggle_source）。
+//! 编辑器撤销/重做（edit_history）与实时/源码模式往返切换（toggle_source）。
 
 use gpui::*;
-use pumice_core::{BlockTree, Markdown, Rows};
+use pumice_core::{BlockTree, Markdown};
 
 use super::super::{
     EditorEvent, EditorView,
-    state::{EditorState, SYNC_PARSE_LIMIT},
+    state::{EditorState, SYNC_PARSE_LIMIT, diff_block_splice},
 };
 use crate::features::{editor::code_block, table};
 
 impl EditorView {
-    pub(in super::super) fn edit_history(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in super::super) fn edit_history(
+        &mut self,
+        redo: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.readonly {
             return;
         }
         self.clear_composition(cx);
         self.editor.cancel_scroll_animations();
-        let mut scroll = self.editor.list.logical_scroll_top();
+
+        let Some(preview) = self.editor.doc.peek_history(redo) else {
+            return;
+        };
+
+        let prev_scroll = self.editor.list.logical_scroll_top();
+        let old_len = self.editor.doc.len();
+        let old_count = self.editor.doc.line_count();
+        let was_large_plain = self.editor.is_large_plain_mode();
         let start = if self.editor.source {
-            let row = scroll
+            let row = prev_scroll
                 .item_ix
                 .min(self.editor.rows.count(&self.editor.doc).saturating_sub(1));
             self.editor.rows.range(&self.editor.doc, row).1.start
@@ -26,10 +39,18 @@ impl EditorView {
             self.editor
                 .tree()
                 .items
-                .get(scroll.item_ix)
-                .map_or(self.editor.doc.len(), |block| block.range.start)
+                .get(prev_scroll.item_ix)
+                .map_or(old_len, |block| block.range.start)
         };
+        let top_was_deleted = preview.range.start <= start && start < preview.range.end;
         let anchor = self.editor.doc.history_anchor(start, redo);
+
+        let first = self.editor.doc.line_at(preview.range.start);
+        let last = self.editor.doc.line_at(preview.range.end);
+        let first_row = self.editor.rows.first(first);
+        let last_row = self.editor.rows.first(last + 1);
+        let same_line = first == last && preview.inserted_single_line;
+
         let detail_positions = self
             .editor
             .open_details
@@ -41,106 +62,246 @@ impl EditorView {
             .collect_history_previews(&self.editor.doc, redo);
         let shifted_math_previews = self.math.collect_history_previews(&self.editor.doc, redo);
         let shifted_html_previews = self.html.collect_history_previews(&self.editor.doc, redo);
-        let result = if redo {
-            self.editor.doc.redo()
+
+        let change = if redo {
+            self.editor.doc.redo_with_change()
         } else {
-            self.editor.doc.undo()
+            self.editor.doc.undo_with_change()
         };
-        if let Some(selection) = result {
-            self.picture.clear_selection_retention();
-            self.editor.open_details = detail_positions;
-            self.diagram.apply_history_previews(shifted_diagram_previews);
-            self.math.apply_history_previews(shifted_math_previews);
-            self.html.apply_history_previews(shifted_html_previews);
-            self.editor.task_anim = None;
-            self.editor.focus.focus(window);
-            self.editor.selection = selection;
-            self.editor.soft_break_line = None;
-            self.editing_guard_line = self.compute_editing_guard_line();
-            self.editor.caret_on = true;
-            self.editor.rows = Rows::new(&self.editor.doc);
-            let metrics = self.scale.block_metrics();
-            if self.editor.is_large_plain_mode() {
+        let Some(change) = change else {
+            return;
+        };
+
+        let selection = change.selection;
+        let new_count = self.editor.doc.line_count();
+        let line_delta = new_count as isize - old_count as isize;
+        let added = new_count + last + 1 - first - old_count;
+
+        self.editor.expanded_inline = None;
+        self.editor.reveal_freeze = None;
+        self.picture.clear_selection_retention();
+        self.picture.dismissed = None;
+        self.picture.collapse_anchor = None;
+        self.picture.pending_expand_reveal = None;
+        self.picture.deferred_caret_reveal = None;
+        self.picture.preview_bounds.borrow_mut().clear();
+        self.editor.open_details = detail_positions;
+        self.diagram.apply_history_previews(shifted_diagram_previews);
+        self.math.apply_history_previews(shifted_math_previews);
+        self.html.apply_history_previews(shifted_html_previews);
+        self.editor.task_anim = None;
+        self.editor.focus.focus(window);
+        self.editor.selection = selection;
+        self.editor.soft_break_line = None;
+        self.editing_guard_line = self.compute_editing_guard_line();
+        self.editor.caret_on = true;
+
+        // 增量更新行分片索引，彻底避免每次撤销全篇扫描 `Rows::new`。
+        self.editor
+            .rows
+            .update(first, last + 1 - first, added, &self.editor.doc);
+
+        if self.editor.source {
+            let new_row_count = self.editor.rows.first(first + added) - first_row;
+            self.splice_list_preserving_top(
+                first_row..last_row,
+                new_row_count,
+                top_was_deleted,
+                prev_scroll,
+                anchor,
+                selection.head,
+            );
+        }
+
+        let mut invalid_from = self.editor.doc.line_start(first.saturating_sub(1));
+        if let Some(syntax) = self.editor.analysis()
+            && let Some(block) = syntax.blocks_at_line(first).next()
+        {
+            invalid_from = invalid_from.min(block.range.start);
+        }
+        self.editor.invalidate_shapes_from(invalid_from);
+
+        let metrics = self.scale.block_metrics();
+        let is_large_plain = self.editor.is_large_plain_mode();
+        if is_large_plain {
+            if !was_large_plain {
                 let text = self.editor.doc.snapshot().to_string();
                 let cut = pumice_core::prefix_boundary(&text, SYNC_PARSE_LIMIT);
                 if cut > 0 {
                     self.editor.parsed = Markdown::parse_with(&text[..cut], self.markdown_options);
                     self.editor.parsed_generation = self.editor.generation;
+                    if !self.editor.source {
+                        self.editor.block_tree = BlockTree::build_fast_plain(
+                            &text,
+                            Some((&self.editor.parsed, cut)),
+                            &metrics,
+                            &self.editor.open_details,
+                        );
+                    }
+                } else {
+                    self.editor.parsed = Markdown::default();
+                    self.editor.parsed_generation = u64::MAX;
+                    if !self.editor.source {
+                        self.editor.block_tree = BlockTree::build_fast_plain(
+                            &text,
+                            None,
+                            &metrics,
+                            &self.editor.open_details,
+                        );
+                    }
+                }
+                self.editor.parsed_revision = u64::MAX;
+                if !self.editor.source {
+                    let len = self.editor.list_len();
+                    let width = self.fallback_content_width();
+                    let est = self.estimate_splice_heights(0..len, width);
+                    self.editor.heights = super::super::state::HeightTable::from_estimates(est);
+                    self.editor.list = EditorState::build_list_mode(
+                        len,
+                        self.editor.is_tier1_full_measure(),
+                        cx,
+                    );
+                    let mut scroll = prev_scroll;
+                    scroll.item_ix = self.editor.item_at(anchor);
+                    self.editor.list.scroll_to(scroll);
+                }
+            } else {
+                self.editor.parsed_revision = u64::MAX;
+                if !self.editor.source {
+                    let byte_delta =
+                        change.inserted_len as isize - change.range.len() as isize;
+                    let new_last = (last as isize + line_delta).max(first as isize) as usize;
+                    let (old_splice, spliced_count) =
+                        self.editor.block_tree.splice_plain_lines(
+                            first,
+                            last,
+                            &self.editor.doc,
+                            new_last,
+                            byte_delta,
+                            line_delta,
+                            &metrics,
+                            self.editor.soft_break_line,
+                        );
+                    self.splice_list_preserving_top(
+                        old_splice,
+                        spliced_count,
+                        top_was_deleted,
+                        prev_scroll,
+                        anchor,
+                        selection.head,
+                    );
+                }
+            }
+        } else {
+            if self.editor.doc.len() <= SYNC_PARSE_LIMIT {
+                let text = self.editor.doc.snapshot().to_string();
+                let guard_line = (!self.editor.source)
+                    .then_some(self.editing_guard_line)
+                    .flatten();
+                let parsed = Markdown::parse_live(&text, self.markdown_options, guard_line);
+                let outline: Vec<_> = parsed
+                    .headings
+                    .iter()
+                    .map(|h| crate::features::outline::Entry {
+                        level: h.level,
+                        title: h.title.clone(),
+                        start: h.range.start,
+                    })
+                    .collect();
+                self.editor.outline = outline.clone();
+                self.editor.stats = pumice_core::count_doc_stats_from_markdown(&text, &parsed);
+                self.editor.parsed = parsed;
+                self.editor.parsed_revision = self.editor.doc.revision();
+                self.editor.parsed_generation = self.editor.generation;
+                self.last_outline_sync = None;
+                cx.emit(EditorEvent::OutlineChanged(outline));
+            } else {
+                // 大文档先就地平移语法树偏移并局部修补单行变更，避免闪烁与错位，完整重解析交由后台防抖。
+                self.editor.parsed.patch(
+                    change.range.clone(),
+                    change.inserted_len,
+                    same_line,
+                    line_delta,
+                    None,
+                );
+                if !self.editor.source && same_line && change.inserted_len <= 4096 {
+                    self.sync_parse_after_edit(cx);
+                }
+            }
+
+            self.editor.soft_break_line =
+                if !self.editor.source && self.editor.selection.range().is_empty() {
+                    let cur_line = self.editor.doc.line_at(self.editor.selection.head);
+                    (self.is_owned_indented_list_blank_line(cur_line)
+                        || (Self::line_is_soft_break_blank(&self.editor.doc, cur_line)
+                            && super::super::layout::is_live_hidden_line(
+                                self.editor.analysis(),
+                                &self.editor.doc,
+                                cur_line,
+                            )))
+                    .then_some(cur_line)
+                } else {
+                    None
+                };
+
+            if !self.editor.source {
+                let old_items = std::mem::take(&mut self.editor.block_tree.items);
+                if self.editor.doc.len() > SYNC_PARSE_LIMIT && same_line && !was_large_plain {
+                    let mut shifted = BlockTree {
+                        items: old_items.clone(),
+                    };
+                    shifted.shift_edit(
+                        change.range.clone(),
+                        change.inserted_len,
+                        first,
+                        last,
+                        0,
+                    );
+                    self.editor.block_tree = shifted;
+                } else if old_len == 0 && self.editor.doc.len() > SYNC_PARSE_LIMIT {
+                    // 全选删除后撤销恢复整篇大文档时，先用极速纯行块树即时响应，后台解析完成后无缝切换。
+                    let text = self.editor.doc.snapshot().to_string();
                     self.editor.block_tree = BlockTree::build_fast_plain(
                         &text,
-                        Some((&self.editor.parsed, cut)),
+                        None,
                         &metrics,
                         &self.editor.open_details,
                     );
                 } else {
-                    self.editor.parsed = Markdown::default();
-                    self.editor.parsed_generation = u64::MAX;
-                    self.editor.block_tree =
-                        BlockTree::build_fast_plain(&text, None, &metrics, &self.editor.open_details);
+                    self.editor.block_tree = BlockTree::build_with_active_blank(
+                        &self.editor.doc.snapshot().to_string(),
+                        &self.editor.parsed,
+                        &metrics,
+                        &self.editor.open_details,
+                        self.editor.soft_break_line,
+                    );
                 }
-                self.editor.parsed_revision = u64::MAX;
-            } else {
-                if self.editor.doc.len() <= SYNC_PARSE_LIMIT {
-                    let text = self.editor.doc.snapshot().to_string();
-                    let guard_line = (!self.editor.source)
-                        .then_some(self.editing_guard_line)
-                        .flatten();
-                    let parsed = Markdown::parse_live(&text, self.markdown_options, guard_line);
-                    let outline: Vec<_> = parsed
-                        .headings
-                        .iter()
-                        .map(|h| crate::features::outline::Entry {
-                            level: h.level,
-                            title: h.title.clone(),
-                            start: h.range.start,
-                        })
-                        .collect();
-                    self.editor.outline = outline.clone();
-                    self.editor.stats = pumice_core::count_doc_stats(&text, self.markdown_options);
-                    self.editor.parsed = parsed;
-                    self.editor.parsed_revision = self.editor.doc.revision();
-                    self.editor.parsed_generation = self.editor.generation;
-                    self.last_outline_sync = None;
-                    cx.emit(EditorEvent::OutlineChanged(outline));
-                }
-                self.editor.soft_break_line =
-                    if !self.editor.source && self.editor.selection.range().is_empty() {
-                        let cur_line = self.editor.doc.line_at(self.editor.selection.head);
-                        (self.is_owned_indented_list_blank_line(cur_line)
-                            || (Self::line_is_soft_break_blank(&self.editor.doc, cur_line)
-                                && super::super::layout::is_live_hidden_line(
-                                    self.editor.analysis(),
-                                    &self.editor.doc,
-                                    cur_line,
-                                )))
-                        .then_some(cur_line)
-                    } else {
-                        None
-                    };
-                self.editor.block_tree = BlockTree::build_with_active_blank(
-                    &self.editor.doc.snapshot().to_string(),
-                    &self.editor.parsed,
-                    &metrics,
-                    &self.editor.open_details,
-                    self.editor.soft_break_line,
+                let (old_splice, new_block_count) = diff_block_splice(
+                    &old_items,
+                    &self.editor.block_tree.items,
+                    &change.range,
+                    change.inserted_len,
+                );
+                self.splice_list_preserving_top(
+                    old_splice,
+                    new_block_count,
+                    top_was_deleted,
+                    prev_scroll,
+                    anchor,
+                    selection.head,
                 );
             }
-            self.table.unlock_widths();
-            table::sync_table_after_selection_change(self);
-            self.normalize_live_caret();
-            self.rebuild_height_table(self.fallback_content_width());
-            self.editor.list = EditorState::build_list_mode(
-                self.editor.list_len(),
-                self.editor.is_tier1_full_measure(),
-                cx,
-            );
-            scroll.item_ix = self.editor.item_at(anchor);
-            self.editor.list.scroll_to(scroll);
-            self.spawn_all_picture_probes(cx);
-            self.schedule_parse(cx);
-            cx.emit(EditorEvent::DocEdited);
-            cx.notify();
         }
+
+        self.table.unlock_widths();
+        table::sync_table_after_selection_change(self);
+        self.normalize_live_caret();
+        if preview.may_contain_picture || old_len == 0 {
+            self.spawn_all_picture_probes(cx);
+        }
+        self.schedule_parse(cx);
+        cx.emit(EditorEvent::DocEdited);
+        cx.notify();
     }
 
     pub fn toggle_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -91,7 +91,7 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
             track_height: m.track_height,
             thumb_height: m.thumb_height,
             locked_max_scroll: m.max_scroll,
-            locked_offsets: self.editor.heights.offsets().to_vec(),
+            locked_offsets: self.editor.heights.snapshot_offsets(),
             current_scroll_y: m.scroll_y,
         });
         self.wake_scrollbar(cx);
@@ -133,6 +133,7 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
         self.html.layouts.borrow_mut().clear();
         self.table.clear_layout_caches();
         self.cell_layouts.borrow_mut().clear();
+        self.cell_shapes.borrow_mut().clear();
         let width = self.fallback_content_width();
         self.editor.measured_text_scale_bits = Some(scale.text_scale.to_bits());
         self.editor.measured_zoom_bits = Some(scale.zoom_scale.to_bits());
@@ -287,7 +288,7 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
         table::handle_grid_mouse_move(self, event, cx);
     }
 
-    pub(super) fn fallback_content_width(&self) -> f32 {
+    pub fn fallback_content_width(&self) -> f32 {
         if let Some(width) = self.pane_content_width() {
             return width;
         }

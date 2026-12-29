@@ -9,7 +9,13 @@ use super::{EditorView, picture::PictureHost};
 
 const MAX_PICTURE_SIZE_CACHE: usize = 2048;
 
-impl EditorView {    pub(super) fn resolved_picture_size(&self, target: &str) -> Option<(u32, u32)> {
+impl EditorView {
+    pub(super) fn resolved_picture_size(&self, target: &str) -> Option<(u32, u32)> {
+        if target.trim_start().starts_with("data:")
+            && let Some(cached) = self.resolve_data_uri(target)
+        {
+            return cached.and_then(|entry| entry.size);
+        }
         let resolved = self.resolve_picture(target)?;
         match resolved {
             ResolvedPicture::Local(path) => self.picture.sizes.borrow().get(&path).copied().flatten(),

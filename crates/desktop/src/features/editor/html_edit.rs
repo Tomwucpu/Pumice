@@ -692,7 +692,17 @@ impl EditorView {
         let block_start = block.range.start;
         let (doc, _) = self.editor.view();
         let src = doc.slice(block.range.clone());
-        let parsed = parse_html_fragment(&src);
+        let cached_tree = self
+            .html
+            .previews
+            .borrow()
+            .get(&block_start)
+            .filter(|s| s.last_good_key.as_deref() == Some(src.as_str()))
+            .and_then(|s| s.last_good.clone());
+        let parsed = match cached_tree {
+            Some(tree) => Ok(tree),
+            None => parse_html_fragment(&src),
+        };
         let hover_key: SharedString = format!("html:{block_start}").into();
         let hovered = self.hover.is_hovered(&hover_key);
         let copied = self.code_block.is_copied(block_start);
@@ -816,7 +826,20 @@ impl EditorView {
         let (doc, _) = self.editor.view();
         let src = doc.slice(block.range.clone());
         let empty_source = src.trim().is_empty();
-        let parsed = parse_html_fragment(&src);
+        let cached_tree = (!empty_source)
+            .then(|| {
+                self.html
+                    .previews
+                    .borrow()
+                    .get(&block_start)
+                    .filter(|s| s.last_good_key.as_deref() == Some(src.as_str()))
+                    .and_then(|s| s.last_good.clone())
+            })
+            .flatten();
+        let parsed = match cached_tree {
+            Some(tree) => Ok(tree),
+            None => parse_html_fragment(&src),
+        };
 
         let (stale_good, compact_error): (Option<HtmlTree>, Option<String>) = if empty_source {
             if !measure_only {

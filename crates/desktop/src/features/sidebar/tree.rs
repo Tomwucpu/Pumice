@@ -25,7 +25,7 @@ impl SidebarView {
             return self.render_no_folder(cx);
         };
 
-        let items = self.state.visible_tree_items();
+        let items = self.state.cached_tree_items();
         let inline_create = match &self.state.inline_edit {
             Some(InlineEdit::Create { dir, is_dir, field }) => {
                 Some((dir.clone(), *is_dir, field.clone()))
@@ -39,16 +39,22 @@ impl SidebarView {
             _ => None,
         };
 
-        let mut list = div().flex().flex_col();
+        let create_slot = inline_create.as_ref().and_then(|(dir, is_dir, field)| {
+            if dir == &root {
+                Some((0usize, 0usize, *is_dir, field))
+            } else {
+                items.iter().enumerate().find_map(|(idx, item)| {
+                    (item.entry.is_dir && item.expanded && &item.entry.path == dir)
+                        .then_some((idx + 1, item.depth + 1, *is_dir, field))
+                })
+            }
+        });
 
-        if let Some((ref dir, is_dir, ref field)) = inline_create
-            && dir == &root
-        {
-            list = list.child(self.render_inline_create_row(0, is_dir, field, window, cx));
-        }
-
-        if items.is_empty() && inline_create.is_none() {
-            return list
+        let total_rows = items.len() + usize::from(create_slot.is_some());
+        if total_rows == 0 {
+            return div()
+                .flex()
+                .flex_col()
                 .child(
                     div()
                         .px(px(10.))
@@ -60,25 +66,50 @@ impl SidebarView {
                 .into_any_element();
         }
 
-        for item in items {
-            let rename_field = inline_rename
-                .as_ref()
-                .and_then(|(p, _, f)| (p == &item.entry.path).then_some(f));
-            list = list.child(self.render_tree_row(&item, rename_field, window, cx));
+        const TREE_OVERSCAN_ROWS: usize = 10;
+        const FALLBACK_VIEWPORT_H: f32 = 900.0;
+        let row_h = metrics::TREE_ROW_H;
+        let handle = self.state.scroll.handle();
+        let scroll_y = (-f32::from(handle.offset().y)).max(0.0);
+        let raw_vp_h = f32::from(handle.bounds().size.height);
+        let vp_h = if raw_vp_h > 1.0 {
+            raw_vp_h
+        } else {
+            FALLBACK_VIEWPORT_H
+        };
+        let first = ((scroll_y / row_h).floor() as usize)
+            .saturating_sub(TREE_OVERSCAN_ROWS)
+            .min(total_rows);
+        let last = (((scroll_y + vp_h) / row_h).ceil() as usize + TREE_OVERSCAN_ROWS).min(total_rows);
 
-            if item.entry.is_dir
-                && item.expanded
-                && let Some((ref dir, is_dir, ref field)) = inline_create
-                && dir == &item.entry.path
-            {
-                list = list.child(self.render_inline_create_row(
-                    item.depth + 1,
-                    is_dir,
-                    field,
-                    window,
-                    cx,
-                ));
+        let mut list = div().flex().flex_col();
+        if first > 0 {
+            list = list.child(div().h(px(first as f32 * row_h)).flex_shrink_0());
+        }
+
+        for row_idx in first..last {
+            if let Some((slot_idx, depth, is_dir, field)) = create_slot {
+                if row_idx == slot_idx {
+                    list = list.child(self.render_inline_create_row(depth, is_dir, field, window, cx));
+                    continue;
+                }
+                let item_idx = if row_idx > slot_idx { row_idx - 1 } else { row_idx };
+                let item = &items[item_idx];
+                let rename_field = inline_rename
+                    .as_ref()
+                    .and_then(|(p, _, f)| (p == &item.entry.path).then_some(f));
+                list = list.child(self.render_tree_row(item, rename_field, window, cx));
+            } else {
+                let item = &items[row_idx];
+                let rename_field = inline_rename
+                    .as_ref()
+                    .and_then(|(p, _, f)| (p == &item.entry.path).then_some(f));
+                list = list.child(self.render_tree_row(item, rename_field, window, cx));
             }
+        }
+
+        if last < total_rows {
+            list = list.child(div().h(px((total_rows - last) as f32 * row_h)).flex_shrink_0());
         }
 
         list.into_any_element()

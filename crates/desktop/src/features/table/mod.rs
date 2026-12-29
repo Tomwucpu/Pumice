@@ -23,7 +23,10 @@ pub use actions::{
     grid_step_vertical, grid_tab, grid_toggle_source, handle_grid_mouse_move,
     handle_grid_mouse_up, sync_table_after_selection_change,
 };
-pub use render::{grid_for_row, hit_table_at, nearest_table_hit, nudge_table_scroll_for_drag};
+pub use render::{
+    TableChunkSlice, grid_for_block, grid_for_row, hit_table_at, nearest_table_hit,
+    nudge_table_scroll_for_drag,
+};
 pub(crate) use actions::{GridCaret, GridEntry, grid_entry, grid_line_edge, set_keyboard_cell};
 pub use state::{Cell, TableState};
 #[cfg(test)]
@@ -150,6 +153,55 @@ pub trait TableHost: Sized + 'static {
         _cx: &mut Context<Self>,
     ) {
     }
+}
+
+pub(crate) fn hash_table_source(source: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    source.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// 同一套解析条件决定一段源码是否会显示为可导航网格（优先复用帧间解析缓存，避免大表格每帧重解析）。
+pub(crate) fn rendered_table_cached<H: TableHost>(
+    host: &H,
+    range: &Range<usize>,
+) -> Option<(u64, usize, std::rc::Rc<pumice_core::Table>, std::rc::Rc<Vec<Vec<Range<usize>>>>)> {
+    if host.editor_source()
+        || range.end > host.doc_len()
+        || host.table_state().source_tables.contains(&range.start)
+    {
+        return None;
+    }
+    let source = host.doc_slice(range.clone());
+    let inline_math = host.inline_math_enabled();
+    let source_hash = hash_table_source(&source);
+    let source_len = source.len();
+    let key = state::TableParseCacheKey {
+        source_hash,
+        source_len,
+        inline_math,
+    };
+    if let Some(hit) = host.table_state().parsed_cache.borrow().get(&range.start)
+        && hit.key == key
+    {
+        return Some((source_hash, source_len, hit.table.clone(), hit.raw_spans.clone()));
+    }
+    let table = std::rc::Rc::new(pumice_core::Table::parse_with(&source, inline_math)?);
+    let raw_spans = std::rc::Rc::new(pumice_core::Table::raw_cell_spans_with(&source, inline_math));
+    let mut cache = host.table_state().parsed_cache.borrow_mut();
+    if cache.len() >= state::MAX_TABLE_FRAME_CACHE && !cache.contains_key(&range.start) {
+        cache.clear();
+    }
+    cache.insert(
+        range.start,
+        state::CachedTableParse {
+            key,
+            table: table.clone(),
+            raw_spans: raw_spans.clone(),
+        },
+    );
+    Some((source_hash, source_len, table, raw_spans))
 }
 
 /// 同一套解析条件决定一段源码是否会显示为可导航网格。

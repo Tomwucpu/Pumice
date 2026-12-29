@@ -66,6 +66,7 @@ pub struct OutlineState {
     hovered_fold: Option<usize>,
     fold_pending: bool,
     active_pending: bool,
+    last_active: Option<usize>,
     last_entries: Vec<(u8, String)>,
 }
 
@@ -86,6 +87,7 @@ impl OutlineState {
             hovered_fold: None,
             fold_pending: true,
             active_pending: true,
+            last_active: None,
             last_entries: Vec::new(),
         }
     }
@@ -121,6 +123,7 @@ impl OutlineState {
         self.hovered_fold = None;
         self.fold_pending = true;
         self.active_pending = true;
+        self.last_active = None;
         self.last_entries.clear();
     }
 
@@ -176,6 +179,7 @@ impl OutlineState {
         if self.fold_pending {
             self.fold_pending = false;
             self.active_pending = true;
+            self.last_active = None;
             self.folded = if self.collapsible {
                 fold_all(entries)
             } else {
@@ -251,6 +255,10 @@ impl OutlineState {
         self.hovered_fold = self
             .hovered_fold
             .and_then(|old_idx| old_to_new.get(old_idx).copied().flatten());
+        self.last_active = self
+            .last_active
+            .and_then(|old_idx| old_to_new.get(old_idx).copied().flatten());
+        self.active_pending = true;
         self.nodes = next_nodes;
         self.folded = next_folded;
         self.last_entries = entries
@@ -359,9 +367,27 @@ impl OutlineState {
 
     pub fn update_active(&mut self, active: Option<usize>, now: Instant) {
         let instant = std::mem::take(&mut self.active_pending);
-        for (index, node) in self.nodes.iter_mut().enumerate() {
-            let target = if active == Some(index) { 1.0 } else { 0.0 };
-            node.active.set_target(target, now, instant);
+        if !instant && self.last_active == active {
+            return;
+        }
+        let prev = self.last_active;
+        self.last_active = active;
+        if instant {
+            for (index, node) in self.nodes.iter_mut().enumerate() {
+                let target = if active == Some(index) { 1.0 } else { 0.0 };
+                node.active.set_target(target, now, true);
+            }
+            return;
+        }
+        if let Some(old) = prev
+            && let Some(node) = self.nodes.get_mut(old)
+        {
+            node.active.set_target(0.0, now, false);
+        }
+        if let Some(next) = active
+            && let Some(node) = self.nodes.get_mut(next)
+        {
+            node.active.set_target(1.0, now, false);
         }
     }
 
@@ -424,7 +450,7 @@ pub fn is_visible(entries: &[Entry], folded: &BTreeSet<usize>, index: usize) -> 
 }
 
 /// 下一个同级或更高级标题的下标，用于界定一棵子树的结束位置。
-fn subtree_end(entries: &[Entry], index: usize) -> usize {
+pub fn subtree_end(entries: &[Entry], index: usize) -> usize {
     let level = entries[index].level;
     entries[index + 1..]
         .iter()
@@ -444,6 +470,7 @@ pub fn children(entries: &[Entry], index: usize) -> Vec<usize> {
 }
 
 /// 顶层标题下标。
+#[cfg(test)]
 pub fn roots(entries: &[Entry]) -> Vec<usize> {
     let mut result = Vec::new();
     let mut cursor = 0;

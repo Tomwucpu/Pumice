@@ -474,10 +474,13 @@ impl MathDocIndex {
     /// 导出当前文档全部有效 `(label, tag)` 列表（去重并保留最后一次定义）。
     pub fn known_labels(&self) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = Vec::with_capacity(self.labels.len());
+        let mut pos_map: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::with_capacity(self.labels.len());
         for entry in &self.labels {
-            if let Some(existing) = out.iter_mut().find(|(k, _)| k == &entry.label) {
-                existing.1.clone_from(&entry.tag);
+            if let Some(&idx) = pos_map.get(entry.label.as_str()) {
+                out[idx].1.clone_from(&entry.tag);
             } else {
+                pos_map.insert(entry.label.as_str(), out.len());
                 out.push((entry.label.clone(), entry.tag.clone()));
             }
         }
@@ -640,6 +643,8 @@ pub struct Markdown {
     pub blocks: Vec<Block>,
     /// YAML front matter 的整块范围。
     pub front_matter: Option<Span>,
+    /// 与本次解析同步计算完成的 Typora 1.14.9 口径可见词数，供 `count_doc_stats_from_markdown` 直接复用。
+    pub word_count: usize,
     // 任意行内区间的上界索引支持从视口第一行开始查找。
     pub(super) marker_ends: Vec<usize>,
     pub(super) style_ends: Vec<usize>,
@@ -649,6 +654,11 @@ pub struct Markdown {
     pub(super) item_mark_ends: Vec<usize>,
     pub(super) block_ends: Vec<usize>,
     pub(super) block_max_lines: Vec<usize>,
+    // 链接、脚注与行内定界符的前缀最大终点，避免未命中查询向文档首部全量回扫。
+    pub(super) link_ends: Vec<usize>,
+    pub(super) footnote_ref_ends: Vec<usize>,
+    pub(super) footnote_def_ends: Vec<usize>,
+    pub(super) inline_span_ends: Vec<usize>,
     // 标记 owner 的唯一集合，按起点排序，用于「光标所在元素及其祖先」的揭示查询。
     pub(super) owners: Vec<Span>,
     pub(super) owner_ends: Vec<usize>,

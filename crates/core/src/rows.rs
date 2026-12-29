@@ -2,12 +2,13 @@
 
 use crate::{Document, ROW_CHUNK_BYTES as CHUNK_BYTES};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Rows {
     // 普通行不分配索引。只记录需要拆分排版的超长行。
     long: Vec<LongLine>,
 }
 
+#[derive(Clone)]
 struct LongLine {
     line: usize,
     extra_before: usize,

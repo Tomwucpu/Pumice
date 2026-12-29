@@ -126,6 +126,9 @@ pub fn search_folder(
         let mut file_hits = Vec::new();
         let mut offset = 0usize;
         for (line_idx, raw_line) in text.split_inclusive('\n').enumerate() {
+            if (line_idx & 0x3f) == 0 && cancel.load(AtomicOrdering::Relaxed) {
+                return Ok(Vec::new());
+            }
             let line = raw_line.trim_end_matches(['\r', '\n']);
             for m in regex.find_iter(line) {
                 if m.start() == m.end() {
@@ -166,10 +169,11 @@ pub fn search_folder(
     Ok(groups)
 }
 
-fn clip_search_line(line: &str, range: Range<usize>) -> (String, Range<usize>) {
+pub(super) fn clip_search_line(line: &str, range: Range<usize>) -> (String, Range<usize>) {
     const MAX_CHARS: usize = 120;
-    let total_chars = line.chars().count();
-    if total_chars <= MAX_CHARS {
+    const LEAD_CHARS: usize = 32;
+    let short_line = line.len() <= MAX_CHARS || line.chars().nth(MAX_CHARS).is_none();
+    if short_line {
         let trimmed_start = line.len() - line.trim_start().len();
         let trimmed = line.trim();
         let start = range.start.saturating_sub(trimmed_start).min(trimmed.len());
@@ -179,17 +183,16 @@ fn clip_search_line(line: &str, range: Range<usize>) -> (String, Range<usize>) {
         return (trimmed.to_owned(), start..end);
     }
 
-    let match_start_char = line[..range.start].chars().count();
-    let window_start_char = match_start_char.saturating_sub(32);
-    let mut byte_start = line
+    let safe_start = floor_char_boundary(line, range.start);
+    let mut byte_start = line[..safe_start]
         .char_indices()
-        .nth(window_start_char)
+        .rev()
+        .nth(LEAD_CHARS.saturating_sub(1))
         .map_or(0, |(idx, _)| idx);
-    let window_end_char = (window_start_char + MAX_CHARS).min(total_chars);
-    let byte_end = line
+    let byte_end = line[byte_start..]
         .char_indices()
-        .nth(window_end_char)
-        .map_or(line.len(), |(idx, _)| idx);
+        .nth(MAX_CHARS)
+        .map_or(line.len(), |(idx, _)| byte_start + idx);
 
     let prefix = if byte_start > 0 { "…" } else { "" };
     let suffix = if byte_end < line.len() { "…" } else { "" };

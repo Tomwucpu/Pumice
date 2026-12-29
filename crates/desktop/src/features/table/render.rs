@@ -340,20 +340,82 @@ pub fn nudge_table_scroll_for_drag<H: TableHost>(host: &H, pos: Point<Pixels>) -
     } else {
         return false;
     };
-    let handle = {
-        let scrolls = state.scrolls.borrow();
-        scrolls.get(&table_start).cloned()
-    };
-    let Some(handle) = handle else {
-        return false;
-    };
-    let cur = handle.offset();
-    let next_x = (f32::from(cur.x) + delta).clamp(-max_scroll, 0.0);
-    if (next_x - f32::from(cur.x)).abs() < 0.5 {
-        return false;
+    let cur_x = state.current_table_scroll_x(table_start);
+    let next_x = (f32::from(cur_x) + delta).clamp(-max_scroll, 0.0);
+    state.set_table_scroll_x(table_start, px(next_x))
+}
+
+/// 单个虚拟化表格分片所覆盖的逻辑行范围与首尾边框标志。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableChunkSlice {
+    pub row_range: Range<usize>,
+    pub first: bool,
+    pub last: bool,
+}
+
+/// 供 `BlockTree` 顶层块（`Table` 或 `TableChunk`）直接渲染网格视图；
+/// `chunk == None` 时渲染整表，`Some(slice)` 时仅构建对应分片的逻辑行。
+#[allow(clippy::too_many_arguments)]
+pub fn grid_for_block<H: TableHost>(
+    host: &H,
+    block_range: Range<usize>,
+    chunk: Option<TableChunkSlice>,
+    width: Pixels,
+    entity: &Entity<H>,
+    measure_only: bool,
+    window: &mut Window,
+    cx: &App,
+) -> Option<AnyElement> {
+    if host.editor_source() {
+        return None;
     }
-    handle.set_offset(point(px(next_x), cur.y));
-    true
+    let tables = &host.view_syntax()?.tables;
+    let idx = tables.partition_point(|table| table.end <= block_range.start);
+    let range = tables
+        .get(idx)
+        .filter(|table| table.start <= block_range.start && table.end <= host.doc_len())?
+        .clone();
+    let (source_hash, source_len, table, raw_spans) = super::rendered_table_cached(host, &range)?;
+    let row_count = table.rows.len();
+    let slice = match chunk {
+        Some(mut s) => {
+            s.row_range.start = s.row_range.start.min(row_count);
+            s.row_range.end = s.row_range.end.min(row_count);
+            if s.row_range.is_empty() {
+                return Some(div().h_0().into_any_element());
+            }
+            s
+        }
+        None => TableChunkSlice {
+            row_range: 0..row_count,
+            first: true,
+            last: true,
+        },
+    };
+    let selected = host
+        .table_state()
+        .selected
+        .filter(|selection| selection.start == range.start)
+        .map(|mut selection| {
+            selection.end = range.end;
+            selection
+        });
+    Some(grid_view(
+        host,
+        range,
+        source_hash,
+        source_len,
+        &table,
+        &raw_spans,
+        slice,
+        selected,
+        width,
+        0.0,
+        entity,
+        measure_only,
+        window,
+        cx,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -371,17 +433,13 @@ pub fn grid_for_row<H: TableHost>(
     if host.editor_source() {
         return None;
     }
-    let range = host
-        .view_syntax()?
-        .tables
-        .iter()
-        .find(|table| {
-            table.start >= line.start
-                && table.start < line.end
-                && table.end <= host.doc_len()
-        })?
+    let tables = &host.view_syntax()?.tables;
+    let idx = tables.partition_point(|table| table.start < line.start);
+    let range = tables
+        .get(idx)
+        .filter(|table| table.start < line.end && table.end <= host.doc_len())?
         .clone();
-    let (_, table) = super::rendered_table(host, &range)?;
+    let (source_hash, source_len, table, raw_spans) = super::rendered_table_cached(host, &range)?;
     let selected = host
         .table_state()
         .selected
@@ -395,8 +453,26 @@ pub fn grid_for_row<H: TableHost>(
     } else {
         host.collapsed_gap_before(row)
     };
+    let slice = TableChunkSlice {
+        row_range: 0..table.rows.len(),
+        first: true,
+        last: true,
+    };
     Some(grid_view(
-        host, range, table, selected, width, top_pad, entity, measure_only, window, cx,
+        host,
+        range,
+        source_hash,
+        source_len,
+        &table,
+        &raw_spans,
+        slice,
+        selected,
+        width,
+        top_pad,
+        entity,
+        measure_only,
+        window,
+        cx,
     ))
 }
 
@@ -510,7 +586,11 @@ fn measure_col_widths<H: TableHost>(
 fn grid_view<H: TableHost>(
     host: &H,
     range: Range<usize>,
-    table: Table,
+    source_hash: u64,
+    source_len: usize,
+    table: &Table,
+    raw_spans: &[Vec<Range<usize>>],
+    slice: TableChunkSlice,
     selected: Option<GridSelection>,
     width: Pixels,
     top_pad: f32,
@@ -524,6 +604,11 @@ fn grid_view<H: TableHost>(
     let grid = host.table_state();
     let columns = table.alignment.len();
     let row_count = table.rows.len();
+    let row_start = slice.row_range.start.min(row_count);
+    let row_end = slice.row_range.end.min(row_count);
+    let is_first_chunk = slice.first;
+    let is_last_chunk = slice.last;
+    let is_chunked = !is_first_chunk || !is_last_chunk;
     let min_table_w = (width - px(2.)).max(px(0.));
 
     let syntax = host.view_syntax();
@@ -534,55 +619,86 @@ fn grid_view<H: TableHost>(
     let doc_sel = (!host.editor_source())
         .then(|| full_sel.range())
         .filter(|sel| !sel.is_empty() && sel.start < range.end && range.start < sel.end);
-    let raw_spans =
-        Table::raw_cell_spans_with(&host.doc_slice(range.clone()), host.inline_math_enabled());
     let active_cell_id: Option<Cell> = (!readonly).then(|| selected.map(|s| s.head)).flatten();
 
-    let projected: Vec<Vec<Option<ProjectedCell<H::RichCellProjection>>>> = table
-        .rows
-        .iter()
-        .enumerate()
-        .map(|(row_index, cells)| {
-            let is_header = row_index == 0;
-            cells
-                .iter()
-                .enumerate()
-                .map(|(column, _)| {
-                    let text_color = if is_header || column == 0 {
-                        theme.text.primary
-                    } else {
-                        theme.text.secondary
-                    };
-                    let span = raw_spans
-                        .get(row_index)
-                        .and_then(|row| row.get(column))
-                        .map(|s| (range.start + s.start)..(range.start + s.end))?;
-                    let is_active = active_cell_id == Some((row_index, column));
-                    let reveal_for_caret = is_active && editor_focused;
-                    let force_rich = !measure_only;
-                    Some(host.project_cell_text(
-                        span,
-                        syntax,
-                        text_color,
-                        is_header,
-                        doc_sel.as_ref(),
-                        reveal_for_caret,
-                        force_rich,
-                        measure_only,
-                        &theme,
-                        window,
-                        cx,
-                    ))
-                })
-                .collect()
-        })
-        .collect();
+    let project_row = |row_index: usize,
+                       force_rich_row: bool,
+                       window: &mut Window|
+     -> Vec<Option<ProjectedCell<H::RichCellProjection>>> {
+        let Some(cells) = table.rows.get(row_index) else {
+            return Vec::new();
+        };
+        let is_header = row_index == 0;
+        cells
+            .iter()
+            .enumerate()
+            .map(|(column, _)| {
+                let text_color = if is_header || column == 0 {
+                    theme.text.primary
+                } else {
+                    theme.text.secondary
+                };
+                let span = raw_spans
+                    .get(row_index)
+                    .and_then(|row| row.get(column))
+                    .map(|s| (range.start + s.start)..(range.start + s.end))?;
+                let is_active = active_cell_id == Some((row_index, column));
+                let reveal_for_caret = is_active && editor_focused;
+                let force_rich = force_rich_row && !measure_only;
+                Some(host.project_cell_text(
+                    span,
+                    syntax,
+                    text_color,
+                    is_header,
+                    doc_sel.as_ref(),
+                    reveal_for_caret,
+                    force_rich,
+                    measure_only,
+                    &theme,
+                    window,
+                    cx,
+                ))
+            })
+            .collect()
+    };
 
-    let col_widths = if let Some(locked) = selected
-        .and_then(|_| grid.matched_locked_widths(start, f32::from(min_table_w), columns))
-    {
-        locked
+    let width_scale = host.editor_scale();
+    let width_cache_key = super::state::TableWidthCacheKey {
+        source_hash,
+        source_len,
+        inline_math: host.inline_math_enabled(),
+        min_table_w_bits: f32::from(min_table_w).to_bits(),
+        dark: theme.dark,
+        text_scale_bits: width_scale.text_scale.to_bits(),
+        zoom_scale_bits: width_scale.zoom_scale.to_bits(),
+    };
+    let can_use_width_cache = doc_sel.is_none() && (active_cell_id.is_none() || !editor_focused);
+    let locked_widths = selected
+        .and_then(|_| grid.matched_locked_widths(start, f32::from(min_table_w), columns));
+    let cached_widths = if locked_widths.is_none() && can_use_width_cache {
+        grid.width_cache
+            .borrow()
+            .get(&start)
+            .filter(|entry| entry.key == width_cache_key && entry.widths.len() == columns)
+            .map(|entry| entry.widths.clone())
     } else {
+        None
+    };
+
+    // 列宽缓存命中时仅投影当前分片行（32 行），彻底跳过非当前分片的数百行单元格投影。
+    let (col_widths, chunk_projected) = if let Some(widths) = locked_widths.or(cached_widths) {
+        let mut chunk_rows = Vec::with_capacity(row_end.saturating_sub(row_start));
+        for row_index in row_start..row_end {
+            chunk_rows.push(project_row(row_index, true, window));
+        }
+        (widths, chunk_rows)
+    } else {
+        let mut all_projected: Vec<Vec<Option<ProjectedCell<H::RichCellProjection>>>> =
+            Vec::with_capacity(row_count);
+        for row_index in 0..row_count {
+            let in_chunk = row_index >= row_start && row_index < row_end;
+            all_projected.push(project_row(row_index, in_chunk, window));
+        }
         // 首次锁定列宽时对当前聚焦单元格单独用未展开定界符的投影测量，防止首次点击长链接撑宽列。
         let measured = if let Some((ar, ac)) = active_cell_id
             && editor_focused
@@ -609,21 +725,34 @@ fn grid_view<H: TableHost>(
             );
             measure_col_widths(
                 host,
-                &table,
-                &projected,
+                table,
+                &all_projected,
                 Some(((ar, ac), &unrevealed)),
                 min_table_w,
                 theme,
                 window,
             )
         } else {
-            measure_col_widths(host, &table, &projected, None, min_table_w, theme, window)
+            measure_col_widths(host, table, &all_projected, None, min_table_w, theme, window)
         };
-        let has_pending_image = projected.iter().flatten().flatten().any(|proj| {
+        let has_pending_image = all_projected.iter().flatten().flatten().any(|proj| {
             proj.rich
                 .as_ref()
                 .is_some_and(|rich| host.rich_cell_has_pending_image(rich))
         });
+        if !has_pending_image && can_use_width_cache {
+            let mut wcache = grid.width_cache.borrow_mut();
+            if wcache.len() >= super::state::MAX_TABLE_FRAME_CACHE && !wcache.contains_key(&start) {
+                wcache.clear();
+            }
+            wcache.insert(
+                start,
+                super::state::CachedTableWidths {
+                    key: width_cache_key,
+                    widths: measured.clone(),
+                },
+            );
+        }
         if selected.is_some() && !measure_only && !has_pending_image {
             *grid.locked_widths.borrow_mut() = Some(LockedColWidths {
                 table_start: start,
@@ -632,17 +761,16 @@ fn grid_view<H: TableHost>(
                 widths: measured.clone(),
             });
         }
-        measured
+        let chunk_rows = all_projected
+            .into_iter()
+            .skip(row_start)
+            .take(row_end.saturating_sub(row_start))
+            .collect();
+        (measured, chunk_rows)
     };
     let total_inner_w = col_widths.iter().copied().fold(px(0.), |acc, w| acc + w);
 
-    let scroll_handle = grid
-        .scrolls
-        .borrow_mut()
-        .entry(start)
-        .or_default()
-        .clone();
-    let scroll_x = scroll_handle.offset().x;
+    let (scroll_handle, scroll_x) = grid.sync_chunk_scroll(start, row_start);
 
     let active_reorder = grid.reorder.as_ref().filter(|drag| drag.table == start);
     let active_settle = grid.settle.as_ref().filter(|settle| settle.table == start);
@@ -678,10 +806,8 @@ fn grid_view<H: TableHost>(
                     move |bounds, _, _| {
                         let mut map = metrics_ref.borrow_mut();
                         let entry = map.entry(start).or_default();
-                        entry.table_bounds = Some(bounds);
-                        entry.render_epoch = render_epoch;
-                        entry.rows.resize(row_count, Bounds::default());
-                        entry.cols.resize(columns, Bounds::default());
+                        entry.ensure_epoch(render_epoch, row_count, columns);
+                        entry.merge_table_bounds(bounds, row_start);
                     },
                     |_, (), _, _| (),
                 )
@@ -693,11 +819,14 @@ fn grid_view<H: TableHost>(
     let owner_for_hover_clear = entity.clone();
     let owner_for_scroll_down = entity.clone();
     let range_for_scroll_down = range.clone();
+    let table_scroll_id: SharedString = format!("table:{start}:{row_start}").into();
     let mut scroll_box = div()
-        .id(("table", start))
+        .id(table_scroll_id)
         .w_full()
-        .rounded(px(8.))
-        .border_1()
+        .border_l_1()
+        .border_r_1()
+        .when(is_first_chunk, |el| el.border_t_1().rounded_t(px(8.)))
+        .when(is_last_chunk, |el| el.border_b_1().rounded_b(px(8.)))
         .border_color(theme.borders.subtle)
         .bg(theme.surfaces.window_bg)
         .overflow_x_scroll()
@@ -705,6 +834,18 @@ fn grid_view<H: TableHost>(
         .text_size(px(grid_font_size))
         .line_height(px(row_line_h))
         .cursor(CursorStyle::Arrow)
+        .when(is_chunked, |el| {
+            let owner_sync = entity.clone();
+            el.on_scroll_wheel(move |event: &ScrollWheelEvent, _, cx| {
+                let dx = match event.delta {
+                    ScrollDelta::Pixels(p) => f32::from(p.x),
+                    ScrollDelta::Lines(p) => p.x,
+                };
+                if dx.abs() > 1e-4 {
+                    owner_sync.update(cx, |_, cx| cx.notify());
+                }
+            })
+        })
         .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, window, cx| {
             cx.stop_propagation();
             let pos = event.position;
@@ -728,7 +869,7 @@ fn grid_view<H: TableHost>(
                     actions::grid_focus_cell(
                         this,
                         fallback_range,
-                        (0, 0),
+                        (row_start, 0),
                         pos,
                         click_count,
                         extend,
@@ -749,10 +890,12 @@ fn grid_view<H: TableHost>(
             }
         });
 
-    for (row_index, cells) in table.rows.iter().enumerate() {
+    for row_index in row_start..row_end {
+        let cells = &table.rows[row_index];
+        let local_row = row_index - row_start;
         let is_dragged_row =
             active_reorder.is_some_and(|d| d.axis == DragAxis::Row && d.from == row_index);
-        let is_last_row = row_index + 1 == row_count;
+        let is_table_last_row = row_index + 1 == row_count;
         let row_metrics_ref = grid.metrics.clone();
 
         let row_key: SharedString = format!("grid-row:{start}:{row_index}").into();
@@ -761,11 +904,13 @@ fn grid_view<H: TableHost>(
             .relative()
             .flex()
             .w_full()
-            .when(!is_last_row, |el| el.border_b_1().border_color(theme.borders.subtle))
+            .when(!is_table_last_row, |el| {
+                el.border_b_1().border_color(theme.borders.subtle)
+            })
             .when(row_index == 0, |el| {
                 el.bg(theme.surfaces.head_bg)
                     .rounded_t(px(7.))
-                    .when(is_last_row, |el| el.rounded_b(px(7.)))
+                    .when(is_table_last_row, |el| el.rounded_b(px(7.)))
                     .text_color(theme.text.primary)
                     .font_weight(FontWeight::BOLD)
             })
@@ -775,7 +920,7 @@ fn grid_view<H: TableHost>(
                 } else {
                     theme.surfaces.window_bg
                 })
-                .when(is_last_row, |el| el.rounded_b(px(7.)))
+                .when(is_table_last_row, |el| el.rounded_b(px(7.)))
             })
             .when(!measure_only, |el| {
                 el.child(
@@ -783,9 +928,7 @@ fn grid_view<H: TableHost>(
                         move |bounds, _, _| {
                             let mut map = row_metrics_ref.borrow_mut();
                             let entry = map.entry(start).or_default();
-                            if entry.rows.len() <= row_index {
-                                entry.rows.resize(row_index + 1, Bounds::default());
-                            }
+                            entry.ensure_epoch(render_epoch, row_count, columns);
                             entry.rows[row_index] = bounds;
                         },
                         |_, (), _, _| (),
@@ -817,8 +960,8 @@ fn grid_view<H: TableHost>(
             } else {
                 None
             };
-            let proj_cell = projected
-                .get(row_index)
+            let proj_cell = chunk_projected
+                .get(local_row)
                 .and_then(|row| row.get(column))
                 .and_then(|item| item.as_ref());
             let mut cell_el = render_cell(
@@ -834,7 +977,7 @@ fn grid_view<H: TableHost>(
                 alignment,
                 is_dragged_col,
                 row_index == 0,
-                is_last_row,
+                is_table_last_row,
                 is_last_col,
                 !measure_only,
                 theme,
@@ -843,15 +986,14 @@ fn grid_view<H: TableHost>(
                 cx,
             );
 
-            if row_index == 0 && !measure_only {
+            // 每个可见分片的首行都刷新列边界，保证表头滚出视口后列命中依然精确。
+            if row_index == row_start && !measure_only {
                 cell_el = cell_el.child(
                     canvas(
                         move |bounds, _, _| {
                             let mut map = cell_metrics_ref.borrow_mut();
                             let entry = map.entry(start).or_default();
-                            if entry.cols.len() <= column {
-                                entry.cols.resize(column + 1, Bounds::default());
-                            }
+                            entry.ensure_epoch(render_epoch, row_count, columns);
                             entry.cols[column] = bounds;
                         },
                         |_, (), _, _| (),
@@ -953,27 +1095,29 @@ fn grid_view<H: TableHost>(
     }
 
     if let Some(drag_st) = active_reorder {
-        let first_slot_top = drag_st.slots.first().map_or(0.0, |s| s.0);
+        let first_slot_top = drag_st.slots.get(row_start).map_or(0.0, |s| s.0);
         let first_slot_left = drag_st.slots.first().map_or(0.0, |s| s.0);
         let (target_slot_start, target_slot_size) = drag_st.slots[drag_st.target];
         let dragged_size = drag_st.slots[drag_st.from].1;
         match drag_st.axis {
             DragAxis::Row => {
-                let mut rel_top = target_slot_start - first_slot_top;
-                if drag_st.from < drag_st.target {
-                    rel_top += target_slot_size - dragged_size;
+                if (row_start..row_end).contains(&drag_st.target) {
+                    let mut rel_top = target_slot_start - first_slot_top;
+                    if drag_st.from < drag_st.target {
+                        rel_top += target_slot_size - dragged_size;
+                    }
+                    table_rows_el = table_rows_el.child(
+                        div()
+                            .absolute()
+                            .top(px(rel_top))
+                            .left_0()
+                            .right_0()
+                            .h(px(dragged_size))
+                            .bg(fade(theme.accent.primary, 0.08))
+                            .border_y_1()
+                            .border_color(fade(theme.accent.primary, 0.45)),
+                    );
                 }
-                table_rows_el = table_rows_el.child(
-                    div()
-                        .absolute()
-                        .top(px(rel_top))
-                        .left_0()
-                        .right_0()
-                        .h(px(dragged_size))
-                        .bg(fade(theme.accent.primary, 0.08))
-                        .border_y_1()
-                        .border_color(fade(theme.accent.primary, 0.45)),
-                );
             }
             DragAxis::Column => {
                 let mut rel_left = target_slot_start - first_slot_left;
@@ -1006,8 +1150,8 @@ fn grid_view<H: TableHost>(
                     move |bounds, _, _| {
                         let mut map = viewport_metrics_ref.borrow_mut();
                         let entry = map.entry(start).or_default();
-                        entry.viewport_bounds = Some(bounds);
-                        entry.render_epoch = render_epoch;
+                        entry.ensure_epoch(render_epoch, row_count, columns);
+                        entry.merge_viewport_bounds(bounds);
                     },
                     |_, (), _, _| (),
                 )
@@ -1023,15 +1167,18 @@ fn grid_view<H: TableHost>(
         let left_alpha = (scrolled / OVERFLOW_FADE_W).clamp(0.0, 1.0);
         let right_alpha = ((max_scroll - scrolled) / OVERFLOW_FADE_W).clamp(0.0, 1.0);
         let edge_bg = theme.surfaces.window_bg;
+        let top_inset = if is_first_chunk { px(1.) } else { px(0.) };
+        let bottom_inset = if is_last_chunk { px(1.) } else { px(0.) };
         if left_alpha > 0.01 {
             table_shell = table_shell.child(
                 div()
                     .absolute()
-                    .top(px(1.))
-                    .bottom(px(1.))
+                    .top(top_inset)
+                    .bottom(bottom_inset)
                     .left(px(1.))
                     .w(px(OVERFLOW_FADE_W))
-                    .rounded_l(px(7.))
+                    .when(is_first_chunk, |el| el.rounded_tl(px(7.)))
+                    .when(is_last_chunk, |el| el.rounded_bl(px(7.)))
                     .bg(linear_gradient(
                         90.,
                         linear_color_stop(fade(edge_bg, left_alpha), 0.),
@@ -1043,11 +1190,12 @@ fn grid_view<H: TableHost>(
             table_shell = table_shell.child(
                 div()
                     .absolute()
-                    .top(px(1.))
-                    .bottom(px(1.))
+                    .top(top_inset)
+                    .bottom(bottom_inset)
                     .right(px(1.))
                     .w(px(OVERFLOW_FADE_W))
-                    .rounded_r(px(7.))
+                    .when(is_first_chunk, |el| el.rounded_tr(px(7.)))
+                    .when(is_last_chunk, |el| el.rounded_br(px(7.)))
                     .bg(linear_gradient(
                         270.,
                         linear_color_stop(fade(edge_bg, right_alpha), 0.),
@@ -1072,11 +1220,13 @@ fn grid_view<H: TableHost>(
         if row_count > 1
             && let Some(r) = active_row
             && r < row_count
+            && (row_start..row_end).contains(&r)
         {
+            let border_top = if is_first_chunk { px(1.) } else { px(0.) };
             let measured = metrics_snapshot.as_ref().and_then(|m| {
-                let tb = m.table_bounds?;
+                let tb = m.chunk_bounds.get(&row_start).copied().or(m.table_bounds)?;
                 let rb = m.rows.get(r).copied().filter(|b| b.size.height > px(0.))?;
-                Some((rb.top() - tb.top() + px(1.), rb.size.height))
+                Some((rb.top() - tb.top() + border_top, rb.size.height))
             });
             let (top_rel, row_h) = match measured {
                 Some(pair) => pair,
@@ -1087,7 +1237,10 @@ fn grid_view<H: TableHost>(
                             let _ = next_entity.update(cx, |_, cx| cx.notify());
                         });
                     }
-                    (px(default_row_h * r as f32 + 1.), px(default_row_h))
+                    (
+                        px(default_row_h * (r - row_start) as f32) + border_top,
+                        px(default_row_h),
+                    )
                 }
             };
             table_shell = table_shell.child(drag::row_drag_handle(
@@ -1110,7 +1263,10 @@ fn grid_view<H: TableHost>(
                     .map(|(_, _, c)| c)
             })
             .or_else(|| selected.map(|s| s.head.1));
-        if columns > 1
+        let show_col_handle = active_row
+            .map_or(is_first_chunk, |r| (row_start..row_end).contains(&r));
+        if show_col_handle
+            && columns > 1
             && let Some(c) = active_col
             && let Some(&col_w) = col_widths.get(c)
         {
@@ -1135,9 +1291,11 @@ fn grid_view<H: TableHost>(
         }
     }
 
-    if let Some(drag_st) = active_reorder {
+    if let Some(drag_st) = active_reorder
+        && (row_start..row_end).contains(&drag_st.anchor_row)
+    {
         table_shell = table_shell.child(drag::render_drag_preview(
-            &table,
+            table,
             &col_widths,
             scroll_x,
             drag_st,
@@ -1201,11 +1359,12 @@ fn grid_view<H: TableHost>(
         && active_reorder.is_none()
         && !host.overlay_blocked()
         && let Some(selection) = selected
-        && let Some(bar) = toolbar::render_floating_toolbar(host, &range, &table, selection, entity, cx)
+        && (row_start..row_end).contains(&selection.head.0)
+        && let Some(bar) = toolbar::render_floating_toolbar(host, &range, table, selection, entity, cx)
     {
         let too_close_to_top = metrics_snapshot
             .as_ref()
-            .and_then(|m| m.table_bounds)
+            .and_then(|m| m.chunk_bounds.get(&row_start).copied().or(m.table_bounds))
             .is_some_and(|b| f32::from(b.top()) < metrics::TITLEBAR_H + 8. + 34. + 26.);
         let (placement, gap) = if too_close_to_top {
             (PopoverPlacement::Below, 8.)

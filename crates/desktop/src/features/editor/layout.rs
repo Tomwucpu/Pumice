@@ -752,6 +752,17 @@ pub fn estimate_live_block_height(
             let row_h = scale.grid_row_line_h() + scale.cell_pad_y() * 2.0;
             lines.max(1) as f32 * row_h + 16.0
         }
+        TopBlockKind::TableChunk {
+            first,
+            last,
+            row_start,
+            row_end,
+        } => {
+            let rows = row_end.saturating_sub(row_start).max(1);
+            let row_h = scale.grid_row_line_h() + scale.cell_pad_y() * 2.0;
+            let border = f32::from(first) + f32::from(last);
+            rows as f32 * row_h + border
+        }
         TopBlockKind::Code | TopBlockKind::CodeChunk { .. } => {
             if let Some(code_block) = syntax.and_then(|s| {
                 s.code_block_at(block.range.start)

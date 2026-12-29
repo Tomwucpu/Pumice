@@ -31,6 +31,39 @@ impl PictureHost for EditorView {
         )
     }
 
+    fn resolve_data_uri(&self, target: &str) -> Option<Option<picture::CachedDataUri>> {
+        const MAX_DATA_URI_CACHE: usize = 64;
+        if !target.trim_start().starts_with("data:") {
+            return None;
+        }
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        target.hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some(hit) = self.picture.data_uris.borrow().get(&key) {
+            return Some(hit.clone());
+        }
+        let decoded = match resolve_picture_source(None, None, &self.pending_pictures, target) {
+            Some(ResolvedPicture::DataUri { mime, bytes }) => {
+                let resource = picture::data_uri_resource(&mime, &bytes);
+                let size = pumice_storage::image_size_of(&bytes);
+                Some(picture::CachedDataUri {
+                    mime,
+                    bytes: std::sync::Arc::new(bytes),
+                    resource,
+                    size,
+                })
+            }
+            _ => None,
+        };
+        let mut cache = self.picture.data_uris.borrow_mut();
+        if cache.len() >= MAX_DATA_URI_CACHE {
+            cache.clear();
+        }
+        cache.insert(key, decoded.clone());
+        Some(decoded)
+    }
+
     fn image_cache(&self) -> &Entity<EditorImageCache> {
         &self.picture.image_cache
     }
@@ -712,7 +745,7 @@ impl TableHost for EditorView {
     }
 
     fn rich_cell_width(&self, cell: &Projection, window: &Window) -> Pixels {
-        projection::shape_rich_row(cell, Pixels::MAX, window)
+        self.shape_cell_cached(cell, Pixels::MAX, window)
             .iter()
             .map(projection::RichSubline::width)
             .max()
@@ -741,13 +774,16 @@ impl TableHost for EditorView {
     ) -> AnyElement {
         let cell_layouts = record_layout.then(|| self.cell_layouts.clone());
         let sel_color = self.selection_paint_color(&theme, window);
+        let sublines = self.shape_cell_cached(cell, width, window);
         let rendered = render::render_rich_cell(
             table_start,
             cell_id,
             cell,
+            sublines,
             selection,
             sel_color,
             caret,
+            record_layout.then(|| self.caret_slot.clone()),
             width,
             alignment,
             cell_layouts,

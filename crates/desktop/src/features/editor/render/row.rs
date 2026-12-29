@@ -617,8 +617,13 @@ impl EditorView {
             hasher.finish()
         };
 
+        // 仅对位于预编辑起点及之后的行跳过 shapes 缓存，保留光标上方所有可见行的排版缓存命中。
+        let row_composing = self
+            .editor
+            .composition
+            .as_ref()
+            .is_some_and(|ime| span.end > ime.original.start || span.start >= ime.original.start);
         let mut shape_key = ShapeKey {
-            revision: doc.revision(),
             generation: self.editor.generation,
             parsed_revision: self.editor.parsed_revision,
             parsed_generation: self.editor.parsed_generation,
@@ -629,7 +634,7 @@ impl EditorView {
             source: mode.is_source(),
             in_code,
             segmented,
-            composing: self.editor.composition.is_some(),
+            composing: row_composing,
             dark: theme.dark,
         };
 
@@ -833,20 +838,25 @@ impl EditorView {
         .absolute()
         .inset_0();
 
+        let caret_slot = (!measure_only).then(|| self.caret_slot.clone());
         let caret_canvas = canvas(
             |_, _, _| (),
             move |_, _, window, _| {
                 if let Some(caret) = caret_pos.get() {
-                    window.paint_quad(fill(
-                        crate::ui::caret::caret_bounds(
-                            caret.x,
-                            caret.y,
-                            font_size,
-                            line_height,
-                            window.scale_factor(),
-                        ),
-                        theme.accent.primary,
-                    ));
+                    let rect = crate::ui::caret::caret_bounds(
+                        caret.x,
+                        caret.y,
+                        font_size,
+                        line_height,
+                        window.scale_factor(),
+                    );
+                    if let Some(slot) = &caret_slot {
+                        *slot.borrow_mut() = Some(crate::ui::caret::CaretDrawSpec {
+                            bounds: rect,
+                            clip: Some(window.content_mask().bounds),
+                            color: theme.accent.primary.into(),
+                        });
+                    }
                 }
             },
         )
@@ -1252,8 +1262,12 @@ impl EditorView {
             active_caret.hash(&mut hasher);
             hasher.finish()
         };
+        let row_composing = self
+            .editor
+            .composition
+            .as_ref()
+            .is_some_and(|ime| span.end > ime.original.start || span.start >= ime.original.start);
         let shape_key = ShapeKey {
-            revision: doc.revision(),
             generation: self.editor.generation,
             parsed_revision: self.editor.parsed_revision,
             parsed_generation: self.editor.parsed_generation,
@@ -1264,7 +1278,7 @@ impl EditorView {
             source: false,
             in_code: false,
             segmented: false,
-            composing: self.editor.composition.is_some(),
+            composing: row_composing,
             dark: theme.dark,
         };
         let cached = (!shape_key.composing)
@@ -1353,20 +1367,25 @@ impl EditorView {
         .absolute()
         .inset_0();
 
+        let caret_slot = (!measure_only).then(|| self.caret_slot.clone());
         let caret_canvas = canvas(
             |_, _, _| (),
             move |_, _, window, _| {
                 if let Some(caret) = caret_pos.get() {
-                    window.paint_quad(fill(
-                        crate::ui::caret::caret_bounds(
-                            caret.x,
-                            caret.y,
-                            font_size,
-                            line_height,
-                            window.scale_factor(),
-                        ),
-                        theme.accent.primary,
-                    ));
+                    let rect = crate::ui::caret::caret_bounds(
+                        caret.x,
+                        caret.y,
+                        font_size,
+                        line_height,
+                        window.scale_factor(),
+                    );
+                    if let Some(slot) = &caret_slot {
+                        *slot.borrow_mut() = Some(crate::ui::caret::CaretDrawSpec {
+                            bounds: rect,
+                            clip: Some(window.content_mask().bounds),
+                            color: theme.accent.primary.into(),
+                        });
+                    }
                 }
             },
         )
@@ -1453,13 +1472,13 @@ impl EditorView {
             bg_spans,
         });
         if !shape_key.composing {
-            let max_shapes = self.editor.view_rows().count(self.editor.view().0).clamp(2048, 8192);
+            let max_shapes = super::super::state::MAX_SHAPES_CACHE;
             let mut shapes = self.editor.shapes.borrow_mut();
-            if shapes.len() > max_shapes {
-                let rev = shape_key.revision;
+            if shapes.len() >= max_shapes && !shapes.contains_key(&start) {
                 let gen_id = shape_key.generation;
-                shapes.retain(|_, e| e.key.revision == rev && e.key.generation == gen_id);
-                if shapes.len() > max_shapes {
+                let parsed_rev = shape_key.parsed_revision;
+                shapes.retain(|_, e| e.key.generation == gen_id && e.key.parsed_revision == parsed_rev);
+                if shapes.len() >= max_shapes {
                     shapes.clear();
                 }
             }

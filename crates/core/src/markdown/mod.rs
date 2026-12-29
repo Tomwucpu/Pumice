@@ -23,8 +23,8 @@ pub use image_syntax::{
 pub use model::*;
 pub use parse::{front_matter_bounds, prefix_boundary};
 pub use stats::{
-    DocStats, SelectionStats, count_doc_stats, count_markdown_chars, count_plain_stats,
-    count_selection_stats,
+    DocStats, SelectionStats, count_doc_stats, count_doc_stats_from_markdown,
+    count_markdown_chars, count_plain_stats, count_selection_stats,
 };
 mod guard;
 mod math;

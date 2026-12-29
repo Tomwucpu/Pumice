@@ -21,7 +21,10 @@ use super::{
     svg_raster::{self, RasterBounds},
 };
 
-const MAX_CACHE: usize = 64;
+const MAX_CACHE: usize = 256;
+/// 公式光栅位图 + SVG 字符串的总内存预算（约 32 MiB）。
+const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SIZE_HINTS: usize = 2048;
 const MAX_SOURCE_BYTES: usize = 10 * 1024;
 const DEADLINE: Duration = Duration::from_secs(15);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
@@ -125,6 +128,35 @@ impl Key {
             labels_hash: 0,
             macro_preamble: None,
             known_labels: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn with_prehashed_context(
+        tex: String,
+        kind: MathKind,
+        em_x10: u16,
+        dark: bool,
+        tags_mode: MathTagsMode,
+        physics: bool,
+        eq_seed: u32,
+        macro_hash: u64,
+        labels_hash: u64,
+        macro_preamble: Option<Arc<str>>,
+        known_labels: Option<Arc<[(String, String)]>>,
+    ) -> Self {
+        Self {
+            tex,
+            kind,
+            em_x10,
+            dark,
+            tags_mode,
+            physics,
+            eq_seed,
+            macro_hash,
+            labels_hash,
+            macro_preamble,
+            known_labels,
         }
     }
 
@@ -294,6 +326,7 @@ pub(super) struct MathRenderer {
 struct Cache {
     values: HashMap<Key, Entry>,
     order: VecDeque<Key>,
+    total_bytes: usize,
     /// 即使位图被 LRU 淘汰仍保留逻辑尺寸，供首次渲染前的空白占位保持稳定高度。
     size_hints: HashMap<Key, (f32, f32)>,
     worker: Option<Worker>,
@@ -308,6 +341,7 @@ impl Default for Cache {
         Self {
             values: HashMap::new(),
             order: VecDeque::new(),
+            total_bytes: 0,
             size_hints: HashMap::new(),
             worker: None,
             notify: RenderNotify::default(),
@@ -315,6 +349,34 @@ impl Default for Cache {
             next_job_id: 0,
             display_scale: DEFAULT_DISPLAY_SCALE,
         }
+    }
+}
+
+fn render_image_bytes(image: &RenderImage) -> usize {
+    let sz = image.size(0);
+    (sz.width.0.max(1) as usize)
+        .saturating_mul(sz.height.0.max(1) as usize)
+        .saturating_mul(4)
+}
+
+fn formula_image_bytes(image: &FormulaImage) -> usize {
+    if image.empty_macro {
+        return 0;
+    }
+    let body = render_image_bytes(&image.image);
+    let tag = image
+        .tag_image
+        .as_ref()
+        .map_or(0, |t| render_image_bytes(&t.image) + t.svg.len());
+    body.saturating_add(tag)
+        .saturating_add(image.svg.len())
+        .saturating_add(image.export_svg.len())
+}
+
+fn entry_bytes(entry: &Entry) -> usize {
+    match entry {
+        Entry::Finished(Ok(image)) => formula_image_bytes(image),
+        _ => 0,
     }
 }
 
@@ -340,7 +402,7 @@ impl MathRenderer {
             })
             .collect();
         for key in stale {
-            cache.values.remove(&key);
+            cache.remove_entry(&key);
             if let Some(pos) = cache.order.iter().position(|k| k == &key) {
                 cache.order.remove(pos);
             }
@@ -478,6 +540,11 @@ impl MathRenderer {
                         result,
                     } = reply;
                     if let Ok(image) = &result {
+                        if cache.size_hints.len() >= MAX_SIZE_HINTS
+                            && !cache.size_hints.contains_key(&key)
+                        {
+                            cache.size_hints.clear();
+                        }
                         cache.size_hints.insert(
                             key.clone(),
                             (
@@ -496,25 +563,23 @@ impl MathRenderer {
                                 && scale_factor + 0.01 < cache.display_scale
                     );
                     if stale_raster {
-                        cache.values.remove(&key);
+                        cache.remove_entry(&key);
                         if let Some(pos) = cache.order.iter().position(|k| k == &key) {
                             cache.order.remove(pos);
                         }
                         let _ = cache.submit(&key, job_id.is_some());
                         continue;
                     }
-                    match cache.values.get_mut(&key) {
-                        Some(entry @ Entry::Pending { .. }) => {
-                            *entry = Entry::Finished(result);
+                    match cache.values.get(&key) {
+                        Some(Entry::Pending { .. }) => {
+                            cache.insert_entry(key.clone(), Entry::Finished(result));
                             changed.push(key);
                         }
                         None => {
                             // 已被队列覆盖/淘汰的在途帧结果仍入缓存，供 `peek_ok` 晋升保底预览。
                             if result.is_ok() {
                                 cache.order.push_back(key.clone());
-                                cache
-                                    .values
-                                    .insert(key.clone(), Entry::Finished(result));
+                                cache.insert_entry(key.clone(), Entry::Finished(result));
                                 changed.push(key);
                             }
                         }
@@ -578,6 +643,20 @@ impl MathRenderer {
 }
 
 impl Cache {
+    fn insert_entry(&mut self, key: Key, entry: Entry) {
+        let added = entry_bytes(&entry);
+        if let Some(old) = self.values.insert(key, entry) {
+            self.total_bytes = self.total_bytes.saturating_sub(entry_bytes(&old));
+        }
+        self.total_bytes = self.total_bytes.saturating_add(added);
+    }
+
+    fn remove_entry(&mut self, key: &Key) {
+        if let Some(old) = self.values.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(entry_bytes(&old));
+        }
+    }
+
     fn touch(&mut self, key: &Key) {
         if let Some(pos) = self.order.iter().position(|k| k == key) {
             self.order.remove(pos);
@@ -587,7 +666,9 @@ impl Cache {
 
     fn evict_to_limit(&mut self, incoming_extra_slots: Option<usize>) {
         let max_items = MAX_CACHE.saturating_sub(incoming_extra_slots.unwrap_or(0));
-        while self.values.len() > max_items {
+        while self.values.len() > max_items
+            || (self.total_bytes > MAX_CACHE_BYTES && self.values.len() > 1)
+        {
             let Some(pos) = self
                 .order
                 .iter()
@@ -598,7 +679,7 @@ impl Cache {
             let Some(old) = self.order.remove(pos) else {
                 break;
             };
-            self.values.remove(&old);
+            self.remove_entry(&old);
         }
     }
 
@@ -635,7 +716,7 @@ impl Cache {
                 Some(Entry::Pending { job_id: Some(id), .. }) if *id == old_id
             )
         {
-            self.values.remove(&old_key);
+            self.remove_entry(&old_key);
             if let Some(pos) = self.order.iter().position(|k| k == &old_key) {
                 self.order.remove(pos);
             }
@@ -644,7 +725,7 @@ impl Cache {
             self.order.remove(pos);
         }
         self.order.push_back(key.clone());
-        self.values.insert(
+        self.insert_entry(
             key.clone(),
             Entry::Pending {
                 started: Instant::now(),

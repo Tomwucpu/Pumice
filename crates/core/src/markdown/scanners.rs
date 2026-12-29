@@ -207,29 +207,83 @@ fn scan_delimiter_pair(
     }
 }
 
+/// 增量跟踪 `scan_cjk_emphasis` 在事件流中的单调游标，消除每次命中 `"~~"` 时的全表重扫（$O(N^2) \to O(N)$）。
+#[derive(Default)]
+pub(super) struct CjkEmphasisCursor {
+    pub(super) pre_styles_len: usize,
+    pub(super) pre_markers_len: usize,
+    pub(super) style_ix: usize,
+    pub(super) marker_ix: usize,
+}
+
 /// 兼容 Typora 风格的标点紧跟删除线写法（`~~删除！~~后续`）。
 /// 非严格模式下的 `*` / `**` / `_` / `__` 已由 `scan_typora_emphasis` 按 Typora 规则统一解析。
-pub(super) fn scan_cjk_emphasis(text: &str, run: Span, result: &mut Markdown) {
+pub(super) fn scan_cjk_emphasis(
+    text: &str,
+    run: Span,
+    cursor: &mut CjkEmphasisCursor,
+    result: &mut Markdown,
+) {
     let raw = &text[run.clone()];
     if !raw.contains("~~") {
         return;
     }
+    let is_cjk_skip_style = |s: Style| {
+        matches!(
+            s,
+            Style::Strong
+                | Style::Emphasis
+                | Style::Strike
+                | Style::Code
+                | Style::Link
+                | Style::Math
+                | Style::Ruby
+        )
+    };
     let mut skip = Vec::new();
-    for s in &result.styles {
-        if s.range.start < run.end
-            && s.range.end > run.start
-            && matches!(
-                s.style,
-                Style::Strong | Style::Emphasis | Style::Strike | Style::Code | Style::Link | Style::Math | Style::Ruby
-            )
-        {
+    // 预循环写入的静态条目（一般极少，按起点二分扫描）。
+    for s in &result.styles[..cursor.pre_styles_len.min(result.styles.len())] {
+        if s.range.start < run.end && s.range.end > run.start && is_cjk_skip_style(s.style) {
             skip.push(s.range.clone());
         }
     }
-    for m in &result.markers {
+    let mut s_ix = cursor.style_ix.max(cursor.pre_styles_len);
+    let mut advanced_s = true;
+    while s_ix < result.styles.len() {
+        let s = &result.styles[s_ix];
+        if !is_cjk_skip_style(s.style) || s.range.end <= run.start {
+            if advanced_s {
+                cursor.style_ix = s_ix + 1;
+            }
+        } else {
+            advanced_s = false;
+            if s.range.start < run.end {
+                skip.push(s.range.clone());
+            }
+        }
+        s_ix += 1;
+    }
+
+    for m in &result.markers[..cursor.pre_markers_len.min(result.markers.len())] {
         if m.token.start < run.end && m.token.end > run.start {
             skip.push(m.token.clone());
         }
+    }
+    let mut m_ix = cursor.marker_ix.max(cursor.pre_markers_len);
+    let mut advanced_m = true;
+    while m_ix < result.markers.len() {
+        let m = &result.markers[m_ix];
+        if m.token.end <= run.start {
+            if advanced_m {
+                cursor.marker_ix = m_ix + 1;
+            }
+        } else {
+            advanced_m = false;
+            if m.token.start < run.end {
+                skip.push(m.token.clone());
+            }
+        }
+        m_ix += 1;
     }
     for r in &result.rubies {
         if r.range.start < run.end && r.range.end > run.start {
@@ -391,6 +445,11 @@ fn match_typora_em2(units: &[EmUnit], i: usize) -> Option<(usize, usize)> {
 
 fn parse_typora_emphasis_units(units: &mut [EmUnit], result: &mut Markdown) {
     let mut i = 0;
+    // 记录已确认在当前片尾无闭合候选的定界符类型，消除长段未配对 `*`/`_` 的 O(L^2) 退化。
+    let mut dead_strong_star = false;
+    let mut dead_strong_under = false;
+    let mut dead_em1 = false;
+    let mut dead_em2 = false;
     while i < units.len() {
         // 1. `^\uE031\uE031([^\uE031]+)\uE031\uE031`
         if let EmUnit::Sentinel { start: open_s, end: open_e } = units[i] {
@@ -413,7 +472,33 @@ fn parse_typora_emphasis_units(units: &mut [EmUnit], result: &mut Markdown) {
             }
         }
         // 2. `strong`（遇到 `***X**` 时原地改为 `*` + `Sentinel` + `X` + `Sentinel` 后重扫当前位点）
-        if let Some((close_start, close_end)) = match_typora_strong(units, i) {
+        let strong_delim = match units.get(i) {
+            Some(EmUnit::Char { ch: ch @ ('*' | '_'), .. })
+                if units.get(i + 1).is_some_and(|u| u.is_char(*ch))
+                    && units.get(i + 2).is_some_and(|u| !u.is_ws()) =>
+            {
+                Some(*ch)
+            }
+            _ => None,
+        };
+        let strong_matched = match strong_delim {
+            Some('*') if !dead_strong_star => {
+                let m = match_typora_strong(units, i);
+                if m.is_none() {
+                    dead_strong_star = true;
+                }
+                m
+            }
+            Some('_') if !dead_strong_under => {
+                let m = match_typora_strong(units, i);
+                if m.is_none() {
+                    dead_strong_under = true;
+                }
+                m
+            }
+            _ => None,
+        };
+        if let Some((close_start, close_end)) = strong_matched {
             if let Some(k) = match_typora_triple_star_strong(units, i, close_end) {
                 if let (Some((s1, _)), Some((_, e1)), Some((s2, _)), Some((_, e2))) = (
                     units[i + 1].span(),
@@ -425,6 +510,7 @@ fn parse_typora_emphasis_units(units: &mut [EmUnit], result: &mut Markdown) {
                     units[i + 2] = EmUnit::Masked;
                     units[k] = EmUnit::Sentinel { start: s2, end: e2 };
                     units[k + 1] = EmUnit::Masked;
+                    dead_em2 = false;
                     continue;
                 }
             } else if let (Some((open_s, _)), Some((_, open_e)), Some((close_s, _)), Some((_, close_e))) = (
@@ -445,46 +531,61 @@ fn parse_typora_emphasis_units(units: &mut [EmUnit], result: &mut Markdown) {
             }
         }
         // 3. `em1`（`_..._`）
-        if let Some(close) = match_typora_em1(units, i)
-            && let (Some((open_s, open_e)), Some((close_s, close_e))) =
-                (units[i].span(), units[close].span())
-        {
-            let owner = open_s..close_e;
-            add_marks(result, &owner, [open_s..open_e, close_s..close_e]);
-            result.styles.push(Styled {
-                range: owner,
-                style: Style::Emphasis,
-            });
-            parse_typora_emphasis_units(&mut units[i + 1..close], result);
-            i = close + 1;
-            continue;
+        let em1_cand = !dead_em1
+            && units[i].is_char('_')
+            && units.get(i + 1).is_some_and(|u| !u.is_ws());
+        if em1_cand {
+            if let Some(close) = match_typora_em1(units, i) {
+                if let (Some((open_s, open_e)), Some((close_s, close_e))) =
+                    (units[i].span(), units[close].span())
+                {
+                    let owner = open_s..close_e;
+                    add_marks(result, &owner, [open_s..open_e, close_s..close_e]);
+                    result.styles.push(Styled {
+                        range: owner,
+                        style: Style::Emphasis,
+                    });
+                    parse_typora_emphasis_units(&mut units[i + 1..close], result);
+                    i = close + 1;
+                    continue;
+                }
+            } else {
+                dead_em1 = true;
+            }
         }
         // 4. `em2`（`*...*` 或 `*...***`，若内层含 `\s\*(?!\*)` 则把前导 `*+` 作为普通文本跳过）
-        if let Some((inner_end, close_end)) = match_typora_em2(units, i) {
-            let has_inner_space_star = (i + 1..inner_end).any(|k| {
-                k + 1 < inner_end
-                    && units[k].is_ws()
-                    && units[k + 1].is_char('*')
-                    && !(k + 2 < inner_end && units[k + 2].is_char('*'))
-            });
-            if has_inner_space_star {
-                while i < units.len() && units[i].is_char('*') {
-                    i += 1;
-                }
-                continue;
-            }
-            if let (Some((open_s, open_e)), Some((close_s, close_e))) =
-                (units[i].span(), units[inner_end].span())
-            {
-                let owner = open_s..close_e;
-                add_marks(result, &owner, [open_s..open_e, close_s..close_e]);
-                result.styles.push(Styled {
-                    range: owner,
-                    style: Style::Emphasis,
+        let em2_cand = !dead_em2
+            && units[i].is_char('*')
+            && units.get(i + 1).is_some_and(|u| !u.is_ws());
+        if em2_cand {
+            if let Some((inner_end, close_end)) = match_typora_em2(units, i) {
+                let has_inner_space_star = (i + 1..inner_end).any(|k| {
+                    k + 1 < inner_end
+                        && units[k].is_ws()
+                        && units[k + 1].is_char('*')
+                        && !(k + 2 < inner_end && units[k + 2].is_char('*'))
                 });
-                parse_typora_emphasis_units(&mut units[i + 1..inner_end], result);
-                i = close_end;
-                continue;
+                if has_inner_space_star {
+                    while i < units.len() && units[i].is_char('*') {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if let (Some((open_s, open_e)), Some((close_s, close_e))) =
+                    (units[i].span(), units[inner_end].span())
+                {
+                    let owner = open_s..close_e;
+                    add_marks(result, &owner, [open_s..open_e, close_s..close_e]);
+                    result.styles.push(Styled {
+                        range: owner,
+                        style: Style::Emphasis,
+                    });
+                    parse_typora_emphasis_units(&mut units[i + 1..inner_end], result);
+                    i = close_end;
+                    continue;
+                }
+            } else {
+                dead_em2 = true;
             }
         }
         i += 1;
@@ -728,15 +829,17 @@ pub(super) fn parse_ruby_inner(inner: &str) -> Vec<RubySegment> {
 
 /// 扫描行内 `<ruby>...</ruby>` 东亚注音标签并登记为可展开编辑的行内元素。
 pub(super) fn scan_ruby_tags(text: &str, skip: &[Span], result: &mut Markdown) {
-    if !text.contains('<') {
-        return;
-    }
     let bytes = text.as_bytes();
     let mut i = 0usize;
     while i + 13 <= bytes.len() {
-        if bytes[i] == b'<'
-            && !is_skipped(skip, i)
-            && bytes[i + 1..].len() >= 4
+        let Some(rel) = text[i..].find('<') else {
+            break;
+        };
+        i += rel;
+        if i + 13 > bytes.len() {
+            break;
+        }
+        if !is_skipped(skip, i)
             && bytes[i + 1..i + 5].eq_ignore_ascii_case(b"ruby")
             && matches!(bytes.get(i + 5), Some(b'>' | b' ' | b'\t'))
             && let Some(open_gt_rel) = text[i..].find('>')
@@ -784,8 +887,7 @@ pub(super) fn scan_ruby_tags(text: &str, skip: &[Span], result: &mut Markdown) {
                 }
             }
         }
-        let step = text[i..].chars().next().map_or(1, char::len_utf8);
-        i += step;
+        i += 1;
     }
 }
 
@@ -837,9 +939,7 @@ pub(super) fn match_bare_url_end(text: &str, i: usize) -> Option<usize> {
 /// GFM 风格的裸 URL 自动链接（支持 `http://`、`https://` 与 `mailto:`）。
 /// pulldown-cmark 0.13 的 `ENABLE_GFM` 只作用于引用标签（`> [!NOTE]`），不支持裸 URL，因此这里本地识别。
 pub(super) fn scan_bare_urls(text: &str, skip: &[Span], result: &mut Markdown) {
-    if !text.contains("http://") && !text.contains("https://") && !text.contains("mailto:") {
-        return;
-    }
+    let bytes = text.as_bytes();
     let mut push = |start: usize, end: usize| {
         let span = start..end;
         let target = text[span.clone()].to_owned();
@@ -854,17 +954,47 @@ pub(super) fn scan_bare_urls(text: &str, skip: &[Span], result: &mut Markdown) {
             style: Style::Link,
         });
     };
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if !is_skipped(skip, i)
-            && let Some(end) = match_bare_url_end(text, i)
+    let mut skip_ix = 0usize;
+    let mut consumed_end = 0usize;
+    let mut search = 0usize;
+    while search < bytes.len() {
+        let Some(rel) = text[search..].find(':') else {
+            break;
+        };
+        let colon = search + rel;
+        search = colon + 1;
+        let cand_start = if colon >= 5
+            && &bytes[colon - 5..colon] == b"https"
+            && bytes.get(colon..colon + 3) == Some(b"://")
         {
-            push(i, end);
-            i = end;
+            Some(colon - 5)
+        } else if colon >= 4
+            && &bytes[colon - 4..colon] == b"http"
+            && bytes.get(colon..colon + 3) == Some(b"://")
+        {
+            Some(colon - 4)
+        } else if colon >= 6 && &bytes[colon - 6..colon] == b"mailto" {
+            Some(colon - 6)
+        } else {
+            None
+        };
+        let Some(start) = cand_start else {
+            continue;
+        };
+        if start < consumed_end {
             continue;
         }
-        i += 1;
+        while skip_ix < skip.len() && skip[skip_ix].end <= start {
+            skip_ix += 1;
+        }
+        if skip_ix < skip.len() && skip[skip_ix].start <= start {
+            continue;
+        }
+        if let Some(end) = match_bare_url_end(text, start) {
+            push(start, end);
+            consumed_end = end;
+            search = end;
+        }
     }
 }
 

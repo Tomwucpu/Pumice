@@ -687,19 +687,175 @@ pub(crate) struct ListDoc<'a> {
     pub(crate) lines: Vec<DocLine>,
 }
 
+/// 判断单行（不含换行）是否为顶层 0 缩进非列表、非引用、非空白的硬块边界（如标题、普通段落、表格、分割线）。
+#[inline]
+fn is_hard_list_window_boundary(line: &str) -> bool {
+    let trimmed_cr = line.strip_suffix('\r').unwrap_or(line);
+    let Some(&first) = trimmed_cr.as_bytes().first() else {
+        return false;
+    };
+    if matches!(first, b' ' | b'\t' | b'>' | b'`' | b'~') {
+        return false;
+    }
+    parse_prefix(trimmed_cr).is_none()
+}
+
+/// 零堆分配扫描 `text[..limit]` 的 FrontMatter 与围栏代码块状态，供局部窗口精确继承 `in_literal`。
+fn track_literal_state_prefix(
+    text: &str,
+    limit: usize,
+) -> (Option<usize>, usize, Option<(usize, char, usize)>) {
+    let fm_end_line = crate::markdown::front_matter_bounds(text).map(|(_, close_start)| {
+        text[..close_start].bytes().filter(|&b| b == b'\n').count()
+    });
+    let mut in_fence: Option<(usize, char, usize)> = None;
+    let mut line_idx = 0usize;
+    for raw in text[..limit].split_inclusive('\n') {
+        let in_fm = fm_end_line.is_some_and(|e| line_idx <= e);
+        if !in_fm {
+            let no_nl = raw.strip_suffix('\n').unwrap_or(raw);
+            let no_cr = no_nl.strip_suffix('\r').unwrap_or(no_nl);
+            let bytes = no_cr.as_bytes();
+            if in_fence.is_some()
+                || matches!(bytes.first(), Some(b'`' | b'~' | b' ' | b'\t' | b'>'))
+            {
+                let (q_depth, after_q) = strip_leading_quotes(no_cr);
+                if let Some((f_qdepth, _, _)) = in_fence
+                    && f_qdepth > 0
+                    && q_depth < f_qdepth
+                {
+                    in_fence = None;
+                }
+                let trimmed = after_q.trim_start_matches([' ', '\t']);
+                if let Some(ch) = trimmed.chars().next().filter(|c| matches!(c, '`' | '~')) {
+                    let lead_ws = indent_columns_cm(&after_q[..after_q.len() - trimmed.len()]);
+                    if lead_ws <= 3 {
+                        let count = trimmed.chars().take_while(|&c| c == ch).count();
+                        if count >= 3 {
+                            match in_fence {
+                                None => in_fence = Some((q_depth, ch, count)),
+                                Some((f_qdepth, open_ch, open_count))
+                                    if f_qdepth == q_depth
+                                        && open_ch == ch
+                                        && count >= open_count
+                                        && trimmed[count..].trim().is_empty() =>
+                                {
+                                    in_fence = None;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        line_idx += 1;
+    }
+    (fm_end_line, line_idx, in_fence)
+}
+
 impl<'a> ListDoc<'a> {
     /// 解析文档行表（识别 FrontMatter、顶层与引用内围栏代码块、引用层与列表/任务前缀）。
     pub(crate) fn parse(text: &'a str) -> Self {
         let fm_end_line = crate::markdown::front_matter_bounds(text).map(|(_, close_start)| {
             text[..close_start].bytes().filter(|&b| b == b'\n').count()
         });
-        let mut lines = Vec::new();
-        let mut pos = 0usize;
-        // 围栏代码块状态：(所在引用深度, 围栏字符, 围栏长度)。
-        let mut in_fence: Option<(usize, char, usize)> = None;
-        let mut line_idx = 0usize;
+        Self::parse_slice_from(text, 0, text.len(), fm_end_line, 0, None)
+    }
 
-        for raw in text.split_inclusive('\n') {
+    /// 局部窗口解析：在大文档中仅围绕 `focus` 向上/向下扩展至当前连续列表/引用块边界，
+    /// 保留与全量 `parse` 完全一致的绝对字节偏移和围栏/FrontMatter 状态，消除大文档数万行 `DocLine` 分配。
+    pub(crate) fn parse_around(text: &'a str, focus: Range<usize>) -> Self {
+        const WINDOW_THRESHOLD_BYTES: usize = 8 * 1024;
+        if text.len() <= WINDOW_THRESHOLD_BYTES {
+            return Self::parse(text);
+        }
+        let bytes = text.as_bytes();
+        let focus_start = focus.start.min(text.len());
+        let focus_end = focus.end.clamp(focus_start, text.len());
+
+        let first_line_start = bytes[..focus_start]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |p| p + 1);
+        let last_line_end = bytes[focus_end..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(text.len(), |p| focus_end + p + 1);
+
+        let mut win_start = first_line_start;
+        let mut blank_run = 0usize;
+        while win_start > 0 {
+            let prev_end = win_start - 1;
+            let prev_start = bytes[..prev_end]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |p| p + 1);
+            let line = &text[prev_start..prev_end];
+            win_start = prev_start;
+            if line.trim().is_empty() {
+                blank_run += 1;
+                if blank_run >= 4 {
+                    break;
+                }
+            } else {
+                blank_run = 0;
+                if is_hard_list_window_boundary(line) {
+                    break;
+                }
+            }
+        }
+
+        let mut win_end = last_line_end;
+        let mut fwd_blanks = 0usize;
+        while win_end < text.len() {
+            let next_nl = bytes[win_end..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(text.len(), |p| win_end + p);
+            let line = &text[win_end..next_nl];
+            win_end = if next_nl < text.len() {
+                next_nl + 1
+            } else {
+                text.len()
+            };
+            if line.trim().is_empty() {
+                fwd_blanks += 1;
+                if fwd_blanks >= 4 {
+                    break;
+                }
+            } else {
+                fwd_blanks = 0;
+                if is_hard_list_window_boundary(line) {
+                    break;
+                }
+            }
+        }
+
+        let (fm_end_line, start_line_idx, in_fence) = track_literal_state_prefix(text, win_start);
+        Self::parse_slice_from(
+            text,
+            win_start,
+            win_end,
+            fm_end_line,
+            start_line_idx,
+            in_fence,
+        )
+    }
+
+    fn parse_slice_from(
+        text: &'a str,
+        win_start: usize,
+        win_end: usize,
+        fm_end_line: Option<usize>,
+        start_line_idx: usize,
+        mut in_fence: Option<(usize, char, usize)>,
+    ) -> Self {
+        let mut lines = Vec::new();
+        let mut pos = win_start;
+        let mut line_idx = start_line_idx;
+
+        for raw in text[win_start..win_end].split_inclusive('\n') {
             let no_nl = raw.strip_suffix('\n').unwrap_or(raw);
             let no_cr = no_nl.strip_suffix('\r').unwrap_or(no_nl);
             let raw_end = pos + no_nl.len();
@@ -865,7 +1021,7 @@ impl<'a> ListDoc<'a> {
             line_idx += 1;
         }
 
-        if text.is_empty() || text.ends_with('\n') {
+        if win_end == text.len() && (text.is_empty() || text.ends_with('\n')) {
             lines.push(DocLine {
                 start: text.len(),
                 end: text.len(),
@@ -1396,7 +1552,7 @@ pub(crate) fn classify_list_item_position(
     line_start: usize,
     opts: IndentOptions,
 ) -> Option<ListItemPosition> {
-    let doc = ListDoc::parse(text);
+    let doc = ListDoc::parse_around(text, line_start..line_start);
     let idx = doc.line_at_offset(line_start);
     let line = doc.lines.get(idx)?;
     if line.in_literal || !line.is_item() {

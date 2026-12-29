@@ -12,6 +12,7 @@ use super::{
         code_block_body_lines, code_block_copy_range,
     },
 };
+use crate::features::table;
 use crate::ui::theme::{Theme, fade, metrics};
 
 /// 视觉嵌套引用块的安全最大 Div 嵌套层数，超出部分扁平化发射以根治深嵌套栈溢出。
@@ -91,7 +92,8 @@ fn block_list_layout(kind: K) -> BlockListLayout {
         | K::Details
         | K::DetailsHeader
         | K::Toc
-        | K::Table => BlockListLayout::BlockContainer,
+        | K::Table
+        | K::TableChunk { .. } => BlockListLayout::BlockContainer,
     }
 }
 
@@ -882,7 +884,9 @@ impl EditorView {
         };
         let is_continuation_chunk = matches!(
             node.kind,
-            K::CodeChunk { first: false, .. } | K::QuoteChunk { first: false, .. }
+            K::CodeChunk { first: false, .. }
+                | K::QuoteChunk { first: false, .. }
+                | K::TableChunk { first: false, .. }
         );
         let marker_el: Option<AnyElement> = if delta_depth > 0 && !is_continuation_chunk {
             let (doc, _) = self.editor.view();
@@ -1410,6 +1414,43 @@ impl EditorView {
                     return BlockLeafOutcome::Done(el);
                 }
             }
+            K::Table => {
+                if let Some(el) = table::grid_for_block(
+                    self,
+                    node.range.clone(),
+                    None,
+                    width,
+                    entity,
+                    measure_only,
+                    window,
+                    cx,
+                ) {
+                    return BlockLeafOutcome::Done(el);
+                }
+            }
+            K::TableChunk {
+                first,
+                last,
+                row_start,
+                row_end,
+            } => {
+                if let Some(el) = table::grid_for_block(
+                    self,
+                    node.range.clone(),
+                    Some(table::TableChunkSlice {
+                        row_range: row_start..row_end,
+                        first,
+                        last,
+                    }),
+                    width,
+                    entity,
+                    measure_only,
+                    window,
+                    cx,
+                ) {
+                    return BlockLeafOutcome::Done(el);
+                }
+            }
             K::Toc => {
                 if let Some(toc_body) =
                     self.render_toc_card(body, node, width, measure_only, theme, entity, window)
@@ -1886,6 +1927,7 @@ impl EditorView {
         }
         let (doc, _) = self.editor.view();
         let body_size = self.scale.body_size();
+        let tab_size = self.markdown_settings.effective_code_indent_size();
         let proj_opts = super::projection::ProjectionOptions {
             show_br_tags: self.markdown_settings.show_br_tags,
             collapse_whitespace: self.markdown_settings.ignore_line_break,
@@ -1894,14 +1936,10 @@ impl EditorView {
             active_caret: None,
             picture_alt_fallback: true,
             table_picture_placeholders: false,
-            tab_size: self.markdown_settings.effective_code_indent_size(),
+            tab_size,
         };
-        for h in &syntax.headings {
-            let owner = entity.clone();
-            let hover_owner = entity.clone();
+        let shape_toc_row = |h: &pumice_core::Heading, hovered: bool, window: &Window| -> super::CachedTocRow {
             let offset = h.range.start;
-            let item_key = (toc_start, offset);
-            let hovered = self.hover_tip.hovered_toc == Some(item_key);
             let indent = px((h.level.saturating_sub(1) as f32) * 2.0 * body_size);
             let avail_width = (width - px(32.) - indent).max(px(1.));
             let span = heading_content_span(doc, h);
@@ -1954,6 +1992,74 @@ impl EditorView {
                 (sublines.iter().map(|s| s.width()).fold(px(0.), Pixels::max) + bg_pad_x)
                     .min(avail_width)
             };
+            super::CachedTocRow {
+                offset,
+                indent,
+                content_w,
+                height,
+                line_height,
+                hovered,
+                projection: std::rc::Rc::new(projection),
+                sublines: std::rc::Rc::new(sublines),
+            }
+        };
+
+        let cache_key = super::TocCacheKey {
+            toc_start,
+            generation: self.editor.generation,
+            parsed_revision: self.editor.parsed_revision,
+            width_bits: f32::from(width).to_bits(),
+            dark: theme.dark,
+            text_scale_bits: self.scale.text_scale.to_bits(),
+            zoom_scale_bits: self.scale.zoom_scale.to_bits(),
+            show_br_tags: self.markdown_settings.show_br_tags,
+            ignore_line_break: self.markdown_settings.ignore_line_break,
+            tab_size,
+        };
+        let can_cache = self.editor.composition.is_none() && syntax.math.is_empty();
+        {
+            let mut cache_guard = self.toc_cache.borrow_mut();
+            let rebuild_all = !can_cache
+                || cache_guard.as_ref().is_none_or(|c| {
+                    c.key != cache_key || c.rows.len() != syntax.headings.len()
+                });
+            if rebuild_all {
+                let rows = syntax
+                    .headings
+                    .iter()
+                    .map(|h| {
+                        let hovered = self.hover_tip.hovered_toc == Some((toc_start, h.range.start));
+                        shape_toc_row(h, hovered, window)
+                    })
+                    .collect();
+                *cache_guard = Some(super::TocRenderCache {
+                    key: cache_key,
+                    rows,
+                });
+            } else if let Some(cache) = cache_guard.as_mut() {
+                // 悬停变化时仅重塑形最多 2 行（离开行 + 新悬停行），其余数百行零开销复用。
+                for (h, row) in syntax.headings.iter().zip(cache.rows.iter_mut()) {
+                    let hovered = self.hover_tip.hovered_toc == Some((toc_start, h.range.start));
+                    if row.hovered != hovered || row.offset != h.range.start {
+                        *row = shape_toc_row(h, hovered, window);
+                    }
+                }
+            }
+        }
+
+        let cache_guard = self.toc_cache.borrow();
+        let rows = cache_guard.as_ref().map(|c| c.rows.as_slice()).unwrap_or(&[]);
+        for row in rows {
+            let owner = entity.clone();
+            let hover_owner = entity.clone();
+            let offset = row.offset;
+            let item_key = (toc_start, offset);
+            let indent = row.indent;
+            let content_w = row.content_w;
+            let height = row.height;
+            let line_height = row.line_height;
+            let projection = row.projection.clone();
+            let sublines = row.sublines.clone();
             let item_id: SharedString = format!("toc-{toc_start}-{offset}").into();
             body = body.child(
                 div().flex().w_full().pl(indent).child(
@@ -1990,7 +2096,7 @@ impl EditorView {
                                 |_, _, _| (),
                                 move |bounds, _, window, cx| {
                                     let mut y = bounds.top();
-                                    for sub in &sublines {
+                                    for sub in sublines.iter() {
                                         let origin = point(bounds.left(), y);
                                         super::geometry::Geometry::paint_subline_pills(
                                             sub,
@@ -2017,6 +2123,10 @@ impl EditorView {
                         ),
                 ),
             );
+        }
+        drop(cache_guard);
+        if !can_cache {
+            self.toc_cache.borrow_mut().take();
         }
         Some(body)
     }

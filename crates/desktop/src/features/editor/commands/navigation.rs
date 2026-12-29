@@ -1059,7 +1059,7 @@ impl EditorView {
             self.replace_selection_in_single_table(table_range, range, "", cx);
             return;
         }
-        if !self.editor.source && range.is_empty() {
+        if !self.editor.source && !self.editor.is_large_plain_mode() && range.is_empty() {
             let text = self.editor.doc.snapshot().to_string();
             if let Some(plan) = pumice_core::plan_erase_with(
                 &text,

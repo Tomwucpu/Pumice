@@ -3,7 +3,7 @@
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 use super::{
-    model::MarkdownOptions,
+    model::{Markdown, MarkdownOptions, MathKind, MathSpan, Span},
     parse::{front_matter_bounds, pulldown_options},
 };
 use crate::{Document, Selection};
@@ -51,57 +51,328 @@ fn is_js_word_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
 }
 
-/// 按 Typora 1.14.9 `a(e)` 分词规则单遍统计可见文本词数（零堆内存分配）。
-pub fn count_typora_words(text: &str) -> usize {
-    let mut cjk_count = 0usize;
-    let mut latin_count = 0usize;
-    let mut token_all_punct = true;
-    let mut token_segments = 0usize;
-    let mut in_segment = false;
+/// 流式 Typora 1.14.9 `a(e)` 分词计数器（零堆分配，与 `count_typora_words` 完全等价）。
+#[derive(Default)]
+pub(super) struct TyporaWordCounter {
+    cjk_count: usize,
+    latin_count: usize,
+    token_all_punct: bool,
+    token_segments: usize,
+    in_segment: bool,
+    pending_apos: Option<char>,
+    in_apos_word: bool,
+    initialized: bool,
+}
 
-    let flush_token = |all_punct: &mut bool, segments: &mut usize, in_seg: &mut bool, out: &mut usize| {
-        if !*all_punct {
-            *out += *segments;
+impl TyporaWordCounter {
+    #[inline]
+    pub(super) fn new() -> Self {
+        Self {
+            token_all_punct: true,
+            initialized: true,
+            ..Self::default()
         }
-        *all_punct = true;
-        *segments = 0;
-        *in_seg = false;
-    };
+    }
 
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
+    #[inline]
+    fn ensure_init(&mut self) {
+        if !self.initialized {
+            self.token_all_punct = true;
+            self.initialized = true;
+        }
+    }
+
+    #[inline]
+    fn flush_token(&mut self) {
+        if !self.token_all_punct {
+            self.latin_count += self.token_segments;
+        }
+        self.token_all_punct = true;
+        self.token_segments = 0;
+        self.in_segment = false;
+    }
+
+    #[inline]
+    fn push_normal_char(&mut self, ch: char) {
         if is_typora_cjk(ch) {
-            cjk_count += 1;
-            flush_token(&mut token_all_punct, &mut token_segments, &mut in_segment, &mut latin_count);
-        } else if (ch == '\'' || ch == '\u{2019}')
-            && chars.peek().is_some_and(|&n| is_js_word_char(n))
-        {
-            while chars.peek().is_some_and(|&n| is_js_word_char(n)) {
-                chars.next();
-            }
-            // `'word` 等同于非标点字符 `'b'`。
-            token_all_punct = false;
-            if !in_segment {
-                in_segment = true;
-                token_segments += 1;
-            }
+            self.cjk_count += 1;
+            self.flush_token();
         } else if ch.is_whitespace() {
-            flush_token(&mut token_all_punct, &mut token_segments, &mut in_segment, &mut latin_count);
+            self.flush_token();
         } else {
             if !is_typora_punct(ch) {
-                token_all_punct = false;
+                self.token_all_punct = false;
             }
             if is_typora_split_sep(ch) {
-                in_segment = false;
-            } else if !in_segment {
-                in_segment = true;
-                token_segments += 1;
+                self.in_segment = false;
+            } else if !self.in_segment {
+                self.in_segment = true;
+                self.token_segments += 1;
             }
         }
     }
-    flush_token(&mut token_all_punct, &mut token_segments, &mut in_segment, &mut latin_count);
 
-    cjk_count + latin_count
+    pub(super) fn push_str(&mut self, text: &str) {
+        self.ensure_init();
+        for ch in text.chars() {
+            if self.in_apos_word {
+                if is_js_word_char(ch) {
+                    continue;
+                }
+                self.in_apos_word = false;
+            }
+            if let Some(apos) = self.pending_apos.take() {
+                if is_js_word_char(ch) {
+                    self.token_all_punct = false;
+                    if !self.in_segment {
+                        self.in_segment = true;
+                        self.token_segments += 1;
+                    }
+                    self.in_apos_word = true;
+                    continue;
+                }
+                self.push_normal_char(apos);
+            }
+            if ch == '\'' || ch == '\u{2019}' {
+                self.pending_apos = Some(ch);
+            } else {
+                self.push_normal_char(ch);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn push_sep(&mut self) {
+        self.ensure_init();
+        self.in_apos_word = false;
+        if let Some(apos) = self.pending_apos.take() {
+            self.push_normal_char(apos);
+        }
+        self.flush_token();
+    }
+
+    pub(super) fn finish(mut self) -> usize {
+        self.push_sep();
+        self.cjk_count + self.latin_count
+    }
+}
+
+/// 在单趟 `pulldown-cmark` 解析循环内同步统计可见词数，消除二次全量解析与可见文本堆拷贝。
+pub(super) struct VisibleWordCollector {
+    counter: TyporaWordCounter,
+    need_sep: bool,
+    in_image: usize,
+    formula_idx: usize,
+    code_block_math: bool,
+}
+
+impl VisibleWordCollector {
+    pub(super) fn new(code_block_math: bool) -> Self {
+        Self {
+            counter: TyporaWordCounter::new(),
+            need_sep: false,
+            in_image: 0,
+            formula_idx: 0,
+            code_block_math,
+        }
+    }
+
+    pub(super) fn push_piece(&mut self, piece: &str) {
+        if piece.is_empty() {
+            return;
+        }
+        if self.need_sep {
+            self.counter.push_sep();
+            self.need_sep = false;
+        }
+        self.counter.push_str(piece);
+    }
+
+    pub(super) fn mark_sep(&mut self) {
+        self.need_sep = true;
+    }
+
+    fn strip_html_tags(&mut self, raw: &str) {
+        let mut in_tag = false;
+        let mut tag_buf = String::new();
+        let bytes = raw.as_bytes();
+        let mut text_start = 0usize;
+        for (idx, ch) in raw.char_indices() {
+            if in_tag {
+                if ch == '>' {
+                    in_tag = false;
+                    let tag_name = tag_buf
+                        .trim()
+                        .trim_start_matches('/')
+                        .split_ascii_whitespace()
+                        .next()
+                        .unwrap_or("");
+                    let is_block_break = tag_name.eq_ignore_ascii_case("br")
+                        || matches!(
+                            tag_name.to_ascii_lowercase().as_str(),
+                            "p" | "div"
+                                | "li"
+                                | "tr"
+                                | "td"
+                                | "th"
+                                | "h1"
+                                | "h2"
+                                | "h3"
+                                | "h4"
+                                | "h5"
+                                | "h6"
+                                | "summary"
+                                | "details"
+                                | "blockquote"
+                                | "section"
+                                | "article"
+                                | "header"
+                                | "footer"
+                        );
+                    if is_block_break {
+                        self.need_sep = true;
+                    }
+                    tag_buf.clear();
+                    text_start = idx + 1;
+                } else {
+                    tag_buf.push(ch);
+                }
+            } else if ch == '<' {
+                if idx > text_start {
+                    self.push_piece(&raw[text_start..idx]);
+                }
+                in_tag = true;
+                tag_buf.clear();
+            }
+        }
+        if !in_tag && text_start < bytes.len() {
+            self.push_piece(&raw[text_start..]);
+        }
+    }
+
+    pub(super) fn feed_event(
+        &mut self,
+        event: &Event<'_>,
+        range: &Span,
+        text: &str,
+        formulas: &[MathSpan],
+    ) {
+        while let Some(formula) = formulas
+            .get(self.formula_idx)
+            .filter(|f| f.range.end <= range.start)
+        {
+            if formula.kind == MathKind::Display {
+                self.need_sep = true;
+                self.push_piece(&formula.tex_in(text));
+                self.need_sep = true;
+            }
+            self.formula_idx += 1;
+        }
+        match event {
+            Event::Start(Tag::Image { .. }) => {
+                self.in_image += 1;
+            }
+            Event::End(TagEnd::Image) => {
+                self.in_image = self.in_image.saturating_sub(1);
+            }
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(lang))) => {
+                let first_token = lang
+                    .split_whitespace()
+                    .next()
+                    .map(|w| w.trim_start_matches('{').trim_end_matches('}'));
+                if !lang.is_empty()
+                    && !(self.code_block_math
+                        && first_token.is_some_and(|w| w.eq_ignore_ascii_case("math")))
+                {
+                    self.push_piece(lang.as_ref());
+                    self.need_sep = true;
+                }
+            }
+            Event::End(
+                TagEnd::CodeBlock
+                | TagEnd::Paragraph
+                | TagEnd::Heading(_)
+                | TagEnd::BlockQuote(_)
+                | TagEnd::Item
+                | TagEnd::TableCell
+                | TagEnd::TableRow
+                | TagEnd::FootnoteDefinition,
+            ) => {
+                self.need_sep = true;
+            }
+            Event::Text(value) => {
+                if formulas.get(self.formula_idx).is_some_and(|f| {
+                    f.kind == MathKind::Display && f.range.contains(&range.start)
+                }) {
+                    return;
+                }
+                if self.in_image == 0 {
+                    if formulas.get(self.formula_idx).is_some_and(|f| {
+                        f.kind == MathKind::Inline && f.range.start < range.end
+                    }) {
+                        let mut cursor = range.start;
+                        while let Some(formula) = formulas
+                            .get(self.formula_idx)
+                            .filter(|f| f.kind == MathKind::Inline && f.range.end <= range.end)
+                        {
+                            if let Some(before) = text.get(cursor..formula.range.start) {
+                                self.push_piece(before);
+                            }
+                            if let Some(content) = text.get(formula.content.clone()) {
+                                self.push_piece(content);
+                            }
+                            cursor = formula.range.end;
+                            self.formula_idx += 1;
+                        }
+                        if let Some(after) = text.get(cursor..range.end) {
+                            self.push_piece(after);
+                        }
+                    } else {
+                        self.push_piece(value.as_ref());
+                    }
+                }
+            }
+            Event::Code(value) => {
+                if self.in_image == 0 {
+                    self.push_piece(value.as_ref());
+                }
+            }
+            Event::FootnoteReference(label) => {
+                if self.in_image == 0 {
+                    self.push_piece(label.as_ref());
+                }
+            }
+            Event::Html(raw) | Event::InlineHtml(raw) => {
+                if self.in_image == 0 {
+                    self.strip_html_tags(raw.as_ref());
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                self.need_sep = true;
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn finish(mut self, text: &str, formulas: &[MathSpan]) -> usize {
+        for formula in formulas
+            .get(self.formula_idx..)
+            .unwrap_or(&[])
+            .iter()
+            .filter(|f| f.kind == MathKind::Display)
+        {
+            self.need_sep = true;
+            self.push_piece(&formula.tex_in(text));
+        }
+        self.counter.finish()
+    }
+}
+
+/// 按 Typora 1.14.9 `a(e)` 分词规则单遍统计可见文本词数（零堆内存分配）。
+pub fn count_typora_words(text: &str) -> usize {
+    let mut counter = TyporaWordCounter::new();
+    counter.push_str(text);
+    counter.finish()
 }
 
 /// 对齐 Typora `editor.getMarkdown().length`：统计完整 Markdown 原文的字符数（含 Front Matter 与 `\n`）。
@@ -327,6 +598,14 @@ pub fn count_doc_stats(text: &str, markdown_options: MarkdownOptions) -> DocStat
     }
 }
 
+/// 直接复用已完成的 `Markdown` 解析结果统计词数与字符数，避免再次触发全量 `pulldown-cmark` 解析。
+pub fn count_doc_stats_from_markdown(text: &str, markdown: &Markdown) -> DocStats {
+    DocStats {
+        words: markdown.word_count,
+        chars: count_markdown_chars(text),
+    }
+}
+
 /// 统计当前选区的词数与字符数：实时预览按可见文本统计，源码模式按源码选区统计。
 pub fn count_selection_stats(
     doc: &Document,
@@ -389,5 +668,21 @@ mod tests {
         let source = count_selection_stats(&doc, sel, true, MarkdownOptions::default()).unwrap();
         assert_eq!(source.words, 3);
         assert_eq!(source.chars, doc.len());
+    }
+
+    #[test]
+    fn stats_from_markdown_matches_full_count_doc_stats() {
+        let samples = [
+            "---\ntitle: Demo\nauthor: Pumice\n---\n\n# 1. 标题\n\n- [x] [Typora](https://typora.io \"官网\")\n\n![图片](https://placehold.co/600x150)\n\n<kbd>Ctrl</kbd> + <span style=\"color: #e74c3c;\">警告</span>\n\n欧拉公式 $e^{i\\pi} + 1 = 0$ 与 don't well-known。\n\n$$\n\\sum_{i=1}^n x_i\n$$\n\n```math\na + b\n```\n\n```rust\nfn main() {}\n```\n\n脚注[^1]。\n\n[^1]: 脚注正文。\n",
+            "段落含 <div>块内文本<br>换行</div>、HTML <!-- 注释不计词 --> 与 `inline_code`。",
+        ];
+        let opts = MarkdownOptions::all();
+        for text in samples {
+            let md = Markdown::parse_with(text, opts);
+            assert_eq!(
+                count_doc_stats_from_markdown(text, &md),
+                count_doc_stats(text, opts)
+            );
+        }
     }
 }

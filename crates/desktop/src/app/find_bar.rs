@@ -1,9 +1,15 @@
 //! 编辑器右上角文内查找浮条。
 
-use std::ops::Range;
+use std::{
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use gpui::{prelude::*, *};
-use pumice_core::{Document, FindOptions, Markdown, find_matches_with};
+use pumice_core::{FindOptions, Markdown, find_matches_with};
 
 use super::Workspace;
 use crate::ui::{
@@ -23,6 +29,9 @@ pub struct FindBarState {
     pub revision: u64,
     pub open: bool,
     pub gen_id: usize,
+    pub search_seq: u64,
+    pub search_cancel: Arc<AtomicBool>,
+    pub search_task: Option<Task<()>>,
     pub field: Entity<Field>,
 }
 
@@ -39,8 +48,17 @@ impl FindBarState {
             revision: 0,
             open: false,
             gen_id: 0,
+            search_seq: 0,
+            search_cancel: Arc::new(AtomicBool::new(false)),
+            search_task: None,
             field,
         }
+    }
+
+    pub fn cancel_pending(&mut self) {
+        self.search_cancel.store(true, Ordering::Relaxed);
+        self.search_task.take();
+        self.search_seq = self.search_seq.wrapping_add(1);
     }
 
     pub fn open(&mut self, window: &mut Window, cx: &mut Context<Workspace>) {
@@ -53,6 +71,7 @@ impl FindBarState {
     }
 
     pub fn clear_results(&mut self) {
+        self.cancel_pending();
         self.query.clear();
         self.submitted_query = None;
         self.error = None;
@@ -76,59 +95,74 @@ impl FindBarState {
         self.field.update(cx, |f, cx| f.set("", cx));
     }
 
-    pub fn recompute(
-        &mut self,
-        doc: &Document,
+    /// 收集实时模式下需要排除搜索命中的非空围栏开/闭行区间（供后台线程过滤）。
+    pub fn collect_fenced_skip_lines(
         source_mode: bool,
         syntax: Option<&Markdown>,
-        force: bool,
-    ) -> Option<(Vec<Range<usize>>, Option<usize>, Option<usize>)> {
-        if !self.open {
-            return None;
+    ) -> Vec<Range<usize>> {
+        if source_mode {
+            return Vec::new();
         }
-        let Some(query) = self.submitted_query.clone() else {
-            return None;
+        let Some(syntax) = syntax else {
+            return Vec::new();
         };
-        let revision = doc.revision();
-        if !force && self.query == query && self.revision == revision {
-            return None;
+        let mut out = Vec::new();
+        for block in &syntax.code_blocks {
+            if block.fenced && !block.content.is_empty() {
+                out.push(block.open_line.clone());
+                if let Some(close) = &block.close_line {
+                    out.push(close.clone());
+                }
+            }
         }
+        out.sort_unstable_by_key(|r| r.start);
+        out
+    }
+
+    /// 在后台线程执行查找并过滤围栏隐藏行。
+    pub fn run_search_bg(
+        text: &str,
+        query: &str,
+        options: FindOptions,
+        fenced_skip_lines: &[Range<usize>],
+    ) -> Result<Vec<Range<usize>>, String> {
+        let mut hits = find_matches_with(text, query, options, FIND_LIMIT)?;
+        if !fenced_skip_lines.is_empty() {
+            hits.retain(|hit| {
+                let idx = fenced_skip_lines.partition_point(|r| r.end <= hit.start);
+                !fenced_skip_lines
+                    .get(idx)
+                    .is_some_and(|r| r.start <= hit.start && hit.start < r.end)
+            });
+        }
+        Ok(hits)
+    }
+
+    /// 供后台搜索返回后回填 UI 状态，返回 `(hits, active_hit, first_offset)`。
+    pub fn apply_async_result(
+        &mut self,
+        query: String,
+        revision: u64,
+        result: Result<Vec<Range<usize>>, String>,
+    ) -> (Vec<Range<usize>>, Option<usize>, Option<usize>) {
         self.query = query;
         self.revision = revision;
-        let mut hits = match find_matches_with(
-            &doc.snapshot().to_string(),
-            &self.query,
-            self.options,
-            FIND_LIMIT,
-        ) {
+        match result {
             Ok(hits) => {
                 self.error = None;
-                hits
+                self.hits = hits.clone();
+                self.current = 0;
+                let active = (!self.hits.is_empty()).then_some(0);
+                let first_offset = self.hits.first().map(|h| h.start);
+                (hits, active, first_offset)
             }
             Err(err) => {
                 self.error = Some(err);
                 self.hits.clear();
                 self.current = 0;
-                return Some((Vec::new(), None, None));
+                (Vec::new(), None, None)
             }
-        };
-        if !source_mode && let Some(syntax) = syntax {
-            hits.retain(|hit| {
-                !syntax.code_blocks.iter().any(|block| {
-                    block.fenced
-                        && (!block.content.is_empty() && block.open_line.contains(&hit.start)
-                            || block
-                                .close_line
-                                .as_ref()
-                                .is_some_and(|c| !block.content.is_empty() && c.contains(&hit.start)))
-                })
-            });
         }
-        self.hits = hits.clone();
-        self.current = 0;
-        let active = (!self.hits.is_empty()).then_some(0);
-        let first_offset = self.hits.first().map(|h| h.start);
-        Some((hits, active, first_offset))
     }
 
     pub fn step(&mut self, forward: bool) -> Option<(usize, usize)> {

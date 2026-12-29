@@ -98,6 +98,8 @@ pub struct Workspace {
     last_viewport_size: Option<Size<Pixels>>,
     last_window_title: String,
     selection_stats_cache: Option<SelectionStatsCache>,
+    selection_stats_task: Option<Task<()>>,
+    selection_stats_pending: Option<(u64, u64, Selection, bool, pumice_core::MarkdownOptions)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -308,6 +310,8 @@ impl Workspace {
             last_viewport_size: None,
             last_window_title: String::new(),
             selection_stats_cache: None,
+            selection_stats_task: None,
+            selection_stats_pending: None,
             _subscriptions: subscriptions,
         };
         work.update_title(window);
@@ -858,6 +862,7 @@ impl Workspace {
         let Some(tab) = self.tab_by_id_mut(id) else {
             return;
         };
+        let content_width = tab.editor.read(cx).fallback_content_width();
         let ed = &tab.editor.read(cx).editor;
         let (generation, revision) = (ed.generation, ed.doc.revision());
         tab.doc.open_seq += 1;
@@ -870,7 +875,8 @@ impl Workspace {
                 .background_executor()
                 .spawn(async move {
                     let file = read_document(&read_path)?;
-                    let prebuilt = PrebuiltDocument::build(&file.source, options);
+                    let prebuilt =
+                        PrebuiltDocument::build_with_width(&file.source, options, content_width);
                     anyhow::Ok((file.bom, file.hash, prebuilt))
                 })
                 .await;
@@ -1186,7 +1192,7 @@ impl Workspace {
         }
     }
 
-    /// 防抖与离开标签共用静默保存入口，始终向原标签回填。
+    /// 防抖与离开标签共用静默保存入口：全文拷贝、流式 SHA-256 与写盘全部离主线程执行，始终按 `TabId` + `generation` 回填。
     pub fn silent_auto_save_to(&mut self, id: TabId, target: PathBuf, cx: &mut Context<Self>) {
         // 多份恢复草稿可保留同一原路径，只允许首个标签自动写回。
         if self.find_open_tab(&target) != Some(id) {
@@ -1197,27 +1203,69 @@ impl Workspace {
             return;
         };
         tab.doc.auto_save_timer.take();
-        let current = tab.editor.read(cx).editor.doc.snapshot().to_string();
-        match tab.doc.save_snapshot(&images, &current, &target) {
-            Ok((prepared, hash)) => {
-                tab.doc.hash = Some(hash);
-                tab.doc.conflict = false;
-                tab.editor.update(cx, |ed, cx| {
-                    if prepared != current {
-                        let len = ed.editor.doc.len();
-                        ed.replace(0..len, &prepared, cx);
+        let (snapshot, saved_rev, generation) = {
+            let ed = &tab.editor.read(cx).editor;
+            (ed.doc.snapshot(), ed.doc.revision(), ed.generation)
+        };
+        let orig_path = tab.doc.path.clone();
+        let orig_hash = tab.doc.hash;
+        let bom = tab.doc.bom;
+        let pending = tab.doc.pending.clone();
+        let bg_target = target.clone();
+        let bg_orig_path = orig_path.clone();
+
+        cx.spawn(async move |weak, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let current = snapshot.to_string();
+                    let (prepared, hash) = super::files::save_snapshot_detached(
+                        bg_orig_path.as_deref(),
+                        orig_hash,
+                        bom,
+                        &pending,
+                        &images,
+                        &current,
+                        &bg_target,
+                    )?;
+                    anyhow::Ok((current, prepared, hash))
+                })
+                .await;
+            _ = weak.update(cx, |this, cx| {
+                let Some(tab) = this.tab_by_id_mut(id) else {
+                    return;
+                };
+                if tab.editor.read(cx).editor.generation != generation
+                    || tab.doc.path != orig_path
+                {
+                    return;
+                }
+                match outcome {
+                    Ok((current, prepared, hash)) => {
+                        tab.doc.hash = Some(hash);
+                        tab.doc.conflict = false;
+                        let same_rev = tab.editor.read(cx).editor.doc.revision() == saved_rev;
+                        if same_rev {
+                            tab.editor.update(cx, |ed, cx| {
+                                if prepared != current {
+                                    let len = ed.editor.doc.len();
+                                    ed.replace(0..len, &prepared, cx);
+                                }
+                                ed.editor.doc.mark_saved();
+                                cx.notify();
+                            });
+                            tab.doc.discard_draft(cx);
+                        }
+                        cx.notify();
                     }
-                    ed.editor.doc.mark_saved();
-                    cx.notify();
-                });
-                tab.doc.discard_draft(cx);
-                cx.notify();
-            }
-            Err(error) => {
-                self.check_tab_disk(id, cx);
-                self.note(format!("自动保存失败：{error:#}"), cx);
-            }
-        }
+                    Err(error) => {
+                        this.check_tab_disk(id, cx);
+                        this.note(format!("自动保存失败：{error:#}"), cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// 逐份确认，恢复文件之间保留独立标签及草稿归属。
@@ -2165,27 +2213,91 @@ impl Workspace {
     }
 
     pub fn refresh_find(&mut self, force: bool, reveal_hit: bool, cx: &mut Context<Self>) {
-        let computed = {
-            let editor = self.active_editor().clone();
-            let ed = editor.read(cx);
-            self.find.recompute(
-                &ed.editor.doc,
-                ed.editor.source,
-                ed.editor.analysis(),
-                force,
+        if !self.find.open {
+            return;
+        }
+        let Some(query) = self.find.submitted_query.clone() else {
+            return;
+        };
+        let tab_id = self.active_tab().id;
+        let (snapshot, generation, revision, fenced_skip) = {
+            let ed = self.active_editor().read(cx);
+            (
+                ed.editor.doc.snapshot(),
+                ed.editor.generation,
+                ed.editor.doc.revision(),
+                FindBarState::collect_fenced_skip_lines(ed.editor.source, ed.editor.analysis()),
             )
         };
-        if let Some((hits, active, first_offset)) = computed {
-            self.active_editor().update(cx, |ed, cx| {
-                ed.editor.hits = hits;
-                ed.editor.hit = active;
-                if reveal_hit && let Some(off) = first_offset {
-                    ed.editor.reveal(off);
+        if !force && self.find.query == query && self.find.revision == revision {
+            return;
+        }
+        self.find.cancel_pending();
+        let seq = self.find.search_seq;
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.find.search_cancel = cancel.clone();
+        let options = self.find.options;
+        let debounce_ms = if force { 0 } else { 80 };
+
+        self.find.search_task = Some(cx.spawn(async move |weak, cx| {
+            if debounce_ms > 0 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(debounce_ms))
+                    .await;
+            }
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let bg_cancel = cancel.clone();
+            let bg_query = query.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if bg_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        return None;
+                    }
+                    let text = snapshot.to_string();
+                    if bg_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        return None;
+                    }
+                    Some(FindBarState::run_search_bg(
+                        &text,
+                        &bg_query,
+                        options,
+                        &fenced_skip,
+                    ))
+                })
+                .await;
+            let Some(result) = result else {
+                return;
+            };
+            _ = weak.update(cx, |this, cx| {
+                if !this.find.open
+                    || this.find.search_seq != seq
+                    || this.active_tab().id != tab_id
+                {
+                    return;
                 }
+                let still_fresh = {
+                    let ed = this.active_editor().read(cx);
+                    ed.editor.generation == generation && ed.editor.doc.revision() == revision
+                };
+                if !still_fresh {
+                    return;
+                }
+                let (hits, active, first_offset) =
+                    this.find.apply_async_result(query, revision, result);
+                this.active_editor().update(cx, |ed, cx| {
+                    ed.editor.hits = hits;
+                    ed.editor.hit = active;
+                    if reveal_hit && let Some(off) = first_offset {
+                        ed.editor.reveal(off);
+                    }
+                    cx.notify();
+                });
                 cx.notify();
             });
-            cx.notify();
-        }
+        }));
     }
 
     pub fn find_step(&mut self, forward: bool, _window: &mut Window, cx: &mut Context<Self>) {
@@ -2506,6 +2618,8 @@ impl Render for Workspace {
         };
         let selection_stats = if selection.range().is_empty() {
             self.selection_stats_cache = None;
+            self.selection_stats_pending = None;
+            self.selection_stats_task.take();
             None
         } else if let Some(cached) = self.selection_stats_cache
             && cached.generation == sel_gen
@@ -2516,28 +2630,75 @@ impl Render for Workspace {
         {
             cached.stats
         } else {
-            let computed = {
-                let ed = self.active_editor().read(cx);
-                let sel_range = selection.range();
-                if sel_range.len() > 256 * 1024 {
-                    let s = pumice_core::count_plain_stats(&ed.editor.doc.slice(sel_range));
-                    Some(SelectionStats {
-                        words: s.words,
-                        chars: s.chars,
-                    })
-                } else {
+            let sel_range = selection.range();
+            if sel_range.len() <= 64 * 1024 {
+                self.selection_stats_pending = None;
+                self.selection_stats_task.take();
+                let computed = {
+                    let ed = self.active_editor().read(cx);
                     count_selection_stats(&ed.editor.doc, selection, source_mode, md_opts)
+                };
+                self.selection_stats_cache = Some(SelectionStatsCache {
+                    generation: sel_gen,
+                    revision: sel_rev,
+                    selection,
+                    source_mode,
+                    markdown_options: md_opts,
+                    stats: computed,
+                });
+                computed
+            } else {
+                // 大选区（如 4 MiB 全选 Ctrl+A）改为 120ms 防抖后台统计，不阻塞渲染帧。
+                let pending_key = (sel_gen, sel_rev, selection, source_mode, md_opts);
+                if self.selection_stats_pending != Some(pending_key) {
+                    self.selection_stats_pending = Some(pending_key);
+                    let snapshot = self.active_editor().read(cx).editor.doc.snapshot();
+                    let range = sel_range.clone();
+                    self.selection_stats_task = Some(cx.spawn(async move |weak, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(120))
+                            .await;
+                        let computed = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let end = range.end.min(snapshot.len_bytes());
+                                let start = range.start.min(end);
+                                let slice = snapshot.byte_slice(start..end).to_string();
+                                let s = if source_mode || slice.len() > 256 * 1024 {
+                                    pumice_core::count_plain_stats(&slice)
+                                } else {
+                                    let vis = pumice_core::markdown::stats::extract_visible_text(
+                                        &slice, false, md_opts,
+                                    );
+                                    pumice_core::DocStats {
+                                        words: pumice_core::markdown::stats::count_typora_words(&vis),
+                                        chars: pumice_core::count_markdown_chars(&vis),
+                                    }
+                                };
+                                Some(SelectionStats {
+                                    words: s.words,
+                                    chars: s.chars,
+                                })
+                            })
+                            .await;
+                        _ = weak.update(cx, |this, cx| {
+                            if this.selection_stats_pending == Some(pending_key) {
+                                this.selection_stats_pending = None;
+                                this.selection_stats_cache = Some(SelectionStatsCache {
+                                    generation: sel_gen,
+                                    revision: sel_rev,
+                                    selection,
+                                    source_mode,
+                                    markdown_options: md_opts,
+                                    stats: computed,
+                                });
+                                cx.notify();
+                            }
+                        });
+                    }));
                 }
-            };
-            self.selection_stats_cache = Some(SelectionStatsCache {
-                generation: sel_gen,
-                revision: sel_rev,
-                selection,
-                source_mode,
-                markdown_options: md_opts,
-                stats: computed,
-            });
-            computed
+                self.selection_stats_cache.and_then(|c| c.stats)
+            }
         };
         let now = std::time::Instant::now();
         let sidebar_w = self.sidebar.update(cx, |sb, _| sb.sample_width(now));

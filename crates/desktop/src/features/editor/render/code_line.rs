@@ -79,8 +79,12 @@ impl EditorView {
             hasher.finish()
         };
 
+        let row_composing = self
+            .editor
+            .composition
+            .as_ref()
+            .is_some_and(|ime| span.end > ime.original.start || span.start >= ime.original.start);
         let shape_key = ShapeKey {
-            revision: doc.revision(),
             generation: self.editor.generation,
             parsed_revision: self.editor.parsed_revision,
             parsed_generation: self.editor.parsed_generation,
@@ -91,7 +95,7 @@ impl EditorView {
             source: false,
             in_code: true,
             segmented: false,
-            composing: self.editor.composition.is_some(),
+            composing: row_composing,
             dark: theme.dark,
         };
 
@@ -234,20 +238,25 @@ impl EditorView {
         .absolute()
         .inset_0();
 
+        let caret_slot = (!measure_only).then(|| self.caret_slot.clone());
         let caret_canvas = canvas(
             |_, _, _| (),
             move |_, _, window, _| {
                 if let Some(caret) = caret_pos.get() {
-                    window.paint_quad(fill(
-                        crate::ui::caret::caret_bounds(
-                            caret.x,
-                            caret.y,
-                            font_size,
-                            line_height,
-                            window.scale_factor(),
-                        ),
-                        theme.accent.primary,
-                    ));
+                    let rect = crate::ui::caret::caret_bounds(
+                        caret.x,
+                        caret.y,
+                        font_size,
+                        line_height,
+                        window.scale_factor(),
+                    );
+                    if let Some(slot) = &caret_slot {
+                        *slot.borrow_mut() = Some(crate::ui::caret::CaretDrawSpec {
+                            bounds: rect,
+                            clip: Some(window.content_mask().bounds),
+                            color: theme.accent.primary.into(),
+                        });
+                    }
                 }
             },
         )
@@ -314,7 +323,7 @@ impl EditorView {
                 .unwrap_or_default();
         }
         if let Some(html) = html_meta {
-            let lines = pumice_core::highlight_block(Some("html"), &doc.slice(html.range.clone()));
+            let lines = self.editor.html_highlight(html.range.clone());
             let first = doc.line_at(html.range.start);
             let shift = line_start as isize - start as isize;
             return lines
