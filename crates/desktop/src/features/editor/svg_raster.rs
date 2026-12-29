@@ -69,6 +69,14 @@ impl FontState {
         }
     }
 
+    /// 供用户输入的裸 `<svg>` 使用的安全隔离字体配置：禁用本地文件与外部字符串资源解析，仅保留内存 `data:` 图片。
+    pub fn new_sandboxed() -> Self {
+        let mut state = Self::new();
+        state.options.resources_dir = None;
+        state.options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+        state
+    }
+
     pub fn ensure_cjk_font(&mut self) -> Option<&str> {
         if !self.cjk_loaded {
             self.cjk_loaded = true;

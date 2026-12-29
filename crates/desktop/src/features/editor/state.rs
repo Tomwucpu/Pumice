@@ -730,6 +730,9 @@ pub struct EditorState {
     pub hit: Option<usize>,
     pub parsed_revision: u64,
     pub parsed_generation: u64,
+    pub(super) block_tree_generation: u64,
+    pub(super) block_tree_revision: u64,
+    pub(super) block_tree_parsed_revision: u64,
     pub generation: u64,
     pub parsing: bool,
     pub queued: Option<Task<()>>,
@@ -774,6 +777,7 @@ pub struct EditorState {
 impl EditorState {
     pub fn new(cx: &mut Context<super::EditorView>) -> Self {
         let doc = Document::new("");
+        let initial_rev = doc.revision();
         let parsed = Markdown::default();
         // 新建标签页不经过 `load_document`，必须预先构建空文档的 `Empty` 块，
         // 否则实时模式下 `tree().items.get(0)` 为空，点击后也无法绘制光标。
@@ -795,6 +799,9 @@ impl EditorState {
             hit: None,
             parsed_revision: 0,
             parsed_generation: 0,
+            block_tree_generation: 0,
+            block_tree_revision: initial_rev,
+            block_tree_parsed_revision: 0,
             generation: 0,
             parsing: false,
             queued: None,
@@ -834,6 +841,18 @@ impl EditorState {
             measured_zoom_bits: None,
             pending_anchor: None,
         }
+    }
+
+    pub(super) fn mark_block_tree_synced(&mut self) {
+        self.block_tree_generation = self.generation;
+        self.block_tree_revision = self.doc.revision();
+        self.block_tree_parsed_revision = self.parsed_revision;
+    }
+
+    pub(super) fn block_tree_synced(&self) -> bool {
+        self.block_tree_generation == self.generation
+            && self.block_tree_revision == self.doc.revision()
+            && self.block_tree_parsed_revision == self.parsed_revision
     }
 
     /// 判断文档是否超出全量 Markdown 解析预算，需保持轻量纯文本增量模式以避免卡顿与高内存占用。
@@ -1020,6 +1039,7 @@ impl EditorState {
             let prefix = (self.parsed_generation == self.generation).then_some((&self.parsed, cut));
             BlockTree::build_fast_plain(text, prefix, metrics, &self.open_details)
         };
+        self.mark_block_tree_synced();
         self.reset_items();
         self.reveal(caret);
     }
@@ -1066,6 +1086,7 @@ impl EditorState {
         self.rows = prebuilt.rows;
         self.block_tree = prebuilt.block_tree;
         self.heights = prebuilt.heights;
+        self.mark_block_tree_synced();
     }
 
     pub fn clear_shape_cache(&self) {
@@ -1389,6 +1410,137 @@ impl EditorState {
             self.selection.anchor = offset;
         }
         self.caret_on = true;
+    }
+}
+
+pub(super) struct LiveSyncOutcome {
+    pub parsed_updated: bool,
+    pub tree_rebuilt: bool,
+    pub needs_async_parse: bool,
+}
+
+/// 从源码模式切回实时模式前同步解析结果与块树，确保字节区间与行号匹配当前文档版本，
+/// 彻底避免旧 `block_tree` 配合新文档导致全篇错位与 UTF-8 切片越界 panic。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sync_block_tree_for_live_mode(
+    doc: &Document,
+    generation: u64,
+    options: MarkdownOptions,
+    metrics: &pumice_core::blocks::BlockMetrics,
+    open_details: &BTreeSet<usize>,
+    soft_break_line: Option<usize>,
+    large_plain: bool,
+    parsed: &mut Markdown,
+    parsed_revision: &mut u64,
+    parsed_generation: &mut u64,
+    outline: &mut Vec<OutlineEntry>,
+    stats: &mut DocStats,
+    block_tree: &mut BlockTree,
+    block_tree_generation: &mut u64,
+    block_tree_revision: &mut u64,
+    block_tree_parsed_revision: &mut u64,
+) -> LiveSyncOutcome {
+    let rev = doc.revision();
+    let tree_rev_stale = *block_tree_generation != generation || *block_tree_revision != rev;
+    let parsed_stale = *parsed_generation != generation || *parsed_revision != rev;
+
+    if large_plain {
+        let mut tree_rebuilt = false;
+        if tree_rev_stale {
+            let text = doc.snapshot().to_string();
+            *block_tree = BlockTree::build_fast_plain(&text, None, metrics, open_details);
+            *block_tree_generation = generation;
+            *block_tree_revision = rev;
+            *block_tree_parsed_revision = *parsed_revision;
+            tree_rebuilt = true;
+        }
+        return LiveSyncOutcome {
+            parsed_updated: false,
+            tree_rebuilt,
+            needs_async_parse: *parsed_revision != rev,
+        };
+    }
+
+    if doc.len() <= SYNC_PARSE_LIMIT {
+        let mut parsed_updated = false;
+        let mut text_opt = None;
+        if parsed_stale {
+            let text = doc.snapshot().to_string();
+            let next_parsed = Markdown::parse_live(&text, options, None);
+            *outline = next_parsed
+                .headings
+                .iter()
+                .map(|heading| OutlineEntry {
+                    level: heading.level,
+                    title: heading.title.clone(),
+                    start: heading.range.start,
+                })
+                .collect();
+            *stats = count_doc_stats_from_markdown(&text, &next_parsed);
+            *parsed = next_parsed;
+            *parsed_generation = generation;
+            *parsed_revision = rev;
+            text_opt = Some(text);
+            parsed_updated = true;
+        }
+        let tree_stale =
+            parsed_updated || tree_rev_stale || *block_tree_parsed_revision != *parsed_revision;
+        let mut tree_rebuilt = false;
+        if tree_stale {
+            let text = text_opt.unwrap_or_else(|| doc.snapshot().to_string());
+            *block_tree = BlockTree::build_with_active_blank(
+                &text,
+                parsed,
+                metrics,
+                open_details,
+                soft_break_line,
+            );
+            *block_tree_generation = generation;
+            *block_tree_revision = rev;
+            *block_tree_parsed_revision = *parsed_revision;
+            tree_rebuilt = true;
+        }
+        return LiveSyncOutcome {
+            parsed_updated,
+            tree_rebuilt,
+            needs_async_parse: false,
+        };
+    }
+
+    // 超出同步解析预算（64 KiB..=4 MiB）：若后台全量解析未完成，先用纯行块树避免旧偏移错位/崩溃，
+    // 再触发异步解析在完成后无感切回完整 Markdown 块树。
+    if parsed_stale {
+        let text = doc.snapshot().to_string();
+        *block_tree = BlockTree::build_fast_plain(&text, None, metrics, open_details);
+        *block_tree_generation = generation;
+        *block_tree_revision = rev;
+        *block_tree_parsed_revision = *parsed_revision;
+        return LiveSyncOutcome {
+            parsed_updated: false,
+            tree_rebuilt: true,
+            needs_async_parse: true,
+        };
+    }
+
+    let mut tree_rebuilt = false;
+    if tree_rev_stale || *block_tree_parsed_revision != *parsed_revision {
+        let text = doc.snapshot().to_string();
+        *block_tree = BlockTree::build_with_active_blank(
+            &text,
+            parsed,
+            metrics,
+            open_details,
+            soft_break_line,
+        );
+        *block_tree_generation = generation;
+        *block_tree_revision = rev;
+        *block_tree_parsed_revision = *parsed_revision;
+        tree_rebuilt = true;
+    }
+    LiveSyncOutcome {
+        parsed_updated: false,
+        tree_rebuilt,
+        needs_async_parse: false,
     }
 }
 
@@ -1920,5 +2072,148 @@ mod tests {
         let md_ts = Markdown::parse(top_spaces);
         let block = &md_ts.code_blocks[0];
         assert!(!md_ts.is_single_empty_code_body(block, &top_spaces[block.content.clone()]));
+    }
+
+    #[test]
+    fn sync_block_tree_for_live_mode_covers_small_medium_and_large_plain_docs() {
+        use std::collections::BTreeSet;
+        use pumice_core::{
+            BlockTree, DocStats, MarkdownOptions, Selection, TopBlockKind, blocks::BlockMetrics,
+        };
+
+        let metrics = BlockMetrics::default();
+        let opts = MarkdownOptions::all();
+        let open = BTreeSet::new();
+
+        // 1. <= 64 KiB：模拟源码模式在 HTML/video/table/script/comment 前插入 `\r\n` 与 `\n`，
+        //    且 `parsed_revision == doc.revision()`（复现旧 schedule_parse 早退 Bug）。
+        let base = "前文\r\n<video controls src=\"a.mp4\"></video>\r\n\r\n<div align=\"center\">盒</div>\r\n\r\n<script>\r\nconst x = 1;\r\n</script>\r\n\r\n<!-- 单行注释 -->\r\n\r\n<table><tr><td>甲</td></tr></table>\r\n";
+        for (needle, nl) in [
+            ("<video controls", "\r\n"),
+            ("<div align=\"center\"", "\r\n"),
+            ("<script>", "\r\n"),
+            ("<!-- 单行注释 -->", "\r\n"),
+            ("<table>", "\r\n"),
+            ("<video controls", "\n"),
+        ] {
+            let mut doc = Document::new(base);
+            let mut block_tree = BlockTree::build(base, &Markdown::parse_live(base, opts, None));
+            let mut parsed_gen = 1u64;
+            let mut bt_gen = 1u64;
+            let mut bt_rev = doc.revision();
+            let mut bt_parsed_rev = doc.revision();
+            let mut outline = Vec::new();
+            let mut stats = DocStats::default();
+
+            let pos = base.find(needle).unwrap();
+            doc.edit(pos..pos, nl, Selection::caret(pos), Selection::caret(pos + nl.len()));
+            // 模拟源码模式下 sync_parse_after_edit 更新了 parsed 与 parsed_revision，却未重建 block_tree。
+            let after_text = doc.snapshot().to_string();
+            let mut parsed = Markdown::parse_live(&after_text, opts, None);
+            let mut parsed_rev = doc.revision();
+
+            let outcome = super::sync_block_tree_for_live_mode(
+                &doc,
+                1,
+                opts,
+                &metrics,
+                &open,
+                None,
+                false,
+                &mut parsed,
+                &mut parsed_rev,
+                &mut parsed_gen,
+                &mut outline,
+                &mut stats,
+                &mut block_tree,
+                &mut bt_gen,
+                &mut bt_rev,
+                &mut bt_parsed_rev,
+            );
+            assert!(outcome.tree_rebuilt);
+            assert!(!outcome.needs_async_parse);
+            assert_eq!(bt_rev, doc.revision());
+            assert_eq!(bt_parsed_rev, parsed_rev);
+            for item in &block_tree.items {
+                assert!(after_text.is_char_boundary(item.range.start));
+                assert!(after_text.is_char_boundary(item.range.end));
+                if item.kind == TopBlockKind::Html {
+                    assert!(
+                        parsed.html_blocks.iter().any(|b| b.range.start == item.range.start),
+                        "HTML 块起点应与最新 parsed 完全一致: {needle}"
+                    );
+                }
+            }
+        }
+
+        // 2. > 64 KiB 且后台异步解析尚未完成：先切换为安全的纯行块树并要求触发异步解析。
+        let medium = "段落正文内容。\n".repeat(4500); // > 64 KiB
+        assert!(medium.len() > super::SYNC_PARSE_LIMIT);
+        let mut doc_m = Document::new(&medium);
+        let mut parsed_m = Markdown::parse_live(&medium, opts, None);
+        let mut bt_m = BlockTree::build(&medium, &parsed_m);
+        let mut pr_m = doc_m.revision();
+        let mut pg_m = 2u64;
+        let mut btg_m = 2u64;
+        let mut btr_m = doc_m.revision();
+        let mut btp_m = doc_m.revision();
+        let mut outline_m = Vec::new();
+        let mut stats_m = DocStats::default();
+        doc_m.edit(0..0, "\r\n", Selection::caret(0), Selection::caret(2));
+        let outcome_m = super::sync_block_tree_for_live_mode(
+            &doc_m,
+            2,
+            opts,
+            &metrics,
+            &open,
+            None,
+            false,
+            &mut parsed_m,
+            &mut pr_m,
+            &mut pg_m,
+            &mut outline_m,
+            &mut stats_m,
+            &mut bt_m,
+            &mut btg_m,
+            &mut btr_m,
+            &mut btp_m,
+        );
+        assert!(outcome_m.tree_rebuilt);
+        assert!(outcome_m.needs_async_parse);
+        assert_eq!(btr_m, doc_m.revision());
+        assert_eq!(btp_m, pr_m);
+
+        // 3. large_plain 模式：源码编辑后重建纯行块树并刷新版本戳。
+        let mut doc_l = Document::new("行1\n行2\n");
+        let mut parsed_l = Markdown::default();
+        let mut bt_l = BlockTree::build_fast_plain("行1\n行2\n", None, &metrics, &open);
+        let mut pr_l = u64::MAX;
+        let mut pg_l = u64::MAX;
+        let mut btg_l = 3u64;
+        let mut btr_l = doc_l.revision();
+        let mut btp_l = u64::MAX;
+        let mut outline_l = Vec::new();
+        let mut stats_l = DocStats::default();
+        doc_l.edit(0..0, "\n", Selection::caret(0), Selection::caret(1));
+        let outcome_l = super::sync_block_tree_for_live_mode(
+            &doc_l,
+            3,
+            opts,
+            &metrics,
+            &open,
+            None,
+            true,
+            &mut parsed_l,
+            &mut pr_l,
+            &mut pg_l,
+            &mut outline_l,
+            &mut stats_l,
+            &mut bt_l,
+            &mut btg_l,
+            &mut btr_l,
+            &mut btp_l,
+        );
+        assert!(outcome_l.tree_rebuilt);
+        assert_eq!(btr_l, doc_l.revision());
     }
 }

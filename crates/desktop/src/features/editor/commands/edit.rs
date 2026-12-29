@@ -297,6 +297,7 @@ impl EditorView {
                     prev_top_offset,
                     after.head,
                 );
+                self.editor.mark_block_tree_synced();
             }
         } else if !self.editor.source {
             let old_items = std::mem::take(&mut self.editor.block_tree.items);
@@ -314,6 +315,7 @@ impl EditorView {
                     self.editor.soft_break_line,
                 );
             }
+            self.editor.mark_block_tree_synced();
             let new_items = &self.editor.block_tree.items;
             let (old_splice, new_count) =
                 diff_block_splice(&old_items, new_items, &range, text.len());

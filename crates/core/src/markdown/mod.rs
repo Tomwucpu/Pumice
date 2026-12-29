@@ -27,4 +27,5 @@ pub use stats::{
     count_markdown_chars, count_plain_stats, count_selection_stats,
 };
 mod guard;
+mod html_block;
 mod math;

@@ -1338,14 +1338,28 @@ mod tests {
         }
         assert!(is_live_hidden_line(Some(&md_m), &doc_m, 6));
 
-        // 4. 跨空行 HTML 块（CommonMark Type 1 如 `<pre>`）内的单空行不隐藏。
+        // 4. 对齐 Typora 1.14.9 `CLOSE_EXCLUDE`：`<pre>` 遇空行立即结束，孤立 `</pre>` 回退为独立 HtmlBlock。
         let html = "<pre>\n\n<span>hi</span>\n\n</pre>\n";
         let doc_h = Document::new(html);
         let md_h = Markdown::parse(html);
-        assert_eq!(md_h.html_blocks.len(), 1);
-        for line in 0..=4 {
+        assert_eq!(md_h.html_blocks.len(), 2);
+        assert_eq!(&html[md_h.html_blocks[0].range.clone()], "<pre>");
+        assert_eq!(&html[md_h.html_blocks[1].range.clone()], "</pre>");
+        for line in [0, 2, 4] {
             assert!(
                 !is_live_hidden_line(Some(&md_h), &doc_h, line),
+                "HTML/正文第 {line} 行不应被隐藏"
+            );
+        }
+
+        // 无空行的多行 `<pre>` 仍保持为单个 HtmlBlock，所有行均可见。
+        let tight_pre = "<pre>\nline1\nline2\n</pre>\n";
+        let doc_tp = Document::new(tight_pre);
+        let md_tp = Markdown::parse(tight_pre);
+        assert_eq!(md_tp.html_blocks.len(), 1);
+        for line in 0..=3 {
+            assert!(
+                !is_live_hidden_line(Some(&md_tp), &doc_tp, line),
                 "HTML 块内第 {line} 行不应被隐藏"
             );
         }

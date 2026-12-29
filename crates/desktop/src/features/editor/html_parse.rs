@@ -134,6 +134,8 @@ impl HtmlText {
 pub(super) struct HtmlElement {
     pub tag: String,
     pub source: Range<usize>,
+    /// 元素从开标签 `<` 至匹配闭标签 `</tag>`（或自闭合 `/>` / EOF）的完整原始字节区间。
+    pub outer_range: Range<usize>,
     pub attrs: Vec<(String, String)>,
     pub style: HtmlStyle,
     pub children: Vec<HtmlNode>,
@@ -263,6 +265,7 @@ pub(super) fn parse_html_fragment(input: &str) -> Result<HtmlTree, String> {
     let mut stack: Vec<HtmlElement> = vec![HtmlElement {
         tag: "__root__".into(),
         source: 0..input.len(),
+        outer_range: 0..input.len(),
         attrs: Vec::new(),
         style: HtmlStyle::default(),
         children: Vec::new(),
@@ -315,7 +318,8 @@ pub(super) fn parse_html_fragment(input: &str) -> Result<HtmlTree, String> {
                 && pos > 0
             {
                 while stack.len() > pos {
-                    let closed = stack.pop().unwrap();
+                    let mut closed = stack.pop().unwrap();
+                    closed.outer_range.end = if stack.len() == pos { i } else { tag_start };
                     stack.last_mut().unwrap().children.push(HtmlNode::Element(closed));
                 }
             }
@@ -387,6 +391,25 @@ pub(super) fn parse_html_fragment(input: &str) -> Result<HtmlTree, String> {
             }
         }
 
+        // `<svg>` 保留完整原始 XML 区间（不小写化 `viewBox`/`linearGradient` 等大小写敏感属性），
+        // 且不把内部 `<text>` 等矢量节点拆解为普通 HTML 文本节点。
+        if tag_name == "svg" && !self_closing_slash {
+            let Some(svg_end) = find_matching_svg_close(input, i) else {
+                return Err("<svg> 标签未闭合".into());
+            };
+            let elem = HtmlElement {
+                tag: tag_name,
+                source: tag_start..i,
+                outer_range: tag_start..svg_end,
+                attrs,
+                style,
+                children: Vec::new(),
+            };
+            stack.last_mut().unwrap().children.push(HtmlNode::Element(elem));
+            i = svg_end;
+            continue;
+        }
+
         // HTML5 容错：`<ruby>` 内省略闭合 `</rt>` / `</rp>` 时，遇下一个 `<rt>` / `<rp>` / `<rb>` 自动闭合前一个。
         if matches!(tag_name.as_str(), "rt" | "rp" | "rb")
             && stack
@@ -394,13 +417,15 @@ pub(super) fn parse_html_fragment(input: &str) -> Result<HtmlTree, String> {
                 .is_some_and(|top| matches!(top.tag.as_str(), "rt" | "rp"))
             && stack.iter().any(|el| el.tag == "ruby")
         {
-            let closed = stack.pop().unwrap();
+            let mut closed = stack.pop().unwrap();
+            closed.outer_range.end = tag_start;
             stack.last_mut().unwrap().children.push(HtmlNode::Element(closed));
         }
 
         let elem = HtmlElement {
             tag: tag_name.clone(),
             source: tag_start..i,
+            outer_range: tag_start..i,
             attrs,
             style,
             children: Vec::new(),
@@ -413,7 +438,8 @@ pub(super) fn parse_html_fragment(input: &str) -> Result<HtmlTree, String> {
     }
 
     while stack.len() > 1 {
-        let unclosed = stack.pop().unwrap();
+        let mut unclosed = stack.pop().unwrap();
+        unclosed.outer_range.end = input.len();
         stack.last_mut().unwrap().children.push(HtmlNode::Element(unclosed));
     }
     Ok(HtmlTree {
@@ -430,6 +456,61 @@ fn push_text_node(children: &mut Vec<HtmlNode>, text: HtmlText) {
     } else {
         children.push(HtmlNode::Text(text));
     }
+}
+
+/// 从 `<svg ...>` 开标签结束位置 `from` 起查找配对 `</svg>` 闭标签末尾偏移（跳过注释、引号与嵌套 `<svg>`）。
+fn find_matching_svg_close(input: &str, from: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut depth = 1usize;
+    let mut i = from;
+    while i < bytes.len() {
+        let rel = input[i..].find('<')?;
+        let pos = i + rel;
+        let tail = &input[pos..];
+        if tail.starts_with("<!--") {
+            let end = tail[4..].find("-->")?;
+            i = pos + 4 + end + 3;
+            continue;
+        }
+        if tail.starts_with("<![CDATA[") {
+            let end = tail[9..].find("]]>")?;
+            i = pos + 9 + end + 3;
+            continue;
+        }
+        let end_rel = find_tag_end(tail)?;
+        let raw_tag = tail[1..end_rel].trim();
+        let next_i = pos + end_rel + 1;
+        if let Some(close_rest) = raw_tag.strip_prefix('/') {
+            let close_name = close_rest
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+                .count();
+            if close_rest[..close_name].eq_ignore_ascii_case("svg") {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(next_i);
+                }
+            }
+        } else if !raw_tag.starts_with('!') && !raw_tag.starts_with('?') {
+            let self_closing = raw_tag.ends_with('/');
+            let name_len = raw_tag
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+                .count();
+            if name_len == 3
+                && raw_tag[..3].eq_ignore_ascii_case("svg")
+                && raw_tag
+                    .as_bytes()
+                    .get(3)
+                    .is_none_or(|&b| b.is_ascii_whitespace() || b == b'/')
+                && !self_closing
+            {
+                depth += 1;
+            }
+        }
+        i = next_i;
+    }
+    None
 }
 
 fn find_tag_end(slice: &str) -> Option<usize> {
@@ -978,5 +1059,44 @@ mod tests {
         assert_eq!(td_a.attr("rowspan"), Some("3"));
         assert_eq!(td_a.style.vertical_align, Some(HtmlVAlign::Top));
         assert_eq!(td_b.style.vertical_align, Some(HtmlVAlign::Bottom));
+    }
+
+    #[test]
+    fn svg_preserves_outer_range_case_sensitive_attrs_and_isolates_text_nodes() {
+        let html = r#"<div>前文<svg width="120" height="60" viewBox="0 0 120 60" preserveAspectRatio="xMidYMid meet"><defs><linearGradient id="g1"><stop offset="0%" stop-color="currentColor"/></linearGradient></defs><text x="10" y="30">不应泄漏</text></svg>后文</div>"#;
+        let tree = parse_html_fragment(html).expect("应成功解析内嵌 SVG");
+        let HtmlNode::Element(div_el) = &tree.nodes[0] else {
+            panic!("expected div");
+        };
+        assert_eq!(div_el.children.len(), 3);
+        let HtmlNode::Element(svg_el) = &div_el.children[1] else {
+            panic!("expected svg");
+        };
+        assert_eq!(svg_el.tag, "svg");
+        assert!(svg_el.children.is_empty(), "SVG 内部节点不得拆解为 HTML 文本节点");
+        let raw_svg = &html[svg_el.outer_range.clone()];
+        assert!(raw_svg.starts_with("<svg "));
+        assert!(raw_svg.ends_with("</svg>"));
+        assert!(raw_svg.contains("viewBox=\"0 0 120 60\""));
+        assert!(raw_svg.contains("preserveAspectRatio=\"xMidYMid meet\""));
+        assert!(raw_svg.contains("<linearGradient"));
+        assert!(raw_svg.contains("currentColor"));
+
+        // 嵌套 SVG 与自闭合 SVG 均准确闭合，未闭合 SVG 返回错误。
+        let nested = "<svg width=\"20\" height=\"20\"><svg width=\"10\" height=\"10\"></svg></svg>";
+        let t_nested = parse_html_fragment(nested).expect("嵌套 svg 应匹配外层闭合标签");
+        let HtmlNode::Element(outer) = &t_nested.nodes[0] else {
+            panic!("expected outer svg");
+        };
+        assert_eq!(&nested[outer.outer_range.clone()], nested);
+
+        let self_close = "<svg width=\"12\" height=\"12\"/>";
+        let t_sc = parse_html_fragment(self_close).expect("自闭合 svg 应成功解析");
+        let HtmlNode::Element(sc_el) = &t_sc.nodes[0] else {
+            panic!("expected self-closing svg");
+        };
+        assert_eq!(&self_close[sc_el.outer_range.clone()], self_close);
+
+        assert!(parse_html_fragment("<svg width=\"20\" height=\"20\"><rect/>").is_err());
     }
 }

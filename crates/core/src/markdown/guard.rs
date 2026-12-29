@@ -55,7 +55,7 @@ impl EmptyListSentinelMap {
 
 /// 校验缩进超过 3 列的空/裸列表项是否归属有效祖先列表链（逐级满足 `parent.content_col <= child <= parent.content_col + 3` 直到 `<= 3`），
 /// 允许跳过松散列表的单个空行，避免将 4 空格缩进代码块内的 `- ` 误识别为嵌套列表项。
-fn has_valid_list_ancestor_chain(
+pub(super) fn has_valid_list_ancestor_chain(
     lines: &[(usize, &str)],
     rel_line: usize,
     quote: &str,

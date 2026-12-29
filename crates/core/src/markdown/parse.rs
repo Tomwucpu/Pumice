@@ -1362,13 +1362,30 @@ impl Markdown {
         let guarded =
             super::guard::prepare_fences_and_edit_line(text, offset, base_line, editing_line);
         result.pending_fences = guarded.pending_fences;
-        let (masked, math) = super::math::prepare(
+        let html_prep = super::html_block::prepare_html_blocks(
             guarded.masked.as_ref(),
             offset,
+            &guarded.closed_code_ranges,
+        );
+        let (masked, mut math) = super::math::prepare(
+            html_prep.masked.as_ref(),
+            0,
             options,
             super::math::MathParseOptions::from(markdown_options),
             guarded.skip_math_line,
         );
+        for formula in &mut math {
+            for span in [
+                &mut formula.range,
+                &mut formula.content,
+                &mut formula.open,
+                &mut formula.close,
+            ] {
+                let mapped = html_prep.map.map_span(span.clone());
+                span.start = offset + mapped.start;
+                span.end = offset + mapped.end;
+            }
+        }
         result.math = math;
         for formula in &result.math {
             if formula.kind == MathKind::Display {
@@ -1399,20 +1416,22 @@ impl Markdown {
             &guarded.closed_code_ranges,
             options,
         );
-        // 编辑守护和列表占位符会改变事件流，只有常规解析可以直接复用事件统计词数。
-        let mut word_collector = (editing_line.is_none() && matches!(parser_input, Cow::Borrowed(_)))
-            .then(|| {
-                let mut collector = VisibleWordCollector::new(markdown_options.code_block_math);
-                if let Some(body) = front_matter_body {
-                    collector.push_piece(body);
-                    collector.mark_sep();
-                }
-                collector
-            });
+        // 编辑守护、HTML 掩码和列表占位符会改变事件流，只有常规解析可以直接复用事件统计词数。
+        let mut word_collector = (editing_line.is_none()
+            && matches!(html_prep.masked, Cow::Borrowed(_))
+            && matches!(parser_input, Cow::Borrowed(_)))
+        .then(|| {
+            let mut collector = VisibleWordCollector::new(markdown_options.code_block_math);
+            if let Some(body) = front_matter_body {
+                collector.push_piece(body);
+                collector.mark_sep();
+            }
+            collector
+        });
         let parser = Parser::new_ext(parser_input.as_ref(), options);
         // 引用定义由解析器收集，不出现在普通事件流中。
         for (_, def) in parser.reference_definitions().iter() {
-            let mapped = sentinel_map.map_span(def.span.clone());
+            let mapped = html_prep.map.map_span(sentinel_map.map_span(def.span.clone()));
             let def_start = offset + mapped.start;
             let def_end = offset + mapped.end;
             let trimmed_end = text
@@ -1438,8 +1457,8 @@ impl Markdown {
         let mut literal_run: Option<Span> = None;
         let mut skip_sentinel_paragraph = false;
         for (event, raw_range) in parser.into_offset_iter() {
-            let mapped = sentinel_map.map_span(raw_range.clone());
-            let is_pure_sentinel = raw_range.start < raw_range.end && mapped.is_empty();
+            let mapped_sentinel = sentinel_map.map_span(raw_range.clone());
+            let is_pure_sentinel = raw_range.start < raw_range.end && mapped_sentinel.is_empty();
             if skip_sentinel_paragraph {
                 if matches!(event, Event::End(TagEnd::Paragraph)) {
                     skip_sentinel_paragraph = false;
@@ -1452,6 +1471,7 @@ impl Markdown {
                 }
                 continue;
             }
+            let mapped = html_prep.map.map_span(mapped_sentinel.clone());
             let range = offset + mapped.start..offset + mapped.end;
             if let Some(collector) = &mut word_collector {
                 collector.feed_event(&event, &range, text, &result.math);
@@ -2057,7 +2077,7 @@ impl Markdown {
                             Some((BlockKind::Code | BlockKind::FrontMatter, _))
                         );
                         if !in_raw_block
-                            && masked.as_ref().get(mapped.clone()) == Some(value.as_ref())
+                            && masked.as_ref().get(mapped_sentinel.clone()) == Some(value.as_ref())
                         {
                             // `math::prepare` 会掩码公式字节导致 `literal` 为 false；
                             // 仅跳过公式区间本身，避免同行 `$E=mc^2$` 连带跳过公式前后的 `:emoji:`。
@@ -2251,12 +2271,39 @@ impl Markdown {
                     continue;
                 }
                 Event::Start(Tag::HtmlBlock) => {
+                    let pre_idx = html_prep.blocks.partition_point(|b| b.end <= range.start);
+                    if let Some(html_range) = html_prep.blocks.get(pre_idx).filter(|b| {
+                        b.start >= range.start
+                            && b.start < range.end
+                            && text
+                                .get(range.start..b.start)
+                                .is_some_and(|lead| {
+                                    lead.bytes().all(|c| matches!(c, b' ' | b'\t' | b'>'))
+                                })
+                    }) {
+                        result.html_blocks.push(HtmlBlock {
+                            range: html_range.clone(),
+                        });
+                        push_block(
+                            &mut blocks,
+                            BlockKind::Html,
+                            html_range.start,
+                            html_range.end,
+                            &starts,
+                        );
+                        in_raw_html_block = true;
+                        continue;
+                    }
                     let tags = find_html_img_tags(source);
                     let comment_only = source.trim_start().starts_with("<!--")
                         && source.trim_end_matches(['\r', '\n', ' ', '\t']).ends_with("-->");
+                    let is_paired_details = html_prep
+                        .paired_details_starts
+                        .contains(&starts[line_of(&starts, range.start)])
+                        && is_details_markdown_wrapper(source);
                     if !comment_only
                         && !(!tags.is_empty() && is_pure_html_images(source, &tags))
-                        && !is_details_markdown_wrapper(source)
+                        && !is_paired_details
                     {
                         let trimmed_end = range.start + source.trim_end_matches(['\r', '\n']).len();
                         if trimmed_end > range.start {

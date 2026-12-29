@@ -3,8 +3,10 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -31,6 +33,28 @@ use crate::ui::theme::{Theme, metrics};
 
 pub(super) type HtmlPreviewState = PreviewState<HtmlTree, String>;
 
+pub(super) const MAX_HTML_SVG_CACHE: usize = 64;
+
+/// 已光栅化的裸 `<svg>` 图形缓存条目（自然逻辑尺寸，绘制时按栏宽与上限等比缩放）。
+#[derive(Clone)]
+pub(super) struct CachedSvgGraphic {
+    pub(super) image: Arc<RenderImage>,
+    pub(super) width: f32,
+    pub(super) height: f32,
+}
+
+pub(super) struct CachedSvgEntry {
+    pub(super) raw_hash: u64,
+    pub(super) last_use: u64,
+    pub(super) result: Result<CachedSvgGraphic, String>,
+}
+
+pub(super) fn hash_raw_svg(raw_xml: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    raw_xml.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// HTML 渲染卡片上的待确认纯点击态：一旦进入主 `TextDrag::Selecting` 即自动取消，
 /// 确保纯拖选文字松手后保持渲染态高亮选区而不强制展开 HTML 源码卡片。
 #[derive(Clone, Debug)]
@@ -48,6 +72,9 @@ pub(super) struct HtmlFeatureState {
     pub(super) press: Option<HtmlPressPending>,
     pub(super) error_wake_pending: Cell<bool>,
     pub(super) error_timer: Option<Task<()>>,
+    pub(super) svg_cache: RefCell<HashMap<u64, CachedSvgEntry>>,
+    pub(super) svg_clock: Cell<u64>,
+    pub(super) svg_fonts: RefCell<Option<super::svg_raster::FontState>>,
 }
 
 impl HtmlFeatureState {
@@ -59,7 +86,61 @@ impl HtmlFeatureState {
             press: None,
             error_wake_pending: Cell::new(false),
             error_timer: None,
+            svg_cache: RefCell::new(HashMap::new()),
+            svg_clock: Cell::new(0),
+            svg_fonts: RefCell::new(None),
         }
+    }
+
+    pub(super) fn get_svg_cached(&self, key: u64) -> Option<Result<CachedSvgGraphic, String>> {
+        let mut cache = self.svg_cache.borrow_mut();
+        let entry = cache.get_mut(&key)?;
+        let tick = self.svg_clock.get().wrapping_add(1);
+        self.svg_clock.set(tick);
+        entry.last_use = tick;
+        Some(entry.result.clone())
+    }
+
+    pub(super) fn insert_svg_cached(
+        &self,
+        key: u64,
+        raw_hash: u64,
+        result: Result<CachedSvgGraphic, String>,
+    ) {
+        let mut cache = self.svg_cache.borrow_mut();
+        let tick = self.svg_clock.get().wrapping_add(1);
+        self.svg_clock.set(tick);
+        if cache.len() >= MAX_HTML_SVG_CACHE
+            && !cache.contains_key(&key)
+            && let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_use)
+                .map(|(k, _)| *k)
+        {
+            cache.remove(&oldest);
+        }
+        cache.insert(
+            key,
+            CachedSvgEntry {
+                raw_hash,
+                last_use: tick,
+                result,
+            },
+        );
+    }
+
+    pub(super) fn cached_svg_height_for_raw(&self, raw_xml: &str) -> Option<(f32, f32)> {
+        let raw_hash = hash_raw_svg(raw_xml);
+        let cache = self.svg_cache.borrow();
+        cache.values().find_map(|entry| {
+            if entry.raw_hash == raw_hash
+                && let Ok(g) = &entry.result
+            {
+                Some((g.width, g.height))
+            } else {
+                None
+            }
+        })
     }
 
     /// 文档替换编辑后按 `StickyLeft` 规则平移 HTML 编辑态与预览缓存偏移。
@@ -108,6 +189,7 @@ impl HtmlFeatureState {
         self.press = None;
         self.error_wake_pending.set(false);
         self.error_timer = None;
+        self.svg_cache.borrow_mut().clear();
     }
 }
 
@@ -188,8 +270,19 @@ impl EditorView {
                     &self.editor.open_details,
                 )
         };
+        let trimmed_src = src.trim();
         let preview_h = if is_collapsed_details {
             42.0 * self.scale.text_scale.max(0.85)
+        } else if trimmed_src
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("<svg"))
+            && let Some((w, h)) = self.html.cached_svg_height_for_raw(trimmed_src)
+        {
+            let max_w = content_width.max(64.0);
+            let scale = (max_w / w.max(1.0))
+                .min(layout::PICTURE_MAX_H / h.max(1.0))
+                .min(1.0);
+            (h * scale).max(20.0)
         } else if has_media {
             88.0 * self.scale.zoom_scale
         } else {
@@ -1101,7 +1194,7 @@ fn html_block_at_caret(blocks: &[HtmlBlock], offset: usize) -> Option<&HtmlBlock
     (offset <= block.range.end).then_some(block)
 }
 
-fn html_error_text(message: String, theme: Theme) -> AnyElement {
+pub(super) fn html_error_text(message: String, theme: Theme) -> AnyElement {
     div()
         .w_full()
         .text_size(px(12.5))

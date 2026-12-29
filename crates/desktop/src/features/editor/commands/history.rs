@@ -152,6 +152,7 @@ impl EditorView {
                 }
                 self.editor.parsed_revision = u64::MAX;
                 if !self.editor.source {
+                    self.editor.mark_block_tree_synced();
                     let len = self.editor.list_len();
                     let width = self.fallback_content_width();
                     let est = self.estimate_splice_heights(0..len, width);
@@ -190,6 +191,7 @@ impl EditorView {
                         anchor,
                         selection.head,
                     );
+                    self.editor.mark_block_tree_synced();
                 }
             }
         } else {
@@ -276,6 +278,7 @@ impl EditorView {
                         self.editor.soft_break_line,
                     );
                 }
+                self.editor.mark_block_tree_synced();
                 let (old_splice, new_block_count) = diff_block_splice(
                     &old_items,
                     &self.editor.block_tree.items,
@@ -313,7 +316,7 @@ impl EditorView {
         self.picture.deferred_caret_reveal = None;
         self.math.clear_edit_session();
         self.diagram.clear_edit_session();
-        self.html.clear_edit_session(false);
+        self.html.clear_edit_session(true);
         self.suggest.clear_all();
         self.editing_guard_line = None;
         self.editor.soft_break_line = None;
@@ -336,6 +339,19 @@ impl EditorView {
         let mut scroll = self.editor.list.logical_scroll_top();
         self.clear_footnote_tip(cx);
         self.editor.source = !self.editor.source;
+        if !self.editor.source {
+            let outcome = self.sync_block_tree_for_live();
+            if outcome.parsed_updated || outcome.tree_rebuilt {
+                self.editor.clear_shape_cache();
+            }
+            if outcome.parsed_updated {
+                self.last_outline_sync = None;
+                cx.emit(EditorEvent::OutlineChanged(self.editor.outline.clone()));
+            }
+            if outcome.needs_async_parse {
+                self.schedule_parse(cx);
+            }
+        }
         if !self.readonly {
             self.normalize_live_caret();
         }

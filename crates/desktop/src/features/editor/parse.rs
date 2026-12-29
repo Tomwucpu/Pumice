@@ -22,8 +22,36 @@ use super::{
 use crate::features::outline::Entry as OutlineEntry;
 
 impl EditorView {
+    /// 源码模式切回实时模式前同步解析结果与块树，返回是否更新了语法树或需要异步补全。
+    pub(super) fn sync_block_tree_for_live(&mut self) -> super::state::LiveSyncOutcome {
+        let metrics = self.scale.block_metrics();
+        let large_plain = self.editor.is_large_plain_mode();
+        super::state::sync_block_tree_for_live_mode(
+            &self.editor.doc,
+            self.editor.generation,
+            self.markdown_options,
+            &metrics,
+            &self.editor.open_details,
+            self.editor.soft_break_line,
+            large_plain,
+            &mut self.editor.parsed,
+            &mut self.editor.parsed_revision,
+            &mut self.editor.parsed_generation,
+            &mut self.editor.outline,
+            &mut self.editor.stats,
+            &mut self.editor.block_tree,
+            &mut self.editor.block_tree_generation,
+            &mut self.editor.block_tree_revision,
+            &mut self.editor.block_tree_parsed_revision,
+        )
+    }
+
     pub fn schedule_parse(&mut self, cx: &mut Context<Self>) {
-        if self.editor.parsed_revision == self.editor.doc.revision() {
+        if self.editor.parsed_revision == self.editor.doc.revision()
+            && (self.editor.source
+                || self.editor.is_large_plain_mode()
+                || self.editor.block_tree_synced())
+        {
             return;
         }
         // 新编辑到来时主动标记旧后台任务取消，减少连续输入期间的无用全量解析开销。
@@ -195,6 +223,7 @@ impl EditorView {
                     this.last_outline_sync = None;
                     let old_items = std::mem::take(&mut this.editor.block_tree.items);
                     this.editor.block_tree = next_tree;
+                    this.editor.mark_block_tree_synced();
                     if !this.editor.source {
                         let new_len = this.editor.block_tree.items.len();
                         let (old_splice, new_count) =
@@ -335,6 +364,7 @@ impl EditorView {
                 &self.editor.open_details,
                 self.editor.soft_break_line,
             );
+            self.editor.mark_block_tree_synced();
             self.rebuild_height_table(self.fallback_content_width());
             self.editor.last_scroll_probe = None;
             self.editor.list = EditorState::build_list_mode(
@@ -469,6 +499,7 @@ impl EditorView {
             &self.editor.open_details,
             self.editor.soft_break_line,
         );
+        self.editor.mark_block_tree_synced();
         let clamped_line = prev_guard_line.min(self.editor.doc.line_count().saturating_sub(1));
         let guard_start = self
             .editor
@@ -629,6 +660,7 @@ impl EditorView {
             &self.editor.open_details,
             self.editor.soft_break_line,
         );
+        self.editor.mark_block_tree_synced();
         let new_items = &self.editor.block_tree.items;
         let anchor_range = details_start..details_start;
         let (old_splice, new_count) =

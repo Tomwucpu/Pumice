@@ -216,6 +216,7 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
                     &self.editor.open_details,
                 );
             }
+            self.editor.mark_block_tree_synced();
         }
         self.editor.measured_width_bits = None;
         self.editor.measured_dark = None;

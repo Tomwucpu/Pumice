@@ -2,6 +2,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     rc::Rc,
 };
@@ -11,11 +12,13 @@ use pumice_core::PictureSizing;
 
 use super::{
     EditorView,
+    html_edit::{CachedSvgGraphic, hash_raw_svg, html_error_text},
     html_parse::{
         CssLength, HtmlAlign, HtmlDisplay, HtmlElement, HtmlNode, HtmlStyle, HtmlText,
         HtmlTextSpan, HtmlTree, HtmlVAlign,
     },
     picture::{self, PictureHost},
+    svg_raster,
 };
 use crate::ui::{
     icons,
@@ -184,6 +187,7 @@ fn is_inline_element(el: &HtmlElement) -> bool {
             | "a"
             | "br"
             | "img"
+            | "svg"
             | "small"
             | "big"
             | "abbr"
@@ -246,10 +250,23 @@ fn flush_inline_run(
         return;
     }
 
-    let contains_embedded = buf
-        .iter()
-        .any(|n| node_contains_tag(n, "img") || node_contains_tag(n, "ruby"));
+    let contains_embedded = buf.iter().any(|n| {
+        node_contains_tag(n, "img") || node_contains_tag(n, "ruby") || node_contains_tag(n, "svg")
+    });
     if contains_embedded {
+        let non_ws_count = buf.iter().filter(|n| !is_whitespace_text(n)).count();
+        let single_svg = non_ws_count == 1
+            && buf
+                .iter()
+                .any(|n| matches!(n, HtmlNode::Element(el) if el.tag == "svg"));
+        if single_svg
+            && let Some(HtmlNode::Element(el)) = buf
+                .drain(..)
+                .find(|n| matches!(n, HtmlNode::Element(el) if el.tag == "svg"))
+        {
+            out.push(render_html_svg(el, inherit, false, ctx));
+            return;
+        }
         let mut row = div().w_full().flex().flex_wrap().items_center().gap(px(2.));
         if inherit.align == Some(HtmlAlign::Center) {
             row = row.justify_center();
@@ -259,7 +276,7 @@ fn flush_inline_run(
         let mut text_seg: Vec<&HtmlNode> = Vec::new();
         for node in buf.drain(..) {
             if let HtmlNode::Element(el) = node
-                && (el.tag == "img" || el.tag == "ruby")
+                && (el.tag == "img" || el.tag == "ruby" || el.tag == "svg")
             {
                 if !text_seg.is_empty() && !text_seg.iter().all(|n| is_whitespace_text(n)) {
                     row = row.child(render_inline_text_group_inline(&text_seg, inherit, ctx));
@@ -267,6 +284,8 @@ fn flush_inline_run(
                 text_seg.clear();
                 if el.tag == "img" {
                     row = row.child(render_html_img(el, inherit, true, ctx, cx));
+                } else if el.tag == "svg" {
+                    row = row.child(render_html_svg(el, inherit, true, ctx));
                 } else {
                     row = row.child(render_html_ruby(el, inherit));
                 }
@@ -1239,6 +1258,7 @@ fn render_block_element(
         "video" => return Some(render_video_card(el, ctx, cx)),
         "audio" => return Some(render_audio_card(el, ctx)),
         "iframe" | "embed" | "object" => return Some(render_iframe_card(el, ctx)),
+        "svg" => return Some(render_html_svg(el, inherit, false, ctx)),
         "hr" => {
             return Some(
                 div()
@@ -1930,6 +1950,228 @@ fn render_html_img(
     image
 }
 
+fn rgba_to_hex(color: Rgba) -> String {
+    let r = (color.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (color.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (color.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// ASCII 大小写不敏感替换字符串中的 `currentColor` 为主题前景 `#rrggbb`。
+fn replace_current_color(src: &str, hex: &str) -> String {
+    const NEEDLE: &[u8] = b"currentcolor";
+    let bytes = src.as_bytes();
+    if bytes.len() < NEEDLE.len() {
+        return src.to_owned();
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let mut last = 0usize;
+    while i + NEEDLE.len() <= bytes.len() {
+        if bytes[i..i + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE) {
+            out.push_str(&src[last..i]);
+            out.push_str(hex);
+            i += NEEDLE.len();
+            last = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&src[last..]);
+    out
+}
+
+/// 为裸 `<svg>` 补齐缺失的 `xmlns="http://www.w3.org/2000/svg"` 并替换 `currentColor`。
+fn prepare_svg_source(raw: &str, fg_hex: &str) -> String {
+    let trimmed = raw.trim();
+    let replaced = replace_current_color(trimmed, fg_hex);
+    let Some(lt) = replaced.find('<') else {
+        return replaced;
+    };
+    let tail = &replaced[lt..];
+    let bytes = tail.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut gt_rel = None;
+    for (idx, &b) in bytes.iter().enumerate().skip(1) {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if matches!(b, b'"' | b'\'') {
+            quote = Some(b);
+        } else if b == b'>' {
+            gt_rel = Some(idx);
+            break;
+        }
+    }
+    let Some(gt_rel) = gt_rel else {
+        return replaced;
+    };
+    let open_tag = &tail[..gt_rel];
+    let has_xmlns = {
+        let lower = open_tag.to_ascii_lowercase();
+        lower
+            .match_indices("xmlns")
+            .any(|(pos, _)| {
+                let before_ok = pos == 0
+                    || lower.as_bytes()[pos - 1].is_ascii_whitespace();
+                let after = lower[pos + 5..].trim_start();
+                before_ok && after.starts_with('=')
+            })
+    };
+    if has_xmlns {
+        return replaced;
+    }
+    let insert_at = if open_tag.trim_end().ends_with('/') {
+        let slash_rel = open_tag.rfind('/').unwrap_or(gt_rel);
+        lt + slash_rel
+    } else {
+        lt + gt_rel
+    };
+    let mut out = String::with_capacity(replaced.len() + 36);
+    out.push_str(&replaced[..insert_at]);
+    out.push_str(r#" xmlns="http://www.w3.org/2000/svg""#);
+    out.push_str(&replaced[insert_at..]);
+    out
+}
+
+fn contains_svg_text_tag(svg: &str) -> bool {
+    const NEEDLE: &[u8] = b"<text";
+    let bytes = svg.as_bytes();
+    let mut i = 0usize;
+    while i + NEEDLE.len() <= bytes.len() {
+        if bytes[i..i + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE)
+            && bytes
+                .get(i + NEEDLE.len())
+                .is_none_or(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// 使用隔离的 `resvg::usvg` 配置光栅化裸 `<svg>` 源码（不加载本地/外部 URL，不执行脚本）。
+fn rasterize_raw_svg(
+    raw: &str,
+    fg_hex: &str,
+    fonts: &mut svg_raster::FontState,
+) -> Result<CachedSvgGraphic, String> {
+    if raw.len() > 4_000_000 {
+        return Err("SVG 内容过大".to_owned());
+    }
+    let prepared = prepare_svg_source(raw, fg_hex);
+    if contains_svg_text_tag(&prepared) {
+        fonts.ensure_cjk_font();
+    }
+    let tree = resvg::usvg::Tree::from_str(&prepared, &fonts.options)
+        .map_err(|err| format!("SVG 解析失败：{err}"))?;
+    let size = tree.size();
+    let width = size.width().max(1.0);
+    let height = size.height().max(1.0);
+    let raster = svg_raster::rasterize_tree_to_render_image(
+        &tree,
+        width,
+        height,
+        svg_raster::RasterBounds::diagram_for_dpi(2.0),
+    )?;
+    Ok(CachedSvgGraphic {
+        image: raster.image,
+        width,
+        height,
+    })
+}
+
+fn compute_svg_display_size(
+    natural_w: f32,
+    natural_h: f32,
+    style: &HtmlStyle,
+    avail_w: f32,
+    inline: bool,
+) -> (f32, f32) {
+    let nat_w = natural_w.max(1.0);
+    let nat_h = natural_h.max(1.0);
+    let req_w = style.width.map(|w| match w {
+        CssLength::Px(v) => v.max(1.0),
+        CssLength::Percent(p) => (avail_w * (p / 100.0)).max(1.0),
+    });
+    let req_h = style.height.map(|h| h.max(1.0));
+    let (mut w, mut h) = match (req_w, req_h) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, nat_h * (w / nat_w)),
+        (None, Some(h)) => (nat_w * (h / nat_h), h),
+        (None, None) => (nat_w, nat_h),
+    };
+    if let Some(zoom) = style.zoom {
+        let z = zoom.clamp(0.01, 10.0);
+        w *= z;
+        h *= z;
+    }
+    let max_w = avail_w.max(16.0);
+    let max_h = if inline {
+        super::layout::PICTURE_INLINE_H
+    } else {
+        super::layout::PICTURE_MAX_H
+    };
+    let scale = (max_w / w.max(1.0)).min(max_h / h.max(1.0)).min(1.0);
+    ((w * scale).max(1.0), (h * scale).max(1.0))
+}
+
+fn render_html_svg(
+    el: &HtmlElement,
+    inherit: TextInherit,
+    inline: bool,
+    ctx: &mut RenderCtx<'_>,
+) -> AnyElement {
+    let Some(raw) = ctx.raw_src.get(el.outer_range.clone()).filter(|s| !s.trim().is_empty()) else {
+        return html_error_text("SVG 源码区间无效".to_owned(), ctx.theme);
+    };
+    let raw_trimmed = raw.trim();
+    let fg_hex = rgba_to_hex(inherit.color.into());
+    let raw_hash = hash_raw_svg(raw_trimmed);
+    let mut hasher = DefaultHasher::new();
+    raw_hash.hash(&mut hasher);
+    ctx.theme.dark.hash(&mut hasher);
+    fg_hex.hash(&mut hasher);
+    let cache_key = hasher.finish();
+
+    let result = match ctx.editor.html.get_svg_cached(cache_key) {
+        Some(cached) => cached,
+        None => {
+            let mut fonts_slot = ctx.editor.html.svg_fonts.borrow_mut();
+            let fonts = fonts_slot.get_or_insert_with(svg_raster::FontState::new_sandboxed);
+            let rendered = rasterize_raw_svg(raw_trimmed, &fg_hex, fonts);
+            drop(fonts_slot);
+            ctx.editor
+                .html
+                .insert_svg_cached(cache_key, raw_hash, rendered.clone());
+            rendered
+        }
+    };
+
+    let graphic = match result {
+        Ok(graphic) => graphic,
+        Err(err) => return html_error_text(err, ctx.theme),
+    };
+    let (disp_w, disp_h) =
+        compute_svg_display_size(graphic.width, graphic.height, &el.style, ctx.avail_w, inline);
+    let image_el = img(ImageSource::Render(graphic.image))
+        .w(px(disp_w))
+        .h(px(disp_h));
+    if inline {
+        image_el.into_any_element()
+    } else {
+        let mut wrap = div().w_full().flex();
+        wrap = match inherit.align {
+            Some(HtmlAlign::Center) => wrap.justify_center(),
+            Some(HtmlAlign::Right) => wrap.justify_end(),
+            _ => wrap.justify_start(),
+        };
+        wrap.child(image_el).into_any_element()
+    }
+}
+
 fn extract_media_src<'a>(el: &'a HtmlElement) -> &'a str {
     if let Some(src) = el.attr("src").filter(|s| !s.trim().is_empty()) {
         return src;
@@ -2459,5 +2701,42 @@ mod tests {
         let layout_e = super::build_html_table_layout(table_e);
         assert_eq!((layout_e.rows, layout_e.cols), (0, 0));
         assert!(layout_e.cells.is_empty());
+    }
+
+    #[test]
+    fn raw_svg_normalization_and_resvg_rasterization() {
+        // 1. 缺 xmlns 时自动补齐，并替换大小写不敏感 currentColor。
+        let raw = r#"<svg width="80" height="40" viewBox="0 0 80 40"><rect width="80" height="40" fill="currentColor"/></svg>"#;
+        let prepared = super::prepare_svg_source(raw, "#12ab34");
+        assert!(prepared.contains(r#"xmlns="http://www.w3.org/2000/svg""#));
+        assert!(prepared.contains(r##"fill="#12ab34""##));
+        assert!(!prepared.to_ascii_lowercase().contains("currentcolor"));
+
+        // 2. 已有 xmlns 时不重复注入。
+        let with_ns = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle cx="10" cy="10" r="8"/></svg>"#;
+        let prepared_ns = super::prepare_svg_source(with_ns, "#ffffff");
+        assert_eq!(prepared_ns.matches("xmlns=").count(), 1);
+
+        // 3. 隔离配置成功光栅化缺 xmlns 的裸 SVG 为有效 RenderImage。
+        let mut fonts = super::svg_raster::FontState::new_sandboxed();
+        let graphic = super::rasterize_raw_svg(raw, "#12ab34", &mut fonts)
+            .expect("裸 SVG 应成功光栅化");
+        assert_eq!((graphic.width, graphic.height), (80.0, 40.0));
+        assert_eq!(graphic.image.size(0).width.0, 160);
+        assert_eq!(graphic.image.size(0).height.0, 80);
+
+        // 4. 非法 SVG 返回可读错误而非 panic。
+        let err = super::rasterize_raw_svg("<svg><rect></svg>", "#000000", &mut fonts)
+            .err()
+            .expect("非法 SVG 应返回错误");
+        assert!(err.contains("SVG 解析失败"));
+
+        // 5. 尺寸钳制区分行内与块级上限。
+        let style = HtmlStyle::default();
+        let (_, inline_h) = super::compute_svg_display_size(200.0, 200.0, &style, 600.0, true);
+        assert!((inline_h - super::super::layout::PICTURE_INLINE_H).abs() < 0.01);
+        let (block_w, block_h) = super::compute_svg_display_size(1200.0, 600.0, &style, 600.0, false);
+        assert!((block_w - 600.0).abs() < 0.01);
+        assert!((block_h - 300.0).abs() < 0.01);
     }
 }
