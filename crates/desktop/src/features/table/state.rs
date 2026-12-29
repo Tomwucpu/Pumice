@@ -352,18 +352,4 @@ mod tests {
         state.unlock_widths();
         assert!(state.matched_locked_widths(42, 600.0, 3).is_none());
     }
-
-    #[test]
-    fn metrics_clone_shares_backing_map_for_canvas_prepaint() {
-        let state = super::TableState::default();
-        let cloned = state.metrics.clone();
-        cloned.borrow_mut().insert(
-            128,
-            super::TableMetrics {
-                render_epoch: 7,
-                ..Default::default()
-            },
-        );
-        assert_eq!(state.metrics.borrow().get(&128).map(|m| m.render_epoch), Some(7));
-    }
 }

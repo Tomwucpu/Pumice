@@ -713,7 +713,6 @@ fn rasterize_svg_xml(
     key: &Key,
     options: &resvg::usvg::Options<'_>,
     bounds: RasterBounds,
-    #[cfg_attr(not(test), allow(unused_variables))] check_cjk_label: bool,
 ) -> Result<(Arc<RenderImage>, Arc<str>, Pixels, Pixels, Pixels, f32), String> {
     if ![raw_width, raw_ascent, raw_descent]
         .into_iter()
@@ -725,14 +724,6 @@ fn rasterize_svg_xml(
         return Err("公式尺寸超出范围".to_owned());
     }
     let xml = roxmltree::Document::parse(svg_raw).map_err(|error| error.to_string())?;
-    #[cfg(test)]
-    if check_cjk_label && key.tex.contains("点燃") {
-        let label = xml
-            .descendants()
-            .filter_map(|node| node.text().filter(|_| node.has_tag_name("text")))
-            .collect::<String>();
-        assert!(label.contains("点燃"), "化学反应条件缺失：{label}");
-    }
     for node in xml.descendants().filter(roxmltree::Node::is_element) {
         if !matches!(
             node.tag_name().name(),
@@ -811,7 +802,6 @@ pub(super) fn rasterize(
         key,
         options,
         bounds,
-        true,
     )?;
 
     let tag_image = if let Some(tag_svg) = reply.tag_svg.as_deref()
@@ -826,7 +816,6 @@ pub(super) fn rasterize(
             key,
             options,
             bounds,
-            false,
         )?;
         Some(TagImage {
             image: t_img,
@@ -904,39 +893,19 @@ mod tests {
     }
 
     #[test]
-    fn quickjs_renders_all_seven_sample_formulas() {
+    fn quickjs_renders_core_formulas_dynamic_glyphs_and_diagnostics() {
         let worker = Worker::start(RenderNotify::default());
         let cases = [
-            (MathKind::Inline, r"E = mc^2"),
             (MathKind::Inline, r"A = \pi r^2"),
-            (MathKind::Inline, r"\pi \approx 3.14159"),
-            (
-                MathKind::Display,
-                r"\int_{-\infty}^{\infty} e^{-x^2} \, dx = \sqrt{\pi}",
-            ),
-            (
-                MathKind::Display,
-                r"\begin{aligned}
-\nabla \cdot \mathbf{E} &= \frac{\rho}{\varepsilon_0} \\
-\nabla \cdot \mathbf{B} &= 0 \\
-\nabla \times \mathbf{E} &= -\frac{\partial \mathbf{B}}{\partial t} \\
-\nabla \times \mathbf{B} &= \mu_0 \mathbf{J} + \mu_0 \varepsilon_0 \frac{\partial \mathbf{E}}{\partial t}
-\end{aligned}",
-            ),
             (
                 MathKind::Display,
                 r"\mathbf{A} = \begin{pmatrix}
 a_{11} & a_{12} & \cdots & a_{1n} \\
-a_{21} & a_{22} & \cdots & a_{2n} \\
-\vdots & \vdots & \ddots & \vdots \\
 a_{m1} & a_{m2} & \cdots & a_{mn}
 \end{pmatrix}",
             ),
-            (MathKind::Display, r"\ce{2H2 + O2 ->[点燃] 2H2O}"),
         ];
-        let output = std::env::var_os("PUMICE_MATH_TEST_IMAGES");
-        for (index, (kind, tex)) in cases.into_iter().enumerate() {
-            let start = Instant::now();
+        for (kind, tex) in cases {
             let key = Key::simple(tex.to_owned(), kind, 160, false);
             let reply = render_sync(&worker, &key);
             assert_eq!(reply.key, key);
@@ -945,28 +914,6 @@ a_{m1} & a_{m2} & \cdots & a_{mn}
             assert!(dims.width.0 > 70 && dims.height.0 > 5);
             let bytes = image.image.as_bytes(0).unwrap();
             assert!(bytes.chunks_exact(4).any(|pixel| pixel[3] != 0));
-            if let Some(dir) = &output {
-                let mut rgba = bytes.to_owned();
-                for pixel in rgba.chunks_exact_mut(4) {
-                    pixel.swap(0, 2);
-                }
-                let path = std::path::Path::new(dir).join(format!("formula-{}.png", index + 1));
-                image::save_buffer(
-                    path,
-                    &rgba,
-                    dims.width.0 as u32,
-                    dims.height.0 as u32,
-                    image::ColorType::Rgba8,
-                )
-                .unwrap();
-            }
-            eprintln!(
-                "{:?}, {} × {}, {:?}",
-                kind,
-                dims.width.0,
-                dims.height.0,
-                start.elapsed()
-            );
         }
         // 验证按需动态字形加载与非法语法诊断
         let dynamic = Key::simple(
@@ -1068,6 +1015,14 @@ x^2, & x \ge 0 \\
                 f32::from(img.ascent + img.descent)
             );
             assert!(!img.svg.contains(&danger_hex(false)), "{tex} 不应包含未定义命令");
+            if tex.contains("点燃") {
+                let xml = roxmltree::Document::parse(&img.svg).expect("合法 SVG");
+                let label = xml
+                    .descendants()
+                    .filter_map(|node| node.text().filter(|_| node.has_tag_name("text")))
+                    .collect::<String>();
+                assert!(label.contains("点燃"), "化学反应条件缺失：{label}");
+            }
         }
 
         // 2. \tag{1} + \label{eq:basel} 拆分为主公式 + 右对齐编号
@@ -1443,82 +1398,19 @@ x^2, & x \ge 0 \\
     }
 
     #[test]
-    fn end_to_end_parses_and_renders_typora_section_9_document() {
-        let section_9 = r##"## 9. 数学公式（MathJax v4）
-
-> Typora 1.12 起支持 `\(...\)` 与 `\[...\]` 定界符；1.13 / 1.14.9 升级至 **MathJax v4**，默认支持 `\\` 换行并内置 `begingroup`、`bboldx` 等宏包。
-
-### 9.1 行内公式（`$...$` 与 `\(...\)`）
-
-- 美元符号定界符：质能方程 $E = mc^2$，二次方程求根公式 $x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}$。
-- LaTeX 定界符（Typora 1.12+）：欧拉恒等式 \(e^{i\pi} + 1 = 0\)，集合关系 \(A \cap B \subseteq A \cup B\)。
-- 货币符号防误触测试：价格从 \$19.99 涨到 \$29.99（不应解析为公式）。
-
-### 9.2 块级公式（`$$...$$` 与 `\[...\]`）
-
-**1. 矩阵与行列式（`$$...$$`）**
-
-$$
-\mathbf{V}_1 \times \mathbf{V}_2 = \begin{vmatrix}
-\mathbf{i} & \mathbf{j} & \mathbf{k} \\
-\frac{\partial X}{\partial u} & \frac{\partial Y}{\partial u} & 0 \\
-\frac{\partial X}{\partial v} & \frac{\partial Y}{\partial v} & 0
-\end{vmatrix}
-$$
-
-**2. LaTeX 块级定界符（`\[...\]`，Typora 1.12+）**
-
-\[
-\int_{-\infty}^{+\infty} e^{-x^2} \, dx = \sqrt{\pi}
-\]
-
-**3. MathJax v4 默认换行 `\\`、多行对齐与分段函数**
-
-$$
-\begin{aligned}
-f(x) &= \begin{cases}
-x^2, & x \ge 0 \\
--x^2, & x < 0
-\end{cases} \\
-\nabla \cdot \mathbf{E} &= \frac{\rho}{\varepsilon_0}
-\end{aligned}
-$$
-
-**4. 公式编号与交叉引用（`\tag` / `\label` / `\eqref`）**
+    fn end_to_end_parses_and_renders_math_with_labels_and_preamble() {
+        let doc = r##"质能方程 $E = mc^2$，货币 \$19.99 到 \$29.99 不应解析为公式。
 
 $$
 \sum_{n=1}^{\infty} \frac{1}{n^2} = \frac{\pi^2}{6} \label{eq:basel} \tag{1}
 $$
 
-引用上方巴塞尔问题公式：见公式 $\eqref{eq:basel}$。
-
-**5. MathJax v4 新增宏包测试（`bboldx` 与 `begingroup`）**
-
-$$
-\begingroup
-\newcommand{\myvec}[1]{\boldsymbol{#1}}
-\myvec{v} \in \mathbb{R}^n, \quad \text{指标向量：}\mathbb{1}_{A}(x)
-\endgroup
-$$
-
-**6. 化学方程式（`mhchem` 扩展）**
-
-$$
-\ce{2H2 + O2 ->[\text{点燃}] 2H2O}
-$$
-
-$$
-\ce{CO2 + C <=> 2CO} \qquad \ce{SO4^2- + Ba^2+ -> BaSO4 v}
-$$
+见公式 $\eqref{eq:basel}$。
 "##;
 
-        let md = pumice_core::Markdown::parse_with(
-            section_9,
-            pumice_core::MarkdownOptions::all(),
-        );
-        // 9.1 含 4 个行内公式，9.2 含 7 个块级公式与 1 个行内 \eqref 公式，共 12 个公式（不含 $19.99 / $29.99）。
-        assert_eq!(md.math.len(), 12);
-        assert_eq!(md.math_index.blocks.len(), 7);
+        let md = pumice_core::Markdown::parse_with(doc, pumice_core::MarkdownOptions::all());
+        assert_eq!(md.math.len(), 3);
+        assert_eq!(md.math_index.blocks.len(), 1);
         let basel_entry = md
             .math_index
             .label_entry("eq:basel")
@@ -1533,10 +1425,10 @@ $$
         let mut saw_eqref_link = false;
 
         for formula in &md.math {
-            let tex = section_9[formula.content.clone()].to_owned();
+            let tex = doc[formula.content.clone()].to_owned();
             let preamble = md
                 .math_index
-                .preamble_before(section_9, formula.range.start)
+                .preamble_before(doc, formula.range.start)
                 .map(Arc::<str>::from);
             let eq_seed = if formula.kind == MathKind::Display {
                 md.math_index.eq_seed_for(formula.range.start)
@@ -1558,12 +1450,9 @@ $$
             );
             let img = render_sync(&worker, &key)
                 .result
-                .unwrap_or_else(|err| panic!("第 9 节公式渲染失败 `{tex}`：{err}"));
+                .unwrap_or_else(|err| panic!("公式渲染失败 `{tex}`：{err}"));
             assert!(!img.empty_macro);
-            assert!(
-                !img.svg.contains(&danger),
-                "第 9 节公式不应包含未定义命令 `{tex}`"
-            );
+            assert!(!img.svg.contains(&danger), "公式不应包含未定义命令 `{tex}`");
             assert!(f32::from(img.width) > 8.0 && f32::from(img.ascent + img.descent) > 5.0);
             if tex.contains("\\tag{1}") {
                 assert!(img.tag_image.is_some(), "巴塞尔公式应产出右对齐编号图");

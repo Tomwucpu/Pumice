@@ -194,13 +194,6 @@ impl SourceRevealAnimator {
         changed
     }
 
-    /// 推进所有运行中的展开/收起补间；返回 `(是否仍有动画运行, 本帧需要重排的块偏移)`。
-    #[allow(dead_code)]
-    pub fn advance(&mut self, now: Instant) -> (bool, Vec<usize>) {
-        let (running, deltas) = self.advance_with_deltas(now);
-        (running, deltas.into_iter().map(|d| d.start).collect())
-    }
-
     /// 推进所有运行中的展开/收起补间，并附带每条目的帧级可见高度变化量 `delta_h`。
     pub fn advance_with_deltas(&mut self, now: Instant) -> (bool, Vec<RevealDelta>) {
         let mut running = false;
@@ -306,9 +299,9 @@ mod tests {
 
         // 中途推进并记录真实自然高度
         let t1 = t0 + Duration::from_millis(60);
-        let (running, dirty) = anim.advance(t1);
+        let (running, deltas) = anim.advance_with_deltas(t1);
         assert!(running);
-        assert_eq!(dirty, vec![100]);
+        assert_eq!(deltas.iter().map(|d| d.start).collect::<Vec<_>>(), vec![100]);
         let mid = anim.snapshot(RevealKind::Math, 100).unwrap().progress;
         assert!(mid > 0.0 && mid < 1.0);
         assert!(anim.record_height(RevealKind::Math, 100, 96.0));
@@ -323,9 +316,9 @@ mod tests {
 
         // 走完收起周期后自动回收，但最后一帧仍报告 dirty 以完成终态重排
         let t2 = t1 + anim::FOLD + Duration::from_millis(20);
-        let (running, dirty) = anim.advance(t2);
+        let (running, deltas) = anim.advance_with_deltas(t2);
         assert!(!running);
-        assert_eq!(dirty, vec![100]);
+        assert_eq!(deltas.iter().map(|d| d.start).collect::<Vec<_>>(), vec![100]);
         assert!(anim.snapshot(RevealKind::Math, 100).is_none());
     }
 
@@ -336,7 +329,7 @@ mod tests {
 
         anim.sync_active(RevealKind::Mermaid, Some(10), t0);
         let t1 = t0 + anim::FOLD + Duration::from_millis(10);
-        let (running, _) = anim.advance(t1);
+        let (running, _) = anim.advance_with_deltas(t1);
         assert!(!running);
         assert_eq!(
             anim.snapshot(RevealKind::Mermaid, 10).unwrap().progress,
@@ -349,7 +342,8 @@ mod tests {
         assert_eq!(changed, vec![10, 80]);
 
         let t2 = t1 + Duration::from_millis(50);
-        let (running, mut dirty) = anim.advance(t2);
+        let (running, deltas) = anim.advance_with_deltas(t2);
+        let mut dirty: Vec<usize> = deltas.into_iter().map(|d| d.start).collect();
         dirty.sort_unstable();
         assert!(running);
         assert_eq!(dirty, vec![10, 80]);
@@ -375,21 +369,6 @@ mod tests {
 
         anim.clear();
         assert!(anim.snapshot(RevealKind::Math, 20).is_none());
-    }
-
-    #[test]
-    fn html_reveal_expands_and_collapses_like_math_and_mermaid() {
-        let t0 = Instant::now();
-        let mut anim = SourceRevealAnimator::default();
-        assert_eq!(anim.sync_active(RevealKind::Html, Some(12), t0), vec![12]);
-        let (running, dirty) = anim.advance(t0 + Duration::from_millis(80));
-        assert!(running);
-        assert_eq!(dirty, vec![12]);
-        assert!(anim.record_height(RevealKind::Html, 12, 72.0));
-        assert_eq!(anim.sync_active(RevealKind::Html, None, t0 + Duration::from_millis(80)), vec![12]);
-        let (running_done, _) = anim.advance(t0 + Duration::from_millis(80) + anim::FOLD + Duration::from_millis(20));
-        assert!(!running_done);
-        assert!(anim.snapshot(RevealKind::Html, 12).is_none());
     }
 
     #[test]

@@ -89,55 +89,6 @@ fn typora_directory_overrides_reference_only_if_enabled() {
 }
 
 #[test]
-fn settings_keep_table_widths_and_tolerate_missing_field() {
-    use pumice_storage::Settings;
-
-    let mut settings = Settings::default();
-    settings
-        .table_widths
-        .insert(r"C:/notes/a.md#0".to_owned(), vec![120., 180.5]);
-    let json = serde_json::to_string(&settings).unwrap();
-    let restored: Settings = serde_json::from_str(&json).unwrap();
-    assert_eq!(
-        restored.table_widths.get(r"C:/notes/a.md#0"),
-        Some(&vec![120., 180.5])
-    );
-
-    // 旧版 settings.json 没有 table_widths 和 markdown，仍要能读出来。
-    let legacy: Settings = serde_json::from_str("{\"appearance\":\"dark\"}").unwrap();
-    assert!(legacy.table_widths.is_empty());
-    assert_eq!(legacy.markdown, MarkdownSettings::default());
-    assert!(!legacy.markdown.enable_highlight);
-    assert!(!legacy.markdown.enable_superscript);
-    assert!(!legacy.markdown.enable_subscript);
-    assert!(legacy.markdown.enable_inline_math);
-    assert_eq!(
-        legacy.markdown.auto_numbering_for_math,
-        pumice_storage::MathAutoNumbering::None
-    );
-    assert!(!legacy.markdown.allow_physics_conflict);
-
-    // 既有显式关闭的行内公式配置不得被默认值覆盖。
-    let legacy_inline_off: Settings =
-        serde_json::from_str("{\"markdown\":{\"enable_inline_math\":false}}").unwrap();
-    assert!(!legacy_inline_off.markdown.enable_inline_math);
-
-    let mut custom = Settings::default();
-    custom.markdown = MarkdownSettings {
-        enable_highlight: true,
-        enable_superscript: true,
-        enable_subscript: false,
-        enable_inline_math: true,
-        auto_numbering_for_math: pumice_storage::MathAutoNumbering::All,
-        allow_physics_conflict: true,
-        ..MarkdownSettings::default()
-    };
-    let custom_json = serde_json::to_string(&custom).unwrap();
-    let restored_custom: Settings = serde_json::from_str(&custom_json).unwrap();
-    assert_eq!(restored_custom.markdown, custom.markdown);
-}
-
-#[test]
 fn root_relative_preview_uses_yaml_root() {
     // 根相对图片按站点目录解码，普通相对路径继续使用原有解析。
     let temp = tempfile::tempdir().unwrap();

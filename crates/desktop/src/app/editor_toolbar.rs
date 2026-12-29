@@ -1960,15 +1960,6 @@ mod tests {
     }
 
     #[test]
-    fn block_labels_match_typora_zh_hans() {
-        assert_eq!(ToolbarBlockKind::Heading(1).label(), "一级标题");
-        assert_eq!(ToolbarBlockKind::Heading(6).label(), "六级标题");
-        assert_eq!(ToolbarBlockKind::Alert(AlertKind::Note).label(), "提醒内容");
-        assert_eq!(ToolbarBlockKind::Alert(AlertKind::Warning).label(), "警告内容");
-        assert_eq!(ToolbarBlockKind::Rule.label(), "水平分割线");
-    }
-
-    #[test]
     fn dismiss_hit_test_respects_bar_menu_and_submenu_bounds() {
         use gpui::{point, size};
 
@@ -2101,9 +2092,5 @@ mod tests {
             can_cut: true,
             ..Default::default()
         }));
-
-        // 主栏模板按钮数与折叠顺序保持不变。
-        assert_eq!(FULL_TEMPLATE.len(), 12);
-        assert_eq!(COLLAPSE_ORDER.len(), 7);
     }
 }

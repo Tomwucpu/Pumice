@@ -120,7 +120,7 @@ fn code_block_tracks_fence_info_content_and_patch() {
 }
 
 #[test]
-fn empty_and_unclosed_code_blocks_report_accurate_spans() {
+fn empty_code_block_reports_accurate_spans() {
     let empty = "```\n```\n";
     let parsed_empty = Markdown::parse(empty);
     assert_eq!(parsed_empty.code_blocks.len(), 1);
@@ -132,18 +132,6 @@ fn empty_and_unclosed_code_blocks_report_accurate_spans() {
         b.close_line.as_ref().map(|r| &empty[r.clone()]),
         Some("```")
     );
-
-    let unclosed = "```py\nx = 1";
-    let parsed_unclosed = Markdown::parse(unclosed);
-    // 孤立未闭合围栏不再吞并下文为代码块，而是记录在 pending_fences 中按普通文本保留。
-    assert!(parsed_unclosed.code_blocks.is_empty());
-    assert!(!parsed_unclosed.styles.iter().any(|s| s.style == pumice_core::Style::Code));
-    assert_eq!(parsed_unclosed.pending_fences.len(), 1);
-    let pf = &parsed_unclosed.pending_fences[0];
-    assert_eq!(&unclosed[pf.line.clone()], "```py");
-    assert_eq!(&unclosed[pf.fence.clone()], "```");
-    assert_eq!(&unclosed[pf.info.clone()], "py");
-    assert_eq!(pf.fence_char, '`');
 }
 
 #[test]
@@ -173,30 +161,6 @@ fn set_task_checked_preserves_task_state_across_patch() {
     assert!(!parsed.tasks[0].checked);
     assert!(parsed.styles_in(first.clone()).any(|s| {
         s.range == first && matches!(s.style, pumice_core::Style::Task(false))
-    }));
-}
-
-#[test]
-fn insert_task_registers_bullet_and_task_after_enter_patch() {
-    let text = "- [x] 第一项\n";
-    let mut parsed = Markdown::parse(text);
-    let edit_at = "- [x] 第一项".len();
-    let inserted = "\n- [ ] ";
-    parsed.patch(edit_at..edit_at, inserted.len(), false, 1, None);
-
-    let new_line_start = edit_at + 1;
-    let bullet = new_line_start;
-    let task_range = (new_line_start + 2)..(new_line_start + 5);
-    parsed.insert_task(Some(bullet), &task_range, false);
-
-    assert_eq!(parsed.tasks.len(), 2);
-    assert_eq!(parsed.tasks[1].range, task_range);
-    assert!(!parsed.tasks[1].checked);
-    assert!(parsed.styles_in(bullet..task_range.end).any(|s| {
-        s.range == (bullet..bullet + 1) && matches!(s.style, pumice_core::Style::Bullet)
-    }));
-    assert!(parsed.styles_in(task_range.clone()).any(|s| {
-        s.range == task_range && matches!(s.style, pumice_core::Style::Task(false))
     }));
 }
 

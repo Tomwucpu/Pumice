@@ -539,12 +539,20 @@ mod tests {
         store.handoff_pending_tab_draft(2, 3, &source, &draft).unwrap();
         assert!(!source.exists());
         let target = store.tab_draft_path(2, 3);
-        store.handoff_pending_tab_draft(2, 3, &target, &draft).unwrap();
+        let updated = sample_draft("same-tab-updated");
+        store.handoff_pending_tab_draft(2, 3, &target, &updated).unwrap();
         assert!(target.exists());
+        // 遗留根目录 draft.json 交接到标签草稿时同样写新删旧。
+        let legacy_path = temp.path().join("draft.json");
+        store
+            .handoff_pending_tab_draft(2, 4, &legacy_path, &draft)
+            .unwrap();
+        assert!(!legacy_path.exists());
+        assert!(store.tab_draft_path(2, 4).exists());
         store.clear_tab_draft(1, 2).unwrap();
         assert_eq!(store.list_pending_drafts().unwrap().len(), 3);
         assert!(store.window_draft_path(1).exists());
-        assert!(store.draft().unwrap().is_some());
+        assert!(store.draft().unwrap().is_none());
     }
 
     #[test]
@@ -574,45 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn handoff_pending_draft_writes_target_before_removing_source() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = Store::from_root(temp.path().to_path_buf());
-
-        // 1. 从遗留根目录 draft.json 交接到窗口 1
-        let legacy = sample_draft("from-legacy");
-        store.save_draft(&legacy).unwrap();
-        let legacy_path = temp.path().join("draft.json");
-        store.handoff_pending_draft(1, &legacy_path, &legacy).unwrap();
-        assert!(!legacy_path.exists());
-        assert!(store.window_draft_path(1).exists());
-
-        // 2. 同路径交接（窗口 1 -> 窗口 1）直接原子覆盖且保留目标文件
-        let updated = sample_draft("same-window-updated");
-        let win1_path = store.window_draft_path(1);
-        store
-            .handoff_pending_draft(1, &win1_path, &updated)
-            .unwrap();
-        assert!(win1_path.exists());
-        let pending = store.list_pending_drafts().unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].1.source, "same-window-updated");
-
-        // 3. 跨窗口交接（窗口 2 -> 窗口 1）后窗口 2 旧记录被删除，窗口 1 保留新内容
-        let from_win2 = sample_draft("from-win-2");
-        store.save_window_draft(2, &from_win2).unwrap();
-        let win2_path = store.window_draft_path(2);
-        store
-            .handoff_pending_draft(1, &win2_path, &from_win2)
-            .unwrap();
-        assert!(!win2_path.exists());
-        assert!(win1_path.exists());
-        let pending = store.list_pending_drafts().unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].1.source, "from-win-2");
-    }
-
-    #[test]
-    fn handoff_pending_draft_preserves_old_draft_when_write_fails() {
+    fn handoff_pending_tab_draft_preserves_old_draft_when_write_fails() {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::from_root(temp.path().to_path_buf());
 
@@ -620,10 +590,10 @@ mod tests {
         store.save_draft(&legacy).unwrap();
         let legacy_path = temp.path().join("draft.json");
 
-        // 用普通文件占据 drafts 路径，使 save_window_draft 必然失败。
+        // 用普通文件占据 drafts 路径，使 save_tab_draft 必然失败。
         fs::write(store.drafts_dir(), b"not-a-directory").unwrap();
 
-        let err = store.handoff_pending_draft(1, &legacy_path, &legacy);
+        let err = store.handoff_pending_tab_draft(1, 1, &legacy_path, &legacy);
         assert!(err.is_err());
         assert!(legacy_path.exists());
         assert_eq!(store.draft().unwrap().unwrap().source, "must-not-lose");

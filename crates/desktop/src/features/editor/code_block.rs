@@ -837,8 +837,10 @@ mod tests {
     #[test]
     fn unknown_language_returns_empty_and_results_are_unique() {
         assert!(lang_suggestions("ziglang_unknown").is_empty());
+        assert_eq!(lang_suggestions_with_limit("mer", 8), vec!["mermaid"]);
 
         let s = lang_suggestions_with_limit("s", 8);
+        assert!(s.len() <= 8);
         let mut dedup = s.clone();
         dedup.sort_unstable();
         dedup.dedup();

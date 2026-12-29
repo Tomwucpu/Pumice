@@ -330,12 +330,6 @@ pub fn block_spacing_with(kind: BlockKind, metrics: &BlockMetrics) -> Spacing {
     Spacing { before, after }
 }
 
-/// 复用 `pumice_core::blocks::margins_for` 查询块级前后外边距。
-#[cfg(test)]
-pub fn block_spacing(kind: BlockKind) -> Spacing {
-    block_spacing_with(kind, &BlockMetrics::default())
-}
-
 pub fn is_blank_line(doc: &Document, line: usize) -> bool {
     doc.is_blank_line(line)
 }
@@ -919,21 +913,26 @@ pub fn estimate_source_row_height(
 
 #[cfg(test)]
 mod tests {
-    use pumice_core::{BlockKind, Document, Markdown, blocks::LIST_ITEM_GAP};
+    use pumice_core::{BlockKind, BlockMetrics, Document, Markdown};
 
     use super::{
-        PARAGRAPH_GAP, block_spacing, collapsed_gap_before, picture_box, shift_scroll,
+        PARAGRAPH_GAP, block_spacing_with, collapsed_gap_before, picture_box, shift_scroll,
         source_gutter_width,
     };
 
     #[test]
-    fn block_spacing_matches_core_metrics() {
-        assert_eq!(block_spacing(BlockKind::Paragraph).before, PARAGRAPH_GAP);
+    fn block_spacing_with_overrides_table_margin_from_metrics() {
+        let custom = BlockMetrics {
+            paragraph: 14.0,
+            code: 26.0,
+            ..BlockMetrics::default()
+        };
+        let table = block_spacing_with(BlockKind::Table, &custom);
+        assert_eq!((table.before, table.after), (26.0, 26.0));
         assert_eq!(
-            block_spacing(BlockKind::List { ordered: false }).after,
-            LIST_ITEM_GAP
+            block_spacing_with(BlockKind::Paragraph, &custom).before,
+            14.0
         );
-        assert_eq!(block_spacing(BlockKind::Heading(1)).before, 16.0);
     }
 
     #[test]

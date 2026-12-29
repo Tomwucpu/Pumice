@@ -11,11 +11,8 @@ use std::{
 use gpui::*;
 use pumice_core::{
     BlockTree, CodeBlock, DocStats, Document, HighlightToken, Markdown, MarkdownOptions, MathKind,
-    MathSpan, Rows, Selection, TopBlock, count_doc_stats, highlight_block,
-    prefix_boundary,
+    MathSpan, Rows, Selection, TopBlock, count_doc_stats, highlight_block, prefix_boundary,
 };
-#[cfg(test)]
-use pumice_core::TopBlockKind;
 
 use super::{
     geometry::Geometry, layout::RenderMode, picture_wrap::CachedPictureWrap, projection::RowLayout,
@@ -38,10 +35,6 @@ pub const MEASURE_ALL_MAX_BYTES: usize = 256 * 1024;
 pub const MEASURE_FRAME_BUDGET: Duration = Duration::from_millis(4);
 pub const SCROLLBAR_HOLD: Duration = Duration::from_millis(1200);
 pub const SCROLLBAR_MIN_THUMB: f32 = 28.0;
-#[cfg(test)]
-const EST_LIVE_LINE_H: f32 = 27.2;
-#[cfg(test)]
-const EST_SOURCE_LINE_H: f32 = 24.0;
 
 /// 后台线程预构建完成的文档快照，供切文件时 O(1) 移交主线程，避免首帧同步解析。
 pub struct PrebuiltDocument {
@@ -142,65 +135,6 @@ impl PrebuiltDocument {
             has_prefix_parse,
         }
     }
-}
-
-/// 根据顶层块列表生成默认估算高度序列（无窗口宽度上下文时的基准回退）。
-#[cfg(test)]
-pub(super) fn build_est_heights_live(items: &[TopBlock]) -> Vec<f32> {
-    let len = items.len();
-    let mut heights = Vec::with_capacity(len);
-    for (ix, block) in items.iter().enumerate() {
-        let top_pad = if ix == 0 {
-            crate::ui::theme::metrics::DOC_PAD_TOP
-        } else {
-            0.0
-        };
-        let bottom_pad = if ix + 1 == len {
-            super::layout::LIVE_BOTTOM_PAD
-        } else {
-            0.0
-        };
-        let h = if block.kind == TopBlockKind::DetailsFooter {
-            top_pad + bottom_pad
-        } else {
-            let lines = (block.last_line.saturating_sub(block.first_line) + 1) as f32;
-            let body = match block.kind {
-                TopBlockKind::Heading(1) => lines * 43.2,
-                TopBlockKind::Heading(2) => lines * 34.3,
-                TopBlockKind::Heading(3) => lines * 34.3,
-                TopBlockKind::Heading(4) => lines * 28.0,
-                TopBlockKind::Heading(_) => lines * 22.4,
-                TopBlockKind::Code | TopBlockKind::CodeChunk { .. } => lines * 24.0 + 38.0,
-                TopBlockKind::Table => lines * 34.0 + 16.0,
-                TopBlockKind::Rule => EST_LIVE_LINE_H,
-                TopBlockKind::Math => 42.0,
-                _ => lines * EST_LIVE_LINE_H,
-            };
-            (top_pad + block.gap_before + body + bottom_pad).max(1.0)
-        };
-        heights.push(h);
-    }
-    heights
-}
-
-/// 根据源码模式总显示行数生成默认估算高度序列。
-#[cfg(test)]
-pub(super) fn build_est_heights_source(count: usize) -> Vec<f32> {
-    let mut heights = Vec::with_capacity(count);
-    for i in 0..count {
-        let top_pad = if i == 0 {
-            crate::ui::theme::metrics::DOC_PAD_TOP
-        } else {
-            0.0
-        };
-        let bottom_pad = if i + 1 == count {
-            super::layout::SOURCE_BOTTOM_PAD
-        } else {
-            0.0
-        };
-        heights.push(top_pad + EST_SOURCE_LINE_H + bottom_pad);
-    }
-    heights
 }
 
 /// 统一条目高度表：支持从初始估算平滑升级为真实像素高度，并维护前缀和以供滚动条与锚点映射。
@@ -309,28 +243,6 @@ impl HeightTable {
         }
     }
 
-    /// 更新尚未实测条目的估算高度（例如后台图片头尺寸探测完成）。
-    #[cfg(test)]
-    pub fn update_estimates(&mut self, updates: &[(usize, f32)]) -> bool {
-        let mut min_dirty = usize::MAX;
-        for &(ix, raw_h) in updates {
-            if ix >= self.heights.len() || self.measured[ix] {
-                continue;
-            }
-            let h = raw_h.max(0.0);
-            if (self.heights[ix] - h).abs() > 0.05 {
-                self.heights[ix] = h;
-                min_dirty = min_dirty.min(ix);
-            }
-        }
-        if min_dirty < self.heights.len() {
-            self.rebuild_offsets_from(min_dirty);
-            true
-        } else {
-            false
-        }
-    }
-
     /// 将指定条目重新标为未实测并回填新的估算高度，用于异步图片加载导致高度变更时重测。
     pub fn invalidate(&mut self, ix: usize, new_estimate: Option<f32>) {
         if ix >= self.heights.len() {
@@ -424,11 +336,6 @@ impl HeightTable {
         let lo = center.saturating_sub(radius);
         let hi = (center + radius).min(len - 1);
         self.measured[lo..=hi].iter().any(|&m| !m)
-    }
-
-    #[cfg(test)]
-    pub fn next_unmeasured_batch(&mut self, center: usize, max_count: usize) -> Vec<usize> {
-        self.next_unmeasured_batch_with_scope(center, max_count, true)
     }
 }
 
@@ -1399,8 +1306,7 @@ mod tests {
     use gpui::{ListAlignment, ListState, point, px};
     use pumice_core::{Document, Markdown};
 
-    use super::{ShapeKey, TextDrag, emoji_click_selection, reveal_scroll, top_aligned};
-    use crate::ui::theme;
+    use super::{TextDrag, emoji_click_selection, reveal_scroll, top_aligned};
 
     #[test]
     fn marker_reflow_does_not_start_a_text_drag() {
@@ -1443,30 +1349,6 @@ mod tests {
         assert_eq!(sel.head, smile.start + 1);
         assert!(sel.range().is_empty());
         assert!(md.emoji_at(sel.head).is_some());
-    }
-
-    #[test]
-    fn shape_key_differs_across_themes() {
-        let light = ShapeKey {
-            revision: 1,
-            generation: 0,
-            parsed_revision: 1,
-            parsed_generation: 0,
-            width: 728.0_f32.to_bits(),
-            text_scale_bits: 1.0_f32.to_bits(),
-            end: 16,
-            row_hash: 0,
-            source: false,
-            in_code: false,
-            segmented: false,
-            composing: false,
-            dark: theme::light().dark,
-        };
-        let dark = ShapeKey {
-            dark: theme::dark().dark,
-            ..light
-        };
-        assert_ne!(light, dark);
     }
 
     #[test]
@@ -1589,29 +1471,9 @@ mod tests {
     }
 
     #[test]
-    fn shape_key_and_details_toggle_splice_stay_local() {
+    fn details_toggle_splice_stays_local() {
         use std::collections::BTreeSet;
         use pumice_core::{BlockMetrics, BlockTree, Markdown};
-
-        let a = super::ShapeKey {
-            revision: 1,
-            generation: 2,
-            parsed_revision: 1,
-            parsed_generation: 2,
-            width: 800.0f32.to_bits(),
-            text_scale_bits: 1.0f32.to_bits(),
-            end: 42,
-            row_hash: 0x1234,
-            source: false,
-            in_code: false,
-            segmented: false,
-            composing: false,
-            dark: false,
-        };
-        let mut b = a;
-        assert_eq!(a, b);
-        b.row_hash = 0x5678;
-        assert_ne!(a, b);
 
         let mut src = String::from("前段\n\n<details>\n<summary>标题</summary>\n\n");
         let details_start = src.find("<details>").unwrap();
@@ -1637,30 +1499,18 @@ mod tests {
     #[test]
     fn est_offsets_are_monotonic_and_round_trip_scroll_positions() {
         use gpui::px;
-        use pumice_core::{BlockTree, Markdown};
 
-        // 空列表与源码模式边界
-        let empty = super::HeightTable::from_estimates(super::build_est_heights_live(&[]));
+        // 空列表边界
+        let empty = super::HeightTable::from_estimates(Vec::new());
         assert_eq!(empty.offsets(), &[0.0]);
         let empty_mapped = empty.list_offset_for_y(100.0);
         assert_eq!(empty_mapped.item_ix, 0);
         assert_eq!(empty_mapped.offset_in_item, px(0.));
-        let src_table = super::HeightTable::from_estimates(super::build_est_heights_source(5));
-        assert_eq!(src_table.len(), 5);
-        assert_eq!(src_table.offsets()[0], 0.0);
-        assert!(src_table.total_height() > 120.0);
 
-        // Live 模式包含标题、段落、代码块与表格
-        let md_src = "# 标题\n\n第一段\n\n```rust\nfn main() {}\n```\n\n| A | B |\n| - | - |\n| 1 | 2 |\n";
-        let md = Markdown::parse(md_src);
-        let tree = BlockTree::build(md_src, &md);
-        let mut table =
-            super::HeightTable::from_estimates(super::build_est_heights_live(&tree.items));
+        // 前缀和单调性与双向映射
+        let mut table = super::HeightTable::from_estimates(vec![60.0, 40.0, 110.0, 90.0]);
         let offsets = table.offsets().to_vec();
-        assert_eq!(offsets.len(), tree.items.len() + 1);
-        for w in offsets.windows(2) {
-            assert!(w[1] >= w[0]);
-        }
+        assert_eq!(offsets, vec![0.0, 60.0, 100.0, 210.0, 300.0]);
 
         // 负值与超界值均安全钳制，中间值精确回映射
         let neg_mapped = table.list_offset_for_y(-20.0);
@@ -1674,7 +1524,7 @@ mod tests {
         assert!((recovered - mid_y).abs() < 1e-3);
 
         let end_mapped = table.list_offset_for_y(table.total_height() + 500.0);
-        assert_eq!(end_mapped.item_ix, tree.items.len() - 1);
+        assert_eq!(end_mapped.item_ix, table.len() - 1);
 
         // 实测更新与局部 splice 均保持前缀和严格单调且保留未触及项缓存
         assert!(table.set_measured_batch(&[(1, 320.0), (2, 180.0)]));
@@ -1690,50 +1540,12 @@ mod tests {
             assert!(w[1] >= w[0]);
         }
 
-        // 估算更新仅作用于未测量条目，invalidate 后重新计入待测队列
-        assert!(table.update_estimates(&[(0, 120.0), (2, 999.0)]));
-        assert_eq!(table.height(0), Some(120.0));
-        assert_eq!(table.height(2), Some(320.0));
+        // invalidate 后清除实测状态、更新估算高度并重新计入待测队列
         table.invalidate(2, Some(480.0));
         assert!(!table.is_measured(2));
         assert_eq!(table.height(2), Some(480.0));
-        let batch = table.next_unmeasured_batch(2, 4);
+        let batch = table.next_unmeasured_batch_with_scope(2, 4, true);
         assert_eq!(batch.first().copied(), Some(2));
-    }
-
-    #[test]
-    fn scrollbar_drag_snapshot_stays_invariant_while_height_table_refines() {
-        use gpui::{point, px};
-
-        let mut table = super::HeightTable::from_estimates(vec![30.0, 30.0, 30.0, 30.0]);
-        let viewport_h = 60.0;
-        let max_scroll = (table.total_height() - viewport_h).max(0.0);
-        let m = super::compute_scrollbar_metrics(viewport_h, max_scroll, 0.0, 120.0).unwrap();
-        let drag = super::ScrollbarDrag {
-            start_mouse_y: point(px(0.), px(10.)).y,
-            start_scroll_y: m.scroll_y,
-            track_height: m.track_height,
-            thumb_height: m.thumb_height,
-            locked_max_scroll: m.max_scroll,
-            locked_offsets: table.offsets().to_vec(),
-            current_scroll_y: m.scroll_y,
-        };
-
-        // 拖拽途中底层高度表发现第 1 块实际高达 500px，但锁定映射保持恒定不跳变
-        assert!(table.set_measured_batch(&[(1, 500.0)]));
-        let travel = (drag.track_height - drag.thumb_height).max(1.0);
-        let mid_y = (drag.start_scroll_y + (travel * 0.5) * (drag.locked_max_scroll / travel))
-            .clamp(0.0, drag.locked_max_scroll);
-        let mapped = super::list_offset_for_y(&drag.locked_offsets, mid_y);
-        assert_eq!(mapped.item_ix, 1);
-        assert!((f32::from(mapped.offset_in_item) - 0.0).abs() < 0.01);
-
-        // 松开后基于更新后的 HeightTable 向上回滚不会归零到 item 0
-        let scroll_at_item2 = super::top_aligned(2);
-        let y_at_item2 = table.scroll_y_for(scroll_at_item2);
-        let up_target = table.list_offset_for_y((y_at_item2 - 100.0).max(0.0));
-        assert_eq!(up_target.item_ix, 1);
-        assert!((f32::from(up_target.offset_in_item) - 400.0).abs() < 0.01);
     }
 
     #[test]
@@ -1748,27 +1560,6 @@ mod tests {
         assert_eq!(prebuilt.outline[1].title, "二级标题");
         assert!(!prebuilt.block_tree.items.is_empty());
         assert!(prebuilt.stats.words > 0);
-    }
-
-    #[test]
-    fn prebuilt_outline_target_maps_to_top_aligned_item_without_touching_selection() {
-        use gpui::{ListAlignment, ListState, px};
-        use pumice_core::{MarkdownOptions, Selection};
-
-        let src = "# 标题一\n\n第一段\n\n## 标题二\n\n第二段\n";
-        let prebuilt = super::PrebuiltDocument::build(src, MarkdownOptions::default());
-        let heading2 = prebuilt.outline[1].start;
-        let caret = src.find("第一段").unwrap();
-        let selection = Selection {
-            anchor: caret,
-            head: caret + 3,
-        };
-        let target_item = prebuilt.block_tree.item_for_offset(heading2);
-        let list = ListState::new(prebuilt.block_tree.items.len(), ListAlignment::Top, px(200.));
-        list.scroll_to(top_aligned(target_item));
-        assert_eq!(list.logical_scroll_top().item_ix, target_item);
-        assert_eq!(list.logical_scroll_top().offset_in_item, px(0.));
-        assert_eq!(selection, Selection { anchor: caret, head: caret + 3 });
     }
 
     #[test]

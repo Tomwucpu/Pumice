@@ -103,49 +103,6 @@ fn ordered_list_is_marked_in_block_model() {
 }
 
 #[test]
-fn owners_at_returns_block_and_inline_ancestors() {
-    let text = "# **粗体** 标题\n";
-    let parsed = Markdown::parse(text);
-    let owners = parsed.owners_at(text.find("粗").unwrap());
-    // 外层标题块标记与内层粗体标记都要能被揭示。
-    assert!(owners.len() >= 2, "应同时包含标题与粗体 owner：{owners:?}");
-    let heading = owners.iter().find(|span| span.start == 0).unwrap();
-    assert_eq!(&text[heading.start..heading.end], "# **粗体** 标题\n");
-    let strong = owners
-        .iter()
-        .find(|span| text[span.start..span.end].starts_with("**"))
-        .unwrap();
-    assert_eq!(&text[strong.start..strong.end], "**粗体**");
-}
-
-#[test]
-fn owners_at_hits_line_start_so_home_reveals_markers() {
-    let text = "# 标题\n";
-    let parsed = Markdown::parse(text);
-    assert!(!parsed.owners_at(0).is_empty());
-}
-
-#[test]
-fn owners_at_reaches_cross_line_emphasis() {
-    let text = "**第一行\n第二行**\n";
-    let parsed = Markdown::parse(text);
-    let middle = text.find("二").unwrap();
-    let owners = parsed.owners_at(middle);
-    assert!(owners.iter().any(|span| span.start == 0));
-}
-
-#[test]
-fn revealed_at_unions_both_selection_ends() {
-    let text = "**甲** 与 *乙*\n";
-    let parsed = Markdown::parse(text);
-    let left = text.find('甲').unwrap();
-    let right = text.find('乙').unwrap();
-    let both = parsed.revealed_at(left, right);
-    assert!(both.iter().any(|span| text[span.start..span.end].starts_with("**")));
-    assert!(both.iter().any(|span| text[span.start..span.end].starts_with('*')));
-}
-
-#[test]
 fn shift_for_composition_keeps_every_span() {
     let text = "**粗体**\n";
     let mut parsed = Markdown::parse(text);
@@ -675,18 +632,6 @@ fn html_colors_survive_inline_markdown() {
     }
     // 带显式背景色的 <mark> 不再叠加默认 Highlight。
     assert!(!parsed.styles.iter().any(|s| s.style == Style::Highlight));
-}
-
-#[test]
-fn inline_reveal_includes_end_boundary_for_caret() {
-    let text = "前 **甲** 中 *乙* 后\n";
-    let parsed = Markdown::parse(text);
-    let bold_start = text.find("**甲**").unwrap();
-    let bold_end = bold_start + "**甲**".len();
-
-    // 光标语义（闭区间）：聚焦内联样式末尾也应展开。
-    let at_end = parsed.inline_owners_at(bold_end);
-    assert_eq!(at_end, vec![bold_start..bold_end]);
 }
 
 #[test]

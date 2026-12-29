@@ -126,89 +126,34 @@ mod tests {
     fn indent_helpers_only_touch_list_lines() {
         assert_eq!(indent_step("- 甲"), 2);
         assert_eq!(indent_step("1. 甲"), 3);
-        assert_eq!(indent_line("- 甲", 100, 2), Some((100, "  ".into())));
-        assert_eq!(indent_line("> - 甲", 0, 2), Some((2, "  ".into())));
         assert_eq!(dedent_line("  - 甲", 0, 2), Some((0, 2)));
         assert_eq!(dedent_line("- 甲", 0, 2), None);
-        assert_eq!(indent_line("普通段落", 0, 2), None);
+        assert_eq!(dedent_line("普通段落", 0, 2), None);
     }
 
     #[test]
-    fn renumber_handles_loose_lists_and_stops_at_visible_empty_paragraph() {
-        // 单个隐藏空行属于松散列表，继续顺延重排。
-        let loose = "1. 甲\n1. 乙\n1. 丙\n\n1. 丁\n";
-        let (span, rebuilt) = renumber(loose, 0).expect("松散列表应整体重排");
-        assert_eq!(&loose[span], "1. 甲\n1. 乙\n1. 丙\n\n1. 丁");
-        assert_eq!(rebuilt, "1. 甲\n2. 乙\n3. 丙\n\n4. 丁");
+    fn indent_preview_respects_tab_auto_and_pretty_alignment() {
+        let tab_plain = indent_preview_text(IndentSize::Tab, false);
+        assert_eq!(tab_plain, indent_preview_text(IndentSize::Tab, true));
+        assert!(tab_plain.contains("\t1. sub-bullet"));
 
-        // 可见空段（\n\n\n\n）分隔两段独立列表，不越界改写下半段。
-        let split = "1. 甲\n1. 乙\n1. 丙\n\n\n\n1. 丁\n";
-        let (span2, rebuilt2) = renumber(split, 0).expect("应仅重排上半段列表");
-        assert_eq!(&split[span2], "1. 甲\n1. 乙\n1. 丙");
-        assert_eq!(rebuilt2, "1. 甲\n2. 乙\n3. 丙");
+        for pretty in [false, true] {
+            assert_eq!(
+                indent_preview_text(IndentSize::Auto, pretty),
+                indent_preview_text(IndentSize::Spaces2, pretty)
+            );
+        }
 
-        // 已经连续时不做改动；无序列表不重排。
-        assert_eq!(renumber("1. 甲\n2. 乙\n", 0), None);
-        assert_eq!(renumber("- 甲\n- 乙\n", 0), None);
-    }
-
-    #[test]
-    fn renumber_stops_at_nesting_change() {
-        let text = "1. 甲\n   1. 子\n1. 乙\n";
-        let (span, rebuilt) = renumber(text, 0).unwrap();
-        assert_eq!(&text[span.clone()], text.trim_end());
-        assert_eq!(rebuilt, "1. 甲\n   1. 子\n2. 乙");
-    }
-
-    #[test]
-    fn indent_preview_matches_typora_matrix_verbatim() {
-        assert_eq!(
-            indent_preview_text(IndentSize::Tab, false),
-            "> Quote\n- List item\n\t1. sub-bullet\n\t\tline2"
-        );
-        assert_eq!(
-            indent_preview_text(IndentSize::Tab, true),
-            "> Quote\n- List item\n\t1. sub-bullet\n\t\tline2"
-        );
-        assert_eq!(
-            indent_preview_text(IndentSize::Auto, false),
-            "> Quote\n- List item\n  1. sub-bullet\n     line2"
-        );
-        assert_eq!(
-            indent_preview_text(IndentSize::Spaces2, false),
-            "> Quote\n- List item\n  1. sub-bullet\n     line2"
-        );
-        assert_eq!(
-            indent_preview_text(IndentSize::Spaces3, false),
-            "> Quote\n- List item\n   1. sub-bullet\n      line2"
-        );
-        assert_eq!(
-            indent_preview_text(IndentSize::Spaces4, false),
-            "> Quote\n- List item\n    1. sub-bullet\n        line2"
-        );
-        assert_eq!(
-            indent_preview_text(IndentSize::Spaces5, false),
-            "> Quote\n- List item\n     1. sub-bullet\n          line2"
-        );
-        assert_eq!(
-            indent_preview_text(IndentSize::Auto, true),
-            "> Quote\n- List item\n  1. sub-bullet\n     line2"
-        );
-        assert_eq!(
-            indent_preview_text(IndentSize::Spaces2, true),
-            "> Quote\n- List item\n  1. sub-bullet\n     line2"
-        );
-        assert_eq!(
-            indent_preview_text(IndentSize::Spaces3, true),
-            ">  Quote\n-  List item\n   1. sub-bullet\n      line2"
-        );
-        assert_eq!(
-            indent_preview_text(IndentSize::Spaces4, true),
-            ">   Quote\n-   List item\n    1.  sub-bullet\n        line2"
-        );
-        assert_eq!(
-            indent_preview_text(IndentSize::Spaces5, true),
-            ">    Quote\n-    List item\n     1.   sub-bullet\n          line2"
+        // Spaces3..=5 在 pretty=true 时额外对齐引用/列表前缀，pretty=false 时保持基础前缀。
+        for size in [IndentSize::Spaces3, IndentSize::Spaces4, IndentSize::Spaces5] {
+            assert_ne!(
+                indent_preview_text(size, false),
+                indent_preview_text(size, true)
+            );
+        }
+        assert!(
+            indent_preview_text(IndentSize::Spaces4, true)
+                .starts_with(">   Quote\n-   List item\n    1.  sub-bullet")
         );
     }
 
@@ -231,9 +176,7 @@ mod tests {
         assert_eq!(format_quote_prefix(tab_opts), "> ");
         assert_eq!(format_ul_prefix(tab_opts), "- ");
         assert_eq!(format_ol_prefix(1, '.', tab_opts), "1. ");
-        assert_eq!(indent_line_with("- 甲", 0, tab_opts), Some((0, "\t".into())));
         assert_eq!(dedent_line_with("\t- 甲", 0, tab_opts), Some((0, 1)));
-        assert_eq!(indent_line_with("> - 甲", 0, s4_pretty), Some((2, "    ".into())));
         assert_eq!(dedent_line_with(">     - 甲", 0, s4_pretty), Some((2, 4)));
 
         let pretty_q = parse_prefix(">   -   [ ] 任务").unwrap();

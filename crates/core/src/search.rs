@@ -96,15 +96,16 @@ mod tests {
 
     #[test]
     fn empty_query_matches_nothing() {
-        assert!(find_matches("abc", "", 10).is_empty());
-        assert!(find_matches("abc", "   ", 10).is_empty());
-        assert!(find_matches("abc", "a", 0).is_empty());
+        let default = FindOptions::default();
+        assert!(find_matches_with("abc", "", default, 10).unwrap().is_empty());
+        assert!(find_matches_with("abc", "   ", default, 10).unwrap().is_empty());
+        assert!(find_matches_with("abc", "a", default, 0).unwrap().is_empty());
     }
 
     #[test]
     fn ascii_case_is_folded() {
         assert_eq!(
-            find_matches("Delta delta DELTA", "delta", 8),
+            find_matches_with("Delta delta DELTA", "delta", FindOptions::default(), 8).unwrap(),
             vec![0..5, 6..11, 12..17]
         );
     }
@@ -112,19 +113,24 @@ mod tests {
     #[test]
     fn unicode_offsets_stay_on_char_boundaries() {
         let text = "增量解析的实现";
-        let hits = find_matches(text, "解析", 8);
+        let hits = find_matches_with(text, "解析", FindOptions::default(), 8).unwrap();
         assert_eq!(hits, vec![6..12]);
         assert!(text.is_char_boundary(hits[0].start) && text.is_char_boundary(hits[0].end));
     }
 
     #[test]
     fn limit_caps_hit_count() {
-        assert_eq!(find_matches("aaaa", "a", 2).len(), 2);
+        assert_eq!(
+            find_matches_with("aaaa", "a", FindOptions::default(), 2)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]
     fn rows_only_see_intersecting_hits() {
-        let hits = find_matches("one two one two", "two", 8);
+        let hits = find_matches_with("one two one two", "two", FindOptions::default(), 8).unwrap();
         let ids: Vec<_> = hits_in_row(&hits, 4..11).map(|hit| hit.start).collect();
         assert_eq!(ids, vec![4]);
         let ids: Vec<_> = hits_in_row(&hits, 11..15).map(|hit| hit.start).collect();

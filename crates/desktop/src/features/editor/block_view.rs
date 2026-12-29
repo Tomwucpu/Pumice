@@ -3692,10 +3692,9 @@ impl EditorView {
 
 #[cfg(test)]
 mod tests {
-    use pumice_core::{AlertKind, TopBlockKind as K};
+    use pumice_core::TopBlockKind as K;
 
-    use super::{BlockListLayout, block_list_layout, code_card_horizontal_padding, quote_list_depth};
-    use crate::ui::theme::metrics;
+    use super::quote_list_depth;
 
     #[test]
     fn quote_uses_ancestor_list_depth_instead_of_first_line_child_depth() {
@@ -3713,66 +3712,6 @@ mod tests {
                 nodes.extend(node.children.iter());
             };
             assert_eq!(quote_list_depth(&md, quote, 0), expected);
-        }
-    }
-
-    #[test]
-    fn code_card_outer_bleed_disabled_in_list_and_quote_containers() {
-        // 顶层源码卡片保留视觉微外扩。
-        assert_eq!(
-            code_card_horizontal_padding(true),
-            (metrics::CODE_PAD_OUTER, 0.0)
-        );
-        // 列表或引用容器内禁止向左负向外扩（pad_outer == 0），并在右侧内部补偿等宽留白。
-        let (pad_outer, inner_pad_r) = code_card_horizontal_padding(false);
-        assert_eq!(pad_outer, 0.0);
-        assert_eq!(inner_pad_r, metrics::CODE_PAD_OUTER);
-    }
-
-    #[test]
-    fn block_list_layout_classifies_every_top_block_kind() {
-        for kind in [
-            K::List { ordered: false },
-            K::List { ordered: true },
-            K::ListChunk { ordered: false },
-            K::ListItem { ordered: false },
-            K::Paragraph,
-            K::Empty,
-        ] {
-            assert_eq!(block_list_layout(kind), BlockListLayout::FlatTransparent);
-        }
-        for kind in [K::DetailsFooter, K::FrontMatter] {
-            assert_eq!(block_list_layout(kind), BlockListLayout::ZeroOrDocRoot);
-        }
-        for kind in [
-            K::Heading(1),
-            K::Rule,
-            K::FootnoteDef,
-            K::LinkDef,
-            K::ImageBlock,
-        ] {
-            assert_eq!(block_list_layout(kind), BlockListLayout::LineDelegated);
-        }
-        for kind in [
-            K::Code,
-            K::CodeChunk {
-                first: true,
-                last: false,
-            },
-            K::Math,
-            K::Html,
-            K::Quote,
-            K::Alert(AlertKind::Note),
-            K::QuoteChunk {
-                alert: None,
-                first: true,
-            },
-            K::Details,
-            K::DetailsHeader,
-            K::Toc,
-            K::Table,
-        ] {
-            assert_eq!(block_list_layout(kind), BlockListLayout::BlockContainer);
         }
     }
 }

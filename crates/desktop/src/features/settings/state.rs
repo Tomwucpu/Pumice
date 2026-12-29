@@ -245,11 +245,6 @@ impl SettingsUiState {
         running |= self.shortcut_edit_reveal.advance(now);
         running
     }
-
-    #[cfg(test)]
-    pub fn advance_switches(&mut self, now: Instant) -> bool {
-        self.advance_animations(now)
-    }
 }
 
 #[cfg(test)]
@@ -263,7 +258,7 @@ mod tests {
         let mut ui = SettingsUiState::default();
         assert_eq!(ui.switch_progress("x", false), 0.);
         assert_eq!(ui.switch_progress("x", true), 1.);
-        assert!(!ui.advance_switches(Instant::now()));
+        assert!(!ui.advance_animations(Instant::now()));
         assert_eq!(ui.switch_progress("x", true), 1.);
     }
 
@@ -274,18 +269,18 @@ mod tests {
 
         ui.set_switch("x", false, t0, false);
         assert_eq!(ui.switch_progress("x", false), 0.);
-        assert!(ui.advance_switches(t0 + Duration::from_millis(80)));
+        assert!(ui.advance_animations(t0 + Duration::from_millis(80)));
         let opening = ui.switch_progress("x", false);
         assert!(opening > 0. && opening < 1.);
-        assert!(!ui.advance_switches(t0 + Duration::from_millis(200)));
+        assert!(!ui.advance_animations(t0 + Duration::from_millis(200)));
         assert_eq!(ui.switch_progress("x", false), 1.);
 
         ui.set_switch("x", true, t0 + Duration::from_millis(210), false);
         assert_eq!(ui.switch_progress("x", true), 1.);
-        assert!(ui.advance_switches(t0 + Duration::from_millis(290)));
+        assert!(ui.advance_animations(t0 + Duration::from_millis(290)));
         let closing = ui.switch_progress("x", true);
         assert!(closing > 0. && closing < 1.);
-        assert!(!ui.advance_switches(t0 + Duration::from_millis(420)));
+        assert!(!ui.advance_animations(t0 + Duration::from_millis(420)));
         assert_eq!(ui.switch_progress("x", true), 0.);
     }
 

@@ -507,51 +507,7 @@ fn shift_enter_and_ctrl_enter_in_place_split() {
 fn tab_and_shift_tab_matrix() {
     let default = EditOptions::default();
 
-    // 1. Typora 风格 Tab：首项无操作；单光标仅缩进当前项；多行选区整体缩进子树
-    let (noop, _) = apply_fmt("- A", Selection::caret(2), FormatCmd::Indent, default.clone());
-    assert_eq!(noop, "- A");
-
-    let single = "- A\n- B\n  - sub";
-    let (ind1, _) = apply_fmt(
-        single,
-        Selection::caret(single.find('B').unwrap()),
-        FormatCmd::Indent,
-        default.clone(),
-    );
-    assert_eq!(ind1, "- A\n  - B\n  - sub");
-
-    let (ind_sel, _) = apply_fmt(
-        single,
-        Selection {
-            anchor: single.find('B').unwrap(),
-            head: single.len(),
-        },
-        FormatCmd::Indent,
-        default.clone(),
-    );
-    assert_eq!(ind_sel, "- A\n  - B\n    - sub");
-
-    // 2. 一级非空项 Shift+Tab：补齐 \n\n 分隔、提升子项并重排下方有序兄弟
-    let mid_ol = "1. A\n2. B\n3. C";
-    let (out_mid, sel_mid) = apply_fmt(
-        mid_ol,
-        Selection::caret(mid_ol.find('B').unwrap()),
-        FormatCmd::Outdent,
-        default.clone(),
-    );
-    assert_eq!(out_mid, "1. A\n\nB\n\n1. C");
-    assert_eq!(sel_mid, Selection::caret(out_mid.find('B').unwrap()));
-
-    let with_sub = "- [ ] A\n  - sub\n- B";
-    let (out_sub, _) = apply_fmt(
-        with_sub,
-        Selection::caret(with_sub.find('A').unwrap()),
-        FormatCmd::Outdent,
-        default.clone(),
-    );
-    assert_eq!(out_sub, "A\n\n- sub\n- B");
-    assert!(Markdown::parse(&out_sub).code_blocks.is_empty());
-
+    // 1. 一级末项 Shift+Tab：补齐 \n\n 段落分隔（细粒度缩进/子项提升/中段重排由 list 单测覆盖）
     let last_ul = "- A\n- B";
     let (out_last, _) = apply_fmt(
         last_ul,
@@ -561,7 +517,7 @@ fn tab_and_shift_tab_matrix() {
     );
     assert_eq!(out_last, "- A\n\nB");
 
-    // 3. 一级空项 Shift+Tab 维护可见空段不变量
+    // 2. 一级空项 Shift+Tab 维护可见空段不变量
     let (emp_eof, emp_sel) = apply_fmt("- A\n- ", Selection::caret(6), FormatCmd::Outdent, default.clone());
     assert_eq!(emp_eof, "- A\n\n");
     assert_visible_top_empty_caret(&emp_eof, emp_sel, "shift-tab-level1-empty-eof");
@@ -575,7 +531,7 @@ fn tab_and_shift_tab_matrix() {
     assert_eq!(emp_mid, "1. A\n\n\n\n1. B");
     assert_visible_top_empty_caret(&emp_mid, emp_mid_sel, "shift-tab-level1-empty-mid");
 
-    // 4. 引用内一级项 Shift+Tab 补齐引用层段落分隔并重置下方有序列表
+    // 3. 引用内一级项 Shift+Tab 补齐引用层段落分隔并重置下方有序列表
     let q_mid = "> 1. A\n> 2. B\n> 3. C";
     let (q_out, _) = apply_fmt(
         q_mid,

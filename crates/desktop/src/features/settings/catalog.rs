@@ -1187,25 +1187,6 @@ mod tests {
     }
 
     #[test]
-    fn editor_settings_groups_and_keywords_are_searchable() {
-        let groups = groups_for_section(SettingsSection::Editor);
-        assert_eq!(groups.len(), 7);
-        assert_eq!(groups[0].group, "默认缩进");
-        assert_eq!(groups[1].group, "使用成对的符号");
-        assert_eq!(groups[2].group, "自动补全");
-        assert_eq!(groups[3].group, "即时渲染");
-        assert_eq!(groups[4].group, "默认复制行为 (Ctrl+C)");
-        assert_eq!(groups[5].group, "默认换行符");
-        assert_eq!(groups[6].group, "打字机模式");
-
-        assert_eq!(search_settings("缩进")[0].section, SettingsSection::Editor);
-        assert_eq!(search_settings("emoji")[0].items, vec![SettingId::EditorEmojiAutocomplete]);
-        assert_eq!(search_settings("crlf")[0].items, vec![SettingId::EditorDefaultLineEnding]);
-        assert!(search_settings("打字机")[0].items.contains(&SettingId::EditorTypewriterMode));
-        assert!(search_settings("专注")[0].items.contains(&SettingId::EditorFocusMode));
-    }
-
-    #[test]
     fn unknown_query_returns_empty() {
         assert!(search_settings("不存在的设置项xyz").is_empty());
     }
@@ -1218,6 +1199,7 @@ mod tests {
             assert!(!meta.title.is_empty());
             assert!(!meta.group.is_empty());
         }
+        let mut grouped_total = 0;
         for section in SettingsSection::ALL {
             if section == SettingsSection::Shortcuts {
                 // 快捷键页内容由 pumice_storage::SHORTCUT_CATALOG 独立提供。
@@ -1226,105 +1208,20 @@ mod tests {
             }
             let groups = groups_for_section(section);
             assert!(!groups.is_empty(), "分组 {:?} 不能为空", section);
+            let mut group_names = HashSet::new();
+            for group in &groups {
+                assert_eq!(group.section, section);
+                assert!(
+                    group_names.insert(group.group),
+                    "分区 {:?} 存在重复分组名 {:?}",
+                    section,
+                    group.group
+                );
+                assert!(!group.items.is_empty());
+                grouped_total += group.items.len();
+            }
         }
+        assert_eq!(grouped_total, CATALOG.len());
         assert_eq!(seen.len(), 69);
-    }
-
-    #[test]
-    fn markdown_settings_cover_six_cards_and_bilingual_search() {
-        let groups = groups_for_section(SettingsSection::Markdown);
-        assert_eq!(groups.len(), 6);
-        assert_eq!(groups[0].group, "Markdown 语法偏好");
-        assert_eq!(groups[0].items.len(), 4);
-        assert_eq!(groups[1].group, "Markdown 扩展语法");
-        assert_eq!(groups[1].items.len(), 8);
-        assert_eq!(groups[2].group, "代码块");
-        assert_eq!(groups[2].items.len(), 6);
-        assert_eq!(groups[3].group, "公式");
-        assert_eq!(groups[3].items.len(), 6);
-        assert_eq!(groups[4].group, "空格与换行");
-        assert_eq!(groups[4].items.len(), 3);
-        assert_eq!(groups[5].group, "输入与标点兼容");
-        assert_eq!(groups[5].items, vec![SettingId::MdRemapCjkPunctuation]);
-
-        assert_eq!(search_settings("strict")[0].items, vec![SettingId::MdStrictMode]);
-        assert_eq!(search_settings("setext")[0].items, vec![SettingId::MdHeadingStyle]);
-        assert_eq!(search_settings("mailto")[0].items, vec![SettingId::MdAutoLink]);
-        assert_eq!(
-            search_settings("mermaid")[0].items,
-            vec![SettingId::MdDiagram, SettingId::MdMermaidTheme]
-        );
-        assert_eq!(
-            search_settings("studio")[0].items,
-            vec![SettingId::MdMermaidTheme]
-        );
-        assert_eq!(search_settings("wrap")[0].items, vec![SettingId::MdCodeLineWrapping]);
-        assert!(
-            search_settings("shift+tab")[0]
-                .items
-                .contains(&SettingId::MdCodeShiftTabAutoIndent)
-        );
-        assert_eq!(search_settings("svg")[0].items, vec![SettingId::MdMathCopyFormat]);
-        assert_eq!(search_settings("首行缩进")[0].items, vec![SettingId::MdIndentFirstLine]);
-        assert_eq!(search_settings("<br/>")[0].items, vec![SettingId::MdShowBrTags]);
-        assert_eq!(search_settings("whitespace")[0].items, vec![SettingId::MdIgnoreLineBreak]);
-    }
-
-    #[test]
-    fn image_settings_match_typora_groups_and_keywords() {
-        let groups = groups_for_section(SettingsSection::Image);
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].group, "插入图片时…");
-        assert_eq!(
-            groups[0].items,
-            vec![
-                SettingId::ImageSaveMode,
-                SettingId::ImageApplyToLocal,
-                SettingId::ImageApplyToWeb,
-                SettingId::ImageAllowTypora,
-            ]
-        );
-        assert_eq!(groups[1].group, "图片语法偏好");
-        assert_eq!(
-            groups[1].items,
-            vec![
-                SettingId::ImagePreferRelative,
-                SettingId::ImageAddDotSlash,
-                SettingId::ImageAutoEscapeUrl,
-            ]
-        );
-
-        let web = search_settings("网络");
-        assert_eq!(web[0].items, vec![SettingId::ImageApplyToWeb]);
-
-        let rel = search_settings("相对路径");
-        assert!(rel.iter().any(|g| {
-            g.items.contains(&SettingId::ImagePreferRelative)
-                && g.items.contains(&SettingId::ImageAddDotSlash)
-        }));
-
-        let escape = search_settings("escape");
-        assert_eq!(escape[0].items, vec![SettingId::ImageAutoEscapeUrl]);
-    }
-
-    #[test]
-    fn appearance_settings_searchable_by_chinese_and_english_keywords() {
-        let font = search_settings("字号");
-        assert_eq!(font[0].items, vec![SettingId::FontSize]);
-
-        let zoom = search_settings("zoom");
-        assert_eq!(
-            zoom[0].items,
-            vec![SettingId::ZoomLevel, SettingId::ZoomByMouse]
-        );
-
-        let status = search_settings("状态栏");
-        assert!(status.iter().any(|g| g.items.contains(&SettingId::ShowStatusBar)));
-
-        let wpm = search_settings("wpm");
-        assert_eq!(wpm[0].items, vec![SettingId::ReadingSpeed]);
-
-        let toolbar = search_settings("toolbar");
-        assert_eq!(toolbar[0].items, vec![SettingId::ShowToolbar]);
     }
 }

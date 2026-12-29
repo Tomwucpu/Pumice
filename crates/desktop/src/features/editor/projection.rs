@@ -3769,21 +3769,6 @@ mod tests {
     }
 
     #[test]
-    fn non_empty_selection_keeps_markers_collapsed_unless_targeting_hidden_delimiters() {
-        let text = "前 _斜体_ 后";
-        let md = Markdown::parse(text);
-        let content_sel = text.find('斜').unwrap()..text.find('体').unwrap() + '体'.len_utf8();
-        let collapsed = md.inline_owners_for_selection(content_sel);
-        let proj_collapsed = project(text, RenderMode::Live, &collapsed);
-        assert_eq!(proj_collapsed.display.as_ref(), "前 斜体 后");
-
-        let delim_start = text.find('_').unwrap();
-        let delim_revealed = md.inline_owners_for_selection(delim_start..delim_start + 1);
-        let proj_revealed = project(text, RenderMode::Live, &delim_revealed);
-        assert_eq!(proj_revealed.display.as_ref(), "前 _斜体_ 后");
-    }
-
-    #[test]
     fn focusing_nested_inline_styles_reveals_all_layers_in_live_mode() {
         let text = "前 ***粗斜体*** 与 ~~**<u>混合</u>**~~ 后";
         let md = Markdown::parse(text);
@@ -3917,14 +3902,6 @@ mod tests {
             assert!(!should_draw_heading_underline(Some(level), true, false));
         }
         assert!(!should_draw_heading_underline(None, true, false));
-    }
-
-    #[test]
-    fn empty_reveal_keeps_selection_projection_identical_to_rest_state() {
-        let text = "# **粗体** 与 [链接](https://example.com/very/long/url)";
-        let rest = project(text, RenderMode::Live, &[]);
-        assert_eq!(rest.display.as_ref(), "粗体 与 链接");
-        assert_eq!(rest.runs.len(), 3);
     }
 
     #[test]

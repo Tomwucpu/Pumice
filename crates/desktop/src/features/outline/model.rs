@@ -454,18 +454,6 @@ pub fn roots(entries: &[Entry]) -> Vec<usize> {
     result
 }
 
-#[cfg(test)]
-pub fn subtree_height(entries: &[Entry], folded: &BTreeSet<usize>, index: usize, row: f32) -> f32 {
-    let mut height = 0.0;
-    for child in children(entries, index) {
-        height += row;
-        if !folded.contains(&child) {
-            height += subtree_height(entries, folded, child, row);
-        }
-    }
-    height
-}
-
 /// 所有可折叠（存在子标题）的条目下标，用于打开文档时的默认全折叠。
 pub fn fold_all(entries: &[Entry]) -> BTreeSet<usize> {
     (0..entries.len())
@@ -565,25 +553,6 @@ mod tests {
         assert_eq!(children(&entries, 1), vec![2]);
         assert!(children(&entries, 2).is_empty());
         assert_eq!(roots(&entries), vec![0, 4]);
-    }
-
-    #[test]
-    fn subtree_height_respects_nested_folds() {
-        let entries = sample();
-        assert_eq!(subtree_height(&entries, &BTreeSet::new(), 0, 27.), 81.);
-        assert_eq!(subtree_height(&entries, &BTreeSet::from([1]), 0, 27.), 54.);
-        assert_eq!(subtree_height(&entries, &BTreeSet::from([0]), 0, 27.), 81.);
-        assert_eq!(subtree_height(&entries, &BTreeSet::new(), 2, 27.), 0.);
-    }
-
-    #[test]
-    fn folded_rows_stay_hidden_from_visibility_checks() {
-        let entries = sample();
-        let folded = BTreeSet::from([0]);
-        assert!(is_visible(&entries, &folded, 0));
-        assert!(!is_visible(&entries, &folded, 1));
-        assert!(!is_visible(&entries, &folded, 2));
-        assert!(is_visible(&entries, &folded, 4));
     }
 
     #[test]

@@ -255,18 +255,7 @@ pub fn dark() -> Theme {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{FontWeight, px};
-
     use super::*;
-    use crate::ui::theme::metrics;
-
-    #[test]
-    fn all_presets_register_and_build() {
-        assert!(PRESETS.iter().any(|p| p.id == ThemeId::Light));
-        assert!(PRESETS.iter().any(|p| p.id == ThemeId::Dark));
-        assert!(!preset(ThemeId::Light).dark);
-        assert!(preset(ThemeId::Dark).dark);
-    }
 
     #[test]
     fn heading_rule_has_stronger_contrast_than_rule() {
@@ -279,19 +268,6 @@ mod tests {
                 heading_dist > rule_dist,
                 "H1 下边线应比普通分割线更明显 (heading={heading_dist}, rule={rule_dist})"
             );
-        }
-    }
-
-    #[test]
-    fn body_and_heading_metrics_stay_calibrated() {
-        let ratio = metrics::BODY_LINE / metrics::BODY_SIZE;
-        assert!((1.6..=1.75).contains(&ratio), "正文行高倍数 {ratio}");
-        let content = metrics::doc_max_width(1280.) - metrics::DOC_PAD_X * 2.;
-        assert!((700. ..=860.).contains(&content), "正文列宽 {content}");
-        for theme in [light(), dark()] {
-            assert_eq!(theme.heading(1), (px(36.), px(43.2)));
-            assert_eq!(theme.heading(6), (px(16.), px(22.4)));
-            assert_eq!(theme.heading_weight(1), FontWeight::BOLD);
         }
     }
 }

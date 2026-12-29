@@ -325,7 +325,7 @@ impl EditorView {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_FENCE_SUGGESTIONS, extract_fence_query, lang_suggestions_with_limit};
+    use super::extract_fence_query;
 
     #[test]
     fn extract_fence_query_supports_ascii_and_cjk_fences() {
@@ -367,26 +367,5 @@ mod tests {
         // 空语言名或带额外空格参数时不弹出。
         assert!(extract_fence_query("```", 0..3, 3..3, '`', true, opts).is_none());
         assert!(extract_fence_query("```rust extra", 0..3, 3..13, '`', true, opts).is_none());
-    }
-
-    #[test]
-    fn fence_language_suggestions_prioritize_prefix_and_cap_to_eight() {
-        let py = lang_suggestions_with_limit("py", MAX_FENCE_SUGGESTIONS);
-        assert_eq!(py.first().copied(), Some("python"));
-
-        let s = lang_suggestions_with_limit("s", MAX_FENCE_SUGGESTIONS);
-        assert!(s.len() <= MAX_FENCE_SUGGESTIONS);
-        assert!(s.first().is_some_and(|lang| lang.starts_with('s')));
-
-        let mm = lang_suggestions_with_limit("mer", MAX_FENCE_SUGGESTIONS);
-        assert_eq!(mm, vec!["mermaid"]);
-
-        // 精确匹配 `java` 必须排在 `javascript` 之前；常用别名 `js` 首位命中 `javascript`。
-        let java = lang_suggestions_with_limit("java", MAX_FENCE_SUGGESTIONS);
-        assert_eq!(java.first().copied(), Some("java"));
-        assert_eq!(java.get(1).copied(), Some("javascript"));
-
-        let js = lang_suggestions_with_limit("js", MAX_FENCE_SUGGESTIONS);
-        assert_eq!(js.first().copied(), Some("javascript"));
     }
 }

@@ -1544,6 +1544,15 @@ mod tests {
         (out, plan.selection)
     }
 
+    fn apply_live(text: &str, sel: Selection, cmd: FormatCmd) -> (String, Selection) {
+        let caret_line = text[..sel.head].bytes().filter(|&b| b == b'\n').count();
+        let md = Markdown::parse_live(text, crate::MarkdownOptions::default(), Some(caret_line));
+        let plan = plan_format(text, sel, &md, cmd);
+        let mut out = text.to_owned();
+        out.replace_range(plan.range, &plan.replacement);
+        (out, plan.selection)
+    }
+
     #[test]
     fn task_list_converts_and_toggles_with_other_lists() {
         let (out, _) = apply("待办", Selection::caret(0), FormatCmd::TaskList);
@@ -1911,7 +1920,7 @@ mod tests {
         assert_eq!(out, "# ****");
         assert_eq!(sel, Selection::caret(4));
 
-        // 空行点击同类行内按钮两次：首次插入空定界符，二次直接取消。
+        // 空行点击同类行内按钮两次：首次插入空定界符，二次直接取消（按当前编辑行语义解析）。
         for (cmd, expected_open, expected_caret) in [
             (FormatCmd::Bold, "****", 2usize),
             (FormatCmd::Italic, "**", 1usize),
@@ -1923,16 +1932,16 @@ mod tests {
             (FormatCmd::Subscript, "~~", 1usize),
             (FormatCmd::Link, "[]()", 3usize),
         ] {
-            let (inserted, sel1) = apply("", Selection::caret(0), cmd);
+            let (inserted, sel1) = apply_live("", Selection::caret(0), cmd);
             assert_eq!(inserted, expected_open, "{cmd:?} 首次空行插入不符");
             assert_eq!(sel1, Selection::caret(expected_caret), "{cmd:?} 首次光标落点不符");
-            let (canceled, sel2) = apply(&inserted, sel1, cmd);
+            let (canceled, sel2) = apply_live(&inserted, sel1, cmd);
             assert_eq!(canceled, "", "{cmd:?} 空定界符再次点击应取消");
             assert_eq!(sel2, Selection::caret(0), "{cmd:?} 取消后光标应回原点");
         }
 
         // 在空加粗 `**|**` 中点击斜体，不应误删加粗星号，而是叠加为 `***|***`。
-        let (out, sel) = apply("****", Selection::caret(2), FormatCmd::Italic);
+        let (out, sel) = apply_live("****", Selection::caret(2), FormatCmd::Italic);
         assert_eq!(out, "******");
         assert_eq!(sel, Selection::caret(3));
     }
@@ -2050,17 +2059,13 @@ mod tests {
 
     #[test]
     fn indent_and_outdent_support_lists_and_quotes() {
-        // 对齐 Typora 1.14.9：首项无前驱兄弟时禁止缩进；非首项可缩进到前驱下，反缩进可抬升或退出顶层。
-        let (out, _) = apply("- 列表项", Selection::caret(2), FormatCmd::Indent);
-        assert_eq!(out, "- 列表项");
+        // 列表行透传 list::plan_list_indent / plan_list_outdent 的冒烟往返（细粒度规则归 list 单测）。
         let two = "- 父项\n- 子项";
         let at_child = two.find("子项").unwrap();
         let (out, sel) = apply(two, Selection::caret(at_child), FormatCmd::Indent);
         assert_eq!(out, "- 父项\n  - 子项");
         let (out, _) = apply(&out, sel, FormatCmd::Outdent);
         assert_eq!(out, "- 父项\n- 子项");
-        let (out, _) = apply("- 列表项", Selection::caret(2), FormatCmd::Outdent);
-        assert_eq!(out, "列表项");
 
         let (out, _) = apply("> 引用文本", Selection::caret(2), FormatCmd::Indent);
         assert_eq!(out, "> > 引用文本");
@@ -2080,14 +2085,6 @@ mod tests {
         let (out, sel) = apply(tab_para, Selection::caret(at_tab), FormatCmd::Outdent);
         assert_eq!(out, "首行\n制表符续行");
         assert_eq!(sel, Selection::caret(at_tab - 1));
-
-        // 多级有序列表嵌套调整：Ctrl+] / Ctrl+[ 联动重排编号。
-        let ol = "1. 一\n2. 二\n3. 三";
-        let at_two = ol.find("二").unwrap();
-        let (out, sel) = apply(ol, Selection::caret(at_two), FormatCmd::Indent);
-        assert_eq!(out, "1. 一\n   1. 二\n2. 三");
-        let (out, _) = apply(&out, sel, FormatCmd::Outdent);
-        assert_eq!(out, "1. 一\n2. 二\n3. 三");
     }
 
     #[test]

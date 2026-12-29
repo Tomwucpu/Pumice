@@ -86,14 +86,17 @@ mod tests {
 
     #[test]
     fn old_timestamps_format_calendar_dates() {
+        // 1_760_000_000 对应 UTC 2025/10/09。
         let now = UNIX_EPOCH + Duration::from_secs(1_760_000_000);
         // 超过一年前的日期带年份，同年内只显示月/日。
         let older_year = now - Duration::from_secs(400 * 86_400);
-        let formatted_old = format_relative_time(older_year, now);
-        assert_eq!(formatted_old.matches('/').count(), 2);
+        assert_eq!(format_relative_time(older_year, now), "2024/09/04");
 
         let same_year = now - Duration::from_secs(20 * 86_400);
-        let formatted_same = format_relative_time(same_year, now);
-        assert_eq!(formatted_same.matches('/').count(), 1);
+        assert_eq!(format_relative_time(same_year, now), "09/19");
+
+        // 闰年闰日（2024-02-29 00:00:00 UTC = 1_709_164_800）校验 civil_from_days 闰年边界。
+        let leap_day = UNIX_EPOCH + Duration::from_secs(1_709_164_800);
+        assert_eq!(format_relative_time(leap_day, now), "2024/02/29");
     }
 }

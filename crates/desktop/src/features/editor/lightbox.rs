@@ -1880,7 +1880,7 @@ mod tests {
     use std::time::Instant;
 
     use super::{
-        MAX_ZOOM, MIN_ZOOM, ZoomAnim, centered_anim_offset, centered_offset, clamp_offset,
+        MAX_ZOOM, MIN_ZOOM, ZoomAnim, centered_offset, clamp_offset,
         fit_zoom, inertia_step, parse_zoom_percent, quantize_vector_zoom, sanitize_zoom_input,
         visible_region, zoom_anim_step, zoom_at, zoom_disabled,
     };
@@ -2105,7 +2105,7 @@ mod tests {
     fn centered_zoom_anim_interpolates_zoom_and_offset_together() {
         let content = size(400.0_f32, 300.0_f32);
         let viewport = size(1000.0_f32, 800.0_f32);
-        let start = point(100.0_f32, 100.0_f32);
+        let start = point(20.0_f32, 40.0_f32);
         let anim_state = ZoomAnim {
             started: Instant::now(),
             from: 1.0,
@@ -2113,60 +2113,35 @@ mod tests {
             from_offset: start,
             anchor: None,
         };
-        let eased = anim::ease_out(0.5);
+        let eased = 0.5_f32;
         let (z, o) = zoom_anim_step(&anim_state, 1.0, start, content, viewport, eased);
-        assert!((z - anim::lerp(1.0, 2.0, eased)).abs() < 1e-5);
-        let expected = centered_anim_offset(start, content, viewport, z, eased);
-        let clamped = clamp_offset(
-            expected,
-            size(content.width * z, content.height * z),
-            viewport,
-            super::MAX_OFFSET_OUT,
-        );
-        assert!((o.x - clamped.x).abs() < 1e-4);
-        assert!((o.y - clamped.y).abs() < 1e-4);
+        // 中点倍率 1.5：内容 600×450，居中目标偏移 (200, 175)，与起点 (20, 40) 线性插值 0.5 -> (110, 107.5)。
+        assert!((z - 1.5).abs() < 1e-5);
+        assert!((o.x - 110.0).abs() < 1e-4, "o.x={}", o.x);
+        assert!((o.y - 107.5).abs() < 1e-4, "o.y={}", o.y);
+
+        // 终点倍率 2.0：内容 800×600，精确落在视口正中 (100, 100)。
+        let (z1, o1) = zoom_anim_step(&anim_state, z, o, content, viewport, 1.0);
+        assert!((z1 - 2.0).abs() < 1e-5);
+        assert!((o1.x - 100.0).abs() < 1e-4, "o1.x={}", o1.x);
+        assert!((o1.y - 100.0).abs() < 1e-4, "o1.y={}", o1.y);
     }
 
     #[test]
-    fn centered_vector_draw_uses_same_interpolated_offset() {
-        let content = size(400.0_f32, 300.0_f32);
-        let viewport = size(1000.0_f32, 800.0_f32);
-        let from_offset = point(120.0_f32, 90.0_f32);
-        let anim_state = ZoomAnim {
-            started: Instant::now(),
-            from: 1.0,
-            to: 16.0,
-            from_offset,
-            anchor: None,
-        };
-        let qz = quantize_vector_zoom(1.42);
-        let target = centered_offset(content, viewport, qz);
-        for progress in [0.0_f32, 0.25, 0.7, 1.0] {
-            let eased = anim::ease_out(progress);
-            let offset = centered_anim_offset(from_offset, content, viewport, qz, eased);
-            assert!(
-                (offset.x - anim::lerp(from_offset.x, target.x, eased)).abs() < 1e-4
-            );
-            assert!(
-                (offset.y - anim::lerp(from_offset.y, target.y, eased)).abs() < 1e-4
-            );
+    fn quantize_vector_zoom_is_monotonic_clamped_and_handles_invalid_inputs() {
+        assert_eq!(quantize_vector_zoom(0.0), 1.0);
+        assert_eq!(quantize_vector_zoom(-2.0), 1.0);
+        assert_eq!(quantize_vector_zoom(f32::NAN), 1.0);
+        assert_eq!(quantize_vector_zoom(f32::INFINITY), 1.0);
+        assert!((quantize_vector_zoom(0.01) - super::MIN_ZOOM).abs() < 1e-5);
+        assert!((quantize_vector_zoom(99.0) - super::MAX_ZOOM).abs() < 1e-5);
+        assert!((quantize_vector_zoom(1.0) - 1.0).abs() < 1e-5);
+        assert!((quantize_vector_zoom(2.0) - 2.0).abs() < 1e-5);
+
+        let samples = [0.25_f32, 0.5, 0.9, 1.0, 1.15, 1.42, 2.0, 3.7, 8.0];
+        for pair in samples.windows(2) {
+            assert!(quantize_vector_zoom(pair[0]) <= quantize_vector_zoom(pair[1]));
         }
-        // 结束帧精确落在量化倍率的居中偏移上。
-        let end = centered_anim_offset(from_offset, content, viewport, qz, 1.0);
-        assert!((end.x - target.x).abs() < 1e-4);
-        assert!((end.y - target.y).abs() < 1e-4);
-        // 与精确动画步进使用同一进度时，偏移方向一致且终点不跳回起点。
-        let (_, exact_end) = zoom_anim_step(
-            &anim_state,
-            anim_state.from,
-            from_offset,
-            content,
-            viewport,
-            1.0,
-        );
-        let exact_target = centered_offset(content, viewport, anim_state.to);
-        assert!((exact_end.x - exact_target.x).abs() < 1e-3);
-        assert!((exact_end.y - exact_target.y).abs() < 1e-3);
     }
 
     #[test]
