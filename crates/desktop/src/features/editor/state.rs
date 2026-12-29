@@ -1445,18 +1445,31 @@ pub(super) fn sync_block_tree_for_live_mode(
     let parsed_stale = *parsed_generation != generation || *parsed_revision != rev;
 
     if large_plain {
-        let mut tree_rebuilt = false;
-        if tree_rev_stale {
+        let prefix_rebuilt = tree_rev_stale || *parsed_generation != generation;
+        if prefix_rebuilt {
             let text = doc.snapshot().to_string();
-            *block_tree = BlockTree::build_fast_plain(&text, None, metrics, open_details);
+            // 用当前文档重新解析有界前缀，让前缀内的编辑和后面的纯行部分都使用新偏移。
+            let cut = prefix_boundary(&text, SYNC_PARSE_LIMIT);
+            *parsed = Markdown::parse_with(&text[..cut], options);
+            *parsed_generation = generation;
+            *outline = parsed
+                .headings
+                .iter()
+                .map(|heading| OutlineEntry {
+                    level: heading.level,
+                    title: heading.title.clone(),
+                    start: heading.range.start,
+                })
+                .collect();
+            let prefix = (cut > 0).then_some((&*parsed, cut));
+            *block_tree = BlockTree::build_fast_plain(&text, prefix, metrics, open_details);
             *block_tree_generation = generation;
             *block_tree_revision = rev;
             *block_tree_parsed_revision = *parsed_revision;
-            tree_rebuilt = true;
         }
         return LiveSyncOutcome {
-            parsed_updated: false,
-            tree_rebuilt,
+            parsed_updated: prefix_rebuilt,
+            tree_rebuilt: prefix_rebuilt,
             needs_async_parse: *parsed_revision != rev,
         };
     }
@@ -2183,18 +2196,31 @@ mod tests {
         assert_eq!(btr_m, doc_m.revision());
         assert_eq!(btp_m, pr_m);
 
-        // 3. large_plain 模式：源码编辑后重建纯行块树并刷新版本戳。
-        let mut doc_l = Document::new("行1\n行2\n");
-        let mut parsed_l = Markdown::default();
-        let mut bt_l = BlockTree::build_fast_plain("行1\n行2\n", None, &metrics, &open);
+        // 3. large_plain 模式：在解析前缀之后编辑，前缀中的标题和 HTML 卡片仍可见。
+        let large = format!(
+            "# 前缀标题\n\n<div>预览</div>\n\n{}",
+            "尾\n".repeat(super::FULL_PARSE_MAX_LINES)
+        );
+        let cut = pumice_core::prefix_boundary(&large, super::SYNC_PARSE_LIMIT);
+        let mut doc_l = Document::new(&large);
+        assert!(doc_l.line_count() > super::FULL_PARSE_MAX_LINES);
+        let mut parsed_l = Markdown::parse_with(&large[..cut], opts);
+        let mut bt_l = BlockTree::build_fast_plain(&large, Some((&parsed_l, cut)), &metrics, &open);
         let mut pr_l = u64::MAX;
-        let mut pg_l = u64::MAX;
+        let mut pg_l = 3;
         let mut btg_l = 3u64;
         let mut btr_l = doc_l.revision();
         let mut btp_l = u64::MAX;
         let mut outline_l = Vec::new();
         let mut stats_l = DocStats::default();
-        doc_l.edit(0..0, "\n", Selection::caret(0), Selection::caret(1));
+        let tail = doc_l.len();
+        assert!(tail > cut);
+        doc_l.edit(
+            tail..tail,
+            "新增\n",
+            Selection::caret(tail),
+            Selection::caret(tail + "新增\n".len()),
+        );
         let outcome_l = super::sync_block_tree_for_live_mode(
             &doc_l,
             3,
@@ -2214,6 +2240,13 @@ mod tests {
             &mut btp_l,
         );
         assert!(outcome_l.tree_rebuilt);
+        assert!(outcome_l.parsed_updated);
         assert_eq!(btr_l, doc_l.revision());
+        assert_eq!(outline_l[0].title, "前缀标题");
+        assert!(
+            bt_l.items
+                .iter()
+                .any(|item| item.kind == TopBlockKind::Html)
+        );
     }
 }

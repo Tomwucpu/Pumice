@@ -15,7 +15,8 @@ use super::{
     html_edit::{CachedSvgGraphic, hash_raw_svg, html_error_text},
     html_parse::{
         CssLength, HtmlAlign, HtmlDisplay, HtmlElement, HtmlNode, HtmlStyle, HtmlText,
-        HtmlTextSpan, HtmlTree, HtmlVAlign,
+        HtmlTextSpan, HtmlTree, HtmlVAlign, find_tag_end, parse_open_tag,
+        strip_html_quote_prefixes,
     },
     picture::{self, PictureHost},
     svg_raster,
@@ -101,6 +102,8 @@ struct RenderCtx<'a> {
     editor: &'a EditorView,
     entity: &'a Entity<EditorView>,
     raw_src: &'a str,
+    quote_depth: usize,
+    svg_error: Option<String>,
     theme: Theme,
     avail_w: f32,
     measure_only: bool,
@@ -127,6 +130,7 @@ pub(super) fn render_html_tree(
     entity: &Entity<EditorView>,
     tree: &HtmlTree,
     raw_src: &str,
+    quote_depth: usize,
     block_start: usize,
     avail_w: f32,
     theme: Theme,
@@ -135,12 +139,14 @@ pub(super) fn render_html_tree(
     selection_color: Hsla,
     link_clicked: Rc<Cell<bool>>,
     cx: &App,
-) -> (AnyElement, HtmlBlockSegments) {
+) -> (AnyElement, HtmlBlockSegments, Option<String>) {
     let layout_sink = Rc::new(RefCell::new(Vec::new()));
     let mut ctx = RenderCtx {
         editor,
         entity,
         raw_src,
+        quote_depth,
+        svg_error: None,
         theme,
         avail_w: avail_w.max(64.0),
         measure_only,
@@ -161,7 +167,7 @@ pub(super) fn render_html_tree(
         .gap(px(6.))
         .children(children)
         .into_any_element();
-    (el, layout_sink)
+    (el, layout_sink, ctx.svg_error)
 }
 
 fn is_inline_element(el: &HtmlElement) -> bool {
@@ -250,9 +256,7 @@ fn flush_inline_run(
         return;
     }
 
-    let contains_embedded = buf.iter().any(|n| {
-        node_contains_tag(n, "img") || node_contains_tag(n, "ruby") || node_contains_tag(n, "svg")
-    });
+    let contains_embedded = buf.iter().any(|n| node_contains_embed(n));
     if contains_embedded {
         let non_ws_count = buf.iter().filter(|n| !is_whitespace_text(n)).count();
         let single_svg = non_ws_count == 1
@@ -273,34 +277,21 @@ fn flush_inline_run(
         } else if inherit.align == Some(HtmlAlign::Right) {
             row = row.justify_end();
         }
-        let mut text_seg: Vec<&HtmlNode> = Vec::new();
+        let mut parts = Vec::new();
+        let mut text = InlineBuilder::new(ctx.theme);
         for node in buf.drain(..) {
-            if let HtmlNode::Element(el) = node
-                && (el.tag == "img" || el.tag == "ruby" || el.tag == "svg")
-            {
-                if !text_seg.is_empty() && !text_seg.iter().all(|n| is_whitespace_text(n)) {
-                    row = row.child(render_inline_text_group_inline(&text_seg, inherit, ctx));
-                }
-                text_seg.clear();
-                if el.tag == "img" {
-                    row = row.child(render_html_img(el, inherit, true, ctx, cx));
-                } else if el.tag == "svg" {
-                    row = row.child(render_html_svg(el, inherit, true, ctx));
-                } else {
-                    row = row.child(render_html_ruby(el, inherit));
-                }
-            } else {
-                text_seg.push(node);
-            }
+            collect_inline_parts(node, inherit, None, &mut text, &mut parts);
         }
-        if !text_seg.is_empty() && !text_seg.iter().all(|n| is_whitespace_text(n)) {
-            row = row.child(render_inline_text_group_inline(
-                &text_seg,
-                inherit,
-                cx_unused(ctx),
-            ));
-        }
-        out.push(row.into_any_element());
+        flush_inline_text(&mut text, &mut parts);
+        let children = parts.into_iter().map(|part| match part {
+            InlinePart::Text(text) => render_inline_part_text(text, inherit),
+            InlinePart::Embed(el, style, href) => match el.tag.as_str() {
+                "img" => render_html_img(el, style, true, ctx, cx),
+                "ruby" => render_html_ruby(el, style),
+                _ => render_inline_svg(el, style, href, ctx),
+            },
+        });
+        out.push(row.children(children).into_any_element());
         return;
     }
 
@@ -308,17 +299,121 @@ fn flush_inline_run(
     out.push(render_inline_text_group(&nodes, inherit, ctx));
 }
 
-fn cx_unused<'a, 'b>(ctx: &'a mut RenderCtx<'b>) -> &'a mut RenderCtx<'b> {
-    ctx
-}
-
-fn node_contains_tag(node: &HtmlNode, tag: &str) -> bool {
+fn node_contains_embed(node: &HtmlNode) -> bool {
     match node {
         HtmlNode::Text(_) => false,
         HtmlNode::Element(el) => {
-            el.tag == tag || el.children.iter().any(|c| node_contains_tag(c, tag))
+            el.style.display != Some(HtmlDisplay::None)
+                && el.tag != "rp"
+                && (matches!(el.tag.as_str(), "img" | "ruby" | "svg")
+                    || el.children.iter().any(node_contains_embed))
         }
     }
+}
+
+enum InlinePart<'a> {
+    Text(InlineBuilder),
+    Embed(&'a HtmlElement, TextInherit, Option<&'a str>),
+}
+
+/// 按源码顺序拆开文本段与嵌入元素，把外层行内样式传递给嵌套 SVG。
+fn collect_inline_parts<'a>(
+    node: &'a HtmlNode,
+    inherit: TextInherit,
+    href: Option<&'a str>,
+    text: &mut InlineBuilder,
+    parts: &mut Vec<InlinePart<'a>>,
+) {
+    let HtmlNode::Element(el) = node else {
+        text.collect(node, inherit, href);
+        return;
+    };
+    if el.style.display == Some(HtmlDisplay::None) || el.tag == "rp" {
+        return;
+    }
+    match el.tag.as_str() {
+        "br" => text.collect(node, inherit, href),
+        "img" | "ruby" | "svg" => {
+            flush_inline_text(text, parts);
+            parts.push(InlinePart::Embed(el, inherit, href));
+        }
+        _ => {
+            let (style, href) = inline_style(el, inherit, href, text.theme);
+            for child in &el.children {
+                collect_inline_parts(child, style, href, text, parts);
+            }
+        }
+    }
+}
+
+fn render_inline_svg(
+    el: &HtmlElement,
+    inherit: TextInherit,
+    href: Option<&str>,
+    ctx: &mut RenderCtx<'_>,
+) -> AnyElement {
+    let graphic = render_html_svg(el, inherit, true, ctx);
+    let Some(url) = href.filter(|url| !url.trim().is_empty() && !ctx.measure_only) else {
+        return graphic;
+    };
+    let url = url.to_owned();
+    let owner = ctx.entity.clone();
+    div()
+        .id(("html-svg-link", ctx.next_seed()))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| {
+            owner.update(cx, |this, cx| open_html_link(this, &url, window, cx));
+        })
+        .child(graphic)
+        .into_any_element()
+}
+
+fn inline_style<'a>(
+    el: &'a HtmlElement,
+    inherit: TextInherit,
+    href: Option<&'a str>,
+    theme: Theme,
+) -> (TextInherit, Option<&'a str>) {
+    let mut next = inherit.merge_inline(&el.style);
+    let mut next_href = href;
+    match el.tag.as_str() {
+        "strong" | "b" => next.bold = true,
+        "em" | "i" => next.italic = true,
+        "u" | "ins" | "abbr" => next.underline = true,
+        "s" | "del" | "strike" => next.strikethrough = true,
+        "code" | "kbd" => {
+            next.mono = true;
+            if next.bg.is_none() {
+                next.bg = Some(theme.markdown.inline_code_bg.into());
+            }
+        }
+        "mark" => {
+            if next.bg.is_none() {
+                next.bg = Some(theme.markdown.mark_bg.into());
+            }
+            if el.style.color.is_none() {
+                next.color = theme.markdown.mark_fg.into();
+            }
+        }
+        "small" | "sup" | "sub" => {
+            if el.style.font_size.is_none() {
+                next.font_size = (inherit.font_size * 0.82).max(10.5);
+            }
+        }
+        "big" => {
+            if el.style.font_size.is_none() {
+                next.font_size = inherit.font_size * 1.18;
+            }
+        }
+        "a" => {
+            if let Some(url) = el.attr("href") {
+                next_href = Some(url);
+            }
+        }
+        _ => {}
+    }
+    (next, next_href)
 }
 
 struct InlineBuilder {
@@ -330,6 +425,16 @@ struct InlineBuilder {
 }
 
 impl InlineBuilder {
+    fn new(theme: Theme) -> Self {
+        Self {
+            text: String::new(),
+            runs: Vec::new(),
+            links: Vec::new(),
+            src_map: Vec::new(),
+            theme,
+        }
+    }
+
     fn push_src_span(&mut self, local: Range<usize>, source: Range<usize>) {
         if local.is_empty() {
             return;
@@ -449,46 +554,8 @@ impl InlineBuilder {
                     self.push_src_span(start..self.text.len(), el.source.clone());
                     return;
                 }
-                let mut next = inherit.merge_inline(&el.style);
-                let mut next_href = href;
-                match el.tag.as_str() {
-                    "strong" | "b" => next.bold = true,
-                    "em" | "i" => next.italic = true,
-                    "u" | "ins" => next.underline = true,
-                    "abbr" => next.underline = true,
-                    "s" | "del" | "strike" => next.strikethrough = true,
-                    "code" | "kbd" => {
-                        next.mono = true;
-                        if next.bg.is_none() {
-                            next.bg = Some(self.theme.markdown.inline_code_bg.into());
-                        }
-                    }
-                    "mark" => {
-                        if next.bg.is_none() {
-                            next.bg = Some(self.theme.markdown.mark_bg.into());
-                        }
-                        if el.style.color.is_none() {
-                            next.color = self.theme.markdown.mark_fg.into();
-                        }
-                    }
-                    "small" | "sup" | "sub" => {
-                        if el.style.font_size.is_none() {
-                            next.font_size = (inherit.font_size * 0.82).max(10.5);
-                        }
-                    }
-                    "big" => {
-                        if el.style.font_size.is_none() {
-                            next.font_size = inherit.font_size * 1.18;
-                        }
-                    }
-                    "a" => {
-                        if let Some(url) = el.attr("href") {
-                            next_href = Some(url);
-                        }
-                    }
-                    _ => {}
-                }
-        for child in &el.children {
+                let (next, next_href) = inline_style(el, inherit, href, self.theme);
+                for child in &el.children {
                     self.collect(child, next, next_href);
                 }
             }
@@ -531,25 +598,18 @@ impl InlineBuilder {
     }
 }
 
-fn render_inline_text_group_inline(
-    nodes: &[&HtmlNode],
-    inherit: TextInherit,
-    ctx: &mut RenderCtx<'_>,
-) -> AnyElement {
-    let mut builder = InlineBuilder {
-        text: String::new(),
-        runs: Vec::new(),
-        links: Vec::new(),
-        src_map: Vec::new(),
-        theme: ctx.theme,
-    };
-    for node in nodes {
-        builder.collect(node, inherit, None);
-    }
+fn flush_inline_text(builder: &mut InlineBuilder, parts: &mut Vec<InlinePart<'_>>) {
     builder.finish();
-    if builder.text.is_empty() {
-        return div().w_0().into_any_element();
+    if !builder.text.is_empty() {
+        let theme = builder.theme;
+        parts.push(InlinePart::Text(std::mem::replace(
+            builder,
+            InlineBuilder::new(theme),
+        )));
     }
+}
+
+fn render_inline_part_text(builder: InlineBuilder, inherit: TextInherit) -> AnyElement {
     let line_height = px((inherit.font_size * 1.55).max(20.0));
     div()
         .text_size(px(inherit.font_size))
@@ -1957,81 +2017,26 @@ fn rgba_to_hex(color: Rgba) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
-/// ASCII 大小写不敏感替换字符串中的 `currentColor` 为主题前景 `#rrggbb`。
-fn replace_current_color(src: &str, hex: &str) -> String {
-    const NEEDLE: &[u8] = b"currentcolor";
-    let bytes = src.as_bytes();
-    if bytes.len() < NEEDLE.len() {
-        return src.to_owned();
-    }
-    let mut out = String::with_capacity(src.len());
-    let mut i = 0usize;
-    let mut last = 0usize;
-    while i + NEEDLE.len() <= bytes.len() {
-        if bytes[i..i + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE) {
-            out.push_str(&src[last..i]);
-            out.push_str(hex);
-            i += NEEDLE.len();
-            last = i;
-        } else {
-            i += 1;
-        }
-    }
-    out.push_str(&src[last..]);
-    out
-}
-
-/// 为裸 `<svg>` 补齐缺失的 `xmlns="http://www.w3.org/2000/svg"` 并替换 `currentColor`。
+/// 仅为根元素补齐缺失的命名空间和继承色，由 SVG 自行解析 `currentColor`。
 fn prepare_svg_source(raw: &str, fg_hex: &str) -> String {
-    let trimmed = raw.trim();
-    let replaced = replace_current_color(trimmed, fg_hex);
-    let Some(lt) = replaced.find('<') else {
-        return replaced;
+    let raw = raw.trim();
+    let Some(end) = find_tag_end(raw) else {
+        return raw.to_owned();
     };
-    let tail = &replaced[lt..];
-    let bytes = tail.as_bytes();
-    let mut quote: Option<u8> = None;
-    let mut gt_rel = None;
-    for (idx, &b) in bytes.iter().enumerate().skip(1) {
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
-            }
-        } else if matches!(b, b'"' | b'\'') {
-            quote = Some(b);
-        } else if b == b'>' {
-            gt_rel = Some(idx);
-            break;
-        }
+    let open_tag = raw[..end].trim_end();
+    let attr_end = open_tag.strip_suffix('/').unwrap_or(open_tag).len();
+    let (_, attrs) = parse_open_tag(&raw[1..attr_end]);
+    let mut out = String::with_capacity(raw.len() + 52);
+    out.push_str(&raw[..attr_end]);
+    if !attrs.iter().any(|(name, _)| name == "xmlns") {
+        out.push_str(r#" xmlns="http://www.w3.org/2000/svg""#);
     }
-    let Some(gt_rel) = gt_rel else {
-        return replaced;
-    };
-    let open_tag = &tail[..gt_rel];
-    let has_xmlns = {
-        let lower = open_tag.to_ascii_lowercase();
-        lower
-            .match_indices("xmlns")
-            .any(|(pos, _)| {
-                let before_ok = pos == 0
-                    || lower.as_bytes()[pos - 1].is_ascii_whitespace();
-                let after = lower[pos + 5..].trim_start();
-                before_ok && after.starts_with('=')
-            })
-    };
-    if has_xmlns {
-        return replaced;
+    if !attrs.iter().any(|(name, _)| name == "color") {
+        out.push_str(" color=\"");
+        out.push_str(fg_hex);
+        out.push('"');
     }
-    let insert_at = if open_tag.trim_end().ends_with('/') {
-        let slash_rel = open_tag.rfind('/').unwrap_or(gt_rel);
-        lt + slash_rel
-    } else {
-        lt + gt_rel
-    };
-    let mut out = String::with_capacity(replaced.len() + 36);
-    out.push_str(&replaced[..insert_at]);
-    out.push_str(r#" xmlns="http://www.w3.org/2000/svg""#);
-    out.push_str(&replaced[insert_at..]);
+    out.push_str(&raw[attr_end..]);
     out
 }
 
@@ -2080,6 +2085,7 @@ fn rasterize_raw_svg(
         image: raster.image,
         width,
         height,
+        byte_len: raster.byte_len,
     })
 }
 
@@ -2124,10 +2130,11 @@ fn render_html_svg(
     inline: bool,
     ctx: &mut RenderCtx<'_>,
 ) -> AnyElement {
-    let Some(raw) = ctx.raw_src.get(el.outer_range.clone()).filter(|s| !s.trim().is_empty()) else {
-        return html_error_text("SVG 源码区间无效".to_owned(), ctx.theme);
+    let Some(raw) = ctx.raw_src.get(el.outer_range.clone()) else {
+        return render_svg_error(ctx, "SVG 源码区间无效".to_owned());
     };
-    let raw_trimmed = raw.trim();
+    let xml = strip_html_quote_prefixes(raw, ctx.quote_depth, false);
+    let raw_trimmed = xml.trim();
     let fg_hex = rgba_to_hex(inherit.color.into());
     let raw_hash = hash_raw_svg(raw_trimmed);
     let mut hasher = DefaultHasher::new();
@@ -2152,7 +2159,7 @@ fn render_html_svg(
 
     let graphic = match result {
         Ok(graphic) => graphic,
-        Err(err) => return html_error_text(err, ctx.theme),
+        Err(err) => return render_svg_error(ctx, err),
     };
     let (disp_w, disp_h) =
         compute_svg_display_size(graphic.width, graphic.height, &el.style, ctx.avail_w, inline);
@@ -2170,6 +2177,12 @@ fn render_html_svg(
         };
         wrap.child(image_el).into_any_element()
     }
+}
+
+fn render_svg_error(ctx: &mut RenderCtx<'_>, error: String) -> AnyElement {
+    // 编辑态利用首个光栅化错误进入现有预览宽限，折叠态仍可在对应图形位置显示错误。
+    ctx.svg_error.get_or_insert_with(|| error.clone());
+    html_error_text(error, ctx.theme)
 }
 
 fn extract_media_src<'a>(el: &'a HtmlElement) -> &'a str {
@@ -2705,12 +2718,12 @@ mod tests {
 
     #[test]
     fn raw_svg_normalization_and_resvg_rasterization() {
-        // 1. 缺 xmlns 时自动补齐，并替换大小写不敏感 currentColor。
+        // 缺少命名空间时补齐，并用根元素的继承色解析绘制属性。
         let raw = r#"<svg width="80" height="40" viewBox="0 0 80 40"><rect width="80" height="40" fill="currentColor"/></svg>"#;
         let prepared = super::prepare_svg_source(raw, "#12ab34");
         assert!(prepared.contains(r#"xmlns="http://www.w3.org/2000/svg""#));
-        assert!(prepared.contains(r##"fill="#12ab34""##));
-        assert!(!prepared.to_ascii_lowercase().contains("currentcolor"));
+        assert!(prepared.contains(r##"color="#12ab34""##));
+        assert!(prepared.contains(r#"fill="currentColor""#));
 
         // 2. 已有 xmlns 时不重复注入。
         let with_ns = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle cx="10" cy="10" r="8"/></svg>"#;
@@ -2738,5 +2751,63 @@ mod tests {
         let (block_w, block_h) = super::compute_svg_display_size(1200.0, 600.0, &style, 600.0, false);
         assert!((block_w - 600.0).abs() < 0.01);
         assert!((block_h - 300.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn current_color_preserves_svg_text_and_author_colors() {
+        let raw = r#"<svg width="20" height="10" color="red"><rect id="currentColor" width="10" height="10" fill="currentColor"/><g style="color:blue"><rect x="10" width="10" height="10" fill="currentColor"/></g><text>currentColor</text></svg>"#;
+        let prepared = super::prepare_svg_source(raw, "#12ab34");
+        assert!(prepared.contains(r#"id="currentColor""#));
+        assert!(prepared.contains("<text>currentColor</text>"));
+        let tree = resvg::usvg::Tree::from_str(&prepared, &Default::default()).unwrap();
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(20, 10).unwrap();
+        resvg::render(&tree, Default::default(), &mut pixmap.as_mut());
+        let red = pixmap.pixel(4, 4).unwrap();
+        let blue = pixmap.pixel(14, 4).unwrap();
+        assert_eq!((red.red(), red.green(), red.blue()), (255, 0, 0));
+        assert_eq!((blue.red(), blue.green(), blue.blue()), (0, 0, 255));
+    }
+
+    #[test]
+    fn quoted_svg_keeps_dimensions_and_original_outer_range() {
+        let src = "<svg\r\n> >   width=\"80\" height=\"40\" viewBox=\"0 0 80 40\">\r\n>> <rect width=\"10\" height=\"10\"/>\r\n> > </svg>";
+        let masked = super::strip_html_quote_prefixes(src, 2, true);
+        let tree = parse_html_fragment(&masked).unwrap();
+        let HtmlNode::Element(svg) = &tree.nodes[0] else {
+            panic!("未找到 SVG 元素");
+        };
+        assert_eq!(&src[svg.outer_range.clone()], src);
+        let xml = super::strip_html_quote_prefixes(&src[svg.outer_range.clone()], 2, false);
+        assert!(!xml.contains("\n>"));
+        let mut fonts = super::svg_raster::FontState::new_sandboxed();
+        let graphic = super::rasterize_raw_svg(&xml, "#123456", &mut fonts).unwrap();
+        assert_eq!((graphic.width, graphic.height), (80.0, 40.0));
+    }
+
+    #[test]
+    fn nested_inline_svg_keeps_order_inherited_color_and_link() {
+        let tree = parse_html_fragment(r##"前<span style="color:#f00"><a href="#section"><svg width="20" height="10"/></a></span>后"##).unwrap();
+        let theme = dark();
+        let inherit = TextInherit::root(theme, super::EditorScale::default());
+        let mut text = InlineBuilder::new(theme);
+        let mut parts = Vec::new();
+        for node in &tree.nodes {
+            super::collect_inline_parts(node, inherit, None, &mut text, &mut parts);
+        }
+        super::flush_inline_text(&mut text, &mut parts);
+        let [
+            super::InlinePart::Text(before),
+            super::InlinePart::Embed(svg, style, href),
+            super::InlinePart::Text(after),
+        ] = parts.as_slice()
+        else {
+            panic!("嵌套 SVG 应出现在前后文本之间");
+        };
+        assert_eq!(before.text, "前");
+        assert_eq!(after.text, "后");
+        assert_eq!(svg.tag, "svg");
+        assert_eq!(*href, Some("#section"));
+        let color = super::rgba_to_hex(style.color.into());
+        assert_eq!(color, "#ff0000");
     }
 }

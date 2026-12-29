@@ -55,7 +55,7 @@ impl EmptyListSentinelMap {
 
 /// 校验缩进超过 3 列的空/裸列表项是否归属有效祖先列表链（逐级满足 `parent.content_col <= child <= parent.content_col + 3` 直到 `<= 3`），
 /// 允许跳过松散列表的单个空行，避免将 4 空格缩进代码块内的 `- ` 误识别为嵌套列表项。
-pub(super) fn has_valid_list_ancestor_chain(
+fn has_valid_list_ancestor_chain(
     lines: &[(usize, &str)],
     rel_line: usize,
     quote: &str,
@@ -548,7 +548,7 @@ fn empty_bold_content_offset(body: &str) -> Option<usize> {
 }
 
 /// 判断切片（已剥离前导 0–3 空格）是否为 CommonMark ASCII 水平分割线（3+ 同款 `-`/`*`/`_`，中间仅允许空格或 Tab）。
-fn is_ascii_thematic_break(after_indent: &str) -> bool {
+pub(super) fn is_ascii_thematic_break(after_indent: &str) -> bool {
     let Some(&first) = after_indent.as_bytes().first() else {
         return false;
     };

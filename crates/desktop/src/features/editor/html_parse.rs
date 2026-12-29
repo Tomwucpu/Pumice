@@ -1,6 +1,6 @@
 //! 容错 HTML 片段解析器与内联 CSS 子集解析（支持 `#hex`、`rgb()`/`rgba()` 与常用排版样式）。
 
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct HtmlColor {
@@ -255,6 +255,39 @@ fn decode_entity_name(entity: &str) -> Option<String> {
         return char::from_u32(code).map(|ch| ch.to_string());
     }
     None
+}
+
+/// 只剥离 Markdown 容器层的引用记号，保留 SVG 内同一行的额外缩进和大于号。
+pub(super) fn strip_html_quote_prefixes(
+    input: &str,
+    quote_depth: usize,
+    preserve_offsets: bool,
+) -> Cow<'_, str> {
+    if quote_depth == 0 || !input.contains('\n') {
+        return Cow::Borrowed(input);
+    }
+    let mut output = String::with_capacity(input.len());
+    let mut lines = input.split_inclusive('\n');
+    output.push_str(lines.next().unwrap_or_default());
+    for line in lines {
+        let mut skip = 0;
+        for _ in 0..quote_depth {
+            let indent = line[skip..].bytes().take_while(|&b| b == b' ').count();
+            let bytes = line.as_bytes();
+            if indent > 3 || bytes.get(skip + indent) != Some(&b'>') {
+                break;
+            }
+            skip += indent + 1;
+            if matches!(bytes.get(skip), Some(b' ' | b'\t')) {
+                skip += 1;
+            }
+        }
+        if preserve_offsets {
+            output.extend(std::iter::repeat_n(' ', skip));
+        }
+        output.push_str(&line[skip..]);
+    }
+    Cow::Owned(output)
 }
 
 pub(super) fn parse_html_fragment(input: &str) -> Result<HtmlTree, String> {
@@ -513,7 +546,7 @@ fn find_matching_svg_close(input: &str, from: usize) -> Option<usize> {
     None
 }
 
-fn find_tag_end(slice: &str) -> Option<usize> {
+pub(super) fn find_tag_end(slice: &str) -> Option<usize> {
     let bytes = slice.as_bytes();
     let mut quote: Option<u8> = None;
     for (idx, &b) in bytes.iter().enumerate().skip(1) {
@@ -530,7 +563,7 @@ fn find_tag_end(slice: &str) -> Option<usize> {
     None
 }
 
-fn parse_open_tag(inner: &str) -> (String, Vec<(String, String)>) {
+pub(super) fn parse_open_tag(inner: &str) -> (String, Vec<(String, String)>) {
     let bytes = inner.as_bytes();
     let name_len = bytes
         .iter()

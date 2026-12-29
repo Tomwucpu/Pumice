@@ -14,9 +14,8 @@ use gpui::{prelude::*, *};
 use pumice_core::{Document, HtmlBlock, Markdown, Selection, plain_text_slice};
 
 use super::{
-    EditorView,
-    code_block,
-    html_parse::{HtmlDisplay, HtmlNode, HtmlTree, parse_html_fragment},
+    EditorView, code_block,
+    html_parse::{HtmlDisplay, HtmlNode, HtmlTree, parse_html_fragment, strip_html_quote_prefixes},
     html_render::{
         HtmlBlockSegments, HtmlSelectionSource, extract_html_selection_text, hit_html_link,
         hit_html_segments, html_segment_full_source_range, html_segment_word_source_range,
@@ -31,9 +30,27 @@ use super::{
 use crate::features::table;
 use crate::ui::theme::{Theme, metrics};
 
-pub(super) type HtmlPreviewState = PreviewState<HtmlTree, String>;
+pub(super) type HtmlPreviewState = PreviewState<HtmlTree, HtmlPreviewKey>;
 
-pub(super) const MAX_HTML_SVG_CACHE: usize = 64;
+/// 保存解析树对应的原始字节与容器层级，供编辑过程中的保底帧使用。
+#[derive(Clone, PartialEq)]
+pub(super) struct HtmlPreviewKey {
+    source: String,
+    quote_depth: usize,
+}
+
+impl HtmlPreviewKey {
+    fn parse(&self) -> Result<HtmlTree, String> {
+        parse_html_fragment(&strip_html_quote_prefixes(
+            &self.source,
+            self.quote_depth,
+            true,
+        ))
+    }
+}
+
+const MAX_HTML_SVG_CACHE: usize = 64;
+const MAX_HTML_SVG_CACHE_BYTES: usize = 48 * 1024 * 1024;
 
 /// 已光栅化的裸 `<svg>` 图形缓存条目（自然逻辑尺寸，绘制时按栏宽与上限等比缩放）。
 #[derive(Clone)]
@@ -41,6 +58,7 @@ pub(super) struct CachedSvgGraphic {
     pub(super) image: Arc<RenderImage>,
     pub(super) width: f32,
     pub(super) height: f32,
+    pub(super) byte_len: usize,
 }
 
 pub(super) struct CachedSvgEntry {
@@ -108,16 +126,31 @@ impl HtmlFeatureState {
         result: Result<CachedSvgGraphic, String>,
     ) {
         let mut cache = self.svg_cache.borrow_mut();
+        let new_bytes = result.as_ref().map_or(0, |graphic| graphic.byte_len);
+        if new_bytes > MAX_HTML_SVG_CACHE_BYTES {
+            return;
+        }
         let tick = self.svg_clock.get().wrapping_add(1);
         self.svg_clock.set(tick);
-        if cache.len() >= MAX_HTML_SVG_CACHE
-            && !cache.contains_key(&key)
-            && let Some(oldest) = cache
+        cache.remove(&key);
+        let mut bytes = new_bytes
+            + cache
+                .values()
+                .filter_map(|entry| entry.result.as_ref().ok())
+                .map(|graphic| graphic.byte_len)
+                .sum::<usize>();
+        // 图形的像素数据按实际字节数参与淘汰，失败条目仍受数量上限约束。
+        while cache.len() >= MAX_HTML_SVG_CACHE || bytes > MAX_HTML_SVG_CACHE_BYTES {
+            let Some(oldest) = cache
                 .iter()
                 .min_by_key(|(_, entry)| entry.last_use)
                 .map(|(k, _)| *k)
-        {
-            cache.remove(&oldest);
+            else {
+                break;
+            };
+            if let Some(Ok(graphic)) = cache.remove(&oldest).map(|entry| entry.result) {
+                bytes -= graphic.byte_len;
+            }
         }
         cache.insert(
             key,
@@ -276,7 +309,14 @@ impl EditorView {
         } else if trimmed_src
             .get(..4)
             .is_some_and(|p| p.eq_ignore_ascii_case("<svg"))
-            && let Some((w, h)) = self.html.cached_svg_height_for_raw(trimmed_src)
+            && let Some((w, h)) = self.html.cached_svg_height_for_raw(
+                strip_html_quote_prefixes(
+                    trimmed_src,
+                    html_quote_depth(doc, block.range.start),
+                    false,
+                )
+                .trim(),
+            )
         {
             let max_w = content_width.max(64.0);
             let scale = (max_w / w.max(1.0))
@@ -553,7 +593,9 @@ impl EditorView {
                     extract_html_selection_text(&segments.borrow(), start, selected.clone())
                 })
                 .or_else(|| {
-                    let tree = parse_html_fragment(html).ok()?;
+                    let depth = html_quote_depth(self.editor.view().0, start);
+                    let tree =
+                        parse_html_fragment(&strip_html_quote_prefixes(html, depth, true)).ok()?;
                     let local = selected.start - start..selected.end - start;
                     Some(html_selection_plain_text(&tree.nodes, &local, ""))
                 });
@@ -784,17 +826,20 @@ impl EditorView {
     ) -> AnyElement {
         let block_start = block.range.start;
         let (doc, _) = self.editor.view();
-        let src = doc.slice(block.range.clone());
+        let key = HtmlPreviewKey {
+            source: doc.slice(block.range.clone()),
+            quote_depth: html_quote_depth(doc, block_start),
+        };
         let cached_tree = self
             .html
             .previews
             .borrow()
             .get(&block_start)
-            .filter(|s| s.last_good_key.as_deref() == Some(src.as_str()))
+            .filter(|s| s.last_good_key.as_ref() == Some(&key))
             .and_then(|s| s.last_good.clone());
         let parsed = match cached_tree {
             Some(tree) => Ok(tree),
-            None => parse_html_fragment(&src),
+            None => key.parse(),
         };
         let hover_key: SharedString = format!("html:{block_start}").into();
         let hovered = self.hover.is_hovered(&hover_key);
@@ -807,7 +852,7 @@ impl EditorView {
             code_block::ToolbarSurface::FloatingPreview,
             theme,
         );
-        let src_copy = src.clone();
+        let src_copy = key.source.clone();
         let copy_owner = entity.clone();
         let toolbar = code_block::render_block_toolbar(
             block_start,
@@ -830,19 +875,12 @@ impl EditorView {
         let selection = self.html_selection_for(block);
         let content = match parsed {
             Ok(tree) => {
-                if !measure_only {
-                    let mut previews = self.html.previews.borrow_mut();
-                    let state = previews.entry(block_start).or_default();
-                    state.record_key(&src);
-                    state.last_good = Some(tree.clone());
-                    state.last_good_key = Some(src.clone());
-                    state.error = None;
-                }
-                let (el, layout_sink) = render_html_tree(
+                let (el, layout_sink, svg_error) = render_html_tree(
                     self,
                     entity,
                     &tree,
-                    &src,
+                    &key.source,
+                    key.quote_depth,
                     block_start,
                     avail_w,
                     theme,
@@ -853,7 +891,16 @@ impl EditorView {
                     cx,
                 );
                 if !measure_only {
-                    self.html.layouts
+                    if svg_error.is_none() {
+                        let mut previews = self.html.previews.borrow_mut();
+                        let state = previews.entry(block_start).or_default();
+                        state.record_key(&key);
+                        state.last_good = Some(tree);
+                        state.last_good_key = Some(key);
+                        state.error = None;
+                    }
+                    self.html
+                        .layouts
                         .borrow_mut()
                         .insert(block_start, (self.render_epoch, layout_sink));
                 }
@@ -917,135 +964,119 @@ impl EditorView {
     ) -> AnyElement {
         let block_start = block.range.start;
         let (doc, _) = self.editor.view();
-        let src = doc.slice(block.range.clone());
-        let empty_source = src.trim().is_empty();
+        let key = HtmlPreviewKey {
+            source: doc.slice(block.range.clone()),
+            quote_depth: html_quote_depth(doc, block_start),
+        };
+        let empty_source = key.source.trim().is_empty();
         let cached_tree = (!empty_source)
             .then(|| {
                 self.html
                     .previews
                     .borrow()
                     .get(&block_start)
-                    .filter(|s| s.last_good_key.as_deref() == Some(src.as_str()))
+                    .filter(|s| s.last_good_key.as_ref() == Some(&key))
                     .and_then(|s| s.last_good.clone())
             })
             .flatten();
         let parsed = match cached_tree {
             Some(tree) => Ok(tree),
-            None => parse_html_fragment(&src),
+            None => key.parse(),
         };
-
-        let (stale_good, compact_error): (Option<HtmlTree>, Option<String>) = if empty_source {
-            if !measure_only {
-                self.html.previews.borrow_mut().remove(&block_start);
-            }
-            (None, None)
-        } else {
-            match &parsed {
-                Ok(tree) => {
-                    if !measure_only {
-                        let mut previews = self.html.previews.borrow_mut();
-                        let state = previews.entry(block_start).or_default();
-                        state.record_key(&src);
-                        state.last_good = Some(tree.clone());
-                        state.last_good_key = Some(src.clone());
-                        state.error = None;
-                    }
-                    (None, None)
-                }
-                Err(err) => {
-                    let (last_good, show_error) = if measure_only {
-                        let previews = self.html.previews.borrow();
-                        let state = previews.get(&block_start);
-                        let show = state
-                            .and_then(|s| s.error.as_ref())
-                            .is_some_and(|(err_key, _, since)| {
-                                err_key == &src && since.elapsed() >= ERROR_GRACE_DELAY
-                            });
-                        (state.and_then(|s| s.last_good.clone()), show)
-                    } else {
-                        let mut previews = self.html.previews.borrow_mut();
-                        let state = previews.entry(block_start).or_default();
-                        state.record_key(&src);
-                        let since = match &state.error {
-                            Some((prev_key, _, since)) if prev_key == &src => *since,
-                            _ => {
-                                let now = Instant::now();
-                                state.error = Some((src.clone(), err.clone(), now));
-                                now
-                            }
-                        };
-                        let show = since.elapsed() >= ERROR_GRACE_DELAY;
-                        if !show {
-                            self.html.error_wake_pending.set(true);
-                        }
-                        (state.last_good.clone(), show)
-                    };
-                    (last_good, show_error.then(|| err.clone()))
-                }
-            }
-        };
-
-        let link_clicked = Rc::new(Cell::new(false));
         let avail_w = f32::from(width).max(64.0);
-        let selection = self.html_selection_for(block);
-        let body: AnyElement = match parsed {
-            Ok(tree) => {
-                let (el, layout_sink) = render_html_tree(
-                    self,
-                    entity,
-                    &tree,
-                    &src,
-                    block_start,
-                    avail_w,
-                    theme,
-                    measure_only,
-                    selection,
-                    selection_color,
-                    link_clicked,
-                    cx,
-                );
+        let rendered = parsed.and_then(|tree| {
+            let (element, layouts, svg_error) = render_html_tree(
+                self,
+                entity,
+                &tree,
+                &key.source,
+                key.quote_depth,
+                block_start,
+                avail_w,
+                theme,
+                measure_only,
+                self.html_selection_for(block),
+                selection_color,
+                Rc::new(Cell::new(false)),
+                cx,
+            );
+            match svg_error {
+                Some(error) => Err(error),
+                None => Ok((tree, element, layouts)),
+            }
+        });
+        let body: AnyElement = match rendered {
+            Ok((tree, el, layout_sink)) => {
                 if !measure_only {
-                    self.html.layouts
+                    let mut previews = self.html.previews.borrow_mut();
+                    let state = previews.entry(block_start).or_default();
+                    state.record_key(&key);
+                    state.last_good = Some(tree);
+                    state.last_good_key = Some(key);
+                    state.error = None;
+                    self.html
+                        .layouts
                         .borrow_mut()
                         .insert(block_start, (self.render_epoch, layout_sink));
                 }
                 el
             }
-            Err(_) => {
-                if let Some(tree) = stale_good {
-                    let (el, layout_sink) = render_html_tree(
+            Err(_) if empty_source => {
+                if !measure_only {
+                    self.html.previews.borrow_mut().remove(&block_start);
+                    self.html.layouts.borrow_mut().remove(&block_start);
+                }
+                div().h_0().into_any_element()
+            }
+            Err(err) => {
+                if !measure_only {
+                    self.html.layouts.borrow_mut().remove(&block_start);
+                    let mut previews = self.html.previews.borrow_mut();
+                    let state = previews.entry(block_start).or_default();
+                    state.record_key(&key);
+                    if !state.error.as_ref().is_some_and(|(old, _, _)| old == &key) {
+                        state.error = Some((key.clone(), err.clone(), Instant::now()));
+                    }
+                }
+                let previews = self.html.previews.borrow();
+                let state = previews.get(&block_start);
+                let show_error =
+                    state
+                        .and_then(|s| s.error.as_ref())
+                        .is_some_and(|(err_key, _, since)| {
+                            err_key == &key && since.elapsed() >= ERROR_GRACE_DELAY
+                        });
+                if !measure_only && !show_error {
+                    self.html.error_wake_pending.set(true);
+                }
+                let stale_good =
+                    state.and_then(|s| s.last_good_key.as_ref().zip(s.last_good.as_ref()));
+                if let Some((old_key, tree)) = stale_good {
+                    // 旧树的区间只对应旧源码。展示保底帧时也停用旧布局的选区命中。
+                    let (el, _, _) = render_html_tree(
                         self,
                         entity,
-                        &tree,
-                        &src,
+                        tree,
+                        &old_key.source,
+                        old_key.quote_depth,
                         block_start,
                         avail_w,
                         theme,
-                        measure_only,
-                        selection,
+                        true,
+                        HtmlSelectionSource::None,
                         selection_color,
-                        link_clicked,
+                        Rc::new(Cell::new(false)),
                         cx,
                     );
-                    if !measure_only {
-                        self.html.layouts
-                            .borrow_mut()
-                            .insert(block_start, (self.render_epoch, layout_sink));
-                    }
                     let mut container = div().w_full().flex().flex_col().gap(px(6.)).child(el);
-                    if let Some(err_msg) = compact_error {
-                        container = container.child(html_error_text(err_msg, theme));
+                    if show_error {
+                        container = container.child(html_error_text(err, theme));
                     }
                     container.into_any_element()
+                } else if show_error {
+                    html_error_text(err, theme)
                 } else {
-                    if !measure_only {
-                        self.html.layouts.borrow_mut().remove(&block_start);
-                    }
-                    if let Some(err_msg) = compact_error {
-                        html_error_text(err_msg, theme)
-                    } else {
-                        div().h_0().into_any_element()
-                    }
+                    div().h_0().into_any_element()
                 }
             }
         };
@@ -1096,6 +1127,14 @@ impl EditorView {
         }
         container.into_any_element()
     }
+}
+
+/// 从块首标签前的 Markdown 容器前缀读取引用层数。
+fn html_quote_depth(doc: &Document, start: usize) -> usize {
+    let line_start = doc.line_start(doc.line_at(start));
+    pumice_core::list::parse_prefix(&doc.slice(line_start..start)).map_or(0, |prefix| {
+        prefix.quote.bytes().filter(|&b| b == b'>').count()
+    })
 }
 
 /// 视口外的 HTML 没有可用的渲染段，此时从解析树提取选中的文本节点。
@@ -1210,6 +1249,57 @@ mod tests {
     use super::{
         html_block_at_caret, html_selection_plain_text, parse_html_fragment, replace_html_selection,
     };
+
+    #[test]
+    fn svg_cache_evicts_raster_bytes_in_recent_use_order() {
+        let state = super::HtmlFeatureState::new();
+        let image = std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(
+            image::RgbaImage::new(1, 1),
+        )]));
+        // 用小图模拟大条目的字节开销，验证缓存预算且避免测试分配大像素图。
+        let graphic = super::CachedSvgGraphic {
+            image,
+            width: 1.0,
+            height: 1.0,
+            byte_len: super::MAX_HTML_SVG_CACHE_BYTES / 2,
+        };
+        state.insert_svg_cached(1, 1, Ok(graphic.clone()));
+        state.insert_svg_cached(2, 2, Ok(graphic.clone()));
+        assert!(state.get_svg_cached(1).is_some());
+        state.insert_svg_cached(3, 3, Ok(graphic));
+        assert!(state.get_svg_cached(1).is_some());
+        assert!(state.get_svg_cached(2).is_none());
+        assert!(state.get_svg_cached(3).is_some());
+    }
+
+    #[test]
+    fn last_good_svg_range_is_sliced_from_its_own_source() {
+        let old = super::HtmlPreviewKey {
+            source: "<svg>\n> <rect/>\n> </svg>".into(),
+            quote_depth: 1,
+        };
+        let mut state = super::HtmlPreviewState::default();
+        state.last_good = Some(old.parse().unwrap());
+        state.last_good_key = Some(old.clone());
+        let mut incomplete = old.clone();
+        incomplete.source.pop();
+        assert!(incomplete.parse().is_err());
+        let (key, tree) = state
+            .last_good_key
+            .as_ref()
+            .zip(state.last_good.as_ref())
+            .unwrap();
+        let super::HtmlNode::Element(svg) = &tree.nodes[0] else {
+            panic!("保底帧应保留已闭合的 SVG");
+        };
+        assert!(incomplete.source.get(svg.outer_range.clone()).is_none());
+        let xml = super::strip_html_quote_prefixes(
+            &key.source[svg.outer_range.clone()],
+            key.quote_depth,
+            false,
+        );
+        assert_eq!(xml, "<svg>\n<rect/>\n</svg>");
+    }
 
     #[test]
     fn html_block_at_caret_includes_closing_tag_end() {

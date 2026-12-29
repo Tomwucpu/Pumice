@@ -8,7 +8,6 @@
 
 use std::{borrow::Cow, collections::HashSet};
 
-use super::guard::has_valid_list_ancestor_chain;
 use super::model::Span;
 
 /// 在掩码副本中插入补齐字节（用于单行/首末行短于 Type 2 注释定界符的情况）的记录。
@@ -77,6 +76,10 @@ struct LinePrefix {
     content_start: usize,
     /// 紧跟引用前缀后的空白列数（CommonMark Tab 按 4 列对齐）。
     indent_cols: usize,
+    /// 当前列表项的起始行及正文缩进列。
+    list_item: Option<(usize, usize)>,
+    /// 列表标记后的正文起点，用于保护与标记同行的注释。
+    item_content_start: Option<usize>,
 }
 
 fn inspect_line_prefix(body: &str) -> LinePrefix {
@@ -110,7 +113,134 @@ fn inspect_line_prefix(body: &str) -> LinePrefix {
         quote_depth,
         content_start: quote_len + ws_len,
         indent_cols,
+        list_item: None,
+        item_content_start: None,
     }
+}
+
+fn indent_at_quote_depth(body: &str, line: LinePrefix, depth: usize) -> usize {
+    if depth == line.quote_depth {
+        return line.indent_cols;
+    }
+    // 内层引用的第一个 `>` 也必须缩进到外层列表项正文中。
+    let indent = body[..line.quote_len].split('>').nth(depth).unwrap_or("");
+    if depth > 0 {
+        indent.strip_prefix([' ', '\t']).unwrap_or(indent).len()
+    } else {
+        indent.len()
+    }
+}
+
+fn belongs_to_html_container(body: &str, line: LinePrefix, open: LinePrefix) -> bool {
+    line.quote_depth >= open.quote_depth
+        && open.list_item.is_none_or(|(_, content_col)| {
+            indent_at_quote_depth(body, line, open.quote_depth) >= content_col
+        })
+}
+
+/// 以列表项正文缩进为边界，区分同一项中的相邻 HTML 和退回外层的 HTML。
+fn track_list_items(
+    lines: &[(usize, &str)],
+    prefixes: &mut [LinePrefix],
+    closed_code_ranges: &[(usize, usize)],
+    comments: &[bool],
+) {
+    let mut items: Vec<(usize, usize, usize)> = Vec::new();
+    for (idx, (&(_, body), pre)) in lines.iter().zip(prefixes).enumerate() {
+        let content = &body[pre.content_start..];
+        // 空行可保留松散列表的父项，围栏和注释的正文不改变容器归属。
+        let fence = closed_code_ranges.partition_point(|&(_, close)| close < idx);
+        if content.is_empty()
+            || (idx > 0 && comments[idx - 1] && comments[idx])
+            || closed_code_ranges
+                .get(fence)
+                .is_some_and(|&(open, _)| open < idx)
+        {
+            continue;
+        }
+        while items.last().is_some_and(|&(depth, _, col)| {
+            depth > pre.quote_depth || col > indent_at_quote_depth(body, *pre, depth)
+        }) {
+            items.pop();
+        }
+        pre.list_item = items
+            .last()
+            .filter(|&&(depth, _, _)| depth == pre.quote_depth)
+            .map(|&(_, line, col)| (line, col));
+        let indent = pre.indent_cols - pre.list_item.map_or(0, |(_, col)| col);
+        if indent > 3 {
+            continue;
+        }
+
+        if (content.starts_with(['-', '+', '*']) || content.as_bytes()[0].is_ascii_digit())
+            && let Some(marker) = crate::list::parse_prefix(&body[pre.quote_len..])
+            && !marker.marker.is_empty()
+            && marker.quote.is_empty()
+            && (!marker.ordered || marker.marker.trim_end().len() <= 10)
+            && !super::guard::is_ascii_thematic_break(content)
+        {
+            // 超过四个空格的标记后只消费一个空格，其余缩进属于正文。
+            let marker_end = pre.content_start + marker.marker.trim_end().len();
+            let mut start = pre.quote_len + marker.content;
+            if body[start..].starts_with(' ') {
+                start = marker_end + 1;
+            }
+            let col = crate::list::indent_columns_cm(&body[pre.quote_len..start]);
+            items.push((pre.quote_depth, idx, col));
+            pre.list_item = Some((idx, col));
+            pre.item_content_start = Some(start);
+        }
+    }
+}
+
+fn standalone_comment_end(
+    lines: &[(usize, &str)],
+    prefixes: &[LinePrefix],
+    idx: usize,
+) -> Option<usize> {
+    let open = prefixes[idx];
+    let start = open.item_content_start.unwrap_or(open.content_start);
+    let rest = lines[idx].1[start..].strip_prefix("<!--")?;
+    let max_indent = open.list_item.map_or(3, |(_, col)| col + 3);
+    if open.indent_cols > max_indent {
+        return None;
+    }
+    if rest.contains("-->") {
+        return Some(idx);
+    }
+    for end in idx + 1..lines.len() {
+        let line = prefixes[end];
+        let body = lines[end].1;
+        let content = &body[line.content_start..];
+        if !belongs_to_html_container(body, line, open)
+            && !(content.is_empty() && line.quote_depth == open.quote_depth)
+        {
+            return Some(end - 1);
+        }
+        if content.contains("-->") {
+            return Some(end);
+        }
+    }
+    Some(lines.len() - 1)
+}
+
+/// CommonMark 事件额外保护跨行内联注释，并为折叠容器预扫描排除注释中的标签。
+fn comment_lines(source: &str, lines: &[(usize, &str)]) -> Vec<bool> {
+    use pulldown_cmark::{Event, Parser, Tag};
+
+    let mut comments = vec![false; lines.len()];
+    if source.contains("<!--") {
+        for (event, range) in Parser::new(source).into_offset_iter() {
+            if matches!(event, Event::Start(Tag::HtmlBlock) | Event::InlineHtml(_))
+                && source[range.clone()].starts_with("<!--")
+            {
+                let start = lines.partition_point(|&(pos, _)| pos <= range.start) - 1;
+                let end = lines.partition_point(|&(pos, _)| pos < range.end);
+                comments[start..end].fill(true);
+            }
+        }
+    }
+    comments
 }
 
 /// Typora 1.14.9 `BLOCK_OPEN_REG` 标签集合（大小写不敏感）。
@@ -269,6 +399,7 @@ fn collect_paired_details_wrappers(
     lines: &[(usize, &str)],
     prefixes: &[LinePrefix],
     closed_code_ranges: &[(usize, usize)],
+    comments: &[bool],
     offset: usize,
 ) -> (Vec<bool>, HashSet<usize>) {
     let mut exempt = vec![false; lines.len()];
@@ -277,7 +408,7 @@ fn collect_paired_details_wrappers(
     let mut open_stack: Vec<Option<(usize, usize)>> = Vec::new();
 
     for (idx, &(rel_start, body)) in lines.iter().enumerate() {
-        if is_in_closed_code(closed_code_ranges, idx) {
+        if comments[idx] || is_in_closed_code(closed_code_ranges, idx) {
             continue;
         }
         let pre = prefixes[idx];
@@ -525,34 +656,32 @@ struct ScannedHtmlBlock {
     end: usize,
 }
 
-fn can_open_html_block(
+fn scan_html_block_end(
     lines: &[(usize, &str)],
     prefixes: &[LinePrefix],
-    exempt_details: &[bool],
-    closed_code_ranges: &[(usize, usize)],
-    line_idx: usize,
-) -> Option<(String, LinePrefix)> {
-    if is_in_closed_code(closed_code_ranges, line_idx) || exempt_details[line_idx] {
-        return None;
+    start: usize,
+    tag: &str,
+) -> usize {
+    let open = prefixes[start];
+    let mut scanner = TagScanner::new(tag);
+    for cur in start..lines.len() {
+        let body = lines[cur].1;
+        let pre = prefixes[cur];
+        let content = &body[pre.content_start..];
+        // 退出引用、列表容器或遇空行时，当前行留给后面的 Markdown。
+        if cur > start && (!belongs_to_html_container(body, pre, open) || content.is_empty()) {
+            return cur - 1;
+        }
+        scanner.scan_line(content);
+        if scanner.depth <= 0
+            && !scanner.in_comment
+            && !scanner.in_tag
+            && scanner.raw_tag.is_none()
+        {
+            return cur;
+        }
     }
-    let pre = prefixes[line_idx];
-    let body = lines[line_idx].1;
-    let content = &body[pre.content_start..];
-    if content.is_empty() {
-        return None;
-    }
-    if pre.indent_cols > 3
-        && !has_valid_list_ancestor_chain(
-            lines,
-            line_idx,
-            &body[..pre.quote_len],
-            pre.indent_cols,
-        )
-    {
-        return None;
-    }
-    let tag = match_block_open_tag(content)?;
-    Some((tag, pre))
+    lines.len() - 1
 }
 
 /// 对 `guarded.masked` 执行 Typora 1.14.9 语义的 HTML/SVG 块预扫描并构造 Type 2 注释掩码。
@@ -579,110 +708,66 @@ pub(super) fn prepare_html_blocks<'a>(
         raw_lens.push(raw.len());
         pos += raw.len();
     }
-    let prefixes: Vec<LinePrefix> = lines.iter().map(|&(_, b)| inspect_line_prefix(b)).collect();
+    let mut prefixes: Vec<LinePrefix> = lines.iter().map(|&(_, b)| inspect_line_prefix(b)).collect();
+    let comments = comment_lines(source, &lines);
+    track_list_items(&lines, &mut prefixes, closed_code_ranges, &comments);
     let (exempt_details, paired_details_starts) =
-        collect_paired_details_wrappers(&lines, &prefixes, closed_code_ranges, offset);
+        collect_paired_details_wrappers(&lines, &prefixes, closed_code_ranges, &comments, offset);
+    let open_at = |idx: usize| {
+        let pre = prefixes[idx];
+        let content_col = pre.list_item.map_or(0, |(_, col)| col);
+        if comments[idx]
+            || exempt_details[idx]
+            || is_in_closed_code(closed_code_ranges, idx)
+            || pre.indent_cols.saturating_sub(content_col) > 3
+        {
+            return None;
+        }
+        match_block_open_tag(&lines[idx].1[pre.content_start..])
+    };
 
     let mut scanned: Vec<ScannedHtmlBlock> = Vec::new();
     let mut line_idx = 0usize;
     while line_idx < lines.len() {
-        let Some((open_tag, open_pre)) =
-            can_open_html_block(&lines, &prefixes, &exempt_details, closed_code_ranges, line_idx)
-        else {
+        // 前一块 HTML 按 Typora 提前结束时，CommonMark 可能未单独报告紧随其后的注释。
+        if !is_in_closed_code(closed_code_ranges, line_idx)
+            && let Some(end) = standalone_comment_end(&lines, &prefixes, line_idx)
+        {
+            line_idx = end + 1;
+            continue;
+        }
+        let Some(open_tag) = open_at(line_idx) else {
             line_idx += 1;
             continue;
         };
 
         let start_line = line_idx;
+        let open_pre = prefixes[start_line];
         let start = lines[start_line].0 + open_pre.content_start;
-        let end_line: usize;
-        let mut tail_blank: bool;
-
-        let mut scanner = TagScanner::new(&open_tag);
-        let mut cur = start_line;
-        loop {
-            let body = lines[cur].1;
-            let pre = prefixes[cur];
-            let content = &body[pre.content_start..];
-            if cur > start_line {
-                // 退出引用容器或遇空行：按 CLOSE_EXCLUDE 结束当前块且不含当前行。
-                if pre.quote_depth < open_pre.quote_depth || content.is_empty() {
-                    end_line = cur - 1;
-                    tail_blank = true;
-                    break;
-                }
-            }
-            scanner.scan_line(content);
-            if scanner.depth <= 0 && !scanner.in_comment && !scanner.in_tag && scanner.raw_tag.is_none()
-            {
-                end_line = cur;
-                tail_blank = cur + 1 >= lines.len()
-                    || prefixes[cur + 1].quote_depth < open_pre.quote_depth
-                    || lines[cur + 1].1[prefixes[cur + 1].content_start..].is_empty();
-                break;
-            }
-            if cur + 1 >= lines.len() {
-                end_line = cur;
-                tail_blank = true;
-                break;
-            }
-            cur += 1;
-        }
-
-        // 若当前块结束于 `CLOSE_INCLUDE` 且下一行紧邻（无空行、同引用层）又开启 HTML/SVG 块，按 Typora 规则合并。
-        let mut merged_end_line = end_line;
-        let mut next_idx = end_line + 1;
-        while !tail_blank && next_idx < lines.len() {
-            let Some((next_tag, next_pre)) =
-                can_open_html_block(&lines, &prefixes, &exempt_details, closed_code_ranges, next_idx)
-            else {
+        let mut end_line = scan_html_block_end(&lines, &prefixes, start_line, &open_tag);
+        // 相邻块只有同属一个引用层和列表项时才合并。
+        while end_line + 1 < lines.len() {
+            let next_idx = end_line + 1;
+            let Some(next_tag) = open_at(next_idx) else {
                 break;
             };
-            if next_pre.quote_depth != open_pre.quote_depth {
+            let next_pre = prefixes[next_idx];
+            if next_pre.quote_depth != open_pre.quote_depth
+                || next_pre.list_item != open_pre.list_item
+            {
                 break;
             }
-            let mut next_scanner = TagScanner::new(&next_tag);
-            let mut ncur = next_idx;
-            loop {
-                let nbody = lines[ncur].1;
-                let npre = prefixes[ncur];
-                let ncontent = &nbody[npre.content_start..];
-                if ncur > next_idx && (npre.quote_depth < open_pre.quote_depth || ncontent.is_empty())
-                {
-                    merged_end_line = ncur - 1;
-                    tail_blank = true;
-                    break;
-                }
-                next_scanner.scan_line(ncontent);
-                if next_scanner.depth <= 0
-                    && !next_scanner.in_comment
-                    && !next_scanner.in_tag
-                    && next_scanner.raw_tag.is_none()
-                {
-                    merged_end_line = ncur;
-                    tail_blank = ncur + 1 >= lines.len()
-                        || prefixes[ncur + 1].quote_depth < open_pre.quote_depth
-                        || lines[ncur + 1].1[prefixes[ncur + 1].content_start..].is_empty();
-                    break;
-                }
-                if ncur + 1 >= lines.len() {
-                    merged_end_line = ncur;
-                    tail_blank = true;
-                    break;
-                }
-                ncur += 1;
-            }
-            next_idx = merged_end_line + 1;
+            end_line = scan_html_block_end(&lines, &prefixes, next_idx, &next_tag);
         }
 
-        let end = lines[merged_end_line].0 + lines[merged_end_line].1.len();
+        let end = lines[end_line].0 + lines[end_line].1.len();
         scanned.push(ScannedHtmlBlock {
             start_line,
-            end_line: merged_end_line,
+            end_line,
             start,
             end,
         });
-        line_idx = merged_end_line + 1;
+        line_idx = end_line + 1;
     }
 
     if scanned.is_empty() {
@@ -809,6 +894,58 @@ pub(super) fn prepare_html_blocks<'a>(
 #[cfg(test)]
 mod tests {
     use crate::{BlockTree, Markdown, Style, TopBlockKind};
+
+    #[test]
+    fn html_examples_inside_multiline_comments_do_not_interrupt_the_comment() {
+        for (src, visible_blocks) in [
+            ("<!--\n<div></div>\n# hidden\n-->\n# shown\n", 0),
+            (
+                "<div>visible</div>\n<!--\n<div></div>\n# hidden\n-->\n# shown\n",
+                1,
+            ),
+            ("- <!--\n  <div></div>\n  # hidden\n  -->\n# shown\n", 0),
+            ("> <!--\n> <div></div>\n> # hidden\n> -->\n# shown\n", 0),
+        ] {
+            // 注释中的标签和标题都不能出现在块模型里。
+            let md = Markdown::parse(src);
+            assert_eq!(md.html_blocks.len(), visible_blocks, "{src}");
+            assert_eq!(
+                md.headings
+                    .iter()
+                    .map(|h| h.title.as_str())
+                    .collect::<Vec<_>>(),
+                ["shown"],
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn list_dedent_ends_html_scanning_and_prevents_cross_container_merges() {
+        for src in [
+            "- item\n  <div>inside\n# outside\n",
+            "12. item\n    <div>inside\n# outside\n",
+            "- item\n  <div>inside\n> # outside\n",
+            "> - item\n>   <div>inside\n>> # outside\n",
+        ] {
+            let md = Markdown::parse(src);
+            assert_eq!(md.headings[0].title, "outside");
+            assert_eq!(&src[md.html_blocks[0].range.clone()], "<div>inside");
+        }
+
+        let src = "- item\n  <div>a</div>\n  <div>b</div>\n<div>outside</div>\n";
+        let md = Markdown::parse(src);
+        let blocks = md
+            .html_blocks
+            .iter()
+            .map(|b| &src[b.range.clone()])
+            .collect::<Vec<_>>();
+        // 同一项中的相邻 HTML 仍应合并，外层 HTML 则单独渲染。
+        assert_eq!(
+            blocks,
+            ["<div>a</div>\n  <div>b</div>", "<div>outside</div>"]
+        );
+    }
 
     #[test]
     fn closing_tag_stops_html_and_svg_blocks_without_swallowing_following_markdown() {
