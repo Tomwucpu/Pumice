@@ -10,7 +10,9 @@ pub type Span = Range<usize>;
 pub enum Style {
     Heading(u8),
     Underline,
+    /// 行内 HTML 显式前景色（按 `0xRRGGBBAA` 编码）。
     HtmlTextColor(u32),
+    /// 行内 HTML 显式背景色（按 `0xRRGGBBAA` 编码）。
     HtmlBackground(u32),
     Keyboard,
     Math,

@@ -514,6 +514,246 @@ fn html_style(raw: &str) -> Option<String> {
     html_attr(raw, "style")
 }
 
+fn pack_rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    u32::from_be_bytes([r, g, b, a])
+}
+
+fn parse_css_u8_channel(part: &str) -> Option<u8> {
+    if let Some(pct) = part.strip_suffix('%') {
+        let p = pct.trim().parse::<f32>().ok()?;
+        return p
+            .is_finite()
+            .then(|| ((p / 100.0) * 255.0).round().clamp(0.0, 255.0) as u8);
+    }
+    let n = part.trim().parse::<f32>().ok()?;
+    n.is_finite().then(|| n.round().clamp(0.0, 255.0) as u8)
+}
+
+fn parse_css_alpha(part: &str) -> Option<u8> {
+    let ratio = if let Some(pct) = part.strip_suffix('%') {
+        let p = pct.trim().parse::<f32>().ok()?;
+        if !p.is_finite() {
+            return None;
+        }
+        p / 100.0
+    } else {
+        let a = part.trim().parse::<f32>().ok()?;
+        if !a.is_finite() {
+            return None;
+        }
+        a
+    };
+    Some((ratio.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+fn named_inline_css_color(name: &str) -> Option<u32> {
+    let (r, g, b, a) = match name {
+        "transparent" => (0, 0, 0, 0),
+        "black" => (0, 0, 0, 255),
+        "white" => (255, 255, 255, 255),
+        "red" => (255, 0, 0, 255),
+        "green" => (0, 128, 0, 255),
+        "blue" => (0, 0, 255, 255),
+        "yellow" => (255, 255, 0, 255),
+        "orange" => (255, 165, 0, 255),
+        "purple" => (128, 0, 128, 255),
+        "pink" => (255, 192, 203, 255),
+        "cyan" | "aqua" => (0, 255, 255, 255),
+        "gray" | "grey" => (128, 128, 128, 255),
+        "lightgray" | "lightgrey" => (211, 211, 211, 255),
+        "darkgray" | "darkgrey" => (169, 169, 169, 255),
+        "silver" => (192, 192, 192, 255),
+        "navy" => (0, 0, 128, 255),
+        "teal" => (0, 128, 128, 255),
+        "maroon" => (128, 0, 0, 255),
+        "olive" => (128, 128, 0, 255),
+        "lime" => (0, 255, 0, 255),
+        _ => return None,
+    };
+    Some(pack_rgba(r, g, b, a))
+}
+
+/// 解析行内 CSS 颜色值（支持 `#rgb`、`#rgba`、`#rrggbb`、`#rrggbbaa`、`rgb()`/`rgba()` 与常见命名色），返回 `0xRRGGBBAA`。
+fn parse_inline_css_color(raw: &str) -> Option<u32> {
+    let v = raw.trim();
+    if let Some(hex) = v.strip_prefix('#') {
+        if !hex.is_ascii() {
+            return None;
+        }
+        return match hex.len() {
+            3 => {
+                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+                Some(pack_rgba(r, g, b, 255))
+            }
+            4 => {
+                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+                let a = u8::from_str_radix(&hex[3..4], 16).ok()? * 17;
+                Some(pack_rgba(r, g, b, a))
+            }
+            6 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                Some(pack_rgba(r, g, b, 255))
+            }
+            8 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+                Some(pack_rgba(r, g, b, a))
+            }
+            _ => None,
+        };
+    }
+    let lower = v.to_ascii_lowercase();
+    if let Some(inner) = lower
+        .strip_prefix("rgba(")
+        .or_else(|| lower.strip_prefix("rgb("))
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let normalized = inner.replace('/', ",");
+        let parts: Vec<&str> = if normalized.contains(',') {
+            normalized
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            normalized.split_whitespace().collect()
+        };
+        if parts.len() == 3 || parts.len() == 4 {
+            let r = parse_css_u8_channel(parts[0])?;
+            let g = parse_css_u8_channel(parts[1])?;
+            let b = parse_css_u8_channel(parts[2])?;
+            let a = match parts.get(3) {
+                Some(alpha) => parse_css_alpha(alpha)?,
+                None => 255,
+            };
+            return Some(pack_rgba(r, g, b, a));
+        }
+        return None;
+    }
+    named_inline_css_color(&lower)
+}
+
+/// 从 `background` 简写中提取颜色值（兼容直接色值以及 `#e8f0fe none`、`no-repeat rgba(...)` 等多词写法）。
+fn parse_background_shorthand_color(raw: &str) -> Option<u32> {
+    if let Some(color) = parse_inline_css_color(raw) {
+        return Some(color);
+    }
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut paren_depth = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'(' => paren_depth += 1,
+                b')' => paren_depth = paren_depth.saturating_sub(1),
+                b if b.is_ascii_whitespace() && paren_depth == 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        if let Some(color) = parse_inline_css_color(&raw[start..i]) {
+            return Some(color);
+        }
+    }
+    None
+}
+
+fn strip_css_important(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 10
+        && trimmed[trimmed.len() - 10..].eq_ignore_ascii_case("!important")
+    {
+        return trimmed[..trimmed.len() - 10].trim_end();
+    }
+    if let Some(bang) = trimmed.rfind('!') {
+        if trimmed[bang + 1..].trim().eq_ignore_ascii_case("important") {
+            return trimmed[..bang].trim_end();
+        }
+    }
+    trimmed
+}
+
+fn push_unique_style(styles: &mut Vec<Style>, style: Style) {
+    if !styles.contains(&style) {
+        styles.push(style);
+    }
+}
+
+/// 解析行内 HTML 元素的 `style="..."` 声明并追加到样式列表。
+fn apply_inline_html_css(css: &str, styles: &mut Vec<Style>, has_bg: &mut bool) {
+    for declaration in css.split(';') {
+        let Some((raw_key, raw_val)) = declaration.split_once(':') else {
+            continue;
+        };
+        let key = raw_key.trim().to_ascii_lowercase();
+        let value = strip_css_important(raw_val);
+        if value.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "color" => {
+                if let Some(color) = parse_inline_css_color(value) {
+                    styles.retain(|s| !matches!(s, Style::HtmlTextColor(_)));
+                    styles.push(Style::HtmlTextColor(color));
+                }
+            }
+            "background-color" | "background" => {
+                let color = if key == "background" {
+                    parse_background_shorthand_color(value)
+                } else {
+                    parse_inline_css_color(value)
+                };
+                if let Some(color) = color {
+                    *has_bg = true;
+                    styles.retain(|s| !matches!(s, Style::HtmlBackground(_)));
+                    if (color & 0xff) > 0 {
+                        styles.push(Style::HtmlBackground(color));
+                    }
+                }
+            }
+            "font-weight" => {
+                let lower = value.to_ascii_lowercase();
+                if matches!(lower.as_str(), "bold" | "bolder")
+                    || lower.parse::<u16>().is_ok_and(|w| w >= 600)
+                {
+                    push_unique_style(styles, Style::Strong);
+                }
+            }
+            "font-style" => {
+                let lower = value.to_ascii_lowercase();
+                if matches!(lower.as_str(), "italic" | "oblique") {
+                    push_unique_style(styles, Style::Emphasis);
+                }
+            }
+            "text-decoration" | "text-decoration-line" => {
+                let lower = value.to_ascii_lowercase();
+                if lower.split_whitespace().any(|tok| tok == "underline") {
+                    push_unique_style(styles, Style::Underline);
+                }
+                if lower.split_whitespace().any(|tok| tok == "line-through") {
+                    push_unique_style(styles, Style::Strike);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn unescape_html_attr(value: &str) -> String {
     if !value.contains('&') {
         return value.to_owned();
@@ -1330,6 +1570,7 @@ impl Markdown {
         let mut open: Vec<(BlockKind, usize)> = Vec::new();
         let mut lists: Vec<OpenList> = Vec::new();
         let mut html_stack = Vec::new();
+        let mut raw_inline_html: Vec<Span> = Vec::new();
         let mut in_raw_html_block = false;
         let mut in_raw_html_paragraph = false;
         // 跟踪正在解析的脚注定义（首行号、首段消耗状态），对齐 Typora 单块模型。
@@ -2234,28 +2475,7 @@ impl Markdown {
                         }
                         let mut has_bg = false;
                         if let Some(css) = html_style(&text[opening.clone()]) {
-                            for declaration in css.split(';') {
-                                let Some((key, value)) = declaration.split_once(':') else {
-                                    continue;
-                                };
-                                let value = value.trim();
-                                if key.trim() == "font-weight" && matches!(value, "bold" | "700")
-                                {
-                                    styles.push(Style::Strong);
-                                }
-                                if let Some(hex) = value.strip_prefix('#').filter(|h| h.len() == 6)
-                                    && let Ok(color) = u32::from_str_radix(hex, 16)
-                                {
-                                    match key.trim() {
-                                        "color" => styles.push(Style::HtmlTextColor(color)),
-                                        "background-color" => {
-                                            has_bg = true;
-                                            styles.push(Style::HtmlBackground(color));
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
+                            apply_inline_html_css(&css, &mut styles, &mut has_bg);
                         }
                         if name == "mark" && !has_bg {
                             styles.push(Style::Highlight);
@@ -2410,6 +2630,10 @@ impl Markdown {
                     }
                     continue;
                 }
+                Event::InlineHtml(_) => {
+                    raw_inline_html.push(range);
+                    continue;
+                }
                 Event::Rule => {
                     let token =
                         range.start..range.start + source.trim_end_matches(['\r', '\n']).len();
@@ -2485,9 +2709,6 @@ impl Markdown {
         scan_ruby_tags(text, &base_skip, &mut result);
         let skip = build_skip_ranges(&result);
         scan_undefined_footnotes(text, &skip, &mut result);
-        if markdown_options.highlight {
-            scan_highlights(text, &skip, &mut result);
-        }
         if markdown_options.superscript || markdown_options.subscript {
             scan_sup_sub(text, markdown_options, &skip, &mut result);
         }
@@ -2551,9 +2772,14 @@ impl Markdown {
             result.styles.sort_by_key(|item| item.range.start);
             result.links.sort_by_key(|link| link.range.start);
         }
-        if !markdown_options.strict_mode {
+        if !markdown_options.strict_mode || markdown_options.highlight {
             let containers = collect_emphasis_containers(&result, &table_cells);
-            scan_typora_emphasis(text, &containers, &mut result);
+            if !markdown_options.strict_mode {
+                scan_typora_emphasis(text, &containers, &mut result);
+            }
+            if markdown_options.highlight {
+                scan_highlights(text, &containers, &raw_inline_html, &mut result);
+            }
             result.markers.sort_by_key(|mark| mark.token.start);
             result.styles.sort_by_key(|item| item.range.start);
         }
@@ -3762,5 +3988,51 @@ mod tests {
         let md_code = Markdown::parse(six_sp_code);
         assert_eq!(md_code.item_marks.len(), 1);
         assert_eq!(md_code.code_blocks.len(), 1);
+    }
+
+    #[test]
+    fn parses_inline_html_compound_style_shorthands_and_colors() {
+        let src = r#"示例：<span style="color:#1a73e8;background:#e8f0fe;font-weight:bold;text-decoration:underline">复合 style 样式</span>"#;
+        let md = Markdown::parse(src);
+        let styles: Vec<Style> = md.styles.iter().map(|s| s.style).collect();
+        assert!(styles.contains(&Style::HtmlTextColor(0x1a73e8ff)), "{styles:?}");
+        assert!(styles.contains(&Style::HtmlBackground(0xe8f0feff)), "{styles:?}");
+        assert!(styles.contains(&Style::Strong), "{styles:?}");
+        assert!(styles.contains(&Style::Underline), "{styles:?}");
+
+        let extended = concat!(
+            r#"<span style="COLOR: #0af !important; BACKGROUND: no-repeat rgba(26, 115, 232, 0.2); FONT-WEIGHT: 600; FONT-STYLE: italic; TEXT-DECORATION: underline line-through">全套</span> "#,
+            r#"<span style="color: red; background-color: #11223380">命名与八位色</span> "#,
+            r#"<mark style="background: transparent">无底色标记</mark>"#,
+        );
+        let md_ext = Markdown::parse(extended);
+        let styles_in = |needle: &str| -> Vec<Style> {
+            let pos = extended.find(needle).unwrap();
+            md_ext
+                .styles
+                .iter()
+                .filter(|s| s.range.contains(&pos))
+                .map(|s| s.style)
+                .collect()
+        };
+        let full = styles_in("全套");
+        assert!(full.contains(&Style::HtmlTextColor(0x00aaffff)), "{full:?}");
+        assert!(full.contains(&Style::HtmlBackground(0x1a73e833)), "{full:?}");
+        assert!(full.contains(&Style::Strong), "{full:?}");
+        assert!(full.contains(&Style::Emphasis), "{full:?}");
+        assert!(full.contains(&Style::Underline), "{full:?}");
+        assert!(full.contains(&Style::Strike), "{full:?}");
+
+        let named = styles_in("命名与八位色");
+        assert!(named.contains(&Style::HtmlTextColor(0xff0000ff)), "{named:?}");
+        assert!(named.contains(&Style::HtmlBackground(0x11223380)), "{named:?}");
+
+        let transparent_mark = styles_in("无底色标记");
+        assert!(
+            !transparent_mark
+                .iter()
+                .any(|s| matches!(s, Style::Highlight | Style::HtmlBackground(_))),
+            "transparent 背景不应回退为默认高亮或绘制不可见胶囊：{transparent_mark:?}"
+        );
     }
 }

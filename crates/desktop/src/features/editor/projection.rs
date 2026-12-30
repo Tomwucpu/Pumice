@@ -231,6 +231,8 @@ struct ProjectedRange {
     collapsed_replacement: bool,
     /// 展开实体的解码预览占用的显示字节数，源码光标从其后开始。
     preview_len: usize,
+    /// 由源码 `\t` 展开为空格的区间，源码选区空格圆点需跳过。
+    is_tab: bool,
 }
 
 /// 表格单元格内嵌图片的元数据（支持折叠态原子占位与展开态下方预览）。
@@ -264,10 +266,11 @@ pub struct Projection {
     /// 折叠态 `<ruby>` 注音片段（显示字节区间与基字/注音分段）。
     pub(crate) ruby_spans: Vec<(Range<usize>, Vec<RubySegment>)>,
     bg_pill_spans: Vec<(Range<usize>, Hsla)>,
+    source_bg_spans: Vec<(Range<usize>, Hsla)>,
     hit_spans: Vec<Range<usize>>,
     pub(crate) display: SharedString,
     pub(crate) runs: Vec<TextRun>,
-    run_scales: Vec<RunScale>,
+    pub(super) run_scales: Vec<RunScale>,
     pub(super) formulas: Vec<(Range<usize>, FormulaImage)>,
     /// 表格折叠态内嵌图片槽位：`(display_range, source_range, meta)`。
     pub(crate) inline_pictures: Vec<(Range<usize>, Range<usize>, Option<InlinePictureMeta>)>,
@@ -836,6 +839,7 @@ impl Projection {
             abbr_spans: Vec::new(),
             ruby_spans: Vec::new(),
             bg_pill_spans: Vec::new(),
+            source_bg_spans: Vec::new(),
             hit_spans: Vec::new(),
             display: "".into(),
             runs: Vec::new(),
@@ -962,6 +966,7 @@ impl Projection {
                     display: d_start..d_end,
                     collapsed_replacement: true,
                     preview_len: 0,
+                    is_tab: false,
                 });
                 result.runs.push(run);
                 result.run_scales.push(RunScale::NORMAL);
@@ -998,6 +1003,7 @@ impl Projection {
                     display: d_start..d_end,
                     collapsed_replacement: true,
                     preview_len: 0,
+                    is_tab: false,
                 });
                 result.runs.push(run);
                 result.run_scales.push(RunScale::NORMAL);
@@ -1225,6 +1231,8 @@ impl Projection {
                 }
             }
             let mut abbr_source: Option<Range<usize>> = None;
+            let mut from_highlight_fg = false;
+            let mut source_highlight_bg: Option<Hsla> = None;
             for style in styles
                 .iter()
                 .filter(|_| link_def.is_none())
@@ -1240,15 +1248,17 @@ impl Projection {
                     }
                     MarkdownStyle::HtmlTextColor(color) => {
                         explicit_color = true;
-                        run.color = rgb(color).into();
+                        from_highlight_fg = false;
+                        run.color = rgba(color).into();
                     }
                     MarkdownStyle::HtmlBackground(color) => {
                         explicit_bg = true;
-                        run.background_color = Some(rgb(color).into());
+                        run.background_color = Some(rgba(color).into());
                     }
                     MarkdownStyle::Keyboard => {
                         run.font.family = theme.mono().into();
                         if !source {
+                            from_highlight_fg = false;
                             run.color = theme.markdown.kbd_fg.into();
                             run_scale = RunScale {
                                 scale: metrics::KBD_SCALE,
@@ -1273,6 +1283,7 @@ impl Projection {
                     }
                     MarkdownStyle::Link => {
                         if !task_done_content {
+                            from_highlight_fg = false;
                             run.color = theme.accent.primary.into();
                         }
                         // 显式下划线与链接叠加时，沿用显式线宽和链接的前景色。
@@ -1291,22 +1302,32 @@ impl Projection {
                         })
                     }
                     MarkdownStyle::Quote if !task_done_content && !alert_body => {
+                        from_highlight_fg = false;
                         run.color = theme.text.secondary.into();
                     }
                     MarkdownStyle::Rule if !task_done_content => {
+                        from_highlight_fg = false;
                         run.color = theme.text.secondary.into();
                     }
                     MarkdownStyle::Bullet => {}
                     MarkdownStyle::FrontMatter => {
+                        from_highlight_fg = false;
                         run.font.family = theme.mono().into();
                         run.color = theme.text.metadata.into();
                     }
                     MarkdownStyle::Highlight => {
-                        if !explicit_bg {
-                            run.background_color = Some(theme.markdown.mark_bg.into());
-                        }
-                        if !explicit_color && !task_done_content {
-                            run.color = theme.markdown.mark_fg.into();
+                        if source {
+                            if !explicit_bg && !in_code {
+                                source_highlight_bg = Some(theme.markdown.mark_source_bg.into());
+                            }
+                        } else {
+                            if !explicit_bg {
+                                run.background_color = Some(theme.markdown.mark_bg.into());
+                            }
+                            if !explicit_color && !task_done_content {
+                                run.color = theme.markdown.mark_fg.into();
+                                from_highlight_fg = true;
+                            }
                         }
                     }
                     MarkdownStyle::Footnote => {
@@ -1317,6 +1338,7 @@ impl Projection {
                                 y_shift: metrics::FOOTNOTE_REF_Y_SHIFT,
                             };
                             if !task_done_content {
+                                from_highlight_fg = false;
                                 run.color = theme.markdown.footnote_fg.into();
                             }
                         }
@@ -1362,6 +1384,10 @@ impl Projection {
                     MarkdownStyle::Quote | MarkdownStyle::Rule | MarkdownStyle::Task(_) => {}
                     MarkdownStyle::Heading(_) => {}
                 }
+            }
+            // 高亮内嵌套的行内代码绘制独立代码胶囊底色，不继承 `mark_fg`，避免深浅主题下对比度失衡。
+            if inline_code_source.is_some() && from_highlight_fg {
+                run.color = theme.text.primary.into();
             }
             let in_linked_pic_url = linked_pic_url_ranges.iter().any(|url| url.contains(&range.start));
             let in_link_marker = link_marks
@@ -1463,6 +1489,17 @@ impl Projection {
                 run.font.style = FontStyle::Normal;
                 run.underline = None;
                 run.strikethrough = None;
+                if fence_line
+                    || marks.iter().any(|mark| {
+                        mark.token.contains(&range.start)
+                            && (mark.block
+                                || styles.iter().any(|s| {
+                                    s.style == MarkdownStyle::Highlight && s.range == mark.owner
+                                }))
+                    })
+                {
+                    source_highlight_bg = None;
+                }
             }
             if task_hide.is_some_and(|hide| hide.contains(&range.start))
                 || list_indent_hide.is_some_and(|hide| hide.contains(&range.start))
@@ -1537,7 +1574,8 @@ impl Projection {
                     wavy: false,
                 });
             }
-            if display_text == "\t" {
+            let is_tab = display_text == "\t";
+            if is_tab {
                 let pad = tab_width - (display_col % tab_width);
                 display_text = &TAB_SPACES[..pad];
             }
@@ -1636,6 +1674,18 @@ impl Projection {
                     result.bg_pill_spans.push((d_start..d_end, bg));
                 }
             }
+            if d_start < d_end
+                && let Some(bg) = source_highlight_bg
+            {
+                if let Some(last) = result.source_bg_spans.last_mut()
+                    && last.0.end == d_start
+                    && last.1 == bg
+                {
+                    last.0.end = d_end;
+                } else {
+                    result.source_bg_spans.push((d_start..d_end, bg));
+                }
+            }
             if editable_start < d_end && is_hit {
                 if let Some(last) = result.hit_spans.last_mut()
                     && last.end == editable_start
@@ -1658,6 +1708,7 @@ impl Projection {
                     || br_collapsed
                     || collapsed_ws,
                 preview_len,
+                is_tab,
             });
             display.push_str(display_text);
             display_col += display_text_cols(display_text);
@@ -2006,6 +2057,76 @@ impl Projection {
     }
 
     /// 区间右边界停在下一实体预览前，避免选区覆盖未选中的显示字形。
+    /// 遍历当前投影中与 `selection` 相交的真实 ASCII 空格显示字节索引（排除 `\t` 展开空格与指定跳过偏移）。
+    pub(crate) fn for_each_selected_source_space(
+        &self,
+        selection: &Range<usize>,
+        skip_source_offset: Option<usize>,
+        mut f: impl FnMut(usize),
+    ) {
+        if selection.is_empty()
+            || selection.end <= self.source_start
+            || selection.start >= self.source_end
+        {
+            return;
+        }
+        let display_bytes = self.display.as_bytes();
+        for entry in &self.ranges {
+            if entry.is_tab || entry.source.len() != entry.display.len() {
+                continue;
+            }
+            let s0 = entry.source.start.max(selection.start);
+            let s1 = entry.source.end.min(selection.end);
+            if s0 >= s1 {
+                continue;
+            }
+            let d_base = entry.display.start + (s0 - entry.source.start);
+            let len = s1 - s0;
+            let Some(slice) = display_bytes.get(d_base..d_base + len) else {
+                continue;
+            };
+            for (rel, &byte) in slice.iter().enumerate() {
+                if byte == b' ' {
+                    let src_offset = s0 + rel;
+                    if skip_source_offset != Some(src_offset) {
+                        f(d_base + rel);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 计算非空显示字节区间在原文中对应的覆盖源码区间（用于判定光标是否位于缩放/位移片段的内容边界内）。
+    pub(crate) fn source_span_for_display(&self, display: &Range<usize>) -> Option<Range<usize>> {
+        if display.is_empty() {
+            return None;
+        }
+        let mut start = None;
+        let mut end = None;
+        for entry in &self.ranges {
+            if entry.display.end <= display.start || entry.display.start >= display.end {
+                continue;
+            }
+            let d0 = display.start.max(entry.display.start);
+            let d1 = display.end.min(entry.display.end);
+            let (s0, s1) = if !entry.collapsed_replacement
+                && !entry.is_tab
+                && entry.preview_len == 0
+                && entry.source.len() == entry.display.len()
+            {
+                (
+                    entry.source.start + (d0 - entry.display.start),
+                    entry.source.start + (d1 - entry.display.start),
+                )
+            } else {
+                (entry.source.start, entry.source.end)
+            };
+            start = Some(start.map_or(s0, |cur: usize| cur.min(s0)));
+            end = Some(end.map_or(s1, |cur: usize| cur.max(s1)));
+        }
+        Some(start?..end?)
+    }
+
     pub(crate) fn display_range(&self, source: &Range<usize>) -> Range<usize> {
         let start = self.display_index(source.start);
         let end = self.display_index_at(source.end, false);
@@ -2020,6 +2141,7 @@ impl Projection {
                 display,
                 collapsed_replacement,
                 preview_len,
+                ..
             } = entry;
             let editable_start = display.start + preview_len;
             if source < range.start || (source == range.start && !after_preview) {
@@ -2063,6 +2185,7 @@ impl Projection {
                 display: visible,
                 collapsed_replacement,
                 preview_len,
+                ..
             } = entry;
             if display < visible.end {
                 let editable_start = visible.start + preview_len;
@@ -2118,6 +2241,7 @@ pub(crate) struct RichChunk {
     pub x_start: Pixels,
     pub x_end: Pixels,
     pub y_offset: Pixels,
+    pub font_size: Pixels,
     pub shaped: Option<WrappedLine>,
     pub(super) formula: Option<FormulaImage>,
     pub formula_scale: f32,
@@ -2178,6 +2302,7 @@ pub(super) fn display_formula_shape(
                 x_start: px(0.),
                 x_end: width,
                 y_offset: px(0.),
+                font_size: height,
                 shaped: None,
                 formula: Some(image),
                 formula_scale: 1.0,
@@ -2194,6 +2319,7 @@ pub(super) fn display_formula_shape(
                 display: 0..1,
                 collapsed_replacement: false,
                 preview_len: 0,
+                is_tab: false,
             }],
             code_spans: vec![],
             key_spans: vec![],
@@ -2202,6 +2328,7 @@ pub(super) fn display_formula_shape(
             abbr_spans: vec![],
             ruby_spans: vec![],
             bg_pill_spans: vec![],
+            source_bg_spans: vec![],
             hit_spans: vec![],
             display: " ".into(),
             runs: vec![],
@@ -2259,7 +2386,7 @@ impl RowLayout {
 }
 
 pub(crate) fn extract_bg_spans(projection: &mut Projection) -> Vec<(Range<usize>, Hsla)> {
-    let mut bg_spans = Vec::new();
+    let mut bg_spans = projection.source_bg_spans.clone();
     let mut d_pos = 0;
     let hit_spans = &projection.hit_spans;
     for run in &mut projection.runs {
@@ -2834,6 +2961,7 @@ pub(crate) fn shape_rich_row(
                 x_start: cur_x,
                 x_end: cur_x + total_w,
                 y_offset: px(0.),
+                font_size: projection.font_size,
                 shaped: None,
                 formula: None,
                 formula_scale: 1.0,
@@ -2868,6 +2996,7 @@ pub(crate) fn shape_rich_row(
                 x_start,
                 x_end: x_start + pic_w,
                 y_offset: (projection.line_height - pic_h) * 0.5,
+                font_size: projection.font_size,
                 shaped: None,
                 formula: None,
                 formula_scale: 1.0,
@@ -2898,6 +3027,7 @@ pub(crate) fn shape_rich_row(
                 x_start,
                 x_end: x_start + width,
                 y_offset: norm_baseline - image.ascent * scale,
+                font_size: projection.font_size,
                 shaped: None,
                 formula: Some(image),
                 formula_scale: scale,
@@ -2982,6 +3112,7 @@ pub(crate) fn shape_rich_row(
                     x_start,
                     x_end,
                     y_offset,
+                    font_size: chunk_font_size,
                     shaped: Some(shaped),
                     formula: None,
                     formula_scale: 1.0,
@@ -3024,6 +3155,7 @@ pub(crate) fn shape_rich_row(
                 x_start,
                 x_end,
                 y_offset: piece_y,
+                font_size: chunk_font_size,
                 shaped: Some(piece_shaped),
                 formula: None,
                 formula_scale: 1.0,
@@ -5284,5 +5416,109 @@ mod tests {
             proj.display.as_ref(),
             "缩进 4 空格的子项（注意不要误判成代码块）"
         );
+    }
+
+    #[test]
+    fn inline_html_compound_style_projects_color_bg_bold_and_underline() {
+        let text = r#"<span style="color:#1a73e8;background:#e8f0fe;font-weight:bold;text-decoration:underline">复合 style 样式</span>"#;
+        let live = project_with(text, RenderMode::Live, &[], MarkdownOptions::all());
+        assert_eq!(live.display.as_ref(), "复合 style 样式");
+        assert!(live.needs_rich_layout());
+        assert_eq!(live.bg_pill_spans().len(), 1);
+        assert_eq!(live.bg_pill_spans()[0].0, 0..live.display.len());
+        assert_eq!(live.bg_pill_spans()[0].1, Hsla::from(gpui::rgba(0xe8f0feff)));
+
+        let run = live.runs.iter().find(|r| r.len > 0).expect("应存在非空样式段");
+        assert_eq!(run.color, Hsla::from(gpui::rgba(0x1a73e8ff)));
+        assert_eq!(run.font.weight, FontWeight::BOLD);
+        assert_eq!(
+            run.underline.as_ref().and_then(|u| u.color),
+            Some(Hsla::from(gpui::rgba(0x1a73e8ff)))
+        );
+    }
+
+    #[test]
+    fn highlight_adapts_dark_live_nested_code_and_source_mode_colors() {
+        let line = "==高亮内嵌套 **加粗** 与 `code`==、a == b == c";
+        let md = Markdown::parse_with(line, MarkdownOptions::all());
+        for dark in [false, true] {
+            let theme = if dark {
+                crate::ui::theme::dark()
+            } else {
+                crate::ui::theme::light()
+            };
+
+            // 1. 实时模式：高亮主体用 mark_bg + mark_fg，内嵌 code 胶囊保持独立底色与 theme.text.primary。
+            let live = Projection::new(
+                line,
+                0,
+                Some(&md),
+                &[],
+                None,
+                RenderMode::Live,
+                false,
+                &[],
+                None,
+                None,
+                None,
+                &theme,
+                EditorScale::default(),
+                &[],
+                None,
+            );
+            let run_for = |proj: &Projection, needle: &str| {
+                let target = proj.display.find(needle).expect(needle);
+                let mut pos = 0;
+                proj.runs
+                    .iter()
+                    .find(|run| {
+                        let hit = pos <= target && target < pos + run.len;
+                        pos += run.len;
+                        hit
+                    })
+                    .cloned()
+                    .expect(needle)
+            };
+            assert_eq!(run_for(&live, "加粗").color, Hsla::from(theme.markdown.mark_fg));
+            assert_eq!(run_for(&live, "code").color, Hsla::from(theme.text.primary));
+            assert_eq!(live.code_spans().len(), 1);
+            assert_eq!(&live.display[live.code_spans()[0].clone()], "code");
+            // `a == b == c` 中的 `b` 不应进入 bg_pill_spans。
+            assert!(
+                live.bg_pill_spans()
+                    .iter()
+                    .all(|(r, _)| !live.display[r.clone()].contains('b')),
+                "带空格的 `a == b == c` 不应高亮"
+            );
+
+            // 2. 源码模式：正文保留可读主色 + 柔和半透明高亮底色，`==` 定界符保持弱化灰且无底色。
+            let mut src_proj = Projection::new(
+                line,
+                0,
+                Some(&md),
+                &[],
+                None,
+                RenderMode::Source,
+                false,
+                &[],
+                None,
+                None,
+                None,
+                &theme,
+                EditorScale::default(),
+                &[],
+                None,
+            );
+            assert_eq!(run_for(&src_proj, "高亮内嵌套").color, Hsla::from(theme.text.primary));
+            assert_eq!(run_for(&src_proj, "code").color, Hsla::from(theme.text.primary));
+            assert_eq!(src_proj.runs[0].color, Hsla::from(theme.text.muted));
+            let bg_spans = super::extract_bg_spans(&mut src_proj);
+            assert_eq!(bg_spans.len(), 1);
+            assert_eq!(
+                &src_proj.display[bg_spans[0].0.clone()],
+                "高亮内嵌套 **加粗** 与 `code`"
+            );
+            assert_eq!(bg_spans[0].1, Hsla::from(theme.markdown.mark_source_bg));
+        }
     }
 }

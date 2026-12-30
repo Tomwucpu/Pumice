@@ -592,12 +592,13 @@ fn parse_typora_emphasis_units(units: &mut [EmUnit], result: &mut Markdown) {
     }
 }
 
-/// 构造单个行内容器在 `scan_typora_emphasis` 内的单元序列（跳过块级前缀，原子遮蔽代码/公式/链接/转义等）。
+/// 构造单个行内容器在 `scan_typora_emphasis` / `scan_highlights` 内的单元序列（跳过块级前缀，原子遮蔽代码/公式/链接/转义等）。
 fn build_emphasis_units(
     text: &str,
     range: &Span,
     transparent: &[Span],
     opaque: &[Span],
+    mask_intraword_underscore: bool,
 ) -> Vec<EmUnit> {
     let mut units = Vec::new();
     let mut pos = range.start;
@@ -639,7 +640,7 @@ fn build_emphasis_units(
         pos = limit;
     }
     // 对齐 Typora 预处理 `/([a-z0-9])_([a-z0-9])/gi`：将 ASCII 字母数字间的单个 `_` 遮蔽为普通字符。
-    if units.len() >= 3 {
+    if mask_intraword_underscore && units.len() >= 3 {
         let mut intraword = Vec::new();
         for k in 1..units.len() - 1 {
             if units[k].is_char('_')
@@ -716,7 +717,7 @@ pub(super) fn scan_typora_emphasis(
         if !slice.contains('*') && !slice.contains('_') {
             continue;
         }
-        let mut units = build_emphasis_units(text, range, &transparent, &opaque);
+        let mut units = build_emphasis_units(text, range, &transparent, &opaque, true);
         if !units.is_empty() {
             parse_typora_emphasis_units(&mut units, result);
         }
@@ -1030,40 +1031,116 @@ pub(super) fn scan_escapes(text: &str, skip: &[Span], result: &mut Markdown) {
     }
 }
 
-/// 本地扫描 `==高亮==`。pulldown-cmark 没有这个扩展，跳过代码块、行内代码
-/// 与链接（URL 里可能出现 `==`），同一行内成对才生效。
-pub(super) fn scan_highlights(text: &str, skip: &[Span], result: &mut Markdown) {
-    if !text.contains("==") {
+/// 判断单元 `i..i+2` 是否为源码中相邻的两枚 `=`（避免跨透明块前缀误拼成 `==`）。
+#[inline]
+fn is_contiguous_double_eq(units: &[EmUnit], i: usize) -> Option<(usize, usize)> {
+    let u0 = *units.get(i)?;
+    let u1 = *units.get(i + 1)?;
+    if !u0.is_char('=') || !u1.is_char('=') {
+        return None;
+    }
+    let (s0, e0) = u0.span()?;
+    let (s1, e1) = u1.span()?;
+    (e0 == s1).then_some((s0, e1))
+}
+
+/// 严格对齐本地 Typora 1.14.18 `frame.js` 的 `highlight` 规则：
+/// `/^(\=\=)(?=\S)([^\r]*?\S)\1/`。
+///
+/// - 开闭 `==` 内侧不得紧跟空白（`a == b == c` / `== a ==` 不触发高亮）；
+/// - 至少包含 1 个非空白单元（`====` 不匹配，`=====` 匹配中间单个 `=`）；
+/// - 左起非贪婪闭合（`===三个等号===` 匹配 `==` + `=三个等号` + `==`，末尾保留单个 `=`）；
+/// - `EmUnit::Masked`（行内代码、转义 `\=`、链接、公式、强调定界符等）按非空白原子 `\S` 参与边界判定。
+fn match_typora_highlight(units: &[EmUnit], i: usize) -> Option<(Span, Span, usize)> {
+    let (open_start, open_end) = is_contiguous_double_eq(units, i)?;
+    if !units.get(i + 2).is_some_and(|u| !u.is_ws()) {
+        return None;
+    }
+    let len = units.len();
+    let mut j = i + 3;
+    while j + 1 < len {
+        if let Some((close_start, close_end)) = is_contiguous_double_eq(units, j)
+            && !units[j - 1].is_ws()
+        {
+            return Some((open_start..open_end, close_start..close_end, j + 2));
+        }
+        j += 1;
+    }
+    None
+}
+
+/// 按本地 Typora 1.14.18 `frame.js` 规则在各独立行内容器内扫描 `==高亮==`。
+/// 支持同段落跨软换行、嵌套 `**加粗**` / `` `code` `` 与 `\=` 转义，跳过代码/链接/公式/HTML 等区域。
+pub(super) fn scan_highlights(
+    text: &str,
+    containers: &[Span],
+    raw_inline_html: &[Span],
+    result: &mut Markdown,
+) {
+    if containers.is_empty() || !text.contains("==") {
         return;
     }
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'=' && bytes[i + 1] == b'=' && !is_skipped(skip, i) {
-            let line_end = text[i..].find('\n').map_or(text.len(), |at| i + at);
-            let mut j = i + 2;
-            let mut close = None;
-            while j + 1 < line_end {
-                if bytes[j] == b'=' && bytes[j + 1] == b'=' && !is_skipped(skip, j) {
-                    close = Some(j);
-                    break;
-                }
-                j += 1;
-            }
-            if let Some(end) = close
-                && !text[i + 2..end].trim().is_empty()
-            {
-                let span = i..end + 2;
-                add_marks(result, &span, [i..i + 2, end..end + 2]);
+    // 跳过行首块前缀与 Setext 下划线，但保留硬换行尾随空格（避免 `==  \nfoo==` 绕过 `(?=\S)`）。
+    let mut transparent: Vec<Span> = result
+        .markers
+        .iter()
+        .filter(|m| m.block && m.hard_break.is_none())
+        .map(|m| m.token.clone())
+        .collect();
+    transparent = merge_spans(transparent);
+
+    let mut opaque: Vec<Span> = Vec::new();
+    opaque.extend(result.code_blocks.iter().map(|b| b.range.clone()));
+    opaque.extend(
+        result
+            .styles
+            .iter()
+            .filter(|s| matches!(s.style, Style::Code | Style::Link | Style::FrontMatter))
+            .map(|s| s.range.clone()),
+    );
+    opaque.extend(result.math.iter().map(|m| m.range.clone()));
+    opaque.extend(result.html_blocks.iter().map(|b| b.range.clone()));
+    opaque.extend(result.link_defs.iter().map(|d| d.range.clone()));
+    opaque.extend(result.pending_fences.iter().map(|f| f.line.clone()));
+    opaque.extend(result.pictures.iter().map(|p| p.range.clone()));
+    opaque.extend(result.rubies.iter().map(|r| r.range.clone()));
+    opaque.extend(result.emojis.iter().map(|e| e.range.clone()));
+    opaque.extend(result.replacements.iter().map(|r| r.range.clone()));
+    opaque.extend(result.tasks.iter().map(|t| t.range.clone()));
+    opaque.extend(result.footnote_refs.iter().map(|f| f.range.clone()));
+    opaque.extend(result.alerts.iter().map(|a| a.tag.clone()));
+    opaque.extend(raw_inline_html.iter().cloned());
+    opaque.extend(
+        result
+            .markers
+            .iter()
+            .filter(|m| !m.block)
+            .map(|m| m.token.clone()),
+    );
+    opaque = merge_spans(opaque);
+
+    for range in containers {
+        let Some(slice) = text.get(range.clone()) else {
+            continue;
+        };
+        if !slice.contains("==") {
+            continue;
+        }
+        let units = build_emphasis_units(text, range, &transparent, &opaque, false);
+        let mut i = 0;
+        while i + 3 < units.len() {
+            if let Some((open, close, next_i)) = match_typora_highlight(&units, i) {
+                let owner = open.start..close.end;
+                add_marks(result, &owner, [open, close]);
                 result.styles.push(Styled {
-                    range: span,
+                    range: owner,
                     style: Style::Highlight,
                 });
-                i = end + 2;
+                i = next_i;
                 continue;
             }
+            i += 1;
         }
-        i += 1;
     }
 }
 
@@ -1321,5 +1398,63 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn highlights_align_with_typora_1_14_18_all_cases() {
+        fn highlights(text: &str) -> Vec<&str> {
+            let md = Markdown::parse_with(text, MarkdownOptions::all());
+            md.styles
+                .iter()
+                .filter(|s| s.style == Style::Highlight)
+                .map(|s| &text[s.range.clone()])
+                .collect()
+        }
+
+        // 1. 基本与嵌套行内格式（粗体、行内代码）
+        let line = "- 高亮：==高亮文本==、==高亮内嵌套 **加粗** 与 `code`==、===三个等号===、a == b == c";
+        assert_eq!(
+            highlights(line),
+            vec![
+                "==高亮文本==",
+                "==高亮内嵌套 **加粗** 与 `code`==",
+                "===三个等号==",
+            ]
+        );
+
+        // 2. 空格边界与内置 `==`
+        assert!(highlights("a == b == c").is_empty());
+        assert!(highlights("== a ==").is_empty());
+        assert!(highlights("== a == b==").is_empty());
+        assert_eq!(highlights("==a == b=="), vec!["==a == b=="]);
+
+        // 3. 连续等号与紧邻成对高亮
+        assert!(highlights("====").is_empty());
+        assert_eq!(highlights("====="), vec!["====="]);
+        assert_eq!(highlights("==a====b=="), vec!["==a==", "==b=="]);
+
+        // 4. 转义 `\=` 与双反斜杠 `\\==`
+        assert!(highlights(r"\==转义==").is_empty());
+        assert_eq!(highlights(r"==a\==b=="), vec![r"==a\==b=="]);
+        assert_eq!(highlights(r"\\==高亮=="), vec!["==高亮=="]);
+
+        // 5. 同段软换行可配对，跨空行不配对；引用块续行透明跳过
+        assert_eq!(highlights("==第一行\n第二行=="), vec!["==第一行\n第二行=="]);
+        assert!(highlights("==第一段\n\n第二段==").is_empty());
+        assert_eq!(
+            highlights("> ==引用第一行\n> 引用第二行=="),
+            vec!["==引用第一行\n> 引用第二行=="]
+        );
+        // 尾随两空格硬换行紧跟在 `==` 后视为以空白开头，不触发高亮
+        assert!(highlights("==  \n第二行==").is_empty());
+
+        // 6. Setext 标题下划线与内嵌链接
+        assert!(highlights("标题\n===").is_empty());
+        assert_eq!(
+            highlights("==[链接](https://a.com?x==1)=="),
+            vec!["==[链接](https://a.com?x==1)=="]
+        );
+        // 原始未识别 HTML 标签属性内的 `==` 不触发高亮
+        assert!(highlights(r#"<a data="x==1" title="y==2">ok</a>"#).is_empty());
     }
 }

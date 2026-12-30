@@ -30,9 +30,11 @@ const DEADLINE: Duration = Duration::from_secs(15);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
-/// 必须与 `assets/math/worker.js` 中的 `UNDEFINED_SENTINEL` 一致。
+/// 必须与 `assets/math/worker.js` 中的 `UNDEFINED_SENTINEL` / `EQ_LINK_SENTINEL` 一致。
 const UNDEFINED_SENTINEL_LOWER: &str = "#fe0102";
 const UNDEFINED_SENTINEL_UPPER: &str = "#FE0102";
+const EQ_LINK_SENTINEL_LOWER: &str = "#0102fe";
+const EQ_LINK_SENTINEL_UPPER: &str = "#0102FE";
 
 /// 自动编号策略（与 MathJax `tex.tags` 一一对应）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -802,15 +804,20 @@ impl Worker {
     }
 }
 
-fn danger_hex(dark: bool) -> String {
-    use crate::ui::theme::presets::{ThemeId, preset};
-    let color = preset(if dark { ThemeId::Dark } else { ThemeId::Light })
-        .accent
-        .danger;
+fn rgba_to_hex(color: gpui::Rgba) -> String {
     let r = (color.r * 255.0).round().clamp(0.0, 255.0) as u8;
     let g = (color.g * 255.0).round().clamp(0.0, 255.0) as u8;
     let b = (color.b * 255.0).round().clamp(0.0, 255.0) as u8;
     format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+fn danger_hex(dark: bool) -> String {
+    use crate::ui::theme::presets::{ThemeId, preset};
+    rgba_to_hex(preset(if dark { ThemeId::Dark } else { ThemeId::Light }).accent.danger)
+}
+
+fn link_hex(dark: bool) -> &'static str {
+    if dark { "#4493f8" } else { "#0969da" }
 }
 
 fn rasterize_svg_xml(
@@ -858,10 +865,13 @@ fn rasterize_svg_xml(
     }
     let ink = if key.dark { "#e8e8e8" } else { "#242424" };
     let danger = danger_hex(key.dark);
+    let link = link_hex(key.dark);
     let svg_text = svg_raw
         .replace("currentColor", ink)
         .replace(UNDEFINED_SENTINEL_LOWER, &danger)
-        .replace(UNDEFINED_SENTINEL_UPPER, &danger);
+        .replace(UNDEFINED_SENTINEL_UPPER, &danger)
+        .replace(EQ_LINK_SENTINEL_LOWER, link)
+        .replace(EQ_LINK_SENTINEL_UPPER, link);
     let svg: Arc<str> = Arc::from(svg_text);
     let tree =
         resvg::usvg::Tree::from_str(svg.as_ref(), options).map_err(|error| error.to_string())?;
@@ -893,6 +903,8 @@ pub(super) fn sanitize_export_svg(svg_raw: &str) -> String {
     svg_raw
         .replace(UNDEFINED_SENTINEL_LOWER, "#cc0000")
         .replace(UNDEFINED_SENTINEL_UPPER, "#cc0000")
+        .replace(EQ_LINK_SENTINEL_LOWER, "#0969da")
+        .replace(EQ_LINK_SENTINEL_UPPER, "#0969da")
 }
 
 pub(super) fn rasterize(
@@ -1186,32 +1198,54 @@ x^2, & x \ge 0 \\
             assert!(env_img.tag_image.is_some(), "{env_name} 应拆分出 tag_image");
         }
 
-        // 3. \eqref{eq:basel} 提取点击热区并剥离 <a>，悬空 \eqref{missing} 显示 (???) 且不整条失败
+        // 3. \eqref{eq:basel} / \ref{eq:basel} 提取点击热区、剥离 <a> 并着主题链接蓝；
+        //    悬空 \eqref{missing} 显示 (???) 且不整条失败、不变蓝。
         let labels: Arc<[(String, String)]> =
             Arc::from(vec![("eq:basel".to_owned(), "1".to_owned())]);
-        let eqref = Key::with_context(
-            r"\eqref{eq:basel}".into(),
-            MathKind::Inline,
-            160,
-            false,
-            MathTagsMode::Ams,
-            false,
-            0,
-            None,
-            Some(labels),
-        );
-        let eqref_img = render_sync(&worker, &eqref)
-            .result
-            .unwrap_or_else(|e| panic!("\\eqref 失败：{e}"));
-        assert_eq!(eqref_img.eq_links.len(), 1);
-        assert_eq!(eqref_img.eq_links[0].label, "eq:basel");
-        assert!(eqref_img.eq_links[0].w > 0.5 && eqref_img.eq_links[0].h > 0.5);
+        for (tex, dark) in [
+            (r"\eqref{eq:basel}", false),
+            (r"\ref{eq:basel}", false),
+            (r"\eqref{eq:basel}", true),
+        ] {
+            let eqref = Key::with_context(
+                tex.into(),
+                MathKind::Inline,
+                160,
+                dark,
+                MathTagsMode::Ams,
+                false,
+                0,
+                None,
+                Some(Arc::clone(&labels)),
+            );
+            let eqref_img = render_sync(&worker, &eqref)
+                .result
+                .unwrap_or_else(|e| panic!("{tex} 失败：{e}"));
+            assert_eq!(eqref_img.eq_links.len(), 1);
+            assert_eq!(eqref_img.eq_links[0].label, "eq:basel");
+            assert!(eqref_img.eq_links[0].w > 0.5 && eqref_img.eq_links[0].h > 0.5);
+            let expected_blue = link_hex(dark);
+            assert!(
+                eqref_img.svg.contains(expected_blue),
+                "{tex} (dark={dark}) 应着链接蓝 {expected_blue}"
+            );
+            assert!(!eqref_img.svg.contains(EQ_LINK_SENTINEL_LOWER));
+            assert!(eqref_img.export_svg.contains("#0969da"));
+            assert!(!eqref_img.export_svg.contains(EQ_LINK_SENTINEL_LOWER));
+        }
 
-        let missing_ref = Key::simple(r"\eqref{missing}".into(), MathKind::Inline, 160, false);
-        let missing_img = render_sync(&worker, &missing_ref)
-            .result
-            .unwrap_or_else(|e| panic!("悬空 \\eqref 应显示 (???) 而非失败：{e}"));
-        assert!(missing_img.eq_links.is_empty());
+        for missing_tex in [r"\eqref{missing}", r"\ref{missing}"] {
+            let missing_ref = Key::simple(missing_tex.into(), MathKind::Inline, 160, false);
+            let missing_img = render_sync(&worker, &missing_ref)
+                .result
+                .unwrap_or_else(|e| panic!("悬空 {missing_tex} 应显示 ??? 而非失败：{e}"));
+            assert!(missing_img.eq_links.is_empty());
+            assert!(
+                missing_img.svg.contains(link_hex(false)),
+                "悬空引用 {missing_tex} 应同样着链接蓝"
+            );
+            assert!(!missing_img.svg.contains(EQ_LINK_SENTINEL_LOWER));
+        }
 
         // 4. 纯宏定义块返回 empty_macro = true
         let macro_only = Key::simple(r"\newcommand{\foo}{x}".into(), MathKind::Display, 160, false);

@@ -803,6 +803,14 @@ impl EditorView {
                 geometry.paint_code_pills(&theme, window);
                 geometry.paint_bg_spans(window);
                 geometry.paint_selection(selection, window);
+                if mode.is_source() {
+                    geometry.paint_selected_source_spaces(
+                        selection,
+                        source_space_marker,
+                        &theme,
+                        window,
+                    );
+                }
                 if let Some(origin) = source_space_marker.and_then(|offset| geometry.position(offset))
                 {
                     paint_source_space_marker(
@@ -844,7 +852,7 @@ impl EditorView {
                     && selection.range().is_empty()
                     && focus.is_focused(window)
                 {
-                    caret_pos_writer.set(geometry.position(selection.head));
+                    caret_pos_writer.set(geometry.caret_geometry(selection.head));
                 }
                 layouts
                     .borrow_mut()
@@ -861,8 +869,8 @@ impl EditorView {
                 if let Some(caret) = caret_pos.get() {
                     let rect = crate::ui::caret::caret_bounds(
                         caret.x,
-                        caret.y,
-                        font_size,
+                        caret.row_top,
+                        caret.font_size,
                         line_height,
                         window.scale_factor(),
                     );
@@ -1398,7 +1406,7 @@ impl EditorView {
                     && selection.range().is_empty()
                     && focus.is_focused(window)
                 {
-                    caret_pos_writer.set(geometry.position(selection.head));
+                    caret_pos_writer.set(geometry.caret_geometry(selection.head));
                 }
                 layouts
                     .borrow_mut()
@@ -1415,8 +1423,8 @@ impl EditorView {
                 if let Some(caret) = caret_pos.get() {
                     let rect = crate::ui::caret::caret_bounds(
                         caret.x,
-                        caret.y,
-                        font_size,
+                        caret.row_top,
+                        caret.font_size,
                         line_height,
                         window.scale_factor(),
                     );

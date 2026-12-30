@@ -6,7 +6,7 @@ use pulldown_cmark::{
 
 use super::emoji::{is_emoji_code_byte, lookup_emoji};
 use super::math::MathParseOptions;
-use super::model::{MarkdownOptions, MathKind, Span};
+use super::model::{Markdown, MarkdownOptions, MathKind, Span, Style};
 use super::parse::{front_matter_bounds, pulldown_options};
 use super::scanners::match_bare_url_end;
 
@@ -33,7 +33,38 @@ fn escape_html_attr(out: &mut String, text: &str) {
     }
 }
 
-/// 将普通文本中的 `==高亮==`、`:emoji:` 与裸 URL 转换为对应 HTML 片段或 Unicode 符号并转义其余字符。
+#[derive(Clone, Copy)]
+struct HighlightDelim {
+    start: usize,
+    end: usize,
+    open: bool,
+}
+
+fn collect_highlight_delims(body: &str, options: MarkdownOptions) -> Vec<HighlightDelim> {
+    if !options.highlight || !body.contains("==") {
+        return Vec::new();
+    }
+    let parsed = Markdown::parse_with(body, options);
+    let mut delims = Vec::new();
+    for span in &parsed.inline_spans {
+        if span.kind == Style::Highlight && body.get(span.open.clone()) == Some("==") {
+            delims.push(HighlightDelim {
+                start: span.open.start,
+                end: span.open.end,
+                open: true,
+            });
+            delims.push(HighlightDelim {
+                start: span.close.start,
+                end: span.close.end,
+                open: false,
+            });
+        }
+    }
+    delims.sort_by_key(|d| (d.start, d.end));
+    delims
+}
+
+/// 将普通文本中的 `:emoji:` 与裸 URL 转换为对应 HTML 片段或 Unicode 符号并转义其余字符。
 fn push_enhanced_text(
     out: &mut String,
     text: &str,
@@ -61,19 +92,6 @@ fn push_enhanced_text(
             i = end;
             continue;
         }
-        if options.highlight && text[i..].starts_with("==") {
-            if let Some(close_rel) = text[i + 2..].find("==")
-                && close_rel > 0
-                && !text[i + 2..i + 2 + close_rel].contains('\n')
-            {
-                let inner = &text[i + 2..i + 2 + close_rel];
-                out.push_str("<mark>");
-                push_enhanced_text(out, inner, options, false, in_link);
-                out.push_str("</mark>");
-                i += 2 + close_rel + 2;
-                continue;
-            }
-        }
         if bytes[i] == b':' {
             let tail = &text[i + 1..];
             let len = tail.bytes().take_while(|b| is_emoji_code_byte(*b)).count();
@@ -94,6 +112,63 @@ fn push_enhanced_text(
             _ => out.push(ch),
         }
         i += ch.len_utf8();
+    }
+}
+
+/// 结合与编辑器一致的高亮定界符边界输出文本，支持跨粗体/行内代码/公式嵌套的 `<mark>...</mark>`。
+#[allow(clippy::too_many_arguments)]
+fn push_text_with_highlights(
+    out: &mut String,
+    text: &str,
+    range: Span,
+    body: &str,
+    delims: &[HighlightDelim],
+    delim_ix: &mut usize,
+    options: MarkdownOptions,
+    in_code: bool,
+    in_link: bool,
+) {
+    if in_code || delims.is_empty() {
+        push_enhanced_text(out, text, options, in_code, in_link);
+        return;
+    }
+    while *delim_ix < delims.len() && delims[*delim_ix].end <= range.start {
+        *delim_ix += 1;
+    }
+    if !delims
+        .get(*delim_ix)
+        .is_some_and(|d| d.start >= range.start && d.end <= range.end)
+        || body.get(range.clone()) != Some(text)
+    {
+        push_enhanced_text(out, text, options, false, in_link);
+        return;
+    }
+    let mut cursor = range.start;
+    while let Some(&delim) = delims
+        .get(*delim_ix)
+        .filter(|d| d.start >= cursor && d.end <= range.end)
+    {
+        if cursor < delim.start {
+            push_enhanced_text(
+                out,
+                &text[cursor - range.start..delim.start - range.start],
+                options,
+                false,
+                in_link,
+            );
+        }
+        out.push_str(if delim.open { "<mark>" } else { "</mark>" });
+        cursor = delim.end;
+        *delim_ix += 1;
+    }
+    if cursor < range.end {
+        push_enhanced_text(
+            out,
+            &text[cursor - range.start..],
+            options,
+            false,
+            in_link,
+        );
     }
 }
 
@@ -188,6 +263,9 @@ where
         MathParseOptions::from(options),
         None,
     );
+
+    let highlight_delims = collect_highlight_delims(body, options);
+    let mut highlight_ix = 0usize;
 
     let mut out = String::with_capacity(body.len() * 2);
     let mut in_code_block = false;
@@ -440,9 +518,13 @@ where
                         .filter(|f| f.kind == MathKind::Inline && f.range.end <= range.end)
                     {
                         if cursor < formula.range.start {
-                            push_enhanced_text(
+                            push_text_with_highlights(
                                 &mut out,
                                 &body[cursor..formula.range.start],
+                                cursor..formula.range.start,
+                                body,
+                                &highlight_delims,
+                                &mut highlight_ix,
                                 options,
                                 false,
                                 in_link,
@@ -458,16 +540,30 @@ where
                         formulas_iter.next();
                     }
                     if cursor < range.end {
-                        push_enhanced_text(
+                        push_text_with_highlights(
                             &mut out,
                             &body[cursor..range.end],
+                            cursor..range.end,
+                            body,
+                            &highlight_delims,
+                            &mut highlight_ix,
                             options,
                             false,
                             in_link,
                         );
                     }
                 } else {
-                    push_enhanced_text(&mut out, &text, options, in_code_block, in_link);
+                    push_text_with_highlights(
+                        &mut out,
+                        &text,
+                        range,
+                        body,
+                        &highlight_delims,
+                        &mut highlight_ix,
+                        options,
+                        in_code_block,
+                        in_link,
+                    );
                 }
             }
             Event::Code(code) => {
@@ -655,5 +751,20 @@ mod tests {
         let end = src.find(" 后文").unwrap();
         let html = slice_to_semantic_html(src, start..end, MarkdownOptions::all());
         assert_eq!(html, "<p><strong>加粗</strong></p>");
+    }
+
+    #[test]
+    fn highlight_export_matches_typora_rules() {
+        let src = "==高亮文本==、==高亮内嵌套 **加粗** 与 `code`==、===三个等号===、a == b == c、\\==转义==";
+        let html = markdown_to_html(src, MarkdownOptions::all());
+        assert!(html.contains("<mark>高亮文本</mark>"), "{html}");
+        assert!(
+            html.contains("<mark>高亮内嵌套 <strong>加粗</strong> 与 <code>code</code></mark>"),
+            "{html}"
+        );
+        assert!(html.contains("<mark>=三个等号</mark>="), "{html}");
+        assert!(html.contains("a == b == c"), "{html}");
+        assert!(!html.contains("<mark> b </mark>"), "{html}");
+        assert!(html.contains("==转义=="), "{html}");
     }
 }

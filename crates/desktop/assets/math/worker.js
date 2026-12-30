@@ -32,6 +32,8 @@ if (typeof globalThis.URL === "undefined") {
 
 // 标记未知命令的占位色，由 Rust 侧 `rasterize` 映射为当前主题的 `accent.danger`。
 const UNDEFINED_SENTINEL = "#fe0102";
+// 标记有效公式交叉引用（`\eqref`/`\ref`）的占位色，由 Rust 侧映射为当前主题链接蓝。
+const EQ_LINK_SENTINEL = "#0102fe";
 const MACRO_DEF_RE = /\\(?:newcommand|renewcommand|providecommand|def|gdef|edef|xdef|let|DeclareMathOperator|newenvironment|renewenvironment)\b/;
 const XYPIC_RE = /\\(?:xy(?:matrix|graph|import|pos|box|meta|option|compile)?|newdir|SelectTips|UseTips)\b/;
 const DRAWABLE_TAGS = new Set([
@@ -428,7 +430,20 @@ function findHitboxBounds(adaptor, node, mat) {
   return null;
 }
 
+function hasMathJaxRefClass(adaptor, root) {
+  let found = false;
+  walk(adaptor, root, el => {
+    const cls = adaptor.getAttribute(el, "class");
+    if (cls && cls.split(/\s+/).includes("MathJax_ref")) {
+      found = true;
+      return false;
+    }
+  });
+  return found;
+}
+
 // 提取 `\eqref` / `\ref` 的归一化点击热区并剥离 `<a>` 包装层，确保输出仅含受信任 SVG 元素。
+// 有效引用与悬空引用（`MathJax_ref`）均包裹链接占位色 `<g>` 呈现蓝色；仅有效标签注册 `eq_links` 跳转热区。
 function stripAnchorsAndCollectLinks(adaptor, svg, viewBox) {
   const [vx, vy, vw, vh] = viewBox;
   const links = [];
@@ -444,26 +459,29 @@ function stripAnchorsAndCollectLinks(adaptor, svg, viewBox) {
     if (kind === "a") {
       const href = adaptor.getAttribute(node, "href") || adaptor.getAttribute(node, "xlink:href");
       const label = decodeEqLabel(href);
-      if (label && vw > 0 && vh > 0) {
+      const isEqRef = Boolean(label) || hasMathJaxRefClass(adaptor, node);
+      if (isEqRef && vw > 0 && vh > 0) {
         const hit = findHitboxBounds(adaptor, node, nextMat);
         if (hit) {
-          const x0 = Math.max(vx, Math.min(vx + vw, hit.minX));
-          const x1 = Math.max(vx, Math.min(vx + vw, hit.maxX));
-          const y0 = Math.max(vy, Math.min(vy + vh, hit.minY));
-          const y1 = Math.max(vy, Math.min(vy + vh, hit.maxY));
-          if (x1 > x0 && y1 > y0) {
-            links.push({
-              label,
-              x: (x0 - vx) / vw,
-              y: (y0 - vy) / vh,
-              w: (x1 - x0) / vw,
-              h: (y1 - y0) / vh
-            });
+          if (label) {
+            const x0 = Math.max(vx, Math.min(vx + vw, hit.minX));
+            const x1 = Math.max(vx, Math.min(vx + vw, hit.maxX));
+            const y0 = Math.max(vy, Math.min(vy + vh, hit.minY));
+            const y1 = Math.max(vy, Math.min(vy + vh, hit.maxY));
+            if (x1 > x0 && y1 > y0) {
+              links.push({
+                label,
+                x: (x0 - vx) / vw,
+                y: (y0 - vy) / vh,
+                w: (x1 - x0) / vw,
+                h: (y1 - y0) / vh
+              });
+            }
           }
           if (hit.rectNode) toRemove.push(hit.rectNode);
         }
       }
-      toUnwrap.push(node);
+      toUnwrap.push({ anchor: node, isEqLink: isEqRef });
     }
     const children = adaptor.childNodes(node) || [];
     for (let i = 0; i < children.length; i++) {
@@ -479,12 +497,32 @@ function stripAnchorsAndCollectLinks(adaptor, svg, viewBox) {
   }
   // 从内向外展开，避免父级先被移除导致子级失去 parent 引用。
   for (let i = toUnwrap.length - 1; i >= 0; i--) {
-    const anchor = toUnwrap[i];
+    const { anchor, isEqLink } = toUnwrap[i];
     const parent = adaptor.parent(anchor);
     if (!parent) continue;
     const children = (adaptor.childNodes(anchor) || []).slice();
-    for (let j = 0; j < children.length; j++) {
-      adaptor.insert(children[j], anchor);
+    if (isEqLink && children.length > 0) {
+      for (let j = 0; j < children.length; j++) {
+        walk(adaptor, children[j], el => {
+          if (adaptor.getAttribute(el, "fill") === "currentColor") {
+            adaptor.setAttribute(el, "fill", EQ_LINK_SENTINEL);
+          }
+          if (adaptor.getAttribute(el, "stroke") === "currentColor") {
+            adaptor.setAttribute(el, "stroke", EQ_LINK_SENTINEL);
+          }
+        });
+      }
+      const colored = adaptor.node(
+        "g",
+        { fill: EQ_LINK_SENTINEL, stroke: EQ_LINK_SENTINEL },
+        children,
+        "http://www.w3.org/2000/svg"
+      );
+      adaptor.insert(colored, anchor);
+    } else {
+      for (let j = 0; j < children.length; j++) {
+        adaptor.insert(children[j], anchor);
+      }
     }
     adaptor.remove(anchor);
   }

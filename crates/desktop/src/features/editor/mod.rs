@@ -189,6 +189,7 @@ pub(super) fn resolve_selection_color(
 struct HoverTipState {
     link_tip: Option<SharedString>,
     hovered_def_url: bool,
+    hovered_eq_link: bool,
     ctrl_down: bool,
     footnote_tip: Option<FootnoteTipState>,
     footnote_tip_timer: Option<Task<()>>,
@@ -205,6 +206,7 @@ impl HoverTipState {
     fn reset_for_document(&mut self) {
         self.link_tip = None;
         self.hovered_def_url = false;
+        self.hovered_eq_link = false;
         self.hovered_toc = None;
         self.clear_footnote();
     }
@@ -629,6 +631,7 @@ mod tests {
         let mut tip = HoverTipState {
             link_tip: Some("https://example.com".into()),
             hovered_def_url: true,
+            hovered_eq_link: true,
             ctrl_down: true,
             footnote_tip: None,
             footnote_tip_timer: None,
@@ -637,6 +640,7 @@ mod tests {
         tip.reset_for_document();
         assert!(tip.link_tip.is_none());
         assert!(!tip.hovered_def_url);
+        assert!(!tip.hovered_eq_link);
         assert!(tip.hovered_toc.is_none());
         assert!(tip.ctrl_down);
 

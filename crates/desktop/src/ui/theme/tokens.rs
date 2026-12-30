@@ -77,6 +77,7 @@ pub struct MarkdownTokens {
     pub alerts: [Rgba; 5],
     pub mark_bg: Rgba,
     pub mark_fg: Rgba,
+    pub mark_source_bg: Rgba,
     pub kbd_bg: Rgba,
     pub kbd_fg: Rgba,
     pub kbd_border: Rgba,

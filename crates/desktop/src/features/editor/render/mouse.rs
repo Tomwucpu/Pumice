@@ -447,9 +447,19 @@ impl EditorView {
             {
                 let ctrl = event.modifiers.platform || event.modifiers.control;
                 let hovered_url = this.is_hovering_link_def_url(event.position);
-                if this.hover_tip.ctrl_down != ctrl || this.hover_tip.hovered_def_url != hovered_url {
+                let hovered_eq_link = this
+                    .editor
+                    .layouts
+                    .borrow()
+                    .values()
+                    .any(|layout| layout.eq_link_at(event.position).is_some());
+                if this.hover_tip.ctrl_down != ctrl
+                    || this.hover_tip.hovered_def_url != hovered_url
+                    || this.hover_tip.hovered_eq_link != hovered_eq_link
+                {
                     this.hover_tip.ctrl_down = ctrl;
                     this.hover_tip.hovered_def_url = hovered_url;
+                    this.hover_tip.hovered_eq_link = hovered_eq_link;
                     cx.notify();
                 }
                 this.update_footnote_hover(event.position, window, cx);

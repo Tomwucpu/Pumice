@@ -6,10 +6,18 @@ use gpui::*;
 use pumice_core::Selection;
 
 use super::{
-    projection::{Projection, RichSubline, RowLayout},
+    projection::{Projection, RichChunk, RichSubline, RowLayout},
     state::ShapeEntry,
 };
 use crate::ui::theme::{Theme, fade, metrics};
+
+/// 光标绘制所需的水平坐标、垂直行顶（含行内缩放/位移片段的 `y_offset`）与生效字号。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CaretGeometry {
+    pub x: Pixels,
+    pub row_top: Pixels,
+    pub font_size: Pixels,
+}
 
 pub(crate) struct Geometry {
     pub bounds: Bounds<Pixels>,
@@ -527,18 +535,22 @@ impl Geometry {
             return;
         }
         let v_pad = (self.line_height * 0.1).clamp(px(2.), px(3.));
+        let radius = Corners::all(px(2.));
         for (span, color) in self.bg_spans() {
             self.for_each_display_span(span, |rect| {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(rect.left(), rect.top() + v_pad),
-                        size(
-                            rect.size.width.max(px(1.)),
-                            (self.line_height - v_pad * 2.).max(px(4.)),
+                window.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(rect.left(), rect.top() + v_pad),
+                            size(
+                                rect.size.width.max(px(1.)),
+                                (self.line_height - v_pad * 2.).max(px(4.)),
+                            ),
                         ),
-                    ),
-                    *color,
-                ));
+                        *color,
+                    )
+                    .corner_radii(radius),
+                );
             });
         }
     }
@@ -582,6 +594,106 @@ impl Geometry {
                     || at_space_break && display == sub.display_range.end
             })
             .or_else(|| sublines.len().checked_sub(1))
+    }
+
+    #[inline]
+    fn is_text_caret_chunk(chunk: &RichChunk) -> bool {
+        chunk.formula.is_none() && chunk.ruby.is_none() && chunk.inline_picture.is_none()
+    }
+
+    #[inline]
+    fn is_shifted_or_scaled_chunk(chunk: &RichChunk, base_font_size: Pixels) -> bool {
+        f32::from(chunk.y_offset).abs() > 0.01
+            || (f32::from(chunk.font_size) - f32::from(base_font_size)).abs() > 0.01
+    }
+
+    /// 定位光标应遵循的富文本片段（覆盖 `<sup>`/`<sub>`/`<small>`/`<big>`/`<kbd>`/`[^脚注]` 等缩放或位移片段），
+    /// 并按源码归属保证标签内侧边界对齐小字、标签外侧与定界符内部保持标准正文光标。
+    fn rich_caret_chunk<'a>(
+        sub: &'a RichSubline,
+        source: usize,
+        display_pos: usize,
+        projection: &Projection,
+    ) -> Option<&'a RichChunk> {
+        let mut left: Option<&RichChunk> = None;
+        let mut right: Option<&RichChunk> = None;
+        for chunk in &sub.chunks {
+            if chunk.display_range.start < display_pos && display_pos < chunk.display_range.end {
+                return Self::is_text_caret_chunk(chunk).then_some(chunk);
+            }
+            if chunk.display_range.end == display_pos {
+                left = Some(chunk);
+            }
+            if chunk.display_range.start == display_pos && right.is_none() {
+                right = Some(chunk);
+            }
+        }
+        let accepts = |chunk: &&RichChunk| {
+            Self::is_text_caret_chunk(chunk)
+                && projection
+                    .source_span_for_display(&chunk.display_range)
+                    .is_some_and(|src| src.start <= source && source <= src.end)
+        };
+        let left = left.filter(accepts);
+        let right = right.filter(accepts);
+        match (left, right) {
+            (Some(l), Some(r)) => {
+                let l_styled = Self::is_shifted_or_scaled_chunk(l, projection.font_size);
+                let r_styled = Self::is_shifted_or_scaled_chunk(r, projection.font_size);
+                if r_styled && !l_styled {
+                    Some(r)
+                } else {
+                    Some(l)
+                }
+            }
+            (Some(l), None) => Some(l),
+            (None, Some(r)) => Some(r),
+            (None, None) => None,
+        }
+    }
+
+    /// 计算用于绘制光标的精确几何（含缩放/上下标片段的垂直偏移与字号）。
+    pub fn caret_geometry(&self, source: usize) -> Option<CaretGeometry> {
+        let projection = self.projection();
+        if projection.display.is_empty() {
+            return Some(CaretGeometry {
+                x: self.bounds.left(),
+                row_top: self.bounds.top(),
+                font_size: projection.font_size,
+            });
+        }
+        let display = projection.display_index(source);
+        match self.layout() {
+            RowLayout::Wrapped(lines) => {
+                let (index, within, top) =
+                    Self::wrapped_line_at(lines, self.bounds.top(), self.line_height, display)?;
+                let caret = lines
+                    .get(index)?
+                    .position_for_index(within, self.line_height)?;
+                Some(CaretGeometry {
+                    x: caret.x + self.bounds.left(),
+                    row_top: top + caret.y,
+                    font_size: projection.font_size,
+                })
+            }
+            RowLayout::Rich(sublines) => {
+                let index = self.rich_subline_for_caret(sublines, source, display)?;
+                let sub = &sublines[index];
+                let x = Self::rich_caret_x(sub, display, projection);
+                let y = sublines[..index].iter().fold(self.bounds.top(), |y, line| {
+                    y + line.height(self.line_height)
+                });
+                let (y_offset, font_size) = Self::rich_caret_chunk(sub, source, display, projection)
+                    .map_or((px(0.), projection.font_size), |chunk| {
+                        (chunk.y_offset, chunk.font_size)
+                    });
+                Some(CaretGeometry {
+                    x: self.bounds.left() + x,
+                    row_top: y + sub.extra_top + y_offset,
+                    font_size,
+                })
+            }
+        }
     }
 
     pub fn position(&self, source: usize) -> Option<Point<Pixels>> {
@@ -859,6 +971,44 @@ impl Geometry {
         });
     }
 
+    /// 源码模式下为选区内的普通空格绘制居中灰色小圆点（跳过 `\t` 展开空格与行尾 `↓` 硬换行空格）。
+    pub fn paint_selected_source_spaces(
+        &self,
+        selection: Selection,
+        skip_source_offset: Option<usize>,
+        theme: &Theme,
+        window: &mut Window,
+    ) {
+        let range = selection.range();
+        let projection = self.projection();
+        if range.is_empty()
+            || range.end <= projection.source_start
+            || range.start >= projection.source_end
+        {
+            return;
+        }
+        let diameter_px = (f32::from(projection.font_size) * 0.16)
+            .clamp(2.0, 3.5)
+            .round();
+        let diameter = px(diameter_px);
+        let radius = px(diameter_px * 0.5);
+        let corners = Corners::all(radius);
+        let color = fade(theme.text.primary, 0.35);
+        projection.for_each_selected_source_space(&range, skip_source_offset, |display_ix| {
+            self.for_each_display_span(&(display_ix..display_ix + 1), |rect| {
+                if rect.size.width <= px(0.) {
+                    return;
+                }
+                let x = (rect.left() + (rect.size.width - diameter) * 0.5).round();
+                let y = (rect.top() + (rect.size.height - diameter) * 0.5).round();
+                window.paint_quad(
+                    fill(Bounds::new(point(x, y), size(diameter, diameter)), color)
+                        .corner_radii(corners),
+                );
+            });
+        });
+    }
+
     fn for_each_selection_rect(&self, selection: Selection, mut paint: impl FnMut(Bounds<Pixels>)) {
         let projection = self.projection();
         let range = selection.range();
@@ -1057,10 +1207,13 @@ pub(crate) fn rich_cell_caret_bounds(
     let sub = &sublines[sub_idx];
     let indent = aligned_subline_indent(bounds.size.width, sub.width(), alignment);
     let local_x = Geometry::rich_caret_x(sub, display_pos, projection);
+    let (y_offset, caret_font_size) =
+        Geometry::rich_caret_chunk(sub, source_offset, display_pos, projection)
+            .map_or((px(0.), font_size), |chunk| (chunk.y_offset, chunk.font_size));
     crate::ui::caret::caret_bounds(
         bounds.left() + indent + local_x,
-        y + sub.extra_top,
-        font_size,
+        y + sub.extra_top + y_offset,
+        caret_font_size,
         line_height,
         scale_factor,
     )
@@ -1234,6 +1387,7 @@ mod tests {
                     x_start: px(0.),
                     x_end: px(8.),
                     y_offset: px(0.),
+                    font_size: px(16.),
                     shaped: None,
                     formula: None,
                     formula_scale: 1.,
@@ -1320,6 +1474,7 @@ mod tests {
                         x_start: glyph_width * index as f32,
                         x_end: glyph_width * (index + 1) as f32,
                         y_offset: px(0.),
+                        font_size: px(16.),
                         shaped: None,
                         formula: None,
                         formula_scale: 1.,
@@ -1449,6 +1604,7 @@ mod tests {
                     x_start: glyph_width * index as f32,
                     x_end: glyph_width * (index + 1) as f32,
                     y_offset: px(0.),
+                    font_size: px(16.),
                     shaped: None,
                     formula: None,
                     formula_scale: 1.0,
@@ -1536,6 +1692,7 @@ mod tests {
                         x_start,
                         x_end: x,
                         y_offset: px(0.),
+                        font_size: px(16.),
                         shaped: None,
                         formula: None,
                         formula_scale: 1.0,
@@ -1620,6 +1777,7 @@ mod tests {
                     x_start: px(0.),
                     x_end: px(6.),
                     y_offset: px(0.),
+                    font_size: px(16.),
                     shaped: None,
                     formula: None,
                     formula_scale: 1.0,
@@ -1632,6 +1790,7 @@ mod tests {
                     x_start: px(12.5),
                     x_end: px(44.5),
                     y_offset: px(0.),
+                    font_size: px(16.),
                     shaped: None,
                     formula: None,
                     formula_scale: 1.0,
@@ -1644,6 +1803,7 @@ mod tests {
                     x_start: px(51.),
                     x_end: px(70.),
                     y_offset: px(0.),
+                    font_size: px(16.),
                     shaped: None,
                     formula: None,
                     formula_scale: 1.0,
@@ -1772,5 +1932,185 @@ mod tests {
         // y=195 离下方正文仅 5px
         let (dy_down, _) = super::nearest_prose_hit(&layouts, point(px(50.), px(195.))).unwrap();
         assert_eq!(dy_down, px(5.));
+    }
+
+    #[test]
+    fn selected_source_spaces_include_only_real_spaces_and_skip_tabs_and_arrow() {
+        let theme = crate::ui::theme::light();
+        // 包含普通空格、4 列 Tab（col 0）、1 列 Tab（col 3："abc\t"）、中文与行尾两空格硬换行。
+        let raw = "\tabc\t甲 乙  ";
+        let start = 100;
+        let proj = Projection::new(
+            raw,
+            start,
+            None,
+            &[],
+            None,
+            RenderMode::Source,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme,
+            EditorScale::default(),
+            &[],
+            None,
+        );
+        // 第一个 `\t` 展开为 4 空格，"abc" 占 3 列，第二个 `\t` 展开为 1 空格（最易误判为普通空格）。
+        assert!(proj.display.starts_with("    abc 甲 乙  "));
+
+        let collect = |sel: std::ops::Range<usize>, skip: Option<usize>| {
+            let mut out = Vec::new();
+            proj.for_each_selected_source_space(&sel, skip, |d| out.push(d));
+            out
+        };
+
+        let arrow_offset = start + raw.len() - 1;
+        let all_dots = collect(start..start + raw.len(), Some(arrow_offset));
+        // 显示索引："    "(0..4) + "abc"(4..7) + " "(7..8, tab!) + "甲"(8..11) + " "(11) + "乙"(12..15) + " "(15) + " "(16, skipped arrow)
+        assert_eq!(all_dots, vec![11, 15]);
+
+        // 部分选区仅覆盖 "甲 乙" 时，仅命中中间那个空格。
+        let jia = start + raw.find("甲").unwrap();
+        let yi_end = start + raw.find("乙").unwrap() + "乙".len();
+        assert_eq!(collect(jia..yi_end, Some(arrow_offset)), vec![11]);
+
+        // 仅选中 Tab 区域时不应产生任何圆点。
+        assert!(collect(start..jia, Some(arrow_offset)).is_empty());
+    }
+
+    #[test]
+    fn caret_geometry_aligns_with_shifted_and_scaled_inline_semantic_chunks() {
+        let theme = theme::light();
+        let line = "x<sup>23</sup>y<sub>4</sub>z";
+        let md = Markdown::parse_with(line, pumice_core::MarkdownOptions::all());
+
+        let build_geometry = |revealed: &[std::ops::Range<usize>]| -> Geometry {
+            let proj = Projection::new(
+                line,
+                0,
+                Some(&md),
+                revealed,
+                None,
+                RenderMode::Live,
+                false,
+                &[],
+                None,
+                None,
+                None,
+                &theme,
+                EditorScale::default(),
+                &[],
+                None,
+            );
+            let mut chunks = Vec::new();
+            let mut d_pos = 0usize;
+            let mut x = px(0.);
+            for (run, rs) in proj.runs.iter().zip(&proj.run_scales) {
+                let d_end = d_pos + run.len;
+                if run.len == 0 {
+                    continue;
+                }
+                let w = px(run.len as f32 * 8.);
+                let font_size = proj.font_size * rs.scale;
+                let y_offset = proj.font_size * rs.y_shift;
+                chunks.push(RichChunk {
+                    display_range: d_pos..d_end,
+                    x_start: x,
+                    x_end: x + w,
+                    y_offset,
+                    font_size,
+                    shaped: None,
+                    formula: None,
+                    formula_scale: 1.0,
+                    ruby: None,
+                    inline_picture: None,
+                    source_pic_icon: None,
+                });
+                x += w;
+                d_pos = d_end;
+            }
+            let line_height = proj.line_height;
+            let subline = RichSubline {
+                display_range: 0..proj.display.len(),
+                chunks,
+                extra_top: px(0.),
+                extra_bottom: px(0.),
+                code_pills: Vec::new(),
+                trailing_pad: px(0.),
+            };
+            let shape = Rc::new(ShapeEntry {
+                key: Default::default(),
+                layout: RowLayout::Rich(vec![subline]),
+                projection: proj,
+                bg_spans: Vec::new(),
+            });
+            Geometry {
+                bounds: Bounds::new(point(px(10.), px(20.)), size(px(400.), line_height)),
+                shape,
+                line_height,
+                selection: gpui::hsla(0., 0., 0., 0.),
+            }
+        };
+
+        let sup_open = line.find("<sup>").unwrap();
+        let sup_body = line.find("23").unwrap();
+        let sup_close = line.find("</sup>").unwrap();
+        let sub_body = line.find('4').unwrap();
+
+        // 1. 展开态进入 `<sup>23</sup>`：内侧左右边界与正文内部均对齐上标位移与缩放字号，标签外部与标签名内部保持正文光标。
+        let expanded = build_geometry(&md.inline_owners_at(sup_body));
+        let base_fs = expanded.projection().font_size;
+        let expected_sup_fs = base_fs * crate::ui::theme::metrics::SUP_SUB_SCALE;
+        let expected_sup_y = px(20.) + base_fs * -0.35;
+
+        for pos in [sup_body, sup_body + 1, sup_close] {
+            let caret = expanded.caret_geometry(pos).unwrap();
+            assert_eq!(caret.font_size, expected_sup_fs, "offset={pos}");
+            assert_eq!(caret.row_top, expected_sup_y, "offset={pos}");
+        }
+        for normal_pos in [0, sup_open, sup_open + 2, sup_close + "</sup>".len()] {
+            let caret = expanded.caret_geometry(normal_pos).unwrap();
+            assert_eq!(caret.font_size, base_fs, "offset={normal_pos}");
+            assert_eq!(caret.row_top, px(20.), "offset={normal_pos}");
+        }
+
+        // 2. 展开态进入 `<sub>4</sub>`：光标向下位移并缩放到 75%。
+        let sub_expanded = build_geometry(&md.inline_owners_at(sub_body));
+        let sub_caret = sub_expanded.caret_geometry(sub_body).unwrap();
+        assert_eq!(sub_caret.font_size, base_fs * crate::ui::theme::metrics::SUP_SUB_SCALE);
+        assert_eq!(sub_caret.row_top, px(20.) + base_fs * 0.22);
+
+        // 3. 折叠态位于 `x|<sup>23</sup>` 与 `<sup>23</sup>|y` 外边界时，光标保持标准正文尺寸与位置。
+        let collapsed = build_geometry(&[]);
+        for outer in [sup_open, sup_close + "</sup>".len()] {
+            let caret = collapsed.caret_geometry(outer).unwrap();
+            assert_eq!(caret.font_size, base_fs, "outer={outer}");
+            assert_eq!(caret.row_top, px(20.), "outer={outer}");
+        }
+
+        // 4. GFM 表格单元格光标（`rich_cell_caret_bounds`）同样遵循上标位移与缩放高度。
+        let RowLayout::Rich(sublines) = expanded.layout() else {
+            unreachable!();
+        };
+        let cell_normal = super::rich_cell_caret_bounds(
+            sublines,
+            expanded.projection(),
+            expanded.bounds,
+            pumice_core::Alignment::Left,
+            0,
+            1.0,
+        );
+        let cell_sup = super::rich_cell_caret_bounds(
+            sublines,
+            expanded.projection(),
+            expanded.bounds,
+            pumice_core::Alignment::Left,
+            sup_body,
+            1.0,
+        );
+        assert!(cell_sup.size.height < cell_normal.size.height);
+        assert!(cell_sup.top() < cell_normal.top());
     }
 }

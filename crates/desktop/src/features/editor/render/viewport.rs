@@ -36,11 +36,11 @@ impl EditorView {
         if !(projection.source_start..=projection.source_end).contains(&head) {
             return None;
         }
-        let position = geometry.position(head)?;
+        let caret = geometry.caret_geometry(head)?;
         Some(crate::ui::caret::caret_bounds(
-            position.x,
-            position.y,
-            projection.font_size,
+            caret.x,
+            caret.row_top,
+            caret.font_size,
             geometry.line_height,
             scale_factor,
         ))
@@ -528,13 +528,25 @@ impl EditorView {
             .cursor(
                 if !self.editor.source
                     && (self.hover_tip.footnote_tip.as_ref().is_some_and(|t| t.hovered_ref)
-                        || (self.hover_tip.ctrl_down && self.hover_tip.hovered_def_url))
+                        || (self.hover_tip.ctrl_down
+                            && (self.hover_tip.hovered_def_url || self.hover_tip.hovered_eq_link)))
                 {
                     CursorStyle::PointingHand
                 } else {
                     CursorStyle::IBeam
                 },
-            );
+            )
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                let ctrl = event.modifiers.platform || event.modifiers.control;
+                if this.hover_tip.ctrl_down != ctrl {
+                    this.hover_tip.ctrl_down = ctrl;
+                    if !this.editor.source
+                        && (this.hover_tip.hovered_def_url || this.hover_tip.hovered_eq_link)
+                    {
+                        cx.notify();
+                    }
+                }
+            }));
 
         let track_bounds_cell = self.editor.scrollbar_track_bounds.clone();
         let sb_opacity = self.editor.scrollbar_opacity.value();
