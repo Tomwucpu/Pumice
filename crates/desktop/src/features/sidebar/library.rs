@@ -18,19 +18,19 @@ const LIBRARY_OVERSCAN_PX: f32 = 320.0;
 const FALLBACK_VIEWPORT_H: f32 = 900.0;
 
 fn estimate_library_card_height(item: &LibraryItem, show_dir: bool, inner_w: f32) -> f32 {
-    let mut h = metrics::LIBRARY_CARD_PAD * 2.0 + 1.0 + 19.0;
+    let mut h = metrics::LIBRARY_CARD_PAD * 2.0 + 1.0 + 21.0;
     if show_dir || item.entry.modified.is_some() {
-        h += 16.0 + 3.0;
+        h += 18.0 + 3.0;
     }
     if !item.summary.is_empty() {
         // 粗略估算摘要是否换行至 2 行（首帧可见项经 `canvas` 实测后即自动校准）。
         let approx_px: f32 = item
             .summary
             .chars()
-            .map(|ch| if ch.is_ascii() { 6.5 } else { 12.0 })
+            .map(|ch| if ch.is_ascii() { 7.3 } else { 13.5 })
             .sum();
         let lines = if approx_px > inner_w { 2.0 } else { 1.0 };
-        h += 3.0 + lines * 17.0;
+        h += 3.0 + lines * metrics::SIDEBAR_SUMMARY_LINE_H;
     }
     h
 }
@@ -50,7 +50,7 @@ impl SidebarView {
             return div()
                 .px(px(10.))
                 .py(px(24.))
-                .text_size(px(12.5))
+                .text_size(px(metrics::SIDEBAR_FONT_BASE))
                 .text_color(theme.text.muted)
                 .child("正在加载文件列表…")
                 .into_any_element();
@@ -64,7 +64,7 @@ impl SidebarView {
             Some(LibraryScanResult::Items(items)) if items.is_empty() => div()
                 .px(px(10.))
                 .py(px(24.))
-                .text_size(px(12.5))
+                .text_size(px(metrics::SIDEBAR_FONT_BASE))
                 .text_color(theme.text.muted)
                 .child("文件列表为空")
                 .into_any_element(),
@@ -207,8 +207,8 @@ impl SidebarView {
         } else {
             SplitFilename::new(entry.stem.clone(), entry.ext.clone())
                 .colors(theme.text.primary, fade(theme.text.muted, 0.72).into())
-                .font_size(13.)
-                .ext_size(12.)
+                .font_size(metrics::SIDEBAR_FONT_TITLE)
+                .ext_size(metrics::SIDEBAR_FONT_SECONDARY)
                 .font_weight(FontWeight::SEMIBOLD)
                 .into_any_element()
         };
@@ -302,7 +302,7 @@ impl SidebarView {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .text_size(px(11.))
+                        .text_size(px(metrics::SIDEBAR_FONT_META))
                         .text_color(mix(theme.text.muted, theme.text.secondary, lit * 0.45))
                         .child(div().flex_1().min_w(px(0.)).truncate().child(folder_label))
                         .child(div().flex_shrink_0().child(time_label)),
@@ -312,8 +312,8 @@ impl SidebarView {
             .when(!item.summary.is_empty(), |el| {
                 el.child(
                     div()
-                        .text_size(px(12.))
-                        .line_height(px(17.))
+                        .text_size(px(metrics::SIDEBAR_FONT_SECONDARY))
+                        .line_height(px(metrics::SIDEBAR_SUMMARY_LINE_H))
                         .text_color(mix(theme.text.secondary, theme.text.primary, lit * 0.35))
                         .line_clamp(2)
                         .child(item.summary.clone()),
@@ -366,8 +366,8 @@ impl SidebarView {
             .gap(px(10.))
             .child(
                 div()
-                    .text_size(px(12.5))
-                    .line_height(px(19.))
+                    .text_size(px(metrics::SIDEBAR_FONT_BASE))
+                    .line_height(px(21.))
                     .text_color(theme.text.secondary)
                     .child(format!(
                         "当前文件夹内文件超过 {limit} 个，请切换至文件树视图以获得更佳的使用体验。"
@@ -381,7 +381,7 @@ impl SidebarView {
                     .rounded(px(6.))
                     .bg(theme.accent.primary)
                     .text_color(theme.text.on_accent)
-                    .text_size(px(12.))
+                    .text_size(px(metrics::SIDEBAR_FONT_SECONDARY))
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {

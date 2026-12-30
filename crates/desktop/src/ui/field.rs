@@ -65,6 +65,7 @@ pub struct Field {
     compact: bool,
     font_size_override: Option<Pixels>,
     line_height_override: Option<Pixels>,
+    height_override: Option<Pixels>,
     weight: FontWeight,
     text_color_override: Option<Rgba>,
     alignment: Alignment,
@@ -103,6 +104,7 @@ impl Field {
             compact: false,
             font_size_override: None,
             line_height_override: None,
+            height_override: None,
             weight: FontWeight::NORMAL,
             text_color_override: None,
             alignment: Alignment::None,
@@ -216,6 +218,18 @@ impl Field {
     /// 紧凑形态：用于文件树内联重命名、内联新建与侧栏搜索框。
     pub fn compact(mut self) -> Self {
         self.compact = true;
+        self
+    }
+
+    /// 显式覆写输入框字号（不影响其他位置的默认形态）。
+    pub fn with_font_size(mut self, size: Pixels) -> Self {
+        self.font_size_override = Some(size);
+        self
+    }
+
+    /// 显式覆写输入框高度（未单独指定行高时按边框厚度自动推导内层行高）。
+    pub fn with_height(mut self, height: Pixels) -> Self {
+        self.height_override = Some(height);
         self
     }
 
@@ -469,34 +483,27 @@ impl Render for Field {
         let focused = self.focus.is_focused(window);
         self.sync_blink(focused, cx);
         let caret_on = self.caret_on;
-        let line_height = self.line_height_override.unwrap_or_else(|| {
+        let base_height = self.height_override.unwrap_or_else(|| {
             if self.large {
                 px(44.)
             } else if self.compact {
-                if self.plain {
-                    px(24.)
-                } else if focused || self.borderless_idle {
-                    px(21.)
-                } else {
-                    px(22.)
-                }
-            } else if self.plain {
-                px(metrics::FIELD_H)
-            } else if focused || self.borderless_idle {
-                px(metrics::FIELD_H - 3.)
+                px(24.)
             } else {
-                px(metrics::FIELD_H - 2.)
+                px(metrics::FIELD_H)
             }
         });
-        let height = if self.large {
-            px(44.)
-        } else if self.inline {
-            line_height
-        } else if self.compact {
-            px(24.)
-        } else {
-            px(metrics::FIELD_H)
-        };
+        let line_height = self.line_height_override.unwrap_or_else(|| {
+            if self.large && self.height_override.is_none() {
+                px(44.)
+            } else if self.plain {
+                base_height
+            } else if focused || self.borderless_idle {
+                base_height - px(3.)
+            } else {
+                base_height - px(2.)
+            }
+        });
+        let height = if self.inline { line_height } else { base_height };
         let plain = self.plain;
         let borderless_idle = self.borderless_idle;
         let inline = self.inline;

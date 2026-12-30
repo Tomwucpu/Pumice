@@ -3,8 +3,9 @@
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, Context, CursorStyle, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, px, radians,
+    AnyElement, Bounds, Context, CursorStyle, ElementId, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, TextRun,
+    Window, black, div, font, px, radians,
 };
 
 use super::{
@@ -14,7 +15,7 @@ use super::{
 use crate::ui::{
     EmptyState, ListRow,
     actions::{PageDown, PageUp},
-    anim, icons,
+    anim, attach_anchored_tooltip_right_when, icons,
     theme::{ActiveTheme, Theme, fade, metrics, mix},
 };
 
@@ -23,6 +24,11 @@ const ROW_GAP: f32 = 1.0;
 const ROW_PITCH: f32 = metrics::TOC_ROW_H + ROW_GAP;
 const VIEWPORT_OVERSCAN_PX: f32 = 240.0;
 const FALLBACK_VIEWPORT_H: f32 = 900.0;
+const LEVEL_INDENT_STEP: f32 = 12.0;
+const TOGGLE_W: f32 = 16.0;
+const ROW_PAD_RIGHT: f32 = 4.0;
+const TEXT_PAD_LEFT: f32 = 3.0;
+const TEXT_PAD_RIGHT: f32 = 2.0;
 
 enum OutlineSlice {
     /// 静止状态下的单条可见标题行（固定高度 `ROW_PITCH`）。
@@ -87,6 +93,7 @@ pub(super) fn render_outline(
     let inner: AnyElement = if view.entries.is_empty() {
         EmptyState::new("此文档没有标题")
             .padding(10., 14.)
+            .text_size(metrics::SIDEBAR_FONT_BASE)
             .into_any_element()
     } else {
         let now = Instant::now();
@@ -226,6 +233,42 @@ fn render_node(
         .into_any_element()
 }
 
+fn row_indent(level: u8, collapsible: bool) -> f32 {
+    let base = if collapsible { 2. } else { 6. };
+    base + f32::from(level.saturating_sub(1)) * LEVEL_INDENT_STEP
+}
+
+fn is_title_truncated(
+    title: &SharedString,
+    font_size: Pixels,
+    weight: FontWeight,
+    avail_w: f32,
+    window: &Window,
+) -> bool {
+    if title.is_empty() || avail_w <= 1.0 {
+        return false;
+    }
+    // 任意单个字符（含宽全角/粗体字符）宽度不超过 1.15 倍字号，短标题直接 O(1) 跳过排字。
+    let upper_bound = title.chars().count() as f32 * f32::from(font_size) * 1.15;
+    if upper_bound <= avail_w {
+        return false;
+    }
+    let mut run_font = font(metrics::UI_FONT);
+    run_font.weight = weight;
+    let run = TextRun {
+        len: title.len(),
+        font: run_font,
+        color: black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = window
+        .text_system()
+        .shape_line(title.clone(), font_size, &[run], None);
+    f32::from(shaped.width) > avail_w + 0.5
+}
+
 fn render_row(
     index: usize,
     entry: &Entry,
@@ -236,15 +279,11 @@ fn render_row(
 ) -> AnyElement {
     let collapsible = state.collapsible();
     let has_kids = has_children(entries, index);
-    let indent = if collapsible {
-        2. + f32::from(entry.level.saturating_sub(1)) * 16.
-    } else {
-        6. + f32::from(entry.level.saturating_sub(1)) * 16.
-    };
+    let indent = row_indent(entry.level, collapsible);
     let (size, base_color, base_weight) = match entry.level {
-        1 => (px(13.), theme.text.primary, FontWeight(550.)),
-        2 => (px(12.5), theme.text.secondary, FontWeight::NORMAL),
-        _ => (px(12.5), theme.text.muted, FontWeight::NORMAL),
+        1 => (px(metrics::SIDEBAR_FONT_TITLE), theme.text.primary, FontWeight(550.)),
+        2 => (px(metrics::SIDEBAR_FONT_BASE), theme.text.secondary, FontWeight::NORMAL),
+        _ => (px(metrics::SIDEBAR_FONT_BASE), theme.text.muted, FontWeight::NORMAL),
     };
 
     let open = state.open_progress(index);
@@ -264,7 +303,11 @@ fn render_row(
         if has_kids {
             render_fold_toggle(index, open, hover, fold_hover, theme, cx)
         } else {
-            div().w(px(16.)).h(px(16.)).flex_shrink_0().into_any_element()
+            div()
+                .w(px(TOGGLE_W))
+                .h(px(TOGGLE_W))
+                .flex_shrink_0()
+                .into_any_element()
         }
     });
 
@@ -275,7 +318,7 @@ fn render_row(
     let mut row = ListRow::new(("outline", index))
         .height(metrics::TOC_ROW_H)
         .pl(indent)
-        .pr(6.)
+        .pr(ROW_PAD_RIGHT)
         .gap(0.)
         .active_progress(active)
         // 悬停底色在激活时让位给下层选中色，避免两层叠色偏暗。
@@ -300,17 +343,42 @@ fn render_row(
         row = row.child(toggle);
     }
 
-    row.child(
+    let row = row.child(
         div()
             .flex_1()
             .min_w(px(0.))
-            .px(px(4.))
+            .pl(px(TEXT_PAD_LEFT))
+            .pr(px(TEXT_PAD_RIGHT))
             .truncate()
             .text_size(size)
             .font_weight(weight)
             .text_color(text_color)
             .child(entry.title.clone()),
+    );
+
+    if entry.title.is_empty() {
+        return row.into_any_element();
+    }
+
+    let tip_id = ElementId::from(("outline-tip", index));
+    let tip_text: SharedString = entry.title.clone().into();
+    let measure_text = tip_text.clone();
+    let overhead = indent
+        + ROW_PAD_RIGHT
+        + if collapsible { TOGGLE_W } else { 0.0 }
+        + TEXT_PAD_LEFT
+        + TEXT_PAD_RIGHT;
+    attach_anchored_tooltip_right_when(
+        div().id(tip_id.clone()).relative().w_full(),
+        tip_id,
+        tip_text,
+        move |bounds: Bounds<Pixels>, window: &Window| {
+            let avail_w = f32::from(bounds.size.width) - overhead;
+            is_title_truncated(&measure_text, size, weight, avail_w, window)
+        },
+        cx,
     )
+    .child(row)
     .into_any_element()
 }
 
@@ -328,7 +396,11 @@ fn render_fold_toggle(
     let base = mix(theme.text.muted, theme.text.secondary, emphasis);
     let color = mix(base, theme.text.primary, fold_hover);
 
-    let mut icon = icons::icon(icons::CHEVRON_DOWN, 9., fade(color, opacity));
+    let mut icon = icons::icon(
+        icons::CHEVRON_DOWN,
+        metrics::SIDEBAR_CHEVRON_OUTLINE,
+        fade(color, opacity),
+    );
     if angle.abs() > 0.01 {
         icon = icon.with_rotation(radians(angle.to_radians()));
     }

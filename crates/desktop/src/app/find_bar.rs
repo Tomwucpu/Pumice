@@ -235,7 +235,7 @@ impl FindBarState {
         };
 
         let width = (pane_width - 24.).clamp(1., 420.);
-        let compact = width < 305.;
+        let compact = width < 330.;
         let bar = div()
             .id("find-bar")
             .min_h(px(metrics::FIND_H))
@@ -267,12 +267,12 @@ impl FindBarState {
                     cx.stop_propagation();
                 }
             })
-            .child(icons::icon(icons::SEARCH, 13.5, theme.text.muted))
+            .child(icons::icon(icons::SEARCH, 15., theme.text.muted))
             .child(div().flex_1().min_w(px(60.)).child(self.field.clone()))
             .child(
                 IconButton::new("find-opt-case", icons::CASE_SENSITIVE)
-                    .size(IconButtonSize::Xs)
-                    .icon_size(12.5)
+                    .size(IconButtonSize::Sm)
+                    .icon_size(17.)
                     .active(self.options.case_sensitive)
                     .tooltip("区分大小写")
                     .on_click(move |_, window, cx| {
@@ -284,8 +284,8 @@ impl FindBarState {
             )
             .child(
                 IconButton::new("find-opt-word", icons::WHOLE_WORD)
-                    .size(IconButtonSize::Xs)
-                    .icon_size(12.5)
+                    .size(IconButtonSize::Sm)
+                    .icon_size(17.)
                     .active(self.options.whole_word)
                     .tooltip("全字匹配")
                     .on_click(move |_, window, cx| {
@@ -297,8 +297,8 @@ impl FindBarState {
             )
             .child(
                 IconButton::new("find-opt-regex", icons::REGEX)
-                    .size(IconButtonSize::Xs)
-                    .icon_size(12.5)
+                    .size(IconButtonSize::Sm)
+                    .icon_size(17.)
                     .active(self.options.use_regex)
                     .tooltip("正则表达式")
                     .on_click(move |_, window, cx| {
@@ -323,7 +323,8 @@ impl FindBarState {
             })
             .child(
                 IconButton::new("find-prev", icons::ARROW_UP)
-                    .size(IconButtonSize::Xs)
+                    .size(IconButtonSize::Sm)
+                    .icon_size(15.)
                     .disabled(self.hits.is_empty())
                     .tooltip("上一个 (Shift+Enter)")
                     .on_click(move |_, window, cx| {
@@ -332,7 +333,8 @@ impl FindBarState {
             )
             .child(
                 IconButton::new("find-next", icons::ARROW_DOWN)
-                    .size(IconButtonSize::Xs)
+                    .size(IconButtonSize::Sm)
+                    .icon_size(15.)
                     .disabled(self.hits.is_empty())
                     .tooltip("下一个 (Enter)")
                     .on_click(move |_, window, cx| {
@@ -341,7 +343,8 @@ impl FindBarState {
             )
             .child(
                 IconButton::new("find-close", icons::CLOSE)
-                    .size(IconButtonSize::Xs)
+                    .size(IconButtonSize::Sm)
+                    .icon_size(12.)
                     .tooltip("关闭 (Esc)")
                     .on_click(move |_, window, cx| {
                         owner_close.update(cx, |this, cx| this.close_find(window, cx));

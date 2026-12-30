@@ -121,8 +121,9 @@ impl ViewMenuState {
             .radius(10.)
             // 组 1
             .child(
-                MenuItem::new("vm-toggle-sidebar", "显示 / 隐藏侧边栏")
-                    .checkmark(false)
+                MenuItem::new("vm-toggle-sidebar", "侧边栏")
+                    .checkmark(props.sidebar_visible)
+                    .selected(props.sidebar_visible)
                     .shortcut(cx.shortcut_text(ShortcutCommandId::ViewToggleSidebar))
                     .on_click(move |_, window, cx| {
                         e_sidebar.update(cx, |this, cx| {

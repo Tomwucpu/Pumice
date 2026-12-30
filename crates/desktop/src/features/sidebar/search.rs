@@ -1,4 +1,4 @@
-//! 侧栏跨文件全文检索面板（替换顶栏并支持命中高亮、全部展开/折叠）。
+//! 侧栏跨文件全文检索面板（顶栏向左展开的固定搜索输入条、固定汇总栏与独立滚动命中列表）。
 
 use std::ops::Range;
 
@@ -8,41 +8,69 @@ use pumice_storage::split_name_parts;
 use super::{SidebarEvent, SidebarView};
 use crate::ui::{
     IconButton, IconButtonSize, SplitFilename, bind_submit_cancel, icons,
-    theme::{ActiveTheme, Theme, fade, mix},
+    theme::{ActiveTheme, Theme, fade, metrics, mix},
 };
 
 impl SidebarView {
-    pub(super) fn render_search_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// 顶栏向左展开的搜索输入条：左侧返回按钮 + 统一描边输入盒（内联紧凑的 Aa / ab / .* 选项）。
+    pub(super) fn render_search_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let theme = *cx.theme();
         let opts = self.state.search_options;
+        let input_focused = self.state.search_field.read(cx).focus().is_focused(window);
+        let has_error = self.state.search_error.is_some();
+        let input_bg = if theme.dark {
+            theme.surfaces.seg_bg
+        } else {
+            theme.surfaces.window_bg
+        };
+        let border_color = if has_error {
+            theme.accent.danger
+        } else if input_focused {
+            theme.accent.primary
+        } else {
+            theme.borders.subtle
+        };
+        let back_tip = if self.show_outline {
+            "返回大纲  Esc"
+        } else {
+            "返回文件列表  Esc"
+        };
 
         let owner_enter = cx.entity().clone();
         let owner_esc = cx.entity().clone();
         let search_input = bind_submit_cancel(
-            div().flex_1().min_w_0().child(self.state.search_field.clone()),
+            div().flex_1().min_w(px(0.)).child(self.state.search_field.clone()),
             move |_, cx| owner_enter.update(cx, |this, cx| this.submit_cross_search(cx)),
             move |_, cx| owner_esc.update(cx, |this, cx| this.close_search(cx)),
         );
 
         let back_btn = IconButton::new("search-back", icons::BACK)
-            .size(IconButtonSize::Lg)
+            .size(IconButtonSize::Md)
+            .height(32.)
             .icon_size(15.)
-            .tooltip("返回文件列表  Esc")
+            .tooltip(back_tip)
             .on_click(cx.listener(|this, _, _, cx| this.close_search(cx)));
 
-        let header = div()
+        let input_box = div()
+            .flex_1()
+            .min_w(px(0.))
+            .h(px(32.))
+            .rounded(px(8.))
+            .bg(input_bg)
+            .when(input_focused, |el| el.border(px(1.5)).pr(px(2.5)))
+            .when(!input_focused, |el| {
+                el.border_1().pl(px(0.5)).pr(px(3.))
+            })
+            .border_color(border_color)
+            .overflow_hidden()
             .flex()
             .items_center()
-            .gap(px(4.))
-            .pt(px(10.))
-            .pb(px(6.))
-            .px(px(2.))
-            .child(back_btn)
+            .gap(px(2.))
             .child(search_input)
             .child(
                 IconButton::new("opt-case", icons::CASE_SENSITIVE)
-                    .size(IconButtonSize::Lg)
-                    .icon_size(14.5)
+                    .size(IconButtonSize::Sm)
+                    .icon_size(17.)
                     .active(opts.case_sensitive)
                     .tooltip("区分大小写")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -53,8 +81,8 @@ impl SidebarView {
             )
             .child(
                 IconButton::new("opt-word", icons::WHOLE_WORD)
-                    .size(IconButtonSize::Lg)
-                    .icon_size(14.5)
+                    .size(IconButtonSize::Sm)
+                    .icon_size(17.)
                     .active(opts.whole_word)
                     .tooltip("全字匹配")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -65,8 +93,8 @@ impl SidebarView {
             )
             .child(
                 IconButton::new("opt-regex", icons::REGEX)
-                    .size(IconButtonSize::Lg)
-                    .icon_size(14.5)
+                    .size(IconButtonSize::Sm)
+                    .icon_size(17.)
                     .active(opts.use_regex)
                     .tooltip("正则表达式")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -75,69 +103,46 @@ impl SidebarView {
                     })),
             );
 
-        let mut body = div().flex().flex_col().gap(px(4.)).child(header);
+        div()
+            .h_full()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .child(back_btn)
+            .child(input_box)
+    }
 
-        if let Some(err) = &self.state.search_error {
-            body = body.child(
-                div()
-                    .px(px(8.))
-                    .py(px(6.))
-                    .text_size(px(11.5))
-                    .text_color(theme.accent.danger)
-                    .child(err.clone()),
-            );
-            return body.into_any_element();
+    /// 命中结果汇总栏（固定于顶栏下方，不随结果列表滚走）。
+    pub(super) fn render_search_meta_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.state.search_open
+            || self.state.search_error.is_some()
+            || self.state.search_submitted_query.is_none()
+            || self.state.search_results.is_empty()
+        {
+            return None;
         }
-
-        if self.state.search_searching && self.state.search_results.is_empty() {
-            body = body.child(
-                div()
-                    .px(px(8.))
-                    .py(px(12.))
-                    .text_size(px(12.))
-                    .text_color(theme.text.muted)
-                    .child("正在搜索…"),
-            );
-            return body.into_any_element();
-        }
-
-        if self.state.search_submitted_query.is_none() {
-            body = body.child(
-                div()
-                    .px(px(8.))
-                    .py(px(12.))
-                    .text_size(px(12.))
-                    .text_color(theme.text.muted)
-                    .child("输入关键词并按回车在当前文件夹内检索"),
-            );
-            return body.into_any_element();
-        }
-
+        let theme = *cx.theme();
         let groups = &self.state.search_results;
-        if groups.is_empty() {
-            body = body.child(
-                div()
-                    .px(px(8.))
-                    .py(px(12.))
-                    .text_size(px(12.))
-                    .text_color(theme.text.muted)
-                    .child("没有找到匹配结果"),
-            );
-            return body.into_any_element();
-        }
-
         let total_hits: usize = groups.iter().map(|g| g.hits.len()).sum();
-        body = body.child(
+
+        Some(
             div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
-                .px(px(6.))
-                .py(px(2.))
-                .text_size(px(11.))
+                .px(px(14.))
+                .pb(px(6.))
+                .mb(px(2.))
+                .border_b_1()
+                .border_color(theme.borders.subtle)
+                .text_size(px(metrics::SIDEBAR_FONT_META))
                 .text_color(theme.text.muted)
                 .child(
                     div()
                         .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
                         .child(format!("{} 个文件 · {} 处匹配", groups.len(), total_hits)),
                 )
                 .child(
@@ -168,8 +173,64 @@ impl SidebarView {
                             cx.notify();
                         }))
                         .child("折叠"),
-                ),
-        );
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// 滚动容器内的检索状态提示与文件命中列表。
+    pub(super) fn render_search_results(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = *cx.theme();
+        let mut body = div().flex().flex_col().gap(px(2.));
+
+        if let Some(err) = &self.state.search_error {
+            body = body.child(
+                div()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .text_size(px(metrics::SIDEBAR_FONT_EXT))
+                    .text_color(theme.accent.danger)
+                    .child(err.clone()),
+            );
+            return body.into_any_element();
+        }
+
+        if self.state.search_searching && self.state.search_results.is_empty() {
+            body = body.child(
+                div()
+                    .px(px(8.))
+                    .py(px(12.))
+                    .text_size(px(metrics::SIDEBAR_FONT_SECONDARY))
+                    .text_color(theme.text.muted)
+                    .child("正在搜索…"),
+            );
+            return body.into_any_element();
+        }
+
+        if self.state.search_submitted_query.is_none() {
+            body = body.child(
+                div()
+                    .px(px(8.))
+                    .py(px(12.))
+                    .text_size(px(metrics::SIDEBAR_FONT_SECONDARY))
+                    .text_color(theme.text.muted)
+                    .child("输入关键词并按回车在当前文件夹内检索"),
+            );
+            return body.into_any_element();
+        }
+
+        let groups = &self.state.search_results;
+        if groups.is_empty() {
+            body = body.child(
+                div()
+                    .px(px(8.))
+                    .py(px(12.))
+                    .text_size(px(metrics::SIDEBAR_FONT_SECONDARY))
+                    .text_color(theme.text.muted)
+                    .child("没有找到匹配结果"),
+            );
+            return body.into_any_element();
+        }
 
         for (g_idx, group) in groups.iter().enumerate() {
             let collapsed = self.state.search_collapsed.contains(&group.path);
@@ -185,7 +246,7 @@ impl SidebarView {
                 .flex()
                 .items_center()
                 .gap(px(5.))
-                .h(px(24.))
+                .h(px(metrics::SIDEBAR_SEARCH_GROUP_H))
                 .px(px(6.))
                 .rounded(px(5.))
                 .cursor_pointer()
@@ -212,14 +273,14 @@ impl SidebarView {
                     } else {
                         icons::CHEVRON_DOWN
                     },
-                    8.,
+                    metrics::SIDEBAR_CHEVRON_TREE,
                     theme.text.muted,
                 ))
                 .child(
                     SplitFilename::new(stem, ext)
                         .colors(theme.text.primary, fade(theme.text.muted, 0.72).into())
-                        .font_size(12.5)
-                        .ext_size(11.5)
+                        .font_size(metrics::SIDEBAR_FONT_BASE)
+                        .ext_size(metrics::SIDEBAR_FONT_EXT)
                         .font_weight(FontWeight::SEMIBOLD),
                 )
                 .child(
@@ -228,7 +289,7 @@ impl SidebarView {
                         .py(px(1.))
                         .rounded(px(8.))
                         .bg(theme.surfaces.seg_bg)
-                        .text_size(px(10.5))
+                        .text_size(px(metrics::SIDEBAR_FONT_BADGE))
                         .text_color(theme.text.secondary)
                         .child(group.hits.len().to_string()),
                 );
@@ -278,9 +339,9 @@ impl SidebarView {
                             }))
                             .child(
                                 div()
-                                    .w(px(26.))
+                                    .w(px(metrics::SIDEBAR_SEARCH_LINE_NUM_W))
                                     .flex_shrink_0()
-                                    .text_size(px(10.5))
+                                    .text_size(px(metrics::SIDEBAR_FONT_BADGE))
                                     .font_family(theme.mono())
                                     .text_color(theme.text.muted)
                                     .child(hit.line_number.to_string()),
@@ -290,7 +351,7 @@ impl SidebarView {
                                     .flex_1()
                                     .min_w(px(0.))
                                     .overflow_hidden()
-                                    .text_size(px(12.))
+                                    .text_size(px(metrics::SIDEBAR_FONT_SECONDARY))
                                     .text_color(mix(theme.text.secondary, theme.text.primary, hit_t * 0.4))
                                     .child(styled),
                             ),

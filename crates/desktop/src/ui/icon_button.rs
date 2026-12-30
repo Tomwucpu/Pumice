@@ -27,7 +27,7 @@ impl IconButtonSize {
             Self::Xs => (20., 20., 12., 4.),
             Self::Sm => (24., 24., 12., 5.),
             Self::Md => (26., 26., 13.5, 5.),
-            Self::Lg => (28., 28., 14., 6.),
+            Self::Lg => (30., 30., 17., 6.),
             Self::WindowControl => (44., metrics::TITLEBAR_H, 10., 0.),
         }
     }

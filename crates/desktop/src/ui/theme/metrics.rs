@@ -8,12 +8,33 @@ pub const TITLEBAR_H: f32 = 40.;
 pub const SIDEBAR_MIN_W: f32 = 200.;
 pub const SIDEBAR_MAX_W: f32 = 480.;
 pub const SIDEBAR_DEFAULT_W: f32 = 268.;
-pub const SIDEBAR_FOOTER_H: f32 = 34.;
+pub const SIDEBAR_FOOTER_H: f32 = 36.;
+pub const SIDEBAR_TABS_H: f32 = 34.;
 pub const LIBRARY_CARD_PAD: f32 = 10.;
 pub const CONTENT_FOOTER_H: f32 = 30.;
 pub const TABS_H: f32 = 32.;
-pub const TOC_ROW_H: f32 = 27.;
-pub const TREE_ROW_H: f32 = 26.;
+pub const TOC_ROW_H: f32 = 29.;
+pub const TREE_ROW_H: f32 = 28.;
+
+/// 侧边栏统一字号与配套几何尺寸（仅作用于侧栏面板本体，不影响全局菜单与设置页）。
+pub const SIDEBAR_FONT_TITLE: f32 = 14.5;
+pub const SIDEBAR_FONT_BASE: f32 = 14.;
+pub const SIDEBAR_FONT_SECONDARY: f32 = 13.5;
+pub const SIDEBAR_FONT_EXT: f32 = 13.;
+pub const SIDEBAR_FONT_META: f32 = 12.5;
+pub const SIDEBAR_FONT_BADGE: f32 = 12.;
+
+pub const SIDEBAR_SUMMARY_LINE_H: f32 = 19.;
+pub const SIDEBAR_INLINE_FIELD_H: f32 = 26.;
+pub const SIDEBAR_SEARCH_GROUP_H: f32 = 26.;
+pub const SIDEBAR_SEARCH_LINE_NUM_W: f32 = 30.;
+pub const SIDEBAR_FOOTER_BTN_H: f32 = 28.;
+
+pub const SIDEBAR_ICON_LG: f32 = 15.;
+pub const SIDEBAR_ICON_MD: f32 = 14.;
+pub const SIDEBAR_ICON_SM: f32 = 13.5;
+pub const SIDEBAR_CHEVRON_TREE: f32 = 9.;
+pub const SIDEBAR_CHEVRON_OUTLINE: f32 = 10.;
 pub const DOC_PAD_X: f32 = 36.;
 pub const DOC_PAD_TOP: f32 = 58.;
 pub const BODY_SIZE: f32 = 16.;

@@ -77,6 +77,7 @@ icons! {
     "icons/outline.svg" => "outline.svg",
     "icons/mode.svg" => "mode.svg",
     "icons/eye.svg" => "eye.svg",
+    "icons/view.svg" => "view.svg",
     "icons/check.svg" => "check.svg",
     "icons/align-left.svg" => "align-left.svg",
     "icons/align-center.svg" => "align-center.svg",

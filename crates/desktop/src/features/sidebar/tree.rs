@@ -59,7 +59,7 @@ impl SidebarView {
                     div()
                         .px(px(10.))
                         .py(px(16.))
-                        .text_size(px(12.5))
+                        .text_size(px(metrics::SIDEBAR_FONT_BASE))
                         .text_color(theme.text.muted)
                         .child("文件夹为空或无匹配文件"),
                 )
@@ -148,7 +148,7 @@ impl SidebarView {
                     } else {
                         icons::CHEVRON_RIGHT
                     },
-                    8.,
+                    metrics::SIDEBAR_CHEVRON_TREE,
                     mix(theme.text.muted, theme.text.secondary, hover_t),
                 ))
                 .into_any_element()
@@ -175,7 +175,7 @@ impl SidebarView {
             } else {
                 icons::FILE
             },
-            12.5,
+            metrics::SIDEBAR_ICON_MD,
             icon_color,
         );
 
@@ -204,8 +204,8 @@ impl SidebarView {
             let ext_color: Rgba = fade(theme.text.muted, 0.72).into();
             SplitFilename::new(entry.stem.clone(), entry.ext.clone())
                 .colors(text_color, ext_color)
-                .font_size(12.5)
-                .ext_size(11.5)
+                .font_size(metrics::SIDEBAR_FONT_BASE)
+                .ext_size(metrics::SIDEBAR_FONT_EXT)
                 .font_weight(if active_t > 0.5 {
                     FontWeight(550.)
                 } else {
@@ -243,7 +243,7 @@ impl SidebarView {
             .pr(px(8.))
             .rounded(px(6.))
             .cursor_pointer()
-            .text_size(px(12.5))
+            .text_size(px(metrics::SIDEBAR_FONT_BASE))
             .when(!is_dir && !entry.editable, |el| el.opacity(0.65))
             .bg(fade(theme.states.hover, hover_t * (1.0 - active_t)))
             .when(kb_selected && !active && !is_renaming, |el| {
@@ -356,7 +356,7 @@ impl SidebarView {
             .pr(px(6.))
             .child(icons::icon(
                 if is_dir { icons::FOLDER } else { icons::FILE },
-                12.,
+                metrics::SIDEBAR_ICON_SM,
                 theme.accent.primary,
             ))
             .child(field_box)
@@ -386,14 +386,14 @@ impl SidebarView {
             .flex()
             .items_center()
             .gap(px(8.))
-            .text_size(px(12.5))
+            .text_size(px(metrics::SIDEBAR_FONT_BASE))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.accent.primary)
             .on_hover(cx.listener(move |this, &hovered, _, cx| {
                 this.set_item_hover(open_key.clone(), hovered, cx);
             }))
             .on_click(cx.listener(|this, _, window, cx| this.choose_folder_dialog(window, cx)))
-            .child(icons::icon(icons::FOLDER_OPEN, 14., theme.accent.primary))
+            .child(icons::icon(icons::FOLDER_OPEN, metrics::SIDEBAR_ICON_LG, theme.accent.primary))
             .child("打开文件夹…");
         panel = panel.child(open_btn);
 
@@ -402,7 +402,7 @@ impl SidebarView {
                 div()
                     .px(px(8.))
                     .pt(px(6.))
-                    .text_size(px(11.))
+                    .text_size(px(metrics::SIDEBAR_FONT_META))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text.muted)
                     .child("最近打开的文件"),
@@ -440,7 +440,7 @@ impl SidebarView {
                     .px(px(10.))
                     .rounded(px(5.))
                     .cursor_pointer()
-                    .text_size(px(12.5))
+                    .text_size(px(metrics::SIDEBAR_FONT_BASE))
                     .bg(fade(theme.states.hover, hover_t * (1.0 - active_t)))
                     .on_hover(cx.listener(move |this, &hovered, _, cx| {
                         this.set_item_hover(hover_key.clone(), hovered, cx);
@@ -463,7 +463,7 @@ impl SidebarView {
                     }))
                     .child(icons::icon(
                         icons::FILE,
-                        12.,
+                        metrics::SIDEBAR_ICON_SM,
                         mix(theme.text.muted, theme.accent.primary, active_t),
                     ))
                     .child(
@@ -472,8 +472,8 @@ impl SidebarView {
                                 mix(theme.text.secondary, theme.text.primary, lit),
                                 fade(theme.text.muted, 0.72).into(),
                             )
-                            .font_size(12.5)
-                            .ext_size(11.5),
+                            .font_size(metrics::SIDEBAR_FONT_BASE)
+                            .ext_size(metrics::SIDEBAR_FONT_EXT),
                     );
 
                 let recent_wrap = attach_anchored_tooltip(
@@ -495,7 +495,7 @@ impl SidebarView {
                 div()
                     .px(px(10.))
                     .py(px(10.))
-                    .text_size(px(12.))
+                    .text_size(px(metrics::SIDEBAR_FONT_SECONDARY))
                     .text_color(theme.text.muted)
                     .child("打开文件夹浏览与搜索本地笔记"),
             );

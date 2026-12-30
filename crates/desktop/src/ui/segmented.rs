@@ -45,6 +45,9 @@ pub struct SegmentedControl {
     active_index: usize,
     from_index: usize,
     total_width: f32,
+    height: f32,
+    text_size: f32,
+    icon_size: f32,
 }
 
 impl SegmentedControl {
@@ -55,11 +58,29 @@ impl SegmentedControl {
             active_index,
             from_index: active_index,
             total_width,
+            height: metrics::TABS_H,
+            text_size: 12.5,
+            icon_size: 12.,
         }
     }
 
     pub fn from_index(mut self, from_index: usize) -> Self {
         self.from_index = from_index;
+        self
+    }
+
+    pub fn height(mut self, height: f32) -> Self {
+        self.height = height;
+        self
+    }
+
+    pub fn text_size(mut self, text_size: f32) -> Self {
+        self.text_size = text_size;
+        self
+    }
+
+    pub fn icon_size(mut self, icon_size: f32) -> Self {
+        self.icon_size = icon_size;
         self
     }
 
@@ -82,7 +103,7 @@ impl RenderOnce for SegmentedControl {
         let from = self.from_index.min(count - 1);
         let pad = 3.0_f32;
         let thumb_w = ((self.total_width - pad * 2.) / count as f32).max(20.);
-        let thumb_h = (metrics::TABS_H - pad * 2.).max(18.);
+        let thumb_h = (self.height - pad * 2.).max(18.);
 
         let thumb = div()
             .absolute()
@@ -103,7 +124,7 @@ impl RenderOnce for SegmentedControl {
             .flex_1()
             .min_w(px(0.))
             .flex()
-            .h(px(metrics::TABS_H))
+            .h(px(self.height))
             .p(px(pad))
             .bg(theme.surfaces.seg_bg)
             .rounded(px(8.))
@@ -123,7 +144,7 @@ impl RenderOnce for SegmentedControl {
                     .gap(px(6.))
                     .rounded(px(6.))
                     .cursor(CursorStyle::PointingHand)
-                    .text_size(px(12.5))
+                    .text_size(px(self.text_size))
                     .text_color(if active {
                         theme.text.primary
                     } else {
@@ -134,7 +155,9 @@ impl RenderOnce for SegmentedControl {
                         el.hover(move |style| style.text_color(theme.text.secondary))
                     })
                     .on_click(move |event, window, cx| on_select(event, window, cx))
-                    .when_some(opt.icon, |el, icon| el.child(icons::inherit(icon, 12.)))
+                    .when_some(opt.icon, |el, icon| {
+                        el.child(icons::inherit(icon, self.icon_size))
+                    })
                     .child(opt.label),
             );
         }

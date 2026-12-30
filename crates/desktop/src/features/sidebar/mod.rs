@@ -16,14 +16,15 @@ use std::{
 };
 
 use gpui::{prelude::*, *};
-use pumice_storage::{SidebarSettings, SidebarTab, SidebarViewMode};
+use pumice_storage::{ShortcutCommandId, SidebarSettings, SidebarTab, SidebarViewMode};
 
 pub use state::{DraggedEntry, SidebarState, segmented_metrics};
 
-use self::state::ContextTarget;
+use self::state::{ContextTarget, SIDEBAR_SEARCH_BTN_W, SIDEBAR_TOP_BAR_GAP};
 use super::outline::OutlineView;
 use crate::ui::{
-    ResizeHandle, SegmentedControl, SegmentedOption, anim, icons,
+    AppShortcuts, IconButton, IconButtonSize, ResizeHandle, SegmentedControl, SegmentedOption,
+    anim, icons,
     actions::{PageDown, PageUp},
     theme::{ActiveTheme, metrics},
 };
@@ -235,6 +236,11 @@ impl SidebarView {
             self.state.clear_hover();
             self.state.scroll.reset();
             self.state.footer_menu_scroll.reset();
+            self.state.search_expand.set_target(
+                if self.state.search_open { 1.0 } else { 0.0 },
+                Instant::now(),
+                true,
+            );
             self.close_context_menu(cx);
             self.set_footer_menu_open(false, cx);
             self.state.reset_footer_hidden();
@@ -288,7 +294,7 @@ impl SidebarView {
             SidebarTab::Files
         };
         let tab_pref_changed = self.settings.active_tab != next_tab;
-        if self.show_outline == show_outline && !tab_pref_changed {
+        if self.show_outline == show_outline && !tab_pref_changed && !self.state.search_open {
             return;
         }
         if self.show_outline != show_outline {
@@ -324,10 +330,13 @@ impl SidebarView {
 
     /// 静默退出跨文件搜索，避免像 `close_search` 那样误发 `FocusEditor` 事件。
     fn clear_search_silent(&mut self) {
-        if self.state.search_open {
+        if self.state.search_open || self.state.search_expand.value() > 0.0 {
             self.state.search_cancel.store(true, AtomicOrdering::Relaxed);
             self.state.search_task = None;
             self.state.search_open = false;
+            self.state
+                .search_expand
+                .set_target(0.0, Instant::now(), true);
             self.state.search_searching = false;
         }
     }
@@ -372,39 +381,96 @@ impl SidebarView {
         cx.notify();
     }
 
-    fn render_top_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_top_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = *cx.theme();
         let active_idx = usize::from(self.show_outline);
         let (_, thumb_w) = segmented_metrics(self.state.width);
         let total_w = thumb_w * 2.0 + 6.0;
+        let stage_w = (self.state.width - 24.0).max(80.0);
+        let expand_t = self.state.search_expand.value().clamp(0.0, 1.0);
+        let has_root = self.state.root.is_some();
 
-        let tabs = SegmentedControl::new("sidebar-tabs", active_idx, total_w)
-            .from_index(self.tab_from)
-            .option(
-                SegmentedOption::new(
-                    "tab-files",
-                    "文件",
-                    cx.listener(|this, _, _, cx| this.switch_tab(false, cx)),
-                )
-                .icon(icons::FOLDER),
-            )
-            .option(
-                SegmentedOption::new(
-                    "tab-outline",
-                    "大纲",
-                    cx.listener(|this, _, _, cx| this.switch_tab(true, cx)),
-                )
-                .icon(icons::OUTLINE),
-            );
-
-        div()
-            .flex()
+        let mut stage = div()
+            .relative()
             .flex_shrink_0()
-            .items_center()
+            .h(px(metrics::SIDEBAR_TABS_H))
             .mx(px(12.))
             .mt(px(10.))
             .mb(px(6.))
-            .child(tabs)
-            .into_any_element()
+            .overflow_hidden();
+
+        if expand_t < 0.999 {
+            let tabs = SegmentedControl::new("sidebar-tabs", active_idx, total_w)
+                .from_index(self.tab_from)
+                .height(metrics::SIDEBAR_TABS_H)
+                .text_size(metrics::SIDEBAR_FONT_BASE)
+                .icon_size(metrics::SIDEBAR_ICON_SM)
+                .option(
+                    SegmentedOption::new(
+                        "tab-files",
+                        "文件",
+                        cx.listener(|this, _, _, cx| this.switch_tab(false, cx)),
+                    )
+                    .icon(icons::FOLDER),
+                )
+                .option(
+                    SegmentedOption::new(
+                        "tab-outline",
+                        "大纲",
+                        cx.listener(|this, _, _, cx| this.switch_tab(true, cx)),
+                    )
+                    .icon(icons::OUTLINE),
+                );
+
+            let search_tip = if has_root {
+                cx.tooltip_with_shortcut("搜索文件内容", ShortcutCommandId::ViewSearchFiles)
+            } else {
+                "搜索文件内容（请先打开文件夹）".into()
+            };
+            let search_btn = IconButton::new("sidebar-search-open", icons::SEARCH)
+                .size(IconButtonSize::Lg)
+                .height(metrics::SIDEBAR_TABS_H)
+                .icon_size(15.)
+                .disabled(!has_root)
+                .tooltip(search_tip)
+                .on_click(cx.listener(|this, _, window, cx| this.open_search(window, cx)));
+
+            let default_alpha = (1.0 - expand_t * 1.4).clamp(0.0, 1.0);
+            stage = stage.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(-8.0 * expand_t))
+                    .w(px(stage_w))
+                    .opacity(default_alpha)
+                    .flex()
+                    .items_center()
+                    .gap(px(SIDEBAR_TOP_BAR_GAP))
+                    .child(tabs)
+                    .child(search_btn),
+            );
+        }
+
+        if self.state.search_open || expand_t > 0.001 {
+            let cur_w = anim::lerp(SIDEBAR_SEARCH_BTN_W, stage_w, expand_t);
+            let search_alpha = (expand_t * 1.6).clamp(0.0, 1.0);
+            stage = stage.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right_0()
+                    .w(px(cur_w))
+                    .bg(theme.surfaces.panel_bg)
+                    .overflow_hidden()
+                    .occlude()
+                    .opacity(search_alpha)
+                    .child(self.render_search_bar(window, cx)),
+            );
+        }
+
+        stage.into_any_element()
     }
 
     fn render_files_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -469,7 +535,7 @@ impl Render for SidebarView {
                 .into_any_element()
         } else {
             let body: AnyElement = if self.state.search_open {
-                self.render_search_panel(cx)
+                self.render_search_results(cx)
             } else {
                 self.render_files_panel(window, cx)
             };
@@ -530,9 +596,8 @@ impl Render for SidebarView {
             .h_full()
             .flex()
             .flex_col()
-            .when(!self.state.search_open, |el| {
-                el.child(self.render_top_bar(cx))
-            })
+            .child(self.render_top_bar(window, cx))
+            .when_some(self.render_search_meta_bar(cx), |el, meta| el.child(meta))
             .child(scroll)
             .when(mount_footer, |el| {
                 let footer = self.render_footer(footer_visible, cx);

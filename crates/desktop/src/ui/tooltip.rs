@@ -13,8 +13,19 @@ use gpui::{
 use crate::ui::theme::{ActiveTheme, Theme};
 
 const TOOLTIP_SHOW_DELAY_MS: u64 = 450;
+const TOOLTIP_SIDE_SHOW_DELAY_MS: u64 = 250;
 const TIP_GAP_PX: f32 = 4.0;
+const TIP_SIDE_GAP_PX: f32 = 12.0;
 const TIP_EDGE_MARGIN_PX: f32 = 6.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TooltipPlacement {
+    /// 常规垂直锚定：上半屏在下方居中、下半屏在上方居中。
+    #[default]
+    Vertical,
+    /// 侧栏条目右侧锚定：位于锚点右侧外缘、垂直居中，不遮挡上下相邻条目。
+    Right,
+}
 
 pub struct Tip {
     text: SharedString,
@@ -26,16 +37,33 @@ impl Tip {
     }
 }
 
+const TOOLTIP_WRAP_THRESHOLD_COLS: usize = 48;
+const TOOLTIP_MAX_W_PX: f32 = 420.0;
+
+fn tooltip_should_wrap(text: &str) -> bool {
+    let cols: usize = text
+        .chars()
+        .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+        .sum();
+    cols > TOOLTIP_WRAP_THRESHOLD_COLS
+}
+
 fn render_tip_box(text: SharedString, theme: &Theme) -> Div {
-    div()
+    let wrap = tooltip_should_wrap(text.as_ref());
+    let base = div()
         .px(px(8.))
         .py(px(6.))
         .rounded(px(5.))
         .bg(theme.overlay.tip_bg)
         .text_color(theme.overlay.tip_fg)
-        .text_size(px(11.5))
-        .whitespace_nowrap()
-        .child(text)
+        .text_size(px(11.5));
+    if wrap {
+        base.max_w(px(TOOLTIP_MAX_W_PX))
+            .line_height(px(16.5))
+            .child(text)
+    } else {
+        base.whitespace_nowrap().child(text)
+    }
 }
 
 impl Render for Tip {
@@ -68,6 +96,7 @@ struct TooltipTarget {
     window: WindowId,
     id: ElementId,
     text: SharedString,
+    placement: TooltipPlacement,
 }
 
 impl TooltipTarget {
@@ -111,6 +140,7 @@ impl TooltipController {
         &mut self,
         target: TooltipTarget,
         anchor: TooltipAnchor,
+        delay_ms: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -129,7 +159,7 @@ impl TooltipController {
         }
         self.timer = Some(cx.spawn_in(window, async move |weak, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(TOOLTIP_SHOW_DELAY_MS))
+                .timer(Duration::from_millis(delay_ms))
                 .await;
             _ = weak.update_in(cx, |this, window, cx| {
                 if this.target.as_ref() != Some(&target) {
@@ -191,6 +221,45 @@ pub fn attach_anchored_tooltip(
     text: SharedString,
     cx: &mut App,
 ) -> Stateful<Div> {
+    attach_anchored_tooltip_inner(
+        el,
+        id,
+        text,
+        TooltipPlacement::Vertical,
+        TOOLTIP_SHOW_DELAY_MS,
+        |_, _| true,
+        cx,
+    )
+}
+
+/// 为侧栏列表行附加右侧锚定悬浮提示，并允许在预绘期按实测尺寸按需启用（如仅在文本被截断时弹出）。
+pub fn attach_anchored_tooltip_right_when(
+    el: Stateful<Div>,
+    id: ElementId,
+    text: SharedString,
+    should_show: impl Fn(Bounds<Pixels>, &Window) -> bool + 'static,
+    cx: &mut App,
+) -> Stateful<Div> {
+    attach_anchored_tooltip_inner(
+        el,
+        id,
+        text,
+        TooltipPlacement::Right,
+        TOOLTIP_SIDE_SHOW_DELAY_MS,
+        should_show,
+        cx,
+    )
+}
+
+fn attach_anchored_tooltip_inner(
+    el: Stateful<Div>,
+    id: ElementId,
+    text: SharedString,
+    placement: TooltipPlacement,
+    delay_ms: u64,
+    should_show: impl Fn(Bounds<Pixels>, &Window) -> bool + 'static,
+    cx: &mut App,
+) -> Stateful<Div> {
     let controller = ensure_controller(cx);
     let anchor_cell = Rc::new(Cell::new(None));
     let prepaint_anchor = anchor_cell.clone();
@@ -205,7 +274,16 @@ pub fn attach_anchored_tooltip(
         canvas(
             move |bounds, window, cx| {
                 let clipped = bounds.intersect(&window.content_mask().bounds);
-                if clipped.is_empty() {
+                if clipped.is_empty() || !should_show(bounds, window) {
+                    prepaint_anchor.set(None);
+                    let ctrl = prepaint_ctrl.read(cx);
+                    if ctrl.target.as_ref().is_some_and(|target| {
+                        target.belongs_to(window)
+                            && target.id == prepaint_id
+                            && target.text == prepaint_text
+                    }) {
+                        ctrl.anchor.set(None);
+                    }
                     return;
                 }
                 // GPUI 复用侧栏预绘缓存时会保留命中区，画布回调无需每帧重跑。
@@ -233,11 +311,12 @@ pub fn attach_anchored_tooltip(
             window: window.window_handle().window_id(),
             id: id.clone(),
             text: text.clone(),
+            placement,
         };
         hover_ctrl.update(cx, |ctrl, cx| {
             if hovered {
                 if let Some(anchor) = anchor_cell.get() {
-                    ctrl.enter(target, anchor, window, cx);
+                    ctrl.enter(target, anchor, delay_ms, window, cx);
                 }
             } else {
                 ctrl.leave(&target, cx);
@@ -256,22 +335,42 @@ pub fn compute_tooltip_origin(
     tip_size: Size<gpui::Pixels>,
     viewport: Size<gpui::Pixels>,
 ) -> Point<gpui::Pixels> {
-    let gap = px(TIP_GAP_PX);
+    compute_tooltip_origin_with(anchor, tip_size, viewport, TooltipPlacement::Vertical)
+}
+
+/// 按指定锚定方向计算提示框左上角坐标。
+pub fn compute_tooltip_origin_with(
+    anchor: Bounds<gpui::Pixels>,
+    tip_size: Size<gpui::Pixels>,
+    viewport: Size<gpui::Pixels>,
+    placement: TooltipPlacement,
+) -> Point<gpui::Pixels> {
     let margin = px(TIP_EDGE_MARGIN_PX);
-
     let max_x = (viewport.width - tip_size.width - margin).max(margin);
-    let desired_x = anchor.center().x - tip_size.width * 0.5;
-    let x = desired_x.clamp(margin, max_x);
-
     let max_y = (viewport.height - tip_size.height - margin).max(margin);
-    let desired_y = if anchor.center().y <= viewport.height * 0.5 {
-        anchor.bottom() + gap
-    } else {
-        anchor.top() - tip_size.height - gap
-    };
-    let y = desired_y.clamp(margin, max_y);
 
-    point(x.round(), y.round())
+    let (desired_x, desired_y) = match placement {
+        TooltipPlacement::Vertical => {
+            let gap = px(TIP_GAP_PX);
+            let x = anchor.center().x - tip_size.width * 0.5;
+            let y = if anchor.center().y <= viewport.height * 0.5 {
+                anchor.bottom() + gap
+            } else {
+                anchor.top() - tip_size.height - gap
+            };
+            (x, y)
+        }
+        TooltipPlacement::Right => {
+            let x = anchor.right() + px(TIP_SIDE_GAP_PX);
+            let y = anchor.center().y - tip_size.height * 0.5;
+            (x, y)
+        }
+    };
+
+    point(
+        desired_x.clamp(margin, max_x).round(),
+        desired_y.clamp(margin, max_y).round(),
+    )
 }
 
 struct AnchoredTipOverlay {
@@ -316,10 +415,19 @@ impl Element for AnchoredTipOverlay {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let anchor = self.controller.read(cx).anchor.get()?;
+        let ctrl = self.controller.read(cx);
+        let anchor = ctrl.anchor.get()?;
+        let placement = ctrl
+            .target
+            .as_ref()
+            .map_or(TooltipPlacement::Vertical, |t| t.placement);
         let child_bounds = window.layout_bounds(*child_layout);
-        let origin =
-            compute_tooltip_origin(anchor.bounds, child_bounds.size, window.viewport_size());
+        let origin = compute_tooltip_origin_with(
+            anchor.bounds,
+            child_bounds.size,
+            window.viewport_size(),
+            placement,
+        );
         self.child.prepaint_at(
             origin - child_bounds.origin + window.element_offset(),
             window,
@@ -452,5 +560,33 @@ mod tests {
         let origin = compute_tooltip_origin(anchor, tip, viewport());
         assert_eq!(origin.x, px(514. - 45.));
         assert_eq!(origin.y, px(760. - 26. - TIP_GAP_PX));
+    }
+
+    #[test]
+    fn tooltip_wraps_only_for_long_content() {
+        assert!(!tooltip_should_wrap("切换侧边栏  Ctrl+Shift+L"));
+        assert!(tooltip_should_wrap(
+            "这是一个非常长的章节大纲标题，用来验证悬浮提示会在超过单行宽度时自动换行显示完整内容"
+        ));
+    }
+
+    #[test]
+    fn right_placement_anchors_outside_sidebar_and_vertically_centers() {
+        let anchor = Bounds::new(point(px(8.), px(120.)), size(px(252.), px(27.)));
+        let tip = size(px(300.), px(44.));
+        let origin = compute_tooltip_origin_with(anchor, tip, viewport(), TooltipPlacement::Right);
+        assert_eq!(origin.x, px(260. + TIP_SIDE_GAP_PX));
+        // anchor.center().y = 133.5; 133.5 - 22.0 = 111.5 -> round = 112.0
+        assert_eq!(origin.y, px(112.));
+    }
+
+    #[test]
+    fn right_placement_clamps_within_narrow_viewport_and_top_edge() {
+        let anchor = Bounds::new(point(px(8.), px(4.)), size(px(252.), px(27.)));
+        let tip = size(px(360.), px(50.));
+        let narrow = size(px(500.), px(400.));
+        let origin = compute_tooltip_origin_with(anchor, tip, narrow, TooltipPlacement::Right);
+        assert_eq!(origin.x, px(500. - 360. - TIP_EDGE_MARGIN_PX));
+        assert_eq!(origin.y, px(TIP_EDGE_MARGIN_PX));
     }
 }

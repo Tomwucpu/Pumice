@@ -48,7 +48,7 @@ impl SidebarView {
             .relative()
             .flex_1()
             .min_w_0()
-            .h(px(26.))
+            .h(px(metrics::SIDEBAR_FOOTER_BTN_H))
             .px(px(6.))
             .rounded(px(5.))
             .cursor(CursorStyle::PointingHand)
@@ -56,7 +56,7 @@ impl SidebarView {
             .items_center()
             .justify_center()
             .gap(px(4.))
-            .text_size(px(12.))
+            .text_size(px(metrics::SIDEBAR_FONT_SECONDARY))
             .text_color(mix(theme.text.secondary, theme.text.primary, center_t))
             .hover(move |s| s.bg(theme.states.hover).text_color(theme.text.primary))
             .on_hover(cx.listener(move |this, &hovered, _, cx| {
@@ -78,7 +78,7 @@ impl SidebarView {
                 .inset_0(),
             )
             .child(div().truncate().child(root_name))
-            .child(icons::inherit(icons::MORE_VERTICAL, 12.));
+            .child(icons::inherit(icons::MORE_VERTICAL, metrics::SIDEBAR_ICON_SM));
 
         let view_tip = if is_library {
             "切换到文件树视图"

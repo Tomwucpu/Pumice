@@ -45,4 +45,7 @@ pub use smooth_scroll::{
     SmoothScrollHandle, SmoothScroller, WheelOutcome, capture_scroll_wheel, smooth_scroll_box,
 };
 pub use switch::ToggleSwitch;
-pub use tooltip::{attach_anchored_tooltip, dismiss_tooltip, render_active_tooltip, tooltip_text};
+pub use tooltip::{
+    attach_anchored_tooltip, attach_anchored_tooltip_right_when, dismiss_tooltip,
+    render_active_tooltip, tooltip_text,
+};

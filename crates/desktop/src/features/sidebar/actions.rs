@@ -461,6 +461,7 @@ impl SidebarView {
         self.settings.active_tab = SidebarTab::Files;
         self.show_outline = false;
         self.state.search_open = false;
+        self.state.search_expand.set_target(0.0, Instant::now(), true);
         self.state.inline_edit = None;
         self.state.search_cancel.store(true, AtomicOrdering::Relaxed);
         self.state.search_task = None;
@@ -528,21 +529,25 @@ impl SidebarView {
     }
 
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.visible {
-            self.generation += 1;
-            self.visible = true;
-        }
-        self.show_outline = false;
+        let before = self.settings.clone();
+        self.ensure_visible();
+        self.emit_settings_change(before, cx);
+        let was_open = self.state.search_open;
         self.state.search_open = true;
+        self.state
+            .search_expand
+            .set_target(1.0, Instant::now(), false);
         self.state.footer_menu_open = false;
         self.state.context_menu = None;
-        self.state.search_cancel.store(true, AtomicOrdering::Relaxed);
-        self.state.search_task = None;
-        self.state.search_searching = false;
-        self.state.search_submitted_query = None;
-        self.state.search_results.clear();
-        self.state.search_error = None;
-        self.state.search_collapsed.clear();
+        if !was_open {
+            self.state.search_cancel.store(true, AtomicOrdering::Relaxed);
+            self.state.search_task = None;
+            self.state.search_searching = false;
+            self.state.search_submitted_query = None;
+            self.state.search_results.clear();
+            self.state.search_error = None;
+            self.state.search_collapsed.clear();
+        }
         self.state.clear_hover();
         let field = self.state.search_field.clone();
         field.update(cx, |f, cx| f.select_all(cx));
@@ -557,7 +562,13 @@ impl SidebarView {
         self.state.search_cancel.store(true, AtomicOrdering::Relaxed);
         self.state.search_task = None;
         self.state.search_open = false;
+        self.state
+            .search_expand
+            .set_target(0.0, Instant::now(), false);
         self.state.search_searching = false;
+        if self.show_outline {
+            self.outline.update(cx, |o, cx| o.wake_for_visible(cx));
+        }
         cx.emit(SidebarEvent::FocusEditor);
         cx.notify();
     }
@@ -676,6 +687,7 @@ impl SidebarView {
         }
         self.show_outline = false;
         self.state.search_open = false;
+        self.state.search_expand.set_target(0.0, Instant::now(), true);
         self.state.context_menu = None;
         self.state.footer_menu_open = false;
         self.state.overlay_hover.clear(true, Instant::now());
@@ -687,7 +699,13 @@ impl SidebarView {
         } else {
             format!("新建文件名（默认 .{}）…", self.default_extension)
         };
-        let field = cx.new(|cx| Field::new("", cx).placeholder(placeholder).compact());
+        let field = cx.new(|cx| {
+            Field::new("", cx)
+                .placeholder(placeholder)
+                .compact()
+                .with_font_size(px(metrics::SIDEBAR_FONT_BASE))
+                .with_height(px(metrics::SIDEBAR_INLINE_FIELD_H))
+        });
         let focus = field.read(cx).focus().clone();
         self.state.inline_sub = Some(cx.on_blur(&focus, window, |this, _, cx| {
             if this.state.inline_edit.is_some() {
@@ -712,7 +730,12 @@ impl SidebarView {
             .unwrap_or_default()
             .to_owned();
         let (stem, _) = split_name_parts(&name, is_dir);
-        let field = cx.new(|cx| Field::new(&name, cx).compact());
+        let field = cx.new(|cx| {
+            Field::new(&name, cx)
+                .compact()
+                .with_font_size(px(metrics::SIDEBAR_FONT_BASE))
+                .with_height(px(metrics::SIDEBAR_INLINE_FIELD_H))
+        });
         let focus = field.read(cx).focus().clone();
         field.update(cx, |f, cx| {
             f.select_range(0..stem.len(), cx);

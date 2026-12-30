@@ -49,6 +49,7 @@ pub struct EmptyState {
     message: SharedString,
     pad_x: f32,
     pad_y: f32,
+    text_size: f32,
 }
 
 impl EmptyState {
@@ -57,12 +58,18 @@ impl EmptyState {
             message: message.into(),
             pad_x: 10.,
             pad_y: 20.,
+            text_size: 12.5,
         }
     }
 
     pub fn padding(mut self, pad_x: f32, pad_y: f32) -> Self {
         self.pad_x = pad_x;
         self.pad_y = pad_y;
+        self
+    }
+
+    pub fn text_size(mut self, text_size: f32) -> Self {
+        self.text_size = text_size;
         self
     }
 }
@@ -73,7 +80,7 @@ impl RenderOnce for EmptyState {
         div()
             .px(px(self.pad_x))
             .py(px(self.pad_y))
-            .text_size(px(12.5))
+            .text_size(px(self.text_size))
             .text_color(theme.text.muted)
             .child(self.message)
     }

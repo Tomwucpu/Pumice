@@ -11,7 +11,7 @@ use crate::ui::{
     theme::{ActiveTheme, fade, metrics},
 };
 
-pub const LEFT_CONTROLS_W: f32 = 10.0 + 28.0 * 5.0 + 4.0 * 4.0;
+pub const LEFT_CONTROLS_W: f32 = 10.0 + 30.0 * 5.0 + 4.0 * 4.0;
 pub const WINDOW_CONTROLS_W: f32 = 44.0 * 3.0;
 
 /// 侧栏展开时让标签起点与编辑区对齐。
@@ -119,7 +119,7 @@ pub fn render_titlebar(
                     div()
                         .relative()
                         .child(
-                            IconButton::new("tb-view-menu", icons::EYE)
+                            IconButton::new("tb-view-menu", icons::VIEW)
                                 .size(IconButtonSize::Lg)
                                 .active(props.view_menu_open)
                                 .tooltip(cx.tooltip_with_shortcut(
@@ -231,8 +231,8 @@ mod tests {
     fn title_spacer_tracks_sidebar_and_clamps_near_left_icons() {
         assert_eq!(title_spacer_width(0.0), 10.0);
         assert_eq!(title_spacer_width(40.0), 10.0);
-        assert_eq!(LEFT_CONTROLS_W, 166.0);
-        assert_eq!(title_spacer_width(268.0), 102.0);
+        assert_eq!(LEFT_CONTROLS_W, 176.0);
+        assert_eq!(title_spacer_width(268.0), 92.0);
         assert_eq!(LEFT_CONTROLS_W + title_spacer_width(268.0), 268.0);
     }
 }

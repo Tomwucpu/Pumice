@@ -35,6 +35,7 @@ pub const FILE: &str = "icons/file.svg";
 pub const OUTLINE: &str = "icons/outline.svg";
 pub const MODE: &str = "icons/mode.svg";
 pub const EYE: &str = "icons/eye.svg";
+pub const VIEW: &str = "icons/view.svg";
 pub const CHECK: &str = "icons/check.svg";
 pub const ALIGN_LEFT: &str = "icons/align-left.svg";
 pub const ALIGN_CENTER: &str = "icons/align-center.svg";

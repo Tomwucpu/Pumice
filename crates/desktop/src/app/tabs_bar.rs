@@ -37,7 +37,9 @@ const PAD_RIGHT: f32 = 7.;
 const FILE_ICON: f32 = 13.5;
 const CLOSE_SIDE: f32 = 18.;
 const DIRTY_DOT: f32 = 6.;
-const TOOL_W: f32 = 24.;
+const TOOL_W: f32 = 26.;
+const TOOL_ICON_SIZE: f32 = 14.;
+const SPLIT_TOOL_ICON_SIZE: f32 = 17.;
 const TOOL_SPACING: f32 = 11.;
 const SPLIT_RIGHT_LEAD: f32 = 10.;
 const OVERFLOW_FADE: f32 = 32.;
@@ -1125,7 +1127,14 @@ impl Workspace {
                     .pr(px(2.))
                     .gap(px(2.))
                     .child(
-                        tool_button(("tab-add", pane_key), icons::PLUS, "新建标签", TOOL_W, cx)
+                        tool_button(
+                            ("tab-add", pane_key),
+                            icons::PLUS,
+                            "新建标签",
+                            TOOL_W,
+                            TOOL_ICON_SIZE,
+                            cx,
+                        )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.new_tab(pane, window, cx)
                             })),
@@ -1137,6 +1146,7 @@ impl Workspace {
                                 icons::CHEVRON_DOWN,
                                 "更多标签",
                                 TOOL_W + badge_w,
+                                TOOL_ICON_SIZE,
                                 cx,
                             )
                             .when(list_open, |el| el.bg(theme.accent.soft))
@@ -1165,7 +1175,14 @@ impl Workspace {
                             )),
                         )
                         .child(
-                            tool_button(("tab-split", pane_key), split_icon, split_tip, TOOL_W, cx)
+                            tool_button(
+                                ("tab-split", pane_key),
+                                split_icon,
+                                split_tip,
+                                TOOL_W,
+                                SPLIT_TOOL_ICON_SIZE,
+                                cx,
+                            )
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if split {
                                         this.merge_pane_into_other(pane, window, cx);
@@ -1591,6 +1608,7 @@ fn tool_button(
     icon: &'static str,
     tip: &str,
     width: f32,
+    icon_size: f32,
     cx: &mut App,
 ) -> Stateful<Div> {
     let id = id.into();
@@ -1611,7 +1629,7 @@ fn tool_button(
             .text_color(theme.text.secondary)
             .hover(move |s| s.bg(theme.states.tab_hover).text_color(theme.text.primary))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(icons::inherit(icon, 14.)),
+            .child(icons::inherit(icon, icon_size)),
         id,
         SharedString::from(tip.to_owned()),
         cx,

@@ -22,10 +22,15 @@ use crate::ui::{
     theme::{ActiveTheme, metrics},
 };
 
-/// 顶部「文件 / 大纲」分段控件的滑块几何参数（左右外边距各 12px，轨道内边距各 3px）。
+/// 顶栏右侧独立搜索按钮宽度与左侧分段控件间距。
+pub const SIDEBAR_SEARCH_BTN_W: f32 = 30.0;
+pub const SIDEBAR_TOP_BAR_GAP: f32 = 6.0;
+
+/// 顶部「文件 / 大纲」分段控件的滑块几何参数（左右外边距各 12px，右侧预留搜索按钮与间距，轨道内边距各 3px）。
 pub fn segmented_metrics(sidebar_width: f32) -> (f32, f32) {
     let w = sidebar_width.clamp(metrics::SIDEBAR_MIN_W, metrics::SIDEBAR_MAX_W);
-    let track_w = (w - 24. - 6.).max(80.);
+    let seg_w = (w - 24. - SIDEBAR_SEARCH_BTN_W - SIDEBAR_TOP_BAR_GAP).max(80.);
+    let track_w = (seg_w - 6.).max(74.);
     let thumb_w = track_w * 0.5;
     (3.0, thumb_w)
 }
@@ -47,7 +52,7 @@ impl Render for DragBadge {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         div()
-            .h(px(28.))
+            .h(px(30.))
             .px(px(11.))
             .rounded_full()
             .bg(theme.surfaces.tab_active_bg)
@@ -57,7 +62,7 @@ impl Render for DragBadge {
             .items_center()
             .gap(px(6.))
             .whitespace_nowrap()
-            .text_size(px(12.2))
+            .text_size(px(metrics::SIDEBAR_FONT_BASE))
             .text_color(theme.text.primary)
             .shadow(theme.shadow_card())
             .opacity(0.95)
@@ -67,7 +72,7 @@ impl Render for DragBadge {
                 } else {
                     icons::FILE
                 },
-                13.,
+                metrics::SIDEBAR_ICON_MD,
                 theme.accent.primary,
             ))
             .child(self.label.clone())
@@ -181,6 +186,7 @@ pub struct SidebarState {
     pub context_menu: Option<ContextMenuState>,
     pub inline_edit: Option<InlineEdit>,
     pub search_open: bool,
+    pub search_expand: anim::Tween,
     pub search_field: Entity<Field>,
     pub search_submitted_query: Option<String>,
     pub search_options: SearchOptions,
@@ -211,7 +217,13 @@ pub struct SidebarState {
 
 impl SidebarState {
     pub fn new(settings: &SidebarSettings, cx: &mut Context<super::SidebarView>) -> Self {
-        let search_field = cx.new(|cx| Field::new("", cx).placeholder("搜索文件内容…"));
+        let search_field = cx.new(|cx| {
+            Field::new("", cx)
+                .placeholder("搜索文件内容…")
+                .plain()
+                .with_font_size(px(metrics::SIDEBAR_FONT_BASE))
+                .with_height(px(metrics::FIELD_H - 3.))
+        });
         let raw_w = if settings.width.is_finite() && settings.width > 0.0 {
             settings.width
         } else {
@@ -232,6 +244,7 @@ impl SidebarState {
             context_menu: None,
             inline_edit: None,
             search_open: false,
+            search_expand: anim::Tween::settled(0.0, anim::OVERLAY),
             search_field,
             search_submitted_query: None,
             search_options: SearchOptions::default(),
@@ -286,7 +299,8 @@ impl SidebarState {
         let overlay_running = self.overlay_hover.advance(now);
         let active_running = self.active_anim.advance(now);
         let footer_hiding = self.footer_anim.advance(now);
-        hover_running || overlay_running || active_running || footer_hiding
+        let search_expanding = self.search_expand.advance(now);
+        hover_running || overlay_running || active_running || footer_hiding || search_expanding
     }
 
     pub fn active_progress(&self, path: &Path) -> f32 {
@@ -389,7 +403,10 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use super::{FooterAnimState, anim, metrics, segmented_metrics, step_selection};
+    use super::{
+        FooterAnimState, SIDEBAR_SEARCH_BTN_W, SIDEBAR_TOP_BAR_GAP, anim, metrics,
+        segmented_metrics, step_selection,
+    };
 
     #[test]
     fn footer_stays_hidden_without_hide_animation_on_initial_and_reopen() {
@@ -438,7 +455,15 @@ mod tests {
         assert_eq!(pad_def, 3.0);
         assert_eq!(pad_max, 3.0);
         assert!(thumb_min < thumb_def && thumb_def < thumb_max);
-        assert_eq!(thumb_def, (268.0 - 30.0) * 0.5);
+        assert_eq!(
+            thumb_min,
+            (metrics::SIDEBAR_MIN_W - 24.0 - SIDEBAR_SEARCH_BTN_W - SIDEBAR_TOP_BAR_GAP - 6.0)
+                * 0.5
+        );
+        assert_eq!(
+            thumb_def,
+            (268.0 - 24.0 - SIDEBAR_SEARCH_BTN_W - SIDEBAR_TOP_BAR_GAP - 6.0) * 0.5
+        );
     }
 
     #[test]
