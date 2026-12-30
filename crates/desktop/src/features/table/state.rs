@@ -350,6 +350,8 @@ pub struct TableState {
     pub table_scroll_x: RefCell<HashMap<usize, Pixels>>,
     /// 每个表格分片 `(table_start, row_start)` 对应的独立 `ScrollHandle` 及其上次同步的 `scroll_x`。
     pub chunk_scrolls: RefCell<HashMap<(usize, usize), (ScrollHandle, Pixels)>>,
+    /// 各宽表底部圆角横向滑动条的悬停/拖拽状态。
+    pub h_scrollbars: RefCell<HashMap<usize, Rc<RefCell<crate::ui::HorizontalScrollbarState>>>>,
     pub metrics: Rc<RefCell<HashMap<usize, TableMetrics>>>,
     pub layouts: RefCell<HashMap<usize, TableLayoutFallback>>,
     /// 帧间解析与列宽缓存（按源码内容哈希与布局参数校验，上限 16 张表）。
@@ -390,7 +392,19 @@ impl TableState {
         self.width_cache.borrow_mut().clear();
         self.table_scroll_x.borrow_mut().clear();
         self.chunk_scrolls.borrow_mut().clear();
+        self.h_scrollbars.borrow_mut().clear();
         *self.locked_widths.borrow_mut() = None;
+    }
+
+    pub fn horizontal_scrollbar_state(
+        &self,
+        table_start: usize,
+    ) -> Rc<RefCell<crate::ui::HorizontalScrollbarState>> {
+        self.h_scrollbars
+            .borrow_mut()
+            .entry(table_start)
+            .or_default()
+            .clone()
     }
 
     /// 同步获取指定分片的横向滚动句柄：若同表任意分片已被用户横向滚动，自动将其新偏移同步到全部分片。

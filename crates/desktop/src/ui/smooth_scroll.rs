@@ -10,9 +10,9 @@ use gpui::{
     AnyElement, App, BorderStyle, Bounds, Corners, CursorStyle, DispatchPhase, Edges, Element,
     ElementId, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, InteractiveElement,
     IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Refineable as _, ScrollDelta, ScrollHandle, ScrollWheelEvent, StatefulInteractiveElement,
-    Style, StyleRefinement, Styled, Window, canvas, div, point, prelude::FluentBuilder as _, px,
-    quad, size, transparent_black,
+    Refineable as _, Rgba, ScrollDelta, ScrollHandle, ScrollWheelEvent, StatefulInteractiveElement,
+    Style, StyleRefinement, Styled, Window, canvas, div, linear_color_stop, linear_gradient,
+    point, prelude::FluentBuilder as _, px, quad, size, transparent_black,
 };
 
 use super::theme::{ActiveTheme, fade};
@@ -268,6 +268,9 @@ impl Element for CaptureScrollWheel {
         });
     }
 }
+
+/// 横向表格滚动区域左右渐隐过渡宽度（px）。
+pub const OVERFLOW_FADE_W: f32 = 24.0;
 
 /// 纵向滚动条滑块的最小高度（px）。
 pub const SCROLLBAR_MIN_THUMB: f32 = 28.0;
@@ -589,6 +592,338 @@ impl SmoothScrollHandle {
             )
             .into_any_element()
     }
+}
+
+/// 根据视口宽度、最大可滚动距离、当前滚动位置与轨道宽度计算横向圆角滚动条滑块几何参数。
+pub fn compute_horizontal_scrollbar_metrics(
+    viewport_w: f32,
+    max_scroll: f32,
+    scroll_x: f32,
+    track_w: f32,
+) -> Option<ScrollbarMetrics> {
+    compute_scrollbar_metrics(viewport_w, max_scroll, scroll_x, track_w)
+}
+
+#[derive(Clone, Debug)]
+struct HorizontalScrollbarDrag {
+    start_mouse_x: Pixels,
+    start_scroll_x: f32,
+    track_width: f32,
+    thumb_width: f32,
+    max_scroll: f32,
+}
+
+impl HorizontalScrollbarDrag {
+    fn scroll_x_for_mouse(&self, mouse_x: Pixels) -> f32 {
+        let travel = (self.track_width - self.thumb_width).max(1.0);
+        let delta_x = f32::from(mouse_x - self.start_mouse_x);
+        (self.start_scroll_x + delta_x * (self.max_scroll / travel)).clamp(0.0, self.max_scroll)
+    }
+}
+
+/// 可复用横向圆角滚动条的交互状态（悬停高亮、拖拽与轨道边界）。
+#[derive(Debug, Default)]
+pub struct HorizontalScrollbarState {
+    hovered: bool,
+    drag: Option<HorizontalScrollbarDrag>,
+    track_bounds: Option<Bounds<Pixels>>,
+}
+
+/// 生成左右两侧 `24px` 渐隐过渡遮罩元素（按当前滚动位置动态调节不透明度，贴合容器圆角）。
+#[allow(clippy::too_many_arguments)]
+pub fn render_horizontal_edge_fades(
+    scroll_x: f32,
+    max_scroll: f32,
+    edge_bg: Rgba,
+    corner_radius: f32,
+    top_inset: f32,
+    bottom_inset: f32,
+    top_round: bool,
+    bottom_round: bool,
+) -> Vec<AnyElement> {
+    if max_scroll <= 0.5 {
+        return Vec::new();
+    }
+    let scrolled = scroll_x.clamp(0.0, max_scroll);
+    let left_alpha = (scrolled / OVERFLOW_FADE_W).clamp(0.0, 1.0);
+    let right_alpha = ((max_scroll - scrolled) / OVERFLOW_FADE_W).clamp(0.0, 1.0);
+    let mut out = Vec::with_capacity(2);
+    if left_alpha > 0.01 {
+        out.push(
+            div()
+                .absolute()
+                .top(px(top_inset))
+                .bottom(px(bottom_inset))
+                .left(px(1.))
+                .w(px(OVERFLOW_FADE_W))
+                .when(top_round && corner_radius > 0.0, |el| {
+                    el.rounded_tl(px(corner_radius))
+                })
+                .when(bottom_round && corner_radius > 0.0, |el| {
+                    el.rounded_bl(px(corner_radius))
+                })
+                .bg(linear_gradient(
+                    90.,
+                    linear_color_stop(fade(edge_bg, left_alpha), 0.),
+                    linear_color_stop(fade(edge_bg, 0.), 1.),
+                ))
+                .into_any_element(),
+        );
+    }
+    if right_alpha > 0.01 {
+        out.push(
+            div()
+                .absolute()
+                .top(px(top_inset))
+                .bottom(px(bottom_inset))
+                .right(px(1.))
+                .w(px(OVERFLOW_FADE_W))
+                .when(top_round && corner_radius > 0.0, |el| {
+                    el.rounded_tr(px(corner_radius))
+                })
+                .when(bottom_round && corner_radius > 0.0, |el| {
+                    el.rounded_br(px(corner_radius))
+                })
+                .bg(linear_gradient(
+                    270.,
+                    linear_color_stop(fade(edge_bg, right_alpha), 0.),
+                    linear_color_stop(fade(edge_bg, 0.), 1.),
+                ))
+                .into_any_element(),
+        );
+    }
+    out
+}
+
+/// 生成贴附在可横向滚动容器内部底边的圆角药丸滑块（支持悬停变粗高亮、点轨道跳转与滑块拖拽）。
+#[allow(clippy::too_many_arguments)]
+pub fn horizontal_scrollbar(
+    id: impl Into<ElementId>,
+    scroll: ScrollHandle,
+    state: Rc<RefCell<HorizontalScrollbarState>>,
+    bottom_inset: f32,
+    side_inset: f32,
+    max_scroll_override: Option<f32>,
+    on_scroll: Option<Rc<dyn Fn(Pixels, &mut App)>>,
+) -> AnyElement {
+    build_horizontal_scrollbar(
+        id,
+        scroll,
+        state,
+        false,
+        0.0,
+        bottom_inset,
+        side_inset,
+        max_scroll_override,
+        on_scroll,
+    )
+}
+
+/// 生成位于容器底边框**外部下方**的流式圆角横向滑动条（垂直居中于 12px 命中轨道，不占用表内空间）。
+#[allow(clippy::too_many_arguments)]
+pub fn external_horizontal_scrollbar(
+    id: impl Into<ElementId>,
+    scroll: ScrollHandle,
+    state: Rc<RefCell<HorizontalScrollbarState>>,
+    top_gap: f32,
+    side_inset: f32,
+    max_scroll_override: Option<f32>,
+    on_scroll: Option<Rc<dyn Fn(Pixels, &mut App)>>,
+) -> AnyElement {
+    build_horizontal_scrollbar(
+        id,
+        scroll,
+        state,
+        true,
+        top_gap,
+        0.0,
+        side_inset,
+        max_scroll_override,
+        on_scroll,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_horizontal_scrollbar(
+    id: impl Into<ElementId>,
+    scroll: ScrollHandle,
+    state: Rc<RefCell<HorizontalScrollbarState>>,
+    external: bool,
+    top_gap: f32,
+    bottom_inset: f32,
+    side_inset: f32,
+    max_scroll_override: Option<f32>,
+    on_scroll: Option<Rc<dyn Fn(Pixels, &mut App)>>,
+) -> AnyElement {
+    let read_metrics = |scroll: &ScrollHandle,
+                        state: &HorizontalScrollbarState,
+                        max_override: Option<f32>|
+     -> Option<ScrollbarMetrics> {
+        let track = state.track_bounds?;
+        let track_w = f32::from(track.size.width);
+        let vp_w = f32::from(scroll.bounds().size.width).max(track_w);
+        let max_scroll = max_override.unwrap_or_else(|| f32::from(scroll.max_offset().width));
+        let scroll_x = f32::from(-scroll.offset().x).max(0.0);
+        compute_horizontal_scrollbar_metrics(vp_w, max_scroll, scroll_x, track_w)
+    };
+
+    let apply_scroll = |scroll: &ScrollHandle,
+                        next_scroll_x: f32,
+                        on_scroll: &Option<Rc<dyn Fn(Pixels, &mut App)>>,
+                        cx: &mut App| {
+        let next_offset_x = px(-next_scroll_x);
+        let cur = scroll.offset();
+        scroll.set_offset(point(next_offset_x, cur.y));
+        if let Some(cb) = on_scroll {
+            cb(next_offset_x, cx);
+        }
+    };
+
+    let st_hover = state.clone();
+    let st_down = state.clone();
+    let st_track = state.clone();
+    let st_paint = state.clone();
+    let scroll_down = scroll.clone();
+    let scroll_paint = scroll.clone();
+    let cb_down = on_scroll.clone();
+    let cb_paint = on_scroll.clone();
+
+    let base = if external {
+        div()
+            .id(id)
+            .w_full()
+            .mt(px(top_gap))
+            .px(px(side_inset))
+            .h(px(12.))
+    } else {
+        div()
+            .id(id)
+            .absolute()
+            .left(px(side_inset))
+            .right(px(side_inset))
+            .bottom(px(bottom_inset))
+            .h(px(12.))
+    };
+
+    base
+        .cursor(CursorStyle::Arrow)
+        .on_hover(move |&hovered, window, _| {
+            let mut sb = st_hover.borrow_mut();
+            if sb.hovered != hovered {
+                sb.hovered = hovered;
+                window.refresh();
+            }
+        })
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            cx.stop_propagation();
+            let Some(m) = read_metrics(&scroll_down, &st_down.borrow(), max_scroll_override) else {
+                return;
+            };
+            let track_bounds = match st_down.borrow().track_bounds {
+                Some(b) => b,
+                None => return,
+            };
+            let click_x = f32::from(event.position.x - track_bounds.left());
+            let in_thumb = click_x >= m.thumb_top && click_x <= m.thumb_top + m.thumb_height;
+            let start_scroll = if in_thumb {
+                m.scroll_y
+            } else {
+                let travel = (m.track_height - m.thumb_height).max(1.0);
+                let target_thumb = (click_x - m.thumb_height * 0.5).clamp(0.0, travel);
+                let next_x = (target_thumb / travel) * m.max_scroll;
+                apply_scroll(&scroll_down, next_x, &cb_down, cx);
+                window.refresh();
+                next_x
+            };
+            st_down.borrow_mut().drag = Some(HorizontalScrollbarDrag {
+                start_mouse_x: event.position.x,
+                start_scroll_x: start_scroll,
+                track_width: m.track_height,
+                thumb_width: m.thumb_height,
+                max_scroll: m.max_scroll,
+            });
+        })
+        .child(
+            canvas(
+                move |bounds, _, _| {
+                    st_track.borrow_mut().track_bounds = Some(bounds);
+                    bounds
+                },
+                move |bounds, _, window, cx| {
+                    let is_dragging = st_paint.borrow().drag.is_some();
+                    if is_dragging {
+                        let current_view = window.current_view();
+                        let st_move = st_paint.clone();
+                        let scroll_move = scroll_paint.clone();
+                        let cb_move = cb_paint.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase != DispatchPhase::Capture {
+                                return;
+                            }
+                            let next_x = {
+                                let mut sb = st_move.borrow_mut();
+                                let Some(drag) = sb.drag.as_ref() else {
+                                    return;
+                                };
+                                if event.pressed_button != Some(MouseButton::Left) {
+                                    sb.drag = None;
+                                    cx.notify(current_view);
+                                    return;
+                                }
+                                drag.scroll_x_for_mouse(event.position.x)
+                            };
+                            apply_scroll(&scroll_move, next_x, &cb_move, cx);
+                            cx.notify(current_view);
+                        });
+                        let st_up = st_paint.clone();
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture
+                                && event.button == MouseButton::Left
+                                && st_up.borrow_mut().drag.take().is_some()
+                            {
+                                cx.notify(current_view);
+                                cx.stop_propagation();
+                            }
+                        });
+                    }
+
+                    let track_w = f32::from(bounds.size.width);
+                    let vp_w = f32::from(scroll_paint.bounds().size.width).max(track_w);
+                    let max_scroll = max_scroll_override
+                        .unwrap_or_else(|| f32::from(scroll_paint.max_offset().width));
+                    let scroll_x = f32::from(-scroll_paint.offset().x).max(0.0);
+                    let Some(m) =
+                        compute_horizontal_scrollbar_metrics(vp_w, max_scroll, scroll_x, track_w)
+                    else {
+                        return;
+                    };
+                    let theme = *cx.theme();
+                    let active = {
+                        let sb = st_paint.borrow();
+                        sb.hovered || sb.drag.is_some()
+                    };
+                    let bar_h = if active { 7.0 } else { 5.0 };
+                    let x = bounds.left() + px(m.thumb_top);
+                    let y = if external {
+                        bounds.top() + (bounds.size.height - px(bar_h)) * 0.5
+                    } else {
+                        bounds.bottom() - px(bar_h + 1.0)
+                    };
+                    let alpha = if active { 0.56 } else { 0.34 };
+                    let color = fade(theme.text.muted, alpha);
+                    window.paint_quad(quad(
+                        Bounds::new(point(x, y), size(px(m.thumb_height), px(bar_h))),
+                        Corners::all(px(bar_h * 0.5)),
+                        color,
+                        Edges::default(),
+                        transparent_black(),
+                        BorderStyle::default(),
+                    ));
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
 }
 
 /// 将可滚动列表体包裹在 `.relative()` 壳中并挂载 Capture 阶段平滑滚轮捕获层。

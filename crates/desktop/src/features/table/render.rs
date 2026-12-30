@@ -1,6 +1,6 @@
 //! 表格网格渲染、自适应列宽、横向溢出渐隐与单元格投影绘制。
 
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 
 use gpui::{prelude::*, *};
 use pumice_core::{Alignment, Selection, TABLE_MIN_COL_WIDTH, Table, allocate_column_widths};
@@ -11,12 +11,12 @@ use super::{
     toolbar,
 };
 use crate::ui::{
-    DeferredPopoverPin, PopoverAlign, PopoverPlacement, anim,
+    DeferredPopoverPin, PopoverAlign, PopoverPlacement, TABLE_SCROLLBAR_TOTAL_H, TableFrame,
+    TableScrollSpec, TableStyle, anim, table_cell_container, table_row_container,
     theme::{ActiveTheme, Theme, UI_FONT, fade, metrics},
 };
 
 const WRAP_MIN_EMS: f32 = 10.0;
-const OVERFLOW_FADE_W: f32 = 24.0;
 
 fn is_cjk_breakable(ch: char) -> bool {
     matches!(
@@ -502,11 +502,7 @@ fn measure_col_widths<H: TableHost>(
             if col >= columns {
                 break;
             }
-            let text_color = if is_header || col == 0 {
-                theme.text.primary
-            } else {
-                theme.text.secondary
-            };
+            let text_color = theme.text.primary;
             let cell_pad = padding + if col == 0 { 0. } else { 1. };
 
             let proj_ref = match override_active {
@@ -621,6 +617,7 @@ fn grid_view<H: TableHost>(
         .filter(|sel| !sel.is_empty() && sel.start < range.end && range.start < sel.end);
     let active_cell_id: Option<Cell> = (!readonly).then(|| selected.map(|s| s.head)).flatten();
 
+    let table_style = TableStyle::from_theme(theme, host.editor_scale());
     let project_row = |row_index: usize,
                        force_rich_row: bool,
                        window: &mut Window|
@@ -633,11 +630,7 @@ fn grid_view<H: TableHost>(
             .iter()
             .enumerate()
             .map(|(column, _)| {
-                let text_color = if is_header || column == 0 {
-                    theme.text.primary
-                } else {
-                    theme.text.secondary
-                };
+                let text_color = table_style.text_color;
                 let span = raw_spans
                     .get(row_index)
                     .and_then(|row| row.get(column))
@@ -704,11 +697,7 @@ fn grid_view<H: TableHost>(
             && editor_focused
             && let Some(rel) = raw_spans.get(ar).and_then(|r| r.get(ac))
         {
-            let text_color = if ar == 0 || ac == 0 {
-                theme.text.primary
-            } else {
-                theme.text.secondary
-            };
+            let text_color = table_style.text_color;
             let span = (range.start + rel.start)..(range.start + rel.end);
             let unrevealed = host.project_cell_text(
                 span,
@@ -775,10 +764,7 @@ fn grid_view<H: TableHost>(
     let active_reorder = grid.reorder.as_ref().filter(|drag| drag.table == start);
     let active_settle = grid.settle.as_ref().filter(|settle| settle.table == start);
     let scale = host.editor_scale();
-    let grid_font_size = scale.grid_font_size();
-    let row_line_h = scale.grid_row_line_h();
-    let cell_pad_y = scale.cell_pad_y();
-    let default_row_h = row_line_h + cell_pad_y * 2.;
+    let default_row_h = table_style.min_row_height();
 
     if !measure_only {
         grid.layouts.borrow_mut().insert(
@@ -820,75 +806,7 @@ fn grid_view<H: TableHost>(
     let owner_for_scroll_down = entity.clone();
     let range_for_scroll_down = range.clone();
     let table_scroll_id: SharedString = format!("table:{start}:{row_start}").into();
-    let mut scroll_box = div()
-        .id(table_scroll_id)
-        .w_full()
-        .border_l_1()
-        .border_r_1()
-        .when(is_first_chunk, |el| el.border_t_1().rounded_t(px(8.)))
-        .when(is_last_chunk, |el| el.border_b_1().rounded_b(px(8.)))
-        .border_color(theme.borders.subtle)
-        .bg(theme.surfaces.window_bg)
-        .overflow_x_scroll()
-        .track_scroll(&scroll_handle)
-        .text_size(px(grid_font_size))
-        .line_height(px(row_line_h))
-        .cursor(CursorStyle::Arrow)
-        .when(is_chunked, |el| {
-            let owner_sync = entity.clone();
-            el.on_scroll_wheel(move |event: &ScrollWheelEvent, _, cx| {
-                let dx = match event.delta {
-                    ScrollDelta::Pixels(p) => f32::from(p.x),
-                    ScrollDelta::Lines(p) => p.x,
-                };
-                if dx.abs() > 1e-4 {
-                    owner_sync.update(cx, |_, cx| cx.notify());
-                }
-            })
-        })
-        .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, window, cx| {
-            cx.stop_propagation();
-            let pos = event.position;
-            let extend = event.modifiers.shift;
-            let click_count = event.click_count;
-            let fallback_range = range_for_scroll_down.clone();
-            owner_for_scroll_down.update(cx, |this, cx| {
-                let anchor = this.doc_selection().anchor;
-                if let Some(hit) = hit_table_at(this, pos, anchor) {
-                    actions::grid_focus_cell(
-                        this,
-                        hit.table_range,
-                        hit.cell,
-                        pos,
-                        click_count,
-                        extend,
-                        window,
-                        cx,
-                    );
-                } else {
-                    actions::grid_focus_cell(
-                        this,
-                        fallback_range,
-                        (row_start, 0),
-                        pos,
-                        click_count,
-                        extend,
-                        window,
-                        cx,
-                    );
-                }
-            });
-        })
-        .on_hover(move |hovered, _, cx| {
-            if !hovered {
-                owner_for_hover_clear.update(cx, |this, cx| {
-                    if this.table_state().hover_cell.is_some_and(|(t, _, _)| t == start) {
-                        this.table_state_mut().hover_cell = None;
-                        cx.notify();
-                    }
-                });
-            }
-        });
+    let has_horiz_overflow = total_inner_w > min_table_w + px(0.5);
 
     for row_index in row_start..row_end {
         let cells = &table.rows[row_index];
@@ -899,44 +817,28 @@ fn grid_view<H: TableHost>(
         let row_metrics_ref = grid.metrics.clone();
 
         let row_key: SharedString = format!("grid-row:{start}:{row_index}").into();
-        let mut row_el = div()
-            .id(row_key)
-            .relative()
-            .flex()
-            .w_full()
-            .when(!is_table_last_row, |el| {
-                el.border_b_1().border_color(theme.borders.subtle)
-            })
-            .when(row_index == 0, |el| {
-                el.bg(theme.surfaces.head_bg)
-                    .rounded_t(px(7.))
-                    .when(is_table_last_row, |el| el.rounded_b(px(7.)))
-                    .text_color(theme.text.primary)
-                    .font_weight(FontWeight::BOLD)
-            })
-            .when(row_index > 0, |el| {
-                el.bg(if row_index % 2 == 0 {
-                    theme.surfaces.table_stripe
-                } else {
-                    theme.surfaces.window_bg
-                })
-                .when(is_table_last_row, |el| el.rounded_b(px(7.)))
-            })
-            .when(!measure_only, |el| {
-                el.child(
-                    canvas(
-                        move |bounds, _, _| {
-                            let mut map = row_metrics_ref.borrow_mut();
-                            let entry = map.entry(start).or_default();
-                            entry.ensure_epoch(render_epoch, row_count, columns);
-                            entry.rows[row_index] = bounds;
-                        },
-                        |_, (), _, _| (),
-                    )
-                    .absolute()
-                    .inset_0(),
+        let mut row_el = table_row_container(
+            row_key,
+            table_style,
+            row_index == 0,
+            row_index > 0 && row_index % 2 == 0,
+            is_table_last_row,
+        )
+        .when(!measure_only, |el| {
+            el.child(
+                canvas(
+                    move |bounds, _, _| {
+                        let mut map = row_metrics_ref.borrow_mut();
+                        let entry = map.entry(start).or_default();
+                        entry.ensure_epoch(render_epoch, row_count, columns);
+                        entry.rows[row_index] = bounds;
+                    },
+                    |_, (), _, _| (),
                 )
-            });
+                .absolute()
+                .inset_0(),
+            )
+        });
 
         for (column, cell) in cells.iter().enumerate() {
             let cell_id = (row_index, column);
@@ -980,6 +882,7 @@ fn grid_view<H: TableHost>(
                 is_table_last_row,
                 is_last_col,
                 !measure_only,
+                table_style,
                 theme,
                 entity,
                 window,
@@ -1056,7 +959,7 @@ fn grid_view<H: TableHost>(
                 let placeholder_h = drag_st
                     .slots
                     .get(row_index)
-                    .map_or(px(row_line_h + cell_pad_y * 2.), |s| px(s.1));
+                    .map_or(px(default_row_h), |s| px(s.1));
                 div()
                     .w_full()
                     .h(placeholder_h)
@@ -1139,70 +1042,106 @@ fn grid_view<H: TableHost>(
         }
     }
 
-    scroll_box = scroll_box.child(table_rows_el);
-    let viewport_metrics_ref = grid.metrics.clone();
-    let mut table_shell = div()
-        .relative()
-        .w(width)
-        .when(!measure_only, |el| {
-            el.child(
-                canvas(
-                    move |bounds, _, _| {
-                        let mut map = viewport_metrics_ref.borrow_mut();
-                        let entry = map.entry(start).or_default();
-                        entry.ensure_epoch(render_epoch, row_count, columns);
-                        entry.merge_viewport_bounds(bounds);
-                    },
-                    |_, (), _, _| (),
-                )
-                .absolute()
-                .inset_0(),
-            )
-        })
-        .child(scroll_box);
+    let max_scroll = f32::from(total_inner_w - min_table_w).max(0.0);
+    let sb_state = if has_horiz_overflow && is_last_chunk && !measure_only {
+        grid.horizontal_scrollbar_state(start)
+    } else {
+        Default::default()
+    };
+    let on_scroll: Option<Rc<dyn Fn(Pixels, &mut App)>> =
+        (has_horiz_overflow && is_last_chunk && !measure_only).then(|| {
+            let owner_sb = entity.clone();
+            Rc::new(move |next_x, cx: &mut App| {
+                owner_sb.update(cx, |this, cx| {
+                    this.table_state().set_table_scroll_x(start, next_x);
+                    cx.notify();
+                });
+            }) as Rc<dyn Fn(Pixels, &mut App)>
+        });
+    let on_wheel_notify: Option<Rc<dyn Fn(&mut App)>> = (is_chunked || has_horiz_overflow).then(|| {
+        let owner_sync = entity.clone();
+        Rc::new(move |cx: &mut App| {
+            owner_sync.update(cx, |_, cx| cx.notify());
+        }) as Rc<dyn Fn(&mut App)>
+    });
 
-    if total_inner_w > min_table_w + px(0.5) {
-        let scrolled = f32::from(-scroll_x).max(0.0);
-        let max_scroll = f32::from(total_inner_w - min_table_w).max(0.0);
-        let left_alpha = (scrolled / OVERFLOW_FADE_W).clamp(0.0, 1.0);
-        let right_alpha = ((max_scroll - scrolled) / OVERFLOW_FADE_W).clamp(0.0, 1.0);
-        let edge_bg = theme.surfaces.window_bg;
-        let top_inset = if is_first_chunk { px(1.) } else { px(0.) };
-        let bottom_inset = if is_last_chunk { px(1.) } else { px(0.) };
-        if left_alpha > 0.01 {
-            table_shell = table_shell.child(
-                div()
-                    .absolute()
-                    .top(top_inset)
-                    .bottom(bottom_inset)
-                    .left(px(1.))
-                    .w(px(OVERFLOW_FADE_W))
-                    .when(is_first_chunk, |el| el.rounded_tl(px(7.)))
-                    .when(is_last_chunk, |el| el.rounded_bl(px(7.)))
-                    .bg(linear_gradient(
-                        90.,
-                        linear_color_stop(fade(edge_bg, left_alpha), 0.),
-                        linear_color_stop(fade(edge_bg, 0.), 1.),
-                    )),
-            );
-        }
-        if right_alpha > 0.01 {
-            table_shell = table_shell.child(
-                div()
-                    .absolute()
-                    .top(top_inset)
-                    .bottom(bottom_inset)
-                    .right(px(1.))
-                    .w(px(OVERFLOW_FADE_W))
-                    .when(is_first_chunk, |el| el.rounded_tr(px(7.)))
-                    .when(is_last_chunk, |el| el.rounded_br(px(7.)))
-                    .bg(linear_gradient(
-                        270.,
-                        linear_color_stop(fade(edge_bg, right_alpha), 0.),
-                        linear_color_stop(fade(edge_bg, 0.), 1.),
-                    )),
-            );
-        }
+    let mut frame = TableFrame::new(table_style, table_rows_el)
+        .width(width)
+        .chunk_edges(is_first_chunk, is_last_chunk)
+        .top_pad(top_pad)
+        .measure_only(measure_only)
+        .cursor(CursorStyle::Arrow)
+        .scroll(TableScrollSpec {
+            scroll_id: table_scroll_id.into(),
+            scrollbar_id: ("table-hsb", start).into(),
+            handle: scroll_handle.clone(),
+            scrollbar_state: sb_state,
+            scroll_x,
+            max_scroll,
+            has_overflow: has_horiz_overflow,
+            sync_wheel: is_chunked || has_horiz_overflow,
+            on_scroll,
+            on_wheel_notify,
+        })
+        .on_box_mouse_down(move |event: &MouseDownEvent, window, cx| {
+            cx.stop_propagation();
+            let pos = event.position;
+            let extend = event.modifiers.shift;
+            let click_count = event.click_count;
+            let fallback_range = range_for_scroll_down.clone();
+            owner_for_scroll_down.update(cx, |this, cx| {
+                let anchor = this.doc_selection().anchor;
+                if let Some(hit) = hit_table_at(this, pos, anchor) {
+                    actions::grid_focus_cell(
+                        this,
+                        hit.table_range,
+                        hit.cell,
+                        pos,
+                        click_count,
+                        extend,
+                        window,
+                        cx,
+                    );
+                } else {
+                    actions::grid_focus_cell(
+                        this,
+                        fallback_range,
+                        (row_start, 0),
+                        pos,
+                        click_count,
+                        extend,
+                        window,
+                        cx,
+                    );
+                }
+            });
+        })
+        .on_box_hover(move |hovered, _, cx| {
+            if !hovered {
+                owner_for_hover_clear.update(cx, |this, cx| {
+                    if this.table_state().hover_cell.is_some_and(|(t, _, _)| t == start) {
+                        this.table_state_mut().hover_cell = None;
+                        cx.notify();
+                    }
+                });
+            }
+        });
+
+    if !measure_only {
+        let viewport_metrics_ref = grid.metrics.clone();
+        frame = frame.viewport_canvas(
+            canvas(
+                move |bounds, _, _| {
+                    let mut map = viewport_metrics_ref.borrow_mut();
+                    let entry = map.entry(start).or_default();
+                    entry.ensure_epoch(render_epoch, row_count, columns);
+                    entry.merge_viewport_bounds(bounds);
+                },
+                |_, (), _, _| (),
+            )
+            .absolute()
+            .inset_0(),
+        );
     }
 
     let metrics_snapshot = grid.metrics.borrow().get(&start).cloned();
@@ -1243,7 +1182,7 @@ fn grid_view<H: TableHost>(
                     )
                 }
             };
-            table_shell = table_shell.child(drag::row_drag_handle(
+            frame = frame.overlay(drag::row_drag_handle(
                 start,
                 r,
                 top_rel,
@@ -1279,7 +1218,7 @@ fn grid_view<H: TableHost>(
             let vis_right = (raw_left + col_w).min((width - px(1.)).max(px(1.)));
             let vis_w = vis_right - vis_left;
             if vis_w >= px(16.) {
-                table_shell = table_shell.child(drag::col_drag_handle(
+                frame = frame.overlay(drag::col_drag_handle(
                     start,
                     c,
                     vis_left,
@@ -1294,7 +1233,7 @@ fn grid_view<H: TableHost>(
     if let Some(drag_st) = active_reorder
         && (row_start..row_end).contains(&drag_st.anchor_row)
     {
-        table_shell = table_shell.child(drag::render_drag_preview(
+        frame = frame.overlay(drag::render_drag_preview(
             table,
             &col_widths,
             scroll_x,
@@ -1306,7 +1245,7 @@ fn grid_view<H: TableHost>(
             let owner_move = entity.clone();
             let owner_up = entity.clone();
             let owner_fallback_up = entity.clone();
-            table_shell = table_shell.child(
+            frame = frame.overlay(
                 canvas(
                     |_, _, _| (),
                     move |_, (), window, _| {
@@ -1367,11 +1306,16 @@ fn grid_view<H: TableHost>(
             .and_then(|m| m.chunk_bounds.get(&row_start).copied().or(m.table_bounds))
             .is_some_and(|b| f32::from(b.top()) < metrics::TITLEBAR_H + 8. + 34. + 26.);
         let (placement, gap) = if too_close_to_top {
-            (PopoverPlacement::Below, 8.)
+            let extra = if has_horiz_overflow && is_last_chunk {
+                TABLE_SCROLLBAR_TOTAL_H
+            } else {
+                0.0
+            };
+            (PopoverPlacement::Below, 8. + extra)
         } else {
             (PopoverPlacement::Above, 26.)
         };
-        table_shell = table_shell.child(
+        frame = frame.overlay(
             div()
                 .absolute()
                 .inset_0()
@@ -1386,14 +1330,7 @@ fn grid_view<H: TableHost>(
         );
     }
 
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .items_center()
-        .when(top_pad > 0., |el| el.pt(px(top_pad)))
-        .child(table_shell)
-        .into_any_element()
+    frame.render()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1413,6 +1350,7 @@ fn render_cell<H: TableHost>(
     is_last_row: bool,
     is_last_col: bool,
     record_layout: bool,
+    table_style: TableStyle,
     theme: Theme,
     entity: &Entity<H>,
     window: &Window,
@@ -1422,37 +1360,21 @@ fn render_cell<H: TableHost>(
     let (row_index, column) = cell_id;
     let readonly = host.is_readonly();
 
-    let text_color = if is_header || column == 0 {
-        theme.text.primary
-    } else {
-        theme.text.secondary
-    };
-
-    let scale = host.editor_scale();
-    let grid_font_size = scale.grid_font_size();
-    let row_line_h = scale.grid_row_line_h();
-    let cell_pad_x = scale.cell_pad_x();
-    let cell_pad_y = scale.cell_pad_y();
+    let grid_font_size = table_style.font_size;
+    let row_line_h = table_style.line_height;
+    let cell_pad_x = table_style.pad_x;
     let cell_key: SharedString =
         format!("cell:{start}:{}", row_index * columns.max(1) + column).into();
-    let mut element = div()
-        .id(cell_key)
-        .relative()
-        .w(cell_width)
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .justify_center()
-        .min_h(px(row_line_h + cell_pad_y * 2.))
-        .when(column > 0, |el| el.border_l_1().border_color(theme.borders.subtle))
-        .px(px(cell_pad_x))
-        .py(px(cell_pad_y))
-        .text_color(text_color)
-        .cursor(CursorStyle::IBeam)
-        .when(is_header && column == 0, |el| el.rounded_tl(px(7.)))
-        .when(is_header && is_last_col, |el| el.rounded_tr(px(7.)))
-        .when(is_last_row && column == 0, |el| el.rounded_bl(px(7.)))
-        .when(is_last_row && is_last_col, |el| el.rounded_br(px(7.)));
+    let mut element = table_cell_container(
+        cell_key,
+        table_style,
+        cell_width,
+        is_header,
+        is_last_row,
+        column == 0,
+        is_last_col,
+    )
+    .cursor(CursorStyle::IBeam);
 
     if !readonly {
         let owner_hover = entity.clone();

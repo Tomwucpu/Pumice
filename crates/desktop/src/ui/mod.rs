@@ -25,6 +25,7 @@ pub mod setting_row;
 pub mod shortcuts;
 pub mod smooth_scroll;
 pub mod switch;
+pub mod table;
 pub mod theme;
 pub mod tooltip;
 
@@ -42,9 +43,15 @@ pub use segmented::{SegmentedControl, SegmentedOption};
 pub use setting_row::{ActionRow, PathPickRow, SelectRow, SettingCard, SettingPage, SwitchRow};
 pub use shortcuts::{ActiveShortcuts, AppShortcuts};
 pub use smooth_scroll::{
-    SmoothScrollHandle, SmoothScroller, WheelOutcome, capture_scroll_wheel, smooth_scroll_box,
+    HorizontalScrollbarState, SmoothScrollHandle, SmoothScroller, WheelOutcome,
+    capture_scroll_wheel, external_horizontal_scrollbar, render_horizontal_edge_fades,
+    smooth_scroll_box,
 };
 pub use switch::ToggleSwitch;
+pub use table::{
+    TABLE_SCROLLBAR_TOTAL_H, TableFrame, TableScrollSpec, TableSpannedCell, TableSpannedGrid,
+    TableStyle, TableVAlign, table_cell_container, table_row_container,
+};
 pub use tooltip::{
     attach_anchored_tooltip, attach_anchored_tooltip_right_when, dismiss_tooltip,
     render_active_tooltip, tooltip_text,

@@ -502,8 +502,12 @@ pub(super) struct HtmlPressPending {
 /// 编辑器内原始 HTML 块编辑态、几何分段与预览缓存的统一状态容器。
 pub(super) struct HtmlFeatureState {
     pub(super) edit: Option<usize>,
+    /// 非空时表示光标显示在该 HTML `<table>` 的下方渲染预览内（而非上方源码卡内）。
+    pub(super) caret_in_preview: Option<usize>,
     pub(super) previews: RefCell<HashMap<usize, HtmlPreviewState>>,
     pub(super) layouts: RefCell<HashMap<usize, (u64, HtmlBlockSegments)>>,
+    pub(super) table_scrolls:
+        RefCell<HashMap<(usize, usize), (ScrollHandle, Rc<RefCell<crate::ui::HorizontalScrollbarState>>)>>,
     pub(super) press: Option<HtmlPressPending>,
     pub(super) error_wake_pending: Cell<bool>,
     pub(super) error_timer: Option<Task<()>>,
@@ -515,8 +519,10 @@ impl HtmlFeatureState {
     pub(super) fn new() -> Self {
         Self {
             edit: None,
+            caret_in_preview: None,
             previews: RefCell::new(HashMap::new()),
             layouts: RefCell::new(HashMap::new()),
+            table_scrolls: RefCell::new(HashMap::new()),
             press: None,
             error_wake_pending: Cell::new(false),
             error_timer: None,
@@ -525,9 +531,32 @@ impl HtmlFeatureState {
         }
     }
 
+    pub(super) fn html_table_scroll(
+        &self,
+        block_start: usize,
+        table_index: usize,
+    ) -> (ScrollHandle, Rc<RefCell<crate::ui::HorizontalScrollbarState>>) {
+        self.table_scrolls
+            .borrow_mut()
+            .entry((block_start, table_index))
+            .or_insert_with(|| {
+                (
+                    ScrollHandle::new(),
+                    Rc::new(RefCell::new(crate::ui::HorizontalScrollbarState::default())),
+                )
+            })
+            .clone()
+    }
+
     /// 文档替换编辑后按 `StickyLeft` 规则平移 HTML 编辑态与预览缓存偏移。
     pub(super) fn on_edit(&mut self, range: &Range<usize>, inserted_len: usize) {
         shift_option_offset(&mut self.edit, range, inserted_len, ShiftRule::StickyLeft);
+        shift_option_offset(
+            &mut self.caret_in_preview,
+            range,
+            inserted_len,
+            ShiftRule::StickyLeft,
+        );
         shift_offset_map(
             &mut self.previews.borrow_mut(),
             range,
@@ -558,6 +587,7 @@ impl HtmlFeatureState {
     /// 退出瞬态 HTML 编辑态；`clear_press` 用于区分只读切换（清空按压）与源码模式切换（保持原语义）。
     pub(super) fn clear_edit_session(&mut self, clear_press: bool) {
         self.edit = None;
+        self.caret_in_preview = None;
         if clear_press {
             self.press = None;
         }
@@ -566,8 +596,10 @@ impl HtmlFeatureState {
     /// 切换/重载文档时清空全部文档级 HTML 编辑与缓存态。
     pub(super) fn reset_for_document(&mut self, window: &mut Window, cx: &mut App) {
         self.edit = None;
+        self.caret_in_preview = None;
         self.previews.borrow_mut().clear();
         self.layouts.borrow_mut().clear();
+        self.table_scrolls.borrow_mut().clear();
         self.press = None;
         self.error_wake_pending.set(false);
         self.error_timer = None;
@@ -659,6 +691,13 @@ impl EditorView {
         let preview_h = if is_collapsed_details {
             42.0 * self.scale.text_scale.max(0.85)
         } else if trimmed_src
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("<table"))
+        {
+            let tr_count = count_html_table_rows(&trimmed_src).max(1) as f32;
+            let row_h = (self.scale.grid_row_line_h() + self.scale.cell_pad_y() * 2.0).max(28.0);
+            (tr_count * row_h + 4.0).clamp(32.0, 960.0 * self.scale.text_scale.max(1.0))
+        } else if trimmed_src
             .get(..4)
             .is_some_and(|p| p.eq_ignore_ascii_case("<svg"))
             && let Some((w, h)) = self.html.svg_renderer.size_hint_for_raw(
@@ -717,6 +756,7 @@ impl EditorView {
         self.diagram.edit = None;
         self.suggest.emoji_edit = None;
         self.html.edit = Some(block_start);
+        self.html.caret_in_preview = None;
         self.editor.focus.focus(window);
         self.editor.caret_on = true;
         let body = self.editor.doc.slice(block.range.clone());
@@ -764,6 +804,7 @@ impl EditorView {
         };
         if target.is_some() {
             self.html.edit = None;
+            self.html.caret_in_preview = None;
         }
         Some(target.unwrap_or(head))
     }
@@ -771,9 +812,11 @@ impl EditorView {
     pub(super) fn finish_html(&mut self, block_start: usize, cx: &mut Context<Self>) {
         let Some(block) = self.html_block_by_start(block_start).cloned() else {
             self.html.edit = None;
+            self.html.caret_in_preview = None;
             return;
         };
         self.html.edit = None;
+        self.html.caret_in_preview = None;
         self.sync_source_reveals_for(RevealKind::Html, None);
         let end_line = self
             .editor
@@ -1070,6 +1113,7 @@ impl EditorView {
     /// 当一次编辑超出渲染文本能安全替换的范围时，保留选区并显示它覆盖的源码。
     pub(super) fn reveal_html_edit_selection(&mut self, start: usize, cx: &mut Context<Self>) {
         self.html.edit = Some(start);
+        self.html.caret_in_preview = None;
         self.sync_source_reveals_for(RevealKind::Html, Some(start));
         cx.notify();
     }
@@ -1095,6 +1139,7 @@ impl EditorView {
         code_block::commit_lang_edit(self, None, window, cx);
         if self.html.edit.is_some_and(|start| start != block_start) {
             self.html.edit = None;
+            self.html.caret_in_preview = None;
             self.sync_source_reveals_for(RevealKind::Html, None);
         }
         self.math.press = None;
@@ -1213,10 +1258,29 @@ impl EditorView {
             cx.notify();
             return;
         }
+        let is_table = self
+            .html_block_by_start(pending.block_start)
+            .is_some_and(|b| is_html_table_block(&self.editor.doc.slice(b.range.clone())));
+        if is_table {
+            self.math.edit = None;
+            self.diagram.edit = None;
+            self.suggest.emoji_edit = None;
+            self.html.edit = Some(pending.block_start);
+            self.html.caret_in_preview = Some(pending.block_start);
+            let caret = pending.anchor_src.unwrap_or(pending.block_start);
+            self.editor.selection = Selection::caret(caret);
+            self.editor.preferred_x.set(None);
+            self.editor.caret_on = true;
+            self.editor.focus.focus(window);
+            self.sync_source_reveals_for(RevealKind::Html, Some(pending.block_start));
+            cx.notify();
+            return;
+        }
         if pending.clickable_to_open {
             self.open_html(pending.block_start, window, cx);
         } else if let Some(src) = pending.anchor_src {
             self.html.edit = Some(pending.block_start);
+            self.html.caret_in_preview = None;
             self.editor.focus.focus(window);
             self.editor.caret_on = true;
             self.editor.selection = Selection::caret(src);
@@ -1224,6 +1288,128 @@ impl EditorView {
             self.sync_source_reveals_for(RevealKind::Html, Some(pending.block_start));
             cx.notify();
         }
+    }
+
+    fn html_caret_rel_for(&self, block: &HtmlBlock, window: &Window) -> Option<usize> {
+        if self.readonly
+            || self.editor.source
+            || !self.editor.caret_on
+            || self.html.caret_in_preview != Some(block.range.start)
+            || !self.is_edit_focused(window)
+        {
+            return None;
+        }
+        let (_, selection) = self.editor.view();
+        html_caret_relative_offset(&block.range, selection.range())
+    }
+
+    /// 返回当前光标驻留于下方渲染态 HTML `<table>` 单元格内时的文档块区间。
+    pub(in super::super) fn active_html_preview_table_block(&self) -> Option<Range<usize>> {
+        if self.readonly || self.editor.source {
+            return None;
+        }
+        let start = self.html.caret_in_preview?;
+        if self.html.edit != Some(start) {
+            return None;
+        }
+        let block = self.html_block_by_start(start)?;
+        let sel = self.editor.selection.range();
+        if sel.start < block.range.start || sel.end > block.range.end {
+            return None;
+        }
+        let slice = self.editor.doc.slice(block.range.clone());
+        is_html_table_block(&slice).then(|| block.range.clone())
+    }
+
+    /// 在渲染态 HTML `<table>` 内就地执行安全文本编辑（自动转义 `< > &` 与 `\n -> <br>`），保持光标留在表格内。
+    pub(in super::super) fn replace_html_preview_edit(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(block) = self.active_html_preview_table_block() else {
+            return false;
+        };
+        let block_start = block.start;
+        let doc_slice = self.editor.doc.slice(block.clone());
+        if range.is_empty() {
+            if replacement.is_empty() {
+                return true;
+            }
+            let rel = range.start.saturating_sub(block_start);
+            if !is_safe_html_text_offset(&doc_slice, rel) {
+                self.html.caret_in_preview = None;
+                cx.notify();
+                return false;
+            }
+            let escaped = html_escape_text(replacement);
+            let after = Selection::caret(range.start + escaped.len());
+            self.replace_with_inner(
+                range,
+                &escaped,
+                None,
+                Some(after),
+                false,
+                false,
+                true,
+                cx,
+            );
+            self.html.caret_in_preview = Some(block_start);
+            return true;
+        }
+        let local = range.start.saturating_sub(block_start)..range.end.saturating_sub(block_start);
+        if let Some((edited, caret)) = replace_html_selection(&doc_slice, local, replacement) {
+            let after = Selection::caret(block_start + caret);
+            self.replace_with_inner(
+                block,
+                &edited,
+                None,
+                Some(after),
+                false,
+                false,
+                true,
+                cx,
+            );
+            self.html.caret_in_preview = Some(block_start);
+            return true;
+        }
+        self.html.caret_in_preview = None;
+        cx.notify();
+        false
+    }
+
+    /// 在渲染态 HTML `<table>` 内执行单字符/实体/换行或选区删除，禁止越界吞掉 `<td>`/`</td>` 等结构标签。
+    pub(in super::super) fn erase_in_html_preview(
+        &mut self,
+        forward: bool,
+        word_mode: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(block) = self.active_html_preview_table_block() else {
+            return false;
+        };
+        let range = self.editor.selection.range();
+        if !range.is_empty() {
+            return self.replace_html_preview_edit(range, "", cx);
+        }
+        let block_start = block.start;
+        let doc_slice = self.editor.doc.slice(block.clone());
+        let rel_head = range.start.saturating_sub(block_start);
+        let Some(del_abs) = find_html_preview_delete_range(
+            &doc_slice,
+            &self.editor.doc,
+            block_start,
+            rel_head,
+            forward,
+            word_mode,
+        ) else {
+            return true;
+        };
+        let after = Selection::caret(del_abs.start);
+        self.replace_with_inner(del_abs, "", None, Some(after), false, false, true, cx);
+        self.html.caret_in_preview = Some(block_start);
+        true
     }
 
     fn html_selection_for(&self, block: &HtmlBlock) -> HtmlSelectionSource {
@@ -1249,6 +1435,7 @@ impl EditorView {
         entity: &Entity<Self>,
         measure_only: bool,
         selection_color: Hsla,
+        window: &mut Window,
         cx: &App,
     ) -> AnyElement {
         let block_start = block.range.start;
@@ -1300,6 +1487,7 @@ impl EditorView {
         let link_clicked = Rc::new(Cell::new(false));
         let avail_w = f32::from(width).max(64.0);
         let selection = self.html_selection_for(block);
+        let caret_rel = self.html_caret_rel_for(block, window);
         let content = match parsed {
             Ok(tree) => {
                 let (el, layout_sink, svg_error) = render_html_tree(
@@ -1315,7 +1503,9 @@ impl EditorView {
                     false,
                     selection,
                     selection_color,
+                    caret_rel,
                     link_clicked,
+                    window,
                     cx,
                 );
                 if !measure_only {
@@ -1388,6 +1578,7 @@ impl EditorView {
         selection_color: Hsla,
         reveal_progress: f32,
         clickable_to_open: bool,
+        window: &mut Window,
         cx: &App,
     ) -> AnyElement {
         let block_start = block.range.start;
@@ -1426,7 +1617,9 @@ impl EditorView {
                 true,
                 self.html_selection_for(block),
                 selection_color,
+                self.html_caret_rel_for(block, window),
                 Rc::new(Cell::new(false)),
+                window,
                 cx,
             );
             match svg_error {
@@ -1495,7 +1688,9 @@ impl EditorView {
                         false,
                         HtmlSelectionSource::None,
                         selection_color,
+                        None,
                         Rc::new(Cell::new(false)),
+                        window,
                         cx,
                     );
                     let mut container = div().w_full().flex().flex_col().gap(px(6.)).child(el);
@@ -1559,6 +1754,28 @@ impl EditorView {
     }
 }
 
+/// 粗略统计 HTML `<table>` 中的 `<tr>` 数量，用于高度估算（大小写不敏感）。
+fn count_html_table_rows(src: &str) -> usize {
+    let bytes = src.as_bytes();
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i + 3 <= bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1].eq_ignore_ascii_case(&b't')
+            && bytes[i + 2].eq_ignore_ascii_case(&b'r')
+            && bytes
+                .get(i + 3)
+                .is_some_and(|&b| b == b'>' || b == b'/' || b.is_ascii_whitespace())
+        {
+            count += 1;
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    count
+}
+
 /// 从块首标签前的 Markdown 容器前缀读取引用层数。
 fn html_quote_depth(doc: &Document, start: usize) -> usize {
     let line_start = doc.line_start(doc.line_at(start));
@@ -1620,6 +1837,152 @@ fn html_selection_plain_text_inner(
     out
 }
 
+fn is_html_table_block(src: &str) -> bool {
+    let trimmed = src.trim_start();
+    trimmed
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("<table"))
+        && trimmed
+            .as_bytes()
+            .get(6)
+            .is_none_or(|&b| b == b'>' || b == b'/' || b.is_ascii_whitespace())
+}
+
+fn html_escape_text(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '\r' => {}
+            '\n' => escaped.push_str("<br>"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+fn is_safe_html_text_offset(source: &str, rel_off: usize) -> bool {
+    let Ok(tree) = parse_html_fragment(source) else {
+        return false;
+    };
+    fn walk(nodes: &[HtmlNode], rel_off: usize, depth: usize) -> bool {
+        if depth >= HTML_MAX_NESTING_DEPTH {
+            return false;
+        }
+        for node in nodes {
+            match node {
+                HtmlNode::Text(text) => {
+                    for span in &text.spans {
+                        if span.local.len() == span.source.len() {
+                            if rel_off >= span.source.start && rel_off <= span.source.end {
+                                return true;
+                            }
+                        } else if rel_off == span.source.start || rel_off == span.source.end {
+                            return true;
+                        }
+                    }
+                }
+                HtmlNode::Element(el) if el.style.display != Some(HtmlDisplay::None) => {
+                    if el.tag == "br" && rel_off == el.source.end {
+                        return true;
+                    }
+                    if matches!(el.tag.as_str(), "td" | "th")
+                        && el.children.is_empty()
+                        && rel_off == el.source.end
+                    {
+                        return true;
+                    }
+                    if walk(&el.children, rel_off, depth + 1) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+    walk(&tree.nodes, rel_off, 0)
+}
+
+fn find_html_preview_delete_range(
+    source: &str,
+    doc: &Document,
+    block_start: usize,
+    rel_head: usize,
+    forward: bool,
+    word_mode: bool,
+) -> Option<Range<usize>> {
+    let tree = parse_html_fragment(source).ok()?;
+    fn walk(
+        nodes: &[HtmlNode],
+        doc: &Document,
+        block_start: usize,
+        rel_head: usize,
+        forward: bool,
+        word_mode: bool,
+        depth: usize,
+    ) -> Option<Range<usize>> {
+        if depth >= HTML_MAX_NESTING_DEPTH {
+            return None;
+        }
+        for node in nodes {
+            match node {
+                HtmlNode::Text(text) => {
+                    for span in &text.spans {
+                        let hit = if forward {
+                            rel_head >= span.source.start && rel_head < span.source.end
+                        } else {
+                            rel_head > span.source.start && rel_head <= span.source.end
+                        };
+                        if !hit {
+                            continue;
+                        }
+                        if span.local.len() != span.source.len() {
+                            return Some(
+                                (block_start + span.source.start)..(block_start + span.source.end),
+                            );
+                        }
+                        let lo = block_start + span.source.start;
+                        let hi = block_start + span.source.end;
+                        let head = (block_start + rel_head).clamp(lo, hi);
+                        let other = if word_mode {
+                            doc.word_boundary(head, forward).clamp(lo, hi)
+                        } else {
+                            doc.grapheme(head, forward).clamp(lo, hi)
+                        };
+                        let del = head.min(other)..head.max(other);
+                        return (!del.is_empty()).then_some(del);
+                    }
+                }
+                HtmlNode::Element(el) if el.style.display != Some(HtmlDisplay::None) => {
+                    if el.tag == "br"
+                        && ((forward && rel_head == el.source.start)
+                            || (!forward && rel_head == el.source.end))
+                    {
+                        return Some((block_start + el.source.start)..(block_start + el.source.end));
+                    }
+                    if let Some(found) = walk(
+                        &el.children,
+                        doc,
+                        block_start,
+                        rel_head,
+                        forward,
+                        word_mode,
+                        depth + 1,
+                    ) {
+                        return Some(found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    walk(&tree.nodes, doc, block_start, rel_head, forward, word_mode, 0)
+}
+
 /// 只替换渲染选区覆盖的文本，保留单元格、行和内联元素的 HTML 标签。
 pub(super) fn replace_html_selection(
     source: &str,
@@ -1663,17 +2026,7 @@ pub(super) fn replace_html_selection(
     let mut ranges = Vec::new();
     collect(&tree.nodes, &selection, &mut ranges, 0);
     let first = ranges.first()?.start;
-    let mut escaped = String::with_capacity(replacement.len());
-    for ch in replacement.chars() {
-        match ch {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '\r' => {}
-            '\n' => escaped.push_str("<br>"),
-            _ => escaped.push(ch),
-        }
-    }
+    let escaped = html_escape_text(replacement);
     let mut edited = source.to_owned();
     for (index, range) in ranges.into_iter().enumerate().rev() {
         source.get(range.clone())?;
@@ -1893,4 +2246,80 @@ mod tests {
             "pha\tB&ta"
         );
     }
+
+    #[test]
+    fn rendered_html_table_edit_preserves_blank_lines_and_span_attrs() {
+        let source = "<table>\n  <thead>\n    <tr>\n      <th>模块</th>\n      <th colspan=\"2\">跨列合并表头</th>\n      <th colspan=\"3\">跨列合并表头</th>\n    </tr>\n  </thead>\n\n  <tbody>\n    <tr>\n      <td rowspan=\"2\">跨行合并</td>\n      <td>单元格 A</td>\n      <td>单元格 B</td>\n    </tr>\n    <tr>\n      <td>单元格 C</td>\n      <td>单元格 D</td>\n    </tr>\n  </tbody>\n</table>";
+        let start = source.find("单元格 A").unwrap();
+        let end = start + "单元格 A".len();
+        let (edited, _) = replace_html_selection(source, start..end, "新值").unwrap();
+        assert!(edited.contains("</thead>\n\n  <tbody>"));
+        assert!(edited.contains("colspan=\"2\""));
+        assert!(edited.contains("colspan=\"3\""));
+        assert!(edited.contains("rowspan=\"2\""));
+        assert!(edited.contains("<td>新值</td>"));
+        assert_eq!(super::count_html_table_rows(source), 3);
+    }
+
+    #[test]
+    fn html_preview_table_safe_offset_and_atomic_entity_delete() {
+        assert!(super::is_html_table_block("<table><tr><td>A</td></tr></table>"));
+        assert!(super::is_html_table_block("\n  <TABLE class='x'></table>"));
+        assert!(!super::is_html_table_block("<div><table></table></div>"));
+        assert!(!super::is_html_table_block("<tablex></tablex>"));
+
+        let empty = "<table><tr><td class=\"c\"></td></tr></table>";
+        let empty_caret = empty.find("></td>").unwrap() + 1;
+        let attr_pos = empty.find("class").unwrap();
+        assert!(super::is_safe_html_text_offset(empty, empty_caret));
+        assert!(!super::is_safe_html_text_offset(empty, attr_pos));
+
+        let with_entity = "<table><tr><td>A&amp;B</td></tr></table>";
+        let doc = pumice_core::Document::new(with_entity);
+        let after_entity = with_entity.find('B').unwrap();
+        let del = super::find_html_preview_delete_range(
+            with_entity,
+            &doc,
+            0,
+            after_entity,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(&with_entity[del], "&amp;");
+
+        // 紧贴 `<td>` 左侧退格不破坏结构标签。
+        let at_td_start = with_entity.find('A').unwrap();
+        assert!(
+            super::find_html_preview_delete_range(
+                with_entity,
+                &doc,
+                0,
+                at_td_start,
+                false,
+                false
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn html_caret_relative_offset_handles_selection_before_or_outside_block_without_underflow() {
+        let block = 200..320;
+        // 回归：展开下方 HTML 表格源码后点击上方 GFM 表格，`selection.start < block.start` 不得发生无符号减法下溢。
+        assert_eq!(super::html_caret_relative_offset(&block, 120..120), None);
+        assert_eq!(super::html_caret_relative_offset(&block, 350..350), None);
+        assert_eq!(super::html_caret_relative_offset(&block, 210..220), None);
+        assert_eq!(super::html_caret_relative_offset(&block, 200..200), Some(0));
+        assert_eq!(super::html_caret_relative_offset(&block, 245..245), Some(45));
+        assert_eq!(super::html_caret_relative_offset(&block, 320..320), Some(120));
+    }
+}
+
+/// 将文档绝对光标区间安全换算为 HTML 块内相对偏移（仅当为空选区且落在块内时返回 `Some`）。
+fn html_caret_relative_offset(block_range: &Range<usize>, selection: Range<usize>) -> Option<usize> {
+    if !selection.is_empty() || selection.end > block_range.end {
+        return None;
+    }
+    selection.start.checked_sub(block_range.start)
 }

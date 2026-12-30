@@ -201,6 +201,10 @@ impl EntityInputHandler for EditorView {
             self.replace_selection_in_single_table(table_range, range, text, cx);
             return;
         }
+        if self.active_html_preview_table_block().is_some() {
+            self.replace_html_preview_edit(range, text, cx);
+            return;
+        }
         // 实时模式单字符 IME 上屏统一走智能输入规则（括号/标点配对、中文标点映射与空块保护）。
         if !self.editor.source && text.chars().count() == 1 {
             self.editor.selection = Selection {

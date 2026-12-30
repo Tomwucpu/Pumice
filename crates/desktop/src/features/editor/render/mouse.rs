@@ -353,6 +353,7 @@ impl EditorView {
                     })
                     .flatten();
                 this.html.edit = cur_html;
+                this.html.caret_in_preview = None;
                 if prev_html != cur_html {
                     this.sync_source_reveals_for(super::super::source_reveal::RevealKind::Html, cur_html);
                 }

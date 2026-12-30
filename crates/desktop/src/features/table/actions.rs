@@ -256,6 +256,7 @@ pub fn grid_right_click_cell<H: TableHost>(
     window: &mut Window,
     cx: &mut Context<H>,
 ) {
+    host.dismiss_external_reveals();
     let start = range.start;
     let table_range = host
         .view_syntax()
@@ -350,6 +351,7 @@ pub fn start_reorder<H: TableHost>(
     if host.is_readonly() {
         return;
     }
+    host.dismiss_external_reveals();
     grid_commit(host, window, cx);
     let metrics = host.table_state().metrics.borrow().get(&table).cloned();
     let fallback = host.table_state().layouts.borrow().get(&table).cloned();
@@ -717,6 +719,7 @@ pub fn grid_focus_cell<H: TableHost>(
     window: &mut Window,
     cx: &mut Context<H>,
 ) {
+    host.dismiss_external_reveals();
     let start = range.start;
     let table_range = host
         .view_syntax()

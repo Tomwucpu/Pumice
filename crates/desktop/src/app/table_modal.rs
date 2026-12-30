@@ -328,7 +328,7 @@ impl InsertTableModalState {
                         fade(theme.accent.primary, if is_hovering { 0.2 } else { 0.14 })
                     }
                 } else if is_header {
-                    theme.surfaces.head_bg.into()
+                    theme.surfaces.table_head_bg.into()
                 } else {
                     theme.surfaces.window_bg.into()
                 };

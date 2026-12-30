@@ -14,6 +14,7 @@ pub struct SurfaceTokens {
     pub seg_bg: Rgba,
     pub seg_thumb: Rgba,
     pub code_bg: Rgba,
+    pub table_head_bg: Rgba,
     pub table_stripe: Rgba,
     pub metadata_bg: Rgba,
 }

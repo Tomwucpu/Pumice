@@ -153,6 +153,8 @@ pub trait TableHost: Sized + 'static {
         _cx: &mut Context<Self>,
     ) {
     }
+    /// 进入或交互 GFM 表格前收起编辑器中其他已展开的源码块（HTML / 公式 / Mermaid / 图片）。
+    fn dismiss_external_reveals(&mut self) {}
 }
 
 pub(crate) fn hash_table_source(source: &str) -> u64 {

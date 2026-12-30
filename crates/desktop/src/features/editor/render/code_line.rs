@@ -178,8 +178,14 @@ impl EditorView {
         let keyboard_follow = self.editor.keyboard_reveal_for_current().is_some();
         let input_follow = selection.range().is_empty()
             && (self.editor.pending_reveal == Some(selection.head) || self.typewriter.pending_center);
+        let suppress_html_source_caret = matches!(
+            ctx.highlight,
+            SourceCardHighlight::HtmlBlock(block_start)
+                if self.html.caret_in_preview == Some(block_start)
+        );
         let active_caret_x = if ctx.no_wrap
             && !self.readonly
+            && !suppress_html_source_caret
             && editor_focused
             && active
             && (keyboard_follow || input_follow)
@@ -223,6 +229,7 @@ impl EditorView {
                 geometry.paint_bg_spans(window);
                 geometry.paint_selection(selection, window);
                 if !readonly
+                    && !suppress_html_source_caret
                     && active
                     && caret_on
                     && selection.range().is_empty()

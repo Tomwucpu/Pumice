@@ -22,6 +22,7 @@ use super::{
     picture::{self, PictureHost},
 };
 use crate::ui::{
+    TableFrame, TableScrollSpec, TableSpannedCell, TableSpannedGrid, TableStyle, TableVAlign,
     icons,
     theme::{EditorScale, Theme},
 };
@@ -96,6 +97,8 @@ pub(super) enum HtmlSelectionSource {
 #[derive(Clone)]
 pub(super) struct HtmlTextSegmentLayout {
     pub bounds: Bounds<Pixels>,
+    /// 所属 HTML 表格单元格的完整矩形边界（用于点击 `rowspan` 垂直居中空白区时精准命中）。
+    pub cell_bounds: Option<Bounds<Pixels>>,
     pub text: SharedString,
     pub lines: Vec<WrappedLine>,
     pub line_height: Pixels,
@@ -119,8 +122,12 @@ struct RenderCtx<'a> {
     editing: bool,
     block_start: usize,
     next_id: usize,
+    table_seq: usize,
     selection: HtmlSelectionSource,
     selection_color: Hsla,
+    caret_rel: Option<usize>,
+    caret_claimed: Rc<Cell<bool>>,
+    caret_slot: Rc<RefCell<Option<crate::ui::caret::CaretDrawSpec>>>,
     layout_sink: HtmlBlockSegments,
     link_clicked: Rc<Cell<bool>>,
     current_table_cell: Option<(usize, usize)>,
@@ -130,6 +137,12 @@ impl<'a> RenderCtx<'a> {
     fn next_seed(&mut self) -> usize {
         self.next_id += 1;
         self.block_start.wrapping_mul(131).wrapping_add(self.next_id)
+    }
+
+    fn next_table_index(&mut self) -> usize {
+        let idx = self.table_seq;
+        self.table_seq += 1;
+        idx
     }
 }
 
@@ -148,7 +161,9 @@ pub(super) fn render_html_tree(
     editing: bool,
     selection: HtmlSelectionSource,
     selection_color: Hsla,
+    caret_rel: Option<usize>,
     link_clicked: Rc<Cell<bool>>,
+    window: &mut Window,
     cx: &App,
 ) -> (AnyElement, HtmlBlockSegments, Option<String>) {
     let layout_sink = Rc::new(RefCell::new(Vec::new()));
@@ -164,14 +179,18 @@ pub(super) fn render_html_tree(
         editing,
         block_start,
         next_id: 0,
+        table_seq: 0,
         selection,
         selection_color,
+        caret_rel,
+        caret_claimed: Rc::new(Cell::new(false)),
+        caret_slot: editor.caret_slot.clone(),
         layout_sink: layout_sink.clone(),
         link_clicked,
         current_table_cell: None,
     };
     let inherit = TextInherit::root(theme, editor.scale);
-    let children = render_node_list(&tree.nodes, inherit, 0, &mut ctx, cx);
+    let children = render_node_list(&tree.nodes, inherit, 0, &mut ctx, window, cx);
     let el = div()
         .w_full()
         .flex()
@@ -226,6 +245,7 @@ fn render_node_list(
     inherit: TextInherit,
     depth: usize,
     ctx: &mut RenderCtx<'_>,
+    window: &mut Window,
     cx: &App,
 ) -> Vec<AnyElement> {
     if depth >= HTML_MAX_NESTING_DEPTH {
@@ -245,7 +265,8 @@ fn render_node_list(
                     inline_buf.push(node);
                 } else {
                     flush_inline_run(&mut inline_buf, inherit, depth, ctx, cx, &mut out);
-                    if let Some(rendered) = render_block_element(el, inherit, depth, ctx, cx) {
+                    if let Some(rendered) = render_block_element(el, inherit, depth, ctx, window, cx)
+                    {
                         out.push(rendered);
                     }
                 }
@@ -761,6 +782,9 @@ fn render_inline_text_group(
         Some(HtmlAlign::Right) => TextAlign::Right,
         _ => TextAlign::Left,
     };
+    let active_caret = ctx
+        .caret_rel
+        .and_then(|rel| source_offset_to_rendered(&builder.src_map, rel));
     let selectable = SelectableHtmlText {
         text: builder.text.into(),
         runs: builder.runs,
@@ -771,6 +795,10 @@ fn render_inline_text_group(
         src_map: builder.src_map,
         selection_color: ctx.selection_color,
         active_selection,
+        active_caret,
+        caret_color: ctx.theme.accent.primary.into(),
+        caret_claimed: ctx.caret_claimed.clone(),
+        caret_slot: ctx.caret_slot.clone(),
         measure_only: ctx.measure_only,
         layout_sink: ctx.layout_sink.clone(),
         table_cell: ctx.current_table_cell,
@@ -788,6 +816,81 @@ fn render_inline_text_group(
         wrap = wrap.text_right();
     }
     wrap.child(selectable).into_any_element()
+}
+
+fn source_offset_to_rendered(src_map: &[HtmlTextSpan], rel_off: usize) -> Option<usize> {
+    for span in src_map {
+        if rel_off >= span.source.start && rel_off <= span.source.end {
+            if span.local.len() == span.source.len() {
+                return Some(span.local.start + (rel_off - span.source.start));
+            }
+            return Some(if rel_off - span.source.start <= span.source.end - rel_off {
+                span.local.start
+            } else {
+                span.local.end
+            });
+        }
+    }
+    None
+}
+
+fn caret_point_for_offset(
+    lines: &[WrappedLine],
+    bounds: Bounds<Pixels>,
+    line_height: Pixels,
+    align: TextAlign,
+    offset: usize,
+) -> Point<Pixels> {
+    let Some(last_ix) = lines.len().checked_sub(1) else {
+        let align_x = subline_align_x(align, bounds.size.width, px(0.));
+        return point(bounds.left() + align_x, bounds.top());
+    };
+    let mut line_start = 0usize;
+    let mut y = bounds.top();
+    for (ix, line) in lines.iter().enumerate() {
+        let unwrapped = &line.unwrapped_layout;
+        let line_len = line.len();
+        let line_end = line_start + line_len;
+        if offset <= line_end || ix == last_ix {
+            let local = offset.saturating_sub(line_start).min(line_len);
+            let wraps = line.wrap_boundaries();
+            let subline_count = wraps.len() + 1;
+            let mut chosen_sub = subline_count.saturating_sub(1);
+            for sub_ix in 0..subline_count {
+                let sub_end_ix = if sub_ix < wraps.len() {
+                    let b = wraps[sub_ix];
+                    unwrapped.runs[b.run_ix].glyphs[b.glyph_ix].index
+                } else {
+                    unwrapped.len
+                };
+                if local < sub_end_ix || sub_ix + 1 == subline_count {
+                    chosen_sub = sub_ix;
+                    break;
+                }
+            }
+            let (sub_start_ix, sub_start_x) = if chosen_sub == 0 {
+                (0, px(0.))
+            } else {
+                let b = wraps[chosen_sub - 1];
+                let g = &unwrapped.runs[b.run_ix].glyphs[b.glyph_ix];
+                (g.index, g.position.x)
+            };
+            let sub_end_x = if chosen_sub < wraps.len() {
+                let b = wraps[chosen_sub];
+                unwrapped.runs[b.run_ix].glyphs[b.glyph_ix].position.x
+            } else {
+                unwrapped.width
+            };
+            let align_x = subline_align_x(align, bounds.size.width, sub_end_x - sub_start_x);
+            let x = bounds.left()
+                + align_x
+                + (unwrapped.x_for_index(local.max(sub_start_ix)) - sub_start_x);
+            return point(x, y + line_height * chosen_sub as f32);
+        }
+        y += line.size(line_height).height;
+        line_start = line_end + 1;
+    }
+    point(bounds.left(), bounds.top())
 }
 
 /// 将渲染文本偏移映射回相对 HTML 块起点的源码字节偏移。
@@ -1119,6 +1222,15 @@ pub(super) fn hit_html_segments(
         let (off, src) = hit_html_segment(seg, position);
         return Some((ix, off, src));
     }
+    // 命中 `rowspan` 等垂直居中单元格的上下空白区时，仍精确归属该单元格。
+    if let Some((ix, seg)) = segments
+        .iter()
+        .enumerate()
+        .find(|(_, seg)| seg.cell_bounds.is_some_and(|b| b.contains(&position)))
+    {
+        let (off, src) = hit_html_segment(seg, position);
+        return Some((ix, off, src));
+    }
     // 同水平带内按 X 距离最近选取，防止 HTML <table> 单元格间隙总是回退到该行第 0 列。
     if let Some((ix, seg)) = segments
         .iter()
@@ -1167,6 +1279,10 @@ struct SelectableHtmlText {
     src_map: Vec<HtmlTextSpan>,
     selection_color: Hsla,
     active_selection: Option<Range<usize>>,
+    active_caret: Option<usize>,
+    caret_color: Hsla,
+    caret_claimed: Rc<Cell<bool>>,
+    caret_slot: Rc<RefCell<Option<crate::ui::caret::CaretDrawSpec>>>,
     measure_only: bool,
     layout_sink: HtmlBlockSegments,
     table_cell: Option<(usize, usize)>,
@@ -1263,6 +1379,7 @@ impl Element for SelectableHtmlText {
             }
             self.layout_sink.borrow_mut().push(HtmlTextSegmentLayout {
                 bounds,
+                cell_bounds: None,
                 text: self.text.clone(),
                 lines: lines.clone(),
                 line_height: self.line_height,
@@ -1308,6 +1425,31 @@ impl Element for SelectableHtmlText {
             let _ = line.paint(origin, self.line_height, self.align, None, window, cx);
             origin.y += line.size(self.line_height).height;
         }
+        if !self.measure_only
+            && !self.caret_claimed.get()
+            && let Some(local_off) = self.active_caret
+        {
+            let caret_pt = caret_point_for_offset(
+                &prepaint.lines,
+                bounds,
+                self.line_height,
+                self.align,
+                local_off,
+            );
+            let rect = crate::ui::caret::caret_bounds(
+                caret_pt.x,
+                caret_pt.y,
+                self.font_size,
+                self.line_height,
+                window.scale_factor(),
+            );
+            self.caret_claimed.set(true);
+            *self.caret_slot.borrow_mut() = Some(crate::ui::caret::CaretDrawSpec {
+                bounds: rect,
+                clip: Some(window.content_mask().bounds),
+                color: self.caret_color,
+            });
+        }
     }
 }
 
@@ -1348,6 +1490,7 @@ fn render_block_element(
     inherit: TextInherit,
     depth: usize,
     ctx: &mut RenderCtx<'_>,
+    window: &mut Window,
     cx: &App,
 ) -> Option<AnyElement> {
     if el.style.display == Some(HtmlDisplay::None) || depth >= HTML_MAX_NESTING_DEPTH {
@@ -1368,8 +1511,18 @@ fn render_block_element(
                     .into_any_element(),
             );
         }
-        "table" => return Some(render_html_table(el, inherit, depth, ctx, cx)),
-        "ul" | "ol" => return Some(render_html_list(el, el.tag == "ol", inherit, depth, ctx, cx)),
+        "table" => return Some(render_html_table(el, inherit, depth, ctx, window, cx)),
+        "ul" | "ol" => {
+            return Some(render_html_list(
+                el,
+                el.tag == "ol",
+                inherit,
+                depth,
+                ctx,
+                window,
+                cx,
+            ));
+        }
         _ => {}
     }
 
@@ -1441,7 +1594,7 @@ fn render_block_element(
                 summary_inherit.bold = true;
             }
             let summary_children = if let Some(sum) = summary_el {
-                render_node_list(&sum.children, summary_inherit, depth + 1, ctx, cx)
+                render_node_list(&sum.children, summary_inherit, depth + 1, ctx, window, cx)
             } else {
                 vec![
                     div()
@@ -1492,7 +1645,7 @@ fn render_block_element(
             )
             .child(summary_row);
             if expanded {
-                let body_children = render_node_list(&rest_nodes, next, depth + 1, ctx, cx);
+                let body_children = render_node_list(&rest_nodes, next, depth + 1, ctx, window, cx);
                 container = container.children(body_children);
             }
             return Some(container.into_any_element());
@@ -1517,11 +1670,15 @@ fn render_block_element(
         container = container.gap(px(4.));
     }
 
-    let children = render_node_list(&el.children, next, depth + 1, ctx, cx);
+    let children = render_node_list(&el.children, next, depth + 1, ctx, window, cx);
     Some(container.children(children).into_any_element())
 }
 
-fn apply_box_style(mut el: Div, style: &HtmlStyle, avail_w: f32) -> Div {
+fn apply_box_style(el: Div, style: &HtmlStyle, avail_w: f32) -> Div {
+    apply_box_style_inner(el, style, avail_w, true)
+}
+
+fn apply_box_style_inner(mut el: Div, style: &HtmlStyle, avail_w: f32, apply_width: bool) -> Div {
     let avail_w = if avail_w.is_finite() {
         avail_w.clamp(1.0, IMAGE_DIM_MAX_PX)
     } else {
@@ -1607,25 +1764,27 @@ fn apply_box_style(mut el: Div, style: &HtmlStyle, avail_w: f32) -> Div {
             }
         }
     }
-    if let Some(w) = style.width {
-        let px_w = match w {
-            CssLength::Px(v) if v.is_finite() => v.clamp(1.0, avail_w),
-            CssLength::Percent(p) if p.is_finite() => {
-                (avail_w * (p.clamp(0.0, 100.0) / 100.0)).clamp(1.0, avail_w)
-            }
-            _ => avail_w,
-        };
-        el = el.w(px(px_w));
-    }
-    if let Some(mw) = style.max_width {
-        let px_w = match mw {
-            CssLength::Px(v) if v.is_finite() => v.clamp(1.0, avail_w),
-            CssLength::Percent(p) if p.is_finite() => {
-                (avail_w * (p.clamp(0.0, 100.0) / 100.0)).clamp(1.0, avail_w)
-            }
-            _ => avail_w,
-        };
-        el = el.max_w(px(px_w));
+    if apply_width {
+        if let Some(w) = style.width {
+            let px_w = match w {
+                CssLength::Px(v) if v.is_finite() => v.clamp(1.0, avail_w),
+                CssLength::Percent(p) if p.is_finite() => {
+                    (avail_w * (p.clamp(0.0, 100.0) / 100.0)).clamp(1.0, avail_w)
+                }
+                _ => avail_w,
+            };
+            el = el.w(px(px_w));
+        }
+        if let Some(mw) = style.max_width {
+            let px_w = match mw {
+                CssLength::Px(v) if v.is_finite() => v.clamp(1.0, avail_w),
+                CssLength::Percent(p) if p.is_finite() => {
+                    (avail_w * (p.clamp(0.0, 100.0) / 100.0)).clamp(1.0, avail_w)
+                }
+                _ => avail_w,
+            };
+            el = el.max_w(px(px_w));
+        }
     }
     if let Some(h) = style.height.filter(|v| v.is_finite() && *v > 0.0) {
         el = el.min_h(px(h.clamp(1.0, HTML_BOX_HEIGHT_MAX)));
@@ -1639,6 +1798,7 @@ fn render_html_list(
     inherit: TextInherit,
     depth: usize,
     ctx: &mut RenderCtx<'_>,
+    window: &mut Window,
     cx: &App,
 ) -> AnyElement {
     let next = inherit.merge_block(&el.style);
@@ -1652,7 +1812,7 @@ fn render_html_list(
             continue;
         }
         let li_inherit = next.merge_block(&li.style);
-        let li_children = render_node_list(&li.children, li_inherit, depth + 1, ctx, cx);
+        let li_children = render_node_list(&li.children, li_inherit, depth + 1, ctx, window, cx);
         let line_h = px((li_inherit.font_size * 1.55).max(20.));
         let marker_el = if ordered {
             div()
@@ -1711,6 +1871,10 @@ fn render_html_list(
 const MAX_HTML_TABLE_SPAN: usize = 32;
 const MAX_HTML_TABLE_COLS: usize = 64;
 const MAX_HTML_TABLE_CELLS: usize = 2000;
+/// HTML 表格最小列宽（对齐 Typora `base.css`: `table.md-table td { min-width: 32px }`）。
+const HTML_TABLE_MIN_COL_W: f32 = pumice_core::TABLE_MIN_COL_WIDTH;
+/// HTML 表格默认水平内边距（仅用于无缩放上下文的单测兜底；实际渲染取自 `TableStyle::pad_x`）。
+const HTML_TABLE_DEFAULT_PAD_X: f32 = 13.0;
 
 /// HTML5 表格网格中单个单元格的精确落位信息（0-indexed 行/列与跨行/跨列数）。
 #[derive(Clone, Debug)]
@@ -1722,6 +1886,7 @@ struct PlacedTableCell<'a> {
     rowspan: usize,
     colspan: usize,
     is_th: bool,
+    is_tbody_stripe: bool,
     border_top: bool,
     border_right: bool,
     border_bottom: bool,
@@ -1732,6 +1897,7 @@ struct HtmlTableLayout<'a> {
     caption: Option<&'a HtmlElement>,
     rows: usize,
     cols: usize,
+    col_widths: Vec<Option<CssLength>>,
     cells: Vec<PlacedTableCell<'a>>,
 }
 
@@ -1747,13 +1913,17 @@ fn parse_html_non_negative_int(raw: &str) -> Option<usize> {
         .flatten()
 }
 
-/// 按 HTML5 规范解析 `colspan`（缺失、非法或 `0` 回退为 `1`，限制上限避免异常超大值）。
-fn parse_html_colspan(el: &HtmlElement) -> usize {
-    el.attr("colspan")
+/// 按 HTML5 规范解析 `span` / `colspan`（缺失、非法或 `0` 回退为 `1`，限制上限避免异常超大值）。
+fn parse_html_span_attr(el: &HtmlElement, name: &str) -> usize {
+    el.attr(name)
         .and_then(parse_html_non_negative_int)
         .filter(|&n| n >= 1)
         .unwrap_or(1)
         .min(MAX_HTML_TABLE_SPAN)
+}
+
+fn parse_html_colspan(el: &HtmlElement) -> usize {
+    parse_html_span_attr(el, "colspan")
 }
 
 /// 按 HTML5 规范解析 `rowspan`：
@@ -1769,10 +1939,18 @@ fn parse_html_rowspan(el: &HtmlElement, remaining_in_group: usize) -> usize {
     }
 }
 
-/// 按 HTML5 §4.9.12「Forming a table」算法解析 `<thead>`/`<tbody>`/`<tfoot>`/直接 `<tr>`
+#[derive(Clone, Copy)]
+enum TableRowGroupKind {
+    Thead,
+    Tbody,
+    Tfoot,
+}
+
+/// 按 HTML5 §4.9.12「Forming a table」算法解析 `<colgroup>`/`<col>`、`<thead>`/`<tbody>`/`<tfoot>`/直接 `<tr>`
 /// 与 `colspan`/`rowspan`，输出无重叠冲突的二维网格布局与折叠边框标记。
 fn build_html_table_layout<'a>(table: &'a HtmlElement) -> HtmlTableLayout<'a> {
     let mut caption: Option<&'a HtmlElement> = None;
+    let mut col_widths: Vec<Option<CssLength>> = Vec::new();
     let mut thead_groups: Vec<Vec<&'a HtmlElement>> = Vec::new();
     let mut body_groups: Vec<Vec<&'a HtmlElement>> = Vec::new();
     let mut tfoot_groups: Vec<Vec<&'a HtmlElement>> = Vec::new();
@@ -1782,6 +1960,12 @@ fn build_html_table_layout<'a>(table: &'a HtmlElement) -> HtmlTableLayout<'a> {
         if !loose.is_empty() {
             bodies.push(std::mem::take(loose));
         }
+    };
+    let push_col_width = |out: &mut Vec<Option<CssLength>>, el: &HtmlElement| {
+        let span = parse_html_span_attr(el, "span");
+        let remain = MAX_HTML_TABLE_COLS.saturating_sub(out.len());
+        let count = span.min(remain);
+        out.extend(std::iter::repeat_n(el.style.width, count));
     };
 
     for child in &table.children {
@@ -1794,6 +1978,24 @@ fn build_html_table_layout<'a>(table: &'a HtmlElement) -> HtmlTableLayout<'a> {
                     caption = Some(sec);
                 }
             }
+            "colgroup" => {
+                let cols: Vec<&HtmlElement> = sec
+                    .children
+                    .iter()
+                    .filter_map(|sub| match sub {
+                        HtmlNode::Element(c) if c.tag == "col" => Some(c),
+                        _ => None,
+                    })
+                    .collect();
+                if cols.is_empty() {
+                    push_col_width(&mut col_widths, sec);
+                } else {
+                    for col in cols {
+                        push_col_width(&mut col_widths, col);
+                    }
+                }
+            }
+            "col" => push_col_width(&mut col_widths, sec),
             "tr" => loose_trs.push(sec),
             "thead" | "tbody" | "tfoot" => {
                 flush_loose(&mut loose_trs, &mut body_groups);
@@ -1818,11 +2020,12 @@ fn build_html_table_layout<'a>(table: &'a HtmlElement) -> HtmlTableLayout<'a> {
     }
     flush_loose(&mut loose_trs, &mut body_groups);
 
-    let ordered_groups: Vec<(bool, Vec<&'a HtmlElement>)> = thead_groups
+    let thead_row_count: usize = thead_groups.iter().map(|g| g.len()).sum();
+    let ordered_groups: Vec<(TableRowGroupKind, Vec<&'a HtmlElement>)> = thead_groups
         .into_iter()
-        .map(|g| (true, g))
-        .chain(body_groups.into_iter().map(|g| (false, g)))
-        .chain(tfoot_groups.into_iter().map(|g| (false, g)))
+        .map(|g| (TableRowGroupKind::Thead, g))
+        .chain(body_groups.into_iter().map(|g| (TableRowGroupKind::Tbody, g)))
+        .chain(tfoot_groups.into_iter().map(|g| (TableRowGroupKind::Tfoot, g)))
         .collect();
 
     let total_rows: usize = ordered_groups.iter().map(|(_, g)| g.len()).sum();
@@ -1831,6 +2034,7 @@ fn build_html_table_layout<'a>(table: &'a HtmlElement) -> HtmlTableLayout<'a> {
             caption,
             rows: 0,
             cols: 0,
+            col_widths,
             cells: Vec::new(),
         };
     }
@@ -1839,14 +2043,20 @@ fn build_html_table_layout<'a>(table: &'a HtmlElement) -> HtmlTableLayout<'a> {
     let mut cells: Vec<PlacedTableCell<'a>> = Vec::new();
     let mut total_cols = 0usize;
     let mut global_row = 0usize;
+    let mut tbody_row = 0usize;
 
-    'groups: for (in_thead, group) in ordered_groups {
+    'groups: for (group_kind, group) in ordered_groups {
         let group_len = group.len();
+        let in_thead = matches!(group_kind, TableRowGroupKind::Thead);
+        let in_tbody = matches!(group_kind, TableRowGroupKind::Tbody);
         for (group_row_idx, tr) in group.into_iter().enumerate() {
             if cells.len() >= MAX_HTML_TABLE_CELLS {
                 break 'groups;
             }
             let remaining = group_len - group_row_idx;
+            // 无 `<thead>` 时首行（第 0 行）统一按标题行渲染，斑马纹从紧随标题行后的第 2 条数据行开始。
+            let promoted_first_header = thead_row_count == 0 && global_row == 0;
+            let is_tbody_stripe = in_tbody && !promoted_first_header && tbody_row % 2 == 1;
             let mut col = 0usize;
             for cell_node in &tr.children {
                 if cells.len() >= MAX_HTML_TABLE_CELLS {
@@ -1881,7 +2091,8 @@ fn build_html_table_layout<'a>(table: &'a HtmlElement) -> HtmlTableLayout<'a> {
                     col,
                     rowspan,
                     colspan,
-                    is_th: in_thead || cell.tag == "th",
+                    is_th: global_row == 0 || in_thead || cell.tag == "th",
+                    is_tbody_stripe,
                     border_top: false,
                     border_right: false,
                     border_bottom: false,
@@ -1890,6 +2101,9 @@ fn build_html_table_layout<'a>(table: &'a HtmlElement) -> HtmlTableLayout<'a> {
                 col = col_end;
             }
             global_row += 1;
+            if in_tbody && !promoted_first_header {
+                tbody_row += 1;
+            }
         }
     }
 
@@ -1900,6 +2114,7 @@ fn build_html_table_layout<'a>(table: &'a HtmlElement) -> HtmlTableLayout<'a> {
         .unwrap_or(0);
     let total_rows = placed_rows.min(total_rows);
     occupied.truncate(total_rows);
+    col_widths.truncate(total_cols);
 
     for row in &mut occupied {
         if row.len() < total_cols {
@@ -1907,7 +2122,7 @@ fn build_html_table_layout<'a>(table: &'a HtmlElement) -> HtmlTableLayout<'a> {
         }
     }
 
-    // 保留外层 `border_1()` 边框，单元格仅绘制内部格线（以及残缺空槽紧邻的边）。
+    // 保留外层 1px 边框，单元格仅绘制内部 1px 格线（以及残缺空槽紧邻的边）。
     for cell in &mut cells {
         cell.border_right = cell.col + cell.colspan < total_cols;
         cell.border_bottom = cell.row + cell.rowspan < total_rows;
@@ -1921,8 +2136,394 @@ fn build_html_table_layout<'a>(table: &'a HtmlElement) -> HtmlTableLayout<'a> {
         caption,
         rows: total_rows,
         cols: total_cols,
+        col_widths,
         cells,
     }
+}
+
+/// 将跨列单元格的最小/自然宽需求按当前列权重（无权重时均分）分摊到对应轨道。
+fn distribute_span_width(tracks: &mut [f32], start: usize, span: usize, required: f32) {
+    let end = (start + span).min(tracks.len());
+    if start >= end {
+        return;
+    }
+    let slice = &mut tracks[start..end];
+    let current: f32 = slice.iter().sum();
+    if required <= current {
+        return;
+    }
+    let deficit = required - current;
+    if current > 0.0 {
+        for slot in slice.iter_mut() {
+            *slot += deficit * (*slot / current);
+        }
+    } else {
+        let share = deficit / slice.len() as f32;
+        for slot in slice.iter_mut() {
+            *slot += share;
+        }
+    }
+}
+
+/// 跨列宽度需求条目 `(col, colspan, min_w, max_w)`。
+#[derive(Clone, Copy, Debug)]
+struct HtmlTableSpanReq {
+    col: usize,
+    colspan: usize,
+    min_w: f32,
+    max_w: f32,
+}
+
+/// 按 CSS Table 顺序计算各列最终像素宽：先单列内容 → 再升序跨列分摊 → 再融合 `<col>`/单元格显式宽 → 最后调用 `allocate_column_widths`。
+fn compute_html_table_col_widths(
+    cols: usize,
+    mut min_w: Vec<f32>,
+    mut max_w: Vec<f32>,
+    mut span_reqs: Vec<HtmlTableSpanReq>,
+    explicit_widths: &[Option<CssLength>],
+    target_w: f32,
+) -> Vec<f32> {
+    if cols == 0 {
+        return Vec::new();
+    }
+    let target_w = target_w.max(HTML_TABLE_MIN_COL_W);
+    min_w.resize(cols, HTML_TABLE_MIN_COL_W + HTML_TABLE_DEFAULT_PAD_X * 2.0);
+    max_w.resize(cols, HTML_TABLE_MIN_COL_W + HTML_TABLE_DEFAULT_PAD_X * 2.0);
+
+    span_reqs.sort_by_key(|r| r.colspan);
+    for req in span_reqs {
+        distribute_span_width(&mut min_w, req.col, req.colspan, req.min_w);
+        distribute_span_width(&mut max_w, req.col, req.colspan, req.max_w);
+    }
+
+    let max_explicit_px = (target_w * 4.0).max(HTML_TABLE_MIN_COL_W).min(IMAGE_DIM_MAX_PX);
+    for (c, hint) in explicit_widths.iter().take(cols).enumerate() {
+        let Some(len) = hint else {
+            continue;
+        };
+        let px_w = match *len {
+            CssLength::Px(v) if v.is_finite() && v > 0.0 => {
+                v.clamp(HTML_TABLE_MIN_COL_W, max_explicit_px)
+            }
+            CssLength::Percent(p) if p.is_finite() && p > 0.0 => {
+                (target_w * (p.clamp(0.0, 100.0) / 100.0)).max(HTML_TABLE_MIN_COL_W)
+            }
+            _ => continue,
+        };
+        min_w[c] = min_w[c].max(px_w);
+        max_w[c] = max_w[c].max(px_w);
+    }
+
+    pumice_core::allocate_column_widths(&min_w, &max_w, target_w)
+}
+
+#[inline]
+fn is_cjk_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF | 0x20000..=0x2FFFD
+    )
+}
+
+fn measure_text_atom_width(
+    text: &str,
+    font_size: f32,
+    run_font: &Font,
+    color: Hsla,
+    window: &mut Window,
+) -> f32 {
+    let mut best = 0.0f32;
+    let mut token_start: Option<usize> = None;
+    let mut checked = 0usize;
+    let flush = |s: &str, best: &mut f32, checked: &mut usize, window: &mut Window| {
+        if s.is_empty() || *checked >= 64 {
+            return;
+        }
+        *checked += 1;
+        let run = TextRun {
+            len: s.len(),
+            font: run_font.clone(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let w = f32::from(
+            window
+                .text_system()
+                .shape_line(SharedString::from(s.to_owned()), px(font_size), &[run], None)
+                .width,
+        );
+        *best = best.max(w);
+    };
+    for (idx, ch) in text.char_indices() {
+        if ch.is_ascii_whitespace() {
+            if let Some(st) = token_start.take() {
+                flush(&text[st..idx], &mut best, &mut checked, window);
+            }
+        } else if is_cjk_char(ch) {
+            if let Some(st) = token_start.take() {
+                flush(&text[st..idx], &mut best, &mut checked, window);
+            }
+            flush(
+                &text[idx..idx + ch.len_utf8()],
+                &mut best,
+                &mut checked,
+                window,
+            );
+        } else if token_start.is_none() {
+            token_start = Some(idx);
+        }
+    }
+    if let Some(st) = token_start {
+        flush(&text[st..], &mut best, &mut checked, window);
+    }
+    best
+}
+
+struct CellIntrinsicMeasure {
+    cur_line_text: String,
+    cur_line_runs: Vec<TextRun>,
+    cur_line_w: f32,
+    max_line_w: f32,
+    max_atom_w: f32,
+}
+
+impl CellIntrinsicMeasure {
+    fn new() -> Self {
+        Self {
+            cur_line_text: String::new(),
+            cur_line_runs: Vec::new(),
+            cur_line_w: 0.0,
+            max_line_w: 0.0,
+            max_atom_w: 0.0,
+        }
+    }
+
+    fn flush_line(&mut self, font_size: f32, window: &mut Window) {
+        if !self.cur_line_text.is_empty() {
+            let trimmed_len = self.cur_line_text.trim_end_matches(' ').len();
+            if trimmed_len > 0 {
+                let mut text = std::mem::take(&mut self.cur_line_text);
+                text.truncate(trimmed_len);
+                let mut runs = std::mem::take(&mut self.cur_line_runs);
+                let mut used: usize = runs.iter().map(|r| r.len).sum();
+                while used > trimmed_len {
+                    let Some(last) = runs.last_mut() else {
+                        break;
+                    };
+                    let excess = used - trimmed_len;
+                    if last.len <= excess {
+                        used -= last.len;
+                        runs.pop();
+                    } else {
+                        last.len -= excess;
+                        break;
+                    }
+                }
+                let line_w = f32::from(
+                    window
+                        .text_system()
+                        .shape_line(SharedString::from(text), px(font_size), &runs, None)
+                        .width,
+                );
+                self.cur_line_w += line_w;
+            } else {
+                self.cur_line_text.clear();
+                self.cur_line_runs.clear();
+            }
+        }
+        self.max_line_w = self.max_line_w.max(self.cur_line_w);
+        self.cur_line_w = 0.0;
+    }
+
+    fn push_embed(&mut self, w: f32) {
+        self.cur_line_w += w;
+        self.max_atom_w = self.max_atom_w.max(w);
+    }
+
+    fn collect(
+        &mut self,
+        node: &HtmlNode,
+        inherit: TextInherit,
+        theme: Theme,
+        ctx: &RenderCtx<'_>,
+        depth: usize,
+        window: &mut Window,
+    ) {
+        if depth >= HTML_MAX_NESTING_DEPTH {
+            return;
+        }
+        match node {
+            HtmlNode::Text(html_text) => {
+                let mut collapsed = String::with_capacity(html_text.text.len());
+                let mut prev_ws = self.cur_line_text.is_empty() || self.cur_line_text.ends_with(' ');
+                for ch in html_text.text.chars() {
+                    if ch.is_ascii_whitespace() {
+                        if !prev_ws {
+                            collapsed.push(' ');
+                            prev_ws = true;
+                        }
+                    } else {
+                        collapsed.push(ch);
+                        prev_ws = false;
+                    }
+                }
+                if collapsed.is_empty() {
+                    return;
+                }
+                let mut run_font = font(if inherit.mono {
+                    theme.mono()
+                } else {
+                    theme.font()
+                });
+                if inherit.bold {
+                    run_font.weight = FontWeight::BOLD;
+                }
+                if inherit.italic {
+                    run_font.style = FontStyle::Italic;
+                }
+                self.max_atom_w = self.max_atom_w.max(measure_text_atom_width(
+                    &collapsed,
+                    inherit.font_size,
+                    &run_font,
+                    inherit.color,
+                    window,
+                ));
+                self.cur_line_runs.push(TextRun {
+                    len: collapsed.len(),
+                    font: run_font,
+                    color: inherit.color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+                self.cur_line_text.push_str(&collapsed);
+            }
+            HtmlNode::Element(el) => {
+                if el.style.display == Some(HtmlDisplay::None) || el.tag == "rp" {
+                    return;
+                }
+                match el.tag.as_str() {
+                    "br" => self.flush_line(inherit.font_size, window),
+                    "img" => {
+                        let w = match el.style.width {
+                            Some(CssLength::Px(px_w)) if px_w.is_finite() && px_w > 0.0 => {
+                                px_w.min(ctx.avail_w)
+                            }
+                            _ => 48.0,
+                        };
+                        self.push_embed(w);
+                    }
+                    "svg" => {
+                        let raw_w = ctx
+                            .raw_src
+                            .get(el.outer_range.clone())
+                            .and_then(|raw| {
+                                let xml = strip_html_quote_prefixes(raw, ctx.quote_depth, false);
+                                ctx.editor.html.svg_renderer.size_hint_for_raw(xml.trim())
+                            })
+                            .map_or_else(
+                                || estimate_svg_natural_size(el, true).0,
+                                |(w, _)| w,
+                            );
+                        self.push_embed(raw_w.clamp(16.0, ctx.avail_w));
+                    }
+                    "table" => {
+                        self.flush_line(inherit.font_size, window);
+                        let sub = build_html_table_layout(el);
+                        let pad_x = ctx.editor.scale.cell_pad_x();
+                        let sub_w = (sub.cols as f32 * (HTML_TABLE_MIN_COL_W + pad_x * 2.0))
+                            .max(HTML_TABLE_MIN_COL_W);
+                        self.max_line_w = self.max_line_w.max(sub_w);
+                        self.max_atom_w = self.max_atom_w.max(sub_w.min(ctx.avail_w));
+                    }
+                    _ if is_inline_element(el) => {
+                        let (next, _) = inline_style(el, inherit, None, theme);
+                        for child in &el.children {
+                            self.collect(child, next, theme, ctx, depth + 1, window);
+                        }
+                    }
+                    _ => {
+                        self.flush_line(inherit.font_size, window);
+                        let next = inherit.merge_block(&el.style);
+                        for child in &el.children {
+                            self.collect(child, next, theme, ctx, depth + 1, window);
+                        }
+                        self.flush_line(next.font_size, window);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn measure_html_table_col_widths(
+    layout: &HtmlTableLayout<'_>,
+    table_style: TableStyle,
+    table_inherit: TextInherit,
+    target_w: f32,
+    ctx: &RenderCtx<'_>,
+    window: &mut Window,
+) -> Vec<f32> {
+    let base = HTML_TABLE_MIN_COL_W + table_style.pad_x * 2.0;
+    let mut min_w = vec![base; layout.cols];
+    let mut max_w = vec![base; layout.cols];
+    let mut span_reqs = Vec::new();
+    let mut explicit_widths = layout.col_widths.clone();
+    explicit_widths.resize(layout.cols, None);
+
+    for placed in &layout.cells {
+        let cell = placed.el;
+        let row_inherit = table_inherit.merge_block(placed.tr_style);
+        let mut cell_inherit = row_inherit.merge_block(&cell.style);
+        if placed.is_th && cell.style.bold.is_none() {
+            cell_inherit.bold = true;
+        }
+        let pad_x = cell
+            .style
+            .padding
+            .left
+            .unwrap_or(table_style.pad_x)
+            .clamp(0.0, HTML_SPACING_MAX)
+            + cell
+                .style
+                .padding
+                .right
+                .unwrap_or(table_style.pad_x)
+                .clamp(0.0, HTML_SPACING_MAX);
+        let mut m = CellIntrinsicMeasure::new();
+        for child in &cell.children {
+            m.collect(child, cell_inherit, ctx.theme, ctx, 0, window);
+        }
+        m.flush_line(cell_inherit.font_size, window);
+        let cell_min = (m.max_atom_w.min(m.max_line_w) + pad_x + 1.0).max(base);
+        let cell_max = (m.max_line_w + pad_x + 1.0).max(cell_min);
+        if placed.colspan == 1 {
+            min_w[placed.col] = min_w[placed.col].max(cell_min);
+            max_w[placed.col] = max_w[placed.col].max(cell_max);
+            if explicit_widths[placed.col].is_none() && cell.style.width.is_some() {
+                explicit_widths[placed.col] = cell.style.width;
+            }
+        } else {
+            span_reqs.push(HtmlTableSpanReq {
+                col: placed.col,
+                colspan: placed.colspan,
+                min_w: cell_min,
+                max_w: cell_max,
+            });
+        }
+    }
+
+    compute_html_table_col_widths(
+        layout.cols,
+        min_w,
+        max_w,
+        span_reqs,
+        &explicit_widths,
+        target_w,
+    )
 }
 
 fn render_html_table(
@@ -1930,6 +2531,7 @@ fn render_html_table(
     inherit: TextInherit,
     depth: usize,
     ctx: &mut RenderCtx<'_>,
+    window: &mut Window,
     cx: &App,
 ) -> AnyElement {
     let layout = build_html_table_layout(el);
@@ -1937,14 +2539,41 @@ fn render_html_table(
         return div().h_0().into_any_element();
     }
 
-    let table_inherit = inherit.merge_block(&el.style);
-    let pad_x = 10.0;
-    let pad_y = 6.0;
-    let min_cell_h = (table_inherit.font_size * 1.55).max(20.0) + pad_y * 2.0;
-    let border_color = ctx.theme.borders.subtle;
-    let grid_cols = layout.cols.min(u16::MAX as usize) as u16;
+    let mut table_style = TableStyle::from_theme(ctx.theme, ctx.editor.scale);
+    if let Some(bg) = el.style.background {
+        table_style = table_style.with_surface_bg(bg.to_gpui());
+    }
 
-    let mut cell_els = Vec::with_capacity(layout.cells.len());
+    let mut table_base_inherit = inherit;
+    table_base_inherit.font_size = clamp_html_font_size(table_style.font_size);
+    table_base_inherit.color = table_style.text_color.into();
+    let table_inherit = table_base_inherit.merge_block(&el.style);
+    let min_cell_h = (table_inherit.font_size * 1.6)
+        .max(table_style.line_height)
+        + table_style.pad_y * 2.0;
+
+    let outer_avail_w = ctx.avail_w.max(HTML_TABLE_MIN_COL_W + 2.0);
+    let table_target_w = match el.style.width {
+        Some(CssLength::Px(v)) if v.is_finite() && v > 0.0 => {
+            v.clamp(64.0, (outer_avail_w * 4.0).min(IMAGE_DIM_MAX_PX))
+        }
+        Some(CssLength::Percent(p)) if p.is_finite() && p > 0.0 => {
+            (outer_avail_w * (p.clamp(0.0, 100.0) / 100.0)).max(64.0)
+        }
+        _ => outer_avail_w,
+    };
+    let inner_target_w = (table_target_w - 2.0).max(HTML_TABLE_MIN_COL_W);
+    let col_widths = measure_html_table_col_widths(
+        &layout,
+        table_style,
+        table_inherit,
+        inner_target_w,
+        ctx,
+        window,
+    );
+    let total_w = col_widths.iter().sum::<f32>() + 2.0;
+
+    let mut cell_items = Vec::with_capacity(layout.cells.len());
     let prev_cell = ctx.current_table_cell;
     let prev_avail_w = ctx.avail_w;
 
@@ -1955,92 +2584,211 @@ fn render_html_table(
         if placed.is_th && cell.style.bold.is_none() {
             cell_inherit.bold = true;
         }
+        let span_w = col_widths[placed.col..placed.col + placed.colspan]
+            .iter()
+            .sum::<f32>();
+        let pad_x_total = cell
+            .style
+            .padding
+            .left
+            .unwrap_or(table_style.pad_x)
+            .clamp(0.0, HTML_SPACING_MAX)
+            + cell
+                .style
+                .padding
+                .right
+                .unwrap_or(table_style.pad_x)
+                .clamp(0.0, HTML_SPACING_MAX);
         ctx.current_table_cell = Some((placed.row, placed.col));
-        ctx.avail_w = (prev_avail_w * (placed.colspan as f32 / layout.cols as f32) - pad_x * 2.0)
-            .max(32.0);
-        let inner = render_node_list(&cell.children, cell_inherit, depth + 1, ctx, cx);
-
-        let mut box_el = div()
-            .col_start((placed.col + 1) as i16)
-            .col_end((placed.col + placed.colspan + 1) as i16)
-            .row_start((placed.row + 1) as i16)
-            .row_end((placed.row + placed.rowspan + 1) as i16)
-            .min_w_0()
-            .min_h(px(min_cell_h))
-            .flex()
-            .flex_col()
-            .px(px(pad_x))
-            .py(px(pad_y))
-            .when(placed.border_top, |d| d.border_t_1())
-            .when(placed.border_right, |d| d.border_r_1())
-            .when(placed.border_bottom, |d| d.border_b_1())
-            .when(placed.border_left, |d| d.border_l_1())
-            .border_color(border_color);
-
-        if let Some(bg) = cell.style.background.or(placed.tr_style.background) {
-            box_el = box_el.bg(bg.to_gpui());
-        } else if placed.is_th {
-            box_el = box_el.bg(ctx.theme.surfaces.panel_bg);
+        ctx.avail_w = (span_w - pad_x_total).max(16.0);
+        let mut inner = render_node_list(&cell.children, cell_inherit, depth + 1, ctx, window, cx);
+        if inner.is_empty() {
+            let empty_src = cell.source.end;
+            let src_map = vec![HtmlTextSpan {
+                local: 0..0,
+                source: empty_src..empty_src,
+            }];
+            let line_height = px((cell_inherit.font_size * 1.6).max(table_style.line_height));
+            let align = match cell_inherit.align {
+                Some(HtmlAlign::Center) => TextAlign::Center,
+                Some(HtmlAlign::Right) => TextAlign::Right,
+                _ => TextAlign::Left,
+            };
+            let active_caret = ctx
+                .caret_rel
+                .and_then(|rel| (rel == empty_src).then_some(0));
+            inner.push(
+                div()
+                    .w_full()
+                    .cursor(CursorStyle::IBeam)
+                    .child(SelectableHtmlText {
+                        text: SharedString::from(""),
+                        runs: Vec::new(),
+                        font_size: px(cell_inherit.font_size),
+                        line_height,
+                        align,
+                        links: Vec::new(),
+                        src_map,
+                        selection_color: ctx.selection_color,
+                        active_selection: None,
+                        active_caret,
+                        caret_color: ctx.theme.accent.primary.into(),
+                        caret_claimed: ctx.caret_claimed.clone(),
+                        caret_slot: ctx.caret_slot.clone(),
+                        measure_only: ctx.measure_only,
+                        layout_sink: ctx.layout_sink.clone(),
+                        table_cell: ctx.current_table_cell,
+                    })
+                    .into_any_element(),
+            );
         }
 
+        let box_el = apply_box_style_inner(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .px(px(table_style.pad_x))
+                .py(px(table_style.pad_y)),
+            &cell.style,
+            ctx.avail_w,
+            false,
+        )
+        .children(inner);
+
+        let bg = cell
+            .style
+            .background
+            .or(placed.tr_style.background)
+            .map(|c| c.to_gpui().into())
+            .or_else(|| {
+                if placed.is_th {
+                    Some(table_style.header_bg.into())
+                } else if placed.is_tbody_stripe {
+                    Some(table_style.stripe_bg.into())
+                } else {
+                    None
+                }
+            });
+
         // HTML 表格单元格默认 `vertical-align: middle`，跨行合并单元格自然垂直居中。
-        let valign = cell
+        let valign = match cell
             .style
             .vertical_align
             .or(placed.tr_style.vertical_align)
-            .unwrap_or(HtmlVAlign::Middle);
-        box_el = match valign {
-            HtmlVAlign::Top => box_el.justify_start(),
-            HtmlVAlign::Middle => box_el.justify_center(),
-            HtmlVAlign::Bottom => box_el.justify_end(),
+            .unwrap_or(HtmlVAlign::Middle)
+        {
+            HtmlVAlign::Top => TableVAlign::Top,
+            HtmlVAlign::Middle => TableVAlign::Middle,
+            HtmlVAlign::Bottom => TableVAlign::Bottom,
         };
 
-        box_el = apply_box_style(box_el, &cell.style, ctx.avail_w);
-        cell_els.push(box_el.children(inner).into_any_element());
+        cell_items.push(TableSpannedCell {
+            row: placed.row,
+            col: placed.col,
+            rowspan: placed.rowspan,
+            colspan: placed.colspan,
+            valign,
+            bg,
+            border_top: placed.border_top,
+            border_right: placed.border_right,
+            border_bottom: placed.border_bottom,
+            border_left: placed.border_left,
+            element: box_el.into_any_element(),
+        });
     }
 
     ctx.current_table_cell = prev_cell;
     ctx.avail_w = prev_avail_w;
 
-    let grid = apply_box_style(
-        div()
-            .w_full()
-            .grid()
-            .grid_cols(grid_cols)
-            .rounded(px(4.))
-            .overflow_hidden()
-            .border_1()
-            .border_color(border_color),
-        &el.style,
-        ctx.avail_w,
-    )
-    .children(cell_els);
+    let table_index = ctx.next_table_index();
+    let has_horiz_overflow = total_w > outer_avail_w + 0.5;
+    let (before_prepaint, after_prepaint): (
+        Option<Box<dyn FnMut(usize)>>,
+        Option<Box<dyn FnMut(usize, Bounds<Pixels>)>>,
+    ) = if ctx.measure_only {
+        (None, None)
+    } else {
+        let seg_start = Rc::new(Cell::new(0usize));
+        let sink_before = ctx.layout_sink.clone();
+        let seg_start_before = seg_start.clone();
+        let sink_after = ctx.layout_sink.clone();
+        (
+            Some(Box::new(move |_| {
+                seg_start_before.set(sink_before.borrow().len());
+            })),
+            Some(Box::new(move |_, cell_rect| {
+                let mut sink = sink_after.borrow_mut();
+                let start = seg_start.get().min(sink.len());
+                for seg in &mut sink[start..] {
+                    if seg.cell_bounds.is_none() {
+                        seg.cell_bounds = Some(cell_rect);
+                    }
+                }
+            })),
+        )
+    };
+
+    let grid = TableSpannedGrid {
+        style: table_style,
+        col_widths,
+        row_count: layout.rows,
+        min_cell_h,
+        table_bg: el.style.background.map(|c| c.to_gpui().into()),
+        cells: cell_items,
+        before_cell_prepaint: before_prepaint,
+        after_cell_prepaint: after_prepaint,
+    };
+
+    let mut frame = TableFrame::new(table_style, grid).measure_only(ctx.measure_only);
+    if has_horiz_overflow && !ctx.measure_only {
+        let seed = ctx.next_seed();
+        let (scroll_handle, sb_state) = ctx
+            .editor
+            .html
+            .html_table_scroll(ctx.block_start, table_index);
+        let scroll_x = scroll_handle.offset().x;
+        let max_scroll = (total_w - outer_avail_w).max(0.0);
+        let owner_wheel = ctx.entity.clone();
+        let owner_sb = ctx.entity.clone();
+        let on_scroll: Rc<dyn Fn(Pixels, &mut App)> = Rc::new(move |_, cx| {
+            owner_sb.update(cx, |_, cx| cx.notify());
+        });
+        let on_wheel_notify: Rc<dyn Fn(&mut App)> = Rc::new(move |cx| {
+            owner_wheel.update(cx, |_, cx| cx.notify());
+        });
+        frame = frame.scroll(TableScrollSpec {
+            scroll_id: ("html-table-scroll", seed).into(),
+            scrollbar_id: ("html-table-hsb", seed).into(),
+            handle: scroll_handle,
+            scrollbar_state: sb_state,
+            scroll_x,
+            max_scroll,
+            has_overflow: true,
+            sync_wheel: true,
+            on_scroll: Some(on_scroll),
+            on_wheel_notify: Some(on_wheel_notify),
+        });
+    }
 
     if let Some(cap) = layout.caption {
         let mut cap_inherit = table_inherit.merge_block(&cap.style);
         if cap.style.text_align.is_none() {
             cap_inherit.align = Some(HtmlAlign::Center);
         }
-        let cap_children = render_node_list(&cap.children, cap_inherit, depth + 1, ctx, cx);
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .text_color(ctx.theme.text.secondary)
-                    .children(cap_children),
-            )
-            .child(grid)
-            .into_any_element()
-    } else {
-        grid.into_any_element()
+        let cap_children = render_node_list(&cap.children, cap_inherit, depth + 1, ctx, window, cx);
+        frame = frame.caption(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .text_color(ctx.theme.text.secondary)
+                .children(cap_children),
+        );
     }
+
+    frame.render()
 }
 
 fn render_html_img(
@@ -2648,6 +3396,7 @@ mod tests {
         let make_seg = |left: f32, top: f32, text: &'static str, src: Range<usize>, cell: (usize, usize)| {
             HtmlTextSegmentLayout {
                 bounds: Bounds::new(point(px(left), px(top)), size(px(80.), px(24.))),
+                cell_bounds: None,
                 text: SharedString::from(text),
                 lines: Vec::new(),
                 line_height: px(24.),
@@ -2684,6 +3433,7 @@ mod tests {
             let start = html.find(word).unwrap();
             HtmlTextSegmentLayout {
                 bounds: Bounds::default(),
+                cell_bounds: None,
                 text: SharedString::from(word),
                 lines: Vec::new(),
                 line_height: px(24.),
@@ -2835,6 +3585,136 @@ mod tests {
         let layout_e = super::build_html_table_layout(table_e);
         assert_eq!((layout_e.rows, layout_e.cols), (0, 0));
         assert!(layout_e.cells.is_empty());
+
+        // 4. 无 <thead>/<th> 的纯 <tr><td> 表格：首行自动按标题行渲染，斑马纹从第 2 条数据行开始。
+        let plain_html = "<table><tr><td>列1</td><td>列2</td></tr><tr><td>数据1</td><td>A</td></tr><tr><td>数据2</td><td>B</td></tr></table>";
+        let tree_p = parse_html_fragment(plain_html).unwrap();
+        let HtmlNode::Element(table_p) = &tree_p.nodes[0] else {
+            panic!("expected table");
+        };
+        let layout_p = super::build_html_table_layout(table_p);
+        assert_eq!((layout_p.rows, layout_p.cols), (3, 2));
+        // 第 0 行：强制标题行 + 非斑马纹
+        assert!(layout_p.cells[0].is_th && layout_p.cells[1].is_th);
+        assert!(!layout_p.cells[0].is_tbody_stripe && !layout_p.cells[1].is_tbody_stripe);
+        // 第 1 行（首条数据行）：普通白底
+        assert!(!layout_p.cells[2].is_th);
+        assert!(!layout_p.cells[2].is_tbody_stripe && !layout_p.cells[3].is_tbody_stripe);
+        // 第 2 行（第 2 条数据行）：斑马纹
+        assert!(!layout_p.cells[4].is_th);
+        assert!(layout_p.cells[4].is_tbody_stripe && layout_p.cells[5].is_tbody_stripe);
+    }
+
+    #[test]
+    fn html_table_user_example_colgroup_weighted_widths_and_rowspan_cell_bounds_hit() {
+        // 1. 用户示例：thead 合计 6 列，tbody 仅 3 列（第 4~6 列空槽留空，B/D 保留右内线，跨行合并无底内线）。
+        let html = r#"<table>
+  <thead>
+    <tr>
+      <th>模块</th>
+      <th colspan="2">跨列合并表头</th>
+      <th colspan="3">跨列合并表头</th>
+    </tr>
+  </thead>
+
+  <tbody>
+    <tr>
+      <td rowspan="2">跨行合并</td>
+      <td>单元格 A</td>
+      <td>单元格 B</td>
+    </tr>
+    <tr>
+      <td>单元格 C</td>
+      <td>单元格 D</td>
+    </tr>
+  </tbody>
+</table>"#;
+        let tree = parse_html_fragment(html).unwrap();
+        let HtmlNode::Element(table) = &tree.nodes[0] else {
+            panic!("expected table");
+        };
+        let layout = super::build_html_table_layout(table);
+        assert_eq!((layout.rows, layout.cols), (3, 6));
+        assert_eq!(layout.cells.len(), 8);
+        assert!(layout.cells[5].border_right, "单元格 B 右侧空槽前应画内边线");
+        assert!(layout.cells[7].border_right, "单元格 D 右侧空槽前应画内边线");
+        assert!(!layout.cells[3].border_bottom, "rowspan=2 跨到底部不应画底内线");
+        assert!(!layout.cells[3].is_tbody_stripe && !layout.cells[4].is_tbody_stripe);
+        assert!(layout.cells[6].is_tbody_stripe && layout.cells[7].is_tbody_stripe);
+
+        // 列宽分配：非均等分布且窄表撑满 avail_w。
+        let widths = super::compute_html_table_col_widths(
+            6,
+            vec![52.0, 52.0, 52.0, 52.0, 52.0, 52.0],
+            vec![80.0, 96.0, 96.0, 52.0, 52.0, 52.0],
+            vec![
+                super::HtmlTableSpanReq { col: 1, colspan: 2, min_w: 52.0, max_w: 120.0 },
+                super::HtmlTableSpanReq { col: 3, colspan: 3, min_w: 52.0, max_w: 120.0 },
+            ],
+            &[],
+            600.0,
+        );
+        assert_eq!(widths.len(), 6);
+        assert!((widths.iter().sum::<f32>() - 600.0).abs() < 0.1);
+        assert!(widths[1] > widths[3], "有内容的表体列应宽于表体为空的 span-3 列");
+
+        // 2. <colgroup> / <col width / span> 解析与权重生效 + 超宽表触发滚动判定。
+        let colgroup_html = r#"<table><colgroup><col width="200"><col span="2" width="25%"></colgroup><tr><td>A</td><td>B</td><td>C</td></tr></table>"#;
+        let cg_tree = parse_html_fragment(colgroup_html).unwrap();
+        let HtmlNode::Element(cg_table) = &cg_tree.nodes[0] else {
+            panic!("expected colgroup table");
+        };
+        let cg_layout = super::build_html_table_layout(cg_table);
+        assert_eq!(cg_layout.col_widths.len(), 3);
+        let cg_widths = super::compute_html_table_col_widths(
+            3,
+            vec![52.0; 3],
+            vec![52.0; 3],
+            Vec::new(),
+            &cg_layout.col_widths,
+            800.0,
+        );
+        assert!((cg_widths[0] - 266.67).abs() < 1.0 || cg_widths[0] >= 200.0);
+        assert!((cg_widths[1] - cg_widths[2]).abs() < 0.1);
+        assert!(cg_widths[1] >= 200.0);
+
+        let wide_widths = super::compute_html_table_col_widths(
+            4,
+            vec![180.0; 4],
+            vec![200.0; 4],
+            Vec::new(),
+            &[],
+            500.0,
+        );
+        assert!(wide_widths.iter().sum::<f32>() > 500.0, "超宽表应保留最小列宽以触发横向滚动");
+
+        // 3. 点击垂直居中 rowspan=2 单元格上部空白区时，应通过 cell_bounds 精确命中该单元格。
+        let segs = vec![
+            HtmlTextSegmentLayout {
+                bounds: Bounds::new(point(px(10.), px(42.)), size(px(80.), px(20.))),
+                cell_bounds: Some(Bounds::new(point(px(0.), px(10.)), size(px(100.), px(84.)))),
+                text: SharedString::from("跨行合并"),
+                lines: Vec::new(),
+                line_height: px(20.),
+                align: TextAlign::Left,
+                src_map: vec![HtmlTextSpan { local: 0..12, source: 10..22 }],
+                links: Vec::new(),
+                table_cell: Some((1, 0)),
+            },
+            HtmlTextSegmentLayout {
+                bounds: Bounds::new(point(px(110.), px(20.)), size(px(80.), px(20.))),
+                cell_bounds: Some(Bounds::new(point(px(100.), px(10.)), size(px(100.), px(42.)))),
+                text: SharedString::from("单元格 A"),
+                lines: Vec::new(),
+                line_height: px(20.),
+                align: TextAlign::Left,
+                src_map: vec![HtmlTextSpan { local: 0..11, source: 30..41 }],
+                links: Vec::new(),
+                table_cell: Some((1, 1)),
+            },
+        ];
+        let (ix, _, _) = hit_html_segments(&segs, point(px(30.), px(22.)), false).unwrap();
+        assert_eq!(ix, 0, "点击跨行合并单元格顶部空白应命中第 0 段而非右侧单元格 A");
     }
 
     #[test]

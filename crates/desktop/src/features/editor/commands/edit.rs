@@ -76,7 +76,7 @@ impl EditorView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn replace_with_inner(
+    pub(in super::super) fn replace_with_inner(
         &mut self,
         range: Range<usize>,
         text: &str,
@@ -597,6 +597,10 @@ impl EditorView {
         }
         if self.collapsed_html_selection_edit(&raw_range).is_some() {
             self.replace(raw_range, text, cx);
+            return;
+        }
+        if self.active_html_preview_table_block().is_some() {
+            self.replace_html_preview_edit(raw_range, text, cx);
             return;
         }
         let range = self.editor.selection.range();

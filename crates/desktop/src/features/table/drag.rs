@@ -8,7 +8,7 @@ use super::{
     state::{DragAxis, ReorderDrag},
 };
 use crate::ui::{
-    DragGrip, GripOrientation,
+    DragGrip, GripOrientation, TableStyle,
     theme::{ActiveTheme, EditorScale, fade},
 };
 
@@ -121,10 +121,9 @@ pub fn render_drag_preview(
     cx: &App,
 ) -> AnyElement {
     let theme = *cx.theme();
+    let style = TableStyle::from_theme(theme, scale);
     let delta = drag.delta_along_axis();
-    let row_line_h = scale.grid_row_line_h();
-    let cell_pad_x = scale.cell_pad_x();
-    let cell_pad_y = scale.cell_pad_y();
+    let default_row_h = style.min_row_height();
 
     match drag.axis {
         DragAxis::Row => {
@@ -144,7 +143,13 @@ pub fn render_drag_preview(
                 .rounded(px(6.))
                 .border_1()
                 .border_color(theme.accent.primary)
-                .bg(theme.surfaces.window_bg)
+                .bg(if row_idx == 0 {
+                    style.header_bg
+                } else {
+                    style.surface_bg
+                })
+                .text_size(px(style.font_size))
+                .line_height(px(style.line_height))
                 .shadow(theme.shadow_popover())
                 .cursor(CursorStyle::ClosedHand);
 
@@ -157,14 +162,10 @@ pub fn render_drag_preview(
                         .flex()
                         .flex_col()
                         .justify_center()
-                        .px(px(cell_pad_x))
-                        .py(px(cell_pad_y))
-                        .when(column > 0, |el| el.border_l_1().border_color(theme.borders.subtle))
-                        .text_color(if row_idx == 0 || column == 0 {
-                            theme.text.primary
-                        } else {
-                            theme.text.secondary
-                        })
+                        .px(px(style.pad_x))
+                        .py(px(style.pad_y))
+                        .when(column > 0, |el| el.border_l_1().border_color(style.border_color))
+                        .text_color(style.text_color)
                         .when(row_idx == 0, |el| el.font_weight(FontWeight::BOLD))
                         .child(cell.replace("\\|", "|")),
                 );
@@ -179,7 +180,6 @@ pub fn render_drag_preview(
                 x_acc += *w;
             }
             let rel_left = x_acc + scroll_x + px(delta);
-            let default_row_h = row_line_h + cell_pad_y * 2.;
             let total_h: f32 = if drag.row_heights.len() == table.rows.len() {
                 drag.row_heights.iter().sum()
             } else {
@@ -197,7 +197,9 @@ pub fn render_drag_preview(
                 .rounded(px(6.))
                 .border_1()
                 .border_color(theme.accent.primary)
-                .bg(theme.surfaces.window_bg)
+                .bg(style.surface_bg)
+                .text_size(px(style.font_size))
+                .line_height(px(style.line_height))
                 .shadow(theme.shadow_popover())
                 .cursor(CursorStyle::ClosedHand);
 
@@ -207,6 +209,7 @@ pub fn render_drag_preview(
                     .get(col_idx)
                     .map(|s| s.replace("\\|", "|"))
                     .unwrap_or_default();
+                let is_last = r + 1 == table.rows.len();
                 preview = preview.child(
                     div()
                         .w_full()
@@ -214,18 +217,17 @@ pub fn render_drag_preview(
                         .flex()
                         .flex_col()
                         .justify_center()
-                        .px(px(cell_pad_x))
-                        .py(px(cell_pad_y))
-                        .when(r > 0, |el| el.border_t_1().border_color(theme.borders.subtle))
+                        .px(px(style.pad_x))
+                        .py(px(style.pad_y))
+                        .when(!is_last, |el| {
+                            el.border_b_1().border_color(style.border_color)
+                        })
                         .when(r == 0, |el| {
-                            el.bg(fade(theme.surfaces.head_bg, 0.95))
+                            el.bg(fade(style.header_bg, 0.96))
                                 .font_weight(FontWeight::BOLD)
                         })
-                        .text_color(if r == 0 || col_idx == 0 {
-                            theme.text.primary
-                        } else {
-                            theme.text.secondary
-                        })
+                        .when(r > 0 && r % 2 == 0, |el| el.bg(style.stripe_bg))
+                        .text_color(style.text_color)
                         .child(text),
                 );
             }

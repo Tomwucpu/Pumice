@@ -48,10 +48,20 @@ impl EditorView {
                     table::grid_enter_down(this, window, cx);
                     return;
                 }
+                if this.active_html_preview_table_block().is_some() {
+                    let range = this.editor.selection.range();
+                    this.replace_html_preview_edit(range, "\n", cx);
+                    return;
+                }
                 this.handle_enter(cx);
             }))
             .on_action(cx.listener(|this, _: &SoftBreak, _, cx| {
                 if !this.editor.source && table::grid_insert_line_break(this, cx) {
+                    return;
+                }
+                if this.active_html_preview_table_block().is_some() {
+                    let range = this.editor.selection.range();
+                    this.replace_html_preview_edit(range, "\n", cx);
                     return;
                 }
                 this.handle_soft_break(cx);

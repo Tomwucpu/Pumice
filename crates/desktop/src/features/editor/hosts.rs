@@ -260,6 +260,7 @@ impl EditorView {
             self.table.unlock_widths();
         }
         self.end_text_drag();
+        self.dismiss_non_table_reveals();
         self.typewriter.focus_scroll_suspended = false;
         self.editor.preferred_x.set(None);
         self.editor.caret_on = true;
@@ -295,6 +296,7 @@ impl EditorView {
         else {
             return;
         };
+        self.dismiss_non_table_reveals();
         if !self.readonly {
             let source = self.editor.doc.slice(table_range.clone());
             let spans =
@@ -984,5 +986,48 @@ impl TableHost for EditorView {
             window,
             cx,
         );
+    }
+
+    fn dismiss_external_reveals(&mut self) {
+        self.dismiss_non_table_reveals();
+    }
+}
+
+impl EditorView {
+    /// 点击或聚焦 GFM 表格时统一收起其他已展开的块级源码编辑态（HTML / 公式 / Mermaid / 图片）。
+    pub(super) fn dismiss_non_table_reveals(&mut self) {
+        use super::source_reveal::RevealKind;
+        let had_html = self.html.edit.is_some() || self.html.caret_in_preview.is_some();
+        self.html.edit = None;
+        self.html.caret_in_preview = None;
+        self.html.press = None;
+        if had_html {
+            self.sync_source_reveals_for(RevealKind::Html, None);
+        }
+
+        let had_math = self.math.edit.is_some();
+        self.math.edit = None;
+        self.math.press = None;
+        if had_math {
+            self.sync_source_reveals_for(RevealKind::Math, None);
+        }
+
+        let had_diagram = self.diagram.edit.is_some();
+        self.diagram.edit = None;
+        if had_diagram {
+            self.sync_source_reveals_for(RevealKind::Mermaid, None);
+        }
+
+        let had_pic = self.picture.selected.is_some();
+        self.picture.selected = None;
+        self.picture.pending_expand_reveal = None;
+        self.picture.deferred_caret_reveal = None;
+        if had_pic {
+            self.sync_source_reveals_for(RevealKind::Picture, None);
+        }
+
+        self.suggest.emoji_edit = None;
+        self.suggest.emoji_press = None;
+        self.editor.expanded_inline = None;
     }
 }

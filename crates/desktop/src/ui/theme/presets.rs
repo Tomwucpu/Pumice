@@ -68,7 +68,8 @@ pub fn light() -> Theme {
             seg_bg: rgb(0xecf0f7),
             seg_thumb: rgb(0xffffff),
             code_bg: rgb(0xf5f7fb),
-            table_stripe: rgb(0xf6f8fb),
+            table_head_bg: rgb(0xeef1f6),
+            table_stripe: rgb(0xf8f9fb),
             metadata_bg: rgb(0xf7f7f7),
         },
         text: TextTokens {
@@ -168,7 +169,8 @@ pub fn dark() -> Theme {
             seg_bg: rgb(0x171a21),
             seg_thumb: rgb(0x2e3644),
             code_bg: rgb(0x212630),
-            table_stripe: rgb(0x242932),
+            table_head_bg: rgb(0x272d37),
+            table_stripe: rgb(0x1f242d),
             metadata_bg: rgb(0x282b31),
         },
         text: TextTokens {
@@ -269,6 +271,20 @@ mod tests {
             assert!(
                 heading_dist > rule_dist,
                 "H1 下边线应比普通分割线更明显 (heading={heading_dist}, rule={rule_dist})"
+            );
+        }
+    }
+
+    #[test]
+    fn table_header_bg_stands_out_from_stripe() {
+        for theme in [light(), dark()] {
+            let bg = theme.surfaces.window_bg;
+            let dist = |c: gpui::Rgba| (c.r - bg.r).abs() + (c.g - bg.g).abs() + (c.b - bg.b).abs();
+            let head_bg_dist = dist(theme.surfaces.table_head_bg);
+            let stripe_dist = dist(theme.surfaces.table_stripe);
+            assert!(
+                head_bg_dist > stripe_dist,
+                "表格标题行底色应比斑马纹更具层级区分 (head={head_bg_dist}, stripe={stripe_dist})"
             );
         }
     }

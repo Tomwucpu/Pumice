@@ -442,6 +442,7 @@ fn collect_paired_details_wrappers(
 }
 
 /// 跨行跟踪开闭标签嵌套深度、注释、引号属性与 `<script>`/`<style>` 原文模式。
+#[derive(Clone)]
 struct TagScanner<'a> {
     target: &'a str,
     depth: isize,
@@ -656,11 +657,79 @@ struct ScannedHtmlBlock {
     end: usize,
 }
 
+/// 逆序查找不在闭合围栏代码块内的最后一个 `</table` 行号（用于跨空行前瞻早退）。
+fn find_last_table_close_line(
+    lines: &[(usize, &str)],
+    closed_code_ranges: &[(usize, usize)],
+) -> Option<usize> {
+    for (idx, &(_, body)) in lines.iter().enumerate().rev() {
+        if is_in_closed_code(closed_code_ranges, idx) {
+            continue;
+        }
+        let bytes = body.as_bytes();
+        let mut i = 0usize;
+        while i + 7 <= bytes.len() {
+            if bytes[i..i + 7].eq_ignore_ascii_case(b"</table")
+                && bytes
+                    .get(i + 7)
+                    .is_none_or(|&b| b == b'>' || b == b'/' || b.is_ascii_whitespace())
+            {
+                return Some(idx);
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// 当未闭合 `<table>` 遇空行时，在同容器内前瞻寻找配对闭合的 `</table>` 行号。
+///
+/// 返回 `Ok(close_line)` 表示找到配对闭合；返回 `Err((stop_line, saw_close))` 表示至容器退出或 EOF 仍未闭合。
+fn find_table_close_across_blanks(
+    lines: &[(usize, &str)],
+    prefixes: &[LinePrefix],
+    from: usize,
+    open: LinePrefix,
+    scanner_state: &TagScanner<'_>,
+) -> Result<usize, (usize, bool)> {
+    let mut scanner = scanner_state.clone();
+    let mut saw_close = false;
+    let mut last_checked = from.saturating_sub(1);
+    for cur in from..lines.len() {
+        last_checked = cur;
+        let body = lines[cur].1;
+        let pre = prefixes[cur];
+        let content = &body[pre.content_start..];
+        let is_same_container_blank = content.is_empty() && pre.quote_depth == open.quote_depth;
+        if !belongs_to_html_container(body, pre, open) && !is_same_container_blank {
+            return Err((cur, saw_close));
+        }
+        if content.is_empty() {
+            continue;
+        }
+        let prev_depth = scanner.depth;
+        scanner.scan_line(content);
+        if scanner.depth < prev_depth {
+            saw_close = true;
+        }
+        if scanner.depth <= 0
+            && !scanner.in_comment
+            && !scanner.in_tag
+            && scanner.raw_tag.is_none()
+        {
+            return Ok(cur);
+        }
+    }
+    Err((last_checked + 1, saw_close))
+}
+
 fn scan_html_block_end(
     lines: &[(usize, &str)],
     prefixes: &[LinePrefix],
     start: usize,
     tag: &str,
+    last_table_close_line: Option<usize>,
+    no_root_table_close_until: &mut usize,
 ) -> usize {
     let open = prefixes[start];
     let mut scanner = TagScanner::new(tag);
@@ -668,9 +737,34 @@ fn scan_html_block_end(
         let body = lines[cur].1;
         let pre = prefixes[cur];
         let content = &body[pre.content_start..];
-        // 退出引用、列表容器或遇空行时，当前行留给后面的 Markdown。
-        if cur > start && (!belongs_to_html_container(body, pre, open) || content.is_empty()) {
-            return cur - 1;
+        // 退出引用、列表容器或遇空行时，当前行留给后面的 Markdown；
+        // 仅对未闭合且同容器内确实存在配对 `</table>` 的表格放行空行。
+        if cur > start {
+            let is_same_container_blank =
+                content.is_empty() && pre.quote_depth == open.quote_depth;
+            if !belongs_to_html_container(body, pre, open) && !is_same_container_blank {
+                return cur - 1;
+            }
+            if content.is_empty() {
+                if tag == "table"
+                    && scanner.depth > 0
+                    && last_table_close_line.is_some_and(|last| last > cur)
+                    && !(open.quote_depth == 0
+                        && open.list_item.is_none()
+                        && cur < *no_root_table_close_until)
+                {
+                    match find_table_close_across_blanks(lines, prefixes, cur + 1, open, &scanner) {
+                        Ok(closed_line) => return closed_line,
+                        Err((stop_line, saw_close)) => {
+                            if !saw_close && open.quote_depth == 0 && open.list_item.is_none() {
+                                *no_root_table_close_until =
+                                    (*no_root_table_close_until).max(stop_line);
+                            }
+                        }
+                    }
+                }
+                return cur - 1;
+            }
         }
         scanner.scan_line(content);
         if scanner.depth <= 0
@@ -726,6 +820,14 @@ pub(super) fn prepare_html_blocks<'a>(
         match_block_open_tag(&lines[idx].1[pre.content_start..])
     };
 
+    let last_table_close_line = source
+        .as_bytes()
+        .windows(6)
+        .any(|w| w.eq_ignore_ascii_case(b"<table"))
+        .then(|| find_last_table_close_line(&lines, closed_code_ranges))
+        .flatten();
+    let mut no_root_table_close_until = 0usize;
+
     let mut scanned: Vec<ScannedHtmlBlock> = Vec::new();
     let mut line_idx = 0usize;
     while line_idx < lines.len() {
@@ -744,7 +846,14 @@ pub(super) fn prepare_html_blocks<'a>(
         let start_line = line_idx;
         let open_pre = prefixes[start_line];
         let start = lines[start_line].0 + open_pre.content_start;
-        let mut end_line = scan_html_block_end(&lines, &prefixes, start_line, &open_tag);
+        let mut end_line = scan_html_block_end(
+            &lines,
+            &prefixes,
+            start_line,
+            &open_tag,
+            last_table_close_line,
+            &mut no_root_table_close_until,
+        );
         // 相邻块只有同属一个引用层和列表项时才合并。
         while end_line + 1 < lines.len() {
             let next_idx = end_line + 1;
@@ -757,7 +866,14 @@ pub(super) fn prepare_html_blocks<'a>(
             {
                 break;
             }
-            end_line = scan_html_block_end(&lines, &prefixes, next_idx, &next_tag);
+            end_line = scan_html_block_end(
+                &lines,
+                &prefixes,
+                next_idx,
+                &next_tag,
+                last_table_close_line,
+                &mut no_root_table_close_until,
+            );
         }
 
         let end = lines[end_line].0 + lines[end_line].1.len();
@@ -1059,5 +1175,69 @@ mod tests {
         let md_o = Markdown::parse(orphan);
         assert_eq!(md_o.html_blocks.len(), 1);
         assert_eq!(&orphan[md_o.html_blocks[0].range.clone()], "</details>");
+    }
+
+    #[test]
+    fn html_table_keeps_single_block_across_internal_blank_lines_and_containers() {
+        let user_table = "<table>\n  <thead>\n    <tr>\n      <th>模块</th>\n      <th colspan=\"2\">跨列合并表头</th>\n      <th colspan=\"3\">跨列合并表头</th>\n    </tr>\n  </thead>\n\n  <tbody>\n    <tr>\n      <td rowspan=\"2\">跨行合并</td>\n      <td>单元格 A</td>\n      <td>单元格 B</td>\n    </tr>\n    <tr>\n      <td>单元格 C</td>\n      <td>单元格 D</td>\n    </tr>\n  </tbody>\n</table>\n\n后文 *ok*\n";
+        let md = Markdown::parse(user_table);
+        assert_eq!(md.html_blocks.len(), 1, "跨空行表格应合并为单一 HtmlBlock");
+        let block = &user_table[md.html_blocks[0].range.clone()];
+        assert!(block.starts_with("<table>"));
+        assert!(block.ends_with("</table>"));
+        assert!(md.styles.iter().any(|s| s.style == Style::Emphasis && &user_table[s.range.clone()] == "*ok*"));
+
+        // 多空行与大写 `<TABLE>` 同样保持单块。
+        let multi_blank = "<TABLE>\n  <thead><tr><th>A</th></tr></thead>\n\n\n  <tbody><tr><td>B</td></tr></tbody>\n</TABLE>\n";
+        let md_mb = Markdown::parse(multi_blank);
+        assert_eq!(md_mb.html_blocks.len(), 1);
+        assert!(multi_blank[md_mb.html_blocks[0].range.clone()].ends_with("</TABLE>"));
+
+        // 嵌套 `<table>` 内含空行。
+        let nested = "<table>\n  <tr><td>\n    <table>\n      <thead><tr><th>内</th></tr></thead>\n\n      <tbody><tr><td>值</td></tr></tbody>\n    </table>\n  </td></tr>\n\n  <tr><td>外</td></tr>\n</table>\n";
+        let md_n = Markdown::parse(nested);
+        assert_eq!(md_n.html_blocks.len(), 1);
+        assert!(nested[md_n.html_blocks[0].range.clone()].ends_with("</table>"));
+
+        // 引用块与列表项内含空行的 `<table>`。
+        let quoted = "> <table>\n> <thead><tr><th>A</th></tr></thead>\n>\n> <tbody><tr><td>B</td></tr></tbody>\n> </table>\n";
+        let md_q = Markdown::parse(quoted);
+        assert_eq!(md_q.html_blocks.len(), 1);
+        assert!(quoted[md_q.html_blocks[0].range.clone()].ends_with("</table>"));
+
+        let quoted_break = "> <table>\n> <thead><tr><th>A</th></tr></thead>\n\n> <tbody><tr><td>B</td></tr></tbody>\n> </table>\n";
+        let md_qb = Markdown::parse(quoted_break);
+        assert!(md_qb.html_blocks.len() >= 2, "退出引用块的空行不应被跨过");
+
+        let list_tbl = "- item\n  <table>\n  <thead><tr><th>A</th></tr></thead>\n\n  <tbody><tr><td>B</td></tr></tbody>\n  </table>\n";
+        let md_l = Markdown::parse(list_tbl);
+        assert_eq!(md_l.html_blocks.len(), 1);
+        assert!(list_tbl[md_l.html_blocks[0].range.clone()].ends_with("</table>"));
+    }
+
+    #[test]
+    fn unclosed_html_table_stops_at_blank_line_without_swallowing_following_markdown() {
+        let unclosed = "<table>\n  <thead><tr><th>A</th></tr></thead>\n\n# 后续标题\n\n正文 **粗体**\n";
+        let md = Markdown::parse(unclosed);
+        assert_eq!(md.html_blocks.len(), 1);
+        assert!(!unclosed[md.html_blocks[0].range.clone()].contains("后续标题"));
+        assert_eq!(md.headings.len(), 1);
+        assert_eq!(md.headings[0].title, "后续标题");
+        assert!(md.styles.iter().any(|s| s.style == Style::Strong));
+
+        // 注释里的 `</table>` 不能欺骗前瞻护栏。
+        let commented = "<table>\n  <tr><td>未闭合</td></tr>\n\n# 标题\n<!-- </table> -->\n";
+        let md_c = Markdown::parse(commented);
+        assert_eq!(md_c.html_blocks.len(), 1);
+        assert_eq!(md_c.headings.len(), 1);
+        assert_eq!(md_c.headings[0].title, "标题");
+
+        // 外层未闭合 + 内层完整跨空行 `<table>`：外层在空行处收束，内层完整成块。
+        let outer_unclosed = "<table>\n  <tr><td>外</td></tr>\n\n<table>\n  <thead><tr><th>内</th></tr></thead>\n\n  <tbody><tr><td>值</td></tr></tbody>\n</table>\n";
+        let md_o = Markdown::parse(outer_unclosed);
+        assert_eq!(md_o.html_blocks.len(), 2);
+        assert!(outer_unclosed[md_o.html_blocks[0].range.clone()].ends_with("</tr>"));
+        assert!(outer_unclosed[md_o.html_blocks[1].range.clone()].starts_with("<table>"));
+        assert!(outer_unclosed[md_o.html_blocks[1].range.clone()].ends_with("</table>"));
     }
 }

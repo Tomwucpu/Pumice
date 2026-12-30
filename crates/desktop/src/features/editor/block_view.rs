@@ -3161,6 +3161,7 @@ impl EditorView {
                 entity,
                 measure_only,
                 sel_color,
+                window,
                 cx,
             ));
         };
@@ -3174,6 +3175,7 @@ impl EditorView {
             sel_color,
             snap.progress,
             !snap.target_open,
+            window,
             cx,
         );
         Some(self.render_revealed_block(

@@ -400,6 +400,7 @@ impl EditorView {
             self.sync_source_reveals_for(super::super::source_reveal::RevealKind::Mermaid, None);
         } else if in_html {
             self.html.edit = None;
+            self.html.caret_in_preview = None;
             self.sync_source_reveals_for(super::super::source_reveal::RevealKind::Html, None);
         }
         let in_special_exit_block = in_display_math
@@ -1051,6 +1052,7 @@ impl EditorView {
                 && self.html.edit == Some(s)
             {
                 self.html.edit = None;
+                self.html.caret_in_preview = None;
             }
             self.sync_source_reveals_for(super::super::source_reveal::RevealKind::Html, next_html);
         }
@@ -1092,6 +1094,9 @@ impl EditorView {
         if let Some(table_range) = self.single_table_for_range(&range) {
             // 表格内的分隔符选区没有可删除文本，直接结束本次操作。
             self.replace_selection_in_single_table(table_range, range, "", cx);
+            return;
+        }
+        if self.erase_in_html_preview(forward, false, cx) {
             return;
         }
         if !self.editor.source && !self.editor.is_large_plain_mode() {
@@ -1284,6 +1289,9 @@ impl EditorView {
         }
         if let Some(table_range) = self.single_table_for_range(&range) {
             self.replace_selection_in_single_table(table_range, range, "", cx);
+            return;
+        }
+        if self.erase_in_html_preview(forward, true, cx) {
             return;
         }
         if !range.is_empty() {

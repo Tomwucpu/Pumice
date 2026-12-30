@@ -147,19 +147,19 @@ impl EditorScale {
     }
 
     pub fn grid_font_size(self) -> f32 {
-        14.0 * self.text_scale
+        BODY_SIZE * self.text_scale
     }
 
     pub fn grid_row_line_h(self) -> f32 {
-        22.4 * self.text_scale
+        BODY_LINE * self.text_scale
     }
 
     pub fn cell_pad_x(self) -> f32 {
-        12.0 * self.text_scale
+        13.0 * self.text_scale
     }
 
     pub fn cell_pad_y(self) -> f32 {
-        8.0 * self.text_scale
+        7.0 * self.text_scale
     }
 
     pub fn block_metrics(self) -> pumice_core::blocks::BlockMetrics {

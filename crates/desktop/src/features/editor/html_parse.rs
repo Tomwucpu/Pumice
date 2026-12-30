@@ -471,6 +471,9 @@ pub(super) fn parse_html_fragment(input: &str) -> Result<HtmlTree, String> {
             stack.last_mut().unwrap().children.push(HtmlNode::Element(closed));
         }
 
+        // HTML5 容错：同表内省略 `</td>` / `</th>` / `</tr>` / `</thead>` / `<tbody>` / `<tfoot>` 等闭合标签时自动收束。
+        close_implicit_table_tags(&mut stack, &tag_name, tag_start);
+
         let elem = HtmlElement {
             tag: tag_name.clone(),
             source: tag_start..i,
@@ -495,6 +498,59 @@ pub(super) fn parse_html_fragment(input: &str) -> Result<HtmlTree, String> {
     Ok(HtmlTree {
         nodes: stack.pop().unwrap().children,
     })
+}
+
+fn close_implicit_table_tags(stack: &mut Vec<HtmlElement>, tag_name: &str, tag_start: usize) {
+    let Some(table_pos) = stack.iter().rposition(|el| el.tag == "table") else {
+        return;
+    };
+    let close_to = match tag_name {
+        "td" | "th" => {
+            let floor = stack[table_pos..]
+                .iter()
+                .rposition(|el| matches!(el.tag.as_str(), "table" | "tr" | "thead" | "tbody" | "tfoot"))
+                .map_or(table_pos, |rel| table_pos + rel);
+            stack[floor + 1..]
+                .iter()
+                .position(|el| matches!(el.tag.as_str(), "td" | "th"))
+                .map(|rel| floor + 1 + rel)
+        }
+        "tr" => {
+            let floor = stack[table_pos..]
+                .iter()
+                .rposition(|el| matches!(el.tag.as_str(), "table" | "thead" | "tbody" | "tfoot"))
+                .map_or(table_pos, |rel| table_pos + rel);
+            stack[floor + 1..]
+                .iter()
+                .position(|el| el.tag == "tr")
+                .map(|rel| floor + 1 + rel)
+        }
+        "thead" | "tbody" | "tfoot" => stack[table_pos + 1..]
+            .iter()
+            .position(|el| {
+                matches!(
+                    el.tag.as_str(),
+                    "thead" | "tbody" | "tfoot" | "tr" | "colgroup" | "caption"
+                )
+            })
+            .map(|rel| table_pos + 1 + rel),
+        "colgroup" => stack[table_pos + 1..]
+            .iter()
+            .position(|el| matches!(el.tag.as_str(), "colgroup" | "caption"))
+            .map(|rel| table_pos + 1 + rel),
+        "caption" => stack[table_pos + 1..]
+            .iter()
+            .position(|el| el.tag == "caption")
+            .map(|rel| table_pos + 1 + rel),
+        _ => None,
+    };
+    if let Some(pos) = close_to {
+        while stack.len() > pos {
+            let mut closed = stack.pop().unwrap();
+            closed.outer_range.end = tag_start;
+            stack.last_mut().unwrap().children.push(HtmlNode::Element(closed));
+        }
+    }
 }
 
 fn push_text_node(children: &mut Vec<HtmlNode>, text: HtmlText) {
@@ -1130,6 +1186,57 @@ mod tests {
         assert_eq!(td_a.attr("rowspan"), Some("3"));
         assert_eq!(td_a.style.vertical_align, Some(HtmlVAlign::Top));
         assert_eq!(td_b.style.vertical_align, Some(HtmlVAlign::Bottom));
+    }
+
+    #[test]
+    fn implicitly_closes_omitted_table_cell_row_and_group_tags_without_breaking_nesting() {
+        let html = r#"<table><thead><tr><th>H1<th>H2<tbody><tr><td><table><tr><td>内1<td>内2</table><td>外2<tr><td>A<td>B</table>"#;
+        let tree = parse_html_fragment(html).expect("应容错省略闭合标签的 HTML 表格");
+        let HtmlNode::Element(outer) = &tree.nodes[0] else {
+            panic!("expected outer table");
+        };
+        let groups: Vec<&str> = outer
+            .children
+            .iter()
+            .filter_map(|n| match n {
+                HtmlNode::Element(el) => Some(el.tag.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(groups, ["thead", "tbody"]);
+        let HtmlNode::Element(tbody) = outer
+            .children
+            .iter()
+            .find(|n| matches!(n, HtmlNode::Element(el) if el.tag == "tbody"))
+            .unwrap()
+        else {
+            unreachable!();
+        };
+        let trs: Vec<&HtmlElement> = tbody
+            .children
+            .iter()
+            .filter_map(|n| match n {
+                HtmlNode::Element(el) if el.tag == "tr" => Some(el),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(trs.len(), 2);
+        assert_eq!(
+            trs[0]
+                .children
+                .iter()
+                .filter(|n| matches!(n, HtmlNode::Element(el) if el.tag == "td"))
+                .count(),
+            2
+        );
+        assert_eq!(
+            trs[1]
+                .children
+                .iter()
+                .filter(|n| matches!(n, HtmlNode::Element(el) if el.tag == "td"))
+                .count(),
+            2
+        );
     }
 
     #[test]
