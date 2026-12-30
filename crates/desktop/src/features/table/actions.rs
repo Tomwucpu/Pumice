@@ -526,7 +526,7 @@ pub fn handle_grid_mouse_up<H: TableHost>(
                         }
                     }
                 });
-                focus_selected_cell_start(host, window, cx);
+                focus_selected_cell_start_without_reveal(host, window, cx);
                 if prev_selected.is_none() {
                     host.table_state_mut().toolbar_gen += 1;
                 }
@@ -691,8 +691,10 @@ fn focus_cell_with_selection<H: TableHost>(
             head: cell,
         });
         state.active_span = Some(span);
+        state.preferred_x = None;
     }
-    host.set_selection(sel, true);
+    host.set_selection(sel, false);
+    host.reveal_keyboard_cell(range.start, cell);
     host.focus_editor(window);
     cx.notify();
 }
@@ -704,9 +706,62 @@ fn focus_selected_cell_start<H: TableHost>(host: &mut H, window: &mut Window, cx
     let span = raw_cell_span_for(host, &range, selected.head).unwrap_or(range.start..range.start);
     host.table_state_mut().active_span = Some(span.clone());
     host.table_state_mut().preferred_x = None;
-    host.set_selection(Selection::caret(span.start), true);
+    host.set_selection(Selection::caret(span.start), false);
+    host.reveal_keyboard_cell(range.start, selected.head);
     host.focus_editor(window);
     cx.notify();
+}
+
+fn focus_selected_cell_start_without_reveal<H: TableHost>(
+    host: &mut H,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) {
+    let Some((selected, range, _)) = grid_data(host) else {
+        return;
+    };
+    let span = raw_cell_span_for(host, &range, selected.head).unwrap_or(range.start..range.start);
+    host.table_state_mut().active_span = Some(span.clone());
+    host.table_state_mut().preferred_x = None;
+    host.set_selection(Selection::caret(span.start), false);
+    host.focus_editor(window);
+    cx.notify();
+}
+
+/// 在表格内执行 `Enter` / `Ctrl+Enter` 前，若存在表内非空选区则先安全删除（兼容单格与同表跨格）。
+fn delete_active_table_selection<H: TableHost>(host: &mut H, cx: &mut Context<H>) -> bool {
+    let sel = host.doc_selection().range();
+    if sel.is_empty() {
+        return false;
+    }
+    if let Some(span) = sync_active_span(host)
+        && sel.start >= span.start
+        && sel.end <= span.end
+    {
+        host.replace_cell_span(sel.clone(), "", Selection::caret(sel.start), cx);
+        return true;
+    }
+    if let Some((mut selected, range, _)) = grid_data(host)
+        && sel.start >= range.start
+        && sel.end <= range.end
+    {
+        let source = host.doc_slice(range.clone());
+        if let Some((next_src, next_caret)) = Table::replace_selection_in_table_with(
+            &source,
+            range.start,
+            sel,
+            "",
+            host.inline_math_enabled(),
+        ) {
+            host.replace_table(range, &next_src, cx);
+            selected.end = selected.start + next_src.len();
+            host.table_state_mut().selected = Some(selected);
+            host.set_selection(Selection::caret(next_caret), false);
+            sync_table_after_selection_change(host);
+        }
+        return true;
+    }
+    false
 }
 
 pub fn grid_focus_cell<H: TableHost>(
@@ -835,23 +890,29 @@ pub fn grid_enter_down<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut
     if host.is_readonly() {
         return;
     }
-    let Some((mut selection, range, table)) = grid_data(host) else {
+    let had_selection = delete_active_table_selection(host, cx);
+    let Some((selection, range, table)) = grid_data(host) else {
         return;
     };
     if selection.head.0 + 1 >= table.rows.len() {
-        grid_change(host, window, cx, |t, sel| {
-            let col = sel.head.1;
-            let pos = t.insert_row(t.rows.len());
-            sel.head = (pos, col);
-        });
-        focus_selected_cell_start(host, window, cx);
+        host.exit_table_below(range, cx);
+        host.focus_editor(window);
     } else {
-        selection.head.0 += 1;
+        let target = (selection.head.0 + 1, selection.head.1);
         focus_cell_with_selection(
             host,
             range,
-            selection.head,
-            |s| Selection::caret(s.start),
+            target,
+            |s| {
+                if had_selection {
+                    Selection::caret(s.start)
+                } else {
+                    Selection {
+                        anchor: s.start,
+                        head: s.end,
+                    }
+                }
+            },
             window,
             cx,
         );
@@ -884,12 +945,50 @@ pub fn grid_insert_row_below<H: TableHost>(
     if host.is_readonly() {
         return;
     }
+    let _ = delete_active_table_selection(host, cx);
     grid_change(host, window, cx, |table, selection| {
-        let col = selection.head.1;
         let pos = table.insert_row(selection.head.0 + 1);
-        selection.head = (pos, col);
+        selection.head = (pos, 0);
     });
     focus_selected_cell_start(host, window, cx);
+}
+
+/// 格首（含空单元格）按 `Backspace` / `Ctrl+Backspace`（对标 Typora 1.14.18）：
+/// - 位于 `(0, 0)` 且整张表所有单元格均为空 → 删除整张表；
+/// - 其余单元格 → 跳至阅读序上一单元格末尾；
+/// - 位于 `(0, 0)` 且表非空 → 无操作。
+pub fn grid_backspace_at_cell_start<H: TableHost>(host: &mut H, cx: &mut Context<H>) {
+    if host.is_readonly() {
+        return;
+    }
+    let Some((selection, range, table)) = grid_data(host) else {
+        return;
+    };
+    let columns = table.alignment.len();
+    let index = selection.head.0 * columns + selection.head.1;
+    if index == 0 {
+        if table.is_empty() {
+            host.delete_whole_table_smart(range, cx);
+        }
+        return;
+    }
+    let prev = index - 1;
+    let prev_cell = (prev / columns, prev % columns);
+    let Some(prev_span) = raw_cell_span_for(host, &range, prev_cell) else {
+        return;
+    };
+    host.table_state_mut().preferred_x = None;
+    move_keyboard_cell(
+        host,
+        GridCaret {
+            offset: prev_span.end,
+            table: range,
+            cell: prev_cell,
+            span: prev_span,
+        },
+        false,
+        cx,
+    );
 }
 
 pub fn grid_remove_row_shortcut<H: TableHost>(
@@ -1108,6 +1207,9 @@ pub fn grid_tab<H: TableHost>(
     let columns = table.alignment.len();
     let total = table.rows.len() * columns;
     let index = selection.head.0 * columns + selection.head.1;
+    if backward && index == 0 {
+        return;
+    }
     let cell = if !backward && index + 1 >= total {
         grid_change(host, window, cx, |t, sel| {
             let pos = t.insert_row(t.rows.len());
@@ -1119,20 +1221,20 @@ pub fn grid_tab<H: TableHost>(
         range = selected.start..selected.end;
         selected.head
     } else {
-        let next = if backward {
-            index.saturating_sub(1)
-        } else {
-            index + 1
-        };
+        let next = if backward { index - 1 } else { index + 1 };
         (next / columns, next % columns)
     };
-    let Some(span) = raw_cell_span_for(host, &range, cell) else {
-        return;
-    };
-    let offset = if backward { span.end } else { span.start };
-    host.table_state_mut().preferred_x = None;
-    move_keyboard_cell(host, GridCaret { offset, table: range, cell, span }, false, cx);
-    host.focus_editor(window);
+    focus_cell_with_selection(
+        host,
+        range,
+        cell,
+        |s| Selection {
+            anchor: s.start,
+            head: s.end,
+        },
+        window,
+        cx,
+    );
 }
 
 #[derive(Clone, Copy)]

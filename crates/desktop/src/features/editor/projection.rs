@@ -5366,11 +5366,16 @@ mod tests {
         );
         assert_eq!(
             project_grid(&md.tables[1]),
-            vec![
-                vec!["a", "b"],
-                vec!["1", "2"],
-                vec!["紧跟表格无空行的段落（GFM 应正确收束表格并另起段落）。", ""],
-            ]
+            vec![vec!["a", "b"], vec!["1", "2"]]
+        );
+        let trailing_para_start = src.find("紧跟表格无空行的段落").unwrap();
+        assert!(
+            md.blocks.iter().any(|b| {
+                b.kind == pumice_core::BlockKind::Paragraph
+                    && b.range.start <= trailing_para_start
+                    && trailing_para_start < b.range.end
+            }),
+            "紧跟最简表格无空行的段落应解析为独立 Paragraph 块"
         );
         assert_eq!(
             project_grid(&md.tables[2]),

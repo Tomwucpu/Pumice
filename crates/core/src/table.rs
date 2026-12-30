@@ -5,9 +5,22 @@ use std::ops::Range;
 pub use pulldown_cmark::Alignment;
 
 use crate::{
-    FormatCmd, Markdown, MarkdownOptions, Selection, markdown_to_html, plain_text_slice,
+    EditPlan, FormatCmd, Markdown, MarkdownOptions, Selection, markdown_to_html, plain_text_slice,
     plan_format, table_to_clipboard_html,
 };
+
+/// 单单元格安全编辑补丁（支持最简表格最小改动保活、欠列行补齐与格尾反斜杠防护）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableCellEdit {
+    /// 需要替换的文档绝对字节区间。
+    pub patch_range: Range<usize>,
+    /// 替换文本。
+    pub replacement: String,
+    /// 编辑完成后光标应停留的绝对字节偏移。
+    pub next_caret: usize,
+    /// 本次编辑造成的整张表格字节长度增量。
+    pub table_delta: isize,
+}
 
 /// 单元格内容最小宽度（对齐 Typora 1.14.9 `base.css`: `table.md-table td { min-width: 32px }`）。
 pub const TABLE_MIN_COL_WIDTH: f32 = 32.0;
@@ -222,6 +235,237 @@ impl Table {
             }
         }
         text
+    }
+
+    /// 判断表格所有行、所有单元格是否均为空白内容（对标 Typora `isTableEmpty`）。
+    pub fn is_empty(&self) -> bool {
+        self.rows
+            .iter()
+            .all(|row| row.iter().all(|cell| cell.trim().is_empty()))
+    }
+
+    /// 表格单单元格安全编辑（覆盖键入、IME、退格/删除、词删、`Shift+Enter`、粘贴、剪切）：
+    /// - 欠列行编辑不存在的列时，先在行末补齐缺失的列分隔符再写入目标列；
+    /// - 格尾写入奇数个反斜杠且紧邻列分隔 `|` 时自动补 1 个保护空格（光标停在保护空格之前）；
+    /// - 最简无外竖线表格仅在清空首/末单元格会破坏列数或产生孤立 `|` 时，才最小改动为该行补齐外侧 `|`。
+    pub fn edit_cell_in_source(
+        source: &str,
+        table_start: usize,
+        row: usize,
+        col: usize,
+        edit_range: Range<usize>,
+        replacement: &str,
+        inline_math: bool,
+    ) -> Option<TableCellEdit> {
+        let parsed = parse_table_layout(source, inline_math)?;
+        let cols = parsed.alignment.len();
+        if row >= parsed.rows.len() || col >= cols || edit_range.start > edit_range.end {
+            return None;
+        }
+        let lines = split_line_bounds(source);
+        let phys_line = if row == 0 { 0 } else { row + 1 };
+        let &(l_start, l_end) = lines.get(phys_line)?;
+        let line_abs_start = table_start + l_start;
+        let line_abs_end = table_start + l_end;
+        if edit_range.start < line_abs_start || edit_range.end > line_abs_end {
+            return None;
+        }
+
+        let original_line = source.get(l_start..l_end)?;
+        let quote_depth = table_quote_depth(source);
+        let prefix_len = strip_row_container_prefix(original_line, quote_depth);
+        let raw_segs = &parsed.rows[row];
+
+        // 1. 欠列行物化：目标列超出该行现有物理分段数时，先在行末补齐缺失槽位再写入。
+        if col >= raw_segs.len() {
+            if edit_range.is_empty() && replacement.is_empty() {
+                return Some(TableCellEdit {
+                    patch_range: edit_range.clone(),
+                    replacement: String::new(),
+                    next_caret: edit_range.start,
+                    table_delta: 0,
+                });
+            }
+            let trimmed_end = original_line.trim_end_matches([' ', '\t']).len();
+            let mut line = original_line[..trimmed_end].to_owned();
+            let content = line.get(prefix_len..).unwrap_or("").trim();
+            let ends_pipe = content.ends_with('|') && !ends_with_escaped_pipe(content);
+            if !ends_pipe {
+                if !line.ends_with(' ') {
+                    line.push(' ');
+                }
+                line.push('|');
+            }
+            for _ in raw_segs.len()..col {
+                line.push_str("  |");
+            }
+            line.push(' ');
+            let caret_local = line.len() + replacement.len();
+            line.push_str(replacement);
+            line.push_str(" |");
+
+            let mut next_source = source.to_owned();
+            next_source.replace_range(l_start..l_end, &line);
+            let next_table = Self::parse_with(&next_source, inline_math)?;
+            if next_table.rows.len() != parsed.rows.len() || next_table.alignment.len() != cols {
+                return None;
+            }
+            let table_delta = line.len() as isize - (l_end - l_start) as isize;
+            return Some(TableCellEdit {
+                patch_range: line_abs_start..line_abs_end,
+                replacement: line,
+                next_caret: line_abs_start + caret_local,
+                table_delta,
+            });
+        }
+
+        // 2. 常规单格编辑：反斜杠防转义 + 最简表格外竖线最小改动保活。
+        let local_s = edit_range.start - line_abs_start;
+        let local_e = edit_range.end - line_abs_start;
+        let prefix = original_line.get(..local_s)?;
+        let suffix = original_line.get(local_e..)?;
+
+        let mut repl = replacement.to_owned();
+        let caret_advance = repl.len();
+        let joined_bs = trailing_backslashes(prefix, &repl);
+        let joined_backslash = joined_bs % 2 == 1;
+        let prev_escaped_pipe = trailing_backslashes(original_line.get(..local_e)?, "") % 2 == 1;
+        if suffix.starts_with('|') && prev_escaped_pipe && !joined_backslash {
+            repl.push('\\');
+        }
+        if suffix.starts_with('|') && !prev_escaped_pipe && joined_backslash {
+            repl.push(' ');
+        }
+
+        let mut line = original_line.to_owned();
+        line.replace_range(local_s..local_e, &repl);
+        let mut next_caret = edit_range.start + caret_advance;
+
+        let original_content = original_line.get(prefix_len..).unwrap_or("").trim();
+        let updated_content = line.get(prefix_len..).unwrap_or("").trim();
+        let orig_starts_pipe = original_content.starts_with('|');
+        let orig_ends_pipe =
+            original_content.ends_with('|') && !ends_with_escaped_pipe(original_content);
+        let upd_ends_pipe =
+            updated_content.ends_with('|') && !ends_with_escaped_pipe(updated_content);
+
+        let new_segs_len = split_row_segments(
+            line.get(prefix_len..).unwrap_or(""),
+            0,
+            inline_math,
+            Some(cols),
+        )
+        .map_or(0, |s| s.len());
+        let expected_segs = raw_segs.len().min(cols);
+
+        let mut add_left = !orig_starts_pipe
+            && (updated_content.is_empty()
+                || updated_content.starts_with('|')
+                || (col == 0 && new_segs_len < expected_segs));
+        let mut add_right = !orig_ends_pipe
+            && (updated_content.is_empty()
+                || upd_ends_pipe
+                || (col + 1 == expected_segs && new_segs_len < expected_segs));
+
+        // 若单边补齐前该行已无有效管道符（如 1 列表清空唯一单元格），补齐两侧外竖线保活。
+        if !add_left && !add_right && !line_has_table_pipe(line.get(prefix_len..).unwrap_or(""), inline_math) {
+            if !orig_starts_pipe {
+                add_left = true;
+            }
+            if !orig_ends_pipe {
+                add_right = true;
+            }
+        }
+
+        let needs_whole_line = add_left || add_right;
+        if add_left {
+            line.insert_str(prefix_len, "| ");
+            next_caret += 2;
+        }
+        if add_right {
+            let trimmed_tail = line.trim_end_matches([' ', '\t']);
+            let ends_directly_with_pipe =
+                trimmed_tail.ends_with('|') && !ends_with_escaped_pipe(trimmed_tail);
+            if ends_directly_with_pipe && line.len() == trimmed_tail.len() {
+                // 如 `a|b` 清空 `b` 得到 `a|`，补 `"  |"` 保证编辑期 span 居中且光标落在格内。
+                line.push_str("  |");
+            } else {
+                line.push_str(" |");
+            }
+        }
+
+        let mut next_source = source.to_owned();
+        if needs_whole_line {
+            next_source.replace_range(l_start..l_end, &line);
+        } else {
+            let rel_s = l_start + local_s;
+            let rel_e = l_start + local_e;
+            next_source.replace_range(rel_s..rel_e, &repl);
+        }
+        let next_table = Self::parse_with(&next_source, inline_math)?;
+        if next_table.rows.len() != parsed.rows.len() || next_table.alignment.len() != cols {
+            return None;
+        }
+        if needs_whole_line {
+            let next_spans = Self::raw_cell_spans_with(&next_source, inline_math);
+            if let Some(rel) = next_spans.get(row).and_then(|r| r.get(col)) {
+                let abs_s = table_start + rel.start;
+                let abs_e = table_start + rel.end;
+                next_caret = next_caret.clamp(abs_s, abs_e);
+            }
+            let table_delta = line.len() as isize - (l_end - l_start) as isize;
+            Some(TableCellEdit {
+                patch_range: line_abs_start..line_abs_end,
+                replacement: line,
+                next_caret,
+                table_delta,
+            })
+        } else {
+            let table_delta = repl.len() as isize - edit_range.len() as isize;
+            Some(TableCellEdit {
+                patch_range: edit_range,
+                replacement: repl,
+                next_caret,
+                table_delta,
+            })
+        }
+    }
+
+    /// 将表后段落文本（支持多行软折行与含 `|` 内容）合并追加至表格最后一个单元格末尾：
+    /// - 自动转义 `\n` → `<br>`、未转义 `|` → `\|`；
+    /// - 自动兼容欠列末行、最简无外竖线表格与格尾反斜杠防护；
+    /// - 返回 `(更新后的完整表格源码, 插入点绝对字节偏移)`，光标精准停在原末格末尾与新并入文本之间。
+    pub fn append_to_last_cell_in_source(
+        source: &str,
+        table_start: usize,
+        appended_text: &str,
+        inline_math: bool,
+    ) -> Option<(String, usize)> {
+        let parsed = parse_table_layout(source, inline_math)?;
+        let cols = parsed.alignment.len();
+        let last_row = parsed.rows.len().checked_sub(1)?;
+        let last_col = cols.checked_sub(1)?;
+        let spans = Self::raw_cell_spans_with(source, inline_math);
+        let last_span = spans.get(last_row)?.get(last_col)?.clone();
+        let prev_cell_text = source.get(last_span.clone()).unwrap_or("");
+        let escaped = Self::escape_cell_input(appended_text, prev_cell_text, true);
+        let ins_abs = table_start + last_span.end;
+        let cell_edit = Self::edit_cell_in_source(
+            source,
+            table_start,
+            last_row,
+            last_col,
+            ins_abs..ins_abs,
+            &escaped,
+            inline_math,
+        )?;
+        let rel_s = cell_edit.patch_range.start.checked_sub(table_start)?;
+        let rel_e = cell_edit.patch_range.end.checked_sub(table_start)?;
+        let mut next_source = source.to_owned();
+        next_source.replace_range(rel_s..rel_e, &cell_edit.replacement);
+        // 光标停在原末格内容末尾与新并入文本之间（对标 Typora `2|hello`）。
+        let caret = cell_edit.next_caret.saturating_sub(escaped.len());
+        Some((next_source, caret))
     }
 
     pub fn grow(&mut self, rows: usize, columns: usize) {
@@ -817,6 +1061,439 @@ impl Table {
     }
 }
 
+/// 跨表格边界选区编辑（支持表外→表内、表内→表外、跨双表及选区覆写）：
+/// - 仅在非空选区与至少一张表部分相交（且不是单表内部选区）时生效；
+/// - 若所有相交表格均被选区完整覆盖，返回 `None` 交由常规块级选区删除整体删表并拼接上下段落。
+pub fn plan_cross_table_selection_edit(
+    text: &str,
+    sel: Selection,
+    md: &Markdown,
+    inline_math: bool,
+    insert_text: &str,
+) -> Option<EditPlan> {
+    let r = sel.range();
+    let (s, e) = (r.start, r.end);
+    if s >= e || e > text.len() {
+        return None;
+    }
+    let hit_tables: Vec<Range<usize>> = md
+        .tables
+        .iter()
+        .filter(|t| t.start < e && s < t.end)
+        .cloned()
+        .collect();
+    if hit_tables.is_empty() {
+        return None;
+    }
+    // 单表内部选区（含单格/跨格）交由表格内部编辑处理。
+    if hit_tables.len() == 1 && hit_tables[0].start <= s && e <= hit_tables[0].end {
+        return None;
+    }
+    // 所有相交表格均被选区完整覆盖时，交由常规选区删除整体删表并拼接上下段落。
+    if hit_tables.iter().all(|t| s <= t.start && t.end <= e) {
+        return None;
+    }
+
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let first_tbl = hit_tables.first()?;
+    let last_tbl = hit_tables.last()?;
+    let starts_in_first = first_tbl.start < s && s < first_tbl.end;
+    let ends_in_last = last_tbl.start < e && e < last_tbl.end;
+
+    // 辅助：清理表格中某段选区（允许返回原表，如选区仅擦过外侧竖线未触及单元格）。
+    let clean_table_range = |tbl: &Range<usize>, range: Range<usize>, repl: &str| -> (String, Option<usize>) {
+        let src = &text[tbl.clone()];
+        if let Some((next, caret)) =
+            Table::replace_selection_in_table_with(src, tbl.start, range, repl, inline_math)
+        {
+            (next, Some(caret))
+        } else {
+            (src.to_owned(), None)
+        }
+    };
+
+    let first_cell_offset_in = |tbl_src: &str| -> usize {
+        Table::raw_cell_spans_with(tbl_src, inline_math)
+            .first()
+            .and_then(|r| r.first())
+            .map_or(0, |span| span.start)
+    };
+
+    // 1. 表外上方 → 表内（或跨过前若干整表后落入末表内部）
+    if !starts_in_first && ends_in_last {
+        let t = last_tbl;
+        let t_line_start = text[..t.start].rfind('\n').map_or(0, |i| i + 1);
+        let t_prefix = &text[t_line_start..t.start];
+        let (cleaned_tbl, _) = clean_table_range(t, t.start..e, "");
+
+        let s_at_line_start = s == 0 || text[..s].ends_with('\n');
+        let keep_prefix_block = !insert_text.is_empty() || !s_at_line_start;
+        if keep_prefix_block {
+            // 保留表前分隔换行（至多 2 个换行），避免后续表格黏连到表前剩余行。
+            let mut sep_start = t_line_start;
+            let mut sep_nl = 0usize;
+            while sep_nl < 2 && sep_start > s {
+                if sep_start >= s + 2 && &text.as_bytes()[sep_start - 2..sep_start] == b"\r\n" {
+                    sep_start -= 2;
+                    sep_nl += 1;
+                } else if text.as_bytes()[sep_start - 1] == b'\n' {
+                    sep_start -= 1;
+                    sep_nl += 1;
+                } else {
+                    break;
+                }
+            }
+            let sep = if sep_nl > 0 {
+                &text[sep_start..t_line_start]
+            } else {
+                nl
+            };
+            let replacement = format!("{insert_text}{sep}{t_prefix}{cleaned_tbl}");
+            let caret = s + insert_text.len();
+            return Some(EditPlan {
+                range: s..t.end,
+                replacement,
+                selection: Selection::caret(caret),
+                expand_owner: None,
+            });
+        }
+        // 表外从行首起完整删除且无插入文本：移除多余表前空行，光标落入目标表首格起点。
+        let replacement = format!("{t_prefix}{cleaned_tbl}");
+        let caret = s + t_prefix.len() + first_cell_offset_in(&cleaned_tbl);
+        return Some(EditPlan {
+            range: s..t.end,
+            replacement,
+            selection: Selection::caret(caret),
+            expand_owner: None,
+        });
+    }
+
+    // 2. 表内 → 表外下方（或跨过后续整表到达表外下方）
+    if starts_in_first && !ends_in_last {
+        let t = first_tbl;
+        let (cleared_empty, _) = clean_table_range(t, s..t.end, "");
+        let becomes_empty = Table::parse_with(&cleared_empty, inline_math)
+            .is_some_and(|parsed| parsed.is_empty());
+        if becomes_empty {
+            let t_line_start = text[..t.start].rfind('\n').map_or(0, |i| i + 1);
+            let mut del_start = t_line_start;
+            if insert_text.is_empty() && text[e..].trim().is_empty() && del_start > 0 {
+                // 表后亦无剩余文本时，连同表前单个块间分隔换行一并清理。
+                let mut nl_count = 0usize;
+                let mut scan = del_start;
+                while nl_count < 2 && scan > 0 {
+                    if scan >= 2 && &text.as_bytes()[scan - 2..scan] == b"\r\n" {
+                        scan -= 2;
+                        nl_count += 1;
+                    } else if text.as_bytes()[scan - 1] == b'\n' {
+                        scan -= 1;
+                        nl_count += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if nl_count > 0 && text[..scan].trim().is_empty() {
+                    del_start = 0;
+                } else if nl_count == 2 {
+                    del_start = scan;
+                } else if nl_count == 1 {
+                    del_start = scan;
+                }
+            }
+            let del_end = if insert_text.is_empty() && text[e..].trim().is_empty() {
+                text.len()
+            } else {
+                e
+            };
+            return Some(EditPlan {
+                range: del_start..del_end,
+                replacement: insert_text.to_owned(),
+                selection: Selection::caret(del_start + insert_text.len()),
+                expand_owner: None,
+            });
+        }
+
+        let (updated_tbl, maybe_caret) = clean_table_range(t, s..t.end, insert_text);
+        let next_caret = maybe_caret.unwrap_or(s);
+        let e_line_end = text[e..].find('\n').map_or(text.len(), |i| e + i);
+        let rest_on_e_line = text[e..e_line_end].trim_end_matches('\r');
+
+        if !rest_on_e_line.is_empty() {
+            // 保留表后分隔换行与表外该行剩余文本。
+            let tail = &text[t.end..e];
+            let sep = if updated_tbl.ends_with('\n') {
+                if tail.starts_with("\r\n") {
+                    "\r\n"
+                } else if tail.starts_with('\n') {
+                    "\n"
+                } else {
+                    ""
+                }
+            } else {
+                let mut pos = 0usize;
+                let mut count = 0usize;
+                while count < 2 && pos < tail.len() {
+                    if tail[pos..].starts_with("\r\n") {
+                        pos += 2;
+                        count += 1;
+                    } else if tail[pos..].starts_with('\n') {
+                        pos += 1;
+                        count += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if count > 0 { &tail[..pos] } else { nl }
+            };
+            return Some(EditPlan {
+                range: t.start..e,
+                replacement: format!("{updated_tbl}{sep}"),
+                selection: Selection::caret(next_caret),
+                expand_owner: None,
+            });
+        }
+
+        // 表外下方段已被完全选空：同步移除该空段，避免表后残留多余空段。
+        let del_end = if e_line_end == text.len() {
+            text.len()
+        } else if updated_tbl.ends_with('\n') {
+            if text[e..].starts_with("\r\n") {
+                e + 2
+            } else if text[e..].starts_with('\n') {
+                e + 1
+            } else {
+                e
+            }
+        } else {
+            e
+        };
+        return Some(EditPlan {
+            range: t.start..del_end,
+            replacement: updated_tbl,
+            selection: Selection::caret(next_caret),
+            expand_owner: None,
+        });
+    }
+
+    // 3. 跨双表（表 A 内 → 表 B 内）
+    if starts_in_first && ends_in_last && first_tbl != last_tbl {
+        let ta = first_tbl;
+        let tb = last_tbl;
+        let tb_line_start = text[..tb.start].rfind('\n').map_or(0, |i| i + 1);
+        let tb_prefix = &text[tb_line_start..tb.start];
+        let (cleaned_tb, _) = clean_table_range(tb, tb.start..e, "");
+
+        let (cleared_ta, _) = clean_table_range(ta, s..ta.end, "");
+        let ta_becomes_empty = Table::parse_with(&cleared_ta, inline_math)
+            .is_some_and(|parsed| parsed.is_empty());
+        if ta_becomes_empty {
+            let ta_line_start = text[..ta.start].rfind('\n').map_or(0, |i| i + 1);
+            if !insert_text.is_empty() {
+                let replacement = format!("{insert_text}{nl}{nl}{tb_prefix}{cleaned_tb}");
+                return Some(EditPlan {
+                    range: ta_line_start..tb.end,
+                    replacement,
+                    selection: Selection::caret(ta_line_start + insert_text.len()),
+                    expand_owner: None,
+                });
+            }
+            let replacement = format!("{tb_prefix}{cleaned_tb}");
+            let caret = ta_line_start + tb_prefix.len() + first_cell_offset_in(&cleaned_tb);
+            return Some(EditPlan {
+                range: ta_line_start..tb.end,
+                replacement,
+                selection: Selection::caret(caret),
+                expand_owner: None,
+            });
+        }
+
+        let (updated_ta, maybe_caret) = clean_table_range(ta, s..ta.end, insert_text);
+        let next_caret = maybe_caret.unwrap_or(s);
+        let sep = if updated_ta.ends_with('\n') {
+            nl.to_owned()
+        } else {
+            format!("{nl}{nl}")
+        };
+        let replacement = format!("{updated_ta}{sep}{tb_prefix}{cleaned_tb}");
+        return Some(EditPlan {
+            range: ta.start..tb.end,
+            replacement,
+            selection: Selection::caret(next_caret),
+            expand_owner: None,
+        });
+    }
+
+    None
+}
+
+/// 规划整张表格删除（供 `(0, 0)` 且整表为空时按 `Backspace` 或工具栏删表使用）：
+/// - 唯一顶层块 → 清空文档，光标 `0`；
+/// - 后方有块 → 删除表格及紧随其后的单个分隔空行，光标落到下一块正文起点；
+/// - 仅前方有块 → 删除表格及紧邻其前的分隔空行，光标落到前一块末尾；
+/// - 引用/列表嵌套表格 → 删除表格行，若容器因此变空则保留一行容器前缀（`> ` / `- `）。
+pub fn plan_delete_whole_table(
+    text: &str,
+    table_range: Range<usize>,
+    md: &Markdown,
+    nl: &str,
+) -> EditPlan {
+    let t_start = table_range.start.min(text.len());
+    let t_end = table_range.end.min(text.len());
+    let first_line_start = text[..t_start].rfind('\n').map_or(0, |i| i + 1);
+    let first_prefix = &text[first_line_start..t_start];
+
+    // 嵌套在引用/列表容器中的表格：仅删除表格本体，若容器因此为空则保留首行容器前缀。
+    let is_nested = !first_prefix.trim().is_empty()
+        || table_quote_depth(text.get(t_start..t_end).unwrap_or("")) > 0;
+    if is_nested {
+        let mut t_trim_end = t_end;
+        if t_trim_end > t_start && text.as_bytes()[t_trim_end - 1] == b'\n' {
+            t_trim_end -= 1;
+            if t_trim_end > t_start && text.as_bytes()[t_trim_end - 1] == b'\r' {
+                t_trim_end -= 1;
+            }
+        }
+        return EditPlan {
+            range: t_start..t_trim_end,
+            replacement: String::new(),
+            selection: Selection::caret(t_start),
+            expand_owner: None,
+        };
+    }
+
+    // 顶层表格：归一化表体结束后的行起点。
+    let del_start = first_line_start;
+    let after_table_line = if t_end > del_start && text.as_bytes()[t_end - 1] == b'\n' {
+        t_end
+    } else if text[t_end..].starts_with("\r\n") {
+        t_end + 2
+    } else if text[t_end..].starts_with('\n') {
+        t_end + 1
+    } else {
+        t_end
+    };
+    let before_text = &text[..del_start];
+    let after_text = &text[after_table_line..];
+
+    // 1. 唯一顶层块 → 清空文档，光标 `0`。
+    if before_text.trim().is_empty() && after_text.trim().is_empty() {
+        return EditPlan {
+            range: 0..text.len(),
+            replacement: String::new(),
+            selection: Selection::caret(0),
+            expand_owner: None,
+        };
+    }
+
+    // 2. 后方有块 → 删除表格及紧随其后的单个分隔空行，光标落到下一块正文起点。
+    if !after_text.trim().is_empty() {
+        let mut del_end = after_table_line;
+        if text[del_end..].starts_with("\r\n") {
+            del_end += 2;
+        } else if text[del_end..].starts_with('\n') {
+            del_end += 1;
+        }
+        let next_line_end = text[del_end..]
+            .find('\n')
+            .map_or(text.len(), |i| del_end + i);
+        let next_line = text[del_end..next_line_end].trim_end_matches('\r');
+        let next_content_rel = md
+            .live_content_start(del_end, next_line)
+            .saturating_sub(del_end);
+        return EditPlan {
+            range: del_start..del_end,
+            replacement: String::new(),
+            selection: Selection::caret(del_start + next_content_rel),
+            expand_owner: None,
+        };
+    }
+
+    // 3. 仅前方有块 → 删除表格及紧邻其前的分隔空行，光标落到前一块末尾。
+    let _ = nl;
+    let mut scan = del_start;
+    let mut nl_count = 0usize;
+    while scan > 0 {
+        if scan >= 2 && &text.as_bytes()[scan - 2..scan] == b"\r\n" {
+            scan -= 2;
+            nl_count += 1;
+        } else if text.as_bytes()[scan - 1] == b'\n' {
+            scan -= 1;
+            nl_count += 1;
+        } else {
+            break;
+        }
+    }
+    let cut_start = if nl_count >= 3 {
+        // 保留上方既有的可见空段，仅移除表格前 1 个分隔换行。
+        if del_start >= 2 && &text.as_bytes()[del_start - 2..del_start] == b"\r\n" {
+            del_start - 2
+        } else {
+            del_start.saturating_sub(1)
+        }
+    } else {
+        scan
+    };
+    EditPlan {
+        range: cut_start..text.len(),
+        replacement: String::new(),
+        selection: Selection::caret(cut_start),
+        expand_owner: None,
+    }
+}
+
+/// 表格处于文档末尾（下方无可见块）且用户在末行按 `Enter` 时，在表后自动新建可见空段并退出表格态。
+pub fn plan_exit_table_below(text: &str, table_range: Range<usize>, nl: &str) -> EditPlan {
+    let end = text.len();
+    let tbl_src = text
+        .get(table_range.start.min(end)..table_range.end.min(end))
+        .unwrap_or("");
+    let quote_depth = table_quote_depth(tbl_src);
+    if quote_depth > 0 {
+        let quote_marker = std::iter::repeat_n(">", quote_depth)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let ends_nl = text.ends_with('\n');
+        let insert = if ends_nl {
+            format!("{quote_marker}{nl}{quote_marker} ")
+        } else {
+            format!("{nl}{quote_marker}{nl}{quote_marker} ")
+        };
+        let caret = end + insert.len();
+        return EditPlan {
+            range: end..end,
+            replacement: insert,
+            selection: Selection::caret(caret),
+            expand_owner: None,
+        };
+    }
+
+    let mut trailing_nl = 0usize;
+    let mut scan = end;
+    while trailing_nl < 2 && scan > 0 {
+        if scan >= 2 && &text.as_bytes()[scan - 2..scan] == b"\r\n" {
+            scan -= 2;
+            trailing_nl += 1;
+        } else if text.as_bytes()[scan - 1] == b'\n' {
+            scan -= 1;
+            trailing_nl += 1;
+        } else {
+            break;
+        }
+    }
+    let insert = match trailing_nl {
+        0 => format!("{nl}{nl}"),
+        1 => nl.to_owned(),
+        _ => String::new(),
+    };
+    let caret = end + insert.len();
+    EditPlan {
+        range: end..end,
+        replacement: insert,
+        selection: Selection::caret(caret),
+        expand_owner: None,
+    }
+}
+
 /// 根据各列最小折行宽度 `min` 与自然单行宽度 `max`，在可用容器宽度 `available` 内分配列宽。
 ///
 /// - 窄表（`sum(max) <= available`）：按 `max` 比例分配多余空间以撑满 `available`；
@@ -913,7 +1590,7 @@ struct ParsedTableLayout {
     row_line_ends: Vec<usize>,
 }
 
-fn split_line_bounds(source: &str) -> Vec<(usize, usize)> {
+pub(crate) fn split_line_bounds(source: &str) -> Vec<(usize, usize)> {
     let bytes = source.as_bytes();
     let mut out = Vec::new();
     let mut start = 0;
@@ -956,7 +1633,7 @@ fn strip_leading_quote_markers(line: &str, max_quotes: usize) -> usize {
 }
 
 /// 扫描分隔行的容器前缀（引用标记序列 + 列表/缩进空白），返回 `(前缀字节长度, 引用层数)`。
-fn scan_delimiter_container_prefix(line: &str) -> (usize, usize) {
+pub(crate) fn scan_delimiter_container_prefix(line: &str) -> (usize, usize) {
     let bytes = line.as_bytes();
     let mut i = 0;
     let mut quotes = 0;
@@ -993,7 +1670,7 @@ fn table_quote_depth(source: &str) -> usize {
 }
 
 /// 剥离表格单行的容器前缀（最多 `max_quotes` 层 `>` 与前导缩进空白）。
-fn strip_row_container_prefix(line: &str, max_quotes: usize) -> usize {
+pub(crate) fn strip_row_container_prefix(line: &str, max_quotes: usize) -> usize {
     let mut i = strip_leading_quote_markers(line, max_quotes);
     let bytes = line.as_bytes();
     while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
@@ -1267,6 +1944,154 @@ fn split_row_segments(
     Some(segs)
 }
 
+/// 快速判断单行（可含引用/列表前缀）是否为合法的 GFM 表格分隔行。
+pub(crate) fn is_table_delimiter_line(line: &str) -> bool {
+    let (prefix_len, _) = scan_delimiter_container_prefix(line);
+    parse_delimiter_row(&line[prefix_len..]).is_some()
+}
+
+/// 扫描符合标准边界（首 `$` 后无空白、尾 `$` 前无空白、单 `$` 闭合后不接数字）的行内公式跨度，
+/// 用于判定数据行在行内代码与行内公式之外是否仍存在未转义管道符 `|`，
+/// 避免把 `$1 | $2` 误判为行内公式，同时正确保护单独一行的 `$a | b$`。
+fn find_strict_inline_math_spans(line: &str, code_spans: &[Range<usize>]) -> Vec<Range<usize>> {
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    let mut code_idx = 0;
+    while i < bytes.len() {
+        while code_idx < code_spans.len() && code_spans[code_idx].end <= i {
+            code_idx += 1;
+        }
+        if code_idx < code_spans.len() && code_spans[code_idx].start <= i {
+            i = code_spans[code_idx].end;
+            continue;
+        }
+        if bytes[i] != b'$' {
+            i += 1;
+            continue;
+        }
+        let bs = bytes[..i].iter().rev().take_while(|&&b| b == b'\\').count();
+        if bs % 2 == 1 {
+            i += 1;
+            continue;
+        }
+        let mut dollars = 1;
+        while i + dollars < bytes.len() && bytes[i + dollars] == b'$' {
+            dollars += 1;
+        }
+        if dollars > 2 || i + dollars >= bytes.len() {
+            i += dollars;
+            continue;
+        }
+        if line[i + dollars..]
+            .chars()
+            .next()
+            .is_none_or(char::is_whitespace)
+        {
+            i += dollars;
+            continue;
+        }
+        let mut j = i + dollars;
+        let mut c_idx = code_idx;
+        let mut found = None;
+        while j < bytes.len() {
+            while c_idx < code_spans.len() && code_spans[c_idx].end <= j {
+                c_idx += 1;
+            }
+            if c_idx < code_spans.len() && code_spans[c_idx].start <= j {
+                j = code_spans[c_idx].end;
+                continue;
+            }
+            if bytes[j] == b'$' {
+                let cbs = bytes[..j].iter().rev().take_while(|&&b| b == b'\\').count();
+                if cbs % 2 == 1 {
+                    j += 1;
+                    continue;
+                }
+                let mut close_dollars = 1;
+                while j + close_dollars < bytes.len() && bytes[j + close_dollars] == b'$' {
+                    close_dollars += 1;
+                }
+                if close_dollars == dollars {
+                    let prev_ok = line[i + dollars..j]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|ch| !ch.is_whitespace());
+                    let next_ok = dollars == 2
+                        || !bytes
+                            .get(j + close_dollars)
+                            .is_some_and(u8::is_ascii_digit);
+                    if prev_ok && next_ok {
+                        found = Some(j + close_dollars);
+                    }
+                    // 同宽度未转义 `$` 不合法闭合时停止本次前瞻，交由外层重试。
+                    break;
+                }
+                j += close_dollars;
+            } else {
+                j += 1;
+            }
+        }
+        if let Some(end) = found {
+            spans.push(i..end);
+            i = end;
+        } else {
+            i += dollars;
+        }
+    }
+    spans
+}
+
+/// 判断已剥离容器前缀的数据行在行内代码与行内公式之外是否至少包含一个未转义管道符 `|`。
+pub(crate) fn line_has_table_pipe(stripped_line: &str, inline_math: bool) -> bool {
+    let trimmed = stripped_line.trim_matches([' ', '\t']);
+    if trimmed.is_empty() || trimmed == "|" {
+        return false;
+    }
+    let code_spans = find_inline_code_spans(stripped_line);
+    let protected: Vec<Range<usize>> = if inline_math && stripped_line.contains('$') {
+        let math_spans = find_strict_inline_math_spans(stripped_line, &code_spans);
+        if math_spans.is_empty() {
+            code_spans
+        } else {
+            let mut combined = Vec::with_capacity(code_spans.len() + math_spans.len());
+            combined.extend(code_spans);
+            combined.extend(math_spans);
+            combined.sort_unstable_by_key(|r| r.start);
+            combined
+        }
+    } else {
+        code_spans
+    };
+
+    let bytes = stripped_line.as_bytes();
+    let mut backslashes = 0usize;
+    let mut i = 0usize;
+    let mut prot_idx = 0usize;
+    while i < bytes.len() {
+        while prot_idx < protected.len() && protected[prot_idx].end <= i {
+            prot_idx += 1;
+        }
+        if prot_idx < protected.len() && protected[prot_idx].start <= i {
+            i = protected[prot_idx].end;
+            backslashes = 0;
+            continue;
+        }
+        match bytes[i] {
+            b'\\' => backslashes += 1,
+            b'|' => {
+                if backslashes % 2 == 0 {
+                    return true;
+                }
+                backslashes = 0;
+            }
+            _ => backslashes = 0,
+        }
+        i += 1;
+    }
+    false
+}
+
 fn parse_table_layout(source: &str, inline_math: bool) -> Option<ParsedTableLayout> {
     let lines = split_line_bounds(source);
     if lines.len() < 2 {
@@ -1299,12 +2124,11 @@ fn parse_table_layout(source: &str, inline_math: bool) -> Option<ParsedTableLayo
     for &(ls, le) in &lines[2..] {
         let line = &source[ls..le];
         let prefix_len = strip_row_container_prefix(line, quote_depth);
-        let segs = split_row_segments(
-            &line[prefix_len..],
-            ls + prefix_len,
-            inline_math,
-            Some(cols),
-        )?;
+        let stripped = &line[prefix_len..];
+        if !line_has_table_pipe(stripped, inline_math) {
+            return None;
+        }
+        let segs = split_row_segments(stripped, ls + prefix_len, inline_math, Some(cols))?;
         rows.push(segs);
         row_line_ends.push(ls + line.trim_end_matches([' ', '\t']).len());
     }
@@ -1586,18 +2410,21 @@ mod tests {
 
     #[test]
     fn matches_typora_1_14_9_on_asymmetric_header_only_minimal_and_edge_tables() {
-        // 1. 最简无外竖线表格 + 无空行普通续行（对标 Typora 1.14.9 与 GFM §4.10）。
+        // 1. 最简无外竖线表格 + 无空行普通续行（不含有效 `|` 时收束表格并另起独立段落）。
         let minimal = "a | b\n- | -\n1 | 2\n紧跟表格无空行的段落。\n";
         let md_min = crate::Markdown::parse(minimal);
         assert_eq!(md_min.tables.len(), 1);
         let t_min = Table::parse(&minimal[md_min.tables[0].clone()]).unwrap();
-        assert_eq!(
-            t_min.rows,
-            vec![
-                vec!["a", "b"],
-                vec!["1", "2"],
-                vec!["紧跟表格无空行的段落。", ""],
-            ]
+        assert_eq!(t_min.rows, vec![vec!["a", "b"], vec!["1", "2"]]);
+        let para_pos = minimal.find("紧跟表格无空行的段落。").unwrap();
+        assert!(
+            md_min.blocks.iter().any(|b| {
+                b.kind == crate::BlockKind::Paragraph
+                    && b.range.start <= para_pos
+                    && para_pos < b.range.end
+            }),
+            "紧跟最简表格无空行的段落应解析为独立段落块: blocks={:?}",
+            md_min.blocks
         );
 
         // 2. 欠列与超列行：按表头 3 列渲染，不拒绝解析也不吞行；就地单格编辑不影响未触及溢出列。
@@ -1679,5 +2506,268 @@ mod tests {
                 vec!["$1", "$2"],
             ]
         );
+    }
+
+    #[test]
+    fn line_has_table_pipe_respects_escapes_inline_code_and_strict_inline_math() {
+        use super::line_has_table_pipe;
+
+        assert!(!line_has_table_pipe("", true));
+        assert!(!line_has_table_pipe("   ", true));
+        assert!(!line_has_table_pipe("|", true));
+        assert!(!line_has_table_pipe("普通段落文本", true));
+        assert!(!line_has_table_pipe(r"a \| b", true));
+        assert!(!line_has_table_pipe("`x | y`", true));
+        assert!(!line_has_table_pipe("$a | b$", true));
+        assert!(!line_has_table_pipe("$$a | b$$", true));
+        // 关闭行内公式时 `$a | b$` 中的 `|` 视为有效表格管道符。
+        assert!(line_has_table_pipe("$a | b$", false));
+        // `$1 | $2` 闭合 `$` 前有空白，不构成合法行内公式，`|` 仍为有效表格管道符。
+        assert!(line_has_table_pipe("$1 | $2", true));
+        assert!(line_has_table_pipe(r"a \\| b", true));
+        assert!(line_has_table_pipe("$a$ | $b$", true));
+        assert!(line_has_table_pipe("| |", true));
+        assert!(line_has_table_pipe("1 | 2", true));
+    }
+
+    #[test]
+    fn edit_cell_in_source_preserves_minimal_tables_short_rows_and_trailing_backslashes() {
+        // 1. 最简表格最小改动保活：普通改字不补外竖线；逐格清空首/末/全部单元格始终保持 2×2 合法表格。
+        let mut src = "a | b\n- | -\n1 | 2".to_owned();
+        let edit_normal = Table::edit_cell_in_source(&src, 0, 0, 0, 0..1, "aa", false).unwrap();
+        assert_eq!(edit_normal.patch_range, 0..1);
+        assert_eq!(edit_normal.replacement, "aa");
+        src.replace_range(edit_normal.patch_range, &edit_normal.replacement);
+        assert_eq!(src, "aa | b\n- | -\n1 | 2");
+
+        // 清空全部 4 个单元格：仅在必要时补齐外侧 `|`，全程可解析且 `is_empty()` 最终为 true。
+        for (r, c) in [(0, 0), (0, 1), (1, 1), (1, 0)] {
+            let spans = Table::raw_cell_spans(&src);
+            let span = spans[r][c].clone();
+            let edit = Table::edit_cell_in_source(&src, 0, r, c, span, "", false)
+                .unwrap_or_else(|| panic!("清空 ({r},{c}) 失败: src={src:?}"));
+            src.replace_range(edit.patch_range, &edit.replacement);
+            let parsed = Table::parse(&src).expect("清空单格后表格不得坍塌");
+            assert_eq!(parsed.rows.len(), 2);
+            assert_eq!(parsed.alignment.len(), 2);
+            let next_spans = Table::raw_cell_spans(&src);
+            assert!(
+                edit.next_caret >= next_spans[r][c].start
+                    && edit.next_caret <= next_spans[r][c].end,
+                "光标应落在当前格内: caret={} span={:?} src={src:?}",
+                edit.next_caret,
+                next_spans[r][c]
+            );
+        }
+        assert!(Table::parse(&src).unwrap().is_empty());
+
+        // 2. 紧凑无空格最简表格 `a|b\n-|-\n1|2` 清空末格同样保活。
+        let compact = "a|b\n-|-\n1|2";
+        let c_spans = Table::raw_cell_spans(compact);
+        let c_edit = Table::edit_cell_in_source(compact, 0, 1, 1, c_spans[1][1].clone(), "", false)
+            .unwrap();
+        let mut c_out = compact.to_owned();
+        c_out.replace_range(c_edit.patch_range, &c_edit.replacement);
+        let c_parsed = Table::parse(&c_out).unwrap();
+        assert_eq!(c_parsed.rows, vec![vec!["a", "b"], vec!["1", ""]]);
+
+        // 3. 欠列行编辑不存在的第 3 列：先物化缺失列分隔符再写入目标列。
+        let short = "| A | B | C |\n| --- | --- | --- |\n| 1 |";
+        let s_spans = Table::raw_cell_spans(short);
+        let s_edit =
+            Table::edit_cell_in_source(short, 0, 1, 2, s_spans[1][2].clone(), "Z", false).unwrap();
+        let mut s_out = short.to_owned();
+        s_out.replace_range(s_edit.patch_range, &s_edit.replacement);
+        let s_parsed = Table::parse(&s_out).unwrap();
+        assert_eq!(
+            s_parsed.rows,
+            vec![vec!["A", "B", "C"], vec!["1", "", "Z"]]
+        );
+
+        // 4. 紧凑表格格尾键入单个 `\`：自动补保护空格且光标停留在 `\` 后、保护空格前。
+        let tight = "|a|b|\n|-|-|\n|1|2|";
+        let t_spans = Table::raw_cell_spans(tight);
+        let ins_pos = t_spans[1][0].end;
+        let bs_edit =
+            Table::edit_cell_in_source(tight, 0, 1, 0, ins_pos..ins_pos, "\\", false).unwrap();
+        let mut t_out = tight.to_owned();
+        t_out.replace_range(bs_edit.patch_range, &bs_edit.replacement);
+        assert_eq!(Table::parse(&t_out).unwrap().rows[1], vec!["1\\", "2"]);
+        assert_eq!(bs_edit.next_caret, ins_pos + 1);
+    }
+
+    #[test]
+    fn append_to_last_cell_in_source_handles_multiline_pipes_minimal_and_short_rows() {
+        // 标准表格 + 多行含 `|` 段落：换行转 `<br>`，`|` 转 `\|`，光标落在原末格末尾与并入文本之间。
+        let std_tbl = "| A | B |\n| --- | --- |\n| 1 | 2 |\n";
+        let (next, caret) =
+            Table::append_to_last_cell_in_source(std_tbl, 10, "hi|there\nline2", false).unwrap();
+        assert_eq!(next, "| A | B |\n| --- | --- |\n| 1 | 2hi\\|there<br>line2 |\n");
+        let rel = caret - 10;
+        assert_eq!(&next[rel..rel + 2], "hi");
+        assert_eq!(&next[rel - 1..rel], "2");
+
+        // 最简表格并入末格。
+        let min_tbl = "a | b\n- | -\n1 | 2";
+        let (min_next, min_caret) =
+            Table::append_to_last_cell_in_source(min_tbl, 0, "hello", false).unwrap();
+        assert_eq!(min_next, "a | b\n- | -\n1 | 2hello");
+        assert_eq!(&min_next[..min_caret], "a | b\n- | -\n1 | 2");
+
+        // 欠列末行并入最后一列：先物化缺失列再追加。
+        let short_tbl = "| A | B | C |\n| --- | --- | --- |\n| 1 |";
+        let (short_next, short_caret) =
+            Table::append_to_last_cell_in_source(short_tbl, 0, "tail", false).unwrap();
+        assert_eq!(
+            Table::parse(&short_next).unwrap().rows[1],
+            vec!["1", "", "tail"]
+        );
+        assert_eq!(&short_next[short_caret..short_caret + 4], "tail");
+    }
+
+    #[test]
+    fn cross_table_selection_delete_whole_table_and_exit_below_plans() {
+        use super::{
+            plan_cross_table_selection_edit, plan_delete_whole_table, plan_exit_table_below,
+        };
+        use crate::{Markdown, Selection};
+
+        let apply = |src: &str, plan: crate::EditPlan| -> (String, usize) {
+            let mut out = src.to_owned();
+            out.replace_range(plan.range, &plan.replacement);
+            (out, plan.selection.head)
+        };
+
+        // 1. 表外上方 → 表内：保留表前分隔换行与表格结构。
+        let doc1 = "hello world\n\n| A | B |\n| --- | --- |\n| 1 | 2 |";
+        let md1 = Markdown::parse(doc1);
+        let s1 = doc1.find("world").unwrap();
+        let e1 = doc1.find('A').unwrap() + 1;
+        let p1 = plan_cross_table_selection_edit(
+            doc1,
+            Selection { anchor: s1, head: e1 },
+            &md1,
+            false,
+            "X",
+        )
+        .unwrap();
+        let (out1, c1) = apply(doc1, p1);
+        assert_eq!(out1, "hello X\n\n|  | B |\n| --- | --- |\n| 1 | 2 |");
+        assert_eq!(c1, s1 + 1);
+
+        // 2. 表内 → 表外下方（部分保留表格与表外剩余文本）。
+        let doc2 = "| A | B |\n| --- | --- |\n| 1 | 2 |\n\nafter rest";
+        let md2 = Markdown::parse(doc2);
+        let s2 = doc2.find('2').unwrap();
+        let e2 = doc2.find("rest").unwrap();
+        let p2 = plan_cross_table_selection_edit(
+            doc2,
+            Selection { anchor: s2, head: e2 },
+            &md2,
+            false,
+            "",
+        )
+        .unwrap();
+        let (out2, _) = apply(doc2, p2);
+        assert_eq!(out2, "| A | B |\n| --- | --- |\n| 1 |  |\n\nrest");
+
+        // 3. 表内 → 表外下方且整张表被清空 → 整体删除表格及表后被选部分。
+        let s3 = doc2.find('A').unwrap();
+        let p3 = plan_cross_table_selection_edit(
+            doc2,
+            Selection { anchor: s3, head: e2 },
+            &md2,
+            false,
+            "",
+        )
+        .unwrap();
+        let (out3, c3) = apply(doc2, p3);
+        assert_eq!(out3, "rest");
+        assert_eq!(c3, 0);
+
+        // 4. 跨双表（表 A 保留，表 B 保留，中间块删除）。
+        let doc4 = "| A | B |\n| --- | --- |\n| 1 | 2 |\n\nmid\n\n| C | D |\n| --- | --- |\n| 3 | 4 |";
+        let md4 = Markdown::parse(doc4);
+        let s4 = doc4.find('2').unwrap();
+        let e4 = doc4.find('C').unwrap() + 1;
+        let p4 = plan_cross_table_selection_edit(
+            doc4,
+            Selection { anchor: s4, head: e4 },
+            &md4,
+            false,
+            "",
+        )
+        .unwrap();
+        let (out4, _) = apply(doc4, p4);
+        let md4_after = Markdown::parse(&out4);
+        assert_eq!(md4_after.tables.len(), 2);
+        assert!(!out4.contains("mid"));
+
+        // 5. 选区完整包住整张表 → 返回 None 交由常规块级选区删除。
+        assert!(
+            plan_cross_table_selection_edit(
+                doc1,
+                Selection {
+                    anchor: 0,
+                    head: doc1.len()
+                },
+                &md1,
+                false,
+                "",
+            )
+            .is_none()
+        );
+
+        // 6. plan_delete_whole_table 四种场景：唯一块 / 后有块 / 前有块 / 引用内。
+        let only = "|  |  |\n| --- | --- |\n|  |  |";
+        let md_only = Markdown::parse(only);
+        let (out_only, c_only) = apply(
+            only,
+            plan_delete_whole_table(only, md_only.tables[0].clone(), &md_only, "\n"),
+        );
+        assert_eq!(out_only, "");
+        assert_eq!(c_only, 0);
+
+        let with_next = "|  |  |\n| --- | --- |\n|  |  |\n\n# 标题";
+        let md_next = Markdown::parse(with_next);
+        let (out_next, c_next) = apply(
+            with_next,
+            plan_delete_whole_table(with_next, md_next.tables[0].clone(), &md_next, "\n"),
+        );
+        assert_eq!(out_next, "# 标题");
+        assert_eq!(c_next, 2);
+
+        let with_prev = "上文\n\n|  |  |\n| --- | --- |\n|  |  |";
+        let md_prev = Markdown::parse(with_prev);
+        let (out_prev, c_prev) = apply(
+            with_prev,
+            plan_delete_whole_table(with_prev, md_prev.tables[0].clone(), &md_prev, "\n"),
+        );
+        assert_eq!(out_prev, "上文");
+        assert_eq!(c_prev, "上文".len());
+
+        let quoted = "> |  |  |\n> | --- | --- |\n> |  |  |";
+        let md_q = Markdown::parse(quoted);
+        let (out_q, c_q) = apply(
+            quoted,
+            plan_delete_whole_table(quoted, md_q.tables[0].clone(), &md_q, "\n"),
+        );
+        assert_eq!(out_q, "> ");
+        assert_eq!(c_q, 2);
+
+        // 7. plan_exit_table_below：文末顶层表格与引用内表格自动新建可见空段。
+        let eof_tbl = "| a | b |\n| --- | --- |\n| 1 | 2 |";
+        let md_eof = Markdown::parse(eof_tbl);
+        let (out_eof, c_eof) =
+            apply(eof_tbl, plan_exit_table_below(eof_tbl, md_eof.tables[0].clone(), "\n"));
+        assert_eq!(out_eof, "| a | b |\n| --- | --- |\n| 1 | 2 |\n\n");
+        assert_eq!(c_eof, out_eof.len());
+
+        let eof_q = "> | a | b |\n> | --- | --- |\n> | 1 | 2 |";
+        let md_eof_q = Markdown::parse(eof_q);
+        let (out_eof_q, c_eof_q) =
+            apply(eof_q, plan_exit_table_below(eof_q, md_eof_q.tables[0].clone(), "\n"));
+        assert_eq!(out_eof_q, "> | a | b |\n> | --- | --- |\n> | 1 | 2 |\n>\n> ");
+        assert_eq!(c_eof_q, out_eof_q.len());
     }
 }

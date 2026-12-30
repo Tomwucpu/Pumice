@@ -30,6 +30,11 @@ pub fn plan_selection_erase(
     opts: EditOptions,
     insert_text: &str,
 ) -> Option<EditPlan> {
+    if let Some(plan) =
+        crate::table::plan_cross_table_selection_edit(text, sel, md, opts.inline_math, insert_text)
+    {
+        return Some(plan);
+    }
     list_plan_selection_erase(text, sel, md, opts, insert_text)
 }
 
@@ -59,7 +64,7 @@ pub fn plan_erase_with(
     let r = sel.range();
     let at = r.start;
     if !r.is_empty() {
-        if let Some(plan) = list_plan_selection_erase(text, sel, md, opts, "") {
+        if let Some(plan) = plan_selection_erase(text, sel, md, opts, "") {
             return Some(plan);
         }
         return Some(replace(r, ""));
@@ -294,10 +299,30 @@ pub fn plan_erase_with(
                     let (at_bof, blank_before) = count_blank_lines_before(text, at);
                     if scan < text.len() {
                         // 文首唯一空段（`\n\nb` 在 L0）：同时移除分隔换行，落到正文起点。
-                        if at_bof && blank_before == 0 && nl_count == 2 {
-                            return Some(edit(at..at + nl_len * 2, "", at));
+                        let del_end = if at_bof && blank_before == 0 && nl_count == 2 {
+                            at + nl_len * 2
+                        } else {
+                            at + nl_len
+                        };
+                        // 若删除本空段后紧邻下一块为表格，光标精准落入 `(0, 0)` 单元格正文起点。
+                        if del_end == scan
+                            && let Some(tbl) = md.tables.iter().find(|t| {
+                                t.start >= scan
+                                    && text
+                                        .get(scan..t.start)
+                                        .is_some_and(|lead| lead.bytes().all(|b| b == b' ' || b == b'\t'))
+                            })
+                        {
+                            let spans = crate::Table::raw_cell_spans_with(
+                                &text[tbl.clone()],
+                                opts.inline_math,
+                            );
+                            if let Some(first_rel) = spans.first().and_then(|r| r.first()) {
+                                let caret = at + (tbl.start - scan) + first_rel.start;
+                                return Some(edit(at..del_end, "", caret));
+                            }
                         }
-                        return Some(edit(at..at + nl_len, "", at));
+                        return Some(edit(at..del_end, "", at));
                     }
                     // 文末空行段：保留单个尾换行空文件不误删；2+ 换行或非文首单换行精确消除 1 行。
                     if at == 0 && nl_count <= 1 {
@@ -772,6 +797,40 @@ pub fn plan_erase_with(
                             }
                             if let Some(prev_i) = prev_nonblank {
                                 let prev_line = &doc.lines[prev_i];
+                                // 同引用层内紧邻表格下方的普通段落行首退格：将整段（含软折行）合并追加到表格最后一格末尾。
+                                if gap_count <= 1
+                                    && prev_line.end > prev_line.start
+                                    && md.heading_prefix_range(start, line_no_cr).is_none()
+                                    && let Some(tbl) = md.tables.iter().find(|t| {
+                                        t.start <= prev_line.end - 1 && prev_line.end - 1 < t.end
+                                    })
+                                    && let Some(para) = md.blocks.iter().find(|b| {
+                                        b.kind == BlockKind::Paragraph
+                                            && b.range.start <= at
+                                            && at < b.range.end
+                                    })
+                                {
+                                    let para_raw_end = para.range.end.min(text.len());
+                                    let para_body_end = at
+                                        + text[at..para_raw_end]
+                                            .trim_end_matches(['\r', '\n'])
+                                            .len();
+                                    let para_text = collect_quoted_paragraph_text(
+                                        &text[at..para_body_end],
+                                        qd,
+                                    );
+                                    if let Some((next_tbl, caret)) =
+                                        crate::Table::append_to_last_cell_in_source(
+                                            &text[tbl.clone()],
+                                            tbl.start,
+                                            &para_text,
+                                            opts.inline_math,
+                                        )
+                                    {
+                                        let trimmed = next_tbl.trim_end_matches(['\r', '\n']);
+                                        return Some(edit(tbl.start..para_body_end, trimmed, caret));
+                                    }
+                                }
                                 let prev_is_alert =
                                     md.alert_on_line(prev_line.start, prev_line.raw_end).is_some();
                                 let prev_is_atomic = prev_line.end > prev_line.start
@@ -918,7 +977,10 @@ pub fn plan_erase_with(
                                 .iter()
                                 .find(|t| t.start <= prev_probe && prev_probe < t.end)
                             {
-                                let spans = crate::Table::raw_cell_spans(&text[tbl.clone()]);
+                                let spans = crate::Table::raw_cell_spans_with(
+                                    &text[tbl.clone()],
+                                    opts.inline_math,
+                                );
                                 let caret = spans
                                     .last()
                                     .and_then(|row| row.last())
@@ -961,6 +1023,34 @@ pub fn plan_erase_with(
                         nl_count += 1;
                         scan -= nl_len;
                     }
+                    if nl_count == 1
+                        && scan > 0
+                        && let Some(tbl) = md
+                            .tables
+                            .iter()
+                            .find(|t| t.start <= scan - 1 && scan - 1 < t.end)
+                        && let Some(para) = md.blocks.iter().find(|b| {
+                            b.kind == BlockKind::Paragraph
+                                && b.range.start <= at
+                                && at < b.range.end
+                        })
+                    {
+                        let para_raw_end = para.range.end.min(text.len());
+                        let para_body_end =
+                            at + text[at..para_raw_end].trim_end_matches(['\r', '\n']).len();
+                        let para_text = &text[at..para_body_end];
+                        if let Some((next_tbl, caret)) =
+                            crate::Table::append_to_last_cell_in_source(
+                                &text[tbl.clone()],
+                                tbl.start,
+                                para_text,
+                                opts.inline_math,
+                            )
+                        {
+                            let trimmed = next_tbl.trim_end_matches(['\r', '\n']);
+                            return Some(edit(tbl.start..para_body_end, trimmed, caret));
+                        }
+                    }
                     if nl_count == 2 {
                         // 上方紧邻水平分割线 `---`：退格删除分割线而非把 `---` 拼到正文前。
                         let prev_line_start = before[..scan].rfind('\n').map_or(0, |i| i + 1);
@@ -999,7 +1089,34 @@ pub fn plan_erase_with(
                                 .iter()
                                 .find(|t| t.start <= prev_probe && prev_probe < t.end)
                             {
-                                let spans = crate::Table::raw_cell_spans(&text[tbl.clone()]);
+                                // 表后普通非空段落行首退格：将整段（含软折行）合并追加至表格最后一格末尾。
+                                if let Some(para) = md.blocks.iter().find(|b| {
+                                    b.kind == BlockKind::Paragraph
+                                        && b.range.start <= at
+                                        && at < b.range.end
+                                }) {
+                                    let para_raw_end = para.range.end.min(text.len());
+                                    let para_body_end = at
+                                        + text[at..para_raw_end]
+                                            .trim_end_matches(['\r', '\n'])
+                                            .len();
+                                    let para_text = &text[at..para_body_end];
+                                    if let Some((next_tbl, caret)) =
+                                        crate::Table::append_to_last_cell_in_source(
+                                            &text[tbl.clone()],
+                                            tbl.start,
+                                            para_text,
+                                            opts.inline_math,
+                                        )
+                                    {
+                                        let trimmed = next_tbl.trim_end_matches(['\r', '\n']);
+                                        return Some(edit(tbl.start..para_body_end, trimmed, caret));
+                                    }
+                                }
+                                let spans = crate::Table::raw_cell_spans_with(
+                                    &text[tbl.clone()],
+                                    opts.inline_math,
+                                );
                                 let caret = spans
                                     .last()
                                     .and_then(|row| row.last())
@@ -1110,6 +1227,39 @@ pub fn plan_delete(text: &str, sel: Selection, md: &Markdown) -> Option<EditPlan
     plan_erase(text, sel, md, true)
 }
 
+/// 从引用块内段落切片（首行已跳过 `>` 前缀）提取纯正文，剥离续行至多 `quote_depth` 层 `>` 前缀。
+fn collect_quoted_paragraph_text(slice: &str, quote_depth: usize) -> String {
+    let mut lines = slice.split('\n');
+    let mut out = String::with_capacity(slice.len());
+    if let Some(first) = lines.next() {
+        out.push_str(first.trim_end_matches('\r'));
+    }
+    for cont in lines {
+        out.push('\n');
+        let line = cont.trim_end_matches('\r');
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        for _ in 0..quote_depth {
+            let mut spaces = 0;
+            let mut j = i;
+            while j < bytes.len() && bytes[j] == b' ' && spaces < 3 {
+                j += 1;
+                spaces += 1;
+            }
+            if bytes.get(j) != Some(&b'>') {
+                break;
+            }
+            j += 1;
+            if matches!(bytes.get(j), Some(b' ' | b'\t')) {
+                j += 1;
+            }
+            i = j;
+        }
+        out.push_str(&line[i..]);
+    }
+    out
+}
+
 /// 按词删除（`Ctrl+Backspace` / `Ctrl+Delete`），实时模式下自动钳制在 `live_content_start` 内不误删隐藏前缀。
 pub fn plan_erase_word_with(
     text: &str,
@@ -1120,7 +1270,7 @@ pub fn plan_erase_word_with(
 ) -> Option<EditPlan> {
     let r = sel.range();
     if !r.is_empty() {
-        if let Some(plan) = list_plan_selection_erase(text, sel, md, opts, "") {
+        if let Some(plan) = plan_selection_erase(text, sel, md, opts, "") {
             return Some(plan);
         }
         return Some(replace(r, ""));
@@ -1512,5 +1662,143 @@ mod tests {
             .expect("同段懒续行补齐应在下一兄弟列表项前停止"),
         );
         assert_eq!(out_sib, "- a\n  \n  a\n- b");
+    }
+
+    #[test]
+    fn table_adjacent_paragraph_backspace_and_preceding_delete_match_typora() {
+        let md_opts = MarkdownOptions::all();
+        let edit_opts = EditOptions {
+            inline_math: true,
+            ..EditOptions::default()
+        };
+        let apply = |src: &str, plan: EditPlan| -> (String, usize) {
+            let mut out = src.to_owned();
+            out.replace_range(plan.range, &plan.replacement);
+            (out, plan.selection.head)
+        };
+
+        // 1. 表后常规空行分隔的多行含 `|` 段落行首 Backspace → 整段并入末格，光标位于 `2|hello`。
+        let std_doc = "| A | B |\n| --- | --- |\n| 1 | 2 |\n\nhello|x\nworld\n\nnext";
+        let md_std = Markdown::parse_with(std_doc, md_opts);
+        let at_hello = std_doc.find("hello").unwrap();
+        let p_std = plan_erase_with(std_doc, Selection::caret(at_hello), &md_std, false, edit_opts.clone())
+            .expect("表后段落行首退格应并入末格");
+        let (out_std, caret_std) = apply(std_doc, p_std);
+        assert_eq!(
+            out_std,
+            "| A | B |\n| --- | --- |\n| 1 | 2hello\\|x<br>world |\n\nnext"
+        );
+        assert_eq!(&out_std[caret_std - 1..caret_std + 5], "2hello");
+
+        // 2. 无空行紧邻最简表格的段落行首 Backspace → 并入末格。
+        let tight_doc = "a | b\n- | -\n1 | 2\n紧邻段落";
+        let md_tight = Markdown::parse_with(tight_doc, md_opts);
+        let at_tight = tight_doc.find("紧邻段落").unwrap();
+        let p_tight = plan_erase_with(
+            tight_doc,
+            Selection::caret(at_tight),
+            &md_tight,
+            false,
+            edit_opts.clone(),
+        )
+        .expect("无空行紧邻表格段落行首退格应并入末格");
+        let (out_tight, caret_tight) = apply(tight_doc, p_tight);
+        assert_eq!(out_tight, "a | b\n- | -\n1 | 2紧邻段落");
+        assert_eq!(&out_tight[..caret_tight], "a | b\n- | -\n1 | 2");
+
+        // 3. 引用块内表后段落（含软折行）行首 Backspace → 并入引用内表格末格。
+        let q_doc = "> | A | B |\n> | --- | --- |\n> | 1 | 2 |\n>\n> line1\n> line2\n>\n> tail";
+        let md_q = Markdown::parse_with(q_doc, md_opts);
+        let at_q = q_doc.find("line1").unwrap();
+        let p_q = plan_erase_with(q_doc, Selection::caret(at_q), &md_q, false, edit_opts.clone())
+            .expect("引用内表后段落退格应并入末格");
+        let (out_q, caret_q) = apply(q_doc, p_q);
+        assert_eq!(
+            out_q,
+            "> | A | B |\n> | --- | --- |\n> | 1 | 2line1<br>line2 |\n>\n> tail"
+        );
+        assert_eq!(&out_q[caret_q - 1..caret_q + 5], "2line1");
+
+        // 4. 表后欠列末行并入最后一列。
+        let short_doc = "| A | B | C |\n| --- | --- | --- |\n| 1 |\n\nmerged";
+        let md_short = Markdown::parse_with(short_doc, md_opts);
+        let at_short = short_doc.find("merged").unwrap();
+        let p_short = plan_erase_with(
+            short_doc,
+            Selection::caret(at_short),
+            &md_short,
+            false,
+            edit_opts.clone(),
+        )
+        .unwrap();
+        let (out_short, caret_short) = apply(short_doc, p_short);
+        assert_eq!(
+            crate::Table::parse(&out_short).unwrap().rows[1],
+            vec!["1", "", "merged"]
+        );
+        assert_eq!(&out_short[caret_short..caret_short + 6], "merged");
+
+        // 5. 表后标题/列表项先按既有规则降级/解包，再按一次 Backspace 才并入末格。
+        let heading_after = "| A | B |\n| --- | --- |\n| 1 | 2 |\n\n# 标题";
+        let md_h = Markdown::parse_with(heading_after, md_opts);
+        let at_h = heading_after.find("标题").unwrap();
+        let p_h1 = plan_erase_with(heading_after, Selection::caret(at_h), &md_h, false, edit_opts.clone())
+            .unwrap();
+        let (out_h1, c_h1) = apply(heading_after, p_h1);
+        assert_eq!(out_h1, "| A | B |\n| --- | --- |\n| 1 | 2 |\n\n标题");
+        let md_h2 = Markdown::parse_with(&out_h1, md_opts);
+        let p_h2 =
+            plan_erase_with(&out_h1, Selection::caret(c_h1), &md_h2, false, edit_opts.clone())
+                .unwrap();
+        let (out_h2, _) = apply(&out_h1, p_h2);
+        assert_eq!(out_h2, "| A | B |\n| --- | --- |\n| 1 | 2标题 |");
+
+        // 6. 表前空段按 Delete → 删除空段且光标精准落入 `(0, 0)` 正文起点；非空段行尾 Delete 无操作。
+        let empty_before = "\n\n| A | B |\n| --- | --- |\n| 1 | 2 |";
+        let md_eb = Markdown::parse_with(empty_before, md_opts);
+        let p_eb = plan_erase_with(empty_before, Selection::caret(0), &md_eb, true, edit_opts.clone())
+            .unwrap();
+        let (out_eb, c_eb) = apply(empty_before, p_eb);
+        assert_eq!(out_eb, "| A | B |\n| --- | --- |\n| 1 | 2 |");
+        assert_eq!(c_eb, out_eb.find('A').unwrap());
+
+        let mid_empty = "prev\n\n\n| A | B |\n| --- | --- |\n| 1 | 2 |";
+        let md_me = Markdown::parse_with(mid_empty, md_opts);
+        let p_me = plan_erase_with(mid_empty, Selection::caret(6), &md_me, true, edit_opts.clone())
+            .unwrap();
+        let (out_me, c_me) = apply(mid_empty, p_me);
+        assert_eq!(out_me, "prev\n\n| A | B |\n| --- | --- |\n| 1 | 2 |");
+        assert_eq!(c_me, out_me.find('A').unwrap());
+
+        let non_empty_before = "prev\n\n| A | B |\n| --- | --- |\n| 1 | 2 |";
+        let md_neb = Markdown::parse_with(non_empty_before, md_opts);
+        let p_neb = plan_erase_with(
+            non_empty_before,
+            Selection::caret(4),
+            &md_neb,
+            true,
+            edit_opts.clone(),
+        )
+        .unwrap();
+        let (out_neb, c_neb) = apply(non_empty_before, p_neb);
+        assert_eq!(out_neb, non_empty_before);
+        assert_eq!(c_neb, 4);
+
+        // 7. 跨表格边界选区经 `plan_selection_erase` 删除与覆写均保护表格结构。
+        let cross_doc = "pre text\n\n| A | B |\n| --- | --- |\n| 1 | 2 |";
+        let md_cross = Markdown::parse_with(cross_doc, md_opts);
+        let s = cross_doc.find("text").unwrap();
+        let e = cross_doc.find('A').unwrap() + 1;
+        let p_cross = plan_selection_erase(
+            cross_doc,
+            Selection { anchor: s, head: e },
+            &md_cross,
+            edit_opts,
+            "Z",
+        )
+        .unwrap();
+        let (out_cross, c_cross) = apply(cross_doc, p_cross);
+        assert_eq!(out_cross, "pre Z\n\n|  | B |\n| --- | --- |\n| 1 | 2 |");
+        assert_eq!(c_cross, s + 1);
     }
 }

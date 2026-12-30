@@ -219,6 +219,24 @@ impl EntityInputHandler for EditorView {
             self.replace_with_selection(range, &inserted, after, cx);
             return;
         }
+        // 跨表格边界/容器的非空选区多字符 IME 覆写：走结构感知选区保护并同步表格态。
+        if !self.editor.source && !self.editor.is_large_plain_mode() && !range.is_empty() {
+            let full_text = self.editor.doc.snapshot().to_string();
+            if let Some(struct_plan) = pumice_core::plan_selection_erase(
+                &full_text,
+                Selection {
+                    anchor: range.start,
+                    head: range.end,
+                },
+                &self.editor.parsed,
+                self.effective_edit_options(),
+                text,
+            ) {
+                self.apply_plan(struct_plan, cx);
+                crate::features::table::sync_table_after_selection_change(self);
+                return;
+            }
+        }
         // 实时模式多字符 IME 落字到可见空段且下一行非空时，自动补 1 个同容器分隔空行。
         if !self.editor.source
             && !self.editor.is_large_plain_mode()

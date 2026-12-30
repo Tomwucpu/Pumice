@@ -14,8 +14,8 @@ use pumice_core::{Alignment, Markdown, Selection};
 use crate::ui::theme::{EditorScale, Theme};
 
 pub use actions::{
-    TableCopyMode, clear_grid_selection, grid_commit, grid_copy_as, grid_copy_table,
-    grid_delete_table, grid_enter_down, grid_escape, grid_insert_column_after,
+    TableCopyMode, clear_grid_selection, grid_backspace_at_cell_start, grid_commit, grid_copy_as,
+    grid_copy_table, grid_delete_table, grid_enter_down, grid_escape, grid_insert_column_after,
     grid_insert_column_before, grid_insert_line_break, grid_insert_row_above,
     grid_insert_row_below, grid_leave, grid_move_column_left, grid_move_column_right,
     grid_move_row_down, grid_move_row_up, grid_paste_text, grid_reformat_table,
@@ -82,6 +82,10 @@ pub trait TableHost: Sized + 'static {
         cx: &mut Context<Self>,
     );
     fn delete_table_range(&mut self, range: Range<usize>, cx: &mut Context<Self>);
+    /// 末行按 `Enter` 退出表格到下方可见块（若表格处于文末则自动在表后新建可见空段并退出表格态）。
+    fn exit_table_below(&mut self, table_range: Range<usize>, cx: &mut Context<Self>);
+    /// 在 `(0, 0)` 且整表为空时按 `Backspace` 智能删除整张表并将光标落至目标邻块。
+    fn delete_whole_table_smart(&mut self, table_range: Range<usize>, cx: &mut Context<Self>);
     fn set_caret(&mut self, offset: usize);
     fn set_selection(&mut self, selection: Selection, reveal: bool);
     fn reveal_offset(&mut self, offset: usize);

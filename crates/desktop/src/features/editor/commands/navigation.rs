@@ -1069,7 +1069,11 @@ impl EditorView {
         if let Some(span) = self.active_cell_span_containing(&range) {
             if range.is_empty() {
                 let head = range.start.clamp(span.start, span.end);
-                if (!forward && head <= span.start) || (forward && head >= span.end) {
+                if !forward && head <= span.start {
+                    table::grid_backspace_at_cell_start(self, cx);
+                    return;
+                }
+                if forward && head >= span.end {
                     return;
                 }
                 let other = self.editor.doc.grapheme(head, forward).clamp(span.start, span.end);
@@ -1250,6 +1254,9 @@ impl EditorView {
         } else {
             self.replace(range, "", cx);
         }
+        if !self.editor.source {
+            table::sync_table_after_selection_change(self);
+        }
     }
 
     pub(in super::super) fn erase_word(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -1261,7 +1268,11 @@ impl EditorView {
         if let Some(span) = self.active_cell_span_containing(&range) {
             if range.is_empty() {
                 let head = range.start.clamp(span.start, span.end);
-                if (!forward && head <= span.start) || (forward && head >= span.end) {
+                if !forward && head <= span.start {
+                    table::grid_backspace_at_cell_start(self, cx);
+                    return;
+                }
+                if forward && head >= span.end {
                     return;
                 }
                 let other = self
@@ -1305,10 +1316,14 @@ impl EditorView {
                     "",
                 ) {
                     self.apply_plan(plan, cx);
+                    table::sync_table_after_selection_change(self);
                     return;
                 }
             }
             self.replace(range, "", cx);
+            if !self.editor.source {
+                table::sync_table_after_selection_change(self);
+            }
             return;
         }
         if self.editor.source {
@@ -1328,6 +1343,7 @@ impl EditorView {
             self.effective_edit_options(),
         ) {
             self.apply_plan(plan, cx);
+            table::sync_table_after_selection_change(self);
         }
     }
 }

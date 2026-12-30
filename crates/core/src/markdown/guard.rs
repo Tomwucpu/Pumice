@@ -203,6 +203,237 @@ pub(super) fn inject_empty_list_sentinels<'a>(
     (Cow::Owned(out), EmptyListSentinelMap { ins_orig })
 }
 
+struct TableBreakPatch {
+    /// 注入分隔串在扩展文本中的起始偏移。
+    aug_start: usize,
+    /// 注入点在原始输入中的锚点偏移。
+    orig_pos: usize,
+    /// 注入分隔串字节长度。
+    ins_len: usize,
+    /// 截至当前条目（含）的累计注入字节数。
+    cum_ins: usize,
+}
+
+/// 表格收束哨兵偏移回映表（`O(log K)`），并维护原始行号平移以同步代码块闭区间与数学守护行。
+pub(super) struct TableBreakMap {
+    patches: Vec<TableBreakPatch>,
+    /// 每个哨兵插入点所在的原始行号（严格递增，每处恰好插入 1 个 `\n`）。
+    inserted_orig_lines: Vec<usize>,
+}
+
+impl TableBreakMap {
+    pub(super) fn identity() -> Self {
+        Self {
+            patches: Vec::new(),
+            inserted_orig_lines: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn map_offset(&self, aug_off: usize) -> usize {
+        if self.patches.is_empty() {
+            return aug_off;
+        }
+        let idx = self
+            .patches
+            .partition_point(|e| e.aug_start + e.ins_len <= aug_off);
+        let prev_cum = idx.checked_sub(1).map_or(0, |i| self.patches[i].cum_ins);
+        if let Some(entry) = self.patches.get(idx)
+            && aug_off > entry.aug_start
+        {
+            return entry.orig_pos;
+        }
+        aug_off.saturating_sub(prev_cum)
+    }
+
+    #[inline]
+    pub(super) fn map_span(&self, aug_range: Span) -> Span {
+        self.map_offset(aug_range.start)..self.map_offset(aug_range.end)
+    }
+
+    #[inline]
+    pub(super) fn shift_line(&self, orig_line: usize) -> usize {
+        if self.inserted_orig_lines.is_empty() {
+            return orig_line;
+        }
+        orig_line
+            + self
+                .inserted_orig_lines
+                .partition_point(|&ins_line| ins_line <= orig_line)
+    }
+
+    pub(super) fn shift_line_ranges<'a>(
+        &self,
+        ranges: &'a [(usize, usize)],
+    ) -> Cow<'a, [(usize, usize)]> {
+        if self.inserted_orig_lines.is_empty() || ranges.is_empty() {
+            return Cow::Borrowed(ranges);
+        }
+        Cow::Owned(
+            ranges
+                .iter()
+                .map(|&(open, close)| (self.shift_line(open), self.shift_line(close)))
+                .collect(),
+        )
+    }
+}
+
+/// 为紧跟 GFM 表格且在行内代码/行内公式之外不含未转义 `|` 的续行注入隐形分隔哨兵：
+/// - 顶层或列表内注入 `\n`；引用块同层内注入 `>...\n` 保持外层引用不断裂；
+/// - 99% 无紧邻无竖线续行的文档直接走零拷贝快路径 `Cow::Borrowed`。
+pub(super) fn inject_table_break_sentinels<'a>(
+    input: &'a str,
+    closed_code_ranges: &[(usize, usize)],
+    options: Options,
+    inline_math: bool,
+) -> (Cow<'a, str>, TableBreakMap) {
+    if !input.contains('|') || !input.contains('-') {
+        return (Cow::Borrowed(input), TableBreakMap::identity());
+    }
+
+    let in_closed_code = |rel_line: usize| -> bool {
+        let i = closed_code_ranges.partition_point(|&(_, close)| close < rel_line);
+        closed_code_ranges
+            .get(i)
+            .is_some_and(|&(open, _)| open <= rel_line)
+    };
+
+    // 1. 轻量 O(N) 预扫描：仅当存在「分隔行之后紧跟非空且不含有效 `|` 的行」时才进入精确阶段。
+    let mut line_starts: Vec<usize> = Vec::new();
+    let mut lines: Vec<&str> = Vec::new();
+    let mut pos = 0usize;
+    for raw in input.split_inclusive('\n') {
+        line_starts.push(pos);
+        lines.push(raw.trim_end_matches(['\r', '\n']));
+        pos += raw.len();
+    }
+
+    let mut has_candidate = false;
+    let mut i = 1usize;
+    while i < lines.len() {
+        if !in_closed_code(i) && crate::table::is_table_delimiter_line(lines[i]) {
+            let (_, qd) = crate::table::scan_delimiter_container_prefix(lines[i]);
+            let mut j = i + 1;
+            while j < lines.len() {
+                if in_closed_code(j) {
+                    break;
+                }
+                let body = lines[j];
+                let prefix_len = crate::table::strip_row_container_prefix(body, qd);
+                let stripped = &body[prefix_len..];
+                if stripped.trim().is_empty() {
+                    break;
+                }
+                if !crate::table::line_has_table_pipe(stripped, inline_math) {
+                    has_candidate = true;
+                    break;
+                }
+                j += 1;
+            }
+            if has_candidate {
+                break;
+            }
+            i = j;
+        }
+        i += 1;
+    }
+    if !has_candidate {
+        return (Cow::Borrowed(input), TableBreakMap::identity());
+    }
+
+    // 2. 精确阶段：借助 pulldown_cmark 定位真实 Tag::Table，并在首个无有效 `|` 的数据行前注入分隔哨兵。
+    let mut insertions: Vec<(usize, String)> = Vec::new();
+    let mut current: Cow<'a, str> = Cow::Borrowed(input);
+    let mut map = TableBreakMap::identity();
+
+    for _round in 0..8 {
+        let mut new_ins: Vec<(usize, String)> = Vec::new();
+        for (event, range) in Parser::new_ext(current.as_ref(), options).into_offset_iter() {
+            if !matches!(event, Event::Start(Tag::Table(_))) {
+                continue;
+            }
+            let Some(tbl_src) = current.get(range.clone()) else {
+                continue;
+            };
+            let tbl_lines = crate::table::split_line_bounds(tbl_src);
+            if tbl_lines.len() < 3 {
+                continue;
+            }
+            let (l1_s, l1_e) = tbl_lines[1];
+            let (_, table_qd) =
+                crate::table::scan_delimiter_container_prefix(&tbl_src[l1_s..l1_e]);
+
+            for &(ls, le) in &tbl_lines[2..] {
+                let row_line = &tbl_src[ls..le];
+                let prefix_len = crate::table::strip_row_container_prefix(row_line, table_qd);
+                let stripped = &row_line[prefix_len..];
+                if !crate::table::line_has_table_pipe(stripped, inline_math) {
+                    let cur_pos = range.start + ls;
+                    let orig_pos = map.map_offset(cur_pos);
+                    let row_qd = crate::list::quote_depth_of(row_line);
+                    let shared_qd = table_qd.min(row_qd);
+                    let sentinel = if shared_qd == 0 {
+                        "\n".to_owned()
+                    } else {
+                        format!(
+                            "{}\n",
+                            std::iter::repeat_n(">", shared_qd)
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        )
+                    };
+                    new_ins.push((orig_pos, sentinel));
+                    break;
+                }
+            }
+        }
+
+        if new_ins.is_empty() {
+            break;
+        }
+
+        let prev_len = insertions.len();
+        insertions.extend(new_ins);
+        insertions.sort_by_key(|(p, _)| *p);
+        insertions.dedup_by_key(|(p, _)| *p);
+        if insertions.len() == prev_len {
+            break;
+        }
+
+        let extra: usize = insertions.iter().map(|(_, s)| s.len()).sum();
+        let mut rebuilt = String::with_capacity(input.len() + extra);
+        let mut patches = Vec::with_capacity(insertions.len());
+        let mut inserted_orig_lines = Vec::with_capacity(insertions.len());
+        let mut prev = 0usize;
+        let mut cum = 0usize;
+        for (orig_pos, sentinel) in &insertions {
+            rebuilt.push_str(&input[prev..*orig_pos]);
+            let aug_start = rebuilt.len();
+            rebuilt.push_str(sentinel);
+            cum += sentinel.len();
+            patches.push(TableBreakPatch {
+                aug_start,
+                orig_pos: *orig_pos,
+                ins_len: sentinel.len(),
+                cum_ins: cum,
+            });
+            let orig_line = line_starts
+                .partition_point(|&ls| ls <= *orig_pos)
+                .saturating_sub(1);
+            inserted_orig_lines.push(orig_line);
+            prev = *orig_pos;
+        }
+        rebuilt.push_str(&input[prev..]);
+        current = Cow::Owned(rebuilt);
+        map = TableBreakMap {
+            patches,
+            inserted_orig_lines,
+        };
+    }
+
+    (current, map)
+}
+
 struct FenceCandidate {
     /// 相对于 `source` 的行索引。
     rel_line: usize,

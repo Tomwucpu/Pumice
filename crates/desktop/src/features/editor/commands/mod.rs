@@ -48,9 +48,9 @@ impl EditorView {
         let mut scroll = self.editor.list.logical_scroll_top();
         let next_range = range.start..range.start + text.len();
         self.replace_with(range, text, Some(next_range), None, false, false, cx);
-        let max_row = self.editor.rows.count(&self.editor.doc).saturating_sub(1);
-        if scroll.item_ix > max_row {
-            scroll.item_ix = max_row;
+        let max_item = self.editor.list_len().saturating_sub(1);
+        if scroll.item_ix > max_item {
+            scroll.item_ix = max_item;
             scroll.offset_in_item = px(0.);
         }
         self.editor.list.scroll_to(scroll);
@@ -76,9 +76,9 @@ impl EditorView {
             false,
             cx,
         );
-        let max_row = self.editor.rows.count(&self.editor.doc).saturating_sub(1);
-        if scroll.item_ix > max_row {
-            scroll.item_ix = max_row;
+        let max_item = self.editor.list_len().saturating_sub(1);
+        if scroll.item_ix > max_item {
+            scroll.item_ix = max_item;
             scroll.offset_in_item = px(0.);
         }
         self.editor.list.scroll_to(scroll);
@@ -178,8 +178,8 @@ impl EditorView {
         true
     }
 
-    /// 表格单格内局部编辑：直接修改主 `Document` 字节区间并同步平移 `selected.end` / `active_span`，
-    /// 保持 `locked_widths` 不变，避免每次键入重排整张表格。
+    /// 表格单格内局部编辑：经由 `Table::edit_cell_in_source` 计算安全补丁（含最简表格最小改动保活、
+    /// 欠列行物化与格尾反斜杠防护），保持 `locked_widths` 不变并同步 `active_span`。
     pub(crate) fn replace_cell_span(
         &mut self,
         range: Range<usize>,
@@ -188,18 +188,52 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         let mut scroll = self.editor.list.logical_scroll_top();
+        let mut patch_range = range;
+        let mut patch_text: std::borrow::Cow<'_, str> = std::borrow::Cow::Borrowed(text);
+        let mut next_selection = selection;
+        let mut table_delta = text.len() as isize - patch_range.len() as isize;
+
+        if !self.editor.source
+            && let Some(sel) = self.table.selected
+            && sel.end <= self.editor.doc.len()
+        {
+            let table_source = self.editor.doc.slice(sel.start..sel.end);
+            if let Some(cell_edit) = pumice_core::Table::edit_cell_in_source(
+                &table_source,
+                sel.start,
+                sel.head.0,
+                sel.head.1,
+                patch_range.clone(),
+                text,
+                self.markdown_options.inline_math,
+            ) {
+                patch_range = cell_edit.patch_range;
+                patch_text = std::borrow::Cow::Owned(cell_edit.replacement);
+                next_selection = Selection::caret(cell_edit.next_caret);
+                table_delta = cell_edit.table_delta;
+            }
+        }
+
         let updated_table = self.table.selected.map(|sel| {
-            let delta = text.len() as isize - range.len() as isize;
-            let next_end = (sel.end as isize + delta).max(sel.start as isize) as usize;
+            let next_end = (sel.end as isize + table_delta).max(sel.start as isize) as usize;
             sel.start..next_end
         });
         self.editor.task_anim = None;
-        self.replace_with(range, text, updated_table, Some(selection), true, false, cx);
-        let max_row = self.editor.rows.count(&self.editor.doc).saturating_sub(1);
-        if scroll.item_ix > max_row {
-            scroll.item_ix = max_row;
+        self.replace_with(
+            patch_range,
+            patch_text.as_ref(),
+            updated_table,
+            Some(next_selection),
+            true,
+            false,
+            cx,
+        );
+        let max_item = self.editor.list_len().saturating_sub(1);
+        if scroll.item_ix > max_item {
+            scroll.item_ix = max_item;
             scroll.offset_in_item = px(0.);
         }
         self.editor.list.scroll_to(scroll);
+        table::sync_table_after_selection_change(self);
     }
 }

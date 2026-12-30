@@ -612,6 +612,35 @@ impl TableHost for EditorView {
         self.replace(range, "", cx);
     }
 
+    fn exit_table_below(&mut self, table_range: Range<usize>, cx: &mut Context<Self>) {
+        let edge = table_range.end.saturating_sub(1).min(self.editor.doc.len());
+        let line = self.editor.doc.line_at(edge);
+        if self.next_keyboard_line(line, true).is_some() {
+            self.table.preferred_x = None;
+            self.navigate_out_of_grid(table_range, true, true, false, cx);
+            return;
+        }
+        let text = self.editor.doc.snapshot().to_string();
+        let nl = self.newline();
+        let plan = pumice_core::plan_exit_table_below(&text, table_range, nl);
+        table::clear_grid_selection(self);
+        self.apply_plan(plan, cx);
+    }
+
+    fn delete_whole_table_smart(&mut self, table_range: Range<usize>, cx: &mut Context<Self>) {
+        if self.readonly {
+            return;
+        }
+        let text = self.editor.doc.snapshot().to_string();
+        let nl = self.newline();
+        let plan = pumice_core::plan_delete_whole_table(&text, table_range, &self.editor.parsed, nl);
+        table::clear_grid_selection(self);
+        self.apply_plan(plan, cx);
+        table::sync_table_after_selection_change(self);
+        self.normalize_live_caret();
+        cx.notify();
+    }
+
     fn set_caret(&mut self, offset: usize) {
         self.editor.selection = Selection::caret(offset);
     }
@@ -620,7 +649,13 @@ impl TableHost for EditorView {
         self.editor.selection = selection;
         self.editor.caret_on = true;
         if reveal {
-            self.editor.reveal(selection.head);
+            if !self.editor.source
+                && let Some(selected) = self.table.selected
+            {
+                self.reveal_keyboard_cell(selected.start, selected.head);
+            } else {
+                self.editor.reveal(selection.head);
+            }
         }
     }
 

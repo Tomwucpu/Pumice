@@ -1619,12 +1619,23 @@ impl Markdown {
             offset,
             &guarded.closed_code_ranges,
         );
-        let (masked, mut math) = super::math::prepare(
+        let (table_input, table_break_map) = super::guard::inject_table_break_sentinels(
             html_prep.masked.as_ref(),
+            &guarded.closed_code_ranges,
+            options,
+            markdown_options.inline_math,
+        );
+        let shifted_closed_code_ranges =
+            table_break_map.shift_line_ranges(&guarded.closed_code_ranges);
+        let shifted_skip_math_line = guarded
+            .skip_math_line
+            .map(|l| table_break_map.shift_line(l));
+        let (masked, mut math) = super::math::prepare(
+            table_input.as_ref(),
             0,
             options,
             super::math::MathParseOptions::from(markdown_options),
-            guarded.skip_math_line,
+            shifted_skip_math_line,
         );
         for formula in &mut math {
             for span in [
@@ -1633,7 +1644,7 @@ impl Markdown {
                 &mut formula.open,
                 &mut formula.close,
             ] {
-                let mapped = html_prep.map.map_span(span.clone());
+                let mapped = html_prep.map.map_span(table_break_map.map_span(span.clone()));
                 span.start = offset + mapped.start;
                 span.end = offset + mapped.end;
             }
@@ -1665,12 +1676,13 @@ impl Markdown {
         }
         let (parser_input, sentinel_map) = super::guard::inject_empty_list_sentinels(
             masked.as_ref(),
-            &guarded.closed_code_ranges,
+            shifted_closed_code_ranges.as_ref(),
             options,
         );
-        // 编辑守护、HTML 掩码和列表占位符会改变事件流，只有常规解析可以直接复用事件统计词数。
+        // 编辑守护、HTML 掩码、表格收束哨兵和列表占位符会改变事件流，只有常规解析可以直接复用事件统计词数。
         let mut word_collector = (editing_line.is_none()
             && matches!(html_prep.masked, Cow::Borrowed(_))
+            && matches!(table_input, Cow::Borrowed(_))
             && matches!(parser_input, Cow::Borrowed(_)))
         .then(|| {
             let mut collector = VisibleWordCollector::new(markdown_options.code_block_math);
@@ -1683,7 +1695,9 @@ impl Markdown {
         let parser = Parser::new_ext(parser_input.as_ref(), options);
         // 引用定义由解析器收集，不出现在普通事件流中。
         for (_, def) in parser.reference_definitions().iter() {
-            let mapped = html_prep.map.map_span(sentinel_map.map_span(def.span.clone()));
+            let mapped = html_prep.map.map_span(
+                table_break_map.map_span(sentinel_map.map_span(def.span.clone())),
+            );
             let def_start = offset + mapped.start;
             let def_end = offset + mapped.end;
             let trimmed_end = text
@@ -1723,7 +1737,11 @@ impl Markdown {
                 }
                 continue;
             }
-            let mapped = html_prep.map.map_span(mapped_sentinel.clone());
+            let mapped_table_break = table_break_map.map_span(mapped_sentinel.clone());
+            if raw_range.start < raw_range.end && mapped_table_break.is_empty() {
+                continue;
+            }
+            let mapped = html_prep.map.map_span(mapped_table_break);
             let range = offset + mapped.start..offset + mapped.end;
             if let Some(collector) = &mut word_collector {
                 collector.feed_event(&event, &range, text, &result.math);
@@ -4032,5 +4050,107 @@ mod tests {
         assert_eq!(parse_css_zoom("0.001%"), Some(IMAGE_ZOOM_MIN));
         assert_eq!(parse_css_zoom("-50%"), None);
         assert_eq!(parse_css_zoom("NaN"), None);
+    }
+
+    #[test]
+    fn table_terminates_before_non_pipe_lines_across_top_level_quotes_lists_and_inline_spans() {
+        let opts = MarkdownOptions::all();
+
+        // 1. 顶层标准表 + 紧邻富文本多行段落（含加粗、链接、行内公式）
+        let doc1 = "| A | B |\n| --- | --- |\n| 1 | 2 |\n紧邻**加粗**与[链接](https://a.com)和$x+y$\n第二行软折行\n";
+        let md1 = Markdown::parse_with(doc1, opts);
+        assert_eq!(md1.tables.len(), 1);
+        let t1 = crate::Table::parse_with(&doc1[md1.tables[0].clone()], true).unwrap();
+        assert_eq!(t1.rows, vec![vec!["A", "B"], vec!["1", "2"]]);
+        let p1_start = doc1.find("紧邻").unwrap();
+        assert!(md1.blocks.iter().any(|b| {
+            b.kind == BlockKind::Paragraph && b.range.start == p1_start && b.range.end > p1_start
+        }));
+        assert!(md1.styles.iter().any(|s| s.style == Style::Strong && s.range.start >= p1_start));
+        assert!(md1.links.iter().any(|l| l.range.start >= p1_start));
+        assert!(md1.math.iter().any(|m| m.range.start >= p1_start));
+
+        // 2. 仅表头表 + 紧邻段落
+        let doc2 = "| H1 | H2 |\n| --- | --- |\n表头后紧邻段落";
+        let md2 = Markdown::parse_with(doc2, opts);
+        assert_eq!(md2.tables.len(), 1);
+        assert_eq!(
+            crate::Table::parse(&doc2[md2.tables[0].clone()]).unwrap().rows,
+            vec![vec!["H1", "H2"]]
+        );
+        assert!(md2.blocks.iter().any(|b| b.kind == BlockKind::Paragraph));
+
+        // 3. 紧邻 `a \| b` / `` `x | y` `` / `$a | b$` 均收束表格；`$1 | $2` 仍保留为数据行
+        for trailing in [r"a \| b", "`x | y`", "$a | b$"] {
+            let doc = format!("a | b\n- | -\n1 | 2\n{trailing}\n");
+            let md = Markdown::parse_with(&doc, opts);
+            assert_eq!(md.tables.len(), 1, "trailing={trailing}");
+            assert_eq!(
+                crate::Table::parse_with(&doc[md.tables[0].clone()], true)
+                    .unwrap()
+                    .rows,
+                vec![vec!["a", "b"], vec!["1", "2"]],
+                "trailing={trailing}"
+            );
+            let pos = doc.find(trailing).unwrap();
+            assert!(
+                md.blocks.iter().any(|b| {
+                    b.kind == BlockKind::Paragraph && b.range.start <= pos && pos < b.range.end
+                }),
+                "trailing={trailing} 应另起段落"
+            );
+            if trailing == "$a | b$" {
+                assert!(
+                    md.math.iter().any(|m| m.range.start == pos),
+                    "`$a | b$` 段落应正确解析为行内公式"
+                );
+            }
+        }
+        let currency = "a | b\n- | -\n1 | 2\n$1 | $2\n";
+        let md_cur = Markdown::parse_with(currency, opts);
+        assert_eq!(
+            crate::Table::parse_with(&currency[md_cur.tables[0].clone()], true)
+                .unwrap()
+                .rows,
+            vec![vec!["a", "b"], vec!["1", "2"], vec!["$1", "$2"]]
+        );
+
+        // 4. 引用块内嵌套表格 + 紧邻引用段落：收束表格且外层引用块不断裂
+        let quoted = "> | A | B |\n> | --- | --- |\n> | 1 | 2 |\n> 引用内紧邻段落\n";
+        let md_q = Markdown::parse_with(quoted, opts);
+        assert_eq!(md_q.tables.len(), 1);
+        assert_eq!(md_q.quotes.len(), 1, "引用块不应被表格收束哨兵拆断");
+        assert_eq!(
+            crate::Table::parse(&quoted[md_q.tables[0].clone()])
+                .unwrap()
+                .rows,
+            vec![vec!["A", "B"], vec!["1", "2"]]
+        );
+        let q_para = quoted.find("引用内紧邻段落").unwrap();
+        assert!(md_q.blocks.iter().any(|b| {
+            b.kind == BlockKind::Paragraph && b.range.start <= q_para && q_para < b.range.end
+        }));
+
+        // 5. 列表内嵌套表格 + 紧邻列表子段
+        let listed = "- | A | B |\n  | --- | --- |\n  | 1 | 2 |\n  列表内紧邻子段\n";
+        let md_l = Markdown::parse_with(listed, opts);
+        assert_eq!(md_l.tables.len(), 1);
+        assert_eq!(md_l.items.len(), 1);
+        assert_eq!(
+            crate::Table::parse(&listed[md_l.tables[0].clone()])
+                .unwrap()
+                .rows,
+            vec![vec!["A", "B"], vec!["1", "2"]]
+        );
+        let l_para = listed.find("列表内紧邻子段").unwrap();
+        assert!(md_l.blocks.iter().any(|b| {
+            b.kind == BlockKind::Paragraph && b.range.start <= l_para && l_para < b.range.end
+        }));
+
+        // 6. 围栏代码块内伪表格不受哨兵影响
+        let fenced = "```md\na | b\n- | -\n1 | 2\nplain\n```\n";
+        let md_f = Markdown::parse_with(fenced, opts);
+        assert!(md_f.tables.is_empty());
+        assert_eq!(md_f.code_blocks.len(), 1);
     }
 }

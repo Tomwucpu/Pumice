@@ -145,6 +145,7 @@ impl EditorView {
                     "",
                 ) {
                     self.apply_plan(plan, cx);
+                    table::sync_table_after_selection_change(self);
                     return;
                 }
             }
@@ -606,6 +607,24 @@ impl EditorView {
         if plain {
             if let Some(text) = cx.read_from_clipboard().and_then(|data| data.text()) {
                 let range = self.editor.selection.range();
+                if !self.editor.source
+                    && !self.editor.is_large_plain_mode()
+                    && !range.is_empty()
+                {
+                    let full_text = self.editor.doc.snapshot().to_string();
+                    if let Some(plan) = pumice_core::plan_selection_erase(
+                        &full_text,
+                        self.editor.selection,
+                        &self.editor.parsed,
+                        self.effective_edit_options(),
+                        &text,
+                    ) {
+                        self.apply_plan(plan, cx);
+                        table::sync_table_after_selection_change(self);
+                        self.editor.focus.focus(window);
+                        return;
+                    }
+                }
                 if let Some((inserted, after)) =
                     self.protect_empty_closed_block_insert(&range, &text)
                 {
@@ -651,6 +670,23 @@ impl EditorView {
                 {
                     self.replace_selection_in_single_table(table_range, sel_range, &text, cx);
                     return;
+                }
+                if !self.editor.source
+                    && !self.editor.is_large_plain_mode()
+                    && !sel_range.is_empty()
+                {
+                    let full_text = self.editor.doc.snapshot().to_string();
+                    if let Some(plan) = pumice_core::plan_cross_table_selection_edit(
+                        &full_text,
+                        self.editor.selection,
+                        &self.editor.parsed,
+                        self.markdown_options.inline_math,
+                        &text,
+                    ) {
+                        self.apply_plan(plan, cx);
+                        table::sync_table_after_selection_change(self);
+                        return;
+                    }
                 }
                 if self.collapsed_html_selection_edit(&sel_range).is_some() {
                     self.replace(sel_range, &text, cx);

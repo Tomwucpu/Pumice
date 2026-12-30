@@ -170,7 +170,8 @@ impl EditorView {
         let after = selection_override.unwrap_or_else(|| Selection::caret(range.start + text.len()));
         let prev_top_offset = self.editor.top_offset();
         let prev_scroll = self.editor.list.logical_scroll_top();
-        let top_was_deleted = !range.is_empty()
+        let top_was_deleted = updated_table.is_none()
+            && !range.is_empty()
             && text.len() < range.len()
             && prev_top_offset >= range.start
             && prev_top_offset <= range.end;
@@ -669,6 +670,7 @@ impl EditorView {
                     text,
                 ) {
                     self.apply_plan(struct_plan, cx);
+                    table::sync_table_after_selection_change(self);
                     return;
                 }
             }
@@ -702,6 +704,7 @@ impl EditorView {
                         text,
                     ) {
                         self.apply_plan(struct_plan, cx);
+                        table::sync_table_after_selection_change(self);
                         return;
                     }
                 } else if !text.trim().is_empty() && !text.ends_with(['\r', '\n']) {
