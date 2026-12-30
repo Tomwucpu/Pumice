@@ -23,6 +23,20 @@ impl RasterBounds {
         Self::for_dpi(scale_factor, 8_000_000)
     }
 
+    /// 按显示缩放率构建图片与裸 `<svg>` 光栅化边界：`2.0x`–`3.0x` DPI 自适应，单边 <= 4096px，总像素 <= 8 MP。
+    pub fn picture_svg_for_dpi(scale_factor: f32) -> Self {
+        let dpi = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor
+        } else {
+            2.0
+        };
+        Self {
+            target_scale: dpi.clamp(2.0, 3.0),
+            max_edge_px: 4096.0,
+            max_pixels: 8_388_608,
+        }
+    }
+
     fn for_dpi(scale_factor: f32, max_pixels: u64) -> Self {
         let dpi = if scale_factor.is_finite() && scale_factor > 0.0 {
             scale_factor
@@ -190,6 +204,141 @@ fn system_font_candidates() -> Vec<PathBuf> {
     }
 }
 
+/// 仅为根 `<svg>` 补齐缺失的命名空间和继承前景色，由 SVG 自行解析 `currentColor`。
+pub(super) fn prepare_svg_source(raw: &str, fg_hex: Option<&str>) -> String {
+    let raw = raw.trim_start_matches('\u{feff}').trim();
+    let Some(svg_pos) = find_svg_open_tag_start(raw) else {
+        return raw.to_owned();
+    };
+    let tail = &raw[svg_pos..];
+    let Some(end) = super::html_parse::find_tag_end(tail) else {
+        return raw.to_owned();
+    };
+    let open_tag = tail[..end].trim_end();
+    let attr_end = open_tag.strip_suffix('/').unwrap_or(open_tag).len();
+    let (_, attrs) = super::html_parse::parse_open_tag(&tail[1..attr_end]);
+    let need_xmlns = !attrs.iter().any(|(name, _)| name == "xmlns");
+    let need_color = fg_hex.is_some() && !attrs.iter().any(|(name, _)| name == "color");
+    if !need_xmlns && !need_color {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len() + 56);
+    out.push_str(&raw[..svg_pos + attr_end]);
+    if need_xmlns {
+        out.push_str(r#" xmlns="http://www.w3.org/2000/svg""#);
+    }
+    if let Some(hex) = fg_hex
+        && need_color
+    {
+        out.push_str(" color=\"");
+        out.push_str(hex);
+        out.push('"');
+    }
+    out.push_str(&tail[attr_end..]);
+    out
+}
+
+fn find_svg_open_tag_start(raw: &str) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rel = raw[i..].find('<')?;
+        let pos = i + rel;
+        let tail = &raw[pos..];
+        if tail.starts_with("<!--") {
+            let end = tail[4..].find("-->")?;
+            i = pos + 4 + end + 3;
+            continue;
+        }
+        if tail.starts_with("<?") {
+            let end = tail[2..].find("?>")?;
+            i = pos + 2 + end + 2;
+            continue;
+        }
+        if tail.starts_with("<!") {
+            let end = super::html_parse::find_tag_end(tail)?;
+            i = pos + end + 1;
+            continue;
+        }
+        if tail.len() >= 4
+            && tail.as_bytes()[1..4].eq_ignore_ascii_case(b"svg")
+            && tail
+                .as_bytes()
+                .get(4)
+                .is_none_or(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
+        {
+            return Some(pos);
+        }
+        return None;
+    }
+    None
+}
+
+fn contains_svg_text_tag(bytes: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"<text";
+    let mut i = 0usize;
+    while i + NEEDLE.len() <= bytes.len() {
+        if bytes[i..i + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE)
+            && bytes
+                .get(i + NEEDLE.len())
+                .is_none_or(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// 规范化 `usvg::Tree::size()`：过滤非有限值/零值，并将极端超大逻辑尺寸等比压缩至 `IMAGE_DIM_MAX_PX` 以内。
+pub(super) fn normalize_svg_logical_size(raw_w: f32, raw_h: f32) -> Result<(f32, f32), String> {
+    let w = f64::from(raw_w);
+    let h = f64::from(raw_h);
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return Err("SVG 尺寸无效".to_owned());
+    }
+    let max_dim = w.max(h);
+    let limit = f64::from(pumice_core::IMAGE_DIM_MAX_PX);
+    if max_dim > limit {
+        let scale = limit / max_dim;
+        return Ok(((w * scale).max(1.0) as f32, (h * scale).max(1.0) as f32));
+    }
+    Ok((w.max(1.0) as f32, h.max(1.0) as f32))
+}
+
+/// 使用沙箱隔离的 `resvg::usvg` 配置光栅化任意 SVG 字节（裸 `<svg>`、本地 `.svg`、远程或 `data:image/svg+xml`）。
+///
+/// 禁用本地文件与外部 URL 资源解析，不执行脚本，按需加载白名单系统 CJK/等宽字体，并规范化异常逻辑尺寸。
+pub(super) fn rasterize_sandboxed_svg_bytes(
+    bytes: &[u8],
+    fg_hex: Option<&str>,
+    bounds: RasterBounds,
+    fonts: &mut FontState,
+) -> Result<(RasterizedImage, (f32, f32)), String> {
+    if bytes.is_empty() {
+        return Err("SVG 内容为空".to_owned());
+    }
+    if bytes.len() > pumice_storage::MAX_SVG_SOURCE_BYTES {
+        return Err("SVG 内容过大".to_owned());
+    }
+    if contains_svg_text_tag(bytes) {
+        fonts.ensure_cjk_font();
+    }
+    let tree = match std::str::from_utf8(bytes) {
+        Ok(text) => {
+            let prepared = prepare_svg_source(text, fg_hex);
+            resvg::usvg::Tree::from_str(&prepared, &fonts.options)
+                .map_err(|err| format!("SVG 解析失败：{err}"))?
+        }
+        Err(_) => resvg::usvg::Tree::from_data(bytes, &fonts.options)
+            .map_err(|err| format!("SVG 解析失败：{err}"))?,
+    };
+    let size = tree.size();
+    let (logical_w, logical_h) = normalize_svg_logical_size(size.width(), size.height())?;
+    let raster = rasterize_tree_to_render_image(&tree, logical_w, logical_h, bounds)?;
+    Ok((raster, (logical_w, logical_h)))
+}
+
 /// 将解析好的 `usvg::Tree` 光栅化为预乘直通 BGRA 的 GPUI `RenderImage`。
 pub(super) fn rasterize_tree_to_render_image(
     tree: &resvg::usvg::Tree,
@@ -207,7 +356,7 @@ pub(super) fn rasterize_tree_to_render_image(
     Ok(RasterizedImage {
         image: Arc::new(RenderImage::new([image::Frame::new(image)])),
         byte_len,
-        scale: w as f32 / logical_w,
+        scale: (f64::from(w) / f64::from(logical_w)) as f32,
     })
 }
 
@@ -287,23 +436,55 @@ fn render_tree_to_pixmap(
     logical_h: f32,
     bounds: RasterBounds,
 ) -> Result<resvg::tiny_skia::Pixmap, String> {
-    if !logical_w.is_finite() || !logical_h.is_finite() || logical_w <= 0.0 || logical_h <= 0.0 {
+    let tree_w = f64::from(tree.size().width());
+    let tree_h = f64::from(tree.size().height());
+    if !logical_w.is_finite()
+        || !logical_h.is_finite()
+        || logical_w <= 0.0
+        || logical_h <= 0.0
+        || !tree_w.is_finite()
+        || !tree_h.is_finite()
+        || tree_w <= 0.0
+        || tree_h <= 0.0
+    {
         return Err("SVG 尺寸无效".to_owned());
     }
-    let max_dim = logical_w.max(logical_h);
-    let mut scale = bounds.target_scale.min(bounds.max_edge_px / max_dim);
-    let pixel_budget_scale = (bounds.max_pixels as f32 / (logical_w * logical_h)).sqrt();
-    scale = scale.min(pixel_budget_scale).max(0.1);
-    let w = (logical_w * scale).ceil().max(1.0) as u32;
-    let h = (logical_h * scale).ceil().max(1.0) as u32;
-    if u64::from(w) * u64::from(h) > bounds.max_pixels {
+    let lw = f64::from(logical_w);
+    let lh = f64::from(logical_h);
+    let max_dim = lw.max(lh);
+    let max_edge_f64 = f64::from(bounds.max_edge_px).clamp(1.0, 4096.0);
+    let max_pixels = bounds.max_pixels.max(1);
+    let edge_scale = max_edge_f64 / max_dim;
+    let pixel_scale = (max_pixels as f64 / (lw * lh)).sqrt();
+    let target = if bounds.target_scale.is_finite() && bounds.target_scale > 0.0 {
+        f64::from(bounds.target_scale)
+    } else {
+        2.0
+    };
+    let mut scale = target.min(edge_scale).min(pixel_scale);
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err("SVG 尺寸无效".to_owned());
+    }
+    let max_edge = max_edge_f64.floor().max(1.0) as u32;
+    let mut w = (lw * scale).ceil().clamp(1.0, f64::from(max_edge)) as u32;
+    let mut h = (lh * scale).ceil().clamp(1.0, f64::from(max_edge)) as u32;
+    let mut guard = 0;
+    while u64::from(w) * u64::from(h) > max_pixels && guard < 64 {
+        scale *= 0.98;
+        w = (lw * scale).ceil().clamp(1.0, f64::from(max_edge)) as u32;
+        h = (lh * scale).ceil().clamp(1.0, f64::from(max_edge)) as u32;
+        guard += 1;
+    }
+    if u64::from(w) * u64::from(h) > max_pixels {
         return Err("图像尺寸超出限制".to_owned());
     }
+    let sx = (f64::from(w) / tree_w) as f32;
+    let sy = (f64::from(h) / tree_h) as f32;
+    if !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0 {
+        return Err("SVG 缩放系数无效".to_owned());
+    }
     let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h).ok_or("无法分配图像缓冲区")?;
-    let transform = resvg::tiny_skia::Transform::from_scale(
-        w as f32 / tree.size().width(),
-        h as f32 / tree.size().height(),
-    );
+    let transform = resvg::tiny_skia::Transform::from_scale(sx, sy);
     resvg::render(tree, transform, &mut pixmap.as_mut());
     Ok(pixmap)
 }
@@ -470,6 +651,40 @@ mod tests {
         assert!(
             dark_pixels >= 20,
             "expected dark monospace `alt` pixels, got {dark_pixels}"
+        );
+    }
+
+    #[test]
+    fn extreme_svg_dimensions_rasterize_safely_within_edge_and_pixel_bounds() {
+        let mut fonts = FontState::new_sandboxed();
+        let bounds = RasterBounds::picture_svg_for_dpi(2.0);
+        for svg in [
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="999999" height="10"><rect width="999999" height="10" fill="red"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="999999" height="999999"><rect width="999999" height="999999" fill="blue"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1e30" height="1e30"><rect width="100" height="100" fill="green"/></svg>"#,
+        ] {
+            let (raster, (lw, lh)) =
+                rasterize_sandboxed_svg_bytes(svg.as_bytes(), Some("#000000"), bounds, &mut fonts)
+                    .expect("极端尺寸 SVG 应等比安全光栅化而不报错或超限");
+            assert!(lw.is_finite() && lh.is_finite() && lw >= 1.0 && lh >= 1.0);
+            assert!(lw <= pumice_core::IMAGE_DIM_MAX_PX && lh <= pumice_core::IMAGE_DIM_MAX_PX);
+            let dims = raster.image.size(0);
+            let w = dims.width.0 as u32;
+            let h = dims.height.0 as u32;
+            assert!((1..=4096).contains(&w), "width out of bounds: {w}");
+            assert!((1..=4096).contains(&h), "height out of bounds: {h}");
+            assert!(
+                u64::from(w) * u64::from(h) <= bounds.max_pixels,
+                "pixels {} exceeded {}",
+                u64::from(w) * u64::from(h),
+                bounds.max_pixels
+            );
+        }
+
+        // 超过 4 MiB 的超大 SVG 源码立即熔断。
+        let oversized = vec![b' '; pumice_storage::MAX_SVG_SOURCE_BYTES + 1];
+        assert!(
+            rasterize_sandboxed_svg_bytes(&oversized, None, bounds, &mut fonts).is_err()
         );
     }
 }

@@ -6,7 +6,8 @@ use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, LinkType, Options, Pa
 
 use super::model::{
     AbbrSpan, AlertSpan, Block, BlockKind, CodeBlock, FootnoteDefSpan, FootnoteRefSpan, HardBreakKind,
-    Heading, HtmlBlock, InlineSpan, ItemMark, Link, LinkDefSpan, Mark, Markdown, MarkdownOptions,
+    Heading, HtmlBlock, IMAGE_DIM_MAX_PX, IMAGE_DIM_MIN_PX, IMAGE_ZOOM_MAX, IMAGE_ZOOM_MIN,
+    InlineSpan, ItemMark, Link, LinkDefSpan, Mark, Markdown, MarkdownOptions,
     MathKind, Picture, PictureSizing, Replacement, Span, Style, Styled, Task, normalize_footnote_key,
 };
 use crate::blocks::{AlertKind, visible_gap_lines};
@@ -765,25 +766,39 @@ fn unescape_html_attr(value: &str) -> String {
 
 fn parse_css_px(value: &str) -> Option<f32> {
     let trimmed = value.trim();
-    let num = trimmed
-        .strip_suffix("px")
-        .or_else(|| trimmed.strip_suffix("PX"))
-        .unwrap_or(trimmed)
-        .trim();
-    if num.ends_with('%') {
+    if trimmed.ends_with('%') {
         return None;
     }
-    num.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)
+    let lower = trimmed.to_ascii_lowercase();
+    let (num, factor) = if let Some(n) = lower.strip_suffix("px") {
+        (n.trim(), 1.0_f64)
+    } else if let Some(n) = lower.strip_suffix("rem").or_else(|| lower.strip_suffix("em")) {
+        (n.trim(), 16.0_f64)
+    } else {
+        (lower.as_str(), 1.0_f64)
+    };
+    let parsed = num.parse::<f64>().ok()?;
+    if !parsed.is_finite() || parsed <= 0.0 {
+        return None;
+    }
+    let px = parsed * factor;
+    if !px.is_finite() || px <= 0.0 {
+        return None;
+    }
+    Some(px.clamp(f64::from(IMAGE_DIM_MIN_PX), f64::from(IMAGE_DIM_MAX_PX)) as f32)
 }
 
 fn parse_css_zoom(value: &str) -> Option<f32> {
     let trimmed = value.trim();
     let ratio = if let Some(pct) = trimmed.strip_suffix('%') {
-        pct.trim().parse::<f32>().ok()? / 100.0
+        pct.trim().parse::<f64>().ok()? / 100.0
     } else {
-        trimmed.parse::<f32>().ok()?
+        trimmed.parse::<f64>().ok()?
     };
-    (ratio.is_finite() && ratio > 0.0).then_some(ratio)
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return None;
+    }
+    Some(ratio.clamp(f64::from(IMAGE_ZOOM_MIN), f64::from(IMAGE_ZOOM_MAX)) as f32)
 }
 
 struct ParsedHtmlImg {
@@ -3987,5 +4002,35 @@ mod tests {
                 .any(|s| matches!(s, Style::Highlight | Style::HtmlBackground(_))),
             "transparent 背景不应回退为默认高亮或绘制不可见胶囊：{transparent_mark:?}"
         );
+    }
+
+    #[test]
+    fn html_img_sizing_clamps_extreme_values_and_rejects_invalid() {
+        let md = Markdown::parse(
+            r#"<img src="a.png" width="999999" height="-50" style="zoom: 99999%;" />"#,
+        );
+        assert_eq!(md.pictures.len(), 1);
+        let s = md.pictures[0].sizing;
+        assert_eq!(s.width, Some(IMAGE_DIM_MAX_PX));
+        assert_eq!(s.height, None);
+        assert_eq!(s.zoom, Some(IMAGE_ZOOM_MAX));
+
+        let md_extreme = Markdown::parse(
+            r#"<img src="b.png" width="NaN" height="1e38" style="zoom: 1e35;" />"#,
+        );
+        assert_eq!(md_extreme.pictures.len(), 1);
+        let se = md_extreme.pictures[0].sizing;
+        assert_eq!(se.width, None);
+        assert_eq!(se.height, Some(IMAGE_DIM_MAX_PX));
+        assert_eq!(se.zoom, Some(IMAGE_ZOOM_MAX));
+
+        assert_eq!(parse_css_px("0.5px"), Some(IMAGE_DIM_MIN_PX));
+        assert_eq!(parse_css_px("2rem"), Some(32.0));
+        assert_eq!(parse_css_px("50%"), None);
+        assert_eq!(parse_css_px("-10px"), None);
+        assert_eq!(parse_css_px("NaN"), None);
+        assert_eq!(parse_css_zoom("0.001%"), Some(IMAGE_ZOOM_MIN));
+        assert_eq!(parse_css_zoom("-50%"), None);
+        assert_eq!(parse_css_zoom("NaN"), None);
     }
 }

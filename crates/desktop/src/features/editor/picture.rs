@@ -13,9 +13,11 @@ use std::{
 use anyhow::Context as _;
 use gpui::{http_client::Inner as HttpBodyInner, prelude::*, *};
 use pumice_core::{Markdown, PictureSizing, Selection};
-use pumice_storage::{ResolvedPicture, image_size_of};
+use pumice_storage::{
+    MAX_DATA_URI_RAW_BYTES, MAX_REMOTE_IMAGE_BYTES, ResolvedPicture,
+};
 
-use super::{layout, lightbox::Lightbox, reveal::PictureEdit};
+use super::{layout, lightbox::Lightbox, live_render, reveal::PictureEdit};
 
 /// 图片预览的实测绘制框，用于拖选命中及顶层块级图片的左右留白检测。
 #[derive(Clone, Copy, Debug)]
@@ -51,13 +53,21 @@ pub struct CachedDataUri {
     pub size: Option<(u32, u32)>,
 }
 
+pub(super) struct DataUriCacheEntry {
+    pub(super) value: Option<CachedDataUri>,
+    pub(super) bytes: usize,
+    pub(super) last_used: u64,
+}
+
 /// 编辑器内图片选中、尺寸探测、真实绘制框、解码缓存与灯箱的统一运行态容器。
 pub(super) struct PictureRuntimeState {
     pub(super) selected: Option<PictureEdit>,
     /// 用户通过 `Esc` 或点击左右留白显式收起的图片起点（在下次点击该图或移动光标/编辑时清除）。
     pub(super) dismissed: Option<usize>,
     pub(super) sizes: RefCell<HashMap<PathBuf, Option<(u32, u32)>>>,
-    pub(super) data_uris: RefCell<HashMap<u64, Option<CachedDataUri>>>,
+    pub(super) data_uris: RefCell<HashMap<u64, DataUriCacheEntry>>,
+    pub(super) data_uri_bytes: Cell<usize>,
+    pub(super) data_uri_clock: Cell<u64>,
     pub(super) probing: RefCell<HashSet<PathBuf>>,
     pub(super) pending_probes: RefCell<Vec<PathBuf>>,
     pub(super) probe_scheduled: Cell<bool>,
@@ -72,6 +82,8 @@ pub(super) struct PictureRuntimeState {
     pub(super) deferred_caret_reveal: Option<usize>,
     pub(super) image_cache: Entity<EditorImageCache>,
     pub(super) lightbox: Option<Entity<Lightbox>>,
+    /// 隐藏标签页 30 秒延迟彻底回收纹理的任务句柄。
+    pub(super) hidden_release_task: Option<Task<()>>,
 }
 
 impl PictureRuntimeState {
@@ -81,6 +93,8 @@ impl PictureRuntimeState {
             dismissed: None,
             sizes: RefCell::new(HashMap::new()),
             data_uris: RefCell::new(HashMap::new()),
+            data_uri_bytes: Cell::new(0),
+            data_uri_clock: Cell::new(0),
             probing: RefCell::new(HashSet::new()),
             pending_probes: RefCell::new(Vec::new()),
             probe_scheduled: Cell::new(false),
@@ -92,7 +106,13 @@ impl PictureRuntimeState {
             deferred_caret_reveal: None,
             image_cache: EditorImageCache::new(cx),
             lightbox: None,
+            hidden_release_task: None,
         }
+    }
+
+    pub(super) fn clear_data_uri_cache(&self) {
+        self.data_uris.borrow_mut().clear();
+        self.data_uri_bytes.set(0);
     }
 
     pub(super) fn select_explicitly(&mut self, start: usize) {
@@ -108,7 +128,7 @@ impl PictureRuntimeState {
     /// 文档路径变更时清空本地尺寸与框缓存，供重新探测。
     pub(super) fn clear_for_path_change(&self) {
         self.sizes.borrow_mut().clear();
-        self.data_uris.borrow_mut().clear();
+        self.clear_data_uri_cache();
         self.probing.borrow_mut().clear();
         self.boxes.borrow_mut().clear();
         self.preview_bounds.borrow_mut().clear();
@@ -116,10 +136,11 @@ impl PictureRuntimeState {
 
     /// 切换/重载文档时清空全部文档级图片选中、探测与解码缓存（调用方需先关闭灯箱）。
     pub(super) fn reset_for_document(&mut self, window: &mut Window, cx: &mut App) {
+        self.hidden_release_task = None;
         self.selected = None;
         self.dismissed = None;
         self.sizes.borrow_mut().clear();
-        self.data_uris.borrow_mut().clear();
+        self.clear_data_uri_cache();
         self.probing.borrow_mut().clear();
         self.pending_probes.borrow_mut().clear();
         self.boxes.borrow_mut().clear();
@@ -132,13 +153,9 @@ impl PictureRuntimeState {
     }
 }
 use crate::ui::{
-    assets::{insert_transient_asset, remove_transient_asset},
     icons,
     theme::{ActiveTheme, Theme},
 };
-
-/// GPUI `ImageAssetLoader` 对 SVG 默认使用的 2 倍光栅化采样系数。
-const SVG_SCALE_FACTOR: f32 = 2.0;
 
 /// 宿主编辑器需提供图片路径解析、尺寸查询、图片缓存与选区聚焦能力。
 pub trait PictureHost: Sized + 'static {
@@ -210,8 +227,10 @@ impl PictureStatus {
     }
 }
 
-/// 图片解码缓存的像素字节上限（约 192 MiB）与条目数上限，超出后按 LRU 释放旧图纹理。
-const MAX_IMAGE_CACHE_BYTES: usize = 192 * 1024 * 1024;
+/// 图片解码缓存的像素字节上限（约 96 MiB）与条目数上限，超出后按 LRU 释放旧图纹理。
+const MAX_IMAGE_CACHE_BYTES: usize = 96 * 1024 * 1024;
+/// 隐藏标签页切走第一阶段保留的 LRU 低水位纹理预算（16 MiB，来回秒切零闪烁）。
+pub(super) const HIDDEN_TAB_IMAGE_CACHE_BUDGET: usize = 16 * 1024 * 1024;
 const MAX_IMAGE_CACHE_ITEMS: usize = 256;
 
 fn decoded_picture_bytes(decoded: &DecodedPicture) -> usize {
@@ -282,6 +301,37 @@ impl EditorImageCache {
             {
                 cx.drop_image(decoded.image, Some(window));
             }
+        }
+    }
+
+    /// 按 LRU 将活跃纹理缓存收缩至指定字节预算（供隐藏标签页两段式回收调用）。
+    pub fn shrink_to_budget(&mut self, max_bytes: usize, window: &mut Window, cx: &mut App) {
+        while self.total_bytes > max_bytes {
+            let oldest = self
+                .items
+                .iter()
+                .filter_map(|(&key, entry)| match entry {
+                    CacheEntry::Loaded { last_used, .. } => Some((key, last_used.get())),
+                    CacheEntry::Loading { .. } => None,
+                })
+                .min_by_key(|&(_, stamp)| stamp)
+                .map(|(key, _)| key);
+            let Some(evict_key) = oldest else {
+                break;
+            };
+            if let Some(CacheEntry::Loaded {
+                result, bytes, ..
+            }) = self.items.remove(&evict_key)
+            {
+                self.total_bytes = self.total_bytes.saturating_sub(bytes);
+                if let Ok(decoded) = result {
+                    cx.drop_image(decoded.image, Some(window));
+                }
+            }
+        }
+        if max_bytes == 0 {
+            self.items
+                .retain(|_, entry| matches!(entry, CacheEntry::Loading { .. }));
         }
     }
 
@@ -381,10 +431,17 @@ fn resource_hash(resource: &Resource) -> u64 {
     hasher.finish()
 }
 
+fn quantized_scale_quarter(scale_factor: f32) -> u8 {
+    let norm = live_render::normalize_display_scale(scale_factor);
+    (norm * 4.0).round().clamp(8.0, 12.0) as u8
+}
+
 #[derive(Clone, Hash)]
 struct BytesDecodeSource {
     mime: Option<String>,
     bytes: Arc<Vec<u8>>,
+    max_bytes: usize,
+    scale_quarter: u8,
 }
 
 #[derive(Clone)]
@@ -398,54 +455,48 @@ impl Asset for BytesDecodeAsset {
         source: Self::Source,
         cx: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
-        decode_picture_bytes(source.bytes, source.mime, cx)
+        let bg = cx.background_executor().clone();
+        let display_scale = f32::from(source.scale_quarter) / 4.0;
+        async move {
+            bg.spawn(async move {
+                super::image_decode::decode_picture_bytes_with_limit(
+                    &source.bytes,
+                    source.mime.as_deref(),
+                    source.max_bytes,
+                    display_scale,
+                )
+                .map_err(|msg| ImageCacheError::Asset(msg.into()))
+            })
+            .await
+        }
     }
+}
+
+#[derive(Clone, Hash)]
+struct LocalPictureSource {
+    path: Arc<Path>,
+    scale_quarter: u8,
 }
 
 #[derive(Clone)]
 enum LocalPictureAsset {}
 
 impl Asset for LocalPictureAsset {
-    type Source = Arc<Path>;
+    type Source = LocalPictureSource;
     type Output = Result<DecodedPicture, ImageCacheError>;
 
     fn load(
-        path: Self::Source,
+        source: Self::Source,
         cx: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
-        let is_svg = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
-        // 文件头探测迁移到后台线程并与解码并发执行，避免在 UI 线程触发同步磁盘 I/O。
-        let probe_task = (!is_svg).then(|| {
-            let probe_path = path.clone();
-            cx.background_executor()
-                .spawn(async move { pumice_storage::image_size(probe_path.as_ref()) })
-        });
-        let fut = ImageAssetLoader::load(Resource::Path(path), cx);
+        let bg = cx.background_executor().clone();
+        let display_scale = f32::from(source.scale_quarter) / 4.0;
         async move {
-            let image = fut.await?;
-            let probed = match probe_task {
-                Some(task) => task.await,
-                None => None,
-            };
-            let logical_size = probed.unwrap_or_else(|| {
-                let sz = image.size(0);
-                let (w, h) = (sz.width.0.max(1) as f32, sz.height.0.max(1) as f32);
-                if is_svg {
-                    (
-                        ((w / SVG_SCALE_FACTOR).round() as u32).max(1),
-                        ((h / SVG_SCALE_FACTOR).round() as u32).max(1),
-                    )
-                } else {
-                    (w as u32, h as u32)
-                }
-            });
-            Ok(DecodedPicture {
-                image,
-                logical_size,
+            bg.spawn(async move {
+                super::image_decode::decode_local_picture(source.path.as_ref(), display_scale)
+                    .map_err(|msg| ImageCacheError::Asset(msg.into()))
             })
+            .await
         }
     }
 }
@@ -481,83 +532,12 @@ impl Asset for RemoteFetchAsset {
                     return Err(ImageCacheError::Asset("不支持流式 HTTP 响应体".into()));
                 }
             };
+            if bytes.len() > MAX_REMOTE_IMAGE_BYTES {
+                return Err(ImageCacheError::Asset("远程图片超过 32 MiB 限制".into()));
+            }
             Ok(Arc::new(bytes))
         }
     }
-}
-
-fn sniff_image_format(bytes: &[u8], mime: Option<&str>) -> Option<ImageFormat> {
-    if let Some(m) = mime {
-        let normalized = m.trim().to_ascii_lowercase();
-        if let Some(fmt) = ImageFormat::from_mime_type(&normalized) {
-            return Some(fmt);
-        }
-    }
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
-        return Some(ImageFormat::Png);
-    }
-    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        return Some(ImageFormat::Jpeg);
-    }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return Some(ImageFormat::Gif);
-    }
-    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Some(ImageFormat::Webp);
-    }
-    if bytes.starts_with(b"BM") {
-        return Some(ImageFormat::Bmp);
-    }
-    if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
-        return Some(ImageFormat::Tiff);
-    }
-    let head = bytes.trim_ascii_start();
-    if head.starts_with(b"<svg") || head.starts_with(b"<?xml") {
-        return Some(ImageFormat::Svg);
-    }
-    None
-}
-
-fn decode_picture_bytes(
-    bytes: Arc<Vec<u8>>,
-    mime: Option<String>,
-    cx: &mut App,
-) -> impl Future<Output = Result<DecodedPicture, ImageCacheError>> + Send + 'static {
-    let format = sniff_image_format(&bytes, mime.as_deref());
-    if format == Some(ImageFormat::Svg) {
-        let key = insert_transient_asset((*bytes).clone());
-        let fut = ImageAssetLoader::load(Resource::Embedded(key.clone().into()), cx);
-        return Box::pin(async move {
-            let res = fut.await;
-            remove_transient_asset(&key);
-            let image = res?;
-            let sz = image.size(0);
-            let logical_w = ((sz.width.0 as f32 / SVG_SCALE_FACTOR).round() as u32).max(1);
-            let logical_h = ((sz.height.0 as f32 / SVG_SCALE_FACTOR).round() as u32).max(1);
-            Ok(DecodedPicture {
-                image,
-                logical_size: (logical_w, logical_h),
-            })
-        })
-            as std::pin::Pin<
-                Box<dyn Future<Output = Result<DecodedPicture, ImageCacheError>> + Send>,
-            >;
-    }
-
-    let svg_renderer = cx.svg_renderer();
-    Box::pin(async move {
-        let format = format.ok_or_else(|| ImageCacheError::Asset("无法识别的图片格式".into()))?;
-        let probed = image_size_of(&bytes);
-        let image = gpui::Image::from_bytes(format, (*bytes).clone()).to_image_data(svg_renderer)?;
-        let logical_size = probed.unwrap_or_else(|| {
-            let sz = image.size(0);
-            (sz.width.0.max(1) as u32, sz.height.0.max(1) as u32)
-        });
-        Ok(DecodedPicture {
-            image,
-            logical_size,
-        })
-    })
 }
 
 /// 查询图片当前解码状态，不做任何阻塞 I/O；未缓存且可解析时返回 `Loading`。
@@ -659,12 +639,17 @@ impl Element for PictureLoader {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let cache = &self.cache;
+        let scale_quarter = quantized_scale_quarter(window.scale_factor());
         match &self.source {
             LoaderSource::Resolved(ResolvedPicture::Local(path)) => {
                 let path_arc: Arc<Path> = Arc::from(path.as_path());
                 let resource = Resource::Path(path_arc.clone());
+                let source = LocalPictureSource {
+                    path: path_arc,
+                    scale_quarter,
+                };
                 let _ = ensure_cached_image(cache, &resource, window, cx, |window, cx| {
-                    window.use_asset::<AssetLogger<LocalPictureAsset>>(&path_arc, cx)
+                    window.use_asset::<AssetLogger<LocalPictureAsset>>(&source, cx)
                 });
             }
             LoaderSource::Resolved(ResolvedPicture::Remote(uri)) => {
@@ -673,7 +658,12 @@ impl Element for PictureLoader {
                 let _ = ensure_cached_image(cache, &resource, window, cx, |window, cx| {
                     match window.use_asset::<AssetLogger<RemoteFetchAsset>>(&uri_shared, cx)? {
                         Ok(bytes) => {
-                            let decode_key = BytesDecodeSource { mime: None, bytes };
+                            let decode_key = BytesDecodeSource {
+                                mime: None,
+                                bytes,
+                                max_bytes: MAX_REMOTE_IMAGE_BYTES,
+                                scale_quarter,
+                            };
                             window.use_asset::<AssetLogger<BytesDecodeAsset>>(&decode_key, cx)
                         }
                         Err(err) => Some(Err(err)),
@@ -685,6 +675,8 @@ impl Element for PictureLoader {
                 let key = BytesDecodeSource {
                     mime: Some(mime.clone()),
                     bytes: Arc::new(bytes.clone()),
+                    max_bytes: MAX_DATA_URI_RAW_BYTES,
+                    scale_quarter,
                 };
                 let _ = ensure_cached_image(cache, &resource, window, cx, |window, cx| {
                     window.use_asset::<AssetLogger<BytesDecodeAsset>>(&key, cx)
@@ -694,6 +686,8 @@ impl Element for PictureLoader {
                 let key = BytesDecodeSource {
                     mime: Some(cached.mime.clone()),
                     bytes: cached.bytes.clone(),
+                    max_bytes: MAX_DATA_URI_RAW_BYTES,
+                    scale_quarter,
                 };
                 let _ = ensure_cached_image(cache, &cached.resource, window, cx, |window, cx| {
                     window.use_asset::<AssetLogger<BytesDecodeAsset>>(&key, cx)
@@ -819,13 +813,175 @@ pub fn render_picture_source_fallback<H: PictureHost>(
         .into_any_element()
 }
 
+struct AnimFrameState {
+    frame_index: usize,
+    last_frame_time: Option<std::time::Instant>,
+}
+
+/// 严格按给定 `(width, height)` 排版并绘制 `RenderImage`（兼容多帧动图）。
+///
+/// 绕开 GPUI 0.2.2 内置 `img()` 在 `request_layout` 强制注入 `style.aspect_ratio` 导致
+/// Taffy `compute_leaf_layout` 将宽扁盒高度强行撑大至 `w / image_ratio` 并向下溢出覆盖后文的缺陷。
+struct BoundedRenderImage {
+    id: ElementId,
+    image: Arc<RenderImage>,
+    width: Pixels,
+    height: Pixels,
+    object_fit: ObjectFit,
+}
+
+impl IntoElement for BoundedRenderImage {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for BoundedRenderImage {
+    type RequestLayoutState = usize;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let frame_count = self.image.frame_count();
+        let frame_index = if frame_count > 1 {
+            window.with_optional_element_state(global_id, |state, window| {
+                let mut state = state.map(|slot| {
+                    slot.unwrap_or(AnimFrameState {
+                        frame_index: 0,
+                        last_frame_time: None,
+                    })
+                });
+                let mut idx = 0usize;
+                if let Some(st) = &mut state {
+                    st.frame_index %= frame_count;
+                    let now = std::time::Instant::now();
+                    if let Some(last) = st.last_frame_time {
+                        let elapsed = now.saturating_duration_since(last);
+                        let frame_duration =
+                            std::time::Duration::from(self.image.delay(st.frame_index));
+                        if frame_duration.is_zero() || elapsed >= frame_duration {
+                            st.frame_index = (st.frame_index + 1) % frame_count;
+                            st.last_frame_time =
+                                Some(now - elapsed.saturating_sub(frame_duration));
+                        }
+                    } else {
+                        st.last_frame_time = Some(now);
+                    }
+                    idx = st.frame_index;
+                    window.request_animation_frame();
+                }
+                (idx, state)
+            })
+        } else {
+            0
+        };
+
+        let style = gpui::Style {
+            size: size(self.width.into(), self.height.into()),
+            min_size: size(px(0.).into(), px(0.).into()),
+            max_size: size(self.width.into(), self.height.into()),
+            flex_shrink: 0.0,
+            ..Default::default()
+        };
+        (window.request_layout(style, [], cx), frame_index)
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _frame_index: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        frame_index: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+            return;
+        }
+        let target = compute_contained_paint_bounds(
+            bounds,
+            self.image.size(*frame_index),
+            &self.object_fit,
+        );
+        if target.size.width <= px(0.) || target.size.height <= px(0.) {
+            return;
+        }
+        let _ = window.paint_image(
+            target,
+            Corners::default(),
+            self.image.clone(),
+            *frame_index,
+            false,
+        );
+    }
+}
+
+/// 计算图片在 `bounds` 内的实际绘制区域，并强制裁剪在 `bounds` 之内杜绝溢出覆盖相邻内容。
+pub(super) fn compute_contained_paint_bounds(
+    bounds: Bounds<Pixels>,
+    image_size: Size<DevicePixels>,
+    object_fit: &ObjectFit,
+) -> Bounds<Pixels> {
+    if image_size.width.0 <= 0 || image_size.height.0 <= 0 {
+        return bounds;
+    }
+    let fitted = object_fit.get_bounds(bounds, image_size);
+    let left = fitted.left().max(bounds.left()).min(bounds.right());
+    let top = fitted.top().max(bounds.top()).min(bounds.bottom());
+    let right = fitted.right().min(bounds.right()).max(left);
+    let bottom = fitted.bottom().min(bounds.bottom()).max(top);
+    Bounds::from_corners(point(left, top), point(right, bottom))
+}
+
+/// 构造受严格 `(w, h)` 排版边界约束的图片元素（供 `<img>` 与裸 `<svg>` 共用）。
+pub(super) fn render_bounded_image(
+    id: impl Into<ElementId>,
+    image: Arc<RenderImage>,
+    w: f32,
+    h: f32,
+    object_fit: ObjectFit,
+) -> AnyElement {
+    let w = if w.is_finite() { w.max(1.0) } else { 1.0 };
+    let h = if h.is_finite() { h.max(1.0) } else { 1.0 };
+    BoundedRenderImage {
+        id: id.into(),
+        image,
+        width: px(w),
+        height: px(h),
+        object_fit,
+    }
+    .into_any_element()
+}
+
 fn render_ready_image(id_seed: usize, image: Arc<RenderImage>, w: f32, h: f32) -> AnyElement {
-    img(ImageSource::Render(image))
-        .id(("pic-img", id_seed))
-        .w(px(w))
-        .h(px(h))
-        .object_fit(ObjectFit::Contain)
-        .into_any_element()
+    render_bounded_image(("pic-img", id_seed), image, w, h, ObjectFit::Contain)
 }
 
 /// 按给定显示框尺寸渲染单张已就绪图片；未就绪时绝不渲染占位卡片，仅挂载必要的异步加载器。
@@ -936,7 +1092,7 @@ pub(super) fn render_block_picture_preview<H: PictureHost>(
         &picture.alt,
         picture.sizing,
         f32::from(width),
-        layout::PICTURE_MAX_H,
+        layout::PICTURE_BLOCK_MAX_H,
         false,
         theme,
         measure_only,
@@ -1035,7 +1191,7 @@ pub fn append_picture_decorations<H: PictureHost>(
             &picture.alt,
             picture.sizing,
             f32::from(width),
-            layout::PICTURE_MAX_H,
+            layout::PICTURE_BLOCK_MAX_H,
             !picture.block,
             theme,
             measure_only,
@@ -1101,10 +1257,12 @@ pub(super) fn data_uri_resource(mime: &str, bytes: &[u8]) -> Resource {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Bounds, point, px, size};
+    use gpui::{Bounds, DevicePixels, ObjectFit, point, px, size};
     use pumice_core::{Document, Markdown, ROW_CHUNK_BYTES, Rows};
 
-    use super::{PicturePreviewBounds, preview_belongs_to_span};
+    use super::{
+        PicturePreviewBounds, compute_contained_paint_bounds, preview_belongs_to_span,
+    };
 
     #[test]
     fn drag_over_preview_uses_far_source_boundary_in_both_directions() {
@@ -1147,6 +1305,63 @@ mod tests {
                 assert_eq!(owners, [expected]);
             }
         }
+    }
+
+    #[test]
+    fn extreme_wide_img_with_small_height_stays_strictly_inside_layout_bounds() {
+        // 复现回归用例：320×90 SVG 配 width="999999980" height="50"，
+        // 确保解析、布局盒与最终绘制区域均严格受限于行盒高度，绝不向下溢出覆盖后文。
+        let src = r#"<img src="data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%22320%22%20height%3D%2290%22%3E%3Crect%20width%3D%22320%22%20height%3D%2290%22%20rx%3D%2299999990%22%20fill%3D%22%23fce8e6%22%20stroke%3D%22%23ea4335%22%20stroke-width%3D%222%22%2F%3E%3Ctext%20x%3D%22999999960%22%20y%3D%2252%22%20font-size%3D%2299999998%22%20text-anchor%3D%22middle%22%20fill%3D%22%23a50e0e%22%20font-family%3D%22sans-serif%22%3Ewidth%20999999980%20height%2050%3C%2Ftext%3E%3C%2Fsvg%3E" alt="含&quot;引号&quot;与属性" width="999999980" height="50" loading="lazy" />"#;
+        let md = Markdown::parse(src);
+        assert_eq!(md.pictures.len(), 1);
+        let pic = &md.pictures[0];
+        let Some(pumice_storage::ResolvedPicture::DataUri { mime, bytes }) =
+            pumice_storage::resolve_picture_source(None, None, &[], &pic.target)
+        else {
+            panic!("应成功解析 data:image/svg+xml URI");
+        };
+        let decoded = super::super::image_decode::decode_picture_bytes_with_limit(
+            &bytes,
+            Some(&mime),
+            pumice_storage::MAX_DATA_URI_RAW_BYTES,
+            2.0,
+        )
+        .expect("应成功光栅化 SVG");
+        assert_eq!(decoded.logical_size, (320, 90));
+
+        let (box_w, box_h) = super::super::layout::picture_box_sized(
+            Some(decoded.logical_size),
+            pic.sizing,
+            860.0,
+            super::super::layout::PICTURE_BLOCK_MAX_H,
+            false,
+            1.0,
+        );
+        assert!(box_w <= 860.0 && box_h <= 50.0, "got ({box_w}, {box_h})");
+
+        let bounds = Bounds::new(point(px(40.), px(120.)), size(px(box_w), px(box_h)));
+        let paint = compute_contained_paint_bounds(
+            bounds,
+            decoded.image.size(0),
+            &ObjectFit::Contain,
+        );
+        assert!(paint.left() >= bounds.left());
+        assert!(paint.right() <= bounds.right());
+        assert!(paint.top() >= bounds.top());
+        assert!(paint.bottom() <= bounds.bottom());
+        assert!((f32::from(paint.size.height) - box_h).abs() < 0.05);
+
+        // 反向极端：极窄高盒同样严格约束在容器盒内。
+        let tall_bounds = Bounds::new(point(px(0.), px(0.)), size(px(50.), px(360.)));
+        let tall_paint = compute_contained_paint_bounds(
+            tall_bounds,
+            size(DevicePixels(640), DevicePixels(180)),
+            &ObjectFit::Contain,
+        );
+        assert!(tall_paint.left() >= tall_bounds.left());
+        assert!(tall_paint.right() <= tall_bounds.right());
+        assert!(tall_paint.top() >= tall_bounds.top());
+        assert!(tall_paint.bottom() <= tall_bounds.bottom());
     }
 }
 

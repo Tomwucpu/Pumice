@@ -10,12 +10,34 @@ use std::{fs, path::Path};
 /// 只读前 64 KiB：EXIF 很长的 JPEG 里 SOF 段也可能排得比较靠后。
 const HEADER_BYTES: usize = 64 * 1024;
 
+/// 本地图片文件解码上限（50 MiB）。
+pub const MAX_LOCAL_IMAGE_FILE_BYTES: u64 = 50 * 1024 * 1024;
+/// 远程图片与普通字节载荷解码上限（32 MiB）。
+pub const MAX_REMOTE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+/// 单条 `data:` URI 解码后原始字节上限（16 MiB）。
+pub const MAX_DATA_URI_RAW_BYTES: usize = 16 * 1024 * 1024;
+/// SVG 源码最大字节数（4 MiB）。
+pub const MAX_SVG_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+/// 图像文件头原始尺寸熔断线：单边 <= 32768px 且总像素 <= 100 MP。
+pub const MAX_IMAGE_RAW_EDGE: u32 = 32_768;
+pub const MAX_IMAGE_RAW_PIXELS: u64 = 100_000_000;
+
+/// 校验图像文件头声明的原始尺寸是否处于安全解码边界内（防解压炸弹）。
+pub fn is_safe_raw_image_dimensions(width: u32, height: u32) -> bool {
+    width > 0
+        && height > 0
+        && width <= MAX_IMAGE_RAW_EDGE
+        && height <= MAX_IMAGE_RAW_EDGE
+        && u64::from(width).saturating_mul(u64::from(height)) <= MAX_IMAGE_RAW_PIXELS
+}
+
 /// 从完整文件头字节解析宽高。识别不了时返回 `None`，由调用方回退到默认框。
 pub fn image_size_of(bytes: &[u8]) -> Option<(u32, u32)> {
     png_size(bytes)
         .or_else(|| gif_size(bytes))
         .or_else(|| webp_size(bytes))
         .or_else(|| jpeg_size(bytes))
+        .or_else(|| bmp_size(bytes))
         .filter(|(width, height)| *width > 0 && *height > 0)
 }
 
@@ -113,6 +135,29 @@ fn webp_size(bytes: &[u8]) -> Option<(u32, u32)> {
 fn le32_at(bytes: &[u8], at: usize) -> Option<u32> {
     let slice = bytes.get(at..at + 4)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn bmp_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.get(..2)? != b"BM" {
+        return None;
+    }
+    let dib_size = le32_at(bytes, 14)?;
+    if dib_size == 12 {
+        // BITMAPCOREHEADER：宽高均为 16 位无符号小端整数。
+        let width = u32::from(le16(bytes, 18)?);
+        let height = u32::from(le16(bytes, 20)?);
+        return Some((width, height));
+    }
+    if dib_size >= 40 {
+        // BITMAPINFOHEADER 及后续版本：宽为正 32 位有符号整数，高可为负（自顶向下 DIB）。
+        let width = i32::from_le_bytes(bytes.get(18..22)?.try_into().ok()?);
+        let height = i32::from_le_bytes(bytes.get(22..26)?.try_into().ok()?);
+        if width <= 0 || height == 0 {
+            return None;
+        }
+        return Some((width as u32, height.unsigned_abs()));
+    }
+    None
 }
 
 fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -217,5 +262,41 @@ mod tests {
     #[test]
     fn missing_file_yields_no_size() {
         assert_eq!(image_size(Path::new("不存在的图片.png")), None);
+    }
+
+    fn bmp_info(width: i32, height: i32) -> Vec<u8> {
+        let mut bytes = vec![0u8; 54];
+        bytes[0] = b'B';
+        bytes[1] = b'M';
+        bytes[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bytes[18..22].copy_from_slice(&width.to_le_bytes());
+        bytes[22..26].copy_from_slice(&height.to_le_bytes());
+        bytes
+    }
+
+    fn bmp_core(width: u16, height: u16) -> Vec<u8> {
+        let mut bytes = vec![0u8; 26];
+        bytes[0] = b'B';
+        bytes[1] = b'M';
+        bytes[14..18].copy_from_slice(&12u32.to_le_bytes());
+        bytes[18..20].copy_from_slice(&width.to_le_bytes());
+        bytes[20..22].copy_from_slice(&height.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn reads_bmp_headers_and_validates_raw_dimension_guardrails() {
+        assert_eq!(image_size_of(&bmp_info(640, 480)), Some((640, 480)));
+        assert_eq!(image_size_of(&bmp_info(640, -480)), Some((640, 480)));
+        assert_eq!(image_size_of(&bmp_core(320, 200)), Some((320, 200)));
+        assert_eq!(image_size_of(&bmp_info(-10, 10)), None);
+
+        // 解压炸弹与极端尺寸拦截。
+        assert!(!is_safe_raw_image_dimensions(50_000, 50_000));
+        assert!(!is_safe_raw_image_dimensions(MAX_IMAGE_RAW_EDGE + 1, 10));
+        assert!(!is_safe_raw_image_dimensions(20_000, 20_000));
+        assert!(!is_safe_raw_image_dimensions(0, 100));
+        assert!(is_safe_raw_image_dimensions(10_000, 10_000));
+        assert!(is_safe_raw_image_dimensions(MAX_IMAGE_RAW_EDGE, 3000));
     }
 }

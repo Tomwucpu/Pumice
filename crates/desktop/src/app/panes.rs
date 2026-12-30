@@ -390,6 +390,14 @@ impl Workspace {
         }
     }
 
+    /// 判断指定标签当前是否在任意一个可见分屏窗格中处于激活展示态。
+    fn is_tab_visible_in_any_pane(&self, id: TabId) -> bool {
+        let left_visible = !self.left.tabs.is_empty() && self.left.active_id == id;
+        let right_visible =
+            self.split.enabled && !self.right.tabs.is_empty() && self.right.active_id == id;
+        left_visible || right_visible
+    }
+
     pub(super) fn switch_tab(
         &mut self,
         pane: PaneId,
@@ -399,9 +407,25 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.active_tab_id() != Some(id) {
+            let prev_pane_active =
+                (!self.pane(pane).tabs.is_empty()).then_some(self.pane(pane).active_id);
             self.leave_active_tab(window, cx);
             self.pane_mut(pane).active_id = id;
             self.split.focused = pane;
+            if let Some(new_ed) = self.tab_by_id(id).map(|tab| tab.editor.clone()) {
+                new_ed.update(cx, |ed, _| ed.cancel_hidden_tab_texture_release());
+            }
+            // 仅在同窗格切换导致旧标签在所有分屏窗格均不可见时触发两段式纹理回收；
+            // 分屏双开切换焦点窗格（prev_pane_active == Some(id)）或旧标签仍在另一分屏可见时不触发。
+            if let Some(old_id) = prev_pane_active
+                && old_id != id
+                && !self.is_tab_visible_in_any_pane(old_id)
+                && let Some(old_ed) = self.tab_by_id(old_id).map(|tab| tab.editor.clone())
+            {
+                old_ed.update(cx, |ed, cx| {
+                    ed.schedule_hidden_tab_texture_release(window, cx);
+                });
+            }
             self.sync_active_tab(window, cx);
         }
         if blur {
@@ -440,6 +464,9 @@ impl Workspace {
             self.sync_empty_workspace(window, cx);
             return;
         };
+        if let Some(ed) = self.tab_by_id(id).map(|tab| tab.editor.clone()) {
+            ed.update(cx, |ed, _| ed.cancel_hidden_tab_texture_release());
+        }
         self.check_tab_disk(id, cx);
         self.selection_stats_cache = None;
         let Some(tab) = self.active_tab() else {

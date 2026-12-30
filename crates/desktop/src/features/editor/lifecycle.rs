@@ -1,13 +1,16 @@
 //! 编辑器生命周期管理：设置热应用、只读切换、文档重载、焦点闪烁、源码展开与 Esc 分层。
 
-use std::{path::PathBuf, time::Instant};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use gpui::*;
 use pumice_core::{BlockTree, EditOptions, Markdown, Selection};
 use pumice_storage::{EditorSettings, PendingPicture};
 
 use super::{
-    EditorEvent, EditorView, code_block, reveal, source_reveal,
+    EditorEvent, EditorView, code_block, picture, reveal, source_reveal,
     state::{self, EditorState, PrebuiltDocument},
 };
 use crate::features::{outline::Entry as OutlineEntry, table};
@@ -604,6 +607,37 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
             focus.focus(window);
         }
         cx.notify();
+    }
+
+    /// 隐藏标签页两段式纹理回收（仅在同窗格切走且旧标签在所有分屏均不可见时调用，绝不改变光标、滚动位或展开态）：
+    /// - 阶段 1（即刻）：按 LRU 将 `EditorImageCache` 收缩至 16 MiB 保底，保证秒切来回零闪烁；
+    /// - 阶段 2（持续隐藏满 30 秒）：彻底释放 `EditorImageCache` 至 0 MiB、收缩 `html.svg_renderer` 纹理并清理 `data_uris` 字节缓存，
+    ///   全程保留 `sizes`/`boxes`/`size_hints` 防跳动。
+    pub fn schedule_hidden_tab_texture_release(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        const HIDDEN_RELEASE_DELAY: Duration = Duration::from_secs(30);
+        self.picture.image_cache.update(cx, |cache, cx| {
+            cache.shrink_to_budget(picture::HIDDEN_TAB_IMAGE_CACHE_BUDGET, window, cx);
+        });
+        self.picture.hidden_release_task = Some(cx.spawn_in(window, async move |weak, cx| {
+            cx.background_executor().timer(HIDDEN_RELEASE_DELAY).await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.picture.hidden_release_task = None;
+                this.picture.image_cache.update(cx, |cache, cx| {
+                    cache.shrink_to_budget(0, window, cx);
+                });
+                this.html.svg_renderer.shrink_to_budget(0);
+                this.picture.clear_data_uri_cache();
+            });
+        }));
+    }
+
+    /// 标签页重新变为可见时立即取消尚未触发的延迟纹理回收任务。
+    pub fn cancel_hidden_tab_texture_release(&mut self) {
+        self.picture.hidden_release_task = None;
     }
 
     pub fn handle_esc_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {

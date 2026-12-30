@@ -88,6 +88,15 @@ pub struct Heading {
     pub underline: Option<Span>,
 }
 
+/// 图片显式缩放倍率安全上下界（1% ~ 1000%，对齐 Typora 兼容档）。
+pub const IMAGE_ZOOM_MIN: f32 = 0.01;
+pub const IMAGE_ZOOM_MAX: f32 = 10.0;
+pub const IMAGE_ZOOM_MIN_PERCENT: u16 = 1;
+pub const IMAGE_ZOOM_MAX_PERCENT: u16 = 1000;
+/// 图片显式 width / height 属性解析安全上下界（逻辑像素）。
+pub const IMAGE_DIM_MIN_PX: f32 = 1.0;
+pub const IMAGE_DIM_MAX_PX: f32 = 4096.0;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PictureSizing {
     /// `style="zoom: 50%"` 或 `zoom: 0.5` 解析后的缩放倍率。

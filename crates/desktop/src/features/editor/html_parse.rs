@@ -2,6 +2,22 @@
 
 use std::{borrow::Cow, ops::Range};
 
+use pumice_core::{IMAGE_DIM_MAX_PX, IMAGE_ZOOM_MAX, IMAGE_ZOOM_MIN};
+
+/// HTML DOM 最大嵌套深度（超出后平铺挂载，防止恶意深层嵌套导致渲染递归栈溢出）。
+pub(super) const HTML_MAX_NESTING_DEPTH: usize = 64;
+/// HTML/CSS 字号安全范围（px，对标 Typora 兼容档，防爆炸字号毁坏字形图集）。
+pub(super) const HTML_FONT_SIZE_MIN: f32 = 8.0;
+pub(super) const HTML_FONT_SIZE_MAX: f32 = 96.0;
+/// 普通 HTML 容器盒显式高度上限（px）。
+pub(super) const HTML_BOX_HEIGHT_MAX: f32 = 1600.0;
+/// 内外边距与 Flex 间距上限（px）。
+pub(super) const HTML_SPACING_MAX: f32 = 160.0;
+/// 边框宽度上限（px）。
+pub(super) const HTML_BORDER_WIDTH_MAX: f32 = 24.0;
+/// 圆角半径上限（px）。
+pub(super) const HTML_BORDER_RADIUS_MAX: f32 = 64.0;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct HtmlColor {
     pub r: u8,
@@ -463,7 +479,8 @@ pub(super) fn parse_html_fragment(input: &str) -> Result<HtmlTree, String> {
             style,
             children: Vec::new(),
         };
-        if self_closing_slash || is_void_tag(&tag_name) {
+        // 超出最大嵌套深度后平铺挂到当前最深有效容器，保留文本可见性同时杜绝递归栈溢出。
+        if self_closing_slash || is_void_tag(&tag_name) || stack.len() >= HTML_MAX_NESTING_DEPTH {
             stack.last_mut().unwrap().children.push(HtmlNode::Element(elem));
         } else {
             stack.push(elem);
@@ -643,15 +660,27 @@ fn apply_inline_css(style: &mut HtmlStyle, css: &str) {
                 }
             }
             "padding" => apply_box_edges(&mut style.padding, val),
-            "padding-top" => style.padding.top = parse_px_value(val).or(style.padding.top),
-            "padding-right" => style.padding.right = parse_px_value(val).or(style.padding.right),
-            "padding-bottom" => style.padding.bottom = parse_px_value(val).or(style.padding.bottom),
-            "padding-left" => style.padding.left = parse_px_value(val).or(style.padding.left),
+            "padding-top" => {
+                style.padding.top = parse_clamped_spacing(val).or(style.padding.top)
+            }
+            "padding-right" => {
+                style.padding.right = parse_clamped_spacing(val).or(style.padding.right)
+            }
+            "padding-bottom" => {
+                style.padding.bottom = parse_clamped_spacing(val).or(style.padding.bottom)
+            }
+            "padding-left" => {
+                style.padding.left = parse_clamped_spacing(val).or(style.padding.left)
+            }
             "margin" => apply_box_edges(&mut style.margin, val),
-            "margin-top" => style.margin.top = parse_px_value(val).or(style.margin.top),
-            "margin-right" => style.margin.right = parse_px_value(val).or(style.margin.right),
-            "margin-bottom" => style.margin.bottom = parse_px_value(val).or(style.margin.bottom),
-            "margin-left" => style.margin.left = parse_px_value(val).or(style.margin.left),
+            "margin-top" => style.margin.top = parse_clamped_spacing(val).or(style.margin.top),
+            "margin-right" => {
+                style.margin.right = parse_clamped_spacing(val).or(style.margin.right)
+            }
+            "margin-bottom" => {
+                style.margin.bottom = parse_clamped_spacing(val).or(style.margin.bottom)
+            }
+            "margin-left" => style.margin.left = parse_clamped_spacing(val).or(style.margin.left),
             "border" => {
                 if let Some(b) = parse_border_value(val) {
                     style.border_top = Some(b);
@@ -668,12 +697,12 @@ fn apply_inline_css(style: &mut HtmlStyle, css: &str) {
             "border-left" => style.border_left = parse_border_value(val).or(style.border_left),
             "border-radius" => {
                 if let Some(r) = parse_px_value(val) {
-                    style.border_radius = Some(r);
+                    style.border_radius = Some(r.clamp(0.0, HTML_BORDER_RADIUS_MAX));
                 }
             }
             "font-size" => {
-                if let Some(sz) = parse_px_value(val) {
-                    style.font_size = Some(sz);
+                if let Some(sz) = parse_px_value(val).filter(|&v| v > 0.0) {
+                    style.font_size = Some(sz.clamp(HTML_FONT_SIZE_MIN, HTML_FONT_SIZE_MAX));
                 }
             }
             "font-weight" => {
@@ -723,15 +752,16 @@ fn apply_inline_css(style: &mut HtmlStyle, css: &str) {
             "zoom" => {
                 let v = val.trim();
                 let parsed = if let Some(num) = v.strip_suffix('%') {
-                    num.trim().parse::<f32>().ok().map(|p| p / 100.0)
+                    num.trim().parse::<f64>().ok().map(|p| p / 100.0)
                 } else {
-                    v.parse::<f32>().ok()
+                    v.parse::<f64>().ok()
                 };
                 if let Some(z) = parsed.filter(|z| z.is_finite() && *z > 0.0) {
-                    style.zoom = Some(z.clamp(0.01, 10.0));
+                    style.zoom =
+                        Some(z.clamp(f64::from(IMAGE_ZOOM_MIN), f64::from(IMAGE_ZOOM_MAX)) as f32);
                 }
             }
-            "gap" => style.gap = parse_px_value(val).or(style.gap),
+            "gap" => style.gap = parse_clamped_spacing(val).or(style.gap),
             "display" => {
                 style.display = match val.to_ascii_lowercase().as_str() {
                     "none" => Some(HtmlDisplay::None),
@@ -746,10 +776,14 @@ fn apply_inline_css(style: &mut HtmlStyle, css: &str) {
     }
 }
 
+fn parse_clamped_spacing(val: &str) -> Option<f32> {
+    parse_px_value(val).map(|n| n.clamp(0.0, HTML_SPACING_MAX))
+}
+
 fn apply_box_edges(edges: &mut EdgeSizes, val: &str) {
     let nums: Vec<f32> = val
         .split_whitespace()
-        .filter_map(parse_px_value)
+        .filter_map(parse_clamped_spacing)
         .collect();
     match nums.as_slice() {
         [all] => {
@@ -799,7 +833,7 @@ fn parse_border_value(val: &str) -> Option<(f32, Option<HtmlColor>)> {
         if width.is_none()
             && let Some(w) = parse_px_value(part)
         {
-            width = Some(w);
+            width = Some(w.clamp(0.0, HTML_BORDER_WIDTH_MAX));
         } else if color.is_none()
             && let Some(c) = parse_css_color(part)
         {
@@ -814,18 +848,22 @@ fn parse_px_value(val: &str) -> Option<f32> {
     if v == "0" {
         return Some(0.0);
     }
-    if let Some(num) = v.strip_suffix("px") {
-        return num.trim().parse::<f32>().ok().filter(|n| n.is_finite());
+    let (num, factor) = if let Some(num) = v.strip_suffix("px") {
+        (num.trim(), 1.0_f64)
+    } else if let Some(num) = v.strip_suffix("rem").or_else(|| v.strip_suffix("em")) {
+        (num.trim(), 16.0_f64)
+    } else {
+        return None;
+    };
+    let parsed = num.parse::<f64>().ok()?;
+    if !parsed.is_finite() || parsed < 0.0 {
+        return None;
     }
-    if let Some(num) = v.strip_suffix("rem").or_else(|| v.strip_suffix("em")) {
-        return num
-            .trim()
-            .parse::<f32>()
-            .ok()
-            .filter(|n| n.is_finite())
-            .map(|n| n * 16.0);
+    let px = parsed * factor;
+    if !px.is_finite() || px < 0.0 {
+        return None;
     }
-    None
+    Some(px.clamp(0.0, f64::from(IMAGE_DIM_MAX_PX)) as f32)
 }
 
 fn parse_css_length(val: &str) -> Option<CssLength> {
@@ -833,10 +871,10 @@ fn parse_css_length(val: &str) -> Option<CssLength> {
     if let Some(pct) = v.strip_suffix('%') {
         return pct
             .trim()
-            .parse::<f32>()
+            .parse::<f64>()
             .ok()
             .filter(|n| n.is_finite() && *n >= 0.0)
-            .map(CssLength::Percent);
+            .map(|n| CssLength::Percent(n.clamp(0.0, 100.0) as f32));
     }
     parse_px_value(v).map(CssLength::Px)
 }
@@ -846,10 +884,10 @@ fn parse_attr_length(val: &str) -> Option<CssLength> {
     if let Some(len) = parse_css_length(v) {
         return Some(len);
     }
-    v.parse::<f32>()
+    v.parse::<f64>()
         .ok()
         .filter(|n| n.is_finite() && *n >= 0.0)
-        .map(CssLength::Px)
+        .map(|n| CssLength::Px(n.clamp(0.0, f64::from(IMAGE_DIM_MAX_PX)) as f32))
 }
 
 pub(super) fn parse_css_color(val: &str) -> Option<HtmlColor> {
@@ -1131,5 +1169,78 @@ mod tests {
         assert_eq!(&self_close[sc_el.outer_range.clone()], self_close);
 
         assert!(parse_html_fragment("<svg width=\"20\" height=\"20\"><rect/>").is_err());
+    }
+
+    #[test]
+    fn clamps_extreme_css_values_rejects_negatives_and_caps_nesting_depth() {
+        let html = r#"<div style="font-size: 999999px; padding: 999999px; margin: 999999px; gap: 999999px; border: 999999px solid red; border-radius: 999999px; width: 999999px; max-width: 500%; height: 999999px; zoom: 99999%;">ok</div>"#;
+        let tree = parse_html_fragment(html).unwrap();
+        let HtmlNode::Element(el) = &tree.nodes[0] else {
+            panic!("expected div");
+        };
+        assert_eq!(el.style.font_size, Some(HTML_FONT_SIZE_MAX));
+        assert_eq!(el.style.padding.top, Some(HTML_SPACING_MAX));
+        assert_eq!(el.style.margin.left, Some(HTML_SPACING_MAX));
+        assert_eq!(el.style.gap, Some(HTML_SPACING_MAX));
+        assert_eq!(el.style.border_top.map(|(w, _)| w), Some(HTML_BORDER_WIDTH_MAX));
+        assert_eq!(el.style.border_radius, Some(HTML_BORDER_RADIUS_MAX));
+        assert_eq!(el.style.width, Some(CssLength::Px(IMAGE_DIM_MAX_PX)));
+        assert_eq!(el.style.max_width, Some(CssLength::Percent(100.0)));
+        assert_eq!(el.style.height, Some(IMAGE_DIM_MAX_PX));
+        assert_eq!(el.style.zoom, Some(IMAGE_ZOOM_MAX));
+
+        // 负值与非有限值拒绝，极小字号钳制至下限。
+        let neg = r#"<div style="font-size: -10px; padding: -20px; margin: -5px; border-radius: -4px; zoom: -2; width: NaNpx;">x</div>"#;
+        let tree_neg = parse_html_fragment(neg).unwrap();
+        let HtmlNode::Element(el_neg) = &tree_neg.nodes[0] else {
+            panic!("expected div");
+        };
+        assert_eq!(el_neg.style.font_size, None);
+        assert_eq!(el_neg.style.padding.top, None);
+        assert_eq!(el_neg.style.margin.top, None);
+        assert_eq!(el_neg.style.border_radius, None);
+        assert_eq!(el_neg.style.zoom, None);
+        assert_eq!(el_neg.style.width, None);
+
+        let tiny = r#"<span style="font-size: 2px; zoom: 1e38;">tiny</span>"#;
+        let tree_tiny = parse_html_fragment(tiny).unwrap();
+        let HtmlNode::Element(el_tiny) = &tree_tiny.nodes[0] else {
+            panic!("expected span");
+        };
+        assert_eq!(el_tiny.style.font_size, Some(HTML_FONT_SIZE_MIN));
+        assert_eq!(el_tiny.style.zoom, Some(IMAGE_ZOOM_MAX));
+
+        // 200 层嵌套 <div> 限制深度且保留深层正文文本，不栈溢出。
+        let mut deep = String::new();
+        for _ in 0..200 {
+            deep.push_str("<div>");
+        }
+        deep.push_str("深层正文");
+        for _ in 0..200 {
+            deep.push_str("</div>");
+        }
+        let deep_tree = parse_html_fragment(&deep).expect("200 层嵌套应安全解析");
+        fn measure_depth(nodes: &[HtmlNode]) -> (usize, bool) {
+            let mut max_d = 0;
+            let mut found = false;
+            for n in nodes {
+                match n {
+                    HtmlNode::Text(t) => {
+                        if t.text.contains("深层正文") {
+                            found = true;
+                        }
+                    }
+                    HtmlNode::Element(e) => {
+                        let (cd, cf) = measure_depth(&e.children);
+                        max_d = max_d.max(1 + cd);
+                        found |= cf;
+                    }
+                }
+            }
+            (max_d, found)
+        }
+        let (max_depth, found_text) = measure_depth(&deep_tree.nodes);
+        assert!(max_depth <= HTML_MAX_NESTING_DEPTH, "got depth {max_depth}");
+        assert!(found_text, "深层文本应平铺保留可见");
     }
 }

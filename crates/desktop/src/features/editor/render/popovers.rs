@@ -121,10 +121,14 @@ impl EditorView {
             let mut inner = div().flex().flex_col().items_center().gap(px(4.));
             let mut image_box_w = None;
             if let Some(image) = image {
+                let image = super::super::math_edit::clamp_display_formula_image(
+                    image,
+                    self.scale.zoom_scale,
+                );
                 let img_w = f32::from(image.width)
-                    * (f32::from(fit_w) / f32::from(image.width)).min(1.0);
+                    * (f32::from(fit_w) / f32::from(image.width).max(1.0)).min(1.0);
                 image_box_w = Some(img_w + 18.0);
-                inner = inner.child(preview_image(image, fit_w, true));
+                inner = inner.child(preview_image(image, fit_w, true, self.scale.zoom_scale));
             }
             if let Some(error) = error {
                 inner = inner.child(math_message(error, theme, true));

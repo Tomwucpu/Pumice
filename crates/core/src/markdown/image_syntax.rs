@@ -1,5 +1,7 @@
 //! 图片 Markdown 与 HTML `<img>` 源码解析与无损改写（缩放、语法互转、目标路径替换）。
 
+use super::model::{IMAGE_ZOOM_MAX_PERCENT, IMAGE_ZOOM_MIN_PERCENT};
+
 /// 统一解析后的图片源码结构。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageParts {
@@ -43,6 +45,7 @@ pub fn parse_image_parts(raw: &str) -> Option<ImageParts> {
 /// - `percent == 100`：若原为 HTML `<img>` 则移除 `style` 中的 `zoom`（若 `style` 清空则去掉该属性）；若原为 Markdown 则保持不变。
 /// - `percent != 100`：若原为 Markdown 则转为带 `style="zoom:{percent}%;"` 的 HTML `<img>`；若原为 HTML 则更新或追加 `zoom`。
 pub fn apply_image_zoom(raw: &str, percent: u16) -> Option<String> {
+    let percent = percent.clamp(IMAGE_ZOOM_MIN_PERCENT, IMAGE_ZOOM_MAX_PERCENT);
     let mut parts = parse_image_parts(raw)?;
     if percent == 100 {
         if !parts.is_html {
@@ -216,15 +219,21 @@ fn parse_zoom_percent(style: &str) -> Option<u16> {
         }
         let v = val.trim();
         let pct = if let Some(num) = v.strip_suffix('%') {
-            num.trim().parse::<f32>().ok()
+            num.trim().parse::<f64>().ok()
         } else {
-            v.parse::<f32>().ok().map(|f| f * 100.0)
+            v.parse::<f64>().ok().map(|f| f * 100.0)
         };
         if let Some(p) = pct
             && p.is_finite()
             && p > 0.0
         {
-            found = Some(p.round().clamp(1.0, 1000.0) as u16);
+            found = Some(
+                p.round()
+                    .clamp(
+                        f64::from(IMAGE_ZOOM_MIN_PERCENT),
+                        f64::from(IMAGE_ZOOM_MAX_PERCENT),
+                    ) as u16,
+            );
         }
     }
     found
@@ -644,5 +653,19 @@ mod tests {
         assert_eq!(with_title.alt, "alt[1]");
         assert_eq!(with_title.src, "./a b/c (2).png");
         assert_eq!(with_title.title.as_deref(), Some("说明"));
+    }
+
+    #[test]
+    fn zoom_syntax_clamps_extreme_percentages_and_rejects_invalid() {
+        assert_eq!(parse_zoom_percent("zoom: 99999%;"), Some(IMAGE_ZOOM_MAX_PERCENT));
+        assert_eq!(parse_zoom_percent("zoom: 1e35;"), Some(IMAGE_ZOOM_MAX_PERCENT));
+        assert_eq!(parse_zoom_percent("zoom: 0.001%;"), Some(IMAGE_ZOOM_MIN_PERCENT));
+        assert_eq!(parse_zoom_percent("zoom: -50%;"), None);
+        assert_eq!(parse_zoom_percent("zoom: NaN;"), None);
+
+        let clamped_hi = apply_image_zoom("![a](a.png)", 9999).unwrap();
+        assert!(clamped_hi.contains("zoom:1000%;"), "{clamped_hi}");
+        let clamped_lo = apply_image_zoom("![a](a.png)", 0).unwrap();
+        assert!(clamped_lo.contains("zoom:1%;"), "{clamped_lo}");
     }
 }

@@ -33,15 +33,28 @@ impl PictureHost for EditorView {
 
     fn resolve_data_uri(&self, target: &str) -> Option<Option<picture::CachedDataUri>> {
         const MAX_DATA_URI_CACHE: usize = 64;
-        if !target.trim_start().starts_with("data:") {
+        const MAX_DATA_URI_CACHE_BYTES: usize = 16 * 1024 * 1024;
+        const MAX_DATA_URI_STR_LEN: usize = 22 * 1024 * 1024;
+        let trimmed = target.trim_start();
+        if !trimmed.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
             return None;
+        }
+        // O(1) 字符串长度预检：超长 `data:` URI 零分配快速熔断。
+        if trimmed.len() > MAX_DATA_URI_STR_LEN {
+            return Some(None);
         }
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         target.hash(&mut hasher);
         let key = hasher.finish();
-        if let Some(hit) = self.picture.data_uris.borrow().get(&key) {
-            return Some(hit.clone());
+        {
+            let mut cache = self.picture.data_uris.borrow_mut();
+            if let Some(hit) = cache.get_mut(&key) {
+                let stamp = self.picture.data_uri_clock.get().wrapping_add(1);
+                self.picture.data_uri_clock.set(stamp);
+                hit.last_used = stamp;
+                return Some(hit.value.clone());
+            }
         }
         let decoded = match resolve_picture_source(None, None, &self.pending_pictures, target) {
             Some(ResolvedPicture::DataUri { mime, bytes }) => {
@@ -56,11 +69,38 @@ impl PictureHost for EditorView {
             }
             _ => None,
         };
+        let new_bytes = decoded.as_ref().map_or(0, |d| d.bytes.len());
+        let stamp = self.picture.data_uri_clock.get().wrapping_add(1);
+        self.picture.data_uri_clock.set(stamp);
         let mut cache = self.picture.data_uris.borrow_mut();
-        if cache.len() >= MAX_DATA_URI_CACHE {
-            cache.clear();
+        let mut total = self.picture.data_uri_bytes.get().saturating_add(new_bytes);
+        while cache.len() >= MAX_DATA_URI_CACHE || total > MAX_DATA_URI_CACHE_BYTES {
+            let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(&k, _)| k)
+            else {
+                break;
+            };
+            if let Some(removed) = cache.remove(&oldest) {
+                total = total.saturating_sub(removed.bytes);
+            }
         }
-        cache.insert(key, decoded.clone());
+        if new_bytes <= MAX_DATA_URI_CACHE_BYTES {
+            cache.insert(
+                key,
+                picture::DataUriCacheEntry {
+                    value: decoded.clone(),
+                    bytes: new_bytes,
+                    last_used: stamp,
+                },
+            );
+            self.picture.data_uri_bytes.set(total);
+        } else {
+            self.picture
+                .data_uri_bytes
+                .set(total.saturating_sub(new_bytes));
+        }
         Some(decoded)
     }
 

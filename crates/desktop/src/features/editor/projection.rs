@@ -2973,8 +2973,9 @@ pub(crate) fn shape_rich_row(
             continue;
         }
         if let Some(meta) = inline_pic {
+            const TABLE_PICTURE_MEASURE_MAX_W: f32 = 520.0;
             let max_w = if text_width == Pixels::MAX {
-                10_000.
+                TABLE_PICTURE_MEASURE_MAX_W * meta.zoom_scale.max(0.25)
             } else {
                 f32::from(text_width)
             };
@@ -3008,14 +3009,23 @@ pub(crate) fn shape_rich_row(
             continue;
         }
         if let Some(image) = formula {
-            if !cur_chunks.is_empty()
-                && cur_x + inset.outer_x + image.width.min(text_width) > text_width
-            {
+            const MATH_INLINE_MAX_H: f32 = 240.0;
+            let total_h = f32::from(image.ascent + image.descent).max(1.0);
+            let approx_zoom =
+                (f32::from(projection.font_size) / crate::ui::theme::metrics::BODY_SIZE).max(0.25);
+            let max_inline_h = (MATH_INLINE_MAX_H * approx_zoom).max(64.0);
+            let width_scale = if text_width == Pixels::MAX {
+                1.0
+            } else {
+                (f32::from(text_width) / f32::from(image.width).max(1.0)).min(1.0)
+            };
+            let height_scale = (max_inline_h / total_h).min(1.0);
+            let scale = width_scale.min(height_scale).max(0.01);
+            let width = image.width * scale;
+            if !cur_chunks.is_empty() && cur_x + inset.outer_x + width > text_width {
                 flush_subline(&mut sublines, &mut cur_chunks);
                 cur_x = px(0.);
             }
-            let scale = (text_width / image.width).min(1.0);
-            let width = image.width * scale;
             let left_gap = if inset.has_left_edge && !cur_chunks.is_empty() {
                 inset.outer_x
             } else {

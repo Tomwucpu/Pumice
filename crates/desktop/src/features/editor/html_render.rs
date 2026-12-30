@@ -2,29 +2,38 @@
 
 use std::{
     cell::{Cell, RefCell},
-    hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     rc::Rc,
+    sync::Arc,
 };
 
 use gpui::{prelude::*, *};
-use pumice_core::PictureSizing;
+use pumice_core::{IMAGE_DIM_MAX_PX, IMAGE_ZOOM_MAX, IMAGE_ZOOM_MIN, PictureSizing};
 
 use super::{
     EditorView,
-    html_edit::{CachedSvgGraphic, hash_raw_svg, html_error_text},
+    html_edit::{HtmlSvgKey, hash_raw_svg, html_error_text},
     html_parse::{
-        CssLength, HtmlAlign, HtmlDisplay, HtmlElement, HtmlNode, HtmlStyle, HtmlText,
-        HtmlTextSpan, HtmlTree, HtmlVAlign, find_tag_end, parse_open_tag,
-        strip_html_quote_prefixes,
+        CssLength, HTML_BORDER_RADIUS_MAX, HTML_BORDER_WIDTH_MAX, HTML_BOX_HEIGHT_MAX,
+        HTML_FONT_SIZE_MAX, HTML_FONT_SIZE_MIN, HTML_MAX_NESTING_DEPTH, HTML_SPACING_MAX,
+        HtmlAlign, HtmlDisplay, HtmlElement, HtmlNode, HtmlStyle, HtmlText, HtmlTextSpan,
+        HtmlTree, HtmlVAlign, strip_html_quote_prefixes,
     },
     picture::{self, PictureHost},
-    svg_raster,
 };
 use crate::ui::{
     icons,
     theme::{EditorScale, Theme},
 };
+
+#[inline]
+fn clamp_html_font_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(HTML_FONT_SIZE_MIN, HTML_FONT_SIZE_MAX)
+    } else {
+        HTML_FONT_SIZE_MIN
+    }
+}
 
 #[derive(Clone, Copy)]
 struct TextInherit {
@@ -44,7 +53,7 @@ impl TextInherit {
         Self {
             color: theme.text.primary.into(),
             bg: None,
-            font_size: scale.body_size(),
+            font_size: clamp_html_font_size(scale.body_size()),
             bold: false,
             italic: false,
             underline: false,
@@ -59,7 +68,7 @@ impl TextInherit {
         Self {
             color: style.color.map_or(self.color, |c| c.to_gpui().into()),
             bg: self.bg,
-            font_size: style.font_size.unwrap_or(self.font_size),
+            font_size: clamp_html_font_size(style.font_size.unwrap_or(self.font_size)),
             bold: style.bold.unwrap_or(self.bold),
             italic: style.italic.unwrap_or(self.italic),
             underline: style.underline.unwrap_or(self.underline),
@@ -107,6 +116,7 @@ struct RenderCtx<'a> {
     theme: Theme,
     avail_w: f32,
     measure_only: bool,
+    editing: bool,
     block_start: usize,
     next_id: usize,
     selection: HtmlSelectionSource,
@@ -135,6 +145,7 @@ pub(super) fn render_html_tree(
     avail_w: f32,
     theme: Theme,
     measure_only: bool,
+    editing: bool,
     selection: HtmlSelectionSource,
     selection_color: Hsla,
     link_clicked: Rc<Cell<bool>>,
@@ -150,6 +161,7 @@ pub(super) fn render_html_tree(
         theme,
         avail_w: avail_w.max(64.0),
         measure_only,
+        editing,
         block_start,
         next_id: 0,
         selection,
@@ -159,7 +171,7 @@ pub(super) fn render_html_tree(
         current_table_cell: None,
     };
     let inherit = TextInherit::root(theme, editor.scale);
-    let children = render_node_list(&tree.nodes, inherit, &mut ctx, cx);
+    let children = render_node_list(&tree.nodes, inherit, 0, &mut ctx, cx);
     let el = div()
         .w_full()
         .flex()
@@ -212,9 +224,13 @@ fn is_whitespace_text(node: &HtmlNode) -> bool {
 fn render_node_list(
     nodes: &[HtmlNode],
     inherit: TextInherit,
+    depth: usize,
     ctx: &mut RenderCtx<'_>,
     cx: &App,
 ) -> Vec<AnyElement> {
+    if depth >= HTML_MAX_NESTING_DEPTH {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut inline_buf: Vec<&HtmlNode> = Vec::new();
 
@@ -228,21 +244,22 @@ fn render_node_list(
                 if is_inline_element(el) {
                     inline_buf.push(node);
                 } else {
-                    flush_inline_run(&mut inline_buf, inherit, ctx, cx, &mut out);
-                    if let Some(rendered) = render_block_element(el, inherit, ctx, cx) {
+                    flush_inline_run(&mut inline_buf, inherit, depth, ctx, cx, &mut out);
+                    if let Some(rendered) = render_block_element(el, inherit, depth, ctx, cx) {
                         out.push(rendered);
                     }
                 }
             }
         }
     }
-    flush_inline_run(&mut inline_buf, inherit, ctx, cx, &mut out);
+    flush_inline_run(&mut inline_buf, inherit, depth, ctx, cx, &mut out);
     out
 }
 
 fn flush_inline_run(
     buf: &mut Vec<&HtmlNode>,
     inherit: TextInherit,
+    depth: usize,
     ctx: &mut RenderCtx<'_>,
     cx: &App,
     out: &mut Vec<AnyElement>,
@@ -256,7 +273,7 @@ fn flush_inline_run(
         return;
     }
 
-    let contains_embedded = buf.iter().any(|n| node_contains_embed(n));
+    let contains_embedded = buf.iter().any(|n| node_contains_embed(n, depth));
     if contains_embedded {
         let non_ws_count = buf.iter().filter(|n| !is_whitespace_text(n)).count();
         let single_svg = non_ws_count == 1
@@ -280,7 +297,7 @@ fn flush_inline_run(
         let mut parts = Vec::new();
         let mut text = InlineBuilder::new(ctx.theme);
         for node in buf.drain(..) {
-            collect_inline_parts(node, inherit, None, &mut text, &mut parts);
+            collect_inline_parts(node, inherit, None, depth, &mut text, &mut parts);
         }
         flush_inline_text(&mut text, &mut parts);
         let children = parts.into_iter().map(|part| match part {
@@ -296,17 +313,23 @@ fn flush_inline_run(
     }
 
     let nodes: Vec<&HtmlNode> = buf.drain(..).collect();
-    out.push(render_inline_text_group(&nodes, inherit, ctx));
+    out.push(render_inline_text_group(&nodes, inherit, depth, ctx));
 }
 
-fn node_contains_embed(node: &HtmlNode) -> bool {
+fn node_contains_embed(node: &HtmlNode, depth: usize) -> bool {
+    if depth >= HTML_MAX_NESTING_DEPTH {
+        return false;
+    }
     match node {
         HtmlNode::Text(_) => false,
         HtmlNode::Element(el) => {
             el.style.display != Some(HtmlDisplay::None)
                 && el.tag != "rp"
                 && (matches!(el.tag.as_str(), "img" | "ruby" | "svg")
-                    || el.children.iter().any(node_contains_embed))
+                    || el
+                        .children
+                        .iter()
+                        .any(|child| node_contains_embed(child, depth + 1)))
         }
     }
 }
@@ -321,18 +344,22 @@ fn collect_inline_parts<'a>(
     node: &'a HtmlNode,
     inherit: TextInherit,
     href: Option<&'a str>,
+    depth: usize,
     text: &mut InlineBuilder,
     parts: &mut Vec<InlinePart<'a>>,
 ) {
+    if depth >= HTML_MAX_NESTING_DEPTH {
+        return;
+    }
     let HtmlNode::Element(el) = node else {
-        text.collect(node, inherit, href);
+        text.collect(node, inherit, href, depth);
         return;
     };
     if el.style.display == Some(HtmlDisplay::None) || el.tag == "rp" {
         return;
     }
     match el.tag.as_str() {
-        "br" => text.collect(node, inherit, href),
+        "br" => text.collect(node, inherit, href, depth),
         "img" | "ruby" | "svg" => {
             flush_inline_text(text, parts);
             parts.push(InlinePart::Embed(el, inherit, href));
@@ -340,7 +367,7 @@ fn collect_inline_parts<'a>(
         _ => {
             let (style, href) = inline_style(el, inherit, href, text.theme);
             for child in &el.children {
-                collect_inline_parts(child, style, href, text, parts);
+                collect_inline_parts(child, style, href, depth + 1, text, parts);
             }
         }
     }
@@ -398,12 +425,12 @@ fn inline_style<'a>(
         }
         "small" | "sup" | "sub" => {
             if el.style.font_size.is_none() {
-                next.font_size = (inherit.font_size * 0.82).max(10.5);
+                next.font_size = clamp_html_font_size((inherit.font_size * 0.82).max(10.5));
             }
         }
         "big" => {
             if el.style.font_size.is_none() {
-                next.font_size = inherit.font_size * 1.18;
+                next.font_size = clamp_html_font_size(inherit.font_size * 1.18);
             }
         }
         "a" => {
@@ -539,7 +566,10 @@ impl InlineBuilder {
         }
     }
 
-    fn collect(&mut self, node: &HtmlNode, inherit: TextInherit, href: Option<&str>) {
+    fn collect(&mut self, node: &HtmlNode, inherit: TextInherit, href: Option<&str>, depth: usize) {
+        if depth >= HTML_MAX_NESTING_DEPTH {
+            return;
+        }
         match node {
             HtmlNode::Text(html_text) => {
                 self.collect_mapped_text(html_text, inherit, href);
@@ -556,7 +586,7 @@ impl InlineBuilder {
                 }
                 let (next, next_href) = inline_style(el, inherit, href, self.theme);
                 for child in &el.children {
-                    self.collect(child, next, next_href);
+                    self.collect(child, next, next_href, depth + 1);
                 }
             }
         }
@@ -620,6 +650,13 @@ fn render_inline_part_text(builder: InlineBuilder, inherit: TextInherit) -> AnyE
 }
 
 fn collect_html_node_text(node: &HtmlNode, out: &mut String) {
+    collect_html_node_text_depth(node, out, 0);
+}
+
+fn collect_html_node_text_depth(node: &HtmlNode, out: &mut String, depth: usize) {
+    if depth >= HTML_MAX_NESTING_DEPTH {
+        return;
+    }
     match node {
         HtmlNode::Text(t) => out.push_str(&t.text),
         HtmlNode::Element(el) => {
@@ -627,7 +664,7 @@ fn collect_html_node_text(node: &HtmlNode, out: &mut String) {
                 return;
             }
             for child in &el.children {
-                collect_html_node_text(child, out);
+                collect_html_node_text_depth(child, out, depth + 1);
             }
         }
     }
@@ -694,6 +731,7 @@ fn render_html_ruby(el: &HtmlElement, inherit: TextInherit) -> AnyElement {
 fn render_inline_text_group(
     nodes: &[&HtmlNode],
     inherit: TextInherit,
+    depth: usize,
     ctx: &mut RenderCtx<'_>,
 ) -> AnyElement {
     let mut builder = InlineBuilder {
@@ -704,7 +742,7 @@ fn render_inline_text_group(
         theme: ctx.theme,
     };
     for node in nodes {
-        builder.collect(node, inherit, None);
+        builder.collect(node, inherit, None, depth);
     }
     builder.finish();
     if builder.text.is_empty() {
@@ -1308,10 +1346,11 @@ pub(super) fn open_html_link(
 fn render_block_element(
     el: &HtmlElement,
     inherit: TextInherit,
+    depth: usize,
     ctx: &mut RenderCtx<'_>,
     cx: &App,
 ) -> Option<AnyElement> {
-    if el.style.display == Some(HtmlDisplay::None) {
+    if el.style.display == Some(HtmlDisplay::None) || depth >= HTML_MAX_NESTING_DEPTH {
         return None;
     }
     match el.tag.as_str() {
@@ -1329,8 +1368,8 @@ fn render_block_element(
                     .into_any_element(),
             );
         }
-        "table" => return Some(render_html_table(el, inherit, ctx, cx)),
-        "ul" | "ol" => return Some(render_html_list(el, el.tag == "ol", inherit, ctx, cx)),
+        "table" => return Some(render_html_table(el, inherit, depth, ctx, cx)),
+        "ul" | "ol" => return Some(render_html_list(el, el.tag == "ol", inherit, depth, ctx, cx)),
         _ => {}
     }
 
@@ -1342,7 +1381,7 @@ fn render_block_element(
             let level = el.tag[1..].parse::<u8>().unwrap_or(3);
             let (sz, _) = ctx.editor.scale.heading(level);
             if el.style.font_size.is_none() {
-                next.font_size = sz;
+                next.font_size = clamp_html_font_size(sz);
             }
             if el.style.bold.is_none() {
                 next.bold = true;
@@ -1368,7 +1407,7 @@ fn render_block_element(
         }
         "pre" => {
             next.mono = true;
-            next.font_size = ctx.editor.scale.code_font_size();
+            next.font_size = clamp_html_font_size(ctx.editor.scale.code_font_size());
             container = container
                 .bg(ctx.theme.surfaces.code_bg)
                 .border_1()
@@ -1402,7 +1441,7 @@ fn render_block_element(
                 summary_inherit.bold = true;
             }
             let summary_children = if let Some(sum) = summary_el {
-                render_node_list(&sum.children, summary_inherit, ctx, cx)
+                render_node_list(&sum.children, summary_inherit, depth + 1, ctx, cx)
             } else {
                 vec![
                     div()
@@ -1453,7 +1492,7 @@ fn render_block_element(
             )
             .child(summary_row);
             if expanded {
-                let body_children = render_node_list(&rest_nodes, next, ctx, cx);
+                let body_children = render_node_list(&rest_nodes, next, depth + 1, ctx, cx);
                 container = container.children(body_children);
             }
             return Some(container.into_any_element());
@@ -1469,98 +1508,127 @@ fn render_block_element(
     container = apply_box_style(container, &el.style, ctx.avail_w);
     if el.style.display == Some(HtmlDisplay::Flex) {
         container = container.flex_row().flex_wrap().items_center();
-        if let Some(gap) = el.style.gap {
-            container = container.gap(px(gap));
+        if let Some(gap) = el.style.gap.filter(|g| g.is_finite()) {
+            container = container.gap(px(gap.clamp(0.0, HTML_SPACING_MAX)));
         }
-    } else if let Some(gap) = el.style.gap {
-        container = container.gap(px(gap));
+    } else if let Some(gap) = el.style.gap.filter(|g| g.is_finite()) {
+        container = container.gap(px(gap.clamp(0.0, HTML_SPACING_MAX)));
     } else {
         container = container.gap(px(4.));
     }
 
-    let children = render_node_list(&el.children, next, ctx, cx);
+    let children = render_node_list(&el.children, next, depth + 1, ctx, cx);
     Some(container.children(children).into_any_element())
 }
 
 fn apply_box_style(mut el: Div, style: &HtmlStyle, avail_w: f32) -> Div {
+    let avail_w = if avail_w.is_finite() {
+        avail_w.clamp(1.0, IMAGE_DIM_MAX_PX)
+    } else {
+        640.0
+    };
+    let safe_spacing = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, HTML_SPACING_MAX)
+        } else {
+            0.0
+        }
+    };
+    let safe_border = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, HTML_BORDER_WIDTH_MAX)
+        } else {
+            0.0
+        }
+    };
     if let Some(bg) = style.background {
         el = el.bg(bg.to_gpui());
     }
-    if let Some(r) = style.border_radius {
-        el = el.rounded(px(r));
+    if let Some(r) = style.border_radius.filter(|v| v.is_finite()) {
+        el = el.rounded(px(r.clamp(0.0, HTML_BORDER_RADIUS_MAX)));
     }
     if let Some(t) = style.padding.top {
-        el = el.pt(px(t));
+        el = el.pt(px(safe_spacing(t)));
     }
     if let Some(r) = style.padding.right {
-        el = el.pr(px(r));
+        el = el.pr(px(safe_spacing(r)));
     }
     if let Some(b) = style.padding.bottom {
-        el = el.pb(px(b));
+        el = el.pb(px(safe_spacing(b)));
     }
     if let Some(l) = style.padding.left {
-        el = el.pl(px(l));
+        el = el.pl(px(safe_spacing(l)));
     }
     if let Some(t) = style.margin.top {
-        el = el.mt(px(t));
+        el = el.mt(px(safe_spacing(t)));
     }
     if let Some(r) = style.margin.right {
-        el = el.mr(px(r));
+        el = el.mr(px(safe_spacing(r)));
     }
     if let Some(b) = style.margin.bottom {
-        el = el.mb(px(b));
+        el = el.mb(px(safe_spacing(b)));
     }
     if let Some(l) = style.margin.left {
-        el = el.ml(px(l));
+        el = el.ml(px(safe_spacing(l)));
     }
-    if let Some((w, c)) = style.border_top
-        && w > 0.0
-    {
-        el = el.border_t(px(w));
-        if let Some(c) = c {
-            el = el.border_color(c.to_gpui());
+    if let Some((w, c)) = style.border_top {
+        let w = safe_border(w);
+        if w > 0.0 {
+            el = el.border_t(px(w));
+            if let Some(c) = c {
+                el = el.border_color(c.to_gpui());
+            }
         }
     }
-    if let Some((w, c)) = style.border_right
-        && w > 0.0
-    {
-        el = el.border_r(px(w));
-        if let Some(c) = c {
-            el = el.border_color(c.to_gpui());
+    if let Some((w, c)) = style.border_right {
+        let w = safe_border(w);
+        if w > 0.0 {
+            el = el.border_r(px(w));
+            if let Some(c) = c {
+                el = el.border_color(c.to_gpui());
+            }
         }
     }
-    if let Some((w, c)) = style.border_bottom
-        && w > 0.0
-    {
-        el = el.border_b(px(w));
-        if let Some(c) = c {
-            el = el.border_color(c.to_gpui());
+    if let Some((w, c)) = style.border_bottom {
+        let w = safe_border(w);
+        if w > 0.0 {
+            el = el.border_b(px(w));
+            if let Some(c) = c {
+                el = el.border_color(c.to_gpui());
+            }
         }
     }
-    if let Some((w, c)) = style.border_left
-        && w > 0.0
-    {
-        el = el.border_l(px(w));
-        if let Some(c) = c {
-            el = el.border_color(c.to_gpui());
+    if let Some((w, c)) = style.border_left {
+        let w = safe_border(w);
+        if w > 0.0 {
+            el = el.border_l(px(w));
+            if let Some(c) = c {
+                el = el.border_color(c.to_gpui());
+            }
         }
     }
     if let Some(w) = style.width {
         let px_w = match w {
-            CssLength::Px(v) => v.min(avail_w),
-            CssLength::Percent(p) => (avail_w * (p / 100.0)).min(avail_w),
+            CssLength::Px(v) if v.is_finite() => v.clamp(1.0, avail_w),
+            CssLength::Percent(p) if p.is_finite() => {
+                (avail_w * (p.clamp(0.0, 100.0) / 100.0)).clamp(1.0, avail_w)
+            }
+            _ => avail_w,
         };
-        el = el.w(px(px_w.max(1.0)));
+        el = el.w(px(px_w));
     }
     if let Some(mw) = style.max_width {
         let px_w = match mw {
-            CssLength::Px(v) => v.min(avail_w),
-            CssLength::Percent(p) => (avail_w * (p / 100.0)).min(avail_w),
+            CssLength::Px(v) if v.is_finite() => v.clamp(1.0, avail_w),
+            CssLength::Percent(p) if p.is_finite() => {
+                (avail_w * (p.clamp(0.0, 100.0) / 100.0)).clamp(1.0, avail_w)
+            }
+            _ => avail_w,
         };
-        el = el.max_w(px(px_w.max(1.0)));
+        el = el.max_w(px(px_w));
     }
-    if let Some(h) = style.height {
-        el = el.min_h(px(h.max(1.0)));
+    if let Some(h) = style.height.filter(|v| v.is_finite() && *v > 0.0) {
+        el = el.min_h(px(h.clamp(1.0, HTML_BOX_HEIGHT_MAX)));
     }
     el
 }
@@ -1569,6 +1637,7 @@ fn render_html_list(
     el: &HtmlElement,
     ordered: bool,
     inherit: TextInherit,
+    depth: usize,
     ctx: &mut RenderCtx<'_>,
     cx: &App,
 ) -> AnyElement {
@@ -1583,7 +1652,7 @@ fn render_html_list(
             continue;
         }
         let li_inherit = next.merge_block(&li.style);
-        let li_children = render_node_list(&li.children, li_inherit, ctx, cx);
+        let li_children = render_node_list(&li.children, li_inherit, depth + 1, ctx, cx);
         let line_h = px((li_inherit.font_size * 1.55).max(20.));
         let marker_el = if ordered {
             div()
@@ -1639,7 +1708,9 @@ fn render_html_list(
         .into_any_element()
 }
 
-const MAX_HTML_TABLE_SPAN: usize = 1000;
+const MAX_HTML_TABLE_SPAN: usize = 32;
+const MAX_HTML_TABLE_COLS: usize = 64;
+const MAX_HTML_TABLE_CELLS: usize = 2000;
 
 /// HTML5 表格网格中单个单元格的精确落位信息（0-indexed 行/列与跨行/跨列数）。
 #[derive(Clone, Debug)]
@@ -1769,12 +1840,18 @@ fn build_html_table_layout<'a>(table: &'a HtmlElement) -> HtmlTableLayout<'a> {
     let mut total_cols = 0usize;
     let mut global_row = 0usize;
 
-    for (in_thead, group) in ordered_groups {
+    'groups: for (in_thead, group) in ordered_groups {
         let group_len = group.len();
         for (group_row_idx, tr) in group.into_iter().enumerate() {
+            if cells.len() >= MAX_HTML_TABLE_CELLS {
+                break 'groups;
+            }
             let remaining = group_len - group_row_idx;
             let mut col = 0usize;
             for cell_node in &tr.children {
+                if cells.len() >= MAX_HTML_TABLE_CELLS {
+                    break 'groups;
+                }
                 let HtmlNode::Element(cell) = cell_node else {
                     continue;
                 };
@@ -1784,10 +1861,13 @@ fn build_html_table_layout<'a>(table: &'a HtmlElement) -> HtmlTableLayout<'a> {
                 while col < occupied[global_row].len() && occupied[global_row][col] {
                     col += 1;
                 }
-                let colspan = parse_html_colspan(cell);
+                if col >= MAX_HTML_TABLE_COLS {
+                    break;
+                }
+                let colspan = parse_html_colspan(cell).min(MAX_HTML_TABLE_COLS - col);
                 let rowspan = parse_html_rowspan(cell, remaining);
                 let col_end = col + colspan;
-                total_cols = total_cols.max(col_end);
+                total_cols = total_cols.max(col_end).min(MAX_HTML_TABLE_COLS);
                 for occ_row in &mut occupied[global_row..global_row + rowspan] {
                     if occ_row.len() < col_end {
                         occ_row.resize(col_end, false);
@@ -1812,6 +1892,14 @@ fn build_html_table_layout<'a>(table: &'a HtmlElement) -> HtmlTableLayout<'a> {
             global_row += 1;
         }
     }
+
+    let placed_rows = cells
+        .iter()
+        .map(|c| c.row + c.rowspan)
+        .max()
+        .unwrap_or(0);
+    let total_rows = placed_rows.min(total_rows);
+    occupied.truncate(total_rows);
 
     for row in &mut occupied {
         if row.len() < total_cols {
@@ -1840,6 +1928,7 @@ fn build_html_table_layout<'a>(table: &'a HtmlElement) -> HtmlTableLayout<'a> {
 fn render_html_table(
     el: &HtmlElement,
     inherit: TextInherit,
+    depth: usize,
     ctx: &mut RenderCtx<'_>,
     cx: &App,
 ) -> AnyElement {
@@ -1869,7 +1958,7 @@ fn render_html_table(
         ctx.current_table_cell = Some((placed.row, placed.col));
         ctx.avail_w = (prev_avail_w * (placed.colspan as f32 / layout.cols as f32) - pad_x * 2.0)
             .max(32.0);
-        let inner = render_node_list(&cell.children, cell_inherit, ctx, cx);
+        let inner = render_node_list(&cell.children, cell_inherit, depth + 1, ctx, cx);
 
         let mut box_el = div()
             .col_start((placed.col + 1) as i16)
@@ -1932,7 +2021,7 @@ fn render_html_table(
         if cap.style.text_align.is_none() {
             cap_inherit.align = Some(HtmlAlign::Center);
         }
-        let cap_children = render_node_list(&cap.children, cap_inherit, ctx, cx);
+        let cap_children = render_node_list(&cap.children, cap_inherit, depth + 1, ctx, cx);
         div()
             .w_full()
             .flex()
@@ -2017,76 +2106,46 @@ fn rgba_to_hex(color: Rgba) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
-/// 仅为根元素补齐缺失的命名空间和继承色，由 SVG 自行解析 `currentColor`。
-fn prepare_svg_source(raw: &str, fg_hex: &str) -> String {
-    let raw = raw.trim();
-    let Some(end) = find_tag_end(raw) else {
-        return raw.to_owned();
+/// 在后台光栅化尚未返回时，从 `<svg width/height/viewBox>` 估算稳定自然尺寸，避免首次渲染跳动。
+fn estimate_svg_natural_size(el: &HtmlElement, inline: bool) -> (f32, f32) {
+    let attr_w = match el.style.width {
+        Some(CssLength::Px(w)) if w.is_finite() && w > 0.0 => Some(w),
+        _ => None,
     };
-    let open_tag = raw[..end].trim_end();
-    let attr_end = open_tag.strip_suffix('/').unwrap_or(open_tag).len();
-    let (_, attrs) = parse_open_tag(&raw[1..attr_end]);
-    let mut out = String::with_capacity(raw.len() + 52);
-    out.push_str(&raw[..attr_end]);
-    if !attrs.iter().any(|(name, _)| name == "xmlns") {
-        out.push_str(r#" xmlns="http://www.w3.org/2000/svg""#);
+    let attr_h = el.style.height.filter(|h| h.is_finite() && *h > 0.0);
+    if let (Some(w), Some(h)) = (attr_w, attr_h) {
+        return (w, h);
     }
-    if !attrs.iter().any(|(name, _)| name == "color") {
-        out.push_str(" color=\"");
-        out.push_str(fg_hex);
-        out.push('"');
-    }
-    out.push_str(&raw[attr_end..]);
-    out
-}
-
-fn contains_svg_text_tag(svg: &str) -> bool {
-    const NEEDLE: &[u8] = b"<text";
-    let bytes = svg.as_bytes();
-    let mut i = 0usize;
-    while i + NEEDLE.len() <= bytes.len() {
-        if bytes[i..i + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE)
-            && bytes
-                .get(i + NEEDLE.len())
-                .is_none_or(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
+    if let Some(vb) = el.attr("viewbox") {
+        let nums: Vec<f64> = vb
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<f64>().ok())
+            .collect();
+        if nums.len() == 4
+            && nums[2].is_finite()
+            && nums[3].is_finite()
+            && nums[2] > 0.0
+            && nums[3] > 0.0
         {
-            return true;
+            if let Ok((vw, vh)) = super::svg_raster::normalize_svg_logical_size(
+                nums[2].min(f64::from(IMAGE_DIM_MAX_PX)) as f32,
+                nums[3].min(f64::from(IMAGE_DIM_MAX_PX)) as f32,
+            ) {
+                return match (attr_w, attr_h) {
+                    (Some(w), None) => (w, (vh * (w / vw)).max(1.0)),
+                    (None, Some(h)) => ((vw * (h / vh)).max(1.0), h),
+                    _ => (vw, vh),
+                };
+            }
         }
-        i += 1;
     }
-    false
-}
-
-/// 使用隔离的 `resvg::usvg` 配置光栅化裸 `<svg>` 源码（不加载本地/外部 URL，不执行脚本）。
-fn rasterize_raw_svg(
-    raw: &str,
-    fg_hex: &str,
-    fonts: &mut svg_raster::FontState,
-) -> Result<CachedSvgGraphic, String> {
-    if raw.len() > 4_000_000 {
-        return Err("SVG 内容过大".to_owned());
+    match (attr_w, attr_h) {
+        (Some(w), None) => (w, (w * 0.5).max(1.0)),
+        (None, Some(h)) => ((h * 2.0).max(1.0), h),
+        _ if inline => (24.0, 24.0),
+        _ => (200.0, 100.0),
     }
-    let prepared = prepare_svg_source(raw, fg_hex);
-    if contains_svg_text_tag(&prepared) {
-        fonts.ensure_cjk_font();
-    }
-    let tree = resvg::usvg::Tree::from_str(&prepared, &fonts.options)
-        .map_err(|err| format!("SVG 解析失败：{err}"))?;
-    let size = tree.size();
-    let width = size.width().max(1.0);
-    let height = size.height().max(1.0);
-    let raster = svg_raster::rasterize_tree_to_render_image(
-        &tree,
-        width,
-        height,
-        svg_raster::RasterBounds::diagram_for_dpi(2.0),
-    )?;
-    Ok(CachedSvgGraphic {
-        image: raster.image,
-        width,
-        height,
-        byte_len: raster.byte_len,
-    })
 }
 
 fn compute_svg_display_size(
@@ -2095,33 +2154,81 @@ fn compute_svg_display_size(
     style: &HtmlStyle,
     avail_w: f32,
     inline: bool,
+    zoom_scale: f32,
 ) -> (f32, f32) {
-    let nat_w = natural_w.max(1.0);
-    let nat_h = natural_h.max(1.0);
-    let req_w = style.width.map(|w| match w {
-        CssLength::Px(v) => v.max(1.0),
-        CssLength::Percent(p) => (avail_w * (p / 100.0)).max(1.0),
+    let nat_w = if natural_w.is_finite() {
+        f64::from(natural_w).max(1.0)
+    } else {
+        1.0
+    };
+    let nat_h = if natural_h.is_finite() {
+        f64::from(natural_h).max(1.0)
+    } else {
+        1.0
+    };
+    let zoom_scale = if zoom_scale.is_finite() {
+        f64::from(zoom_scale).max(0.25)
+    } else {
+        1.0
+    };
+    let max_w = if avail_w.is_finite() {
+        f64::from(avail_w).max(16.0)
+    } else {
+        640.0
+    };
+    let dim_limit = f64::from(IMAGE_DIM_MAX_PX);
+    let req_w = style.width.and_then(|w| match w {
+        CssLength::Px(v) if v.is_finite() && v > 0.0 => Some(f64::from(v).clamp(1.0, dim_limit)),
+        CssLength::Percent(p) if p.is_finite() && p > 0.0 => {
+            Some((max_w * (f64::from(p).clamp(0.0, 100.0) / 100.0)).clamp(1.0, dim_limit))
+        }
+        _ => None,
     });
-    let req_h = style.height.map(|h| h.max(1.0));
+    let req_h = style
+        .height
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .map(|h| f64::from(h).clamp(1.0, dim_limit));
+    let explicit_zoom = style
+        .zoom
+        .filter(|z| z.is_finite() && *z > 0.0)
+        .map(|z| f64::from(z).clamp(f64::from(IMAGE_ZOOM_MIN), f64::from(IMAGE_ZOOM_MAX)));
+    let has_explicit = req_w.is_some() || req_h.is_some() || explicit_zoom.is_some();
+
     let (mut w, mut h) = match (req_w, req_h) {
         (Some(w), Some(h)) => (w, h),
         (Some(w), None) => (w, nat_h * (w / nat_w)),
         (None, Some(h)) => (nat_w * (h / nat_h), h),
         (None, None) => (nat_w, nat_h),
     };
-    if let Some(zoom) = style.zoom {
-        let z = zoom.clamp(0.01, 10.0);
+    if let Some(z) = explicit_zoom {
         w *= z;
         h *= z;
     }
-    let max_w = avail_w.max(16.0);
+    if has_explicit {
+        let cap_w = nat_w * f64::from(super::layout::PICTURE_MAX_UPSCALE);
+        let cap_h = nat_h * f64::from(super::layout::PICTURE_MAX_UPSCALE);
+        if req_w.is_some() && req_h.is_some() {
+            w = w.min(cap_w);
+            h = h.min(cap_h);
+        } else {
+            let down = (cap_w / w.max(1.0)).min(cap_h / h.max(1.0)).min(1.0);
+            w *= down;
+            h *= down;
+        }
+    }
+
+    w *= zoom_scale;
+    h *= zoom_scale;
+
     let max_h = if inline {
-        super::layout::PICTURE_INLINE_H
+        f64::from(super::layout::PICTURE_INLINE_H) * zoom_scale
     } else {
-        super::layout::PICTURE_MAX_H
+        (f64::from(super::layout::PICTURE_BLOCK_MAX_H) * zoom_scale).max(64.0)
     };
     let scale = (max_w / w.max(1.0)).min(max_h / h.max(1.0)).min(1.0);
-    ((w * scale).max(1.0), (h * scale).max(1.0))
+    let out_w = (w * scale).clamp(1.0, max_w);
+    let out_h = (h * scale).clamp(1.0, max_h);
+    (out_w as f32, out_h as f32)
 }
 
 fn render_html_svg(
@@ -2136,38 +2243,62 @@ fn render_html_svg(
     let xml = strip_html_quote_prefixes(raw, ctx.quote_depth, false);
     let raw_trimmed = xml.trim();
     let fg_hex = rgba_to_hex(inherit.color.into());
-    let raw_hash = hash_raw_svg(raw_trimmed);
-    let mut hasher = DefaultHasher::new();
-    raw_hash.hash(&mut hasher);
-    ctx.theme.dark.hash(&mut hasher);
-    fg_hex.hash(&mut hasher);
-    let cache_key = hasher.finish();
+    let key = HtmlSvgKey {
+        raw_hash: hash_raw_svg(raw_trimmed),
+        raw_xml: Arc::from(raw_trimmed),
+        fg_hex,
+    };
 
-    let result = match ctx.editor.html.get_svg_cached(cache_key) {
-        Some(cached) => cached,
+    let zoom_scale = ctx.editor.scale.zoom_scale;
+    let content = match ctx
+        .editor
+        .html
+        .svg_renderer
+        .get(&key, !ctx.measure_only, ctx.editing)
+    {
+        Some(Ok(graphic)) => {
+            let (disp_w, disp_h) = compute_svg_display_size(
+                graphic.width,
+                graphic.height,
+                &el.style,
+                ctx.avail_w,
+                inline,
+                zoom_scale,
+            );
+            if ctx.measure_only {
+                div().w(px(disp_w)).h(px(disp_h)).into_any_element()
+            } else {
+                picture::render_bounded_image(
+                    ("html-svg", ctx.next_seed()),
+                    graphic.image,
+                    disp_w,
+                    disp_h,
+                    ObjectFit::Contain,
+                )
+            }
+        }
+        Some(Err(err)) => return render_svg_error(ctx, err),
         None => {
-            let mut fonts_slot = ctx.editor.html.svg_fonts.borrow_mut();
-            let fonts = fonts_slot.get_or_insert_with(svg_raster::FontState::new_sandboxed);
-            let rendered = rasterize_raw_svg(raw_trimmed, &fg_hex, fonts);
-            drop(fonts_slot);
-            ctx.editor
+            let (nat_w, nat_h) = ctx
+                .editor
                 .html
-                .insert_svg_cached(cache_key, raw_hash, rendered.clone());
-            rendered
+                .svg_renderer
+                .size_hint_for_raw(raw_trimmed)
+                .unwrap_or_else(|| estimate_svg_natural_size(el, inline));
+            let (disp_w, disp_h) = compute_svg_display_size(
+                nat_w,
+                nat_h,
+                &el.style,
+                ctx.avail_w,
+                inline,
+                zoom_scale,
+            );
+            div().w(px(disp_w)).h(px(disp_h)).into_any_element()
         }
     };
 
-    let graphic = match result {
-        Ok(graphic) => graphic,
-        Err(err) => return render_svg_error(ctx, err),
-    };
-    let (disp_w, disp_h) =
-        compute_svg_display_size(graphic.width, graphic.height, &el.style, ctx.avail_w, inline);
-    let image_el = img(ImageSource::Render(graphic.image))
-        .w(px(disp_w))
-        .h(px(disp_h));
     if inline {
-        image_el.into_any_element()
+        content
     } else {
         let mut wrap = div().w_full().flex();
         wrap = match inherit.align {
@@ -2175,7 +2306,7 @@ fn render_html_svg(
             Some(HtmlAlign::Right) => wrap.justify_end(),
             _ => wrap.justify_start(),
         };
-        wrap.child(image_el).into_any_element()
+        wrap.child(content).into_any_element()
     }
 }
 
@@ -2506,6 +2637,7 @@ mod tests {
                 child,
                 TextInherit::root(dark(), super::EditorScale::default()),
                 None,
+                0,
             );
         }
         builder.finish();
@@ -2718,37 +2850,50 @@ mod tests {
 
     #[test]
     fn raw_svg_normalization_and_resvg_rasterization() {
+        use super::super::svg_raster::{FontState, RasterBounds, prepare_svg_source, rasterize_sandboxed_svg_bytes};
+
         // 缺少命名空间时补齐，并用根元素的继承色解析绘制属性。
         let raw = r#"<svg width="80" height="40" viewBox="0 0 80 40"><rect width="80" height="40" fill="currentColor"/></svg>"#;
-        let prepared = super::prepare_svg_source(raw, "#12ab34");
+        let prepared = prepare_svg_source(raw, Some("#12ab34"));
         assert!(prepared.contains(r#"xmlns="http://www.w3.org/2000/svg""#));
         assert!(prepared.contains(r##"color="#12ab34""##));
         assert!(prepared.contains(r#"fill="currentColor""#));
 
         // 2. 已有 xmlns 时不重复注入。
         let with_ns = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle cx="10" cy="10" r="8"/></svg>"#;
-        let prepared_ns = super::prepare_svg_source(with_ns, "#ffffff");
+        let prepared_ns = prepare_svg_source(with_ns, Some("#ffffff"));
         assert_eq!(prepared_ns.matches("xmlns=").count(), 1);
 
         // 3. 隔离配置成功光栅化缺 xmlns 的裸 SVG 为有效 RenderImage。
-        let mut fonts = super::svg_raster::FontState::new_sandboxed();
-        let graphic = super::rasterize_raw_svg(raw, "#12ab34", &mut fonts)
-            .expect("裸 SVG 应成功光栅化");
-        assert_eq!((graphic.width, graphic.height), (80.0, 40.0));
-        assert_eq!(graphic.image.size(0).width.0, 160);
-        assert_eq!(graphic.image.size(0).height.0, 80);
+        let mut fonts = FontState::new_sandboxed();
+        let (raster, (w, h)) = rasterize_sandboxed_svg_bytes(
+            raw.as_bytes(),
+            Some("#12ab34"),
+            RasterBounds::picture_svg_for_dpi(2.0),
+            &mut fonts,
+        )
+        .expect("裸 SVG 应成功光栅化");
+        assert_eq!((w, h), (80.0, 40.0));
+        assert_eq!(raster.image.size(0).width.0, 160);
+        assert_eq!(raster.image.size(0).height.0, 80);
 
         // 4. 非法 SVG 返回可读错误而非 panic。
-        let err = super::rasterize_raw_svg("<svg><rect></svg>", "#000000", &mut fonts)
-            .err()
-            .expect("非法 SVG 应返回错误");
+        let err = rasterize_sandboxed_svg_bytes(
+            b"<svg><rect></svg>",
+            Some("#000000"),
+            RasterBounds::picture_svg_for_dpi(2.0),
+            &mut fonts,
+        )
+        .err()
+        .expect("非法 SVG 应返回错误");
         assert!(err.contains("SVG 解析失败"));
 
         // 5. 尺寸钳制区分行内与块级上限。
         let style = HtmlStyle::default();
-        let (_, inline_h) = super::compute_svg_display_size(200.0, 200.0, &style, 600.0, true);
+        let (_, inline_h) = super::compute_svg_display_size(200.0, 200.0, &style, 600.0, true, 1.0);
         assert!((inline_h - super::super::layout::PICTURE_INLINE_H).abs() < 0.01);
-        let (block_w, block_h) = super::compute_svg_display_size(1200.0, 600.0, &style, 600.0, false);
+        let (block_w, block_h) =
+            super::compute_svg_display_size(1200.0, 600.0, &style, 600.0, false, 1.0);
         assert!((block_w - 600.0).abs() < 0.01);
         assert!((block_h - 300.0).abs() < 0.01);
     }
@@ -2756,7 +2901,7 @@ mod tests {
     #[test]
     fn current_color_preserves_svg_text_and_author_colors() {
         let raw = r#"<svg width="20" height="10" color="red"><rect id="currentColor" width="10" height="10" fill="currentColor"/><g style="color:blue"><rect x="10" width="10" height="10" fill="currentColor"/></g><text>currentColor</text></svg>"#;
-        let prepared = super::prepare_svg_source(raw, "#12ab34");
+        let prepared = super::super::svg_raster::prepare_svg_source(raw, Some("#12ab34"));
         assert!(prepared.contains(r#"id="currentColor""#));
         assert!(prepared.contains("<text>currentColor</text>"));
         let tree = resvg::usvg::Tree::from_str(&prepared, &Default::default()).unwrap();
@@ -2779,9 +2924,15 @@ mod tests {
         assert_eq!(&src[svg.outer_range.clone()], src);
         let xml = super::strip_html_quote_prefixes(&src[svg.outer_range.clone()], 2, false);
         assert!(!xml.contains("\n>"));
-        let mut fonts = super::svg_raster::FontState::new_sandboxed();
-        let graphic = super::rasterize_raw_svg(&xml, "#123456", &mut fonts).unwrap();
-        assert_eq!((graphic.width, graphic.height), (80.0, 40.0));
+        let mut fonts = super::super::svg_raster::FontState::new_sandboxed();
+        let (_, (w, h)) = super::super::svg_raster::rasterize_sandboxed_svg_bytes(
+            xml.as_bytes(),
+            Some("#123456"),
+            super::super::svg_raster::RasterBounds::picture_svg_for_dpi(2.0),
+            &mut fonts,
+        )
+        .unwrap();
+        assert_eq!((w, h), (80.0, 40.0));
     }
 
     #[test]
@@ -2792,7 +2943,7 @@ mod tests {
         let mut text = InlineBuilder::new(theme);
         let mut parts = Vec::new();
         for node in &tree.nodes {
-            super::collect_inline_parts(node, inherit, None, &mut text, &mut parts);
+            super::collect_inline_parts(node, inherit, None, 0, &mut text, &mut parts);
         }
         super::flush_inline_text(&mut text, &mut parts);
         let [
@@ -2809,5 +2960,85 @@ mod tests {
         assert_eq!(*href, Some("#section"));
         let color = super::rgba_to_hex(style.color.into());
         assert_eq!(color, "#ff0000");
+    }
+
+    #[test]
+    fn html_guardrails_clamp_table_spans_big_chain_and_svg_display_size() {
+        // 1. colspan="999999" 钳制至 32 列，宽表总列上限 64。
+        let huge_span = parse_html_fragment(
+            r#"<table><tr><td colspan="999999">A</td></tr></table>"#,
+        )
+        .unwrap();
+        let HtmlNode::Element(table) = &huge_span.nodes[0] else {
+            panic!("expected table");
+        };
+        let layout = super::build_html_table_layout(table);
+        assert_eq!(layout.cols, super::MAX_HTML_TABLE_SPAN);
+        assert_eq!(layout.cells[0].colspan, super::MAX_HTML_TABLE_SPAN);
+
+        let mut wide_html = String::from("<table><tr>");
+        for i in 0..100 {
+            wide_html.push_str(&format!("<td>{i}</td>"));
+        }
+        wide_html.push_str("</tr></table>");
+        let wide_tree = parse_html_fragment(&wide_html).unwrap();
+        let HtmlNode::Element(wide_table) = &wide_tree.nodes[0] else {
+            panic!("expected table");
+        };
+        let wide_layout = super::build_html_table_layout(wide_table);
+        assert_eq!(wide_layout.cols, super::MAX_HTML_TABLE_COLS);
+        assert_eq!(wide_layout.cells.len(), super::MAX_HTML_TABLE_COLS);
+
+        // 2. 连续 20 层 <big> 与 <small> 均被钳制在 8..=96px。
+        let theme = dark();
+        let mut big_inherit = TextInherit::root(theme, super::EditorScale::default());
+        let big_el = super::HtmlElement {
+            tag: "big".into(),
+            source: 0..0,
+            outer_range: 0..0,
+            attrs: Vec::new(),
+            style: HtmlStyle::default(),
+            children: Vec::new(),
+        };
+        for _ in 0..20 {
+            big_inherit = super::inline_style(&big_el, big_inherit, None, theme).0;
+        }
+        assert!(big_inherit.font_size <= super::HTML_FONT_SIZE_MAX);
+
+        let mut small_inherit = TextInherit::root(theme, super::EditorScale::default());
+        let small_el = super::HtmlElement {
+            tag: "small".into(),
+            source: 0..0,
+            outer_range: 0..0,
+            attrs: Vec::new(),
+            style: HtmlStyle::default(),
+            children: Vec::new(),
+        };
+        for _ in 0..20 {
+            small_inherit = super::inline_style(&small_el, small_inherit, None, theme).0;
+        }
+        assert!(small_inherit.font_size >= super::HTML_FONT_SIZE_MIN);
+
+        // 3. compute_svg_display_size：支持 3200px 块级长 SVG、4x 显式放大护栏与极端值零 NaN。
+        let (tall_w, tall_h) = super::compute_svg_display_size(
+            800.0,
+            3000.0,
+            &HtmlStyle::default(),
+            800.0,
+            false,
+            1.0,
+        );
+        assert_eq!((tall_w, tall_h), (800.0, 3000.0));
+
+        let extreme_style = HtmlStyle {
+            width: Some(super::CssLength::Px(f32::INFINITY)),
+            height: Some(1e38),
+            zoom: Some(1e38),
+            ..HtmlStyle::default()
+        };
+        let (ew, eh) =
+            super::compute_svg_display_size(50.0, 50.0, &extreme_style, 800.0, false, 1.0);
+        assert!(ew.is_finite() && eh.is_finite());
+        assert!(ew <= 200.01 && eh <= 200.01, "50x50 显式放大不得超 4x: ({ew}, {eh})");
     }
 }

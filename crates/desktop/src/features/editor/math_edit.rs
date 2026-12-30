@@ -221,6 +221,31 @@ impl MathFeatureState {
 /// 块级公式主体与右对齐编号之间的最小间距与右侧留白。
 pub(super) const MATH_TAG_GAP: f32 = 16.0;
 pub(super) const MATH_TAG_RIGHT_PAD: f32 = 4.0;
+/// 块级公式最大纵向展示高度（超限等比缩小，灯箱预览仍可高清放大）。
+pub(super) const MATH_BLOCK_MAX_H: f32 = 3200.0;
+
+#[inline]
+pub(super) fn math_block_max_height_px(zoom_scale: f32) -> f32 {
+    let zoom = if zoom_scale.is_finite() {
+        zoom_scale.max(0.25)
+    } else {
+        1.0
+    };
+    (MATH_BLOCK_MAX_H * zoom).max(64.0)
+}
+
+/// 将超高块级公式等比缩放到 `MATH_BLOCK_MAX_H * zoom_scale` 以内，避免 `\rule{1pt}{99999pt}` 撑爆视口。
+pub(super) fn clamp_display_formula_image(mut image: FormulaImage, zoom_scale: f32) -> FormulaImage {
+    let max_h = math_block_max_height_px(zoom_scale);
+    let total_h = f32::from(image.ascent + image.descent);
+    if total_h.is_finite() && total_h > max_h && total_h > 0.0 {
+        let scale = (max_h / total_h).clamp(0.001, 1.0);
+        image.width = image.width * scale;
+        image.ascent = image.ascent * scale;
+        image.descent = image.descent * scale;
+    }
+    image
+}
 
 /// 将 ` ```math ` 围栏代码块适配为统一的 `MathSpan`，复用编辑、渲染与灯箱逻辑。
 pub(super) fn math_span_from_fence(block: &CodeBlock) -> MathSpan {
@@ -995,11 +1020,13 @@ impl EditorView {
         }
     }
 
-    /// 编辑态首帧尚未就绪时的空白占位高度（命中缓存逻辑尺寸则沿用，否则为 0）。
+    /// 编辑态首帧尚未就绪时的空白占位高度（命中缓存逻辑尺寸则沿用并受块级纵高上限约束，否则为 0）。
     pub(super) fn math_placeholder_height(&self, key: &Key) -> Pixels {
-        self.math.renderer
+        let max_h = math_block_max_height_px(self.scale.zoom_scale);
+        self.math
+            .renderer
             .size_hint(key)
-            .map_or(px(0.), |(_, h)| px(h))
+            .map_or(px(0.), |(_, h)| px(h.min(max_h)))
     }
 
     pub(super) fn copy_math_source(&mut self, start: usize, cx: &mut Context<Self>) {
@@ -1030,6 +1057,7 @@ impl EditorView {
             dark,
             false,
         );
+        let max_h = math_block_max_height_px(self.scale.zoom_scale);
         let snap = self
             .source_reveals
             .borrow()
@@ -1045,10 +1073,10 @@ impl EditorView {
                     if image.empty_macro {
                         self.scale.body_line()
                     } else {
-                        f32::from(formula_display_height(image))
+                        f32::from(formula_display_height(image)).min(max_h)
                     }
                 })
-                .or_else(|| self.math.renderer.size_hint(&key).map(|(_, h)| h))
+                .or_else(|| self.math.renderer.size_hint(&key).map(|(_, h)| h.min(max_h)))
                 .unwrap_or(0.0);
             let source_h = snap
                 .and_then(|s| s.measured_height)
@@ -1066,7 +1094,7 @@ impl EditorView {
                 if image.empty_macro {
                     Some(self.scale.body_line())
                 } else {
-                    Some(f32::from(formula_display_height(&image)))
+                    Some(f32::from(formula_display_height(&image)).min(max_h))
                 }
             }
             _ => None,
@@ -1223,9 +1251,15 @@ pub(super) fn math_copy_range(
     formula.content.start..formula.content.start + len
 }
 
-pub(super) fn preview_image(image: FormulaImage, width: Pixels, fit: bool) -> AnyElement {
+pub(super) fn preview_image(
+    image: FormulaImage,
+    width: Pixels,
+    fit: bool,
+    zoom_scale: f32,
+) -> AnyElement {
+    let image = clamp_display_formula_image(image, zoom_scale);
     let scale = if fit {
-        (width / image.width).min(1.0)
+        (f32::from(width).max(1.0) / f32::from(image.width).max(1.0)).min(1.0)
     } else {
         1.0
     };
@@ -1388,5 +1422,28 @@ mod tests {
         let doc = Document::new(source);
         let md = Markdown::parse(source);
         assert_eq!(math_navigation_span(&doc, &md.math[0]), 3..3);
+    }
+
+    #[test]
+    fn clamp_display_formula_image_caps_extreme_height_proportionally() {
+        let render_img = Arc::new(gpui::RenderImage::new([image::Frame::new(
+            image::RgbaImage::new(1, 1),
+        )]));
+        let tall = super::FormulaImage {
+            image: render_img,
+            width: gpui::px(400.0),
+            ascent: gpui::px(8000.0),
+            descent: gpui::px(4800.0),
+            empty_macro: false,
+            tag_image: None,
+            eq_links: Arc::from([]),
+            svg: Arc::from(""),
+            export_svg: Arc::from(""),
+            raster_scale: 2.0,
+        };
+        let clamped = super::clamp_display_formula_image(tall, 1.0);
+        let total_h = f32::from(clamped.ascent + clamped.descent);
+        assert!((total_h - super::MATH_BLOCK_MAX_H).abs() < 0.05);
+        assert!((f32::from(clamped.width) - 100.0).abs() < 0.05);
     }
 }

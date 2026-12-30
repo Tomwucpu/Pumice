@@ -14,6 +14,7 @@ mod hosts;
 mod html_edit;
 mod html_parse;
 mod html_render;
+mod image_decode;
 mod input;
 pub mod layout;
 mod lifecycle;

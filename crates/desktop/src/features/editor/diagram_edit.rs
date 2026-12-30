@@ -828,15 +828,48 @@ fn diagram_error_text(message: String, theme: Theme) -> AnyElement {
         .into_any_element()
 }
 
+/// 块级 Mermaid 图表最大纵向展示高度（超限等比缩小，灯箱预览仍可高清放大）。
+const DIAGRAM_MAX_H: f32 = 3200.0;
+
 fn fit_diagram_size(natural_w: f32, natural_h: f32, avail_w: f32, zoom_scale: f32) -> (f32, f32) {
     let zoom = if zoom_scale.is_finite() {
-        zoom_scale.max(0.25)
+        f64::from(zoom_scale).max(0.25)
     } else {
         1.0
     };
-    let scaled_w = natural_w.max(1.0) * zoom;
-    let scaled_h = natural_h.max(1.0) * zoom;
-    let max_w = avail_w.max(64.0);
-    let fit = (max_w / scaled_w).min(1.0);
-    ((scaled_w * fit).max(16.0), (scaled_h * fit).max(16.0))
+    let nw = if natural_w.is_finite() {
+        f64::from(natural_w).max(1.0)
+    } else {
+        1.0
+    };
+    let nh = if natural_h.is_finite() {
+        f64::from(natural_h).max(1.0)
+    } else {
+        1.0
+    };
+    let scaled_w = nw * zoom;
+    let scaled_h = nh * zoom;
+    let max_w = if avail_w.is_finite() {
+        f64::from(avail_w).max(64.0)
+    } else {
+        640.0
+    };
+    let max_h = (f64::from(DIAGRAM_MAX_H) * zoom).max(64.0);
+    let fit = (max_w / scaled_w).min(max_h / scaled_h).min(1.0);
+    ((scaled_w * fit).max(16.0) as f32, (scaled_h * fit).max(16.0) as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DIAGRAM_MAX_H, fit_diagram_size};
+
+    #[test]
+    fn fit_diagram_size_caps_tall_diagrams_proportionally() {
+        let (w, h) = fit_diagram_size(800.0, 12_800.0, 800.0, 1.0);
+        assert!((h - DIAGRAM_MAX_H).abs() < 0.01);
+        assert!((w - 200.0).abs() < 0.01);
+
+        let (nw, nh) = fit_diagram_size(f32::NAN, f32::INFINITY, f32::NAN, f32::NAN);
+        assert!(nw.is_finite() && nh.is_finite() && nw >= 16.0 && nh >= 16.0);
+    }
 }

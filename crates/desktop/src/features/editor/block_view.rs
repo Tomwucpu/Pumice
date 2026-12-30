@@ -3143,6 +3143,9 @@ impl EditorView {
         cx: &App,
     ) -> Option<AnyElement> {
         let width = ctx.width;
+        if !measure_only {
+            self.html.svg_renderer.set_scale_factor(window.scale_factor());
+        }
         let block = self
             .html_block_by_start(node.range.start)
             .or_else(|| self.html_block_at(node.range.start))?;
@@ -3475,7 +3478,8 @@ impl EditorView {
         window: &mut Window,
     ) -> Option<MathBlockRender> {
         use super::math_edit::{
-            MATH_TAG_GAP, MATH_TAG_RIGHT_PAD, formula_display_height, math_message, preview_image,
+            MATH_TAG_GAP, MATH_TAG_RIGHT_PAD, clamp_display_formula_image, formula_display_height,
+            math_message, preview_image,
             preview_tag_image,
         };
         let formula = self.math_by_start(start)?;
@@ -3509,6 +3513,7 @@ impl EditorView {
                     ));
                 }
                 Some(Ok(image)) => {
+                    let image = clamp_display_formula_image(image, self.scale.zoom_scale);
                     let range = formula.range.clone();
                     let selection = self.editor.selection;
                     let focus = self.editor.focus.clone();
@@ -3764,7 +3769,9 @@ impl EditorView {
             if image.empty_macro {
                 children.push(math_message("宏定义", theme, false).into_any_element());
             } else {
+                let image = clamp_display_formula_image(image, self.scale.zoom_scale);
                 let avail = width.max(px(1.));
+                let zoom_scale = self.scale.zoom_scale;
                 if let Some(tag) = image.tag_image.clone() {
                     let row_h = formula_display_height(&image);
                     let max_ascent = image.ascent.max(tag.ascent);
@@ -3772,7 +3779,7 @@ impl EditorView {
                     let tag_y = max_ascent - tag.ascent;
                     let tag_slot = tag.width + px(MATH_TAG_GAP + MATH_TAG_RIGHT_PAD);
                     if image.width + tag_slot * 2. <= avail {
-                        let body_el = preview_image(image, avail, false);
+                        let body_el = preview_image(image, avail, false, zoom_scale);
                         let tag_el = preview_tag_image(tag, row_h, tag_y);
                         children.push(
                             div()
@@ -3794,7 +3801,7 @@ impl EditorView {
                     } else {
                         let avail_body = (avail - tag_slot).max(px(40.));
                         let image_width = image.width;
-                        let body_el = preview_image(image, avail_body, false);
+                        let body_el = preview_image(image, avail_body, false, zoom_scale);
                         let tag_el = preview_tag_image(tag, row_h, tag_y);
                         children.push(
                             div()
@@ -3839,7 +3846,7 @@ impl EditorView {
                                     .w(image_width.max(avail))
                                     .flex()
                                     .justify_center()
-                                    .child(preview_image(image, avail, false)),
+                                    .child(preview_image(image, avail, false, zoom_scale)),
                             )
                             .into_any_element(),
                     );

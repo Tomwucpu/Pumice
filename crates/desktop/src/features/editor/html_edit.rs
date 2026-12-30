@@ -2,11 +2,11 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
@@ -15,17 +15,25 @@ use pumice_core::{Document, HtmlBlock, Markdown, Selection, plain_text_slice};
 
 use super::{
     EditorView, code_block,
-    html_parse::{HtmlDisplay, HtmlNode, HtmlTree, parse_html_fragment, strip_html_quote_prefixes},
+    html_parse::{
+        HTML_MAX_NESTING_DEPTH, HtmlDisplay, HtmlNode, HtmlTree, parse_html_fragment,
+        strip_html_quote_prefixes,
+    },
     html_render::{
         HtmlBlockSegments, HtmlSelectionSource, extract_html_selection_text, hit_html_link,
         hit_html_segments, html_segment_full_source_range, html_segment_word_source_range,
         html_segments_bounds, open_html_link, render_html_tree, source_range_to_rendered,
     },
     layout,
+    live_render::{
+        DEFAULT_DISPLAY_SCALE, LiveMailbox, NextJob, RenderNotify, SendResult,
+        normalize_display_scale,
+    },
     offset::{ShiftRule, remap_offset_map, shift_offset_map, shift_option_offset},
     preview_state::{ERROR_GRACE_DELAY, PreviewState},
     source_reveal::{PREVIEW_GAP, RevealKind},
     state::TextDrag,
+    svg_raster::{self, FontState, RasterBounds},
 };
 use crate::features::table;
 use crate::ui::theme::{Theme, metrics};
@@ -50,7 +58,8 @@ impl HtmlPreviewKey {
 }
 
 const MAX_HTML_SVG_CACHE: usize = 64;
-const MAX_HTML_SVG_CACHE_BYTES: usize = 48 * 1024 * 1024;
+const MAX_HTML_SVG_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const HTML_SVG_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 已光栅化的裸 `<svg>` 图形缓存条目（自然逻辑尺寸，绘制时按栏宽与上限等比缩放）。
 #[derive(Clone)]
@@ -59,18 +68,369 @@ pub(super) struct CachedSvgGraphic {
     pub(super) width: f32,
     pub(super) height: f32,
     pub(super) byte_len: usize,
+    pub(super) raster_scale: f32,
 }
 
-pub(super) struct CachedSvgEntry {
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct HtmlSvgKey {
     pub(super) raw_hash: u64,
-    pub(super) last_use: u64,
-    pub(super) result: Result<CachedSvgGraphic, String>,
+    pub(super) raw_xml: Arc<str>,
+    pub(super) fg_hex: String,
 }
 
 pub(super) fn hash_raw_svg(raw_xml: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     raw_xml.hash(&mut hasher);
     hasher.finish()
+}
+
+enum HtmlSvgEntry {
+    Pending { job_id: Option<u64> },
+    Finished(Result<CachedSvgGraphic, String>),
+}
+
+struct HtmlSvgReply {
+    key: HtmlSvgKey,
+    result: Result<CachedSvgGraphic, String>,
+}
+
+struct HtmlSvgWorker {
+    mailbox: Arc<LiveMailbox<HtmlSvgKey>>,
+    replies: mpsc::Receiver<HtmlSvgReply>,
+}
+
+struct HtmlSvgCache {
+    values: HashMap<HtmlSvgKey, HtmlSvgEntry>,
+    order: VecDeque<HtmlSvgKey>,
+    total_bytes: usize,
+    /// 即使纹理被 LRU 淘汰或隐藏标签回收，仍保留逻辑尺寸以防止滚动跳动。
+    size_hints: HashMap<u64, (f32, f32)>,
+    worker: Option<HtmlSvgWorker>,
+    notify: RenderNotify,
+    next_job_id: u64,
+    display_scale: f32,
+}
+
+impl Default for HtmlSvgCache {
+    fn default() -> Self {
+        Self {
+            values: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+            size_hints: HashMap::new(),
+            worker: None,
+            notify: RenderNotify::default(),
+            next_job_id: 0,
+            display_scale: DEFAULT_DISPLAY_SCALE,
+        }
+    }
+}
+
+impl HtmlSvgCache {
+    fn touch(&mut self, key: &HtmlSvgKey) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.clone());
+    }
+
+    fn ensure_worker(&mut self) -> Result<&HtmlSvgWorker, String> {
+        if self.worker.is_none() {
+            let mailbox = Arc::new(LiveMailbox::<HtmlSvgKey>::new());
+            let worker_mailbox = Arc::clone(&mailbox);
+            let (reply_tx, reply_rx) = mpsc::channel();
+            let notify = self.notify.clone();
+            std::thread::Builder::new()
+                .name("pumice-html-svg".to_owned())
+                .spawn(move || {
+                    let mut fonts = FontState::new_sandboxed();
+                    while let Some(job) = worker_mailbox.recv_timeout(HTML_SVG_IDLE_TIMEOUT) {
+                        let (key, scale_factor) = match job {
+                            NextJob::Live {
+                                key, scale_factor, ..
+                            }
+                            | NextJob::Card { key, scale_factor } => (key, scale_factor),
+                        };
+                        let bounds = RasterBounds::picture_svg_for_dpi(scale_factor);
+                        let result = svg_raster::rasterize_sandboxed_svg_bytes(
+                            key.raw_xml.as_bytes(),
+                            Some(&key.fg_hex),
+                            bounds,
+                            &mut fonts,
+                        )
+                        .map(|(raster, (width, height))| CachedSvgGraphic {
+                            image: raster.image,
+                            width,
+                            height,
+                            byte_len: raster.byte_len,
+                            raster_scale: scale_factor,
+                        });
+                        if reply_tx.send(HtmlSvgReply { key, result }).is_err() {
+                            break;
+                        }
+                        notify.wake();
+                    }
+                })
+                .map_err(|err| format!("无法启动 SVG 光栅线程：{err}"))?;
+            self.worker = Some(HtmlSvgWorker {
+                mailbox,
+                replies: reply_rx,
+            });
+        }
+        Ok(self.worker.as_ref().expect("worker initialized"))
+    }
+
+    fn submit(
+        &mut self,
+        key: &HtmlSvgKey,
+        editing: bool,
+    ) -> Option<Result<CachedSvgGraphic, String>> {
+        let job_id = editing.then(|| {
+            self.next_job_id = self.next_job_id.wrapping_add(1);
+            self.next_job_id
+        });
+        let scale = self.display_scale;
+        for _ in 0..2 {
+            let sent = match self.ensure_worker() {
+                Ok(worker) => worker.mailbox.send(key.clone(), job_id, scale),
+                Err(err) => return Some(Err(err)),
+            };
+            match sent {
+                SendResult::Queued { superseded } => {
+                    if let Some((old_key, old_id)) = superseded
+                        && matches!(
+                            self.values.get(&old_key),
+                            Some(HtmlSvgEntry::Pending { job_id: Some(id) }) if *id == old_id
+                        )
+                    {
+                        self.values.remove(&old_key);
+                        if let Some(pos) = self.order.iter().position(|k| k == &old_key) {
+                            self.order.remove(pos);
+                        }
+                    }
+                    self.touch(key);
+                    self.values
+                        .insert(key.clone(), HtmlSvgEntry::Pending { job_id });
+                    return None;
+                }
+                SendResult::Closed => {
+                    self.worker = None;
+                }
+            }
+        }
+        Some(Err("SVG 后台光栅通道已关闭".to_owned()))
+    }
+
+    fn evict_to_budget(&mut self, max_bytes: usize, max_items: usize) {
+        while self.order.len() > max_items || self.total_bytes > max_bytes {
+            let Some(pos) = self
+                .order
+                .iter()
+                .position(|k| matches!(self.values.get(k), Some(HtmlSvgEntry::Finished(_))))
+            else {
+                break;
+            };
+            let Some(oldest) = self.order.remove(pos) else {
+                break;
+            };
+            if let Some(HtmlSvgEntry::Finished(Ok(graphic))) = self.values.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(graphic.byte_len);
+            }
+        }
+    }
+}
+
+/// HTML 裸 `<svg>` 后台沙箱异步光栅器：60s 空闲回收线程与字体、32 MiB / 64 条 LRU、持久 `size_hints`。
+pub(super) struct HtmlSvgRenderer {
+    cache: RefCell<HtmlSvgCache>,
+}
+
+impl HtmlSvgRenderer {
+    pub(super) fn new() -> Self {
+        Self {
+            cache: RefCell::new(HtmlSvgCache::default()),
+        }
+    }
+
+    pub(super) fn set_scale_factor(&self, scale_factor: f32) {
+        let target = normalize_display_scale(scale_factor);
+        let mut cache = self.cache.borrow_mut();
+        if target <= cache.display_scale + 0.01 {
+            return;
+        }
+        cache.display_scale = target;
+        let stale: Vec<HtmlSvgKey> = cache
+            .values
+            .iter()
+            .filter_map(|(k, entry)| match entry {
+                HtmlSvgEntry::Finished(Ok(graphic)) if graphic.raster_scale + 0.01 < target => {
+                    Some(k.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        for key in stale {
+            if let Some(HtmlSvgEntry::Finished(Ok(graphic))) = cache.values.remove(&key) {
+                cache.total_bytes = cache.total_bytes.saturating_sub(graphic.byte_len);
+            }
+            if let Some(pos) = cache.order.iter().position(|k| k == &key) {
+                cache.order.remove(pos);
+            }
+        }
+    }
+
+    pub(super) fn get(
+        &self,
+        key: &HtmlSvgKey,
+        visible: bool,
+        editing: bool,
+    ) -> Option<Result<CachedSvgGraphic, String>> {
+        let mut cache = self.cache.borrow_mut();
+        if let Some(entry) = cache.values.get(key) {
+            return match entry {
+                HtmlSvgEntry::Pending { .. } => None,
+                HtmlSvgEntry::Finished(res) => {
+                    let out = res.clone();
+                    cache.touch(key);
+                    Some(out)
+                }
+            };
+        }
+        if key.raw_xml.len() > pumice_storage::MAX_SVG_SOURCE_BYTES {
+            return Some(Err("SVG 内容过大".to_owned()));
+        }
+        if !visible {
+            return None;
+        }
+        cache.submit(key, editing)
+    }
+
+    pub(super) fn size_hint_for_raw(&self, raw_xml: &str) -> Option<(f32, f32)> {
+        let raw_hash = hash_raw_svg(raw_xml);
+        self.cache.borrow().size_hints.get(&raw_hash).copied()
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.cache
+            .borrow()
+            .values
+            .values()
+            .any(|entry| matches!(entry, HtmlSvgEntry::Pending { .. }))
+    }
+
+    pub(super) fn notifier(&self) -> RenderNotify {
+        self.cache.borrow().notify.clone()
+    }
+
+    pub(super) fn poll(&self) -> Vec<HtmlSvgKey> {
+        let mut cache = self.cache.borrow_mut();
+        let mut replies = Vec::new();
+        let mut disconnected = false;
+        if let Some(worker) = &cache.worker {
+            loop {
+                match worker.replies.try_recv() {
+                    Ok(reply) => replies.push(reply),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            cache.worker = None;
+        }
+
+        let mut changed = Vec::new();
+        for HtmlSvgReply { key, result } in replies {
+            if let Ok(ref graphic) = result {
+                cache
+                    .size_hints
+                    .insert(key.raw_hash, (graphic.width, graphic.height));
+            }
+            let stale_dpi = matches!(
+                &result,
+                Ok(graphic) if graphic.raster_scale + 0.01 < cache.display_scale
+            );
+            if stale_dpi {
+                if let Some(HtmlSvgEntry::Pending { job_id }) = cache.values.remove(&key) {
+                    if let Some(pos) = cache.order.iter().position(|k| k == &key) {
+                        cache.order.remove(pos);
+                    }
+                    let _ = cache.submit(&key, job_id.is_some());
+                }
+                continue;
+            }
+            let add_bytes = result.as_ref().map_or(0, |g| g.byte_len);
+            if add_bytes > MAX_HTML_SVG_CACHE_BYTES {
+                cache.values.remove(&key);
+                if let Some(pos) = cache.order.iter().position(|k| k == &key) {
+                    cache.order.remove(pos);
+                }
+                continue;
+            }
+            if let Some(old) = cache.values.insert(key.clone(), HtmlSvgEntry::Finished(result))
+                && let HtmlSvgEntry::Finished(Ok(old_g)) = old
+            {
+                cache.total_bytes = cache.total_bytes.saturating_sub(old_g.byte_len);
+            }
+            cache.touch(&key);
+            cache.total_bytes = cache.total_bytes.saturating_add(add_bytes);
+            changed.push(key);
+        }
+
+        if disconnected {
+            let pending: Vec<(HtmlSvgKey, bool)> = cache
+                .values
+                .iter()
+                .filter_map(|(k, v)| match v {
+                    HtmlSvgEntry::Pending { job_id } => Some((k.clone(), job_id.is_some())),
+                    HtmlSvgEntry::Finished(_) => None,
+                })
+                .collect();
+            for (k, editing) in pending {
+                let _ = cache.submit(&k, editing);
+            }
+        }
+
+        cache.evict_to_budget(MAX_HTML_SVG_CACHE_BYTES, MAX_HTML_SVG_CACHE);
+        changed
+    }
+
+    /// 隐藏标签页超时回收纹理，保留 `size_hints` 防止重新切回时跳动。
+    pub(super) fn shrink_to_budget(&self, max_bytes: usize) {
+        let mut cache = self.cache.borrow_mut();
+        cache.evict_to_budget(max_bytes, MAX_HTML_SVG_CACHE);
+    }
+
+    pub(super) fn clear_for_document(&self) {
+        let mut cache = self.cache.borrow_mut();
+        cache.values.clear();
+        cache.order.clear();
+        cache.total_bytes = 0;
+        cache.size_hints.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_cached_for_test(&self, key: HtmlSvgKey, result: Result<CachedSvgGraphic, String>) {
+        let mut cache = self.cache.borrow_mut();
+        let add_bytes = result.as_ref().map_or(0, |g| g.byte_len);
+        if add_bytes > MAX_HTML_SVG_CACHE_BYTES {
+            return;
+        }
+        if let Ok(ref g) = result {
+            cache.size_hints.insert(key.raw_hash, (g.width, g.height));
+        }
+        if let Some(HtmlSvgEntry::Finished(Ok(old))) =
+            cache.values.insert(key.clone(), HtmlSvgEntry::Finished(result))
+        {
+            cache.total_bytes = cache.total_bytes.saturating_sub(old.byte_len);
+        }
+        cache.touch(&key);
+        cache.total_bytes = cache.total_bytes.saturating_add(add_bytes);
+        cache.evict_to_budget(MAX_HTML_SVG_CACHE_BYTES, MAX_HTML_SVG_CACHE);
+    }
 }
 
 /// HTML 渲染卡片上的待确认纯点击态：一旦进入主 `TextDrag::Selecting` 即自动取消，
@@ -90,9 +450,8 @@ pub(super) struct HtmlFeatureState {
     pub(super) press: Option<HtmlPressPending>,
     pub(super) error_wake_pending: Cell<bool>,
     pub(super) error_timer: Option<Task<()>>,
-    pub(super) svg_cache: RefCell<HashMap<u64, CachedSvgEntry>>,
-    pub(super) svg_clock: Cell<u64>,
-    pub(super) svg_fonts: RefCell<Option<super::svg_raster::FontState>>,
+    pub(super) svg_renderer: Rc<HtmlSvgRenderer>,
+    pub(super) svg_watch: Option<Task<()>>,
 }
 
 impl HtmlFeatureState {
@@ -104,76 +463,9 @@ impl HtmlFeatureState {
             press: None,
             error_wake_pending: Cell::new(false),
             error_timer: None,
-            svg_cache: RefCell::new(HashMap::new()),
-            svg_clock: Cell::new(0),
-            svg_fonts: RefCell::new(None),
+            svg_renderer: Rc::new(HtmlSvgRenderer::new()),
+            svg_watch: None,
         }
-    }
-
-    pub(super) fn get_svg_cached(&self, key: u64) -> Option<Result<CachedSvgGraphic, String>> {
-        let mut cache = self.svg_cache.borrow_mut();
-        let entry = cache.get_mut(&key)?;
-        let tick = self.svg_clock.get().wrapping_add(1);
-        self.svg_clock.set(tick);
-        entry.last_use = tick;
-        Some(entry.result.clone())
-    }
-
-    pub(super) fn insert_svg_cached(
-        &self,
-        key: u64,
-        raw_hash: u64,
-        result: Result<CachedSvgGraphic, String>,
-    ) {
-        let mut cache = self.svg_cache.borrow_mut();
-        let new_bytes = result.as_ref().map_or(0, |graphic| graphic.byte_len);
-        if new_bytes > MAX_HTML_SVG_CACHE_BYTES {
-            return;
-        }
-        let tick = self.svg_clock.get().wrapping_add(1);
-        self.svg_clock.set(tick);
-        cache.remove(&key);
-        let mut bytes = new_bytes
-            + cache
-                .values()
-                .filter_map(|entry| entry.result.as_ref().ok())
-                .map(|graphic| graphic.byte_len)
-                .sum::<usize>();
-        // 图形的像素数据按实际字节数参与淘汰，失败条目仍受数量上限约束。
-        while cache.len() >= MAX_HTML_SVG_CACHE || bytes > MAX_HTML_SVG_CACHE_BYTES {
-            let Some(oldest) = cache
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_use)
-                .map(|(k, _)| *k)
-            else {
-                break;
-            };
-            if let Some(Ok(graphic)) = cache.remove(&oldest).map(|entry| entry.result) {
-                bytes -= graphic.byte_len;
-            }
-        }
-        cache.insert(
-            key,
-            CachedSvgEntry {
-                raw_hash,
-                last_use: tick,
-                result,
-            },
-        );
-    }
-
-    pub(super) fn cached_svg_height_for_raw(&self, raw_xml: &str) -> Option<(f32, f32)> {
-        let raw_hash = hash_raw_svg(raw_xml);
-        let cache = self.svg_cache.borrow();
-        cache.values().find_map(|entry| {
-            if entry.raw_hash == raw_hash
-                && let Ok(g) = &entry.result
-            {
-                Some((g.width, g.height))
-            } else {
-                None
-            }
-        })
     }
 
     /// 文档替换编辑后按 `StickyLeft` 规则平移 HTML 编辑态与预览缓存偏移。
@@ -222,7 +514,8 @@ impl HtmlFeatureState {
         self.press = None;
         self.error_wake_pending.set(false);
         self.error_timer = None;
-        self.svg_cache.borrow_mut().clear();
+        self.svg_watch = None;
+        self.svg_renderer.clear_for_document();
     }
 }
 
@@ -309,7 +602,7 @@ impl EditorView {
         } else if trimmed_src
             .get(..4)
             .is_some_and(|p| p.eq_ignore_ascii_case("<svg"))
-            && let Some((w, h)) = self.html.cached_svg_height_for_raw(
+            && let Some((w, h)) = self.html.svg_renderer.size_hint_for_raw(
                 strip_html_quote_prefixes(
                     trimmed_src,
                     html_quote_depth(doc, block.range.start),
@@ -318,11 +611,13 @@ impl EditorView {
                 .trim(),
             )
         {
+            let zoom = self.scale.zoom_scale.max(0.25);
             let max_w = content_width.max(64.0);
-            let scale = (max_w / w.max(1.0))
-                .min(layout::PICTURE_MAX_H / h.max(1.0))
-                .min(1.0);
-            (h * scale).max(20.0)
+            let max_h = (layout::PICTURE_BLOCK_MAX_H * zoom).max(64.0);
+            let scaled_w = (w.max(1.0) * zoom).max(1.0);
+            let scaled_h = (h.max(1.0) * zoom).max(1.0);
+            let scale = (max_w / scaled_w).min(max_h / scaled_h).min(1.0);
+            (scaled_h * scale).max(20.0)
         } else if has_media {
             88.0 * self.scale.zoom_scale
         } else {
@@ -461,6 +756,78 @@ impl EditorView {
 
     pub(super) fn take_html_error_wake(&self) -> bool {
         self.html.error_wake_pending.replace(false)
+    }
+
+    /// 监听后台裸 `<svg>` 光栅任务完成事件，仅局部重排包含 SVG 的 HTML 块并刷新视图。
+    pub(super) fn watch_html_svgs(&mut self, cx: &mut Context<Self>) {
+        if self.html.svg_watch.is_some() || !self.html.svg_renderer.pending() {
+            return;
+        }
+        let notify = self.html.svg_renderer.notifier();
+        self.html.svg_watch = Some(cx.spawn(async move |weak, cx| {
+            loop {
+                let notified = notify.notified();
+                let still_pending = weak
+                    .update(cx, |this, cx| {
+                        let changed = this.html.svg_renderer.poll();
+                        if !changed.is_empty() && !this.editor.source {
+                            let offsets = this.editor.view_syntax().map_or_else(Vec::new, |md| {
+                                let (doc, _) = this.editor.view();
+                                md.html_blocks
+                                    .iter()
+                                    .filter(|block| {
+                                        let slice = doc.slice(block.range.clone());
+                                        slice.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"<svg"))
+                                    })
+                                    .map(|block| block.range.start)
+                                    .collect::<Vec<_>>()
+                            });
+                            if offsets.is_empty() {
+                                cx.notify();
+                            } else {
+                                this.relayout_html_blocks(offsets, cx);
+                            }
+                        }
+                        let pending = this.html.svg_renderer.pending();
+                        if !pending {
+                            this.html.svg_watch = None;
+                        }
+                        pending
+                    })
+                    .unwrap_or(false);
+                if !still_pending {
+                    break;
+                }
+                notified.await;
+            }
+        }));
+    }
+
+    fn relayout_html_blocks(
+        &mut self,
+        offsets: impl IntoIterator<Item = usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let offsets: Vec<_> = offsets.into_iter().collect();
+        if offsets.is_empty() || self.editor.source {
+            return;
+        }
+        let anchor = self.capture_viewport_anchor();
+        let width = self.fallback_content_width();
+        let mut items = Vec::new();
+        for offset in offsets {
+            items.push(self.editor.item_at(offset));
+        }
+        items.sort_unstable();
+        items.dedup();
+        let item_count = self.editor.list_len();
+        for ix in items.into_iter().filter(|&ix| ix < item_count) {
+            let estimate = self.estimate_item_height(ix, width);
+            self.editor.heights.invalidate(ix, Some(estimate));
+            self.editor.list.splice(ix..ix + 1, 1);
+        }
+        self.restore_viewport_anchor(anchor);
+        cx.notify();
     }
 
     fn hit_html_block_detail(
@@ -885,6 +1252,7 @@ impl EditorView {
                     avail_w,
                     theme,
                     measure_only,
+                    false,
                     selection,
                     selection_color,
                     link_clicked,
@@ -995,6 +1363,7 @@ impl EditorView {
                 avail_w,
                 theme,
                 measure_only,
+                true,
                 self.html_selection_for(block),
                 selection_color,
                 Rc::new(Cell::new(false)),
@@ -1063,6 +1432,7 @@ impl EditorView {
                         avail_w,
                         theme,
                         true,
+                        false,
                         HtmlSelectionSource::None,
                         selection_color,
                         Rc::new(Cell::new(false)),
@@ -1143,6 +1513,18 @@ fn html_selection_plain_text(
     selection: &Range<usize>,
     separator: &str,
 ) -> String {
+    html_selection_plain_text_inner(nodes, selection, separator, 0)
+}
+
+fn html_selection_plain_text_inner(
+    nodes: &[HtmlNode],
+    selection: &Range<usize>,
+    separator: &str,
+    depth: usize,
+) -> String {
+    if depth >= HTML_MAX_NESTING_DEPTH {
+        return String::new();
+    }
     let mut out = String::new();
     for node in nodes {
         let text = match node {
@@ -1158,7 +1540,12 @@ fn html_selection_plain_text(
                     "table" | "thead" | "tbody" | "tfoot" => "\n",
                     _ => "",
                 };
-                html_selection_plain_text(&element.children, selection, child_separator)
+                html_selection_plain_text_inner(
+                    &element.children,
+                    selection,
+                    child_separator,
+                    depth + 1,
+                )
             }
             HtmlNode::Element(_) => continue,
         };
@@ -1179,7 +1566,15 @@ pub(super) fn replace_html_selection(
     selection: Range<usize>,
     replacement: &str,
 ) -> Option<(String, usize)> {
-    fn collect(nodes: &[HtmlNode], selection: &Range<usize>, ranges: &mut Vec<Range<usize>>) {
+    fn collect(
+        nodes: &[HtmlNode],
+        selection: &Range<usize>,
+        ranges: &mut Vec<Range<usize>>,
+        depth: usize,
+    ) {
+        if depth >= HTML_MAX_NESTING_DEPTH {
+            return;
+        }
         for node in nodes {
             match node {
                 HtmlNode::Text(text) if !text.text.trim().is_empty() => {
@@ -1197,7 +1592,7 @@ pub(super) fn replace_html_selection(
                     }
                 }
                 HtmlNode::Element(element) if element.style.display != Some(HtmlDisplay::None) => {
-                    collect(&element.children, selection, ranges);
+                    collect(&element.children, selection, ranges, depth + 1);
                 }
                 _ => {}
             }
@@ -1206,7 +1601,7 @@ pub(super) fn replace_html_selection(
 
     let tree = parse_html_fragment(source).ok()?;
     let mut ranges = Vec::new();
-    collect(&tree.nodes, &selection, &mut ranges);
+    collect(&tree.nodes, &selection, &mut ranges, 0);
     let first = ranges.first()?.start;
     let mut escaped = String::with_capacity(replacement.len());
     for ch in replacement.chars() {
@@ -1256,20 +1651,34 @@ mod tests {
         let image = std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(
             image::RgbaImage::new(1, 1),
         )]));
-        // 用小图模拟大条目的字节开销，验证缓存预算且避免测试分配大像素图。
+        let key = |raw: &str| super::HtmlSvgKey {
+            raw_hash: super::hash_raw_svg(raw),
+            raw_xml: std::sync::Arc::from(raw),
+            fg_hex: "#000000".into(),
+        };
+        let k1 = key("<svg id='1'/>");
+        let k2 = key("<svg id='2'/>");
+        let k3 = key("<svg id='3'/>");
+        // 用小图模拟大条目的字节开销，验证缓存预算与 size_hints 保留且避免测试分配大像素图。
         let graphic = super::CachedSvgGraphic {
             image,
-            width: 1.0,
-            height: 1.0,
+            width: 120.0,
+            height: 60.0,
             byte_len: super::MAX_HTML_SVG_CACHE_BYTES / 2,
+            raster_scale: 2.0,
         };
-        state.insert_svg_cached(1, 1, Ok(graphic.clone()));
-        state.insert_svg_cached(2, 2, Ok(graphic.clone()));
-        assert!(state.get_svg_cached(1).is_some());
-        state.insert_svg_cached(3, 3, Ok(graphic));
-        assert!(state.get_svg_cached(1).is_some());
-        assert!(state.get_svg_cached(2).is_none());
-        assert!(state.get_svg_cached(3).is_some());
+        state.svg_renderer.insert_cached_for_test(k1.clone(), Ok(graphic.clone()));
+        state.svg_renderer.insert_cached_for_test(k2.clone(), Ok(graphic.clone()));
+        assert!(state.svg_renderer.get(&k1, false, false).is_some());
+        state.svg_renderer.insert_cached_for_test(k3.clone(), Ok(graphic));
+        assert!(state.svg_renderer.get(&k1, false, false).is_some());
+        assert!(state.svg_renderer.get(&k2, false, false).is_none());
+        assert!(state.svg_renderer.get(&k3, false, false).is_some());
+        // 即使被淘汰或隐藏回收，size_hints 仍保留防止跳动。
+        assert_eq!(state.svg_renderer.size_hint_for_raw("<svg id='2'/>"), Some((120.0, 60.0)));
+        state.svg_renderer.shrink_to_budget(0);
+        assert!(state.svg_renderer.get(&k1, false, false).is_none());
+        assert_eq!(state.svg_renderer.size_hint_for_raw("<svg id='1'/>"), Some((120.0, 60.0)));
     }
 
     #[test]

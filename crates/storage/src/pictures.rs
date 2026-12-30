@@ -11,6 +11,7 @@ use url::Url;
 
 use crate::{
     Store, digest,
+    image_size::MAX_DATA_URI_RAW_BYTES,
     settings::{
         DEFAULT_ASSETS_DIRECTORY, DEFAULT_IMAGE_DIRECTORY as DEFAULT_DIRECTORY, ImageMode,
         ImageSettings,
@@ -192,8 +193,61 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+/// 按字节上限执行百分号解码，防止超长非 Base64 `data:` URI 在分配前耗尽内存。
+fn percent_decode_bytes_bounded(input: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    // 即使全部由 `%XX` 构成，解码后也至少有 `input.len() / 3` 字节；超限时零分配快速熔断。
+    if input.len() / 3 > max_bytes {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len().min(max_bytes));
+    let mut i = 0;
+    while i < bytes.len() {
+        if out.len() >= max_bytes {
+            return None;
+        }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    Some(out)
+}
+
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    // Base64 编码后 4 字符产出 3 字节；先统计非空白有效长度，在分配 Vec 前完成硬上限熔断。
+    const MAX_BASE64_NON_WS: usize = MAX_DATA_URI_RAW_BYTES / 3 * 4 + 4;
+    let mut non_ws = 0usize;
+    let mut tail_pad = 0usize;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        non_ws += 1;
+        if non_ws > MAX_BASE64_NON_WS {
+            return None;
+        }
+        if b == b'=' {
+            tail_pad += 1;
+        } else {
+            tail_pad = 0;
+        }
+    }
+    if !non_ws.is_multiple_of(4) || tail_pad > 2 {
+        return None;
+    }
+    let decoded_len = (non_ws / 4) * 3 - tail_pad;
+    if decoded_len > MAX_DATA_URI_RAW_BYTES {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(decoded_len);
     let mut buf = [0u8; 4];
     let mut len = 0usize;
     let mut pad = 0usize;
@@ -257,7 +311,7 @@ fn parse_data_uri(target: &str) -> Option<ResolvedPicture> {
     let bytes = if is_base64 {
         decode_base64(payload)?
     } else {
-        percent_decode_str(payload).into_bytes()
+        percent_decode_bytes_bounded(payload, MAX_DATA_URI_RAW_BYTES)?
     };
     Some(ResolvedPicture::DataUri { mime, bytes })
 }
@@ -995,5 +1049,36 @@ mod tests {
                 .unwrap();
         assert!(saved.exists());
         assert_eq!(rel_saved, "./assets/photo.jpg");
+    }
+
+    #[test]
+    fn data_uri_enforces_16mib_budget_before_allocating() {
+        // 合法小 Base64 正常解码。
+        let small = resolve_picture_source(None, None, &[], "data:image/png;base64,SGVsbG8=");
+        assert_eq!(
+            small,
+            Some(ResolvedPicture::DataUri {
+                mime: "image/png".into(),
+                bytes: b"Hello".to_vec(),
+            })
+        );
+
+        // 超过 16 MiB 的 Base64 载荷直接熔断返回 None（不触发 OOM）。
+        let over_b64_len = (MAX_DATA_URI_RAW_BYTES / 3) * 4 + 8;
+        let mut huge_b64 = String::with_capacity("data:image/png;base64,".len() + over_b64_len);
+        huge_b64.push_str("data:image/png;base64,");
+        for _ in 0..over_b64_len {
+            huge_b64.push('A');
+        }
+        assert_eq!(resolve_picture_source(None, None, &[], &huge_b64), None);
+
+        // 超过 16 MiB 的非 Base64 载荷同样熔断返回 None。
+        let mut huge_plain =
+            String::with_capacity("data:image/svg+xml,".len() + MAX_DATA_URI_RAW_BYTES + 16);
+        huge_plain.push_str("data:image/svg+xml,");
+        for _ in 0..(MAX_DATA_URI_RAW_BYTES + 16) {
+            huge_plain.push('x');
+        }
+        assert_eq!(resolve_picture_source(None, None, &[], &huge_plain), None);
     }
 }

@@ -654,6 +654,7 @@ impl EditorView {
                     let el = ed.build_list_item_element(row, width, theme, &entity, false, window, cx);
                     let watch_math = ed.math.renderer.pending() && ed.math.watch.is_none();
                     let watch_diagrams = ed.diagram.renderer.pending() && ed.diagram.watch.is_none();
+                    let watch_html_svgs = ed.html.svg_renderer.pending() && ed.html.svg_watch.is_none();
                     let wake_math_errors = ed.take_math_error_wake();
                     let wake_diagram_errors = ed.take_diagram_error_wake();
                     let wake_html_errors = ed.take_html_error_wake();
@@ -668,6 +669,12 @@ impl EditorView {
                         let diagram_weak = list_weak.clone();
                         window.defer(cx, move |_, cx| {
                             let _ = diagram_weak.update(cx, |this, cx| this.watch_diagrams(cx));
+                        });
+                    }
+                    if watch_html_svgs {
+                        let svg_weak = list_weak.clone();
+                        window.defer(cx, move |_, cx| {
+                            let _ = svg_weak.update(cx, |this, cx| this.watch_html_svgs(cx));
                         });
                     }
                     if wake_math_errors {

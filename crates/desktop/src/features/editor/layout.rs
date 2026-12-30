@@ -3,8 +3,9 @@
 use std::collections::BTreeSet;
 
 use pumice_core::{
-    BlockKind, CodeBlock, Document, HtmlBlock, Markdown, MathKind, MathSpan, Picture,
-    PictureSizing, Style as MarkdownStyle, TopBlock,
+    BlockKind, CodeBlock, Document, HtmlBlock, IMAGE_DIM_MAX_PX, IMAGE_DIM_MIN_PX, IMAGE_ZOOM_MAX,
+    IMAGE_ZOOM_MIN, Markdown, MathKind, MathSpan, Picture, PictureSizing, Style as MarkdownStyle,
+    TopBlock,
     blocks::{BlockMetrics, TopBlockKind, margins_for},
 };
 
@@ -13,8 +14,16 @@ use crate::ui::theme::{EditorScale, metrics};
 #[cfg(test)]
 pub use pumice_core::blocks::PARAGRAPH_GAP;
 
-pub const PICTURE_MAX_H: f32 = 520.;
+/// 块级自然长图与块级 SVG 最大展示高度（对标 Typora 长图阅读体验，同时防止异常值撑爆视口）。
+pub const PICTURE_BLOCK_MAX_H: f32 = 3200.;
+/// Markdown 表格内图片最大展示高度（保持表格行紧凑）。
+pub const PICTURE_TABLE_MAX_H: f32 = 520.;
+/// 行内图片最大展示高度。
 pub const PICTURE_INLINE_H: f32 = 48.;
+/// 显式 width/height/zoom 相对图片自然尺寸允许的最大放大倍率。
+pub const PICTURE_MAX_UPSCALE: f32 = 4.0;
+/// 兼容别名，统一指向块级图片上限。
+pub const PICTURE_MAX_H: f32 = PICTURE_BLOCK_MAX_H;
 pub const LIVE_BOTTOM_PAD: f32 = 100.;
 pub const SOURCE_BOTTOM_PAD: f32 = 64.;
 
@@ -187,6 +196,111 @@ pub fn picture_box(
     picture_box_sized(size, PictureSizing::default(), max_w, max_h, inline, 1.0)
 }
 
+/// 统一使用 `f64` 计算安全图片展示框：
+/// - 清洗非法/非有限/越界属性，消除 `INF -> NaN`；
+/// - 存在显式 `width`/`height`/`zoom` 且已知自然尺寸时，叠加 4x 最大放大保护；
+/// - 无显式属性的自然长图按原比例在 `max_w` × `max_h` 内完整展开。
+fn compute_picture_box_f64(
+    size: Option<(u32, u32)>,
+    sizing: PictureSizing,
+    max_w: f32,
+    min_w_bound: f64,
+    max_h: f64,
+    fallback_w: f64,
+    zoom_scale: f64,
+) -> (f32, f32) {
+    let max_w = if max_w.is_finite() {
+        f64::from(max_w).max(min_w_bound)
+    } else {
+        640.0_f64.max(min_w_bound)
+    };
+    let max_h = if max_h.is_finite() {
+        max_h.max(16.0)
+    } else {
+        f64::from(PICTURE_BLOCK_MAX_H)
+    };
+
+    let dim_min = f64::from(IMAGE_DIM_MIN_PX);
+    let dim_max = f64::from(IMAGE_DIM_MAX_PX);
+    let req_w = sizing
+        .width
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| f64::from(v).clamp(dim_min, dim_max));
+    let req_h = sizing
+        .height
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| f64::from(v).clamp(dim_min, dim_max));
+    let req_zoom = sizing
+        .zoom
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| f64::from(v).clamp(f64::from(IMAGE_ZOOM_MIN), f64::from(IMAGE_ZOOM_MAX)));
+    let has_explicit = req_w.is_some() || req_h.is_some() || req_zoom.is_some();
+
+    let nat = size
+        .filter(|&(nw, nh)| nw > 0 && nh > 0)
+        .map(|(nw, nh)| (f64::from(nw), f64::from(nh)));
+    let ratio = nat.map(|(nw, nh)| nh / nw);
+    let fallback_ratio = f64::from(PICTURE_FALLBACK_RATIO);
+
+    let (mut w, mut h) = match (req_w, req_h) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, w * ratio.unwrap_or(fallback_ratio)),
+        (None, Some(h)) => (h / ratio.unwrap_or(fallback_ratio), h),
+        (None, None) => match nat {
+            Some((nw, nh)) => (nw, nh),
+            None => (fallback_w, fallback_w * fallback_ratio),
+        },
+    };
+
+    if let Some(zoom) = req_zoom {
+        w *= zoom;
+        h *= zoom;
+    }
+
+    if has_explicit
+        && let Some((nw, nh)) = nat
+    {
+        let cap_w = nw * f64::from(PICTURE_MAX_UPSCALE);
+        let cap_h = nh * f64::from(PICTURE_MAX_UPSCALE);
+        if req_w.is_some() && req_h.is_some() {
+            w = w.min(cap_w);
+            h = h.min(cap_h);
+        } else {
+            let down = (cap_w / w.max(1.0)).min(cap_h / h.max(1.0)).min(1.0);
+            w *= down;
+            h *= down;
+        }
+    }
+
+    w *= zoom_scale;
+    h *= zoom_scale;
+
+    if w > max_w {
+        let scale = max_w / w;
+        w *= scale;
+        h *= scale;
+    }
+    if h > max_h {
+        let scale = max_h / h;
+        w *= scale;
+        h *= scale;
+    }
+
+    let min_out_w = 16.0_f64.min(max_w);
+    let min_out_h = 16.0_f64.min(max_h);
+    let out_w = if w.is_finite() {
+        w.clamp(min_out_w, max_w)
+    } else {
+        min_out_w
+    };
+    let out_h = if h.is_finite() {
+        h.clamp(min_out_h, max_h)
+    } else {
+        min_out_h
+    };
+    (out_w as f32, out_h as f32)
+}
+
 /// 结合 HTML `<img>` 缩放属性（`zoom` / `width` / `height`）与编辑器 `zoom_scale` 计算显示盒像素宽高。
 pub fn picture_box_sized(
     size: Option<(u32, u32)>,
@@ -196,70 +310,35 @@ pub fn picture_box_sized(
     inline: bool,
     zoom_scale: f32,
 ) -> (f32, f32) {
-    let zoom_scale = if zoom_scale.is_finite() {
-        zoom_scale.max(0.25)
+    let zoom = if zoom_scale.is_finite() {
+        f64::from(zoom_scale).max(0.25)
     } else {
         1.0
     };
-    let max_w = max_w.max(64.);
-    let max_h = if inline {
-        PICTURE_INLINE_H * zoom_scale
+    let safe_max_w = if max_w.is_finite() {
+        f64::from(max_w).max(64.0)
     } else {
-        (max_h * zoom_scale).max(64.)
+        640.0
     };
-    let ratio = match size {
-        Some((w, h)) if w > 0 && h > 0 => Some(h as f32 / w as f32),
-        _ => None,
+    let safe_max_h = if inline {
+        f64::from(PICTURE_INLINE_H) * zoom
+    } else {
+        let base_h = if max_h.is_finite() && max_h > 0.0 {
+            f64::from(max_h)
+        } else {
+            f64::from(PICTURE_BLOCK_MAX_H)
+        };
+        (base_h * zoom).max(64.0)
     };
-
-    let (mut w, mut h) = match (sizing.width, sizing.height) {
-        (Some(w), Some(h)) => (w, h),
-        (Some(w), None) => {
-            let r = ratio.unwrap_or(PICTURE_FALLBACK_RATIO);
-            (w, w * r)
-        }
-        (None, Some(h)) => {
-            let r = ratio.unwrap_or(PICTURE_FALLBACK_RATIO);
-            (h / r, h)
-        }
-        (None, None) => match size {
-            Some((w, h)) if w > 0 && h > 0 => (w as f32, h as f32),
-            _ => {
-                let w = if inline {
-                    PICTURE_INLINE_H / PICTURE_FALLBACK_RATIO
-                } else {
-                    max_w.min(PICTURE_FALLBACK_W)
-                };
-                (w, w * PICTURE_FALLBACK_RATIO)
-            }
-        },
+    let fallback_w = if inline {
+        f64::from(PICTURE_INLINE_H) / f64::from(PICTURE_FALLBACK_RATIO)
+    } else {
+        safe_max_w.min(f64::from(PICTURE_FALLBACK_W))
     };
-
-    if let Some(zoom) = sizing.zoom
-        && zoom.is_finite()
-        && zoom > 0.0
-    {
-        w *= zoom;
-        h *= zoom;
-    }
-
-    w *= zoom_scale;
-    h *= zoom_scale;
-
-    if w > max_w {
-        let scale = max_w / w;
-        w *= scale;
-        h *= scale;
-    }
-    if h > max_h {
-        let scale = max_h / h;
-        w *= scale;
-        h *= scale;
-    }
-    (w.max(16.), h.max(16.))
+    compute_picture_box_f64(size, sizing, max_w, 64.0, safe_max_h, fallback_w, zoom)
 }
 
-/// 表格单元格图片尺寸计算：对标 Typora（无 48px 行内限高，宽不超过列宽，最大高度 `PICTURE_MAX_H`），
+/// 表格单元格图片尺寸计算：对标 Typora（无 48px 行内限高，宽不超过列宽，最大高度 `PICTURE_TABLE_MAX_H`），
 /// 未探测到尺寸时采用紧凑占位框（`TABLE_PICTURE_FALLBACK_W` × 16:10）。
 pub fn table_picture_box_sized(
     size: Option<(u32, u32)>,
@@ -267,59 +346,19 @@ pub fn table_picture_box_sized(
     max_w: f32,
     zoom_scale: f32,
 ) -> (f32, f32) {
-    let zoom_scale = if zoom_scale.is_finite() {
-        zoom_scale.max(0.25)
+    let zoom = if zoom_scale.is_finite() {
+        f64::from(zoom_scale).max(0.25)
     } else {
         1.0
     };
-    let max_w = max_w.max(16.);
-    let max_h = (PICTURE_MAX_H * zoom_scale).max(64.);
-    let ratio = match size {
-        Some((w, h)) if w > 0 && h > 0 => Some(h as f32 / w as f32),
-        _ => None,
+    let safe_max_w = if max_w.is_finite() {
+        f64::from(max_w).max(16.0)
+    } else {
+        f64::from(TABLE_PICTURE_FALLBACK_W)
     };
-
-    let (mut w, mut h) = match (sizing.width, sizing.height) {
-        (Some(w), Some(h)) => (w, h),
-        (Some(w), None) => {
-            let r = ratio.unwrap_or(PICTURE_FALLBACK_RATIO);
-            (w, w * r)
-        }
-        (None, Some(h)) => {
-            let r = ratio.unwrap_or(PICTURE_FALLBACK_RATIO);
-            (h / r, h)
-        }
-        (None, None) => match size {
-            Some((w, h)) if w > 0 && h > 0 => (w as f32, h as f32),
-            _ => {
-                let w = max_w.min(TABLE_PICTURE_FALLBACK_W);
-                (w, w * PICTURE_FALLBACK_RATIO)
-            }
-        },
-    };
-
-    if let Some(zoom) = sizing.zoom
-        && zoom.is_finite()
-        && zoom > 0.0
-    {
-        w *= zoom;
-        h *= zoom;
-    }
-
-    w *= zoom_scale;
-    h *= zoom_scale;
-
-    if w > max_w {
-        let scale = max_w / w;
-        w *= scale;
-        h *= scale;
-    }
-    if h > max_h {
-        let scale = max_h / h;
-        w *= scale;
-        h *= scale;
-    }
-    (w.max(16.), h.max(16.))
+    let safe_max_h = (f64::from(PICTURE_TABLE_MAX_H) * zoom).max(64.0);
+    let fallback_w = safe_max_w.min(f64::from(TABLE_PICTURE_FALLBACK_W));
+    compute_picture_box_f64(size, sizing, max_w, 16.0, safe_max_h, fallback_w, zoom)
 }
 
 /// 复用 `pumice_core::blocks::margins_for` 查询块级前后外边距（使用自定义块度量）。
@@ -1107,6 +1146,71 @@ mod tests {
             super::table_picture_box_sized(Some((24, 24)), PictureSizing::default(), 32., 1.0),
             (24., 24.)
         );
+    }
+
+    #[test]
+    fn picture_box_guards_extreme_values_supports_tall_images_and_4x_upscale_cap() {
+        use pumice_core::PictureSizing;
+
+        // 1. 极端 1e38 / INF / NaN / 负数不产生 NaN 或 INF，严格落在框内。
+        let extreme = PictureSizing {
+            zoom: Some(1e38),
+            width: Some(1e38),
+            height: Some(f32::INFINITY),
+        };
+        let (w, h) = super::picture_box_sized(Some((400, 300)), extreme, 800., super::PICTURE_BLOCK_MAX_H, false, 1.0);
+        assert!(w.is_finite() && h.is_finite() && w <= 800.0 && h <= super::PICTURE_BLOCK_MAX_H);
+        let (tw, th) = super::table_picture_box_sized(Some((400, 300)), extreme, 520., 1.0);
+        assert!(tw.is_finite() && th.is_finite() && tw <= 520.0 && th <= super::PICTURE_TABLE_MAX_H);
+
+        let nan_sizing = PictureSizing {
+            zoom: Some(f32::NAN),
+            width: Some(-50.0),
+            height: Some(f32::NAN),
+        };
+        let (nw, nh) = super::picture_box_sized(Some((400, 200)), nan_sizing, 800., super::PICTURE_BLOCK_MAX_H, false, f32::NAN);
+        assert_eq!((nw, nh), (400.0, 200.0));
+
+        // 2. 真实 800×3000 自然长截图按 1x 完整展开（不受 520px 压缩，最高 3200px）。
+        let (lw, lh) = super::picture_box_sized(
+            Some((800, 3000)),
+            PictureSizing::default(),
+            800.,
+            super::PICTURE_BLOCK_MAX_H,
+            false,
+            1.0,
+        );
+        assert_eq!((lw, lh), (800.0, 3000.0));
+
+        // 3. 50×50 小图配 height="999999" 受 4x 放大保护，不超过 200×200。
+        let (sw, sh) = super::picture_box_sized(
+            Some((50, 50)),
+            PictureSizing {
+                zoom: None,
+                width: None,
+                height: Some(999_999.0),
+            },
+            800.,
+            super::PICTURE_BLOCK_MAX_H,
+            false,
+            1.0,
+        );
+        assert_eq!((sw, sh), (200.0, 200.0));
+
+        // 4. 50×50 小图同时给极端宽高 width="999999" height="10" 时单边亦不超过 4x。
+        let (dw, dh) = super::picture_box_sized(
+            Some((50, 50)),
+            PictureSizing {
+                zoom: None,
+                width: Some(999_999.0),
+                height: Some(10.0),
+            },
+            800.,
+            super::PICTURE_BLOCK_MAX_H,
+            false,
+            1.0,
+        );
+        assert_eq!((dw, dh), (200.0, 16.0));
     }
 
     #[test]
