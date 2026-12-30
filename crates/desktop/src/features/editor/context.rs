@@ -125,7 +125,7 @@ impl ContextImage {
         match &self.resolved {
             Some(ResolvedPicture::Local(_)) => self.local_exists,
             Some(ResolvedPicture::Remote(_)) | Some(ResolvedPicture::DataUri { .. }) => true,
-            None => false,
+            None => pumice_storage::data_uri_mime(&self.raw_target).is_some(),
         }
     }
 }
@@ -509,12 +509,17 @@ impl EditorView {
                 .as_ref()
                 .and_then(|p| p.zoom_percent())
                 .or_else(|| pic.sizing.zoom.map(|z| (z * 100.0).round() as u16));
-            let resolved = resolve_picture_source(
-                self.doc_path.as_deref(),
-                yaml.as_deref(),
-                &self.pending_pictures,
-                &pic.target,
-            );
+            // 菜单只读取 data URI 的类型，显式操作再到后台解码原始字节。
+            let resolved = if pumice_storage::data_uri_mime(&pic.target).is_some() {
+                None
+            } else {
+                resolve_picture_source(
+                    self.doc_path.as_deref(),
+                    yaml.as_deref(),
+                    &self.pending_pictures,
+                    &pic.target,
+                )
+            };
             let local_exists = matches!(&resolved, Some(ResolvedPicture::Local(p)) if p.is_file());
             snap.image = Some(ContextImage {
                 range: pic.range.clone(),

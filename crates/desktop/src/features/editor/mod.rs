@@ -321,6 +321,12 @@ impl EditorView {
                 this.stop_blink(cx);
             }
         });
+        cx.on_release(|this, cx| {
+            for image in this.html.svg_renderer.take_rasters() {
+                cx.drop_image(image, None);
+            }
+        })
+        .detach();
         Self {
             editor,
             table: TableState::default(),

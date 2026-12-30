@@ -220,9 +220,9 @@ fn percent_decode_bytes_bounded(input: &str, max_bytes: usize) -> Option<Vec<u8>
     Some(out)
 }
 
-fn decode_base64(input: &str) -> Option<Vec<u8>> {
+fn decode_base64(input: &str, max_bytes: usize) -> Option<Vec<u8>> {
     // Base64 编码后 4 字符产出 3 字节；先统计非空白有效长度，在分配 Vec 前完成硬上限熔断。
-    const MAX_BASE64_NON_WS: usize = MAX_DATA_URI_RAW_BYTES / 3 * 4 + 4;
+    let max_base64_non_ws = (max_bytes / 3).saturating_mul(4).saturating_add(4);
     let mut non_ws = 0usize;
     let mut tail_pad = 0usize;
     for b in input.bytes() {
@@ -230,7 +230,7 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
             continue;
         }
         non_ws += 1;
-        if non_ws > MAX_BASE64_NON_WS {
+        if non_ws > max_base64_non_ws {
             return None;
         }
         if b == b'=' {
@@ -243,7 +243,7 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
         return None;
     }
     let decoded_len = (non_ws / 4) * 3 - tail_pad;
-    if decoded_len > MAX_DATA_URI_RAW_BYTES {
+    if decoded_len > max_bytes {
         return None;
     }
 
@@ -275,6 +275,9 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
             len += 1;
         }
         if len == 4 {
+            if pad > 2 || (pad > 0 && out.len() + 3 - pad != decoded_len) {
+                return None;
+            }
             out.push((buf[0] << 2) | (buf[1] >> 4));
             if pad < 2 {
                 out.push((buf[1] << 4) | (buf[2] >> 2));
@@ -292,28 +295,51 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn parse_data_uri(target: &str) -> Option<ResolvedPicture> {
+fn data_uri_parts(target: &str) -> Option<(&str, bool, &str)> {
+    let target = target.trim();
+    if !starts_with_ignore_ascii_case(target, "data:") {
+        return None;
+    }
     let rest = target.get(5..)?;
     let (meta, payload) = rest.split_once(',')?;
-    let mut is_base64 = false;
-    let mut mime = String::new();
-    for (idx, part) in meta.split(';').enumerate() {
-        let part = part.trim();
-        if idx == 0 && !part.is_empty() && !part.eq_ignore_ascii_case("base64") {
-            mime = part.to_owned();
-        } else if part.eq_ignore_ascii_case("base64") {
-            is_base64 = true;
-        }
-    }
-    if mime.is_empty() {
-        mime = "application/octet-stream".to_owned();
-    }
-    let bytes = if is_base64 {
-        decode_base64(payload)?
+    let mut fields = meta.split(';').map(str::trim);
+    let mime = fields.next().unwrap_or_default();
+    let first_is_base64 = mime.eq_ignore_ascii_case("base64");
+    let is_base64 = first_is_base64 || fields.any(|field| field.eq_ignore_ascii_case("base64"));
+    let mime = if mime.is_empty() || first_is_base64 {
+        "application/octet-stream"
     } else {
-        percent_decode_bytes_bounded(payload, MAX_DATA_URI_RAW_BYTES)?
+        mime
     };
-    Some(ResolvedPicture::DataUri { mime, bytes })
+    Some((mime, is_base64, payload))
+}
+
+/// 只检查数据 URI 的头部，供菜单判定操作和文件后缀。
+pub fn data_uri_mime(target: &str) -> Option<&str> {
+    data_uri_parts(target).map(|(mime, _, _)| mime)
+}
+
+fn decode_data_uri_payload(payload: &str, is_base64: bool, max_bytes: usize) -> Option<Vec<u8>> {
+    if is_base64 {
+        decode_base64(payload, max_bytes)
+    } else {
+        percent_decode_bytes_bounded(payload, max_bytes)
+    }
+}
+
+/// 用户主动复制或另存时，在后台解码完整载荷并保留原始字节。
+pub fn decode_data_uri_original(target: &str) -> Option<Vec<u8>> {
+    let (_, is_base64, payload) = data_uri_parts(target)?;
+    decode_data_uri_payload(payload, is_base64, usize::MAX)
+}
+
+fn parse_data_uri(target: &str) -> Option<ResolvedPicture> {
+    let (mime, is_base64, payload) = data_uri_parts(target)?;
+    let bytes = decode_data_uri_payload(payload, is_base64, MAX_DATA_URI_RAW_BYTES)?;
+    Some(ResolvedPicture::DataUri {
+        mime: mime.to_owned(),
+        bytes,
+    })
 }
 
 fn strip_fragment_and_query(path: &str) -> &str {
@@ -1071,6 +1097,9 @@ mod tests {
             huge_b64.push('A');
         }
         assert_eq!(resolve_picture_source(None, None, &[], &huge_b64), None);
+        let original = decode_data_uri_original(&huge_b64).unwrap();
+        assert_eq!(original.len(), over_b64_len / 4 * 3);
+        assert!(original.iter().all(|&byte| byte == 0));
 
         // 超过 16 MiB 的非 Base64 载荷同样熔断返回 None。
         let mut huge_plain =
@@ -1080,5 +1109,10 @@ mod tests {
             huge_plain.push('x');
         }
         assert_eq!(resolve_picture_source(None, None, &[], &huge_plain), None);
+        assert_eq!(data_uri_mime(&huge_plain), Some("image/svg+xml"));
+        assert_eq!(
+            decode_data_uri_original("data:image/png,%00%FF"),
+            Some(vec![0, 255])
+        );
     }
 }

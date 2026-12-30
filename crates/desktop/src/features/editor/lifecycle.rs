@@ -112,7 +112,7 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
         *self.caret_slot.borrow_mut() = None;
         self.math.reset_for_document();
         self.diagram.reset_for_document();
-        self.html.reset_for_document();
+        self.html.reset_for_document(window, cx);
         self.suggest.clear_all();
         self.readonly = false;
         let effective_tw = self.effective_typewriter_mode();
@@ -610,7 +610,7 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
     }
 
     /// 隐藏标签页两段式纹理回收（仅在同窗格切走且旧标签在所有分屏均不可见时调用，绝不改变光标、滚动位或展开态）：
-    /// - 阶段 1（即刻）：按 LRU 将 `EditorImageCache` 收缩至 16 MiB 保底，保证秒切来回零闪烁；
+    /// - 阶段 1（即刻）：取消在途图片任务，按 LRU 保留最多 16 MiB 近期纹理；
     /// - 阶段 2（持续隐藏满 30 秒）：彻底释放 `EditorImageCache` 至 0 MiB、收缩 `html.svg_renderer` 纹理并清理 `data_uris` 字节缓存，
     ///   全程保留 `sizes`/`boxes`/`size_hints` 防跳动。
     pub fn schedule_hidden_tab_texture_release(
@@ -622,6 +622,7 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
         self.picture.image_cache.update(cx, |cache, cx| {
             cache.shrink_to_budget(picture::HIDDEN_TAB_IMAGE_CACHE_BUDGET, window, cx);
         });
+        cx.notify();
         self.picture.hidden_release_task = Some(cx.spawn_in(window, async move |weak, cx| {
             cx.background_executor().timer(HIDDEN_RELEASE_DELAY).await;
             let _ = weak.update_in(cx, |this, window, cx| {
@@ -629,8 +630,12 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
                 this.picture.image_cache.update(cx, |cache, cx| {
                     cache.shrink_to_budget(0, window, cx);
                 });
-                this.html.svg_renderer.shrink_to_budget(0);
+                this.html.svg_watch = None;
+                for image in this.html.svg_renderer.take_rasters() {
+                    cx.drop_image(image, Some(window));
+                }
                 this.picture.clear_data_uri_cache();
+                cx.notify();
             });
         }));
     }

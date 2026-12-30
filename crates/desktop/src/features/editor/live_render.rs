@@ -131,6 +131,16 @@ impl<K> LiveMailbox<K> {
             cvar: Condvar::new(),
         }
     }
+
+    /// 停止接收任务并立即释放尚未开始的请求。
+    pub fn close(&self) {
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.closed = true;
+            queue.live = None;
+            queue.cards.clear();
+            self.cvar.notify_all();
+        }
+    }
 }
 
 impl<K: Clone + PartialEq> LiveMailbox<K> {
@@ -164,6 +174,9 @@ impl<K: Clone + PartialEq> LiveMailbox<K> {
         let mut guard = self.queue.lock().ok()?;
         let wait_start = Instant::now();
         loop {
+            if guard.closed {
+                return None;
+            }
             if let Some((key, job_id, scale_factor)) = guard.live.take() {
                 return Some(NextJob::Live {
                     key,

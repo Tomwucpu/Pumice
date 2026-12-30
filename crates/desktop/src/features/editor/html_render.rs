@@ -2243,19 +2243,24 @@ fn render_html_svg(
     let xml = strip_html_quote_prefixes(raw, ctx.quote_depth, false);
     let raw_trimmed = xml.trim();
     let fg_hex = rgba_to_hex(inherit.color.into());
+    let editor = ctx.editor;
+    let renderer = &editor.html.svg_renderer;
+    let zoom_scale = editor.scale.zoom_scale;
+    let (nat_w, nat_h) = renderer
+        .size_hint_for_raw(raw_trimmed)
+        .unwrap_or_else(|| estimate_svg_natural_size(el, inline));
+    let (hint_w, hint_h) =
+        compute_svg_display_size(nat_w, nat_h, &el.style, ctx.avail_w, inline, zoom_scale);
     let key = HtmlSvgKey {
         raw_hash: hash_raw_svg(raw_trimmed),
         raw_xml: Arc::from(raw_trimmed),
         fg_hex,
+        raster_edge: renderer.raster_edge(hint_w, hint_h),
     };
 
-    let zoom_scale = ctx.editor.scale.zoom_scale;
-    let content = match ctx
-        .editor
-        .html
-        .svg_renderer
-        .get(&key, !ctx.measure_only, ctx.editing)
-    {
+    let frame = (!ctx.measure_only).then_some(editor.render_epoch);
+    let version = (editor.editor.generation, editor.editor.doc.revision());
+    let content = match renderer.get(&key, frame, ctx.editing, version) {
         Some(Ok(graphic)) => {
             let (disp_w, disp_h) = compute_svg_display_size(
                 graphic.width,
@@ -2278,23 +2283,7 @@ fn render_html_svg(
             }
         }
         Some(Err(err)) => return render_svg_error(ctx, err),
-        None => {
-            let (nat_w, nat_h) = ctx
-                .editor
-                .html
-                .svg_renderer
-                .size_hint_for_raw(raw_trimmed)
-                .unwrap_or_else(|| estimate_svg_natural_size(el, inline));
-            let (disp_w, disp_h) = compute_svg_display_size(
-                nat_w,
-                nat_h,
-                &el.style,
-                ctx.avail_w,
-                inline,
-                zoom_scale,
-            );
-            div().w(px(disp_w)).h(px(disp_h)).into_any_element()
-        }
+        None => div().w(px(hint_w)).h(px(hint_h)).into_any_element(),
     };
 
     if inline {

@@ -15,7 +15,7 @@ use image::{
     AnimationDecoder, Delay, DynamicImage, Frame, ImageDecoder, ImageFormat as ImgFormat,
     ImageReader, Limits, RgbaImage,
     codecs::{gif::GifDecoder, webp::WebPDecoder},
-    imageops::{FilterType, resize},
+    imageops::{FilterType, resize, thumbnail},
     metadata::Orientation,
 };
 use pumice_storage::{
@@ -36,6 +36,8 @@ pub(super) const STATIC_TALL_MAX_HEIGHT: u32 = 4096;
 pub(super) const STATIC_MAX_PIXELS: u64 = 10_000_000;
 /// 单次解码器内存分配上限（450 MiB，配合 100 MP 文件头校验防恶意压缩流 OOM）。
 const DECODER_MAX_ALLOC_BYTES: u64 = 450 * 1024 * 1024;
+/// 高锐度重采样的额外浮点缓冲上限，超限时改用直接写目标图的面积采样。
+const RESIZE_MAX_SCRATCH_BYTES: u64 = 32 * 1024 * 1024;
 
 /// 单张动图（GIF / 动 WebP）总解码像素内存预算（32 MiB）。
 pub(super) const MAX_ANIMATED_IMAGE_BYTES: usize = 32 * 1024 * 1024;
@@ -53,25 +55,8 @@ thread_local! {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DetectedFormat {
-    Png,
-    Jpeg,
-    Gif,
-    Webp,
-    Bmp,
+    Raster(ImgFormat),
     Svg,
-}
-
-impl DetectedFormat {
-    fn to_image_format(self) -> Option<ImgFormat> {
-        match self {
-            Self::Png => Some(ImgFormat::Png),
-            Self::Jpeg => Some(ImgFormat::Jpeg),
-            Self::Gif => Some(ImgFormat::Gif),
-            Self::Webp => Some(ImgFormat::WebP),
-            Self::Bmp => Some(ImgFormat::Bmp),
-            Self::Svg => None,
-        }
-    }
 }
 
 /// 按 MIME 提示与魔数识别受支持的图片格式。
@@ -79,29 +64,20 @@ pub(super) fn sniff_format(bytes: &[u8], mime: Option<&str>) -> Option<DetectedF
     if let Some(m) = mime {
         let norm = m.trim().to_ascii_lowercase();
         match norm.as_str() {
-            "image/png" => return Some(DetectedFormat::Png),
-            "image/jpeg" | "image/jpg" => return Some(DetectedFormat::Jpeg),
-            "image/gif" => return Some(DetectedFormat::Gif),
-            "image/webp" => return Some(DetectedFormat::Webp),
-            "image/bmp" | "image/x-bmp" | "image/x-ms-bmp" => return Some(DetectedFormat::Bmp),
             "image/svg+xml" | "image/svg" => return Some(DetectedFormat::Svg),
-            _ => {}
+            "image/jpg" => return Some(DetectedFormat::Raster(ImgFormat::Jpeg)),
+            "image/x-bmp" | "image/x-ms-bmp" => {
+                return Some(DetectedFormat::Raster(ImgFormat::Bmp));
+            }
+            _ => {
+                if let Some(format) = ImgFormat::from_mime_type(norm.as_str()) {
+                    return Some(DetectedFormat::Raster(format));
+                }
+            }
         }
     }
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
-        return Some(DetectedFormat::Png);
-    }
-    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        return Some(DetectedFormat::Jpeg);
-    }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return Some(DetectedFormat::Gif);
-    }
-    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Some(DetectedFormat::Webp);
-    }
-    if bytes.starts_with(b"BM") {
-        return Some(DetectedFormat::Bmp);
+    if let Ok(format) = image::guess_format(bytes) {
+        return Some(DetectedFormat::Raster(format));
     }
     let head = bytes
         .strip_prefix(&[0xef, 0xbb, 0xbf])
@@ -172,6 +148,23 @@ fn swap_rgba_to_bgra(rgba: &mut RgbaImage) {
     }
 }
 
+fn resize_scratch_bytes(source_width: u32, target_height: u32) -> u64 {
+    // image 的可分离滤波先竖向采样，临时图保留原宽、目标高及四通道 f32。
+    u64::from(source_width) * u64::from(target_height) * 16
+}
+
+fn resize_preview(
+    source: &impl image::GenericImageView<Pixel = image::Rgba<u8>>,
+    width: u32,
+    height: u32,
+) -> RgbaImage {
+    if resize_scratch_bytes(source.width(), height) <= RESIZE_MAX_SCRATCH_BYTES {
+        resize(source, width, height, FilterType::CatmullRom)
+    } else {
+        thumbnail(source, width, height)
+    }
+}
+
 /// 后台安全解码本地图片文件（含 50 MiB 文件大小检查、文件头熔断、降采样、动图预算与 SVG 沙箱光栅）。
 pub(super) fn decode_local_picture(
     path: &Path,
@@ -217,11 +210,9 @@ pub(super) fn decode_picture_bytes_with_limit(
     let format = sniff_format(bytes, mime).ok_or_else(|| "无法识别的图片格式".to_owned())?;
     match format {
         DetectedFormat::Svg => decode_svg_bytes(bytes, display_scale),
-        DetectedFormat::Gif => decode_gif_bytes(bytes),
-        DetectedFormat::Webp => decode_webp_bytes(bytes),
-        DetectedFormat::Png | DetectedFormat::Jpeg | DetectedFormat::Bmp => {
-            decode_static_raster_bytes(bytes, format)
-        }
+        DetectedFormat::Raster(ImgFormat::Gif) => decode_gif_bytes(bytes),
+        DetectedFormat::Raster(ImgFormat::WebP) => decode_webp_bytes(bytes),
+        DetectedFormat::Raster(format) => decode_static_raster_bytes(bytes, format),
     }
 }
 
@@ -244,19 +235,13 @@ fn decode_svg_bytes(bytes: &[u8], display_scale: f32) -> Result<DecodedPicture, 
     })
 }
 
-fn decode_static_raster_bytes(
-    bytes: &[u8],
-    format: DetectedFormat,
-) -> Result<DecodedPicture, String> {
+fn decode_static_raster_bytes(bytes: &[u8], format: ImgFormat) -> Result<DecodedPicture, String> {
     if let Some((hw, hh)) = image_size_of(bytes)
         && !is_safe_raw_image_dimensions(hw, hh)
     {
         return Err(format!("图片原始尺寸超限（{hw}×{hh}）"));
     }
-    let img_fmt = format
-        .to_image_format()
-        .ok_or_else(|| "不支持的图片格式".to_owned())?;
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), img_fmt);
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     reader.limits(decoder_limits());
     let mut decoder = reader
         .into_decoder()
@@ -264,6 +249,9 @@ fn decode_static_raster_bytes(
     let (raw_w, raw_h) = decoder.dimensions();
     if !is_safe_raw_image_dimensions(raw_w, raw_h) {
         return Err(format!("图片原始尺寸超限（{raw_w}×{raw_h}）"));
+    }
+    if decoder.total_bytes() > DECODER_MAX_ALLOC_BYTES {
+        return Err("图片解码缓冲区超过限制".to_owned());
     }
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut dynamic = DynamicImage::from_decoder(decoder)
@@ -274,10 +262,12 @@ fn decode_static_raster_bytes(
     let logical_w = dynamic.width().max(1);
     let logical_h = dynamic.height().max(1);
     let (target_w, target_h) = compute_downsample_target(logical_w, logical_h);
-    let mut rgba = dynamic.into_rgba8();
-    if (target_w, target_h) != (logical_w, logical_h) {
-        rgba = resize(&rgba, target_w, target_h, FilterType::CatmullRom);
-    }
+    let mut rgba = if (target_w, target_h) == (logical_w, logical_h) {
+        dynamic.into_rgba8()
+    } else {
+        // 在转换前降采样，避免同时保留两份原始尺寸的像素缓冲。
+        resize_preview(&dynamic, target_w, target_h)
+    };
     swap_rgba_to_bgra(&mut rgba);
     Ok(DecodedPicture {
         image: Arc::new(RenderImage::new([Frame::new(rgba)])),
@@ -339,7 +329,7 @@ fn collect_animated_frames<'a>(
         let mut rgba = first.into_buffer();
         let (tw, th) = compute_downsample_target(nat_w, nat_h);
         if (tw, th) != (rgba.width(), rgba.height()) {
-            rgba = resize(&rgba, tw, th, FilterType::CatmullRom);
+            rgba = resize_preview(&rgba, tw, th);
         }
         swap_rgba_to_bgra(&mut rgba);
         return Ok(DecodedPicture {
@@ -378,7 +368,7 @@ fn collect_animated_frames<'a>(
 
         let mut rgba = frame.into_buffer();
         if (rgba.width(), rgba.height()) != (fw, fh) {
-            rgba = resize(&rgba, fw, fh, FilterType::CatmullRom);
+            rgba = resize_preview(&rgba, fw, fh);
         }
         swap_rgba_to_bgra(&mut rgba);
         kept.push((rgba, delay_ms));
@@ -452,7 +442,7 @@ fn decode_webp_bytes(bytes: &[u8]) -> Result<DecodedPicture, String> {
     if decoder.has_animation() {
         return collect_animated_frames(decoder.into_frames(), raw_w, raw_h);
     }
-    decode_static_raster_bytes(bytes, DetectedFormat::Webp)
+    decode_static_raster_bytes(bytes, ImgFormat::WebP)
 }
 
 #[cfg(test)]
@@ -500,6 +490,26 @@ mod tests {
         let (tw, th) = compute_downsample_target(1000, 6000);
         assert_eq!((tw, th), (683, 4096));
         assert!(u64::from(tw) * u64::from(th) <= STATIC_MAX_PIXELS);
+        assert!(resize_scratch_bytes(8000, 2560) > RESIZE_MAX_SCRATCH_BYTES);
+    }
+
+    #[test]
+    fn decodes_tiff_and_ico_with_the_raster_size_guard() {
+        let original =
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(16, 16, Rgba([1, 2, 3, 255])));
+        for format in [ImgFormat::Tiff, ImgFormat::Ico] {
+            let mut encoded = Cursor::new(Vec::new());
+            original.write_to(&mut encoded, format).unwrap();
+            let decoded = decode_picture_bytes_with_limit(
+                encoded.get_ref(),
+                None,
+                MAX_LOCAL_IMAGE_FILE_BYTES as usize,
+                2.0,
+            )
+            .unwrap();
+            assert_eq!(decoded.logical_size, (16, 16));
+            assert_eq!(&decoded.image.as_bytes(0).unwrap()[..4], &[3, 2, 1, 255]);
+        }
     }
 
     #[test]

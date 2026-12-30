@@ -1989,6 +1989,19 @@ pub fn current_shortcuts(cx: &App) -> ResolvedShortcuts {
         .unwrap_or_default()
 }
 
+/// 由后台显式复制与另存操作读取完整原图。
+fn read_context_image_bytes(img: crate::features::editor::ContextImage) -> anyhow::Result<Vec<u8>> {
+    match img.resolved {
+        Some(pumice_storage::ResolvedPicture::Local(path)) => Ok(std::fs::read(path)?),
+        Some(pumice_storage::ResolvedPicture::Remote(url)) => {
+            Ok(super::http::fetch_remote_image(&url)?.bytes)
+        }
+        Some(pumice_storage::ResolvedPicture::DataUri { bytes, .. }) => Ok(bytes),
+        None => pumice_storage::decode_data_uri_original(&img.raw_target)
+            .ok_or_else(|| anyhow::anyhow!("无法解码嵌入的原图")),
+    }
+}
+
 fn remote_file_name(url: &str, fallback_ext: &str) -> String {
     let without_query = url.split(['?', '#']).next().unwrap_or(url);
     let last = without_query.rsplit('/').next().unwrap_or("");
@@ -2325,20 +2338,14 @@ impl Workspace {
         let Some(img) = image else {
             return;
         };
-        let Some(resolved) = img.resolved else {
+        if !img.can_copy_bitmap() {
             return;
-        };
+        }
         let bg = cx.background_executor().clone();
         cx.spawn(async move |weak, cx| {
             let res: anyhow::Result<()> = bg
                 .spawn(async move {
-                    let bytes = match resolved {
-                        pumice_storage::ResolvedPicture::Local(path) => std::fs::read(&path)?,
-                        pumice_storage::ResolvedPicture::DataUri { bytes, .. } => bytes,
-                        pumice_storage::ResolvedPicture::Remote(url) => {
-                            super::http::fetch_remote_image(&url)?.bytes
-                        }
-                    };
+                    let bytes = read_context_image_bytes(img)?;
                     crate::ui::clipboard::write_image_from_bytes(&bytes)
                 })
                 .await;
@@ -2592,7 +2599,11 @@ impl Workspace {
                         Some(pumice_storage::ResolvedPicture::Remote(u)) => {
                             Some(remote_file_name(u, "png"))
                         }
-                        _ => None,
+                        _ => pumice_storage::data_uri_mime(&img.raw_target)
+                            .and_then(|mime| {
+                                super::http::extension_from_mime(&mime.to_ascii_lowercase())
+                            })
+                            .map(|ext| format!("image.{ext}")),
                     })
                     .unwrap_or_else(|| "image.png".to_owned());
                 let ext = std::path::Path::new(&name)
@@ -2607,7 +2618,10 @@ impl Workspace {
                     vec![
                         crate::ui::file_dialog::FileFilter::new(
                             "图片文件",
-                            &["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg"],
+                            &[
+                                "png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "tif", "tiff",
+                                "ico",
+                            ],
                         ),
                         crate::ui::file_dialog::FileFilter::new("所有文件", &["*"]),
                     ],
@@ -2658,24 +2672,14 @@ impl Workspace {
                     .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
                 match kind {
                     SaveMediaKind::Image => {
-                        let Some(resolved) = snap.image.and_then(|i| i.resolved) else {
+                        let Some(img) = snap.image.filter(|img| img.can_copy_bitmap()) else {
                             return;
                         };
                         let bg = cx.background_executor().clone();
                         cx.spawn(async move |weak, cx| {
                             let res: anyhow::Result<()> = bg
                                 .spawn(async move {
-                                    let bytes = match resolved {
-                                        pumice_storage::ResolvedPicture::Local(p) => {
-                                            std::fs::read(&p)?
-                                        }
-                                        pumice_storage::ResolvedPicture::DataUri {
-                                            bytes, ..
-                                        } => bytes,
-                                        pumice_storage::ResolvedPicture::Remote(u) => {
-                                            super::http::fetch_remote_image(&u)?.bytes
-                                        }
-                                    };
+                                    let bytes = read_context_image_bytes(img)?;
                                     std::fs::write(&dest, bytes)?;
                                     Ok(())
                                 })
@@ -2860,6 +2864,29 @@ mod tests {
         assert!(remote_model.rows.iter().any(|r| matches!(r, ContextMenuRow::Item(i) if i.label == "删除图片" && i.danger)));
         let zoom_sub = find_submenu(&remote_model, SubmenuId::ZoomImage).unwrap();
         assert!(zoom_sub.entries.iter().any(|e| matches!(e, SubmenuEntry::Item(i) if i.label == "50%" && i.checked == Some(true))));
+    }
+
+    #[test]
+    fn embedded_image_menu_can_use_the_original_without_a_preview() {
+        let image = ContextImage {
+            range: 0..20,
+            raw_target: "data:image/png;base64,AP8=".into(),
+            alt: "".into(),
+            is_html: false,
+            zoom_percent: None,
+            resolved: None,
+            local_exists: false,
+        };
+        let snap = EditorContextSnapshot {
+            image: Some(image.clone()),
+            save_media: Some(SaveMediaKind::Image),
+            ..Default::default()
+        };
+        let model = ContextMenuModel::build(&snap, &default_shortcuts());
+        assert!(model.rows.iter().any(|row| matches!(row,
+            ContextMenuRow::Item(item) if item.id == "save-media-as" && !item.disabled
+        )));
+        assert_eq!(read_context_image_bytes(image).unwrap(), [0, 255]);
     }
 
     #[test]

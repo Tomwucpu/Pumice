@@ -68,14 +68,23 @@ pub(super) struct CachedSvgGraphic {
     pub(super) width: f32,
     pub(super) height: f32,
     pub(super) byte_len: usize,
-    pub(super) raster_scale: f32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct HtmlSvgKey {
     pub(super) raw_hash: u64,
     pub(super) raw_xml: Arc<str>,
     pub(super) fg_hex: String,
+    pub(super) raster_edge: u16,
+}
+
+impl Hash for HtmlSvgKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // 多处缓存共用源码哈希；相等比较仍校验完整源码。
+        self.raw_hash.hash(state);
+        self.fg_hex.hash(state);
+        self.raster_edge.hash(state);
+    }
 }
 
 pub(super) fn hash_raw_svg(raw_xml: &str) -> u64 {
@@ -84,19 +93,37 @@ pub(super) fn hash_raw_svg(raw_xml: &str) -> u64 {
     hasher.finish()
 }
 
+type HtmlSvgVersion = (u64, u64);
+
 enum HtmlSvgEntry {
-    Pending { job_id: Option<u64> },
+    Pending {
+        version: HtmlSvgVersion,
+        job_id: Option<u64>,
+    },
     Finished(Result<CachedSvgGraphic, String>),
 }
 
-struct HtmlSvgReply {
+#[derive(Clone, PartialEq)]
+struct HtmlSvgRequest {
     key: HtmlSvgKey,
+    version: HtmlSvgVersion,
+}
+
+struct HtmlSvgReply {
+    request: HtmlSvgRequest,
+    job_id: Option<u64>,
     result: Result<CachedSvgGraphic, String>,
 }
 
 struct HtmlSvgWorker {
-    mailbox: Arc<LiveMailbox<HtmlSvgKey>>,
+    mailbox: Arc<LiveMailbox<HtmlSvgRequest>>,
     replies: mpsc::Receiver<HtmlSvgReply>,
+}
+
+impl Drop for HtmlSvgWorker {
+    fn drop(&mut self) {
+        self.mailbox.close();
+    }
 }
 
 struct HtmlSvgCache {
@@ -105,6 +132,9 @@ struct HtmlSvgCache {
     total_bytes: usize,
     /// 即使纹理被 LRU 淘汰或隐藏标签回收，仍保留逻辑尺寸以防止滚动跳动。
     size_hints: HashMap<u64, (f32, f32)>,
+    visible_frame: u64,
+    seen: HashMap<HtmlSvgKey, u64>,
+    refused: HashMap<HtmlSvgKey, usize>,
     worker: Option<HtmlSvgWorker>,
     notify: RenderNotify,
     next_job_id: u64,
@@ -118,6 +148,9 @@ impl Default for HtmlSvgCache {
             order: VecDeque::new(),
             total_bytes: 0,
             size_hints: HashMap::new(),
+            visible_frame: 0,
+            seen: HashMap::new(),
+            refused: HashMap::new(),
             worker: None,
             notify: RenderNotify::default(),
             next_job_id: 0,
@@ -134,27 +167,35 @@ impl HtmlSvgCache {
         self.order.push_back(key.clone());
     }
 
+    fn mark_visible(&mut self, key: &HtmlSvgKey, frame: u64) {
+        if frame != self.visible_frame {
+            self.visible_frame = frame;
+            self.seen.retain(|_, seen| frame.wrapping_sub(*seen) <= 1);
+            self.refused.retain(|key, _| self.seen.contains_key(key));
+        }
+        self.seen.insert(key.clone(), frame);
+    }
+
     fn ensure_worker(&mut self) -> Result<&HtmlSvgWorker, String> {
         if self.worker.is_none() {
-            let mailbox = Arc::new(LiveMailbox::<HtmlSvgKey>::new());
+            let mailbox = Arc::new(LiveMailbox::<HtmlSvgRequest>::new());
             let worker_mailbox = Arc::clone(&mailbox);
-            let (reply_tx, reply_rx) = mpsc::channel();
+            // 限制等待主线程接收的位图数量，避免后台快于绘制时积压大图。
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
             let notify = self.notify.clone();
             std::thread::Builder::new()
                 .name("pumice-html-svg".to_owned())
                 .spawn(move || {
                     let mut fonts = FontState::new_sandboxed();
                     while let Some(job) = worker_mailbox.recv_timeout(HTML_SVG_IDLE_TIMEOUT) {
-                        let (key, scale_factor) = match job {
-                            NextJob::Live {
-                                key, scale_factor, ..
-                            }
-                            | NextJob::Card { key, scale_factor } => (key, scale_factor),
+                        let (request, job_id) = match job {
+                            NextJob::Live { key, job_id, .. } => (key, Some(job_id)),
+                            NextJob::Card { key, .. } => (key, None),
                         };
-                        let bounds = RasterBounds::picture_svg_for_dpi(scale_factor);
+                        let bounds = html_svg_raster_bounds(request.key.raster_edge);
                         let result = svg_raster::rasterize_sandboxed_svg_bytes(
-                            key.raw_xml.as_bytes(),
-                            Some(&key.fg_hex),
+                            request.key.raw_xml.as_bytes(),
+                            Some(&request.key.fg_hex),
                             bounds,
                             &mut fonts,
                         )
@@ -163,9 +204,15 @@ impl HtmlSvgCache {
                             width,
                             height,
                             byte_len: raster.byte_len,
-                            raster_scale: scale_factor,
                         });
-                        if reply_tx.send(HtmlSvgReply { key, result }).is_err() {
+                        if reply_tx
+                            .send(HtmlSvgReply {
+                                request,
+                                job_id,
+                                result,
+                            })
+                            .is_err()
+                        {
                             break;
                         }
                         notify.wake();
@@ -183,64 +230,153 @@ impl HtmlSvgCache {
     fn submit(
         &mut self,
         key: &HtmlSvgKey,
+        version: HtmlSvgVersion,
         editing: bool,
     ) -> Option<Result<CachedSvgGraphic, String>> {
         let job_id = editing.then(|| {
             self.next_job_id = self.next_job_id.wrapping_add(1);
             self.next_job_id
         });
-        let scale = self.display_scale;
+        let request = HtmlSvgRequest {
+            key: key.clone(),
+            version,
+        };
         for _ in 0..2 {
             let sent = match self.ensure_worker() {
-                Ok(worker) => worker.mailbox.send(key.clone(), job_id, scale),
+                Ok(worker) => worker.mailbox.send(request.clone(), job_id, 1.0),
                 Err(err) => return Some(Err(err)),
             };
             match sent {
                 SendResult::Queued { superseded } => {
-                    if let Some((old_key, old_id)) = superseded
-                        && matches!(
-                            self.values.get(&old_key),
-                            Some(HtmlSvgEntry::Pending { job_id: Some(id) }) if *id == old_id
-                        )
+                    if let Some((old, id)) = superseded
+                        && self.is_pending(&old, Some(id))
                     {
-                        self.values.remove(&old_key);
-                        if let Some(pos) = self.order.iter().position(|k| k == &old_key) {
-                            self.order.remove(pos);
-                        }
+                        self.values.remove(&old.key);
                     }
-                    self.touch(key);
                     self.values
-                        .insert(key.clone(), HtmlSvgEntry::Pending { job_id });
+                        .insert(key.clone(), HtmlSvgEntry::Pending { version, job_id });
                     return None;
                 }
                 SendResult::Closed => {
                     self.worker = None;
+                    self.values
+                        .retain(|_, entry| !matches!(entry, HtmlSvgEntry::Pending { .. }));
                 }
             }
         }
         Some(Err("SVG 后台光栅通道已关闭".to_owned()))
     }
 
-    fn evict_to_budget(&mut self, max_bytes: usize, max_items: usize) {
-        while self.order.len() > max_items || self.total_bytes > max_bytes {
+    fn is_pending(&self, request: &HtmlSvgRequest, job_id: Option<u64>) -> bool {
+        matches!(
+            self.values.get(&request.key),
+            Some(HtmlSvgEntry::Pending { version, job_id: id })
+                if *version == request.version && *id == job_id
+        )
+    }
+
+    fn recently_visible(&self, key: &HtmlSvgKey) -> bool {
+        self.seen.contains_key(key)
+    }
+
+    fn can_admit(&self, bytes: usize) -> bool {
+        let mut pinned_items = 0;
+        let mut pinned_bytes = 0;
+        for key in &self.order {
+            if self.recently_visible(key) {
+                pinned_items += 1;
+                if let Some(HtmlSvgEntry::Finished(Ok(graphic))) = self.values.get(key) {
+                    pinned_bytes += graphic.byte_len;
+                }
+            }
+        }
+        pinned_items < MAX_HTML_SVG_CACHE && pinned_bytes + bytes <= MAX_HTML_SVG_CACHE_BYTES
+    }
+
+    fn admit(
+        &mut self,
+        key: HtmlSvgKey,
+        result: Result<CachedSvgGraphic, String>,
+        retired: &mut Vec<Arc<RenderImage>>,
+    ) {
+        let bytes = result.as_ref().map_or(0, |graphic| {
+            self.size_hints
+                .insert(key.raw_hash, (graphic.width, graphic.height));
+            graphic.byte_len
+        });
+        // 只淘汰离开视口的位图；预算满时保留尺寸占位，避免可见图轮流重排队。
+        if !self.can_admit(bytes) {
+            if self.recently_visible(&key) {
+                self.refused.insert(key, bytes);
+            }
+            return;
+        }
+        while self.order.len() >= MAX_HTML_SVG_CACHE
+            || self.total_bytes + bytes > MAX_HTML_SVG_CACHE_BYTES
+        {
             let Some(pos) = self
                 .order
                 .iter()
-                .position(|k| matches!(self.values.get(k), Some(HtmlSvgEntry::Finished(_))))
+                .position(|key| !self.recently_visible(key))
             else {
-                break;
+                return;
             };
-            let Some(oldest) = self.order.remove(pos) else {
-                break;
-            };
-            if let Some(HtmlSvgEntry::Finished(Ok(graphic))) = self.values.remove(&oldest) {
-                self.total_bytes = self.total_bytes.saturating_sub(graphic.byte_len);
+            if let Some(old) = self.order.remove(pos)
+                && let Some(HtmlSvgEntry::Finished(Ok(graphic))) = self.values.remove(&old)
+            {
+                self.total_bytes -= graphic.byte_len;
+                retired.push(graphic.image);
             }
         }
+        self.refused.remove(&key);
+        self.touch(&key);
+        self.values.insert(key, HtmlSvgEntry::Finished(result));
+        self.total_bytes += bytes;
+    }
+
+    fn accept_reply(
+        &mut self,
+        reply: HtmlSvgReply,
+        version: HtmlSvgVersion,
+        retired: &mut Vec<Arc<RenderImage>>,
+    ) -> bool {
+        if !self.is_pending(&reply.request, reply.job_id) {
+            return false;
+        }
+        self.values.remove(&reply.request.key);
+        if reply.request.version != version {
+            return false;
+        }
+        self.admit(reply.request.key, reply.result, retired);
+        true
+    }
+
+    fn take_rasters(&mut self) -> Vec<Arc<RenderImage>> {
+        // 丢弃回复通道并关闭队列，旧任务无法把结果带入重载后的文档。
+        self.worker = None;
+        self.order.clear();
+        self.seen.clear();
+        self.refused.clear();
+        self.total_bytes = 0;
+        self.values
+            .drain()
+            .filter_map(|(_, entry)| match entry {
+                HtmlSvgEntry::Finished(Ok(graphic)) => Some(graphic.image),
+                _ => None,
+            })
+            .collect()
     }
 }
 
-/// HTML 裸 `<svg>` 后台沙箱异步光栅器：60s 空闲回收线程与字体、32 MiB / 64 条 LRU、持久 `size_hints`。
+fn html_svg_raster_bounds(edge: u16) -> RasterBounds {
+    let mut bounds = RasterBounds::picture_svg_for_dpi(DEFAULT_DISPLAY_SCALE);
+    // 裸 SVG 是矢量图，绘制精度由当前显示框的物理尺寸决定。
+    bounds.target_scale = f32::MAX;
+    bounds.max_edge_px = f32::from(edge);
+    bounds
+}
+
+/// HTML 裸 SVG 后台光栅器，预算同时约束缓存条目和像素字节。
 pub(super) struct HtmlSvgRenderer {
     cache: RefCell<HtmlSvgCache>,
 }
@@ -253,56 +389,49 @@ impl HtmlSvgRenderer {
     }
 
     pub(super) fn set_scale_factor(&self, scale_factor: f32) {
-        let target = normalize_display_scale(scale_factor);
-        let mut cache = self.cache.borrow_mut();
-        if target <= cache.display_scale + 0.01 {
-            return;
-        }
-        cache.display_scale = target;
-        let stale: Vec<HtmlSvgKey> = cache
-            .values
-            .iter()
-            .filter_map(|(k, entry)| match entry {
-                HtmlSvgEntry::Finished(Ok(graphic)) if graphic.raster_scale + 0.01 < target => {
-                    Some(k.clone())
-                }
-                _ => None,
-            })
-            .collect();
-        for key in stale {
-            if let Some(HtmlSvgEntry::Finished(Ok(graphic))) = cache.values.remove(&key) {
-                cache.total_bytes = cache.total_bytes.saturating_sub(graphic.byte_len);
-            }
-            if let Some(pos) = cache.order.iter().position(|k| k == &key) {
-                cache.order.remove(pos);
-            }
-        }
+        self.cache.borrow_mut().display_scale = normalize_display_scale(scale_factor);
+    }
+
+    pub(super) fn raster_edge(&self, width: f32, height: f32) -> u16 {
+        let edge = width.max(height) * self.cache.borrow().display_scale;
+        // 合并接近的视口尺寸，避免因几像素变化重新光栅化。
+        ((edge / 64.0).ceil() * 64.0).clamp(64.0, 4096.0) as u16
     }
 
     pub(super) fn get(
         &self,
         key: &HtmlSvgKey,
-        visible: bool,
+        frame: Option<u64>,
         editing: bool,
+        version: HtmlSvgVersion,
     ) -> Option<Result<CachedSvgGraphic, String>> {
         let mut cache = self.cache.borrow_mut();
-        if let Some(entry) = cache.values.get(key) {
-            return match entry {
-                HtmlSvgEntry::Pending { .. } => None,
-                HtmlSvgEntry::Finished(res) => {
-                    let out = res.clone();
-                    cache.touch(key);
-                    Some(out)
-                }
-            };
+        if let Some(frame) = frame {
+            cache.mark_visible(key, frame);
+        }
+        match cache.values.get(key) {
+            Some(HtmlSvgEntry::Finished(result)) => {
+                let result = result.clone();
+                cache.touch(key);
+                return Some(result);
+            }
+            Some(HtmlSvgEntry::Pending {
+                version: pending, ..
+            }) if *pending == version => return None,
+            _ => {}
         }
         if key.raw_xml.len() > pumice_storage::MAX_SVG_SOURCE_BYTES {
             return Some(Err("SVG 内容过大".to_owned()));
         }
-        if !visible {
+        frame?;
+        if cache
+            .refused
+            .get(key)
+            .is_some_and(|&bytes| !cache.can_admit(bytes))
+        {
             return None;
         }
-        cache.submit(key, editing)
+        cache.submit(key, version, editing)
     }
 
     pub(super) fn size_hint_for_raw(&self, raw_xml: &str) -> Option<(f32, f32)> {
@@ -322,114 +451,42 @@ impl HtmlSvgRenderer {
         self.cache.borrow().notify.clone()
     }
 
-    pub(super) fn poll(&self) -> Vec<HtmlSvgKey> {
+    pub(super) fn poll(&self, version: HtmlSvgVersion, cx: &mut App) -> bool {
         let mut cache = self.cache.borrow_mut();
-        let mut replies = Vec::new();
-        let mut disconnected = false;
-        if let Some(worker) = &cache.worker {
-            loop {
-                match worker.replies.try_recv() {
-                    Ok(reply) => replies.push(reply),
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        disconnected = true;
-                        break;
-                    }
+        let mut changed = false;
+        let mut retired = Vec::new();
+        while let Some(reply) = cache
+            .worker
+            .as_ref()
+            .map(|worker| worker.replies.try_recv())
+        {
+            match reply {
+                Ok(reply) => changed |= cache.accept_reply(reply, version, &mut retired),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    cache.worker = None;
+                    cache
+                        .values
+                        .retain(|_, entry| !matches!(entry, HtmlSvgEntry::Pending { .. }));
                 }
             }
         }
-        if disconnected {
-            cache.worker = None;
+        drop(cache);
+        for image in retired {
+            cx.drop_image(image, None);
         }
-
-        let mut changed = Vec::new();
-        for HtmlSvgReply { key, result } in replies {
-            if let Ok(ref graphic) = result {
-                cache
-                    .size_hints
-                    .insert(key.raw_hash, (graphic.width, graphic.height));
-            }
-            let stale_dpi = matches!(
-                &result,
-                Ok(graphic) if graphic.raster_scale + 0.01 < cache.display_scale
-            );
-            if stale_dpi {
-                if let Some(HtmlSvgEntry::Pending { job_id }) = cache.values.remove(&key) {
-                    if let Some(pos) = cache.order.iter().position(|k| k == &key) {
-                        cache.order.remove(pos);
-                    }
-                    let _ = cache.submit(&key, job_id.is_some());
-                }
-                continue;
-            }
-            let add_bytes = result.as_ref().map_or(0, |g| g.byte_len);
-            if add_bytes > MAX_HTML_SVG_CACHE_BYTES {
-                cache.values.remove(&key);
-                if let Some(pos) = cache.order.iter().position(|k| k == &key) {
-                    cache.order.remove(pos);
-                }
-                continue;
-            }
-            if let Some(old) = cache.values.insert(key.clone(), HtmlSvgEntry::Finished(result))
-                && let HtmlSvgEntry::Finished(Ok(old_g)) = old
-            {
-                cache.total_bytes = cache.total_bytes.saturating_sub(old_g.byte_len);
-            }
-            cache.touch(&key);
-            cache.total_bytes = cache.total_bytes.saturating_add(add_bytes);
-            changed.push(key);
-        }
-
-        if disconnected {
-            let pending: Vec<(HtmlSvgKey, bool)> = cache
-                .values
-                .iter()
-                .filter_map(|(k, v)| match v {
-                    HtmlSvgEntry::Pending { job_id } => Some((k.clone(), job_id.is_some())),
-                    HtmlSvgEntry::Finished(_) => None,
-                })
-                .collect();
-            for (k, editing) in pending {
-                let _ = cache.submit(&k, editing);
-            }
-        }
-
-        cache.evict_to_budget(MAX_HTML_SVG_CACHE_BYTES, MAX_HTML_SVG_CACHE);
         changed
     }
 
-    /// 隐藏标签页超时回收纹理，保留 `size_hints` 防止重新切回时跳动。
-    pub(super) fn shrink_to_budget(&self, max_bytes: usize) {
-        let mut cache = self.cache.borrow_mut();
-        cache.evict_to_budget(max_bytes, MAX_HTML_SVG_CACHE);
+    /// 回收纹理并保留尺寸提示，供隐藏或关闭标签调用。
+    pub(super) fn take_rasters(&self) -> Vec<Arc<RenderImage>> {
+        self.cache.borrow_mut().take_rasters()
     }
 
-    pub(super) fn clear_for_document(&self) {
+    pub(super) fn clear_for_document(&self) -> Vec<Arc<RenderImage>> {
         let mut cache = self.cache.borrow_mut();
-        cache.values.clear();
-        cache.order.clear();
-        cache.total_bytes = 0;
         cache.size_hints.clear();
-    }
-
-    #[cfg(test)]
-    pub(super) fn insert_cached_for_test(&self, key: HtmlSvgKey, result: Result<CachedSvgGraphic, String>) {
-        let mut cache = self.cache.borrow_mut();
-        let add_bytes = result.as_ref().map_or(0, |g| g.byte_len);
-        if add_bytes > MAX_HTML_SVG_CACHE_BYTES {
-            return;
-        }
-        if let Ok(ref g) = result {
-            cache.size_hints.insert(key.raw_hash, (g.width, g.height));
-        }
-        if let Some(HtmlSvgEntry::Finished(Ok(old))) =
-            cache.values.insert(key.clone(), HtmlSvgEntry::Finished(result))
-        {
-            cache.total_bytes = cache.total_bytes.saturating_sub(old.byte_len);
-        }
-        cache.touch(&key);
-        cache.total_bytes = cache.total_bytes.saturating_add(add_bytes);
-        cache.evict_to_budget(MAX_HTML_SVG_CACHE_BYTES, MAX_HTML_SVG_CACHE);
+        cache.take_rasters()
     }
 }
 
@@ -507,7 +564,7 @@ impl HtmlFeatureState {
     }
 
     /// 切换/重载文档时清空全部文档级 HTML 编辑与缓存态。
-    pub(super) fn reset_for_document(&mut self) {
+    pub(super) fn reset_for_document(&mut self, window: &mut Window, cx: &mut App) {
         self.edit = None;
         self.previews.borrow_mut().clear();
         self.layouts.borrow_mut().clear();
@@ -515,7 +572,9 @@ impl HtmlFeatureState {
         self.error_wake_pending.set(false);
         self.error_timer = None;
         self.svg_watch = None;
-        self.svg_renderer.clear_for_document();
+        for image in self.svg_renderer.clear_for_document() {
+            cx.drop_image(image, Some(window));
+        }
     }
 }
 
@@ -769,8 +828,9 @@ impl EditorView {
                 let notified = notify.notified();
                 let still_pending = weak
                     .update(cx, |this, cx| {
-                        let changed = this.html.svg_renderer.poll();
-                        if !changed.is_empty() && !this.editor.source {
+                        let version = (this.editor.generation, this.editor.doc.revision());
+                        let changed = this.html.svg_renderer.poll(version, cx);
+                        if changed && !this.editor.source {
                             let offsets = this.editor.view_syntax().map_or_else(Vec::new, |md| {
                                 let (doc, _) = this.editor.view();
                                 md.html_blocks
@@ -1645,40 +1705,123 @@ mod tests {
         html_block_at_caret, html_selection_plain_text, parse_html_fragment, replace_html_selection,
     };
 
-    #[test]
-    fn svg_cache_evicts_raster_bytes_in_recent_use_order() {
-        let state = super::HtmlFeatureState::new();
-        let image = std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(
-            image::RgbaImage::new(1, 1),
-        )]));
-        let key = |raw: &str| super::HtmlSvgKey {
+    fn svg_key(raw: &str) -> super::HtmlSvgKey {
+        super::HtmlSvgKey {
             raw_hash: super::hash_raw_svg(raw),
             raw_xml: std::sync::Arc::from(raw),
             fg_hex: "#000000".into(),
-        };
-        let k1 = key("<svg id='1'/>");
-        let k2 = key("<svg id='2'/>");
-        let k3 = key("<svg id='3'/>");
+            raster_edge: 128,
+        }
+    }
+
+    fn svg_graphic(byte_len: usize) -> super::CachedSvgGraphic {
         // 用小图模拟大条目的字节开销，验证缓存预算与 size_hints 保留且避免测试分配大像素图。
-        let graphic = super::CachedSvgGraphic {
-            image,
+        super::CachedSvgGraphic {
+            image: std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(
+                image::RgbaImage::new(1, 1),
+            )])),
             width: 120.0,
             height: 60.0,
-            byte_len: super::MAX_HTML_SVG_CACHE_BYTES / 2,
-            raster_scale: 2.0,
+            byte_len,
+        }
+    }
+
+    #[test]
+    fn svg_cache_evicts_raster_bytes_in_recent_use_order() {
+        let renderer = super::HtmlSvgRenderer::new();
+        let k1 = svg_key("<svg id='1'/>");
+        let k2 = svg_key("<svg id='2'/>");
+        let k3 = svg_key("<svg id='3'/>");
+        let graphic = || svg_graphic(super::MAX_HTML_SVG_CACHE_BYTES / 2);
+        let mut retired = Vec::new();
+        renderer
+            .cache
+            .borrow_mut()
+            .admit(k1.clone(), Ok(graphic()), &mut retired);
+        let second = graphic();
+        let second_image = second.image.clone();
+        renderer
+            .cache
+            .borrow_mut()
+            .admit(k2.clone(), Ok(second), &mut retired);
+        assert!(renderer.get(&k1, None, false, (1, 0)).is_some());
+        renderer
+            .cache
+            .borrow_mut()
+            .admit(k3.clone(), Ok(graphic()), &mut retired);
+        assert!(renderer.get(&k1, None, false, (1, 0)).is_some());
+        assert!(renderer.get(&k2, None, false, (1, 0)).is_none());
+        assert!(renderer.get(&k3, None, false, (1, 0)).is_some());
+        assert_eq!(retired.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&retired[0], &second_image));
+        assert_eq!(renderer.take_rasters().len(), 2);
+        assert_eq!(
+            renderer.size_hint_for_raw("<svg id='1'/>"),
+            Some((120.0, 60.0))
+        );
+    }
+
+    #[test]
+    fn visible_svg_keeps_its_raster_when_another_visible_result_exceeds_budget() {
+        let renderer = super::HtmlSvgRenderer::new();
+        let first = svg_key("<svg id='first'/>");
+        let next = svg_key("<svg id='next'/>");
+        let graphic = || svg_graphic(super::MAX_HTML_SVG_CACHE_BYTES * 3 / 4);
+        let mut retired = Vec::new();
+        {
+            let mut cache = renderer.cache.borrow_mut();
+            cache.mark_visible(&first, 1);
+            cache.mark_visible(&next, 1);
+            cache.admit(first.clone(), Ok(graphic()), &mut retired);
+            cache.admit(next.clone(), Ok(graphic()), &mut retired);
+        }
+        assert!(retired.is_empty());
+        assert!(renderer.get(&first, Some(2), false, (1, 0)).is_some());
+        assert!(renderer.get(&next, Some(2), false, (1, 0)).is_none());
+        assert!(!renderer.pending());
+        let mut cache = renderer.cache.borrow_mut();
+        cache.mark_visible(&next, 4);
+        cache.admit(next.clone(), Ok(graphic()), &mut retired);
+        assert_eq!(retired.len(), 1);
+        assert!(cache.values.contains_key(&next));
+    }
+
+    #[test]
+    fn svg_preview_raster_uses_display_edge_and_discards_stale_replies() {
+        let renderer = super::HtmlSvgRenderer::new();
+        let edge = renderer.raster_edge(48.0, 48.0);
+        let mut fonts = super::FontState::new_sandboxed();
+        let xml = br#"<svg width="2000" height="2000"><rect width="2000" height="2000"/></svg>"#;
+        let (raster, logical) = super::svg_raster::rasterize_sandboxed_svg_bytes(
+            xml,
+            None,
+            super::html_svg_raster_bounds(edge),
+            &mut fonts,
+        )
+        .unwrap();
+        assert_eq!(logical, (2000.0, 2000.0));
+        assert_eq!(raster.image.size(0).width.0, i32::from(edge));
+
+        let key = svg_key("<svg id='old'/>");
+        let mut cache = renderer.cache.borrow_mut();
+        cache.values.insert(
+            key.clone(),
+            super::HtmlSvgEntry::Pending {
+                version: (1, 0),
+                job_id: None,
+            },
+        );
+        let reply = super::HtmlSvgReply {
+            request: super::HtmlSvgRequest {
+                key: key.clone(),
+                version: (1, 0),
+            },
+            job_id: None,
+            result: Ok(svg_graphic(4096)),
         };
-        state.svg_renderer.insert_cached_for_test(k1.clone(), Ok(graphic.clone()));
-        state.svg_renderer.insert_cached_for_test(k2.clone(), Ok(graphic.clone()));
-        assert!(state.svg_renderer.get(&k1, false, false).is_some());
-        state.svg_renderer.insert_cached_for_test(k3.clone(), Ok(graphic));
-        assert!(state.svg_renderer.get(&k1, false, false).is_some());
-        assert!(state.svg_renderer.get(&k2, false, false).is_none());
-        assert!(state.svg_renderer.get(&k3, false, false).is_some());
-        // 即使被淘汰或隐藏回收，size_hints 仍保留防止跳动。
-        assert_eq!(state.svg_renderer.size_hint_for_raw("<svg id='2'/>"), Some((120.0, 60.0)));
-        state.svg_renderer.shrink_to_budget(0);
-        assert!(state.svg_renderer.get(&k1, false, false).is_none());
-        assert_eq!(state.svg_renderer.size_hint_for_raw("<svg id='1'/>"), Some((120.0, 60.0)));
+        assert!(!cache.accept_reply(reply, (1, 1), &mut Vec::new()));
+        assert!(!cache.values.contains_key(&key));
+        assert!(cache.size_hints.is_empty());
     }
 
     #[test]

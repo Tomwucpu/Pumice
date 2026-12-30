@@ -495,7 +495,7 @@ fn extension_from_magic(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-fn extension_from_mime(mime: &str) -> Option<&'static str> {
+pub(super) fn extension_from_mime(mime: &str) -> Option<&'static str> {
     match mime {
         "image/png" => Some("png"),
         "image/jpeg" | "image/jpg" => Some("jpg"),

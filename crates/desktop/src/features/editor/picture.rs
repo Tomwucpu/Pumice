@@ -3,10 +3,9 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
-    future::Future,
     hash::{Hash, Hasher},
     ops::Range,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
 };
 
@@ -229,7 +228,7 @@ impl PictureStatus {
 
 /// 图片解码缓存的像素字节上限（约 96 MiB）与条目数上限，超出后按 LRU 释放旧图纹理。
 const MAX_IMAGE_CACHE_BYTES: usize = 96 * 1024 * 1024;
-/// 隐藏标签页切走第一阶段保留的 LRU 低水位纹理预算（16 MiB，来回秒切零闪烁）。
+/// 隐藏标签页第一阶段保留的近期纹理预算（16 MiB）。
 pub(super) const HIDDEN_TAB_IMAGE_CACHE_BUDGET: usize = 16 * 1024 * 1024;
 const MAX_IMAGE_CACHE_ITEMS: usize = 256;
 
@@ -246,7 +245,7 @@ fn decoded_picture_bytes(decoded: &DecodedPicture) -> usize {
 
 enum CacheEntry {
     Loading {
-        last_used: Cell<u64>,
+        _task: Task<()>,
     },
     Loaded {
         result: Result<DecodedPicture, ImageCacheError>,
@@ -306,6 +305,13 @@ impl EditorImageCache {
 
     /// 按 LRU 将活跃纹理缓存收缩至指定字节预算（供隐藏标签页两段式回收调用）。
     pub fn shrink_to_budget(&mut self, max_bytes: usize, window: &mut Window, cx: &mut App) {
+        if max_bytes == 0 {
+            self.clear(window, cx);
+            return;
+        }
+        // 隐藏后取消未完成的加载，避免迟到的结果重新撑大缓存。
+        self.items
+            .retain(|_, entry| !matches!(entry, CacheEntry::Loading { .. }));
         while self.total_bytes > max_bytes {
             let oldest = self
                 .items
@@ -329,10 +335,6 @@ impl EditorImageCache {
                 }
             }
         }
-        if max_bytes == 0 {
-            self.items
-                .retain(|_, entry| matches!(entry, CacheEntry::Loading { .. }));
-        }
     }
 
     pub fn peek(&self, resource: &Resource) -> Option<PictureCacheState> {
@@ -340,10 +342,7 @@ impl EditorImageCache {
         let entry = self.items.get(&key)?;
         let stamp = self.next_stamp();
         match entry {
-            CacheEntry::Loading { last_used } => {
-                last_used.set(stamp);
-                Some(PictureCacheState::Loading)
-            }
+            CacheEntry::Loading { .. } => Some(PictureCacheState::Loading),
             CacheEntry::Loaded {
                 result, last_used, ..
             } => {
@@ -356,14 +355,30 @@ impl EditorImageCache {
         }
     }
 
-    fn mark_loading(&mut self, key: u64) {
-        let stamp = self.next_stamp();
-        self.items.insert(
-            key,
-            CacheEntry::Loading {
-                last_used: Cell::new(stamp),
-            },
-        );
+    fn request_load(
+        &mut self,
+        key: u64,
+        source: LoaderSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.items.contains_key(&key) {
+            return;
+        }
+
+        // 任务与结果都由编辑器缓存持有，释放条目时不留下 GPUI 全局资产副本。
+        let view = window.current_view();
+        let display_scale = live_render::normalize_display_scale(window.scale_factor());
+        let bg = cx.background_executor().clone();
+        let client = cx.http_client();
+        let task = cx.spawn_in(window, async move |weak, cx| {
+            let result = source.decode(display_scale, bg, client).await;
+            let _ = weak.update_in(cx, |cache, window, cx| {
+                cache.insert_loaded(key, result, window, cx);
+                window.on_next_frame(move |_, cx| cx.notify(view));
+            });
+        });
+        self.items.insert(key, CacheEntry::Loading { _task: task });
     }
 
     fn insert_loaded(
@@ -431,111 +446,26 @@ fn resource_hash(resource: &Resource) -> u64 {
     hasher.finish()
 }
 
-fn quantized_scale_quarter(scale_factor: f32) -> u8 {
-    let norm = live_render::normalize_display_scale(scale_factor);
-    (norm * 4.0).round().clamp(8.0, 12.0) as u8
-}
-
-#[derive(Clone, Hash)]
-struct BytesDecodeSource {
-    mime: Option<String>,
-    bytes: Arc<Vec<u8>>,
-    max_bytes: usize,
-    scale_quarter: u8,
-}
-
-#[derive(Clone)]
-enum BytesDecodeAsset {}
-
-impl Asset for BytesDecodeAsset {
-    type Source = BytesDecodeSource;
-    type Output = Result<DecodedPicture, ImageCacheError>;
-
-    fn load(
-        source: Self::Source,
-        cx: &mut App,
-    ) -> impl Future<Output = Self::Output> + Send + 'static {
-        let bg = cx.background_executor().clone();
-        let display_scale = f32::from(source.scale_quarter) / 4.0;
-        async move {
-            bg.spawn(async move {
-                super::image_decode::decode_picture_bytes_with_limit(
-                    &source.bytes,
-                    source.mime.as_deref(),
-                    source.max_bytes,
-                    display_scale,
-                )
-                .map_err(|msg| ImageCacheError::Asset(msg.into()))
-            })
-            .await
-        }
+async fn fetch_picture_bytes(
+    uri: SharedUri,
+    client: &dyn gpui::http_client::HttpClient,
+) -> Result<Vec<u8>, ImageCacheError> {
+    let response = client
+        .get(uri.as_ref(), ().into(), true)
+        .await
+        .with_context(|| format!("loading image asset from {uri:?}"))?;
+    if !response.status().is_success() {
+        return Err(ImageCacheError::BadStatus {
+            uri,
+            status: response.status(),
+            body: String::new(),
+        });
     }
-}
-
-#[derive(Clone, Hash)]
-struct LocalPictureSource {
-    path: Arc<Path>,
-    scale_quarter: u8,
-}
-
-#[derive(Clone)]
-enum LocalPictureAsset {}
-
-impl Asset for LocalPictureAsset {
-    type Source = LocalPictureSource;
-    type Output = Result<DecodedPicture, ImageCacheError>;
-
-    fn load(
-        source: Self::Source,
-        cx: &mut App,
-    ) -> impl Future<Output = Self::Output> + Send + 'static {
-        let bg = cx.background_executor().clone();
-        let display_scale = f32::from(source.scale_quarter) / 4.0;
-        async move {
-            bg.spawn(async move {
-                super::image_decode::decode_local_picture(source.path.as_ref(), display_scale)
-                    .map_err(|msg| ImageCacheError::Asset(msg.into()))
-            })
-            .await
-        }
-    }
-}
-
-#[derive(Clone)]
-enum RemoteFetchAsset {}
-
-impl Asset for RemoteFetchAsset {
-    type Source = SharedUri;
-    type Output = Result<Arc<Vec<u8>>, ImageCacheError>;
-
-    fn load(
-        uri: Self::Source,
-        cx: &mut App,
-    ) -> impl Future<Output = Self::Output> + Send + 'static {
-        let client = cx.http_client();
-        async move {
-            let response = client
-                .get(uri.as_ref(), ().into(), true)
-                .await
-                .with_context(|| format!("loading image asset from {uri:?}"))?;
-            if !response.status().is_success() {
-                return Err(ImageCacheError::BadStatus {
-                    uri,
-                    status: response.status(),
-                    body: String::new(),
-                });
-            }
-            let bytes = match response.into_body().0 {
-                HttpBodyInner::Empty => Vec::new(),
-                HttpBodyInner::Bytes(cursor) => cursor.into_inner().to_vec(),
-                HttpBodyInner::AsyncReader(_) => {
-                    return Err(ImageCacheError::Asset("不支持流式 HTTP 响应体".into()));
-                }
-            };
-            if bytes.len() > MAX_REMOTE_IMAGE_BYTES {
-                return Err(ImageCacheError::Asset("远程图片超过 32 MiB 限制".into()));
-            }
-            Ok(Arc::new(bytes))
+    match response.into_body().0 {
+        HttpBodyInner::Empty => Ok(Vec::new()),
+        HttpBodyInner::Bytes(cursor) => Ok(cursor.into_inner().to_vec()),
+        HttpBodyInner::AsyncReader(_) => {
+            Err(ImageCacheError::Asset("不支持流式 HTTP 响应体".into()))
         }
     }
 }
@@ -576,6 +506,59 @@ enum LoaderSource {
     CachedData(CachedDataUri),
 }
 
+impl LoaderSource {
+    fn resource(&self) -> Resource {
+        match self {
+            Self::Resolved(ResolvedPicture::Local(path)) => {
+                Resource::Path(Arc::from(path.as_path()))
+            }
+            Self::Resolved(ResolvedPicture::Remote(uri)) => {
+                Resource::Uri(SharedUri::from(uri.clone()))
+            }
+            Self::Resolved(ResolvedPicture::DataUri { mime, bytes }) => {
+                data_uri_resource(mime, bytes)
+            }
+            Self::CachedData(cached) => cached.resource.clone(),
+        }
+    }
+
+    async fn decode(
+        self,
+        display_scale: f32,
+        bg: BackgroundExecutor,
+        client: Arc<dyn gpui::http_client::HttpClient>,
+    ) -> Result<DecodedPicture, ImageCacheError> {
+        let (bytes, mime, max_bytes) = match self {
+            Self::Resolved(ResolvedPicture::Local(path)) => {
+                return bg
+                    .spawn(async move {
+                        super::image_decode::decode_local_picture(&path, display_scale)
+                            .map_err(|msg| ImageCacheError::Asset(msg.into()))
+                    })
+                    .await;
+            }
+            Self::Resolved(ResolvedPicture::Remote(uri)) => {
+                let bytes = fetch_picture_bytes(SharedUri::from(uri), client.as_ref()).await?;
+                (Arc::new(bytes), None, MAX_REMOTE_IMAGE_BYTES)
+            }
+            Self::Resolved(ResolvedPicture::DataUri { mime, bytes }) => {
+                (Arc::new(bytes), Some(mime), MAX_DATA_URI_RAW_BYTES)
+            }
+            Self::CachedData(cached) => (cached.bytes, Some(cached.mime), MAX_DATA_URI_RAW_BYTES),
+        };
+        bg.spawn(async move {
+            super::image_decode::decode_picture_bytes_with_limit(
+                &bytes,
+                mime.as_deref(),
+                max_bytes,
+                display_scale,
+            )
+            .map_err(|msg| ImageCacheError::Asset(msg.into()))
+        })
+        .await
+    }
+}
+
 /// 零尺寸异步加载触发元素：用于在仅显示源文本（不挂载 `img(...)`）期间驱动 `EditorImageCache` 拉取与解码。
 pub fn picture_loader_element<H: PictureHost>(host: &H, target: &str) -> Option<AnyElement> {
     let source = if target.trim_start().starts_with("data:")
@@ -586,12 +569,18 @@ pub fn picture_loader_element<H: PictureHost>(host: &H, target: &str) -> Option<
         LoaderSource::Resolved(host.resolve_picture(target)?)
     };
     let cache = host.image_cache().clone();
-    Some(PictureLoader { cache, source }.into_any_element())
+    Some(
+        PictureLoader {
+            cache,
+            source: Some(source),
+        }
+        .into_any_element(),
+    )
 }
 
 struct PictureLoader {
     cache: Entity<EditorImageCache>,
-    source: LoaderSource,
+    source: Option<LoaderSource>,
 }
 
 impl IntoElement for PictureLoader {
@@ -638,61 +627,11 @@ impl Element for PictureLoader {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let cache = &self.cache;
-        let scale_quarter = quantized_scale_quarter(window.scale_factor());
-        match &self.source {
-            LoaderSource::Resolved(ResolvedPicture::Local(path)) => {
-                let path_arc: Arc<Path> = Arc::from(path.as_path());
-                let resource = Resource::Path(path_arc.clone());
-                let source = LocalPictureSource {
-                    path: path_arc,
-                    scale_quarter,
-                };
-                let _ = ensure_cached_image(cache, &resource, window, cx, |window, cx| {
-                    window.use_asset::<AssetLogger<LocalPictureAsset>>(&source, cx)
-                });
-            }
-            LoaderSource::Resolved(ResolvedPicture::Remote(uri)) => {
-                let uri_shared = SharedUri::from(uri.clone());
-                let resource = Resource::Uri(uri_shared.clone());
-                let _ = ensure_cached_image(cache, &resource, window, cx, |window, cx| {
-                    match window.use_asset::<AssetLogger<RemoteFetchAsset>>(&uri_shared, cx)? {
-                        Ok(bytes) => {
-                            let decode_key = BytesDecodeSource {
-                                mime: None,
-                                bytes,
-                                max_bytes: MAX_REMOTE_IMAGE_BYTES,
-                                scale_quarter,
-                            };
-                            window.use_asset::<AssetLogger<BytesDecodeAsset>>(&decode_key, cx)
-                        }
-                        Err(err) => Some(Err(err)),
-                    }
-                });
-            }
-            LoaderSource::Resolved(ResolvedPicture::DataUri { mime, bytes }) => {
-                let resource = data_uri_resource(mime, bytes);
-                let key = BytesDecodeSource {
-                    mime: Some(mime.clone()),
-                    bytes: Arc::new(bytes.clone()),
-                    max_bytes: MAX_DATA_URI_RAW_BYTES,
-                    scale_quarter,
-                };
-                let _ = ensure_cached_image(cache, &resource, window, cx, |window, cx| {
-                    window.use_asset::<AssetLogger<BytesDecodeAsset>>(&key, cx)
-                });
-            }
-            LoaderSource::CachedData(cached) => {
-                let key = BytesDecodeSource {
-                    mime: Some(cached.mime.clone()),
-                    bytes: cached.bytes.clone(),
-                    max_bytes: MAX_DATA_URI_RAW_BYTES,
-                    scale_quarter,
-                };
-                let _ = ensure_cached_image(cache, &cached.resource, window, cx, |window, cx| {
-                    window.use_asset::<AssetLogger<BytesDecodeAsset>>(&key, cx)
-                });
-            }
+        if let Some(source) = self.source.take() {
+            let key = resource_hash(&source.resource());
+            self.cache.update(cx, |cache, cx| {
+                cache.request_load(key, source, window, cx);
+            });
         }
     }
 
@@ -1363,47 +1302,6 @@ mod tests {
         assert!(tall_paint.top() >= tall_bounds.top());
         assert!(tall_paint.bottom() <= tall_bounds.bottom());
     }
-}
-
-fn ensure_cached_image(
-    cache: &Entity<EditorImageCache>,
-    resource: &Resource,
-    window: &mut Window,
-    cx: &mut App,
-    fetch: impl FnOnce(&mut Window, &mut App) -> Option<Result<DecodedPicture, ImageCacheError>>,
-) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
-    let key = resource_hash(resource);
-    {
-        let reader = cache.read(cx);
-        if let Some(CacheEntry::Loaded {
-            result, last_used, ..
-        }) = reader.items.get(&key)
-        {
-            last_used.set(reader.next_stamp());
-            return Some(result.clone().map(|d| d.image));
-        }
-    }
-
-    let notify_view = window.current_view();
-    if !matches!(
-        cache.read(cx).items.get(&key),
-        Some(CacheEntry::Loading { .. })
-    ) {
-        cache.update(cx, |this, _| {
-            this.mark_loading(key);
-        });
-    }
-
-    if let Some(res) = fetch(window, cx) {
-        cache.update(cx, |this, cx| {
-            this.insert_loaded(key, res.clone(), window, cx);
-        });
-        window.on_next_frame(move |_, cx| {
-            cx.notify(notify_view);
-        });
-        return Some(res.map(|d| d.image));
-    }
-    None
 }
 
 #[allow(dead_code)]
