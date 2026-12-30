@@ -804,32 +804,16 @@ pub fn plan_erase_with(
                                     && let Some(tbl) = md.tables.iter().find(|t| {
                                         t.start <= prev_line.end - 1 && prev_line.end - 1 < t.end
                                     })
-                                    && let Some(para) = md.blocks.iter().find(|b| {
-                                        b.kind == BlockKind::Paragraph
-                                            && b.range.start <= at
-                                            && at < b.range.end
-                                    })
-                                {
-                                    let para_raw_end = para.range.end.min(text.len());
-                                    let para_body_end = at
-                                        + text[at..para_raw_end]
-                                            .trim_end_matches(['\r', '\n'])
-                                            .len();
-                                    let para_text = collect_quoted_paragraph_text(
-                                        &text[at..para_body_end],
+                                    && let Some(plan) = try_merge_paragraph_into_prev_table(
+                                        text,
+                                        md,
+                                        tbl,
+                                        at,
                                         qd,
-                                    );
-                                    if let Some((next_tbl, caret)) =
-                                        crate::Table::append_to_last_cell_in_source(
-                                            &text[tbl.clone()],
-                                            tbl.start,
-                                            &para_text,
-                                            opts.inline_math,
-                                        )
-                                    {
-                                        let trimmed = next_tbl.trim_end_matches(['\r', '\n']);
-                                        return Some(edit(tbl.start..para_body_end, trimmed, caret));
-                                    }
+                                        opts.inline_math,
+                                    )
+                                {
+                                    return Some(plan);
                                 }
                                 let prev_is_alert =
                                     md.alert_on_line(prev_line.start, prev_line.raw_end).is_some();
@@ -1029,27 +1013,16 @@ pub fn plan_erase_with(
                             .tables
                             .iter()
                             .find(|t| t.start <= scan - 1 && scan - 1 < t.end)
-                        && let Some(para) = md.blocks.iter().find(|b| {
-                            b.kind == BlockKind::Paragraph
-                                && b.range.start <= at
-                                && at < b.range.end
-                        })
+                        && let Some(plan) = try_merge_paragraph_into_prev_table(
+                            text,
+                            md,
+                            tbl,
+                            at,
+                            0,
+                            opts.inline_math,
+                        )
                     {
-                        let para_raw_end = para.range.end.min(text.len());
-                        let para_body_end =
-                            at + text[at..para_raw_end].trim_end_matches(['\r', '\n']).len();
-                        let para_text = &text[at..para_body_end];
-                        if let Some((next_tbl, caret)) =
-                            crate::Table::append_to_last_cell_in_source(
-                                &text[tbl.clone()],
-                                tbl.start,
-                                para_text,
-                                opts.inline_math,
-                            )
-                        {
-                            let trimmed = next_tbl.trim_end_matches(['\r', '\n']);
-                            return Some(edit(tbl.start..para_body_end, trimmed, caret));
-                        }
+                        return Some(plan);
                     }
                     if nl_count == 2 {
                         // 上方紧邻水平分割线 `---`：退格删除分割线而非把 `---` 拼到正文前。
@@ -1089,29 +1062,16 @@ pub fn plan_erase_with(
                                 .iter()
                                 .find(|t| t.start <= prev_probe && prev_probe < t.end)
                             {
-                                // 表后普通非空段落行首退格：将整段（含软折行）合并追加至表格最后一格末尾。
-                                if let Some(para) = md.blocks.iter().find(|b| {
-                                    b.kind == BlockKind::Paragraph
-                                        && b.range.start <= at
-                                        && at < b.range.end
-                                }) {
-                                    let para_raw_end = para.range.end.min(text.len());
-                                    let para_body_end = at
-                                        + text[at..para_raw_end]
-                                            .trim_end_matches(['\r', '\n'])
-                                            .len();
-                                    let para_text = &text[at..para_body_end];
-                                    if let Some((next_tbl, caret)) =
-                                        crate::Table::append_to_last_cell_in_source(
-                                            &text[tbl.clone()],
-                                            tbl.start,
-                                            para_text,
-                                            opts.inline_math,
-                                        )
-                                    {
-                                        let trimmed = next_tbl.trim_end_matches(['\r', '\n']);
-                                        return Some(edit(tbl.start..para_body_end, trimmed, caret));
-                                    }
+                                // 表后同容器普通非空段落行首退格：将整段（含软折行）合并追加至表格最后一格末尾。
+                                if let Some(plan) = try_merge_paragraph_into_prev_table(
+                                    text,
+                                    md,
+                                    tbl,
+                                    at,
+                                    0,
+                                    opts.inline_math,
+                                ) {
+                                    return Some(plan);
                                 }
                                 let spans = crate::Table::raw_cell_spans_with(
                                     &text[tbl.clone()],
@@ -1225,6 +1185,57 @@ pub fn plan_backspace(text: &str, sel: Selection, md: &Markdown) -> Option<EditP
 
 pub fn plan_delete(text: &str, sel: Selection, md: &Markdown) -> Option<EditPlan> {
     plan_erase(text, sel, md, true)
+}
+
+/// 将与上方表格处于同一容器（相同引用层数与最内层列表项）的普通段落合并追加至该表格末格末尾。
+fn try_merge_paragraph_into_prev_table(
+    text: &str,
+    md: &Markdown,
+    tbl: &std::ops::Range<usize>,
+    para_start: usize,
+    para_qd: usize,
+    inline_math: bool,
+) -> Option<EditPlan> {
+    let tbl_line_start = text[..tbl.start].rfind('\n').map_or(0, |i| i + 1);
+    let tbl_first_prefix = &text[tbl_line_start..tbl.start];
+    let tbl_qd = quote_depth_of(tbl_first_prefix);
+    if tbl_qd != para_qd {
+        return None;
+    }
+    let enclosing_list_item = |pos: usize| {
+        md.blocks
+            .iter()
+            .filter(|b| {
+                matches!(b.kind, BlockKind::ListItem { .. })
+                    && b.range.start <= pos
+                    && pos < b.range.end
+            })
+            .min_by_key(|b| b.range.len())
+            .map(|b| b.range.start)
+    };
+    if enclosing_list_item(tbl.start) != enclosing_list_item(para_start) {
+        return None;
+    }
+    let para = md.blocks.iter().find(|b| {
+        b.kind == BlockKind::Paragraph && b.range.start <= para_start && para_start < b.range.end
+    })?;
+    let para_raw_end = para.range.end.min(text.len());
+    let para_body_end =
+        para_start + text[para_start..para_raw_end].trim_end_matches(['\r', '\n']).len();
+    let raw_para = &text[para_start..para_body_end];
+    let para_text = if para_qd > 0 {
+        std::borrow::Cow::Owned(collect_quoted_paragraph_text(raw_para, para_qd))
+    } else {
+        std::borrow::Cow::Borrowed(raw_para)
+    };
+    let (next_tbl, caret) = crate::Table::append_to_last_cell_in_source(
+        &text[tbl.clone()],
+        tbl.start,
+        para_text.as_ref(),
+        inline_math,
+    )?;
+    let trimmed = next_tbl.trim_end_matches(['\r', '\n']);
+    Some(edit(tbl.start..para_body_end, trimmed, caret))
 }
 
 /// 从引用块内段落切片（首行已跳过 `>` 前缀）提取纯正文，剥离续行至多 `quote_depth` 层 `>` 前缀。
@@ -1793,12 +1804,41 @@ mod tests {
             cross_doc,
             Selection { anchor: s, head: e },
             &md_cross,
-            edit_opts,
+            edit_opts.clone(),
             "Z",
         )
         .unwrap();
         let (out_cross, c_cross) = apply(cross_doc, p_cross);
         assert_eq!(out_cross, "pre Z\n\n|  | B |\n| --- | --- |\n| 1 | 2 |");
         assert_eq!(c_cross, s + 1);
+
+        // 8. 回归：不同容器边界绝不跨容器并入嵌套表格（顶层段落不并入引用/列表内表格，外层引用不并入深层引用表格）。
+        let top_after_quote_tbl = "> | A | B |\n> | --- | --- |\n> | 1 | 2 |\n\n顶层段落";
+        let md_taq = Markdown::parse_with(top_after_quote_tbl, md_opts);
+        let at_taq = top_after_quote_tbl.find("顶层段落").unwrap();
+        let p_taq = plan_erase_with(
+            top_after_quote_tbl,
+            Selection::caret(at_taq),
+            &md_taq,
+            false,
+            edit_opts.clone(),
+        )
+        .unwrap();
+        let (out_taq, _) = apply(top_after_quote_tbl, p_taq);
+        assert_eq!(out_taq, top_after_quote_tbl, "顶层段落不应跨容器并入引用内表格");
+
+        let top_after_list_tbl = "- | A | B |\n  | --- | --- |\n  | 1 | 2 |\n\n顶层段落";
+        let md_tal = Markdown::parse_with(top_after_list_tbl, md_opts);
+        let at_tal = top_after_list_tbl.find("顶层段落").unwrap();
+        let p_tal = plan_erase_with(
+            top_after_list_tbl,
+            Selection::caret(at_tal),
+            &md_tal,
+            false,
+            edit_opts.clone(),
+        )
+        .unwrap();
+        let (out_tal, _) = apply(top_after_list_tbl, p_tal);
+        assert_eq!(out_tal, top_after_list_tbl, "顶层段落不应跨容器并入列表内表格");
     }
 }

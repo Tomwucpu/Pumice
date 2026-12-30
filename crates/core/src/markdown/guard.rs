@@ -312,13 +312,14 @@ pub(super) fn inject_table_break_sentinels<'a>(
     let mut i = 1usize;
     while i < lines.len() {
         if !in_closed_code(i) && crate::table::is_table_delimiter_line(lines[i]) {
-            let (_, qd) = crate::table::scan_delimiter_container_prefix(lines[i]);
+            let delim_trimmed = lines[i].trim_start_matches([' ', '\t']);
+            let (_, qd) = crate::table::scan_delimiter_container_prefix(delim_trimmed);
             let mut j = i + 1;
             while j < lines.len() {
                 if in_closed_code(j) {
                     break;
                 }
-                let body = lines[j];
+                let body = lines[j].trim_start_matches([' ', '\t']);
                 let prefix_len = crate::table::strip_row_container_prefix(body, qd);
                 let stripped = &body[prefix_len..];
                 if stripped.trim().is_empty() {
@@ -360,27 +361,38 @@ pub(super) fn inject_table_break_sentinels<'a>(
                 continue;
             }
             let (l1_s, l1_e) = tbl_lines[1];
+            let delim_line = &tbl_src[l1_s..l1_e];
+            // 列表内嵌引用表格（如 `- > | A | B |\n  > | --- | --- |`）分隔行可能带有列表续行缩进，
+            // 先剥离首个 `>` 前的水平缩进再统计引用层数，并在注入哨兵时原样保留该缩进。
+            let delim_lead_ws = delim_line
+                .bytes()
+                .take_while(|&b| b == b' ' || b == b'\t')
+                .count();
             let (_, table_qd) =
-                crate::table::scan_delimiter_container_prefix(&tbl_src[l1_s..l1_e]);
+                crate::table::scan_delimiter_container_prefix(&delim_line[delim_lead_ws..]);
 
             for &(ls, le) in &tbl_lines[2..] {
                 let row_line = &tbl_src[ls..le];
-                let prefix_len = crate::table::strip_row_container_prefix(row_line, table_qd);
+                let row_lead_ws = row_line
+                    .bytes()
+                    .take_while(|&b| b == b' ' || b == b'\t')
+                    .count();
+                let prefix_len = row_lead_ws
+                    + crate::table::strip_row_container_prefix(&row_line[row_lead_ws..], table_qd);
                 let stripped = &row_line[prefix_len..];
                 if !crate::table::line_has_table_pipe(stripped, inline_math) {
                     let cur_pos = range.start + ls;
                     let orig_pos = map.map_offset(cur_pos);
-                    let row_qd = crate::list::quote_depth_of(row_line);
+                    let row_qd = crate::list::quote_depth_of(&row_line[row_lead_ws..]);
                     let shared_qd = table_qd.min(row_qd);
                     let sentinel = if shared_qd == 0 {
                         "\n".to_owned()
                     } else {
-                        format!(
-                            "{}\n",
-                            std::iter::repeat_n(">", shared_qd)
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                        )
+                        let list_indent = &row_line[..row_lead_ws];
+                        let markers = std::iter::repeat_n(">", shared_qd)
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        format!("{list_indent}{markers}\n")
                     };
                     new_ins.push((orig_pos, sentinel));
                     break;

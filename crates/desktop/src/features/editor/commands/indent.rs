@@ -121,6 +121,9 @@ impl EditorView {
             self.replace_selection_in_single_table(table_range, range, nl, cx);
             return;
         }
+        if self.try_apply_cross_table_selection_edit(self.editor.selection, nl, cx) {
+            return;
+        }
         if self.editor.source
             || self
                 .math_at(self.editor.selection.head)
@@ -200,6 +203,9 @@ impl EditorView {
         let nl = self.newline();
         if self.editor.source {
             self.insert(nl, cx);
+            return;
+        }
+        if self.try_apply_cross_table_selection_edit(self.editor.selection, "", cx) {
             return;
         }
         if self.handle_math_enter(cx) {

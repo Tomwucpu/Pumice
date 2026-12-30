@@ -81,11 +81,10 @@ pub trait TableHost: Sized + 'static {
         selection: Selection,
         cx: &mut Context<Self>,
     );
-    fn delete_table_range(&mut self, range: Range<usize>, cx: &mut Context<Self>);
     /// 末行按 `Enter` 退出表格到下方可见块（若表格处于文末则自动在表后新建可见空段并退出表格态）。
     fn exit_table_below(&mut self, table_range: Range<usize>, cx: &mut Context<Self>);
-    /// 在 `(0, 0)` 且整表为空时按 `Backspace` 智能删除整张表并将光标落至目标邻块。
-    fn delete_whole_table_smart(&mut self, table_range: Range<usize>, cx: &mut Context<Self>);
+    /// 删除整张表格并清理相邻分隔空行（容器因此变空时保留容器前缀），将光标落至目标邻块。
+    fn delete_whole_table(&mut self, table_range: Range<usize>, cx: &mut Context<Self>);
     fn set_caret(&mut self, offset: usize);
     fn set_selection(&mut self, selection: Selection, reveal: bool);
     fn reveal_offset(&mut self, offset: usize);

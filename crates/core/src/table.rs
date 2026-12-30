@@ -1061,6 +1061,43 @@ impl Table {
     }
 }
 
+/// 从 `pos` 向前统计至多 `max_count` 个连续换行符（兼容 `\r\n` 与 `\n`），返回 `(起始偏移, 换行数量)`。
+fn count_preceding_newlines(text: &str, pos: usize, max_count: usize) -> (usize, usize) {
+    let bytes = text.as_bytes();
+    let mut scan = pos.min(bytes.len());
+    let mut count = 0usize;
+    while count < max_count && scan > 0 {
+        if scan >= 2 && &bytes[scan - 2..scan] == b"\r\n" {
+            scan -= 2;
+            count += 1;
+        } else if bytes[scan - 1] == b'\n' {
+            scan -= 1;
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    (scan, count)
+}
+
+/// 从 `pos` 向后统计至多 `max_count` 个连续换行符（兼容 `\r\n` 与 `\n`），返回 `(结束偏移, 换行数量)`。
+fn count_following_newlines(text: &str, pos: usize, max_count: usize) -> (usize, usize) {
+    let mut scan = pos.min(text.len());
+    let mut count = 0usize;
+    while count < max_count && scan < text.len() {
+        if text[scan..].starts_with("\r\n") {
+            scan += 2;
+            count += 1;
+        } else if text[scan..].starts_with('\n') {
+            scan += 1;
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    (scan, count)
+}
+
 /// 跨表格边界选区编辑（支持表外→表内、表内→表外、跨双表及选区覆写）：
 /// - 仅在非空选区与至少一张表部分相交（且不是单表内部选区）时生效；
 /// - 若所有相交表格均被选区完整覆盖，返回 `None` 交由常规块级选区删除整体删表并拼接上下段落。
@@ -1130,20 +1167,9 @@ pub fn plan_cross_table_selection_edit(
         let keep_prefix_block = !insert_text.is_empty() || !s_at_line_start;
         if keep_prefix_block {
             // 保留表前分隔换行（至多 2 个换行），避免后续表格黏连到表前剩余行。
-            let mut sep_start = t_line_start;
-            let mut sep_nl = 0usize;
-            while sep_nl < 2 && sep_start > s {
-                if sep_start >= s + 2 && &text.as_bytes()[sep_start - 2..sep_start] == b"\r\n" {
-                    sep_start -= 2;
-                    sep_nl += 1;
-                } else if text.as_bytes()[sep_start - 1] == b'\n' {
-                    sep_start -= 1;
-                    sep_nl += 1;
-                } else {
-                    break;
-                }
-            }
-            let sep = if sep_nl > 0 {
+            let (raw_sep_start, sep_nl) = count_preceding_newlines(text, t_line_start, 2);
+            let sep_start = raw_sep_start.max(s);
+            let sep = if sep_nl > 0 && sep_start < t_line_start {
                 &text[sep_start..t_line_start]
             } else {
                 nl
@@ -1177,34 +1203,33 @@ pub fn plan_cross_table_selection_edit(
         if becomes_empty {
             let t_line_start = text[..t.start].rfind('\n').map_or(0, |i| i + 1);
             let mut del_start = t_line_start;
-            if insert_text.is_empty() && text[e..].trim().is_empty() && del_start > 0 {
-                // 表后亦无剩余文本时，连同表前单个块间分隔换行一并清理。
-                let mut nl_count = 0usize;
-                let mut scan = del_start;
-                while nl_count < 2 && scan > 0 {
-                    if scan >= 2 && &text.as_bytes()[scan - 2..scan] == b"\r\n" {
-                        scan -= 2;
-                        nl_count += 1;
-                    } else if text.as_bytes()[scan - 1] == b'\n' {
-                        scan -= 1;
-                        nl_count += 1;
-                    } else {
-                        break;
+            let mut del_end = e;
+            if insert_text.is_empty() {
+                if text[e..].trim().is_empty() {
+                    del_end = text.len();
+                    if del_start > 0 {
+                        let (scan, nl_count) = count_preceding_newlines(text, del_start, 2);
+                        if nl_count > 0 {
+                            del_start = if text[..scan].trim().is_empty() {
+                                0
+                            } else {
+                                scan
+                            };
+                        }
+                    }
+                } else {
+                    // 表后仍有内容且选区止于行尾：折叠选区末多余的段间空行，防止前后各留一套空行形成双空段。
+                    let (after_nl_end, after_nl_count) = count_following_newlines(text, e, 2);
+                    if after_nl_count > 0 {
+                        let (_, before_nl_count) = count_preceding_newlines(text, del_start, 2);
+                        if del_start == 0 || before_nl_count >= 2 {
+                            del_end = after_nl_end;
+                        } else if after_nl_count == 1 {
+                            del_end = after_nl_end;
+                        }
                     }
                 }
-                if nl_count > 0 && text[..scan].trim().is_empty() {
-                    del_start = 0;
-                } else if nl_count == 2 {
-                    del_start = scan;
-                } else if nl_count == 1 {
-                    del_start = scan;
-                }
             }
-            let del_end = if insert_text.is_empty() && text[e..].trim().is_empty() {
-                text.len()
-            } else {
-                e
-            };
             return Some(EditPlan {
                 range: del_start..del_end,
                 replacement: insert_text.to_owned(),
@@ -1217,34 +1242,29 @@ pub fn plan_cross_table_selection_edit(
         let next_caret = maybe_caret.unwrap_or(s);
         let e_line_end = text[e..].find('\n').map_or(text.len(), |i| e + i);
         let rest_on_e_line = text[e..e_line_end].trim_end_matches('\r');
+        let tail = &text[t.end..e];
+        let preserved_sep = |has_blank_after_tbl: bool| -> String {
+            if updated_tbl.ends_with('\n') {
+                if has_blank_after_tbl {
+                    nl.to_owned()
+                } else {
+                    String::new()
+                }
+            } else if has_blank_after_tbl {
+                format!("{nl}{nl}")
+            } else {
+                nl.to_owned()
+            }
+        };
+        let tail_has_blank = if updated_tbl.ends_with('\n') {
+            tail.starts_with("\r\n") || tail.starts_with('\n')
+        } else {
+            count_following_newlines(tail, 0, 2).1 >= 2
+        };
 
         if !rest_on_e_line.is_empty() {
             // 保留表后分隔换行与表外该行剩余文本。
-            let tail = &text[t.end..e];
-            let sep = if updated_tbl.ends_with('\n') {
-                if tail.starts_with("\r\n") {
-                    "\r\n"
-                } else if tail.starts_with('\n') {
-                    "\n"
-                } else {
-                    ""
-                }
-            } else {
-                let mut pos = 0usize;
-                let mut count = 0usize;
-                while count < 2 && pos < tail.len() {
-                    if tail[pos..].starts_with("\r\n") {
-                        pos += 2;
-                        count += 1;
-                    } else if tail[pos..].starts_with('\n') {
-                        pos += 1;
-                        count += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if count > 0 { &tail[..pos] } else { nl }
-            };
+            let sep = preserved_sep(tail_has_blank);
             return Some(EditPlan {
                 range: t.start..e,
                 replacement: format!("{updated_tbl}{sep}"),
@@ -1253,17 +1273,36 @@ pub fn plan_cross_table_selection_edit(
             });
         }
 
-        // 表外下方段已被完全选空：同步移除该空段，避免表后残留多余空段。
-        let del_end = if e_line_end == text.len() {
-            text.len()
-        } else if updated_tbl.ends_with('\n') {
-            if text[e..].starts_with("\r\n") {
-                e + 2
-            } else if text[e..].starts_with('\n') {
-                e + 1
-            } else {
-                e
-            }
+        if e_line_end == text.len() {
+            // 表外尾段直抵文末且已被完全选空：同步移除，不留尾随空段。
+            return Some(EditPlan {
+                range: t.start..text.len(),
+                replacement: updated_tbl,
+                selection: Selection::caret(next_caret),
+                expand_owner: None,
+            });
+        }
+
+        // 检查 `e` 所在行之后紧邻的下一行：
+        // - 若下一行非空（如表后多行段落仅删了第 1 行，剩余续行如 `x | y`），必须保留原表后分隔空行防误吞；
+        // - 若下一行为空行（说明当前表外段落已被完整选空），移除该空段并仅保留与后继块间的单空行分隔。
+        let (next_line_start, _) = count_following_newlines(text, e_line_end, 1);
+        let next_line_end = text[next_line_start..]
+            .find('\n')
+            .map_or(text.len(), |i| next_line_start + i);
+        let next_line_non_empty = !text[next_line_start..next_line_end].trim().is_empty();
+        if next_line_non_empty {
+            let sep = preserved_sep(tail_has_blank);
+            return Some(EditPlan {
+                range: t.start..next_line_start,
+                replacement: format!("{updated_tbl}{sep}"),
+                selection: Selection::caret(next_caret),
+                expand_owner: None,
+            });
+        }
+
+        let del_end = if updated_tbl.ends_with('\n') {
+            next_line_start
         } else {
             e
         };
@@ -1326,25 +1365,28 @@ pub fn plan_cross_table_selection_edit(
     None
 }
 
-/// 规划整张表格删除（供 `(0, 0)` 且整表为空时按 `Backspace` 或工具栏删表使用）：
+/// 规划整张表格删除（供 `(0, 0)` 且整表为空时按 `Backspace` 以及工具栏「删除表格」统一使用）：
 /// - 唯一顶层块 → 清空文档，光标 `0`；
 /// - 后方有块 → 删除表格及紧随其后的单个分隔空行，光标落到下一块正文起点；
 /// - 仅前方有块 → 删除表格及紧邻其前的分隔空行，光标落到前一块末尾；
-/// - 引用/列表嵌套表格 → 删除表格行，若容器因此变空则保留一行容器前缀（`> ` / `- `）。
-pub fn plan_delete_whole_table(
-    text: &str,
-    table_range: Range<usize>,
-    md: &Markdown,
-    nl: &str,
-) -> EditPlan {
+/// - 引用/列表嵌套表格 → 若容器内还有相邻兄弟块则连同分隔行移除表格并落位该块，容器因此变空时保留一行容器前缀（`> ` / `- `）。
+pub fn plan_delete_whole_table(text: &str, table_range: Range<usize>, md: &Markdown) -> EditPlan {
     let t_start = table_range.start.min(text.len());
     let t_end = table_range.end.min(text.len());
     let first_line_start = text[..t_start].rfind('\n').map_or(0, |i| i + 1);
     let first_prefix = &text[first_line_start..t_start];
 
-    // 嵌套在引用/列表容器中的表格：仅删除表格本体，若容器因此为空则保留首行容器前缀。
-    let is_nested = !first_prefix.trim().is_empty()
-        || table_quote_depth(text.get(t_start..t_end).unwrap_or("")) > 0;
+    let after_table_line = if t_end > first_line_start && text.as_bytes()[t_end - 1] == b'\n' {
+        t_end
+    } else {
+        count_following_newlines(text, t_end, 1).0
+    };
+
+    // 嵌套在引用/列表容器中的表格：区分容器内是否仍有其他块。
+    let tbl_qd = table_quote_depth(text.get(t_start..t_end).unwrap_or(""));
+    let first_qd = crate::list::quote_depth_of(first_prefix);
+    let effective_qd = tbl_qd.max(first_qd);
+    let is_nested = !first_prefix.trim().is_empty() || effective_qd > 0;
     if is_nested {
         let mut t_trim_end = t_end;
         if t_trim_end > t_start && text.as_bytes()[t_trim_end - 1] == b'\n' {
@@ -1353,6 +1395,71 @@ pub fn plan_delete_whole_table(
                 t_trim_end -= 1;
             }
         }
+        // 引用块内表格：检查同层引用后方或前方是否仍有非空内容。
+        if effective_qd > 0 {
+            if after_table_line < text.len() {
+                let mut probe = after_table_line;
+                let line1_end = text[probe..].find('\n').map_or(text.len(), |i| probe + i);
+                let line1 = text[probe..line1_end].trim_end_matches('\r');
+                if crate::list::is_pure_quote_blank_line(line1)
+                    && crate::list::quote_depth_of(line1) == effective_qd
+                {
+                    probe = count_following_newlines(text, line1_end, 1).0;
+                }
+                if probe < text.len() {
+                    let next_end = text[probe..].find('\n').map_or(text.len(), |i| probe + i);
+                    let next_line = text[probe..next_end].trim_end_matches('\r');
+                    if !next_line.trim().is_empty()
+                        && !crate::list::is_pure_quote_blank_line(next_line)
+                        && crate::list::quote_depth_of(next_line) >= effective_qd
+                    {
+                        let next_content_rel = md
+                            .live_content_start(probe, next_line)
+                            .saturating_sub(probe);
+                        return EditPlan {
+                            range: first_line_start..probe,
+                            replacement: String::new(),
+                            selection: Selection::caret(first_line_start + next_content_rel),
+                            expand_owner: None,
+                        };
+                    }
+                }
+            }
+            if first_line_start > 0 {
+                let (prev_nl_start, _) = count_preceding_newlines(text, first_line_start, 1);
+                let prev_ls = text[..prev_nl_start].rfind('\n').map_or(0, |i| i + 1);
+                let prev_line = text[prev_ls..prev_nl_start].trim_end_matches('\r');
+                let mut cut_from = None;
+                if crate::list::is_pure_quote_blank_line(prev_line)
+                    && crate::list::quote_depth_of(prev_line) == effective_qd
+                    && prev_ls > 0
+                {
+                    let (prev2_end, _) = count_preceding_newlines(text, prev_ls, 1);
+                    let prev2_ls = text[..prev2_end].rfind('\n').map_or(0, |i| i + 1);
+                    let prev2_line = text[prev2_ls..prev2_end].trim_end_matches('\r');
+                    if !prev2_line.trim().is_empty()
+                        && !crate::list::is_pure_quote_blank_line(prev2_line)
+                        && crate::list::quote_depth_of(prev2_line) >= effective_qd
+                    {
+                        cut_from = Some(prev2_end);
+                    }
+                } else if !prev_line.trim().is_empty()
+                    && !crate::list::is_pure_quote_blank_line(prev_line)
+                    && crate::list::quote_depth_of(prev_line) >= effective_qd
+                {
+                    cut_from = Some(prev_nl_start);
+                }
+                if let Some(cut) = cut_from {
+                    return EditPlan {
+                        range: cut..t_trim_end,
+                        replacement: String::new(),
+                        selection: Selection::caret(cut),
+                        expand_owner: None,
+                    };
+                }
+            }
+        }
+        // 列表项/引用容器因此变空：保留首行容器前缀（如 `> ` 或 `- `），仅移除表格本体。
         return EditPlan {
             range: t_start..t_trim_end,
             replacement: String::new(),
@@ -1363,15 +1470,6 @@ pub fn plan_delete_whole_table(
 
     // 顶层表格：归一化表体结束后的行起点。
     let del_start = first_line_start;
-    let after_table_line = if t_end > del_start && text.as_bytes()[t_end - 1] == b'\n' {
-        t_end
-    } else if text[t_end..].starts_with("\r\n") {
-        t_end + 2
-    } else if text[t_end..].starts_with('\n') {
-        t_end + 1
-    } else {
-        t_end
-    };
     let before_text = &text[..del_start];
     let after_text = &text[after_table_line..];
 
@@ -1387,12 +1485,7 @@ pub fn plan_delete_whole_table(
 
     // 2. 后方有块 → 删除表格及紧随其后的单个分隔空行，光标落到下一块正文起点。
     if !after_text.trim().is_empty() {
-        let mut del_end = after_table_line;
-        if text[del_end..].starts_with("\r\n") {
-            del_end += 2;
-        } else if text[del_end..].starts_with('\n') {
-            del_end += 1;
-        }
+        let (del_end, _) = count_following_newlines(text, after_table_line, 1);
         let next_line_end = text[del_end..]
             .find('\n')
             .map_or(text.len(), |i| del_end + i);
@@ -1409,27 +1502,10 @@ pub fn plan_delete_whole_table(
     }
 
     // 3. 仅前方有块 → 删除表格及紧邻其前的分隔空行，光标落到前一块末尾。
-    let _ = nl;
-    let mut scan = del_start;
-    let mut nl_count = 0usize;
-    while scan > 0 {
-        if scan >= 2 && &text.as_bytes()[scan - 2..scan] == b"\r\n" {
-            scan -= 2;
-            nl_count += 1;
-        } else if text.as_bytes()[scan - 1] == b'\n' {
-            scan -= 1;
-            nl_count += 1;
-        } else {
-            break;
-        }
-    }
+    let (scan, nl_count) = count_preceding_newlines(text, del_start, 3);
     let cut_start = if nl_count >= 3 {
         // 保留上方既有的可见空段，仅移除表格前 1 个分隔换行。
-        if del_start >= 2 && &text.as_bytes()[del_start - 2..del_start] == b"\r\n" {
-            del_start - 2
-        } else {
-            del_start.saturating_sub(1)
-        }
+        count_preceding_newlines(text, del_start, 1).0
     } else {
         scan
     };
@@ -1467,19 +1543,7 @@ pub fn plan_exit_table_below(text: &str, table_range: Range<usize>, nl: &str) ->
         };
     }
 
-    let mut trailing_nl = 0usize;
-    let mut scan = end;
-    while trailing_nl < 2 && scan > 0 {
-        if scan >= 2 && &text.as_bytes()[scan - 2..scan] == b"\r\n" {
-            scan -= 2;
-            trailing_nl += 1;
-        } else if text.as_bytes()[scan - 1] == b'\n' {
-            scan -= 1;
-            trailing_nl += 1;
-        } else {
-            break;
-        }
-    }
+    let (_, trailing_nl) = count_preceding_newlines(text, end, 2);
     let insert = match trailing_nl {
         0 => format!("{nl}{nl}"),
         1 => nl.to_owned(),
@@ -1780,8 +1844,15 @@ fn find_inline_code_spans(line: &str) -> Vec<Range<usize>> {
     spans
 }
 
-/// 扫描行内公式跨度（对齐 Typora `/(^|[^\\])((\$+)([\s\S]*?[^$])\3(?!\$))/g`），跳过代码跨度与 `\$`。
-fn find_inline_math_spans(line: &str, code_spans: &[Range<usize>]) -> Vec<Range<usize>> {
+/// 扫描行内公式跨度（跳过行内代码与 `\$`）：
+/// - `strict == false`：对齐 Typora 拆列保护，用于表内单元格拆列；
+/// - `strict == true`：附加标准边界（首 `$` 后无空白、尾 `$` 前无空白、单 `$` 闭合后不接数字），
+///   避免把 `$1 | $2` 误判为行内公式，同时正确保护单独一行的 `$a | b$`。
+fn find_inline_math_spans_with(
+    line: &str,
+    code_spans: &[Range<usize>],
+    strict: bool,
+) -> Vec<Range<usize>> {
     let bytes = line.as_bytes();
     let mut spans = Vec::new();
     let mut i = 0;
@@ -1807,6 +1878,17 @@ fn find_inline_math_spans(line: &str, code_spans: &[Range<usize>]) -> Vec<Range<
         while i + dollars < bytes.len() && bytes[i + dollars] == b'$' {
             dollars += 1;
         }
+        if strict
+            && (dollars > 2
+                || i + dollars >= bytes.len()
+                || line[i + dollars..]
+                    .chars()
+                    .next()
+                    .is_none_or(char::is_whitespace))
+        {
+            i += dollars;
+            continue;
+        }
         let mut j = i + dollars;
         let mut c_idx = code_idx;
         let mut found = None;
@@ -1828,9 +1910,24 @@ fn find_inline_math_spans(line: &str, code_spans: &[Range<usize>]) -> Vec<Range<
                 while j + close_dollars < bytes.len() && bytes[j + close_dollars] == b'$' {
                     close_dollars += 1;
                 }
-                if close_dollars == dollars && j > i + dollars {
-                    found = Some(j + close_dollars);
-                    break;
+                if close_dollars == dollars {
+                    if strict {
+                        let prev_ok = line[i + dollars..j]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|ch| !ch.is_whitespace());
+                        let next_ok = dollars == 2
+                            || !bytes
+                                .get(j + close_dollars)
+                                .is_some_and(u8::is_ascii_digit);
+                        if prev_ok && next_ok {
+                            found = Some(j + close_dollars);
+                        }
+                        break;
+                    } else if j > i + dollars {
+                        found = Some(j + close_dollars);
+                        break;
+                    }
                 }
                 j += close_dollars;
             } else {
@@ -1845,6 +1942,10 @@ fn find_inline_math_spans(line: &str, code_spans: &[Range<usize>]) -> Vec<Range<
         }
     }
     spans
+}
+
+fn find_inline_math_spans(line: &str, code_spans: &[Range<usize>]) -> Vec<Range<usize>> {
+    find_inline_math_spans_with(line, code_spans, false)
 }
 
 fn split_row_segments_with_protected(
@@ -1944,102 +2045,11 @@ fn split_row_segments(
     Some(segs)
 }
 
-/// 快速判断单行（可含引用/列表前缀）是否为合法的 GFM 表格分隔行。
+/// 快速判断单行（可含列表缩进与引用前缀）是否为合法的 GFM 表格分隔行。
 pub(crate) fn is_table_delimiter_line(line: &str) -> bool {
-    let (prefix_len, _) = scan_delimiter_container_prefix(line);
-    parse_delimiter_row(&line[prefix_len..]).is_some()
-}
-
-/// 扫描符合标准边界（首 `$` 后无空白、尾 `$` 前无空白、单 `$` 闭合后不接数字）的行内公式跨度，
-/// 用于判定数据行在行内代码与行内公式之外是否仍存在未转义管道符 `|`，
-/// 避免把 `$1 | $2` 误判为行内公式，同时正确保护单独一行的 `$a | b$`。
-fn find_strict_inline_math_spans(line: &str, code_spans: &[Range<usize>]) -> Vec<Range<usize>> {
-    let bytes = line.as_bytes();
-    let mut spans = Vec::new();
-    let mut i = 0;
-    let mut code_idx = 0;
-    while i < bytes.len() {
-        while code_idx < code_spans.len() && code_spans[code_idx].end <= i {
-            code_idx += 1;
-        }
-        if code_idx < code_spans.len() && code_spans[code_idx].start <= i {
-            i = code_spans[code_idx].end;
-            continue;
-        }
-        if bytes[i] != b'$' {
-            i += 1;
-            continue;
-        }
-        let bs = bytes[..i].iter().rev().take_while(|&&b| b == b'\\').count();
-        if bs % 2 == 1 {
-            i += 1;
-            continue;
-        }
-        let mut dollars = 1;
-        while i + dollars < bytes.len() && bytes[i + dollars] == b'$' {
-            dollars += 1;
-        }
-        if dollars > 2 || i + dollars >= bytes.len() {
-            i += dollars;
-            continue;
-        }
-        if line[i + dollars..]
-            .chars()
-            .next()
-            .is_none_or(char::is_whitespace)
-        {
-            i += dollars;
-            continue;
-        }
-        let mut j = i + dollars;
-        let mut c_idx = code_idx;
-        let mut found = None;
-        while j < bytes.len() {
-            while c_idx < code_spans.len() && code_spans[c_idx].end <= j {
-                c_idx += 1;
-            }
-            if c_idx < code_spans.len() && code_spans[c_idx].start <= j {
-                j = code_spans[c_idx].end;
-                continue;
-            }
-            if bytes[j] == b'$' {
-                let cbs = bytes[..j].iter().rev().take_while(|&&b| b == b'\\').count();
-                if cbs % 2 == 1 {
-                    j += 1;
-                    continue;
-                }
-                let mut close_dollars = 1;
-                while j + close_dollars < bytes.len() && bytes[j + close_dollars] == b'$' {
-                    close_dollars += 1;
-                }
-                if close_dollars == dollars {
-                    let prev_ok = line[i + dollars..j]
-                        .chars()
-                        .next_back()
-                        .is_some_and(|ch| !ch.is_whitespace());
-                    let next_ok = dollars == 2
-                        || !bytes
-                            .get(j + close_dollars)
-                            .is_some_and(u8::is_ascii_digit);
-                    if prev_ok && next_ok {
-                        found = Some(j + close_dollars);
-                    }
-                    // 同宽度未转义 `$` 不合法闭合时停止本次前瞻，交由外层重试。
-                    break;
-                }
-                j += close_dollars;
-            } else {
-                j += 1;
-            }
-        }
-        if let Some(end) = found {
-            spans.push(i..end);
-            i = end;
-        } else {
-            i += dollars;
-        }
-    }
-    spans
+    let trimmed_lead = line.trim_start_matches([' ', '\t']);
+    let (prefix_len, _) = scan_delimiter_container_prefix(trimmed_lead);
+    parse_delimiter_row(&trimmed_lead[prefix_len..]).is_some()
 }
 
 /// 判断已剥离容器前缀的数据行在行内代码与行内公式之外是否至少包含一个未转义管道符 `|`。
@@ -2050,7 +2060,7 @@ pub(crate) fn line_has_table_pipe(stripped_line: &str, inline_math: bool) -> boo
     }
     let code_spans = find_inline_code_spans(stripped_line);
     let protected: Vec<Range<usize>> = if inline_math && stripped_line.contains('$') {
-        let math_spans = find_strict_inline_math_spans(stripped_line, &code_spans);
+        let math_spans = find_inline_math_spans_with(stripped_line, &code_spans, true);
         if math_spans.is_empty() {
             code_spans
         } else {
@@ -2723,7 +2733,7 @@ mod tests {
         let md_only = Markdown::parse(only);
         let (out_only, c_only) = apply(
             only,
-            plan_delete_whole_table(only, md_only.tables[0].clone(), &md_only, "\n"),
+            plan_delete_whole_table(only, md_only.tables[0].clone(), &md_only),
         );
         assert_eq!(out_only, "");
         assert_eq!(c_only, 0);
@@ -2732,7 +2742,7 @@ mod tests {
         let md_next = Markdown::parse(with_next);
         let (out_next, c_next) = apply(
             with_next,
-            plan_delete_whole_table(with_next, md_next.tables[0].clone(), &md_next, "\n"),
+            plan_delete_whole_table(with_next, md_next.tables[0].clone(), &md_next),
         );
         assert_eq!(out_next, "# 标题");
         assert_eq!(c_next, 2);
@@ -2741,7 +2751,7 @@ mod tests {
         let md_prev = Markdown::parse(with_prev);
         let (out_prev, c_prev) = apply(
             with_prev,
-            plan_delete_whole_table(with_prev, md_prev.tables[0].clone(), &md_prev, "\n"),
+            plan_delete_whole_table(with_prev, md_prev.tables[0].clone(), &md_prev),
         );
         assert_eq!(out_prev, "上文");
         assert_eq!(c_prev, "上文".len());
@@ -2750,7 +2760,7 @@ mod tests {
         let md_q = Markdown::parse(quoted);
         let (out_q, c_q) = apply(
             quoted,
-            plan_delete_whole_table(quoted, md_q.tables[0].clone(), &md_q, "\n"),
+            plan_delete_whole_table(quoted, md_q.tables[0].clone(), &md_q),
         );
         assert_eq!(out_q, "> ");
         assert_eq!(c_q, 2);
@@ -2769,5 +2779,67 @@ mod tests {
             apply(eof_q, plan_exit_table_below(eof_q, md_eof_q.tables[0].clone(), "\n"));
         assert_eq!(out_eof_q, "> | a | b |\n> | --- | --- |\n> | 1 | 2 |\n>\n> ");
         assert_eq!(c_eof_q, out_eof_q.len());
+
+        // 8. 回归：表内→表外多行段首行行尾删选保留表后空行，避免下续含 `|` 行被误吞为新表格行。
+        let multi_after = "| A | B |\n| --- | --- |\n| 1 | 2 |\n\nafter\nx | y";
+        let md_ma = Markdown::parse(multi_after);
+        let s_ma = multi_after.find('2').unwrap();
+        let e_ma = multi_after.find("after").unwrap() + "after".len();
+        let p_ma = plan_cross_table_selection_edit(
+            multi_after,
+            Selection {
+                anchor: s_ma,
+                head: e_ma,
+            },
+            &md_ma,
+            false,
+            "",
+        )
+        .unwrap();
+        let (out_ma, _) = apply(multi_after, p_ma);
+        assert_eq!(out_ma, "| A | B |\n| --- | --- |\n| 1 |  |\n\nx | y");
+        let md_ma_after = Markdown::parse(&out_ma);
+        assert_eq!(
+            Table::parse(&out_ma[md_ma_after.tables[0].clone()]).unwrap().rows.len(),
+            2
+        );
+
+        // 9. 回归：表内→表外清空整表且前后均有块时折叠多余空行，不残留双空段。
+        let sand = "before\n\n| A | B |\n| --- | --- |\n\nafter\n\nnext";
+        let md_sand = Markdown::parse(sand);
+        let s_sand = sand.find('A').unwrap();
+        let e_sand = sand.find("after").unwrap() + "after".len();
+        let p_sand = plan_cross_table_selection_edit(
+            sand,
+            Selection {
+                anchor: s_sand,
+                head: e_sand,
+            },
+            &md_sand,
+            false,
+            "",
+        )
+        .unwrap();
+        let (out_sand, _) = apply(sand, p_sand);
+        assert_eq!(out_sand, "before\n\nnext");
+
+        // 10. 回归：非空引用内删空表不残留多余 `> ` 空行。
+        let q_with_next = "> |  |  |\n> | --- | --- |\n> |  |  |\n>\n> next";
+        let md_qn = Markdown::parse(q_with_next);
+        let (out_qn, c_qn) = apply(
+            q_with_next,
+            plan_delete_whole_table(q_with_next, md_qn.tables[0].clone(), &md_qn),
+        );
+        assert_eq!(out_qn, "> next");
+        assert_eq!(c_qn, 2);
+
+        let q_with_prev = "> prev\n>\n> |  |  |\n> | --- | --- |\n> |  |  |";
+        let md_qp = Markdown::parse(q_with_prev);
+        let (out_qp, c_qp) = apply(
+            q_with_prev,
+            plan_delete_whole_table(q_with_prev, md_qp.tables[0].clone(), &md_qp),
+        );
+        assert_eq!(out_qp, "> prev");
+        assert_eq!(c_qp, "> prev".len());
     }
 }

@@ -47,7 +47,7 @@ pub fn grid_insert_row<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut
         let pos = table.insert_row(selection.head.0 + 1);
         selection.head.0 = pos;
     });
-    focus_selected_cell_start(host, window, cx);
+    focus_selected_cell_start(host, true, window, cx);
 }
 
 pub fn grid_insert_row_above<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
@@ -59,7 +59,7 @@ pub fn grid_insert_row_above<H: TableHost>(host: &mut H, window: &mut Window, cx
         let pos = table.insert_row(selection.head.0);
         selection.head = (pos, col);
     });
-    focus_selected_cell_start(host, window, cx);
+    focus_selected_cell_start(host, true, window, cx);
 }
 
 pub fn grid_remove_row<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
@@ -71,7 +71,7 @@ pub fn grid_remove_row<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut
             selection.head.0 = selection.head.0.min(table.rows.len() - 1);
         }
     });
-    focus_selected_cell_start(host, window, cx);
+    focus_selected_cell_start(host, true, window, cx);
 }
 
 pub fn grid_insert_column<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
@@ -83,7 +83,7 @@ pub fn grid_insert_column<H: TableHost>(host: &mut H, window: &mut Window, cx: &
         let pos = table.insert_column(selection.head.1 + 1);
         selection.head.1 = pos;
     });
-    focus_selected_cell_start(host, window, cx);
+    focus_selected_cell_start(host, true, window, cx);
 }
 
 pub fn grid_insert_column_before<H: TableHost>(
@@ -100,7 +100,7 @@ pub fn grid_insert_column_before<H: TableHost>(
         let pos = table.insert_column(selection.head.1);
         selection.head = (row, pos);
     });
-    focus_selected_cell_start(host, window, cx);
+    focus_selected_cell_start(host, true, window, cx);
 }
 
 pub fn grid_insert_column_after<H: TableHost>(
@@ -124,7 +124,7 @@ pub fn grid_move_row_up<H: TableHost>(host: &mut H, window: &mut Window, cx: &mu
         }
     });
     if moved {
-        focus_selected_cell_start(host, window, cx);
+        focus_selected_cell_start(host, true, window, cx);
     }
 }
 
@@ -143,7 +143,7 @@ pub fn grid_move_row_down<H: TableHost>(host: &mut H, window: &mut Window, cx: &
         }
     });
     if moved {
-        focus_selected_cell_start(host, window, cx);
+        focus_selected_cell_start(host, true, window, cx);
     }
 }
 
@@ -164,7 +164,7 @@ pub fn grid_move_column_left<H: TableHost>(
         }
     });
     if moved {
-        focus_selected_cell_start(host, window, cx);
+        focus_selected_cell_start(host, true, window, cx);
     }
 }
 
@@ -187,7 +187,7 @@ pub fn grid_move_column_right<H: TableHost>(
         }
     });
     if moved {
-        focus_selected_cell_start(host, window, cx);
+        focus_selected_cell_start(host, true, window, cx);
     }
 }
 
@@ -314,7 +314,7 @@ pub fn grid_remove_column<H: TableHost>(host: &mut H, window: &mut Window, cx: &
             selection.head.1 = selection.head.1.min(table.alignment.len() - 1);
         }
     });
-    focus_selected_cell_start(host, window, cx);
+    focus_selected_cell_start(host, true, window, cx);
 }
 
 pub fn grid_delete_table<H: TableHost>(
@@ -331,9 +331,10 @@ pub fn grid_delete_table<H: TableHost>(
         .selected
         .map(|s| s.start..s.end)
         .unwrap_or(fallback_range);
-    clear_grid_selection(host);
     if range.end <= host.doc_len() {
-        host.delete_table_range(range, cx);
+        host.delete_whole_table(range, cx);
+    } else {
+        clear_grid_selection(host);
     }
     host.focus_editor(window);
     cx.notify();
@@ -526,7 +527,7 @@ pub fn handle_grid_mouse_up<H: TableHost>(
                         }
                     }
                 });
-                focus_selected_cell_start_without_reveal(host, window, cx);
+                focus_selected_cell_start(host, false, window, cx);
                 if prev_selected.is_none() {
                     host.table_state_mut().toolbar_gen += 1;
                 }
@@ -699,21 +700,9 @@ fn focus_cell_with_selection<H: TableHost>(
     cx.notify();
 }
 
-fn focus_selected_cell_start<H: TableHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
-    let Some((selected, range, _)) = grid_data(host) else {
-        return;
-    };
-    let span = raw_cell_span_for(host, &range, selected.head).unwrap_or(range.start..range.start);
-    host.table_state_mut().active_span = Some(span.clone());
-    host.table_state_mut().preferred_x = None;
-    host.set_selection(Selection::caret(span.start), false);
-    host.reveal_keyboard_cell(range.start, selected.head);
-    host.focus_editor(window);
-    cx.notify();
-}
-
-fn focus_selected_cell_start_without_reveal<H: TableHost>(
+fn focus_selected_cell_start<H: TableHost>(
     host: &mut H,
+    reveal: bool,
     window: &mut Window,
     cx: &mut Context<H>,
 ) {
@@ -724,6 +713,9 @@ fn focus_selected_cell_start_without_reveal<H: TableHost>(
     host.table_state_mut().active_span = Some(span.clone());
     host.table_state_mut().preferred_x = None;
     host.set_selection(Selection::caret(span.start), false);
+    if reveal {
+        host.reveal_keyboard_cell(range.start, selected.head);
+    }
     host.focus_editor(window);
     cx.notify();
 }
@@ -950,7 +942,7 @@ pub fn grid_insert_row_below<H: TableHost>(
         let pos = table.insert_row(selection.head.0 + 1);
         selection.head = (pos, 0);
     });
-    focus_selected_cell_start(host, window, cx);
+    focus_selected_cell_start(host, true, window, cx);
 }
 
 /// 格首（含空单元格）按 `Backspace` / `Ctrl+Backspace`（对标 Typora 1.14.18）：
@@ -968,7 +960,7 @@ pub fn grid_backspace_at_cell_start<H: TableHost>(host: &mut H, cx: &mut Context
     let index = selection.head.0 * columns + selection.head.1;
     if index == 0 {
         if table.is_empty() {
-            host.delete_whole_table_smart(range, cx);
+            host.delete_whole_table(range, cx);
         }
         return;
     }
@@ -1014,7 +1006,7 @@ pub fn grid_remove_row_shortcut<H: TableHost>(
         }
     });
     if removed {
-        focus_selected_cell_start(host, window, cx);
+        focus_selected_cell_start(host, true, window, cx);
     }
 }
 

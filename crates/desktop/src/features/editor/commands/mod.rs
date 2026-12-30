@@ -236,4 +236,58 @@ impl EditorView {
         self.editor.list.scroll_to(scroll);
         table::sync_table_after_selection_change(self);
     }
+
+    /// 实时模式下对跨表格边界的非空选区执行结构感知清理/覆写，避免键入、自动配对、回车或粘贴撕裂表格。
+    pub(in super::super) fn try_apply_cross_table_selection_edit(
+        &mut self,
+        selection: Selection,
+        insert_text: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.editor.source
+            || self.editor.is_large_plain_mode()
+            || selection.range().is_empty()
+        {
+            return false;
+        }
+        let full_text = self.editor.doc.snapshot().to_string();
+        let Some(plan) = pumice_core::plan_cross_table_selection_edit(
+            &full_text,
+            selection,
+            &self.editor.parsed,
+            self.markdown_options.inline_math,
+            insert_text,
+        ) else {
+            return false;
+        };
+        self.apply_plan(plan, cx);
+        true
+    }
+
+    /// 实时模式下对非空选区执行结构感知删除/覆写（含跨表格边界与容器保护），命中时应用计划并同步表格态。
+    pub(in super::super) fn try_apply_selection_erase(
+        &mut self,
+        selection: Selection,
+        insert_text: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.editor.source
+            || self.editor.is_large_plain_mode()
+            || selection.range().is_empty()
+        {
+            return false;
+        }
+        let full_text = self.editor.doc.snapshot().to_string();
+        let Some(plan) = pumice_core::plan_selection_erase(
+            &full_text,
+            selection,
+            &self.editor.parsed,
+            self.effective_edit_options(),
+            insert_text,
+        ) else {
+            return false;
+        };
+        self.apply_plan(plan, cx);
+        true
+    }
 }

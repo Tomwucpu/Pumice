@@ -608,10 +608,6 @@ impl TableHost for EditorView {
         self.replace_cell_span(range, text, selection, cx);
     }
 
-    fn delete_table_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
-        self.replace(range, "", cx);
-    }
-
     fn exit_table_below(&mut self, table_range: Range<usize>, cx: &mut Context<Self>) {
         let edge = table_range.end.saturating_sub(1).min(self.editor.doc.len());
         let line = self.editor.doc.line_at(edge);
@@ -627,16 +623,14 @@ impl TableHost for EditorView {
         self.apply_plan(plan, cx);
     }
 
-    fn delete_whole_table_smart(&mut self, table_range: Range<usize>, cx: &mut Context<Self>) {
+    fn delete_whole_table(&mut self, table_range: Range<usize>, cx: &mut Context<Self>) {
         if self.readonly {
             return;
         }
         let text = self.editor.doc.snapshot().to_string();
-        let nl = self.newline();
-        let plan = pumice_core::plan_delete_whole_table(&text, table_range, &self.editor.parsed, nl);
+        let plan = pumice_core::plan_delete_whole_table(&text, table_range, &self.editor.parsed);
         table::clear_grid_selection(self);
         self.apply_plan(plan, cx);
-        table::sync_table_after_selection_change(self);
         self.normalize_live_caret();
         cx.notify();
     }

@@ -4147,7 +4147,24 @@ mod tests {
             b.kind == BlockKind::Paragraph && b.range.start <= l_para && l_para < b.range.end
         }));
 
-        // 6. 围栏代码块内伪表格不受哨兵影响
+        // 6. 列表内嵌引用表格 + 紧邻引用段落：哨兵保留列表缩进与 `>`，外层列表与引用均不断裂
+        let list_quoted = "- > | A | B |\n  > | --- | --- |\n  > | 1 | 2 |\n  > 列表内引用段落\n";
+        let md_lq = Markdown::parse_with(list_quoted, opts);
+        assert_eq!(md_lq.tables.len(), 1);
+        assert_eq!(md_lq.items.len(), 1, "外层列表项不应被哨兵打断");
+        assert_eq!(md_lq.quotes.len(), 1, "内层引用块不应被哨兵拆断");
+        assert_eq!(
+            crate::Table::parse(&list_quoted[md_lq.tables[0].clone()])
+                .unwrap()
+                .rows,
+            vec![vec!["A", "B"], vec!["1", "2"]]
+        );
+        let lq_para = list_quoted.find("列表内引用段落").unwrap();
+        assert!(md_lq.blocks.iter().any(|b| {
+            b.kind == BlockKind::Paragraph && b.range.start <= lq_para && lq_para < b.range.end
+        }));
+
+        // 7. 围栏代码块内伪表格不受哨兵影响
         let fenced = "```md\na | b\n- | -\n1 | 2\nplain\n```\n";
         let md_f = Markdown::parse_with(fenced, opts);
         assert!(md_f.tables.is_empty());

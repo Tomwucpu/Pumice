@@ -1306,19 +1306,8 @@ impl EditorView {
             return;
         }
         if !range.is_empty() {
-            if !self.editor.source && !self.editor.is_large_plain_mode() {
-                let text = self.editor.doc.snapshot().to_string();
-                if let Some(plan) = pumice_core::plan_selection_erase(
-                    &text,
-                    self.editor.selection,
-                    &self.editor.parsed,
-                    self.effective_edit_options(),
-                    "",
-                ) {
-                    self.apply_plan(plan, cx);
-                    table::sync_table_after_selection_change(self);
-                    return;
-                }
+            if self.try_apply_selection_erase(self.editor.selection, "", cx) {
+                return;
             }
             self.replace(range, "", cx);
             if !self.editor.source {
@@ -1343,7 +1332,6 @@ impl EditorView {
             self.effective_edit_options(),
         ) {
             self.apply_plan(plan, cx);
-            table::sync_table_after_selection_change(self);
         }
     }
 }

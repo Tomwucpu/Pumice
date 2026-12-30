@@ -123,8 +123,11 @@ impl EditorView {
                 }
             } else if let Some(table_range) = self.single_table_for_range(&range) {
                 self.replace_selection_in_single_table(table_range, range, "", cx);
-            } else {
+            } else if !self.try_apply_selection_erase(self.editor.selection, "", cx) {
                 self.replace_with_selection(range.clone(), "", Selection::caret(range.start), cx);
+                if !self.editor.source {
+                    table::sync_table_after_selection_change(self);
+                }
             }
             self.editor.focus.focus(window);
             return;

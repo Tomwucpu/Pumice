@@ -605,6 +605,10 @@ impl EditorView {
             return;
         }
         let range = self.editor.selection.range();
+        // 跨表格边界的非空选区键入（含 `(`/`*`/` ` 等自动配对符号）：优先走结构感知跨表编辑，防止包裹撕裂表格管道符。
+        if self.try_apply_cross_table_selection_edit(self.editor.selection, text, cx) {
+            return;
+        }
         if let Some((inserted, after)) = self.protect_empty_closed_block_insert(&range, text) {
             self.replace_with_selection(range, &inserted, after, cx);
             return;
@@ -657,22 +661,11 @@ impl EditorView {
             };
             // 非包裹型的跨行/容器非空选区覆写输入：走结构感知选区删除再插入，与退格后打字保持 100% 一致。
             if !range.is_empty()
-                && !self.editor.is_large_plain_mode()
                 && plan.range == range
                 && plan.replacement == text
+                && self.try_apply_selection_erase(self.editor.selection, text, cx)
             {
-                let full_text = self.editor.doc.snapshot().to_string();
-                if let Some(struct_plan) = pumice_core::plan_selection_erase(
-                    &full_text,
-                    self.editor.selection,
-                    &self.editor.parsed,
-                    self.effective_edit_options(),
-                    text,
-                ) {
-                    self.apply_plan(struct_plan, cx);
-                    table::sync_table_after_selection_change(self);
-                    return;
-                }
+                return;
             }
             // 空段首次输字：若下一行非空自动补 1 个同容器分隔空行（下一行已是空行则自然向下截取）。
             if range.is_empty()
@@ -694,20 +687,9 @@ impl EditorView {
             self.apply_plan(plan, cx);
         } else {
             if !self.editor.source && !self.editor.is_large_plain_mode() {
-                if !range.is_empty() {
-                    let full_text = self.editor.doc.snapshot().to_string();
-                    if let Some(struct_plan) = pumice_core::plan_selection_erase(
-                        &full_text,
-                        self.editor.selection,
-                        &self.editor.parsed,
-                        self.effective_edit_options(),
-                        text,
-                    ) {
-                        self.apply_plan(struct_plan, cx);
-                        table::sync_table_after_selection_change(self);
-                        return;
-                    }
-                } else if !text.trim().is_empty() && !text.ends_with(['\r', '\n']) {
+                if self.try_apply_selection_erase(self.editor.selection, text, cx) {
+                    return;
+                } else if range.is_empty() && !text.trim().is_empty() && !text.ends_with(['\r', '\n']) {
                     let full_text = self.editor.doc.snapshot().to_string();
                     if let Some(sep) = pumice_core::empty_paragraph_trailing_separator(
                         &full_text,
