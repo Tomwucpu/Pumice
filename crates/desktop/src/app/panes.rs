@@ -538,6 +538,15 @@ impl Workspace {
                 self.activate_tab(existing_id, window, cx);
                 return;
             }
+            // 预览槽位包含原标签；同栏移动时要先扣除其占据的槽位。
+            let index = if self
+                .pane_of(existing_id)
+                .is_some_and(|(pane, original)| pane == target_pane && original < index)
+            {
+                index - 1
+            } else {
+                index
+            };
             self.move_tab_to_pane(existing_id, target_pane, index, window, cx);
             self.activate_tab(existing_id, window, cx);
             return;
@@ -777,6 +786,11 @@ impl Workspace {
         );
     }
 
+    /// 关闭确认期间暂停移动标签和创建分屏，避免改变待关闭的工作区。
+    pub(in crate::app) fn can_move_tabs(&self) -> bool {
+        !self.session.modal && self.close_sequence.is_none()
+    }
+
     pub(in crate::app) fn move_tab_to_pane(
         &mut self,
         id: TabId,
@@ -785,7 +799,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.session.modal || self.close_sequence.is_some() {
+        if !self.can_move_tabs() {
             return;
         }
         let Some((source, original)) = self.pane_of(id) else {

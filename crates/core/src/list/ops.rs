@@ -1730,10 +1730,23 @@ pub fn plan_selection_erase(
         return None;
     }
     let first_idx = doc.line_at_offset(r.start);
-    let last_idx = doc.line_at_offset(probe_end);
+    let first = &lines[first_idx];
+    let selected_last_idx = doc.line_at_offset(probe_end);
+    let end_idx = doc.line_at_offset(r.end);
+    let ends_at_line_boundary = selected_last_idx < end_idx;
+    let deletes_whole_lines =
+        r.start == first.start && ends_at_line_boundary && insert_text.is_empty();
+    // 半开选区若已包含换行符，部分行删除要把下一行正文作为待合并的尾部。
+    let last_idx = if ends_at_line_boundary && !deletes_whole_lines {
+        if in_special(r.end) {
+            return None;
+        }
+        end_idx
+    } else {
+        selected_last_idx
+    };
 
     // 单行普通选区直接走常规替换；仅跨行选区或整行覆盖带子树/有序兄弟的列表项才进入结构感知路径。
-    let first = &lines[first_idx];
     let last = &lines[last_idx];
     let involves_container = (first_idx..=last_idx).any(|i| {
         let l = &lines[i];
@@ -1756,11 +1769,8 @@ pub fn plan_selection_erase(
     }
 
     // 情况 A：整行选择（`r.start == first.start` 且 `r.end == lines[after_idx].start`，如删除完整列表项行）。
-    let ends_at_line_boundary = r.end > r.start
-        && last_idx + 1 < lines.len()
-        && r.end == lines[last_idx + 1].start;
-    if r.start == first.start && ends_at_line_boundary && insert_text.is_empty() {
-        let after_idx = last_idx + 1;
+    if deletes_whole_lines {
+        let after_idx = end_idx;
         let qd = lines[after_idx].quote_depth;
         let mut range_end = r.end;
         let mut replacement = String::new();
@@ -1887,9 +1897,6 @@ pub fn plan_selection_erase(
 
     let mut out = merged_line;
     let mut range_end = last.raw_end;
-    if last.raw_end > last.end {
-        // 保留尾行原有的 `\r`，若后续拼接尾部则会通过原文连接保持一致。
-    }
 
     // 检查尾行之后的悬空子项提升与有序列表重排。
     let qd = first.quote_depth;

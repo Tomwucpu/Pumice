@@ -1083,6 +1083,20 @@ fn typora_selection_erase_and_container_multiline_paste_matrix() {
     let (o2, _) = erase_sel(s2, s2.find("bc").unwrap(), s2.find('f').unwrap(), "");
     assert_eq!(o2, "1. af\n2. ghi");
 
+    // 选区结束于续行行首时，删除已选换行并把续行正文合并到首行。
+    for nl in ["\n", "\r\n"] {
+        let prefix = format!("- ab{nl}  cd{nl}");
+        let src = format!("{prefix}  ef{nl}- gh");
+        assert_eq!(
+            erase_sel(&src, 3, prefix.len(), ""),
+            (format!("- aef{nl}- gh"), Selection::caret(3))
+        );
+        assert_eq!(
+            erase_sel(&src, 3, prefix.len(), "X"),
+            (format!("- aXef{nl}- gh"), Selection::caret(4))
+        );
+    }
+
     // 2. 框选删除含孙子项的子项：自动提升残余孙子项，杜绝产生 4 空格代码块。
     let s3 = "- a\n  - c1\n  - c2\n    - g1\n- b";
     let (o3, _) = erase_sel(s3, 3, s3.find("c2").unwrap() + 2, "");
@@ -1118,4 +1132,8 @@ fn typora_selection_erase_and_container_multiline_paste_matrix() {
 
     let (pl_ol, _) = paste("1. a\n2. \n3. c", "1. a\n2. ".len(), "1. x\n2. y");
     assert_eq!(pl_ol, "1. a\n2. x\n3. y\n4. c");
+
+    // 从正文末尾粘贴时首条也是新增的同级项，原有后继项须继续顺延。
+    let (pl_ol_tail, _) = paste("1. a\n2. b", "1. a".len(), "1. x\n2. y");
+    assert_eq!(pl_ol_tail, "1. a\n2. x\n3. y\n4. b");
 }

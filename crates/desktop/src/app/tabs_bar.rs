@@ -283,20 +283,28 @@ enum TabDragPhase {
         pointer: Point<Pixels>,
         target_side: PaneId,
     },
+    Outside {
+        tab: DragTab,
+        pointer: Point<Pixels>,
+    },
 }
 
 impl TabDragPhase {
     fn tab(self) -> Option<DragTab> {
         match self {
             Self::Idle => None,
-            Self::Pending(tab) | Self::BarDrag { tab, .. } | Self::SplitDrop { tab, .. } => {
-                Some(tab)
-            }
+            Self::Pending(tab)
+            | Self::BarDrag { tab, .. }
+            | Self::SplitDrop { tab, .. }
+            | Self::Outside { tab, .. } => Some(tab),
         }
     }
 
     fn dragging(self) -> bool {
-        matches!(self, Self::BarDrag { .. } | Self::SplitDrop { .. })
+        matches!(
+            self,
+            Self::BarDrag { .. } | Self::SplitDrop { .. } | Self::Outside { .. }
+        )
     }
 }
 
@@ -375,6 +383,16 @@ impl TabsBarState {
             PaneId::Left => &mut self.left,
             PaneId::Right => &mut self.right,
         }
+    }
+
+    /// 使用实际标签轨道的命中范围，避免把侧栏或窗口控件当作投放目标。
+    fn tab_bar_at(&self, pointer: Point<Pixels>, split: bool) -> Option<PaneId> {
+        [PaneId::Left, PaneId::Right].into_iter().find(|&pane| {
+            let bounds = self.bar(pane).viewport_bounds.get();
+            (split || pane == PaneId::Left)
+                && bounds.size.width > px(0.)
+                && bounds.contains(&pointer)
+        })
     }
 
     pub fn mark_tab_entered(&mut self, id: TabId) {
@@ -1200,6 +1218,26 @@ impl Workspace {
         cx.notify();
     }
 
+    /// 返回标签当前命中的编辑区分屏和预览矩形的横向位置。
+    fn tab_split_drop_at(&self, pointer: Point<Pixels>) -> Option<(PaneId, f32, f32)> {
+        let stage = self.split.stage_bounds.get();
+        if pointer.y < stage.top() + px(8.) || !stage.contains(&pointer) {
+            return None;
+        }
+        let width = f32::from(stage.size.width);
+        let left = width
+            * if self.split.enabled {
+                self.split.ratio.value() / 100.
+            } else {
+                0.5
+            };
+        if pointer.x < stage.left() + px(left) {
+            Some((PaneId::Left, 0., left))
+        } else {
+            Some((PaneId::Right, left, width - left))
+        }
+    }
+
     pub(super) fn handle_tab_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -1223,26 +1261,7 @@ impl Workspace {
             return true;
         }
         let now = Instant::now();
-        let stage = self.split.stage_bounds.get();
-        let can_split_drop = self.split.enabled || self.left.tabs.len() > 1;
-        if can_split_drop && pointer.y >= stage.top() + px(8.) && stage.contains(&pointer) {
-            let width = f32::from(stage.size.width);
-            let left = width
-                * if self.split.enabled {
-                    self.split.ratio.value() / 100.
-                } else {
-                    0.5
-                };
-            let target_side = if pointer.x < stage.left() + px(left) {
-                PaneId::Left
-            } else {
-                PaneId::Right
-            };
-            let (x, w) = if target_side == PaneId::Left {
-                (0., left)
-            } else {
-                (left, width - left)
-            };
+        if let Some((target_side, x, w)) = self.tab_split_drop_at(pointer) {
             let fresh = !matches!(self.tabs_bar.drag, TabDragPhase::SplitDrop { .. });
             self.tabs_bar.drop_x.set_target(x, now, fresh);
             self.tabs_bar.drop_w.set_target(w, now, fresh);
@@ -1255,16 +1274,7 @@ impl Workspace {
                 pointer,
                 target_side,
             };
-        } else {
-            let target_pane = if self.split.enabled {
-                if f32::from(pointer.x) < self.tabs_bar.split_rule_x {
-                    PaneId::Left
-                } else {
-                    PaneId::Right
-                }
-            } else {
-                PaneId::Left
-            };
+        } else if let Some(target_pane) = self.tabs_bar.tab_bar_at(pointer, self.split.enabled) {
             let bar = self.tabs_bar.bar(target_pane);
             let rail_left = f32::from(bar.viewport_bounds.get().left());
             let x = f32::from(pointer.x) - rail_left;
@@ -1281,6 +1291,12 @@ impl Workspace {
                 pointer,
                 target_index,
             };
+        } else {
+            self.tabs_bar.drop_alpha.set_target(0., now, false);
+            self.tabs_bar
+                .ghost_y
+                .set_target(f32::from(pointer.y) - PILL_H * 0.5, now, false);
+            self.tabs_bar.drag = TabDragPhase::Outside { tab, pointer };
         }
         cx.notify();
         true
@@ -1314,10 +1330,9 @@ impl Workspace {
                 target_index,
                 ..
             } => {
-                self.move_tab_to_pane(tab.id, target_pane, target_index, window, cx);
-                // 已按预览槽位提交，清除旧顺序的偏移。
-                self.tabs_bar.left.shifts.clear();
-                self.tabs_bar.right.shifts.clear();
+                if self.tabs_bar.tab_bar_at(position, self.split.enabled) == Some(target_pane) {
+                    self.move_tab_to_pane(tab.id, target_pane, target_index, window, cx);
+                }
                 self.tabs_bar
                     .bar_mut(target_pane)
                     .insert_alpha
@@ -1325,7 +1340,10 @@ impl Workspace {
             }
             TabDragPhase::SplitDrop {
                 tab, target_side, ..
-            } => {
+            } if self.tab_split_drop_at(position).map(|(side, _, _)| side) == Some(target_side)
+                && self.can_move_tabs()
+                && self.pane_of(tab.id).is_some() =>
+            {
                 if !self.split.enabled && target_side == PaneId::Left {
                     let neighbor = self
                         .left
@@ -1339,8 +1357,12 @@ impl Workspace {
                         .map(|tab| tab.id);
                     if let Some(neighbor) = neighbor {
                         self.move_tab_to_pane(neighbor, PaneId::Right, 0, window, cx);
-                        self.activate_tab(tab.id, window, cx);
+                    } else {
+                        // 唯一标签留在左侧，右侧补一个空白标签以完成分屏。
+                        self.enable_split();
+                        self.create_tab(PaneId::Right, window, cx);
                     }
+                    self.activate_tab(tab.id, window, cx);
                 } else if tab.pane != target_side {
                     self.move_tab_to_pane(
                         tab.id,
@@ -1350,10 +1372,11 @@ impl Workspace {
                         cx,
                     );
                 }
-                self.tabs_bar.left.shifts.clear();
-                self.tabs_bar.right.shifts.clear();
             }
+            TabDragPhase::SplitDrop { .. } | TabDragPhase::Outside { .. } => {}
         }
+        self.tabs_bar.left.shifts.clear();
+        self.tabs_bar.right.shifts.clear();
         cx.notify();
         true
     }
@@ -1514,7 +1537,8 @@ impl Workspace {
 
     pub(super) fn render_drag_ghost(&self, cx: &App) -> Option<AnyElement> {
         let (tab, pointer) = match self.tabs_bar.drag {
-            TabDragPhase::SplitDrop { tab, pointer, .. } => (tab, pointer),
+            TabDragPhase::SplitDrop { tab, pointer, .. }
+            | TabDragPhase::Outside { tab, pointer } => (tab, pointer),
             TabDragPhase::BarDrag {
                 tab,
                 target_pane,
@@ -2031,13 +2055,40 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{point, px};
+    use gpui::{Bounds, point, px, size};
 
     use super::{
         BarDragEffect, DragTab, LEFT_CONTROLS_W, PaneId, StageDropZone, TabId, TabSlot,
-        WINDOW_CONTROLS_W, classify_stage_drop_zone, inline_index, insert_index, overflow_edges,
-        slot_shift, split_bar_layout, title_spacer_width, visible_scroll,
+        TabsBarState, WINDOW_CONTROLS_W, classify_stage_drop_zone, inline_index, insert_index,
+        overflow_edges, slot_shift, split_bar_layout, title_spacer_width, visible_scroll,
     };
+
+    #[test]
+    fn tab_bar_drop_requires_a_visible_rail_under_the_pointer() {
+        let bars = TabsBarState::default();
+        bars.left.viewport_bounds.set(Bounds::new(
+            point(px(200.), px(5.)),
+            size(px(180.), px(35.)),
+        ));
+        bars.right.viewport_bounds.set(Bounds::new(
+            point(px(400.), px(5.)),
+            size(px(180.), px(35.)),
+        ));
+
+        // 左侧栏、轨道间隙与轨道下方均不接受标签投放。
+        assert_eq!(bars.tab_bar_at(point(px(100.), px(225.)), true), None);
+        assert_eq!(bars.tab_bar_at(point(px(390.), px(20.)), true), None);
+        assert_eq!(bars.tab_bar_at(point(px(300.), px(50.)), true), None);
+        assert_eq!(
+            bars.tab_bar_at(point(px(300.), px(20.)), true),
+            Some(PaneId::Left)
+        );
+        assert_eq!(
+            bars.tab_bar_at(point(px(500.), px(20.)), true),
+            Some(PaneId::Right)
+        );
+        assert_eq!(bars.tab_bar_at(point(px(500.), px(20.)), false), None);
+    }
 
     #[test]
     fn divider_uses_editor_coordinates_even_with_system_controls() {

@@ -404,7 +404,6 @@ fn plan_container_multiline_paste(
                 first_idx == o_idx && r.start <= owner.start + owner.body_byte;
             let mut cur_ord_num = owner.ordered_num.unwrap_or(1);
             let mut out = String::new();
-            let mut pasted_same_level_items = 0u64;
 
             for (i, raw_line) in pasted_lines.iter().enumerate() {
                 if raw_line.trim().is_empty() {
@@ -426,7 +425,6 @@ fn plan_container_multiline_paste(
                         body
                     };
                     out.push_str(stripped);
-                    pasted_same_level_items += 1;
                 } else {
                     if i > 0 {
                         out.push_str(nl);
@@ -436,16 +434,12 @@ fn plan_container_multiline_paste(
                     let extra_indent = " ".repeat(rel_indent);
                     if owner.kind == Some(crate::ListItemKind::Ordered) && rel_indent == 0 {
                         cur_ord_num = cur_ord_num.saturating_add(1);
-                        pasted_same_level_items += 1;
                         let m = crate::format_ol_prefix(cur_ord_num, owner.delimiter, opts.indent);
                         out.push_str(&owner.quote);
                         out.push_str(&owner.indent_str);
                         out.push_str(&m);
                         out.push_str(body);
                     } else {
-                        if rel_indent == 0 {
-                            pasted_same_level_items += 1;
-                        }
                         out.push_str(&owner.quote);
                         out.push_str(&owner.indent_str);
                         out.push_str(&extra_indent);
@@ -462,10 +456,8 @@ fn plan_container_multiline_paste(
                 && opts.ol_style == crate::OrderedListStyle::Increment
                 && let Some(owner_pre) = crate::parse_prefix(&text[owner.start..owner.end])
             {
-                let next_after = owner
-                    .ordered_num
-                    .unwrap_or(1)
-                    .saturating_add(pasted_same_level_items.max(1));
+                // 即使首项融入原项，也从实际写入的最后一个同级编号继续。
+                let next_after = cur_ord_num.saturating_add(1);
                 let tail_line_end = doc.lines[last_idx].raw_end;
                 super::apply_renumber_tail(text, tail_line_end, &owner_pre, next_after, &mut plan);
             }

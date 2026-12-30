@@ -411,8 +411,13 @@ impl EditorView {
                     if item_ix < self.editor.list_len() {
                         let width = self.fallback_content_width();
                         let estimate = self.estimate_item_height(item_ix, width);
+                        let scroll_top = self.editor.list.logical_scroll_top();
                         self.editor.heights.splice(item_ix..item_ix + 1, vec![estimate]);
                         self.editor.list.splice(item_ix..item_ix + 1, 1);
+                        // GPUI 替换视口首项时会清零项内偏移，动画重测应保留该偏移。
+                        if scroll_top.item_ix == item_ix {
+                            self.editor.list.scroll_to(scroll_top);
+                        }
                     }
                 }
                 if running {
