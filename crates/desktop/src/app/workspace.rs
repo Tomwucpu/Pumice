@@ -7,7 +7,7 @@ use std::{
 };
 
 use gpui::{prelude::*, *};
-use pumice_core::Selection;
+use pumice_core::{Selection, overlaps_sorted_ranges};
 use pumice_storage::{
     Appearance, AppearanceSettings, DEFAULT_ZOOM_FACTOR, Draft, DropFolderAction,
     DropMarkdownAction, DropOtherAction, SUPPORTED_EXTENSIONS, Settings, StartupAction,
@@ -28,7 +28,7 @@ use super::{
         AutoSaveCommit, CloseSequence, Destination, DocumentTab, PaneId, PaneState,
         TabDocState, TabId, WindowSession,
     },
-    find_bar::{FindBarState, FindDocument, FindRequest},
+    find_bar::{FindBarState, FindDocument, FindRequest, FindText},
     palette::{Command, PaletteState},
     quick_open::QuickOpenState,
     rename_modal::RenameModalState,
@@ -2568,13 +2568,7 @@ impl Workspace {
         let Some(active_ed) = self.active_editor() else {
             return;
         };
-        let (snapshot, fenced_skip) = {
-            let ed = active_ed.read(cx);
-            (
-                ed.editor.doc.snapshot(),
-                FindBarState::collect_fenced_skip_lines(ed.editor.source, ed.editor.analysis()),
-            )
-        };
+        let snapshot = FindText::from_editor(active_ed.read(cx));
         let seq = self.find.search_seq;
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.find.search_cancel = cancel.clone();
@@ -2599,7 +2593,7 @@ impl Workspace {
                     if bg_cancel.load(std::sync::atomic::Ordering::Relaxed) {
                         return None;
                     }
-                    let text = snapshot.to_string();
+                    let (text, fenced_skip) = snapshot.into_parts();
                     if bg_cancel.load(std::sync::atomic::Ordering::Relaxed) {
                         return None;
                     }
@@ -2711,16 +2705,7 @@ impl Workspace {
             return;
         };
 
-        let (text, fenced_skip) = {
-            let view = ed.read(cx);
-            (
-                view.editor.doc.snapshot().to_string(),
-                FindBarState::collect_fenced_skip_lines(
-                    view.editor.source,
-                    view.editor.analysis(),
-                ),
-            )
-        };
+        let (text, fenced_skip) = FindText::from_editor(ed.read(cx)).into_parts();
 
         // 若防抖检索尚未落地或文档版本已变，先就地同步检索再执行替换。
         let synced = self
@@ -2750,6 +2735,11 @@ impl Workspace {
         }
         let hit_idx = self.find.current.min(self.find.hits.len() - 1);
         let hit = self.find.hits[hit_idx].clone();
+        // 即使缓存命中仍对应当前文档版本，执行前也用本次快照的围栏范围复核。
+        if overlaps_sorted_ranges(&hit, &fenced_skip) {
+            self.refresh_find(true, false, cx);
+            return;
+        }
         let replacement = self.find.replace_field.read(cx).text();
         let expanded = match pumice_core::expand_replacement(
             &text,
@@ -2788,16 +2778,7 @@ impl Workspace {
             return;
         }
         let replacement = self.find.replace_field.read(cx).text();
-        let (text, fenced_skip) = {
-            let view = ed.read(cx);
-            (
-                view.editor.doc.snapshot().to_string(),
-                FindBarState::collect_fenced_skip_lines(
-                    view.editor.source,
-                    view.editor.analysis(),
-                ),
-            )
-        };
+        let (text, fenced_skip) = FindText::from_editor(ed.read(cx)).into_parts();
         let plan = match pumice_core::replace_all_matches(
             &text,
             &query,
@@ -3117,21 +3098,22 @@ impl Workspace {
         }
     }
 
-    fn schedule_floating_sidebar_open(&mut self, cx: &mut Context<Self>) {
+    fn schedule_floating_sidebar_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.sidebar_hover.open_timer.is_some() {
             return;
         }
         let seq = self.sidebar_hover.next_seq();
-        self.sidebar_hover.open_timer = Some(cx.spawn(async move |weak, cx| {
+        self.sidebar_hover.open_timer = Some(cx.spawn_in(window, async move |weak, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(SIDEBAR_HOVER_OPEN_MS))
                 .await;
-            _ = weak.update(cx, |this, cx| {
+            _ = weak.update_in(cx, |this, window, cx| {
                 if this.sidebar_hover.seq != seq {
                     return;
                 }
                 this.sidebar_hover.open_timer = None;
-                if this.session.settings.sidebar.hover_reveal
+                if window.is_window_hovered()
+                    && this.session.settings.sidebar.hover_reveal
                     && !this.sidebar.read(cx).visible
                     && !this.is_sidebar_hover_blocked()
                     && !cx.has_active_drag()
@@ -3172,6 +3154,7 @@ impl Workspace {
         &mut self,
         pos: Point<Pixels>,
         pointer_pressed: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let sb = self.sidebar.read(cx);
@@ -3191,7 +3174,7 @@ impl Workspace {
         match decide_hover_action(input) {
             HoverAction::ScheduleOpen => {
                 self.sidebar_hover.cancel_close();
-                self.schedule_floating_sidebar_open(cx);
+                self.schedule_floating_sidebar_open(window, cx);
             }
             HoverAction::CancelOpen => {
                 self.sidebar_hover.cancel_open();
@@ -3209,7 +3192,12 @@ impl Workspace {
         }
     }
 
-    fn handle_global_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+    fn handle_global_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // 捕获阶段处理侧栏调宽与边缘悬停，避免浮层或工具栏的 `.occlude()` 阻断父级命中。
         let mut resized = false;
         self.sidebar.update(cx, |sb, cx| {
@@ -3226,7 +3214,7 @@ impl Workspace {
                     .update(cx, |ed, _| ed.set_sidebar_reserved_width(w));
             }
         }
-        self.update_sidebar_hover_reveal(event.position, event.pressed_button.is_some(), cx);
+        self.update_sidebar_hover_reveal(event.position, event.pressed_button.is_some(), window, cx);
     }
 
     fn handle_window_mouse_exit(&mut self, cx: &mut Context<Self>) {
@@ -3238,6 +3226,8 @@ impl Workspace {
     }
 
     fn handle_global_mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        // 按下时即取消待展开任务，避免指针保持静止而未触发下一次移动检查。
+        self.sidebar_hover.cancel_open();
         let sb = self.sidebar.read(cx);
         if should_dismiss_on_mouse_down(
             sb.floating,
@@ -3273,6 +3263,12 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Windows 的窗口离开消息只更新悬停状态并触发重绘，不派发鼠标离开事件。
+        if !window.is_window_hovered()
+            && (self.sidebar_hover.open_timer.is_some() || self.sidebar.read(cx).floating)
+        {
+            self.handle_window_mouse_exit(cx);
+        }
         if !cx.has_active_drag() {
             self.tabs_bar.clear_sidebar_drop();
         }
@@ -3819,18 +3815,10 @@ impl Render for Workspace {
                     |_, _, _| (),
                     move |_, _, window, _| {
                         let move_entity = hover_entity.clone();
-                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                             if phase == DispatchPhase::Capture {
                                 _ = move_entity.update(cx, |this, cx| {
-                                    this.handle_global_mouse_move(event, cx);
-                                });
-                            }
-                        });
-                        let exit_entity = hover_entity.clone();
-                        window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
-                            if phase == DispatchPhase::Capture {
-                                _ = exit_entity.update(cx, |this, cx| {
-                                    this.handle_window_mouse_exit(cx);
+                                    this.handle_global_mouse_move(event, window, cx);
                                 });
                             }
                         });

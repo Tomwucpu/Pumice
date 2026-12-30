@@ -1044,32 +1044,8 @@ fn is_contiguous_double_eq(units: &[EmUnit], i: usize) -> Option<(usize, usize)>
     (e0 == s1).then_some((s0, e1))
 }
 
-/// 严格对齐本地 Typora 1.14.18 `frame.js` 的 `highlight` 规则：
-/// `/^(\=\=)(?=\S)([^\r]*?\S)\1/`。
-///
-/// - 开闭 `==` 内侧不得紧跟空白（`a == b == c` / `== a ==` 不触发高亮）；
-/// - 至少包含 1 个非空白单元（`====` 不匹配，`=====` 匹配中间单个 `=`）；
-/// - 左起非贪婪闭合（`===三个等号===` 匹配 `==` + `=三个等号` + `==`，末尾保留单个 `=`）；
-/// - `EmUnit::Masked`（行内代码、转义 `\=`、链接、公式、强调定界符等）按非空白原子 `\S` 参与边界判定。
-fn match_typora_highlight(units: &[EmUnit], i: usize) -> Option<(Span, Span, usize)> {
-    let (open_start, open_end) = is_contiguous_double_eq(units, i)?;
-    if !units.get(i + 2).is_some_and(|u| !u.is_ws()) {
-        return None;
-    }
-    let len = units.len();
-    let mut j = i + 3;
-    while j + 1 < len {
-        if let Some((close_start, close_end)) = is_contiguous_double_eq(units, j)
-            && !units[j - 1].is_ws()
-        {
-            return Some((open_start..open_end, close_start..close_end, j + 2));
-        }
-        j += 1;
-    }
-    None
-}
-
 /// 按本地 Typora 1.14.18 `frame.js` 规则在各独立行内容器内扫描 `==高亮==`。
+/// 定界符内侧不能是空白，至少保留一个内容单元，并选择最早的合法闭定界符。
 /// 支持同段落跨软换行、嵌套 `**加粗**` / `` `code` `` 与 `\=` 转义，跳过代码/链接/公式/HTML 等区域。
 pub(super) fn scan_highlights(
     text: &str,
@@ -1129,17 +1105,27 @@ pub(super) fn scan_highlights(
         let units = build_emphasis_units(text, range, &transparent, &opaque, false);
         let mut i = 0;
         while i + 3 < units.len() {
-            if let Some((open, close, next_i)) = match_typora_highlight(&units, i) {
-                let owner = open.start..close.end;
-                add_marks(result, &owner, [open, close]);
-                result.styles.push(Styled {
-                    range: owner,
-                    style: Style::Highlight,
-                });
-                i = next_i;
+            let Some((open_start, open_end)) =
+                is_contiguous_double_eq(&units, i).filter(|_| !units[i + 2].is_ws())
+            else {
+                i += 1;
                 continue;
-            }
-            i += 1;
+            };
+            let Some((j, (close_start, close_end))) = (i + 3..units.len() - 1).find_map(|j| {
+                is_contiguous_double_eq(&units, j)
+                    .filter(|_| !units[j - 1].is_ws())
+                    .map(|close| (j, close))
+            }) else {
+                // 后续开定界符只会缩小闭合搜索范围，无需重新扫描剩余段落。
+                break;
+            };
+            let owner = open_start..close_end;
+            add_marks(result, &owner, [open_start..open_end, close_start..close_end]);
+            result.styles.push(Styled {
+                range: owner,
+                style: Style::Highlight,
+            });
+            i = j + 2;
         }
     }
 }
@@ -1427,6 +1413,8 @@ mod tests {
         assert!(highlights("== a ==").is_empty());
         assert!(highlights("== a == b==").is_empty());
         assert_eq!(highlights("==a == b=="), vec!["==a == b=="]);
+        // 长段落内只有开定界符时，不应为每个开头重复搜索到段尾。
+        assert!(highlights(&"==a ".repeat(16_384)).is_empty());
 
         // 3. 连续等号与紧邻成对高亮
         assert!(highlights("====").is_empty());

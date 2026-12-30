@@ -1417,6 +1417,14 @@ impl EditorState {
         (self.parsed_generation == self.generation).then_some(&self.parsed)
     }
 
+    /// 仅返回覆盖当前文档全文的语法结果，排除增量解析中的旧版本和大文档的前缀解析。
+    pub fn complete_analysis(&self) -> Option<&Markdown> {
+        if self.parsed_revision != self.doc.revision() || self.is_large_plain_mode() {
+            return None;
+        }
+        self.analysis()
+    }
+
     pub fn mode(&self) -> RenderMode {
         if self.source {
             RenderMode::Source

@@ -9,9 +9,12 @@ use std::{
 };
 
 use gpui::{prelude::*, *};
-use pumice_core::{FindOptions, Markdown, find_matches_with, overlaps_sorted_ranges};
+use pumice_core::{
+    FindOptions, Markdown, MarkdownOptions, Rope, find_matches_with, overlaps_sorted_ranges,
+};
 
 use super::{Workspace, files::TabId};
+use crate::features::editor::EditorView;
 use crate::ui::{
     Field, IconButton, IconButtonSize, anim, icons,
     theme::{ActiveTheme, metrics},
@@ -45,6 +48,72 @@ impl FindRequest {
     ) -> bool {
         self.document == document && Some(self.query.as_str()) == query && self.options == options
     }
+}
+
+/// 将文本快照与同版本的围栏保护范围一起交给查找或替换。
+pub(super) struct FindText {
+    snapshot: Rope,
+    fenced_skip: Option<Vec<Range<usize>>>,
+    markdown_options: MarkdownOptions,
+}
+
+impl FindText {
+    pub fn from_editor(view: &EditorView) -> Self {
+        let editor = &view.editor;
+        let snapshot = editor.doc.snapshot();
+        let fenced_skip = if editor.source {
+            Some(Vec::new())
+        } else {
+            editor
+                .complete_analysis()
+                .map(|syntax| collect_fenced_skip_lines(&snapshot, syntax))
+        };
+        Self {
+            snapshot,
+            fenced_skip,
+            markdown_options: view.markdown_options,
+        }
+    }
+
+    pub fn into_parts(self) -> (String, Vec<Range<usize>>) {
+        let text = self.snapshot.to_string();
+        let fenced_skip = self.fenced_skip.unwrap_or_else(|| {
+            if !["```", "~~~", "···"].iter().any(|marker| text.contains(marker)) {
+                return Vec::new();
+            }
+            // 异步解析未完成时直接解析本次快照，避免部分语法结果漏掉保护范围。
+            let syntax = Markdown::parse_with(&text, self.markdown_options);
+            collect_fenced_skip_lines(&self.snapshot, &syntax)
+        });
+        (text, fenced_skip)
+    }
+}
+
+/// 保护整条围栏行及其相邻换行，避免替换后与其他行粘连。
+fn fenced_line_with_breaks(text: &Rope, offset: usize) -> Range<usize> {
+    let line = text.byte_to_line(offset);
+    let mut start = text.line_to_byte(line);
+    if start > 0 && text.byte(start - 1) == b'\n' {
+        start -= 1;
+    }
+    if start > 0 && text.byte(start - 1) == b'\r' {
+        start -= 1;
+    }
+    start..text.line_to_byte(line + 1)
+}
+
+fn collect_fenced_skip_lines(text: &Rope, syntax: &Markdown) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    for block in &syntax.code_blocks {
+        if block.fenced && !block.content.is_empty() {
+            ranges.push(fenced_line_with_breaks(text, block.open_line.start));
+            if let Some(close) = &block.close_line {
+                ranges.push(fenced_line_with_breaks(text, close.start));
+            }
+        }
+    }
+    ranges.sort_unstable_by_key(|range| range.start);
+    ranges
 }
 
 pub struct FindBarState {
@@ -186,30 +255,6 @@ impl FindBarState {
         self.field.update(cx, |f, cx| f.set("", cx));
         self.last_query_version = self.field.read(cx).content_version();
         self.replace_field.update(cx, |f, cx| f.set("", cx));
-    }
-
-    /// 收集实时模式下需要排除搜索命中的非空围栏开/闭行区间（供后台线程与全部替换共享）。
-    pub fn collect_fenced_skip_lines(
-        source_mode: bool,
-        syntax: Option<&Markdown>,
-    ) -> Vec<Range<usize>> {
-        if source_mode {
-            return Vec::new();
-        }
-        let Some(syntax) = syntax else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for block in &syntax.code_blocks {
-            if block.fenced && !block.content.is_empty() {
-                out.push(block.open_line.clone());
-                if let Some(close) = &block.close_line {
-                    out.push(close.clone());
-                }
-            }
-        }
-        out.sort_unstable_by_key(|r| r.start);
-        out
     }
 
     /// 在后台线程执行查找并过滤围栏隐藏行。
@@ -591,7 +636,10 @@ impl FindBarState {
 
 #[cfg(test)]
 mod tests {
-    use super::{FindBarState, FindDocument, FindOptions, FindRequest, TabId};
+    use super::{
+        FindBarState, FindDocument, FindOptions, FindRequest, FindText, Markdown, MarkdownOptions,
+        Rope, TabId, collect_fenced_skip_lines,
+    };
 
     #[test]
     fn find_result_matches_only_its_document_and_search() {
@@ -649,5 +697,53 @@ mod tests {
         assert_eq!(FindBarState::pick_hit_index(&hits, Some(10)), 1);
         assert_eq!(FindBarState::pick_hit_index(&hits, Some(21)), 0);
         assert_eq!(FindBarState::pick_hit_index(&[], Some(10)), 0);
+    }
+
+    #[test]
+    fn replacing_line_breaks_preserves_live_fence_boundaries() {
+        let options = FindOptions {
+            use_regex: true,
+            ..FindOptions::default()
+        };
+        for newline in ["\n", "\r\n"] {
+            let original = ["前文", "```rust", "foo", "bar", "```", "后文"].join(newline);
+            let syntax = Markdown::parse(&original);
+            let skip = collect_fenced_skip_lines(&Rope::from_str(&original), &syntax);
+            let plan = pumice_core::replace_all_matches(&original, r"\r?\n", " ", options, &skip)
+                .unwrap()
+                .unwrap();
+            assert_eq!(plan.count, 1);
+            let mut replaced = original.clone();
+            replaced.replace_range(plan.range, &plan.replacement);
+            assert_eq!(
+                replaced,
+                ["前文", "```rust", "foo bar", "```", "后文"].join(newline)
+            );
+            assert_eq!(Markdown::parse(&replaced).code_blocks.len(), 1);
+        }
+    }
+
+    #[test]
+    fn live_find_protects_fences_while_complete_analysis_is_unavailable() {
+        // 围栏位于大文档前缀解析范围之外，旧语法结果无法提供保护范围。
+        let source = format!("{}\n\n~~~rust\nfoo\n~~~\n\nrust", "甲".repeat(24_000));
+        let (text, skip) = FindText {
+            snapshot: Rope::from_str(&source),
+            fenced_skip: None,
+            markdown_options: MarkdownOptions::default(),
+        }
+        .into_parts();
+
+        let visible_match = text.len() - "rust".len()..text.len();
+        let options = FindOptions::default();
+        assert_eq!(
+            FindBarState::run_search_bg(&text, "rust", options, &skip).unwrap(),
+            vec![visible_match.clone()]
+        );
+        let plan = pumice_core::replace_all_matches(&text, "rust", "text", options, &skip)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.range, visible_match);
+        assert_eq!(plan.count, 1);
     }
 }

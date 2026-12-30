@@ -627,7 +627,11 @@ fn github_anchor_and_emoji_display_keep_source_offsets() {
 fn html_colors_survive_inline_markdown() {
     let text = r##"<span style="color: #e74c3c; font-weight: bold;">红色</span><mark style="background-color: #a3e4d7;">背景</mark>"##;
     let parsed = Markdown::parse(text);
-    for style in [Style::HtmlTextColor(0xe74c3c), Style::Strong, Style::HtmlBackground(0xa3e4d7)] {
+    for style in [
+        Style::HtmlTextColor(0xe74c3cff),
+        Style::Strong,
+        Style::HtmlBackground(0xa3e4d7ff),
+    ] {
         assert!(parsed.styles.iter().any(|s| s.style == style));
     }
     // 带显式背景色的 <mark> 不再叠加默认 Highlight。

@@ -675,15 +675,11 @@ fn parse_background_shorthand_color(raw: &str) -> Option<u32> {
 
 fn strip_css_important(raw: &str) -> &str {
     let trimmed = raw.trim();
-    if trimmed.len() >= 10
-        && trimmed[trimmed.len() - 10..].eq_ignore_ascii_case("!important")
+    // 先按 ASCII 感叹号分割，保留 UTF-8 字符边界。
+    if let Some((value, suffix)) = trimmed.rsplit_once('!')
+        && suffix.trim().eq_ignore_ascii_case("important")
     {
-        return trimmed[..trimmed.len() - 10].trim_end();
-    }
-    if let Some(bang) = trimmed.rfind('!') {
-        if trimmed[bang + 1..].trim().eq_ignore_ascii_case("important") {
-            return trimmed[..bang].trim_end();
-        }
+        return value.trim_end();
     }
     trimmed
 }
@@ -3958,7 +3954,7 @@ mod tests {
         assert!(styles.contains(&Style::Underline), "{styles:?}");
 
         let extended = concat!(
-            r#"<span style="COLOR: #0af !important; BACKGROUND: no-repeat rgba(26, 115, 232, 0.2); FONT-WEIGHT: 600; FONT-STYLE: italic; TEXT-DECORATION: underline line-through">全套</span> "#,
+            r#"<span style="font-family:微软雅黑体; COLOR: #0af ! important; BACKGROUND: no-repeat rgba(26, 115, 232, 0.2); FONT-WEIGHT: 600; FONT-STYLE: italic; TEXT-DECORATION: underline line-through">全套</span> "#,
             r#"<span style="color: red; background-color: #11223380">命名与八位色</span> "#,
             r#"<mark style="background: transparent">无底色标记</mark>"#,
         );

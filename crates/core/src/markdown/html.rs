@@ -64,6 +64,62 @@ fn collect_highlight_delims(body: &str, options: MarkdownOptions) -> Vec<Highlig
     delims
 }
 
+struct HighlightOutput {
+    delims: std::iter::Peekable<std::vec::IntoIter<HighlightDelim>>,
+    depth: usize,
+    open_mark: Option<(usize, usize)>,
+}
+
+impl HighlightOutput {
+    fn new(body: &str, options: MarkdownOptions) -> Self {
+        Self {
+            delims: collect_highlight_delims(body, options).into_iter().peekable(),
+            depth: 0,
+            open_mark: None,
+        }
+    }
+
+    fn open(&mut self, out: &mut String) {
+        self.open_mark = Some((self.depth, out.len()));
+        out.push_str("<mark>");
+    }
+
+    fn close(&mut self, out: &mut String) {
+        if let Some((_, start)) = self.open_mark.take() {
+            if out.len() == start + "<mark>".len() {
+                out.truncate(start);
+            } else {
+                out.push_str("</mark>");
+            }
+        }
+    }
+
+    /// 高亮与容器边界交叉时，在标签两边分别输出配对的 `<mark>`。
+    fn before_event(&mut self, out: &mut String, event: &Event<'_>, range: &Span) -> bool {
+        let close = self.delims.peek().filter(|d| !d.open);
+        let (split, resume_from) = match event {
+            Event::Start(_) => {
+                self.depth += 1;
+                (close.is_some_and(|d| d.end <= range.end), range.start)
+            }
+            Event::End(_) => {
+                let owns_mark = self.open_mark.is_some_and(|(depth, _)| depth == self.depth);
+                self.depth -= 1;
+                (owns_mark, range.end)
+            }
+            // 原生行内 HTML 按单个标签派发，不能通过 Markdown 容器深度判断边界。
+            Event::InlineHtml(_) => (true, range.end),
+            _ => (false, range.start),
+        };
+        let split = split && self.open_mark.is_some();
+        let resume = split && close.is_some_and(|d| d.start >= resume_from);
+        if split {
+            self.close(out);
+        }
+        resume
+    }
+}
+
 /// 将普通文本中的 `:emoji:` 与裸 URL 转换为对应 HTML 片段或 Unicode 符号并转义其余字符。
 fn push_enhanced_text(
     out: &mut String,
@@ -122,21 +178,23 @@ fn push_text_with_highlights(
     text: &str,
     range: Span,
     body: &str,
-    delims: &[HighlightDelim],
-    delim_ix: &mut usize,
+    highlights: &mut HighlightOutput,
     options: MarkdownOptions,
     in_code: bool,
     in_link: bool,
 ) {
-    if in_code || delims.is_empty() {
+    if in_code {
         push_enhanced_text(out, text, options, in_code, in_link);
         return;
     }
-    while *delim_ix < delims.len() && delims[*delim_ix].end <= range.start {
-        *delim_ix += 1;
+    while let Some(d) = highlights.delims.next_if(|d| d.end <= range.start) {
+        if !d.open {
+            highlights.close(out);
+        }
     }
-    if !delims
-        .get(*delim_ix)
+    if !highlights
+        .delims
+        .peek()
         .is_some_and(|d| d.start >= range.start && d.end <= range.end)
         || body.get(range.clone()) != Some(text)
     {
@@ -144,9 +202,9 @@ fn push_text_with_highlights(
         return;
     }
     let mut cursor = range.start;
-    while let Some(&delim) = delims
-        .get(*delim_ix)
-        .filter(|d| d.start >= cursor && d.end <= range.end)
+    while let Some(delim) = highlights
+        .delims
+        .next_if(|d| d.start >= cursor && d.end <= range.end)
     {
         if cursor < delim.start {
             push_enhanced_text(
@@ -157,9 +215,12 @@ fn push_text_with_highlights(
                 in_link,
             );
         }
-        out.push_str(if delim.open { "<mark>" } else { "</mark>" });
+        if delim.open {
+            highlights.open(out);
+        } else {
+            highlights.close(out);
+        }
         cursor = delim.end;
-        *delim_ix += 1;
     }
     if cursor < range.end {
         push_enhanced_text(
@@ -264,8 +325,7 @@ where
         None,
     );
 
-    let highlight_delims = collect_highlight_delims(body, options);
-    let mut highlight_ix = 0usize;
+    let mut highlights = HighlightOutput::new(body, options);
 
     let mut out = String::with_capacity(body.len() * 2);
     let mut in_code_block = false;
@@ -327,6 +387,7 @@ where
             paragraph_open = true;
         }
 
+        let resume_highlight = highlights.before_event(&mut out, &event, &range);
         match event {
             Event::Start(tag) => match tag {
                 Tag::Paragraph => {
@@ -523,8 +584,7 @@ where
                                 &body[cursor..formula.range.start],
                                 cursor..formula.range.start,
                                 body,
-                                &highlight_delims,
-                                &mut highlight_ix,
+                                &mut highlights,
                                 options,
                                 false,
                                 in_link,
@@ -545,8 +605,7 @@ where
                             &body[cursor..range.end],
                             cursor..range.end,
                             body,
-                            &highlight_delims,
-                            &mut highlight_ix,
+                            &mut highlights,
                             options,
                             false,
                             in_link,
@@ -558,8 +617,7 @@ where
                         &text,
                         range,
                         body,
-                        &highlight_delims,
-                        &mut highlight_ix,
+                        &mut highlights,
                         options,
                         in_code_block,
                         in_link,
@@ -603,8 +661,12 @@ where
                 }
             }
         }
+        if resume_highlight {
+            highlights.open(&mut out);
+        }
     }
 
+    highlights.close(&mut out);
     for formula in formulas_iter.filter(|f| f.kind == MathKind::Display) {
         let tex = formula.tex_in(body);
         push_display_math(
@@ -766,5 +828,25 @@ mod tests {
         assert!(html.contains("a == b == c"), "{html}");
         assert!(!html.contains("<mark> b </mark>"), "{html}");
         assert!(html.contains("==转义=="), "{html}");
+    }
+
+    #[test]
+    fn highlight_export_splits_at_crossing_inline_boundaries() {
+        for (source, expected) in [
+            (
+                "**==a** b==",
+                "<p><strong><mark>a</mark></strong><mark> b</mark></p>",
+            ),
+            (
+                "==**a== b**",
+                "<p><strong><mark>a</mark> b</strong></p>",
+            ),
+            (
+                "<span>==a</span> b==",
+                "<p><span><mark>a</mark></span><mark> b</mark></p>",
+            ),
+        ] {
+            assert_eq!(markdown_to_html(source, MarkdownOptions::all()), expected);
+        }
     }
 }
