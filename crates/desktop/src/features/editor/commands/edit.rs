@@ -63,12 +63,37 @@ impl EditorView {
         is_soft_break: bool,
         cx: &mut Context<Self>,
     ) {
+        self.replace_with_inner(
+            range,
+            text,
+            updated_table,
+            selection_override,
+            reveal_after,
+            is_soft_break,
+            false,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replace_with_inner(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        updated_table: Option<Range<usize>>,
+        selection_override: Option<Selection>,
+        reveal_after: bool,
+        is_soft_break: bool,
+        bypass_html_selection_guard: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.readonly {
             return;
         }
         let html_replacement;
-        let (range, text, selection_override) =
-            if let Some(block) = self.collapsed_html_selection_edit(&range) {
+        let (range, text, selection_override) = if !bypass_html_selection_guard
+            && let Some(block) = self.collapsed_html_selection_edit(&range)
+        {
                 let safe_edit = if range == self.editor.selection.range()
                     && block.start <= range.start
                     && range.end <= block.end
@@ -186,6 +211,10 @@ impl EditorView {
             text.len(),
         );
         self.editor.doc.edit(range.clone(), text, before, after);
+        if !self.editor.hits.is_empty() || self.editor.hit.is_some() {
+            self.editor.hits.clear();
+            self.editor.hit = None;
+        }
         if self.editor.parsed_generation == self.editor.generation {
             let line_delta = self.editor.doc.line_count() as isize - old_count as isize;
             self.editor.parsed.patch(
@@ -247,8 +276,10 @@ impl EditorView {
         }
         self.editor.invalidate_shapes_from(invalid_from);
         let large_plain = self.editor.is_large_plain_mode();
+        let mut prev_math_index = None;
         if !large_plain {
             if reparse_hard_break && self.editor.doc.len() <= SYNC_PARSE_LIMIT {
+                prev_math_index = Some(self.editor.parsed.math_index.clone());
                 let full_text = self.editor.doc.snapshot().to_string();
                 let guard_line = (!self.editor.source)
                     .then_some(self.editing_guard_line)
@@ -258,7 +289,9 @@ impl EditorView {
                 self.editor.parsed_revision = self.editor.doc.revision();
                 self.editor.parsed_generation = self.editor.generation;
             }
-            self.sync_parse_after_edit(cx);
+            if let Some(prev) = self.sync_parse_after_edit(cx) {
+                prev_math_index.get_or_insert(prev);
+            }
         }
         if !self.editor.source
             && self.editor.soft_break_line.is_none()
@@ -343,6 +376,10 @@ impl EditorView {
                 prev_top_offset,
                 after.head,
             );
+        }
+        // 公式重排依赖已与新文档同步的 `block_tree`、`heights` 与 `list`，必须在块树拼接完成后执行。
+        if let Some(prev_math_index) = prev_math_index {
+            self.relayout_math_for_index_change(&prev_math_index, cx);
         }
         let tw_auto_center =
             self.editor_settings.typewriter_mode && self.editor_settings.always_keep_caret_in_middle;
@@ -491,6 +528,49 @@ impl EditorView {
         }
         let nl = self.newline();
         Some((format!("{text}{nl}"), Selection::caret(range.start + text.len())))
+    }
+
+    /// 返回当前选区中的单行非空文本（超长或跨行返回 `None`），供查找浮条自动预填。
+    pub fn selected_single_line_text(&self) -> Option<String> {
+        let range = self.editor.selection.range();
+        if range.is_empty() || range.len() > 256 {
+            return None;
+        }
+        let text = self.editor.doc.slice(range);
+        (!text.contains(['\r', '\n'])).then_some(text)
+    }
+
+    /// 供文内查找替换执行单处或批量连续区间替换（绕过折叠 HTML 选区保护，单次调用对应一步撤销）。
+    pub fn replace_find_range(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        selection_override: Option<Selection>,
+        reveal_after: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.readonly {
+            return false;
+        }
+        let len = self.editor.doc.len();
+        if range.start > range.end
+            || range.end > len
+            || self.editor.doc.floor_boundary(range.start) != range.start
+            || self.editor.doc.floor_boundary(range.end) != range.end
+        {
+            return false;
+        }
+        self.replace_with_inner(
+            range,
+            replacement,
+            None,
+            selection_override,
+            reveal_after,
+            false,
+            true,
+            cx,
+        );
+        true
     }
 
     pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {

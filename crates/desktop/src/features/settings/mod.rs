@@ -589,7 +589,8 @@ impl SettingsView {
             | SettingId::ShowLiveLineNumbers
             | SettingId::ShowStatusBar
             | SettingId::ReadingSpeed
-            | SettingId::ShowToolbar => appearance_panel::render_appearance_item(self, id, cx),
+            | SettingId::ShowToolbar
+            | SettingId::SidebarHoverReveal => appearance_panel::render_appearance_item(self, id, cx),
             SettingId::StartupAction
             | SettingId::OutlineCollapsible
             | SettingId::DefaultExtension
@@ -624,8 +625,7 @@ impl SettingsView {
             | SettingId::ImagePreferRelative
             | SettingId::ImageAddDotSlash
             | SettingId::ImageAutoEscapeUrl => image_panel::render_image_item(self, id, cx),
-            SettingId::MdStrictMode
-            | SettingId::MdHeadingStyle
+            SettingId::MdHeadingStyle
             | SettingId::MdUlStyle
             | SettingId::MdOlStyle
             | SettingId::MdAutoLink

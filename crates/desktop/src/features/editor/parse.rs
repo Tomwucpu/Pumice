@@ -272,8 +272,7 @@ impl EditorView {
         let prev_opts = self.markdown_options;
         let prev_cfg = &self.markdown_settings;
 
-        let need_reparse = prev_opts.strict_mode != options.strict_mode
-            || prev_opts.auto_link != options.auto_link
+        let need_reparse = prev_opts.auto_link != options.auto_link
             || prev_opts.highlight != options.highlight
             || prev_opts.superscript != options.superscript
             || prev_opts.subscript != options.subscript
@@ -528,9 +527,13 @@ impl EditorView {
         cx.notify();
     }
 
-    pub(super) fn sync_parse_after_edit(&mut self, cx: &mut Context<Self>) {
+    /// 同步执行编辑后的轻量解析或全量解析，返回变更前的公式索引供调用方在 `block_tree` 与高度表同步后再触发公式重排。
+    pub(super) fn sync_parse_after_edit(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<pumice_core::MathDocIndex> {
         if self.editor.parsed_generation != self.editor.generation {
-            return;
+            return None;
         }
         let options = self.markdown_options;
         let guard_line = (!self.editor.source)
@@ -554,9 +557,8 @@ impl EditorView {
             let prev_math_index = self.editor.parsed.math_index.clone();
             self.editor.parsed = markdown;
             self.editor.parsed_revision = self.editor.doc.revision();
-            self.relayout_math_for_index_change(&prev_math_index, cx);
             cx.emit(EditorEvent::OutlineChanged(outline));
-            return;
+            return Some(prev_math_index);
         }
         let head = self.editor.selection.head;
         let line = self.editor.doc.line_at(head);
@@ -565,18 +567,19 @@ impl EditorView {
             .analysis()
             .and_then(|syntax| syntax.blocks_at_line(line).last())
         else {
-            return;
+            return None;
         };
         let (first_line, last_line) = (block.first_line, block.last_line);
         let start = self.editor.doc.line_start(first_line);
         let end = (self.editor.doc.line_end(last_line) + 1).min(len);
         if start >= end || end - start > SYNC_PARSE_LIMIT {
-            return;
+            return None;
         }
         let slice = self.editor.doc.slice(start..end);
         self.editor
             .parsed
             .merge_block_with(&slice, start..end, first_line, options);
+        None
     }
 
     pub(super) fn anchor_scroll_after_edit(

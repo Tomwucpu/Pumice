@@ -15,6 +15,7 @@ mod palette;
 mod quick_open;
 mod rename_modal;
 mod settings_window;
+mod sidebar_hover;
 mod table_modal;
 mod tabs_bar;
 mod titlebar;

@@ -1,4 +1,4 @@
-//! 编辑器右上角文内查找浮条。
+//! 编辑器右上角文内查找与替换浮条。
 
 use std::{
     ops::Range,
@@ -9,7 +9,7 @@ use std::{
 };
 
 use gpui::{prelude::*, *};
-use pumice_core::{FindOptions, Markdown, find_matches_with};
+use pumice_core::{FindOptions, Markdown, find_matches_with, overlaps_sorted_ranges};
 
 use super::{Workspace, files::TabId};
 use crate::ui::{
@@ -18,6 +18,7 @@ use crate::ui::{
 };
 
 const FIND_LIMIT: usize = 2000;
+const FIND_FIELD_H: f32 = 28.;
 
 /// 命中区间仅适用于发起查找时的标签、文档版本和显示模式。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,7 +29,7 @@ pub(super) struct FindDocument {
     pub source_mode: bool,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct FindRequest {
     pub document: FindDocument,
     pub query: String,
@@ -53,17 +54,34 @@ pub struct FindBarState {
     pub hits: Vec<Range<usize>>,
     pub current: usize,
     pub(super) result_for: Option<FindRequest>,
+    pub(super) pending_request: Option<FindRequest>,
     pub open: bool,
+    pub replace_open: bool,
     pub gen_id: usize,
     pub search_seq: u64,
     pub search_cancel: Arc<AtomicBool>,
     pub search_task: Option<Task<()>>,
     pub field: Entity<Field>,
+    pub replace_field: Entity<Field>,
+    pub last_query_version: u64,
+    pub pending_select_from: Option<usize>,
 }
 
 impl FindBarState {
     pub fn new(cx: &mut Context<Workspace>) -> Self {
-        let field = cx.new(|cx| Field::new("", cx).placeholder("在文档中查找（按回车搜索）").plain());
+        let field = cx.new(|cx| {
+            Field::new("", cx)
+                .placeholder("查找")
+                .plain()
+                .with_height(px(FIND_FIELD_H))
+        });
+        let replace_field = cx.new(|cx| {
+            Field::new("", cx)
+                .placeholder("替换为")
+                .plain()
+                .with_height(px(FIND_FIELD_H))
+        });
+        let last_query_version = field.read(cx).content_version();
         Self {
             submitted_query: None,
             options: FindOptions::default(),
@@ -71,28 +89,69 @@ impl FindBarState {
             hits: Vec::new(),
             current: 0,
             result_for: None,
+            pending_request: None,
             open: false,
+            replace_open: false,
             gen_id: 0,
             search_seq: 0,
             search_cancel: Arc::new(AtomicBool::new(false)),
             search_task: None,
             field,
+            replace_field,
+            last_query_version,
+            pending_select_from: None,
         }
     }
 
     fn cancel_pending(&mut self) {
         self.search_cancel.store(true, Ordering::Relaxed);
         self.search_task.take();
+        self.pending_request = None;
         self.search_seq = self.search_seq.wrapping_add(1);
     }
 
-    pub fn open(&mut self, window: &mut Window, cx: &mut Context<Workspace>) {
+    pub fn open(
+        &mut self,
+        with_replace: bool,
+        prefill: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
         if !self.open {
             self.gen_id += 1;
+            self.replace_open = with_replace;
+        } else if with_replace {
+            self.replace_open = true;
         }
         self.open = true;
+
+        if let Some(text) = prefill.filter(|s| !s.is_empty()) {
+            self.field.update(cx, |f, cx| f.set(text, cx));
+            self.last_query_version = self.field.read(cx).content_version();
+            self.submitted_query = Some(text.to_owned());
+        } else {
+            let current_text = self.field.read(cx).text();
+            self.submitted_query = (!current_text.is_empty()).then_some(current_text);
+        }
+
+        let has_query = !self.field.read(cx).text().is_empty();
+        if with_replace && has_query {
+            self.replace_field.update(cx, |f, cx| f.select_all(cx));
+            self.replace_field.read(cx).focus().focus(window);
+        } else {
+            self.field.update(cx, |f, cx| f.select_all(cx));
+            self.field.read(cx).focus().focus(window);
+        }
+    }
+
+    pub fn focus_find_field(&self, window: &mut Window, cx: &mut Context<Workspace>) {
         self.field.update(cx, |f, cx| f.select_all(cx));
         self.field.read(cx).focus().focus(window);
+    }
+
+    pub fn focus_replace_field(&self, window: &mut Window, cx: &mut Context<Workspace>) {
+        self.replace_field.update(cx, |f, cx| f.select_all(cx));
+        self.replace_field.read(cx).focus().focus(window);
     }
 
     pub(super) fn invalidate_results(&mut self) -> Option<TabId> {
@@ -106,6 +165,7 @@ impl FindBarState {
     pub fn clear_results(&mut self) {
         self.invalidate_results();
         self.submitted_query = None;
+        self.pending_select_from = None;
     }
 
     pub fn close(&mut self, cx: &mut Context<Workspace>) -> bool {
@@ -113,17 +173,22 @@ impl FindBarState {
             return false;
         }
         self.open = false;
+        self.replace_open = false;
         self.clear_results();
         self.field.update(cx, |f, cx| f.set("", cx));
+        self.last_query_version = self.field.read(cx).content_version();
+        self.replace_field.update(cx, |f, cx| f.set("", cx));
         true
     }
 
     pub fn reset(&mut self, cx: &mut Context<Workspace>) {
         self.clear_results();
         self.field.update(cx, |f, cx| f.set("", cx));
+        self.last_query_version = self.field.read(cx).content_version();
+        self.replace_field.update(cx, |f, cx| f.set("", cx));
     }
 
-    /// 收集实时模式下需要排除搜索命中的非空围栏开/闭行区间（供后台线程过滤）。
+    /// 收集实时模式下需要排除搜索命中的非空围栏开/闭行区间（供后台线程与全部替换共享）。
     pub fn collect_fenced_skip_lines(
         source_mode: bool,
         syntax: Option<&Markdown>,
@@ -156,32 +221,43 @@ impl FindBarState {
     ) -> Result<Vec<Range<usize>>, String> {
         let mut hits = find_matches_with(text, query, options, FIND_LIMIT)?;
         if !fenced_skip_lines.is_empty() {
-            hits.retain(|hit| {
-                let idx = fenced_skip_lines.partition_point(|r| r.end <= hit.start);
-                !fenced_skip_lines
-                    .get(idx)
-                    .is_some_and(|r| r.start <= hit.start && hit.start < r.end)
-            });
+            hits.retain(|hit| !overlaps_sorted_ranges(hit, fenced_skip_lines));
         }
         Ok(hits)
     }
 
-    /// 供后台搜索返回后回填 UI 状态，返回 `(hits, active_hit, first_offset)`。
+    /// 根据定位锚点从有序命中列表中选取目标索引（找不到时回绕到 `0`）。
+    pub(super) fn pick_hit_index(hits: &[Range<usize>], anchor: Option<usize>) -> usize {
+        if hits.is_empty() {
+            return 0;
+        }
+        match anchor {
+            Some(offset) => {
+                let idx = hits.partition_point(|h| h.start < offset);
+                if idx < hits.len() { idx } else { 0 }
+            }
+            None => 0,
+        }
+    }
+
+    /// 供后台搜索返回后回填 UI 状态，返回 `(hits, active_hit, target_offset)`。
     pub(super) fn apply_async_result(
         &mut self,
         request: FindRequest,
         result: Result<Vec<Range<usize>>, String>,
     ) -> (Vec<Range<usize>>, Option<usize>, Option<usize>) {
         self.search_task.take();
+        self.pending_request = None;
         self.result_for = Some(request);
+        let anchor = self.pending_select_from.take();
         match result {
             Ok(hits) => {
                 self.error = None;
+                self.current = Self::pick_hit_index(&hits, anchor);
                 self.hits = hits.clone();
-                self.current = 0;
-                let active = (!self.hits.is_empty()).then_some(0);
-                let first_offset = self.hits.first().map(|h| h.start);
-                (hits, active, first_offset)
+                let active = (!self.hits.is_empty()).then_some(self.current);
+                let target_offset = self.hits.get(self.current).map(|h| h.start);
+                (hits, active, target_offset)
             }
             Err(err) => {
                 self.error = Some(err);
@@ -210,20 +286,33 @@ impl FindBarState {
         Some((self.current, self.hits[self.current].start))
     }
 
-    pub fn render(&self, pane_width: f32, entity: &Entity<Workspace>, cx: &App) -> Option<AnyElement> {
+    pub fn render(
+        &self,
+        pane_width: f32,
+        readonly: bool,
+        entity: &Entity<Workspace>,
+        cx: &App,
+    ) -> Option<AnyElement> {
         if !self.open {
             return None;
         }
         let theme = *cx.theme();
-        let owner_key = entity.clone();
+        let owner_esc = entity.clone();
+        let owner_toggle = entity.clone();
+        let owner_find_key = entity.clone();
+        let owner_replace_key = entity.clone();
         let owner_case = entity.clone();
         let owner_word = entity.clone();
         let owner_regex = entity.clone();
         let owner_prev = entity.clone();
         let owner_next = entity.clone();
         let owner_close = entity.clone();
+        let owner_replace = entity.clone();
+        let owner_replace_all = entity.clone();
 
         let has_error = self.error.is_some();
+        let has_query = !self.field.read(cx).text().is_empty();
+        let replace_open = self.replace_open;
         let count_text = if has_error {
             "正则错误".to_string()
         } else if self.result_for.is_none() {
@@ -234,36 +323,31 @@ impl FindBarState {
             format!("{}/{}", self.current + 1, self.hits.len())
         };
 
-        let width = (pane_width - 24.).clamp(1., 420.);
-        let compact = width < 330.;
-        let bar = div()
-            .id("find-bar")
-            .min_h(px(metrics::FIND_H))
-            .w(px(width))
-            .when(compact, |el| el.flex_wrap().py(px(5.)))
-            .px(px(10.))
-            .rounded(px(9.))
-            .bg(theme.surfaces.window_bg)
-            .border_1()
-            .border_color(if has_error {
-                theme.accent.danger
-            } else {
-                theme.borders.subtle
-            })
-            .shadow(theme.shadow_find_bar())
+        let width = (pane_width - 24.).clamp(1., 440.);
+        let compact = width < 350.;
+
+        let find_row = div()
+            .w_full()
+            .min_h(px(FIND_FIELD_H))
             .flex()
             .items_center()
+            .when(compact, |el| el.flex_wrap())
             .gap(px(4.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "enter" {
+                let key = event.keystroke.key.as_str();
+                if key == "enter" {
                     let forward = !event.keystroke.modifiers.shift;
-                    owner_key.update(cx, |this, cx| {
+                    owner_find_key.update(cx, |this, cx| {
                         this.submit_or_step_find(forward, window, cx);
                     });
                     cx.stop_propagation();
-                } else if event.keystroke.key == "escape" {
-                    owner_key.update(cx, |this, cx| this.close_find(window, cx));
+                } else if key == "tab" && !event.keystroke.modifiers.shift && replace_open {
+                    owner_find_key.update(cx, |this, cx| {
+                        this.find.focus_replace_field(window, cx);
+                    });
+                    cx.stop_propagation();
+                } else if key == "escape" {
+                    owner_find_key.update(cx, |this, cx| this.close_find(window, cx));
                     cx.stop_propagation();
                 }
             })
@@ -351,6 +435,144 @@ impl FindBarState {
                     }),
             );
 
+        let replace_disabled = readonly || self.hits.is_empty() || has_error;
+        let replace_all_disabled = readonly || !has_query || has_error;
+        let replace_tip = if readonly {
+            "只读模式下无法替换"
+        } else {
+            "替换当前 (Enter)"
+        };
+        let replace_all_tip = if readonly {
+            "只读模式下无法替换"
+        } else {
+            "全部替换 (Ctrl+Alt+Enter)"
+        };
+
+        let replace_row = div()
+            .w_full()
+            .min_h(px(FIND_FIELD_H))
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                let key = event.keystroke.key.as_str();
+                let mods = event.keystroke.modifiers;
+                if key == "enter" {
+                    let all = mods.control && (mods.alt || mods.shift);
+                    owner_replace_key.update(cx, |this, cx| {
+                        if all {
+                            this.replace_all_find(window, cx);
+                        } else {
+                            this.replace_current_find(window, cx);
+                        }
+                    });
+                    cx.stop_propagation();
+                } else if key == "tab" && mods.shift {
+                    owner_replace_key.update(cx, |this, cx| {
+                        this.find.focus_find_field(window, cx);
+                    });
+                    cx.stop_propagation();
+                } else if key == "escape" {
+                    owner_replace_key.update(cx, |this, cx| this.close_find(window, cx));
+                    cx.stop_propagation();
+                }
+            })
+            .child(
+                div()
+                    .w(px(15.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icons::icon(icons::REPLACE, 14., theme.text.muted)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(60.))
+                    .child(self.replace_field.clone()),
+            )
+            .child(
+                IconButton::new("find-replace-one", icons::REPLACE)
+                    .size(IconButtonSize::Sm)
+                    .icon_size(16.)
+                    .disabled(replace_disabled)
+                    .tooltip(replace_tip)
+                    .on_click(move |_, window, cx| {
+                        owner_replace.update(cx, |this, cx| {
+                            this.replace_current_find(window, cx);
+                        });
+                    }),
+            )
+            .child(
+                IconButton::new("find-replace-all", icons::REPLACE_ALL)
+                    .size(IconButtonSize::Sm)
+                    .icon_size(16.)
+                    .disabled(replace_all_disabled)
+                    .tooltip(replace_all_tip)
+                    .on_click(move |_, window, cx| {
+                        owner_replace_all.update(cx, |this, cx| {
+                            this.replace_all_find(window, cx);
+                        });
+                    }),
+            );
+
+        let bar = div()
+            .id("find-bar")
+            .min_h(px(metrics::FIND_H))
+            .w(px(width))
+            .px(px(8.))
+            .py(px(5.))
+            .rounded(px(9.))
+            .bg(theme.surfaces.window_bg)
+            .border_1()
+            .border_color(if has_error {
+                theme.accent.danger
+            } else {
+                theme.borders.subtle
+            })
+            .shadow(theme.shadow_find_bar())
+            .flex()
+            .items_start()
+            .gap(px(4.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    owner_esc.update(cx, |this, cx| this.close_find(window, cx));
+                    cx.stop_propagation();
+                }
+            })
+            .child(
+                div().pt(px(2.)).flex_shrink_0().child(
+                    IconButton::new(
+                        "find-toggle-replace",
+                        if replace_open {
+                            icons::CHEVRON_DOWN
+                        } else {
+                            icons::CHEVRON_RIGHT
+                        },
+                    )
+                    .size(IconButtonSize::Sm)
+                    .icon_size(11.)
+                    .tooltip(if replace_open { "收起替换" } else { "展开替换" })
+                    .on_click(move |_, window, cx| {
+                        owner_toggle.update(cx, |this, cx| {
+                            this.toggle_find_replace(window, cx);
+                        });
+                    }),
+                ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(find_row)
+                    .when(replace_open, |el| el.child(replace_row)),
+            );
+
         Some(
             div()
                 .absolute()
@@ -369,7 +591,7 @@ impl FindBarState {
 
 #[cfg(test)]
 mod tests {
-    use super::{FindDocument, FindOptions, FindRequest, TabId};
+    use super::{FindBarState, FindDocument, FindOptions, FindRequest, TabId};
 
     #[test]
     fn find_result_matches_only_its_document_and_search() {
@@ -416,5 +638,16 @@ mod tests {
                 ..request.options
             },
         ));
+    }
+
+    #[test]
+    fn pick_hit_index_advances_from_anchor_and_wraps() {
+        let hits = vec![2..5, 10..13, 20..23];
+        assert_eq!(FindBarState::pick_hit_index(&hits, None), 0);
+        assert_eq!(FindBarState::pick_hit_index(&hits, Some(0)), 0);
+        assert_eq!(FindBarState::pick_hit_index(&hits, Some(6)), 1);
+        assert_eq!(FindBarState::pick_hit_index(&hits, Some(10)), 1);
+        assert_eq!(FindBarState::pick_hit_index(&hits, Some(21)), 0);
+        assert_eq!(FindBarState::pick_hit_index(&[], Some(10)), 0);
     }
 }

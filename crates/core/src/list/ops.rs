@@ -3014,7 +3014,7 @@ pub fn plan_list_format_toggle(
     target_kind: ListItemKind,
     opts: EditOptions,
     nl: &str,
-) -> (EditPlan, bool) {
+) -> EditPlan {
     let doc = ListDoc::parse_around(text, sel.range());
     let lines = &doc.lines;
     let r = sel.range();
@@ -3064,7 +3064,7 @@ pub fn plan_list_format_toggle(
             && doc.find_parent_item(target_indices[0]).is_none()
             && let Some(plan) = plan_empty_item_enter(text, sel, opts.clone(), nl)
         {
-            return (plan, true);
+            return plan;
         }
 
         // 所有目标项均为一级项（`indent_cols == 0`）：拆为独立段落（`\n\n`），提升子项并保障空项可见。
@@ -3079,7 +3079,7 @@ pub fn plan_list_format_toggle(
                 ListFormatCtx::new(opts.indent, opts.ol_style, nl),
             )
         {
-            return (to_edit_plan(edit), true);
+            return to_edit_plan(edit);
         }
 
         // 嵌套项或跨块选区逐行取消。保留已有分隔与字面块，并同步左移有效的子项。
@@ -3140,15 +3140,12 @@ pub fn plan_list_format_toggle(
             out.push('\r');
         }
         let caret = tracked_caret.unwrap_or(span_start + out.len());
-        return (
-            EditPlan {
-                range: span_start..span_end,
-                replacement: out,
-                selection: Selection::caret(caret),
-                expand_owner: None,
-            },
-            true,
-        );
+        return EditPlan {
+            range: span_start..span_end,
+            replacement: out,
+            selection: Selection::caret(caret),
+            expand_owner: None,
+        };
     }
 
     // 分支 B：应用或切换列表类型（支持无序 ↔ 有序互转按新内容列同步平移子项缩进）。
@@ -3283,15 +3280,12 @@ pub fn plan_list_format_toggle(
     }
 
     let caret = tracked_caret.unwrap_or(span_start + result.len());
-    (
-        EditPlan {
-            range: span_start..span_end,
-            replacement: result,
-            selection: Selection::caret(caret),
-            expand_owner: None,
-        },
-        false,
-    )
+    EditPlan {
+        range: span_start..span_end,
+        replacement: result,
+        selection: Selection::caret(caret),
+        expand_owner: None,
+    }
 }
 
 /// 供 `enter.rs` 复用：按所属列表项前缀构造同级下一个列表项的行首前缀。

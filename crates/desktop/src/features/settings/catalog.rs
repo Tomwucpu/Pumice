@@ -15,6 +15,7 @@ pub enum SettingId {
     ShowStatusBar,
     ReadingSpeed,
     ShowToolbar,
+    SidebarHoverReveal,
     // 文件
     StartupAction,
     OutlineCollapsible,
@@ -53,7 +54,6 @@ pub enum SettingId {
     ImageAddDotSlash,
     ImageAutoEscapeUrl,
     // Markdown — 1. Markdown 语法偏好
-    MdStrictMode,
     MdHeadingStyle,
     MdUlStyle,
     MdOlStyle,
@@ -281,6 +281,27 @@ pub const CATALOG: &[SettingMeta] = &[
             "格式栏",
             "浮动",
             "胶囊",
+        ],
+    },
+    SettingMeta {
+        id: SettingId::SidebarHoverReveal,
+        section: SettingsSection::Appearance,
+        group: "侧边栏",
+        title: "收起侧边栏时悬停左侧显示",
+        detail: "侧边栏隐藏时，将鼠标移至窗口左边缘自动以浮层方式展开，不挤压正文区域",
+        keywords: &[
+            "sidebar",
+            "hover",
+            "overlay",
+            "drawer",
+            "auto",
+            "collapse",
+            "侧边栏",
+            "悬停",
+            "悬浮",
+            "自动展开",
+            "收起",
+            "左边缘",
         ],
     },
     // ── 文件 ──
@@ -628,22 +649,6 @@ pub const CATALOG: &[SettingMeta] = &[
     },
     // ── Markdown ──
     // 1. Markdown 语法偏好
-    SettingMeta {
-        id: SettingId::MdStrictMode,
-        section: SettingsSection::Markdown,
-        group: "Markdown 语法偏好",
-        title: "严格模式",
-        detail: "严格遵循 CommonMark/GFM 侧翼规则，插入或转换块级元素时自动补齐空行分隔",
-        keywords: &[
-            "strict",
-            "strict mode",
-            "commonmark",
-            "syntax",
-            "严格模式",
-            "语法偏好",
-            "空行",
-        ],
-    },
     SettingMeta {
         id: SettingId::MdHeadingStyle,
         section: SettingsSection::Markdown,
@@ -1273,5 +1278,9 @@ mod tests {
         assert!(line_num_hits
             .iter()
             .any(|g| g.items.contains(&SettingId::ShowLiveLineNumbers)));
+        let hover_hits = search_settings("侧边栏 悬停");
+        assert!(hover_hits
+            .iter()
+            .any(|g| g.items.contains(&SettingId::SidebarHoverReveal)));
     }
 }

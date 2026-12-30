@@ -287,7 +287,6 @@ impl WindowSession {
             remap_cjk_punctuation: md.remap_cjk_punctuation,
             indent: self.settings.editor.indent_options(),
             default_line_ending: self.settings.editor.default_line_ending.into(),
-            strict_mode: md.strict_mode,
             heading_style: md.heading_style.into(),
             ul_style: md.ul_style.into(),
             ol_style: md.ol_style.into(),

@@ -636,7 +636,7 @@ fn line_ending_and_pretty_indent_apply_to_new_docs_and_preserve_existing() {
 }
 
 #[test]
-fn markdown_syntax_prefs_strict_mode_auto_link_alert_and_default_code_lang() {
+fn markdown_syntax_prefs_auto_link_alert_and_default_code_lang() {
     use pumice_core::{HeadingStyle, OrderedListStyle, Style, UnorderedListStyle};
 
     // 1. 4 种标题样式生成与 ATX 后缀剥离
@@ -707,7 +707,7 @@ fn markdown_syntax_prefs_strict_mode_auto_link_alert_and_default_code_lang() {
     );
     assert_eq!(ol_enter.replacement, "\n1. ");
 
-    // 3. 严格模式：关闭 CJK 标点侧翼补扫 + 块级转换补空行分隔
+    // 3. CJK 标点侧翼加粗兼容
     let cjk_emph = "测试**加粗！**后续";
     assert!(
         Markdown::parse_with(cjk_emph, MarkdownOptions::default())
@@ -715,33 +715,6 @@ fn markdown_syntax_prefs_strict_mode_auto_link_alert_and_default_code_lang() {
             .iter()
             .any(|s| s.style == Style::Strong)
     );
-    assert!(
-        !Markdown::parse_with(
-            cjk_emph,
-            MarkdownOptions {
-                strict_mode: true,
-                ..MarkdownOptions::default()
-            }
-        )
-        .styles
-        .iter()
-        .any(|s| s.style == Style::Strong)
-    );
-    let tight = "前段\n目标\n后段";
-    let target_pos = tight.find("目标").unwrap();
-    let strict_plan = plan_format_with(
-        tight,
-        Selection::caret(target_pos),
-        &Markdown::parse(tight),
-        FormatCmd::Heading(2),
-        EditOptions {
-            strict_mode: true,
-            ..EditOptions::default()
-        },
-    );
-    let mut strict_out = tight.to_owned();
-    strict_out.replace_range(strict_plan.range, &strict_plan.replacement);
-    assert_eq!(strict_out, "前段\n\n## 目标\n\n后段");
 
     // 4. 自动链接（含 mailto:）与警报框开关
     let link_src = "访问 https://example.com 或 mailto:hi@typora.io";

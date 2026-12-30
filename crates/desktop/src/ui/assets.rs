@@ -102,6 +102,8 @@ icons! {
     "icons/case-sensitive.svg" => "case-sensitive.svg",
     "icons/whole-word.svg" => "whole-word.svg",
     "icons/regex.svg" => "regex.svg",
+    "icons/replace.svg" => "replace.svg",
+    "icons/replace-all.svg" => "replace-all.svg",
     "icons/copy.svg" => "copy.svg",
     "icons/maximize-2.svg" => "maximize-2.svg",
     "icons/menu.svg" => "menu.svg",

@@ -439,6 +439,10 @@ impl TabsBarState {
         self.menu.take().is_some()
     }
 
+    pub fn is_dragging(&self) -> bool {
+        self.drag.tab().is_some()
+    }
+
     pub fn cancel_drag(&mut self) -> bool {
         let had = std::mem::take(&mut self.drag).tab().is_some();
         if had {

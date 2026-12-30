@@ -66,8 +66,6 @@ pub struct EditOptions {
     pub indent: IndentOptions,
     /// 新文件的默认换行符（`Default` 为 `Lf` 以保持现有纯单测预期；存储层默认 `Crlf`）。
     pub default_line_ending: LineEnding,
-    /// 严格模式（插入或转换块级元素时自动补齐空行分隔）。
-    pub strict_mode: bool,
     /// 标题生成样式。
     pub heading_style: HeadingStyle,
     /// 无序列表标记样式。
@@ -100,7 +98,6 @@ impl Default for EditOptions {
             remap_cjk_punctuation: true,
             indent: IndentOptions::default(),
             default_line_ending: LineEnding::Lf,
-            strict_mode: false,
             heading_style: HeadingStyle::Atx,
             ul_style: UnorderedListStyle::Dash,
             ol_style: OrderedListStyle::Increment,

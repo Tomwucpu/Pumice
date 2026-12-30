@@ -100,6 +100,7 @@ impl ViewMenuState {
         let e_file_list = entity.clone();
         let e_file_tree = entity.clone();
         let e_search = entity.clone();
+        let e_replace = entity.clone();
         // 组 2：编辑模式
         let e_source = entity.clone();
         let e_readonly = entity.clone();
@@ -178,6 +179,18 @@ impl ViewMenuState {
                             this.close_view_menu(cx);
                             this.sidebar.update(cx, |sb, cx| sb.open_search(window, cx));
                             this.sync_overlay_blocks(cx);
+                        });
+                    }),
+            )
+            .child(
+                MenuItem::new("vm-replace", "查找和替换")
+                    .disabled(!props.has_doc)
+                    .checkmark(false)
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::ViewReplace))
+                    .on_click(move |_, window, cx| {
+                        e_replace.update(cx, |this, cx| {
+                            this.close_view_menu(cx);
+                            this.open_find(true, window, cx);
                         });
                     }),
             )

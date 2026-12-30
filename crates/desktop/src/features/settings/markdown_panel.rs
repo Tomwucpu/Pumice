@@ -1,4 +1,4 @@
-//! Markdown 设置分组渲染（6 张 Winc 卡片、28 项设置，单行构建器供分类视图与跨分组搜索视图共用）。
+//! Markdown 设置分组渲染（6 张 Winc 卡片、27 项设置，单行构建器供分类视图与跨分组搜索视图共用）。
 
 use std::time::Instant;
 
@@ -219,15 +219,6 @@ pub(super) fn render_markdown_item(
 
     match id {
         // ── 1. Markdown 语法偏好 ──
-        SettingId::MdStrictMode => toggle_switch_row(
-            view,
-            "md-strict-mode-switch",
-            "严格模式",
-            "严格遵循 CommonMark/GFM 侧翼规则，插入或转换块级元素时自动补齐空行分隔",
-            md.strict_mode,
-            cx,
-            |m| m.strict_mode = !m.strict_mode,
-        ),
         SettingId::MdHeadingStyle => render_select_setting(
             view,
             "标题样式",

@@ -529,9 +529,12 @@ impl SidebarView {
     }
 
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let before = self.settings.clone();
-        self.ensure_visible();
-        self.emit_settings_change(before, cx);
+        // 已处于浮层展开态时保持浮层搜索，不强行挤占正文布局；完全收起态则正常展开侧边栏。
+        if !self.visible && !self.floating {
+            let before = self.settings.clone();
+            self.ensure_visible();
+            self.emit_settings_change(before, cx);
+        }
         let was_open = self.state.search_open;
         self.state.search_open = true;
         self.state

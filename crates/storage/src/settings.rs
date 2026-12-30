@@ -643,7 +643,6 @@ pub enum MermaidTheme {
 #[serde(default)]
 pub struct MarkdownSettings {
     // 1. 语法偏好
-    pub strict_mode: bool,
     pub heading_style: HeadingStyle,
     pub ul_style: UnorderedListStyle,
     pub ol_style: OrderedListStyle,
@@ -692,7 +691,6 @@ pub struct MarkdownSettings {
 impl Default for MarkdownSettings {
     fn default() -> Self {
         Self {
-            strict_mode: false,
             heading_style: HeadingStyle::Atx,
             ul_style: UnorderedListStyle::Dash,
             ol_style: OrderedListStyle::Increment,
@@ -734,7 +732,6 @@ impl MarkdownSettings {
     /// 转换为核心解析选项 `pumice_core::MarkdownOptions`。
     pub fn to_core_options(&self) -> pumice_core::MarkdownOptions {
         pumice_core::MarkdownOptions {
-            strict_mode: self.strict_mode,
             auto_link: self.enable_auto_link,
             highlight: self.enable_highlight,
             superscript: self.enable_superscript,
@@ -928,6 +925,8 @@ pub struct SidebarSettings {
     pub tree_filter_patterns: Vec<String>,
     pub library_filter_mode: LibraryFilterMode,
     pub library_filter_patterns: Vec<String>,
+    /// 侧边栏收起时，鼠标移至窗口左侧边缘自动浮层展开（默认关闭）。
+    pub hover_reveal: bool,
 }
 
 impl Default for SidebarSettings {
@@ -948,6 +947,7 @@ impl Default for SidebarSettings {
             tree_filter_patterns: Vec::new(),
             library_filter_mode: LibraryFilterMode::Supported,
             library_filter_patterns: Vec::new(),
+            hover_reveal: false,
         }
     }
 }
@@ -1044,7 +1044,6 @@ struct RawSettings {
 #[derive(Deserialize)]
 #[serde(default)]
 struct RawMarkdownSettings {
-    strict_mode: bool,
     heading_style: HeadingStyle,
     ul_style: UnorderedListStyle,
     ol_style: OrderedListStyle,
@@ -1091,7 +1090,6 @@ impl Default for RawMarkdownSettings {
     fn default() -> Self {
         let d = MarkdownSettings::default();
         Self {
-            strict_mode: d.strict_mode,
             heading_style: d.heading_style,
             ul_style: d.ul_style,
             ol_style: d.ol_style,
@@ -1190,7 +1188,6 @@ impl From<RawSettings> for Settings {
             always_keep_caret_in_middle: raw.editor.always_keep_caret_in_middle,
         };
         let markdown = MarkdownSettings {
-            strict_mode: raw.markdown.strict_mode,
             heading_style: raw.markdown.heading_style,
             ul_style: raw.markdown.ul_style,
             ol_style: raw.markdown.ol_style,
@@ -1246,6 +1243,7 @@ mod tests {
         assert_eq!(legacy.appearance, Appearance::Dark);
         assert_eq!(legacy.images, ImageSettings::default());
         assert_eq!(legacy.sidebar, SidebarSettings::default());
+        assert!(!legacy.sidebar.hover_reveal);
         assert_eq!(legacy.markdown, MarkdownSettings::default());
         assert_eq!(legacy.file, FileSettings::default());
         assert_eq!(legacy.display, AppearanceSettings::default());
@@ -1384,6 +1382,7 @@ mod tests {
                 tree_filter_patterns: vec!["*.txt".into()],
                 library_filter_mode: LibraryFilterMode::Custom,
                 library_filter_patterns: vec!["!draft-*.md".into()],
+                hover_reveal: true,
             },
             window: WindowSettings {
                 width: 1400.0,
@@ -1391,7 +1390,6 @@ mod tests {
                 maximized: true,
             },
             markdown: MarkdownSettings {
-                strict_mode: true,
                 heading_style: HeadingStyle::VariableWidthSetext,
                 ul_style: UnorderedListStyle::Asterisk,
                 ol_style: OrderedListStyle::FixedOne,
@@ -1599,8 +1597,12 @@ mod tests {
     #[test]
     fn markdown_settings_defaults_clamp_snake_case_and_core_conversion() {
         let def = MarkdownSettings::default();
-        assert!(!def.strict_mode);
         assert_eq!(def.heading_style, HeadingStyle::Atx);
+        // 旧版 settings.json 中残留的 `strict_mode` 字段应被静默忽略，保持向后兼容。
+        let legacy: Settings =
+            serde_json::from_str(r#"{"markdown":{"strict_mode":true,"enable_highlight":true}}"#)
+                .unwrap();
+        assert!(legacy.markdown.enable_highlight);
         assert_eq!(def.ul_style, UnorderedListStyle::Dash);
         assert_eq!(def.ol_style, OrderedListStyle::Increment);
         assert!(def.enable_auto_link);

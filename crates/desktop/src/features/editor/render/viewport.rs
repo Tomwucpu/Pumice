@@ -389,6 +389,7 @@ impl EditorView {
                             target_y: goal_y,
                             target_item: None,
                             target_bias_y: 0.0,
+                            target_center_offset: None,
                             started: now,
                             duration: anim::FOLD,
                         });
@@ -427,10 +428,16 @@ impl EditorView {
         }
         if let Some(scroll_anim) = self.editor.scroll_anim.clone() {
             let max_scroll = self.editor.estimated_max_scroll(viewport_h);
+            let live_bias_y = scroll_anim
+                .target_item
+                .zip(scroll_anim.target_center_offset)
+                .and_then(|(item, off)| self.measured_in_item_center_y(item, off))
+                .map(|center| center - viewport_h * 0.5)
+                .unwrap_or(scroll_anim.target_bias_y);
             let live_target_y = scroll_anim
                 .target_item
                 .and_then(|item| self.editor.estimated_item_top(item))
-                .map(|y| (y + scroll_anim.target_bias_y).clamp(0.0, max_scroll))
+                .map(|y| (y + live_bias_y).clamp(0.0, max_scroll))
                 .unwrap_or(scroll_anim.target_y);
             let (cur_y, running) = scroll_anim.sample_to(now, live_target_y);
             let offset = self.editor.list_offset_for_estimated_y(cur_y);
@@ -441,7 +448,8 @@ impl EditorView {
             } else {
                 self.editor.scroll_anim = None;
                 if let Some(target_item) = scroll_anim.target_item
-                    && scroll_anim.target_bias_y.abs() <= 0.5
+                    && scroll_anim.target_center_offset.is_none()
+                    && live_bias_y.abs() <= 0.5
                 {
                     let final_offset =
                         self.editor.clamped_top_scroll_offset(target_item, viewport_h);

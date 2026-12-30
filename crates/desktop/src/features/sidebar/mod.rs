@@ -44,6 +44,8 @@ pub enum SidebarEvent {
     Toast(String),
     Notice(String),
     FocusEditor,
+    /// 侧栏收起时释放残留焦点（仅当焦点仍在侧栏、搜索框或刚取消的行内输入框时交还编辑区）。
+    BlurToEditor(Option<FocusHandle>),
 }
 
 /// 记录一次侧栏操作的前后值，避免把窗口内未修改的旧设置一并提交。
@@ -83,6 +85,7 @@ impl SidebarSettingsChange {
             tree_filter_patterns,
             library_filter_mode,
             library_filter_patterns,
+            hover_reveal,
         );
     }
 }
@@ -96,11 +99,14 @@ pub struct SidebarView {
     pub default_extension: String,
     pub remember_recent: bool,
     pub visible: bool,
+    /// 侧边栏处于收起态（`!visible`）时是否正以左边缘悬停浮层展开。
+    pub floating: bool,
     pub show_outline: bool,
     pub tab_from: usize,
     pub generation: usize,
     pub modal_busy: bool,
     width_visibility: anim::Tween,
+    floating_visibility: anim::Tween,
     _child_subs: [Subscription; 2],
 }
 
@@ -135,11 +141,13 @@ impl SidebarView {
             default_extension,
             remember_recent,
             visible,
+            floating: false,
             show_outline,
             tab_from: usize::from(show_outline),
             generation: 0,
             modal_busy: false,
             width_visibility: anim::Tween::settled(if visible { 1. } else { 0. }, anim::SIDEBAR),
+            floating_visibility: anim::Tween::settled(0., anim::SIDEBAR),
             _child_subs: [outline_sub, search_sub],
         };
 
@@ -213,15 +221,102 @@ impl SidebarView {
         self.width_visibility.is_running()
     }
 
-    /// 窗口每帧先采样，标题栏、侧栏和分屏共用同一个宽度。
+    pub fn is_floating_animating(&self) -> bool {
+        self.floating_visibility.is_running()
+    }
+
+    /// 是否需要以浮层形式挂载渲染（含滑出收起过渡帧）。
+    pub fn is_floating_rendered(&self) -> bool {
+        !self.visible && (self.floating || self.floating_visibility.value() > 0.001)
+    }
+
+    /// 窗口每帧先采样，标题栏、侧栏和分屏共用同一个固定占位宽度。
     pub fn sample_width(&mut self, now: Instant) -> f32 {
         self.width_visibility.advance(now);
         self.state.width * self.width_visibility.value()
     }
 
-    /// 当前侧栏是否可见且停留在「大纲」页（非跨文件检索态）。
+    /// 采样浮层展开/收起进度（`0.0..=1.0`）。
+    pub fn sample_floating_progress(&mut self, now: Instant) -> f32 {
+        self.floating_visibility.advance(now);
+        if self.visible {
+            0.0
+        } else {
+            self.floating_visibility.value().clamp(0.0, 1.0)
+        }
+    }
+
+    /// 当前侧栏是否存在会阻止浮层自动收起的交互状态。
+    /// 仅保留可能伸出侧栏矩形的菜单、拖拽调宽及系统原生弹窗；搜索与行内编辑均随鼠标移出自动收起。
+    pub fn has_floating_interaction_lock(&self) -> bool {
+        self.state.context_menu.is_some()
+            || self.state.footer_menu_open
+            || self.state.resizing.is_some()
+            || self.modal_busy
+    }
+
+    /// 判断侧栏本身、搜索输入框或行内重命名/新建输入框是否正持有键盘焦点。
+    pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.state.focus.contains_focused(window, cx)
+            || self.state.search_field.read(cx).focus().is_focused(window)
+            || self
+                .state
+                .inline_edit
+                .as_ref()
+                .is_some_and(|e| e.field().read(cx).focus().is_focused(window))
+    }
+
+    /// 控制收起态下的悬停浮层展开或收起。
+    pub fn set_floating(&mut self, open: bool, instant: bool, cx: &mut Context<Self>) {
+        if open && self.visible {
+            return;
+        }
+        let target = if open { 1. } else { 0. };
+        let changed = self.floating != open
+            || (instant && (self.floating_visibility.value() - target).abs() > 0.001);
+        self.floating = open;
+        self.floating_visibility
+            .set_target(target, Instant::now(), instant);
+        if !changed {
+            return;
+        }
+        if open {
+            if self.show_outline && !self.state.search_open {
+                self.outline.update(cx, |o, cx| o.wake_for_visible(cx));
+            }
+        } else {
+            let cleared_inline_focus = self.reset_hidden_transient_state(cx);
+            cx.emit(SidebarEvent::BlurToEditor(cleared_inline_focus));
+        }
+        cx.notify();
+    }
+
+    /// 当前侧栏是否可见（固定或浮层）且停留在「大纲」页（非跨文件检索态）。
     pub fn is_outline_visible(&self) -> bool {
-        self.visible && self.show_outline && !self.state.search_open
+        (self.visible || self.floating) && self.show_outline && !self.state.search_open
+    }
+
+    fn reset_hidden_transient_state(&mut self, cx: &mut Context<Self>) -> Option<FocusHandle> {
+        self.state.hovered = false;
+        self.state.footer_hovered = false;
+        self.state.clear_hover();
+        self.state.scroll.reset();
+        self.state.footer_menu_scroll.reset();
+        self.state.search_expand.set_target(
+            if self.state.search_open { 1.0 } else { 0.0 },
+            Instant::now(),
+            true,
+        );
+        let cleared_inline_focus = self
+            .state
+            .inline_edit
+            .take()
+            .map(|edit| edit.field().read(cx).focus().clone());
+        self.close_context_menu(cx);
+        self.set_footer_menu_open(false, cx);
+        self.state.reset_footer_hidden();
+        self.outline.update(cx, |o, cx| o.clear_hover(cx));
+        cleared_inline_focus
     }
 
     pub fn toggle_visible(&mut self, cx: &mut Context<Self>) {
@@ -229,22 +324,17 @@ impl SidebarView {
         self.generation += 1;
         self.visible = !self.visible;
         self.settings.visible = self.visible;
+        if self.visible {
+            self.floating = false;
+            self.floating_visibility.set_target(0., Instant::now(), true);
+        } else {
+            self.floating = false;
+            self.floating_visibility.set_target(0., Instant::now(), true);
+        }
         self.width_visibility.set_target(if self.visible { 1. } else { 0. }, Instant::now(), false);
         if !self.visible {
-            self.state.hovered = false;
-            self.state.footer_hovered = false;
-            self.state.clear_hover();
-            self.state.scroll.reset();
-            self.state.footer_menu_scroll.reset();
-            self.state.search_expand.set_target(
-                if self.state.search_open { 1.0 } else { 0.0 },
-                Instant::now(),
-                true,
-            );
-            self.close_context_menu(cx);
-            self.set_footer_menu_open(false, cx);
-            self.state.reset_footer_hidden();
-            self.outline.update(cx, |o, cx| o.clear_hover(cx));
+            let cleared_inline_focus = self.reset_hidden_transient_state(cx);
+            cx.emit(SidebarEvent::BlurToEditor(cleared_inline_focus));
         } else if self.show_outline && !self.state.search_open {
             self.outline.update(cx, |o, cx| o.wake_for_visible(cx));
         }
@@ -280,7 +370,7 @@ impl SidebarView {
     }
 
     pub fn dismiss_search(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.state.search_open {
+        if (self.visible || self.floating) && self.state.search_open {
             self.close_search(cx);
             return true;
         }
@@ -323,7 +413,9 @@ impl SidebarView {
         if !self.visible {
             self.generation += 1;
             self.visible = true;
-            self.width_visibility.set_target(if self.visible { 1. } else { 0. }, Instant::now(), false);
+            self.floating = false;
+            self.floating_visibility.set_target(0., Instant::now(), true);
+            self.width_visibility.set_target(1., Instant::now(), false);
         }
         self.settings.visible = true;
     }
@@ -505,7 +597,8 @@ impl Render for SidebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.theme();
         let now = Instant::now();
-        let show = self.visible;
+        let floating_mode = self.is_floating_rendered();
+        let show = self.visible || floating_mode;
         let show_footer = show && !self.show_outline && !self.state.search_open;
         if !show_footer {
             self.state.footer_hovered = false;
@@ -620,8 +713,12 @@ impl Render for SidebarView {
                 ("sidebar-inner", generation),
                 anim::eased(anim::SIDEBAR),
                 move |el, delta| {
-                    let alpha = if generation == 0 || !show { 1. } else { delta };
-                    let shift = if generation == 0 || !show {
+                    let alpha = if floating_mode || generation == 0 || !show {
+                        1.
+                    } else {
+                        delta
+                    };
+                    let shift = if floating_mode || generation == 0 || !show {
                         0.
                     } else {
                         -10. * (1. - delta)
@@ -636,6 +733,12 @@ impl Render for SidebarView {
             div().into_any_element()
         };
 
+        let outer_w = if floating_mode {
+            width_val
+        } else {
+            width_val * self.width_visibility.value()
+        };
+
         div()
             .id("sidebar")
             .relative()
@@ -643,11 +746,8 @@ impl Render for SidebarView {
             .flex_shrink_0()
             .overflow_hidden()
             .bg(theme.surfaces.panel_bg)
-            .border_r_1()
-            .border_color(if show {
-                theme.borders.subtle.into()
-            } else {
-                transparent_black()
+            .when(show, |el| {
+                el.border_r_1().border_color(theme.borders.subtle)
             })
             .on_hover(cx.listener(|this, &hovered, window, cx| {
                 if hovered && this.state.overlay_open() {
@@ -707,6 +807,6 @@ impl Render for SidebarView {
                         ),
                 )
             })
-            .w(px(width_val * self.width_visibility.value()))
+            .w(px(outer_w))
     }
 }

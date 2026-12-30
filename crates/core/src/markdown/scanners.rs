@@ -217,7 +217,7 @@ pub(super) struct CjkEmphasisCursor {
 }
 
 /// 兼容 Typora 风格的标点紧跟删除线写法（`~~删除！~~后续`）。
-/// 非严格模式下的 `*` / `**` / `_` / `__` 已由 `scan_typora_emphasis` 按 Typora 规则统一解析。
+/// `*` / `**` / `_` / `__` 已由 `scan_typora_emphasis` 按 Typora 规则统一解析。
 pub(super) fn scan_cjk_emphasis(
     text: &str,
     run: Span,

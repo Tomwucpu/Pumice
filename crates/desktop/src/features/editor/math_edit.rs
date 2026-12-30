@@ -1188,8 +1188,13 @@ impl EditorView {
         }
         let anchor = self.capture_viewport_anchor();
         let width = self.fallback_content_width();
+        let doc_len = self.editor.doc.len();
         let mut items = Vec::new();
         for offset in offsets {
+            if offset > doc_len {
+                continue;
+            }
+            let offset = self.editor.doc.floor_boundary(offset);
             let row = self.editor.rows.row(&self.editor.doc, offset);
             let (_, span) = self.editor.rows.range(&self.editor.doc, row);
             self.editor.shapes.borrow_mut().remove(&span.start);

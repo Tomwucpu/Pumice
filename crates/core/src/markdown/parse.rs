@@ -1731,9 +1731,7 @@ impl Markdown {
                 .is_some_and(|run| !literal || run.end != range.start)
                 && let Some(run) = literal_run.take()
             {
-                if !markdown_options.strict_mode {
-                    scan_cjk_emphasis(text, run, &mut cjk_cursor, &mut result);
-                }
+                scan_cjk_emphasis(text, run, &mut cjk_cursor, &mut result);
             }
             if literal {
                 literal_run.get_or_insert_with(|| range.clone()).end = range.end;
@@ -1797,26 +1795,8 @@ impl Markdown {
                     }
                     None
                 }
-                Event::Start(Tag::Emphasis) => {
-                    if markdown_options.strict_mode {
-                        if let Some(tokens) = paired(text, &range, 1, b"*_") {
-                            add_marks(&mut result, &range, tokens);
-                        }
-                        Some(Style::Emphasis)
-                    } else {
-                        None
-                    }
-                }
-                Event::Start(Tag::Strong) => {
-                    if markdown_options.strict_mode {
-                        if let Some(tokens) = paired(text, &range, 2, b"*_") {
-                            add_marks(&mut result, &range, tokens);
-                        }
-                        Some(Style::Strong)
-                    } else {
-                        None
-                    }
-                }
+                // `*` / `**` / `_` / `__` 统一由 `scan_typora_emphasis` 按 Typora 规则解析。
+                Event::Start(Tag::Emphasis | Tag::Strong) => None,
                 Event::Start(Tag::Strikethrough) => {
                     let count = source.bytes().take_while(|b| *b == b'~').count();
                     if let Some(tokens) = paired(text, &range, count, b"~") {
@@ -2653,9 +2633,7 @@ impl Markdown {
                 result.styles.push(Styled { range, style });
             }
         }
-        if let Some(run) = literal_run
-            && !markdown_options.strict_mode
-        {
+        if let Some(run) = literal_run {
             scan_cjk_emphasis(text, run, &mut cjk_cursor, &mut result);
         }
         result.word_count = word_collector.map_or_else(
@@ -2772,17 +2750,13 @@ impl Markdown {
             result.styles.sort_by_key(|item| item.range.start);
             result.links.sort_by_key(|link| link.range.start);
         }
-        if !markdown_options.strict_mode || markdown_options.highlight {
-            let containers = collect_emphasis_containers(&result, &table_cells);
-            if !markdown_options.strict_mode {
-                scan_typora_emphasis(text, &containers, &mut result);
-            }
-            if markdown_options.highlight {
-                scan_highlights(text, &containers, &raw_inline_html, &mut result);
-            }
-            result.markers.sort_by_key(|mark| mark.token.start);
-            result.styles.sort_by_key(|item| item.range.start);
+        let containers = collect_emphasis_containers(&result, &table_cells);
+        scan_typora_emphasis(text, &containers, &mut result);
+        if markdown_options.highlight {
+            scan_highlights(text, &containers, &raw_inline_html, &mut result);
         }
+        result.markers.sort_by_key(|mark| mark.token.start);
+        result.styles.sort_by_key(|item| item.range.start);
         result.setext_lines.sort_by_key(|line| line.start);
         result.math_index = super::math::build_doc_index(
             text,
@@ -3734,7 +3708,7 @@ mod tests {
     }
 
     #[test]
-    fn typora_emphasis_matches_reference_lines_and_strict_mode_keeps_commonmark() {
+    fn typora_emphasis_matches_reference_lines() {
         fn styles_of(doc: &str, opts: MarkdownOptions) -> (Markdown, Vec<(&str, Style)>) {
             let md = Markdown::parse_live(doc, opts, None);
             let list: Vec<_> = md
@@ -3815,17 +3789,6 @@ mod tests {
                 ("**粗体 `a*b` [链接](https://x.com/a*b)**", Style::Strong),
             ]
         );
-
-        // 5. strict_mode 下保留 CommonMark 0.31.2 Rule of 3，且不让 empty_pairs 误伤。
-        let strict = MarkdownOptions {
-            strict_mode: true,
-            ..MarkdownOptions::all()
-        };
-        for doc in ["***a***", "****a****", "*****a*****", "******a******"] {
-            let md = Markdown::parse_live(doc, strict, None);
-            assert!(md.empty_pairs.is_empty(), "strict `{doc}` 不应产生 empty_pairs");
-            assert!(md.markers.iter().all(|m| md.is_hidden_inline_mark(m)));
-        }
     }
 
     #[test]
@@ -3882,40 +3845,34 @@ mod tests {
 
     #[test]
     fn outer_indent_list_items_emit_item_marks_styles_and_numbers() {
-        // 1. 宽松列表 2 空格续段后的 4 空格子项：严格与非严格模式均对齐 Typora 1.14.9 为二级列表而非代码块。
+        // 1. 宽松列表 2 空格续段后的 4 空格子项：对齐 Typora 1.14.9 为二级列表而非代码块。
         let loose = "- 宽松项 1 第一段\n\n  宽松项 1 第二段（2 空格缩进；严格模式 vs 4 空格对齐）\n\n    - 缩进 4 空格的子项（注意不要误判成代码块）";
         let line4_start = loose.rfind('\n').unwrap() + 1;
         let line4 = &loose[line4_start..];
         let body_start = loose.find("缩进 4 空格的子项").unwrap();
-        for strict in [false, true] {
-            let opts = MarkdownOptions {
-                strict_mode: strict,
-                ..MarkdownOptions::all()
-            };
-            let md = Markdown::parse_with(loose, opts);
-            assert!(md.code_blocks.is_empty(), "strict={strict}: 不得误判为代码块");
-            assert_eq!(md.item_marks.len(), 2, "strict={strict}: 应生成外层与子项两个 ItemMark");
-            assert_eq!(md.item_depth_on_line(line4_start, line4), 2);
-            let sub_mark = md
-                .item_mark_on_line(line4_start, line4)
-                .expect("4 空格子项应命中 ItemMark");
-            assert_eq!(&loose[sub_mark.marker.clone()], "- ");
-            assert_eq!(sub_mark.content, body_start);
-            assert_eq!(
-                md.list_indent_hide_range(line4_start, line4),
-                Some(line4_start..line4_start + 4)
-            );
-            assert_eq!(md.live_content_start(line4_start, line4), body_start);
-            let bullet_count = md
-                .styles
-                .iter()
-                .filter(|s| s.style == Style::Bullet)
-                .count();
-            assert_eq!(bullet_count, 2);
-            let tree = crate::BlockTree::build(loose, &md);
-            assert_eq!(tree.items.len(), 1);
-            assert!(matches!(tree.items[0].kind, crate::TopBlockKind::List { ordered: false }));
-        }
+        let md = Markdown::parse_with(loose, MarkdownOptions::all());
+        assert!(md.code_blocks.is_empty(), "不得误判为代码块");
+        assert_eq!(md.item_marks.len(), 2, "应生成外层与子项两个 ItemMark");
+        assert_eq!(md.item_depth_on_line(line4_start, line4), 2);
+        let sub_mark = md
+            .item_mark_on_line(line4_start, line4)
+            .expect("4 空格子项应命中 ItemMark");
+        assert_eq!(&loose[sub_mark.marker.clone()], "- ");
+        assert_eq!(sub_mark.content, body_start);
+        assert_eq!(
+            md.list_indent_hide_range(line4_start, line4),
+            Some(line4_start..line4_start + 4)
+        );
+        assert_eq!(md.live_content_start(line4_start, line4), body_start);
+        let bullet_count = md
+            .styles
+            .iter()
+            .filter(|s| s.style == Style::Bullet)
+            .count();
+        assert_eq!(bullet_count, 2);
+        let tree = crate::BlockTree::build(loose, &md);
+        assert_eq!(tree.items.len(), 1);
+        assert!(matches!(tree.items[0].kind, crate::TopBlockKind::List { ordered: false }));
 
         // 2. 紧凑 4 空格子项、有序列表 5 空格子项、顶层 1–3 空格有序/无序列表、引用内缩进列表与 Tab 子项。
         let tight_4sp = "- 父项\n    - 紧凑四空格子项";

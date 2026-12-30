@@ -73,6 +73,7 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
                     target_y: target_scroll_y,
                     target_item: None,
                     target_bias_y: 0.0,
+                    target_center_offset: None,
                     started: Instant::now(),
                     duration: anim::SCROLL_TRACK,
                 });

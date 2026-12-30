@@ -195,7 +195,9 @@ impl EditorView {
                 }
             }
         } else {
+            let mut prev_math_index = None;
             if self.editor.doc.len() <= SYNC_PARSE_LIMIT {
+                prev_math_index = Some(self.editor.parsed.math_index.clone());
                 let text = self.editor.doc.snapshot().to_string();
                 let guard_line = (!self.editor.source)
                     .then_some(self.editing_guard_line)
@@ -227,7 +229,7 @@ impl EditorView {
                     None,
                 );
                 if !self.editor.source && same_line && change.inserted_len <= 4096 {
-                    self.sync_parse_after_edit(cx);
+                    prev_math_index = self.sync_parse_after_edit(cx);
                 }
             }
 
@@ -294,8 +296,15 @@ impl EditorView {
                     selection.head,
                 );
             }
+            if let Some(prev_math_index) = prev_math_index {
+                self.relayout_math_for_index_change(&prev_math_index, cx);
+            }
         }
 
+        if !self.editor.hits.is_empty() || self.editor.hit.is_some() {
+            self.editor.hits.clear();
+            self.editor.hit = None;
+        }
         self.table.unlock_widths();
         table::sync_table_after_selection_change(self);
         self.normalize_live_caret();

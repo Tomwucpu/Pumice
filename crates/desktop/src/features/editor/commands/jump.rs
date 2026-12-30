@@ -196,6 +196,94 @@ impl EditorView {
         false
     }
 
+    pub(in super::super) fn measured_in_item_center_y(
+        &self,
+        target_item: usize,
+        offset: usize,
+    ) -> Option<f32> {
+        let item_bounds = self.editor.list.bounds_for_item(target_item)?;
+        let layouts = self.editor.layouts.borrow();
+        let (_, g) = layouts.range(..=offset).next_back()?;
+        let proj = g.projection();
+        if !(proj.source_start..=proj.source_end).contains(&offset) {
+            return None;
+        }
+        let pos = g.position(offset)?;
+        Some(f32::from(pos.y - item_bounds.top() + g.line_height * 0.5))
+    }
+
+    fn estimated_in_item_center_y(&self, target_item: usize, offset: usize) -> f32 {
+        if let Some(measured) = self.measured_in_item_center_y(target_item, offset) {
+            return measured;
+        }
+        if self.editor.source {
+            return self
+                .editor
+                .heights
+                .height(target_item)
+                .unwrap_or(self.scale.code_line_height())
+                * 0.5;
+        }
+        let item_h = self
+            .editor
+            .heights
+            .height(target_item)
+            .unwrap_or(self.scale.body_line());
+        let Some(block) = self.editor.tree().items.get(target_item) else {
+            return item_h * 0.5;
+        };
+        let gap = block.gap_before.min(item_h);
+        let body_h = (item_h - gap).max(0.0);
+        let span_lines = block.last_line.saturating_sub(block.first_line) + 1;
+        if span_lines <= 1 {
+            gap + body_h * 0.5
+        } else {
+            let line = self.editor.doc.line_at(offset);
+            let rel = line.saturating_sub(block.first_line).min(span_lines - 1);
+            gap + ((rel as f32 + 0.5) / span_lines as f32) * body_h
+        }
+    }
+
+    /// 查找命中平滑滚动并垂直居中到视口中央（保持现有焦点与正文光标不动）。
+    pub fn scroll_find_hit_to_center(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let offset = self.editor.doc.floor_boundary(offset.min(self.editor.doc.len()));
+        self.sync_visible_heights();
+        let target_item = self.editor.item_at(offset);
+        let viewport_h = f32::from(self.editor.list.viewport_bounds().size.height);
+        if viewport_h <= 1.0 {
+            self.editor.reveal(offset);
+            cx.notify();
+            return;
+        }
+        let max_scroll = self.editor.estimated_max_scroll(viewport_h);
+        let start_y = self.editor.estimated_scroll_y().clamp(0.0, max_scroll);
+        let in_item_center = self.estimated_in_item_center_y(target_item, offset);
+        let target_bias_y = in_item_center - viewport_h * 0.5;
+        let target_y = (max_scroll > 1.0)
+            .then(|| self.editor.estimated_item_top(target_item))
+            .flatten()
+            .map(|y| (y + target_bias_y).clamp(0.0, max_scroll));
+        if let Some(target_y) = target_y.filter(|&y| (y - start_y).abs() > 1.0) {
+            self.editor.wheel_scroll.cancel();
+            self.editor.last_scroll_probe = None;
+            self.editor.pending_reveal = None;
+            self.editor.pending_anchor = None;
+            self.editor.scroll_anim = Some(ScrollAnim {
+                start_y,
+                target_y,
+                target_item: Some(target_item),
+                target_bias_y,
+                target_center_offset: Some(offset),
+                started: Instant::now(),
+                duration: anim::SCROLL_JUMP,
+            });
+            self.wake_scrollbar(cx);
+        } else {
+            self.editor.cancel_scroll_animations();
+            cx.notify();
+        }
+    }
+
     fn estimated_in_item_y(&self, target_item: usize, offset: usize) -> f32 {
         if self.editor.source {
             return 0.0;
@@ -247,6 +335,7 @@ impl EditorView {
                     target_y,
                     target_item: Some(target_item),
                     target_bias_y: 0.0,
+                    target_center_offset: None,
                     started: Instant::now(),
                     duration: anim::SCROLL_JUMP,
                 });
@@ -273,6 +362,7 @@ impl EditorView {
                     target_y,
                     target_item: Some(target_item),
                     target_bias_y,
+                    target_center_offset: None,
                     started: Instant::now(),
                     duration: anim::SCROLL_JUMP,
                 });

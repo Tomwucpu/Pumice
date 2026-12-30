@@ -68,7 +68,7 @@ impl SettingsWindow {
                     this.show_toast("打字机模式 / 专注模式 已被关闭。", cx);
                 }
                 SettingsEvent::SidebarChanged(sidebar_cfg) => {
-                    // 设置面板只编辑侧栏过滤选项，窗口各自提交显隐、页签和布局变更。
+                    // 设置面板只编辑侧栏过滤与悬停显示偏好，窗口各自提交显隐、页签和布局变更。
                     this.save_settings(
                         |settings| {
                             let sidebar = &mut settings.sidebar;
@@ -77,6 +77,7 @@ impl SettingsWindow {
                             sidebar.tree_filter_patterns.clone_from(&sidebar_cfg.tree_filter_patterns);
                             sidebar.library_filter_mode = sidebar_cfg.library_filter_mode;
                             sidebar.library_filter_patterns.clone_from(&sidebar_cfg.library_filter_patterns);
+                            sidebar.hover_reveal = sidebar_cfg.hover_reveal;
                         },
                         cx,
                     );

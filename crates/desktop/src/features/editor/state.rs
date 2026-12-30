@@ -749,6 +749,8 @@ pub(super) struct ScrollAnim {
     pub target_y: f32,
     pub target_item: Option<usize>,
     pub target_bias_y: f32,
+    /// 可选精确居中目标字节偏移（用于查找跳转在目标行进入视口实测后无缝微调到精确垂直中心）。
+    pub target_center_offset: Option<usize>,
     pub started: Instant,
     pub duration: Duration,
 }
@@ -2006,6 +2008,7 @@ mod tests {
             target_y: 500.0,
             target_item: Some(8),
             target_bias_y: 0.0,
+            target_center_offset: None,
             started: t0,
             duration: Duration::from_millis(240),
         };

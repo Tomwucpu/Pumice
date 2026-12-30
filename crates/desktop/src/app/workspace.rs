@@ -32,6 +32,10 @@ use super::{
     palette::{Command, PaletteState},
     quick_open::QuickOpenState,
     rename_modal::RenameModalState,
+    sidebar_hover::{
+        HoverAction, HoverEvalInput, SIDEBAR_HOVER_CLOSE_MS, SIDEBAR_HOVER_OPEN_MS,
+        SidebarHoverState, decide_hover_action, should_dismiss_on_mouse_down,
+    },
     table_modal::InsertTableModalState,
     tabs_bar::TabsBarState,
     titlebar::{TitlebarProps, render_titlebar},
@@ -54,7 +58,7 @@ use crate::features::{
 use crate::ui::{
     actions::{
         CloseWindow, Dismiss, Find, InsertPicture, New, NewWindow, Open, OpenFolder, OpenSettings,
-        PageDown, PageUp, Palette, QuickOpen, Save, SaveAs, SearchFiles, ShowFileList,
+        PageDown, PageUp, Palette, QuickOpen, Replace, Save, SaveAs, SearchFiles, ShowFileList,
         ShowFileTree, ShowOutline, ToggleFileMenu, ToggleFocusMode, TogglePreviewMode,
         ToggleSidebar, ToggleSource, ToggleStatusBar, ToggleToolbar, ToggleTypewriterMode,
         ToggleViewMenu, ZoomIn, ZoomOut, ZoomReset,
@@ -103,6 +107,7 @@ pub struct Workspace {
     close_sequence: Option<ClosingTabs>,
     pub sidebar: Entity<SidebarView>,
     sidebar_view: AnyView,
+    sidebar_hover: SidebarHoverState,
     pub outline: Entity<OutlineView>,
     pub session: WindowSession,
     pub find: FindBarState,
@@ -287,6 +292,15 @@ impl Workspace {
                 SidebarEvent::FocusEditor => {
                     this.focus_active_editor(window, cx);
                 }
+                SidebarEvent::BlurToEditor(cleared_focus) => {
+                    let sidebar_focused = this.sidebar.read(cx).has_focus(window, cx)
+                        || cleared_focus
+                            .as_ref()
+                            .is_some_and(|handle| handle.is_focused(window));
+                    if sidebar_focused {
+                        this.focus_active_editor(window, cx);
+                    }
+                }
             }),
         ];
 
@@ -311,6 +325,32 @@ impl Workspace {
             this.capture_window_bounds(window, true, cx);
         }));
 
+        subscriptions.push(cx.observe(&find.field, |this, field, cx| {
+            let version = field.read(cx).content_version();
+            if version == this.find.last_query_version {
+                return;
+            }
+            this.find.last_query_version = version;
+            if !this.find.open {
+                return;
+            }
+            let query = field.read(cx).text();
+            if query.is_empty() {
+                this.find.clear_results();
+                if let Some(ed) = this.active_editor() {
+                    ed.update(cx, |ed, cx| {
+                        ed.editor.hits.clear();
+                        ed.editor.hit = None;
+                        cx.notify();
+                    });
+                }
+                cx.notify();
+            } else {
+                this.find.submitted_query = Some(query);
+                this.refresh_find(false, true, cx);
+            }
+        }));
+
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 if let Some(id) = this.active_tab_id() {
@@ -318,6 +358,9 @@ impl Workspace {
                 }
             } else {
                 crate::ui::dismiss_tooltip(cx);
+                if !this.sidebar.read(cx).modal_busy {
+                    this.dismiss_floating_sidebar(false, cx);
+                }
             }
         }));
 
@@ -352,6 +395,7 @@ impl Workspace {
             close_sequence: None,
             sidebar,
             sidebar_view,
+            sidebar_hover: SidebarHoverState::default(),
             outline,
             session,
             find,
@@ -507,6 +551,9 @@ impl Workspace {
                     sb.sync_recent_files(settings.recent.clone(), cx);
                 }
             });
+            if !settings.sidebar.hover_reveal {
+                self.dismiss_floating_sidebar(false, cx);
+            }
         }
         if prev.editor != settings.editor || prev.markdown != settings.markdown {
             let opts = self.session.markdown_options();
@@ -758,6 +805,7 @@ impl Workspace {
     }
 
     pub fn toggle_sidebar(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_hover.cancel_all();
         self.sidebar.update(cx, |s, cx| s.toggle_visible(cx));
         self.sync_overlay_blocks(cx);
         cx.notify();
@@ -1619,12 +1667,14 @@ impl Workspace {
     }
 
     pub fn show_outline_panel(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_hover.cancel_all();
         self.sidebar.update(cx, |sb, cx| sb.show_outline_panel(cx));
         self.sync_overlay_blocks(cx);
         cx.notify();
     }
 
     pub fn show_file_list_panel(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_hover.cancel_all();
         self.sidebar.update(cx, |sb, cx| {
             sb.show_files_panel(pumice_storage::SidebarViewMode::Library, cx)
         });
@@ -1633,6 +1683,7 @@ impl Workspace {
     }
 
     pub fn show_file_tree_panel(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_hover.cancel_all();
         self.sidebar.update(cx, |sb, cx| {
             sb.show_files_panel(pumice_storage::SidebarViewMode::Tree, cx)
         });
@@ -2418,9 +2469,13 @@ impl Workspace {
             self.close_find(window, cx);
             return;
         }
-        // 9. 侧栏跨文件搜索
+        // 9. 侧栏跨文件搜索与悬浮侧栏
         if self.sidebar.update(cx, |sb, cx| sb.dismiss_search(cx)) {
             self.focus_active_editor(window, cx);
+            return;
+        }
+        if self.sidebar.read(cx).floating {
+            self.dismiss_floating_sidebar(false, cx);
             return;
         }
         // 10. 编辑器内部层级（表格 / 代码块 / IME / 联想 / 实时块）
@@ -2494,7 +2549,10 @@ impl Workspace {
             query,
             options: self.find.options,
         };
-        if !force && self.find.result_for.as_ref() == Some(&request) {
+        if !force
+            && (self.find.result_for.as_ref() == Some(&request)
+                || self.find.pending_request.as_ref() == Some(&request))
+        {
             return;
         }
         // 等待新结果期间，旧标签的高亮和查找导航都立即失效。
@@ -2520,6 +2578,7 @@ impl Workspace {
         let seq = self.find.search_seq;
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.find.search_cancel = cancel.clone();
+        self.find.pending_request = Some(request.clone());
         let options = request.options;
         let debounce_ms = if force { 0 } else { 80 };
 
@@ -2576,9 +2635,10 @@ impl Workspace {
                         ed.editor.hits = hits;
                         ed.editor.hit = active;
                         if reveal_hit && let Some(off) = first_offset {
-                            ed.editor.reveal(off);
+                            ed.scroll_find_hit_to_center(off, cx);
+                        } else {
+                            cx.notify();
                         }
-                        cx.notify();
                     });
                 }
                 cx.notify();
@@ -2595,22 +2655,178 @@ impl Workspace {
             if let Some(ed) = self.active_editor() {
                 ed.update(cx, |ed, cx| {
                     ed.editor.hit = Some(hit_ix);
-                    ed.editor.reveal(offset);
-                    cx.notify();
+                    ed.scroll_find_hit_to_center(offset, cx);
                 });
             }
             cx.notify();
         }
     }
 
-    pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_find(
+        &mut self,
+        with_replace: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.has_tabs() {
             return;
         }
         self.content_footer.close_word_count(cx);
-        self.find.open(window, cx);
-        self.refresh_find(false, false, cx);
+        let prefill = self
+            .active_editor()
+            .and_then(|ed| ed.read(cx).selected_single_line_text());
+        let has_prefill = prefill.is_some();
+        self.find.open(with_replace, prefill.as_deref(), window, cx);
+        self.refresh_find(has_prefill, false, cx);
         cx.notify();
+    }
+
+    pub fn toggle_find_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.find.open {
+            return;
+        }
+        self.find.replace_open = !self.find.replace_open;
+        if self.find.replace_open && !self.find.field.read(cx).text().is_empty() {
+            self.find.focus_replace_field(window, cx);
+        } else {
+            self.find.focus_find_field(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn replace_current_find(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ed) = self.active_editor().cloned() else {
+            return;
+        };
+        if ed.read(cx).readonly {
+            self.note("只读模式下无法编辑", cx);
+            return;
+        }
+        let query = self.find.field.read(cx).text();
+        if query.is_empty() {
+            return;
+        }
+        self.find.submitted_query = Some(query.clone());
+        let Some(document) = self.active_find_document(cx) else {
+            return;
+        };
+
+        let (text, fenced_skip) = {
+            let view = ed.read(cx);
+            (
+                view.editor.doc.snapshot().to_string(),
+                FindBarState::collect_fenced_skip_lines(
+                    view.editor.source,
+                    view.editor.analysis(),
+                ),
+            )
+        };
+
+        // 若防抖检索尚未落地或文档版本已变，先就地同步检索再执行替换。
+        let synced = self
+            .find
+            .result_for
+            .as_ref()
+            .is_some_and(|req| req.matches(document, Some(query.as_str()), self.find.options));
+        if !synced {
+            let request = FindRequest {
+                document,
+                query: query.clone(),
+                options: self.find.options,
+            };
+            let result =
+                FindBarState::run_search_bg(&text, &query, self.find.options, &fenced_skip);
+            let (hits, active, _) = self.find.apply_async_result(request, result);
+            ed.update(cx, |view, cx| {
+                view.editor.hits = hits;
+                view.editor.hit = active;
+                cx.notify();
+            });
+        }
+
+        if self.find.hits.is_empty() {
+            cx.notify();
+            return;
+        }
+        let hit_idx = self.find.current.min(self.find.hits.len() - 1);
+        let hit = self.find.hits[hit_idx].clone();
+        let replacement = self.find.replace_field.read(cx).text();
+        let expanded = match pumice_core::expand_replacement(
+            &text,
+            hit.clone(),
+            &query,
+            &replacement,
+            self.find.options,
+        ) {
+            Ok(out) => out,
+            Err(err) => {
+                self.find.error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+
+        self.find.pending_select_from = Some(hit.start + expanded.len());
+        let replaced = ed.update(cx, |view, cx| {
+            view.replace_find_range(hit, &expanded, None, false, cx)
+        });
+        if replaced {
+            self.refresh_find(true, true, cx);
+        }
+    }
+
+    pub fn replace_all_find(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ed) = self.active_editor().cloned() else {
+            return;
+        };
+        if ed.read(cx).readonly {
+            self.note("只读模式下无法编辑", cx);
+            return;
+        }
+        let query = self.find.field.read(cx).text();
+        if query.is_empty() {
+            return;
+        }
+        let replacement = self.find.replace_field.read(cx).text();
+        let (text, fenced_skip) = {
+            let view = ed.read(cx);
+            (
+                view.editor.doc.snapshot().to_string(),
+                FindBarState::collect_fenced_skip_lines(
+                    view.editor.source,
+                    view.editor.analysis(),
+                ),
+            )
+        };
+        let plan = match pumice_core::replace_all_matches(
+            &text,
+            &query,
+            &replacement,
+            self.find.options,
+            &fenced_skip,
+        ) {
+            Ok(Some(plan)) => plan,
+            Ok(None) => {
+                self.toast.show("未找到匹配项", cx);
+                return;
+            }
+            Err(err) => {
+                self.find.error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        let count = plan.count;
+        let caret = Selection::caret(plan.range.start + plan.replacement.len());
+        let replaced = ed.update(cx, |view, cx| {
+            view.replace_find_range(plan.range, &plan.replacement, Some(caret), false, cx)
+        });
+        if replaced {
+            self.find.submitted_query = Some(query);
+            self.find.pending_select_from = None;
+            self.refresh_find(true, false, cx);
+            self.toast.show(format!("已替换 {count} 处"), cx);
+        }
     }
 
     pub fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2687,7 +2903,8 @@ impl Workspace {
             Command::Rename => self.open_rename_modal(window, cx),
             Command::ReloadFromDisk => self.reload_from_disk(window, cx),
             Command::RevealFile => self.reveal_current_file(cx),
-            Command::Find => self.open_find(window, cx),
+            Command::Find => self.open_find(false, window, cx),
+            Command::Replace => self.open_find(true, window, cx),
             Command::SearchFiles => {
                 self.sidebar.update(cx, |sb, cx| sb.open_search(window, cx));
                 self.sync_overlay_blocks(cx);
@@ -2782,6 +2999,9 @@ impl Workspace {
             || self.file_menu.open
             || self.view_menu.open
             || self.editor_context_menu.open;
+        if blocked {
+            self.dismiss_floating_sidebar(false, cx);
+        }
         let preserve_selection = self.preserve_active_selection();
         for tab in self.all_tabs() {
             tab.editor.update(cx, |ed, cx| {
@@ -2832,6 +3052,7 @@ impl Workspace {
         let focused = self.split.focused == pane;
         let id = tab.id;
         let entity = cx.entity().clone();
+        let readonly = tab.editor.read(cx).readonly;
         let show_toolbar = self.editor_toolbar.should_render();
         div()
             .id(match pane {
@@ -2869,9 +3090,165 @@ impl Workspace {
                 ))
             })
             .when(focused, |el| {
-                el.children(self.find.render(width, &entity, cx))
+                el.children(self.find.render(width, readonly, &entity, cx))
             })
             .into_any_element()
+    }
+
+    fn is_sidebar_hover_blocked(&self) -> bool {
+        self.palette.open
+            || self.quick_open.open
+            || self.rename_modal.open
+            || self.table_modal.open
+            || self.file_menu.open
+            || self.view_menu.open
+            || self.editor_context_menu.open
+            || self.tabs_bar.is_dragging()
+            || self.split.divider_dragging.is_some()
+    }
+
+    fn dismiss_floating_sidebar(&mut self, instant: bool, cx: &mut Context<Self>) {
+        self.sidebar_hover.cancel_all();
+        if self.sidebar.read(cx).floating || (instant && self.sidebar.read(cx).is_floating_rendered())
+        {
+            self.sidebar
+                .update(cx, |sb, cx| sb.set_floating(false, instant, cx));
+            cx.notify();
+        }
+    }
+
+    fn schedule_floating_sidebar_open(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar_hover.open_timer.is_some() {
+            return;
+        }
+        let seq = self.sidebar_hover.next_seq();
+        self.sidebar_hover.open_timer = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(SIDEBAR_HOVER_OPEN_MS))
+                .await;
+            _ = weak.update(cx, |this, cx| {
+                if this.sidebar_hover.seq != seq {
+                    return;
+                }
+                this.sidebar_hover.open_timer = None;
+                if this.session.settings.sidebar.hover_reveal
+                    && !this.sidebar.read(cx).visible
+                    && !this.is_sidebar_hover_blocked()
+                    && !cx.has_active_drag()
+                {
+                    this.sidebar
+                        .update(cx, |sb, cx| sb.set_floating(true, false, cx));
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn schedule_floating_sidebar_close(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar_hover.close_timer.is_some() {
+            return;
+        }
+        let seq = self.sidebar_hover.next_seq();
+        self.sidebar_hover.close_timer = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(SIDEBAR_HOVER_CLOSE_MS))
+                .await;
+            _ = weak.update(cx, |this, cx| {
+                if this.sidebar_hover.seq != seq {
+                    return;
+                }
+                this.sidebar_hover.close_timer = None;
+                let sb = this.sidebar.read(cx);
+                if sb.floating && !sb.has_floating_interaction_lock() && !cx.has_active_drag() {
+                    this.sidebar
+                        .update(cx, |sb, cx| sb.set_floating(false, false, cx));
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn update_sidebar_hover_reveal(
+        &mut self,
+        pos: Point<Pixels>,
+        pointer_pressed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let sb = self.sidebar.read(cx);
+        let input = HoverEvalInput {
+            enabled: self.session.settings.sidebar.hover_reveal,
+            sidebar_docked: sb.visible,
+            floating: sb.floating,
+            blocked_by_overlay: self.is_sidebar_hover_blocked(),
+            interaction_locked: sb.has_floating_interaction_lock(),
+            active_drag: cx.has_active_drag(),
+            pointer_pressed,
+            pointer_x: f32::from(pos.x),
+            pointer_y: f32::from(pos.y),
+            titlebar_height: metrics::TITLEBAR_H,
+            sidebar_width: sb.state.width,
+        };
+        match decide_hover_action(input) {
+            HoverAction::ScheduleOpen => {
+                self.sidebar_hover.cancel_close();
+                self.schedule_floating_sidebar_open(cx);
+            }
+            HoverAction::CancelOpen => {
+                self.sidebar_hover.cancel_open();
+            }
+            HoverAction::ScheduleClose => {
+                self.sidebar_hover.cancel_open();
+                self.schedule_floating_sidebar_close(cx);
+            }
+            HoverAction::CancelClose => {
+                self.sidebar_hover.cancel_close();
+            }
+            HoverAction::ForceClose => {
+                self.dismiss_floating_sidebar(false, cx);
+            }
+        }
+    }
+
+    fn handle_global_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        // 捕获阶段处理侧栏调宽与边缘悬停，避免浮层或工具栏的 `.occlude()` 阻断父级命中。
+        let mut resized = false;
+        self.sidebar.update(cx, |sb, cx| {
+            resized = sb.handle_resize_move(event, cx);
+        });
+        if resized {
+            let w = if self.sidebar.read(cx).visible {
+                self.sidebar.read(cx).state.width
+            } else {
+                0.0
+            };
+            for tab in self.all_tabs() {
+                tab.editor
+                    .update(cx, |ed, _| ed.set_sidebar_reserved_width(w));
+            }
+        }
+        self.update_sidebar_hover_reveal(event.position, event.pressed_button.is_some(), cx);
+    }
+
+    fn handle_window_mouse_exit(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_hover.cancel_open();
+        let sb = self.sidebar.read(cx);
+        if sb.floating && !sb.has_floating_interaction_lock() && !cx.has_active_drag() {
+            self.schedule_floating_sidebar_close(cx);
+        }
+    }
+
+    fn handle_global_mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let sb = self.sidebar.read(cx);
+        if should_dismiss_on_mouse_down(
+            sb.floating,
+            sb.has_floating_interaction_lock(),
+            f32::from(event.position.x),
+            f32::from(event.position.y),
+            metrics::TITLEBAR_H,
+            sb.state.width,
+        ) {
+            self.dismiss_floating_sidebar(false, cx);
+        }
     }
 
     fn finish_pointer_drag(
@@ -3062,12 +3439,18 @@ impl Render for Workspace {
             };
         let now = std::time::Instant::now();
         let sidebar_w = self.sidebar.update(cx, |sb, _| sb.sample_width(now));
+        let sidebar_float_t = self
+            .sidebar
+            .update(cx, |sb, _| sb.sample_floating_progress(now));
         let sb = self.sidebar.read(cx);
         let sidebar_visible = sb.visible;
+        let sidebar_floating_rendered = sb.is_floating_rendered();
+        let sidebar_full_w = sb.state.width;
         let sidebar_outline = sb.show_outline;
         let sidebar_search = sb.state.search_open;
         let sidebar_view_mode = sb.settings.view_mode;
         if sb.is_width_animating()
+            | sb.is_floating_animating()
             | self.split.ratio.advance(now)
             | self.split.visibility.advance(now)
         {
@@ -3223,12 +3606,17 @@ impl Render for Workspace {
                 row = row.child(render_empty_workspace(&entity, cx));
             }
             row = row.children(self.render_split_drop_zone(cx));
+            // 仅在常驻展开或常驻宽度的收起过渡期挂载文档流内侧栏；
+            // 完全收起态（含悬停浮层展开/收起全程）不挂载流内节点，保证编辑区零像素抖动。
+            let mount_docked_sidebar =
+                !sidebar_floating_rendered && (sidebar_visible || sidebar_w > 0.01);
             div()
+                .relative()
                 .flex()
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .child(sidebar_el)
+                .when(mount_docked_sidebar, |el| el.child(sidebar_el))
                 .child(
                     div()
                         .relative()
@@ -3257,6 +3645,21 @@ impl Render for Workspace {
                             )
                         }),
                 )
+                .when(sidebar_floating_rendered, |el| {
+                    let offset_x = -sidebar_full_w * (1.0 - sidebar_float_t);
+                    el.child(
+                        div()
+                            .id("sidebar-floating-overlay")
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(offset_x))
+                            .w(px(sidebar_full_w))
+                            .opacity(sidebar_float_t.clamp(0.0, 1.0))
+                            .occlude()
+                            .child(self.sidebar.clone()),
+                    )
+                })
                 .into_any_element()
         };
 
@@ -3277,7 +3680,10 @@ impl Render for Workspace {
                 this.toggle_sidebar(window, cx);
             }))
             .on_action(cx.listener(|this, _: &Find, window, cx| {
-                this.open_find(window, cx);
+                this.open_find(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Replace, window, cx| {
+                this.open_find(true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &SearchFiles, window, cx| {
                 this.sidebar.update(cx, |sb, cx| sb.open_search(window, cx));
@@ -3390,21 +3796,6 @@ impl Render for Workspace {
                 if this.move_split_divider(event, cx) {
                     return;
                 }
-                let mut resized = false;
-                this.sidebar.update(cx, |sb, cx| {
-                    resized = sb.handle_resize_move(event, cx);
-                });
-                if resized {
-                    let w = if this.sidebar.read(cx).visible {
-                        this.sidebar.read(cx).state.width
-                    } else {
-                        0.0
-                    };
-                    for tab in this.all_tabs() {
-                        tab.editor
-                            .update(cx, |ed, _| ed.set_sidebar_reserved_width(w));
-                    }
-                }
                 if let Some(ed) = this.active_editor() {
                     ed.update(cx, |ed, cx| ed.handle_mouse_move(event, cx));
                 }
@@ -3421,6 +3812,41 @@ impl Render for Workspace {
                     this.finish_pointer_drag(event.position, window, cx)
                 }),
             )
+            // 窗口级捕获鼠标监听（置顶确保先于所有子元素捕获）：避免 `.occlude()` 浮层阻断侧栏悬停展开/收起与拖拽调宽。
+            .child({
+                let hover_entity = entity.clone();
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        let move_entity = hover_entity.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture {
+                                _ = move_entity.update(cx, |this, cx| {
+                                    this.handle_global_mouse_move(event, cx);
+                                });
+                            }
+                        });
+                        let exit_entity = hover_entity.clone();
+                        window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture {
+                                _ = exit_entity.update(cx, |this, cx| {
+                                    this.handle_window_mouse_exit(cx);
+                                });
+                            }
+                        });
+                        let down_entity = hover_entity.clone();
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture {
+                                _ = down_entity.update(cx, |this, cx| {
+                                    this.handle_global_mouse_down(event, cx);
+                                });
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_0()
+            })
             .child(titlebar)
             .child(main_area)
             // 键盘焦点的占位节点不参与标题栏的原生鼠标命中。

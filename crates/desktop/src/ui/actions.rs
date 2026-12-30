@@ -63,6 +63,7 @@ actions!(
         ToggleSource,
         ToggleSidebar,
         Find,
+        Replace,
         SearchFiles,
         OpenFolder,
         Palette,

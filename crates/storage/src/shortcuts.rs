@@ -50,7 +50,7 @@ impl ShortcutGroup {
     }
 }
 
-/// 全部 61 项可自定义功能命令的强类型标识。
+/// 全部 62 项可自定义功能命令的强类型标识。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ShortcutCommandId {
     // 文件与窗口
@@ -72,6 +72,7 @@ pub enum ShortcutCommandId {
     ViewFileList,
     ViewFileTree,
     ViewFind,
+    ViewReplace,
     ViewSearchFiles,
     ViewPalette,
     ViewZoomIn,
@@ -143,6 +144,7 @@ impl ShortcutCommandId {
             Self::ViewFileList => "view.file_list",
             Self::ViewFileTree => "view.file_tree",
             Self::ViewFind => "view.find",
+            Self::ViewReplace => "view.replace",
             Self::ViewSearchFiles => "view.search_files",
             Self::ViewPalette => "view.palette",
             Self::ViewZoomIn => "view.zoom_in",
@@ -218,7 +220,7 @@ pub struct ShortcutCommandMeta {
     pub default_keys: &'static [&'static str],
 }
 
-/// 全部 61 项可自定义快捷键命令的规范有序目录。
+/// 全部 62 项可自定义快捷键命令的规范有序目录。
 pub const SHORTCUT_CATALOG: &[ShortcutCommandMeta] = &[
     // ── 文件与窗口 ──
     ShortcutCommandMeta {
@@ -357,6 +359,14 @@ pub const SHORTCUT_CATALOG: &[ShortcutCommandMeta] = &[
         keywords: &["find", "search", "查找", "搜索"],
         scope: ShortcutScope::Global,
         default_keys: &["ctrl-f"],
+    },
+    ShortcutCommandMeta {
+        id: ShortcutCommandId::ViewReplace,
+        group: ShortcutGroup::ViewSearch,
+        title: "查找和替换",
+        keywords: &["replace", "find and replace", "substitute", "替换", "查找替换", "查找和替换"],
+        scope: ShortcutScope::Global,
+        default_keys: &["ctrl-h"],
     },
     ShortcutCommandMeta {
         id: ShortcutCommandId::ViewSearchFiles,
@@ -1474,7 +1484,7 @@ mod tests {
 
     #[test]
     fn catalog_integrity_and_unique_defaults() {
-        assert_eq!(SHORTCUT_CATALOG.len(), 61);
+        assert_eq!(SHORTCUT_CATALOG.len(), 62);
         let mut seen_ids = HashSet::new();
         let mut seen_str_ids = HashSet::new();
         let mut seen_default_keys = HashSet::new();

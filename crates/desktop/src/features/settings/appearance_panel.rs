@@ -37,6 +37,7 @@ pub(super) fn render_appearance_item(
         SettingId::ShowStatusBar => render_show_status_bar(view, cx),
         SettingId::ReadingSpeed => render_reading_speed(view, cx),
         SettingId::ShowToolbar => render_show_toolbar(view, cx),
+        SettingId::SidebarHoverReveal => render_sidebar_hover_reveal(view, cx),
         _ => div().into_any_element(),
     }
 }
@@ -778,6 +779,35 @@ fn render_show_toolbar(view: &SettingsView, cx: &mut Context<SettingsView>) -> A
                 );
                 this.display.show_toolbar = !this.display.show_toolbar;
                 cx.emit(SettingsEvent::DisplayChanged(this.display));
+                cx.notify();
+            });
+        },
+    )
+    .into_any_element()
+}
+
+fn render_sidebar_hover_reveal(
+    view: &SettingsView,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let on = view.sidebar.hover_reveal;
+    let entity = cx.entity();
+    SwitchRow::new(
+        "appearance-sidebar-hover-reveal-switch",
+        "收起侧边栏时悬停左侧显示",
+        "侧边栏隐藏时，将鼠标移至窗口左边缘自动以浮层方式展开，不挤压正文区域",
+        view.ui
+            .switch_progress("appearance-sidebar-hover-reveal-switch", on),
+        move |_, _, cx| {
+            entity.update(cx, |this, cx| {
+                this.ui.set_switch(
+                    "appearance-sidebar-hover-reveal-switch",
+                    on,
+                    Instant::now(),
+                    false,
+                );
+                this.sidebar.hover_reveal = !this.sidebar.hover_reveal;
+                cx.emit(SettingsEvent::SidebarChanged(this.sidebar.clone()));
                 cx.notify();
             });
         },

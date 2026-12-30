@@ -368,40 +368,6 @@ fn format_heading_line(
     }
 }
 
-/// 严格模式下为插入或转换的块级元素在紧邻非空上下行时自动补齐空行分隔。
-fn ensure_strict_block_spacing(text: &str, mut plan: EditPlan, nl: &str, active: bool) -> EditPlan {
-    if !active {
-        return plan;
-    }
-    if plan.range.start > 0
-        && !plan.replacement.starts_with('\n')
-        && !plan.replacement.starts_with("\r\n")
-        && let Some(before_nl) = text[..plan.range.start]
-            .strip_suffix("\r\n")
-            .or_else(|| text[..plan.range.start].strip_suffix('\n'))
-    {
-        let prev_start = before_nl.rfind('\n').map_or(0, |p| p + 1);
-        if !before_nl[prev_start..].trim().is_empty() {
-            plan.replacement.insert_str(0, nl);
-            plan.selection.anchor += nl.len();
-            plan.selection.head += nl.len();
-        }
-    }
-    if plan.range.end < text.len()
-        && !plan.replacement.ends_with('\n')
-        && !plan.replacement.ends_with("\r\n")
-        && let Some(after_nl) = text[plan.range.end..]
-            .strip_prefix("\r\n")
-            .or_else(|| text[plan.range.end..].strip_prefix('\n'))
-    {
-        let next_end = after_nl.find('\n').unwrap_or(after_nl.len());
-        if !after_nl[..next_end].trim().is_empty() {
-            plan.replacement.push_str(nl);
-        }
-    }
-    plan
-}
-
 #[allow(clippy::too_many_arguments)]
 fn plan_fence_or_math_block(
     text: &str,
@@ -1280,8 +1246,7 @@ pub fn plan_format_with(
     }
     let nl = effective_newline(text, opts.default_line_ending);
     if cmd == CodeFence {
-        let converting_back = enclosing_code_block(text, md, at).is_some_and(|cb| cb.fenced);
-        let plan = plan_fence_or_math_block(
+        return plan_fence_or_math_block(
             text,
             md,
             sel,
@@ -1292,11 +1257,9 @@ pub fn plan_format_with(
             opts.default_code_lang_menubar.as_deref(),
             opts.indent,
         );
-        return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode && !converting_back);
     }
     if cmd == MathBlock {
-        let converting_back = enclosing_display_math(text, md, at).is_some();
-        let plan = plan_fence_or_math_block(
+        return plan_fence_or_math_block(
             text,
             md,
             sel,
@@ -1307,15 +1270,12 @@ pub fn plan_format_with(
             None,
             opts.indent,
         );
-        return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode && !converting_back);
     }
     if cmd == Table {
-        let plan = plan_table_insert(text, md, selected, start, end, nl, 4, 3);
-        return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode);
+        return plan_table_insert(text, md, selected, start, end, nl, 4, 3);
     }
     if let TableWithSize { rows, cols } = cmd {
-        let plan = plan_table_insert(text, md, selected, start, end, nl, rows, cols);
-        return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode);
+        return plan_table_insert(text, md, selected, start, end, nl, rows, cols);
     }
     if cmd == HorizontalRule {
         if literal_or_hr || enclosing_table(text, md, at).is_some() {
@@ -1327,20 +1287,16 @@ pub fn plan_format_with(
         if literal_or_hr || enclosing_table(text, md, at).is_some() {
             return noop(sel);
         }
-        let plan = plan_alert(text, md, at, start, end, nl, kind);
-        return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode);
+        return plan_alert(text, md, at, start, end, nl, kind);
     }
     if cmd == InsertFootnote {
-        let plan = plan_insert_footnote(text, md, at, start, end, nl);
-        return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode);
+        return plan_insert_footnote(text, md, at, start, end, nl);
     }
     if cmd == InsertLinkReference {
-        let plan = plan_insert_link_reference(text, md, at, start, end, nl);
-        return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode);
+        return plan_insert_link_reference(text, md, at, start, end, nl);
     }
     if cmd == InsertToc {
-        let plan = plan_insert_toc(text, md, at, start, end, nl);
-        return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode);
+        return plan_insert_toc(text, md, at, start, end, nl);
     }
     if matches!(cmd, Indent | Outdent) {
         if literal_or_hr || enclosing_table(text, md, at).is_some() {
@@ -1396,9 +1352,7 @@ pub fn plan_format_with(
         return noop(sel);
     }
     if cmd == Quote {
-        let was_quoted = selected.is_empty() && enclosing_quote_block(text, md, selected.start).is_some();
-        let plan = plan_quote_toggle(text, md, selected, start, end, opts.indent);
-        return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode && !was_quoted);
+        return plan_quote_toggle(text, md, selected, start, end, opts.indent);
     }
     if matches!(cmd, OrderedList | UnorderedList | TaskList) {
         let kind = match cmd {
@@ -1407,8 +1361,7 @@ pub fn plan_format_with(
             TaskList => ListItemKind::Task,
             _ => unreachable!(),
         };
-        let (plan, cancelled) = plan_list_format_toggle(text, sel, kind, opts.clone(), nl);
-        return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode && !cancelled);
+        return plan_list_format_toggle(text, sel, kind, opts.clone(), nl);
     }
 
     // Setext 标题（带 `===` / `---` 下划线行）干净转换为目标样式标题或段落，同时清除旧下划线行。
@@ -1457,13 +1410,11 @@ pub fn plan_format_with(
             };
             format_heading_line(outer_prefix, n, &body, opts.heading_style, nl)
         };
-        let plan = replace(setext_start..setext_end, &out);
-        return ensure_strict_block_spacing(text, plan, nl, opts.strict_mode && n > 0);
+        return replace(setext_start..setext_end, &out);
     }
 
     let value = &text[start..end];
     let mut result = String::new();
-    let mut any_heading = false;
     for (idx, row) in value.split('\n').enumerate() {
         if idx > 0 {
             result.push('\n');
@@ -1499,9 +1450,6 @@ pub fn plan_format_with(
             Paragraph => 0,
             _ => unreachable!(),
         };
-        if n > 0 {
-            any_heading = true;
-        }
         result.push_str(&format_heading_line(
             outer_prefix,
             n,
@@ -1511,8 +1459,7 @@ pub fn plan_format_with(
         ));
         result.push_str(cr);
     }
-    let plan = replace(start..end, &result);
-    ensure_strict_block_spacing(text, plan, nl, opts.strict_mode && any_heading)
+    replace(start..end, &result)
 }
 
 #[cfg(test)]

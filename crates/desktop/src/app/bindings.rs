@@ -122,6 +122,7 @@ fn binding_for_command(
         ShortcutCommandId::ViewFileList => KeyBinding::new(key, ShowFileList, context),
         ShortcutCommandId::ViewFileTree => KeyBinding::new(key, ShowFileTree, context),
         ShortcutCommandId::ViewFind => KeyBinding::new(key, Find, context),
+        ShortcutCommandId::ViewReplace => KeyBinding::new(key, Replace, context),
         ShortcutCommandId::ViewSearchFiles => KeyBinding::new(key, SearchFiles, context),
         ShortcutCommandId::ViewPalette => KeyBinding::new(key, Palette, context),
         ShortcutCommandId::ViewZoomIn => KeyBinding::new(key, ZoomIn, context),

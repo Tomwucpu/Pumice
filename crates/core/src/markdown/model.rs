@@ -549,7 +549,6 @@ pub enum OrderedListStyle {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MarkdownOptions {
-    pub strict_mode: bool,
     pub auto_link: bool,
     pub highlight: bool,
     pub superscript: bool,
@@ -567,7 +566,6 @@ pub struct MarkdownOptions {
 impl Default for MarkdownOptions {
     fn default() -> Self {
         Self {
-            strict_mode: false,
             auto_link: true,
             highlight: false,
             superscript: false,
@@ -587,7 +585,6 @@ impl Default for MarkdownOptions {
 impl MarkdownOptions {
     pub const fn all() -> Self {
         Self {
-            strict_mode: false,
             auto_link: true,
             highlight: true,
             superscript: true,
