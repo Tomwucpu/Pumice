@@ -1630,6 +1630,9 @@ impl Workspace {
         crate::ui::dismiss_tooltip(cx);
         if !self.file_menu.open {
             self.view_menu.close();
+            if self.editor_context_menu.open {
+                self.editor_context_menu.close(cx);
+            }
             self.content_footer.close_word_count(cx);
             self.editor_toolbar.close_menus(cx);
             self.sidebar.update(cx, |sb, cx| sb.dismiss_menu(cx));
@@ -1650,6 +1653,9 @@ impl Workspace {
         crate::ui::dismiss_tooltip(cx);
         if !self.view_menu.open {
             self.file_menu.close();
+            if self.editor_context_menu.open {
+                self.editor_context_menu.close(cx);
+            }
             self.content_footer.close_word_count(cx);
             self.editor_toolbar.close_menus(cx);
             self.sidebar.update(cx, |sb, cx| sb.dismiss_menu(cx));
@@ -2986,10 +2992,16 @@ impl Workspace {
             self.dismiss_floating_sidebar(false, cx);
         }
         let preserve_selection = self.preserve_active_selection();
+        let preserve_caret_tab = self
+            .editor_context_menu
+            .open
+            .then_some(self.editor_context_menu.target_tab)
+            .flatten();
         for tab in self.all_tabs() {
+            let preserve_caret = preserve_caret_tab == Some(tab.id);
             tab.editor.update(cx, |ed, cx| {
                 ed.set_sidebar_reserved_width(sb_width);
-                ed.set_overlay_state(blocked, preserve_selection, cx);
+                ed.set_overlay_state(blocked, preserve_selection, preserve_caret, cx);
             });
         }
     }
@@ -3240,6 +3252,19 @@ impl Workspace {
             sb.state.width,
         ) {
             self.dismiss_floating_sidebar(false, cx);
+        }
+    }
+
+    fn handle_global_wheel(
+        &mut self,
+        event: &ScrollWheelEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editor_context_menu.open && !self.editor_context_menu.contains_point(event.position)
+        {
+            // 对标 Typora：滚轮滚动时立即收起右键菜单并恢复编辑器焦点，同一次滚轮随即滚动正文。
+            self.close_editor_context_menu(true, window, cx);
         }
     }
 
@@ -3829,6 +3854,14 @@ impl Render for Workspace {
                             if phase == DispatchPhase::Capture {
                                 _ = down_entity.update(cx, |this, cx| {
                                     this.handle_global_mouse_down(event, cx);
+                                });
+                            }
+                        });
+                        let wheel_entity = hover_entity.clone();
+                        window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Capture {
+                                _ = wheel_entity.update(cx, |this, cx| {
+                                    this.handle_global_wheel(event, window, cx);
                                 });
                             }
                         });

@@ -400,6 +400,11 @@ impl EditorView {
         };
 
         let snapshot = self.build_context_snapshot(probe_offset, explicit, hit_emoji_range);
+        if !self.readonly {
+            // 右键瞬间可能正处于光标闪烁暗期，主动点亮以便菜单接管焦点后仍清晰显示光标位置。
+            self.editor.caret_on = true;
+            cx.notify();
+        }
         cx.emit(EditorEvent::OpenContextMenu(EditorContextMenuRequest {
             position: pos,
             snapshot,

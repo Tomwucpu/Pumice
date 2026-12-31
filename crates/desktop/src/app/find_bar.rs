@@ -675,12 +675,12 @@ impl FindBarState {
                 .absolute()
                 .top(px(10.))
                 .right(px(18.))
-                .child(anim::fade_slide_in(
+                .child(crate::ui::elevate_layer(anim::fade_slide_in(
                     bar,
                     ("find-anim", self.gen_id),
                     -6.,
                     anim::OVERLAY,
-                ))
+                )))
                 .into_any_element(),
         )
     }

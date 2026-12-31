@@ -76,6 +76,9 @@ impl EditorView {
         theme: Theme,
         entity: &Entity<Self>,
     ) -> Div {
+        if self.overlay_blocked {
+            return content;
+        }
         let has_inline_emoji_preview = syntax_live.is_some_and(|s| {
             !self.suggest.emoji.is_open() && editor_focused && {
                 let idx = s.emojis.partition_point(|e| e.range.start < span.start);
@@ -162,7 +165,7 @@ impl EditorView {
                     .absolute()
                     .top(height + pad_top)
                     .left(px(left))
-                    .child(deferred(preview).with_priority(1)),
+                    .child(deferred(crate::ui::elevate_layer(preview)).with_priority(1)),
             );
         }
 

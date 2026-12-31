@@ -21,6 +21,81 @@ pub enum PopoverAlign {
     End,
 }
 
+/// 统一绘制层作用域：通过 `window.paint_layer` 让子树内所有图元共享同一个 GPUI `BoundsTree`
+/// 绘制层级 `K`，严格高于先前所有已绘制内容与阴影，并保证同一层内各浮层的阴影
+///（`Shadow`）统一位于各浮层背景、边框与文字（`Quad` / `MonochromeSprite`）之下、互不遮挡。
+pub fn elevate_layer(child: impl IntoElement) -> ElevateLayer {
+    ElevateLayer {
+        child: Some(child.into_any_element()),
+    }
+}
+
+pub struct ElevateLayer {
+    child: Option<AnyElement>,
+}
+
+impl Element for ElevateLayer {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let layout_id = self.child.as_mut().unwrap().request_layout(window, cx);
+        (layout_id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.as_mut().unwrap().prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let viewport = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
+        window.paint_layer(viewport, |window| {
+            if let Some(child) = self.child.as_mut() {
+                child.paint(window, cx);
+            }
+        });
+    }
+}
+
+impl IntoElement for ElevateLayer {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
 /// 使用 GPUI `window.defer_draw` 脱离外层裁剪并自动避让标题栏、状态栏与屏幕边缘。
 pub struct DeferredPopoverPin {
     child: Option<AnyElement>,
@@ -37,7 +112,7 @@ pub struct DeferredPopoverPin {
 impl DeferredPopoverPin {
     pub fn new(child: impl IntoElement) -> Self {
         Self {
-            child: Some(child.into_any_element()),
+            child: Some(elevate_layer(child).into_any_element()),
             placement: PopoverPlacement::AutoFlip,
             align: PopoverAlign::Start,
             gap: 4.,

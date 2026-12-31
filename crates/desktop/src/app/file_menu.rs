@@ -11,8 +11,8 @@ use pumice_storage::{MAX_RECENT_FILES, ShortcutCommandId, split_name_parts};
 
 use super::{Workspace, files::Destination};
 use crate::ui::{
-    AppShortcuts, Backdrop, Divider, EmptyState, IconButton, IconButtonSize, MenuItem, MenuSurface,
-    SplitFilename, anim, icons,
+    AppShortcuts, Divider, EmptyState, IconButton, IconButtonSize, MenuItem, MenuSurface,
+    SUBMENU_GAP, SplitFilename, anim, elevate_layer, icons,
     theme::{ActiveTheme, metrics},
     tooltip_text,
 };
@@ -20,7 +20,12 @@ use crate::ui::{
 const MAIN_MENU_W: f32 = 248.;
 const RECENT_MENU_W: f32 = 296.;
 const MENU_LEFT: f32 = 10.;
-const SUBMENU_GAP: f32 = 4.;
+
+fn bounds_hit(bounds: Bounds<Pixels>, pos: Point<Pixels>) -> bool {
+    f32::from(bounds.size.width) > 0.0
+        && f32::from(bounds.size.height) > 0.0
+        && bounds.contains(&pos)
+}
 
 pub struct FileMenuState {
     pub open: bool,
@@ -28,6 +33,8 @@ pub struct FileMenuState {
     pub recent_open: bool,
     pub recent_gen_id: usize,
     pub trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub main_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub submenu_bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
 impl Default for FileMenuState {
@@ -38,6 +45,8 @@ impl Default for FileMenuState {
             recent_open: false,
             recent_gen_id: 0,
             trigger_bounds: Rc::new(Cell::new(Bounds::default())),
+            main_bounds: Rc::new(Cell::new(Bounds::default())),
+            submenu_bounds: Rc::new(Cell::new(Bounds::default())),
         }
     }
 }
@@ -54,6 +63,8 @@ impl FileMenuState {
     pub fn open(&mut self) {
         self.open = true;
         self.recent_open = false;
+        self.main_bounds.set(Bounds::default());
+        self.submenu_bounds.set(Bounds::default());
         self.gen_id += 1;
     }
 
@@ -63,6 +74,8 @@ impl FileMenuState {
         }
         self.open = false;
         self.recent_open = false;
+        self.main_bounds.set(Bounds::default());
+        self.submenu_bounds.set(Bounds::default());
         true
     }
 
@@ -71,6 +84,7 @@ impl FileMenuState {
             return false;
         }
         self.recent_open = open;
+        self.submenu_bounds.set(Bounds::default());
         if open {
             self.recent_gen_id += 1;
         }
@@ -153,6 +167,7 @@ impl FileMenuState {
             .width(MAIN_MENU_W)
             .padding(6.)
             .radius(10.)
+            .elevate(false)
             .child(
                 MenuItem::new("fm-new", "新建")
                     .leading_icon(icons::PLUS)
@@ -317,24 +332,73 @@ impl FileMenuState {
                     }),
             );
 
+        let main_bounds_read = self.main_bounds.clone();
+        let main_bounds_write = self.main_bounds.clone();
+        let submenu_bounds_read = self.submenu_bounds.clone();
+        let trigger_bounds_read = self.trigger_bounds.clone();
+        let owner_dismiss = entity.clone();
+
         let main_positioned = div()
+            .id("file-menu-panel")
             .absolute()
             .top(px(top))
             .left(px(main_left))
+            .on_mouse_down_out(move |event, _, cx| {
+                if !bounds_hit(trigger_bounds_read.get(), event.position)
+                    && !bounds_hit(main_bounds_read.get(), event.position)
+                    && !bounds_hit(submenu_bounds_read.get(), event.position)
+                {
+                    owner_dismiss.update(cx, |this, cx| {
+                        this.close_file_menu(cx);
+                    });
+                }
+            })
             .child(anim::fade_slide_in(
-                div().child(main_surface),
+                div()
+                    .relative()
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                main_bounds_write.set(bounds);
+                            },
+                            |_, _, _, _| (),
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(main_surface),
                 ("file-menu-anim", self.gen_id),
                 -6.,
                 anim::OVERLAY,
             ));
 
+        if !self.recent_open {
+            self.submenu_bounds.set(Bounds::default());
+        }
+
         let recent_submenu = self.recent_open.then(|| {
+            let items: Vec<&PathBuf> = recent_files.iter().take(MAX_RECENT_FILES).collect();
+            let vp_w = f32::from(viewport.width);
+            let vp_h = f32::from(viewport.height);
+            let right_left = main_left + MAIN_MENU_W + SUBMENU_GAP;
+            let sub_left = if right_left + RECENT_MENU_W + 10. <= vp_w {
+                right_left
+            } else {
+                (main_left - RECENT_MENU_W - SUBMENU_GAP).max(8.)
+            };
+            // 正常不重叠时与主菜单共享渲染层（双向无阴影遮挡）；超窄视口被迫重叠时独立抬层防文字透穿。
+            let sub_overlaps =
+                sub_left < main_left + MAIN_MENU_W && sub_left + RECENT_MENU_W > main_left;
+            let approx_h = 56. + (items.len().max(1) as f32) * 44.;
+            let desired_top = top + 6. + 5. * 28.;
+            let sub_top = desired_top.min((vp_h - approx_h - 10.).max(top)).max(top);
+
             let mut surface = MenuSurface::new("file-menu-recent-surface")
                 .width(RECENT_MENU_W)
                 .padding(6.)
-                .radius(10.);
+                .radius(10.)
+                .elevate(sub_overlaps);
 
-            let items: Vec<&PathBuf> = recent_files.iter().take(MAX_RECENT_FILES).collect();
             if items.is_empty() {
                 surface = surface.child(EmptyState::new("暂无最近打开的文件").padding(12., 16.));
             } else {
@@ -429,42 +493,36 @@ impl FileMenuState {
                         }),
                 );
 
-            let vp_w = f32::from(viewport.width);
-            let vp_h = f32::from(viewport.height);
-            let right_left = main_left + MAIN_MENU_W + SUBMENU_GAP;
-            let sub_left = if right_left + RECENT_MENU_W + 10. <= vp_w {
-                right_left
-            } else {
-                (main_left - RECENT_MENU_W - SUBMENU_GAP).max(8.)
-            };
-            let approx_h = 56. + (items.len().max(1) as f32) * 44.;
-            let desired_top = top + 6. + 5. * 28.;
-            let sub_top = desired_top.min((vp_h - approx_h - 10.).max(top)).max(top);
-
+            let submenu_bounds_write = self.submenu_bounds.clone();
             div()
                 .absolute()
                 .top(px(sub_top))
                 .left(px(sub_left))
                 .child(anim::fade_slide_in(
-                    div().child(surface),
+                    div()
+                        .relative()
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    submenu_bounds_write.set(bounds);
+                                },
+                                |_, _, _, _| (),
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .child(surface),
                     ("file-menu-recent-anim", self.recent_gen_id),
                     -4.,
                     anim::OVERLAY,
                 ))
         });
 
-        let owner_dismiss = entity.clone();
-        let mut backdrop = Backdrop::transparent("file-menu-backdrop", move |_, cx| {
-            owner_dismiss.update(cx, |this, cx| {
-                this.close_file_menu(cx);
-            });
-        })
-        .child(main_positioned);
-
+        let mut group = div().absolute().top_0().left_0().child(main_positioned);
         if let Some(sub) = recent_submenu {
-            backdrop = backdrop.child(sub);
+            group = group.child(sub);
         }
 
-        Some(backdrop.into_any_element())
+        Some(elevate_layer(group).into_any_element())
     }
 }

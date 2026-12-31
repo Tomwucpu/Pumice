@@ -772,6 +772,7 @@ impl EditorView {
         let focus = self.editor.focus.clone();
         let focus_prepaint = focus.clone();
         let preserve_sel = self.preserve_active_selection;
+        let preserve_caret = self.preserve_active_caret;
         let readonly = self.readonly;
         let setext_line = syntax_live.is_some_and(|s| s.setext_underline(line_start));
         let heading_underline =
@@ -791,7 +792,10 @@ impl EditorView {
                 ),
             },
             move |bounds, geometry, window, cx| {
-                if !readonly && source_line_active && focus.is_focused(window) {
+                if !readonly
+                    && source_line_active
+                    && (focus.is_focused(window) || (preserve_caret && window.is_window_active()))
+                {
                     window.paint_quad(fill(
                         Bounds::new(
                             point(bounds.left() - gutter_w, bounds.top()),
@@ -850,7 +854,7 @@ impl EditorView {
                     && !block_picture_line
                     && caret_on
                     && selection.range().is_empty()
-                    && focus.is_focused(window)
+                    && (focus.is_focused(window) || (preserve_caret && window.is_window_active()))
                 {
                     caret_pos_writer.set(geometry.caret_geometry(selection.head));
                 }
@@ -1381,6 +1385,7 @@ impl EditorView {
         let focus = self.editor.focus.clone();
         let focus_prepaint = focus.clone();
         let preserve_sel = self.preserve_active_selection;
+        let preserve_caret = self.preserve_active_caret;
         let readonly = self.readonly;
         let caret_pos = Rc::new(Cell::new(None));
         let caret_pos_writer = caret_pos.clone();
@@ -1404,7 +1409,7 @@ impl EditorView {
                     && active
                     && caret_on
                     && selection.range().is_empty()
-                    && focus.is_focused(window)
+                    && (focus.is_focused(window) || (preserve_caret && window.is_window_active()))
                 {
                     caret_pos_writer.set(geometry.caret_geometry(selection.head));
                 }

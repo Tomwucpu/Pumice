@@ -210,6 +210,9 @@ pub trait CodeBlockHost: Sized + 'static {
     fn slice_doc(&self, range: Range<usize>) -> String;
     fn selection_head(&self) -> usize;
     fn code_block_content_start(&self, block_start: usize) -> Option<usize>;
+    fn overlay_blocked(&self) -> bool {
+        false
+    }
     fn replace_with_selection(
         &mut self,
         range: Range<usize>,
@@ -506,7 +509,7 @@ pub fn render_lang_control<H: CodeBlockHost>(
                     .shadow(theme.shadow_focus_ring())
                     .child(field.clone()),
             )
-            .when(!suggestions.is_empty(), |el| {
+            .when(!suggestions.is_empty() && !host.overlay_blocked(), |el| {
                 el.child(
                     DeferredPopoverPin::new(menu)
                         .fill_anchor()

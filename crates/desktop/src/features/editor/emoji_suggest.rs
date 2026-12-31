@@ -452,7 +452,7 @@ impl EditorView {
             .absolute()
             .top(top)
             .left(px(left))
-            .child(deferred(preview).with_priority(1))
+            .child(deferred(crate::ui::elevate_layer(preview)).with_priority(1))
             .into_any_element()
     }
 }

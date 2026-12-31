@@ -1301,7 +1301,7 @@ impl EditorView {
             || self.editor.source
             || !self.editor.caret_on
             || self.html.caret_in_preview != Some(block.range.start)
-            || !self.is_edit_focused(window)
+            || !self.should_show_caret(window)
         {
             return None;
         }

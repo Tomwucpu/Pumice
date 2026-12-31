@@ -280,6 +280,8 @@ pub struct EditorView {
     pub overlay_blocked: bool,
     /// 依附编辑区的非抢占浮层（右键菜单、浮动工具栏菜单、字数统计、文件/视图菜单）是否打开。
     pub preserve_active_selection: bool,
+    /// 右键菜单打开期间，即使菜单接管键盘焦点仍保持该标签页光标可见。
+    pub preserve_active_caret: bool,
     hover_tip: HoverTipState,
     math: math_edit::MathFeatureState,
     diagram: diagram_edit::DiagramFeatureState,
@@ -351,6 +353,7 @@ impl EditorView {
             bottom_inset: metrics::CONTENT_FOOTER_H + 8.0,
             overlay_blocked: false,
             preserve_active_selection: false,
+            preserve_active_caret: false,
             hover_tip: HoverTipState::default(),
             math: math_edit::MathFeatureState::new(),
             diagram: diagram_edit::DiagramFeatureState::new(cx.text_system().clone()),
@@ -407,7 +410,14 @@ impl EditorView {
 
     #[inline]
     pub(super) fn is_edit_focused(&self, window: &Window) -> bool {
-        !self.readonly && self.editor.focus.is_focused(window)
+        !self.readonly
+            && (self.editor.focus.is_focused(window)
+                || (self.preserve_active_caret && window.is_window_active()))
+    }
+
+    #[inline]
+    pub(super) fn should_show_caret(&self, window: &Window) -> bool {
+        self.is_edit_focused(window)
     }
 
     /// 返回当前帧用于绘制选区的颜色。
@@ -532,13 +542,26 @@ impl EditorView {
         &mut self,
         blocked: bool,
         preserve_active_selection: bool,
+        preserve_active_caret: bool,
         cx: &mut Context<Self>,
     ) {
+        let was_preserving_caret = self.preserve_active_caret;
         if self.overlay_blocked != blocked
             || self.preserve_active_selection != preserve_active_selection
+            || self.preserve_active_caret != preserve_active_caret
         {
             self.overlay_blocked = blocked;
             self.preserve_active_selection = preserve_active_selection;
+            self.preserve_active_caret = preserve_active_caret;
+            if preserve_active_caret && !was_preserving_caret {
+                // 右键菜单打开期间保持光标正常 530ms 闪烁（含未聚焦标签页直接右键场景）。
+                self.caret_overlay
+                    .update(cx, |overlay, cx| overlay.start_blink(cx));
+            } else if !preserve_active_caret && was_preserving_caret {
+                // 菜单关闭后先停止任务：若回到编辑器则由 on_focus 重启闪烁，若去侧栏/标题栏则零空转。
+                self.caret_overlay
+                    .update(cx, |overlay, cx| overlay.stop_blink(cx));
+            }
             cx.notify();
         }
     }

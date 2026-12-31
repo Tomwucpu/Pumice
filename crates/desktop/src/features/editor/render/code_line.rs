@@ -209,6 +209,7 @@ impl EditorView {
         let focus = self.editor.focus.clone();
         let focus_prepaint = focus.clone();
         let preserve_sel = self.preserve_active_selection;
+        let preserve_caret = self.preserve_active_caret;
         let readonly = self.readonly;
         let caret_pos = Rc::new(Cell::new(None));
         let caret_pos_writer = caret_pos.clone();
@@ -232,7 +233,7 @@ impl EditorView {
                     && active
                     && caret_on
                     && selection.range().is_empty()
-                    && focus.is_focused(window)
+                    && (focus.is_focused(window) || (preserve_caret && window.is_window_active()))
                 {
                     caret_pos_writer.set(geometry.position(selection.head));
                 }

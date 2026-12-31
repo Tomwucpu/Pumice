@@ -470,6 +470,10 @@ impl CodeBlockHost for EditorView {
             .map(|b| b.content.start)
     }
 
+    fn overlay_blocked(&self) -> bool {
+        self.overlay_blocked
+    }
+
     fn replace_with_selection(
         &mut self,
         range: Range<usize>,

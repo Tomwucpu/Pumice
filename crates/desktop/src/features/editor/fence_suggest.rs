@@ -318,7 +318,7 @@ impl EditorView {
             .absolute()
             .top(top)
             .left(px(left))
-            .child(deferred(popover).with_priority(2))
+            .child(deferred(crate::ui::elevate_layer(popover)).with_priority(2))
             .into_any_element()
     }
 }

@@ -38,12 +38,12 @@ pub fn render_toast_pill(
         .absolute()
         .right(px(18.))
         .bottom(px(bottom_offset))
-        .child(anim::fade_slide_in(
+        .child(crate::ui::elevate_layer(anim::fade_slide_in(
             pill,
             ("toast-anim", generation),
             8.,
             anim::OVERLAY,
-        ))
+        )))
         .into_any_element()
 }
 

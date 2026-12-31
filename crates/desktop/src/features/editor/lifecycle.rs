@@ -302,6 +302,16 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
     }
 
     pub fn stop_blink(&mut self, cx: &mut Context<Self>) {
+        if self.preserve_active_caret {
+            // 右键菜单接管键盘焦点期间保持光标正常闪烁与全部编辑态、守卫行和源码展开。
+            self.caret_overlay
+                .update(cx, |overlay, cx| overlay.start_blink(cx));
+            self.end_text_drag();
+            self.editor.caret_on = true;
+            self.suggest.clear_all();
+            cx.notify();
+            return;
+        }
         self.caret_overlay
             .update(cx, |overlay, cx| overlay.stop_blink(cx));
         if self.editor.caret_reveal.is_some() {
@@ -602,7 +612,7 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
         self.suggest.fence.clear();
         self.editor.hits.clear();
         self.editor.hit = None;
-        self.set_overlay_state(false, false, cx);
+        self.set_overlay_state(false, false, false, cx);
         if let Some(focus) = other_focus {
             focus.focus(window);
         }

@@ -486,10 +486,10 @@ pub fn render_active_tooltip(window: &Window, cx: &App) -> Option<AnyElement> {
         return None;
     }
     Some(
-        deferred(AnchoredTipOverlay {
+        deferred(crate::ui::elevate_layer(AnchoredTipOverlay {
             child: render_tip_box(target.text.clone(), cx.theme()).into_any_element(),
             controller,
-        })
+        }))
         .with_priority(10)
         .into_any_element(),
     )

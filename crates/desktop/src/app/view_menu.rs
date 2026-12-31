@@ -6,10 +6,16 @@ use gpui::{prelude::*, *};
 use pumice_storage::{ShortcutCommandId, SidebarViewMode};
 
 use super::Workspace;
-use crate::ui::{AppShortcuts, Backdrop, Divider, MenuItem, MenuSurface, anim, theme::metrics};
+use crate::ui::{AppShortcuts, Divider, MenuItem, MenuSurface, anim, theme::metrics};
 
 const MAIN_MENU_W: f32 = 248.;
 const MENU_LEFT_FALLBACK: f32 = 74.;
+
+fn bounds_hit(bounds: Bounds<Pixels>, pos: Point<Pixels>) -> bool {
+    f32::from(bounds.size.width) > 0.0
+        && f32::from(bounds.size.height) > 0.0
+        && bounds.contains(&pos)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct ViewMenuProps {
@@ -32,6 +38,7 @@ pub struct ViewMenuState {
     pub open: bool,
     pub gen_id: usize,
     pub trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub main_bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
 impl Default for ViewMenuState {
@@ -40,6 +47,7 @@ impl Default for ViewMenuState {
             open: false,
             gen_id: 0,
             trigger_bounds: Rc::new(Cell::new(Bounds::default())),
+            main_bounds: Rc::new(Cell::new(Bounds::default())),
         }
     }
 }
@@ -55,6 +63,7 @@ impl ViewMenuState {
 
     pub fn open(&mut self) {
         self.open = true;
+        self.main_bounds.set(Bounds::default());
         self.gen_id += 1;
     }
 
@@ -63,6 +72,7 @@ impl ViewMenuState {
             return false;
         }
         self.open = false;
+        self.main_bounds.set(Bounds::default());
         true
     }
 
@@ -322,26 +332,44 @@ impl ViewMenuState {
                     }),
             );
 
+        let trigger_bounds_read = self.trigger_bounds.clone();
+        let main_bounds_read = self.main_bounds.clone();
+        let main_bounds_write = self.main_bounds.clone();
+        let owner_dismiss = entity.clone();
+
         let positioned = div()
+            .id("view-menu-panel")
             .absolute()
             .top(px(top))
             .left(px(main_left))
+            .on_mouse_down_out(move |event, _, cx| {
+                if !bounds_hit(trigger_bounds_read.get(), event.position)
+                    && !bounds_hit(main_bounds_read.get(), event.position)
+                {
+                    owner_dismiss.update(cx, |this, cx| {
+                        this.close_view_menu(cx);
+                    });
+                }
+            })
             .child(anim::fade_slide_in(
-                div().child(surface),
+                div()
+                    .relative()
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                main_bounds_write.set(bounds);
+                            },
+                            |_, _, _, _| (),
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(surface),
                 ("view-menu-anim", self.gen_id),
                 -6.,
                 anim::OVERLAY,
             ));
 
-        let owner_dismiss = entity.clone();
-        Some(
-            Backdrop::transparent("view-menu-backdrop", move |_, cx| {
-                owner_dismiss.update(cx, |this, cx| {
-                    this.close_view_menu(cx);
-                });
-            })
-            .child(positioned)
-            .into_any_element(),
-        )
+        Some(positioned.into_any_element())
     }
 }

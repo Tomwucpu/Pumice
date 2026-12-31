@@ -8,9 +8,12 @@ use gpui::{
 
 use crate::ui::{
     icons,
-    popover::{DeferredPopoverPin, PopoverAlign, PopoverPlacement},
+    popover::{DeferredPopoverPin, PopoverAlign, PopoverPlacement, elevate_layer},
     theme::{ActiveTheme, metrics},
 };
+
+/// 主菜单与二级子菜单之间的统一水平间距（px）。
+pub const SUBMENU_GAP: f32 = 2.0;
 
 /// 全屏点击关闭遮罩（透明或半透明暗底）。
 #[derive(IntoElement)]
@@ -85,6 +88,7 @@ pub struct MenuSurface {
     width: Option<f32>,
     min_width: Option<f32>,
     gap: f32,
+    elevate: bool,
     children: Vec<AnyElement>,
 }
 
@@ -97,6 +101,7 @@ impl MenuSurface {
             width: None,
             min_width: None,
             gap: 0.,
+            elevate: true,
             children: Vec::new(),
         }
     }
@@ -126,6 +131,12 @@ impl MenuSurface {
         self
     }
 
+    /// 是否自行开辟独立渲染层；成组渲染的主菜单与子菜单应设为 `false` 并由外层统一包裹 `elevate_layer`。
+    pub fn elevate(mut self, elevate: bool) -> Self {
+        self.elevate = elevate;
+        self
+    }
+
     pub fn child(mut self, child: impl IntoElement) -> Self {
         self.children.push(child.into_any_element());
         self
@@ -140,7 +151,7 @@ impl MenuSurface {
 impl RenderOnce for MenuSurface {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = *cx.theme();
-        div()
+        let surface = div()
             .id(self.id)
             .when_some(self.width, |el, w| el.w(px(w)))
             .when_some(self.min_width, |el, w| el.min_w(px(w)))
@@ -156,7 +167,12 @@ impl RenderOnce for MenuSurface {
             .flex()
             .flex_col()
             .when(self.gap > 0., |el| el.gap(px(self.gap)))
-            .children(self.children)
+            .children(self.children);
+        if self.elevate {
+            elevate_layer(surface).into_any_element()
+        } else {
+            surface.into_any_element()
+        }
     }
 }
 

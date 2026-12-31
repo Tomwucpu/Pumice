@@ -427,59 +427,61 @@ impl EditorView {
             wrap = wrap.top(px((local_bottom + 6.0).max(8.0)));
         }
         Some(
-            wrap.child(
-                div()
-                    .id("footnote-tooltip-card")
-                    .key_context("Editor")
-                    .track_focus(&tip.focus)
-                    .bg(theme.surfaces.panel_bg)
-                    .border_1()
-                    .border_color(theme.borders.strong)
-                    .rounded(px(6.))
-                    .px(px(12.))
-                    .py(px(8.))
-                    .shadow(theme.shadow_popover())
-                    .on_action(move |_: &Copy, _, cx| {
-                        copy_owner.update(cx, |ed, cx| {
-                            if let Some(tip) = ed.hover_tip.footnote_tip.as_ref()
-                                && let Some(sel) = tip.selection.as_ref()
-                                && sel.start < sel.end
-                            {
-                                let text = tip.text.borrow();
-                                if let Some(slice) = text.get(sel.clone()) {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        slice.to_string(),
-                                    ));
-                                }
-                            }
-                        });
-                    })
-                    .on_action(move |_: &SelectAll, _, cx| {
-                        select_all_owner.update(cx, |ed, cx| {
-                            if let Some(tip) = ed.hover_tip.footnote_tip.as_mut() {
-                                let len = tip.text.borrow().len();
-                                tip.selection = Some(0..len);
-                                cx.notify();
-                            }
-                        });
-                    })
-                    .on_hover(move |&hovered, _, cx| {
-                        hover_owner.update(cx, |ed, cx| {
-                            if let Some(t) = ed.hover_tip.footnote_tip.as_mut() {
-                                t.hovered_card = hovered;
-                                if hovered {
-                                    ed.hover_tip.footnote_tip_timer.take();
-                                } else if !t.hovered_ref
-                                    && !t.dragging
-                                    && t.selection.as_ref().is_none_or(|r| r.is_empty())
+            crate::ui::elevate_layer(
+                wrap.child(
+                    div()
+                        .id("footnote-tooltip-card")
+                        .key_context("Editor")
+                        .track_focus(&tip.focus)
+                        .bg(theme.surfaces.panel_bg)
+                        .border_1()
+                        .border_color(theme.borders.strong)
+                        .rounded(px(6.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .shadow(theme.shadow_popover())
+                        .on_action(move |_: &Copy, _, cx| {
+                            copy_owner.update(cx, |ed, cx| {
+                                if let Some(tip) = ed.hover_tip.footnote_tip.as_ref()
+                                    && let Some(sel) = tip.selection.as_ref()
+                                    && sel.start < sel.end
                                 {
-                                    ed.schedule_footnote_tip_hide(cx);
+                                    let text = tip.text.borrow();
+                                    if let Some(slice) = text.get(sel.clone()) {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            slice.to_string(),
+                                        ));
+                                    }
                                 }
-                            }
-                        });
-                    })
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(card_body),
+                            });
+                        })
+                        .on_action(move |_: &SelectAll, _, cx| {
+                            select_all_owner.update(cx, |ed, cx| {
+                                if let Some(tip) = ed.hover_tip.footnote_tip.as_mut() {
+                                    let len = tip.text.borrow().len();
+                                    tip.selection = Some(0..len);
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .on_hover(move |&hovered, _, cx| {
+                            hover_owner.update(cx, |ed, cx| {
+                                if let Some(t) = ed.hover_tip.footnote_tip.as_mut() {
+                                    t.hovered_card = hovered;
+                                    if hovered {
+                                        ed.hover_tip.footnote_tip_timer.take();
+                                    } else if !t.hovered_ref
+                                        && !t.dragging
+                                        && t.selection.as_ref().is_none_or(|r| r.is_empty())
+                                    {
+                                        ed.schedule_footnote_tip_hide(cx);
+                                    }
+                                }
+                            });
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(card_body),
+                ),
             )
             .into_any_element(),
         )

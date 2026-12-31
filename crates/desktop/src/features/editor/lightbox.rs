@@ -1617,7 +1617,7 @@ impl Render for Lightbox {
             .right(px(16.))
             .flex()
             .justify_end()
-            .child(
+            .child(crate::ui::elevate_layer(
                 div()
                     .id("lightbox-toolbar-surface")
                     .flex()
@@ -1681,7 +1681,7 @@ impl Render for Lightbox {
                             }))
                             .tooltip("关闭 (Esc)"),
                     ),
-            );
+            ));
 
         let key_context: &'static str = if editing {
             "LightboxEditing"

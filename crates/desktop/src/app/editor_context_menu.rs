@@ -1,11 +1,12 @@
 //! 编辑区右键上下文菜单（完整复刻 Typora 1.14.9：横排紧凑图标按钮行 + 6 个悬停/键盘二级子菜单 + 视口防裁切）。
 
-use std::{ops::Range, path::PathBuf};
+use std::{cell::Cell, ops::Range, path::PathBuf, rc::Rc};
 
 use gpui::{
-    AnyElement, App, Context, CursorStyle, Entity, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Pixels, Point, SharedString, Size,
-    StatefulInteractiveElement, Styled, Window, div, point, prelude::FluentBuilder as _, px,
+    AnyElement, App, Bounds, Context, CursorStyle, Entity, FocusHandle, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Point, SharedString, Size,
+    StatefulInteractiveElement, Styled, Window, canvas, div, point, prelude::FluentBuilder as _,
+    px,
 };
 use pumice_core::FormatCmd;
 use pumice_storage::{ResolvedShortcuts, ShortcutCommandId, is_path_in_dir};
@@ -20,8 +21,8 @@ use crate::{
         table::TableCopyMode,
     },
     ui::{
-        ActiveShortcuts, Backdrop, MenuItem, MenuSurface, attach_anchored_tooltip, dismiss_tooltip,
-        icons,
+        ActiveShortcuts, MenuItem, MenuSurface, SUBMENU_GAP, attach_anchored_tooltip,
+        dismiss_tooltip, elevate_layer, icons,
         theme::{ActiveTheme, fade},
     },
 };
@@ -1577,6 +1578,12 @@ pub fn compute_menu_origin(
     point(px(x), px(y))
 }
 
+fn bounds_hit(bounds: Bounds<Pixels>, pos: Point<Pixels>) -> bool {
+    f32::from(bounds.size.width) > 0.0
+        && f32::from(bounds.size.height) > 0.0
+        && bounds.contains(&pos)
+}
+
 /// 计算二级子菜单原点坐标（右侧空间不足时自动向左侧翻转，底部超出时向上对齐）。
 pub fn compute_submenu_origin(
     parent_origin: Point<Pixels>,
@@ -1591,14 +1598,34 @@ pub fn compute_submenu_origin(
     let vw = f32::from(viewport.width);
     let vh = f32::from(viewport.height);
 
-    let x = if px_x + parent_w + sub_w + VIEWPORT_MARGIN <= vw {
-        px_x + parent_w - 4.0
+    let x = if px_x + parent_w + SUBMENU_GAP + sub_w + VIEWPORT_MARGIN <= vw {
+        px_x + parent_w + SUBMENU_GAP
     } else {
-        (px_x - sub_w + 4.0).max(VIEWPORT_MARGIN)
+        (px_x - sub_w - SUBMENU_GAP).max(VIEWPORT_MARGIN)
     };
     let max_y = (vh - sub_h - VIEWPORT_MARGIN).max(VIEWPORT_MARGIN);
     let y = (px_y + row_offset_y - 4.0).clamp(VIEWPORT_MARGIN, max_y);
     point(px(x), px(y))
+}
+
+/// 计算二级子菜单垂直坐标：优先使用实测主菜单与触发行边界使首项与父行水平齐平，首帧回退估算行偏移。
+pub fn submenu_top_offset(
+    main_bounds: Bounds<Pixels>,
+    row_bounds: Bounds<Pixels>,
+    origin_y: f32,
+    sub_h: f32,
+    fallback_row_y: f32,
+    viewport_h: f32,
+) -> f32 {
+    let row_top_rel = if f32::from(main_bounds.size.height) > 0.0
+        && f32::from(row_bounds.size.height) > 0.0
+    {
+        f32::from(row_bounds.top()) - f32::from(main_bounds.top())
+    } else {
+        fallback_row_y
+    };
+    let max_y = (viewport_h - sub_h - VIEWPORT_MARGIN).max(VIEWPORT_MARGIN);
+    (origin_y + row_top_rel - (MENU_PAD + 1.0)).clamp(VIEWPORT_MARGIN, max_y)
 }
 
 /// `Workspace` 持有的编辑区右键菜单运行态。
@@ -1610,6 +1637,9 @@ pub struct EditorContextMenuState {
     pub model: ContextMenuModel,
     pub nav: ContextMenuNav,
     pub focus: FocusHandle,
+    pub main_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub submenu_bounds: Rc<Cell<Bounds<Pixels>>>,
+    submenu_row_bounds: [Rc<Cell<Bounds<Pixels>>>; 6],
 }
 
 impl EditorContextMenuState {
@@ -1622,30 +1652,57 @@ impl EditorContextMenuState {
             model: ContextMenuModel::default(),
             nav: ContextMenuNav::default(),
             focus: cx.focus_handle(),
+            main_bounds: Rc::new(Cell::new(Bounds::default())),
+            submenu_bounds: Rc::new(Cell::new(Bounds::default())),
+            submenu_row_bounds: std::array::from_fn(|_| Rc::new(Cell::new(Bounds::default()))),
         }
     }
 
-    pub fn open_at(
+    fn submenu_row_bounds(&self, id: SubmenuId) -> Rc<Cell<Bounds<Pixels>>> {
+        let idx = match id {
+            SubmenuId::CopyPasteAs => 0,
+            SubmenuId::Table => 1,
+            SubmenuId::BlockStyle => 2,
+            SubmenuId::Insert => 3,
+            SubmenuId::ZoomImage => 4,
+            SubmenuId::SwitchImageSyntax => 5,
+        };
+        self.submenu_row_bounds[idx].clone()
+    }
+
+    fn clear_submenu_row_bounds(&self) {
+        for slot in &self.submenu_row_bounds {
+            slot.set(Bounds::default());
+        }
+    }
+
+    pub fn contains_point(&self, pos: Point<Pixels>) -> bool {
+        bounds_hit(self.main_bounds.get(), pos) || bounds_hit(self.submenu_bounds.get(), pos)
+    }
+
+    pub fn prepare_open(
         &mut self,
         anchor: Point<Pixels>,
         snapshot: EditorContextSnapshot,
         shortcuts: &ResolvedShortcuts,
-        window: &mut Window,
     ) {
         self.model = ContextMenuModel::build(&snapshot, shortcuts);
         self.snapshot = snapshot;
         self.anchor = anchor;
         self.nav = ContextMenuNav::default();
+        self.main_bounds.set(Bounds::default());
+        self.submenu_bounds.set(Bounds::default());
+        self.clear_submenu_row_bounds();
         self.open = !self.model.rows.is_empty();
-        if self.open {
-            self.focus.focus(window);
-        }
     }
 
     pub fn close(&mut self, cx: &mut App) {
         self.open = false;
         self.target_tab = None;
         self.nav = ContextMenuNav::default();
+        self.main_bounds.set(Bounds::default());
+        self.submenu_bounds.set(Bounds::default());
+        self.clear_submenu_row_bounds();
         dismiss_tooltip(cx);
     }
 
@@ -1665,7 +1722,8 @@ impl EditorContextMenuState {
         let mut surface = MenuSurface::new("editor-context-menu-surface")
             .width(MAIN_MENU_W)
             .padding(MENU_PAD)
-            .radius(8.);
+            .radius(8.)
+            .elevate(false);
 
         for (row_idx, row) in self.model.rows.iter().enumerate() {
             match row {
@@ -1695,18 +1753,25 @@ impl EditorContextMenuState {
                     let hover_ent = entity.clone();
                     let focused = self.nav.focus_row == Some(row_idx)
                         && self.nav.submenu_focus.is_none();
+                    let active = item.checked == Some(true);
                     let mut mi = MenuItem::new((item.id, row_idx), item.label.clone())
                         .height(ROW_ITEM_H)
-                        .selected(focused)
+                        .selected(active || focused)
                         .disabled(item.disabled)
                         .danger(item.danger)
                         .on_hover(move |&hovered, _, cx| {
                             if hovered {
                                 hover_ent.update(cx, |ws, cx| {
-                                    ws.editor_context_menu.nav.focus_row = Some(row_idx);
-                                    ws.editor_context_menu.nav.open_submenu = None;
-                                    ws.editor_context_menu.nav.submenu_focus = None;
-                                    cx.notify();
+                                    let nav = &mut ws.editor_context_menu.nav;
+                                    if nav.open_submenu.is_some()
+                                        || nav.focus_row.is_some()
+                                        || nav.submenu_focus.is_some()
+                                    {
+                                        nav.focus_row = None;
+                                        nav.open_submenu = None;
+                                        nav.submenu_focus = None;
+                                        cx.notify();
+                                    }
                                 });
                             }
                         })
@@ -1742,22 +1807,43 @@ impl EditorContextMenuState {
                         .on_hover(move |&hovered, _, cx| {
                             if hovered {
                                 hover_ent.update(cx, |ws, cx| {
-                                    ws.editor_context_menu.nav.focus_row = Some(row_idx);
-                                    ws.editor_context_menu.nav.open_submenu = Some((row_idx, sub_id));
-                                    ws.editor_context_menu.nav.submenu_focus = None;
-                                    cx.notify();
+                                    let nav = &mut ws.editor_context_menu.nav;
+                                    if nav.open_submenu != Some((row_idx, sub_id))
+                                        || nav.focus_row.is_some()
+                                        || nav.submenu_focus.is_some()
+                                    {
+                                        nav.focus_row = None;
+                                        nav.open_submenu = Some((row_idx, sub_id));
+                                        nav.submenu_focus = None;
+                                        cx.notify();
+                                    }
                                 });
                             }
                         })
                         .on_click(move |_, _, cx| {
                             click_ent.update(cx, |ws, cx| {
-                                ws.editor_context_menu.nav.focus_row = Some(row_idx);
-                                ws.editor_context_menu.nav.open_submenu = Some((row_idx, sub_id));
-                                ws.editor_context_menu.nav.submenu_focus = None;
+                                let nav = &mut ws.editor_context_menu.nav;
+                                nav.focus_row = None;
+                                nav.open_submenu = Some((row_idx, sub_id));
+                                nav.submenu_focus = None;
                                 cx.notify();
                             });
                         });
-                    surface = surface.child(mi);
+                    let row_bounds_write = self.submenu_row_bounds(sub_id);
+                    let row = div()
+                        .relative()
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    row_bounds_write.set(bounds);
+                                },
+                                |_, _, _, _| (),
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .child(mi);
+                    surface = surface.child(row);
                 }
             }
         }
@@ -1772,13 +1858,25 @@ impl EditorContextMenuState {
             }
             let sub_h = submenu_estimated_height(&sub.entries);
             let row_y = self.model.row_offset_y(parent_idx);
-            let sub_origin =
+            let mut sub_origin =
                 compute_submenu_origin(origin, MAIN_MENU_W, row_y, sub.width, sub_h, viewport);
+            sub_origin.y = px(submenu_top_offset(
+                self.main_bounds.get(),
+                self.submenu_row_bounds(sub_id).get(),
+                f32::from(origin.y),
+                sub_h,
+                row_y,
+                f32::from(viewport.height),
+            ));
+            // 正常不重叠时与主菜单共享渲染层（双向无阴影遮挡）；超窄视口被迫重叠时独立抬层防文字透穿。
+            let sub_overlaps = f32::from(sub_origin.x) < f32::from(origin.x) + MAIN_MENU_W
+                && f32::from(sub_origin.x) + sub.width > f32::from(origin.x);
 
             let mut sub_surface = MenuSurface::new(("ctx-sub-surface", parent_idx))
                 .width(sub.width)
                 .padding(MENU_PAD)
-                .radius(8.);
+                .radius(8.)
+                .elevate(sub_overlaps);
 
             for (entry_idx, entry) in sub.entries.iter().enumerate() {
                 match entry {
@@ -1796,19 +1894,21 @@ impl EditorContextMenuState {
                         let click_ent = entity.clone();
                         let hover_ent = entity.clone();
                         let focused = self.nav.submenu_focus == Some(entry_idx);
+                        let active = item.checked == Some(true);
                         let mut mi = MenuItem::new(
                             (item.id, parent_idx * 100 + entry_idx),
                             item.label.clone(),
                         )
                         .height(ROW_ITEM_H)
-                        .selected(focused)
+                        .selected(active || focused)
                         .disabled(item.disabled)
                         .danger(item.danger)
                         .on_hover(move |&hovered, _, cx| {
                             if hovered {
                                 hover_ent.update(cx, |ws, cx| {
-                                    ws.editor_context_menu.nav.submenu_focus = Some(entry_idx);
-                                    cx.notify();
+                                    if ws.editor_context_menu.nav.submenu_focus.take().is_some() {
+                                        cx.notify();
+                                    }
                                 });
                             }
                         })
@@ -1829,20 +1929,38 @@ impl EditorContextMenuState {
                 }
             }
 
+            let submenu_bounds_write = self.submenu_bounds.clone();
             Some(
                 div()
                     .absolute()
                     .left(sub_origin.x)
                     .top(sub_origin.y)
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                submenu_bounds_write.set(bounds);
+                            },
+                            |_, _, _, _| (),
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
                     .child(sub_surface),
             )
         });
 
+        if submenu_el.is_none() {
+            self.submenu_bounds.set(Bounds::default());
+        }
+
         let dismiss_ent = entity.clone();
         let key_ent = entity.clone();
         let focus = self.focus.clone();
+        let main_bounds_read = self.main_bounds.clone();
+        let main_bounds_write = self.main_bounds.clone();
+        let submenu_bounds_read = self.submenu_bounds.clone();
 
-        let container = div()
+        let main_el = div()
             .id("editor-context-menu-layer")
             .track_focus(&focus)
             .key_context("EditorContextMenu")
@@ -1858,19 +1976,38 @@ impl EditorContextMenuState {
                     _ => {}
                 }
             })
-            .absolute()
-            .inset_0()
-            .child(
-                Backdrop::transparent("editor-context-menu-backdrop", move |window, cx| {
+            .on_mouse_down_out(move |event, window, cx| {
+                if !bounds_hit(main_bounds_read.get(), event.position)
+                    && !bounds_hit(submenu_bounds_read.get(), event.position)
+                {
                     dismiss_ent.update(cx, |ws, cx| {
-                        ws.close_editor_context_menu(true, window, cx);
+                        ws.close_editor_context_menu(false, window, cx);
                     });
-                })
-                .child(div().absolute().left(origin.x).top(origin.y).child(surface))
-                .when_some(submenu_el, |el, sub| el.child(sub)),
-            );
+                }
+            })
+            .absolute()
+            .left(origin.x)
+            .top(origin.y)
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        main_bounds_write.set(bounds);
+                    },
+                    |_, _, _, _| (),
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(surface);
 
-        Some(container.into_any_element())
+        let group = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .child(main_el)
+            .when_some(submenu_el, |el, sub| el.child(sub));
+
+        Some(elevate_layer(group).into_any_element())
     }
 }
 
@@ -1889,7 +2026,7 @@ fn render_compact_strip(
         .px(px(2.))
         .flex()
         .items_center()
-        .gap(px(2.));
+        .gap(px(4.));
 
     for (col_idx, btn) in btns.iter().enumerate() {
         let is_focused = row_focused && focused_col == col_idx && !btn.disabled;
@@ -1909,7 +2046,7 @@ fn render_compact_strip(
         } else if is_focused {
             theme.states.selected.into()
         } else {
-            gpui::transparent_black()
+            theme.states.hover.into()
         };
 
         let tooltip_label: SharedString = match &btn.shortcut {
@@ -1921,7 +2058,7 @@ fn render_compact_strip(
             .id((btn.id, row_idx * 16 + col_idx))
             .w_full()
             .h(px(26.))
-            .rounded(px(5.))
+            .rounded(px(6.))
             .bg(bg)
             .text_color(fg)
             .flex()
@@ -1935,7 +2072,7 @@ fn render_compact_strip(
             let hover_bg: gpui::Hsla = if is_active {
                 fade(theme.accent.primary, 0.2)
             } else {
-                theme.states.hover.into()
+                theme.states.active.into()
             };
             let hover_fg = if is_active {
                 theme.accent.primary
@@ -1951,11 +2088,16 @@ fn render_compact_strip(
                 .on_hover(move |&hovered, _, cx| {
                     if hovered {
                         hover_ent.update(cx, |ws, cx| {
-                            ws.editor_context_menu.nav.focus_row = Some(row_idx);
-                            ws.editor_context_menu.nav.focus_col = col_idx;
-                            ws.editor_context_menu.nav.open_submenu = None;
-                            ws.editor_context_menu.nav.submenu_focus = None;
-                            cx.notify();
+                            let nav = &mut ws.editor_context_menu.nav;
+                            if nav.open_submenu.is_some()
+                                || nav.focus_row.is_some()
+                                || nav.submenu_focus.is_some()
+                            {
+                                nav.focus_row = None;
+                                nav.open_submenu = None;
+                                nav.submenu_focus = None;
+                                cx.notify();
+                            }
                         });
                     }
                 })
@@ -2021,6 +2163,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.close_file_menu(cx);
+        self.close_view_menu(cx);
         self.content_footer.close_word_count(cx);
         self.editor_toolbar.close_menus(cx);
         self.sidebar.update(cx, |sb, cx| sb.dismiss_menu(cx));
@@ -2038,8 +2181,12 @@ impl Workspace {
         let shortcuts = current_shortcuts(cx);
         self.editor_context_menu.target_tab = Some(tab.id);
         self.editor_context_menu
-            .open_at(req.position, req.snapshot, &shortcuts, window);
+            .prepare_open(req.position, req.snapshot, &shortcuts);
+        // 必须先同步 preserve_active_caret 再移走焦点，防止 on_blur 抢先收起公式/图表/HTML/图片编辑态。
         self.sync_overlay_blocks(cx);
+        if self.editor_context_menu.open {
+            self.editor_context_menu.focus.focus(window);
+        }
         cx.notify();
     }
 
@@ -3010,5 +3157,25 @@ mod tests {
 
         let sub_origin = compute_submenu_origin(main_origin, 224.0, 20.0, 220.0, 180.0, vp);
         assert!(f32::from(sub_origin.x) < f32::from(main_origin.x), "右侧放不下时子菜单应向左翻转");
+        assert_eq!(f32::from(sub_origin.x), f32::from(main_origin.x) - 220.0 - SUBMENU_GAP);
+
+        let left_main = point(px(16.), px(40.));
+        let sub_right = compute_submenu_origin(left_main, 224.0, 20.0, 220.0, 180.0, vp);
+        assert_eq!(f32::from(sub_right.x), f32::from(left_main.x) + 224.0 + SUBMENU_GAP);
+    }
+
+    #[test]
+    fn submenu_top_offset_uses_measured_row_bounds_and_fallback() {
+        let main = Bounds::new(point(px(100.), px(80.)), Size::new(px(224.), px(300.)));
+        let row = Bounds::new(point(px(106.), px(190.)), Size::new(px(212.), px(28.)));
+        // 实测行相对顶部 110px，扣除 MENU_PAD(5) + border(1) = 6px 后首项水平齐平于 184px。
+        assert_eq!(submenu_top_offset(main, row, 80.0, 120.0, 40.0, 720.0), 184.0);
+        // 底部空间不足时夹紧至视口底部边距。
+        assert_eq!(submenu_top_offset(main, row, 80.0, 600.0, 40.0, 720.0), 112.0);
+        // 首帧未测量时回退估算 row_y。
+        assert_eq!(
+            submenu_top_offset(Bounds::default(), row, 80.0, 120.0, 40.0, 720.0),
+            114.0
+        );
     }
 }
