@@ -798,6 +798,7 @@ impl TableHost for EditorView {
             table::ProjectedCell {
                 display: projection.display,
                 runs: projection.runs,
+                break_all: projection.break_all_ranges,
                 rich: None,
                 pill_pad_x: 0.,
                 selection: selection_display,
@@ -808,6 +809,7 @@ impl TableHost for EditorView {
             table::ProjectedCell {
                 display: projection.display.clone(),
                 runs: Vec::new(),
+                break_all: projection.break_all_ranges.clone(),
                 rich: Some(projection),
                 pill_pad_x,
                 selection: selection_display,

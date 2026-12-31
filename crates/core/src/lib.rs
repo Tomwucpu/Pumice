@@ -7,6 +7,7 @@ pub mod markdown;
 pub mod rows;
 pub mod search;
 pub mod table;
+pub mod wrap;
 
 pub use blocks::*;
 pub use document::*;

@@ -100,7 +100,7 @@ pub(super) struct HtmlTextSegmentLayout {
     /// 所属 HTML 表格单元格的完整矩形边界（用于点击 `rowspan` 垂直居中空白区时精准命中）。
     pub cell_bounds: Option<Bounds<Pixels>>,
     pub text: SharedString,
-    pub lines: Vec<WrappedLine>,
+    pub lines: Vec<(Range<usize>, WrappedLine)>,
     pub line_height: Pixels,
     pub align: TextAlign,
     pub src_map: Vec<HtmlTextSpan>,
@@ -662,11 +662,16 @@ fn flush_inline_text(builder: &mut InlineBuilder, parts: &mut Vec<InlinePart<'_>
 
 fn render_inline_part_text(builder: InlineBuilder, inherit: TextInherit) -> AnyElement {
     let line_height = px((inherit.font_size * 1.55).max(20.0));
+    let break_all: Vec<Range<usize>> = builder.links.iter().map(|(r, _)| r.clone()).collect();
     div()
         .text_size(px(inherit.font_size))
         .line_height(line_height)
         .text_color(inherit.color)
-        .child(StyledText::new(builder.text).with_runs(builder.runs))
+        .child(
+            crate::ui::SafeText::new(builder.text)
+                .with_runs(builder.runs)
+                .with_break_all(break_all),
+        )
         .into_any_element()
 }
 
@@ -835,7 +840,7 @@ fn source_offset_to_rendered(src_map: &[HtmlTextSpan], rel_off: usize) -> Option
 }
 
 fn caret_point_for_offset(
-    lines: &[WrappedLine],
+    lines: &[(Range<usize>, WrappedLine)],
     bounds: Bounds<Pixels>,
     line_height: Pixels,
     align: TextAlign,
@@ -845,50 +850,16 @@ fn caret_point_for_offset(
         let align_x = subline_align_x(align, bounds.size.width, px(0.));
         return point(bounds.left() + align_x, bounds.top());
     };
-    let mut line_start = 0usize;
     let mut y = bounds.top();
-    for (ix, line) in lines.iter().enumerate() {
-        let unwrapped = &line.unwrapped_layout;
-        let line_len = line.len();
-        let line_end = line_start + line_len;
-        if offset <= line_end || ix == last_ix {
-            let local = offset.saturating_sub(line_start).min(line_len);
-            let wraps = line.wrap_boundaries();
-            let subline_count = wraps.len() + 1;
-            let mut chosen_sub = subline_count.saturating_sub(1);
-            for sub_ix in 0..subline_count {
-                let sub_end_ix = if sub_ix < wraps.len() {
-                    let b = wraps[sub_ix];
-                    unwrapped.runs[b.run_ix].glyphs[b.glyph_ix].index
-                } else {
-                    unwrapped.len
-                };
-                if local < sub_end_ix || sub_ix + 1 == subline_count {
-                    chosen_sub = sub_ix;
-                    break;
-                }
-            }
-            let (sub_start_ix, sub_start_x) = if chosen_sub == 0 {
-                (0, px(0.))
-            } else {
-                let b = wraps[chosen_sub - 1];
-                let g = &unwrapped.runs[b.run_ix].glyphs[b.glyph_ix];
-                (g.index, g.position.x)
-            };
-            let sub_end_x = if chosen_sub < wraps.len() {
-                let b = wraps[chosen_sub];
-                unwrapped.runs[b.run_ix].glyphs[b.glyph_ix].position.x
-            } else {
-                unwrapped.width
-            };
-            let align_x = subline_align_x(align, bounds.size.width, sub_end_x - sub_start_x);
-            let x = bounds.left()
-                + align_x
-                + (unwrapped.x_for_index(local.max(sub_start_ix)) - sub_start_x);
-            return point(x, y + line_height * chosen_sub as f32);
+    for (ix, (range, line)) in lines.iter().enumerate() {
+        if offset <= range.end || ix == last_ix {
+            let unwrapped = &line.unwrapped_layout;
+            let local = offset.saturating_sub(range.start).min(range.len());
+            let align_x = subline_align_x(align, bounds.size.width, unwrapped.width);
+            let x = bounds.left() + align_x + unwrapped.x_for_index(local);
+            return point(x, y);
         }
         y += line.size(line_height).height;
-        line_start = line_end + 1;
     }
     point(bounds.left(), bounds.top())
 }
@@ -956,63 +927,36 @@ fn subline_align_x(align: TextAlign, bounds_w: Pixels, sub_w: Pixels) -> Pixels 
 }
 
 fn for_each_wrapped_subline_span(
-    lines: &[WrappedLine],
+    lines: &[(Range<usize>, WrappedLine)],
     bounds: Bounds<Pixels>,
     line_height: Pixels,
     align: TextAlign,
     span: &Range<usize>,
     mut f: impl FnMut(Bounds<Pixels>),
 ) {
-    let mut line_start = 0usize;
     let mut y = bounds.top();
-    for line in lines {
+    for (range, line) in lines {
         let unwrapped = &line.unwrapped_layout;
-        let line_len = line.len();
-        let line_end = line_start + line_len;
-        let wraps = line.wrap_boundaries();
-        let subline_count = wraps.len() + 1;
-        if span.end > line_start && span.start < line_end {
-            let local_start = span.start.saturating_sub(line_start);
-            let local_end = (span.end - line_start).min(line_len);
-            for sub_ix in 0..subline_count {
-                let (sub_start_ix, sub_start_x) = if sub_ix == 0 {
-                    (0, px(0.))
-                } else {
-                    let b = wraps[sub_ix - 1];
-                    let g = &unwrapped.runs[b.run_ix].glyphs[b.glyph_ix];
-                    (g.index, g.position.x)
-                };
-                let (sub_end_ix, sub_end_x) = if sub_ix < wraps.len() {
-                    let b = wraps[sub_ix];
-                    let g = &unwrapped.runs[b.run_ix].glyphs[b.glyph_ix];
-                    (g.index, g.position.x)
-                } else {
-                    (unwrapped.len, unwrapped.width)
-                };
-                let seg_start = local_start.max(sub_start_ix);
-                let seg_end = local_end.min(sub_end_ix);
-                if seg_start >= seg_end {
-                    continue;
-                }
-                let align_x = subline_align_x(align, bounds.size.width, sub_end_x - sub_start_x);
-                let sub_y = y + line_height * sub_ix as f32;
-                let x0 = bounds.left() + align_x + (unwrapped.x_for_index(seg_start) - sub_start_x);
+        if span.end > range.start && span.start < range.end {
+            let seg_start = span.start.max(range.start) - range.start;
+            let seg_end = span.end.min(range.end) - range.start;
+            if seg_start < seg_end {
+                let align_x = subline_align_x(align, bounds.size.width, unwrapped.width);
+                let x0 = bounds.left() + align_x + unwrapped.x_for_index(seg_start);
                 let x1 = bounds.left()
                     + align_x
-                    + if seg_end == sub_end_ix {
-                        sub_end_x - sub_start_x
+                    + if seg_end == range.len() {
+                        unwrapped.width
                     } else {
-                        unwrapped.x_for_index(seg_end) - sub_start_x
+                        unwrapped.x_for_index(seg_end)
                     };
                 f(Bounds::new(
-                    point(x0, sub_y),
+                    point(x0, y),
                     size((x1 - x0).max(px(1.)), line_height),
                 ));
             }
         }
         y += line.size(line_height).height;
-        // 换行符 `\n` 占 1 字节但不在 `WrappedLine::len()` 计数内。
-        line_start = line_end + 1;
     }
 }
 
@@ -1020,7 +964,6 @@ pub(super) fn hit_html_segment(
     seg: &HtmlTextSegmentLayout,
     position: Point<Pixels>,
 ) -> (usize, Option<usize>) {
-    let mut line_start = 0usize;
     let mut y = seg.bounds.top();
     let Some(last_ix) = seg.lines.len().checked_sub(1) else {
         return (0, rendered_to_source(&seg.src_map, 0));
@@ -1028,42 +971,23 @@ pub(super) fn hit_html_segment(
     let clamped_y = position
         .y
         .clamp(seg.bounds.top(), (seg.bounds.bottom() - px(1.)).max(seg.bounds.top()));
-    for (ix, line) in seg.lines.iter().enumerate() {
+    for (ix, (range, line)) in seg.lines.iter().enumerate() {
         let h = line.size(seg.line_height).height;
         if clamped_y < y + h || ix == last_ix {
-            let wraps = line.wrap_boundaries();
-            let subline_count = wraps.len() + 1;
-            let sub_ix = (((clamped_y - y) / seg.line_height).floor().max(0.) as usize)
-                .min(subline_count.saturating_sub(1));
             let unwrapped = &line.unwrapped_layout;
-            let (sub_start_ix, sub_start_x) = if sub_ix == 0 {
-                (0, px(0.))
-            } else {
-                let b = wraps[sub_ix - 1];
-                let g = &unwrapped.runs[b.run_ix].glyphs[b.glyph_ix];
-                (g.index, g.position.x)
-            };
-            let (sub_end_ix, sub_end_x) = if sub_ix < wraps.len() {
-                let b = wraps[sub_ix];
-                let g = &unwrapped.runs[b.run_ix].glyphs[b.glyph_ix];
-                (g.index, g.position.x)
-            } else {
-                (unwrapped.len, unwrapped.width)
-            };
-            let align_x = subline_align_x(seg.align, seg.bounds.size.width, sub_end_x - sub_start_x);
-            let local_x = (position.x - seg.bounds.left() - align_x + sub_start_x)
-                .clamp(sub_start_x, sub_end_x);
+            let align_x = subline_align_x(seg.align, seg.bounds.size.width, unwrapped.width);
+            let local_x = (position.x - seg.bounds.left() - align_x)
+                .clamp(px(0.), unwrapped.width);
             let within = unwrapped
                 .closest_index_for_x(local_x)
-                .clamp(sub_start_ix, sub_end_ix);
-            let rendered_offset = line_start + within;
+                .min(range.len());
+            let rendered_offset = range.start + within;
             return (
                 rendered_offset,
                 rendered_to_source(&seg.src_map, rendered_offset),
             );
         }
         y += h;
-        line_start += line.len() + 1;
     }
     (0, rendered_to_source(&seg.src_map, 0))
 }
@@ -1289,12 +1213,12 @@ struct SelectableHtmlText {
 }
 
 struct SelectableHtmlPrepaint {
-    lines: Vec<WrappedLine>,
+    lines: Vec<(Range<usize>, WrappedLine)>,
     link_hitboxes: Vec<Hitbox>,
 }
 
 impl Element for SelectableHtmlText {
-    type RequestLayoutState = Rc<RefCell<Option<Vec<WrappedLine>>>>;
+    type RequestLayoutState = Rc<RefCell<Option<Vec<(Range<usize>, WrappedLine)>>>>;
     type PrepaintState = SelectableHtmlPrepaint;
 
     fn id(&self) -> Option<ElementId> {
@@ -1314,9 +1238,11 @@ impl Element for SelectableHtmlText {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let text = self.text.clone();
         let runs = self.runs.clone();
+        let break_all: Vec<Range<usize>> = self.links.iter().map(|(r, _)| r.clone()).collect();
         let font_size = self.font_size;
         let line_height = self.line_height;
-        let shaped_slot: Rc<RefCell<Option<Vec<WrappedLine>>>> = Rc::new(RefCell::new(None));
+        let shaped_slot: Rc<RefCell<Option<Vec<(Range<usize>, WrappedLine)>>>> =
+            Rc::new(RefCell::new(None));
         let shaped_measure = shaped_slot.clone();
         let style = Style {
             size: Size {
@@ -1333,14 +1259,18 @@ impl Element for SelectableHtmlText {
                     AvailableSpace::MinContent => Some(px(1.)),
                     AvailableSpace::MaxContent => None,
                 });
-                let lines = window
-                    .text_system()
-                    .shape_text(text.clone(), font_size, &runs, wrap_width, None)
-                    .map(|lines| lines.into_iter().collect::<Vec<_>>())
-                    .unwrap_or_default();
+                let lines = crate::ui::safe_wrap_lines(
+                    window.text_system(),
+                    text.clone(),
+                    font_size,
+                    &runs,
+                    wrap_width,
+                    &break_all,
+                    &[],
+                );
                 let mut max_w = px(0.);
                 let mut total_h = px(0.);
-                for line in &lines {
+                for (_, line) in &lines {
                     let sz = line.size(line_height);
                     max_w = max_w.max(sz.width);
                     total_h += sz.height;
@@ -1421,8 +1351,16 @@ impl Element for SelectableHtmlText {
             );
         }
         let mut origin = bounds.origin;
-        for line in &prepaint.lines {
-            let _ = line.paint(origin, self.line_height, self.align, None, window, cx);
+        for (_, line) in &prepaint.lines {
+            let align_x = subline_align_x(self.align, bounds.size.width, line.unwrapped_layout.width);
+            let _ = line.paint(
+                point(origin.x + align_x, origin.y),
+                self.line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
             origin.y += line.size(self.line_height).height;
         }
         if !self.measure_only

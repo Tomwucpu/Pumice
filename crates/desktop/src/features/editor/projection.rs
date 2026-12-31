@@ -287,6 +287,8 @@ pub struct Projection {
     pub(crate) space_hard_break_ends: Vec<usize>,
     /// 首个视觉折行的水平缩进（`2em` 首行缩进）。
     pub(crate) first_line_indent: Pixels,
+    /// 对标 Typora Live CSS `.md-url` / 链接内容 / 展开图片语法的 `word-break: break-all` 显示字节区间。
+    pub(crate) break_all_ranges: Vec<Range<usize>>,
     pub(crate) font_size: Pixels,
     pub(crate) line_height: Pixels,
     code_padding_y: Pixels,
@@ -380,6 +382,7 @@ impl Projection {
             hash_hsla(&mut h, *color);
         }
         self.hard_breaks.hash(&mut h);
+        self.break_all_ranges.hash(&mut h);
         Some(RichShapeCacheKey {
             hash: h.finish(),
             display_len: self.display.len(),
@@ -865,6 +868,7 @@ impl Projection {
             } else {
                 px(0.)
             },
+            break_all_ranges: Vec::new(),
             font_size: px(scale.body_size()),
             line_height: px(scale.body_line()),
             code_padding_y: inline_code::padding_y(scale.text_scale),
@@ -1700,6 +1704,28 @@ impl Projection {
             {
                 result.collapsed_emojis.push((src, d_start..d_end));
             }
+            // 对标 Typora 1.14.18 Live CSS（base.css / base-control.css）：
+            // 裸 URL、链接内容、链接目标地址、引用链接目标与展开态图片语法启用 break-all（仍受禁则与字形簇约束）。
+            if !source && !in_code && d_start < d_end {
+                let is_link_break_all = links.iter().any(|link| {
+                    link.destination
+                        .as_ref()
+                        .is_some_and(|dest| dest.contains(&range.start))
+                        || (link.range.contains(&range.start) && !in_link_marker)
+                });
+                let is_link_def_url =
+                    link_def.is_some_and(|def| def.dest.contains(&range.start));
+                let is_revealed_pic = revealed_pic.is_some();
+                if is_link_break_all || is_link_def_url || is_revealed_pic {
+                    if let Some(last) = result.break_all_ranges.last_mut()
+                        && last.end == d_start
+                    {
+                        last.end = d_end;
+                    } else {
+                        result.break_all_ranges.push(d_start..d_end);
+                    }
+                }
+            }
             result.ranges.push(ProjectedRange {
                 source: collapsed_pic.map_or_else(|| range.clone(), |pic| pic.range.clone()),
                 display: d_start..d_end,
@@ -1731,6 +1757,18 @@ impl Projection {
 
     pub(crate) fn bg_pill_spans(&self) -> &[(Range<usize>, Hsla)] {
         &self.bg_pill_spans
+    }
+
+    pub(crate) fn object_ranges(&self) -> Vec<Range<usize>> {
+        let mut ranges: Vec<Range<usize>> = self
+            .formulas
+            .iter()
+            .map(|(r, _)| r.clone())
+            .chain(self.inline_pictures.iter().map(|(r, _, _)| r.clone()))
+            .chain(self.ruby_spans.iter().map(|(r, _)| r.clone()))
+            .collect();
+        ranges.sort_unstable_by_key(|r| (r.start, r.end));
+        ranges
     }
 
     pub(super) fn attach_formula(&mut self, display: Range<usize>, image: FormulaImage) {
@@ -2342,6 +2380,7 @@ pub(super) fn display_formula_shape(
             hard_break_sources: vec![],
             space_hard_break_ends: vec![],
             first_line_indent: px(0.),
+            break_all_ranges: vec![],
             font_size: height,
             line_height: height,
             code_padding_y: px(0.),
@@ -2418,20 +2457,7 @@ fn slice_runs(run_offsets: &[(Range<usize>, &TextRun)], from: usize, to: usize) 
     out
 }
 
-/// 按单行无折行方式排版多样式文本，规避 `gpui::WindowTextSystem::shape_line`
-/// 在相邻 `TextRun` 装饰相同时跳过 `resolve_font` 导致字重/斜体切换丢失的问题。
-pub(crate) fn shape_unwrapped_line(
-    text_system: &WindowTextSystem,
-    text: SharedString,
-    font_size: Pixels,
-    runs: &[TextRun],
-) -> WrappedLine {
-    text_system
-        .shape_text(text, font_size, runs, None, None)
-        .ok()
-        .and_then(|mut lines| lines.drain(..).next())
-        .unwrap_or_default()
-}
+pub(crate) use crate::ui::safe_text::shape_unwrapped_line;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct InlineInset {
@@ -2523,114 +2549,402 @@ fn inline_inset_for_piece(
     InlineInset::default()
 }
 
-fn is_gpui_word_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric()
-        || matches!(
-            ch,
-            '\u{00C0}'..='\u{00FF}'
-                | '\u{0100}'..='\u{017F}'
-                | '\u{0180}'..='\u{024F}'
-                | '\u{0400}'..='\u{04FF}'
-                | '-'
-                | '_'
-                | '.'
-                | '\''
-                | '$'
-                | '%'
-                | '@'
-                | '#'
-                | '^'
-                | '~'
-                | ','
-                | '='
-                | ':'
-                | '⋯'
-        )
-}
-
-fn wrap_token_start(text: &str, at: usize) -> usize {
-    text[..at]
-        .char_indices()
-        .rev()
-        .find(|&(_, ch)| ch.is_whitespace() || is_cjk_char(ch))
-        .map_or(0, |(idx, ch)| idx + ch.len_utf8())
-}
-
-fn wrap_word_end(text: &str, start: usize) -> usize {
-    text[start..]
-        .find(|ch: char| ch.is_whitespace() || is_cjk_char(ch))
-        .map_or(text.len(), |index| start + index)
-}
-
-fn overlong_word_at_break(
-    text: &str,
-    start: usize,
-    line_width: Pixels,
-    x_for_index: impl Fn(usize) -> Pixels,
-) -> bool {
-    let Some(prev) = text[..start].chars().next_back() else {
-        return false;
-    };
-    let Some(cur) = text[start..].chars().next() else {
-        return false;
-    };
-    if cur.is_whitespace() || is_cjk_char(cur) {
+/// 判断 GPUI 的折行结果是否违反 `pumice_core::wrap` 禁则或需启用 `break_all` 精确折行。
+pub(super) fn needs_safe_rewrap(projection: &Projection, lines: &[WrappedLine]) -> bool {
+    if lines.is_empty() {
         return false;
     }
-    if prev.is_whitespace() || is_cjk_char(prev) {
-        return x_for_index(wrap_word_end(text, start)) - x_for_index(start) > line_width;
-    }
-    // GPUI LineWrapper 未将 `/`、`?` 等 URL 标点视作词内字符，遇到超长无空格串会在标点处提前折行。
-    if !is_gpui_word_char(cur) {
-        let token_start = wrap_token_start(text, start);
-        let token_end = wrap_word_end(text, start);
-        return x_for_index(token_end) - x_for_index(token_start) > line_width;
+    let objs = projection.object_ranges();
+    let mut line_start = 0usize;
+    for line in lines {
+        let line_len = line.len();
+        let line_end = (line_start + line_len).min(projection.display.len());
+        let wraps = line.wrap_boundaries();
+        if !wraps.is_empty() {
+            let layout = &line.unwrapped_layout;
+            let boundaries: Vec<usize> = wraps
+                .iter()
+                .map(|b| layout.runs[b.run_ix].glyphs[b.glyph_ix].index)
+                .collect();
+            let local_ba: Vec<Range<usize>> = projection
+                .break_all_ranges
+                .iter()
+                .filter_map(|r| {
+                    let s = r.start.max(line_start);
+                    let e = r.end.min(line_end);
+                    (s < e).then_some((s - line_start)..(e - line_start))
+                })
+                .collect();
+            let local_objs: Vec<Range<usize>> = objs
+                .iter()
+                .filter_map(|r| {
+                    let s = r.start.max(line_start);
+                    let e = r.end.min(line_end);
+                    (s < e).then_some((s - line_start)..(e - line_start))
+                })
+                .collect();
+            if pumice_core::wrap::has_unsafe_break(&line.text, &boundaries, &local_ba, &local_objs) {
+                return true;
+            }
+        }
+        line_start = (line_end + 1).min(projection.display.len());
     }
     false
 }
 
-/// GPUI 会优先在空格处折行，即使后面的词本身也放不进一整行。
-pub(super) fn wraps_before_overlong_word(line: &WrappedLine, line_width: Pixels) -> bool {
-    let layout = &line.unwrapped_layout;
-    line.wrap_boundaries().iter().any(|boundary| {
-        let start = layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index;
-        overlong_word_at_break(&line.text, start, line_width, |index| {
-            layout.x_for_index(index)
-        })
-    })
+enum PreparedKind {
+    Ruby(Vec<ShapedRubySeg>, Pixels),
+    InlinePic(InlinePictureMeta, Pixels, Pixels),
+    Formula(FormulaImage, f32, Pixels, Pixels),
+    Text {
+        shaped: WrappedLine,
+        font_size: Pixels,
+        y_offset: Pixels,
+        source_pic_icon: Option<(InlinePictureMeta, Pixels)>,
+    },
 }
 
-fn rich_wrap_split(
-    text: &str,
-    available: Pixels,
-    line_width: Pixels,
-    x_for_index: impl Fn(usize) -> Pixels,
-) -> usize {
-    let mut best_fit = 0;
-    let mut word_fit = 0;
-    for (idx, ch) in text.char_indices() {
-        let cjk = is_cjk_char(ch);
-        // 中文字符前后都有自然折行机会，避免空格后的中文被当成一个词。
-        if cjk {
-            word_fit = idx;
+struct PreparedPiece {
+    range: Range<usize>,
+    inset: InlineInset,
+    kind: PreparedKind,
+}
+
+struct WrapAtom {
+    piece_idx: usize,
+    local_range: Range<usize>,
+    at_piece_start: bool,
+    at_piece_end: bool,
+    item: pumice_core::wrap::BreakItem,
+}
+
+fn shape_rich_segment(
+    seg_pieces: Vec<PreparedPiece>,
+    seg_display_start: usize,
+    seg_display_end: usize,
+    first_subline_indent: Pixels,
+    projection: &Projection,
+    run_offsets: &[(Range<usize>, &TextRun)],
+    object_ranges: &[Range<usize>],
+    norm_baseline: Pixels,
+    text_width: Pixels,
+    window: &Window,
+    flush_subline: &mut impl FnMut(&mut Vec<RichSubline>, &mut Vec<RichChunk>),
+    sublines: &mut Vec<RichSubline>,
+) {
+    let display = projection.display.as_ref();
+    let seg_text = &display[seg_display_start..seg_display_end];
+    if seg_text.is_empty() || seg_pieces.is_empty() {
+        return;
+    }
+    let local_ba: Vec<Range<usize>> = projection
+        .break_all_ranges
+        .iter()
+        .filter_map(|r| {
+            let s = r.start.max(seg_display_start);
+            let e = r.end.min(seg_display_end);
+            (s < e).then_some((s - seg_display_start)..(e - seg_display_start))
+        })
+        .collect();
+    let local_objs: Vec<Range<usize>> = object_ranges
+        .iter()
+        .filter_map(|r| {
+            let s = r.start.max(seg_display_start);
+            let e = r.end.min(seg_display_end);
+            (s < e).then_some((s - seg_display_start)..(e - seg_display_start))
+        })
+        .collect();
+    let units = pumice_core::wrap::grapheme_units(seg_text, &local_ba, &local_objs);
+    if units.is_empty() {
+        return;
+    }
+
+    // 展开跨样式分片的统一字形簇原子序列，保证禁则与中缀保护跨样式边界生效。
+    let mut atoms: Vec<WrapAtom> = Vec::with_capacity(units.len());
+    let mut piece_cursor = 0usize;
+    for unit in units {
+        let abs_start = seg_display_start + unit.byte_range.start;
+        let abs_end = seg_display_start + unit.byte_range.end;
+        while piece_cursor + 1 < seg_pieces.len() && seg_pieces[piece_cursor].range.end <= abs_start {
+            piece_cursor += 1;
         }
-        let next_idx = idx + ch.len_utf8();
-        if x_for_index(next_idx) > available {
-            break;
-        }
-        best_fit = next_idx;
-        if ch.is_whitespace() || cjk {
-            word_fit = next_idx;
+        let mut cur_start = abs_start;
+        let mut first_part = true;
+        while cur_start < abs_end {
+            while piece_cursor + 1 < seg_pieces.len()
+                && seg_pieces[piece_cursor].range.end <= cur_start
+            {
+                piece_cursor += 1;
+            }
+            let p_idx = piece_cursor;
+            let piece = &seg_pieces[p_idx];
+            let part_end = abs_end.min(piece.range.end);
+            if part_end <= cur_start {
+                break;
+            }
+            let local_start = cur_start - piece.range.start;
+            let local_end = part_end - piece.range.start;
+            let at_piece_start = cur_start == piece.range.start;
+            let at_piece_end = part_end == piece.range.end;
+            let legal_before = first_part && unit.legal_break_before;
+            first_part = false;
+            let (adv, prev_trailing_pad, self_trailing_pad) = match &piece.kind {
+                PreparedKind::Ruby(_, total_w) => (f32::from(*total_w), 0.0, 0.0),
+                PreparedKind::InlinePic(_, pic_w, _) => (f32::from(*pic_w), 0.0, 0.0),
+                PreparedKind::Formula(_, _, width, _) => {
+                    let mut w = f32::from(*width);
+                    if piece.inset.has_left_edge && at_piece_start {
+                        w += f32::from(piece.inset.outer_x);
+                    }
+                    if piece.inset.has_right_edge && at_piece_end {
+                        w += f32::from(piece.inset.outer_x);
+                    }
+                    (w, 0.0, 0.0)
+                }
+                PreparedKind::Text {
+                    shaped,
+                    source_pic_icon,
+                    ..
+                } => {
+                    let layout = &shaped.unwrapped_layout;
+                    let mut w = (f32::from(layout.x_for_index(local_end))
+                        - f32::from(layout.x_for_index(local_start)))
+                    .max(0.0);
+                    let icon_w = if at_piece_start {
+                        source_pic_icon.as_ref().map_or(0.0, |(_, iw)| f32::from(*iw))
+                    } else {
+                        0.0
+                    };
+                    let pad = f32::from(piece.inset.pad_x);
+                    let outer = f32::from(piece.inset.outer_x);
+                    w += icon_w;
+                    if at_piece_start && piece.inset.has_left_edge {
+                        w += outer + pad;
+                    }
+                    if at_piece_end && piece.inset.has_right_edge {
+                        w += pad + outer;
+                    }
+                    let prev_pad = if !at_piece_start && pad > 0.0 { pad } else { 0.0 };
+                    let self_pad = if !at_piece_end && pad > 0.0 { pad } else { 0.0 };
+                    (w, prev_pad, self_pad)
+                }
+            };
+            atoms.push(WrapAtom {
+                piece_idx: p_idx,
+                local_range: local_start..local_end,
+                at_piece_start,
+                at_piece_end,
+                item: pumice_core::wrap::BreakItem {
+                    advance: adv,
+                    prev_trailing_pad,
+                    self_trailing_pad,
+                    legal_before,
+                    is_whitespace: unit.is_whitespace,
+                },
+            });
+            cur_start = part_end;
         }
     }
-    // 超出整行的单词按字符折行，避免在其前面的空白处过早换行。
-    if word_fit > 0 && word_fit < best_fit {
-        let word_end = wrap_word_end(text, word_fit);
-        if x_for_index(word_end) - x_for_index(word_fit) <= line_width {
-            return word_fit;
-        }
+    if atoms.is_empty() {
+        return;
     }
-    best_fit
+
+    let break_items: Vec<pumice_core::wrap::BreakItem> = atoms.iter().map(|a| a.item).collect();
+    let max_w = f32::from(text_width);
+    let mut line_start_atom = 0usize;
+    let mut subline_ix = 0usize;
+    let mut cur_chunks: Vec<RichChunk> = Vec::new();
+
+    while line_start_atom < atoms.len() {
+        let indent = if subline_ix == 0 {
+            first_subline_indent
+        } else {
+            px(0.)
+        };
+        let first_atom = &atoms[line_start_atom];
+        let first_piece = &seg_pieces[first_atom.piece_idx];
+        // 行首片段不会绘制左外边距；若从片段中间折行，则补足左内边距。
+        let leading_outer_refund = if first_atom.at_piece_start && first_piece.inset.has_left_edge {
+            f32::from(first_piece.inset.outer_x)
+        } else {
+            0.0
+        };
+        let leading_pad_cost = if !first_atom.at_piece_start && first_piece.inset.pad_x > px(0.) {
+            f32::from(first_piece.inset.pad_x)
+        } else {
+            0.0
+        };
+        let avail = if text_width == Pixels::MAX {
+            f32::INFINITY
+        } else {
+            (max_w - f32::from(indent) + leading_outer_refund - leading_pad_cost).max(0.0)
+        };
+        let line_end_atom = if avail.is_infinite() {
+            atoms.len()
+        } else {
+            pumice_core::wrap::choose_break_index(&break_items, line_start_atom, avail)
+        };
+
+        let mut cur_x = indent;
+        let mut cursor = line_start_atom;
+        while cursor < line_end_atom {
+            let p_idx = atoms[cursor].piece_idx;
+            let mut group_end = cursor + 1;
+            while group_end < line_end_atom && atoms[group_end].piece_idx == p_idx {
+                group_end += 1;
+            }
+            let first = &atoms[cursor];
+            let last = &atoms[group_end - 1];
+            let piece = &seg_pieces[p_idx];
+            match &piece.kind {
+                PreparedKind::Ruby(segs, total_w) => {
+                    cur_chunks.push(RichChunk {
+                        display_range: piece.range.clone(),
+                        x_start: cur_x,
+                        x_end: cur_x + *total_w,
+                        y_offset: px(0.),
+                        font_size: projection.font_size,
+                        shaped: None,
+                        formula: None,
+                        formula_scale: 1.0,
+                        ruby: Some(segs.clone()),
+                        inline_picture: None,
+                        source_pic_icon: None,
+                    });
+                    cur_x += *total_w;
+                }
+                PreparedKind::InlinePic(meta, pic_w, pic_h) => {
+                    let x_start = cur_x;
+                    cur_chunks.push(RichChunk {
+                        display_range: piece.range.clone(),
+                        x_start,
+                        x_end: x_start + *pic_w,
+                        y_offset: (projection.line_height - *pic_h) * 0.5,
+                        font_size: projection.font_size,
+                        shaped: None,
+                        formula: None,
+                        formula_scale: 1.0,
+                        ruby: None,
+                        inline_picture: Some((meta.clone(), *pic_w, *pic_h)),
+                        source_pic_icon: None,
+                    });
+                    cur_x = x_start + *pic_w;
+                }
+                PreparedKind::Formula(image, scale, width, y_offset) => {
+                    let left_gap = if piece.inset.has_left_edge && !cur_chunks.is_empty() {
+                        piece.inset.outer_x
+                    } else {
+                        px(0.)
+                    };
+                    let x_start = cur_x + left_gap;
+                    cur_chunks.push(RichChunk {
+                        display_range: piece.range.clone(),
+                        x_start,
+                        x_end: x_start + *width,
+                        y_offset: *y_offset,
+                        font_size: projection.font_size,
+                        shaped: None,
+                        formula: Some(image.clone()),
+                        formula_scale: *scale,
+                        ruby: None,
+                        inline_picture: None,
+                        source_pic_icon: None,
+                    });
+                    cur_x = x_start
+                        + *width
+                        + if piece.inset.has_right_edge {
+                            piece.inset.outer_x
+                        } else {
+                            px(0.)
+                        };
+                }
+                PreparedKind::Text {
+                    shaped,
+                    font_size,
+                    y_offset,
+                    source_pic_icon,
+                } => {
+                    let abs_r0 = piece.range.start + first.local_range.start;
+                    let abs_r1 = piece.range.start + last.local_range.end;
+                    let piece_icon = first
+                        .at_piece_start
+                        .then_some(source_pic_icon.clone())
+                        .flatten();
+                    let icon_w = piece_icon.as_ref().map_or(px(0.), |(_, w)| *w);
+                    let left_pad = if (first.at_piece_start && piece.inset.has_left_edge)
+                        || (cur_chunks.is_empty() && piece.inset.pad_x > px(0.))
+                    {
+                        piece.inset.pad_x
+                    } else {
+                        px(0.)
+                    };
+                    let left_outer = if first.at_piece_start
+                        && piece.inset.has_left_edge
+                        && !cur_chunks.is_empty()
+                    {
+                        piece.inset.outer_x
+                    } else {
+                        px(0.)
+                    };
+                    let left_gap = icon_w + left_outer + left_pad;
+                    let right_pad = if last.at_piece_end && piece.inset.has_right_edge {
+                        piece.inset.pad_x
+                    } else {
+                        px(0.)
+                    };
+                    let right_outer = if last.at_piece_end && piece.inset.has_right_edge {
+                        piece.inset.outer_x
+                    } else {
+                        px(0.)
+                    };
+                    let is_full_piece = first.at_piece_start && last.at_piece_end;
+                    let (chunk_shaped, chunk_y) = if is_full_piece {
+                        (shaped.clone(), *y_offset)
+                    } else {
+                        let sub_runs = slice_runs(run_offsets, abs_r0, abs_r1);
+                        let sub_shaped = shape_unwrapped_line(
+                            window.text_system(),
+                            SharedString::from(display[abs_r0..abs_r1].to_owned()),
+                            *font_size,
+                            &sub_runs,
+                        );
+                        let sub_layout = &sub_shaped.unwrapped_layout;
+                        let sub_baseline =
+                            (projection.line_height - sub_layout.ascent - sub_layout.descent) / 2.
+                                + sub_layout.ascent;
+                        let rs_shift = *y_offset
+                            - (norm_baseline
+                                - ((projection.line_height
+                                    - shaped.unwrapped_layout.ascent
+                                    - shaped.unwrapped_layout.descent)
+                                    / 2.
+                                    + shaped.unwrapped_layout.ascent));
+                        (sub_shaped, norm_baseline - sub_baseline + rs_shift)
+                    };
+                    let x_start = cur_x + left_gap;
+                    let x_end = x_start + chunk_shaped.unwrapped_layout.width;
+                    cur_chunks.push(RichChunk {
+                        display_range: abs_r0..abs_r1,
+                        x_start,
+                        x_end,
+                        y_offset: chunk_y,
+                        font_size: *font_size,
+                        shaped: Some(chunk_shaped),
+                        formula: None,
+                        formula_scale: 1.0,
+                        ruby: None,
+                        inline_picture: None,
+                        source_pic_icon: piece_icon,
+                    });
+                    cur_x = x_end + right_pad + right_outer;
+                }
+            }
+            cursor = group_end;
+        }
+        flush_subline(sublines, &mut cur_chunks);
+        line_start_atom = line_end_atom;
+        subline_ix += 1;
+    }
 }
 
 pub(crate) fn shape_rich_row(
@@ -2772,11 +3086,10 @@ pub(crate) fn shape_rich_row(
     }
 
     let mut sublines = Vec::new();
-    let mut cur_chunks: Vec<RichChunk> = Vec::new();
-    let mut cur_x = projection.first_line_indent;
     let mut break_idx = 0usize;
+    let object_ranges = projection.object_ranges();
 
-    let flush_subline = |sublines: &mut Vec<RichSubline>, chunks: &mut Vec<RichChunk>| {
+    let mut flush_subline = |sublines: &mut Vec<RichSubline>, chunks: &mut Vec<RichChunk>| {
         if let (Some(first), Some(last)) = (chunks.first(), chunks.last()) {
             let range = first.display_range.start..last.display_range.end;
             let mut top = px(0.);
@@ -2872,20 +3185,44 @@ pub(crate) fn shape_rich_row(
         });
     };
 
+    let mut seg_pieces: Vec<PreparedPiece> = Vec::new();
+    let mut seg_start: Option<usize> = None;
+    let mut seg_end = 0usize;
+    let mut is_first_segment = true;
+
     for (group_range, rs, formula, ruby, inline_pic, inset) in pieces {
         while let Some(&br) = projection.hard_breaks.get(break_idx) {
             if br <= group_range.start {
-                if !cur_chunks.is_empty() {
-                    flush_subline(&mut sublines, &mut cur_chunks);
-                    cur_x = px(0.);
+                if !seg_pieces.is_empty() {
+                    shape_rich_segment(
+                        std::mem::take(&mut seg_pieces),
+                        seg_start.take().unwrap_or(0),
+                        seg_end,
+                        if is_first_segment {
+                            projection.first_line_indent
+                        } else {
+                            px(0.)
+                        },
+                        projection,
+                        &run_offsets,
+                        &object_ranges,
+                        norm_baseline,
+                        text_width,
+                        window,
+                        &mut flush_subline,
+                        &mut sublines,
+                    );
                 } else {
                     push_empty_subline(&mut sublines, br.min(display.len()));
                 }
+                is_first_segment = false;
                 break_idx += 1;
             } else {
                 break;
             }
         }
+        seg_start.get_or_insert(group_range.start);
+        seg_end = group_range.end;
         if let Some(ruby_segs) = ruby {
             let base_run_tpl = run_offsets
                 .iter()
@@ -2952,24 +3289,11 @@ pub(crate) fn shape_rich_row(
                 });
                 total_w += slot_w;
             }
-            if !cur_chunks.is_empty() && cur_x + total_w > text_width {
-                flush_subline(&mut sublines, &mut cur_chunks);
-                cur_x = px(0.);
-            }
-            cur_chunks.push(RichChunk {
-                display_range: group_range,
-                x_start: cur_x,
-                x_end: cur_x + total_w,
-                y_offset: px(0.),
-                font_size: projection.font_size,
-                shaped: None,
-                formula: None,
-                formula_scale: 1.0,
-                ruby: Some(shaped_segs),
-                inline_picture: None,
-                source_pic_icon: None,
+            seg_pieces.push(PreparedPiece {
+                range: group_range,
+                inset,
+                kind: PreparedKind::Ruby(shaped_segs, total_w),
             });
-            cur_x += total_w;
             continue;
         }
         if let Some(meta) = inline_pic {
@@ -2985,27 +3309,11 @@ pub(crate) fn shape_rich_row(
                 max_w,
                 meta.zoom_scale,
             );
-            let pic_w = px(pw);
-            let pic_h = px(ph);
-            if !cur_chunks.is_empty() && cur_x + pic_w > text_width {
-                flush_subline(&mut sublines, &mut cur_chunks);
-                cur_x = px(0.);
-            }
-            let x_start = cur_x;
-            cur_chunks.push(RichChunk {
-                display_range: group_range,
-                x_start,
-                x_end: x_start + pic_w,
-                y_offset: (projection.line_height - pic_h) * 0.5,
-                font_size: projection.font_size,
-                shaped: None,
-                formula: None,
-                formula_scale: 1.0,
-                ruby: None,
-                inline_picture: Some((meta.clone(), pic_w, pic_h)),
-                source_pic_icon: None,
+            seg_pieces.push(PreparedPiece {
+                range: group_range,
+                inset,
+                kind: PreparedKind::InlinePic(meta.clone(), px(pw), px(ph)),
             });
-            cur_x = x_start + pic_w;
             continue;
         }
         if let Some(image) = formula {
@@ -3022,36 +3330,12 @@ pub(crate) fn shape_rich_row(
             let height_scale = (max_inline_h / total_h).min(1.0);
             let scale = width_scale.min(height_scale).max(0.01);
             let width = image.width * scale;
-            if !cur_chunks.is_empty() && cur_x + inset.outer_x + width > text_width {
-                flush_subline(&mut sublines, &mut cur_chunks);
-                cur_x = px(0.);
-            }
-            let left_gap = if inset.has_left_edge && !cur_chunks.is_empty() {
-                inset.outer_x
-            } else {
-                px(0.)
-            };
-            let x_start = cur_x + left_gap;
-            cur_chunks.push(RichChunk {
-                display_range: group_range,
-                x_start,
-                x_end: x_start + width,
-                y_offset: norm_baseline - image.ascent * scale,
-                font_size: projection.font_size,
-                shaped: None,
-                formula: Some(image),
-                formula_scale: scale,
-                ruby: None,
-                inline_picture: None,
-                source_pic_icon: None,
+            let y_offset = norm_baseline - image.ascent * scale;
+            seg_pieces.push(PreparedPiece {
+                range: group_range,
+                inset,
+                kind: PreparedKind::Formula(image, scale, width, y_offset),
             });
-            cur_x = x_start
-                + width
-                + if inset.has_right_edge {
-                    inset.outer_x
-                } else {
-                    px(0.)
-                };
             continue;
         }
         let chunk_source_icon = projection
@@ -3060,125 +3344,53 @@ pub(crate) fn shape_rich_row(
             .find(|(r, _)| r.start == group_range.start)
             .map(|(_, meta)| {
                 let slot_w = px((f32::from(projection.font_size) * 0.95).round() + 2.);
-                (meta, slot_w)
+                (meta.clone(), slot_w)
             });
         let chunk_font_size = projection.font_size * rs.scale;
-        let mut rem_start = group_range.start;
-        let group_end = group_range.end;
-        while rem_start < group_end {
-            let at_piece_start = rem_start == group_range.start;
-            let piece_icon = if at_piece_start {
-                chunk_source_icon
-            } else {
-                None
-            };
-            let icon_w = piece_icon.map_or(px(0.), |(_, w)| w);
-            let left_pad = if (at_piece_start && inset.has_left_edge)
-                || (cur_chunks.is_empty() && inset.pad_x > px(0.))
-            {
-                inset.pad_x
-            } else {
-                px(0.)
-            };
-            let left_outer = if at_piece_start && inset.has_left_edge && !cur_chunks.is_empty() {
-                inset.outer_x
-            } else {
-                px(0.)
-            };
-            let left_gap = icon_w + left_outer + left_pad;
-            if !cur_chunks.is_empty() && cur_x + left_gap >= text_width {
-                flush_subline(&mut sublines, &mut cur_chunks);
-                cur_x = px(0.);
-                continue;
-            }
-            let rem_runs = slice_runs(&run_offsets, rem_start, group_end);
-            let slice = &display[rem_start..group_end];
-            let shaped = shape_unwrapped_line(
-                window.text_system(),
-                SharedString::from(slice.to_owned()),
-                chunk_font_size,
-                &rem_runs,
-            );
-            let shaped_layout = &shaped.unwrapped_layout;
-            let chunk_baseline =
-                (projection.line_height - shaped_layout.ascent - shaped_layout.descent) / 2.
-                    + shaped_layout.ascent;
-            let y_offset = norm_baseline - chunk_baseline + projection.font_size * rs.y_shift;
-            let right_pad = if inset.has_right_edge {
-                inset.pad_x
-            } else {
-                px(0.)
-            };
-            let right_outer = if inset.has_right_edge {
-                inset.outer_x
-            } else {
-                px(0.)
-            };
-            if cur_x + left_gap + shaped_layout.width + right_pad <= text_width {
-                let x_start = cur_x + left_gap;
-                let x_end = x_start + shaped_layout.width;
-                cur_chunks.push(RichChunk {
-                    display_range: rem_start..group_end,
-                    x_start,
-                    x_end,
-                    y_offset,
-                    font_size: chunk_font_size,
-                    shaped: Some(shaped),
-                    formula: None,
-                    formula_scale: 1.0,
-                    ruby: None,
-                    inline_picture: None,
-                    source_pic_icon: piece_icon.map(|(m, w)| (m.clone(), w)),
-                });
-                cur_x = x_end + right_pad + right_outer;
-                break;
-            }
-            let avail = (text_width - cur_x - left_gap - inset.pad_x).max(px(0.));
-            let mut split = rich_wrap_split(slice, avail, text_width, |index| {
-                shaped_layout.x_for_index(index)
-            });
-            if split == 0 && !cur_chunks.is_empty() {
-                flush_subline(&mut sublines, &mut cur_chunks);
-                cur_x = px(0.);
-                continue;
-            }
-            if split == 0 {
-                split = slice.chars().next().map_or(0, char::len_utf8);
-            }
-            let piece_end = rem_start + split;
-            let piece_runs = slice_runs(&run_offsets, rem_start, piece_end);
-            let piece_shaped = shape_unwrapped_line(
-                window.text_system(),
-                SharedString::from(display[rem_start..piece_end].to_owned()),
-                chunk_font_size,
-                &piece_runs,
-            );
-            let piece_layout = &piece_shaped.unwrapped_layout;
-            let piece_baseline =
-                (projection.line_height - piece_layout.ascent - piece_layout.descent) / 2.
-                    + piece_layout.ascent;
-            let piece_y = norm_baseline - piece_baseline + projection.font_size * rs.y_shift;
-            let x_start = cur_x + left_gap;
-            let x_end = x_start + piece_layout.width;
-            cur_chunks.push(RichChunk {
-                display_range: rem_start..piece_end,
-                x_start,
-                x_end,
-                y_offset: piece_y,
+        let rem_runs = slice_runs(&run_offsets, group_range.start, group_range.end);
+        let slice = &display[group_range.start..group_range.end];
+        let shaped = shape_unwrapped_line(
+            window.text_system(),
+            SharedString::from(slice.to_owned()),
+            chunk_font_size,
+            &rem_runs,
+        );
+        let shaped_layout = &shaped.unwrapped_layout;
+        let chunk_baseline =
+            (projection.line_height - shaped_layout.ascent - shaped_layout.descent) / 2.
+                + shaped_layout.ascent;
+        let y_offset = norm_baseline - chunk_baseline + projection.font_size * rs.y_shift;
+        seg_pieces.push(PreparedPiece {
+            range: group_range,
+            inset,
+            kind: PreparedKind::Text {
+                shaped,
                 font_size: chunk_font_size,
-                shaped: Some(piece_shaped),
-                formula: None,
-                formula_scale: 1.0,
-                ruby: None,
-                inline_picture: None,
-                source_pic_icon: piece_icon.map(|(m, w)| (m.clone(), w)),
-            });
-            flush_subline(&mut sublines, &mut cur_chunks);
-            cur_x = px(0.);
-            rem_start = piece_end;
-        }
+                y_offset,
+                source_pic_icon: chunk_source_icon,
+            },
+        });
     }
-    flush_subline(&mut sublines, &mut cur_chunks);
+    if !seg_pieces.is_empty() {
+        shape_rich_segment(
+            seg_pieces,
+            seg_start.unwrap_or(0),
+            seg_end,
+            if is_first_segment {
+                projection.first_line_indent
+            } else {
+                px(0.)
+            },
+            projection,
+            &run_offsets,
+            &object_ranges,
+            norm_baseline,
+            text_width,
+            window,
+            &mut flush_subline,
+            &mut sublines,
+        );
+    }
     while let Some(&br) = projection.hard_breaks.get(break_idx) {
         if sublines.is_empty() {
             push_empty_subline(&mut sublines, br.min(display.len()));
@@ -3197,18 +3409,33 @@ mod tests {
     use pumice_core::{Markdown, MarkdownOptions};
 
     use super::{
-        Projection, ProjectionOptions, RunScale, overlong_word_at_break, rich_wrap_split,
-        should_draw_heading_underline,
+        Projection, ProjectionOptions, RunScale, should_draw_heading_underline,
     };
     use crate::features::editor::layout::RenderMode;
     use crate::ui::theme::{self, EditorScale, Theme, metrics};
 
+    fn safe_split_at(text: &str, max_width: f32, break_all: &[Range<usize>]) -> usize {
+        let units = pumice_core::wrap::grapheme_units(text, break_all, &[]);
+        let items: Vec<pumice_core::wrap::BreakItem> = units
+            .iter()
+            .map(|u| {
+                let slice = &text[u.byte_range.clone()];
+                let w = if slice.chars().next().is_some_and(|ch| ch.is_ascii()) {
+                    1.0
+                } else {
+                    1.0
+                };
+                pumice_core::wrap::BreakItem::new(w, u.legal_break_before, u.is_whitespace)
+            })
+            .collect();
+        let end = pumice_core::wrap::choose_break_index(&items, 0, max_width);
+        units[end - 1].byte_range.end
+    }
+
     #[test]
     fn rich_wrap_fills_line_after_space_in_chinese_paragraph() {
         let text = format!("{} {}", "中".repeat(12), "文".repeat(24));
-        let split = rich_wrap_split(&text, px(30.), px(30.), |index| {
-            px(text[..index].chars().count() as f32)
-        });
+        let split = safe_split_at(&text, 30.0, &[]);
         assert_eq!(
             &text[..split],
             format!("{} {}", "中".repeat(12), "文".repeat(17))
@@ -3216,27 +3443,74 @@ mod tests {
     }
 
     #[test]
-    fn rich_wrap_keeps_words_that_fit_and_splits_overlong_words() {
-        let split_at = |text| rich_wrap_split(text, px(12.), px(12.), |index| px(index as f32));
-        assert_eq!(split_at("short paragraphs"), "short ".len());
-        assert_eq!(split_at("aaa aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 12);
+    fn rich_wrap_aligns_with_typora_word_break_normal_and_overflow_wrap() {
+        assert_eq!(safe_split_at("short paragraphs", 12.0, &[]), "short ".len());
+        // 对标 Typora `word-break: normal; overflow-wrap: break-word`：前缀后有合法空格断点时先换行，超长词从下一行顶格硬断。
+        assert_eq!(
+            safe_split_at("aaa aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 12.0, &[]),
+            "aaa ".len()
+        );
+        // 整行无合法断点时按字形硬断。
+        assert_eq!(safe_split_at("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 12.0, &[]), 12);
     }
 
     #[test]
-    fn plain_wrap_falls_back_only_before_an_overlong_word() {
-        let overlong =
-            |text, start| overlong_word_at_break(text, start, px(12.), |index| px(index as f32));
-        let text = "aaa aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        assert!(overlong(text, 4));
-        assert!(!overlong(text, 12));
-        assert!(!overlong("short paragraphs", 6));
-        assert!(!overlong("short word中文正文内容", 6));
+    fn plain_wrap_detects_unsafe_fullwidth_colon_and_break_all_urls() {
+        let repro = "超长单行（测自动换行开关 vs 横向滚动，以及横向滚动条是否劫持垂直滚轮）：0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let full_colon = repro.find('：').unwrap();
+        let zero = repro.find('0').unwrap();
+        assert!(pumice_core::wrap::has_unsafe_break(repro, &[full_colon], &[], &[]));
+        assert!(!pumice_core::wrap::has_unsafe_break(repro, &[zero], &[], &[]));
+
         let url_line = "标签：https://example.com/api/v2/very/long/segment/abcdefghijklmnopqrstuvwxyz";
         let url_start = url_line.find("https://").unwrap();
         let slash_at = url_line.find("/api").unwrap();
-        assert!(overlong(url_line, url_start));
-        assert!(overlong(url_line, slash_at));
-        assert!(!overlong("说明 a/b 结束", "说明 a/b".find('/').unwrap()));
+        assert!(pumice_core::wrap::has_unsafe_break(
+            url_line,
+            &[url_start],
+            &[url_start..url_line.len()],
+            &[]
+        ));
+        assert!(pumice_core::wrap::has_unsafe_break(
+            url_line,
+            &[slash_at],
+            &[],
+            &[]
+        ));
+    }
+
+    #[test]
+    fn break_all_ranges_populated_only_in_live_mode_for_urls_and_revealed_images() {
+        let md_text = "访问 [官网](https://example.com/long/path) 与 https://bare.example.com";
+        let md = Markdown::parse(md_text);
+        let live = project(md_text, RenderMode::Live, &[]);
+        assert!(!live.break_all_ranges.is_empty());
+        let src = project(md_text, RenderMode::Source, &[]);
+        assert!(src.break_all_ranges.is_empty());
+        let code = Projection::new(
+            md_text,
+            0,
+            Some(&md),
+            &[],
+            None,
+            RenderMode::Live,
+            true,
+            &[],
+            None,
+            None,
+            None,
+            &theme::light(),
+            EditorScale::default(),
+            &[],
+            None,
+        );
+        assert!(code.break_all_ranges.is_empty());
+
+        let img_text = "图 ![alt](https://example.com/very/long/image.png)";
+        let img_md = Markdown::parse(img_text);
+        let img_range = img_md.pictures[0].range.clone();
+        let img_live = project(img_text, RenderMode::Live, &[img_range]);
+        assert!(!img_live.break_all_ranges.is_empty());
     }
 
     #[test]

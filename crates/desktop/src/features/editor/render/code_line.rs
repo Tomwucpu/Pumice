@@ -55,11 +55,8 @@ impl EditorView {
         let mode = self.editor.mode();
         let syntax = self.editor.view_syntax();
         let editor_focused = self.is_edit_focused(window);
-        let shape_width = if ctx.no_wrap {
-            px(100_000.)
-        } else {
-            text_width
-        };
+        let wrap_width = (!ctx.no_wrap).then_some(text_width);
+        let shape_width = wrap_width.unwrap_or(px(0.));
         let current = self.editor.current_hit();
         let marked = self.editor.composition.as_ref().map(|ime| &ime.marked);
 
@@ -164,7 +161,7 @@ impl EditorView {
                 current.as_ref(),
                 proj_opts,
             );
-            self.shape_or_cached_row(start, shape_key, Some(shape_width), projection, window)
+            self.shape_or_cached_row(start, shape_key, wrap_width, projection, window)
         };
 
         let line_height = shape_entry.projection.line_height;

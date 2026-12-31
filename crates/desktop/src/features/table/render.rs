@@ -18,18 +18,6 @@ use crate::ui::{
 
 const WRAP_MIN_EMS: f32 = 10.0;
 
-fn is_cjk_breakable(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x3040..=0x30FF
-            | 0x3400..=0x4DBF
-            | 0x4E00..=0x9FFF
-            | 0xF900..=0xFAFF
-            | 0xAC00..=0xD7AF
-            | 0x20000..=0x2A6DF
-    )
-}
-
 fn max_unbreakable_atom_width(
     display: &str,
     font_size: f32,
@@ -45,12 +33,10 @@ fn max_unbreakable_atom_width(
         font_desc.weight = FontWeight::BOLD;
     }
     let mut max_w: f32 = 0.0;
-    let mut token_start: Option<usize> = None;
-    let mut saw_cjk = false;
-
-    let measure_piece = |piece: &str, window: &mut Window| -> f32 {
+    for span in pumice_core::wrap::unbreakable_spans(display) {
+        let piece = &display[span];
         if piece.is_empty() {
-            return 0.0;
+            continue;
         }
         let run = TextRun {
             len: piece.len(),
@@ -60,30 +46,13 @@ fn max_unbreakable_atom_width(
             underline: None,
             strikethrough: None,
         };
-        f32::from(
+        let w = f32::from(
             window
                 .text_system()
                 .shape_line(SharedString::from(piece.to_owned()), px(font_size), &[run], None)
                 .width,
-        )
-    };
-
-    for (idx, ch) in display.char_indices() {
-        if ch.is_whitespace() || is_cjk_breakable(ch) {
-            if let Some(start) = token_start.take() {
-                max_w = max_w.max(measure_piece(&display[start..idx], window));
-            }
-            if is_cjk_breakable(ch) && !saw_cjk {
-                let end = idx + ch.len_utf8();
-                max_w = max_w.max(measure_piece(&display[idx..end], window));
-                saw_cjk = true;
-            }
-        } else if token_start.is_none() {
-            token_start = Some(idx);
-        }
-    }
-    if let Some(start) = token_start {
-        max_w = max_w.max(measure_piece(&display[start..], window));
+        );
+        max_w = max_w.max(w);
     }
     max_w
 }
@@ -1463,7 +1432,17 @@ fn render_cell<H: TableHost>(
                     cx,
                 ));
             } else if !proj.display.is_empty() {
-                box_el = box_el.child(StyledText::new(proj.display.clone()).with_runs(proj.runs.clone()));
+                let text_align = match alignment {
+                    Alignment::Center => TextAlign::Center,
+                    Alignment::Right => TextAlign::Right,
+                    Alignment::None | Alignment::Left => TextAlign::Left,
+                };
+                box_el = box_el.child(
+                    crate::ui::SafeText::new(proj.display.clone())
+                        .with_runs(proj.runs.clone())
+                        .with_align(text_align)
+                        .with_break_all(proj.break_all.clone()),
+                );
             }
             box_el
         } else {

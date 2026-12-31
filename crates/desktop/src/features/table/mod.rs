@@ -35,6 +35,7 @@ pub use state::LockedColWidths;
 pub struct ProjectedCell<C> {
     pub(crate) display: SharedString,
     pub(crate) runs: Vec<TextRun>,
+    pub(crate) break_all: Vec<Range<usize>>,
     pub(crate) rich: Option<C>,
     pub(crate) pill_pad_x: f32,
     pub(crate) selection: Option<Range<usize>>,

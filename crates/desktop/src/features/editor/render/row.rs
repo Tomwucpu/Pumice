@@ -22,8 +22,8 @@ use super::super::{
     geometry::Geometry,
     layout, picture,
     projection::{
-        Projection, ProjectionOptions, RowLayout, extract_bg_spans, shape_rich_row,
-        shape_unwrapped_line, should_draw_heading_underline, wraps_before_overlong_word,
+        Projection, ProjectionOptions, RowLayout, extract_bg_spans, needs_safe_rewrap,
+        shape_rich_row, shape_unwrapped_line, should_draw_heading_underline,
     },
     reveal,
     state::{ShapeEntry, ShapeKey},
@@ -1519,12 +1519,10 @@ impl EditorView {
                     None,
                 )
                 .unwrap_or_default();
-            if !shape_key.in_code
-                && let Some(width) = wrap_width
-                && let [line] = lines.as_slice()
-                && wraps_before_overlong_word(line, width)
+            if let Some(width) = wrap_width
+                && needs_safe_rewrap(&projection, &lines)
             {
-                // 复用富文本排版的超长词折行策略，同时更新绘制与光标命中几何。
+                // 统一安全折行（禁则、break_all 与字形簇保护），同时更新绘制与光标命中几何。
                 RowLayout::Rich(shape_rich_row(&projection, width, window))
             } else {
                 RowLayout::Wrapped(lines.into_vec())

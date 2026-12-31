@@ -154,15 +154,20 @@ impl Element for CodeText {
                     AvailableSpace::Definite(width) => Some(width),
                     _ => None,
                 });
-                let shaped = window
-                    .text_system()
-                    .shape_text(text.clone(), style.font_size, &runs, wrap_width, None)
-                    .unwrap_or_default();
-                let mut start = 0;
+                let shaped = crate::ui::safe_wrap_lines(
+                    window.text_system(),
+                    text.clone(),
+                    style.font_size,
+                    &runs,
+                    wrap_width,
+                    &[],
+                    &[],
+                );
                 let mut measured_size: Size<Pixels> = Size::default();
                 let mut lines = Vec::new();
-                for line in shaped {
-                    let end = start + line.len();
+                for (range, line) in shaped {
+                    let start = range.start;
+                    let end = range.end;
                     let mut extra = px(0.);
                     let mut backgrounds = Vec::new();
                     for span in &code_spans {
@@ -197,8 +202,6 @@ impl Element for CodeText {
                         height,
                         backgrounds,
                     });
-                    // GPUI 的排版行不计入末尾换行符。
-                    start = end + 1;
                 }
                 *slot.borrow_mut() = Rc::new(lines);
                 measured_size

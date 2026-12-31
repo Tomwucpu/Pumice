@@ -98,10 +98,19 @@ impl PictureWrap {
 
 pub(super) type CachedPictureWrap = Rc<PictureWrap>;
 
+struct PendingUnit {
+    source: usize,
+    text: String,
+    advance: Pixels,
+    break_all: bool,
+    is_preview: bool,
+}
+
 pub(super) struct PictureWrapBuilder {
     breaks: Vec<usize>,
     width: Pixels,
-    used: Pixels,
+    pending: Vec<PendingUnit>,
+    last_source: usize,
 }
 
 impl PictureWrapBuilder {
@@ -109,30 +118,20 @@ impl PictureWrapBuilder {
         Self {
             breaks: vec![start],
             width,
-            used: px(0.),
+            pending: Vec::new(),
+            last_source: start,
         }
-    }
-
-    fn break_at(&mut self, start: usize) {
-        if self.breaks.last().is_some_and(|&last| start > last) {
-            self.breaks.push(start);
-            self.used = px(0.);
-        }
-    }
-
-    fn add_text(&mut self, start: usize, advance: Pixels) {
-        if self.used > px(0.) && self.used + advance > self.width {
-            self.break_at(start);
-        }
-        self.used += advance;
     }
 
     pub fn add_preview(&mut self, width: Pixels) {
-        // 预览随前一个源码区间渲染，空间不足时由行内容器另起一行。
-        if self.used + width > self.width {
-            self.used = px(0.);
-        }
-        self.used += width;
+        // 预览随前一个源码区间渲染，按原子对象参与折行宽度累计。
+        self.pending.push(PendingUnit {
+            source: self.last_source,
+            text: "\u{FFFC}".to_owned(),
+            advance: width,
+            break_all: false,
+            is_preview: true,
+        });
     }
 
     pub fn add_projection(
@@ -186,16 +185,21 @@ impl PictureWrapBuilder {
                         trailing,
                     );
                 } else {
-                    self.add_text(
-                        projection.source_index(chunk.display_range.start),
-                        left + chunk.x_end - chunk.x_start + trailing,
-                    );
+                    let source = projection.source_index(chunk.display_range.start);
+                    self.last_source = source;
+                    self.pending.push(PendingUnit {
+                        source,
+                        text: "\u{FFFC}".to_owned(),
+                        advance: left + chunk.x_end - chunk.x_start + trailing,
+                        break_all: false,
+                        is_preview: false,
+                    });
                 }
                 right = chunk.x_end;
             }
             if next_break.next_if_eq(&&sub.display_range.end).is_some() {
                 // 硬换行由投影绘制，接续的文字从可用宽度起点重新计算。
-                self.used = px(0.);
+                self.flush_line_breaks();
             }
         }
     }
@@ -241,7 +245,7 @@ impl PictureWrapBuilder {
         trailing: Pixels,
         mut x_after: impl FnMut(usize) -> Pixels,
     ) {
-        let mut characters = Vec::new();
+        let start_len = self.pending.len();
         let mut previous_x = px(0.);
         let mut next_grapheme = 0;
         for (index, ch) in text.char_indices() {
@@ -250,10 +254,13 @@ impl PictureWrapBuilder {
             let x = x_after(end);
             let advance = (x - previous_x).max(px(0.));
             previous_x = x;
-            if let Some((last, _, width)) = characters.last_mut()
-                && (source == *last || source < next_grapheme)
+            if self.pending.len() > start_len
+                && let Some(last) = self.pending.last_mut()
+                && !last.is_preview
+                && (source == last.source || source < next_grapheme)
             {
-                *width += advance;
+                last.text.push(ch);
+                last.advance += advance;
                 continue;
             }
             // ASCII 载荷走字节快路径，Unicode 替代文本的组合字符共用同一个折行单元。
@@ -262,34 +269,110 @@ impl PictureWrapBuilder {
             } else {
                 doc.grapheme(source, true)
             };
-            characters.push((source, ch.is_whitespace(), advance));
+            self.last_source = source;
+            self.pending.push(PendingUnit {
+                source,
+                text: ch.to_string(),
+                advance,
+                break_all: !keep_words,
+                is_preview: false,
+            });
         }
-        if let Some(first) = characters.first_mut() {
-            first.2 += leading;
+        if let Some(first) = self.pending.get_mut(start_len) {
+            first.advance += leading;
         }
-        if let Some(last) = characters.last_mut() {
-            last.2 += trailing;
-        }
-        if keep_words {
-            for word in characters.chunk_by(|a, b| a.1 == b.1) {
-                let width = word.iter().fold(px(0.), |width, unit| width + unit.2);
-                if width <= self.width {
-                    self.add_text(word[0].0, width);
-                } else {
-                    for &(source, _, advance) in word {
-                        self.add_text(source, advance);
-                    }
-                }
-            }
-        } else {
-            for (source, _, advance) in characters {
-                self.add_text(source, advance);
-            }
+        if self.pending.len() > start_len
+            && let Some(last) = self.pending.last_mut()
+        {
+            last.advance += trailing;
         }
     }
 
+    fn compute_breaks_for_pending(&self) -> Vec<usize> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        let mut joined = String::new();
+        let mut byte_to_unit: Vec<(usize, usize)> = Vec::with_capacity(self.pending.len());
+        let mut break_all: Vec<Range<usize>> = Vec::new();
+        let mut object_ranges: Vec<Range<usize>> = Vec::new();
+        for (i, unit) in self.pending.iter().enumerate() {
+            let s = joined.len();
+            joined.push_str(&unit.text);
+            let e = joined.len();
+            byte_to_unit.push((s, i));
+            if unit.is_preview {
+                object_ranges.push(s..e);
+            } else if unit.break_all {
+                if let Some(last) = break_all.last_mut()
+                    && last.end == s
+                {
+                    last.end = e;
+                } else {
+                    break_all.push(s..e);
+                }
+            }
+        }
+        let units = pumice_core::wrap::grapheme_units(&joined, &break_all, &object_ranges);
+        if units.is_empty() {
+            return Vec::new();
+        }
+        let mut break_items: Vec<pumice_core::wrap::BreakItem> = Vec::with_capacity(units.len());
+        let mut unit_sources: Vec<(usize, bool)> = Vec::with_capacity(units.len());
+        let mut cursor = 0usize;
+        for u in &units {
+            while cursor + 1 < byte_to_unit.len() && byte_to_unit[cursor + 1].0 <= u.byte_range.start
+            {
+                cursor += 1;
+            }
+            let first_pending_ix = byte_to_unit[cursor].1;
+            let mut adv = 0.0_f32;
+            let mut p = cursor;
+            while p < byte_to_unit.len() && byte_to_unit[p].0 < u.byte_range.end {
+                adv += f32::from(self.pending[byte_to_unit[p].1].advance);
+                p += 1;
+            }
+            let first_pending = &self.pending[first_pending_ix];
+            break_items.push(pumice_core::wrap::BreakItem::new(
+                adv,
+                u.legal_break_before,
+                u.is_whitespace,
+            ));
+            unit_sources.push((first_pending.source, first_pending.is_preview));
+        }
+
+        let max_w = f32::from(self.width).max(0.0);
+        let mut out = Vec::new();
+        let mut line_start = 0usize;
+        while line_start < break_items.len() {
+            let line_end = pumice_core::wrap::choose_break_index(&break_items, line_start, max_w);
+            if line_start > 0 {
+                let (src, is_preview) = unit_sources[line_start];
+                if !is_preview {
+                    out.push(src);
+                }
+            }
+            line_start = line_end;
+        }
+        out
+    }
+
+    fn flush_line_breaks(&mut self) {
+        let computed = self.compute_breaks_for_pending();
+        for at in computed {
+            if self.breaks.last().is_some_and(|&last| at > last) {
+                self.breaks.push(at);
+            }
+        }
+        self.pending.clear();
+    }
+
     pub fn finish(mut self, end: usize) -> Vec<usize> {
-        self.break_at(end);
+        self.flush_line_breaks();
+        self.breaks.retain(|&at| at < end);
+        if self.breaks.last().is_some_and(|&last| end > last) {
+            self.breaks.push(end);
+        }
         self.breaks
     }
 }
@@ -419,5 +502,80 @@ mod tests {
             assert_eq!(doc.undo(), Some(Selection::caret(offset)));
             assert_eq!(doc.slice(0..doc.len()), text);
         }
+    }
+
+    #[test]
+    fn picture_wrap_keeps_fullwidth_closing_paren_and_colon_together() {
+        let text = "测试滚动轮）：![alt](https://example.com/a/b/c.png)";
+        let doc = Document::new(text);
+        let md = Markdown::parse(text);
+        let pic = &md.pictures[0];
+        let mut builder = PictureWrapBuilder::new(0, px(84.));
+        let proj_before = Projection::new(
+            &text[..pic.range.start],
+            0,
+            Some(&md),
+            &[pic.range.clone()],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme::light(),
+            EditorScale::default(),
+            &[],
+            None,
+        );
+        let mut x = px(0.);
+        builder.add_positions(
+            &doc,
+            &proj_before,
+            0,
+            &proj_before.display,
+            true,
+            px(0.),
+            px(0.),
+            |_| {
+                x += px(14.);
+                x
+            },
+        );
+        let proj_pic = Projection::new(
+            &text[pic.range.clone()],
+            pic.range.start,
+            Some(&md),
+            &[pic.range.clone()],
+            None,
+            RenderMode::Live,
+            false,
+            &[],
+            None,
+            None,
+            None,
+            &theme::light(),
+            EditorScale::default(),
+            &[],
+            None,
+        );
+        let mut x2 = px(0.);
+        builder.add_positions(
+            &doc,
+            &proj_pic,
+            0,
+            &proj_pic.display,
+            false,
+            px(0.),
+            px(0.),
+            |_| {
+                x2 += px(7.);
+                x2
+            },
+        );
+        let breaks = builder.finish(text.len());
+        let first_line = &text[breaks[0]..breaks[1]];
+        assert_eq!(first_line, "测试滚动");
+        assert!(text[breaks[1]..].starts_with("轮）："));
     }
 }
