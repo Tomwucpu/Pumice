@@ -829,6 +829,53 @@ impl EditorView {
                 .size_0(),
             )
             .child(self.caret_overlay.clone())
+            .when_some(self.picture.drop_caret, |el, drop_offset| {
+                let drop_weak = weak.clone();
+                let drop_color = theme.accent.primary;
+                el.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |_, (), window, cx| {
+                            let Some(entity) = drop_weak.upgrade() else {
+                                return;
+                            };
+                            let ed = entity.read(cx);
+                            let layouts = ed.editor.layouts.borrow();
+                            let Some((_, row)) = layouts.range(..=drop_offset).next_back() else {
+                                return;
+                            };
+                            let proj = row.projection();
+                            if !(proj.source_start..=proj.source_end).contains(&drop_offset) {
+                                return;
+                            }
+                            let Some(geom) = row.caret_geometry(drop_offset) else {
+                                return;
+                            };
+                            let rect = crate::ui::caret::caret_bounds(
+                                geom.x,
+                                geom.row_top,
+                                geom.font_size,
+                                row.line_height,
+                                window.scale_factor(),
+                            );
+                            let bar = Bounds::new(
+                                point(rect.origin.x, rect.origin.y),
+                                size(px(2.), rect.size.height),
+                            );
+                            window.paint_quad(quad(
+                                bar,
+                                Corners::all(px(1.)),
+                                drop_color,
+                                Edges::default(),
+                                transparent_black(),
+                                BorderStyle::default(),
+                            ));
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            })
             .child(wheel_capture)
             .when(max_scroll > 1.0, |el| el.child(scrollbar))
             .child(

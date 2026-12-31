@@ -662,87 +662,146 @@ impl EditorView {
         if self.readonly {
             return;
         }
-        if let Some(data) = cx.read_from_clipboard() {
-            if let Some(ClipboardEntry::Image(image)) = data
-                .entries()
-                .iter()
-                .find(|entry| matches!(entry, ClipboardEntry::Image(_)))
-            {
-                cx.emit(EditorEvent::PasteImage(image.bytes().to_vec()));
-            } else if let Some(text) = data.text() {
-                let sel_range = self.editor.selection.range();
-                if self.editor.source {
-                    self.replace(sel_range, &text, cx);
-                    return;
-                }
-                if let Some(span) = self.active_cell_span_containing(&sel_range) {
-                    let range = sel_range.start.clamp(span.start, span.end)
-                        ..sel_range.end.clamp(span.start, span.end);
-                    let prev = if range.start > span.start {
-                        self.editor.doc.slice(span.start..range.start)
-                    } else {
-                        String::new()
-                    };
-                    let escaped = pumice_core::Table::escape_cell_input(&text, &prev, true);
-                    let after = Selection::caret(range.start + escaped.len());
-                    self.replace_cell_span(range, &escaped, after, cx);
-                    return;
-                }
-                if let Some(table_range) = self.single_table_for_range(&sel_range)
-                    && self.active_cell_span_containing(&sel_range).is_none()
-                {
-                    self.replace_selection_in_single_table(table_range, sel_range, &text, cx);
-                    return;
-                }
-                // 有选区时优先完成结构感知覆写，再处理正文粘贴的自动格式。
-                if self.try_apply_selection_erase(self.editor.selection, &text, cx) {
-                    return;
-                }
-                if let Some((inserted, after)) =
-                    self.protect_empty_closed_block_insert(&sel_range, &text)
-                {
-                    self.replace_with_selection(sel_range, &inserted, after, cx);
-                    return;
-                }
-                if self
-                    .editor
-                    .parsed
-                    .front_matter
-                    .as_ref()
-                    .is_some_and(|span| span.contains(&self.editor.selection.head))
-                {
-                    self.replace(self.editor.selection.range(), &text, cx);
-                    return;
-                }
-                let doc = self.editor.doc.snapshot().to_string();
-                let at = self.editor.selection.head.min(doc.len());
-                let line_start = doc[..at].rfind('\n').map_or(0, |i| i + 1);
-                let in_inline_code = doc[line_start..at].matches('`').count() % 2 == 1;
-                let in_table = self
-                    .editor
-                    .parsed
-                    .tables
+        let payload = crate::ui::clipboard::read_clipboard_payload().or_else(|| {
+            cx.read_from_clipboard().and_then(|data| {
+                if let Some(ClipboardEntry::Image(image)) = data
+                    .entries()
                     .iter()
-                    .any(|t| pumice_core::span_contains_caret(&doc, t, at));
-                let in_literal = pumice_core::is_in_literal_or_hr(&doc, &self.editor.parsed, at);
-                let in_prose = !in_inline_code && !in_table && !in_literal;
-                let skip_web = in_inline_code || in_literal;
-                self.apply_plan(
-                    pumice_core::plan_paste_in_prose_with(
-                        &doc,
-                        self.editor.selection,
-                        &text,
-                        in_prose,
-                        self.effective_edit_options(),
-                    ),
-                    cx,
-                );
-                if !skip_web {
-                    let web_urls = super::export::extract_remote_image_targets(&text);
-                    if !web_urls.is_empty() {
-                        cx.emit(EditorEvent::WebImagesPasted(web_urls));
-                    }
+                    .find(|entry| matches!(entry, ClipboardEntry::Image(_)))
+                {
+                    Some(crate::ui::clipboard::ClipboardPayload::Image {
+                        bytes: image.bytes().to_vec(),
+                        extension: "png",
+                        html: None,
+                    })
+                } else {
+                    data.text().map(crate::ui::clipboard::ClipboardPayload::Text)
                 }
+            })
+        });
+        let Some(payload) = payload else {
+            return;
+        };
+
+        let sel_range = self.editor.selection.range();
+        let in_front_matter = self
+            .editor
+            .parsed
+            .front_matter
+            .as_ref()
+            .is_some_and(|span| span.contains(&self.editor.selection.head));
+        let in_table_cell = !self.editor.source
+            && (self.active_cell_span_containing(&sel_range).is_some()
+                || self.single_table_for_range(&sel_range).is_some());
+
+        let doc_opt = (!self.editor.source && !in_front_matter && !in_table_cell)
+            .then(|| self.editor.doc.snapshot().to_string());
+        let (in_inline_code, in_table, in_literal) = if let Some(ref doc) = doc_opt {
+            let at = self.editor.selection.head.min(doc.len());
+            let line_start = doc[..at].rfind('\n').map_or(0, |i| i + 1);
+            let inline_code = doc[line_start..at].matches('`').count() % 2 == 1;
+            let table = self
+                .editor
+                .parsed
+                .tables
+                .iter()
+                .any(|t| pumice_core::span_contains_caret(doc, t, at));
+            let literal = pumice_core::is_in_literal_or_hr(doc, &self.editor.parsed, at);
+            (inline_code, table, literal)
+        } else {
+            (false, false, false)
+        };
+        let is_live_prose = !self.editor.source
+            && !in_front_matter
+            && !in_table_cell
+            && !in_inline_code
+            && !in_table
+            && !in_literal;
+
+        let text = match payload {
+            crate::ui::clipboard::ClipboardPayload::Files(paths) => {
+                if is_live_prose {
+                    cx.emit(EditorEvent::PasteFiles(paths));
+                }
+                return;
+            }
+            crate::ui::clipboard::ClipboardPayload::Image {
+                bytes, extension, ..
+            } => {
+                if is_live_prose {
+                    cx.emit(EditorEvent::PasteImageBytes { bytes, extension });
+                }
+                return;
+            }
+            crate::ui::clipboard::ClipboardPayload::Html { html, plain } => {
+                if is_live_prose && html.fragment.to_ascii_lowercase().contains("<img") {
+                    cx.emit(EditorEvent::PasteRichHtml {
+                        html_fragment: html.fragment,
+                        source_url: html.source_url,
+                        plain,
+                    });
+                    return;
+                }
+                let Some(plain) = plain else {
+                    return;
+                };
+                plain
+            }
+            crate::ui::clipboard::ClipboardPayload::Text(text) => text,
+        };
+
+        if self.editor.source {
+            self.replace(sel_range, &text, cx);
+            return;
+        }
+        if let Some(span) = self.active_cell_span_containing(&sel_range) {
+            let range = sel_range.start.clamp(span.start, span.end)
+                ..sel_range.end.clamp(span.start, span.end);
+            let prev = if range.start > span.start {
+                self.editor.doc.slice(span.start..range.start)
+            } else {
+                String::new()
+            };
+            let escaped = pumice_core::Table::escape_cell_input(&text, &prev, true);
+            let after = Selection::caret(range.start + escaped.len());
+            self.replace_cell_span(range, &escaped, after, cx);
+            return;
+        }
+        if let Some(table_range) = self.single_table_for_range(&sel_range)
+            && self.active_cell_span_containing(&sel_range).is_none()
+        {
+            self.replace_selection_in_single_table(table_range, sel_range, &text, cx);
+            return;
+        }
+        // 有选区时优先完成结构感知覆写，再处理正文粘贴的自动格式。
+        if self.try_apply_selection_erase(self.editor.selection, &text, cx) {
+            return;
+        }
+        if let Some((inserted, after)) = self.protect_empty_closed_block_insert(&sel_range, &text) {
+            self.replace_with_selection(sel_range, &inserted, after, cx);
+            return;
+        }
+        if in_front_matter {
+            self.replace(self.editor.selection.range(), &text, cx);
+            return;
+        }
+        let doc = doc_opt.unwrap_or_else(|| self.editor.doc.snapshot().to_string());
+        let in_prose = !in_inline_code && !in_table && !in_literal;
+        let skip_web = in_inline_code || in_literal;
+        self.apply_plan(
+            pumice_core::plan_paste_in_prose_with(
+                &doc,
+                self.editor.selection,
+                &text,
+                in_prose,
+                self.effective_edit_options(),
+            ),
+            cx,
+        );
+        if !skip_web {
+            let web_urls = super::export::extract_remote_image_targets(&text);
+            if !web_urls.is_empty() {
+                cx.emit(EditorEvent::WebImagesPasted(web_urls));
             }
         }
     }

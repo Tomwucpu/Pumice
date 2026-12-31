@@ -2144,7 +2144,7 @@ fn read_context_image_bytes(img: crate::features::editor::ContextImage) -> anyho
     }
 }
 
-fn remote_file_name(url: &str, fallback_ext: &str) -> String {
+pub(super) fn remote_file_name(url: &str, fallback_ext: &str) -> String {
     let without_query = url.split(['?', '#']).next().unwrap_or(url);
     let last = without_query.rsplit('/').next().unwrap_or("");
     if !last.is_empty() && last.contains('.') && last.len() <= 120 {
@@ -2517,14 +2517,16 @@ impl Workspace {
         let tab_id = tab.id;
         let doc_path = tab.doc.path.clone();
         let editor = tab.editor.clone();
+        let doc_source = editor.read(cx).editor.doc.snapshot().to_string();
         let settings = self.session.settings.images.clone();
         let range = img.range.clone();
         match img.resolved {
             Some(pumice_storage::ResolvedPicture::Local(src)) => {
-                match pumice_storage::copy_local_image_to_dir(
+                match pumice_storage::copy_image_typora(
                     &src,
                     &target_dir,
                     doc_path.as_deref(),
+                    &doc_source,
                     &settings,
                 ) {
                     Ok((_, new_ref)) => {
@@ -2546,11 +2548,12 @@ impl Workspace {
                         .spawn(async move {
                             let fetched = super::http::fetch_remote_image(&url)?;
                             let name = remote_file_name(&url, fetched.extension);
-                            pumice_storage::save_bytes_image_to_dir(
+                            pumice_storage::save_bytes_image_typora(
                                 &fetched.bytes,
                                 &name,
                                 &target_dir,
                                 doc_path.as_deref(),
+                                &doc_source,
                                 &settings,
                             )
                         })
@@ -2630,11 +2633,13 @@ impl Workspace {
         };
         let doc_path = tab.doc.path.clone();
         let editor = tab.editor.clone();
+        let doc_source = editor.read(cx).editor.doc.snapshot().to_string();
         let settings = self.session.settings.images.clone();
         match pumice_storage::move_or_rename_image_to_path(
             &src,
             &dest,
             doc_path.as_deref(),
+            &doc_source,
             &settings,
         ) {
             Ok((_, new_ref)) => {
@@ -2684,6 +2689,10 @@ impl Workspace {
             default_extension: default_ext,
         };
         let doc_path = self.active_tab().and_then(|tab| tab.doc.path.clone());
+        let doc_source = self
+            .active_editor()
+            .map(|ed| ed.read(cx).editor.doc.snapshot().to_string())
+            .unwrap_or_default();
         let settings = self.session.settings.images.clone();
         let range = img.range.clone();
         cx.spawn_in(window, async move |weak, cx| {
@@ -2696,6 +2705,7 @@ impl Workspace {
                             &src,
                             &dest,
                             doc_path.as_deref(),
+                            &doc_source,
                             &settings,
                         ) {
                             Ok((_, new_ref)) => {

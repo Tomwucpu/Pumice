@@ -23,12 +23,7 @@ impl PictureHost for EditorView {
             .analysis()
             .and_then(|md| md.front_matter_body())
             .map(|body| self.editor.doc.slice(body));
-        resolve_picture_source(
-            self.doc_path.as_deref(),
-            yaml.as_deref(),
-            &self.pending_pictures,
-            target,
-        )
+        resolve_picture_source(self.doc_path.as_deref(), yaml.as_deref(), target)
     }
 
     fn resolve_data_uri(&self, target: &str) -> Option<Option<picture::CachedDataUri>> {
@@ -56,7 +51,7 @@ impl PictureHost for EditorView {
                 return Some(hit.value.clone());
             }
         }
-        let decoded = match resolve_picture_source(None, None, &self.pending_pictures, target) {
+        let decoded = match resolve_picture_source(None, None, target) {
             Some(ResolvedPicture::DataUri { mime, bytes }) => {
                 let resource = picture::data_uri_resource(&mime, &bytes);
                 let size = pumice_storage::image_size_of(&bytes);
@@ -134,6 +129,18 @@ impl PictureHost for EditorView {
         bounds: super::picture::PicturePreviewBounds,
     ) {
         self.picture.preview_bounds.borrow_mut().insert(start, bounds);
+    }
+
+    fn is_picture_moving(&self, target: &str) -> bool {
+        self.picture
+            .moving
+            .borrow()
+            .get(target)
+            .is_some_and(|&count| count > 0)
+    }
+
+    fn is_picture_drop_target(&self, start: usize) -> bool {
+        self.picture.drop_picture == Some(start)
     }
 
     fn select_picture(

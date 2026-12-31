@@ -73,6 +73,12 @@ pub(super) struct PictureRuntimeState {
     pub(super) boxes: RefCell<HashMap<usize, (f32, f32)>>,
     pub(super) preview_bounds: RefCell<HashMap<usize, PicturePreviewBounds>>,
     pub(super) pending_relayouts: RefCell<Vec<usize>>,
+    /// 后台异步复制中的图片目标引用计数（对齐 Typora `.md-on-moving` 遮罩）。
+    pub(super) moving: RefCell<HashMap<String, usize>>,
+    /// 外部拖放悬停时的目标插入光标字节偏移（仅拖放期间存在）。
+    pub(super) drop_caret: Option<usize>,
+    /// 外部拖放悬停时命中的待替换图片起点偏移。
+    pub(super) drop_picture: Option<usize>,
     /// 图片收起过程中的视口锚定策略（点下方正文钉住下方正文；其余锚定图片原位归位）。
     pub(super) collapse_anchor: Option<super::source_reveal::RevealAnchorIntent>,
     /// 点击展开半滚出视口的图片后，首帧测量完成时执行一次平滑可见性校验。
@@ -100,6 +106,9 @@ impl PictureRuntimeState {
             boxes: RefCell::new(HashMap::new()),
             preview_bounds: RefCell::new(HashMap::new()),
             pending_relayouts: RefCell::new(Vec::new()),
+            moving: RefCell::new(HashMap::new()),
+            drop_caret: None,
+            drop_picture: None,
             collapse_anchor: None,
             pending_expand_reveal: None,
             deferred_caret_reveal: None,
@@ -145,6 +154,9 @@ impl PictureRuntimeState {
         self.boxes.borrow_mut().clear();
         self.preview_bounds.borrow_mut().clear();
         self.pending_relayouts.borrow_mut().clear();
+        self.moving.borrow_mut().clear();
+        self.drop_caret = None;
+        self.drop_picture = None;
         self.collapse_anchor = None;
         self.pending_expand_reveal = None;
         self.deferred_caret_reveal = None;
@@ -168,6 +180,12 @@ pub trait PictureHost: Sized + 'static {
     fn zoom_scale(&self) -> f32;
     fn record_picture_box(&self, start: usize, w: f32, h: f32);
     fn record_picture_preview_bounds(&self, _start: usize, _bounds: PicturePreviewBounds) {}
+    fn is_picture_moving(&self, _target: &str) -> bool {
+        false
+    }
+    fn is_picture_drop_target(&self, _start: usize) -> bool {
+        false
+    }
     fn select_picture(
         &mut self,
         start: usize,
@@ -1066,7 +1084,13 @@ pub(super) fn render_block_picture_preview<H: PictureHost>(
                 this.select_picture(start, alt_range, window, cx);
             });
         })
-        .child(image);
+        .child(image)
+        .when(!measure_only && host.is_picture_moving(&picture.target), |el| {
+            el.child(render_picture_moving_overlay(theme))
+        })
+        .when(!measure_only && host.is_picture_drop_target(start), |el| {
+            el.child(render_picture_drop_target_overlay(theme))
+        });
 
     div()
         .relative()
@@ -1167,6 +1191,12 @@ pub fn append_picture_decorations<H: PictureHost>(
 
         let frame = frame
             .child(image)
+            .when(!measure_only && host.is_picture_moving(&picture.target), |el| {
+                el.child(render_picture_moving_overlay(theme))
+            })
+            .when(!measure_only && host.is_picture_drop_target(start), |el| {
+                el.child(render_picture_drop_target_overlay(theme))
+            })
             .when(!measure_only, |el| {
                 el.child(picture_preview_measurement(entity, start, false))
             })
@@ -1185,6 +1215,43 @@ pub fn append_picture_decorations<H: PictureHost>(
         });
     }
     line
+}
+
+/// 异步复制到目标目录期间叠加在图片上的轻量半透明遮罩（对齐 Typora `.md-on-moving`）。
+fn render_picture_moving_overlay(theme: Theme) -> AnyElement {
+    use crate::ui::theme::fade;
+    div()
+        .absolute()
+        .inset_0()
+        .bg(fade(theme.surfaces.window_bg, 0.56))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .px(px(10.))
+                .py(px(4.))
+                .rounded(px(999.))
+                .bg(fade(theme.surfaces.panel_bg, 0.94))
+                .border_1()
+                .border_color(fade(theme.borders.subtle, 0.95))
+                .text_size(px(11.5))
+                .text_color(theme.text.primary)
+                .child("复制中…"),
+        )
+        .into_any_element()
+}
+
+/// 外部拖放悬停在已有图片上时的替换高亮框。
+fn render_picture_drop_target_overlay(theme: Theme) -> AnyElement {
+    use crate::ui::theme::fade;
+    div()
+        .absolute()
+        .inset_0()
+        .bg(fade(theme.accent.primary, 0.14))
+        .border_2()
+        .border_color(theme.accent.primary)
+        .into_any_element()
 }
 
 pub(super) fn data_uri_resource(mime: &str, bytes: &[u8]) -> Resource {
@@ -1255,7 +1322,7 @@ mod tests {
         assert_eq!(md.pictures.len(), 1);
         let pic = &md.pictures[0];
         let Some(pumice_storage::ResolvedPicture::DataUri { mime, bytes }) =
-            pumice_storage::resolve_picture_source(None, None, &[], &pic.target)
+            pumice_storage::resolve_picture_source(None, None, &pic.target)
         else {
             panic!("应成功解析 data:image/svg+xml URI");
         };

@@ -48,7 +48,7 @@ use std::{
 
 use gpui::*;
 use pumice_core::{AlertKind, EditOptions, MarkdownOptions};
-use pumice_storage::{EditorSettings, PendingPicture};
+use pumice_storage::EditorSettings;
 
 use self::{
     code_block::CodeBlockState,
@@ -71,6 +71,15 @@ pub use context::{
 pub use pumice_core::{DocStats, SelectionStats, count_selection_stats};
 pub use state::{EditorState, PrebuiltDocument};
 pub use toolbar::{EditorToolbarSnapshot, ToolbarBlockKind, ToolbarListKind};
+
+/// 外部文件拖放悬停或释放时的文档命中目标。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DropTarget {
+    /// 命中已有图片预览或语法区间（闭合 `)` 末尾除外），释放时替换其 `src` 并选中 `alt`。
+    Picture(Range<usize>),
+    /// 命中正文/表格/HTML 字节偏移，释放时在该处插入。
+    Offset(usize),
+}
 
 #[derive(Clone)]
 pub(super) struct FootnoteTipState {
@@ -137,7 +146,16 @@ pub enum EditorEvent {
     TopOffsetChanged(usize),
     DocEdited,
     Interacted,
-    PasteImage(Vec<u8>),
+    PasteImageBytes {
+        bytes: Vec<u8>,
+        extension: &'static str,
+    },
+    PasteFiles(Vec<PathBuf>),
+    PasteRichHtml {
+        html_fragment: String,
+        source_url: Option<String>,
+        plain: Option<String>,
+    },
     WebImagesPasted(Vec<String>),
     SourceToggled,
     ZoomWheelStep(i32),
@@ -268,7 +286,6 @@ pub struct EditorView {
     typewriter: TypewriterViewState,
     editing_guard_line: Option<usize>,
     pub doc_path: Option<PathBuf>,
-    pub pending_pictures: Vec<PendingPicture>,
     pub sidebar_reserved_w: f32,
     pane_width_override: Option<f32>,
     pub scale: EditorScale,
@@ -342,7 +359,6 @@ impl EditorView {
             typewriter: TypewriterViewState::default(),
             editing_guard_line: None,
             doc_path: None,
-            pending_pictures: Vec::new(),
             sidebar_reserved_w: 0.0,
             pane_width_override: None,
             scale: EditorScale::default(),

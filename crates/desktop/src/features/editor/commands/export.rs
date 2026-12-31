@@ -12,7 +12,7 @@ use super::super::{
 use crate::features::table;
 
 impl EditorView {
-    /// 将文档中匹配到的远程图片 URL 替换为本地暂存目标（单次 `replace_with`，保留选区与撤销栈）。
+    /// 将文档中匹配到的图片 URL/路径替换为目标引用（单次 `replace_with`，保留选区与撤销栈）。
     pub fn replace_picture_targets(
         &mut self,
         replacements: &[(String, String)],
@@ -31,15 +31,12 @@ impl EditorView {
                 continue;
             };
             let current = &doc[pic.range.clone()];
-            if let Some((start_rel, end_rel)) =
-                pumice_storage::inline_destination_span(current, &pic.target)
-            {
-                let start = pic.range.start + start_rel;
-                let end = pic.range.start + end_rel;
-                edits.push((start..end, format!("<{pending_target}>")));
+            if let Some(updated) = pumice_core::replace_image_src(current, pending_target) {
+                edits.push((pic.range.clone(), updated));
             } else {
                 let alt = pic.alt.replace('\\', "\\\\").replace(']', "\\]");
-                edits.push((pic.range.clone(), format!("![{alt}](<{pending_target}>)")));
+                let formatted = pumice_storage::format_image_markdown_destination(pending_target);
+                edits.push((pic.range.clone(), format!("![{alt}]({formatted})")));
             }
         }
         if edits.is_empty() {
@@ -370,6 +367,170 @@ impl EditorView {
             self.picture.select_explicitly(range.start);
         }
         self.editor.focus.focus(window);
+    }
+
+    pub fn viewport_contains(&self, pos: Point<Pixels>) -> bool {
+        self.editor.list.viewport_bounds().contains(&pos)
+    }
+
+    pub fn is_source_mode(&self) -> bool {
+        self.editor.source
+    }
+
+    /// 命中外部文件拖放的释放目标（Live 模式下优先命中已有图片预览或源码区间，闭合 `)` 末尾除外）。
+    pub fn resolve_drop_target(&self, pos: Point<Pixels>) -> Option<super::super::DropTarget> {
+        if !self.viewport_contains(pos) {
+            return None;
+        }
+        if !self.editor.source {
+            let preview_start = {
+                let previews = self.picture.preview_bounds.borrow();
+                previews
+                    .iter()
+                    .find_map(|(&start, bounds)| bounds.frame.contains(&pos).then_some(start))
+            };
+            if let Some(start) = preview_start
+                && let Some(syntax) = self.editor.view_syntax()
+                && let Some(pic) = super::super::reveal::picture_by_start(syntax, start)
+            {
+                return Some(super::super::DropTarget::Picture(pic.range.clone()));
+            }
+        }
+        let offset = self.hit_document_offset(pos, self.editor.selection.anchor, true)?;
+        let clamped = self
+            .editor
+            .doc
+            .floor_boundary(offset.min(self.editor.doc.len()));
+        if !self.editor.source
+            && let Some(syntax) = self.editor.view_syntax()
+            && let Some(pic) = syntax
+                .pictures
+                .iter()
+                .find(|p| p.range.start <= clamped && clamped < p.range.end)
+        {
+            return Some(super::super::DropTarget::Picture(pic.range.clone()));
+        }
+        Some(super::super::DropTarget::Offset(clamped))
+    }
+
+    /// 更新或清除外部拖放悬停时的光标/目标图片高亮（仅在状态变化时触发重绘）。
+    pub fn update_drop_indicator(
+        &mut self,
+        pos: Option<Point<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
+        let (next_caret, next_pic) = match pos {
+            Some(p) if !self.readonly && !self.editor.source => match self.resolve_drop_target(p) {
+                Some(super::super::DropTarget::Picture(range)) => (None, Some(range.start)),
+                Some(super::super::DropTarget::Offset(off)) => (Some(off), None),
+                None => (None, None),
+            },
+            _ => (None, None),
+        };
+        if self.picture.drop_caret != next_caret || self.picture.drop_picture != next_pic {
+            self.picture.drop_caret = next_caret;
+            self.picture.drop_picture = next_pic;
+            cx.notify();
+        }
+    }
+
+    /// 切换指定图片目标的后台异步复制遮罩计数（对齐 Typora `.md-on-moving`）。
+    pub fn set_picture_moving(
+        &mut self,
+        target: &str,
+        moving: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = {
+            let mut map = self.picture.moving.borrow_mut();
+            if moving {
+                *map.entry(target.to_owned()).or_insert(0) += 1;
+                true
+            } else if let Some(count) = map.get_mut(target) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    map.remove(target);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// 拖放命中已有图片时替换其 `src` 并选中 `alt`（对齐 Typora 1.14.18），返回替换后的图片结束偏移。
+    pub fn replace_picture_and_select_alt(
+        &mut self,
+        range: Range<usize>,
+        new_src: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        if self.readonly || range.end > self.editor.doc.len() {
+            return None;
+        }
+        let raw = self.editor.doc.slice(range.clone());
+        let updated = pumice_core::replace_image_src(&raw, new_src)?;
+        let alt_rel = pumice_core::Markdown::parse(&updated)
+            .pictures
+            .first()
+            .and_then(|pic| pic.alt_range(&updated))
+            .unwrap_or(0..0);
+        let alt_sel = Selection {
+            anchor: range.start + alt_rel.start,
+            head: range.start + alt_rel.end,
+        };
+        self.replace_with_selection(range.clone(), &updated, alt_sel, cx);
+        self.picture.dismissed = None;
+        self.picture.select_explicitly(range.start);
+        self.editor.focus.focus(window);
+        Some(range.start + updated.len())
+    }
+
+    /// 在指定偏移（或当前选区）插入外部拖入的图片文本，并保持图片折叠态预览（对齐 Typora `removeClass("md-expand")`）。
+    pub fn insert_images_collapsed(
+        &mut self,
+        offset: Option<usize>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.readonly || text.is_empty() {
+            return;
+        }
+        let range = match offset {
+            Some(off) => {
+                let clamped = self
+                    .editor
+                    .doc
+                    .floor_boundary(off.min(self.editor.doc.len()));
+                clamped..clamped
+            }
+            None => self.editor.selection.range(),
+        };
+        let end = range.start + text.len();
+        self.picture.selected = None;
+        self.picture.dismissed = None;
+        self.replace_with_selection(range, text, Selection::caret(end), cx);
+        self.editor.focus.focus(window);
+    }
+
+    /// 在已替换的图片末尾追加后续多图段落，同时保留前面已替换图片的 `alt` 选区。
+    pub fn insert_after_replaced_picture(
+        &mut self,
+        after: usize,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.readonly || text.is_empty() || after > self.editor.doc.len() {
+            return;
+        }
+        let keep_sel = self.editor.selection;
+        let clamped = self.editor.doc.floor_boundary(after);
+        self.replace_with(clamped..clamped, text, None, Some(keep_sel), false, false, cx);
     }
 
     /// 右键菜单：删除文档中的图片引用语法。

@@ -52,7 +52,6 @@ fn bench_size(label: &str, size: usize) {
         disk_hash: Some(digest(payload.as_bytes())),
         source: payload.clone(),
         content_file: None,
-        pictures: Vec::new(),
         caret: payload.len() / 2,
     };
 

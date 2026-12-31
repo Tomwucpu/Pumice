@@ -11,7 +11,8 @@ use pumice_core::{Selection, overlaps_sorted_ranges};
 use pumice_storage::{
     Appearance, AppearanceSettings, DEFAULT_ZOOM_FACTOR, Draft, DropFolderAction,
     DropMarkdownAction, DropOtherAction, SUPPORTED_EXTENSIONS, Settings, StartupAction,
-    format_image_markdown_destination, read_document, rename_entry, reveal_in_explorer,
+    extract_front_matter_yaml, format_image_markdown_destination, format_image_reference_with_yaml,
+    parse_file_uri_path, read_document, rename_entry, reveal_in_explorer,
 };
 
 use super::{
@@ -19,16 +20,25 @@ use super::{
     content_footer::{
         ContentFooterProps, ContentFooterState, render_content_footer, render_word_count_popover,
     },
-    drop::{DroppedKind, classify_dropped_path, format_markdown_link, image_alt_text},
+    drop::{
+        DroppedBinaryImage, DroppedKind, DroppedWebImage, HtmlMediaItem, ResolvedDropAction,
+        classify_dropped_path, classify_ole_drop_payload, extract_html_media,
+        format_markdown_image_snippet, format_markdown_link, join_dropped_snippets,
+        needs_leading_space_before_image,
+    },
     editor_context_menu::EditorContextMenuState,
     editor_toolbar::{EditorToolbarState, render_editor_toolbar},
     empty_workspace::render_empty_workspace,
     file_menu::FileMenuState,
     files::{
-        AutoSaveCommit, CloseSequence, Destination, DocumentTab, PaneId, PaneState,
-        TabDocState, TabId, WindowSession,
+        AutoSaveCommit, CloseSequence, Destination, DocumentTab, LocalImagePlan, PaneId,
+        PaneState, TabDocState, TabId, WindowSession,
     },
     find_bar::{FindBarState, FindDocument, FindRequest, FindText},
+    image_folder_modal::{
+        ImageFolderModalState, PendingImageBatchKind, PendingImageCopyBatch, PendingImageCopyItem,
+        PendingWebDownloadItem,
+    },
     palette::{Command, PaletteState},
     quick_open::QuickOpenState,
     rename_modal::RenameModalState,
@@ -116,6 +126,7 @@ pub struct Workspace {
     pub quick_open: QuickOpenState,
     pub rename_modal: RenameModalState,
     pub table_modal: InsertTableModalState,
+    pub image_folder_modal: ImageFolderModalState,
     pub file_menu: FileMenuState,
     pub view_menu: ViewMenuState,
     pub content_footer: ContentFooterState,
@@ -130,6 +141,11 @@ pub struct Workspace {
     selection_stats_pending: Option<SelectionStatsKey>,
     /// 当前窗口是否正在执行对外原生 OLE 拖放（用于防重入及拦截拖回同一窗口的自投）。
     pub(super) external_drag_active: bool,
+    /// 外部跨进程 OLE 拖入悬停期间是否显示窗口高亮边框。
+    external_drop_hover: bool,
+    /// 外部拖入悬停期间最近一次上报的窗口坐标（用于释放时命中分屏窗格与插入偏移）。
+    last_external_drop_pos: Option<Point<Pixels>>,
+    _ole_drop_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -214,6 +230,7 @@ impl Workspace {
         let quick_open = QuickOpenState::new(cx);
         let rename_modal = RenameModalState::new(cx);
         let table_modal = InsertTableModalState::new(cx);
+        let image_folder_modal = ImageFolderModalState::new(cx);
         let file_menu = FileMenuState::default();
         let view_menu = ViewMenuState::default();
         let editor_context_menu = EditorContextMenuState::new(cx);
@@ -387,6 +404,40 @@ impl Workspace {
             }
         });
 
+        let ole_drop_task = match crate::ui::ole_drop::install_drop_target(window) {
+            Ok(rx) => Some(cx.spawn_in(window, async move |weak, cx| {
+                while let Some(event) = rx.recv().await {
+                    let updated = weak.update_in(cx, |this, window, cx| match event {
+                        crate::ui::ole_drop::OleDropEvent::Enter { position }
+                        | crate::ui::ole_drop::OleDropEvent::Over { position } => {
+                            if this.external_drag_active {
+                                return;
+                            }
+                            this.external_drop_hover = true;
+                            this.last_external_drop_pos = Some(position);
+                            this.update_external_drop_indicator(position, cx);
+                            cx.notify();
+                        }
+                        crate::ui::ole_drop::OleDropEvent::Leave => {
+                            this.external_drop_hover = false;
+                            this.clear_external_drop_indicator(cx);
+                            cx.notify();
+                        }
+                        crate::ui::ole_drop::OleDropEvent::Drop { position, payload } => {
+                            this.external_drop_hover = false;
+                            this.clear_external_drop_indicator(cx);
+                            this.handle_ole_drop(payload, position, window, cx);
+                            cx.notify();
+                        }
+                    });
+                    if updated.is_err() {
+                        break;
+                    }
+                }
+            })),
+            Err(_) => None,
+        };
+
         let mut work = Self {
             left,
             right: PaneState::default(),
@@ -405,6 +456,7 @@ impl Workspace {
             quick_open,
             rename_modal,
             table_modal,
+            image_folder_modal,
             file_menu,
             view_menu,
             content_footer: ContentFooterState::default(),
@@ -418,6 +470,9 @@ impl Workspace {
             selection_stats_task: None,
             selection_stats_pending: None,
             external_drag_active: false,
+            external_drop_hover: false,
+            last_external_drop_pos: None,
+            _ole_drop_task: ole_drop_task,
             _subscriptions: subscriptions,
         };
         work.update_title(window);
@@ -1134,9 +1189,8 @@ impl Workspace {
         tab.doc.bom = bom;
         tab.doc.hash = Some(hash);
         tab.doc.conflict = false;
-        tab.doc.pending.clear();
         tab.editor.update(cx, |ed, cx| {
-            ed.load_prebuilt_document(Some(path), Vec::new(), prebuilt, caret, window, cx)
+            ed.load_prebuilt_document(Some(path), prebuilt, caret, window, cx)
         });
     }
 
@@ -1173,7 +1227,6 @@ impl Workspace {
             tab.doc.hash = hash;
             tab.doc.conflict = false;
             tab.doc.opening_path = None;
-            tab.doc.pending.clear();
         }
         self.session.notice = None;
         self.toast.clear();
@@ -1188,10 +1241,9 @@ impl Workspace {
         self.sidebar
             .update(cx, |sb, cx| sb.set_active_file(path.clone(), recent, cx));
         if let Some(tab) = self.tab_by_id(id) {
-            let pending = tab.doc.pending.clone();
             let editor = tab.editor.clone();
             editor.update(cx, |ed, cx| {
-                ed.load_document(path, pending, source, recovered, caret, window, cx);
+                ed.load_document(path, source, recovered, caret, window, cx);
             });
         }
         self.workspace_focus.focus(window);
@@ -1312,12 +1364,11 @@ impl Workspace {
         let editor = tab.editor.clone();
         cx.notify();
         let current = editor.read(cx).editor.doc.snapshot().to_string();
-        let images = self.session.settings.images.clone();
         let result = self
             .tab_by_id(id)
             .expect("保存标签有效")
             .doc
-            .save_snapshot(&images, &current, &target);
+            .save_snapshot(&current, &target);
 
         cx.spawn(async move |weak, cx| {
             cx.background_executor()
@@ -1333,7 +1384,7 @@ impl Workspace {
         .detach();
 
         match result {
-            Ok((prepared, hash)) => {
+            Ok(hash) => {
                 // 保存期间可能还有后台读盘，写入成功后取消旧的打开请求。
                 if let Some(tab) = self.tab_by_id_mut(id) {
                     let doc = &mut tab.doc;
@@ -1341,18 +1392,6 @@ impl Workspace {
                     doc.open_task.take();
                     doc.opening_path = None;
                     doc.opening_caret = None;
-                }
-                if prepared != current {
-                    editor.update(cx, |ed, cx| {
-                        let caret = ed.editor.selection.head;
-                        let len = ed.editor.doc.len();
-                        ed.replace(0..len, &prepared, cx);
-                        let mut caret = caret.min(prepared.len());
-                        while !prepared.is_char_boundary(caret) {
-                            caret -= 1;
-                        }
-                        ed.jump(caret, window, cx);
-                    });
                 }
                 if let Some(tab) = self.tab_by_id_mut(id) {
                     tab.doc.path = Some(target.clone());
@@ -1403,7 +1442,6 @@ impl Workspace {
         if self.close_sequence.is_some() || self.find_open_tab(&target) != Some(id) {
             return;
         }
-        let images = self.session.settings.images.clone();
         let Some(tab) = self.tab_by_id_mut(id) else {
             return;
         };
@@ -1424,7 +1462,6 @@ impl Workspace {
         };
         let orig_hash = tab.doc.hash;
         let bom = tab.doc.bom;
-        let pending = tab.doc.pending.clone();
         let bg_target = target.clone();
         let bg_write = write.clone();
 
@@ -1433,25 +1470,21 @@ impl Workspace {
                 .background_executor()
                 .spawn(async move {
                     let current = snapshot.to_string();
-                    let result = bg_write.run(|| {
-                        let (prepared, hash) = super::files::save_snapshot_detached(
+                    bg_write.run(|| {
+                        let hash = super::files::save_snapshot_detached(
                             Some(&bg_target),
                             orig_hash,
                             bom,
-                            &pending,
-                            &images,
                             &current,
                             &bg_target,
                         )?;
-                        let commit =
-                            AutoSaveCommit::new(hash, (prepared == current).then_some(save_point));
-                        Ok((prepared, commit))
-                    });
-                    (current, result)
+                        let commit = AutoSaveCommit::new(hash, Some(save_point));
+                        Ok((current, commit))
+                    })
                 })
                 .await;
             _ = weak.update(cx, |this, cx| {
-                let (current, Some(outcome)) = outcome else {
+                let Some(outcome) = outcome else {
                     return;
                 };
                 let auto_save = this.session.settings.file.auto_save;
@@ -1469,16 +1502,12 @@ impl Workspace {
                     return;
                 }
                 match outcome {
-                    Ok((prepared, commit)) => {
+                    Ok((_, commit)) => {
                         tab.doc.hash = Some(commit.hash);
                         tab.doc.conflict = false;
                         let same_rev = tab.editor.read(cx).editor.doc.revision() == saved_rev;
                         let dirty = tab.editor.update(cx, |ed, cx| {
                             if same_rev {
-                                if prepared != current {
-                                    let len = ed.editor.doc.len();
-                                    ed.replace(0..len, &prepared, cx);
-                                }
                                 ed.editor.doc.mark_saved();
                             } else {
                                 // 撤销可能已回到旧的干净状态，仍以实际落盘版本为准。
@@ -1557,12 +1586,8 @@ impl Workspace {
                         window,
                         cx,
                     );
-                    let pending = draft.pictures.clone();
                     if let Some(tab) = this.tab_by_id_mut(id) {
-                        tab.doc.pending = pending.clone();
-                        let editor = tab.editor.clone();
                         tab.doc.handoff_recovered_draft(draft_path, draft, cx);
-                        editor.update(cx, |ed, cx| ed.set_pending_pictures(pending, cx));
                     }
                     this.check_tab_disk(id, cx);
                 } else if answer == Some(1)
@@ -2078,13 +2103,604 @@ impl Workspace {
         .detach();
     }
 
-    /// 处理外部系统拖入窗口的文件与文件夹（按 `FileSettings` 三项规则分别响应）。
-    fn handle_external_drop(
+    fn pane_at_position(&self, pos: Point<Pixels>, cx: &App) -> Option<PaneId> {
+        let panes: &[PaneId] = if self.split.enabled {
+            &[PaneId::Left, PaneId::Right]
+        } else {
+            &[PaneId::Left]
+        };
+        panes.iter().copied().find(|&pane| {
+            self.pane(pane)
+                .active()
+                .is_some_and(|tab| tab.editor.read(cx).viewport_contains(pos))
+        })
+    }
+
+    fn update_external_drop_indicator(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let target_pane = self.pane_at_position(pos, cx);
+        let panes: &[PaneId] = if self.split.enabled {
+            &[PaneId::Left, PaneId::Right]
+        } else {
+            &[PaneId::Left]
+        };
+        for &pane in panes {
+            if let Some(tab) = self.pane(pane).active() {
+                let hit = (target_pane == Some(pane)).then_some(pos);
+                tab.editor
+                    .update(cx, |ed, cx| ed.update_drop_indicator(hit, cx));
+            }
+        }
+    }
+
+    fn clear_external_drop_indicator(&mut self, cx: &mut Context<Self>) {
+        self.last_external_drop_pos = None;
+        for tab in self.all_tabs() {
+            tab.editor
+                .update(cx, |ed, cx| ed.update_drop_indicator(None, cx));
+        }
+    }
+
+    /// 后台异步复制一批本地图片到目标目录（期间维持「复制中…」遮罩，完成后替换链接且不因普通正文编辑取消）。
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_async_image_copy(
         &mut self,
-        paths: &[PathBuf],
+        tab_id: TabId,
+        doc_path: Option<PathBuf>,
+        generation: u64,
+        target_dir: PathBuf,
+        items: Vec<PendingImageCopyItem>,
+        cx: &mut Context<Self>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let Some(tab) = self.tab_by_id(tab_id) else {
+            return;
+        };
+        let editor = tab.editor.clone();
+        let doc_source = editor.read(cx).editor.doc.snapshot().to_string();
+        let images = self.session.settings.images.clone();
+        editor.update(cx, |ed, cx| {
+            for item in &items {
+                ed.set_picture_moving(&item.fallback_target, true, cx);
+            }
+        });
+        let bg = cx.background_executor().clone();
+        let bg_doc_path = doc_path.clone();
+        let bg_items = items.clone();
+        cx.spawn(async move |weak, cx| {
+            let outcome = bg
+                .spawn(async move {
+                    let mut replacements = Vec::new();
+                    let mut first_error = None;
+                    for item in bg_items {
+                        match pumice_storage::copy_image_typora(
+                            &item.source_path,
+                            &target_dir,
+                            bg_doc_path.as_deref(),
+                            &doc_source,
+                            &images,
+                        ) {
+                            Ok((_, new_target)) => {
+                                replacements.push((item.fallback_target, new_target));
+                            }
+                            Err(err) => {
+                                if first_error.is_none() {
+                                    first_error = Some(format!("{err:#}"));
+                                }
+                            }
+                        }
+                    }
+                    (replacements, first_error)
+                })
+                .await;
+            _ = weak.update(cx, |this, cx| {
+                let (replacements, first_error) = outcome;
+                let Some(tab) = this.tab_by_id(tab_id) else {
+                    return;
+                };
+                let ed_entity = tab.editor.clone();
+                ed_entity.update(cx, |ed, cx| {
+                    for item in &items {
+                        ed.set_picture_moving(&item.fallback_target, false, cx);
+                    }
+                });
+                let still_same_doc = tab.doc.path == doc_path
+                    && ed_entity.read(cx).editor.generation == generation
+                    && !ed_entity.read(cx).readonly;
+                if still_same_doc && !replacements.is_empty() {
+                    ed_entity.update(cx, |ed, cx| {
+                        ed.replace_picture_targets(&replacements, cx);
+                    });
+                }
+                if let Some(err) = first_error {
+                    this.note(format!("创建目录或复制图片失败：{err}"), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 后台异步下载一批网络图片到目标目录（期间维持 `.md-on-moving` 遮罩；403/网络失败时自动用 `FileContents` 字节兜底）。
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_async_web_download(
+        &mut self,
+        tab_id: TabId,
+        doc_path: Option<PathBuf>,
+        generation: u64,
+        explicit_dir: Option<PathBuf>,
+        items: Vec<PendingWebDownloadItem>,
+        cx: &mut Context<Self>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let Some(tab) = self.tab_by_id(tab_id) else {
+            return;
+        };
+        let editor = tab.editor.clone();
+        let doc_source = editor.read(cx).editor.doc.snapshot().to_string();
+        let images = self.session.settings.images.clone();
+        let dest_dir = match explicit_dir {
+            Some(dir) => dir,
+            None => {
+                let (target_dir_opt, _) =
+                    images.resolve_web_insert_target_dir(&doc_source, doc_path.as_deref());
+                match target_dir_opt {
+                    Some(info) => info.dir,
+                    None => match tab.doc.draft_assets_dir() {
+                        Some(dir) => dir,
+                        None => return,
+                    },
+                }
+            }
+        };
+        editor.update(cx, |ed, cx| {
+            for item in &items {
+                ed.set_picture_moving(&item.orig_url, true, cx);
+            }
+        });
+        let bg = cx.background_executor().clone();
+        let bg_doc_path = doc_path.clone();
+        let bg_items = items.clone();
+        cx.spawn(async move |weak, cx| {
+            let outcome = bg
+                .spawn(async move {
+                    let mut replacements = Vec::new();
+                    let mut failed = 0usize;
+                    for item in bg_items {
+                        let fetched = super::http::fetch_remote_image_with_referer(
+                            &item.orig_url,
+                            item.referer.as_deref(),
+                        );
+                        let saved = match fetched {
+                            Ok(img) => {
+                                let name = super::editor_context_menu::remote_file_name(
+                                    &item.orig_url,
+                                    img.extension,
+                                );
+                                pumice_storage::save_bytes_image_typora(
+                                    &img.bytes,
+                                    &name,
+                                    &dest_dir,
+                                    bg_doc_path.as_deref(),
+                                    &doc_source,
+                                    &images,
+                                )
+                            }
+                            Err(err) => {
+                                if let Some(fb_bytes) = item.fallback_bytes {
+                                    let ext = super::http::detect_image_extension(
+                                        &fb_bytes,
+                                        None,
+                                        item.fallback_name
+                                            .as_deref()
+                                            .unwrap_or(&item.orig_url),
+                                    )
+                                    .unwrap_or("png");
+                                    let name = item
+                                        .fallback_name
+                                        .filter(|n| !n.trim().is_empty())
+                                        .unwrap_or_else(|| {
+                                            super::editor_context_menu::remote_file_name(
+                                                &item.orig_url,
+                                                ext,
+                                            )
+                                        });
+                                    pumice_storage::save_bytes_image_typora(
+                                        &fb_bytes,
+                                        &name,
+                                        &dest_dir,
+                                        bg_doc_path.as_deref(),
+                                        &doc_source,
+                                        &images,
+                                    )
+                                } else {
+                                    Err(err)
+                                }
+                            }
+                        };
+                        match saved {
+                            Ok((_, new_target)) => replacements.push((item.orig_url, new_target)),
+                            Err(_) => failed += 1,
+                        }
+                    }
+                    (replacements, failed)
+                })
+                .await;
+            _ = weak.update(cx, |this, cx| {
+                let (replacements, failed) = outcome;
+                let Some(tab) = this.tab_by_id(tab_id) else {
+                    return;
+                };
+                let ed_entity = tab.editor.clone();
+                ed_entity.update(cx, |ed, cx| {
+                    for item in &items {
+                        ed.set_picture_moving(&item.orig_url, false, cx);
+                    }
+                });
+                let still_same_doc = tab.doc.path == doc_path
+                    && ed_entity.read(cx).editor.generation == generation
+                    && !ed_entity.read(cx).readonly;
+                if still_same_doc && !replacements.is_empty() {
+                    ed_entity.update(cx, |ed, cx| {
+                        ed.replace_picture_targets(&replacements, cx);
+                    });
+                }
+                if failed > 0 {
+                    this.note(format!("{failed} 张网络图片下载失败，已保留原链接"), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 统一调度网络图片的异步落盘：仅开启 `apply_to_web` 时执行，目标目录不存在时弹出创建确认框。
+    fn maybe_schedule_web_downloads(
+        &mut self,
+        tab_id: TabId,
+        items: Vec<PendingWebDownloadItem>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if items.is_empty() {
+            return;
+        }
+        let Some(tab) = self.tab_by_id(tab_id) else {
+            return;
+        };
+        if tab.editor.read(cx).readonly {
+            return;
+        }
+        let doc_path = tab.doc.path.clone();
+        let generation = tab.editor.read(cx).editor.generation;
+        let doc_source = tab.editor.read(cx).editor.doc.snapshot().to_string();
+        let images = self.session.settings.images.clone();
+        let (Some(_), warning) = images.directory_for_web(&doc_source) else {
+            return;
+        };
+        if let Some(warning) = warning {
+            self.note(warning, cx);
+        }
+        let (target_dir_opt, warn2) =
+            images.resolve_web_insert_target_dir(&doc_source, doc_path.as_deref());
+        if let Some(w) = warn2 {
+            self.note(w, cx);
+        }
+        match target_dir_opt {
+            Some(info) if !info.exists => {
+                self.open_image_folder_modal(
+                    PendingImageCopyBatch {
+                        tab_id,
+                        doc_path,
+                        generation,
+                        target_dir: info.dir,
+                        kind: PendingImageBatchKind::WebDownload(items),
+                    },
+                    window,
+                    cx,
+                );
+            }
+            Some(info) => {
+                self.spawn_async_web_download(
+                    tab_id,
+                    doc_path,
+                    generation,
+                    Some(info.dir),
+                    items,
+                    cx,
+                );
+            }
+            None => {
+                self.spawn_async_web_download(tab_id, doc_path, generation, None, items, cx);
+            }
+        }
+    }
+
+    /// 统一处理自定义 Win32 `IDropTarget` 捕获的跨软件拖放载荷。
+    fn handle_ole_drop(
+        &mut self,
+        payload: crate::ui::ole_drop::OleDropPayload,
+        drop_pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.external_drag_active || payload.is_empty() {
+            return;
+        }
+        self.close_file_menu(cx);
+        self.close_view_menu(cx);
+
+        match classify_ole_drop_payload(payload) {
+            ResolvedDropAction::LocalFiles(paths) => {
+                self.handle_external_drop(&paths, drop_pos, window, cx);
+            }
+            ResolvedDropAction::WebImages(items) => {
+                self.insert_web_images(items, Some(drop_pos), window, cx);
+            }
+            ResolvedDropAction::InlineBinaryImages(items) => {
+                self.insert_binary_images(items, Some(drop_pos), window, cx);
+            }
+            ResolvedDropAction::PlainTextOrLink(text) => {
+                let target_pane = self.pane_at_position(drop_pos, cx);
+                if let Some(pane) = target_pane
+                    && pane != self.split.focused
+                    && self.pane(pane).active().is_some()
+                {
+                    self.split.focused = pane;
+                    self.sync_active_tab(window, cx);
+                }
+                let Some(editor) = self.active_editor().cloned() else {
+                    return;
+                };
+                if editor.read(cx).readonly {
+                    self.note("只读模式下无法插入内容", cx);
+                    return;
+                }
+                let offset = match editor.read(cx).resolve_drop_target(drop_pos) {
+                    Some(crate::features::editor::DropTarget::Offset(off)) => Some(off),
+                    _ => None,
+                };
+                editor.update(cx, |ed, cx| {
+                    if let Some(off) = offset {
+                        ed.insert_images_collapsed(Some(off), &text, window, cx);
+                    } else {
+                        ed.insert(&text, cx);
+                    }
+                });
+            }
+            ResolvedDropAction::Empty => {}
+        }
+    }
+
+    /// 插入拖入或富文本粘贴得到的网页图片 / `data:image/...`（保留 `<a><img></a>`，按需异步下载）。
+    fn insert_web_images(
+        &mut self,
+        items: Vec<DroppedWebImage>,
+        drop_pos: Option<Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        if let Some(pos) = drop_pos {
+            let target_pane = self.pane_at_position(pos, cx);
+            if let Some(pane) = target_pane
+                && pane != self.split.focused
+                && self.pane(pane).active().is_some()
+            {
+                self.split.focused = pane;
+                self.sync_active_tab(window, cx);
+            }
+        }
+        let Some(tab_id) = self.active_tab_id() else {
+            self.note("请先打开或新建文档后再插入图片", cx);
+            return;
+        };
+        let Some(editor) = self.active_editor().cloned() else {
+            return;
+        };
+        if editor.read(cx).readonly {
+            self.note("只读模式下无法插入图片", cx);
+            return;
+        }
+        if editor.read(cx).is_source_mode() {
+            return;
+        }
+
+        let doc_snapshot = editor.read(cx).editor.doc.snapshot().to_string();
+        let drop_target = drop_pos.and_then(|pos| editor.read(cx).resolve_drop_target(pos));
+        let snippets: Vec<String> = items
+            .iter()
+            .map(|it| {
+                format_markdown_image_snippet(
+                    &it.src,
+                    &it.alt,
+                    it.title.as_deref(),
+                    it.href.as_deref(),
+                )
+            })
+            .collect();
+
+        let replaced = if let Some(crate::features::editor::DropTarget::Picture(pic_range)) =
+            drop_target.clone()
+        {
+            let first_src = &items[0].src;
+            let replaced_end = editor.update(cx, |ed, cx| {
+                ed.replace_picture_and_select_alt(pic_range, first_src, window, cx)
+            });
+            if let Some(after) = replaced_end
+                && snippets.len() > 1
+            {
+                let rest = format!("\n\n{}", join_dropped_snippets(&snippets[1..], false));
+                editor.update(cx, |ed, cx| {
+                    ed.insert_after_replaced_picture(after, &rest, cx);
+                });
+            }
+            replaced_end.is_some()
+        } else {
+            false
+        };
+
+        if !replaced {
+            let insert_offset = match drop_target {
+                Some(crate::features::editor::DropTarget::Offset(off)) => Some(off),
+                _ => None,
+            };
+            let effective_off =
+                insert_offset.unwrap_or_else(|| editor.read(cx).editor.selection.range().start);
+            let leading_space = needs_leading_space_before_image(&doc_snapshot, effective_off);
+            let joined = join_dropped_snippets(&snippets, leading_space);
+            editor.update(cx, |ed, cx| {
+                ed.insert_images_collapsed(insert_offset, &joined, window, cx);
+            });
+        }
+
+        // 仅 http(s):// 网络图片受 apply_to_web 规则触发下载，data:image/... 原样保留。
+        let web_downloads: Vec<PendingWebDownloadItem> = items
+            .into_iter()
+            .filter(|it| {
+                let lower = it.src.to_ascii_lowercase();
+                lower.starts_with("http://") || lower.starts_with("https://")
+            })
+            .map(|it| PendingWebDownloadItem {
+                orig_url: it.src,
+                referer: it.referer,
+                fallback_bytes: it.fallback_bytes,
+                fallback_name: it.fallback_name,
+            })
+            .collect();
+        self.maybe_schedule_web_downloads(tab_id, web_downloads, window, cx);
+    }
+
+    /// 将拖入的二进制图片（虚拟文件 / `blob:` / 内存位图）直接落盘并插入文档。
+    fn insert_binary_images(
+        &mut self,
+        items: Vec<DroppedBinaryImage>,
+        drop_pos: Option<Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        if let Some(pos) = drop_pos {
+            let target_pane = self.pane_at_position(pos, cx);
+            if let Some(pane) = target_pane
+                && pane != self.split.focused
+                && self.pane(pane).active().is_some()
+            {
+                self.split.focused = pane;
+                self.sync_active_tab(window, cx);
+            }
+        }
+        let Some(editor) = self.active_editor().cloned() else {
+            self.note("请先打开或新建文档后再插入图片", cx);
+            return;
+        };
+        if editor.read(cx).readonly {
+            self.note("只读模式下无法插入图片", cx);
+            return;
+        }
+        if editor.read(cx).is_source_mode() {
+            return;
+        }
+        let doc_snapshot = editor.read(cx).editor.doc.snapshot().to_string();
+        let images = self.session.settings.images.clone();
+        let drop_target = drop_pos.and_then(|pos| editor.read(cx).resolve_drop_target(pos));
+
+        let mut saved_targets = Vec::new();
+        let mut snippets = Vec::new();
+        let mut first_warning = None;
+        let mut first_error = None;
+        {
+            let Some(tab) = self.active_tab() else {
+                return;
+            };
+            for item in items {
+                match tab.doc.save_binary_image_bytes(
+                    &images,
+                    &doc_snapshot,
+                    item.file_name.as_deref(),
+                    item.extension,
+                    &item.bytes,
+                ) {
+                    Ok(inserted) => {
+                        if first_warning.is_none() {
+                            first_warning = inserted.warning;
+                        }
+                        let alt = item.alt.unwrap_or(inserted.alt);
+                        snippets.push(format_markdown_image_snippet(
+                            &inserted.target,
+                            &alt,
+                            None,
+                            item.href.as_deref(),
+                        ));
+                        saved_targets.push(inserted.target);
+                    }
+                    Err(err) => {
+                        if first_error.is_none() {
+                            first_error = Some(format!("保存图片失败：{err:#}"));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_error {
+            self.note(err, cx);
+        }
+        if let Some(warning) = first_warning {
+            self.note(warning, cx);
+        }
+        if snippets.is_empty() {
+            return;
+        }
+
+        let replaced = if let Some(crate::features::editor::DropTarget::Picture(pic_range)) =
+            drop_target.clone()
+        {
+            let first_target = &saved_targets[0];
+            let replaced_end = editor.update(cx, |ed, cx| {
+                ed.replace_picture_and_select_alt(pic_range, first_target, window, cx)
+            });
+            if let Some(after) = replaced_end
+                && snippets.len() > 1
+            {
+                let rest = format!("\n\n{}", join_dropped_snippets(&snippets[1..], false));
+                editor.update(cx, |ed, cx| {
+                    ed.insert_after_replaced_picture(after, &rest, cx);
+                });
+            }
+            replaced_end.is_some()
+        } else {
+            false
+        };
+
+        if !replaced {
+            let insert_offset = match drop_target {
+                Some(crate::features::editor::DropTarget::Offset(off)) => Some(off),
+                _ => None,
+            };
+            let effective_off =
+                insert_offset.unwrap_or_else(|| editor.read(cx).editor.selection.range().start);
+            let leading_space = needs_leading_space_before_image(&doc_snapshot, effective_off);
+            let joined = join_dropped_snippets(&snippets, leading_space);
+            editor.update(cx, |ed, cx| {
+                ed.insert_images_collapsed(insert_offset, &joined, window, cx);
+            });
+        }
+    }
+
+    /// 处理外部系统拖入窗口的文件与文件夹（图片拖入严格对齐 Typora 1.14.18）。
+    fn handle_external_drop(
+        &mut self,
+        paths: &[PathBuf],
+        drop_pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_external_drop_indicator(cx);
         if self.external_drag_active || paths.is_empty() {
             return;
         }
@@ -2094,16 +2710,46 @@ impl Workspace {
         let folder_action = self.session.settings.file.drop_folder_action;
         let md_action = self.session.settings.file.drop_markdown_action;
         let other_action = self.session.settings.file.drop_other_action;
+
+        let target_pane = self.pane_at_position(drop_pos, cx);
+        if let Some(pane) = target_pane
+            && pane != self.split.focused
+            && self.pane(pane).active().is_some()
+        {
+            self.split.focused = pane;
+            self.sync_active_tab(window, cx);
+        }
+
         let has_doc = self.has_tabs();
-        let readonly = self.active_editor().is_some_and(|ed| ed.read(cx).readonly);
+        let active_tab_id = self.active_tab_id();
+        let active_editor = self.active_editor().cloned();
+        let readonly = active_editor.as_ref().is_some_and(|ed| ed.read(cx).readonly);
+        let is_source = active_editor
+            .as_ref()
+            .is_some_and(|ed| ed.read(cx).is_source_mode());
+        let doc_path = self.active_tab().and_then(|tab| tab.doc.path.clone());
+        let images = self.session.settings.images.clone();
+        let drop_target = if has_doc && !readonly {
+            active_editor
+                .as_ref()
+                .and_then(|ed| ed.read(cx).resolve_drop_target(drop_pos))
+        } else {
+            None
+        };
 
         let mut open_folder: Option<PathBuf> = None;
         let mut open_markdown = Vec::new();
-        let mut snippets: Vec<String> = Vec::new();
+        let mut snippets: Vec<(String, bool)> = Vec::new();
+        let mut async_copy_batches: Vec<(PathBuf, Vec<PendingImageCopyItem>)> = Vec::new();
+        let mut pending_folder_dir: Option<PathBuf> = None;
+        let mut pending_folder_items: Vec<PendingImageCopyItem> = Vec::new();
         let mut blocked_insert = false;
         let mut missing_doc_insert = false;
-        let doc_path = self.active_tab().and_then(|tab| tab.doc.path.clone());
-        let images = self.session.settings.images.clone();
+
+        let doc_snapshot = active_editor
+            .as_ref()
+            .map(|ed| ed.read(cx).editor.doc.snapshot().to_string())
+            .unwrap_or_default();
 
         for path in paths {
             match classify_dropped_path(path) {
@@ -2120,7 +2766,7 @@ impl Workspace {
                             blocked_insert = true;
                         } else {
                             match format_markdown_link(doc_path.as_deref(), path) {
-                                Ok(link) => snippets.push(link),
+                                Ok(link) => snippets.push((link, false)),
                                 Err(err) => self.note(format!("{err:#}"), cx),
                             }
                         }
@@ -2137,7 +2783,7 @@ impl Workspace {
                             blocked_insert = true;
                         } else {
                             match format_markdown_link(doc_path.as_deref(), path) {
-                                Ok(link) => snippets.push(link),
+                                Ok(link) => snippets.push((link, false)),
                                 Err(err) => self.note(format!("{err:#}"), cx),
                             }
                         }
@@ -2148,33 +2794,98 @@ impl Workspace {
                         missing_doc_insert = true;
                     } else if readonly {
                         blocked_insert = true;
+                    } else if is_source {
+                        // 严格对齐 Typora 1.14.18：源码模式下忽略外部图片拖入。
                     } else {
                         match other_action {
                             DropOtherAction::InsertMediaOrLink => {
-                                let Some(ed) = self.active_editor() else {
+                                let Some(tab) = self.active_tab() else {
                                     missing_doc_insert = true;
                                     continue;
                                 };
-                                let source = ed.read(cx).editor.doc.snapshot().to_string();
-                                let Some(tab) = self.active_tab_mut() else {
-                                    missing_doc_insert = true;
-                                    continue;
-                                };
-                                match tab.doc.prepare_picture_insert(
+                                match tab.doc.plan_local_picture_insert(
                                     &images,
-                                    &source,
-                                    Some(path.clone()),
-                                    None,
+                                    &doc_snapshot,
+                                    path,
                                 ) {
-                                    Ok(prepared) => {
-                                        let alt = image_alt_text(path);
-                                        let dest = if prepared.is_pending {
-                                            format!("<{}>", prepared.target)
-                                        } else {
-                                            format_image_markdown_destination(&prepared.target)
-                                        };
-                                        snippets.push(format!("![{alt}]({dest})"));
-                                        if let Some(warning) = prepared.warning {
+                                    Ok(LocalImagePlan::DirectReference {
+                                        target,
+                                        alt,
+                                        warning,
+                                    }) => {
+                                        let dest = format_image_markdown_destination(&target);
+                                        snippets.push((format!("![{alt}]({dest})"), true));
+                                        if let Some(warning) = warning {
+                                            self.note(warning, cx);
+                                        }
+                                    }
+                                    Ok(LocalImagePlan::CopyNow {
+                                        target_dir,
+                                        alt,
+                                        warning,
+                                    }) => {
+                                        match format_image_reference_with_yaml(
+                                            tab.doc.path.as_deref(),
+                                            extract_front_matter_yaml(&doc_snapshot),
+                                            path,
+                                            &images,
+                                        ) {
+                                            Ok(orig_target) => {
+                                                let dest =
+                                                    format_image_markdown_destination(&orig_target);
+                                                snippets.push((format!("![{alt}]({dest})"), true));
+                                                if let Some((_, list)) = async_copy_batches
+                                                    .iter_mut()
+                                                    .find(|(dir, _)| dir == &target_dir)
+                                                {
+                                                    if !list
+                                                        .iter()
+                                                        .any(|it| it.fallback_target == orig_target)
+                                                    {
+                                                        list.push(PendingImageCopyItem {
+                                                            source_path: path.clone(),
+                                                            fallback_target: orig_target,
+                                                        });
+                                                    }
+                                                } else {
+                                                    async_copy_batches.push((
+                                                        target_dir,
+                                                        vec![PendingImageCopyItem {
+                                                            source_path: path.clone(),
+                                                            fallback_target: orig_target,
+                                                        }],
+                                                    ));
+                                                }
+                                            }
+                                            Err(err) => self.note(format!("{err:#}"), cx),
+                                        }
+                                        if let Some(warning) = warning {
+                                            self.note(warning, cx);
+                                        }
+                                    }
+                                    Ok(LocalImagePlan::NeedsCreateDir {
+                                        target_dir,
+                                        fallback_target,
+                                        alt,
+                                        warning,
+                                    }) => {
+                                        let dest =
+                                            format_image_markdown_destination(&fallback_target);
+                                        snippets.push((format!("![{alt}]({dest})"), true));
+                                        if pending_folder_dir.is_none() {
+                                            pending_folder_dir = Some(target_dir.clone());
+                                        }
+                                        if pending_folder_dir.as_ref() == Some(&target_dir)
+                                            && !pending_folder_items
+                                                .iter()
+                                                .any(|it| it.fallback_target == fallback_target)
+                                        {
+                                            pending_folder_items.push(PendingImageCopyItem {
+                                                source_path: path.clone(),
+                                                fallback_target,
+                                            });
+                                        }
+                                        if let Some(warning) = warning {
                                             self.note(warning, cx);
                                         }
                                     }
@@ -2183,7 +2894,7 @@ impl Workspace {
                             }
                             DropOtherAction::InsertFileLink => {
                                 match format_markdown_link(doc_path.as_deref(), path) {
-                                    Ok(link) => snippets.push(link),
+                                    Ok(link) => snippets.push((link, false)),
                                     Err(err) => self.note(format!("{err:#}"), cx),
                                 }
                             }
@@ -2197,7 +2908,7 @@ impl Workspace {
                         blocked_insert = true;
                     } else {
                         match format_markdown_link(doc_path.as_deref(), path) {
-                            Ok(link) => snippets.push(link),
+                            Ok(link) => snippets.push((link, false)),
                             Err(err) => self.note(format!("{err:#}"), cx),
                         }
                     }
@@ -2219,16 +2930,83 @@ impl Workspace {
         } else if missing_doc_insert {
             self.note("请先打开或新建文档后再插入内容", cx);
         } else if !snippets.is_empty()
-            && let Some(tab) = self.active_tab()
+            && let Some(tab_id) = active_tab_id
+            && let Some(editor) = active_editor
         {
-            let pending = tab.doc.pending.clone();
-            let editor = tab.editor.clone();
-            let joined = snippets.join("\n");
-            editor.update(cx, |ed, cx| {
-                ed.set_pending_pictures(pending, cx);
-                ed.insert(&joined, cx);
-            });
-            editor.read(cx).focus_view(window);
+            let first_is_image = snippets[0].1;
+            let raw_texts: Vec<String> = snippets.iter().map(|(text, _)| text.clone()).collect();
+            let replaced = if let Some(crate::features::editor::DropTarget::Picture(pic_range)) =
+                drop_target.clone()
+                && first_is_image
+                && let Some(first_src) = paths
+                    .iter()
+                    .find(|p| classify_dropped_path(p) == DroppedKind::Image)
+                && let Ok(first_ref) = format_image_reference_with_yaml(
+                    doc_path.as_deref(),
+                    extract_front_matter_yaml(&doc_snapshot),
+                    first_src,
+                    &images,
+                )
+            {
+                let replaced_end = editor.update(cx, |ed, cx| {
+                    ed.replace_picture_and_select_alt(pic_range, &first_ref, window, cx)
+                });
+                if let Some(after) = replaced_end
+                    && raw_texts.len() > 1
+                {
+                    let rest = format!("\n\n{}", join_dropped_snippets(&raw_texts[1..], false));
+                    editor.update(cx, |ed, cx| {
+                        ed.insert_after_replaced_picture(after, &rest, cx);
+                    });
+                }
+                replaced_end.is_some()
+            } else {
+                false
+            };
+
+            if !replaced {
+                let insert_offset = match drop_target {
+                    Some(crate::features::editor::DropTarget::Offset(off)) => Some(off),
+                    _ => None,
+                };
+                let effective_off = insert_offset
+                    .unwrap_or_else(|| editor.read(cx).editor.selection.range().start);
+                let leading_space = !is_source
+                    && first_is_image
+                    && needs_leading_space_before_image(&doc_snapshot, effective_off);
+                let joined = join_dropped_snippets(&raw_texts, leading_space);
+                editor.update(cx, |ed, cx| {
+                    ed.insert_images_collapsed(insert_offset, &joined, window, cx);
+                });
+            }
+
+            let generation = editor.read(cx).editor.generation;
+            for (target_dir, items) in async_copy_batches {
+                self.spawn_async_image_copy(
+                    tab_id,
+                    doc_path.clone(),
+                    generation,
+                    target_dir,
+                    items,
+                    cx,
+                );
+            }
+            if open_markdown.is_empty()
+                && let Some(target_dir) = pending_folder_dir
+                && !pending_folder_items.is_empty()
+            {
+                self.open_image_folder_modal(
+                    PendingImageCopyBatch {
+                        tab_id,
+                        doc_path,
+                        generation,
+                        target_dir,
+                        kind: PendingImageBatchKind::LocalCopy(pending_folder_items),
+                    },
+                    window,
+                    cx,
+                );
+            }
         }
 
         for md_path in open_markdown {
@@ -2273,33 +3051,86 @@ impl Workspace {
                     Ok(Some(path)) => {
                         let source = ed.read(cx).editor.doc.snapshot().to_string();
                         let images = this.session.settings.images.clone();
-                        let Some(tab) = this.active_tab_mut() else {
+                        let Some(tab) = this.active_tab() else {
                             return;
                         };
-                        match tab.doc.prepare_picture_insert(
-                            &images,
-                            &source,
-                            Some(path),
-                            None,
-                        ) {
-                            Ok(prepared) => {
-                                let pending = tab.doc.pending.clone();
-                                let dest = if prepared.is_pending {
-                                    format!("<{}>", prepared.target)
-                                } else {
-                                    format_image_markdown_destination(&prepared.target)
-                                };
+                        let tab_id = tab.id;
+                        let doc_path = tab.doc.path.clone();
+                        match tab.doc.plan_local_picture_insert(&images, &source, &path) {
+                            Ok(LocalImagePlan::DirectReference {
+                                target,
+                                alt,
+                                warning,
+                            }) => {
+                                let dest = format_image_markdown_destination(&target);
                                 ed.update(cx, |ed, cx| {
-                                    ed.set_pending_pictures(pending, cx);
-                                    ed.insert(&format!("![图片]({dest})"), cx);
+                                    ed.insert(&format!("![{alt}]({dest})"), cx);
                                 });
-                                if let Some(warning) = prepared.warning {
+                                if let Some(warning) = warning {
                                     this.note(warning, cx);
                                 }
+                                ed.read(cx).focus_view(window);
                             }
-                            Err(error) => this.note(format!("{error:#}"), cx),
+                            Ok(LocalImagePlan::CopyNow {
+                                target_dir,
+                                alt,
+                                warning,
+                            }) => {
+                                match tab.doc.copy_local_picture_now(
+                                    &images,
+                                    &source,
+                                    &path,
+                                    &target_dir,
+                                ) {
+                                    Ok(target) => {
+                                        let dest = format_image_markdown_destination(&target);
+                                        ed.update(cx, |ed, cx| {
+                                            ed.insert(&format!("![{alt}]({dest})"), cx);
+                                        });
+                                    }
+                                    Err(error) => this.note(format!("{error:#}"), cx),
+                                }
+                                if let Some(warning) = warning {
+                                    this.note(warning, cx);
+                                }
+                                ed.read(cx).focus_view(window);
+                            }
+                            Ok(LocalImagePlan::NeedsCreateDir {
+                                target_dir,
+                                fallback_target,
+                                alt,
+                                warning,
+                            }) => {
+                                let dest = format_image_markdown_destination(&fallback_target);
+                                ed.update(cx, |ed, cx| {
+                                    ed.insert(&format!("![{alt}]({dest})"), cx);
+                                });
+                                if let Some(warning) = warning {
+                                    this.note(warning, cx);
+                                }
+                                let generation = ed.read(cx).editor.generation;
+                                this.open_image_folder_modal(
+                                    PendingImageCopyBatch {
+                                        tab_id,
+                                        doc_path,
+                                        generation,
+                                        target_dir,
+                                        kind: PendingImageBatchKind::LocalCopy(vec![
+                                            PendingImageCopyItem {
+                                                source_path: path,
+                                                fallback_target,
+                                            },
+                                        ]),
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }
+                            Err(error) => {
+                                this.note(format!("{error:#}"), cx);
+                                ed.read(cx).focus_view(window);
+                            }
                         }
-                        ed.read(cx).focus_view(window);
                     }
                     Ok(None) => {
                         ed.read(cx).focus_view(window);
@@ -2311,9 +3142,15 @@ impl Workspace {
         .detach();
     }
 
-    fn paste_image(&mut self, id: TabId, bytes: Vec<u8>, cx: &mut Context<Self>) {
+    fn paste_image_bytes(
+        &mut self,
+        id: TabId,
+        bytes: Vec<u8>,
+        extension: &'static str,
+        cx: &mut Context<Self>,
+    ) {
         let images = self.session.settings.images.clone();
-        let Some(tab) = self.tab_by_id_mut(id) else {
+        let Some(tab) = self.tab_by_id(id) else {
             return;
         };
         if tab.editor.read(cx).readonly {
@@ -2322,20 +3159,15 @@ impl Workspace {
         let source = tab.editor.read(cx).editor.doc.snapshot().to_string();
         match tab
             .doc
-            .prepare_picture_insert(&images, &source, None, Some(bytes))
+            .save_binary_image_bytes(&images, &source, None, extension, &bytes)
         {
-            Ok(prepared) => {
-                let pending = tab.doc.pending.clone();
-                let dest = if prepared.is_pending {
-                    format!("<{}>", prepared.target)
-                } else {
-                    format_image_markdown_destination(&prepared.target)
-                };
+            Ok(inserted) => {
+                let dest = format_image_markdown_destination(&inserted.target);
+                let alt = inserted.alt;
                 tab.editor.update(cx, |ed, cx| {
-                    ed.set_pending_pictures(pending, cx);
-                    ed.insert(&format!("![图片]({dest})"), cx);
+                    ed.insert(&format!("![{alt}]({dest})"), cx);
                 });
-                if let Some(warning) = prepared.warning {
+                if let Some(warning) = inserted.warning {
                     self.note(warning, cx);
                 }
             }
@@ -2343,80 +3175,311 @@ impl Workspace {
         }
     }
 
-    /// 根据「对网络位置的图片应用上述规则」异步下载粘贴文本中的远程图片并替换链接。
-    fn download_web_images(&mut self, id: TabId, urls: Vec<String>, cx: &mut Context<Self>) {
+    /// 剪贴板粘贴 `CF_HDROP` 本地文件列表（资源管理器/微信/QQ 复制的图片直接按图片规则插入，其它文件插入链接）。
+    fn paste_files(
+        &mut self,
+        id: TabId,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
         let Some(tab) = self.tab_by_id(id) else {
             return;
         };
-        if urls.is_empty() || tab.editor.read(cx).readonly {
+        let editor = tab.editor.clone();
+        if editor.read(cx).readonly || editor.read(cx).is_source_mode() {
             return;
         }
-        let source = tab.editor.read(cx).editor.doc.snapshot().to_string();
-        let (Some(directory), warning) = self.session.settings.images.directory_for_web(&source)
-        else {
-            return;
-        };
-        let ed = &tab.editor.read(cx).editor;
-        let (generation, revision) = (ed.generation, ed.doc.revision());
-        if let Some(warning) = warning {
-            self.note(warning, cx);
-        }
-        let bg = cx.background_executor().clone();
-        cx.spawn(async move |weak, cx| {
-            let results = bg
-                .spawn(async move {
-                    urls.into_iter()
-                        .map(|orig| {
-                            let fetch_url = if orig.starts_with("//") {
-                                format!("https:{orig}")
-                            } else {
-                                orig.clone()
-                            };
-                            let fetched = super::http::fetch_remote_image(&fetch_url);
-                            (orig, fetched)
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .await;
-            _ = weak.update(cx, |this, cx| {
-                // 异步过期守卫：文档已切换时不再写入旧文档的远程图片替换。
-                let Some(tab) = this.tab_by_id_mut(id) else {
+        let doc_path = tab.doc.path.clone();
+        let doc_snapshot = editor.read(cx).editor.doc.snapshot().to_string();
+        let images = self.session.settings.images.clone();
+        let yaml = extract_front_matter_yaml(&doc_snapshot);
+
+        let mut snippets: Vec<(String, bool)> = Vec::new();
+        let mut async_copy_batches: Vec<(PathBuf, Vec<PendingImageCopyItem>)> = Vec::new();
+        let mut pending_folder_dir: Option<PathBuf> = None;
+        let mut pending_folder_items: Vec<PendingImageCopyItem> = Vec::new();
+
+        for path in &paths {
+            if classify_dropped_path(path) == DroppedKind::Image {
+                let Some(tab) = self.tab_by_id(id) else {
                     return;
                 };
-                let ed = &tab.editor.read(cx).editor;
-                if ed.generation != generation || ed.doc.revision() != revision {
-                    return;
-                }
-                let mut replacements = Vec::new();
-                let mut failed = 0usize;
-                for (orig, fetched) in results {
-                    match fetched {
-                        Ok(img) => {
-                            match tab.doc.stage_image_bytes(
-                                &img.bytes,
-                                img.extension,
-                                directory.clone(),
-                            ) {
-                                Ok(target) => replacements.push((orig, target)),
-                                Err(_) => failed += 1,
+                match tab.doc.plan_local_picture_insert(&images, &doc_snapshot, path) {
+                    Ok(LocalImagePlan::DirectReference {
+                        target,
+                        alt,
+                        warning,
+                    }) => {
+                        let dest = format_image_markdown_destination(&target);
+                        snippets.push((format!("![{alt}]({dest})"), true));
+                        if let Some(warning) = warning {
+                            self.note(warning, cx);
+                        }
+                    }
+                    Ok(LocalImagePlan::CopyNow {
+                        target_dir,
+                        alt,
+                        warning,
+                    }) => {
+                        if let Ok(orig_target) =
+                            format_image_reference_with_yaml(doc_path.as_deref(), yaml, path, &images)
+                        {
+                            let dest = format_image_markdown_destination(&orig_target);
+                            snippets.push((format!("![{alt}]({dest})"), true));
+                            if let Some((_, list)) = async_copy_batches
+                                .iter_mut()
+                                .find(|(dir, _)| dir == &target_dir)
+                            {
+                                list.push(PendingImageCopyItem {
+                                    source_path: path.clone(),
+                                    fallback_target: orig_target,
+                                });
+                            } else {
+                                async_copy_batches.push((
+                                    target_dir,
+                                    vec![PendingImageCopyItem {
+                                        source_path: path.clone(),
+                                        fallback_target: orig_target,
+                                    }],
+                                ));
                             }
                         }
-                        Err(_) => failed += 1,
+                        if let Some(warning) = warning {
+                            self.note(warning, cx);
+                        }
                     }
+                    Ok(LocalImagePlan::NeedsCreateDir {
+                        target_dir,
+                        fallback_target,
+                        alt,
+                        warning,
+                    }) => {
+                        let dest = format_image_markdown_destination(&fallback_target);
+                        snippets.push((format!("![{alt}]({dest})"), true));
+                        if pending_folder_dir.is_none() {
+                            pending_folder_dir = Some(target_dir.clone());
+                        }
+                        if pending_folder_dir.as_ref() == Some(&target_dir) {
+                            pending_folder_items.push(PendingImageCopyItem {
+                                source_path: path.clone(),
+                                fallback_target,
+                            });
+                        }
+                        if let Some(warning) = warning {
+                            self.note(warning, cx);
+                        }
+                    }
+                    Err(err) => self.note(format!("{err:#}"), cx),
                 }
-                if !replacements.is_empty() {
-                    let pending = tab.doc.pending.clone();
-                    tab.editor.update(cx, |ed, cx| {
-                        ed.set_pending_pictures(pending, cx);
-                        ed.replace_picture_targets(&replacements, cx);
-                    });
+            } else if let Ok(link) = format_markdown_link(doc_path.as_deref(), path) {
+                snippets.push((link, false));
+            }
+        }
+
+        if snippets.is_empty() {
+            return;
+        }
+        let first_is_image = snippets[0].1;
+        let raw_texts: Vec<String> = snippets.into_iter().map(|(s, _)| s).collect();
+        let caret = editor.read(cx).editor.selection.range().start;
+        let leading_space = first_is_image && needs_leading_space_before_image(&doc_snapshot, caret);
+        let joined = join_dropped_snippets(&raw_texts, leading_space);
+        editor.update(cx, |ed, cx| {
+            ed.insert(&joined, cx);
+        });
+
+        let generation = editor.read(cx).editor.generation;
+        for (target_dir, items) in async_copy_batches {
+            self.spawn_async_image_copy(id, doc_path.clone(), generation, target_dir, items, cx);
+        }
+        if let Some(target_dir) = pending_folder_dir
+            && !pending_folder_items.is_empty()
+        {
+            self.open_image_folder_modal(
+                PendingImageCopyBatch {
+                    tab_id: id,
+                    doc_path,
+                    generation,
+                    target_dir,
+                    kind: PendingImageBatchKind::LocalCopy(pending_folder_items),
+                },
+                window,
+                cx,
+            );
+        }
+    }
+
+    /// 剪贴板粘贴包含 `<img>` 的 `CF_HTML` 富文本片段（复用拖放媒体提取与落盘管线）。
+    fn paste_rich_html(
+        &mut self,
+        id: TabId,
+        html_fragment: String,
+        source_url: Option<String>,
+        plain: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let media = extract_html_media(&html_fragment, source_url.as_deref());
+        if media.is_empty() {
+            if let Some(text) = plain
+                && let Some(tab) = self.tab_by_id(id)
+            {
+                tab.editor.update(cx, |ed, cx| ed.insert(&text, cx));
+            }
+            return;
+        }
+        let mut local_paths = Vec::new();
+        let mut web_items = Vec::new();
+        for item in media {
+            let (src, alt, title, href) = match item {
+                HtmlMediaItem::Image { src, alt, title } => (src, alt, title, None),
+                HtmlMediaItem::LinkedImage {
+                    src,
+                    alt,
+                    title,
+                    href,
+                } => (src, alt, title, Some(href)),
+            };
+            let lower = src.to_ascii_lowercase();
+            if lower.starts_with("file:") || lower.starts_with("wkfile:") {
+                if let Some(p) = parse_file_uri_path(&src) {
+                    local_paths.push(p);
                 }
-                if failed > 0 {
-                    this.note(format!("{failed} 张网络图片下载失败，已保留原链接"), cx);
-                }
-            });
-        })
-        .detach();
+            } else if lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("data:")
+            {
+                web_items.push(DroppedWebImage {
+                    src,
+                    alt,
+                    title,
+                    href,
+                    referer: source_url.clone(),
+                    fallback_bytes: None,
+                    fallback_name: None,
+                });
+            }
+        }
+        let had_local = !local_paths.is_empty();
+        if had_local {
+            self.paste_files(id, local_paths, window, cx);
+        }
+        if !web_items.is_empty() {
+            self.insert_web_images(web_items, None, window, cx);
+        } else if !had_local
+            && let Some(text) = plain
+            && let Some(tab) = self.tab_by_id(id)
+        {
+            tab.editor.update(cx, |ed, cx| ed.insert(&text, cx));
+        }
+    }
+
+    pub(super) fn open_image_folder_modal(
+        &mut self,
+        batch: PendingImageCopyBatch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_file_menu(cx);
+        self.close_view_menu(cx);
+        self.close_quick_open(window, cx);
+        self.close_rename_modal(window, cx);
+        self.close_table_modal(window, cx);
+        self.close_palette(window, cx);
+        self.content_footer.close_word_count(cx);
+        self.editor_toolbar.close_menus(cx);
+        if self.editor_context_menu.open {
+            self.close_editor_context_menu(false, window, cx);
+        }
+        self.sidebar.update(cx, |sb, cx| sb.dismiss_menu(cx));
+        self.image_folder_modal.open(batch, window, cx);
+        self.sync_overlay_blocks(cx);
+    }
+
+    pub(super) fn close_image_folder_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.image_folder_modal.close(cx).is_some() {
+            self.sync_overlay_blocks(cx);
+            self.focus_active_editor(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn confirm_image_folder_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(batch) = self.image_folder_modal.close(cx) else {
+            return;
+        };
+        self.sync_overlay_blocks(cx);
+        let Some(tab) = self.tab_by_id(batch.tab_id) else {
+            self.focus_active_editor(window, cx);
+            cx.notify();
+            return;
+        };
+        let ed = tab.editor.clone();
+        let valid = tab.doc.path == batch.doc_path
+            && ed.read(cx).editor.generation == batch.generation
+            && !ed.read(cx).readonly;
+        if !valid {
+            self.note("文档已切换或为只读，已保留原图片路径引用", cx);
+            ed.read(cx).focus_view(window);
+            cx.notify();
+            return;
+        }
+        match batch.kind {
+            PendingImageBatchKind::LocalCopy(items) => {
+                self.spawn_async_image_copy(
+                    batch.tab_id,
+                    batch.doc_path,
+                    batch.generation,
+                    batch.target_dir,
+                    items,
+                    cx,
+                );
+            }
+            PendingImageBatchKind::WebDownload(items) => {
+                self.spawn_async_web_download(
+                    batch.tab_id,
+                    batch.doc_path,
+                    batch.generation,
+                    Some(batch.target_dir),
+                    items,
+                    cx,
+                );
+            }
+        }
+        ed.read(cx).focus_view(window);
+        cx.notify();
+    }
+
+    /// 根据「对网络位置的图片应用上述规则」异步下载粘贴文本中的远程图片并替换为真实本地路径。
+    fn download_web_images(
+        &mut self,
+        id: TabId,
+        urls: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items = urls
+            .into_iter()
+            .map(|orig_url| PendingWebDownloadItem {
+                orig_url,
+                referer: None,
+                fallback_bytes: None,
+                fallback_name: None,
+            })
+            .collect();
+        self.maybe_schedule_web_downloads(id, items, window, cx);
     }
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2428,6 +3491,7 @@ impl Workspace {
         self.close_quick_open(window, cx);
         self.close_rename_modal(window, cx);
         self.close_table_modal(window, cx);
+        self.close_image_folder_modal(window, cx);
         self.close_palette(window, cx);
         self.content_footer.close_word_count(cx);
         self.editor_toolbar.close_menus(cx);
@@ -2477,6 +3541,10 @@ impl Workspace {
         }
         if self.table_modal.open {
             self.close_table_modal(window, cx);
+            return;
+        }
+        if self.image_folder_modal.open {
+            self.close_image_folder_modal(window, cx);
             return;
         }
         // 3. 快速打开弹窗（Ctrl+P）
@@ -3031,6 +4099,7 @@ impl Workspace {
             || self.quick_open.open
             || self.rename_modal.open
             || self.table_modal.open
+            || self.image_folder_modal.open
             || self.file_menu.open
             || self.view_menu.open
             || self.editor_context_menu.open;
@@ -3141,6 +4210,7 @@ impl Workspace {
             || self.quick_open.open
             || self.rename_modal.open
             || self.table_modal.open
+            || self.image_folder_modal.open
             || self.file_menu.open
             || self.view_menu.open
             || self.editor_context_menu.open
@@ -3732,7 +4802,7 @@ impl Render for Workspace {
                 .into_any_element()
         };
 
-        let suppress_external_drop_border = self.external_drag_active;
+        let show_external_drop_border = self.external_drop_hover && !self.external_drag_active;
         let mut root = div()
             .id("workspace-root")
             .relative()
@@ -3840,18 +4910,10 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &PageDown, _, cx| {
                 this.handle_page_scroll(1.0, cx);
             }))
-            .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                if suppress_external_drop_border {
-                    style
-                } else {
-                    style
-                        .border_2()
-                        .border_color(theme::fade(theme.accent.primary, 0.72))
-                }
+            .when(show_external_drop_border, |el| {
+                el.border_2()
+                    .border_color(theme::fade(theme.accent.primary, 0.72))
             })
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                this.handle_external_drop(paths.paths(), window, cx);
-            }))
             .on_drag_move::<DraggedEntry>(cx.listener(|this, event, window, cx| {
                 this.handle_sidebar_drag_move(event, window, cx);
             }))
@@ -3859,6 +4921,9 @@ impl Render for Workspace {
                 this.handle_sidebar_drop(drag, window, cx);
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if this.last_external_drop_pos.is_some() {
+                    this.clear_external_drop_indicator(cx);
+                }
                 if this.handle_tab_move(event, cx) {
                     return;
                 }
@@ -3945,6 +5010,9 @@ impl Render for Workspace {
         }
         if let Some(table_el) = self.table_modal.render(&entity, window, cx) {
             root = root.child(table_el);
+        }
+        if let Some(image_folder_el) = self.image_folder_modal.render(&entity, cx) {
+            root = root.child(image_folder_el);
         }
         if let Some(file_menu_el) = self.file_menu.render(
             has_tabs,

@@ -11,6 +11,7 @@ mod files;
 mod find_bar;
 pub mod http;
 pub mod hub;
+mod image_folder_modal;
 mod palette;
 mod quick_open;
 mod rename_modal;

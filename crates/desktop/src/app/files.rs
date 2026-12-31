@@ -14,15 +14,36 @@ use anyhow::{Context as _, Result};
 use gpui::{AnyView, Context, Entity, Subscription, Task};
 use pumice_core::{Document, DocumentSavePoint, EditOptions, MarkdownOptions};
 use pumice_storage::{
-    Draft, ImageSettings, MAX_RECENT_FILES, PendingPicture, Settings, Store, disk_hash,
-    format_image_reference, prepare_pictures, stage, write_document,
+    Draft, ImageSettings, MAX_RECENT_FILES, Settings, Store, clipboard_image_filename_with_ext,
+    copy_image_typora, disk_hash, extract_front_matter_yaml, format_image_reference_with_yaml,
+    image_alt_from_name, is_path_directly_in_dir, save_bytes_image_typora, write_document,
 };
 
-/// 单次图片插入预处理结果。
-pub struct PreparedPicture {
+/// 单次已落盘（目标目录或 `draft-assets`）的图片插入结果。
+pub struct InsertedPicture {
     pub target: String,
-    pub is_pending: bool,
+    pub alt: String,
     pub warning: Option<String>,
+}
+
+/// 本地图片插入前的规划结果（决定直接引用、立刻复制，或弹窗确认创建目录）。
+pub enum LocalImagePlan {
+    DirectReference {
+        target: String,
+        alt: String,
+        warning: Option<String>,
+    },
+    CopyNow {
+        target_dir: PathBuf,
+        alt: String,
+        warning: Option<String>,
+    },
+    NeedsCreateDir {
+        target_dir: PathBuf,
+        fallback_target: String,
+        alt: String,
+        warning: Option<String>,
+    },
 }
 
 use super::{AppHub, Workspace};
@@ -357,7 +378,6 @@ pub struct TabDocState {
     pub untitled_index: u32,
     pub bom: bool,
     pub hash: Option<[u8; 32]>,
-    pub pending: Vec<PendingPicture>,
     pub conflict: bool,
     pub saving: bool,
     draft_timer: Option<Task<()>>,
@@ -432,16 +452,14 @@ impl AutoSaveWrite {
     }
 }
 
-/// 供手动保存与后台自动保存共用的快照写盘函数。
+/// 供手动保存与后台自动保存共用的快照写盘函数（严格对标 Typora：保存时不改写文档内图片路径）。
 pub fn save_snapshot_detached(
     orig_path: Option<&Path>,
     orig_hash: Option<[u8; 32]>,
     bom: bool,
-    pending: &[PendingPicture],
-    images: &ImageSettings,
     current_text: &str,
     target: &Path,
-) -> Result<(String, [u8; 32])> {
+) -> Result<[u8; 32]> {
     let expected = if orig_path
         .is_some_and(|path| document_path_key(path) == document_path_key(target))
     {
@@ -449,12 +467,7 @@ pub fn save_snapshot_detached(
     } else {
         disk_hash(target)?
     };
-    if !pending.is_empty() && disk_hash(target)? != expected {
-        anyhow::bail!("磁盘文件已更改。请重新载入或另存为。");
-    }
-    let prepared = prepare_pictures(current_text, orig_path, target, pending, images)?;
-    let hash = write_document(target, &prepared, bom, expected)?;
-    Ok((prepared, hash))
+    write_document(target, current_text, bom, expected)
 }
 
 impl TabDocState {
@@ -469,7 +482,6 @@ impl TabDocState {
             opening_caret: None,
             bom: false,
             hash: None,
-            pending: Vec::new(),
             conflict: false,
             saving: false,
             draft_timer: None,
@@ -754,7 +766,6 @@ impl TabDocState {
                     disk_hash: tab.doc.hash,
                     source: String::new(),
                     content_file: None,
-                    pictures: tab.doc.pending.clone(),
                     caret: ed.selection.head,
                 };
                 let archive_name = tab
@@ -894,82 +905,142 @@ impl TabDocState {
         }));
     }
 
-    pub fn save_snapshot(
-        &self,
-        images: &ImageSettings,
-        current_text: &str,
-        target: &Path,
-    ) -> Result<(String, [u8; 32])> {
+    pub fn draft_assets_dir(&self) -> Option<PathBuf> {
+        self.store.as_ref().map(Store::draft_assets_dir)
+    }
+
+    pub fn save_snapshot(&self, current_text: &str, target: &Path) -> Result<[u8; 32]> {
         save_snapshot_detached(
             self.path.as_deref(),
             self.hash,
             self.bom,
-            &self.pending,
-            images,
             current_text,
             target,
         )
     }
 
-    pub fn prepare_picture_insert(
-        &mut self,
+    /// 规划本地图片（文件对话框或拖拽）的插入行为，对齐 Typora 1.14.18：
+    /// - 不命中复制规则、未保存且非固定绝对目录、或原图已在目标目录内 → 直接引用原路径；
+    /// - 目标目录已存在 → 立即复制；
+    /// - 目标目录不存在 → 返回 `NeedsCreateDir` 交由确认弹窗处理。
+    pub fn plan_local_picture_insert(
+        &self,
         images: &ImageSettings,
         source: &str,
-        path: Option<PathBuf>,
-        bytes: Option<Vec<u8>>,
-    ) -> Result<PreparedPicture> {
-        let (directory, warning) = images.directory_for(source, path.is_none());
-        let (target, is_pending) = match directory {
-            None => {
-                let target = format_image_reference(
-                    self.path.as_deref(),
-                    path.as_deref().context("缺少原图路径")?,
-                    images,
-                )?;
-                (target, false)
-            }
-            Some(directory) => {
-                let (image, extension) = if let Some(path) = &path {
-                    (
-                        fs::read(path).with_context(|| format!("无法读取 {}", path.display()))?,
-                        path.extension()
-                            .and_then(|v| v.to_str())
-                            .context("图片没有文件扩展名")?,
-                    )
-                } else {
-                    let decoded = image::load_from_memory(&bytes.context("剪贴板没有图片")?)?;
-                    let mut encoded = std::io::Cursor::new(Vec::new());
-                    decoded.write_to(&mut encoded, image::ImageFormat::Png)?;
-                    (encoded.into_inner(), "png")
-                };
-                let target = self.stage_image_bytes(&image, extension, directory)?;
-                (target, true)
-            }
+        path: &Path,
+    ) -> Result<LocalImagePlan> {
+        let yaml = extract_front_matter_yaml(source);
+        let alt = image_alt_from_name(path);
+        let (target_dir_opt, warning) =
+            images.resolve_insert_target_dir(source, self.path.as_deref(), false);
+        let Some(target_info) = target_dir_opt else {
+            let target = format_image_reference_with_yaml(self.path.as_deref(), yaml, path, images)?;
+            return Ok(LocalImagePlan::DirectReference {
+                target,
+                alt,
+                warning,
+            });
         };
-        Ok(PreparedPicture {
-            target,
-            is_pending,
+        if is_path_directly_in_dir(path, &target_info.dir) {
+            let target = format_image_reference_with_yaml(self.path.as_deref(), yaml, path, images)?;
+            return Ok(LocalImagePlan::DirectReference {
+                target,
+                alt,
+                warning,
+            });
+        }
+        if target_info.exists {
+            return Ok(LocalImagePlan::CopyNow {
+                target_dir: target_info.dir,
+                alt,
+                warning,
+            });
+        }
+        let fallback_target =
+            format_image_reference_with_yaml(self.path.as_deref(), yaml, path, images)?;
+        Ok(LocalImagePlan::NeedsCreateDir {
+            target_dir: target_info.dir,
+            fallback_target,
+            alt,
             warning,
         })
     }
 
-    /// 暂存图片字节（供剪贴板、本地文件与网络图片下载复用）并返回 pending 目标标识。
-    pub fn stage_image_bytes(
-        &mut self,
-        bytes: &[u8],
+    /// 将剪贴板位图/虚拟文件/`blob:` 字节写入真实目录（保留 PNG/GIF/JPG/WebP/SVG 原格式，
+    /// 已保存文档写入配置目录，未保存且无固定绝对目录时写入 `draft-assets`）。
+    pub fn save_binary_image_bytes(
+        &self,
+        images: &ImageSettings,
+        source: &str,
+        preferred_name: Option<&str>,
         extension: &str,
-        directory: String,
-    ) -> Result<String> {
-        let picture = stage(
-            self.store.as_ref().context("本地图片暂存目录不可用")?,
-            bytes,
-            extension,
-            directory,
+        bytes: &[u8],
+    ) -> Result<InsertedPicture> {
+        let clean_ext = extension.trim().trim_start_matches('.').to_ascii_lowercase();
+        let preserve_raw = matches!(
+            clean_ext.as_str(),
+            "png" | "gif" | "jpg" | "jpeg" | "webp" | "svg"
+        );
+        let (final_bytes, final_ext) = if preserve_raw {
+            let norm_ext = if clean_ext == "jpeg" {
+                "jpg"
+            } else {
+                clean_ext.as_str()
+            };
+            (bytes.to_vec(), norm_ext.to_owned())
+        } else {
+            let decoded = image::load_from_memory(bytes)?;
+            let mut encoded = std::io::Cursor::new(Vec::new());
+            decoded.write_to(&mut encoded, image::ImageFormat::Png)?;
+            (encoded.into_inner(), "png".to_owned())
+        };
+
+        let file_name = preferred_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|name| {
+                if Path::new(name).extension().is_some() {
+                    name.to_owned()
+                } else {
+                    format!("{name}.{final_ext}")
+                }
+            })
+            .unwrap_or_else(|| clipboard_image_filename_with_ext(&final_ext));
+
+        let alt = image_alt_from_name(Path::new(&file_name));
+        let (target_dir_opt, warning) =
+            images.resolve_insert_target_dir(source, self.path.as_deref(), true);
+        let dest_dir = match target_dir_opt {
+            Some(info) => info.dir,
+            None => self
+                .draft_assets_dir()
+                .context("本地图片暂存目录不可用")?,
+        };
+        let (_, target) = save_bytes_image_typora(
+            &final_bytes,
+            &file_name,
+            &dest_dir,
+            self.path.as_deref(),
+            source,
+            images,
         )?;
-        let target = picture.target();
-        if !self.pending.iter().any(|item| item.target() == target) {
-            self.pending.push(picture);
-        }
+        Ok(InsertedPicture {
+            target,
+            alt,
+            warning,
+        })
+    }
+
+    /// 按 Typora 规则将本地图片立即复制到已存在的目标目录并返回格式化引用路径。
+    pub fn copy_local_picture_now(
+        &self,
+        images: &ImageSettings,
+        source: &str,
+        src: &Path,
+        target_dir: &Path,
+    ) -> Result<String> {
+        let (_, target) =
+            copy_image_typora(src, target_dir, self.path.as_deref(), source, images)?;
         Ok(target)
     }
 }
@@ -1037,7 +1108,6 @@ mod tests {
             disk_hash: None,
             source: source.into(),
             content_file: None,
-            pictures: Vec::new(),
             caret: 0,
         }
     }
@@ -1061,11 +1131,10 @@ mod tests {
         tab.path = Some(target.clone());
         tab.hash = Some(write_document(&target, "原文", false, None).unwrap());
         let write = tab.begin_auto_save().unwrap();
-        let images = ImageSettings::default();
         let (_, commit) = write
             .run(|| {
-                let (text, hash) = tab.save_snapshot(&images, "自动保存", &target)?;
-                Ok((text, AutoSaveCommit::new(hash, None)))
+                let hash = tab.save_snapshot("自动保存", &target)?;
+                Ok(("自动保存".to_owned(), AutoSaveCommit::new(hash, None)))
             })
             .unwrap()
             .unwrap();
@@ -1074,7 +1143,7 @@ mod tests {
 
         assert_eq!(tab.hash, Some(commit.hash));
         assert_eq!(tab.complete_auto_save(&write), None);
-        assert!(tab.save_snapshot(&images, "手动保存", &target).is_ok());
+        assert!(tab.save_snapshot("手动保存", &target).is_ok());
         assert_eq!(fs::read_to_string(&target).unwrap(), "手动保存");
         fs::remove_dir_all(root).unwrap();
     }

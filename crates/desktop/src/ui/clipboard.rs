@@ -1,9 +1,40 @@
-//! Windows 原生剪贴板写入（`CF_HTML` 富文本 + 纯文本、`PNG` + `CF_DIB` 双格式位图）及 SVG 导出光栅化。
+//! Windows 原生剪贴板读写（`CF_HDROP` 文件、`CF_HTML` 富文本、`PNG`/`GIF`/`JFIF`/`WebP`/`SVG` 与 `CF_DIB`/`CF_DIBV5` 位图）及 SVG 导出光栅化。
 
 use std::{io::Cursor, path::PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use image::{ColorType, ImageEncoder, codecs::png::PngEncoder};
+
+/// 解析后的 Windows `CF_HTML` 剪贴板/拖放数据。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CfHtmlData {
+    /// 片段 HTML（优先 `StartFragment..EndFragment`，缺失时回退标记或整段 HTML）。
+    pub fragment: String,
+    /// 完整 HTML 文档（`StartHTML..EndHTML` 或整段 HTML）。
+    pub full_html: String,
+    /// 可选来源页面 URL（`SourceURL:` 头部，供相对地址补全与 403 Referer 重试）。
+    pub source_url: Option<String>,
+}
+
+/// Win32 原生多格式剪贴板读取结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardPayload {
+    /// `CF_HDROP` 本地文件列表（资源管理器/微信/QQ 等复制文件）。
+    Files(Vec<PathBuf>),
+    /// 内存图片（优先无损 `PNG`/`GIF`/`JFIF`/`image/webp`/`image/svg+xml`，回退 `CF_DIBV5`/`CF_DIB`）。
+    Image {
+        bytes: Vec<u8>,
+        extension: &'static str,
+        html: Option<CfHtmlData>,
+    },
+    /// `CF_HTML` 富文本片段（伴随可选纯文本）。
+    Html {
+        html: CfHtmlData,
+        plain: Option<String>,
+    },
+    /// `CF_UNICODETEXT` 纯文本。
+    Text(String),
+}
 
 /// 按 Windows `CF_HTML` v0.9 规范组装带精确 UTF-8 字节偏移的富文本报文（不含尾随 NUL）。
 pub fn build_cf_html_payload(html_fragment: &str) -> Vec<u8> {
@@ -35,6 +66,95 @@ EndFragment:{end_fragment:010}\r\n"
     payload.extend_from_slice(html_fragment.as_bytes());
     payload.extend_from_slice(SUFFIX.as_bytes());
     payload
+}
+
+/// 解析 Windows `CF_HTML` 原始字节，精确按 UTF-8 字节偏移提取 `StartFragment..EndFragment`、
+/// `StartHTML..EndHTML` 与 `SourceURL`，并在偏移缺失或越界时回退到注释标记与全文扫描。
+pub fn parse_cf_html(raw: &[u8]) -> Option<CfHtmlData> {
+    let end_non_nul = raw
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(raw.len());
+    let data = &raw[..end_non_nul];
+    if data.is_empty() {
+        return None;
+    }
+
+    let header_end = data
+        .iter()
+        .position(|&b| b == b'<')
+        .unwrap_or(data.len());
+    let header_text = String::from_utf8_lossy(&data[..header_end]);
+
+    let mut start_html: Option<usize> = None;
+    let mut end_html: Option<usize> = None;
+    let mut start_fragment: Option<usize> = None;
+    let mut end_fragment: Option<usize> = None;
+    let mut source_url: Option<String> = None;
+
+    for line in header_text.lines() {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if key.eq_ignore_ascii_case("StartHTML") {
+            start_html = val.parse::<isize>().ok().and_then(|v| usize::try_from(v).ok());
+        } else if key.eq_ignore_ascii_case("EndHTML") {
+            end_html = val.parse::<isize>().ok().and_then(|v| usize::try_from(v).ok());
+        } else if key.eq_ignore_ascii_case("StartFragment") {
+            start_fragment = val.parse::<isize>().ok().and_then(|v| usize::try_from(v).ok());
+        } else if key.eq_ignore_ascii_case("EndFragment") {
+            end_fragment = val.parse::<isize>().ok().and_then(|v| usize::try_from(v).ok());
+        } else if key.eq_ignore_ascii_case("SourceURL") && !val.is_empty() {
+            source_url = Some(val.to_owned());
+        }
+    }
+
+    let slice_utf8 = |start: Option<usize>, end: Option<usize>| -> Option<String> {
+        let s = start?;
+        let e = end?;
+        if s <= e && e <= data.len() {
+            Some(String::from_utf8_lossy(&data[s..e]).into_owned())
+        } else if s < data.len() && e > data.len() {
+            Some(String::from_utf8_lossy(&data[s..]).into_owned())
+        } else {
+            None
+        }
+    };
+
+    let full_html = slice_utf8(start_html, end_html).unwrap_or_else(|| {
+        if header_end < data.len() {
+            String::from_utf8_lossy(&data[header_end..]).into_owned()
+        } else {
+            String::from_utf8_lossy(data).into_owned()
+        }
+    });
+
+    let fragment = slice_utf8(start_fragment, end_fragment)
+        .filter(|s| !s.is_empty())
+        .or_else(|| extract_fragment_markers(&full_html))
+        .unwrap_or_else(|| full_html.clone());
+
+    let fragment = fragment.trim_matches('\0').to_owned();
+    let full_html = full_html.trim_matches('\0').to_owned();
+    if fragment.trim().is_empty() && full_html.trim().is_empty() {
+        return None;
+    }
+
+    Some(CfHtmlData {
+        fragment,
+        full_html,
+        source_url,
+    })
+}
+
+fn extract_fragment_markers(html: &str) -> Option<String> {
+    const START_MARK: &str = "<!--StartFragment-->";
+    const END_MARK: &str = "<!--EndFragment-->";
+    let start = html.find(START_MARK)? + START_MARK.len();
+    let end = html[start..].find(END_MARK).map(|rel| start + rel)?;
+    Some(html[start..end].to_owned())
 }
 
 /// 将直通 RGBA 像素编码为 32bpp 自底向上 `CF_DIB`（`BITMAPINFOHEADER` + 贴白底 BGRA 像素）。
@@ -90,6 +210,188 @@ pub fn build_dib_payload(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>
         }
     }
     Ok(dib)
+}
+
+fn extract_masked_channel(pixel: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let max_val = mask >> shift;
+    if max_val == 0 {
+        return 0;
+    }
+    let raw = (pixel & mask) >> shift;
+    if max_val == 255 {
+        raw as u8
+    } else {
+        ((u64::from(raw) * 255 + u64::from(max_val) / 2) / u64::from(max_val)).min(255) as u8
+    }
+}
+
+/// 解码 Windows `CF_DIB` / `CF_DIBV5` 原始位图数据并编码为标准 PNG。
+///
+/// 支持 `BITMAPINFOHEADER` (40B) 与 `BITMAPV4/V5HEADER` (108B/124B)、`24bpp` / `32bpp`、
+/// `BI_RGB` / `BI_BITFIELDS`、自底向上与自顶向下扫描行；其它低色深 DIB 自动回退 BMP 解码器。
+pub fn decode_dib_to_png(dib: &[u8]) -> Result<Vec<u8>> {
+    if dib.len() < 40 {
+        bail!("DIB 头部字节不足");
+    }
+    let bi_size = u32::from_le_bytes(dib[0..4].try_into().unwrap()) as usize;
+    if bi_size < 40 || bi_size > dib.len() {
+        bail!("无效的 DIB 头长度：{bi_size}");
+    }
+    let bi_width = i32::from_le_bytes(dib[4..8].try_into().unwrap());
+    let bi_height = i32::from_le_bytes(dib[8..12].try_into().unwrap());
+    if bi_width <= 0 || bi_height == 0 {
+        bail!("无效的 DIB 尺寸：{bi_width}x{bi_height}");
+    }
+    let width = bi_width as u32;
+    let top_down = bi_height < 0;
+    let height = bi_height.unsigned_abs();
+    if width > 16_384 || height > 16_384 || u64::from(width) * u64::from(height) > 64_000_000 {
+        bail!("DIB 位图尺寸超出安全上限：{width}x{height}");
+    }
+
+    let bit_count = u16::from_le_bytes(dib[14..16].try_into().unwrap());
+    let compression = u32::from_le_bytes(dib[16..20].try_into().unwrap());
+    let clr_used = u32::from_le_bytes(dib[32..36].try_into().unwrap()) as usize;
+
+    const BI_RGB: u32 = 0;
+    const BI_BITFIELDS: u32 = 3;
+
+    if (bit_count == 24 && compression == BI_RGB)
+        || (bit_count == 32 && matches!(compression, BI_RGB | BI_BITFIELDS))
+    {
+        let (r_mask, g_mask, b_mask, a_mask, extra_masks_bytes) = if bit_count == 32 {
+            if bi_size >= 56 && compression == BI_BITFIELDS {
+                let r = u32::from_le_bytes(dib[40..44].try_into().unwrap());
+                let g = u32::from_le_bytes(dib[44..48].try_into().unwrap());
+                let b = u32::from_le_bytes(dib[48..52].try_into().unwrap());
+                let a = u32::from_le_bytes(dib[52..56].try_into().unwrap());
+                (r, g, b, a, 0usize)
+            } else if bi_size == 40 && compression == BI_BITFIELDS {
+                if dib.len() < 52 {
+                    bail!("BI_BITFIELDS DIB 缺少颜色掩码");
+                }
+                let r = u32::from_le_bytes(dib[40..44].try_into().unwrap());
+                let g = u32::from_le_bytes(dib[44..48].try_into().unwrap());
+                let b = u32::from_le_bytes(dib[48..52].try_into().unwrap());
+                (r, g, b, 0u32, 12usize)
+            } else {
+                (0x00FF_0000u32, 0x0000_FF00u32, 0x0000_00FFu32, 0xFF00_0000u32, 0usize)
+            }
+        } else {
+            (0, 0, 0, 0, 0)
+        };
+
+        let palette_bytes = clr_used
+            .checked_mul(4)
+            .ok_or_else(|| anyhow!("DIB 调色板大小溢出"))?;
+        let pixel_offset = bi_size
+            .checked_add(extra_masks_bytes)
+            .and_then(|v| v.checked_add(palette_bytes))
+            .ok_or_else(|| anyhow!("DIB 像素偏移溢出"))?;
+
+        let stride = if bit_count == 24 {
+            ((width as usize) * 3 + 3) & !3
+        } else {
+            (width as usize) * 4
+        };
+        let required_bytes = stride
+            .checked_mul(height as usize)
+            .ok_or_else(|| anyhow!("DIB 像素体积溢出"))?;
+        if pixel_offset
+            .checked_add(required_bytes)
+            .is_none_or(|end| end > dib.len())
+        {
+            bail!("DIB 像素数据截断");
+        }
+
+        let pixels = &dib[pixel_offset..pixel_offset + required_bytes];
+        let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+        let mut any_non_zero_alpha = false;
+
+        for dst_y in 0..height as usize {
+            let src_y = if top_down {
+                dst_y
+            } else {
+                (height as usize - 1) - dst_y
+            };
+            let src_row = &pixels[src_y * stride..(src_y + 1) * stride];
+            let dst_row = &mut rgba[dst_y * (width as usize) * 4..(dst_y + 1) * (width as usize) * 4];
+
+            if bit_count == 24 {
+                for x in 0..width as usize {
+                    let s = x * 3;
+                    let d = x * 4;
+                    dst_row[d] = src_row[s + 2];
+                    dst_row[d + 1] = src_row[s + 1];
+                    dst_row[d + 2] = src_row[s];
+                    dst_row[d + 3] = 255;
+                }
+                any_non_zero_alpha = true;
+            } else {
+                for x in 0..width as usize {
+                    let s = x * 4;
+                    let d = x * 4;
+                    let px = u32::from_le_bytes(src_row[s..s + 4].try_into().unwrap());
+                    let r = extract_masked_channel(px, r_mask);
+                    let g = extract_masked_channel(px, g_mask);
+                    let b = extract_masked_channel(px, b_mask);
+                    let a = if a_mask != 0 {
+                        extract_masked_channel(px, a_mask)
+                    } else {
+                        255
+                    };
+                    if a != 0 {
+                        any_non_zero_alpha = true;
+                    }
+                    dst_row[d] = r;
+                    dst_row[d + 1] = g;
+                    dst_row[d + 2] = b;
+                    dst_row[d + 3] = a;
+                }
+            }
+        }
+
+        // GDI / 画图 / 老版截图工具常在 32bpp DIB 中将全部 Alpha 字节填 0，需恢复为完全不透明。
+        if bit_count == 32 && !any_non_zero_alpha {
+            for px in rgba.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+        }
+
+        return encode_rgba_to_png(width, height, &rgba);
+    }
+
+    // 其余格式（如 1/4/8/16bpp 调色板位图）补齐 14 字节 BITMAPFILEHEADER 回退 BMP 解码器。
+    let palette_entries = if clr_used > 0 {
+        clr_used
+    } else if bit_count <= 8 {
+        1usize << bit_count
+    } else {
+        0
+    };
+    let masks_bytes = if bi_size == 40 && compression == BI_BITFIELDS {
+        12
+    } else {
+        0
+    };
+    let bf_off_bits = u32::try_from(14 + bi_size + masks_bytes + palette_entries * 4)
+        .context("BMP 偏移超出范围")?;
+    let bf_size = u32::try_from(14 + dib.len()).context("BMP 总长度超出范围")?;
+    let mut bmp = Vec::with_capacity(14 + dib.len());
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&bf_size.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&bf_off_bits.to_le_bytes());
+    bmp.extend_from_slice(dib);
+
+    let decoded = image::load_from_memory(&bmp).context("解码回退 BMP 失败")?;
+    let rgba = decoded.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    encode_rgba_to_png(w, h, rgba.as_raw())
 }
 
 /// 将直通 RGBA 像素编码为标准 PNG 字节流。
@@ -259,8 +561,48 @@ pub fn write_image_from_bytes(raw_bytes: &[u8]) -> Result<()> {
     }
 }
 
+/// 直接从 `CF_HDROP` 的 `HGLOBAL` 安全读取全部拖放/复制路径（不执行双重解引用）。
 #[cfg(windows)]
-fn register_clipboard_format(name: &str) -> Result<u32> {
+pub fn read_hdrop_paths(hglobal: windows::Win32::Foundation::HGLOBAL) -> Vec<PathBuf> {
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+    if hglobal.is_invalid() {
+        return Vec::new();
+    }
+    let hdrop = HDROP(hglobal.0);
+    let count = unsafe { DragQueryFileW(hdrop, 0xFFFF_FFFF, None) };
+    let mut paths = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let len = unsafe { DragQueryFileW(hdrop, index, None) } as usize;
+        if len == 0 {
+            continue;
+        }
+        let mut buf = vec![0u16; len + 1];
+        let copied = unsafe { DragQueryFileW(hdrop, index, Some(&mut buf)) } as usize;
+        if copied > 0 {
+            let text = String::from_utf16_lossy(&buf[..copied]);
+            if !text.trim().is_empty() {
+                paths.push(PathBuf::from(text));
+            }
+        }
+    }
+    paths
+}
+
+/// 读取当前 Windows 系统剪贴板的多格式原生内容（`CF_HDROP` / 无损图片 / `CF_DIBV5` / `CF_DIB` / `CF_HTML` / `CF_UNICODETEXT`）。
+pub fn read_clipboard_payload() -> Option<ClipboardPayload> {
+    #[cfg(windows)]
+    {
+        win32_read::read_clipboard_payload()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn register_clipboard_format(name: &str) -> Result<u32> {
     use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
     use windows::core::PCWSTR;
 
@@ -270,6 +612,172 @@ fn register_clipboard_format(name: &str) -> Result<u32> {
         bail!("注册剪贴板格式 {name} 失败");
     }
     Ok(fmt)
+}
+
+#[cfg(windows)]
+pub(crate) fn read_hglobal_bytes(
+    hglobal: windows::Win32::Foundation::HGLOBAL,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    if hglobal.is_invalid() {
+        return None;
+    }
+    let size = unsafe { GlobalSize(hglobal) };
+    if size == 0 || size > max_bytes {
+        return None;
+    }
+    let ptr = unsafe { GlobalLock(hglobal) };
+    if ptr.is_null() {
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size) };
+    let out = slice.to_vec();
+    let _ = unsafe { GlobalUnlock(hglobal) };
+    Some(out)
+}
+
+#[cfg(windows)]
+pub(crate) fn decode_utf16_nul(bytes: &[u8]) -> String {
+    let mut units = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.chunks_exact(2) {
+        let u = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    String::from_utf16_lossy(&units)
+}
+
+#[cfg(windows)]
+mod win32_read {
+    use std::{thread, time::Duration};
+
+    use windows::Win32::{
+        Foundation::HGLOBAL,
+        System::{
+            DataExchange::{
+                CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+            },
+            Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT},
+        },
+    };
+
+    use super::{
+        CfHtmlData, ClipboardPayload, decode_dib_to_png, decode_utf16_nul, parse_cf_html,
+        read_hdrop_paths, read_hglobal_bytes, register_clipboard_format,
+    };
+
+    const MAX_CLIPBOARD_BYTES: usize = 32 * 1024 * 1024;
+
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    fn get_format_bytes(fmt: u32) -> Option<Vec<u8>> {
+        if unsafe { IsClipboardFormatAvailable(fmt) }.is_err() {
+            return None;
+        }
+        let handle = unsafe { GetClipboardData(fmt) }.ok()?;
+        read_hglobal_bytes(HGLOBAL(handle.0), MAX_CLIPBOARD_BYTES)
+    }
+
+    pub(super) fn read_clipboard_payload() -> Option<ClipboardPayload> {
+        let mut opened = false;
+        for _ in 0..8 {
+            if unsafe { OpenClipboard(None) }.is_ok() {
+                opened = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(12));
+        }
+        if !opened {
+            return None;
+        }
+        let _guard = ClipboardGuard;
+
+        // 1. CF_HDROP（资源管理器 / 微信 / QQ 等复制的文件列表）
+        if unsafe { IsClipboardFormatAvailable(u32::from(CF_HDROP.0)) }.is_ok()
+            && let Ok(handle) = unsafe { GetClipboardData(u32::from(CF_HDROP.0)) }
+        {
+            let paths = read_hdrop_paths(HGLOBAL(handle.0));
+            if !paths.is_empty() {
+                return Some(ClipboardPayload::Files(paths));
+            }
+        }
+
+        // 预读取 CF_HTML 与 CF_UNICODETEXT，用于区分纯文本/表格复制（如 Excel 同时附带预览位图）与真实图片复制。
+        let html: Option<CfHtmlData> = register_clipboard_format("HTML Format")
+            .ok()
+            .and_then(get_format_bytes)
+            .and_then(|bytes| parse_cf_html(&bytes));
+
+        let plain: Option<String> = get_format_bytes(u32::from(CF_UNICODETEXT.0))
+            .map(|bytes| decode_utf16_nul(&bytes))
+            .filter(|s| !s.is_empty());
+
+        let html_has_img = html
+            .as_ref()
+            .is_some_and(|h| h.fragment.to_ascii_lowercase().contains("<img"));
+        if plain.as_deref().is_some_and(|s| !s.trim().is_empty())
+            && let Some(ref html_data) = html
+            && !html_has_img
+        {
+            return Some(ClipboardPayload::Html {
+                html: html_data.clone(),
+                plain,
+            });
+        }
+
+        // 2. 无损图片格式（保留 GIF 动图 / WebP / JPEG / SVG / PNG 原始扩展名）
+        const IMAGE_FORMATS: &[(&str, &str)] = &[
+            ("PNG", "png"),
+            ("GIF", "gif"),
+            ("JFIF", "jpg"),
+            ("image/webp", "webp"),
+            ("image/svg+xml", "svg"),
+        ];
+        for &(name, ext) in IMAGE_FORMATS {
+            if let Ok(fmt) = register_clipboard_format(name)
+                && let Some(bytes) = get_format_bytes(fmt)
+                && !bytes.is_empty()
+            {
+                return Some(ClipboardPayload::Image {
+                    bytes,
+                    extension: ext,
+                    html,
+                });
+            }
+        }
+
+        // 3. 回退 CF_DIBV5 / CF_DIB 位图解码为 PNG
+        for fmt in [u32::from(CF_DIBV5.0), u32::from(CF_DIB.0)] {
+            if let Some(dib) = get_format_bytes(fmt)
+                && let Ok(png) = decode_dib_to_png(&dib)
+            {
+                return Some(ClipboardPayload::Image {
+                    bytes: png,
+                    extension: "png",
+                    html,
+                });
+            }
+        }
+
+        // 4. CF_HTML 富文本
+        if let Some(html) = html {
+            return Some(ClipboardPayload::Html { html, plain });
+        }
+
+        // 5. 纯文本
+        plain.map(ClipboardPayload::Text)
+    }
 }
 
 #[cfg(windows)]
@@ -340,8 +848,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cf_html_offsets_match_exact_utf8_byte_positions() {
-        let fragment = "<p>你好 <strong>世界</strong></p>";
+    fn cf_html_offsets_match_exact_utf8_byte_positions_and_roundtrip_parse() {
+        let fragment = "<p>你好 <strong>世界</strong><img src=\"/a.png\"/></p>";
         let bytes = build_cf_html_payload(fragment);
         let text = std::str::from_utf8(&bytes).unwrap();
 
@@ -358,9 +866,27 @@ mod tests {
         let start_frag = parse_header("StartFragment:");
         let end_frag = parse_header("EndFragment:");
 
-        assert_eq!(&text[start_html..end_html], format!("<html>\r\n<body>\r\n<!--StartFragment-->{fragment}<!--EndFragment-->\r\n</body>\r\n</html>"));
+        assert_eq!(
+            &text[start_html..end_html],
+            format!(
+                "<html>\r\n<body>\r\n<!--StartFragment-->{fragment}<!--EndFragment-->\r\n</body>\r\n</html>"
+            )
+        );
         assert_eq!(&text[start_frag..end_frag], fragment);
         assert_eq!(end_html, bytes.len());
+
+        let parsed = parse_cf_html(&bytes).unwrap();
+        assert_eq!(parsed.fragment, fragment);
+        assert_eq!(parsed.source_url, None);
+
+        // 带 SourceURL 与缺失偏移 (-1) 的回退解析。
+        let fallback_raw = b"Version:0.9\r\nStartHTML:-1\r\nEndHTML:-1\r\nSourceURL:https://example.com/post\r\n<html><body><!--StartFragment--><img src=\"/img.png\" alt=\"\xE5\x9B\xBE\"><!--EndFragment--></body></html>\0";
+        let parsed2 = parse_cf_html(fallback_raw).unwrap();
+        assert_eq!(parsed2.fragment, "<img src=\"/img.png\" alt=\"图\">");
+        assert_eq!(
+            parsed2.source_url.as_deref(),
+            Some("https://example.com/post")
+        );
     }
 
     #[test]
@@ -385,6 +911,57 @@ mod tests {
         assert_eq!(&dib[48..52], &[0, 0, 255, 255]);
         // (1,0) 全透明贴白底 -> BGRA [255, 255, 255, 255]
         assert_eq!(&dib[52..56], &[255, 255, 255, 255]);
+
+        // 解码回 PNG 并校验尺寸与顶行红像素。
+        let png = decode_dib_to_png(&dib).unwrap();
+        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 2));
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(decoded.get_pixel(0, 1).0, [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn decode_dib_supports_24bpp_top_down_and_dibv5_bitfields_zero_alpha() {
+        // 1. 24bpp 自顶向下 1x2 位图（每行 3 字节 + 1 字节对齐填充）
+        let mut dib24 = Vec::new();
+        dib24.extend_from_slice(&40u32.to_le_bytes());
+        dib24.extend_from_slice(&1i32.to_le_bytes());
+        dib24.extend_from_slice(&(-2i32).to_le_bytes()); // top-down
+        dib24.extend_from_slice(&1u16.to_le_bytes());
+        dib24.extend_from_slice(&24u16.to_le_bytes());
+        dib24.extend_from_slice(&0u32.to_le_bytes());
+        dib24.extend_from_slice(&8u32.to_le_bytes());
+        dib24.extend_from_slice(&[0u8; 16]);
+        // 行 0：绿 (BGR = 0,255,0) + pad
+        dib24.extend_from_slice(&[0, 255, 0, 0]);
+        // 行 1：红 (BGR = 0,0,255) + pad
+        dib24.extend_from_slice(&[0, 0, 255, 0]);
+
+        let png24 = decode_dib_to_png(&dib24).unwrap();
+        let img24 = image::load_from_memory(&png24).unwrap().to_rgba8();
+        assert_eq!(img24.dimensions(), (1, 2));
+        assert_eq!(img24.get_pixel(0, 0).0, [0, 255, 0, 255]);
+        assert_eq!(img24.get_pixel(0, 1).0, [255, 0, 0, 255]);
+
+        // 2. CF_DIBV5 (124B) BI_BITFIELDS 且全零 Alpha（GDI 常见情况）应自动还原不透明。
+        let mut dibv5 = vec![0u8; 124];
+        dibv5[0..4].copy_from_slice(&124u32.to_le_bytes());
+        dibv5[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dibv5[8..12].copy_from_slice(&1i32.to_le_bytes());
+        dibv5[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dibv5[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dibv5[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        dibv5[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+        dibv5[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+        dibv5[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+        dibv5[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes());
+        // 单像素 BGRA = [10, 20, 30, 0] -> 还原为 RGBA [30, 20, 10, 255]
+        dibv5.extend_from_slice(&[10, 20, 30, 0]);
+
+        let png5 = decode_dib_to_png(&dibv5).unwrap();
+        let img5 = image::load_from_memory(&png5).unwrap().to_rgba8();
+        assert_eq!(img5.dimensions(), (1, 1));
+        assert_eq!(img5.get_pixel(0, 0).0, [30, 20, 10, 255]);
     }
 
     #[test]

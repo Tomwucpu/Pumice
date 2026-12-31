@@ -228,7 +228,7 @@ fn render_allow_typora(view: &SettingsView, cx: &mut Context<SettingsView>) -> A
     SwitchRow::new(
         "typora-switch",
         "允许文档 YAML 指定图片目录",
-        "读取文档头部 YAML 中的 typora-copy-images-to 本地相对路径",
+        "读取文档头部 YAML 中的 typora-copy-images-to（支持相对/绝对路径）与 typora-root-url",
         view.ui.switch_progress("typora-switch", allow_typora),
         move |_, _, cx| {
             entity.update(cx, |this, cx| {
@@ -249,7 +249,7 @@ fn render_prefer_relative(view: &SettingsView, cx: &mut Context<SettingsView>) -
     SwitchRow::new(
         "image-prefer-relative-switch",
         "优先使用相对路径",
-        "已保存且同盘符的文档优先输出相对路径；关闭或跨盘符时回退 file:/// 路径",
+        "已保存文档且图片同盘时输出相对路径（支持 ./ 与 ../）及 typora-root-url 根路径；其余情况输出绝对路径",
         view.ui
             .switch_progress("image-prefer-relative-switch", prefer_relative),
         move |_, _, cx| {
@@ -276,7 +276,7 @@ fn render_add_dot_slash(view: &SettingsView, cx: &mut Context<SettingsView>) -> 
     SwitchRow::new(
         "image-dot-slash-switch",
         "为相对路径添加 ./",
-        "开启时使用 ./assets/image.png 而非 assets/image.png（上级 ../ 路径不受影响）",
+        "开启时使用 ./assets/image.png 而非 assets/image.png",
         view.ui
             .switch_progress("image-dot-slash-switch", add_dot_slash),
         move |_, _, cx| {
@@ -303,7 +303,7 @@ fn render_auto_escape_url(view: &SettingsView, cx: &mut Context<SettingsView>) -
     SwitchRow::new(
         "image-auto-escape-switch",
         "插入时自动转义图片 URL",
-        "开启时对空格、中文与括号执行百分号编码；关闭时保留可读文本，必要时以 <...> 包裹",
+        "开启时将 Windows 反斜杠转为 / 并对空格、中文与括号执行百分号编码；关闭时保留可读路径（不加 <...>）",
         view.ui
             .switch_progress("image-auto-escape-switch", auto_escape),
         move |_, _, cx| {
@@ -335,7 +335,9 @@ fn image_mode_label(mode: ImageMode) -> &'static str {
 
 fn image_mode_detail(mode: ImageMode) -> &'static str {
     match mode {
-        ImageMode::Reference => "插入本地图片时不复制原图；粘贴剪贴板位图仍会写入默认资源目录",
+        ImageMode::Reference => {
+            "插入本地图片时不复制原图；已保存文档粘贴截图写入 ./${filename}.assets，未保存文档写入临时目录，保存时不自动迁移"
+        }
         ImageMode::SameDirectory => "图片直接保存在当前 Markdown 文档所在目录旁边",
         ImageMode::AssetsFolder => "将图片集中保存到文档同级的 ./assets 目录",
         ImageMode::PerDocument => "复制到 ./${filename}.assets，与文稿同名同目录",

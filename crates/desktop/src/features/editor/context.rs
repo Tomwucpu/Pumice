@@ -518,12 +518,7 @@ impl EditorView {
             let resolved = if pumice_storage::data_uri_mime(&pic.target).is_some() {
                 None
             } else {
-                resolve_picture_source(
-                    self.doc_path.as_deref(),
-                    yaml.as_deref(),
-                    &self.pending_pictures,
-                    &pic.target,
-                )
+                resolve_picture_source(self.doc_path.as_deref(), yaml.as_deref(), &pic.target)
             };
             let local_exists = matches!(&resolved, Some(ResolvedPicture::Local(p)) if p.is_file());
             snap.image = Some(ContextImage {

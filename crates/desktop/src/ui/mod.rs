@@ -17,6 +17,7 @@ pub(crate) mod inline_code;
 pub mod list_row;
 pub mod menu;
 pub mod modal;
+pub mod ole_drop;
 pub mod popover;
 pub mod resize_handle;
 pub mod safe_text;

@@ -1,4 +1,4 @@
-use std::fs;
+use std::{fs, path::Path};
 
 use pumice_storage::*;
 
@@ -8,7 +8,8 @@ fn workspace_session_is_backward_compatible_and_round_trips() {
     assert_eq!(legacy.workspace_session, WorkspaceSessionSettings::default());
     let mut settings: Settings = serde_json::from_str(
         r#"{"workspace_session":{"left_tabs":["甲.md"],"right_tabs":["乙.md"],"active_right":0}}"#,
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(settings.workspace_session.clamped_split_ratio(), 50.0);
     let serialized = serde_json::to_string(&settings).unwrap();
     let restored: Settings = serde_json::from_str(&serialized).unwrap();
@@ -32,44 +33,7 @@ fn stale_save_preserves_external_changes_and_bom_round_trips() {
 }
 
 #[test]
-fn pending_image_survives_first_save_and_moves_on_save_as() {
-    let temp = tempfile::tempdir().unwrap();
-    let staged_path = temp.path().join("staged.png");
-    let bytes = b"image bytes";
-    fs::write(&staged_path, bytes).unwrap();
-    let hash: String = digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let pending = PendingPicture {
-        name: format!("pumice-{hash}.png"),
-        staged_path,
-        directory: "./${filename}.assets".to_owned(),
-    };
-    let source = format!("![图](<{}>) ![手写](image.png)\n", pending.target());
-    let path = temp.path().join("中文 (笔记).md");
-    let settings = ImageSettings::default();
-    let prepared = prepare_pictures(&source, None, &path, &[pending.clone()], &settings).unwrap();
-    assert!(prepared.ends_with(" ![手写](image.png)\n"));
-    let target = &pumice_core::Markdown::parse(&prepared).pictures[0].target;
-    let resolved = picture_path(Some(&path), &[], target).unwrap();
-    assert_eq!(
-        resolved,
-        temp.path().join("中文 (笔记).assets").join(&pending.name)
-    );
-    assert_eq!(fs::read(resolved).unwrap(), bytes);
-    let new = temp.path().join("新文档.md");
-    let migrated = prepare_pictures(&prepared, Some(&path), &new, &[], &settings).unwrap();
-    assert!(migrated.ends_with(" ![手写](image.png)\n"));
-    let target = &pumice_core::Markdown::parse(&migrated).pictures[0].target;
-    assert_eq!(
-        picture_path(Some(&new), &[], target).unwrap(),
-        temp.path().join("新文档.assets").join(pending.name)
-    );
-}
-
-#[test]
-fn typora_directory_overrides_reference_only_if_enabled() {
+fn typora_directory_supports_relative_and_windows_absolute_paths() {
     let source = "---\ntypora-copy-images-to: '../图片/${filename}'\n---\n".to_owned();
     let mut settings = ImageSettings {
         mode: ImageMode::Reference,
@@ -82,67 +46,145 @@ fn typora_directory_overrides_reference_only_if_enabled() {
         settings.directory_for(&source, false).0,
         Some("../图片/${filename}".to_owned())
     );
+
+    // 兼容 Windows 绝对路径（含未加引号或双引号反斜杠路径）。
+    let abs_doc = "---\ntypora-copy-images-to: D:\\Shared\\Images\n---\n";
+    assert_eq!(
+        settings.directory_for(abs_doc, false),
+        (Some(r"D:\Shared\Images".to_owned()), None)
+    );
+    let quoted_abs_doc = "---\ntypora-copy-images-to: \"D:\\Shared\\Images\"\n---\n";
+    assert_eq!(
+        settings.directory_for(quoted_abs_doc, false),
+        (Some(r"D:\Shared\Images".to_owned()), None)
+    );
+
+    // 拒绝 upload 与 ipic。
     let (fallback, warning) =
         settings.directory_for("---\ntypora-copy-images-to: upload\n---\n", false);
     assert!(fallback.is_none());
     assert!(warning.is_some());
+    let (fallback2, warning2) =
+        settings.directory_for("---\ntypora-copy-images-to: ipic\n---\n", false);
+    assert!(fallback2.is_none());
+    assert!(warning2.is_some());
 }
 
 #[test]
-fn root_relative_preview_uses_yaml_root() {
-    // 根相对图片按站点目录解码，普通相对路径继续使用原有解析。
+fn typora_root_url_resolves_rooted_and_relative_paths_with_doc_fallback() {
     let temp = tempfile::tempdir().unwrap();
-    let doc = temp.path().join("样本.md");
-    let yaml = "title: 测试\ntypora-root-url: site\n";
-    assert_eq!(typora_root_picture(&doc, yaml, "/img/a%20b.jpg"), Some(temp.path().join("site/img/a b.jpg")));
-    assert!(typora_root_picture(&doc, yaml, "img/a.jpg").is_none());
-    assert!(typora_root_picture(&doc, yaml, "//cdn.example/a.jpg").is_none());
+    let site = temp.path().join("site");
+    let site_img = site.join("img");
+    let doc_dir = temp.path().join("posts");
+    let doc_assets = doc_dir.join("local");
+    fs::create_dir_all(&site_img).unwrap();
+    fs::create_dir_all(&doc_assets).unwrap();
+
+    let in_root = site_img.join("a b.jpg");
+    let in_doc = doc_assets.join("only_doc.png");
+    fs::write(&in_root, b"jpg").unwrap();
+    fs::write(&in_doc, b"png").unwrap();
+
+    let doc = doc_dir.join("样本.md");
+    let yaml = "title: 测试\ntypora-root-url: ../site\n";
+    assert_eq!(typora_root_dir(Some(&doc), Some(yaml)), Some(site.clone()));
+
+    // `/img/...` 与无前导 `/` 相对路径均优先基于 root_dir 解析。
+    assert_eq!(
+        resolve_picture_source(Some(&doc), Some(yaml), "/img/a%20b.jpg"),
+        Some(ResolvedPicture::Local(in_root.clone()))
+    );
+    assert_eq!(
+        resolve_picture_source(Some(&doc), Some(yaml), "img/a%20b.jpg"),
+        Some(ResolvedPicture::Local(in_root.clone()))
+    );
+
+    // 混合文档：相对路径在 root_dir 中不存在时回退至 doc_dir。
+    assert_eq!(
+        resolve_picture_source(Some(&doc), Some(yaml), "local/only_doc.png"),
+        Some(ResolvedPicture::Local(in_doc))
+    );
+
+    // 宽松兼容双引号未转义 Windows 路径的 typora-root-url。
+    let win_yaml = format!("typora-root-url: \"{}\"\n", site.display());
+    assert_eq!(
+        typora_root_dir(Some(&doc), Some(&win_yaml)),
+        Some(site.clone())
+    );
+    // 兼容 wkfile:// 与 file:// 根目录。
+    let wk_yaml = format!(
+        "typora-root-url: wkfile:///{}\n",
+        site.to_string_lossy().replace('\\', "/")
+    );
+    assert_eq!(typora_root_dir(Some(&doc), Some(&wk_yaml)), Some(site));
 }
 
 #[test]
-fn typora_picture_source_resolves_local_remote_and_data_uris() {
+fn typora_picture_source_resolves_local_hash_wkfile_unc_remote_and_data_uris() {
     let temp = tempfile::tempdir().unwrap();
+    let hash_dir = temp.path().join("C#笔记");
+    fs::create_dir_all(&hash_dir).unwrap();
+    let hash_file = hash_dir.join("图#1.png");
+    fs::write(&hash_file, b"png").unwrap();
+
     let assets = temp.path().join("note.assets");
     fs::create_dir_all(&assets).unwrap();
     let spaced = assets.join("图 1.png");
     fs::write(&spaced, b"png").unwrap();
     let doc = temp.path().join("note.md");
 
+    // 含 `#` 目录与文件名 + `?query#fragment`
+    assert_eq!(
+        resolve_picture_source(Some(&doc), None, "./C#笔记/图#1.png?v=1#center"),
+        Some(ResolvedPicture::Local(hash_file))
+    );
+
     // 相对路径（含 %20 编码、反斜杠与 #fragment）
     assert_eq!(
-        resolve_picture_source(Some(&doc), None, &[], "note.assets/%E5%9B%BE%201.png#center"),
+        resolve_picture_source(Some(&doc), None, "note.assets/%E5%9B%BE%201.png#center"),
         Some(ResolvedPicture::Local(spaced.clone()))
     );
     assert_eq!(
-        resolve_picture_source(Some(&doc), None, &[], r".\note.assets\图 1.png"),
+        resolve_picture_source(Some(&doc), None, r".\note.assets\图 1.png"),
         Some(ResolvedPicture::Local(spaced.clone()))
     );
 
-    // Windows 绝对路径与 Typora 双斜杠 file:// 路径
+    // Windows 绝对路径、Typora 双斜杠 file:// 与 wkfile://
     let abs_str = spaced.to_string_lossy().into_owned();
     assert_eq!(
-        resolve_picture_source(Some(&doc), None, &[], &abs_str),
+        resolve_picture_source(Some(&doc), None, &abs_str),
         Some(ResolvedPicture::Local(spaced.clone()))
     );
     let file_two_slash = format!("file://{}", abs_str.replace('\\', "/"));
     assert_eq!(
-        resolve_picture_source(Some(&doc), None, &[], &file_two_slash),
+        resolve_picture_source(Some(&doc), None, &file_two_slash),
         Some(ResolvedPicture::Local(spaced.clone()))
+    );
+    let wkfile_uri = format!("wkfile:///{}", abs_str.replace('\\', "/"));
+    assert_eq!(
+        resolve_picture_source(Some(&doc), None, &wkfile_uri),
+        Some(ResolvedPicture::Local(spaced))
+    );
+
+    // UNC file://server/share/...
+    assert_eq!(
+        resolve_picture_source(None, None, "file://fileserver/share/图%201.png?v=2#top"),
+        Some(ResolvedPicture::Local(Path::new(r"\\fileserver\share\图 1.png").to_path_buf()))
     );
 
     // 远程 URL 与协议相对 URL
     assert_eq!(
-        resolve_picture_source(None, None, &[], "https://example.com/a.png"),
+        resolve_picture_source(None, None, "https://example.com/a.png"),
         Some(ResolvedPicture::Remote("https://example.com/a.png".to_owned()))
     );
     assert_eq!(
-        resolve_picture_source(None, None, &[], "//cdn.example.com/a.png"),
+        resolve_picture_source(None, None, "//cdn.example.com/a.png"),
         Some(ResolvedPicture::Remote("https://cdn.example.com/a.png".to_owned()))
     );
 
     // data: base64 URI
     assert_eq!(
-        resolve_picture_source(None, None, &[], "data:image/png;base64,SGVsbG8="),
+        resolve_picture_source(None, None, "data:image/png;base64,SGVsbG8="),
         Some(ResolvedPicture::DataUri {
             mime: "image/png".to_owned(),
             bytes: b"Hello".to_vec(),
@@ -188,84 +230,150 @@ fn image_rules_respect_assets_folder_local_and_web_toggles() {
 }
 
 #[test]
-fn format_image_reference_follows_syntax_preferences() {
-    let temp = tempfile::tempdir().unwrap();
-    let doc = temp.path().join("docs").join("笔记.md");
-    let child = temp.path().join("docs").join("note.assets").join("图 1 (a).png");
-    let parent = temp.path().join("shared").join("cover.png");
+fn format_image_reference_matches_typora_resolve_image_path() {
+    let doc = Path::new(r"E:\work\docs\笔记.md");
+    let child = Path::new(r"E:\work\docs\note.assets\图 1 (a).png");
+    let sibling = Path::new(r"E:\work\shared\cover.png");
+    let other_drive = Path::new(r"D:\Images\图 2.png");
 
-    // 默认：相对路径 + ./ + 不转义（需要时以 <...> 包裹）
+    // 1. 默认：已保存 + 优先使用相对路径 + ./ + 不转义
     let mut s = ImageSettings::default();
-    let rel_child = format_image_reference(Some(&doc), &child, &s).unwrap();
+    let rel_child = format_image_reference(Some(doc), child, &s).unwrap();
     assert_eq!(rel_child, "./note.assets/图 1 (a).png");
-    assert_eq!(
-        format_image_markdown_destination(&rel_child),
-        "<./note.assets/图 1 (a).png>"
-    );
+    assert_eq!(format_image_markdown_destination(&rel_child), rel_child);
 
-    // 上级路径不加 ./ 前缀
-    let rel_parent = format_image_reference(Some(&doc), &parent, &s).unwrap();
-    assert_eq!(rel_parent, "../shared/cover.png");
+    // 同盘兄弟/上级目录输出 ../shared/cover.png（不加 ./）
+    let rel_sibling = format_image_reference(Some(doc), sibling, &s).unwrap();
+    assert_eq!(rel_sibling, "../shared/cover.png");
+
+    // 跨盘符且开启优先使用相对路径 → 正斜杠 D:/Images/图 2.png
+    let cross = format_image_reference(Some(doc), other_drive, &s).unwrap();
+    assert_eq!(cross, "D:/Images/图 2.png");
+
+    // 2. 关闭 ./ 前缀
+    s.add_dot_slash = false;
     assert_eq!(
-        format_image_markdown_destination(&rel_parent),
+        format_image_reference(Some(doc), child, &s).unwrap(),
+        "note.assets/图 1 (a).png"
+    );
+    assert_eq!(
+        format_image_reference(Some(doc), sibling, &s).unwrap(),
         "../shared/cover.png"
     );
 
-    // 关闭 ./ 前缀
-    s.add_dot_slash = false;
-    assert_eq!(
-        format_image_reference(Some(&doc), &child, &s).unwrap(),
-        "note.assets/图 1 (a).png"
-    );
-
-    // 开启自动转义 URL（无需尖括号）
+    // 3. 开启自动转义 URL
     s.add_dot_slash = true;
     s.auto_escape_url = true;
-    let escaped = format_image_reference(Some(&doc), &child, &s).unwrap();
-    assert_eq!(escaped, "./note.assets/%E5%9B%BE%201%20%28a%29.png");
-    assert_eq!(format_image_markdown_destination(&escaped), escaped);
-
-    // 关闭相对路径优先 → 回退 file:/// URL
-    s.prefer_relative_path = false;
-    let abs = format_image_reference(Some(&doc), &child, &s).unwrap();
-    assert!(abs.starts_with("file:///"));
-}
-
-#[test]
-fn prepare_pictures_strips_or_keeps_angles_per_escape_setting() {
-    let temp = tempfile::tempdir().unwrap();
-    let staged_path = temp.path().join("staged.png");
-    let bytes = b"img-data";
-    fs::write(&staged_path, bytes).unwrap();
-    let hash: String = digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
-    let pending = PendingPicture {
-        name: format!("pumice-{hash}.png"),
-        staged_path,
-        directory: "./${filename}.assets".to_owned(),
-    };
-    let source = format!("![图](<{}>)", pending.target());
-    let path = temp.path().join("中文 (笔记).md");
-
-    // 关闭转义且目录含空格与括号 → 保留 <...>
-    let unescaped = ImageSettings::default();
-    let out1 = prepare_pictures(&source, None, &path, &[pending.clone()], &unescaped).unwrap();
     assert_eq!(
-        out1,
-        format!("![图](<./中文 (笔记).assets/{}>)", pending.name)
+        format_image_reference(Some(doc), child, &s).unwrap(),
+        "./note.assets/%E5%9B%BE%201%20%28a%29.png"
+    );
+    assert_eq!(
+        format_image_reference(Some(doc), other_drive, &s).unwrap(),
+        "D:/Images/%E5%9B%BE%202.png"
     );
 
-    // 开启转义且关闭 ./ 前缀 → 剥离 <...> 并 percent-encode
-    let escaped = ImageSettings {
-        add_dot_slash: false,
+    // 4. 未保存文档或关闭「优先使用相对路径」：关闭转义保留 Windows `\`，开启转义转 `/` 并编码
+    let unsaved_plain = ImageSettings::default();
+    assert_eq!(
+        format_image_reference(None, other_drive, &unsaved_plain).unwrap(),
+        r"D:\Images\图 2.png"
+    );
+    let unsaved_escaped = ImageSettings {
         auto_escape_url: true,
         ..ImageSettings::default()
     };
-    let out2 = prepare_pictures(&source, None, &path, &[pending.clone()], &escaped).unwrap();
     assert_eq!(
-        out2,
-        format!(
-            "![图](%E4%B8%AD%E6%96%87%20%28%E7%AC%94%E8%AE%B0%29.assets/{})",
-            pending.name
-        )
+        format_image_reference(None, other_drive, &unsaved_escaped).unwrap(),
+        "D:/Images/%E5%9B%BE%202.png"
     );
+
+    let mut no_rel = ImageSettings::default();
+    no_rel.prefer_relative_path = false;
+    assert_eq!(
+        format_image_reference(Some(doc), child, &no_rel).unwrap(),
+        r"E:\work\docs\note.assets\图 1 (a).png"
+    );
+    no_rel.auto_escape_url = true;
+    assert_eq!(
+        format_image_reference(Some(doc), child, &no_rel).unwrap(),
+        "E:/work/docs/note.assets/%E5%9B%BE%201%20%28a%29.png"
+    );
+
+    // 5. YAML typora-root-url：目标在 root 内输出 /...，同盘在 root 外输出 ../...，跨盘输出 D:/...
+    let yaml = "typora-root-url: ..";
+    let plain = ImageSettings::default();
+    assert_eq!(
+        format_image_reference_with_yaml(Some(doc), Some(yaml), sibling, &plain).unwrap(),
+        "/shared/cover.png"
+    );
+    let outside_root = Path::new(r"E:\other\banner.png");
+    assert_eq!(
+        format_image_reference_with_yaml(Some(doc), Some(yaml), outside_root, &plain).unwrap(),
+        "../other/banner.png"
+    );
+    assert_eq!(
+        format_image_reference_with_yaml(Some(doc), Some(yaml), other_drive, &plain).unwrap(),
+        "D:/Images/图 2.png"
+    );
+}
+
+#[test]
+fn typora_naming_alt_copy_and_fixed_dir_resolution() {
+    let temp = tempfile::tempdir().unwrap();
+    let doc = temp.path().join("doc.md");
+    let src_dir = temp.path().join("raw");
+    let assets_dir = temp.path().join("assets");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&assets_dir).unwrap();
+
+    let clip_name = clipboard_image_filename();
+    assert!(clip_name.starts_with("image-") && clip_name.ends_with(".png"));
+    assert_eq!(clip_name.len(), "image-20261231180000123.png".len());
+
+    let gif_name = clipboard_image_filename_with_ext(".GIF");
+    assert!(gif_name.starts_with("image-") && gif_name.ends_with(".gif"));
+
+    assert_eq!(image_alt_from_name(Path::new("photo.png")), "photo");
+    assert_eq!(image_alt_from_name(Path::new(".hidden.png")), "hidden");
+    assert_eq!(image_alt_from_name(Path::new("a.v1.png")), "a.v1");
+    assert_eq!(
+        image_alt_from_name(Path::new("fig [1].png")),
+        r"fig \[1\]"
+    );
+
+    let src = src_dir.join("dup.png");
+    fs::write(&src, b"same-bytes").unwrap();
+    let settings = ImageSettings::default();
+    let (p1, r1) = copy_image_typora(&src, &assets_dir, Some(&doc), "", &settings).unwrap();
+    let (p2, r2) = copy_image_typora(&src, &assets_dir, Some(&doc), "", &settings).unwrap();
+    // 不做内容去重，第二次复制生成带 -<millis>-<seq> 后缀的独立文件。
+    assert_ne!(p1, p2);
+    assert_eq!(r1, "./assets/dup.png");
+    assert!(r2.starts_with("./assets/dup-") && r2.ends_with(".png"));
+
+    // 已直接位于目标目录内则跳过复制。
+    let (p3, r3) = copy_image_typora(&p1, &assets_dir, Some(&doc), "", &settings).unwrap();
+    assert_eq!(p3, p1);
+    assert_eq!(r3, r1);
+
+    // 未保存文档：相对目录/含 ${filename} 返回 None；固定绝对自定义目录直接返回 Some。
+    let (unsaved_rel, _) = settings.resolve_insert_target_dir("", None, false);
+    assert!(unsaved_rel.is_none());
+
+    let fixed_settings = ImageSettings {
+        mode: ImageMode::Custom,
+        directory: assets_dir.to_string_lossy().into_owned(),
+        ..ImageSettings::default()
+    };
+    let (unsaved_abs, _) = fixed_settings.resolve_insert_target_dir("", None, false);
+    assert_eq!(unsaved_abs.unwrap().dir, assets_dir);
+
+    let var_settings = ImageSettings {
+        mode: ImageMode::Custom,
+        directory: format!(r"{}\${{filename}}.assets", temp.path().display()),
+        ..ImageSettings::default()
+    };
+    let (unsaved_var, _) = var_settings.resolve_insert_target_dir("", None, false);
+    assert!(unsaved_var.is_none());
 }

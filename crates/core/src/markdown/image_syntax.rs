@@ -88,14 +88,72 @@ pub fn replace_image_src(raw: &str, new_src: &str) -> Option<String> {
     }
 }
 
+pub(super) fn is_windows_local_path(dest: &str) -> bool {
+    let bytes = dest.as_bytes();
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/'))
+        || dest.starts_with(r"\\")
+}
+
+fn starts_with_uri_scheme(dest: &str) -> bool {
+    let Some(pos) = dest.find("://") else {
+        return false;
+    };
+    let scheme = &dest[..pos];
+    !scheme.is_empty()
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+/// 判断目标地址是否为 Windows 反斜杠路径（盘符 `C:\...`、UNC `\\...`、
+/// 以及 Windows 相对路径 `.\_assets\a.png`、`..\_img\a.png`、`assets\_v1\a.png`）。
+pub(super) fn is_windows_backslash_path(dest: &str) -> bool {
+    dest.contains('\\') && !starts_with_uri_scheme(dest)
+}
+
+fn has_unbalanced_parens(dest: &str) -> bool {
+    let mut depth = 0usize;
+    for ch in dest.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    depth != 0
+}
+
 /// 判断图片目标地址在 Markdown 行内语法中是否需要 `<...>` 包裹。
+///
+/// 对齐 Typora 1.14.18：常规本地路径（含空格、配对括号或 Windows 单反斜杠路径如
+/// `D:\My Images\cat (1).png`、`./note.assets/图 1 (a).png`）直接裸写不加 `<...>`；
+/// 仅在为空、含首尾空白、控制字符、`<>`、未配对括号或非 Windows 路径反斜杠时回退 `<...>`。
 pub fn markdown_dest_needs_angles(dest: &str) -> bool {
-    dest.is_empty()
-        || dest.chars().any(|ch| {
-            ch.is_ascii_whitespace()
-                || ch.is_ascii_control()
-                || matches!(ch, '(' | ')' | '<' | '>' | '\\')
-        })
+    if dest.is_empty() || dest.trim() != dest {
+        return true;
+    }
+    if dest
+        .chars()
+        .any(|ch| ch.is_ascii_control() || matches!(ch, '<' | '>'))
+    {
+        return true;
+    }
+    if has_unbalanced_parens(dest) {
+        return true;
+    }
+    if dest.contains('\\') && !is_windows_local_path(dest) {
+        return true;
+    }
+    false
 }
 
 /// 将目标地址格式化为 Markdown 行内链接目标（含必要时的 `<...>` 包裹）。
@@ -147,7 +205,7 @@ fn escape_html_attr(value: &str) -> String {
     out
 }
 
-fn decode_html_entities(value: &str) -> String {
+pub(super) fn decode_html_entities(value: &str) -> String {
     if !value.contains('&') {
         return value.to_owned();
     }
@@ -158,16 +216,31 @@ fn decode_html_entities(value: &str) -> String {
             && let Some(semi) = value[i..].find(';')
         {
             let entity = &value[i + 1..i + semi];
-            let decoded = match entity {
-                "amp" => Some("&"),
-                "quot" => Some("\""),
-                "lt" => Some("<"),
-                "gt" => Some(">"),
-                "apos" | "#39" => Some("'"),
+            let decoded_char = match entity {
+                "amp" => Some('&'),
+                "quot" => Some('"'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "apos" => Some('\''),
+                _ if entity.starts_with('#') => {
+                    let num = &entity[1..];
+                    let code = if let Some(hex) =
+                        num.strip_prefix('x').or_else(|| num.strip_prefix('X'))
+                    {
+                        (!hex.is_empty() && hex.len() <= 6)
+                            .then(|| u32::from_str_radix(hex, 16).ok())
+                            .flatten()
+                    } else {
+                        (!num.is_empty() && num.len() <= 7)
+                            .then(|| num.parse::<u32>().ok())
+                            .flatten()
+                    };
+                    code.and_then(|c| (c != 0).then(|| char::from_u32(c)).flatten())
+                }
                 _ => None,
             };
-            if let Some(rep) = decoded {
-                out.push_str(rep);
+            if let Some(ch) = decoded_char {
+                out.push(ch);
                 i += semi + 1;
                 continue;
             }
@@ -285,12 +358,14 @@ pub(super) fn unescape_md_label(raw: &str) -> String {
 }
 
 /// 在不含 `<...>` 的 Markdown 图片/链接目标内部拆出 `(target, title)`，
-/// 对齐 Typora 允许未转义空格与配对括号（例如 `./assets/不存在的 中文 (1).png`）。
+/// 对齐 Typora 允许未转义空格与配对括号（例如 `./assets/不存在的 中文 (1).png`），
+/// 并在 Windows 反斜杠路径（盘符/UNC/相对反斜杠路径）中保留原始反斜杠不做 CommonMark 转义剥离。
 pub(super) fn split_relaxed_dest_and_title(inner: &str) -> (String, Option<String>) {
     let trimmed = inner.trim();
     if trimmed.is_empty() {
         return (String::new(), None);
     }
+    let win_path = is_windows_backslash_path(trimmed);
     let bytes = trimmed.as_bytes();
     if let Some(&close_q @ (b'"' | b'\'')) = bytes.last() {
         // 寻找末尾成对引号标题前的 `[ \t]+`，要求引号本身未转义且闭合在末尾。
@@ -302,7 +377,7 @@ pub(super) fn split_relaxed_dest_and_title(inner: &str) -> (String, Option<Strin
                 continue;
             }
             match ch {
-                '\\' => esc = true,
+                '\\' if !win_path => esc = true,
                 '(' => paren_depth += 1,
                 ')' => paren_depth = paren_depth.saturating_sub(1),
                 c if c.is_ascii_whitespace() && paren_depth == 0 => {
@@ -330,7 +405,12 @@ pub(super) fn split_relaxed_dest_and_title(inner: &str) -> (String, Option<Strin
                         }
                         if closed_at == Some(title_body.len() - 1) {
                             let dest = trimmed[..pos].trim_end();
-                            return (unescape_md_label(dest), Some(out));
+                            let parsed_dest = if win_path {
+                                dest.to_owned()
+                            } else {
+                                unescape_md_label(dest)
+                            };
+                            return (parsed_dest, Some(out));
                         }
                     }
                 }
@@ -338,7 +418,28 @@ pub(super) fn split_relaxed_dest_and_title(inner: &str) -> (String, Option<Strin
             }
         }
     }
-    (unescape_md_label(trimmed), None)
+    let parsed_dest = if win_path {
+        trimmed.to_owned()
+    } else {
+        unescape_md_label(trimmed)
+    };
+    (parsed_dest, None)
+}
+
+/// 从行内 Markdown 图片源码中提取未包裹 `<...>` 的 Windows 反斜杠路径（盘符/UNC/相对反斜杠路径），
+/// 用于避免 `pulldown_cmark` 按 CommonMark §2.4 剥离 `\_`、`\.`、`\-`、`\\` 等反斜杠。
+pub(super) fn raw_unangled_backslash_image_dest(source: &str) -> Option<String> {
+    if !source.starts_with("![") || !source.ends_with(')') {
+        return None;
+    }
+    let alt_end_rel = super::parse::link_label_end(&source[1..])?;
+    let after_alt = source.get(1 + alt_end_rel + 1..source.len() - 1)?;
+    let rest = after_alt.strip_prefix('(')?.trim();
+    if rest.starts_with('<') || !is_windows_backslash_path(rest) {
+        return None;
+    }
+    let (dest, _) = split_relaxed_dest_and_title(rest);
+    is_windows_backslash_path(&dest).then_some(dest)
 }
 
 fn parse_markdown_image(raw: &str) -> Option<ImageParts> {
@@ -391,16 +492,15 @@ fn parse_markdown_image(raw: &str) -> Option<ImageParts> {
 
     let (src, title) = if let Some(inner) = rest.strip_prefix('<') {
         let mut out = String::new();
-        let mut esc = false;
         let mut closed = None;
-        for (pos, ch) in inner.char_indices() {
-            if esc {
-                out.push(ch);
-                esc = false;
-                continue;
-            }
-            if ch == '\\' {
-                esc = true;
+        let mut chars = inner.char_indices().peekable();
+        while let Some((pos, ch)) = chars.next() {
+            if ch == '\\'
+                && let Some(&(_, next)) = chars.peek()
+                && next.is_ascii_punctuation()
+            {
+                out.push(next);
+                chars.next();
                 continue;
             }
             if ch == '>' {
@@ -449,6 +549,7 @@ fn parse_markdown_image(raw: &str) -> Option<ImageParts> {
         (out, title)
     } else {
         // 先校验括号平衡，随后按 Typora 规则允许未加尖括号的空格与配对括号。
+        let win_path = is_windows_backslash_path(rest);
         let mut paren_depth = 0usize;
         let mut esc = false;
         for ch in rest.chars() {
@@ -457,7 +558,7 @@ fn parse_markdown_image(raw: &str) -> Option<ImageParts> {
                 continue;
             }
             match ch {
-                '\\' => esc = true,
+                '\\' if !win_path => esc = true,
                 '(' => paren_depth += 1,
                 ')' => {
                     if paren_depth == 0 {
@@ -624,7 +725,7 @@ mod tests {
             "<img src=\"./my folder/a (1).png\" alt=\"示例图\" title=\"说明标题\" />"
         );
         let back = switch_image_syntax(&html, false).unwrap();
-        assert_eq!(back, md);
+        assert_eq!(back, "![示例图](./my folder/a (1).png \"说明标题\")");
     }
 
     #[test]
@@ -632,7 +733,7 @@ mod tests {
         let md = "![alt](./old.png \"tip\")";
         assert_eq!(
             replace_image_src(md, "./new dir/pic.png").unwrap(),
-            "![alt](<./new dir/pic.png> \"tip\")"
+            "![alt](./new dir/pic.png \"tip\")"
         );
 
         let html = "<img src=\"old.png\" alt=\"a&b\" style=\"zoom:80%;\" loading=\"lazy\" />";
@@ -667,5 +768,86 @@ mod tests {
         assert!(clamped_hi.contains("zoom:1000%;"), "{clamped_hi}");
         let clamped_lo = apply_image_zoom("![a](a.png)", 0).unwrap();
         assert!(clamped_lo.contains("zoom:1%;"), "{clamped_lo}");
+    }
+
+    #[test]
+    fn windows_paths_roundtrip_with_minimal_angles() {
+        for plain in [
+            r"D:\Images\cat.png",
+            r"D:\My Images\cat (1).png",
+            r"D:\_assets\pic.png",
+            r"\\server\share\_img\cat (1).png",
+            "./note.assets/图 1 (a).png",
+        ] {
+            assert!(!markdown_dest_needs_angles(plain), "{plain}");
+            assert_eq!(format_markdown_dest(plain), plain);
+            let md = format!("![cat]({plain})");
+            let parsed = crate::Markdown::parse(&md);
+            assert_eq!(parsed.pictures.len(), 1, "{md}");
+            assert_eq!(parsed.pictures[0].target, plain, "{md}");
+            assert_eq!(parse_image_parts(&md).unwrap().src, plain, "{md}");
+        }
+
+        // 未配对括号或首尾空白/尖括号仍回退 <...> 并无损往返。
+        let unbalanced = r"D:\My Images\cat (1.png";
+        assert!(markdown_dest_needs_angles(unbalanced));
+        let dest_unbalanced = format_markdown_dest(unbalanced);
+        assert_eq!(dest_unbalanced, r"<D:\\My Images\\cat (1.png>");
+        let md_unbalanced = format!("![cat]({dest_unbalanced})");
+        assert_eq!(
+            crate::Markdown::parse(&md_unbalanced).pictures[0].target,
+            unbalanced
+        );
+        assert_eq!(parse_image_parts(&md_unbalanced).unwrap().src, unbalanced);
+
+        assert!(markdown_dest_needs_angles(" a.png"));
+        assert!(markdown_dest_needs_angles("a<b.png"));
+        assert!(markdown_dest_needs_angles(r"assets\_img\a.png"));
+
+        let replaced = replace_image_src("![alt](old.png)", r"D:\My Images\_assets\cat (1).png")
+            .unwrap();
+        assert_eq!(replaced, r"![alt](D:\My Images\_assets\cat (1).png)");
+
+        let hand_typed = r"![cat](<D:\My Images\cat.png>)";
+        assert_eq!(
+            parse_image_parts(hand_typed).unwrap().src,
+            crate::Markdown::parse(hand_typed).pictures[0].target
+        );
+
+        let escaped = "D:/Images/cat%201.png";
+        assert!(!markdown_dest_needs_angles(escaped));
+        assert_eq!(format_markdown_dest(escaped), escaped);
+    }
+
+    #[test]
+    fn windows_relative_backslash_paths_preserve_backslashes() {
+        for rel in [
+            r".\_assets\a.png",
+            r"..\_img\cat-1.png",
+            r"assets\_v1\pic\.name.png",
+            r".\my _assets\图 1 (a).png",
+        ] {
+            let md = format!("![rel]({rel})");
+            let parsed = crate::Markdown::parse(&md);
+            assert_eq!(parsed.pictures.len(), 1, "{md}");
+            assert_eq!(parsed.pictures[0].target, rel, "{md}");
+            assert_eq!(parse_image_parts(&md).unwrap().src, rel, "{md}");
+        }
+    }
+
+    #[test]
+    fn html_numeric_entities_decode_in_image_attrs() {
+        let html = "<img src=\"https://example.com/a.png?x=1&#38;y=2&#x26;z=3&#x2F;end\" alt=\"a&#39;b&#x20;&#x4e2d;\" />";
+        let parts = parse_image_parts(html).unwrap();
+        assert_eq!(parts.src, "https://example.com/a.png?x=1&y=2&z=3/end");
+        assert_eq!(parts.alt, "a'b 中");
+
+        let parsed = crate::Markdown::parse(html);
+        assert_eq!(parsed.pictures.len(), 1);
+        assert_eq!(
+            parsed.pictures[0].target,
+            "https://example.com/a.png?x=1&y=2&z=3/end"
+        );
+        assert_eq!(parsed.pictures[0].alt, "a'b 中");
     }
 }

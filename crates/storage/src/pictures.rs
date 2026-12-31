@@ -1,16 +1,23 @@
+//! 图片路径解析（对标 Typora 1.14.18 `getRealSrc`）、地址格式化（对标 `resolveImagePath`）
+//! 与图片落盘/复制/移动管线。
+
 use std::{
-    fs,
-    io::{self, Write},
+    env, fs,
+    io::Write,
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use pumice_core::{Markdown, markdown::front_matter_bounds};
-use serde::{Deserialize, Serialize};
+use pumice_core::markdown::{
+    front_matter_bounds,
+    image_syntax::{format_markdown_dest, markdown_dest_needs_angles},
+};
+use serde::Deserialize;
 use url::Url;
 
 use crate::{
-    Store, digest,
     image_size::MAX_DATA_URI_RAW_BYTES,
     settings::{
         DEFAULT_ASSETS_DIRECTORY, DEFAULT_IMAGE_DIRECTORY as DEFAULT_DIRECTORY, ImageMode,
@@ -18,24 +25,23 @@ use crate::{
     },
 };
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct PendingPicture {
-    pub name: String,
-    pub staged_path: PathBuf,
-    pub directory: String,
-}
-
-impl PendingPicture {
-    pub fn target(&self) -> String {
-        let directory_hash = hex_digest(self.directory.as_bytes());
-        format!("pumice-pending:{directory_hash}/{}", self.name)
-    }
+#[derive(Deserialize)]
+struct TyporaCopyConfig {
+    #[serde(rename = "typora-copy-images-to")]
+    directory: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
-struct Typora {
-    #[serde(rename = "typora-copy-images-to")]
-    directory: Option<serde_json::Value>,
+struct TyporaRootConfig {
+    #[serde(rename = "typora-root-url")]
+    root_url: Option<serde_json::Value>,
+}
+
+/// 已解析的图片落盘目标目录及其当前是否存在。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedImageTarget {
+    pub dir: PathBuf,
+    pub exists: bool,
 }
 
 impl ImageSettings {
@@ -50,12 +56,35 @@ impl ImageSettings {
         self.resolve_directory(source, from_clipboard)
     }
 
-    /// 判定网络位置图片（如粘贴含 `http(s)://` 图片链接的文本）应落盘的目标目录。
+    /// 判定网络位置图片（如粘贴/拖入含 `http(s)://` 图片链接）应落盘的目标目录。
     pub fn directory_for_web(&self, source: &str) -> (Option<String>, Option<String>) {
         if !self.apply_to_web {
             return (None, None);
         }
         self.resolve_directory(source, false)
+    }
+
+    /// 解析插入/复制图片的目标目录：
+    /// - 已保存文档：按 YAML `typora-copy-images-to` 或全局设置解析相对/绝对目录；
+    /// - 未保存文档：仅当配置为不含 `${filename}` 的固定绝对目录时返回 `Some`（对齐 Typora）。
+    pub fn resolve_insert_target_dir(
+        &self,
+        source: &str,
+        doc_path: Option<&Path>,
+        from_clipboard: bool,
+    ) -> (Option<ResolvedImageTarget>, Option<String>) {
+        let (template_opt, warning) = self.directory_for(source, from_clipboard);
+        resolve_template_target(template_opt, doc_path, warning)
+    }
+
+    /// 解析粘贴/拖入网络图片时的落盘目标目录（受 `apply_to_web` 控制，支持未保存文档的固定绝对目录）。
+    pub fn resolve_web_insert_target_dir(
+        &self,
+        source: &str,
+        doc_path: Option<&Path>,
+    ) -> (Option<ResolvedImageTarget>, Option<String>) {
+        let (template_opt, warning) = self.directory_for_web(source);
+        resolve_template_target(template_opt, doc_path, warning)
     }
 
     fn resolve_directory(
@@ -84,32 +113,184 @@ impl ImageSettings {
     }
 }
 
+/// 提取文档开头的 YAML Front Matter 正文（不含起止 `---` 行）。
+pub fn extract_front_matter_yaml(source: &str) -> Option<&str> {
+    let (start, end) = front_matter_bounds(source)?;
+    Some(&source[start..end])
+}
+
+/// 宽松行匹配提取 YAML 标量字段（对标 Typora `/^\s*<key>\s*:\s*(.*)$/im`），
+/// 用于兼容含未转义 Windows 反斜杠（如 `E:\site\public` 或 `"E:\site\public"`）的 YAML。
+fn extract_yaml_line_scalar(yaml: &str, key: &str) -> Option<String> {
+    for line in yaml.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.len() <= key.len()
+            || !trimmed[..key.len()].eq_ignore_ascii_case(key)
+        {
+            continue;
+        }
+        let after_key = trimmed[key.len()..].trim_start();
+        let Some(after_colon) = after_key.strip_prefix(':') else {
+            continue;
+        };
+        let raw = after_colon.trim();
+        if raw.is_empty() {
+            return Some(String::new());
+        }
+        let unquoted = if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+            raw[1..raw.len() - 1].to_owned()
+        } else if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
+            raw[1..raw.len() - 1].replace("''", "'")
+        } else {
+            raw.to_owned()
+        };
+        return Some(unquoted);
+    }
+    None
+}
+
+fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        env::var_os("USERPROFILE")
+            .or_else(|| env::var_os("HOME"))
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        env::var_os("HOME").map(PathBuf::from)
+    }
+}
+
+fn expand_tilde_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return home_dir();
+    }
+    let rest = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix(r"~\"))?;
+    let home = home_dir()?;
+    Some(home.join(to_os_path(rest)))
+}
+
+fn resolve_template_target(
+    template_opt: Option<String>,
+    doc_path: Option<&Path>,
+    warning: Option<String>,
+) -> (Option<ResolvedImageTarget>, Option<String>) {
+    let Some(template) = template_opt else {
+        return (None, warning);
+    };
+    let trimmed = template.trim();
+    if trimmed.is_empty() {
+        return (None, warning);
+    }
+    let dir = match doc_path {
+        Some(doc) => match destination(doc, trimmed) {
+            Ok(dir) => dir,
+            Err(err) => return (None, Some(err.to_string())),
+        },
+        None => {
+            if trimmed.contains(concat!("$", "{filename}")) {
+                return (None, warning);
+            }
+            if let Some(home_path) = expand_tilde_path(trimmed) {
+                clean_path(&home_path)
+            } else {
+                let p = to_os_path(trimmed);
+                if !p.is_absolute() {
+                    return (None, warning);
+                }
+                clean_path(&p)
+            }
+        }
+    };
+    let exists = dir.is_dir();
+    (Some(ResolvedImageTarget { dir, exists }), warning)
+}
+
+fn validate_typora_copy_dir(path: String) -> Result<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("upload")
+        || trimmed.eq_ignore_ascii_case("ipic")
+        || trimmed.contains('\0')
+        || starts_with_ignore_ascii_case(trimmed, "http://")
+        || starts_with_ignore_ascii_case(trimmed, "https://")
+    {
+        bail!("Typora 图片目录必须是本地相对路径或绝对路径");
+    }
+    if expand_tilde_path(trimmed).is_none() {
+        let os_path = to_os_path(trimmed);
+        if os_path.has_root() && !os_path.is_absolute() {
+            bail!("Typora 图片目录必须是本地相对路径或绝对路径");
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
 fn typora_directory(source: &str) -> Result<Option<String>> {
-    let Some((start, end)) = front_matter_bounds(source) else {
+    let Some(yaml) = extract_front_matter_yaml(source) else {
         return Ok(None);
     };
-    let yaml = &source[start..end];
-    if !yaml.contains("typora-copy-images-to") {
+    if !yaml.to_ascii_lowercase().contains("typora-copy-images-to") {
         return Ok(None);
     }
-    let config: Typora =
-        serde_saphyr::from_str(yaml).context("Typora 图片目录所在的 YAML 无效")?;
-    match config.directory {
-        None => Ok(None),
-        Some(serde_json::Value::String(path)) => {
-            let relative = Path::new(&path);
-            if path.trim().is_empty()
-                || path.eq_ignore_ascii_case("upload")
-                || path.contains([':', '\0'])
-                || path.starts_with(['/', '\\'])
-                || relative.has_root()
-                || relative.is_absolute()
-            {
-                bail!("Typora 图片目录必须是本地相对路径");
+    match serde_saphyr::from_str::<TyporaCopyConfig>(yaml) {
+        Ok(config) => match config.directory {
+            None => Ok(None),
+            Some(serde_json::Value::String(path)) => Ok(Some(validate_typora_copy_dir(path)?)),
+            Some(_) => bail!("Typora 图片目录必须是字符串"),
+        },
+        Err(err) => {
+            if let Some(raw) = extract_yaml_line_scalar(yaml, "typora-copy-images-to") {
+                Ok(Some(validate_typora_copy_dir(raw)?))
+            } else {
+                Err(err).context("Typora 图片目录所在的 YAML 无效")
             }
-            Ok(Some(path))
         }
-        Some(_) => bail!("Typora 图片目录必须是字符串"),
+    }
+}
+
+/// 解析文档 Front Matter 中的 `typora-root-url` 为规范化本地根目录。
+///
+/// 优先使用 YAML 解析，失败时回退至 Typora 同款行匹配（兼容未加引号或含 Windows 反斜杠的路径）；
+/// 支持 `file://` / `wkfile://`、`~/` 主目录展开、相对文档目录与绝对路径。
+pub fn typora_root_dir(document: Option<&Path>, yaml: Option<&str>) -> Option<PathBuf> {
+    let yaml = yaml?;
+    if !yaml.to_ascii_lowercase().contains("typora-root-url") {
+        return None;
+    }
+    let root_raw = match serde_saphyr::from_str::<TyporaRootConfig>(yaml) {
+        Ok(config) => match config.root_url {
+            Some(serde_json::Value::String(s)) => s,
+            _ => return None,
+        },
+        Err(_) => extract_yaml_line_scalar(yaml, "typora-root-url")?,
+    };
+    let root_trimmed = root_raw.trim();
+    if root_trimmed.is_empty()
+        || starts_with_ignore_ascii_case(root_trimmed, "http://")
+        || starts_with_ignore_ascii_case(root_trimmed, "https://")
+    {
+        return None;
+    }
+    if starts_with_ignore_ascii_case(root_trimmed, "file:")
+        || starts_with_ignore_ascii_case(root_trimmed, "wkfile:")
+    {
+        return parse_file_uri_path(root_trimmed);
+    }
+    let decoded = decode_from_escaped_path(root_trimmed);
+    if let Some(home_path) = expand_tilde_path(&decoded) {
+        return Some(clean_path(&home_path));
+    }
+    let root_os = to_os_path(&decoded);
+    if root_os.is_absolute() {
+        Some(clean_path(&root_os))
+    } else {
+        let doc_dir = document.and_then(Path::parent)?;
+        Some(clean_path(&doc_dir.join(root_os)))
     }
 }
 
@@ -118,9 +299,19 @@ fn destination(document: &Path, template: &str) -> Result<PathBuf> {
         .file_stem()
         .and_then(|stem| stem.to_str())
         .context("文档名无法用于生成图片目录")?;
-    let path = PathBuf::from(template.replace(concat!("$", "{filename}"), stem));
-    if template.trim().is_empty() || path.has_root() && !path.is_absolute() {
+    let expanded = template.trim().replace(concat!("$", "{filename}"), stem);
+    if expanded.is_empty() {
         bail!("请输入本地绝对目录或相对目录");
+    }
+    if let Some(home_path) = expand_tilde_path(&expanded) {
+        return Ok(clean_path(&home_path));
+    }
+    let path = to_os_path(&expanded);
+    if path.has_root() && !path.is_absolute() {
+        bail!("请输入本地绝对目录或相对目录");
+    }
+    if path.is_absolute() {
+        return Ok(clean_path(&path));
     }
     let parent = document.parent().context("文档缺少父目录")?;
     Ok(clean_path(&parent.join(path)))
@@ -137,8 +328,19 @@ pub fn relative_markdown_link(document: Option<&Path>, target: &Path) -> Result<
     let Some(doc) = document else {
         return original_reference(target);
     };
-    let rel = reference(doc, target)?;
-    Ok(rel.strip_prefix("./../").map(|rest| format!("../{rest}")).unwrap_or(rel))
+    let Some(doc_dir) = doc.parent() else {
+        return original_reference(target);
+    };
+    let Some(segments) = relative_segments_from_dir(doc_dir, target) else {
+        return original_reference(target);
+    };
+    let joined = segments.join("/");
+    let escaped = escape_image_url(&joined);
+    if escaped.starts_with("../") || escaped == ".." {
+        Ok(escaped)
+    } else {
+        Ok(format!("./{escaped}"))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,7 +367,18 @@ fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
-fn percent_decode_str(input: &str) -> String {
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 对齐 Typora `decodeFromEscapedPath`：解码 `%20`/`%23`/`%40`/UTF-8 等转义字节，
+/// 同时保护 `%2F`（`/`）与 `%5C`（`\`）不被展开为路径分隔符。
+fn decode_from_escaped_path(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -174,7 +387,12 @@ fn percent_decode_str(input: &str) -> String {
             && i + 2 < bytes.len()
             && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
         {
-            out.push((hi << 4) | lo);
+            let val = (hi << 4) | lo;
+            if val == b'/' || val == b'\\' {
+                out.extend_from_slice(&bytes[i..i + 3]);
+            } else {
+                out.push(val);
+            }
             i += 3;
             continue;
         }
@@ -182,15 +400,6 @@ fn percent_decode_str(input: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 /// 按字节上限执行百分号解码，防止超长非 Base64 `data:` URI 在分配前耗尽内存。
@@ -342,9 +551,25 @@ fn parse_data_uri(target: &str) -> Option<ResolvedPicture> {
     })
 }
 
-fn strip_fragment_and_query(path: &str) -> &str {
-    let end = path.find(['#', '?']).unwrap_or(path.len());
-    &path[..end]
+/// 对齐 Typora `trimPathParam`：仅剥离末段文件名后的 `#[^./\\]+$` 与 `\?[^/\\]+$`，
+/// 完整保留目录或文件名中合法的 `#`（例如 `./C#笔记/图#1.png?v=1#center` → `./C#笔记/图#1.png`）。
+fn trim_path_param(mut path: &str) -> &str {
+    // 1. 剥离尾部锚点 `#[^./\\]+$`
+    let last_sep = path.rfind(['/', '\\']).map_or(0, |i| i + 1);
+    if let Some(hash_rel) = path[last_sep..].rfind('#') {
+        let hash_pos = last_sep + hash_rel;
+        let tail = &path[hash_pos + 1..];
+        if !tail.is_empty() && !tail.contains(['.', '/', '\\']) {
+            path = &path[..hash_pos];
+        }
+    }
+    // 2. 剥离末段文件名后的查询参数 `\?[^/\\]*$`
+    let last_sep = path.rfind(['/', '\\']).map_or(0, |i| i + 1);
+    if let Some(q_rel) = path[last_sep..].find('?') {
+        let q_pos = last_sep + q_rel;
+        path = &path[..q_pos];
+    }
+    path
 }
 
 fn to_os_path(raw: &str) -> PathBuf {
@@ -356,7 +581,7 @@ fn to_os_path(raw: &str) -> PathBuf {
 }
 
 fn resolve_local_variants(base: Option<&Path>, raw: &str) -> Option<PathBuf> {
-    let mut candidates = Vec::with_capacity(4);
+    let mut candidates = Vec::with_capacity(5);
     let mut push_candidate = |text: &str| {
         if text.is_empty() {
             return;
@@ -371,12 +596,15 @@ fn resolve_local_variants(base: Option<&Path>, raw: &str) -> Option<PathBuf> {
         }
     };
 
-    let decoded = percent_decode_str(raw);
-    let stripped_decoded = strip_fragment_and_query(&decoded);
-    let stripped_raw = strip_fragment_and_query(raw);
-    push_candidate(stripped_decoded);
-    push_candidate(stripped_raw);
-    push_candidate(&decoded);
+    let trimmed_raw = trim_path_param(raw);
+    let decoded_trimmed = decode_from_escaped_path(trimmed_raw);
+    let decoded_full = decode_from_escaped_path(raw);
+    let trimmed_decoded = trim_path_param(&decoded_full);
+
+    push_candidate(&decoded_trimmed);
+    push_candidate(trimmed_decoded);
+    push_candidate(trimmed_raw);
+    push_candidate(&decoded_full);
     push_candidate(raw);
 
     candidates
@@ -386,76 +614,55 @@ fn resolve_local_variants(base: Option<&Path>, raw: &str) -> Option<PathBuf> {
         .or_else(|| candidates.into_iter().next())
 }
 
-fn parse_file_uri_path(target: &str) -> Option<PathBuf> {
-    if let Ok(url) = Url::parse(target)
-        && url.scheme() == "file"
-        && let Ok(path) = url.to_file_path()
-    {
-        if path.exists() {
-            return Some(path);
+/// 解析 `file://` 与 `wkfile://` URI，兼容 `file:///C:/...`、`file://C:/...`、
+/// `file://localhost/C:/...` 以及 UNC `file://server/share/a.png` → `\\server\share\a.png`。
+pub fn parse_file_uri_path(target: &str) -> Option<PathBuf> {
+    let rest = if starts_with_ignore_ascii_case(target, "wkfile:") {
+        &target[7..]
+    } else if starts_with_ignore_ascii_case(target, "file:") {
+        &target[5..]
+    } else {
+        return None;
+    };
+
+    if let Some(after_triple) = rest.strip_prefix("///") {
+        if is_windows_drive_path(after_triple) {
+            return resolve_local_variants(None, after_triple);
+        }
+        // POSIX 绝对路径 `/path/to/file`
+        return resolve_local_variants(None, &rest[2..]);
+    }
+
+    if let Some(after_double) = rest.strip_prefix("//") {
+        if starts_with_ignore_ascii_case(after_double, "localhost/")
+            || starts_with_ignore_ascii_case(after_double, r"localhost\")
+        {
+            let mut local = &after_double["localhost/".len()..];
+            if local.starts_with('/') && is_windows_drive_path(&local[1..]) {
+                local = &local[1..];
+            }
+            return resolve_local_variants(None, local);
+        }
+        if is_windows_drive_path(after_double) {
+            return resolve_local_variants(None, after_double);
+        }
+        if !after_double.is_empty() && !after_double.starts_with('/') {
+            // UNC 网络共享路径：`file://server/share/a.png` → `\\server\share\a.png`
+            let unc = format!(r"\\{after_double}");
+            return resolve_local_variants(None, &unc);
         }
     }
-    // 兼容 Typora 生成的非标准双斜杠路径（如 `file://C:/a.png`）及带 #fragment 的 file URI。
-    let mut rest = target.get(5..)?;
-    if let Some(after_slashes) = rest.strip_prefix("//") {
-        rest = after_slashes
-            .strip_prefix("localhost/")
-            .or_else(|| after_slashes.strip_prefix("localhost\\"))
-            .unwrap_or(after_slashes);
-        if rest.starts_with('/') && is_windows_drive_path(&rest[1..]) {
-            rest = &rest[1..];
-        }
-    }
+
     resolve_local_variants(None, rest)
 }
 
-/// 按文档头给出的本地根目录解析站点图片，保留 URL 的百分号解码规则。
-pub fn typora_root_picture(document: &Path, yaml: &str, target: &str) -> Option<PathBuf> {
-    #[derive(Deserialize)]
-    struct Root {
-        #[serde(rename = "typora-root-url")]
-        path: Option<serde_json::Value>,
-    }
-    let relative = target.strip_prefix('/')?;
-    if relative.starts_with('/') {
-        return None;
-    }
-    let config: Root = serde_saphyr::from_str(yaml).ok()?;
-    let root_raw = match config.path {
-        Some(serde_json::Value::String(s)) => s,
-        _ => return None,
-    };
-    let root_trimmed = root_raw.trim();
-    if root_trimmed.is_empty() {
-        return None;
-    }
-    let doc_dir = document.parent()?;
-    let base = if let Some(uri_path) = starts_with_ignore_ascii_case(root_trimmed, "file:")
-        .then(|| parse_file_uri_path(root_trimmed))
-        .flatten()
-    {
-        uri_path
-    } else {
-        let root_os = to_os_path(&percent_decode_str(root_trimmed));
-        if root_os.is_absolute() {
-            clean_path(&root_os)
-        } else {
-            clean_path(&doc_dir.join(root_os))
-        }
-    };
-    resolve_local_variants(Some(&base), relative)
-}
-
-/// 对齐 Typora `getRealSrc` 的统一图片地址解析，覆盖本地路径、网络地址、`data:` URI 与 `typora-root-url`。
+/// 对齐 Typora 1.14.18 `getRealSrc` 的统一图片地址解析，
+/// 覆盖本地路径、`typora-root-url`、`~/`、`file://`/`wkfile://`/UNC、网络地址与 `data:` URI。
 pub fn resolve_picture_source(
     document: Option<&Path>,
     yaml: Option<&str>,
-    pending: &[PendingPicture],
     target: &str,
 ) -> Option<ResolvedPicture> {
-    if let Some(picture) = pending.iter().find(|item| item.target() == target) {
-        return Some(ResolvedPicture::Local(picture.staged_path.clone()));
-    }
     let target = target.trim();
     if target.is_empty() {
         return None;
@@ -471,15 +678,27 @@ pub fn resolve_picture_source(
     {
         return Some(ResolvedPicture::Remote(target.to_owned()));
     }
-    if starts_with_ignore_ascii_case(target, "file:") {
+    if starts_with_ignore_ascii_case(target, "file:")
+        || starts_with_ignore_ascii_case(target, "wkfile:")
+    {
         return parse_file_uri_path(target).map(ResolvedPicture::Local);
     }
     if is_windows_drive_path(target) || is_unc_path(target) {
         return resolve_local_variants(None, target).map(ResolvedPicture::Local);
     }
+    if let Some(after_tilde) = target
+        .strip_prefix("~/")
+        .or_else(|| target.strip_prefix(r"~\"))
+        && let Some(home) = home_dir()
+    {
+        return resolve_local_variants(Some(&home), after_tilde).map(ResolvedPicture::Local);
+    }
+
+    let root_dir = typora_root_dir(document, yaml);
     if target.starts_with('/') {
-        if let (Some(doc), Some(yaml_text)) = (document, yaml)
-            && let Some(path) = typora_root_picture(doc, yaml_text, target)
+        let rel = target.trim_start_matches('/');
+        if let Some(ref root) = root_dir
+            && let Some(path) = resolve_local_variants(Some(root), rel)
         {
             return Some(ResolvedPicture::Local(path));
         }
@@ -488,37 +707,41 @@ pub fn resolve_picture_source(
             return direct.map(ResolvedPicture::Local);
         }
         if let Some(doc_dir) = document.and_then(Path::parent)
-            && let Some(rel) = resolve_local_variants(Some(doc_dir), target.trim_start_matches('/'))
-            && rel.exists()
+            && let Some(doc_rel) = resolve_local_variants(Some(doc_dir), rel)
+            && doc_rel.exists()
         {
-            return Some(ResolvedPicture::Local(rel));
+            return Some(ResolvedPicture::Local(doc_rel));
         }
         return direct.map(ResolvedPicture::Local);
     }
-    if let Ok(url) = Url::parse(target) {
-        return (url.scheme() == "file")
-            .then(|| url.to_file_path().ok())
-            .flatten()
-            .map(ResolvedPicture::Local);
+
+    if Url::parse(target).is_ok() {
+        return None;
     }
+
+    // 无前导 `/` 的相对路径：配置了 `typora-root-url` 时优先基于 `root_dir` 解析，
+    // 不存在时回退 `doc_dir` 兼顾混合文档。
+    if let Some(ref root) = root_dir {
+        let from_root = resolve_local_variants(Some(root), target);
+        if from_root.as_ref().is_some_and(|p| p.exists()) {
+            return from_root.map(ResolvedPicture::Local);
+        }
+        if let Some(doc_dir) = document.and_then(Path::parent) {
+            let from_doc = resolve_local_variants(Some(doc_dir), target);
+            if from_doc.as_ref().is_some_and(|p| p.exists()) {
+                return from_doc.map(ResolvedPicture::Local);
+            }
+            return from_root.or(from_doc).map(ResolvedPicture::Local);
+        }
+        return from_root.map(ResolvedPicture::Local);
+    }
+
     let doc_dir = document.and_then(Path::parent)?;
     resolve_local_variants(Some(doc_dir), target).map(ResolvedPicture::Local)
 }
 
-pub fn picture_path(
-    document: Option<&Path>,
-    pending: &[PendingPicture],
-    target: &str,
-) -> Option<PathBuf> {
-    match resolve_picture_source(document, None, pending, target) {
-        Some(ResolvedPicture::Local(path)) => Some(path),
-        _ => None,
-    }
-}
-
-fn relative_path_segments(document: &Path, target: &Path) -> Result<Option<Vec<String>>> {
-    let base = document.parent().context("文档缺少父目录")?;
-    let base_path = clean_path(base);
+fn relative_segments_from_dir(base_dir: &Path, target: &Path) -> Option<Vec<String>> {
+    let base_path = clean_path(base_dir);
     let target_path = clean_path(target);
     let same_root = |a: Component<'_>, b: Component<'_>| {
         a == b
@@ -530,7 +753,7 @@ fn relative_path_segments(document: &Path, target: &Path) -> Result<Option<Vec<S
     let mut base = base_path.components().peekable();
     let mut target = target_path.components().peekable();
     if !matches!((base.peek(), target.peek()), (Some(a), Some(b)) if same_root(*a, *b)) {
-        return Ok(None);
+        return None;
     }
     while matches!((base.peek(), target.peek()), (Some(a), Some(b)) if same_root(*a, *b)) {
         base.next();
@@ -539,83 +762,153 @@ fn relative_path_segments(document: &Path, target: &Path) -> Result<Option<Vec<S
     let mut segments = Vec::new();
     segments.extend(base.map(|_| "..".to_owned()));
     segments.extend(target.map(|part| part.as_os_str().to_string_lossy().into_owned()));
-    Ok(Some(segments))
+    Some(segments)
 }
 
-fn encode_segment(segment: &str) -> String {
-    if segment == ".." || segment == "." {
-        return segment.to_owned();
+/// 对齐 Typora `escapeURL`：将 `\` 转为 `/` 并对非安全字符及引号、括号、`#` 执行百分号编码。
+pub fn escape_image_url(text: &str) -> String {
+    let normalized = text.replace('\\', "/");
+    let mut out = String::with_capacity(normalized.len());
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for b in normalized.bytes() {
+        if b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'_'
+                    | b'.'
+                    | b'!'
+                    | b'~'
+                    | b'*'
+                    | b'/'
+                    | b':'
+                    | b';'
+                    | b','
+                    | b'?'
+                    | b'@'
+                    | b'&'
+                    | b'='
+                    | b'+'
+                    | b'$'
+            )
+        {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
     }
-    let mut url = Url::parse("file:///").unwrap();
-    url.path_segments_mut().unwrap().clear().push(segment);
-    // 圆括号在 Markdown 链接中有语法含义，须保留对应的编码。
-    url.path()[1..].replace('(', "%28").replace(')', "%29")
+    out
 }
 
-fn reference(document: &Path, target: &Path) -> Result<String> {
-    let Some(segments) = relative_path_segments(document, target)? else {
-        return original_reference(target);
+/// 跨盘符或需要正斜杠归一化时的绝对路径输出（复刻 Typora `resolveImagePath` 尾部 `/` 归一化）。
+fn slash_absolute_reference(path: &Path, auto_escape_url: bool) -> Result<String> {
+    let cleaned = clean_path(path);
+    let raw = cleaned.to_string_lossy();
+    if is_windows_drive_path(&raw) || is_unc_path(&raw) {
+        let slashed = raw.replace('\\', "/");
+        if auto_escape_url {
+            Ok(escape_image_url(&slashed))
+        } else {
+            Ok(slashed)
+        }
+    } else if auto_escape_url {
+        Ok(escape_image_url(&raw))
+    } else {
+        Ok(raw.into_owned())
+    }
+}
+
+/// 生成对齐 Typora 1.14.18 的绝对本地图片引用：
+/// - `auto_escape_url == false`：保留原始 Windows 反斜杠路径（如 `D:\Images\pic.png`）；
+/// - `auto_escape_url == true`：转为 `/` 并执行 `escape_image_url` 百分号编码。
+fn windows_or_file_reference(path: &Path, auto_escape_url: bool) -> Result<String> {
+    let cleaned = clean_path(path);
+    let raw = cleaned.to_string_lossy();
+    if is_windows_drive_path(&raw) || is_unc_path(&raw) {
+        if auto_escape_url {
+            Ok(escape_image_url(&raw))
+        } else {
+            Ok(raw.into_owned())
+        }
+    } else {
+        original_reference(&cleaned)
+    }
+}
+
+/// 严格复刻 Typora 1.14.18 `resolveImagePath` 的图片插入地址格式化引擎：
+/// 1. 存在 `typora-root-url`：
+///    - 目标位于 `root_dir` 内 → `/rel/path.png`（正斜杠）；
+///    - 同盘位于 `root_dir` 外 → `../rel/path.png`（正斜杠）；
+///    - 跨盘 → `D:/abs/path.png`（正斜杠）。
+/// 2. 无 `typora-root-url`、已保存且开启「优先使用相对路径」：
+///    - 同盘子/同级目录 → `./sub/a.png`（`add_dot_slash = true`）或 `sub/a.png`；
+///    - 同盘上级/兄弟目录 → `../images/a.png`（不加 `./`）；
+///    - 跨盘符 → `D:/Images/a.png`（正斜杠）。
+/// 3. 未保存或关闭「优先使用相对路径」：
+///    - 关闭「自动转义 URL」→ 保留 Windows 反斜杠 `D:\Images\a.png`；
+///    - 开启「自动转义 URL」→ `escape_image_url` 转为 `/` 并百分号编码。
+pub fn format_image_reference_with_yaml(
+    document: Option<&Path>,
+    yaml: Option<&str>,
+    target: &Path,
+    settings: &ImageSettings,
+) -> Result<String> {
+    let finish = |raw: String| {
+        if settings.auto_escape_url {
+            escape_image_url(&raw)
+        } else {
+            raw
+        }
     };
-    let encoded: Vec<String> = segments.iter().map(|s| encode_segment(s)).collect();
-    Ok(format!("./{}", encoded.join("/")))
+
+    if let Some(root_dir) = typora_root_dir(document, yaml) {
+        return match relative_segments_from_dir(&root_dir, target) {
+            Some(segments) if segments.is_empty() => Ok("/".to_owned()),
+            Some(segments) if segments[0] != ".." => Ok(finish(format!("/{}", segments.join("/")))),
+            Some(segments) => Ok(finish(segments.join("/"))),
+            None => slash_absolute_reference(target, settings.auto_escape_url),
+        };
+    }
+
+    if settings.prefer_relative_path
+        && let Some(doc_dir) = document.and_then(Path::parent)
+    {
+        return match relative_segments_from_dir(doc_dir, target) {
+            Some(segments) if !segments.is_empty() => {
+                let joined = segments.join("/");
+                let raw = if settings.add_dot_slash && segments[0] != ".." {
+                    format!("./{joined}")
+                } else {
+                    joined
+                };
+                Ok(finish(raw))
+            }
+            Some(_) => windows_or_file_reference(target, settings.auto_escape_url),
+            None => slash_absolute_reference(target, settings.auto_escape_url),
+        };
+    }
+
+    windows_or_file_reference(target, settings.auto_escape_url)
 }
 
-/// 按用户的「图片语法偏好」格式化本地图片引用路径（仅用于图片，不影响普通文件链接）。
+/// 按用户的「图片语法偏好」格式化本地图片引用路径（无 YAML Front Matter 的便捷封装）。
 pub fn format_image_reference(
     document: Option<&Path>,
     target: &Path,
     settings: &ImageSettings,
 ) -> Result<String> {
-    if !settings.prefer_relative_path {
-        return original_reference(target);
-    }
-    let Some(doc) = document else {
-        return original_reference(target);
-    };
-    let Some(segments) = relative_path_segments(doc, target)? else {
-        return original_reference(target);
-    };
-    if segments.is_empty() {
-        return original_reference(target);
-    }
-    let mapped: Vec<String> = if settings.auto_escape_url {
-        segments.iter().map(|s| encode_segment(s)).collect()
-    } else {
-        segments
-    };
-    let joined = mapped.join("/");
-    if settings.add_dot_slash && !joined.starts_with("../") && joined != ".." {
-        Ok(format!("./{joined}"))
-    } else {
-        Ok(joined)
-    }
+    format_image_reference_with_yaml(document, None, target, settings)
 }
 
-/// 判断图片 URL / 路径在 CommonMark 行内语法中是否需要以 `<...>` 包裹。
+/// 判断图片 URL / 路径在 CommonMark 行内语法中是否需要以 `<...>` 包裹（复用 `pumice-core` 单一真相源）。
 pub fn image_destination_needs_angles(dest: &str) -> bool {
-    dest.is_empty()
-        || dest.chars().any(|ch| {
-            ch.is_ascii_whitespace()
-                || ch.is_ascii_control()
-                || matches!(ch, '(' | ')' | '<' | '>' | '\\')
-        })
+    markdown_dest_needs_angles(dest)
 }
 
-/// 将图片目标地址格式化为行内 Markdown 目标片段（仅在需要时加 `<...>`）。
+/// 将图片目标地址格式化为行内 Markdown 目标片段（复用 `pumice-core` 单一真相源）。
 pub fn format_image_markdown_destination(dest: &str) -> String {
-    if !image_destination_needs_angles(dest) {
-        return dest.to_owned();
-    }
-    let mut escaped = String::with_capacity(dest.len() + 2);
-    escaped.push('<');
-    for ch in dest.chars() {
-        if matches!(ch, '<' | '>' | '\\') {
-            escaped.push('\\');
-        }
-        escaped.push(ch);
-    }
-    escaped.push('>');
-    escaped
+    format_markdown_dest(dest)
 }
 
 fn clean_path(path: &Path) -> PathBuf {
@@ -630,172 +923,6 @@ fn clean_path(path: &Path) -> PathBuf {
         }
     }
     result
-}
-
-fn image_name(bytes: &[u8], extension: &str) -> String {
-    let hash = hex_digest(bytes);
-    format!("pumice-{hash}.{extension}")
-}
-
-fn hex_digest(bytes: &[u8]) -> String {
-    digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-pub fn stage(
-    store: &Store,
-    bytes: &[u8],
-    extension: &str,
-    directory: String,
-) -> Result<PendingPicture> {
-    if extension.is_empty() || !extension.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-        bail!("不支持该图片扩展名");
-    }
-    let name = image_name(bytes, &extension.to_ascii_lowercase());
-    let staged_path = store.stage_picture(bytes, &name)?;
-    Ok(PendingPicture {
-        name,
-        staged_path,
-        directory,
-    })
-}
-
-pub(crate) fn write_picture(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().context("图片路径缺少父目录")?;
-    let write = || -> Result<()> {
-        fs::create_dir_all(parent)?;
-        match fs::read(path) {
-            Ok(existing) if existing == bytes => return Ok(()),
-            Ok(_) => bail!("同名图片内容不同"),
-            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
-            Err(_) => {}
-        }
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        temp.write_all(bytes)?;
-        temp.as_file().sync_all()?;
-        if let Err(error) = temp.persist_noclobber(path) {
-            // 并发保存相同内容时，已经成功写入的副本可安全复用。
-            if error.error.kind() != io::ErrorKind::AlreadyExists || fs::read(path)? != bytes {
-                return Err(error.into());
-            }
-        }
-        Ok(())
-    };
-    write().with_context(|| format!("无法写入图片 {}", path.display()))
-}
-
-pub fn prepare_pictures(
-    source: &str,
-    from: Option<&Path>,
-    to: &Path,
-    pending: &[PendingPicture],
-    settings: &ImageSettings,
-) -> Result<String> {
-    if pending.is_empty() && from.is_none_or(|path| path == to) {
-        return Ok(source.to_owned());
-    }
-    let pictures = Markdown::parse(source).pictures;
-    let mut output = source.to_owned();
-    for picture in pictures.iter().rev() {
-        let item = pending.iter().find(|item| item.target() == picture.target);
-        let (bytes, name, directory) = if let Some(item) = item {
-            (
-                fs::read(&item.staged_path).context("无法读取暂存图片")?,
-                item.name.clone(),
-                item.directory.clone(),
-            )
-        } else if let Some(original) = from
-            .filter(|path| *path != to)
-            .and_then(|path| picture_path(Some(path), &[], &picture.target))
-        {
-            let Some(name) = original.file_name().and_then(|value| value.to_str()) else {
-                continue;
-            };
-            let Some((hash, extension)) = name
-                .strip_prefix("pumice-")
-                .and_then(|name| name.split_once('.'))
-            else {
-                continue;
-            };
-            if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                continue;
-            }
-            let bytes =
-                fs::read(&original).with_context(|| format!("无法读取 {}", original.display()))?;
-            if name != image_name(&bytes, extension) {
-                continue;
-            }
-            let directory = settings
-                .directory_for(source, true)
-                .0
-                .unwrap_or_else(|| DEFAULT_DIRECTORY.into());
-            (bytes, name.to_owned(), directory)
-        } else {
-            continue;
-        };
-        let target = destination(to, &directory)?.join(name);
-        write_picture(&target, &bytes)?;
-        let replacement = format_image_reference(Some(to), &target, settings)?;
-        let formatted = format_image_markdown_destination(&replacement);
-        let current = &source[picture.range.clone()];
-        if let Some((start_rel, end_rel)) = inline_destination_span(current, &picture.target) {
-            let start = picture.range.start + start_rel;
-            let end = picture.range.start + end_rel;
-            output.replace_range(start..end, &formatted);
-        } else {
-            let alt = picture.alt.replace('\\', "\\\\").replace(']', "\\]");
-            output.replace_range(picture.range.clone(), &format!("![{alt}]({formatted})"));
-        }
-    }
-    Ok(output)
-}
-
-/// 在行内图片源码片段 `![alt](dest ...)` 中定位目标地址（含可选外层 `<...>`）的字节区间。
-pub fn inline_destination_span(source: &str, target: &str) -> Option<(usize, usize)> {
-    let mut depth = 0;
-    let mut escaped = false;
-    for (index, ch) in source.char_indices().skip(1) {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' => escaped = true,
-            '[' => depth += 1,
-            ']' => {
-                if depth == 0 {
-                    return None;
-                }
-                depth -= 1;
-                if depth != 0 {
-                    continue;
-                }
-                let after = source.get(index + 1..)?.strip_prefix('(')?.trim_start();
-                if let Some(inner) = after.strip_prefix('<') {
-                    if inner.starts_with(target) {
-                        let start = source.len() - after.len();
-                        let rest = inner.get(target.len()..)?;
-                        let end = if rest.starts_with('>') {
-                            start + 1 + target.len() + 1
-                        } else {
-                            start + 1 + target.len()
-                        };
-                        return Some((start, end));
-                    }
-                    return None;
-                }
-                if after.starts_with(target) {
-                    let start = source.len() - after.len();
-                    return Some((start, start + target.len()));
-                }
-                return None;
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 /// 解析当前文档生效的图片目标目录（优先 YAML `typora-copy-images-to`，次之全局设置），
@@ -817,11 +944,15 @@ pub fn configured_image_target_dir(
         if trimmed.contains(concat!("$", "{filename}")) {
             return None;
         }
-        let p = PathBuf::from(trimmed);
-        if !p.is_absolute() {
-            return None;
+        if let Some(home_path) = expand_tilde_path(trimmed) {
+            clean_path(&home_path)
+        } else {
+            let p = to_os_path(trimmed);
+            if !p.is_absolute() {
+                return None;
+            }
+            clean_path(&p)
         }
-        clean_path(&p)
     };
     let label = abs
         .file_name()
@@ -860,6 +991,202 @@ pub fn is_path_in_dir(file: &Path, dir: &Path) -> bool {
     p_parts[..d_parts.len()] == d_parts[..]
 }
 
+/// 判断本地文件是否直接位于目标目录（不含子目录）中，Windows 下大小写不敏感（对齐 Typora `shouldTriggerMove`）。
+pub fn is_path_directly_in_dir(file: &Path, dir: &Path) -> bool {
+    let Some(parent) = file.parent() else {
+        return false;
+    };
+    let p_parts = normalized_components_key(parent);
+    let d_parts = normalized_components_key(dir);
+    !d_parts.is_empty() && p_parts == d_parts
+}
+
+static TYPORA_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn typora_temp_string() -> String {
+    let seq = TYPORA_TEMP_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    format!("{millis}-{seq}")
+}
+
+/// 生成对齐 Typora 1.14.18 的时间戳图片文件名：`image-YYYYMMDDHHmmssSSS.<ext>`（本地时间）。
+pub fn clipboard_image_filename_with_ext(ext: &str) -> String {
+    let clean_ext = ext.trim().trim_start_matches('.');
+    let ext = if !clean_ext.is_empty() && clean_ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        clean_ext.to_ascii_lowercase()
+    } else {
+        "png".to_owned()
+    };
+
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTimeWin {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+        }
+        let mut st = SystemTimeWin {
+            year: 0,
+            month: 0,
+            day_of_week: 0,
+            day: 0,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            milliseconds: 0,
+        };
+        unsafe {
+            GetLocalTime(&mut st);
+        }
+        format!(
+            "image-{:04}{:02}{:02}{:02}{:02}{:02}{:03}.{ext}",
+            st.year, st.month, st.day, st.hour, st.minute, st.second, st.milliseconds
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let dur = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let secs = dur.as_secs() as i64;
+        let millis = dur.subsec_millis();
+        let days = secs.div_euclid(86_400);
+        let sod = secs.rem_euclid(86_400);
+        let hour = sod / 3600;
+        let minute = (sod % 3600) / 60;
+        let second = sod % 60;
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+        let mut year = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        if month <= 2 {
+            year += 1;
+        }
+        format!("image-{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02}{millis:03}.{ext}")
+    }
+}
+
+/// 生成对齐 Typora 1.14.18 的剪贴板 PNG 位图文件名：`image-YYYYMMDDHHmmssSSS.png`（本地时间）。
+pub fn clipboard_image_filename() -> String {
+    clipboard_image_filename_with_ext("png")
+}
+
+/// 对齐 Typora `generateAlt`：取文件名去掉前导点与最后一个扩展名，并转义 Markdown 方括号与反斜杠。
+pub fn image_alt_from_name(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let stripped = name.strip_prefix('.').unwrap_or(name);
+    let base = match stripped.rfind('.') {
+        Some(dot) if dot > 0 => &stripped[..dot],
+        _ => stripped,
+    };
+    base.replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+}
+
+/// 按 Typora 1.14.18 规则生成不冲突的目标文件路径：同名已存在时追加 `-<millis>-<seq>`（不做内容去重）。
+pub fn unique_typora_file_path(target_dir: &Path, file_name: &str) -> PathBuf {
+    let safe = sanitize_image_filename(file_name);
+    let candidate = target_dir.join(&safe);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = Path::new(&safe);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("image");
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty());
+    loop {
+        let suffix = typora_temp_string();
+        let name = match ext {
+            Some(ext) => format!("{stem}-{suffix}.{ext}"),
+            None => format!("{stem}-{suffix}"),
+        };
+        let next = target_dir.join(name);
+        if !next.exists() {
+            return next;
+        }
+    }
+}
+
+/// 按 Typora 1.14.18 规则即时复制本地图片到目标目录（不做内容去重，重名追加 `-<millis>-<seq>`）。
+/// 若源图片已直接位于目标目录内则跳过复制，直接返回规范化引用。
+pub fn copy_image_typora(
+    src: &Path,
+    target_dir: &Path,
+    doc_path: Option<&Path>,
+    doc_source: &str,
+    settings: &ImageSettings,
+) -> Result<(PathBuf, String)> {
+    let yaml = extract_front_matter_yaml(doc_source);
+    if is_path_directly_in_dir(src, target_dir) {
+        let cleaned = clean_path(src);
+        let reference = format_image_reference_with_yaml(doc_path, yaml, &cleaned, settings)?;
+        return Ok((cleaned, reference));
+    }
+    fs::create_dir_all(target_dir)
+        .with_context(|| format!("无法创建目标图片目录 {}", target_dir.display()))?;
+    let file_name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("源图片缺少有效文件名")?;
+    let dest = unique_typora_file_path(target_dir, file_name);
+    fs::copy(src, &dest).with_context(|| {
+        format!("无法复制图片 {} 到 {}", src.display(), dest.display())
+    })?;
+    let reference = format_image_reference_with_yaml(doc_path, yaml, &dest, settings)?;
+    Ok((dest, reference))
+}
+
+/// 按 Typora 1.14.18 规则原子写入图片字节到目标目录（不做内容去重，重名追加 `-<millis>-<seq>`）。
+pub fn save_bytes_image_typora(
+    bytes: &[u8],
+    file_name: &str,
+    target_dir: &Path,
+    doc_path: Option<&Path>,
+    doc_source: &str,
+    settings: &ImageSettings,
+) -> Result<(PathBuf, String)> {
+    let yaml = extract_front_matter_yaml(doc_source);
+    fs::create_dir_all(target_dir)
+        .with_context(|| format!("无法创建目标图片目录 {}", target_dir.display()))?;
+    let dest = unique_typora_file_path(target_dir, file_name);
+    let mut temp = tempfile::NamedTempFile::new_in(target_dir)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(&dest)
+        .map_err(|e| e.error)
+        .with_context(|| format!("无法保存图片到 {}", dest.display()))?;
+    let reference = format_image_reference_with_yaml(doc_path, yaml, &dest, settings)?;
+    Ok((dest, reference))
+}
+
 fn sanitize_image_filename(name: &str) -> String {
     let base = Path::new(name)
         .file_name()
@@ -885,86 +1212,8 @@ fn sanitize_image_filename(name: &str) -> String {
     }
 }
 
-fn next_unique_file_path(target_dir: &Path, file_name: &str) -> PathBuf {
-    let safe = sanitize_image_filename(file_name);
-    let candidate = target_dir.join(&safe);
-    if !candidate.exists() {
-        return candidate;
-    }
-    let path = Path::new(&safe);
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("image");
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty());
-    let mut index = 1usize;
-    loop {
-        let name = match ext {
-            Some(ext) => format!("{stem}-{index}.{ext}"),
-            None => format!("{stem}-{index}"),
-        };
-        let next = target_dir.join(name);
-        if !next.exists() {
-            return next;
-        }
-        index += 1;
-    }
-}
-
 fn same_path(a: &Path, b: &Path) -> bool {
     normalized_components_key(a) == normalized_components_key(b)
-}
-
-/// 将本地图片复制到指定目录（防重名覆盖），返回 `(目标绝对路径, 按偏好格式化的文档引用路径)`。
-pub fn copy_local_image_to_dir(
-    src: &Path,
-    target_dir: &Path,
-    doc_path: Option<&Path>,
-    settings: &ImageSettings,
-) -> Result<(PathBuf, String)> {
-    fs::create_dir_all(target_dir)
-        .with_context(|| format!("无法创建目标图片目录 {}", target_dir.display()))?;
-    let file_name = src
-        .file_name()
-        .and_then(|n| n.to_str())
-        .context("源图片缺少有效文件名")?;
-    let direct = target_dir.join(file_name);
-    let dest = if same_path(src, &direct) {
-        direct
-    } else {
-        let dest = next_unique_file_path(target_dir, file_name);
-        fs::copy(src, &dest).with_context(|| {
-            format!("无法复制图片 {} 到 {}", src.display(), dest.display())
-        })?;
-        dest
-    };
-    let reference = format_image_reference(doc_path, &dest, settings)?;
-    Ok((dest, reference))
-}
-
-/// 将内存图片字节落盘到目标目录（供网络图片「复制到…」使用），返回 `(目标绝对路径, 文档引用路径)`。
-pub fn save_bytes_image_to_dir(
-    bytes: &[u8],
-    file_name: &str,
-    target_dir: &Path,
-    doc_path: Option<&Path>,
-    settings: &ImageSettings,
-) -> Result<(PathBuf, String)> {
-    fs::create_dir_all(target_dir)
-        .with_context(|| format!("无法创建目标图片目录 {}", target_dir.display()))?;
-    let dest = next_unique_file_path(target_dir, file_name);
-    let mut temp = tempfile::NamedTempFile::new_in(target_dir)?;
-    temp.write_all(bytes)?;
-    temp.as_file().sync_all()?;
-    temp.persist(&dest)
-        .map_err(|e| e.error)
-        .with_context(|| format!("无法保存图片到 {}", dest.display()))?;
-    let reference = format_image_reference(doc_path, &dest, settings)?;
-    Ok((dest, reference))
 }
 
 /// 移动或重命名本地图片到指定目标文件路径（支持跨盘 copy + remove 回退），返回 `(目标绝对路径, 文档引用路径)`。
@@ -972,8 +1221,10 @@ pub fn move_or_rename_image_to_path(
     src: &Path,
     dest: &Path,
     doc_path: Option<&Path>,
+    doc_source: &str,
     settings: &ImageSettings,
 ) -> Result<(PathBuf, String)> {
+    let yaml = extract_front_matter_yaml(doc_source);
     let parent = dest.parent().context("目标图片路径缺少父目录")?;
     fs::create_dir_all(parent)
         .with_context(|| format!("无法创建目标目录 {}", parent.display()))?;
@@ -983,7 +1234,11 @@ pub fn move_or_rename_image_to_path(
                 format!("无法移动图片 {} 到 {}", src.display(), dest.display())
             })?;
             fs::remove_file(src).with_context(|| {
-                format!("图片已复制到 {}，但删除原文件失败：{}", dest.display(), src.display())
+                format!(
+                    "图片已复制到 {}，但删除原文件失败：{}",
+                    dest.display(),
+                    src.display()
+                )
             })?;
         }
     } else if cfg!(windows) && src.as_os_str() != dest.as_os_str() {
@@ -999,7 +1254,7 @@ pub fn move_or_rename_image_to_path(
         }
     }
     let clean_dest = clean_path(dest);
-    let reference = format_image_reference(doc_path, &clean_dest, settings)?;
+    let reference = format_image_reference_with_yaml(doc_path, yaml, &clean_dest, settings)?;
     Ok((clean_dest, reference))
 }
 
@@ -1015,7 +1270,8 @@ mod tests {
         settings.mode = ImageMode::AssetsFolder;
         settings.allow_typora = true;
 
-        let (abs, label) = configured_image_target_dir(&settings, "# hello", Some(&doc_path)).unwrap();
+        let (abs, label) =
+            configured_image_target_dir(&settings, "# hello", Some(&doc_path)).unwrap();
         assert_eq!(abs, dir.path().join("assets"));
         assert_eq!(label, "assets");
 
@@ -1049,38 +1305,62 @@ mod tests {
         assert!(!is_path_in_dir(&src_file, &assets_dir));
         let settings = ImageSettings::default();
         let (copied, rel) =
-            copy_local_image_to_dir(&src_file, &assets_dir, Some(&doc_path), &settings).unwrap();
+            copy_image_typora(&src_file, &assets_dir, Some(&doc_path), "", &settings).unwrap();
         assert!(copied.exists());
         assert!(is_path_in_dir(&copied, &assets_dir));
         assert_eq!(rel, "./assets/pic.png");
 
-        // 同名再次复制自动防覆盖递增。
+        // 同名再次复制走 Typora -<millis>-<seq> 防覆盖命名。
         let (copied2, rel2) =
-            copy_local_image_to_dir(&src_file, &assets_dir, Some(&doc_path), &settings).unwrap();
+            copy_image_typora(&src_file, &assets_dir, Some(&doc_path), "", &settings).unwrap();
         assert_ne!(copied, copied2);
-        assert_eq!(rel2, "./assets/pic-1.png");
+        assert!(rel2.starts_with("./assets/pic-") && rel2.ends_with(".png"));
 
         // 移动/重命名同步删除源文件并更新相对路径。
         let renamed_target = assets_dir.join("banner.png");
         let (moved, rel_moved) =
-            move_or_rename_image_to_path(&copied2, &renamed_target, Some(&doc_path), &settings)
+            move_or_rename_image_to_path(&copied2, &renamed_target, Some(&doc_path), "", &settings)
                 .unwrap();
         assert!(moved.exists());
         assert!(!copied2.exists());
         assert_eq!(rel_moved, "./assets/banner.png");
 
         // 保存网络字节到目标目录。
-        let (saved, rel_saved) =
-            save_bytes_image_to_dir(b"web-img", "photo.jpg", &assets_dir, Some(&doc_path), &settings)
-                .unwrap();
+        let (saved, rel_saved) = save_bytes_image_typora(
+            b"web-img",
+            "photo.jpg",
+            &assets_dir,
+            Some(&doc_path),
+            "",
+            &settings,
+        )
+        .unwrap();
         assert!(saved.exists());
         assert_eq!(rel_saved, "./assets/photo.jpg");
     }
 
     #[test]
+    fn trim_path_param_preserves_hash_in_dirs_and_filenames() {
+        assert_eq!(
+            trim_path_param("./C#笔记/图#1.png?v=1#center"),
+            "./C#笔记/图#1.png"
+        );
+        assert_eq!(trim_path_param("./C#笔记/图#1.png"), "./C#笔记/图#1.png");
+        assert_eq!(
+            trim_path_param("note.assets/图 1.png#center"),
+            "note.assets/图 1.png"
+        );
+        assert_eq!(trim_path_param("./a.png?v=1.2#top"), "./a.png");
+        assert_eq!(
+            decode_from_escaped_path("a%20b%23c%40d%2Fe%5Cf.png"),
+            "a b#c@d%2Fe%5Cf.png"
+        );
+    }
+
+    #[test]
     fn data_uri_enforces_16mib_budget_before_allocating() {
         // 合法小 Base64 正常解码。
-        let small = resolve_picture_source(None, None, &[], "data:image/png;base64,SGVsbG8=");
+        let small = resolve_picture_source(None, None, "data:image/png;base64,SGVsbG8=");
         assert_eq!(
             small,
             Some(ResolvedPicture::DataUri {
@@ -1096,7 +1376,7 @@ mod tests {
         for _ in 0..over_b64_len {
             huge_b64.push('A');
         }
-        assert_eq!(resolve_picture_source(None, None, &[], &huge_b64), None);
+        assert_eq!(resolve_picture_source(None, None, &huge_b64), None);
         let original = decode_data_uri_original(&huge_b64).unwrap();
         assert_eq!(original.len(), over_b64_len / 4 * 3);
         assert!(original.iter().all(|&byte| byte == 0));
@@ -1108,7 +1388,7 @@ mod tests {
         for _ in 0..(MAX_DATA_URI_RAW_BYTES + 16) {
             huge_plain.push('x');
         }
-        assert_eq!(resolve_picture_source(None, None, &[], &huge_plain), None);
+        assert_eq!(resolve_picture_source(None, None, &huge_plain), None);
         assert_eq!(data_uri_mime(&huge_plain), Some("image/svg+xml"));
         assert_eq!(
             decode_data_uri_original("data:image/png,%00%FF"),

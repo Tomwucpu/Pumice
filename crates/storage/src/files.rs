@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{PendingPicture, Settings, normalize_default_extension};
+use crate::{Settings, normalize_default_extension};
 
 /// 可读草稿归档文件最大保留份数。
 pub const MAX_DRAFT_ARCHIVES: usize = 30;
@@ -33,7 +33,6 @@ pub struct Draft {
     /// 同时完整向后兼容旧版内联 `source` 的 `draft.json` / `session-*.json`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_file: Option<String>,
-    pub pictures: Vec<PendingPicture>,
     pub caret: usize,
 }
 
@@ -372,7 +371,6 @@ impl Store {
             disk_hash: draft.disk_hash,
             source: String::new(),
             content_file: Some(content_file),
-            pictures: draft.pictures.clone(),
             caret: draft.caret,
         };
         // 普通更新只强刷正文，交接时还需在删除旧恢复记录前强刷新元数据。
@@ -602,10 +600,8 @@ impl Store {
         Ok(())
     }
 
-    pub fn stage_picture(&self, bytes: &[u8], name: &str) -> Result<PathBuf> {
-        let path = self.root.join("draft-assets").join(name);
-        crate::write_picture(&path, bytes)?;
-        Ok(path)
+    pub fn draft_assets_dir(&self) -> PathBuf {
+        self.root.join("draft-assets")
     }
 }
 
@@ -812,7 +808,6 @@ mod tests {
             disk_hash: None,
             source: source.into(),
             content_file: None,
-            pictures: Vec::new(),
             caret: 0,
         }
     }

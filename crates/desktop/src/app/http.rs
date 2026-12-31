@@ -1,4 +1,4 @@
-//! 基于 Windows 原生 WinHTTP 的 GPUI `HttpClient` 实现，用于加载远程 Markdown 图片。
+//! 基于 Windows 原生 WinHTTP 的 GPUI `HttpClient` 实现，用于加载与下载远程 Markdown 图片。
 
 use std::{
     ffi::c_void,
@@ -17,6 +17,9 @@ use gpui::http_client::{
 };
 
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const IMAGE_ACCEPT_HEADER: &str =
+    "Accept: image/avif,image/webp,image/png,image/jpeg,image/gif,image/svg+xml,image/*;q=0.8\r\n";
 
 const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
 const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
@@ -136,6 +139,31 @@ fn to_wide(value: &str) -> Vec<u16> {
         .collect()
 }
 
+/// 对 URL 路径/查询中的未转义空格与非 ASCII 字符执行安全百分号编码（保留既有 `%XX` 与 URL 结构符号）。
+pub fn normalize_http_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let with_scheme = if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(with_scheme.len());
+    for b in with_scheme.bytes() {
+        if b <= 0x20
+            || b >= 0x7F
+            || matches!(b, b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}')
+        {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        } else {
+            out.push(b as char);
+        }
+    }
+    out
+}
+
 struct ThreadSlot<T> {
     result: Option<T>,
     waker: Option<Waker>,
@@ -186,7 +214,7 @@ pub struct WinHttpClient {
 impl WinHttpClient {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            user_agent: HeaderValue::from_static("Pumice/0.1"),
+            user_agent: HeaderValue::from_static(BROWSER_USER_AGENT),
         })
     }
 }
@@ -213,7 +241,7 @@ impl HttpClient for WinHttpClient {
         let agent = self
             .user_agent
             .to_str()
-            .unwrap_or("Pumice/0.1")
+            .unwrap_or(BROWSER_USER_AGENT)
             .to_owned();
 
         Box::pin(ThreadFuture::spawn(move || {
@@ -228,11 +256,32 @@ impl HttpClient for WinHttpClient {
 
 /// 下载单个远程 `http(s)` 图片并校验响应状态与图片格式。
 pub fn fetch_remote_image(uri: &str) -> Result<FetchedImage> {
-    let (status, content_type, bytes) = execute_winhttp_raw(uri, "GET", "Pumice/0.1", true)?;
+    fetch_remote_image_with_referer(uri, None)
+}
+
+/// 下载单个远程 `http(s)` 图片：优先无 Referer 请求，若返回 403/401 且存在 `SourceURL` 则自动携带 `Referer` 重试一次。
+pub fn fetch_remote_image_with_referer(uri: &str, referer: Option<&str>) -> Result<FetchedImage> {
+    let normalized = normalize_http_url(uri);
+    let (mut status, mut content_type, mut bytes) =
+        execute_winhttp_raw(&normalized, "GET", BROWSER_USER_AGENT, None, true)?;
+    if matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED)
+        && let Some(ref_url) = referer
+            .map(str::trim)
+            .filter(|r| r.starts_with("http://") || r.starts_with("https://"))
+    {
+        let normalized_ref = normalize_http_url(ref_url);
+        if let Ok(retry) =
+            execute_winhttp_raw(&normalized, "GET", BROWSER_USER_AGENT, Some(&normalized_ref), true)
+        {
+            status = retry.0;
+            content_type = retry.1;
+            bytes = retry.2;
+        }
+    }
     if !status.is_success() {
         bail!("远程图片返回 HTTP {}", status.as_u16());
     }
-    let extension = detect_image_extension(&bytes, content_type.as_deref(), uri)
+    let extension = detect_image_extension(&bytes, content_type.as_deref(), &normalized)
         .context("远程资源不是受支持的图片格式")?;
     Ok(FetchedImage { bytes, extension })
 }
@@ -243,7 +292,9 @@ fn execute_winhttp(
     user_agent: &str,
     follow_redirects: bool,
 ) -> Result<Response<AsyncBody>> {
-    let (status, _, body) = execute_winhttp_raw(uri, method, user_agent, follow_redirects)?;
+    let normalized = normalize_http_url(uri);
+    let (status, _, body) =
+        execute_winhttp_raw(&normalized, method, user_agent, None, follow_redirects)?;
     http::Response::builder()
         .status(status)
         .body(AsyncBody::from(body))
@@ -254,6 +305,7 @@ fn execute_winhttp_raw(
     uri: &str,
     method: &str,
     user_agent: &str,
+    referer: Option<&str>,
     follow_redirects: bool,
 ) -> Result<(StatusCode, Option<String>, Vec<u8>)> {
     let url = Url::parse(uri).with_context(|| format!("无效的图片 URL：{uri}"))?;
@@ -340,7 +392,13 @@ fn execute_winhttp_raw(
         );
     }
 
-    let headers_w = to_wide("Accept: image/png,image/jpeg,image/webp,image/gif,image/bmp,image/*;q=0.9,*/*;q=0.8\r\n");
+    let mut headers = String::from(IMAGE_ACCEPT_HEADER);
+    if let Some(ref_url) = referer {
+        headers.push_str("Referer: ");
+        headers.push_str(ref_url);
+        headers.push_str("\r\n");
+    }
+    let headers_w = to_wide(&headers);
     unsafe {
         WinHttpAddRequestHeaders(request.0, headers_w.as_ptr(), u32::MAX, 0);
     }
@@ -428,7 +486,7 @@ fn execute_winhttp_raw(
 }
 
 /// 依次依据文件魔数、`Content-Type` 响应头与 URL 扩展名识别受支持的图片扩展名。
-fn detect_image_extension(
+pub fn detect_image_extension(
     bytes: &[u8],
     content_type: Option<&str>,
     url: &str,
@@ -454,7 +512,7 @@ fn detect_image_extension(
     extension_from_url(url)
 }
 
-fn extension_from_magic(bytes: &[u8]) -> Option<&'static str> {
+pub fn extension_from_magic(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
         return Some("png");
     }
@@ -516,7 +574,7 @@ fn extension_from_url(url: &str) -> Option<&'static str> {
     let ext = last.rsplit_once('.')?.1.to_ascii_lowercase();
     match ext.as_str() {
         "png" => Some("png"),
-        "jpg" | "jpeg" => Some("jpg"),
+        "jpg" | "jpeg" | "jfif" => Some("jpg"),
         "gif" => Some("gif"),
         "webp" => Some("webp"),
         "bmp" => Some("bmp"),
@@ -531,6 +589,18 @@ fn extension_from_url(url: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalizes_chinese_spaces_and_protocol_relative_urls() {
+        assert_eq!(
+            normalize_http_url("https://example.com/图 1.png?k=中文&v=1"),
+            "https://example.com/%E5%9B%BE%201.png?k=%E4%B8%AD%E6%96%87&v=1"
+        );
+        assert_eq!(
+            normalize_http_url("//cdn.example.com/a%20b.png"),
+            "https://cdn.example.com/a%20b.png"
+        );
+    }
 
     #[test]
     fn detects_image_extension_from_magic_mime_and_url() {

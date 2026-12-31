@@ -752,16 +752,7 @@ fn apply_inline_html_css(css: &str, styles: &mut Vec<Style>, has_bg: &mut bool) 
 }
 
 fn unescape_html_attr(value: &str) -> String {
-    if !value.contains('&') {
-        return value.to_owned();
-    }
-    value
-        .replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
+    super::image_syntax::decode_html_entities(value)
 }
 
 fn parse_css_px(value: &str) -> Option<f32> {
@@ -2293,9 +2284,11 @@ impl Markdown {
                     None
                 }
                 Event::Start(Tag::Image { dest_url, .. }) => {
+                    let target = super::image_syntax::raw_unangled_backslash_image_dest(source)
+                        .unwrap_or_else(|| dest_url.into_string());
                     picture = Some(Picture {
                         range,
-                        target: dest_url.into_string(),
+                        target,
                         alt: String::new(),
                         block: false,
                         sizing: PictureSizing::default(),
@@ -3060,6 +3053,7 @@ fn scan_relaxed_images(text: &str, table_cells: &[Span], result: &mut Markdown) 
         if tail.trim_start().starts_with('<') {
             continue;
         }
+        let win_path = super::image_syntax::is_windows_backslash_path(tail.trim_start());
 
         let mut paren_depth = 0usize;
         let mut esc = false;
@@ -3070,7 +3064,7 @@ fn scan_relaxed_images(text: &str, table_cells: &[Span], result: &mut Markdown) 
                 continue;
             }
             match ch {
-                '\\' => esc = true,
+                '\\' if !win_path => esc = true,
                 '(' => paren_depth += 1,
                 ')' => {
                     if paren_depth == 0 {

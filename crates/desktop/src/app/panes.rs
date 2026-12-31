@@ -134,8 +134,25 @@ pub(super) fn build_tab(
                     this.outline.update(cx, |o, cx| o.clear_selection(cx));
                 }
             }
-            EditorEvent::PasteImage(bytes) => this.paste_image(id, bytes.clone(), cx),
-            EditorEvent::WebImagesPasted(urls) => this.download_web_images(id, urls.clone(), cx),
+            EditorEvent::PasteImageBytes { bytes, extension } => {
+                this.paste_image_bytes(id, bytes.clone(), *extension, cx)
+            }
+            EditorEvent::PasteFiles(paths) => this.paste_files(id, paths.clone(), window, cx),
+            EditorEvent::PasteRichHtml {
+                html_fragment,
+                source_url,
+                plain,
+            } => this.paste_rich_html(
+                id,
+                html_fragment.clone(),
+                source_url.clone(),
+                plain.clone(),
+                window,
+                cx,
+            ),
+            EditorEvent::WebImagesPasted(urls) => {
+                this.download_web_images(id, urls.clone(), window, cx)
+            }
             EditorEvent::SourceToggled => {
                 if active {
                     this.refresh_find(true, false, cx);
@@ -200,11 +217,6 @@ impl Workspace {
 
     pub(in crate::app) fn active_tab(&self) -> Option<&DocumentTab> {
         self.pane(self.split.focused).active()
-    }
-
-    pub(super) fn active_tab_mut(&mut self) -> Option<&mut DocumentTab> {
-        let id = self.active_tab_id()?;
-        self.tab_by_id_mut(id)
     }
 
     pub(in crate::app) fn active_tab_id(&self) -> Option<TabId> {
@@ -446,6 +458,7 @@ impl Workspace {
         }
         self.rename_modal.close(cx);
         self.table_modal.close(cx);
+        self.image_folder_modal.close(cx);
         self.tabs_bar.close_list();
         self.outline.update(cx, |view, cx| {
             view.prepare_reset(cx);

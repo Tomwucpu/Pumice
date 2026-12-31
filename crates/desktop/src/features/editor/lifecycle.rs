@@ -7,7 +7,7 @@ use std::{
 
 use gpui::*;
 use pumice_core::{BlockTree, EditOptions, Markdown, Selection};
-use pumice_storage::{EditorSettings, PendingPicture};
+use pumice_storage::EditorSettings;
 
 use super::{
     EditorEvent, EditorView, code_block, picture, reveal, source_reveal,
@@ -100,13 +100,11 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
     pub(super) fn reset_view_for_document_load(
         &mut self,
         path: Option<PathBuf>,
-        pending_pictures: Vec<PendingPicture>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.close_lightbox(window, cx);
         self.doc_path = path;
-        self.pending_pictures = pending_pictures;
         self.hover_tip.reset_for_document();
         self.toc_cache.borrow_mut().take();
         *self.caret_slot.borrow_mut() = None;
@@ -133,14 +131,13 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
     pub fn load_document(
         &mut self,
         path: Option<PathBuf>,
-        pending_pictures: Vec<PendingPicture>,
         text: &str,
         recovered: bool,
         caret: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.reset_view_for_document_load(path, pending_pictures, window, cx);
+        self.reset_view_for_document_load(path, window, cx);
         let block_metrics = self.scale.block_metrics();
         self.editor
             .load(text, recovered, caret, self.markdown_options, &block_metrics);
@@ -186,13 +183,12 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
     pub fn load_prebuilt_document(
         &mut self,
         path: Option<PathBuf>,
-        pending_pictures: Vec<PendingPicture>,
         prebuilt: PrebuiltDocument,
         caret: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.reset_view_for_document_load(path, pending_pictures, window, cx);
+        self.reset_view_for_document_load(path, window, cx);
         let parsed_complete = prebuilt.parsed_complete;
         let prebuilt_width = prebuilt.initial_width;
         self.editor.load_prebuilt(prebuilt, caret);
@@ -271,11 +267,6 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
         self.doc_path = path;
         self.picture.clear_for_path_change();
         self.spawn_all_picture_probes(cx);
-        cx.notify();
-    }
-
-    pub fn set_pending_pictures(&mut self, pictures: Vec<PendingPicture>, cx: &mut Context<Self>) {
-        self.pending_pictures = pictures;
         cx.notify();
     }
 
