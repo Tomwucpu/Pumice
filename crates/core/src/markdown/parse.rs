@@ -1231,7 +1231,7 @@ fn display_indent_cols(prefix: &str) -> usize {
 }
 
 /// 计算嵌套在引用/列表内的围栏代码块正文单行前导需要隐藏的容器前缀字节数。
-pub(super) fn nested_code_line_prefix_len(
+pub(crate) fn nested_code_line_prefix_len(
     line: &str,
     container_quotes: usize,
     open_col: usize,

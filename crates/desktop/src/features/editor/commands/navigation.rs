@@ -3,10 +3,11 @@
 use std::ops::Range;
 
 use gpui::*;
-use pumice_core::{Document, Selection};
+use pumice_core::{Document, MathDelimiter, MathKind, MathSpan, Selection};
 
 use super::super::{
     EditorView, layout, reveal,
+    source_reveal::RevealKind,
     state::{
         code_block_body_lines, code_block_copy_range, is_hidden_fence_line,
         is_hidden_math_fence_line,
@@ -492,6 +493,21 @@ impl EditorView {
                 cx.notify();
                 return;
             }
+        }
+        if !self.editor.source
+            && let Some(formula) = self.math_at(self.editor.selection.head)
+            && formula.delimiter != MathDelimiter::Fence
+            && (formula.kind == MathKind::Display || formula.delimiter == MathDelimiter::Bracket)
+            && let Some(selection) = smart_math_body_selection(
+                &self.editor.doc.snapshot().to_string(),
+                &formula,
+                self.editor.selection,
+            )
+        {
+            self.editor.selection = selection;
+            self.editor.caret_on = true;
+            cx.notify();
+            return;
         }
         table::clear_grid_selection(self);
         self.editor.selection = Selection {
@@ -1060,6 +1076,58 @@ impl EditorView {
         cx.notify();
     }
 
+    /// 删除或换块后，将源码编辑态和展开动画与当前光标处的语法块对齐。
+    pub(super) fn sync_wrapped_source_edits(&mut self, open_entered: bool) {
+        if self.editor.source {
+            return;
+        }
+        let doc = &self.editor.doc;
+        let head = self.editor.selection.head;
+        let contains = |span: &Range<usize>| super::super::doc_span_contains_caret(doc, span, head);
+        let prev_math = self.math.edit;
+        let math = self.math_at(head).filter(|formula| contains(&formula.range));
+        self.math.edit = math
+            .map(|formula| (formula.kind, formula.range.start))
+            .filter(|&edit| prev_math == Some(edit) || (open_entered && edit.0 == MathKind::Display))
+            .or_else(|| self.empty_inline_math().and(prev_math));
+
+        self.diagram.edit = self
+            .mermaid_block_at(head)
+            .filter(|block| contains(&block.range))
+            .map(|block| block.range.start)
+            .filter(|start| open_entered || self.diagram.edit == Some(*start));
+        self.html.edit = self
+            .html_block_at(head)
+            .filter(|block| contains(&block.range))
+            .map(|block| block.range.start)
+            .filter(|start| open_entered || self.html.edit == Some(*start));
+        if self.html.caret_in_preview != self.html.edit {
+            self.html.caret_in_preview = None;
+        }
+
+        self.source_reveals
+            .borrow_mut()
+            .retain_sources(|kind, start| match kind {
+                RevealKind::Math => self
+                    .math_by_start(start)
+                    .is_some_and(|formula| formula.kind == MathKind::Display),
+                RevealKind::Mermaid => self
+                    .mermaid_block_by_start(start)
+                    .is_some_and(|block| block.range.start == start),
+                RevealKind::Html => self.html_block_by_start(start).is_some(),
+                RevealKind::Picture => true,
+            });
+        self.sync_source_reveals_for(
+            RevealKind::Math,
+            self.math
+                .edit
+                .filter(|(kind, _)| *kind == MathKind::Display)
+                .map(|(_, start)| start),
+        );
+        self.sync_source_reveals_for(RevealKind::Mermaid, self.diagram.edit);
+        self.sync_source_reveals_for(RevealKind::Html, self.html.edit);
+    }
+
     pub(in super::super) fn erase(&mut self, forward: bool, cx: &mut Context<Self>) {
         if self.readonly {
             return;
@@ -1103,12 +1171,20 @@ impl EditorView {
         if self.erase_in_html_preview(forward, false, cx) {
             return;
         }
-        if !self.editor.source && !self.editor.is_large_plain_mode() {
+        if self.collapsed_html_selection_edit(&range).is_some() {
+            self.replace(range, "", cx);
+            self.sync_wrapped_source_edits(false);
+            return;
+        }
+        if !self.editor.source
+            && !self.editor.is_large_plain_mode()
+            && let Some(syntax) = self.editor.analysis()
+        {
             let text = self.editor.doc.snapshot().to_string();
             if let Some(plan) = pumice_core::plan_erase_with(
                 &text,
                 self.editor.selection,
-                &self.editor.parsed,
+                syntax,
                 forward,
                 self.effective_edit_options(),
             ) {
@@ -1126,67 +1202,17 @@ impl EditorView {
                         || plan.expand_owner.is_some()
                 };
                 if is_custom {
-                    let moved_only = plan.range.is_empty() && plan.replacement.is_empty();
-                    let next_head = plan.selection.head;
                     self.apply_plan(plan, cx);
-                    // 退格进入上方表格/公式块/HTML 块时同步对应编辑态，避免光标留在隐藏行。
-                    table::sync_table_after_selection_change(self);
                     if !self.table.is_active() {
-                        if let Some(formula) = self.math_at(next_head)
-                            && formula.kind == pumice_core::MathKind::Display
-                        {
-                            self.math.edit = Some((formula.kind, formula.range.start));
-                            self.sync_source_reveals_for(
-                                super::super::source_reveal::RevealKind::Math,
-                                Some(formula.range.start),
-                            );
-                        } else if let Some(html_start) =
-                            self.html_block_at(next_head).map(|h| h.range.start)
-                        {
-                            self.html.edit = Some(html_start);
-                            self.sync_source_reveals_for(
-                                super::super::source_reveal::RevealKind::Html,
-                                Some(html_start),
-                            );
-                        }
-                        if moved_only {
-                            self.normalize_live_caret();
-                        }
+                        self.normalize_live_caret();
                     }
+                    self.sync_wrapped_source_edits(!self.table.is_active());
                     cx.notify();
                     return;
                 }
             }
         }
         if range.is_empty() {
-            if !forward
-                && !self.editor.source
-                && let Some(syntax) = self.editor.analysis()
-                && let Some(block) = syntax.code_block_at(range.start)
-                && block.fenced
-            {
-                let doc = &self.editor.doc;
-                let cur_line = doc.line_at(range.start);
-                let first_body_line = doc.line_at(block.content.start);
-                let cur_ls = doc.line_start(cur_line);
-                let cur_le = doc.line_end(cur_line);
-                let at_first_body_start = range.start == block.content.start
-                    || (cur_line == first_body_line
-                        && range.start == syntax.code_line_content_start(block, cur_ls, cur_le));
-                if at_first_body_start
-                    && syntax.is_single_empty_code_body(block, &doc.slice(block.content.clone()))
-                {
-                    let full_start = block.range.start;
-                    let full_end = block.close_line.as_ref().map_or(block.range.end, |c| c.end);
-                    self.replace_with_selection(
-                        full_start..full_end,
-                        "",
-                        Selection::caret(full_start),
-                        cx,
-                    );
-                    return;
-                }
-            }
             if !forward && !self.editor.source {
                 let doc = &self.editor.doc;
                 let line = doc.line_at(range.start);
@@ -1256,6 +1282,7 @@ impl EditorView {
         }
         if !self.editor.source {
             table::sync_table_after_selection_change(self);
+            self.sync_wrapped_source_edits(false);
         }
     }
 
@@ -1312,28 +1339,52 @@ impl EditorView {
             self.replace(range, "", cx);
             if !self.editor.source {
                 table::sync_table_after_selection_change(self);
+                self.sync_wrapped_source_edits(false);
             }
             return;
         }
-        if self.editor.source {
+        let syntax = self.editor.analysis().filter(|_| {
+            !self.editor.source && !self.editor.is_large_plain_mode()
+        });
+        let Some(syntax) = syntax else {
             let target = self.editor.doc.word_boundary(range.start, forward);
             let del = target.min(range.start)..target.max(range.start);
             if !del.is_empty() {
                 self.replace(del, "", cx);
             }
             return;
-        }
+        };
         let text = self.editor.doc.snapshot().to_string();
         if let Some(plan) = pumice_core::plan_erase_word_with(
             &text,
             self.editor.selection,
-            &self.editor.parsed,
+            syntax,
             forward,
             self.effective_edit_options(),
         ) {
             self.apply_plan(plan, cx);
+            if !self.table.is_active() {
+                self.normalize_live_caret();
+            }
+            self.sync_wrapped_source_edits(!self.table.is_active());
+            cx.notify();
         }
     }
+}
+
+fn smart_math_body_selection(
+    text: &str,
+    formula: &MathSpan,
+    selection: Selection,
+) -> Option<Selection> {
+    let body = pumice_core::display_math_body_range(text, formula);
+    (!body.is_empty()
+        && (body.start..=body.end).contains(&selection.head)
+        && selection.range() != body)
+        .then_some(Selection {
+            anchor: body.start,
+            head: body.end,
+        })
 }
 
 enum KeyboardLine {
@@ -1374,9 +1425,32 @@ fn table_at_keyboard_landing<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{KeyboardLine, find_keyboard_line, layout, table_at_keyboard_landing};
-    use pumice_core::{Document, Markdown};
+    use super::{
+        KeyboardLine, find_keyboard_line, layout, smart_math_body_selection,
+        table_at_keyboard_landing,
+    };
+    use pumice_core::{Document, Markdown, MarkdownOptions, Selection};
     use std::collections::HashSet;
+
+    #[test]
+    fn smart_math_select_all_selects_body_once_with_utf8_offsets() {
+        for source in [
+            "$$\n甲 + 乙\n$$",
+            "\\[\n甲 + 乙\n\\]",
+            "\\[甲 + 乙\\]",
+            "> $$\n> 甲 + 乙\n> $$",
+            "> \\[\n> 甲 + 乙\n> \\]",
+        ] {
+            let md = Markdown::parse_live(source, MarkdownOptions::all(), None);
+            let formula = md.math.first().expect(source);
+            let start = source.find('甲').unwrap();
+            let end = source.find('乙').unwrap() + '乙'.len_utf8();
+            let selection =
+                smart_math_body_selection(source, formula, Selection::caret(end)).unwrap();
+            assert_eq!(selection.range(), start..end, "{source}");
+            assert!(smart_math_body_selection(source, formula, selection).is_none());
+        }
+    }
 
     #[test]
     fn keyboard_table_exit_skips_hidden_rows_and_respects_table_source_mode() {

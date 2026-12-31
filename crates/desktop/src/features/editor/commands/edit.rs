@@ -94,28 +94,42 @@ impl EditorView {
         let (range, text, selection_override) = if !bypass_html_selection_guard
             && let Some(block) = self.collapsed_html_selection_edit(&range)
         {
-                let safe_edit = if range == self.editor.selection.range()
-                    && block.start <= range.start
-                    && range.end <= block.end
-                {
+            let safe_edit = (range == self.editor.selection.range())
+                .then(|| {
                     super::super::html_edit::replace_html_selection(
                         &self.editor.doc.slice(block.clone()),
                         range.start - block.start..range.end - block.start,
                         text,
                     )
-                } else {
-                    None
-                };
-                let Some((replacement, caret)) = safe_edit else {
-                    self.reveal_html_edit_selection(block.start, cx);
-                    return;
-                };
+                })
+                .flatten();
+            let Some((replacement, caret)) = safe_edit else {
+                self.reveal_html_edit_selection(block.start, cx);
+                return;
+            };
+            if text.is_empty()
+                && self.html_block_left_empty(block.start, &replacement)
+                && let Some(syntax) = self.editor.analysis()
+            {
+                // 渲染文本删空后，复用块删除规划以清理标签与分隔空行。
+                let source = self.editor.doc.snapshot().to_string();
+                let plan = pumice_core::plan_format_with(
+                    &source,
+                    Selection::caret(block.start),
+                    syntax,
+                    pumice_core::FormatCmd::DeleteBlock,
+                    self.effective_edit_options(),
+                );
+                html_replacement = plan.replacement;
+                (plan.range, html_replacement.as_str(), Some(plan.selection))
+            } else {
                 html_replacement = replacement;
                 let after = Selection::caret(block.start + caret);
                 (block, html_replacement.as_str(), Some(after))
-            } else {
-                (range, text, selection_override)
-            };
+            }
+        } else {
+            (range, text, selection_override)
+        };
         self.typewriter.focus_scroll_suspended = false;
         self.clear_composition(cx);
         self.editor.cancel_scroll_animations();
@@ -607,6 +621,20 @@ impl EditorView {
         let range = self.editor.selection.range();
         // 跨表格边界的非空选区键入（含 `(`/`*`/` ` 等自动配对符号）：优先走结构感知跨表编辑，防止包裹撕裂表格管道符。
         if self.try_apply_cross_table_selection_edit(self.editor.selection, text, cx) {
+            return;
+        }
+        // 跨过包裹结构时先保住围栏，避免单字符自动配对直接包裹源选区。
+        if !self.editor.source
+            && !range.is_empty()
+            && !self.editor.is_large_plain_mode()
+            && let Some(syntax) = self.editor.analysis()
+            && pumice_core::is_wrapped_block_boundary_selection(
+                &self.editor.doc.snapshot().to_string(),
+                self.editor.selection,
+                syntax,
+            )
+            && self.try_apply_selection_erase(self.editor.selection, text, cx)
+        {
             return;
         }
         if let Some((inserted, after)) = self.protect_empty_closed_block_insert(&range, text) {

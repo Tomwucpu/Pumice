@@ -394,7 +394,7 @@ impl MathSpan {
     /// 嵌套块公式的范围从定界符开始，避免把同行列表标记纳入公式块。
     pub fn has_display_container(&self, open_prefix: &str) -> bool {
         self.kind == MathKind::Display
-            && self.delimiter == MathDelimiter::DoubleDollar
+            && matches!(self.delimiter, MathDelimiter::DoubleDollar | MathDelimiter::Bracket)
             && self.range.start == self.open.start
             && !open_prefix.is_empty()
     }

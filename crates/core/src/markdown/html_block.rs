@@ -329,6 +329,13 @@ fn is_raw_text_tag(tag_lower: &str) -> bool {
     matches!(tag_lower, "script" | "style")
 }
 
+/// 这些元素自身可以呈现内容，即使没有子节点也不视为空标签。
+pub fn html_tag_has_own_content(tag: &str) -> bool {
+    ["img", "svg", "hr", "video", "audio", "iframe", "embed", "object", "input"]
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(tag))
+}
+
 /// 匹配行首（剥离容器前缀与可选缩进后）是否满足 Typora `BLOCK_OPEN_REG`。
 fn match_block_open_tag(content: &str) -> Option<String> {
     let bytes = content.as_bytes();
@@ -453,6 +460,8 @@ struct TagScanner<'a> {
     quote: Option<u8>,
     last_non_ws: u8,
     raw_tag: Option<&'static str>,
+    stop_at_root_end: bool,
+    root_end: Option<usize>,
 }
 
 impl<'a> TagScanner<'a> {
@@ -467,6 +476,8 @@ impl<'a> TagScanner<'a> {
             quote: None,
             last_non_ws: 0,
             raw_tag: None,
+            stop_at_root_end: false,
+            root_end: None,
         }
     }
 
@@ -511,6 +522,10 @@ impl<'a> TagScanner<'a> {
                 let gt_rel = content[close_pos + needle_len..].find('>');
                 if let Some(gt) = gt_rel {
                     i = close_pos + needle_len + gt + 1;
+                    if self.stop_at_root_end && self.depth == 0 {
+                        self.root_end = Some(i);
+                        return;
+                    }
                 } else {
                     return;
                 }
@@ -546,6 +561,10 @@ impl<'a> TagScanner<'a> {
                     self.in_tag_is_open_target = false;
                     self.last_non_ws = 0;
                     i += 1;
+                    if self.stop_at_root_end && self.depth == 0 && self.raw_tag.is_none() {
+                        self.root_end = Some(i);
+                        return;
+                    }
                     continue;
                 }
                 if !b.is_ascii_whitespace() {
@@ -648,6 +667,15 @@ impl<'a> TagScanner<'a> {
     }
 }
 
+/// 返回常见块级 HTML 元素的首个完整根节点边界，供选区在相邻根之间拆分。
+pub(crate) fn first_html_root_end(source: &str) -> Option<usize> {
+    let tag = match_block_open_tag(source)?;
+    let mut scanner = TagScanner::new(&tag);
+    scanner.stop_at_root_end = true;
+    scanner.scan_line(source);
+    scanner.root_end
+}
+
 struct ScannedHtmlBlock {
     start_line: usize,
     end_line: usize,
@@ -736,9 +764,13 @@ fn scan_html_block_end(
     for cur in start..lines.len() {
         let body = lines[cur].1;
         let pre = prefixes[cur];
-        let content = &body[pre.content_start..];
+        let content = &body[if cur == start {
+            pre.item_content_start.unwrap_or(pre.content_start)
+        } else {
+            pre.content_start
+        }..];
         // 退出引用、列表容器或遇空行时，当前行留给后面的 Markdown；
-        // 仅对未闭合且同容器内确实存在配对 `</table>` 的表格放行空行。
+        // 编辑器保留空白正文，并继续支持配对表格内部的空行。
         if cur > start {
             let is_same_container_blank =
                 content.is_empty() && pre.quote_depth == open.quote_depth;
@@ -746,6 +778,27 @@ fn scan_html_block_end(
                 return cur - 1;
             }
             if content.is_empty() {
+                // 编辑器清空正文后，保留只含开闭标签及空正文行的合法 HTML 块。
+                if cur == start + 1
+                    && scanner.depth == 1
+                    && !scanner.in_tag
+                    && !scanner.in_comment
+                    && lines[start].1[open.item_content_start.unwrap_or(open.content_start)..]
+                        .trim_end()
+                        .ends_with('>')
+                    && let Some(close) = (cur + 1..lines.len()).find(|&idx| {
+                        !lines[idx].1[prefixes[idx].content_start..].is_empty()
+                            || prefixes[idx].quote_depth != open.quote_depth
+                    })
+                    && belongs_to_html_container(lines[close].1, prefixes[close], open)
+                    && lines[close].1[prefixes[close].content_start..]
+                        .trim_end()
+                        .strip_prefix("</")
+                        .and_then(|close| close.strip_suffix('>'))
+                        .is_some_and(|name| name.trim_end().eq_ignore_ascii_case(tag))
+                {
+                    return close;
+                }
                 if tag == "table"
                     && scanner.depth > 0
                     && last_table_close_line.is_some_and(|last| last > cur)
@@ -817,7 +870,7 @@ pub(super) fn prepare_html_blocks<'a>(
         {
             return None;
         }
-        match_block_open_tag(&lines[idx].1[pre.content_start..])
+        match_block_open_tag(&lines[idx].1[pre.item_content_start.unwrap_or(pre.content_start)..])
     };
 
     let last_table_close_line = source
@@ -845,7 +898,7 @@ pub(super) fn prepare_html_blocks<'a>(
 
         let start_line = line_idx;
         let open_pre = prefixes[start_line];
-        let start = lines[start_line].0 + open_pre.content_start;
+        let start = lines[start_line].0 + open_pre.item_content_start.unwrap_or(open_pre.content_start);
         let mut end_line = scan_html_block_end(
             &lines,
             &prefixes,
@@ -913,7 +966,8 @@ pub(super) fn prepare_html_blocks<'a>(
             let l = blk.start_line;
             let (l_start, body) = lines[l];
             // 掩码时保留引用与全部前导缩进，保证列表项/引用内的 HTML 块不被提前拉回顶层。
-            let p_len = prefixes[l].content_start.min(body.len());
+            let pre = prefixes[l];
+            let p_len = pre.item_content_start.unwrap_or(pre.content_start).min(body.len());
             out.push_str(&body[..p_len]);
             let inner_len = body.len() - p_len;
             if inner_len >= 7 {
@@ -941,7 +995,12 @@ pub(super) fn prepare_html_blocks<'a>(
         } else {
             for l in blk.start_line..=blk.end_line {
                 let (l_start, body) = lines[l];
-                let p_len = prefixes[l].content_start.min(body.len());
+                let pre = prefixes[l];
+                let p_len = if l == blk.start_line {
+                    pre.item_content_start.unwrap_or(pre.content_start)
+                } else {
+                    pre.content_start
+                }.min(body.len());
                 out.push_str(&body[..p_len]);
                 let inner_len = body.len() - p_len;
                 if l == blk.start_line {

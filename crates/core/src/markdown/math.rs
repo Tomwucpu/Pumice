@@ -85,100 +85,91 @@ pub(super) fn prepare<'a>(
         start += line.len();
     }
 
-    // 每个列表项/引用独立配对，避免嵌套结束符吞掉后面的顶层公式。
+    // 将定界符按列表项或引用归组，防止借用其他容器的闭合围栏。
     let mut dollar_lines = Vec::new();
+    let mut bracket_lines = Vec::new();
     let mut containers = containers.into_iter().peekable();
     let mut active_containers: Vec<Span> = Vec::new();
-    if source.contains("$$") {
-        for (index, &(start, line)) in lines.iter().enumerate() {
-            if guard_line == Some(index) || !line.trim_end().ends_with("$$") {
-                continue;
+    for (index, &(start, line)) in lines.iter().enumerate() {
+        let body = line.trim_end_matches([' ', '\t', '\r', '\n']);
+        if guard_line == Some(index)
+            || !(body.ends_with("$$")
+                || (math_opts.latex_delimiters
+                    && (body.ends_with("\\[") || body.ends_with("\\]"))))
+        {
+            continue;
+        }
+        let prefix = crate::list::parse_prefix(body).map_or_else(
+            || body.bytes().take_while(|b| matches!(b, b' ' | b'\t')).count(),
+            |pre| pre.content,
+        );
+        let fence = &body[prefix..];
+        if !matches!(fence, "$$" | "\\[" | "\\]") || excluded_at(start + prefix) {
+            continue;
+        }
+        let delimiter = start + prefix..start + prefix + 2;
+        while active_containers.last().is_some_and(|range| range.end <= delimiter.start) {
+            active_containers.pop();
+        }
+        while containers.peek().is_some_and(|range| range.start <= delimiter.start) {
+            let range = containers.next().unwrap();
+            if range.end > delimiter.start {
+                active_containers.push(range);
             }
-            let body = line.trim_end_matches([' ', '\t', '\r', '\n']);
-            let prefix = crate::list::parse_prefix(body).map_or_else(
-                || body.bytes().take_while(|b| matches!(b, b' ' | b'\t')).count(),
-                |pre| pre.content,
-            );
-            if &body[prefix..] != "$$" || excluded_at(start + prefix) {
-                continue;
+        }
+        // 没有容器前缀的正文行可能被 CommonMark 当作懒续行，独占该行的围栏仍属于顶层。
+        let owner = active_containers
+            .last()
+            .filter(|_| prefix > 0)
+            .map(|range| range.start);
+        if owner.is_none() && (prefix > 3 || !body[..prefix].bytes().all(|b| b == b' ')) {
+            continue;
+        }
+        match fence {
+            "$$" => dollar_lines.push((index, delimiter, owner)),
+            "\\[" | "\\]" if math_opts.latex_delimiters => {
+                bracket_lines.push((index, delimiter, owner, fence == "\\["));
             }
-            let delimiter = start + prefix..start + prefix + 2;
-            while active_containers.last().is_some_and(|range| range.end <= delimiter.start) {
-                active_containers.pop();
-            }
-            while containers.peek().is_some_and(|range| range.start <= delimiter.start) {
-                let range = containers.next().unwrap();
-                if range.end > delimiter.start {
-                    active_containers.push(range);
-                }
-            }
-            let owner = active_containers.last().map(|range| range.start);
-            if owner.is_none() && dollar_fence(start, line).is_none() {
-                continue;
-            }
-            dollar_lines.push((index, delimiter, owner));
+            _ => {}
         }
     }
-    let mut next_in_container = HashMap::new();
-    let mut dollar_pairs = HashMap::new();
+    let mut display_pairs = HashMap::new();
+    let mut next_dollar = HashMap::new();
     for (index, open, owner) in dollar_lines.into_iter().rev() {
-        if let Some((close_line, close)) = next_in_container.insert(owner, (index, open.clone())) {
-            dollar_pairs.insert(index, (close_line, open, close, owner.is_some()));
+        if let Some((close_line, close)) = next_dollar.insert(owner, (index, open.clone())) {
+            display_pairs.insert(index, (close_line, open, close, owner, MathDelimiter::DoubleDollar));
+        }
+    }
+    let mut next_bracket_close: HashMap<Option<usize>, (usize, Span)> = HashMap::new();
+    for (index, fence, owner, opening) in bracket_lines.into_iter().rev() {
+        if opening {
+            if let Some((close_line, close)) = next_bracket_close.get(&owner) {
+                display_pairs.insert(index, (*close_line, fence, close.clone(), owner, MathDelimiter::Bracket));
+            }
+        } else {
+            next_bracket_close.insert(owner, (index, fence));
         }
     }
 
     let mut math = Vec::new();
     let mut line_index = 0;
-    let mut no_more_bracket_close = false;
     while let Some(&(start, line)) = lines.get(line_index) {
         if guard_line == Some(line_index) {
             line_index += 1;
             continue;
         }
-        if let Some((close_line, open, close, nested)) = dollar_pairs.remove(&line_index) {
+        if let Some((close_line, open, close, owner, delimiter)) = display_pairs.remove(&line_index) {
             line_index = close_line;
             let end =
                 lines[line_index].0 + lines[line_index].1.trim_end_matches(['\r', '\n']).len();
             math.push(MathSpan {
-                range: if nested { open.start } else { start }..end,
+                range: if owner.is_some() { open.start } else { start }..end,
                 content: start + line.len()..lines[line_index].0,
                 open,
                 close,
                 kind: MathKind::Display,
-                delimiter: MathDelimiter::DoubleDollar,
+                delimiter,
             });
-        } else if math_opts.latex_delimiters
-            && let Some(open) = bracket_open_fence(start, line)
-        {
-            if !no_more_bracket_close && !excluded_at(open.start) {
-                if let Some((relative, close)) = lines[line_index + 1..]
-                    .iter()
-                    .enumerate()
-                    .find_map(|(i, &(start, line))| {
-                        if guard_line == Some(line_index + 1 + i) {
-                            return None;
-                        }
-                        bracket_close_fence(start, line)
-                            .filter(|r| !excluded_at(r.start))
-                            .map(|range| (i, range))
-                    })
-                {
-                    line_index += relative + 1;
-                    let end = lines[line_index].0
-                        + lines[line_index].1.trim_end_matches(['\r', '\n']).len();
-                    math.push(MathSpan {
-                        range: start..end,
-                        content: start + line.len()..lines[line_index].0,
-                        open,
-                        close,
-                        kind: MathKind::Display,
-                        delimiter: MathDelimiter::Bracket,
-                    });
-                } else {
-                    // 后续已无合法 `\]` 闭合围栏，避免多个未闭合 `\[` 重复扫至 EOF 退化为 O(N^2)。
-                    no_more_bracket_close = true;
-                }
-            }
         } else if math_opts.latex_delimiters
             && let Some(formula) = scan_single_line_bracket(line, start, &excluded)
         {
@@ -271,24 +262,6 @@ pub(super) fn prepare<'a>(
         Cow::Owned(String::from_utf8(masked).expect("公式掩码必须保留 UTF-8")),
         math,
     )
-}
-
-fn dollar_fence(start: usize, line: &str) -> Option<Span> {
-    let prefix = line.bytes().take_while(|byte| *byte == b' ').count();
-    (prefix <= 3 && line[prefix..].trim_end_matches([' ', '\t', '\r', '\n']) == "$$")
-        .then_some(start + prefix..start + prefix + 2)
-}
-
-fn bracket_open_fence(start: usize, line: &str) -> Option<Span> {
-    let prefix = line.bytes().take_while(|byte| *byte == b' ').count();
-    (prefix <= 3 && line[prefix..].trim_end_matches([' ', '\t', '\r', '\n']) == "\\[")
-        .then_some(start + prefix..start + prefix + 2)
-}
-
-fn bracket_close_fence(start: usize, line: &str) -> Option<Span> {
-    let prefix = line.bytes().take_while(|byte| *byte == b' ').count();
-    (prefix <= 3 && line[prefix..].trim_end_matches([' ', '\t', '\r', '\n']) == "\\]")
-        .then_some(start + prefix..start + prefix + 2)
 }
 
 fn preceding_backslashes(s: &str, pos: usize) -> usize {
@@ -1220,6 +1193,38 @@ mod tests {
         let md = Markdown::parse(text);
         assert_eq!(md.math.len(), 1);
         assert_eq!(&text[md.math[0].content.clone()], "z\n");
+    }
+
+    #[test]
+    fn nested_bracket_displays_keep_container_scope() {
+        for (source, expected_depth, quote_depth) in [
+            (r"- \[", 1, 0),
+            (r"  \[", 1, 0),
+            (r"> \[", 0, 1),
+            (r"> - \[", 1, 1),
+        ] {
+            let text = match source {
+                r"  \[" => "- 项目\n\n  \\[\n  中文\n  \\]".to_owned(),
+                r"> \[" => format!("{source}\r\n> 中文\r\n> \\]"),
+                r"> - \[" => format!("{source}\n>   中文\n>   \\]"),
+                _ => format!("{source}\n  中文\n  \\]"),
+            };
+            let text = format!("{text}\n\n\\[\n另一个公式\n\\]");
+            let md = Markdown::parse_live(&text, MarkdownOptions::all(), None);
+            assert_eq!(md.math.len(), 2, "{text:?}");
+            let formula = &md.math[0];
+            assert_eq!(formula.kind, MathKind::Display);
+            assert_eq!(md.item_depth(formula.open.start), expected_depth);
+            assert_eq!(md.quote_depth(formula.open.start), quote_depth);
+            assert_eq!(formula.tex_in(&text).trim_end(), "中文");
+            assert_eq!(&text[md.math[1].content.clone()], "另一个公式\n");
+        }
+
+        // 不完整的引用与列表公式不能借用其他容器的闭合标记。
+        let mixed = "- \\[\n  x\n- \\]\n\n> \\[\n> y\n\n\\[\nz\n\\]";
+        let md = Markdown::parse_live(mixed, MarkdownOptions::all(), None);
+        assert_eq!(md.math.len(), 1, "{:?}", md.math);
+        assert_eq!(&mixed[md.math[0].content.clone()], "z\n");
     }
 
     #[test]

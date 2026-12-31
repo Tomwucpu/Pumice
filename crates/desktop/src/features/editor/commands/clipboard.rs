@@ -68,7 +68,8 @@ impl EditorView {
             }
         }
 
-        let (copy_range, del_range) = if !range.is_empty() {
+        let line_wise = range.is_empty();
+        let (copy_range, del_range) = if !line_wise {
             (range.clone(), range)
         } else if self.editor_settings.line_wise_copy_cut {
             let doc = &self.editor.doc;
@@ -131,6 +132,25 @@ impl EditorView {
 
         cx.write_to_clipboard(ClipboardItem::new_string(payload));
         if cut {
+            if line_wise
+                && !self.editor.source
+                && !self.editor.is_large_plain_mode()
+                && let Some(syntax) = self.editor.analysis()
+                && let Some(plan) = pumice_core::plan_empty_wrapped_block_at(
+                    &self.editor.doc.snapshot().to_string(),
+                    syntax,
+                    self.editor.selection.head,
+                    &self.effective_edit_options(),
+                )
+            {
+                // 空块的整行剪切移除整个包裹，非空块仍剪切正文行。
+                self.apply_plan(plan, cx);
+                if !self.table.is_active() {
+                    self.normalize_live_caret();
+                }
+                self.sync_wrapped_source_edits(false);
+                return;
+            }
             let cut_sel = Selection {
                 anchor: del_range.start,
                 head: del_range.end,
@@ -144,6 +164,7 @@ impl EditorView {
                 Selection::caret(del_range.start),
                 cx,
             );
+            self.sync_wrapped_source_edits(false);
         }
     }
 
@@ -174,7 +195,9 @@ impl EditorView {
             return;
         }
         let range = self.editor.selection.range();
-        if let Some(block) = self.collapsed_html_selection_edit(&range) {
+        if cmd != pumice_core::FormatCmd::DeleteBlock
+            && let Some(block) = self.collapsed_html_selection_edit(&range)
+        {
             self.reveal_html_edit_selection(block.start, cx);
             return;
         }
@@ -210,7 +233,12 @@ impl EditorView {
         } else {
             &self.editor.parsed
         };
-        let plan = pumice_core::plan_format_with(
+        let planner = if self.editor.source {
+            pumice_core::plan_format_in_source_with
+        } else {
+            pumice_core::plan_format_with
+        };
+        let plan = planner(
             &text,
             self.editor.selection,
             md,
@@ -296,13 +324,10 @@ impl EditorView {
                     | pumice_core::FormatCmd::Paragraph
                     | pumice_core::FormatCmd::DeleteBlock
             ) {
-                let still_in_display_math = self
-                    .math_at(head)
-                    .is_some_and(|f| f.kind == pumice_core::MathKind::Display);
-                if !still_in_display_math {
-                    self.math.edit = None;
-                    self.sync_source_reveals_for(super::super::source_reveal::RevealKind::Math, None);
+                if !self.table.is_active() {
+                    self.normalize_live_caret();
                 }
+                self.sync_wrapped_source_edits(false);
             }
         }
         self.editor.focus.focus(window);
@@ -633,6 +658,10 @@ impl EditorView {
                 cx.emit(EditorEvent::PasteImage(image.bytes().to_vec()));
             } else if let Some(text) = data.text() {
                 let sel_range = self.editor.selection.range();
+                if self.editor.source {
+                    self.replace(sel_range, &text, cx);
+                    return;
+                }
                 if let Some(span) = self.active_cell_span_containing(&sel_range) {
                     let range = sel_range.start.clamp(span.start, span.end)
                         ..sel_range.end.clamp(span.start, span.end);
@@ -652,11 +681,8 @@ impl EditorView {
                     self.replace_selection_in_single_table(table_range, sel_range, &text, cx);
                     return;
                 }
-                if self.try_apply_cross_table_selection_edit(self.editor.selection, &text, cx) {
-                    return;
-                }
-                if self.collapsed_html_selection_edit(&sel_range).is_some() {
-                    self.replace(sel_range, &text, cx);
+                // 有选区时优先完成结构感知覆写，再处理正文粘贴的自动格式。
+                if self.try_apply_selection_erase(self.editor.selection, &text, cx) {
                     return;
                 }
                 if let Some((inserted, after)) =
@@ -685,12 +711,9 @@ impl EditorView {
                     .tables
                     .iter()
                     .any(|t| pumice_core::span_contains_caret(&doc, t, at));
-                let in_prose = !self.editor.source
-                    && !in_inline_code
-                    && !in_table
-                    && !pumice_core::is_in_literal_or_hr(&doc, &self.editor.parsed, at);
-                let skip_web = in_inline_code
-                    || pumice_core::is_in_literal_or_hr(&doc, &self.editor.parsed, at);
+                let in_literal = pumice_core::is_in_literal_or_hr(&doc, &self.editor.parsed, at);
+                let in_prose = !in_inline_code && !in_table && !in_literal;
+                let skip_web = in_inline_code || in_literal;
                 self.apply_plan(
                     pumice_core::plan_paste_in_prose_with(
                         &doc,

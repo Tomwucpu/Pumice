@@ -5,8 +5,8 @@ use std::ops::Range;
 pub use pulldown_cmark::Alignment;
 
 use crate::{
-    EditPlan, FormatCmd, Markdown, MarkdownOptions, Selection, markdown_to_html, plain_text_slice,
-    plan_format, table_to_clipboard_html,
+    EditOptions, EditPlan, FormatCmd, Markdown, MarkdownOptions, Selection, markdown_to_html,
+    plain_text_slice, plan_format, plan_wrapped_block_selection_edit, table_to_clipboard_html,
 };
 
 /// 单单元格安全编辑补丁（支持最简表格最小改动保活、欠列行补齐与格尾反斜杠防护）。
@@ -1136,6 +1136,10 @@ pub fn plan_cross_table_selection_edit(
     let last_tbl = hit_tables.last()?;
     let starts_in_first = first_tbl.start < s && s < first_tbl.end;
     let ends_in_last = last_tbl.start < e && e < last_tbl.end;
+    let opts = EditOptions::default();
+    let edit_wrapped = |anchor, head, insertion: &str| {
+        plan_wrapped_block_selection_edit(text, Selection { anchor, head }, md, &opts, insertion)
+    };
 
     // 辅助：清理表格中某段选区（允许返回原表，如选区仅擦过外侧竖线未触及单元格）。
     let clean_table_range = |tbl: &Range<usize>, range: Range<usize>, repl: &str| -> (String, Option<usize>) {
@@ -1162,6 +1166,28 @@ pub fn plan_cross_table_selection_edit(
         let t_line_start = text[..t.start].rfind('\n').map_or(0, |i| i + 1);
         let t_prefix = &text[t_line_start..t.start];
         let (cleaned_tbl, _) = clean_table_range(t, t.start..e, "");
+
+        // 表前选区可能始于隐藏围栏的正文，先重建该端，再接上清理过的表格。
+        if let Some(mut plan) = edit_wrapped(s, t_line_start, insert_text)
+            && plan.range.end == t_line_start
+        {
+            let (remaining, trailing) =
+                count_preceding_newlines(&plan.replacement, plan.replacement.len(), 2);
+            let (_, leading) = if remaining == 0 {
+                count_preceding_newlines(text, plan.range.start, 2 - trailing)
+            } else {
+                (0, 0)
+            };
+            if !plan.replacement.is_empty() || plan.range.start != 0 {
+                plan.replacement.push_str(&nl.repeat(2 - trailing - leading));
+            } else {
+                plan.selection = Selection::caret(t_prefix.len() + first_cell_offset_in(&cleaned_tbl));
+            }
+            plan.range.end = t.end;
+            plan.replacement.push_str(t_prefix);
+            plan.replacement.push_str(&cleaned_tbl);
+            return Some(plan);
+        }
 
         let s_at_line_start = s == 0 || text[..s].ends_with('\n');
         let keep_prefix_block = !insert_text.is_empty() || !s_at_line_start;
@@ -1202,6 +1228,9 @@ pub fn plan_cross_table_selection_edit(
             .is_some_and(|parsed| parsed.is_empty());
         if becomes_empty {
             let t_line_start = text[..t.start].rfind('\n').map_or(0, |i| i + 1);
+            if let Some(plan) = edit_wrapped(t_line_start, e, insert_text) {
+                return Some(plan);
+            }
             let mut del_start = t_line_start;
             let mut del_end = e;
             if insert_text.is_empty() {
@@ -1240,6 +1269,29 @@ pub fn plan_cross_table_selection_edit(
 
         let (updated_tbl, maybe_caret) = clean_table_range(t, s..t.end, insert_text);
         let next_caret = maybe_caret.unwrap_or(s);
+        let table_end = text[..t.end].trim_end_matches(['\r', '\n']).len();
+        // 表后选区切入包裹块时，先重建其边界，再与表格合成一次替换。
+        if let Some(plan) = edit_wrapped(table_end, e, "")
+            && plan.range.start == table_end
+        {
+            let mut replacement = updated_tbl.trim_end_matches(['\r', '\n']).to_owned();
+            let (_, separator) = count_following_newlines(&plan.replacement, 0, 2);
+            let (_, following) = if plan.replacement.is_empty() {
+                count_following_newlines(text, plan.range.end, 2 - separator)
+            } else {
+                (0, 0)
+            };
+            if !plan.replacement.trim().is_empty() || !text[plan.range.end..].trim().is_empty() {
+                replacement.push_str(&nl.repeat(2 - separator - following));
+            }
+            replacement.push_str(&plan.replacement);
+            return Some(EditPlan {
+                range: t.start..plan.range.end,
+                replacement,
+                selection: Selection::caret(next_caret),
+                expand_owner: None,
+            });
+        }
         let e_line_end = text[e..].find('\n').map_or(text.len(), |i| e + i);
         let rest_on_e_line = text[e..e_line_end].trim_end_matches('\r');
         let tail = &text[t.end..e];

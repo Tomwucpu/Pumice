@@ -3,6 +3,7 @@
 use super::{
     EditOptions, EditPlan, edit, effective_newline, inline::plain_text_slice,
     next_line_is_non_empty, noop, plan_visible_blank_paragraph_before, replace, wrap,
+    wrapped_block::{plan_delete_wrapped_block, wrapped_block_at},
 };
 use crate::list::ops::{plan_item_split_paragraph_after, plan_list_format_toggle};
 use crate::{
@@ -992,6 +993,14 @@ fn plan_insert_paragraph_after(
 }
 
 fn plan_delete_block(text: &str, md: &Markdown, at: usize, nl: &str) -> EditPlan {
+    // 优先删除光标命中的包裹块，以保留它所在的列表项或引用容器。
+    if let Some(block) = wrapped_block_at(text, md, at) {
+        return plan_delete_wrapped_block(text, md, &block, nl, false);
+    }
+    plan_delete_top_block(text, md, at, nl)
+}
+
+fn plan_delete_top_block(text: &str, md: &Markdown, at: usize, nl: &str) -> EditPlan {
     let block = enclosing_top_block_range(text, md, at);
     let has_before = block.start > 0;
     let tail_after = &text[block.end..];
@@ -1087,6 +1096,25 @@ fn empty_delim_pair_range(
 /// 优先编辑光标所在的语法元素，命令产生的文本与选区一起进入撤销历史。
 pub fn plan_format(text: &str, sel: Selection, md: &Markdown, cmd: FormatCmd) -> EditPlan {
     plan_format_with(text, sel, md, cmd, EditOptions::default())
+}
+
+/// 源码模式的显式格式化命令沿用顶层块定位。
+pub fn plan_format_in_source_with(
+    text: &str,
+    sel: Selection,
+    md: &Markdown,
+    cmd: FormatCmd,
+    opts: EditOptions,
+) -> EditPlan {
+    if cmd == FormatCmd::DeleteBlock {
+        return plan_delete_top_block(
+            text,
+            md,
+            sel.range().start.min(text.len()),
+            effective_newline(text, opts.default_line_ending),
+        );
+    }
+    plan_format_with(text, sel, md, cmd, opts)
 }
 
 /// 按给定编辑选项（缩进、对齐、默认换行符）规划格式化命令。
@@ -1653,6 +1681,49 @@ mod tests {
         let (out, sel) = apply("| A | B |\n| --- | --- |\n| 1 | 2 |", Selection::caret(4), FormatCmd::DeleteBlock);
         assert_eq!(out, "");
         assert_eq!(sel, Selection::caret(0));
+    }
+
+    #[test]
+    fn delete_block_preserves_the_enclosing_list_or_quote() {
+        for (text, expected) in [
+            ("- ```rust\n  正文\n  ```\n- 次项", "- \n- 次项"),
+            ("- 保留\n\n  $$\n  正文\n  $$\n\n- 次项", "- 保留\n\n- 次项"),
+            ("> - \\[\n>   正文\n>   \\]", "> - "),
+            (
+                "> 保留\n>\n> ```mermaid\n> 正文\n> ```\n>\n> 末尾",
+                "> 保留\n>\n> 末尾",
+            ),
+            ("> <div>\n> 正文\n> </div>", "> "),
+        ] {
+            let at = text.find("正文").unwrap();
+            let (output, caret) = apply_live(text, Selection::caret(at), FormatCmd::DeleteBlock);
+            assert_eq!(output, expected, "{text:?}");
+            assert!(output.is_char_boundary(caret.head));
+            let parsed = Markdown::parse_live(&output, crate::MarkdownOptions::all(), None);
+            assert!(parsed.code_blocks.is_empty());
+            assert!(parsed.pending_fences.is_empty());
+            assert!(parsed.math.is_empty());
+            assert!(parsed.html_blocks.is_empty());
+            assert!(parsed.inline_spans.is_empty());
+            assert!(!parsed.items.is_empty() || !parsed.quotes.is_empty());
+        }
+    }
+
+    #[test]
+    fn delete_block_in_source_keeps_explicit_top_level_command() {
+        let text = "- 保留\n\n  ```\n  正文\n  ```\n\n下段";
+        let caret = Selection::caret(text.find("正文").unwrap());
+        let md = Markdown::parse(text);
+        let plan = plan_format_in_source_with(
+            text,
+            caret,
+            &md,
+            FormatCmd::DeleteBlock,
+            EditOptions::default(),
+        );
+        let mut output = text.to_owned();
+        output.replace_range(plan.range, &plan.replacement);
+        assert_eq!(output, "下段");
     }
 
     #[test]

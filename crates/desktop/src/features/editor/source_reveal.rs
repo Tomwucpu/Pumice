@@ -274,6 +274,11 @@ impl SourceRevealAnimator {
         }
     }
 
+    /// 删除块后立即丢弃失效的动画锚点。
+    pub fn retain_sources(&mut self, mut exists: impl FnMut(RevealKind, usize) -> bool) {
+        self.entries.retain(|&(kind, start), _| exists(kind, start));
+    }
+
     /// 切换文档或切换源码模式时立即清空全部过渡态。
     pub fn clear(&mut self) {
         self.entries.clear();

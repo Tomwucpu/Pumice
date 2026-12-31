@@ -5,6 +5,10 @@ mod enter;
 mod erase;
 mod format;
 mod inline;
+mod wrapped_block;
+
+#[cfg(test)]
+mod wrapped_block_tests;
 
 pub use code_indent::auto_indent_code_block;
 pub use enter::{EnterMode, plan_enter, plan_enter_mode, plan_enter_with};
@@ -12,10 +16,17 @@ pub use erase::{
     plan_backspace, plan_delete, plan_erase, plan_erase_with, plan_erase_word_with,
     plan_selection_erase,
 };
-pub use format::{FormatCmd, is_in_literal_or_hr, plan_format, plan_format_with, span_contains_caret};
+pub use format::{
+    FormatCmd, is_in_literal_or_hr, plan_format, plan_format_in_source_with, plan_format_with,
+    span_contains_caret,
+};
 pub use inline::{
     empty_paragraph_trailing_separator, plain_text_slice, plan_paste, plan_paste_in_prose,
     plan_paste_in_prose_with, plan_text_input, plan_text_input_with,
+};
+pub use wrapped_block::{
+    display_math_body_range, is_wrapped_block_boundary_selection, plan_empty_wrapped_block_at,
+    plan_wrapped_block_selection_edit,
 };
 
 use crate::{

@@ -1087,27 +1087,27 @@ impl EditorView {
         out
     }
 
-    /// 查找本次选区编辑会部分改动的折叠 HTML 块，整块删除仍使用文档编辑路径。
+    /// 只拦截单个折叠 HTML 块内的部分选区，跨块编辑交给文档规划器。
     pub(super) fn collapsed_html_selection_edit(
         &self,
         range: &Range<usize>,
     ) -> Option<Range<usize>> {
         let selected = self.editor.selection.range();
-        if self.editor.source
-            || selected.is_empty()
-            || range.start >= selected.end
-            || selected.start >= range.end
-        {
+        if self.editor.source || range.start >= selected.end || selected.start >= range.end {
             return None;
         }
         self.editor.analysis()?.html_blocks.iter().find_map(|block| {
             let span = &block.range;
             (self.html.edit != Some(span.start)
-                && range.start < span.end
-                && span.start < range.end
-                && (span.start < range.start || range.end < span.end))
+                && is_partial_html_selection(span, &selected)
+                && is_partial_html_selection(span, range))
                 .then(|| span.clone())
         })
+    }
+
+    pub(super) fn html_block_left_empty(&self, start: usize, source: &str) -> bool {
+        let depth = html_quote_depth(&self.editor.doc, start);
+        html_has_only_empty_tags(&strip_html_quote_prefixes(source, depth, true))
     }
 
     /// 当一次编辑超出渲染文本能安全替换的范围时，保留选区并显示它覆盖的源码。
@@ -2041,6 +2041,26 @@ fn html_block_at_caret(blocks: &[HtmlBlock], offset: usize) -> Option<&HtmlBlock
     (offset <= block.range.end).then_some(block)
 }
 
+fn is_partial_html_selection(span: &Range<usize>, selection: &Range<usize>) -> bool {
+    !selection.is_empty()
+        && span.start <= selection.start
+        && selection.end <= span.end
+        && selection != span
+}
+
+/// 删除可见文本后仍有媒体、分割线或源码文本的 HTML 块需要保留。
+fn html_has_only_empty_tags(source: &str) -> bool {
+    fn empty(nodes: &[HtmlNode]) -> bool {
+        nodes.iter().all(|node| match node {
+            HtmlNode::Text(text) => text.text.trim().is_empty(),
+            HtmlNode::Element(element) => {
+                !pumice_core::html_tag_has_own_content(&element.tag) && empty(&element.children)
+            }
+        })
+    }
+    parse_html_fragment(source).is_ok_and(|tree| empty(&tree.nodes))
+}
+
 pub(super) fn html_error_text(message: String, theme: Theme) -> AnyElement {
     div()
         .w_full()
@@ -2055,8 +2075,32 @@ mod tests {
     use pumice_core::HtmlBlock;
 
     use super::{
-        html_block_at_caret, html_selection_plain_text, parse_html_fragment, replace_html_selection,
+        html_block_at_caret, html_has_only_empty_tags, html_selection_plain_text,
+        is_partial_html_selection, parse_html_fragment, replace_html_selection,
     };
+
+    #[test]
+    fn collapsed_html_guard_only_accepts_partial_selections_inside_one_block() {
+        let block = 5..40;
+        assert!(is_partial_html_selection(&block, &(5..20)));
+        assert!(is_partial_html_selection(&block, &(20..40)));
+        for range in [4..20, 20..41, 4..41, 5..40, 20..20] {
+            assert!(!is_partial_html_selection(&block, &range));
+        }
+    }
+
+    #[test]
+    fn removing_last_rendered_html_text_distinguishes_empty_tags_and_media() {
+        for (source, empty) in [
+            ("<div><strong>正文</strong></div>", true),
+            ("<div><strong>正文</strong><img src='a.png'></div>", false),
+            ("<div><strong>正文</strong><hr></div>", false),
+        ] {
+            let start = source.find("正文").unwrap();
+            let (after, _) = replace_html_selection(source, start..start + "正文".len(), "").unwrap();
+            assert_eq!(html_has_only_empty_tags(&after), empty, "{after}");
+        }
+    }
 
     fn svg_key(raw: &str) -> super::HtmlSvgKey {
         super::HtmlSvgKey {

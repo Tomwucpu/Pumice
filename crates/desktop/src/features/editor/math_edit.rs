@@ -281,9 +281,6 @@ fn tex_uses_eq_ref(tex: &str) -> bool {
 /// 渲染键和异步完成回调使用同一份去除容器前缀的 TeX。
 fn formula_tex(doc: &Document, formula: &MathSpan) -> String {
     let body = doc.slice(formula.content.clone());
-    if formula.kind != MathKind::Display || formula.delimiter != MathDelimiter::DoubleDollar {
-        return body;
-    }
     let start = doc.line_start(doc.line_at(formula.open.start));
     let prefix = doc.slice(start..formula.open.start);
     match formula.display_tex(&prefix, &body) {

@@ -6,6 +6,10 @@ use super::{
     EditOptions, EditPlan, apply_renumber_tail, count_blank_lines_after, count_blank_lines_before,
     edit, effective_newline, replace,
 };
+use super::wrapped_block::{
+    plan_delete_wrapped_block, plan_erase_adjacent_wrapped_block, plan_inside_wrapped_block_erase,
+    plan_wrapped_block_selection_edit, wrapped_block_at, wrapped_block_at_line_edge,
+};
 use crate::list::ops::{
     plan_collapse_empty_paragraph_between_lists, plan_continuation_backspace,
     plan_convert_item_to_prev_subparagraph, plan_delete_prev_empty_sibling, plan_empty_item_delete,
@@ -33,6 +37,9 @@ pub fn plan_selection_erase(
     if let Some(plan) =
         crate::table::plan_cross_table_selection_edit(text, sel, md, opts.inline_math, insert_text)
     {
+        return Some(plan);
+    }
+    if let Some(plan) = plan_wrapped_block_selection_edit(text, sel, md, &opts, insert_text) {
         return Some(plan);
     }
     list_plan_selection_erase(text, sel, md, opts, insert_text)
@@ -69,44 +76,31 @@ pub fn plan_erase_with(
         }
         return Some(replace(r, ""));
     }
-    if let Some(body) = md.front_matter_body() {
-        let content = &text[body.clone()];
-        let end = body.start
-            + content
-                .strip_suffix("\r\n")
-                .or_else(|| content.strip_suffix('\n'))
-                .unwrap_or(content)
-                .len();
-        if (!forward && at == body.start) || (forward && at == end) {
-            // 空块整体删除；非空块边缘保护隐藏围栏。
-            return Some(if end == body.start {
-                edit(md.front_matter.clone()?, "", 0)
-            } else {
-                edit(at..at, "", at)
-            });
-        }
+    let nl = effective_newline(text, opts.default_line_ending);
+    let wrapped = wrapped_block_at(text, md, at);
+    if let Some(plan) = wrapped
+        .as_ref()
+        .and_then(|block| plan_inside_wrapped_block_erase(text, at, md, block, forward, nl))
+    {
+        return Some(plan);
     }
-    let in_code_block = md
-        .code_block_at(at)
-        .or_else(|| at.checked_sub(1).and_then(|p| md.code_block_at(p)))
-        .is_some_and(|b| {
-            if b.content.is_empty() {
-                b.fenced && b.close_line.is_some() && at == b.content.start
-            } else {
-                b.content.start <= at && at <= b.editable_content_end(text)
-            }
-        });
-    let on_rule = !in_code_block
+    let in_verbatim = wrapped.is_some_and(|block| block.is_verbatim())
+        || md.code_block_at(at).is_some_and(|block| !block.fenced);
+    let on_rule = !in_verbatim
         && md
             .blocks
             .iter()
             .any(|b| b.kind == BlockKind::Rule && b.range.start <= at && at < b.range.end);
     let before = &text[..at];
     let after = &text[at..];
+    // 解析器可能未将空定界符视为公式，仍需从中间一次移除整对。
+    if !in_verbatim && let Some(range) = empty_display_math_pair(before, after) {
+        return Some(replace(range, ""));
+    }
     if !forward {
         // 代码块内部与水平分割线（如 `* * * *` / `***` / `___`）禁用 Markdown 成对符号自动消除，
         // 避免退格一次吞掉两个字符（编辑态 `****` 已被守护掩码，不是 Rule，仍正常成对消除）。
-        if !in_code_block && !on_rule && opts.effective_auto_pair_markdown() {
+        if !in_verbatim && !on_rule && opts.effective_auto_pair_markdown() {
             for (left, right) in [
                 ("**", "**"),
                 ("~~", "~~"),
@@ -214,45 +208,6 @@ pub fn plan_erase_with(
         return Some(p);
     }
     if forward {
-        if let Some(code) = md.code_blocks.iter().find(|b| {
-            b.fenced
-                && b.close_line.is_some()
-                && at >= b.content.start
-                && at <= b.content.end
-        }) {
-            let content_end = code.editable_content_end(text);
-            if at == content_end {
-                if md.is_single_empty_code_body(code, &text[code.content.clone()]) {
-                    return Some(replace(code.range.clone(), ""));
-                }
-                return Some(edit(at..at, "", at));
-            }
-            // 嵌套围栏代码块行尾按前向 Delete：一步删除换行及下一行隐藏容器前缀，防止把隐藏缩进拼入当前行。
-            let cur_ls = before.rfind('\n').map_or(0, |i| i + 1);
-            let cur_raw_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
-            let cur_le = cur_ls + text[cur_ls..cur_raw_end].trim_end_matches('\r').len();
-            if at == cur_le && cur_raw_end < content_end {
-                let next_ls = cur_raw_end + 1;
-                if next_ls <= content_end {
-                    let next_raw_end = text[next_ls..]
-                        .find('\n')
-                        .map_or(text.len(), |i| next_ls + i);
-                    let next_le =
-                        next_ls + text[next_ls..next_raw_end].trim_end_matches('\r').len();
-                    let next_content_start = md.code_line_content_start(code, next_ls, next_le);
-                    if next_content_start > next_ls {
-                        return Some(edit(at..next_content_start, "", at));
-                    }
-                }
-            }
-        }
-        let in_verbatim = in_code_block
-            || md.front_matter.as_ref().is_some_and(|b| b.contains(&at))
-            || md.html_block_at(at).is_some()
-            || md
-                .math
-                .iter()
-                .any(|m| m.kind == crate::MathKind::Display && m.range.start <= at && at <= m.range.end);
         if !in_verbatim {
             // 0. 跨两列表间的唯一可见空段前向删除：收拢合并为同一列表并顺延重排有序编号。
             if let Some(plan) =
@@ -304,7 +259,23 @@ pub fn plan_erase_with(
                         } else {
                             at + nl_len
                         };
-                        // 若删除本空段后紧邻下一块为表格，光标精准落入 `(0, 0)` 单元格正文起点。
+                        // 若删除本空段后紧邻下一块为表格或包裹块，光标精准落入正文起点而非隐藏围栏。
+                        if del_end == scan {
+                            let next_raw_end = text[scan..]
+                                .find('\n')
+                                .map_or(text.len(), |i| scan + i);
+                            let next_line_end =
+                                scan + text[scan..next_raw_end].trim_end_matches('\r').len();
+                            if let Some(block) = wrapped_block_at_line_edge(
+                                text,
+                                md,
+                                &(scan..next_line_end),
+                                true,
+                            ) {
+                                let caret = at + (block.body_range.start - scan);
+                                return Some(edit(at..del_end, "", caret));
+                            }
+                        }
                         if del_end == scan
                             && let Some(tbl) = md.tables.iter().find(|t| {
                                 t.start >= scan
@@ -364,21 +335,67 @@ pub fn plan_erase_with(
                 let next_line = text[next_start..next_raw_end].trim_end_matches('\r');
                 let next_line_end = next_start + next_line.len();
 
-                // 保护不可合并的原子块（代码块 / 表格 / 块级公式 / HTML 块 / FrontMatter）。
+                // Setext 标题正文行尾前向删除：绝不把隐藏下划线 `===`/`---` 拼到标题末尾。
+                if nl_count == 1
+                    && md.setext_underline(next_start)
+                    && let Some(h) = md.headings.iter().find(|h| {
+                        h.underline
+                            .as_ref()
+                            .is_some_and(|ul| ul.start == next_start)
+                    })
+                {
+                    let ul = h.underline.as_ref().unwrap();
+                    let ul_end = ul.end.min(text.len());
+                    let mut after_nl_count = 0usize;
+                    let mut after_scan = ul_end;
+                    while text[after_scan..].starts_with(after_nl) {
+                        after_nl_count += 1;
+                        after_scan += nl_len;
+                    }
+                    if after_scan == text.len() {
+                        return Some(edit(at..at, "", at));
+                    }
+                    if after_nl_count >= 3 {
+                        return Some(edit(ul_end..ul_end + nl_len, "", at));
+                    }
+                    let after_raw_end = text[after_scan..]
+                        .find('\n')
+                        .map_or(text.len(), |i| after_scan + i);
+                    let after_line_end = after_scan
+                        + text[after_scan..after_raw_end]
+                            .trim_end_matches('\r')
+                            .len();
+                    if let Some(plan) = plan_erase_adjacent_wrapped_block(
+                        text,
+                        md,
+                        at,
+                        &(after_scan..after_line_end),
+                        true,
+                        nl,
+                    ) {
+                        return Some(plan);
+                    }
+                    return Some(edit(at..at, "", at));
+                }
+
+                // 紧邻包裹块：空块一步移除，非空块保持保护不撕裂开围栏。
+                if let Some(plan) = plan_erase_adjacent_wrapped_block(
+                    text,
+                    md,
+                    at,
+                    &(next_start..next_line_end),
+                    true,
+                    nl,
+                ) {
+                    return Some(plan);
+                }
+
+                // 缩进代码和表格也不能与相邻段落拼接。
                 let next_is_atomic = md.code_block_at(next_start).is_some()
-                    || md.html_block_at(next_start).is_some()
                     || md
                         .tables
                         .iter()
-                        .any(|t| t.start <= next_start && next_start < t.end)
-                    || md
-                        .math
-                        .iter()
-                        .any(|m| m.kind == crate::MathKind::Display && m.range.start <= next_start && next_start < m.range.end)
-                    || md
-                        .front_matter
-                        .as_ref()
-                        .is_some_and(|f| f.start <= next_start && next_start < f.end);
+                        .any(|t| t.start <= next_start && next_start < t.end);
                 if next_is_atomic {
                     return Some(edit(at..at, "", at));
                 }
@@ -447,6 +464,21 @@ pub fn plan_erase_with(
                     if quote_depth_of(next2_line) == cur_qd
                         && md.alert_on_line(next2_start, next2_raw_end).is_none()
                     {
+                        if let Some(plan) = plan_erase_adjacent_wrapped_block(
+                            text,
+                            md,
+                            at,
+                            &(next2_start..next2_end),
+                            true,
+                            nl,
+                        ) {
+                            return Some(plan);
+                        }
+                        if md.tables.iter().any(|t| {
+                            t.start <= next2_start && next2_start < t.end
+                        }) {
+                            return Some(edit(at..at, "", at));
+                        }
                         if let Some(n2p) = parse_prefix(next2_line) {
                             if !n2p.marker.is_empty() {
                                 if let Some(plan) = plan_forward_delete_into_list_item(
@@ -475,42 +507,8 @@ pub fn plan_erase_with(
         }
     }
     if !forward {
-        let cur_ls = before.rfind('\n').map_or(0, |i| i + 1);
-        let cur_line_no_cr = text[cur_ls..]
-            .split('\n')
-            .next()
-            .unwrap_or("")
-            .trim_end_matches('\r');
-        let cur_le = cur_ls + cur_line_no_cr.len();
-        if let Some(code) = md.code_blocks.iter().find(|b| {
-            b.fenced
-                && b.close_line.is_some()
-                && at >= b.content.start
-                && at <= b.content.end
-        }) {
-            let content_start = md.code_line_content_start(code, cur_ls, cur_le);
-            if at == code.content.start || (cur_ls == code.content.start && at <= content_start) {
-                if md.is_single_empty_code_body(code, &text[code.content.clone()]) {
-                    return Some(replace(code.range.clone(), ""));
-                }
-                return Some(edit(at..at, "", at));
-            }
-            // 嵌套围栏代码块第 2+ 行可见行首按 Backspace：一步同时删除前导换行与本行隐藏容器前缀，
-            // 避免列表/引用隐藏缩进空格导致删除单个空行或合并上一行需要按多次 Backspace。
-            if cur_ls > code.content.start && at <= content_start && content_start > cur_ls {
-                let before_line = &text[..cur_ls];
-                let cut_start = if before_line.ends_with("\r\n") {
-                    cur_ls - 2
-                } else if before_line.ends_with('\n') {
-                    cur_ls - 1
-                } else {
-                    cur_ls
-                };
-                return Some(edit(cut_start..content_start, "", cut_start));
-            }
-        }
-        // 代码块正文内禁用列表/引用/标题前缀剥离及 `\n\n` 双换行合并，退格严格只删单个字素或换行符。
-        if !in_code_block {
+        // 字面块正文内禁用容器前缀剥离和段落合并，只按字素或换行删除。
+        if !in_verbatim {
             // 0. 两列表间唯一可见空段退格：收拢合并为同一列表并顺延重排有序编号。
             if let Some(plan) =
                 plan_collapse_empty_paragraph_between_lists(text, sel, false, opts.clone())
@@ -736,7 +734,44 @@ pub fn plan_erase_with(
                                     if quote_depth_of(prev2_line) >= p.quote_depth()
                                         && !is_pure_quote_blank_line(prev2_line)
                                     {
-                                        // 上方仅余 1 行分隔 `>` + 非空引用段：若后方仍有同层引用内容，保留 1 行分隔并回退到上段末尾。
+                                        // 上方仅余 1 行分隔 `>` + 非空引用段：若为包裹块则删空块或落入块末正文。
+                                        if let Some(block) = wrapped_block_at_line_edge(
+                                            text,
+                                            md,
+                                            &(prev2_start..prev2_end),
+                                            false,
+                                        ) {
+                                            if block.empty {
+                                                return Some(plan_delete_wrapped_block(
+                                                    text, md, &block, nl, true,
+                                                ));
+                                            }
+                                            let has_next_in_quote =
+                                                text.get(line_end..).is_some_and(|rest| {
+                                                    let after_nl = rest
+                                                        .strip_prefix("\r\n")
+                                                        .or_else(|| rest.strip_prefix('\n'))
+                                                        .unwrap_or("");
+                                                    let next_l = after_nl
+                                                        .split('\n')
+                                                        .next()
+                                                        .unwrap_or("")
+                                                        .trim_end_matches('\r');
+                                                    !next_l.is_empty()
+                                                        && quote_depth_of(next_l) >= p.quote_depth()
+                                                });
+                                            let del_start = if has_next_in_quote {
+                                                prev_end
+                                            } else {
+                                                prev2_end
+                                            };
+                                            return Some(edit(
+                                                del_start..line_end,
+                                                "",
+                                                block.body_range.end,
+                                            ));
+                                        }
+                                        // 若后方仍有同层引用内容，保留 1 行分隔并回退到上段末尾。
                                         let has_next_in_quote =
                                             text.get(line_end..).is_some_and(|rest| {
                                                 let after_nl = rest
@@ -757,6 +792,23 @@ pub fn plan_erase_with(
                                         return Some(edit(prev2_end..line_end, "", prev2_end));
                                     }
                                 } else if !is_pure_quote_blank_line(prev_line) {
+                                    if let Some(block) = wrapped_block_at_line_edge(
+                                        text,
+                                        md,
+                                        &(prev_start..prev_end),
+                                        false,
+                                    ) {
+                                        if block.empty {
+                                            return Some(plan_delete_wrapped_block(
+                                                text, md, &block, nl, true,
+                                            ));
+                                        }
+                                        return Some(edit(
+                                            prev_end..line_end,
+                                            "",
+                                            block.body_range.end,
+                                        ));
+                                    }
                                     return Some(edit(prev_end..line_end, "", prev_end));
                                 }
                             }
@@ -766,12 +818,50 @@ pub fn plan_erase_with(
                         }
                     }
                     // 非空引用行正文起点退格（严格对齐 Typora 1.14.18）：
+                    // - 若同层引用上方紧邻引用内包裹块（ListDoc 会将围栏行标为 in_literal 导致 quote_depth 归零），
+                    //   先保护该引用内包裹块，避免误判为首段解除 `>`；
                     // - 仅引用块首段首行解除最内层一层 `>`（`T()`，自动补齐前后段间分隔）；
                     // - 第 2+ 段首行与软换行续行首均留在引用内，合并回上一段/上一行末尾（保护 Alert 首行）。
                     if p.has_content && !p.quote.is_empty() {
+                        let qd = p.quote_depth();
+                        if start > 0 {
+                            let mut scan = start;
+                            let mut gap = 0usize;
+                            while scan > 0 && gap <= 1 {
+                                let prev_end = if text[..scan].ends_with("\r\n") {
+                                    scan - 2
+                                } else if text[..scan].ends_with('\n') {
+                                    scan - 1
+                                } else {
+                                    break;
+                                };
+                                let prev_start =
+                                    text[..prev_end].rfind('\n').map_or(0, |i| i + 1);
+                                let prev_raw = text[prev_start..prev_end].trim_end_matches('\r');
+                                if is_pure_quote_blank_line(prev_raw)
+                                    && quote_depth_of(prev_raw) == qd
+                                {
+                                    gap += 1;
+                                    scan = prev_start;
+                                    continue;
+                                }
+                                if quote_depth_of(prev_raw) == qd
+                                    && let Some(plan) = plan_erase_adjacent_wrapped_block(
+                                        text,
+                                        md,
+                                        at,
+                                        &(prev_start..prev_end),
+                                        false,
+                                        nl,
+                                    )
+                                {
+                                    return Some(plan);
+                                }
+                                break;
+                            }
+                        }
                         let doc = ListDoc::parse_around(text, at..at);
                         let idx = doc.line_at_offset(at);
-                        let qd = p.quote_depth();
                         if doc.is_first_paragraph_in_quote(idx, qd) {
                             if let Some(plan) = plan_quote_unwrap_paragraph(text, sel, nl) {
                                 return Some(plan);
@@ -797,6 +887,20 @@ pub fn plan_erase_with(
                             }
                             if let Some(prev_i) = prev_nonblank {
                                 let prev_line = &doc.lines[prev_i];
+                                // 同引用层内紧邻包裹块下方（含 `> |# 标题`、`> |普通段`）：空块一步删除，非空块安全落入块末。
+                                if gap_count <= 1
+                                    && prev_line.end > prev_line.start
+                                    && let Some(plan) = plan_erase_adjacent_wrapped_block(
+                                        text,
+                                        md,
+                                        at,
+                                        &(prev_line.start..prev_line.end),
+                                        false,
+                                        nl,
+                                    )
+                                {
+                                    return Some(plan);
+                                }
                                 // 同引用层内紧邻表格下方的普通段落行首退格：将整段（含软折行）合并追加到表格最后一格末尾。
                                 if gap_count <= 1
                                     && prev_line.end > prev_line.start
@@ -936,25 +1040,18 @@ pub fn plan_erase_with(
                         // 删除当前空段后，将光标精准落入上方块末可编辑位置（绝不落在隐藏围栏/下划线行）。
                         if prev_block_end > 0 {
                             let prev_probe = prev_block_end - 1;
-                            if let Some(cb) = md.code_block_at(prev_probe).filter(|b| b.fenced) {
-                                let caret = cb.editable_content_end(text);
-                                return Some(edit(del_start..del_end, "", caret));
-                            }
-                            if let Some(m) = md.math.iter().find(|m| {
-                                m.kind == crate::MathKind::Display
-                                    && m.range.start <= prev_probe
-                                    && prev_probe < m.range.end
-                            }) {
-                                let caret = text
-                                    .get(m.content.clone())
-                                    .map_or(m.content.start, |s| {
-                                        m.content.start
-                                            + s.strip_suffix("\r\n")
-                                                .or_else(|| s.strip_suffix('\n'))
-                                                .unwrap_or(s)
-                                                .len()
-                                    });
-                                return Some(edit(del_start..del_end, "", caret));
+                            if let Some(block) = wrapped_block_at_line_edge(
+                                text,
+                                md,
+                                &(prev_line_start..prev_block_end),
+                                false,
+                            ) {
+                                if block.empty {
+                                    return Some(plan_delete_wrapped_block(
+                                        text, md, &block, nl, true,
+                                    ));
+                                }
+                                return Some(edit(del_start..del_end, "", block.body_range.end));
                             }
                             if let Some(tbl) = md
                                 .tables
@@ -1007,6 +1104,21 @@ pub fn plan_erase_with(
                         nl_count += 1;
                         scan -= nl_len;
                     }
+                    if (nl_count == 1 || nl_count == 2) && scan > 0 {
+                        let prev_line_start = before[..scan].rfind('\n').map_or(0, |i| i + 1);
+                        // 紧邻上方包裹块（含 `# 标题文字` 在 `expand_simple_block` 下光标位于 `|#` 的场景）：
+                        // 空块一步移除，非空块安全落入块末正文，绝不把当前行拼到闭合包裹符之后。
+                        if let Some(plan) = plan_erase_adjacent_wrapped_block(
+                            text,
+                            md,
+                            at,
+                            &(prev_line_start..scan),
+                            false,
+                            nl,
+                        ) {
+                            return Some(plan);
+                        }
+                    }
                     if nl_count == 1
                         && scan > 0
                         && let Some(tbl) = md
@@ -1036,27 +1148,6 @@ pub fn plan_erase_with(
                             }) {
                                 return Some(edit(prev_line_start..at, "", prev_line_start));
                             }
-                            // 保护上方原子块（围栏代码块 / 块级公式 / 表格 / HTML 块）：不破坏其闭合围栏或表格行，移入块末。
-                            if let Some(cb) = md.code_block_at(prev_probe).filter(|b| b.fenced) {
-                                let caret = cb.editable_content_end(text);
-                                return Some(edit(at..at, "", caret));
-                            }
-                            if let Some(m) = md.math.iter().find(|m| {
-                                m.kind == crate::MathKind::Display
-                                    && m.range.start <= prev_probe
-                                    && prev_probe < m.range.end
-                            }) {
-                                let caret = text
-                                    .get(m.content.clone())
-                                    .map_or(m.content.start, |s| {
-                                        m.content.start
-                                            + s.strip_suffix("\r\n")
-                                                .or_else(|| s.strip_suffix('\n'))
-                                                .unwrap_or(s)
-                                                .len()
-                                    });
-                                return Some(edit(at..at, "", caret));
-                            }
                             if let Some(tbl) = md
                                 .tables
                                 .iter()
@@ -1083,9 +1174,7 @@ pub fn plan_erase_with(
                                     .map_or(scan, |rel| tbl.start + rel.end);
                                 return Some(edit(at..at, "", caret));
                             }
-                            if md.html_block_at(prev_probe).is_some() {
-                                return Some(edit(at..at, "", scan));
-                            }
+
                             // 上方紧邻 Setext 标题：将当前段落首行并入标题正文行尾，保留下划线行。
                             if md.setext_underline(prev_line_start)
                                 && let Some(h) = md.headings.iter().find(|h| {
@@ -1147,19 +1236,17 @@ pub fn plan_erase_with(
     .len();
     let del_range = if forward { at..at + n } else { at - n..at };
     // 删空容器内懒续行（列表/任务列表/引用/Alert）时自动补齐当前行及紧随懒续行前缀，防掉出容器。
-    if let Some(plan) = plan_lazy_continuation_empty_erase(text, del_range.clone(), md, opts.clone())
+    if !in_verbatim
+        && let Some(plan) =
+            plan_lazy_continuation_empty_erase(text, del_range.clone(), md, opts.clone())
     {
         return Some(plan);
     }
     // 删空段首 `\` 硬换行后的唯一正文行时，同步回收孤立 `\` 还原为干净的软换行空行（避免残留字面 `\`）。
-    if !forward && at >= n {
+    if !forward && !in_verbatim && at >= n {
         let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
         let line_raw_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
-        let in_literal = md.code_block_at(at).is_some()
-            || md.front_matter.as_ref().is_some_and(|b| b.contains(&at))
-            || md.html_block_at(at).is_some();
-        if !in_literal
-            && at - n >= line_start
+        if at - n >= line_start
             && text[line_start..at - n].trim().is_empty()
             && text[at..line_raw_end].trim_end_matches('\r').trim().is_empty()
             && let Some(before_line) = text[..line_start]
@@ -1271,6 +1358,13 @@ fn collect_quoted_paragraph_text(slice: &str, quote_depth: usize) -> String {
     out
 }
 
+fn empty_display_math_pair(before: &str, after: &str) -> Option<std::ops::Range<usize>> {
+    [("\\[", "\\]"), ("$$", "$$")]
+        .into_iter()
+        .find(|(left, right)| before.ends_with(left) && after.starts_with(right))
+        .map(|(left, right)| before.len() - left.len()..before.len() + right.len())
+}
+
 /// 按词删除（`Ctrl+Backspace` / `Ctrl+Delete`），实时模式下自动钳制在 `live_content_start` 内不误删隐藏前缀。
 pub fn plan_erase_word_with(
     text: &str,
@@ -1290,20 +1384,23 @@ pub fn plan_erase_word_with(
     let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
     let line_raw_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
     let line = text[line_start..line_raw_end].trim_end_matches('\r');
-    let line_end = line_start + line.len();
-    let code_at = md
-        .code_block_at(at)
-        .or_else(|| at.checked_sub(1).and_then(|p| md.code_block_at(p)))
-        .filter(|b| b.fenced && at >= b.content.start && at <= b.content.end);
-    let in_literal = code_at.is_some()
-        || md.code_block_at(at).is_some()
-        || md.front_matter.as_ref().is_some_and(|b| b.contains(&at))
-        || md.html_block_at(at).is_some();
-    let min_col = if let Some(code) = code_at {
-        md.code_line_content_start(code, line_start, line_end)
-    } else if in_literal {
+    let mut line_end = line_start + line.len();
+    let block = wrapped_block_at(text, md, at);
+    let in_verbatim = block.as_ref().is_some_and(|b| b.is_verbatim())
+        || md.code_block_at(at).is_some_and(|b| !b.fenced);
+    // 单行包裹块的正文边缘不一定在物理行首或行尾。
+    let min_col = if let Some(block) = block {
+        if at < block.body_range.start || at > block.body_range.end {
+            return plan_erase_with(text, sel, md, forward, opts);
+        }
+        line_end = line_end.min(block.body_range.end);
+        block.line_body_start(text, md, line_start).max(block.body_range.start)
+    } else if in_verbatim {
         line_start
     } else {
+        if let Some(range) = empty_display_math_pair(&text[..at], &text[at..]) {
+            return Some(replace(range, ""));
+        }
         md.live_content_start(line_start, line)
     };
 
@@ -1313,8 +1410,9 @@ pub fn plan_erase_word_with(
         }
         let target = word_boundary_in_str(text, at, false).max(min_col);
         if target < at {
-            if let Some(plan) =
-                plan_lazy_continuation_empty_erase(text, target..at, md, opts.clone())
+            if !in_verbatim
+                && let Some(plan) =
+                    plan_lazy_continuation_empty_erase(text, target..at, md, opts.clone())
             {
                 return Some(plan);
             }
@@ -1327,8 +1425,9 @@ pub fn plan_erase_word_with(
         }
         let target = word_boundary_in_str(text, at, true).min(line_end);
         if target > at {
-            if let Some(plan) =
-                plan_lazy_continuation_empty_erase(text, at..target, md, opts.clone())
+            if !in_verbatim
+                && let Some(plan) =
+                    plan_lazy_continuation_empty_erase(text, at..target, md, opts.clone())
             {
                 return Some(plan);
             }
@@ -1350,6 +1449,43 @@ mod tests {
         let mut out = text.to_owned();
         out.replace_range(plan.range, &plan.replacement);
         (out, plan.selection.head)
+    }
+
+    #[test]
+    fn backspace_leaves_literal_list_markers_inside_wrapped_source() {
+        for (open, close) in [("$$", "$$"), ("---", "---"), ("<div>", "</div>")] {
+            let text = format!("{open}\n- a\n{close}\n\n后文 *强调*");
+            let caret = text.find("- ").unwrap() + 2;
+            let (edited, next) = apply_erase(&text, caret, false);
+            assert_eq!(edited, format!("{open}\n-a\n{close}\n\n后文 *强调*"));
+            assert_eq!(next, caret - 1);
+            let reparsed = Markdown::parse_live(&edited, MarkdownOptions::all(), Some(next));
+            assert!(reparsed.pending_fences.is_empty());
+            assert_eq!(reparsed.inline_spans.len(), 1);
+            assert_eq!(&edited[reparsed.inline_spans[0].content.clone()], "强调");
+        }
+    }
+
+    #[test]
+    fn erase_removes_empty_display_math_delimiters_together() {
+        for text in [r"\[\]", "$$$$"] {
+            for forward in [false, true] {
+                assert_eq!(apply_erase(text, 2, forward), (String::new(), 0));
+
+                let md = Markdown::parse_live(text, MarkdownOptions::all(), Some(2));
+                let plan = plan_erase_word_with(
+                    text,
+                    Selection::caret(2),
+                    &md,
+                    forward,
+                    EditOptions::default(),
+                )
+                .expect("按词删除应一次移除空公式的成对定界符");
+                assert_eq!(plan.range, 0..text.len());
+                assert!(plan.replacement.is_empty());
+                assert_eq!(plan.selection, Selection::caret(0));
+            }
+        }
     }
 
     #[test]

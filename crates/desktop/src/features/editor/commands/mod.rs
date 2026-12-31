@@ -250,17 +250,24 @@ impl EditorView {
         {
             return false;
         }
+        let Some(syntax) = self.editor.analysis() else {
+            return false;
+        };
         let full_text = self.editor.doc.snapshot().to_string();
         let Some(plan) = pumice_core::plan_cross_table_selection_edit(
             &full_text,
             selection,
-            &self.editor.parsed,
+            syntax,
             self.markdown_options.inline_math,
             insert_text,
         ) else {
             return false;
         };
         self.apply_plan(plan, cx);
+        if !self.table.is_active() {
+            self.normalize_live_caret();
+        }
+        self.sync_wrapped_source_edits(false);
         true
     }
 
@@ -277,17 +284,32 @@ impl EditorView {
         {
             return false;
         }
+        let range = selection.range();
+        if range == self.editor.selection.range()
+            && self.collapsed_html_selection_edit(&range).is_some()
+        {
+            self.replace(range, insert_text, cx);
+            self.sync_wrapped_source_edits(false);
+            return true;
+        }
+        let Some(syntax) = self.editor.analysis() else {
+            return false;
+        };
         let full_text = self.editor.doc.snapshot().to_string();
         let Some(plan) = pumice_core::plan_selection_erase(
             &full_text,
             selection,
-            &self.editor.parsed,
+            syntax,
             self.effective_edit_options(),
             insert_text,
         ) else {
             return false;
         };
         self.apply_plan(plan, cx);
+        if !self.table.is_active() {
+            self.normalize_live_caret();
+        }
+        self.sync_wrapped_source_edits(false);
         true
     }
 }

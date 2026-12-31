@@ -27,5 +27,6 @@ pub use stats::{
     count_markdown_chars, count_plain_stats, count_selection_stats,
 };
 mod guard;
-mod html_block;
+pub(crate) mod html_block;
+pub use html_block::html_tag_has_own_content;
 mod math;
