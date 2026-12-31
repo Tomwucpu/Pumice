@@ -85,10 +85,11 @@ fn block_list_layout(kind: K) -> BlockListLayout {
             BlockListLayout::FlatTransparent
         }
         K::DetailsFooter | K::FrontMatter => BlockListLayout::ZeroOrDocRoot,
-        K::Heading(_) | K::Rule | K::FootnoteDef | K::LinkDef | K::ImageBlock => {
+        K::Heading(_) | K::Rule | K::FootnoteDef | K::LinkDef => {
             BlockListLayout::LineDelegated
         }
-        K::Code
+        K::ImageBlock
+        | K::Code
         | K::CodeChunk { .. }
         | K::Math
         | K::Html
@@ -3218,13 +3219,8 @@ impl EditorView {
         let line_start = doc.line_start(line);
         let line_end = doc.line_end(line);
         let picture = syntax.pictures_in(line_start..line_end).find(|p| p.block)?;
-        let line_text = doc.slice(line_start..line_end);
-        let item_depth = syntax.item_depth_on_line(line_start, &line_text);
-        let effective_depth = item_depth.saturating_sub(ctx.consumed_list_depth);
-        let (indent_px, preview_w_px) =
-            layout::list_slot_widths(f32::from(ctx.width), effective_depth, self.scale);
-        let indent = px(indent_px);
-        let preview_w = px(preview_w_px);
+        let preview_w = ctx.width;
+        let preview_w_px = f32::from(preview_w);
         let start = picture.range.start;
 
         let status = super::picture::peek_picture_status(self, &picture.target, cx);
@@ -3277,7 +3273,6 @@ impl EditorView {
                     .flex()
                     .flex_col()
                     .w(ctx.width)
-                    .pl(indent)
                     .child(preview)
                     .into_any_element(),
             );
@@ -3347,7 +3342,6 @@ impl EditorView {
             body.child(
                 div()
                     .w_full()
-                    .pl(indent)
                     .pt(px(4.0 * snap.progress))
                     .child(preview),
             )
@@ -4069,6 +4063,37 @@ mod tests {
                 nodes.extend(node.children.iter());
             };
             assert_eq!(quote_list_depth(&md, quote, 0), expected);
+        }
+    }
+
+    #[test]
+    fn image_block_uses_block_container_list_slot_and_preserves_list_marker() {
+        assert_eq!(
+            super::block_list_layout(K::ImageBlock),
+            super::BlockListLayout::BlockContainer
+        );
+        // 列表续行上的独立块级图片（`line.trim() == token`）归为 `K::ImageBlock`，走统一 `prepare_list_slot` 缩进槽。
+        for text in [
+            "- 项\n\n  ![图](https://example.com/a.png)",
+            "1. 项\n\n   ![图](https://example.com/a.png)",
+            "- [ ] 项\n\n  ![图](https://example.com/a.png)",
+        ] {
+            let md = pumice_core::Markdown::parse(text);
+            let tree = pumice_core::blocks::BlockTree::build(text, &md);
+            assert!(
+                !md.item_marks.is_empty(),
+                "`{text}` 应保留列表标记以供 prepare_list_slot 渲染"
+            );
+            let mut nodes: Vec<_> = tree.items.iter().collect();
+            let mut found = false;
+            while let Some(n) = nodes.pop() {
+                if n.kind == K::ImageBlock {
+                    found = true;
+                    break;
+                }
+                nodes.extend(n.children.iter());
+            }
+            assert!(found, "`{text}` 块树应包含 ImageBlock");
         }
     }
 }

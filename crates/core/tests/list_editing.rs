@@ -430,15 +430,13 @@ fn backspace_and_forward_delete_matrix() {
     assert_eq!(loose_bs, "1. AB");
     assert_eq!(loose_sel, Selection::caret("1. A".len()));
 
-    // 2. 任务项三步退化（先剥离 [ ] / [x]，再转前驱子段，再合并）
+    // 2. 任务项两步退化（跳过无序中间态：直接转前驱子段，再合并回上一项行尾）
     let (t1, tsel1) = apply_bs("- a\n- [x] b", "- a\n- [x] ".len(), default.clone());
-    assert_eq!(t1, "- a\n- b");
-    assert_eq!(tsel1, Selection::caret("- a\n- ".len()));
+    assert_eq!(t1, "- a\n\n  b");
+    assert_eq!(tsel1, Selection::caret("- a\n\n  ".len()));
     let (t2, tsel2) = apply_bs(&t1, tsel1.head, default.clone());
-    assert_eq!(t2, "- a\n\n  b");
-    let (t3, tsel3) = apply_bs(&t2, tsel2.head, default.clone());
-    assert_eq!(t3, "- ab");
-    assert_eq!(tsel3, Selection::caret("- a".len()));
+    assert_eq!(t2, "- ab");
+    assert_eq!(tsel2, Selection::caret("- a".len()));
 
     // 3. 顶层空首项退格保持可见空段不变量（同时提升子项与重排有序兄弟）
     for (src, caret, expected, expected_caret, label) in [

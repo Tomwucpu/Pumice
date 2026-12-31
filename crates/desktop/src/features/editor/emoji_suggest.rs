@@ -11,8 +11,8 @@ use super::{
     offset::{ShiftRule, shift_option_offset},
 };
 use crate::ui::{
-    DeferredPopoverPin, MenuItem, MenuSurface, PopoverAlign, PopoverPlacement, SmoothScrollHandle,
-    smooth_scroll_box,
+    DeferredPopoverPin, MenuSurface, PopoverAlign, PopoverPlacement, SmoothScrollHandle,
+    VerticalScrollbarStyle, smooth_scroll_box,
     theme::{Theme, metrics},
 };
 
@@ -49,7 +49,12 @@ const POPOVER_MAX_WIDTH: f32 = 380.0;
 const POPOVER_ITEM_HEIGHT: f32 = 26.0;
 const POPOVER_ITEM_GAP: f32 = 2.0;
 const POPOVER_MENU_PADDING: f32 = 5.0;
-const POPOVER_SCROLLBAR_RESERVE: f32 = 16.0;
+/// 滚动时为右侧紧凑滑动条预留 `2px`，叠加 `MenuSurface` 的 `1px` 边框与 `5px` 内边距后共 `8px`，
+/// 与 `VerticalScrollbarStyle::COMPACT_MENU` 的静息/悬停左沿严丝合缝贴齐（`0px` 间隔）。
+const POPOVER_SCROLLBAR_RESERVE: f32 = 2.0;
+const POPOVER_ITEM_PAD_X: f32 = 8.0;
+const EMOJI_SLOT_W: f32 = 18.0;
+const EMOJI_SLOT_GAP: f32 = 6.0;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct EmojiSuggestState {
@@ -139,11 +144,8 @@ pub(super) fn emoji_popover_scrolls(item_count: usize) -> bool {
 }
 
 fn estimate_emoji_label_width(name: &str) -> f32 {
-    const GLYPH_W: f32 = 18.0;
-    const SPACES_W: f32 = 15.0;
     const ASCII_W: f32 = 7.5;
-    const ITEM_H_PADDING: f32 = 16.0;
-    GLYPH_W + SPACES_W + (name.len() + 2) as f32 * ASCII_W + ITEM_H_PADDING
+    EMOJI_SLOT_W + EMOJI_SLOT_GAP + (name.len() + 2) as f32 * ASCII_W + POPOVER_ITEM_PAD_X * 2.0
 }
 
 /// 按当前候选估算浮层总宽（含行内边距、菜单内边距与滚动条预留），clamp 到 [200, 380]。
@@ -337,7 +339,7 @@ impl EditorView {
         true
     }
 
-    /// 渲染锚定于所属文本块的 Typora 风格浮动候选弹层（复用菜单原语 + 视口避让 + 平滑滚动）。
+    /// 渲染锚定于所属文本块的 Typora 风格浮动候选弹层（复用菜单原语 + 视口避让 + 紧凑平滑滚动）。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_emoji_suggest_popover(
         &self,
@@ -350,7 +352,6 @@ impl EditorView {
         theme: Theme,
         entity: &Entity<Self>,
     ) -> AnyElement {
-        let _ = theme;
         let scrolls = emoji_popover_scrolls(items.len());
         let width = emoji_popover_width(items);
         let mut rows = div().flex().flex_col().gap(px(POPOVER_ITEM_GAP));
@@ -359,16 +360,56 @@ impl EditorView {
         }
         for (idx, &(name, glyph)) in items.iter().enumerate() {
             let owner = entity.clone();
+            let is_selected = idx == selected;
             rows = rows.child(
-                MenuItem::new(("emoji-suggest-item", idx), format!("{glyph}  :{name}:"))
-                    .mono()
-                    .height(POPOVER_ITEM_HEIGHT)
-                    .selected(idx == selected)
+                div()
+                    .id(("emoji-suggest-item", idx))
+                    .flex()
+                    .items_center()
+                    .gap(px(EMOJI_SLOT_GAP))
+                    .h(px(POPOVER_ITEM_HEIGHT))
+                    .px(px(POPOVER_ITEM_PAD_X))
+                    .rounded(px(5.))
+                    .text_size(px(12.5))
+                    .text_color(if is_selected {
+                        theme.text.primary
+                    } else {
+                        theme.text.secondary
+                    })
+                    .when(is_selected, |el| el.bg(theme.states.selected))
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(move |style| {
+                        if is_selected {
+                            style.bg(theme.states.selected)
+                        } else {
+                            style.bg(theme.states.hover).text_color(theme.text.primary)
+                        }
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, window, cx| {
                         owner.update(cx, |this, cx| {
                             this.commit_emoji_suggest(Some(idx), Some(window), cx);
                         });
-                    }),
+                    })
+                    .child(
+                        div()
+                            .w(px(EMOJI_SLOT_W))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .font_family(metrics::EMOJI_FONT)
+                            .text_size(px(13.5))
+                            .child(glyph),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .font_family(theme.mono())
+                            .child(format!(":{name}:")),
+                    ),
             );
         }
 
@@ -393,11 +434,10 @@ impl EditorView {
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(smooth_scroll_box(scroll_area, &self.suggest.emoji.scroll))
-            .child(
-                self.suggest.emoji
-                    .scroll
-                    .vertical_scrollbar(("emoji-suggest-scrollbar", colon_offset)),
-            );
+            .child(self.suggest.emoji.scroll.vertical_scrollbar_styled(
+                ("emoji-suggest-scrollbar", colon_offset),
+                VerticalScrollbarStyle::COMPACT_MENU,
+            ));
 
         div()
             .absolute()
@@ -460,9 +500,23 @@ impl EditorView {
 #[cfg(test)]
 mod tests {
     use super::{
-        POPOVER_MAX_HEIGHT, POPOVER_MAX_WIDTH, POPOVER_MIN_WIDTH, emoji_popover_scrolls,
+        POPOVER_MAX_HEIGHT, POPOVER_MAX_WIDTH, POPOVER_MENU_PADDING, POPOVER_MIN_WIDTH,
+        POPOVER_SCROLLBAR_RESERVE, VerticalScrollbarStyle, emoji_popover_scrolls,
         emoji_popover_width, scrolled_offset_for_selection,
     };
+
+    #[test]
+    fn compact_scrollbar_aligns_flush_with_selected_row_in_idle_and_active_states() {
+        const POPOVER_BORDER_WIDTH: f32 = 1.0;
+        let style = VerticalScrollbarStyle::COMPACT_MENU;
+        let row_right_from_outer =
+            POPOVER_BORDER_WIDTH + POPOVER_MENU_PADDING + POPOVER_SCROLLBAR_RESERVE;
+        assert_eq!(style.idle_left_from_outer_right(), row_right_from_outer);
+        assert_eq!(style.active_left_from_outer_right(), row_right_from_outer);
+        assert!(style.idle_right_inset + style.idle_width <= style.track_width);
+        assert!(style.active_right_inset + style.active_width <= style.track_width);
+        assert!(style.track_right + style.active_right_inset > POPOVER_BORDER_WIDTH);
+    }
 
     #[test]
     fn emoji_popover_width_clamps_and_adapts_to_longest_shortcode() {

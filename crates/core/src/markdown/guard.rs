@@ -903,6 +903,64 @@ fn is_empty_bold_candidate(body: &str) -> bool {
     empty_bold_content_offset(body).is_some()
 }
 
+/// 识别与无序列表标记同字符碰撞的紧连连续符号（如 `- --`、`* **`、`- ---`、`      - ---`、`> * ***`）。
+/// - 长度 `== 2`：在临时副本中等长替换为 `,`，避免 CommonMark §4.1 把 3 个带空格的同款符号早产为裸 `<hr />`
+///   （对标 Typora 保留列表项与字面 `--` / `**`）。
+/// - 长度 `>= 3`：在临时副本中等长替换为 `_`，对标 Typora 解析为列表项内 `<hr />`（保留列表图标与缩进）。
+/// 严格排除 `- - -` / `* * *` 等内部含空格的纯 CommonMark 分割线。
+fn list_item_hr_mask_range(body: &str) -> Option<(Span, u8)> {
+    let mut pos = 0usize;
+    loop {
+        let rest = &body[pos..];
+        let indent = rest.bytes().take_while(|&b| b == b' ').count();
+        if indent > 3 {
+            break;
+        }
+        if let Some(after_gt) = rest[indent..].strip_prefix('>') {
+            pos += indent + 1;
+            if after_gt.starts_with([' ', '\t']) {
+                pos += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    let after_quote = &body[pos..];
+    let lead_ws = after_quote
+        .bytes()
+        .take_while(|&b| matches!(b, b' ' | b'\t'))
+        .count();
+    let marker_pos = pos + lead_ws;
+    let bytes = body.as_bytes();
+    let marker = *bytes.get(marker_pos)?;
+    if !matches!(marker, b'-' | b'*') {
+        return None;
+    }
+    let after_marker = &body[marker_pos + 1..];
+    let total_ws = after_marker
+        .bytes()
+        .take_while(|&b| matches!(b, b' ' | b'\t'))
+        .count();
+    if total_ws == 0 {
+        return None;
+    }
+    let tail_start = marker_pos + 1 + total_ws;
+    let tail = body[tail_start..].trim_end_matches([' ', '\t']);
+    if !tail.bytes().all(|b| b == marker) {
+        return None;
+    }
+    if tail.len() == 2 {
+        return Some((tail_start..tail_start + tail.len(), b','));
+    }
+    let valid_hr_ws = (total_ws <= 4 && !after_marker[..total_ws].contains('\t'))
+        || (after_marker.as_bytes()[0] == b'\t' && total_ws == 1);
+    if valid_hr_ws && tail.len() >= 3 {
+        Some((tail_start..tail_start + tail.len(), b'_'))
+    } else {
+        None
+    }
+}
+
 /// 剥离可选引用前缀与 0–3 空格缩进后，若正文恰好是两个同款无序标记（`-`/`*`）加尾随空白（如 `* * ` / `- - `），
 /// 返回第二个标记的字节偏移，避免在编辑/逐字符退格期间（如 `* * *` 删至 `* * `）将整行吞为二级空圆点。
 fn nested_empty_bullet_mask_offset(body: &str) -> Option<usize> {
@@ -1166,10 +1224,27 @@ pub(super) fn prepare_fences_and_edit_line<'a>(
         }
     }
 
+    // 6. 与无序列表标记同字符碰撞的紧连连续符号（如 `- --`、`* **`、`- ---`、`      - ---`、`> * ***`）：
+    //    在送入 pulldown-cmark 的临时副本中等长替换为 `,`（2 个）或 `_`（3+ 个），
+    //    对标 Typora 保留列表图标与缩进，同时严格排除 `- - -` / `* * *` 等空格分隔纯 CommonMark 分割线。
+    let mut list_hr_masks: Vec<(Span, u8)> = Vec::new();
+    for (rel_line, &(rel_start, body)) in lines.iter().enumerate() {
+        if in_closed_code(rel_line)
+            || setext_mask_lines.binary_search(&rel_line).is_ok()
+            || empty_bold_mask.is_some_and(|(l, _)| l == rel_line)
+        {
+            continue;
+        }
+        if let Some((tail, fill)) = list_item_hr_mask_range(body) {
+            list_hr_masks.push(((rel_start + tail.start)..(rel_start + tail.end), fill));
+        }
+    }
+
     if mask_ranges.is_empty()
         && setext_mask_lines.is_empty()
         && empty_bold_mask.is_none()
         && bare_list_masks.is_empty()
+        && list_hr_masks.is_empty()
     {
         return GuardOutput {
             masked: Cow::Borrowed(source),
@@ -1207,6 +1282,9 @@ pub(super) fn prepare_fences_and_edit_line<'a>(
     for byte_offset in bare_list_masks {
         // 用非列表标点 `,` 替换，避免统计字数时将孤立 `-` 误算作英文单词。
         bytes[byte_offset] = b',';
+    }
+    for (range, fill) in list_hr_masks {
+        bytes[range].fill(fill);
     }
 
     GuardOutput {
@@ -1658,5 +1736,272 @@ mod tests {
         let md_six_code = Markdown::parse_live(six_code, MarkdownOptions::all(), None);
         assert_eq!(md_six_code.code_blocks.len(), 1);
         assert_eq!(md_six_code.item_marks.len(), 1);
+    }
+
+    #[test]
+    fn list_item_colliding_hr_preserves_bullet_and_depth_while_excluding_spaced_rules() {
+        // 1. 4 层嵌套列表内的 `      - ---` 保留第 4 级深度、ItemMark、Bullet 与 Rule，且不改写源码。
+        let deep = "- 第 1 级\n  - 第 2 级\n    - 第 3 级\n      - 第 4 级\n      - ---";
+        let md_deep = Markdown::parse_live(deep, MarkdownOptions::all(), None);
+        let ls = deep.rfind('\n').unwrap() + 1;
+        assert_eq!(md_deep.item_depth_on_line(ls, &deep[ls..]), 4);
+        assert!(md_deep.item_mark_on_line(ls, &deep[ls..]).is_some());
+        assert!(
+            md_deep
+                .styles
+                .iter()
+                .any(|s| s.style == Style::Bullet && s.range.start >= ls)
+        );
+        assert!(
+            md_deep
+                .styles
+                .iter()
+                .any(|s| s.style == Style::Rule && s.range.start >= ls)
+        );
+        assert!(
+            md_deep
+                .blocks
+                .iter()
+                .any(|b| b.kind == BlockKind::Rule && b.range.start >= ls)
+        );
+
+        // 2. 顶层与引用内的同字符碰撞分割线（`- ---` / `- ----` / `* ***` / `> - ---` / `> > * ***`）。
+        for doc in ["- ---", "- ----", "* ***", "> - ---", "> > * ***"] {
+            let md = Markdown::parse_live(doc, MarkdownOptions::all(), None);
+            assert!(
+                md.item_mark_on_line(0, doc).is_some(),
+                "`{doc}` 应保留 ItemMark"
+            );
+            assert_eq!(md.item_depth_on_line(0, doc), 1, "`{doc}` 应保留列表深度 1");
+            assert!(
+                md.styles.iter().any(|s| s.style == Style::Bullet),
+                "`{doc}` 应保留 Style::Bullet"
+            );
+            assert!(
+                md.styles.iter().any(|s| s.style == Style::Rule),
+                "`{doc}` 应生成 Style::Rule"
+            );
+            assert!(
+                md.empty_pairs.is_empty(),
+                "`{doc}` 不应误报 empty_pairs"
+            );
+        }
+
+        // 3. 负例：空格分隔纯 CommonMark 分割线（`- - -` / `* * *` / `- - - -` / `* * * *`）不触发列表项。
+        for doc in ["- - -", "* * *", "- - - -", "* * * *"] {
+            let md = Markdown::parse_live(doc, MarkdownOptions::all(), None);
+            assert!(
+                md.item_mark_on_line(0, doc).is_none(),
+                "`{doc}` 应保持纯分割线（无 ItemMark）"
+            );
+            assert_eq!(md.item_depth_on_line(0, doc), 0);
+            assert!(md.blocks.iter().any(|b| b.kind == BlockKind::Rule));
+        }
+
+        // 4. 负例：`-     ---`（5 空格）不被改写为列表项，遵循 CommonMark §4.1 保持纯分割线；
+        //    顶层 4 空格 `    - ---` 保持缩进代码块。
+        let wide_space = "-     ---";
+        let md_wide = Markdown::parse_live(wide_space, MarkdownOptions::all(), None);
+        assert!(md_wide.item_mark_on_line(0, wide_space).is_none());
+        assert_eq!(md_wide.item_depth_on_line(0, wide_space), 0);
+        assert!(md_wide.blocks.iter().any(|b| b.kind == BlockKind::Rule));
+
+        let indented_code = "段落\n\n    - ---";
+        let md_code = Markdown::parse_live(indented_code, MarkdownOptions::all(), None);
+        assert_eq!(md_code.code_blocks.len(), 1);
+        assert!(!md_code.blocks.iter().any(|b| b.kind == BlockKind::Rule));
+
+        // 5. `* ****` 编辑态保留空加粗占位，非编辑态变为带列表标记的分割线。
+        let star_four = "* ****";
+        let md_edit = Markdown::parse_live(star_four, MarkdownOptions::all(), Some(0));
+        assert!(!md_edit.blocks.iter().any(|b| b.kind == BlockKind::Rule));
+        assert!(md_edit.empty_pairs.contains(&(2..6)));
+
+        let md_done = Markdown::parse_live(star_four, MarkdownOptions::all(), None);
+        assert!(md_done.item_mark_on_line(0, star_four).is_some());
+        assert!(md_done.blocks.iter().any(|b| b.kind == BlockKind::Rule));
+        assert!(md_done.styles.iter().any(|s| s.style == Style::Rule));
+        assert!(md_done.empty_pairs.is_empty());
+    }
+
+    #[test]
+    fn typing_double_dash_or_star_char_by_char_across_all_contexts() {
+        // 模拟编辑器 `compute_editing_guard_line` + `Markdown::parse_live` 逐字输入校验。
+        let parse_typing = |doc: &str| -> Markdown {
+            let last_start = doc.rfind('\n').map_or(0, |i| i + 1);
+            let cur_line = &doc[last_start..];
+            let prev_line = last_start.checked_sub(1).map(|nl| {
+                let before = &doc[..nl];
+                let p_start = before.rfind('\n').map_or(0, |i| i + 1);
+                &before[p_start..]
+            });
+            let line_idx = doc.bytes().filter(|&b| b == b'\n').count();
+            let guard = needs_editing_line_guard(prev_line, cur_line).then_some(line_idx);
+            Markdown::parse_live(doc, MarkdownOptions::all(), guard)
+        };
+        let assert_plain_no_rule_or_heading = |prefix: &str, doc: &str| {
+            let md = parse_typing(doc);
+            let allow_atx = prefix.starts_with('#');
+            assert!(
+                md.setext_lines.is_empty()
+                    && md.headings.iter().all(|h| allow_atx && h.underline.is_none()),
+                "`{doc:?}` 编辑态不应变成 Setext/Heading: headings={:?}",
+                md.headings
+            );
+            assert!(
+                !md.blocks.iter().any(|b| b.kind == BlockKind::Rule)
+                    && !md.styles.iter().any(|s| s.style == Style::Rule),
+                "`{doc:?}` 编辑态不应变成水平分割线: blocks={:?}",
+                md.blocks
+            );
+            assert!(
+                md.replacements.is_empty(),
+                "`{doc:?}` 不应产生 smart dash 替换: {:?}",
+                md.replacements
+            );
+        };
+
+        // 1. 顶层、段落后、标题后、引用内、Alert 内、嵌套引用内、列表续行内、任务列表内、CRLF 下逐字输入 `-` / `--` / `-- ` / `  --` / `=` / `==`。
+        for prefix in [
+            "",
+            "文字\n",
+            "文字\r\n",
+            "# 标题\n",
+            "> 文字\n> ",
+            "> [!NOTE] 提示\n> ",
+            "> > 文字\n> > ",
+            "- 项\n  ",
+            "- 项\n\n  ",
+            "1. 项\n   ",
+            "- [ ] 项\n  ",
+            "文字\n  ",
+            "文字\r\n  ",
+        ] {
+            for typed in ["-", "--", "-- ", "  -", "  --", "=", "=="] {
+                if typed.starts_with(' ')
+                    && (prefix.ends_with(' ') || prefix.is_empty())
+                {
+                    continue;
+                }
+                let doc = format!("{prefix}{typed}");
+                assert_plain_no_rule_or_heading(prefix, &doc);
+            }
+        }
+
+        // 2. 无序列表内逐字输入 `-` / `--` / `-- ` / `  --` / `=` / `==`（含顶层、兄弟后、4 级嵌套、引用内、Tab/双空格）：
+        //    始终保留列表图标与对应深度，绝不早产为裸 `<hr />` 或丢失圆点。
+        for (prefix, expected_depth) in [
+            ("- ", 1usize),
+            ("- 项\n- ", 1),
+            ("- 1\n  - 2\n    - 3\n      - 4\n      - ", 4),
+            ("> - ", 1),
+            ("> - 项\n> - ", 1),
+            ("> > - ", 1),
+            ("-\t", 1),
+            ("-  ", 1),
+            ("文字\n- ", 1),
+            ("1. 项\n   - ", 2),
+        ] {
+            for typed in ["-", "--", "-- ", "  --", "=", "=="] {
+                let doc = format!("{prefix}{typed}");
+                let md = parse_typing(&doc);
+                let ls = doc.rfind('\n').map_or(0, |i| i + 1);
+                assert!(
+                    md.headings.is_empty() && md.setext_lines.is_empty(),
+                    "`{doc:?}` 不应触发标题"
+                );
+                assert!(
+                    !md.blocks.iter().any(|b| b.kind == BlockKind::Rule)
+                        && !md.styles.iter().any(|s| s.style == Style::Rule),
+                    "`{doc:?}` 不应早产为分割线"
+                );
+                assert_eq!(
+                    md.item_depth_on_line(ls, &doc[ls..]),
+                    expected_depth,
+                    "`{doc:?}` 应保留列表深度 {expected_depth}"
+                );
+                assert!(
+                    md.item_mark_on_line(ls, &doc[ls..]).is_some(),
+                    "`{doc:?}` 应保留 ItemMark"
+                );
+                assert!(
+                    md.styles
+                        .iter()
+                        .any(|s| s.style == Style::Bullet && s.range.start >= ls),
+                    "`{doc:?}` 应保留 Style::Bullet"
+                );
+                assert!(md.replacements.is_empty(), "`{doc:?}` 不应产生替换");
+            }
+        }
+
+        // 3. `* ` 列表内逐字输入 `*` / `**` / `** `：同样保留列表图标与深度，绝不变成 `<hr />`。
+        for (prefix, expected_depth) in [("* ", 1usize), ("> * ", 1), ("- a\n  * ", 2)] {
+            for typed in ["*", "**", "** "] {
+                let doc = format!("{prefix}{typed}");
+                let md = parse_typing(&doc);
+                let ls = doc.rfind('\n').map_or(0, |i| i + 1);
+                assert!(
+                    !md.blocks.iter().any(|b| b.kind == BlockKind::Rule),
+                    "`{doc:?}` 不应早产为分割线"
+                );
+                assert_eq!(md.item_depth_on_line(ls, &doc[ls..]), expected_depth);
+                assert!(md.item_mark_on_line(ls, &doc[ls..]).is_some());
+            }
+        }
+
+        // 4. `+ ` / `1. ` / `- [ ] ` 列表内输入 `--` 与行内 `文字--` / `文字--结尾` 同样无异常解析或替换。
+        for doc in [
+            "+ --",
+            "1. --",
+            "- [ ] --",
+            "文字-",
+            "文字--",
+            "文字---",
+            "文字--结尾",
+            "- --",
+            "* **",
+        ] {
+            let md = Markdown::parse_live(doc, MarkdownOptions::all(), None);
+            assert!(
+                !md.blocks.iter().any(|b| b.kind == BlockKind::Rule),
+                "`{doc:?}` 离开编辑行后也不应误解析为分割线"
+            );
+            assert!(md.headings.is_empty(), "`{doc:?}` 不应误解析为标题");
+            assert!(md.replacements.is_empty(), "`{doc:?}` 不应产生替换");
+        }
+        for doc in ["- --", "* **", "      - --"] {
+            if doc.starts_with(' ') {
+                let deep = format!("- 1\n  - 2\n    - 3\n      - 4\n{doc}");
+                let md = Markdown::parse_live(&deep, MarkdownOptions::all(), None);
+                let ls = deep.rfind('\n').unwrap() + 1;
+                assert_eq!(md.item_depth_on_line(ls, &deep[ls..]), 4);
+                assert!(md.item_mark_on_line(ls, &deep[ls..]).is_some());
+                assert!(!md.blocks.iter().any(|b| b.kind == BlockKind::Rule));
+            } else {
+                let md = Markdown::parse_live(doc, MarkdownOptions::all(), None);
+                assert_eq!(md.item_depth_on_line(0, doc), 1);
+                assert!(md.item_mark_on_line(0, doc).is_some());
+                assert!(!md.blocks.iter().any(|b| b.kind == BlockKind::Rule));
+            }
+        }
+
+        // 5. 列表内输入第 3 个 `-`（`- ---`）后立即保留列表图标并识别为列表内 Rule（不丢失圆点）。
+        for (doc, expected_depth) in [
+            ("- ---", 1usize),
+            ("- 1\n  - 2\n    - 3\n      - 4\n      - ---", 4),
+            ("* ***", 1),
+            ("> - ---", 1),
+        ] {
+            let md = parse_typing(doc);
+            let ls = doc.rfind('\n').map_or(0, |i| i + 1);
+            assert_eq!(md.item_depth_on_line(ls, &doc[ls..]), expected_depth);
+            assert!(md.item_mark_on_line(ls, &doc[ls..]).is_some());
+            assert!(md.blocks.iter().any(|b| b.kind == BlockKind::Rule));
+        }
+
+        // 6. 顶层/引用内非空行下方离开编辑行后，`文字\n--` 仍遵循 CommonMark/Typora 解析为 Setext H2。
+        let settled_setext = Markdown::parse_live("文字\n--", MarkdownOptions::all(), None);
+        assert_eq!(settled_setext.headings.len(), 1);
+        assert_eq!(settled_setext.headings[0].level, 2);
     }
 }

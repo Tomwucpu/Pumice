@@ -275,6 +275,58 @@ pub const OVERFLOW_FADE_W: f32 = 24.0;
 /// 纵向滚动条滑块的最小高度（px）。
 pub const SCROLLBAR_MIN_THUMB: f32 = 28.0;
 
+/// 纵向浮动滑动条的轨道与滑块几何参数（相对于容器右外沿）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VerticalScrollbarStyle {
+    pub top: f32,
+    pub bottom: f32,
+    pub track_right: f32,
+    pub track_width: f32,
+    pub idle_width: f32,
+    pub idle_right_inset: f32,
+    pub active_width: f32,
+    pub active_right_inset: f32,
+}
+
+impl VerticalScrollbarStyle {
+    /// 常规面板（如设置页）默认滑动条几何参数。
+    pub const DEFAULT: Self = Self {
+        top: 6.0,
+        bottom: 8.0,
+        track_right: 4.0,
+        track_width: 12.0,
+        idle_width: 5.0,
+        idle_right_inset: 1.0,
+        active_width: 7.0,
+        active_right_inset: 1.0,
+    };
+
+    /// 紧贴 1px 边框菜单的紧凑滑动条：静息与悬停态滑块左沿均锁定在距容器右外沿 `8px` 处，
+    /// 悬停时向右扩宽 1px，避免压住左侧选中项高亮。
+    pub const COMPACT_MENU: Self = Self {
+        top: 6.0,
+        bottom: 6.0,
+        track_right: 1.0,
+        track_width: 10.0,
+        idle_width: 4.0,
+        idle_right_inset: 3.0,
+        active_width: 5.0,
+        active_right_inset: 2.0,
+    };
+
+    /// 静息态滑块左沿距容器右外沿的距离（px）。
+    #[inline]
+    pub const fn idle_left_from_outer_right(self) -> f32 {
+        self.track_right + self.idle_right_inset + self.idle_width
+    }
+
+    /// 悬停/拖拽态滑块左沿距容器右外沿的距离（px）。
+    #[inline]
+    pub const fn active_left_from_outer_right(self) -> f32 {
+        self.track_right + self.active_right_inset + self.active_width
+    }
+}
+
 /// 纵向滚动条滑块与轨道的实时几何参数。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScrollbarMetrics {
@@ -495,6 +547,15 @@ impl SmoothScrollHandle {
 
     /// 生成贴附在可滚动容器右侧的浮动纵向滑动条（内容超出视口时可见，支持悬停高亮、轨道点击跳转与滑块拖拽）。
     pub fn vertical_scrollbar(&self, id: impl Into<ElementId>) -> AnyElement {
+        self.vertical_scrollbar_styled(id, VerticalScrollbarStyle::DEFAULT)
+    }
+
+    /// 按指定轨道与滑块几何参数生成浮动纵向滑动条（供常规面板与紧凑下拉菜单共用）。
+    pub fn vertical_scrollbar_styled(
+        &self,
+        id: impl Into<ElementId>,
+        style: VerticalScrollbarStyle,
+    ) -> AnyElement {
         let me_hover = self.clone();
         let me_down = self.clone();
         let me_paint = self.clone();
@@ -502,10 +563,10 @@ impl SmoothScrollHandle {
         div()
             .id(id)
             .absolute()
-            .top(px(6.))
-            .bottom(px(8.))
-            .right(px(4.))
-            .w(px(12.))
+            .top(px(style.top))
+            .bottom(px(style.bottom))
+            .right(px(style.track_right))
+            .w(px(style.track_width))
             .when(self.has_overflow(), |el| el.cursor(CursorStyle::Arrow))
             .on_hover(move |&hovered, window, _| {
                 let mut sb = me_hover.scrollbar.borrow_mut();
@@ -573,8 +634,12 @@ impl SmoothScrollHandle {
                             let sb = me_paint.scrollbar.borrow();
                             sb.hovered || sb.drag.is_some()
                         };
-                        let bar_w = if active { 7.0 } else { 5.0 };
-                        let x = bounds.right() - px(bar_w + 1.0);
+                        let (bar_w, right_inset) = if active {
+                            (style.active_width, style.active_right_inset)
+                        } else {
+                            (style.idle_width, style.idle_right_inset)
+                        };
+                        let x = bounds.right() - px(bar_w + right_inset);
                         let y = bounds.top() + px(m.thumb_top);
                         let alpha = if active { 0.56 } else { 0.34 };
                         let color = fade(theme.text.muted, alpha);

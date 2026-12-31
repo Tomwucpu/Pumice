@@ -1080,20 +1080,31 @@ fn list_head_backspace_cascade_for_empty_task_nested_and_non_first_items() {
         (out, plan.selection.head)
     };
 
-    // 1. 空任务项（含带空格与无尾随空格）第 1 次退格先移除 `[ ] `，变为普通空列表项
+    // 1. 空任务项（含带空格与无尾随空格）第 1 次退格跳过 `- ` 无序中间态，直接转前驱项可见空子段
     let (t1, c1) = apply_bs("- a\n- [ ] ", "- a\n- [ ] ".len());
-    assert_eq!(t1, "- a\n- ");
-    assert_eq!(c1, "- a\n- ".len());
+    assert_eq!(t1, "- a\n\n  ");
+    assert_eq!(c1, t1.len());
     let (t_bare, _) = apply_bs("- a\n- [ ]", "- a\n- [ ]".len());
-    assert_eq!(t_bare, "- a\n- ");
+    assert_eq!(t_bare, "- a\n\n  ");
 
-    // 2. 空非首项严格按 Typora 两步退格：先转前驱项可见空子段，再一步回到上一项行尾
+    // 1b. 顶层非空/空任务项、嵌套首项任务项与引用内任务项均跳过 `- ` 无序中间态
+    let (top_t, top_c) = apply_bs("- [ ] 任务", "- [ ] ".len());
+    assert_eq!(top_t, "任务");
+    assert_eq!(top_c, 0);
+    let (top_empty, top_ec) = apply_bs("- [ ] ", "- [ ] ".len());
+    assert_eq!(top_empty, "");
+    assert_eq!(top_ec, 0);
+    let (nested_t, nested_c) = apply_bs("- p\n  - [ ] c", "- p\n  - [ ] ".len());
+    assert_eq!(nested_t, "- p\n\n  c");
+    assert_eq!(nested_c, "- p\n\n  ".len());
+    let (quoted_t, quoted_c) = apply_bs("> - [ ] a", "> - [ ] ".len());
+    assert_eq!(quoted_t, "> a");
+    assert_eq!(quoted_c, 2);
+
+    // 2. 空子段第 2 次退格一步回到上一项行尾
     let (t2, c2) = apply_bs(&t1, c1);
-    assert_eq!(t2, "- a\n\n  ");
-    assert_eq!(c2, t2.len());
-    let (t3, c3) = apply_bs(&t2, c2);
-    assert_eq!(t3, "- a");
-    assert_eq!(c3, 3);
+    assert_eq!(t2, "- a");
+    assert_eq!(c2, 3);
 
     // 3. 空非首有序项两步退格并顺延重排后续兄弟
     let ol_empty = "1. A\n2. \n3. C";

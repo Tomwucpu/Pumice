@@ -46,9 +46,9 @@ pub use segmented::{SegmentedControl, SegmentedOption};
 pub use setting_row::{ActionRow, PathPickRow, SelectRow, SettingCard, SettingPage, SwitchRow};
 pub use shortcuts::{ActiveShortcuts, AppShortcuts};
 pub use smooth_scroll::{
-    HorizontalScrollbarState, SmoothScrollHandle, SmoothScroller, WheelOutcome,
-    capture_scroll_wheel, external_horizontal_scrollbar, render_horizontal_edge_fades,
-    smooth_scroll_box,
+    HorizontalScrollbarState, SmoothScrollHandle, SmoothScroller, VerticalScrollbarStyle,
+    WheelOutcome, capture_scroll_wheel, external_horizontal_scrollbar,
+    render_horizontal_edge_fades, smooth_scroll_box,
 };
 pub use switch::ToggleSwitch;
 pub use table::{

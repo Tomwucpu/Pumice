@@ -629,9 +629,9 @@ pub fn plan_erase_with(
             }
             if let Some(p) = parsed_prefix {
                 let nl = effective_newline(text, opts.default_line_ending);
-                // 严格按 Typora 1.14.18 `x()` 级联处理列表项正文起点退格：
-                // 3a (`v()`) 前驱无子树空兄弟优先删除 → 3b (`W()`) 任务项先剥复选框 →
-                // 3c (`V()`/`upStream`) 首项解包 → 3d (`tryConvertListItemToUpperParagraph`) 非首项转前驱子段。
+                // 列表项正文起点退格（任务项跳过 `- ` 无序中间态，直接复用统一列表项级联）：
+                // 3a (`v()`) 前驱无子树空兄弟优先删除 →
+                // 3b (`V()`/`upStream`) 首项解包 → 3c (`tryConvertListItemToUpperParagraph`) 非首项转前驱子段。
                 if !p.marker.is_empty() && at == start + p.body_start() {
                     if let Some(ListItemPosition::NonFirst {
                         prev_is_empty_leaf: true,
@@ -641,11 +641,13 @@ pub fn plan_erase_with(
                     {
                         return Some(plan);
                     }
-                    if let Some(task) = p.task {
-                        return Some(replace(at - task.byte_len..at, ""));
-                    }
                 }
-                if at == start + p.content {
+                let content_at = if !p.marker.is_empty() {
+                    start + p.body_start()
+                } else {
+                    start + p.content
+                };
+                if at == content_at {
                     // 水平分割线（如 `* * * *` / `- - - -`）内部不按列表标记整段吞删前两个字符；
                     // 仅对严格落在 Rule 内部的位置生效，避免影响 `1. - - -` / `- * * *` 等真实前置列表标记。
                     if !p.marker.is_empty()
@@ -680,7 +682,9 @@ pub fn plan_erase_with(
                         if let Some((pos, n)) = dedent_line_with(line_no_cr, start, opts.indent) {
                             return Some(edit(pos..pos + n, "", at - n));
                         }
-                        let mut plan = replace(at - p.marker.len()..at, "");
+                        let prefix_len =
+                            p.marker.len() + p.task.map_or(0, |t| t.byte_len);
+                        let mut plan = replace(at - prefix_len..at, "");
                         if p.ordered && opts.ol_style == OrderedListStyle::Increment {
                             apply_renumber_tail(
                                 text,

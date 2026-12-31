@@ -11,13 +11,72 @@ use super::{
     render_live_line_number,
 };
 use super::super::{
-    EditorView, layout,
+    EditorView, alert_meta, layout,
     picture,
     picture_wrap::{CachedPictureWrap, PictureWrap, PictureWrapBuilder, PictureWrapKey},
-    projection::{Projection, ProjectionOptions},
+    projection::{Projection, ProjectionOptions, shape_unwrapped_line},
     reveal,
 };
 use crate::ui::theme::Theme;
+
+/// 行内混排流中单个弹性子项的度量，用于计算首视觉行的垂直居中与标记对齐。
+#[derive(Clone, Copy, Debug)]
+struct FlowItemMetrics {
+    width: f32,
+    height: f32,
+    /// 文本分片首视觉行 `(sub_h, extra_top, optical_center, is_multiline)`；非文本项（图标/图片/徽标）为 `None`。
+    text: Option<(f32, f32, f32, bool)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FirstRowAlignment {
+    marker_top_offset: f32,
+    line_number_center_y: f32,
+}
+
+/// 按 `flex().flex_wrap().items_center()` 规则扫描第一视觉行，计算列表标记顶部偏移与实时行号光学中心：
+/// - 若首行含多行文本分片，直接对齐其首视觉行（不被后续换行拉偏）；
+/// - 否则取首行最大高度做垂直居中，并叠加文本分片首行公式/Ruby 的 `extra_top`。
+fn compute_first_row_alignment(
+    items: &[FlowItemMetrics],
+    flow_width: f32,
+    base_font_size: f32,
+    base_line_height: f32,
+) -> FirstRowAlignment {
+    let mut used_w = 0.0_f32;
+    let mut row1_h = base_line_height;
+    let mut first_text: Option<(f32, f32, f32)> = None;
+    for item in items {
+        if used_w > 0.0 && used_w + item.width > flow_width + 0.5 {
+            break;
+        }
+        used_w += item.width;
+        if let Some((sub_h, extra_top, optical_center, is_multiline)) = item.text {
+            if is_multiline {
+                return FirstRowAlignment {
+                    marker_top_offset: extra_top,
+                    line_number_center_y: optical_center,
+                };
+            }
+            if first_text.is_none() {
+                first_text = Some((sub_h, extra_top, optical_center));
+            }
+        }
+        row1_h = row1_h.max(item.height);
+    }
+    if let Some((sub_h, extra_top, optical_center)) = first_text {
+        let sub_top = ((row1_h - sub_h) * 0.5).max(0.0);
+        FirstRowAlignment {
+            marker_top_offset: sub_top + extra_top,
+            line_number_center_y: sub_top + optical_center,
+        }
+    } else {
+        FirstRowAlignment {
+            marker_top_offset: ((row1_h - base_line_height) * 0.5).max(0.0),
+            line_number_center_y: row1_h * 0.5 + base_font_size * 0.06,
+        }
+    }
+}
 
 impl EditorView {
     #[allow(clippy::too_many_arguments)]
@@ -64,7 +123,78 @@ impl EditorView {
 
             let mut cursor = r.start;
             let mut flow = div().flex().flex_wrap().items_center().w(flow_width);
+            let mut flow_items: Vec<FlowItemMetrics> = Vec::new();
             let mut mixed = false;
+            let (base_font_size, base_line_height) = md
+                .styles_in(line_start..line_end)
+                .find_map(|style| match style.style {
+                    MarkdownStyle::Heading(level) => Some(self.scale.heading(level)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| (self.scale.body_size(), self.scale.body_line()));
+            let has_inline_pic = md.pictures_in(r.clone()).any(|p| !p.block);
+            if has_inline_pic
+                && let Some(alert) = md
+                    .alert_on_line(line_start, line_end)
+                    .filter(|a| a.tag.start >= r.start && a.tag.end <= r.end)
+            {
+                let revealed_for_alert = span.picture_wrap.map_or_else(
+                    || {
+                        self.resolve_revealed_spans(
+                            line,
+                            r.start,
+                            line_start,
+                            r,
+                            false,
+                            Some(md),
+                            editor_focused,
+                        )
+                    },
+                    |wrap| wrap.revealed.clone(),
+                );
+                let (label, _, color_ix) = alert_meta(alert.kind);
+                let badge_font = px(self.scale.body_size() * 0.9);
+                let icon_size = 14.4 * self.scale.text_scale;
+                let expanded = revealed_for_alert.contains(&alert.tag);
+                let mut badge_font_spec = font(theme.font());
+                badge_font_spec.weight = FontWeight::BOLD;
+                let label_w = f32::from(
+                    shape_unwrapped_line(
+                        window.text_system(),
+                        label.into(),
+                        badge_font,
+                        &[TextRun {
+                            len: label.len(),
+                            font: badge_font_spec,
+                            color: theme.markdown.alerts[color_ix].into(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        }],
+                    )
+                    .width(),
+                );
+                let badge_w = icon_size
+                    + 6.0 * self.scale.text_scale
+                    + label_w
+                    + if expanded {
+                        7.0 * self.scale.text_scale
+                    } else {
+                        0.0
+                    };
+                flow_items.push(FlowItemMetrics {
+                    width: badge_w,
+                    height: base_line_height,
+                    text: None,
+                });
+                flow = flow.child(self.render_alert_badge(
+                    alert,
+                    &revealed_for_alert,
+                    px(base_line_height),
+                    theme,
+                    entity,
+                ));
+            }
             for pic in md.pictures_in(r.clone()).filter(|p| !p.block) {
                 let status = picture::peek_picture_status(self, &pic.target, cx);
                 let source_only = status.is_source_only();
@@ -76,7 +206,7 @@ impl EditorView {
                 let picture_span = r.start.max(pic.range.start)..r.end.min(pic.range.end);
                 mixed = true;
                 if cursor < picture_span.start {
-                    flow = flow.child(self.render_segment(
+                    let (seg_el, seg_m) = self.render_segment_measured(
                         span,
                         flow_width,
                         seg_consumed,
@@ -86,7 +216,18 @@ impl EditorView {
                         window,
                         cx,
                         Some(cursor..picture_span.start),
-                    ));
+                    );
+                    flow_items.push(FlowItemMetrics {
+                        width: seg_m.width,
+                        height: seg_m.height,
+                        text: Some((
+                            seg_m.first_sub_h,
+                            seg_m.first_sub_extra_top,
+                            seg_m.first_sub_optical_center,
+                            seg_m.is_multiline,
+                        )),
+                    });
+                    flow = flow.child(seg_el);
                 }
                 if is_revealed && r.contains(&pic.range.start) {
                     // 对标 Typora：展开态与未就绪（加载中/失败）行内图片在语法前保留图标，在链接内随链接着色并加下划线。
@@ -95,6 +236,11 @@ impl EditorView {
                         self.picture_icon_metrics(md, &pic.range);
                     let start = pic.range.start;
                     let alt_range = pic.alt_range(&doc.slice(pic.range.clone()));
+                    flow_items.push(FlowItemMetrics {
+                        width: icon_size + 2.0,
+                        height: line_height,
+                        text: None,
+                    });
                     flow = flow.child(picture::render_picture_source_icon(
                         self,
                         ("pic-icon", start).into(),
@@ -112,7 +258,7 @@ impl EditorView {
                     ));
                 }
                 if is_revealed {
-                    flow = flow.child(self.render_segment(
+                    let (seg_el, seg_m) = self.render_segment_measured(
                         span,
                         flow_width,
                         seg_consumed,
@@ -122,11 +268,35 @@ impl EditorView {
                         window,
                         cx,
                         Some(picture_span.clone()),
-                    ));
+                    );
+                    flow_items.push(FlowItemMetrics {
+                        width: seg_m.width,
+                        height: seg_m.height,
+                        text: Some((
+                            seg_m.first_sub_h,
+                            seg_m.first_sub_extra_top,
+                            seg_m.first_sub_optical_center,
+                            seg_m.is_multiline,
+                        )),
+                    });
+                    flow = flow.child(seg_el);
                 }
                 if !source_only
                     && picture::preview_belongs_to_span(&pic.range, &r, is_revealed)
                 {
+                    let (pic_w, pic_h) = layout::picture_box_sized(
+                        status.ready_size(),
+                        pic.sizing,
+                        flow_w_px,
+                        layout::PICTURE_BLOCK_MAX_H,
+                        true,
+                        self.scale.zoom_scale,
+                    );
+                    flow_items.push(FlowItemMetrics {
+                        width: pic_w + if is_revealed { 2.0 } else { 0.0 },
+                        height: pic_h + picture::INLINE_PREVIEW_PAD_Y * 2.0,
+                        text: None,
+                    });
                     let frame = picture::append_picture_decorations(
                         self,
                         div().flex_shrink_0().when(is_revealed, |el| el.pl(px(2.))),
@@ -146,7 +316,7 @@ impl EditorView {
             }
             if mixed {
                 if cursor < r.end {
-                    flow = flow.child(self.render_segment(
+                    let (seg_el, seg_m) = self.render_segment_measured(
                         span,
                         flow_width,
                         seg_consumed,
@@ -156,11 +326,29 @@ impl EditorView {
                         window,
                         cx,
                         Some(cursor..r.end),
-                    ));
+                    );
+                    flow_items.push(FlowItemMetrics {
+                        width: seg_m.width,
+                        height: seg_m.height,
+                        text: Some((
+                            seg_m.first_sub_h,
+                            seg_m.first_sub_extra_top,
+                            seg_m.first_sub_optical_center,
+                            seg_m.is_multiline,
+                        )),
+                    });
+                    flow = flow.child(seg_el);
                 }
+                let align = compute_first_row_alignment(
+                    &flow_items,
+                    flow_w_px,
+                    base_font_size,
+                    base_line_height,
+                );
                 let marker_el: Option<AnyElement> = if effective_depth > 0 {
-                    let body_line = px(self.scale.body_line());
-                    let body_size = px(self.scale.body_size());
+                    let base_lh = px(base_line_height);
+                    let base_sz = px(base_font_size);
+                    let top_offset = px(align.marker_top_offset);
                     let task_idx = md.tasks.partition_point(|t| t.range.end <= line_start);
                     if let Some(task) = md
                         .tasks
@@ -171,8 +359,8 @@ impl EditorView {
                             task.range.clone(),
                             task.checked,
                             px(0.),
-                            px(0.),
-                            body_line,
+                            top_offset,
+                            base_lh,
                             theme,
                             entity,
                         )
@@ -184,9 +372,9 @@ impl EditorView {
                                     Some(mark),
                                     item_depth,
                                     self.scale,
-                                    body_line,
-                                    body_size,
-                                    px(0.),
+                                    base_lh,
+                                    base_sz,
+                                    top_offset,
                                     theme,
                                 )
                                 .into_any_element()
@@ -203,14 +391,12 @@ impl EditorView {
                         let (_, selection) = self.editor.view();
                         let caret_line = doc.line_at(selection.head.min(doc.len()));
                         let active_line = editor_focused && caret_line == line;
-                        let center_y =
-                            px(self.scale.body_line() * 0.5 + self.scale.body_size() * 0.06);
                         render_live_line_number(
                             line + 1,
                             active_line,
                             live_gutter_w,
                             span.gutter_inset_x,
-                            center_y,
+                            px(align.line_number_center_y),
                             self.scale,
                             theme,
                         )
@@ -484,4 +670,204 @@ impl EditorView {
         Some(plan)
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FirstRowAlignment, FlowItemMetrics, compute_first_row_alignment};
+
+    #[test]
+    fn first_row_alignment_centers_marker_with_text_and_tall_inline_image() {
+        // 1. 图 1 场景：短文本（24px 高）+ 48px 图片（加上下各 2px 内边距共 52px），同处第一视觉行。
+        let items = [
+            FlowItemMetrics {
+                width: 240.0,
+                height: 24.0,
+                text: Some((24.0, 0.0, 13.0, false)),
+            },
+            FlowItemMetrics {
+                width: 120.0,
+                height: 52.0,
+                text: None,
+            },
+        ];
+        assert_eq!(
+            compute_first_row_alignment(&items, 600.0, 15.0, 24.0),
+            FirstRowAlignment {
+                marker_top_offset: 14.0,
+                line_number_center_y: 27.0,
+            }
+        );
+
+        // 2. 小图片（总高 ≤ 行高）不产生额外偏移。
+        let small = [
+            FlowItemMetrics {
+                width: 100.0,
+                height: 24.0,
+                text: Some((24.0, 0.0, 13.0, false)),
+            },
+            FlowItemMetrics {
+                width: 20.0,
+                height: 20.0,
+                text: None,
+            },
+        ];
+        assert_eq!(
+            compute_first_row_alignment(&small, 600.0, 15.0, 24.0),
+            FirstRowAlignment {
+                marker_top_offset: 0.0,
+                line_number_center_y: 13.0,
+            }
+        );
+
+        // 3. 图片在前 + 短文本，与文字在前结果对称。
+        let img_first = [
+            FlowItemMetrics {
+                width: 80.0,
+                height: 52.0,
+                text: None,
+            },
+            FlowItemMetrics {
+                width: 60.0,
+                height: 24.0,
+                text: Some((24.0, 0.0, 13.0, false)),
+            },
+        ];
+        assert_eq!(
+            compute_first_row_alignment(&img_first, 600.0, 15.0, 24.0),
+            FirstRowAlignment {
+                marker_top_offset: 14.0,
+                line_number_center_y: 27.0,
+            }
+        );
+
+        // 4. 图片在前 + 多行长文折到第二行：首行仅含图片，标记居中于图片。
+        let img_then_wrap = [
+            FlowItemMetrics {
+                width: 80.0,
+                height: 52.0,
+                text: None,
+            },
+            FlowItemMetrics {
+                width: 300.0,
+                height: 48.0,
+                text: Some((24.0, 0.0, 13.0, true)),
+            },
+        ];
+        assert_eq!(
+            compute_first_row_alignment(&img_then_wrap, 300.0, 15.0, 24.0),
+            FirstRowAlignment {
+                marker_top_offset: 14.0,
+                line_number_center_y: 26.9,
+            }
+        );
+
+        // 5. 多行文本分片在前：绝不按整段多行总高居中，而是对齐首视觉行。
+        let multiline_text = [
+            FlowItemMetrics {
+                width: 400.0,
+                height: 48.0,
+                text: Some((24.0, 2.0, 15.0, true)),
+            },
+            FlowItemMetrics {
+                width: 120.0,
+                height: 52.0,
+                text: None,
+            },
+        ];
+        assert_eq!(
+            compute_first_row_alignment(&multiline_text, 400.0, 15.0, 24.0),
+            FirstRowAlignment {
+                marker_top_offset: 2.0,
+                line_number_center_y: 15.0,
+            }
+        );
+
+        // 6. 展开态行内图预览折到第二行：第一行仅含图标 + 源码文本，偏移保持 0。
+        let revealed_wrapped = [
+            FlowItemMetrics {
+                width: 16.0,
+                height: 24.0,
+                text: None,
+            },
+            FlowItemMetrics {
+                width: 220.0,
+                height: 24.0,
+                text: Some((24.0, 0.0, 13.0, false)),
+            },
+            FlowItemMetrics {
+                width: 120.0,
+                height: 52.0,
+                text: None,
+            },
+        ];
+        assert_eq!(
+            compute_first_row_alignment(&revealed_wrapped, 260.0, 15.0, 24.0),
+            FirstRowAlignment {
+                marker_top_offset: 0.0,
+                line_number_center_y: 13.0,
+            }
+        );
+
+        // 7. 文本 + 高公式（extra_top = 10, extra_bottom = 4, sub_h = 38）+ 图片（36px 与 52px）。
+        let formula_taller = [
+            FlowItemMetrics {
+                width: 180.0,
+                height: 38.0,
+                text: Some((38.0, 10.0, 23.0, false)),
+            },
+            FlowItemMetrics {
+                width: 80.0,
+                height: 36.0,
+                text: None,
+            },
+        ];
+        assert_eq!(
+            compute_first_row_alignment(&formula_taller, 600.0, 15.0, 24.0),
+            FirstRowAlignment {
+                marker_top_offset: 10.0,
+                line_number_center_y: 23.0,
+            }
+        );
+        let img_taller_than_formula = [
+            FlowItemMetrics {
+                width: 180.0,
+                height: 38.0,
+                text: Some((38.0, 10.0, 23.0, false)),
+            },
+            FlowItemMetrics {
+                width: 80.0,
+                height: 52.0,
+                text: None,
+            },
+        ];
+        assert_eq!(
+            compute_first_row_alignment(&img_taller_than_formula, 600.0, 15.0, 24.0),
+            FirstRowAlignment {
+                marker_top_offset: 17.0,
+                line_number_center_y: 30.0,
+            }
+        );
+
+        // 8. 列表内标题（base_line_height = 36）+ 52px 图片。
+        let heading_item = [
+            FlowItemMetrics {
+                width: 160.0,
+                height: 36.0,
+                text: Some((36.0, 0.0, 19.0, false)),
+            },
+            FlowItemMetrics {
+                width: 80.0,
+                height: 52.0,
+                text: None,
+            },
+        ];
+        assert_eq!(
+            compute_first_row_alignment(&heading_item, 600.0, 28.0, 36.0),
+            FirstRowAlignment {
+                marker_top_offset: 8.0,
+                line_number_center_y: 27.0,
+            }
+        );
+    }
 }

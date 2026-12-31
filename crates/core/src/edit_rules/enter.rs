@@ -42,6 +42,156 @@ fn is_ascii_hr_line(trimmed: &str) -> bool {
     count >= 3
 }
 
+/// 结合容器上下文解析水平分割线（支持顶层、引用内、嵌套列表内及引用内列表）。
+/// 返回 `(line_prefix, sep_line, normalized_hr)`；无容器归属的 4+ 空格缩进或代码块/公式块/HTML 块内返回 `None`。
+fn parse_hr_line_in_context(
+    text: &str,
+    md: &Markdown,
+    start: usize,
+    line: &str,
+    remap_cjk: bool,
+) -> Option<(String, String, String)> {
+    if md.code_block_at(start).is_some()
+        || md.html_block_at(start).is_some()
+        || md.math.iter().any(|m| {
+            m.kind == crate::MathKind::Display && m.range.start <= start && start < m.range.end
+        })
+    {
+        return None;
+    }
+    let parsed = parse_prefix(line);
+    let (cur_quote, cur_indent, tail_raw) = match parsed.as_ref() {
+        Some(pre) if !pre.marker.is_empty() => return None,
+        Some(pre) if !pre.quote.is_empty() => {
+            (pre.quote.as_str(), pre.indent.as_str(), &line[pre.content..])
+        }
+        _ => {
+            let ws = line
+                .bytes()
+                .take_while(|&b| b == b' ' || b == b'\t')
+                .count();
+            ("", &line[..ws], &line[ws..])
+        }
+    };
+    let tail = tail_raw.trim_end_matches([' ', '\t']);
+    let hr = if is_ascii_hr_line(tail) {
+        tail.to_owned()
+    } else if remap_cjk && is_cjk_dash_line(tail, 3) {
+        "---".to_owned()
+    } else {
+        return None;
+    };
+    let owns_list = !cur_indent.is_empty()
+        && find_owning_list_item(text, md, start, line, cur_quote, cur_indent).is_some();
+    let in_container = !cur_quote.is_empty()
+        || owns_list
+        || md.quote_depth(start) > 0
+        || md.item_depth_on_line(start, line) > 0
+        || md.in_footnote_def_block(start);
+    let indent_cols = crate::list::indent_columns_cm(cur_indent);
+    if !in_container && (indent_cols > 3 || cur_indent.contains('\t')) {
+        return None;
+    }
+    let line_prefix = if in_container {
+        format!("{cur_quote}{cur_indent}")
+    } else {
+        String::new()
+    };
+    let sep_line = cur_quote.trim_end().to_owned();
+    Some((line_prefix, sep_line, hr))
+}
+
+/// 解析位于列表项首行（含无序、有序、任务与引用内列表）的水平分割线。
+/// 与无序标记同字符碰撞且含内部空格的纯分割线（如 `- - - -` / `* * * *`）不视作列表分割线。
+fn parse_list_item_hr_line(
+    md: &Markdown,
+    start: usize,
+    line: &str,
+    remap_cjk: bool,
+) -> Option<(LinePrefix, String)> {
+    if md.code_block_at(start).is_some()
+        || md.html_block_at(start).is_some()
+        || md.math.iter().any(|m| {
+            m.kind == crate::MathKind::Display && m.range.start <= start && start < m.range.end
+        })
+    {
+        return None;
+    }
+    let pre = parse_prefix(line)?;
+    if pre.marker.is_empty() {
+        return None;
+    }
+    let body_start = pre.body_start();
+    let tail = line[body_start..].trim_end_matches([' ', '\t']);
+    let hr = if is_ascii_hr_line(tail) {
+        let first = tail.as_bytes()[0];
+        let marker_ch = pre.marker.as_bytes()[0];
+        if pre.task.is_none()
+            && matches!(marker_ch, b'-' | b'*')
+            && first == marker_ch
+            && !tail.bytes().all(|b| b == first)
+        {
+            return None;
+        }
+        tail.to_owned()
+    } else if remap_cjk && is_cjk_dash_line(tail, 3) {
+        "---".to_owned()
+    } else {
+        return None;
+    };
+    Some((pre, hr))
+}
+
+/// 判断水平分割线之前是否缺少与上一行非空内容之间的分隔空行（防止上方文字变为 Setext H2）。
+fn prev_line_needs_hr_separator(text: &str, start: usize, quote_depth: usize) -> bool {
+    if start == 0 {
+        return false;
+    }
+    let Some(before) = text[..start]
+        .strip_suffix("\r\n")
+        .or_else(|| text[..start].strip_suffix('\n'))
+    else {
+        return false;
+    };
+    let prev_start = before.rfind('\n').map_or(0, |i| i + 1);
+    let prev = &before[prev_start..];
+    if quote_depth == 0 {
+        !prev.trim().is_empty()
+    } else {
+        !prev.trim().is_empty()
+            && !(crate::list::is_pure_quote_blank_line(prev)
+                && crate::list::quote_depth_of(prev) == quote_depth)
+    }
+}
+
+/// 构造水平分割线回车编辑计划（上方缺失分隔空行时自动补齐，下方保留容器前缀并落入可见空段）。
+fn build_hr_enter_plan(
+    text: &str,
+    start: usize,
+    line_raw_end: usize,
+    nl: &str,
+    line_prefix: &str,
+    sep_line: &str,
+    hr: &str,
+) -> EditPlan {
+    let quote_depth = crate::list::quote_depth_of(sep_line);
+    let prefix = if prev_line_needs_hr_separator(text, start, quote_depth) {
+        format!("{sep_line}{nl}")
+    } else {
+        String::new()
+    };
+    let tail = if !sep_line.is_empty() {
+        format!("{nl}{sep_line}{nl}{line_prefix}")
+    } else if !line_prefix.is_empty() {
+        format!("{nl}{nl}{line_prefix}")
+    } else {
+        format!("{nl}{nl}")
+    };
+    let replacement = format!("{prefix}{line_prefix}{hr}{tail}");
+    let caret = start + replacement.len();
+    edit(start..line_raw_end, replacement, caret)
+}
+
 /// 判断是否为中文破折号组成的分割线/YAML 触发行（如 `———`、`——`）。
 fn is_cjk_dash_line(trimmed: &str, min_count: usize) -> bool {
     let mut count = 0usize;
@@ -778,24 +928,12 @@ pub fn plan_enter_mode(
             return edit(start..line_raw_end, replacement, 3 + nl.len());
         }
 
-        // (d) 水平分割线（`---` / `***` / `___` / `****` 或非首行中文 `———`；首行 `---` 与 `——` 已在 (c) 走 YAML）。
-        let prev_non_empty = start > 0
-            && text[..start]
-                .strip_suffix("\r\n")
-                .or_else(|| text[..start].strip_suffix('\n'))
-                .is_some_and(|before| {
-                    let prev_start = before.rfind('\n').map_or(0, |i| i + 1);
-                    !before[prev_start..].trim().is_empty()
-                });
-        if start > 0 && opts.remap_cjk_punctuation && !prev_non_empty && is_cjk_dash_line(t, 3) {
-            let replacement = format!("---{nl}{nl}");
-            let caret = start + 3 + 2 * nl.len();
-            return edit(start..line_raw_end, replacement, caret);
-        }
-        if is_ascii_hr_line(t) {
-            let replacement = format!("{nl}{nl}");
-            let caret = r.start + 2 * nl.len();
-            return edit(r, replacement, caret);
+        // (d) 水平分割线（`---` / `***` / `___` / `****` 或非首行中文 `———`，含引用/列表前缀；
+        //     上方紧邻非空行时自动前插分隔空行，避免将上方文字误变为 Setext H2；首行 `---` 与 `——` 已在 (c) 走 YAML）。
+        if let Some((line_prefix, sep_line, hr)) =
+            parse_hr_line_in_context(text, md, start, line, opts.remap_cjk_punctuation)
+        {
+            return build_hr_enter_plan(text, start, line_raw_end, nl, &line_prefix, &sep_line, &hr);
         }
 
         // (e) `[TOC]` / 中文 `【TOC】` 目录块锁定。
@@ -827,6 +965,41 @@ pub fn plan_enter_mode(
                 at + 2 * nl.len() + rule.len() + 2,
             );
         }
+    }
+
+    // 4.5 光标位于纯水平分割线内部（如 `--|-` / `> --|-`）时仍锁定整行并补齐上方分隔空行，避免拆断横线。
+    if r.is_empty()
+        && at > start
+        && !(start == 0 && t == "---")
+        && let Some((line_prefix, sep_line, hr)) =
+            parse_hr_line_in_context(text, md, start, line, opts.remap_cjk_punctuation)
+        && at > start + line_prefix.len()
+    {
+        return build_hr_enter_plan(text, start, line_raw_end, nl, &line_prefix, &sep_line, &hr);
+    }
+
+    // 4.6 列表项内分割线（如 `- ---|` / `- --|-` / `* ***|` / `- ___|` / `1. ---|` / `- [ ] ---|`）：
+    //     保持列表上下文与原项分割线（中文 `———` 归一化为 `---`），并续建同级新列表项。
+    if r.is_empty()
+        && let Some((pre, hr)) =
+            parse_list_item_hr_line(md, start, line, opts.remap_cjk_punctuation)
+        && at > start + pre.body_start()
+    {
+        let body_start = pre.body_start();
+        let next = next_list_item_prefix(&pre, opts.indent, opts.ol_style);
+        let replacement = format!("{}{hr}{nl}{next}", &line[..body_start]);
+        let caret = start + replacement.len();
+        let mut plan = edit(start..line_raw_end, replacement, caret);
+        if pre.ordered && opts.ol_style == OrderedListStyle::Increment {
+            apply_renumber_tail(
+                text,
+                line_raw_end,
+                &pre,
+                pre.number.unwrap_or(1).saturating_add(2),
+                &mut plan,
+            );
+        }
+        return plan;
     }
 
     // 5. 列表与引用续写 / 退出（区分“第 1 段软换行续行”与“第 2+ 松散子段落”，严格对齐 Typora 1.14.18）。
@@ -1461,5 +1634,145 @@ mod tests {
         let (al, al_c) = apply("> [!NOTE]\n> body", "> [!NOTE]".len(), true);
         assert_eq!(al, "> [!NOTE]\n> \n> body");
         assert_eq!(al_c, "> [!NOTE]\n> ".len());
+    }
+
+    #[test]
+    fn hr_enter_after_non_empty_line_inserts_separator_to_prevent_setext_heading() {
+        // 1. 顶层非空行下方输入 `---` / `***` / `___` / 中文 `———` 按回车：前插空行且不再成 Setext 标题。
+        for (input, expected_out) in [
+            ("文字\n---", "文字\n\n---\n\n"),
+            ("文字\n***", "文字\n\n***\n\n"),
+            ("文字\n___", "文字\n\n___\n\n"),
+            ("文字\n———", "文字\n\n---\n\n"),
+            ("文字\n  ---", "文字\n\n---\n\n"),
+        ] {
+            let (out, caret) = apply(input, input.len(), false);
+            assert_eq!(out, expected_out, "input={input:?}");
+            assert_eq!(caret, out.len(), "input={input:?}");
+            let md = Markdown::parse_live(&out, MarkdownOptions::all(), None);
+            assert!(
+                md.headings.is_empty() && !md.has_setext_lines(),
+                "`{out:?}` 不应把上方文字解析为 Setext 标题"
+            );
+        }
+
+        // 2. 引用、Alert 首行、嵌套引用与引用内列表：前插同层 `>` / `> >` 分隔行。
+        for (input, expected_out) in [
+            ("> 文字\n> ---", "> 文字\n>\n> ---\n>\n> "),
+            ("> [!NOTE]\n> ---", "> [!NOTE]\n>\n> ---\n>\n> "),
+            ("> > 文字\n> > ---", "> > 文字\n> >\n> > ---\n> >\n> > "),
+            ("> - 项\n>   ---", "> - 项\n>\n>   ---\n>\n>   "),
+            ("> 文字\n>\n> ---", "> 文字\n>\n> ---\n>\n> "),
+        ] {
+            let (out, caret) = apply(input, input.len(), false);
+            assert_eq!(out, expected_out, "input={input:?}");
+            assert_eq!(caret, out.len(), "input={input:?}");
+            let md = Markdown::parse_live(&out, MarkdownOptions::all(), None);
+            assert!(
+                md.headings.is_empty() && !md.has_setext_lines(),
+                "`{out:?}` 不应把上方文字解析为 Setext 标题"
+            );
+        }
+
+        // 3. 顶层无序/有序列表缩进续行输入 `---` 按回车：前插空行且保持列表缩进。
+        for (input, expected_out) in [
+            ("- 项\n  ---", "- 项\n\n  ---\n\n  "),
+            ("1. 项\n   ---", "1. 项\n\n   ---\n\n   "),
+            ("- 项\n\n  ---", "- 项\n\n  ---\n\n  "),
+        ] {
+            let (out, caret) = apply(input, input.len(), false);
+            assert_eq!(out, expected_out, "input={input:?}");
+            assert_eq!(caret, out.len(), "input={input:?}");
+            let md = Markdown::parse_live(&out, MarkdownOptions::all(), None);
+            assert!(
+                md.headings.is_empty() && !md.has_setext_lines(),
+                "`{out:?}` 不应把上方文字解析为 Setext 标题"
+            );
+        }
+
+        // 4. 光标位于水平分割线内部（`--|-` / `> --|-`）回车仍锁定整行而不拆断横线。
+        let (mid, mid_caret) = apply("文字\n---", "文字\n--".len(), false);
+        assert_eq!(mid, "文字\n\n---\n\n");
+        assert_eq!(mid_caret, mid.len());
+        let (qmid, qmid_caret) = apply("> 文字\n> ---", "> 文字\n> --".len(), false);
+        assert_eq!(qmid, "> 文字\n>\n> ---\n>\n> ");
+        assert_eq!(qmid_caret, qmid.len());
+
+        // 5. 反向保护：`===` 仍保留 Setext H1（对标 Typora）、代码块内 `---` 与无列表归属的 4 空格 `    ---` 不触发 HR。
+        let (setext_h1, _) = apply("标题\n===", "标题\n===".len(), false);
+        assert_eq!(setext_h1, "标题\n===\n\n");
+        let md_h1 = Markdown::parse_live(&setext_h1, MarkdownOptions::all(), None);
+        assert_eq!(md_h1.headings.len(), 1);
+        assert_eq!(md_h1.headings[0].level, 1);
+
+        let code = "```md\n文字\n---\n```";
+        let (code_out, _) = apply(code, "```md\n文字\n---".len(), false);
+        assert_eq!(code_out, "```md\n文字\n---\n\n```");
+
+        let indented_code = "段落\n\n    ---";
+        let (ind_out, _) = apply(indented_code, indented_code.len(), false);
+        assert_eq!(ind_out, "段落\n\n    ---\n    ");
+
+        // 已是独立 `---` 光标在行首 0 时不触发 HR 锁定；已有 `文字\n\n---` 不重复补空行。
+        let (dup, _) = apply("文字\n\n---", "文字\n\n---".len(), false);
+        assert_eq!(dup, "文字\n\n---\n\n");
+    }
+
+    #[test]
+    fn list_item_hr_enter_keeps_item_and_continues_sibling_item() {
+        let apply = |text: &str, caret: usize, remap_cjk: bool| -> (String, usize) {
+            let md = Markdown::parse_live(text, MarkdownOptions::all(), None);
+            let opts = EditOptions {
+                remap_cjk_punctuation: remap_cjk,
+                ..EditOptions::default()
+            };
+            let plan = plan_enter_with(text, Selection::caret(caret), &md, false, opts);
+            let mut out = text.to_owned();
+            out.replace_range(plan.range, &plan.replacement);
+            (out, plan.selection.head)
+        };
+
+        // 1. 无序/嵌套/有序/任务/引用内列表分割线行尾按 Enter 续建同级列表项。
+        for (input, caret, expected_out, expected_caret) in [
+            ("- ---", "- ---".len(), "- ---\n- ", "- ---\n- ".len()),
+            (
+                "- 1\n  - 2\n    - 3\n      - 4\n      - ---",
+                "- 1\n  - 2\n    - 3\n      - 4\n      - ---".len(),
+                "- 1\n  - 2\n    - 3\n      - 4\n      - ---\n      - ",
+                "- 1\n  - 2\n    - 3\n      - 4\n      - ---\n      - ".len(),
+            ),
+            ("* ***", "* ***".len(), "* ***\n* ", "* ***\n* ".len()),
+            ("- ___", "- ___".len(), "- ___\n- ", "- ___\n- ".len()),
+            ("1. ---\n2. b", "1. ---".len(), "1. ---\n2. \n3. b", "1. ---\n2. ".len()),
+            ("- [ ] ---", "- [ ] ---".len(), "- [ ] ---\n- [ ] ", "- [ ] ---\n- [ ] ".len()),
+            ("> - ---", "> - ---".len(), "> - ---\n> - ", "> - ---\n> - ".len()),
+        ] {
+            let (out, got_caret) = apply(input, caret, false);
+            assert_eq!(out, expected_out, "input={input:?}");
+            assert_eq!(got_caret, expected_caret, "input={input:?}");
+        }
+
+        // 2. 光标在列表项分割线内部（`- --|-` / `> - --|-`）回车锁定整行不拆断横线。
+        let (mid, mid_caret) = apply("- ---", "- --".len(), false);
+        assert_eq!(mid, "- ---\n- ");
+        assert_eq!(mid_caret, mid.len());
+        let (qmid, qmid_caret) = apply("> - ---", "> - --".len(), false);
+        assert_eq!(qmid, "> - ---\n> - ");
+        assert_eq!(qmid_caret, qmid.len());
+
+        // 3. 中文 `———` 在 `remap_cjk = true` 下归一化为 `---` 并续建同级项。
+        let (cjk, cjk_caret) = apply("- ———", "- ———".len(), true);
+        assert_eq!(cjk, "- ---\n- ");
+        assert_eq!(cjk_caret, cjk.len());
+
+        // 4. 光标在 `body_start`（`- |---`）保持常规行首拆项行为，不走分割线锁定。
+        let (head, head_caret) = apply("- ---", 2, false);
+        assert_eq!(head, "- \n- ---");
+        assert_eq!(head_caret, 5);
+
+        // 5. 纯空格分隔分割线 `- - - -` 不按列表分割线锁定（`parse_list_item_hr_line` 返回 None）。
+        let spaced = "- - - -";
+        let md_spaced = Markdown::parse_live(spaced, MarkdownOptions::all(), None);
+        assert!(parse_list_item_hr_line(&md_spaced, 0, spaced, false).is_none());
     }
 }

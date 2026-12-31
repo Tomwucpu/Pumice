@@ -1126,6 +1126,9 @@ fn picture_preview_measurement<H: PictureHost>(
     .inset_0()
 }
 
+/// 行内图片外层容器垂直内边距（单侧像素），供 `append_picture_decorations` 与 `inline_wrap` 共用。
+pub(super) const INLINE_PREVIEW_PAD_Y: f32 = 2.0;
+
 pub fn append_picture_decorations<H: PictureHost>(
     host: &H,
     mut line: Div,
@@ -1204,7 +1207,10 @@ pub fn append_picture_decorations<H: PictureHost>(
         line = line.child(if picture.block {
             div().w_full().flex().justify_center().child(frame)
         } else if inline_flow {
-            div().flex_shrink_0().py(px(2.)).child(frame)
+            div()
+                .flex_shrink_0()
+                .py(px(INLINE_PREVIEW_PAD_Y))
+                .child(frame)
         } else {
             div()
                 .w_full()

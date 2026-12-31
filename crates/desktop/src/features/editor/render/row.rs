@@ -34,6 +34,17 @@ use crate::ui::{
     theme::{Theme, fade, metrics},
 };
 
+/// 行内分片实测排版度量，供 `inline_wrap` 在首帧零闪烁计算列表标记与实时行号对齐偏移。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SegmentMetrics {
+    pub width: f32,
+    pub height: f32,
+    pub first_sub_h: f32,
+    pub first_sub_extra_top: f32,
+    pub first_sub_optical_center: f32,
+    pub is_multiline: bool,
+}
+
 impl EditorView {
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn editor_row(
@@ -231,6 +242,33 @@ impl EditorView {
         cx: &App,
         segment: Option<Range<usize>>,
     ) -> AnyElement {
+        self.render_segment_measured(
+            row_span,
+            width,
+            consumed_list_depth,
+            theme,
+            entity,
+            measure_only,
+            window,
+            cx,
+            segment,
+        )
+        .0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_segment_measured(
+        &self,
+        row_span: &EditorRowSpan<'_>,
+        width: Pixels,
+        consumed_list_depth: usize,
+        theme: Theme,
+        entity: &Entity<Self>,
+        measure_only: bool,
+        window: &mut Window,
+        cx: &App,
+        segment: Option<Range<usize>>,
+    ) -> (AnyElement, SegmentMetrics) {
         let (doc, selection) = self.editor.view();
         let rows = self.editor.view_rows();
         let EditorRowSpan {
@@ -268,7 +306,17 @@ impl EditorView {
         let line_start = doc.line_start(line);
 
         if syntax_live.is_some() && self.is_live_hidden_line(line) {
-            return div().h_0().into_any_element();
+            return (
+                div().h_0().into_any_element(),
+                SegmentMetrics {
+                    width: 0.0,
+                    height: 0.0,
+                    first_sub_h: 0.0,
+                    first_sub_extra_top: 0.0,
+                    first_sub_optical_center: 0.0,
+                    is_multiline: false,
+                },
+            );
         }
 
         let editor_focused = self.is_edit_focused(window);
@@ -343,7 +391,17 @@ impl EditorView {
         if let Some(picture) = collapsed_block_picture
             && !picture::preview_belongs_to_span(&picture.range, &span, false)
         {
-            return div().h_0().into_any_element();
+            return (
+                div().h_0().into_any_element(),
+                SegmentMetrics {
+                    width: 0.0,
+                    height: 0.0,
+                    first_sub_h: 0.0,
+                    first_sub_extra_top: 0.0,
+                    first_sub_optical_center: 0.0,
+                    is_multiline: false,
+                },
+            );
         }
         let marked = self.editor.composition.as_ref().map(|ime| &ime.marked);
 
@@ -764,6 +822,15 @@ impl EditorView {
             RowLayout::Rich(sublines) => sublines.first().map_or(px(0.), |sub| sub.extra_top),
             RowLayout::Wrapped(_) => px(0.),
         };
+        let (first_sub_h, first_sub_is_multiline) = match &shape_entry.layout {
+            RowLayout::Rich(sublines) => (
+                sublines
+                    .first()
+                    .map_or(line_height, |sub| sub.height(line_height)),
+                sublines.len() > 1,
+            ),
+            RowLayout::Wrapped(lines) => (line_height, lines.len() > 1),
+        };
         let text_el = render_text_layer(&shape_entry, line_height, theme);
         let preview_shape = shape_entry.clone();
         let first_line_center_y =
@@ -904,47 +971,7 @@ impl EditorView {
         });
 
         let alert_badge = alert_line.map(|alert| {
-            let expanded = revealed.contains(&alert.tag);
-            let (label, icon_path, color_ix) = alert_meta(alert.kind);
-            let alert_color = theme.markdown.alerts[color_ix];
-            let badge_font = px(self.scale.body_size() * 0.9);
-            let icon_size = 14.4 * self.scale.text_scale;
-            let owner = entity.clone();
-            let tag_end = alert.tag.end;
-            div()
-                .id(("alert-badge", alert.tag.start))
-                .flex()
-                .items_center()
-                .flex_shrink_0()
-                .gap(px(6. * self.scale.text_scale))
-                .pr(px(if expanded { 7. * self.scale.text_scale } else { 0. }))
-                .h(line_height)
-                .cursor_text()
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    cx.stop_propagation();
-                    owner.update(cx, |this, cx| {
-                        this.typewriter.focus_scroll_suspended = false;
-                        if this.readonly {
-                            this.typewriter.preview_focus_range = Some(tag_end..tag_end);
-                            cx.notify();
-                            return;
-                        }
-                        this.clear_composition(cx);
-                        this.editor.selection = pumice_core::Selection::caret(tag_end);
-                        this.editor.caret_on = true;
-                        this.editor.focus.focus(window);
-                        cx.notify();
-                    });
-                })
-                .child(icons::icon(icon_path, icon_size, alert_color))
-                .child(
-                    div()
-                        .text_size(badge_font)
-                        .line_height(line_height)
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(alert_color)
-                        .child(label),
-                )
+            self.render_alert_badge(alert, &revealed, line_height, theme, entity)
         });
 
         let mut footnote_placeholder: Option<(Point<Pixels>, SharedString)> = None;
@@ -1064,9 +1091,9 @@ impl EditorView {
             let row_body = if let Some(badge) = alert_badge {
                 div()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .w(text_width)
-                    .child(badge)
+                    .child(div().pt(bullet_top_offset).flex_shrink_0().child(badge))
                     .child(inner)
                     .into_any_element()
             } else if let Some((pic, status)) = &revealed_block_pic
@@ -1200,7 +1227,74 @@ impl EditorView {
             theme,
             entity,
         );
-        self.attach_link_tooltip(content, start, span, syntax_live, entity)
+        let seg_metrics = SegmentMetrics {
+            width: f32::from(width),
+            height: f32::from(height + extra_footnote_h),
+            first_sub_h: f32::from(first_sub_h),
+            first_sub_extra_top: f32::from(bullet_top_offset),
+            first_sub_optical_center: f32::from(first_line_center_y),
+            is_multiline: first_sub_is_multiline || extra_footnote_h > px(0.),
+        };
+        (
+            self.attach_link_tooltip(content, start, span, syntax_live, entity),
+            seg_metrics,
+        )
+    }
+
+    /// 渲染 GitHub Alerts 首行图标与类型徽标（供 `row.rs` 与 `inline_wrap.rs` 共用）。
+    pub(super) fn render_alert_badge(
+        &self,
+        alert: &pumice_core::AlertSpan,
+        revealed: &[Range<usize>],
+        line_height: Pixels,
+        theme: Theme,
+        entity: &Entity<Self>,
+    ) -> Stateful<Div> {
+        let expanded = revealed.contains(&alert.tag);
+        let (label, icon_path, color_ix) = alert_meta(alert.kind);
+        let alert_color = theme.markdown.alerts[color_ix];
+        let badge_font = px(self.scale.body_size() * 0.9);
+        let icon_size = 14.4 * self.scale.text_scale;
+        let owner = entity.clone();
+        let tag_end = alert.tag.end;
+        div()
+            .id(("alert-badge", alert.tag.start))
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .gap(px(6. * self.scale.text_scale))
+            .pr(px(if expanded {
+                7. * self.scale.text_scale
+            } else {
+                0.
+            }))
+            .h(line_height)
+            .cursor_text()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                owner.update(cx, |this, cx| {
+                    this.typewriter.focus_scroll_suspended = false;
+                    if this.readonly {
+                        this.typewriter.preview_focus_range = Some(tag_end..tag_end);
+                        cx.notify();
+                        return;
+                    }
+                    this.clear_composition(cx);
+                    this.editor.selection = pumice_core::Selection::caret(tag_end);
+                    this.editor.caret_on = true;
+                    this.editor.focus.focus(window);
+                    cx.notify();
+                });
+            })
+            .child(icons::icon(icon_path, icon_size, alert_color))
+            .child(
+                div()
+                    .text_size(badge_font)
+                    .line_height(line_height)
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(alert_color)
+                    .child(label),
+            )
     }
 
     /// 实时模式「忽略连续空格与单个换行」：将多行普通正文段落合并为单一流式 `Projection` 排版，
@@ -1624,7 +1718,7 @@ fn source_space_marker_offset(text: &str, line_end: usize, span: &Range<usize>) 
 /// 从首视觉行实测 DirectWrite 字形度量计算可见正文（中西文/大写字符）的光学垂直中心偏移。
 /// 结合 GPUI `paint_line` 的基线公式 `baseline = (line_height - ascent - descent) / 2 + ascent`，
 /// 抵消 `Segoe UI` 与等宽数字字体的 ascent 差异，确保行号与正文/标题光学垂直居中对齐。
-fn first_visual_line_optical_center_y(
+pub(super) fn first_visual_line_optical_center_y(
     layout: &RowLayout,
     font_size: Pixels,
     line_height: Pixels,
