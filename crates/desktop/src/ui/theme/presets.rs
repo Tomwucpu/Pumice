@@ -139,19 +139,19 @@ pub fn light() -> Theme {
             backdrop_scrim: rgba(0x0000004d),
             shadow: rgba(0x1018284d),
             shadow_soft: rgba(0x0000001a),
-            shadow_strong: rgba(0x00000055),
+            shadow_strong: rgba(0x10182829),
             thumb_shadow: rgba(0x10182821),
             find_bar_shadow: rgba(0x1214181a),
-            floating_bar_bg: rgb(0x262c38),
-            floating_bar_border: rgba(0xffffff16),
-            floating_bar_divider: rgba(0xffffff1a),
-            floating_bar_fg: rgb(0xf2f4f9),
-            floating_bar_fg_muted: rgb(0x9ea5b3),
-            floating_bar_hover: rgba(0xffffff14),
-            floating_bar_active_bg: rgba(0x7fa8e02e),
-            floating_bar_active_fg: rgb(0xa9c8f5),
-            floating_bar_danger_bg: rgba(0xc42b1c2e),
-            floating_bar_danger_fg: rgb(0xf28b82),
+            floating_bar_bg: rgb(0xffffff),
+            floating_bar_border: rgba(0x1b1f281f),
+            floating_bar_divider: rgba(0x1b1f281c),
+            floating_bar_fg: rgb(0x1b1f28),
+            floating_bar_fg_muted: rgb(0x5a6272),
+            floating_bar_hover: rgba(0x1822380f),
+            floating_bar_active_bg: rgba(0x31508c1a),
+            floating_bar_active_fg: rgb(0x31508c),
+            floating_bar_danger_bg: rgba(0xc42b1c18),
+            floating_bar_danger_fg: rgb(0xc42b1c),
         },
     }
 }
@@ -240,12 +240,12 @@ pub fn dark() -> Theme {
             backdrop_scrim: rgba(0x0000004d),
             shadow: rgba(0x00000094),
             shadow_soft: rgba(0x00000024),
-            shadow_strong: rgba(0x00000055),
+            shadow_strong: rgba(0x00000073),
             thumb_shadow: rgba(0x00000073),
             find_bar_shadow: rgba(0x00000059),
             floating_bar_bg: rgb(0x242933),
-            floating_bar_border: rgba(0xffffff16),
-            floating_bar_divider: rgba(0xffffff1a),
+            floating_bar_border: rgba(0xffffff1a),
+            floating_bar_divider: rgba(0xffffff1f),
             floating_bar_fg: rgb(0xf2f4f9),
             floating_bar_fg_muted: rgb(0x9ea5b3),
             floating_bar_hover: rgba(0xffffff14),
@@ -287,5 +287,28 @@ mod tests {
                 "表格标题行底色应比斑马纹更具层级区分 (head={head_bg_dist}, stripe={stripe_dist})"
             );
         }
+    }
+
+    #[test]
+    fn floating_bar_adapts_to_light_and_dark_themes() {
+        let luma = |c: gpui::Rgba| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+        let light_theme = light();
+        let dark_theme = dark();
+
+        let l_bg = luma(light_theme.overlay.floating_bar_bg);
+        let l_fg = luma(light_theme.overlay.floating_bar_fg);
+        let d_bg = luma(dark_theme.overlay.floating_bar_bg);
+        let d_fg = luma(dark_theme.overlay.floating_bar_fg);
+
+        assert!(l_bg > l_fg + 0.4, "浅色主题悬浮条应为浅底深字");
+        assert!(d_fg > d_bg + 0.4, "深色主题悬浮条应为深底浅字");
+        assert!(
+            (l_bg - d_bg).abs() > 0.4,
+            "浅色与深色主题悬浮条背景应有明显区分"
+        );
+        assert!(
+            light_theme.overlay.shadow_strong.a < dark_theme.overlay.shadow_strong.a,
+            "浅色主题悬浮条阴影透明度应比深色主题更柔和"
+        );
     }
 }

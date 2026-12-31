@@ -1,4 +1,4 @@
-//! 统一文本与胶囊按钮组件（支持 Primary / Secondary / Soft / Ghost / Danger 与暗色悬浮条变体）。
+//! 统一文本与胶囊按钮组件（支持 Primary / Secondary / Soft / Ghost / Danger 与主题自适应悬浮条变体）。
 
 use gpui::{
     App, ClickEvent, CursorStyle, ElementId, FontWeight, InteractiveElement, IntoElement,
@@ -19,7 +19,7 @@ pub enum ButtonVariant {
     Soft,
     Ghost,
     Danger,
-    FloatingDark,
+    Floating,
     FloatingDanger,
 }
 
@@ -180,7 +180,7 @@ impl RenderOnce for Button {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text.on_danger);
             }
-            ButtonVariant::FloatingDark | ButtonVariant::FloatingDanger => {
+            ButtonVariant::Floating | ButtonVariant::FloatingDanger => {
                 el = el.text_color(theme.overlay.floating_bar_fg_muted);
             }
         }
@@ -194,7 +194,7 @@ impl RenderOnce for Button {
                 ButtonVariant::Soft => style.bg(fade(theme.accent.primary, 0.18)),
                 ButtonVariant::Ghost => style.bg(theme.states.hover).text_color(theme.text.primary),
                 ButtonVariant::Danger => style.opacity(0.92),
-                ButtonVariant::FloatingDark => style
+                ButtonVariant::Floating => style
                     .bg(theme.overlay.floating_bar_hover)
                     .text_color(theme.overlay.floating_bar_fg),
                 ButtonVariant::FloatingDanger => style

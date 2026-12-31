@@ -1,4 +1,4 @@
-//! 统一图标按钮组件（含标题栏按钮、工具栏按钮、窗口控制按钮与悬浮暗色变体）。
+//! 统一图标按钮组件（含标题栏按钮、工具栏按钮、窗口控制按钮与主题自适应悬浮条变体）。
 
 use gpui::{
     App, ClickEvent, CursorStyle, ElementId, InteractiveElement, IntoElement, MouseButton,
@@ -43,7 +43,7 @@ pub struct IconButton {
     active: bool,
     danger: bool,
     disabled: bool,
-    floating_dark: bool,
+    floating: bool,
     stop_propagation: bool,
     tooltip: Option<SharedString>,
     window_control: Option<WindowControlArea>,
@@ -61,7 +61,7 @@ impl IconButton {
             active: false,
             danger: false,
             disabled: false,
-            floating_dark: false,
+            floating: false,
             stop_propagation: false,
             tooltip: None,
             window_control: None,
@@ -99,8 +99,9 @@ impl IconButton {
         self
     }
 
-    pub fn floating_dark(mut self) -> Self {
-        self.floating_dark = true;
+    /// 悬浮工具栏主题自适应变体（读取 `theme.overlay.floating_bar_*`）。
+    pub fn floating(mut self) -> Self {
+        self.floating = true;
         self
     }
 
@@ -136,7 +137,7 @@ impl RenderOnce for IconButton {
         let h = self.box_height.unwrap_or(default_h);
         let icon_sz = self.icon_size.unwrap_or(default_icon);
 
-        let (base_fg, hover_fg, hover_bg, active_fg, active_bg) = if self.floating_dark {
+        let (base_fg, hover_fg, hover_bg, active_fg, active_bg) = if self.floating {
             (
                 theme.overlay.floating_bar_fg_muted,
                 theme.overlay.floating_bar_fg,

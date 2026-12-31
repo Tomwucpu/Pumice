@@ -4,11 +4,8 @@ use std::time::Duration;
 
 use gpui::{prelude::*, *};
 
-use super::Workspace;
-use crate::ui::{
-    anim, icons,
-    theme::{ActiveTheme, metrics},
-};
+use super::{Workspace, zoom_bar};
+use crate::ui::{anim, icons, theme::ActiveTheme};
 
 const TOAST_MS: u64 = 2200;
 
@@ -78,13 +75,9 @@ impl ToastState {
         self._timer = None;
     }
 
-    pub fn render(&self, show_status_bar: bool, cx: &App) -> Option<AnyElement> {
+    pub fn render(&self, show_status_bar: bool, zoom_bar_open: bool, cx: &App) -> Option<AnyElement> {
         let message = self.message.as_ref()?;
-        let bottom = if show_status_bar {
-            metrics::CONTENT_FOOTER_H + 14.
-        } else {
-            14.
-        };
+        let bottom = zoom_bar::toast_bottom_offset(show_status_bar, zoom_bar_open);
         Some(render_toast_pill(message, self.generation, bottom, cx))
     }
 }

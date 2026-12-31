@@ -41,6 +41,7 @@ use super::{
     titlebar::{TitlebarProps, render_titlebar},
     toast::ToastState,
     view_menu::{ViewMenuProps, ViewMenuState},
+    zoom_bar::ZoomBarState,
 };
 #[path = "panes.rs"]
 mod panes;
@@ -121,6 +122,7 @@ pub struct Workspace {
     pub editor_toolbar: EditorToolbarState,
     pub editor_context_menu: EditorContextMenuState,
     pub toast: ToastState,
+    pub zoom_bar: ZoomBarState,
     last_viewport_size: Option<Size<Pixels>>,
     last_window_title: String,
     selection_stats_cache: Option<SelectionStatsCache>,
@@ -409,6 +411,7 @@ impl Workspace {
             editor_toolbar: EditorToolbarState::default(),
             editor_context_menu,
             toast: ToastState::default(),
+            zoom_bar: ZoomBarState::default(),
             last_viewport_size: None,
             last_window_title: String::new(),
             selection_stats_cache: None,
@@ -640,9 +643,43 @@ impl Workspace {
     }
 
     fn set_zoom_factor(&mut self, factor: f32, cx: &mut Context<Self>) {
-        self.change_display(|display| display.zoom_factor = factor, cx);
+        let clamped = factor.clamp(
+            pumice_storage::MIN_ZOOM_FACTOR,
+            pumice_storage::MAX_ZOOM_FACTOR,
+        );
+        let current = self.session.settings.display.effective_zoom_factor();
+        if (current - clamped).abs() > 1e-4 {
+            self.change_display(|display| display.zoom_factor = clamped, cx);
+        }
         let pct = self.session.settings.display.zoom_percent();
-        self.toast.show(format!("缩放：{pct}%"), cx);
+        self.toast.clear();
+        self.zoom_bar.sync_edit_text(pct, cx);
+        self.zoom_bar.show(cx);
+    }
+
+    pub fn begin_zoom_bar_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pct = self.session.settings.display.zoom_percent();
+        self.zoom_bar.begin_edit(pct, window, cx);
+    }
+
+    pub fn commit_zoom_bar_edit(
+        &mut self,
+        refocus_editor: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(target) = self.zoom_bar.commit_edit(cx) {
+            self.set_zoom_factor(target, cx);
+        }
+        if refocus_editor {
+            self.focus_active_editor(window, cx);
+        }
+    }
+
+    pub fn cancel_zoom_bar_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.zoom_bar.cancel_edit(cx) {
+            self.focus_active_editor(window, cx);
+        }
     }
 
     pub fn toggle_status_bar(&mut self, cx: &mut Context<Self>) {
@@ -2468,6 +2505,15 @@ impl Workspace {
         if self.editor_toolbar.close_menus(cx) {
             return;
         }
+        // 7.5 右下角缩放胶囊（先取消数字编辑并交回焦点，再收起胶囊）
+        if self.zoom_bar.open {
+            if self.zoom_bar.is_editing() {
+                self.cancel_zoom_bar_edit(window, cx);
+            } else {
+                self.zoom_bar.close(cx);
+            }
+            return;
+        }
         // 8. 标签下拉菜单、查找条
         if self.tabs_bar.close_list() {
             cx.notify();
@@ -3938,7 +3984,20 @@ impl Render for Workspace {
         {
             root = root.child(ctx_menu_el);
         }
-        if let Some(toast_el) = self.toast.render(has_tabs && show_status_bar, cx) {
+        if let Some(zoom_el) = self.zoom_bar.render(
+            self.session.settings.display.effective_zoom_factor(),
+            self.session.settings.display.zoom_percent(),
+            has_tabs && show_status_bar,
+            &entity,
+            window,
+            cx,
+        ) {
+            root = root.child(zoom_el);
+        }
+        if let Some(toast_el) = self
+            .toast
+            .render(has_tabs && show_status_bar, self.zoom_bar.open, cx)
+        {
             root = root.child(toast_el);
         }
         if window.is_window_active()

@@ -13,7 +13,7 @@ pub struct Divider {
     height: Option<f32>,
     margin_x: f32,
     margin_y: f32,
-    floating_dark: bool,
+    floating: bool,
     snap_ceil: bool,
 }
 
@@ -24,7 +24,7 @@ impl Divider {
             height: None,
             margin_x: 0.,
             margin_y: 0.,
-            floating_dark: false,
+            floating: false,
             snap_ceil: false,
         }
     }
@@ -35,7 +35,7 @@ impl Divider {
             height: Some(height),
             margin_x: 0.,
             margin_y: 0.,
-            floating_dark: false,
+            floating: false,
             snap_ceil: false,
         }
     }
@@ -50,9 +50,9 @@ impl Divider {
         self
     }
 
-    /// 用于深石板灰悬浮工具栏内部的半透明分隔线。
-    pub fn floating_dark(mut self) -> Self {
-        self.floating_dark = true;
+    /// 用于悬浮工具栏内部的主题自适应分隔线（读取 `theme.overlay.floating_bar_divider`）。
+    pub fn floating(mut self) -> Self {
+        self.floating = true;
         self
     }
 
@@ -89,7 +89,7 @@ fn snap_horizontal_rule_bounds(bounds: Bounds<Pixels>, scale_factor: f32) -> Bou
 impl RenderOnce for Divider {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
-        let color = if self.floating_dark {
+        let color = if self.floating {
             theme.overlay.floating_bar_divider
         } else {
             theme.borders.subtle

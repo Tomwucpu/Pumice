@@ -1632,7 +1632,7 @@ impl Render for Lightbox {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         IconButton::new("lightbox-fit", icons::FIT)
-                            .floating_dark()
+                            .floating()
                             .size(IconButtonSize::Sm)
                             .height(22.)
                             .icon_size(12.5)
@@ -1644,7 +1644,7 @@ impl Render for Lightbox {
                     )
                     .child(
                         IconButton::new("lightbox-zoom-out", icons::MINUS)
-                            .floating_dark()
+                            .floating()
                             .size(IconButtonSize::Sm)
                             .height(22.)
                             .icon_size(12.5)
@@ -1658,7 +1658,7 @@ impl Render for Lightbox {
                     .child(percent_control)
                     .child(
                         IconButton::new("lightbox-zoom-in", icons::PLUS)
-                            .floating_dark()
+                            .floating()
                             .size(IconButtonSize::Sm)
                             .height(22.)
                             .icon_size(12.5)
@@ -1671,7 +1671,7 @@ impl Render for Lightbox {
                     )
                     .child(
                         IconButton::new("lightbox-close", icons::CLOSE)
-                            .floating_dark()
+                            .floating()
                             .size(IconButtonSize::Sm)
                             .height(22.)
                             .icon_size(12.5)

@@ -426,7 +426,7 @@ impl SmoothScrollHandle {
             self.scroller
                 .borrow_mut()
                 .push_smooth(delta, PAGE_OMEGA, Instant::now());
-            window.request_animation_frame();
+            // 事件回调阶段禁止调用 request_animation_frame，交由下方 window.refresh() 触发渲染顶部 advance() 调度帧。
         } else {
             self.set_scroll_y(target_scroll_y);
         }

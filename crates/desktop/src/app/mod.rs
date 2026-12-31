@@ -23,6 +23,7 @@ mod toast;
 mod view_menu;
 mod welcome;
 pub mod workspace;
+mod zoom_bar;
 
 pub use hub::{AppHub, WindowLaunch};
 pub use settings_window::SettingsWindow;

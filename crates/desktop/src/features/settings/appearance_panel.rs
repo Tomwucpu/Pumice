@@ -9,14 +9,15 @@ use gpui::{
 };
 use pumice_storage::{
     Appearance, CONTENT_WIDTH_STEP, ContentWidthMode, DEFAULT_WORDS_PER_MINUTE,
-    DEFAULT_ZOOM_FACTOR, MAX_CONTENT_WIDTH_PERCENT, MAX_CUSTOM_FONT_SIZE,
-    MIN_CONTENT_WIDTH_PERCENT, MIN_CUSTOM_FONT_SIZE, WPM_PRESETS, ZOOM_PRESETS,
+    MAX_CONTENT_WIDTH_PERCENT, MAX_CUSTOM_FONT_SIZE, MIN_CONTENT_WIDTH_PERCENT,
+    MIN_CUSTOM_FONT_SIZE, WPM_PRESETS, ZOOM_PRESETS,
 };
 
 use super::{SettingsEvent, SettingsView, catalog::SettingId, state::SettingsDropdown};
 use crate::ui::{
-    Button, ButtonSize, ButtonVariant, DropdownOption, SegmentedControl, SegmentedOption,
-    SelectRow, SwitchRow, bind_submit_cancel, icons,
+    Button, ButtonSize, ButtonVariant, DeferredPopoverPin, DropdownOption, MenuItem,
+    MenuSurface, PopoverAlign, PopoverPlacement, SegmentedControl, SegmentedOption, SelectRow,
+    SwitchRow, attach_anchored_tooltip, bind_submit_cancel, icons,
     menu::DropdownSelect,
     theme::{ActiveTheme, mix},
 };
@@ -25,12 +26,13 @@ use crate::ui::{
 pub(super) fn render_appearance_item(
     view: &SettingsView,
     id: SettingId,
+    window: &Window,
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
     match id {
         SettingId::ThemeAppearance => render_theme_appearance(view, cx),
         SettingId::FontSize => render_font_size(view, cx),
-        SettingId::ZoomLevel => render_zoom_level(view, cx),
+        SettingId::ZoomLevel => render_zoom_level(view, window, cx),
         SettingId::ZoomByMouse => render_zoom_by_mouse(view, cx),
         SettingId::ContentWidth => render_content_width(view, cx),
         SettingId::ShowLiveLineNumbers => render_show_live_line_numbers(view, cx),
@@ -301,57 +303,204 @@ fn render_font_size(view: &SettingsView, cx: &mut Context<SettingsView>) -> AnyE
         .into_any_element()
 }
 
-fn render_zoom_level(view: &SettingsView, cx: &mut Context<SettingsView>) -> AnyElement {
+fn render_zoom_level(
+    view: &SettingsView,
+    window: &Window,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let theme = *cx.theme();
     let entity = cx.entity();
     let current = view.display.effective_zoom_factor();
-    let current_percent = view.display.zoom_percent();
-    let is_default = (current - DEFAULT_ZOOM_FACTOR).abs() < 0.005;
+    let menu_open = view.ui.dropdown_open == Some(SettingsDropdown::Zoom);
+    let input_focused = view.zoom_field.read(cx).focus().is_focused(window);
 
-    let options = ZOOM_PRESETS.iter().map(|&preset| {
-        let pct = (preset * 100.0).round() as u16;
-        let selected = (current - preset).abs() < 0.005;
-        let divider_before = pct == 100 || pct == 110;
-        let opt_entity = entity.clone();
-        DropdownOption::new(format!("{pct}%"), selected, move |_, _, cx| {
-            opt_entity.update(cx, |this, cx| {
-                this.display.zoom_factor = preset;
-                this.ui.dropdown_open = None;
-                cx.emit(SettingsEvent::DisplayChanged(this.display));
+    let submit_entity = entity.clone();
+    let cancel_entity = entity.clone();
+    let step_entity = entity.clone();
+    let toggle_entity = entity.clone();
+
+    let zoom_input = bind_submit_cancel(
+        div()
+            .w(px(64.))
+            .h_full()
+            .pl(px(4.))
+            .pr(px(7.))
+            .flex()
+            .items_center()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_key_down(move |event: &gpui::KeyDownEvent, _, cx| {
+                match event.keystroke.key.as_str() {
+                    "up" => {
+                        step_entity.update(cx, |this, cx| this.step_zoom_percent(1, cx));
+                        cx.stop_propagation();
+                    }
+                    "down" => {
+                        step_entity.update(cx, |this, cx| this.step_zoom_percent(-1, cx));
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            })
+            .child(div().flex_1().min_w(px(0.)).child(view.zoom_field.clone()))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.5))
+                    .text_color(theme.text.muted)
+                    .child("%"),
+            ),
+        move |_, cx| {
+            submit_entity.update(cx, |this, cx| this.commit_zoom_percent(cx));
+        },
+        move |_, cx| {
+            cancel_entity.update(cx, |this, cx| {
+                let current = this.display.zoom_percent().to_string();
+                this.zoom_field.update(cx, |f, cx| f.set(&current, cx));
                 cx.notify();
             });
-        })
-        .divider_before(divider_before)
+        },
+    );
+
+    let dropdown = menu_open.then(|| {
+        let mut menu = MenuSurface::new("appearance-zoom-dropdown")
+            .width(156.)
+            .padding(4.)
+            .radius(8.);
+        for (idx, &preset) in ZOOM_PRESETS.iter().enumerate() {
+            let pct = (preset * 100.0).round() as u16;
+            let selected = (current - preset).abs() < 0.005;
+            if pct == 100 || pct == 110 {
+                menu = menu.child(
+                    div()
+                        .h(px(1.))
+                        .my(px(3.))
+                        .mx(px(4.))
+                        .bg(theme.borders.subtle),
+                );
+            }
+            let opt_entity = entity.clone();
+            let mut item = MenuItem::new(("appearance-zoom-dropdown", idx), format!("{pct}%"))
+                .checkmark(selected)
+                .selected(selected)
+                .on_click(move |_, _, cx| {
+                    opt_entity.update(cx, |this, cx| {
+                        this.display.zoom_factor = preset;
+                        this.ui.dropdown_open = None;
+                        let text = pct.to_string();
+                        this.zoom_field.update(cx, |f, cx| f.set(&text, cx));
+                        cx.emit(SettingsEvent::DisplayChanged(this.display));
+                        cx.notify();
+                    });
+                });
+            if pct == 100 {
+                item = item.hint("推荐");
+            }
+            menu = menu.child(item);
+        }
+        DeferredPopoverPin::new(menu)
+            .placement(PopoverPlacement::AutoFlip)
+            .align(PopoverAlign::End)
+            .fill_anchor()
+            .gap(4.)
+            .bottom_margin(10.)
     });
 
-    let toggle_entity = entity.clone();
-    let reset_entity = entity.clone();
-    SelectRow::new(
-        "缩放级别",
-        "appearance-zoom-trigger",
-        "appearance-zoom-dropdown",
-        format!("{current_percent}%"),
-        view.ui.dropdown_open == Some(SettingsDropdown::Zoom),
-        move |_, _, cx| {
+    let highlighted = input_focused || menu_open;
+    let trigger_btn = div()
+        .id("appearance-zoom-trigger")
+        .w(px(28.))
+        .h_full()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_r(px(if highlighted { 4. } else { 6. }))
+        .cursor_pointer()
+        .when(menu_open, |el| el.bg(theme.states.active))
+        .hover(move |s| {
+            s.bg(if menu_open {
+                theme.states.active
+            } else {
+                theme.states.hover
+            })
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
             toggle_entity.update(cx, |this, cx| {
                 this.commit_pending_inputs_silent(cx);
                 this.ui.dropdown_open = (this.ui.dropdown_open != Some(SettingsDropdown::Zoom))
                     .then_some(SettingsDropdown::Zoom);
                 cx.notify();
             });
-        },
-    )
-    .detail("等比缩放编辑区排版、公式、图片与图表，标题栏与侧边栏保持原尺寸")
-    .trailing_action("appearance-zoom-reset", "重置", move |_, _, cx| {
-        reset_entity.update(cx, |this, cx| {
-            this.display.zoom_factor = DEFAULT_ZOOM_FACTOR;
-            this.ui.dropdown_open = None;
-            cx.emit(SettingsEvent::DisplayChanged(this.display));
-            cx.notify();
-        });
-    })
-    .trailing_action_disabled(is_default)
-    .options(options)
-    .into_any_element()
+        })
+        .child(icons::icon(
+            icons::CHEVRONS_UP_DOWN,
+            12.,
+            if menu_open {
+                theme.text.primary
+            } else {
+                theme.text.muted
+            },
+        ));
+    let trigger = attach_anchored_tooltip(
+        trigger_btn,
+        "appearance-zoom-trigger".into(),
+        "选择预设缩放".into(),
+        cx,
+    );
+
+    let combobox = div()
+        .relative()
+        .flex_shrink_0()
+        .child(
+            div()
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .bg(theme.surfaces.seg_bg)
+                .when(highlighted, |el| {
+                    el.border(px(2.)).border_color(theme.accent.primary)
+                })
+                .child(zoom_input)
+                .child(trigger),
+        )
+        .children(dropdown);
+
+    div()
+        .relative()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(16.))
+        .px(px(16.))
+        .py(px(13.))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .line_height(px(19.))
+                        .text_color(theme.text.primary)
+                        .child("缩放级别"),
+                )
+                .child(
+                    div()
+                        .mt(px(3.))
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(theme.text.muted)
+                        .child("等比缩放编辑区排版、公式、图片与图表，标题栏与侧边栏保持原尺寸（50%–200%）"),
+                ),
+        )
+        .child(combobox)
+        .into_any_element()
 }
 
 fn render_zoom_by_mouse(view: &SettingsView, cx: &mut Context<SettingsView>) -> AnyElement {

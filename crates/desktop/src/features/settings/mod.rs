@@ -21,9 +21,9 @@ use gpui::{
 use pumice_storage::{
     Appearance, AppearanceSettings, DEFAULT_CODE_LANG_LAST_USED, DefaultExtensionPreset,
     EditorSettings, FileSettings, ImageMode, ImageSettings, MAX_CONTENT_WIDTH_PERCENT,
-    MAX_CUSTOM_FONT_SIZE, MAX_WORDS_PER_MINUTE, MIN_CONTENT_WIDTH_PERCENT, MIN_CUSTOM_FONT_SIZE,
-    MIN_WORDS_PER_MINUTE, MarkdownSettings, ResolvedShortcuts, Settings, ShortcutSettings,
-    SidebarSettings, normalize_default_extension,
+    MAX_CUSTOM_FONT_SIZE, MAX_WORDS_PER_MINUTE, MAX_ZOOM_FACTOR, MIN_CONTENT_WIDTH_PERCENT,
+    MIN_CUSTOM_FONT_SIZE, MIN_WORDS_PER_MINUTE, MIN_ZOOM_FACTOR, MarkdownSettings,
+    ResolvedShortcuts, Settings, ShortcutSettings, SidebarSettings, normalize_default_extension,
 };
 
 use catalog::{SettingGroupSlice, SettingId, count_group_items, groups_for_section, search_settings};
@@ -71,6 +71,7 @@ pub struct SettingsView {
     pub(super) path_field: Entity<Field>,
     pub(super) ext_field: Entity<Field>,
     pub(super) font_size_field: Entity<Field>,
+    pub(super) zoom_field: Entity<Field>,
     pub(super) content_width_field: Entity<Field>,
     pub(super) wpm_field: Entity<Field>,
     pub(super) default_code_lang_field: Entity<Field>,
@@ -132,6 +133,14 @@ impl SettingsView {
             .centered()
             .borderless_idle()
             .compact()
+        });
+        let zoom_field = cx.new(|cx| {
+            Field::new_mono(&settings.display.zoom_percent().to_string(), cx)
+                .integer_max(999)
+                .centered()
+                .plain()
+                .compact()
+                .with_height(px(24.))
         });
         let content_width_field = cx.new(|cx| {
             Field::new_mono(
@@ -217,6 +226,7 @@ impl SettingsView {
             path_field,
             ext_field,
             font_size_field,
+            zoom_field,
             content_width_field,
             wpm_field,
             default_code_lang_field,
@@ -250,6 +260,9 @@ impl SettingsView {
         let font_px = self.display.effective_custom_font_size().to_string();
         self.font_size_field
             .update(cx, |field, cx| field.set(&font_px, cx));
+        let zoom_pct = self.display.zoom_percent().to_string();
+        self.zoom_field
+            .update(cx, |field, cx| field.set(&zoom_pct, cx));
         let width_pct = self.display.effective_content_width_percent().to_string();
         self.content_width_field
             .update(cx, |field, cx| field.set(&width_pct, cx));
@@ -374,6 +387,41 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// 规范化并提交「自定义缩放百分比」（裁剪至 50%–200%）。
+    pub(super) fn commit_zoom_percent(&mut self, cx: &mut Context<Self>) {
+        let raw = self.zoom_field.read(cx).text();
+        let parsed = normalize_zoom_percent(&raw, self.display.zoom_percent());
+        let normalized = parsed.to_string();
+        if raw != normalized {
+            self.zoom_field
+                .update(cx, |field, cx| field.set(&normalized, cx));
+        }
+        let next_factor = (parsed as f32 / 100.0).clamp(MIN_ZOOM_FACTOR, MAX_ZOOM_FACTOR);
+        if (self.display.effective_zoom_factor() - next_factor).abs() > 1e-4 {
+            self.display.zoom_factor = next_factor;
+            cx.emit(SettingsEvent::DisplayChanged(self.display));
+        }
+        cx.notify();
+    }
+
+    /// 按整数百分比步进（如输入框上下方向键 ±1），实时更新输入框与缩放倍率。
+    pub(super) fn step_zoom_percent(&mut self, delta: i16, cx: &mut Context<Self>) {
+        let raw = self.zoom_field.read(cx).text();
+        let current = normalize_zoom_percent(&raw, self.display.zoom_percent());
+        let next = step_zoom_percent_value(current, delta);
+        let text = next.to_string();
+        if raw != text {
+            self.zoom_field
+                .update(cx, |field, cx| field.set(&text, cx));
+        }
+        let next_factor = (next as f32 / 100.0).clamp(MIN_ZOOM_FACTOR, MAX_ZOOM_FACTOR);
+        if (self.display.effective_zoom_factor() - next_factor).abs() > 1e-4 {
+            self.display.zoom_factor = next_factor;
+            cx.emit(SettingsEvent::DisplayChanged(self.display));
+        }
+        cx.notify();
+    }
+
     /// 规范化并提交「自定义文本宽度百分比」（裁剪至 40–100）。
     pub(super) fn commit_content_width_percent(&mut self, cx: &mut Context<Self>) {
         let raw = self.content_width_field.read(cx).text();
@@ -414,9 +462,10 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// 切组或失焦时静默提交未落盘的文本输入（字号、阅读速度、扩展名、默认代码语言与非空图片路径）。
+    /// 切组或失焦时静默提交未落盘的文本输入（字号、缩放、阅读速度、扩展名、默认代码语言与非空图片路径）。
     pub(super) fn commit_pending_inputs_silent(&mut self, cx: &mut Context<Self>) {
         self.commit_custom_font_size(cx);
+        self.commit_zoom_percent(cx);
         self.commit_content_width_percent(cx);
         self.commit_reading_speed(cx);
         self.commit_custom_extension(cx);
@@ -430,6 +479,7 @@ impl SettingsView {
             return false;
         }
         self.commit_custom_font_size(cx);
+        self.commit_zoom_percent(cx);
         self.commit_content_width_percent(cx);
         self.commit_reading_speed(cx);
         self.commit_custom_extension(cx);
@@ -579,7 +629,12 @@ impl SettingsView {
     }
 
     /// 统一单项设置渲染入口：供正常分组页与跨分组搜索结果页复用。
-    fn render_setting_item(&self, id: SettingId, cx: &mut Context<Self>) -> AnyElement {
+    fn render_setting_item(
+        &self,
+        id: SettingId,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         match id {
             SettingId::ThemeAppearance
             | SettingId::FontSize
@@ -590,7 +645,9 @@ impl SettingsView {
             | SettingId::ShowStatusBar
             | SettingId::ReadingSpeed
             | SettingId::ShowToolbar
-            | SettingId::SidebarHoverReveal => appearance_panel::render_appearance_item(self, id, cx),
+            | SettingId::SidebarHoverReveal => {
+                appearance_panel::render_appearance_item(self, id, window, cx)
+            }
             SettingId::StartupAction
             | SettingId::OutlineCollapsible
             | SettingId::DefaultExtension
@@ -660,6 +717,7 @@ impl SettingsView {
         groups: &[SettingGroupSlice],
         include_section_prefix: bool,
         extra_section: Option<AnyElement>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut page = SettingPage::new();
@@ -672,7 +730,7 @@ impl SettingsView {
             let rows: Vec<AnyElement> = group
                 .items
                 .iter()
-                .map(|&id| self.render_setting_item(id, cx))
+                .map(|&id| self.render_setting_item(id, window, cx))
                 .collect();
             page = page.section(SettingCard::new().heading(heading).rows(rows));
         }
@@ -1054,13 +1112,13 @@ impl Render for SettingsView {
                         cx,
                     )
                 });
-                self.render_group_cards(&search_groups, true, extra, cx)
+                self.render_group_cards(&search_groups, true, extra, window, cx)
             }
         } else if section == SettingsSection::Shortcuts {
             self.render_shortcuts_content(cx)
         } else {
             let groups = groups_for_section(section);
-            self.render_group_cards(&groups, false, None, cx)
+            self.render_group_cards(&groups, false, None, window, cx)
         };
 
         let record_focus_handle = self.record_focus.clone();
@@ -1132,5 +1190,51 @@ impl Render for SettingsView {
             )
             .children(self.render_glob_modal(cx))
             .children(self.render_shortcut_context_menu(window, cx))
+    }
+}
+
+/// 将设置页缩放输入解析为整数百分比并钳制到 `50..=200`；空串或非法输入回退到 `fallback`。
+fn normalize_zoom_percent(raw: &str, fallback: u16) -> u16 {
+    let min_pct = (MIN_ZOOM_FACTOR * 100.0).round() as u16;
+    let max_pct = (MAX_ZOOM_FACTOR * 100.0).round() as u16;
+    raw.trim()
+        .parse::<u16>()
+        .map(|n| n.clamp(min_pct, max_pct))
+        .unwrap_or(fallback)
+        .clamp(min_pct, max_pct)
+}
+
+/// 按步长调整缩放百分比并钳制到 `50..=200`。
+fn step_zoom_percent_value(current: u16, delta: i16) -> u16 {
+    let min_pct = (MIN_ZOOM_FACTOR * 100.0).round() as u16;
+    let max_pct = (MAX_ZOOM_FACTOR * 100.0).round() as u16;
+    let next = (current as i32) + (delta as i32);
+    next.clamp(min_pct as i32, max_pct as i32) as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_zoom_percent_clamps_and_falls_back() {
+        assert_eq!(normalize_zoom_percent("", 125), 125);
+        assert_eq!(normalize_zoom_percent("abc", 125), 125);
+        assert_eq!(normalize_zoom_percent("20", 100), 50);
+        assert_eq!(normalize_zoom_percent("50", 100), 50);
+        assert_eq!(normalize_zoom_percent(" 135 ", 100), 135);
+        assert_eq!(normalize_zoom_percent("200", 100), 200);
+        assert_eq!(normalize_zoom_percent("350", 100), 200);
+        assert_eq!(normalize_zoom_percent("", 999), 200);
+    }
+
+    #[test]
+    fn step_zoom_percent_value_steps_by_one_and_clamps() {
+        assert_eq!(step_zoom_percent_value(100, 1), 101);
+        assert_eq!(step_zoom_percent_value(100, -1), 99);
+        assert_eq!(step_zoom_percent_value(50, -1), 50);
+        assert_eq!(step_zoom_percent_value(200, 1), 200);
+        assert_eq!(step_zoom_percent_value(10, -1), 50);
+        assert_eq!(step_zoom_percent_value(250, 1), 200);
     }
 }

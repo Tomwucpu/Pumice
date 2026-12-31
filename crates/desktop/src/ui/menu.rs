@@ -186,6 +186,7 @@ pub struct MenuItem {
     trailing_icon: Option<&'static str>,
     badge_dot: Option<Rgba>,
     checkmark: Option<bool>,
+    hint: Option<SharedString>,
     shortcut: Option<SharedString>,
     selected: bool,
     danger: bool,
@@ -206,6 +207,7 @@ impl MenuItem {
             trailing_icon: None,
             badge_dot: None,
             checkmark: None,
+            hint: None,
             shortcut: None,
             selected: false,
             danger: false,
@@ -243,6 +245,15 @@ impl MenuItem {
     /// 显示固定 14px 勾选槽，仅在 `checked == true` 时绘制勾选图标。
     pub fn checkmark(mut self, checked: bool) -> Self {
         self.checkmark = Some(checked);
+        self
+    }
+
+    /// 在行尾（快捷键之前）渲染淡灰说明文案（例如预设选项的「推荐」）。
+    pub fn hint(mut self, hint: impl Into<SharedString>) -> Self {
+        let text: SharedString = hint.into();
+        if !text.is_empty() {
+            self.hint = Some(text);
+        }
         self
     }
 
@@ -361,6 +372,15 @@ impl RenderOnce for MenuItem {
         .when_some(self.badge_dot, |el, color| {
             el.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(color).flex_shrink_0())
         })
+        .when_some(self.hint, |el, hint| {
+            el.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme.text.muted)
+                    .flex_shrink_0()
+                    .child(hint),
+            )
+        })
         .when_some(self.shortcut, |el, shortcut| {
             el.child(
                 div()
@@ -379,6 +399,7 @@ impl RenderOnce for MenuItem {
 
 pub struct DropdownOption {
     pub label: SharedString,
+    pub hint: Option<SharedString>,
     pub selected: bool,
     pub divider_before: bool,
     pub on_select: Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
@@ -392,10 +413,18 @@ impl DropdownOption {
     ) -> Self {
         Self {
             label: label.into(),
+            hint: None,
             selected,
             divider_before: false,
             on_select: Box::new(on_select),
         }
+    }
+
+    /// 在选项右侧显示淡灰辅助文案（如「推荐」）。
+    pub fn hint(mut self, text: impl Into<SharedString>) -> Self {
+        let text: SharedString = text.into();
+        self.hint = (!text.is_empty()).then_some(text);
+        self
     }
 
     /// 在此选项上方绘制一条细分隔线（用于将预设选项分组，例如缩放 `100%` 上下）。
@@ -450,12 +479,19 @@ impl DropdownSelect {
 
 /// 根据选项文案长度估算合适的下拉浮层宽度，避免短触发器导致菜单项截断。
 fn estimate_inline_menu_width(options: &[DropdownOption]) -> f32 {
+    let text_width = |s: &str| {
+        s.chars().fold(0.0_f32, |acc, ch| {
+            acc + if ch.is_ascii() { 7.5 } else { 13.0 }
+        })
+    };
     let max_text_w = options
         .iter()
         .map(|opt| {
-            opt.label.chars().fold(0.0_f32, |acc, ch| {
-                acc + if ch.is_ascii() { 7.5 } else { 13.0 }
-            })
+            let hint_w = opt
+                .hint
+                .as_deref()
+                .map_or(0.0, |h| text_width(h) + 16.0);
+            text_width(&opt.label) + hint_w
         })
         .fold(0.0_f32, f32::max);
     (max_text_w + 54.0).clamp(156.0, 296.0)
@@ -488,6 +524,7 @@ impl RenderOnce for DropdownSelect {
                     MenuItem::new((self.menu_id.clone(), idx), opt.label)
                         .checkmark(opt.selected)
                         .selected(opt.selected)
+                        .when_some(opt.hint, |item, hint| item.hint(hint))
                         .on_click(opt.on_select),
                 );
             }
