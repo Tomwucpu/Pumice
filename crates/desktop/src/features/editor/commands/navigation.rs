@@ -35,7 +35,7 @@ impl EditorView {
         if let Some(code) = syntax
             .code_block_at(start)
             .or_else(|| syntax.code_block_at(end.saturating_sub(1).max(start)))
-            .filter(|b| b.fenced && start >= b.content.start && start < b.content.end)
+            .filter(|b| start >= b.content.start && start < b.content.end)
         {
             pos = pos.max(syntax.code_line_content_start(code, start, end));
         }
@@ -1077,7 +1077,7 @@ impl EditorView {
     }
 
     /// 删除或换块后，将源码编辑态和展开动画与当前光标处的语法块对齐。
-    pub(super) fn sync_wrapped_source_edits(&mut self, open_entered: bool) {
+    pub(in super::super) fn sync_wrapped_source_edits(&mut self, open_entered: bool) {
         if self.editor.source {
             return;
         }

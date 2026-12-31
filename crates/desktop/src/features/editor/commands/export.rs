@@ -7,7 +7,7 @@ use pumice_core::{Markdown, Selection};
 
 use super::super::{
     EditorEvent, EditorView,
-    state::{SYNC_PARSE_LIMIT, code_block_body_lines},
+    state::{SYNC_PARSE_LIMIT, code_block_body_lines, code_line_protected_prefix_len},
 };
 use crate::features::table;
 
@@ -218,7 +218,14 @@ impl EditorView {
     ) {
         let end = content_range.end.min(self.editor.doc.len());
         let start = content_range.start.min(end);
-        let code = self.editor.doc.slice(start..end);
+        let code = if !self.editor.source
+            && let Some(md) = self.editor.analysis()
+        {
+            let full = self.editor.doc.snapshot().to_string();
+            pumice_core::strip_container_prefixes_in_range(&full, md, start..end)
+        } else {
+            self.editor.doc.slice(start..end)
+        };
         cx.write_to_clipboard(ClipboardItem::new_string(code));
         cx.emit(EditorEvent::Notice("已复制代码块内容".into()));
         self.editor.focus.focus(window);
@@ -235,13 +242,10 @@ impl EditorView {
         if self.readonly || self.editor.source {
             return;
         }
-        let Some(block) = self
-            .editor
-            .analysis()
-            .and_then(|syntax| syntax.code_block_at(block_start))
-            .filter(|b| b.fenced)
-            .cloned()
-        else {
+        let Some(syntax) = self.editor.analysis() else {
+            return;
+        };
+        let Some(block) = syntax.code_block_at(block_start).cloned() else {
             return;
         };
         let doc = &self.editor.doc;
@@ -264,19 +268,32 @@ impl EditorView {
             (first_body, last_body)
         };
         let code_indent = self.markdown_settings.effective_code_indent_size();
-        let body_owned: Vec<String> = (first_body..=last_body)
-            .map(|line_idx| doc.slice(doc.line_start(line_idx)..doc.line_end(line_idx)))
-            .collect();
-        let body_refs: Vec<&str> = body_owned.iter().map(String::as_str).collect();
+        let mut prefixes: Vec<String> = Vec::with_capacity(last_body - first_body + 1);
+        let mut bodies: Vec<String> = Vec::with_capacity(last_body - first_body + 1);
+        for line_idx in first_body..=last_body {
+            let raw = doc.slice(doc.line_start(line_idx)..doc.line_end(line_idx));
+            let pre_len =
+                code_line_protected_prefix_len(doc, syntax, &block, line_idx).min(raw.len());
+            prefixes.push(raw[..pre_len].to_owned());
+            bodies.push(raw[pre_len..].to_owned());
+        }
+        let body_refs: Vec<&str> = bodies.iter().map(String::as_str).collect();
+        let rel_start = start_line - first_body;
+        let rel_end = end_line - first_body;
         let reindented = pumice_core::auto_indent_code_block(
             &body_refs,
-            (start_line - first_body)..=(end_line - first_body),
+            rel_start..=rel_end,
             code_indent,
         );
         let nl = self.newline();
         let edit_start = doc.line_start(start_line);
         let edit_end = doc.line_end(end_line);
-        let replaced = reindented.join(nl);
+        let replaced = reindented
+            .iter()
+            .enumerate()
+            .map(|(i, line)| format!("{}{line}", prefixes[rel_start + i]))
+            .collect::<Vec<_>>()
+            .join(nl);
         if replaced != doc.slice(edit_start..edit_end) {
             let next_sel = if selected_only {
                 Selection {
@@ -511,14 +528,31 @@ impl EditorView {
             }
             None => self.editor.selection.range(),
         };
-        let end = range.start + text.len();
+        let prefixed_owned;
+        let payload = if !self.editor.source
+            && !self.editor.is_large_plain_mode()
+            && text.contains(['\n', '\r'])
+            && let Some(md) = self.editor.analysis()
+        {
+            let full = self.editor.doc.snapshot().to_string();
+            prefixed_owned = pumice_core::prefix_multiline_for_container(
+                &full,
+                md,
+                range.start,
+                text,
+                &self.effective_edit_options(),
+            );
+            prefixed_owned.as_str()
+        } else {
+            text
+        };
+        let end = range.start + payload.len();
         self.picture.selected = None;
         self.picture.dismissed = None;
-        self.replace_with_selection(range, text, Selection::caret(end), cx);
+        self.replace_with_selection(range, payload, Selection::caret(end), cx);
         self.editor.focus.focus(window);
     }
 
-    /// 在已替换的图片末尾追加后续多图段落，同时保留前面已替换图片的 `alt` 选区。
     pub fn insert_after_replaced_picture(
         &mut self,
         after: usize,
@@ -530,7 +564,25 @@ impl EditorView {
         }
         let keep_sel = self.editor.selection;
         let clamped = self.editor.doc.floor_boundary(after);
-        self.replace_with(clamped..clamped, text, None, Some(keep_sel), false, false, cx);
+        let prefixed_owned;
+        let payload = if !self.editor.source
+            && !self.editor.is_large_plain_mode()
+            && text.contains(['\n', '\r'])
+            && let Some(md) = self.editor.analysis()
+        {
+            let full = self.editor.doc.snapshot().to_string();
+            prefixed_owned = pumice_core::prefix_multiline_for_container(
+                &full,
+                md,
+                clamped,
+                text,
+                &self.effective_edit_options(),
+            );
+            prefixed_owned.as_str()
+        } else {
+            text
+        };
+        self.replace_with(clamped..clamped, payload, None, Some(keep_sel), false, false, cx);
     }
 
     /// 右键菜单：删除文档中的图片引用语法。

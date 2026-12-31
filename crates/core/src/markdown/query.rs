@@ -758,7 +758,7 @@ impl Markdown {
         (ws_end > ws_start).then_some(ws_start..ws_end)
     }
 
-    /// 返回嵌套围栏代码块正文某行剥离隐藏容器前缀后的可见正文起始偏移（顶层代码块返回 `line_start`）。
+    /// 返回代码块正文某行剥离隐藏容器前缀或 4 列语法缩进后的可见正文起始偏移。
     pub fn code_line_content_start(
         &self,
         block: &CodeBlock,
@@ -766,11 +766,9 @@ impl Markdown {
         line_end: usize,
     ) -> usize {
         let mut pos = line_start;
-        if block.fenced {
-            for mark in self.markers_in(line_start..line_end) {
-                if mark.block && mark.owner == block.range && mark.token.start == line_start {
-                    pos = pos.max(mark.token.end.min(line_end));
-                }
+        for mark in self.markers_in(line_start..line_end) {
+            if mark.block && mark.owner == block.range && mark.token.start == line_start {
+                pos = pos.max(mark.token.end.min(line_end));
             }
         }
         pos

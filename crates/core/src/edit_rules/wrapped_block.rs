@@ -870,15 +870,18 @@ fn plan_boundary_touching_selection(
                 let caret = range.start + sep.len() + right.body_range.start - range.end;
                 return Some(edit(range.start..range.end, sep, caret));
             }
+            let opts = EditOptions::default();
+            let prefixed_insert =
+                super::paste::prefix_multiline_for_container(text, md, range.start, insert_text, &opts);
             let lead = join_blocks(text, left.full_range.end, range.end, nl);
-            let mut repl = format!("{lead}{insert_text}");
+            let mut repl = format!("{lead}{prefixed_insert}");
             let caret = range.start + repl.len();
-            if !insert_text.ends_with('\n') {
+            if !prefixed_insert.ends_with('\n') {
                 repl.push_str(nl);
                 repl.push_str(nl);
             } else if matches!(right.kind, Kind::Setext)
-                && !insert_text.ends_with("\n\n")
-                && !insert_text.ends_with("\r\n\r\n")
+                && !prefixed_insert.ends_with("\n\n")
+                && !prefixed_insert.ends_with("\r\n\r\n")
             {
                 repl.push_str(nl);
             }
@@ -897,7 +900,13 @@ fn plan_boundary_touching_selection(
                     repl.push_str(&text[line..visible]);
                 }
             }
-            repl.push_str(insert_text);
+            let opts = EditOptions::default();
+            let prefixed_insert = if range.end > line {
+                super::paste::prefix_multiline_for_container(text, md, range.end, insert_text, &opts)
+            } else {
+                insert_text.to_owned()
+            };
+            repl.push_str(&prefixed_insert);
             let caret = range.start + repl.len();
             Some(edit(range.start..range.end, repl, caret))
         }
@@ -924,9 +933,15 @@ fn plan_boundary_touching_selection(
             }
             let tail_line = line_start(text, right.full_range.start);
             let before = nonblank_before(text, tail_line, 0, 0).map_or(tail_line, |l| l.end);
-            let mut repl = insert_text.to_owned();
+            let opts = EditOptions::default();
+            let prefixed_insert = if start > line_start(text, start) {
+                super::paste::prefix_multiline_for_container(text, md, start, insert_text, &opts)
+            } else {
+                insert_text.to_owned()
+            };
+            let mut repl = prefixed_insert.clone();
             let caret = start + repl.len();
-            if insert_text.ends_with('\n') {
+            if prefixed_insert.ends_with('\n') {
                 repl.push_str(nl);
             } else {
                 repl.push_str(&join_blocks(text, before, tail_line, nl));
@@ -1182,14 +1197,41 @@ pub fn plan_wrapped_block_selection_edit(
             && start == line_start(text, start)
             && start < block.full_range.end
         {
-            // 相邻的开闭围栏之间尚无正文行时，先为新正文补一条独立行。
-            return Some(edit(
-                start..end,
-                format!("{insert_text}{nl}"),
-                start + insert_text.len(),
-            ));
+            // 相邻的开闭围栏之间尚无正文行时，先为新正文补一条独立行并保留闭围栏容器前缀。
+            let prefixed = super::paste::prefix_multiline_for_container(
+                text,
+                md,
+                block.full_range.start,
+                insert_text,
+                opts,
+            );
+            let close_line_start = line_start(text, block.close_wrapper.start);
+            let close_prefix = if close_line_start <= block.close_wrapper.start
+                && !matches!(block.kind, Kind::FrontMatter)
+            {
+                let raw_close = &text[close_line_start..block.close_wrapper.end];
+                let ws_or_q = raw_close
+                    .bytes()
+                    .take_while(|&b| matches!(b, b' ' | b'\t' | b'>'))
+                    .count();
+                &raw_close[..ws_or_q]
+            } else {
+                ""
+            };
+            let caret = start + prefixed.len();
+            let mut repl = prefixed;
+            if !repl.ends_with('\n') {
+                repl.push_str(nl);
+            }
+            repl.push_str(close_prefix);
+            return Some(edit(start..end, repl, caret));
         }
-        return Some(replace(start..end, insert_text));
+        let prefixed = if !insert_text.is_empty() && insert_text.contains(['\n', '\r']) {
+            super::paste::prefix_multiline_for_container(text, md, start, insert_text, opts)
+        } else {
+            insert_text.to_owned()
+        };
+        return Some(replace(start..end, &prefixed));
     }
 
     // 外层详情块跨界时负责保留自身边界；完全位于其正文的选区已经从候选项中移除。
@@ -1202,14 +1244,27 @@ pub fn plan_wrapped_block_selection_edit(
         range.start > first.full_range.start && visible_head(text, md, &blocks, first, at_head);
     let preserve_tail =
         range.end < last.full_range.end && visible_tail(text, md, &blocks, last, at_tail);
-    let (mut start, mut repl) = if preserve_head {
-        head_fragment(text, md, &blocks, first, at_head, insert_text)
+    let (mut start, mut repl, inserted_len) = if preserve_head {
+        let (s, frag) = head_fragment(text, md, &blocks, first, at_head, insert_text);
+        let at_prefixed = super::paste::prefix_multiline_for_container(text, md, s, insert_text, opts);
+        if at_prefixed != insert_text {
+            let (s2, frag2) = head_fragment(text, md, &blocks, first, at_head, &at_prefixed);
+            (s2, frag2, at_prefixed.len())
+        } else {
+            (s, frag, insert_text.len())
+        }
     } else {
         let mut s = range.start.min(whole_start(text, md, first));
         if insert_text.is_empty() && s == range.start {
             s = expand_empty_atx_heading_prefix(text, md, s);
         }
-        (s, insert_text.to_owned())
+        let prefixed = if s > line_start(text, s) && !insert_text.is_empty() {
+            super::paste::prefix_multiline_for_container(text, md, s, insert_text, opts)
+        } else {
+            insert_text.to_owned()
+        };
+        let len = prefixed.len();
+        (s, prefixed, len)
     };
     let end = range.end.max(last.full_range.end);
     let tail_line = line_start(text, last.full_range.start);
@@ -1248,7 +1303,7 @@ pub fn plan_wrapped_block_selection_edit(
         return Some(trim_cross_selection(text, start..end, nl));
     }
 
-    let mut caret = start + insert_text.len();
+    let mut caret = start + inserted_len;
     if preserve_tail {
         if preserve_head {
             repl.push_str(&join_blocks(

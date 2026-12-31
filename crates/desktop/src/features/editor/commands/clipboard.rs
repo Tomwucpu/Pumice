@@ -89,47 +89,62 @@ impl EditorView {
         };
 
         let copy_plain_text = !self.editor.source && !self.editor_settings.copy_markdown_by_default;
-        let payload = if copy_plain_text {
+        let payload = if !self.editor.source {
             let doc = &self.editor.doc;
-            let probe = copy_range.start.min(doc.len());
-            let in_literal = self.editor.analysis().is_some_and(|md| {
-                md.code_blocks
-                    .iter()
-                    .any(|cb| super::super::doc_span_contains_caret(doc, &cb.range, probe))
-                    || md.math.iter().any(|m| {
-                        m.kind == pumice_core::MathKind::Display
-                            && super::super::doc_span_contains_caret(doc, &m.range, probe)
-                    })
-                    || md.html_blocks.iter().any(|hb| {
-                        self.html.edit == Some(hb.range.start)
-                            && super::super::doc_span_contains_caret(doc, &hb.range, probe)
-                    })
-                    || md
-                        .front_matter
-                        .as_ref()
-                        .is_some_and(|r| super::super::doc_span_contains_caret(doc, r, probe))
-            });
-            if in_literal {
-                self.editor.doc.slice(copy_range.clone())
+            let text = doc.snapshot().to_string();
+            let owned_md;
+            let md = if self.editor.parsed_generation == self.editor.generation
+                && self.editor.parsed_revision == doc.revision()
+            {
+                &self.editor.parsed
+            } else if text.len() <= SYNC_PARSE_LIMIT {
+                owned_md = Markdown::parse_with(&text, self.markdown_options);
+                &owned_md
             } else {
-                let text = self.editor.doc.snapshot().to_string();
-                let owned_md;
-                let md = if self.editor.parsed_generation == self.editor.generation
-                    && self.editor.parsed_revision == self.editor.doc.revision()
-                {
-                    &self.editor.parsed
-                } else if text.len() <= SYNC_PARSE_LIMIT {
-                    owned_md = Markdown::parse_with(&text, self.markdown_options);
-                    &owned_md
-                } else {
-                    &self.editor.parsed
-                };
+                &self.editor.parsed
+            };
+            let probe = copy_range.start.min(doc.len());
+            let in_nested_literal_body = md.code_blocks.iter().any(|cb| {
+                super::super::doc_span_contains_caret(doc, &cb.range, probe)
+                    && (!cb.fenced || copy_range.start >= cb.content.start)
+                    && copy_range.end <= cb.range.end
+            }) || md.math.iter().any(|m| {
+                m.kind == pumice_core::MathKind::Display
+                    && super::super::doc_span_contains_caret(doc, &m.range, probe)
+                    && copy_range.start >= m.content.start
+                    && copy_range.end <= m.range.end
+            }) || md.html_blocks.iter().any(|hb| {
+                self.html.edit == Some(hb.range.start)
+                    && super::super::doc_span_contains_caret(doc, &hb.range, probe)
+                    && copy_range.end <= hb.range.end
+            });
+            let in_literal = in_nested_literal_body
+                || md.code_blocks.iter().any(|cb| {
+                    super::super::doc_span_contains_caret(doc, &cb.range, probe)
+                })
+                || md.math.iter().any(|m| {
+                    m.kind == pumice_core::MathKind::Display
+                        && super::super::doc_span_contains_caret(doc, &m.range, probe)
+                })
+                || md.html_blocks.iter().any(|hb| {
+                    self.html.edit == Some(hb.range.start)
+                        && super::super::doc_span_contains_caret(doc, &hb.range, probe)
+                })
+                || md
+                    .front_matter
+                    .as_ref()
+                    .is_some_and(|r| super::super::doc_span_contains_caret(doc, r, probe));
+            if in_nested_literal_body {
+                // 实时模式在嵌套代码块/公式块/HTML 块内复制时剥离隐藏容器前缀，避免二次粘贴残留或双重前缀。
+                pumice_core::strip_container_prefixes_in_range(&text, md, copy_range.clone())
+            } else if copy_plain_text && !in_literal {
                 self.plain_text_with_rendered_html(&text, md, copy_range.clone())
+            } else {
+                self.editor.doc.slice(copy_range.clone())
             }
         } else {
             self.editor.doc.slice(copy_range.clone())
         };
-
         cx.write_to_clipboard(ClipboardItem::new_string(payload));
         if cut {
             if line_wise
@@ -639,23 +654,58 @@ impl EditorView {
         }
         if plain {
             if let Some(text) = cx.read_from_clipboard().and_then(|data| data.text()) {
-                let range = self.editor.selection.range();
-                if self.try_apply_selection_erase(self.editor.selection, &text, cx) {
-                    self.editor.focus.focus(window);
-                    return;
-                }
-                if let Some((inserted, after)) =
-                    self.protect_empty_closed_block_insert(&range, &text)
-                {
-                    self.replace_with_selection(range, &inserted, after, cx);
-                } else {
-                    self.replace(range, &text, cx);
-                }
+                self.paste_plain_text(&text, cx);
             }
         } else {
             self.clipboard_paste(cx);
         }
         self.editor.focus.focus(window);
+    }
+
+    /// 按纯文本模式粘贴（跳过 URL 建链、TSV 转表与图片提取），在实时模式下仍执行清洗、容器前缀补齐与围栏升级。
+    pub fn paste_plain_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.readonly {
+            return;
+        }
+        let sel_range = self.editor.selection.range();
+        if self.editor.source || self.editor.is_large_plain_mode() {
+            self.replace(sel_range, text, cx);
+            return;
+        }
+        if self.collapsed_html_selection_edit(&sel_range).is_some() {
+            self.replace(sel_range, text, cx);
+            self.sync_wrapped_source_edits(false);
+            return;
+        }
+        let doc = self.editor.doc.snapshot().to_string();
+        let owned_md;
+        let md = if self.editor.parsed_generation == self.editor.generation
+            && self.editor.parsed_revision == self.editor.doc.revision()
+        {
+            &self.editor.parsed
+        } else if doc.len() <= SYNC_PARSE_LIMIT {
+            owned_md = Markdown::parse_live(
+                &doc,
+                self.markdown_options,
+                self.editing_guard_line,
+            );
+            &owned_md
+        } else {
+            &self.editor.parsed
+        };
+        let plan = pumice_core::plan_paste_with_context(
+            &doc,
+            self.editor.selection,
+            md,
+            text,
+            pumice_core::PasteMode::Plain,
+            self.effective_edit_options(),
+        );
+        self.apply_plan(plan, cx);
+        if !self.table.is_active() {
+            self.normalize_live_caret();
+        }
+        self.sync_wrapped_source_edits(false);
     }
 
     pub(in super::super) fn clipboard_paste(&mut self, cx: &mut Context<Self>) {
@@ -684,37 +734,40 @@ impl EditorView {
         };
 
         let sel_range = self.editor.selection.range();
-        let in_front_matter = self
-            .editor
-            .parsed
-            .front_matter
-            .as_ref()
-            .is_some_and(|span| span.contains(&self.editor.selection.head));
         let in_table_cell = !self.editor.source
             && (self.active_cell_span_containing(&sel_range).is_some()
                 || self.single_table_for_range(&sel_range).is_some());
 
-        let doc_opt = (!self.editor.source && !in_front_matter && !in_table_cell)
+        let doc_opt = (!self.editor.source && !in_table_cell)
             .then(|| self.editor.doc.snapshot().to_string());
-        let (in_inline_code, in_table, in_literal) = if let Some(ref doc) = doc_opt {
-            let at = self.editor.selection.head.min(doc.len());
-            let line_start = doc[..at].rfind('\n').map_or(0, |i| i + 1);
-            let inline_code = doc[line_start..at].matches('`').count() % 2 == 1;
-            let table = self
-                .editor
-                .parsed
-                .tables
-                .iter()
-                .any(|t| pumice_core::span_contains_caret(doc, t, at));
-            let literal = pumice_core::is_in_literal_or_hr(doc, &self.editor.parsed, at);
-            (inline_code, table, literal)
-        } else {
-            (false, false, false)
-        };
+        let owned_md: Option<Markdown> = doc_opt.as_deref().and_then(|doc| {
+            let up_to_date = self.editor.parsed_generation == self.editor.generation
+                && self.editor.parsed_revision == self.editor.doc.revision();
+            (!up_to_date && doc.len() <= SYNC_PARSE_LIMIT).then(|| {
+                Markdown::parse_live(doc, self.markdown_options, self.editing_guard_line)
+            })
+        });
+        let md_opt: Option<&Markdown> = doc_opt
+            .as_deref()
+            .map(|_| owned_md.as_ref().unwrap_or(&self.editor.parsed));
+        let (in_front_matter, in_inline_code_or_math, in_table, in_literal) =
+            if let (Some(doc), Some(md)) = (doc_opt.as_deref(), md_opt) {
+                let at = self.editor.selection.head.min(doc.len());
+                let fm = md.front_matter.as_ref().is_some_and(|span| span.contains(&at));
+                let inline_cm = pumice_core::is_in_inline_code_or_math(doc, md, at);
+                let table = md
+                    .tables
+                    .iter()
+                    .any(|t| pumice_core::span_contains_caret(doc, t, at));
+                let literal = pumice_core::is_in_literal_or_hr(doc, md, at);
+                (fm, inline_cm, table, literal)
+            } else {
+                (false, false, false, false)
+            };
         let is_live_prose = !self.editor.source
             && !in_front_matter
             && !in_table_cell
-            && !in_inline_code
+            && !in_inline_code_or_math
             && !in_table
             && !in_literal;
 
@@ -750,7 +803,7 @@ impl EditorView {
             crate::ui::clipboard::ClipboardPayload::Text(text) => text,
         };
 
-        if self.editor.source {
+        if self.editor.source || self.editor.is_large_plain_mode() {
             self.replace(sel_range, &text, cx);
             return;
         }
@@ -762,7 +815,8 @@ impl EditorView {
             } else {
                 String::new()
             };
-            let escaped = pumice_core::Table::escape_cell_input(&text, &prev, true);
+            let clean = pumice_core::sanitize_clipboard_text(&text, true);
+            let escaped = pumice_core::Table::escape_cell_input(&clean, &prev, true);
             let after = Selection::caret(range.start + escaped.len());
             self.replace_cell_span(range, &escaped, after, cx);
             return;
@@ -770,34 +824,43 @@ impl EditorView {
         if let Some(table_range) = self.single_table_for_range(&sel_range)
             && self.active_cell_span_containing(&sel_range).is_none()
         {
-            self.replace_selection_in_single_table(table_range, sel_range, &text, cx);
+            let clean = pumice_core::sanitize_clipboard_text(&text, true);
+            self.replace_selection_in_single_table(table_range, sel_range, &clean, cx);
             return;
         }
-        // 有选区时优先完成结构感知覆写，再处理正文粘贴的自动格式。
-        if self.try_apply_selection_erase(self.editor.selection, &text, cx) {
-            return;
-        }
-        if let Some((inserted, after)) = self.protect_empty_closed_block_insert(&sel_range, &text) {
-            self.replace_with_selection(sel_range, &inserted, after, cx);
-            return;
-        }
-        if in_front_matter {
-            self.replace(self.editor.selection.range(), &text, cx);
+        if self.collapsed_html_selection_edit(&sel_range).is_some() {
+            let clean = pumice_core::sanitize_clipboard_text(&text, true);
+            self.replace(sel_range, &clean, cx);
+            self.sync_wrapped_source_edits(false);
             return;
         }
         let doc = doc_opt.unwrap_or_else(|| self.editor.doc.snapshot().to_string());
-        let in_prose = !in_inline_code && !in_table && !in_literal;
-        let skip_web = in_inline_code || in_literal;
-        self.apply_plan(
-            pumice_core::plan_paste_in_prose_with(
-                &doc,
-                self.editor.selection,
-                &text,
-                in_prose,
-                self.effective_edit_options(),
-            ),
-            cx,
+        let fallback_md;
+        let md = match md_opt {
+            Some(md) => md,
+            None => {
+                fallback_md = Markdown::parse_live(
+                    &doc,
+                    self.markdown_options,
+                    self.editing_guard_line,
+                );
+                &fallback_md
+            }
+        };
+        let skip_web = in_inline_code_or_math || in_literal || in_front_matter;
+        let plan = pumice_core::plan_paste_with_context(
+            &doc,
+            self.editor.selection,
+            md,
+            &text,
+            pumice_core::PasteMode::Rich,
+            self.effective_edit_options(),
         );
+        self.apply_plan(plan, cx);
+        if !self.table.is_active() {
+            self.normalize_live_caret();
+        }
+        self.sync_wrapped_source_edits(false);
         if !skip_web {
             let web_urls = super::export::extract_remote_image_targets(&text);
             if !web_urls.is_empty() {

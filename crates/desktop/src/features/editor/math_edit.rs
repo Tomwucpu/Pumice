@@ -1032,7 +1032,15 @@ impl EditorView {
             return;
         }
         let range = math_copy_range(&self.editor.doc, &formula);
-        code_block::copy_code_block(self, start, range, cx);
+        if !self.editor.source
+            && let Some(md) = self.editor.analysis()
+        {
+            let full = self.editor.doc.snapshot().to_string();
+            let stripped = pumice_core::strip_container_prefixes_in_range(&full, md, range);
+            code_block::copy_code_text(self, start, stripped, cx);
+        } else {
+            code_block::copy_code_block(self, start, range, cx);
+        }
     }
 
     /// 估算块级公式（折叠态图片或编辑态源码面板+实时预览）的像素高度。

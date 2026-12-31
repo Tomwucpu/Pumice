@@ -3289,7 +3289,7 @@ impl Workspace {
         let leading_space = first_is_image && needs_leading_space_before_image(&doc_snapshot, caret);
         let joined = join_dropped_snippets(&raw_texts, leading_space);
         editor.update(cx, |ed, cx| {
-            ed.insert(&joined, cx);
+            ed.insert_images_collapsed(None, &joined, window, cx);
         });
 
         let generation = editor.read(cx).editor.generation;
@@ -3328,7 +3328,7 @@ impl Workspace {
             if let Some(text) = plain
                 && let Some(tab) = self.tab_by_id(id)
             {
-                tab.editor.update(cx, |ed, cx| ed.insert(&text, cx));
+                tab.editor.update(cx, |ed, cx| ed.paste_plain_text(&text, cx));
             }
             return;
         }
@@ -3374,7 +3374,7 @@ impl Workspace {
             && let Some(text) = plain
             && let Some(tab) = self.tab_by_id(id)
         {
-            tab.editor.update(cx, |ed, cx| ed.insert(&text, cx));
+            tab.editor.update(cx, |ed, cx| ed.paste_plain_text(&text, cx));
         }
     }
 

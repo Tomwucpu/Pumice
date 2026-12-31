@@ -214,6 +214,18 @@ impl EntityInputHandler for EditorView {
             self.insert(text, cx);
             return;
         }
+        // 多行多字符 IME 上屏在实时模式下统一走容器感知粘贴（跳过 URL 建链/TSV 转表）。
+        if !self.editor.source
+            && !self.editor.is_large_plain_mode()
+            && text.contains(['\n', '\r'])
+        {
+            self.editor.selection = Selection {
+                anchor: range.start,
+                head: range.end,
+            };
+            self.paste_plain_text(text, cx);
+            return;
+        }
         // 多字符 IME 上屏到空公式块/空代码块/空 Front Matter 时同样保护闭合围栏。
         if let Some((inserted, after)) = self.protect_empty_closed_block_insert(&range, text) {
             self.replace_with_selection(range, &inserted, after, cx);

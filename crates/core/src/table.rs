@@ -85,7 +85,7 @@ impl Table {
         })
     }
 
-    /// 提取表格首行与续行（分隔行及数据行）的容器前缀（如 `""` / `"> "` / `"> > "` / `"  "`）。
+    /// 提取表格首行与续行（分隔行及数据行）的容器前缀（如 `""` / `"> "` / `"> > "` / `"  "` / `"    > "`）。
     pub fn container_prefixes(source: &str) -> (&str, &str) {
         let lines = split_line_bounds(source);
         if lines.len() < 2 {
@@ -95,9 +95,9 @@ impl Table {
         let (l1_s, l1_e) = lines[1];
         let line0 = &source[l0_s..l0_e];
         let line1 = &source[l1_s..l1_e];
-        let (cont_len, quote_depth) = scan_delimiter_container_prefix(line1);
+        let (cont_len, quote_depth) = scan_known_table_container_prefix(line1);
         let first_len = if quote_depth > 0 {
-            strip_leading_quote_markers(line0, quote_depth)
+            strip_leading_quote_markers_wide(line0, quote_depth)
         } else {
             0
         };
@@ -1794,6 +1794,52 @@ pub(crate) fn scan_delimiter_container_prefix(line: &str) -> (usize, usize) {
         i += 1;
     }
     (i, quotes)
+}
+
+/// 已确认属于表格源码的续行容器前缀扫描（允许宽列表标记后的 `>` 缩进，如 `10. > | --- |`）。
+fn scan_known_table_container_prefix(line: &str) -> (usize, usize) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut quotes = 0;
+    loop {
+        let mut j = i;
+        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+            j += 1;
+        }
+        if bytes.get(j) != Some(&b'>') {
+            break;
+        }
+        j += 1;
+        if matches!(bytes.get(j), Some(b' ' | b'\t')) {
+            j += 1;
+        }
+        i = j;
+        quotes += 1;
+    }
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    (i, quotes)
+}
+
+fn strip_leading_quote_markers_wide(line: &str, max_quotes: usize) -> usize {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    for _ in 0..max_quotes {
+        let mut j = i;
+        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+            j += 1;
+        }
+        if bytes.get(j) != Some(&b'>') {
+            break;
+        }
+        j += 1;
+        if matches!(bytes.get(j), Some(b' ' | b'\t')) {
+            j += 1;
+        }
+        i = j;
+    }
+    i
 }
 
 fn table_quote_depth(source: &str) -> usize {

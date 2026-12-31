@@ -516,7 +516,7 @@ impl EditorView {
         {
             return None;
         }
-        let need_guard = (|| {
+        let close_prefix = (|| {
             if let Some((pumice_core::MathKind::Display, start)) = self.math.edit
                 && let Some(formula) = self.math_by_start(start)
                 && formula.delimiter != pumice_core::MathDelimiter::Fence
@@ -525,7 +525,11 @@ impl EditorView {
                 && formula.content.is_empty()
                 && range.start == formula.content.start
             {
-                return true;
+                let close_ls = self
+                    .editor
+                    .doc
+                    .line_start(self.editor.doc.line_at(formula.close.start));
+                return Some(self.editor.doc.slice(close_ls..formula.close.start));
             }
             if let Some(block) = self
                 .editor
@@ -533,12 +537,16 @@ impl EditorView {
                 .and_then(|syntax| syntax.code_block_at(range.start))
                 && block.fenced
                 && block.content.is_empty()
-                && block
+                && let Some(close) = block
                     .close_line
                     .as_ref()
-                    .is_some_and(|close| range.start == close.start)
+                    .filter(|close| range.start == close.start)
             {
-                return true;
+                let close_ls = self
+                    .editor
+                    .doc
+                    .line_start(self.editor.doc.line_at(close.start));
+                return Some(self.editor.doc.slice(close_ls..close.start));
             }
             if let Some(syntax) = self.editor.analysis()
                 && syntax.front_matter_body().is_some_and(|body| body.is_empty())
@@ -548,16 +556,17 @@ impl EditorView {
                     && syntax.front_matter_fence(self.editor.doc.line_start(line))
                     && range.start == self.editor.doc.line_start(line)
                 {
-                    return true;
+                    return Some(String::new());
                 }
             }
-            false
+            None
         })();
-        if !need_guard {
-            return None;
-        }
+        let close_prefix = close_prefix?;
         let nl = self.newline();
-        Some((format!("{text}{nl}"), Selection::caret(range.start + text.len())))
+        Some((
+            format!("{text}{nl}{close_prefix}"),
+            Selection::caret(range.start + text.len()),
+        ))
     }
 
     /// 返回当前选区中的单行非空文本（超长或跨行返回 `None`），供查找浮条自动预填。

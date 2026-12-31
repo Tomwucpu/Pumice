@@ -789,6 +789,31 @@ pub fn plan_enter_mode(
     if let Some(code) = closed_code {
         let line_end = start + line.len();
         let content_start = md.code_line_content_start(code, start, line_end).min(at);
+        if !code.fenced {
+            let container_prefix = super::paste::indented_code_continuation_prefix(
+                text,
+                md,
+                code,
+                start,
+                line_end,
+                content_start,
+                &opts,
+            );
+            let visible_start = if content_start > start {
+                content_start
+            } else {
+                code.range.start.clamp(start, line_end)
+            };
+            let user_indent: String = if at >= visible_start {
+                text[visible_start..at]
+                    .chars()
+                    .take_while(|c| matches!(c, ' ' | '\t'))
+                    .collect()
+            } else {
+                String::new()
+            };
+            return replace(r, &format!("{nl}{container_prefix}{user_indent}"));
+        }
         let container_prefix = &text[start..content_start];
         let user_indent: String = text[content_start..at]
             .chars()

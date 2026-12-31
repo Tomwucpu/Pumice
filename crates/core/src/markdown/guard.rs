@@ -574,13 +574,29 @@ fn parse_fence_candidate(
     rel_start: usize,
     body: &str,
 ) -> Option<FenceCandidate> {
-    // 1. 列表项同行围栏（如 `- ```rust`、`  1. ```py`、`> - ``` `），仅在无任务复选框时触发。
+    // 1. 列表项同行围栏（支持 `- ```rust`、`  1. ```py`、`> - ``` ` 以及混合嵌套 `- > ```rs` / `10. > ```rs` / `- > - ```rs`），仅在无任务复选框时触发。
     if let Some(pre) = crate::list::parse_prefix(body)
         && !pre.marker.is_empty()
         && pre.task.is_none()
     {
-        if body[pre.content..].trim_start_matches(' ').starts_with(['`', '~', '·']) {
-            let after_marker = &body[pre.content..];
+        let mut cursor = pre.content;
+        loop {
+            let inner_q = strip_container_prefix(&body[cursor..]);
+            if inner_q > 0 {
+                cursor += inner_q;
+                continue;
+            }
+            if let Some(inner_pre) = crate::list::parse_prefix(&body[cursor..])
+                && !inner_pre.marker.is_empty()
+                && inner_pre.task.is_none()
+            {
+                cursor += inner_pre.content;
+                continue;
+            }
+            break;
+        }
+        let after_marker = &body[cursor..];
+        if after_marker.trim_start_matches(' ').starts_with(['`', '~', '·']) {
             let extra_ws = after_marker.bytes().take_while(|&b| b == b' ').count();
             if extra_ws <= 3 {
                 let rest = &after_marker[extra_ws..];
@@ -598,7 +614,7 @@ fn parse_fence_candidate(
                                 || !pre.quote.is_empty()
                                 || has_list_container_ancestor(lines, rel_line, &pre.quote, indent_cols))
                         {
-                            let fence_start = rel_start + pre.content + extra_ws;
+                            let fence_start = rel_start + cursor + extra_ws;
                             let fence_end = fence_start + fence_bytes;
                             let line_end = rel_start + body.len();
                             return Some(FenceCandidate {
@@ -619,8 +635,21 @@ fn parse_fence_candidate(
         }
     }
 
-    // 2. 顶层 / 引用内 / 任意层级列表缩进续行围栏（含 Tab 与 4+ 空格嵌套续行）。
-    let prefix = strip_container_prefix(body);
+    // 2. 顶层 / 引用内 / 任意层级列表缩进续行围栏（含 Tab 与 4+ 空格嵌套续行，以及宽列表内嵌引用 `    > ``` `）。
+    let mut prefix = strip_container_prefix(body);
+    if prefix == 0 {
+        let lead_len = body
+            .bytes()
+            .take_while(|&b| matches!(b, b' ' | b'\t'))
+            .count();
+        let lead_cols = crate::list::indent_columns_cm(&body[..lead_len]);
+        if lead_cols > 3
+            && body.as_bytes().get(lead_len) == Some(&b'>')
+            && has_list_container_ancestor(lines, rel_line, "", lead_cols)
+        {
+            prefix = lead_len + strip_container_prefix(&body[lead_len..]);
+        }
+    }
     let after_prefix = &body[prefix..];
     let ws_len = after_prefix
         .bytes()
@@ -1088,7 +1117,21 @@ pub(super) fn prepare_fences_and_edit_line<'a>(
             };
             let candidate = &candidates[index];
             let tail = lines[close].1;
-            let fence = tail[strip_container_prefix(tail)..].trim();
+            let mut tail_skip = strip_container_prefix(tail);
+            if tail_skip == 0 {
+                let lead_len = tail
+                    .bytes()
+                    .take_while(|&b| matches!(b, b' ' | b'\t'))
+                    .count();
+                let lead_cols = crate::list::indent_columns_cm(&tail[..lead_len]);
+                if lead_cols > 3
+                    && tail.as_bytes().get(lead_len) == Some(&b'>')
+                    && has_list_container_ancestor(&lines, close, "", lead_cols)
+                {
+                    tail_skip = lead_len + strip_container_prefix(&tail[lead_len..]);
+                }
+            }
+            let fence = tail[tail_skip..].trim();
             if candidate.fence_rel.start != range.start
                 || fence.len() < candidate.count
                 || !fence.bytes().all(|b| b == candidate.fence_char as u8)

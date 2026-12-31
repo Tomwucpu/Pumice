@@ -491,6 +491,44 @@ impl CodeBlockHost for EditorView {
         self.replace_with_selection(range, text, selection, cx);
     }
 
+    fn try_apply_code_block_language(
+        &mut self,
+        block_start: usize,
+        next_lang: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let is_indented = self
+            .editor
+            .analysis()
+            .and_then(|s| s.code_blocks.iter().find(|b| b.range.start == block_start))
+            .is_some_and(|b| !b.fenced);
+        if !is_indented {
+            return false;
+        }
+        if next_lang.is_empty() {
+            return true;
+        }
+        let doc_text = self.editor.doc.snapshot().to_string();
+        let Some(md) = self.editor.analysis() else {
+            return true;
+        };
+        if let Some(plan) = pumice_core::plan_convert_indented_code_to_fenced(
+            &doc_text,
+            md,
+            block_start,
+            next_lang,
+            self.effective_edit_options(),
+        ) {
+            self.code_scroll.last_lang = Some(next_lang.to_owned());
+            self.apply_plan(plan, cx);
+            if !self.table.is_active() {
+                self.normalize_live_caret();
+            }
+            self.sync_wrapped_source_edits(false);
+        }
+        true
+    }
+
     fn update_code_block_language(&mut self, block_start: usize, lang: Option<String>) {
         if let Some(ref l) = lang
             && !l.trim().is_empty()

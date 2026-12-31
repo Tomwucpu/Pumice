@@ -399,7 +399,61 @@ impl EditorView {
         let prev = line
             .checked_sub(1)
             .map(|p| doc.slice(doc.line_start(p)..doc.line_end(p)));
-        needs_editing_line_guard(prev.as_deref(), &cur).then_some(line)
+        needs_editing_line_guard(prev.as_deref(), &cur)
+            .then_some(line)
+            .or_else(|| self.is_trailing_indented_code_guard_line(line).then_some(line))
+    }
+
+    /// 判断当前行是否为紧接在缩进代码块末尾的纯缩进空续行（如 `    `、`>     `、`      `）。
+    fn is_trailing_indented_code_guard_line(&self, line: usize) -> bool {
+        if line == 0 {
+            return false;
+        }
+        let doc = &self.editor.doc;
+        let Some(syntax) = self.editor.analysis() else {
+            return false;
+        };
+        let cur = doc.slice(doc.line_start(line)..doc.line_end(line));
+        let cur_ws_only = cur
+            .bytes()
+            .all(|b| matches!(b, b' ' | b'\t' | b'>'));
+        if !cur_ws_only {
+            return false;
+        }
+        // 向上跳过中间纯空行/纯引用空行/纯缩进空行，定位最近的非空锚点行。
+        let mut scan = line;
+        let anchor_line = loop {
+            if scan == 0 {
+                return false;
+            }
+            scan -= 1;
+            let s = doc.slice(doc.line_start(scan)..doc.line_end(scan));
+            if !s.bytes().all(|b| matches!(b, b' ' | b'\t' | b'>')) {
+                break scan;
+            }
+        };
+        let a_start = doc.line_start(anchor_line);
+        let a_end = doc.line_end(anchor_line);
+        let Some(cb) = syntax
+            .code_block_at(a_start)
+            .or_else(|| syntax.code_block_at(a_end.saturating_sub(1).max(a_start)))
+            .filter(|b| !b.fenced)
+        else {
+            return false;
+        };
+        let cb_first_line = doc.line_at(cb.range.start);
+        let cb_first_start = doc.line_start(cb_first_line);
+        let cb_first_end = doc.line_end(cb_first_line);
+        let open_prefix_end = if cb.range.start > cb_first_start {
+            cb.range.start
+        } else {
+            syntax.code_line_content_start(cb, cb_first_start, cb_first_end)
+        };
+        let open_prefix = doc.slice(cb_first_start..open_prefix_end.min(cb_first_end));
+        let quote_depth = open_prefix.bytes().filter(|&b| b == b'>').count();
+        let target_col = pumice_core::list::indent_columns_cm(&open_prefix).max(4);
+        let cur_quotes = cur.bytes().filter(|&b| b == b'>').count();
+        cur_quotes == quote_depth && pumice_core::list::indent_columns_cm(&cur) >= target_col
     }
 
     /// 光标通过方向键或点击离开被守护编辑行或临时软换行空续行时，同步活跃空续行状态并轻量收敛块树（不修改文档）。

@@ -99,10 +99,19 @@ pub(super) fn prepare<'a>(
         {
             continue;
         }
-        let prefix = crate::list::parse_prefix(body).map_or_else(
-            || body.bytes().take_while(|b| matches!(b, b' ' | b'\t')).count(),
-            |pre| pre.content,
-        );
+        let mut prefix = 0usize;
+        while let Some(pre) = crate::list::parse_prefix(&body[prefix..]) {
+            if pre.content == 0 {
+                break;
+            }
+            prefix += pre.content;
+            if pre.marker.is_empty() {
+                break;
+            }
+        }
+        if prefix == 0 {
+            prefix = body.bytes().take_while(|b| matches!(b, b' ' | b'\t')).count();
+        }
         let fence = &body[prefix..];
         if !matches!(fence, "$$" | "\\[" | "\\]") || excluded_at(start + prefix) {
             continue;

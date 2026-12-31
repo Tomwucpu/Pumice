@@ -29,7 +29,9 @@ pub use visibility::{
     plan_exit_to_visible_empty_paragraph,
 };
 
-pub(crate) use model::{ListDoc, ListItemPosition, classify_list_item_position};
+pub(crate) use model::{
+    ListDoc, ListItemPosition, classify_list_item_position, indent_columns_cm_from,
+};
 
 #[cfg(test)]
 mod tests {

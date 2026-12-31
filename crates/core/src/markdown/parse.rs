@@ -1221,6 +1221,165 @@ fn display_indent_cols(prefix: &str) -> usize {
     cols
 }
 
+/// 在实时编辑模式下，若 `editing_line` 位于缩进代码块末尾的纯缩进续行（如 `    `、`>     `、`      `）上，
+/// 临时将缩进代码块延伸至该行（含中间空行/纯引用空行），防止 CommonMark §4.4 裁掉末尾空行导致回车跳出卡片。
+fn extend_indented_code_for_editing_line(
+    text: &str,
+    starts: &[usize],
+    editing_line: Option<usize>,
+    result: &mut Markdown,
+    blocks: &mut [Block],
+) {
+    let Some(edit_line) = editing_line else {
+        return;
+    };
+    if edit_line >= starts.len() {
+        return;
+    }
+    let line_end_no_eol = |line: usize| -> usize {
+        let ls = starts[line];
+        let raw_end = if line + 1 < starts.len() {
+            starts[line + 1]
+        } else {
+            text.len()
+        };
+        ls + text[ls..raw_end].trim_end_matches(['\r', '\n']).len()
+    };
+
+    let Some(cb_idx) = result.code_blocks.iter().rposition(|cb| {
+        !cb.fenced && line_of(starts, cb.range.end.saturating_sub(1).max(cb.range.start)) < edit_line
+    }) else {
+        return;
+    };
+
+    // 确保编辑行与目标缩进代码块之间没有其他代码块。
+    let prev_last_line = {
+        let cb = &result.code_blocks[cb_idx];
+        line_of(starts, cb.range.end.saturating_sub(1).max(cb.range.start))
+    };
+    if result.code_blocks.iter().enumerate().any(|(i, other)| {
+        i != cb_idx && {
+            let start_line = line_of(starts, other.range.start);
+            start_line > prev_last_line && start_line <= edit_line
+        }
+    }) {
+        return;
+    }
+
+    let (old_range, first_line) = {
+        let cb = &result.code_blocks[cb_idx];
+        (cb.range.clone(), line_of(starts, cb.range.start))
+    };
+    // 当首行起点已归一化到行首（如 `- item\n\n      line1`）时，从首行隐藏块标记反推真实容器 + 代码列宽。
+    let open_prefix = if old_range.start > starts[first_line] {
+        text.get(starts[first_line]..old_range.start).unwrap_or("")
+    } else {
+        result
+            .markers
+            .iter()
+            .filter(|m| m.block && m.owner == old_range && m.token.start == starts[first_line])
+            .map(|m| m.token.end)
+            .max()
+            .and_then(|end| text.get(starts[first_line]..end))
+            .unwrap_or("")
+    };
+    let container_quotes = open_prefix.bytes().filter(|&b| b == b'>').count();
+    let in_container = container_quotes > 0
+        || blocks.iter().any(|b| {
+            matches!(
+                b.kind,
+                BlockKind::ListItem { .. } | BlockKind::Quote | BlockKind::FootnoteDef
+            ) && b.range.start <= old_range.start
+                && b.range.end >= old_range.end
+        });
+    let target_col = if in_container {
+        display_indent_cols(open_prefix).max(4)
+    } else {
+        4
+    };
+
+    let mut new_marks: Vec<Span> = Vec::new();
+    for line in (prev_last_line + 1)..=edit_line {
+        let ls = starts[line];
+        let le = line_end_no_eol(line);
+        let body = &text[ls..le];
+        let hide = if in_container {
+            nested_code_line_prefix_len(body, container_quotes, target_col)
+        } else {
+            indented_code_prefix_len(body)
+        };
+        if !body[hide..].trim().is_empty() {
+            return;
+        }
+        if line == edit_line {
+            let line_quotes = body[..hide].bytes().filter(|&b| b == b'>').count();
+            if line_quotes < container_quotes || display_indent_cols(&body[..hide]) < target_col {
+                return;
+            }
+        }
+        if hide > 0 {
+            new_marks.push(ls..ls + hide);
+        }
+    }
+
+    let new_end = line_end_no_eol(edit_line);
+    if new_end <= old_range.end {
+        return;
+    }
+
+    // 同步扩充代码块自身、隐藏标记 owner、样式与外层容器块终点。
+    let new_range = old_range.start..new_end;
+    result.code_blocks[cb_idx].range.end = new_end;
+    result.code_blocks[cb_idx].content.end = new_end;
+    for mark in &mut result.markers {
+        if mark.owner == old_range {
+            mark.owner = new_range.clone();
+        }
+    }
+    for span in new_marks {
+        result.markers.push(Mark {
+            owner: new_range.clone(),
+            token: span,
+            block: true,
+            hard_break: None,
+        });
+    }
+    for style in &mut result.styles {
+        if style.style == Style::Code && style.range == old_range {
+            style.range.end = new_end;
+        }
+    }
+    for block in blocks.iter_mut() {
+        if block.kind == BlockKind::Code && block.range == old_range {
+            block.range.end = new_end;
+            block.last_line = edit_line;
+        } else if matches!(
+            block.kind,
+            BlockKind::Quote
+                | BlockKind::List { .. }
+                | BlockKind::ListItem { .. }
+                | BlockKind::FootnoteDef
+        ) && block.range.start <= old_range.start
+            && block.range.end >= old_range.end
+            && block.last_line == prev_last_line
+        {
+            let prev_block_range = block.range.clone();
+            block.range.end = new_end;
+            block.last_line = edit_line;
+            for q in &mut result.quotes {
+                if *q == prev_block_range {
+                    q.end = new_end;
+                }
+            }
+            for item in &mut result.items {
+                if *item == prev_block_range {
+                    item.end = new_end;
+                }
+            }
+        }
+    }
+}
+
 /// 计算嵌套在引用/列表内的围栏代码块正文单行前导需要隐藏的容器前缀字节数。
 pub(crate) fn nested_code_line_prefix_len(
     line: &str,
@@ -1232,12 +1391,29 @@ pub(crate) fn nested_code_line_prefix_len(
     let mut cols = 0usize;
     let mut seen_quotes = 0usize;
     while seen_quotes < container_quotes && pos < bytes.len() {
-        let ws = bytes[pos..].iter().take_while(|&&b| b == b' ').count();
-        if ws > 3 || bytes.get(pos + ws) != Some(&b'>') {
+        let mut scan = pos;
+        let mut scan_cols = cols;
+        while scan < bytes.len() {
+            match bytes[scan] {
+                b' ' => {
+                    scan += 1;
+                    scan_cols += 1;
+                }
+                b'\t' => {
+                    scan += 1;
+                    scan_cols += 4 - (scan_cols % 4);
+                }
+                _ => break,
+            }
+        }
+        let ws_cols = scan_cols - cols;
+        // 顶层引用只允许 <= 3 列前导空白；嵌套在列表项内的引用（如 `10. > `）允许在 `open_col` 范围内跳过列表缩进。
+        let ws_ok = ws_cols <= 3 || scan_cols <= open_col;
+        if !ws_ok || bytes.get(scan) != Some(&b'>') {
             break;
         }
-        pos += ws + 1;
-        cols += ws + 1;
+        pos = scan + 1;
+        cols = scan_cols + 1;
         if let Some(&after) = bytes.get(pos) {
             if after == b' ' {
                 pos += 1;
@@ -1248,6 +1424,9 @@ pub(crate) fn nested_code_line_prefix_len(
             }
         }
         seen_quotes += 1;
+    }
+    if seen_quotes < container_quotes {
+        return pos;
     }
     while cols < open_col && pos < bytes.len() {
         match bytes[pos] {
@@ -1857,9 +2036,25 @@ impl Markdown {
                     let mut content = range.clone();
                     let mut close_line = None;
                     if matches!(kind, CodeBlockKind::Indented) {
-                        // pulldown-cmark 将缩进代码块起点落在首行 4 空格之后，这里归一化回首行行首。
+                        // pulldown-cmark 将缩进代码块起点落在首行容器前缀与 4 列语法缩进之后。
                         let first_line_idx = line_of(&starts, range.start);
                         let first_line_start = starts[first_line_idx];
+                        let open_prefix_slice =
+                            text.get(first_line_start..range.start).unwrap_or("");
+                        let container_quotes = open_prefix_slice
+                            .bytes()
+                            .filter(|&b| b == b'>')
+                            .count();
+                        let open_col = display_indent_cols(open_prefix_slice);
+                        let in_container = container_quotes > 0
+                            || open.iter().any(|(k, _)| {
+                                matches!(
+                                    k,
+                                    BlockKind::ListItem { .. }
+                                        | BlockKind::Quote
+                                        | BlockKind::FootnoteDef
+                                )
+                            });
                         if text
                             .get(first_line_start..range.start)
                             .is_some_and(|lead| lead.bytes().all(|b| matches!(b, b' ' | b'\t')))
@@ -1867,12 +2062,19 @@ impl Markdown {
                             block_range.start = first_line_start;
                         }
                         content = block_range.clone();
-                        // 在实时模式下隐藏缩进代码块每行前导的 4 空格（或 1 个 Tab）语法缩进。
+                        // 在实时模式下隐藏缩进代码块每行前导的容器前缀（若嵌套）与 4 列语法缩进，
+                        // 并避免在首行起点已跳过前缀时误吞首行自身的字面代码缩进。
                         let mut pos = block_range.start;
                         if let Some(full) = text.get(block_range.clone()) {
-                            for raw_line in full.split_inclusive('\n') {
+                            for (rel_idx, raw_line) in full.split_inclusive('\n').enumerate() {
                                 let body = raw_line.trim_end_matches(['\r', '\n']);
-                                let hide = indented_code_prefix_len(body);
+                                let hide = if rel_idx == 0 && pos != first_line_start {
+                                    0
+                                } else if in_container {
+                                    nested_code_line_prefix_len(body, container_quotes, open_col)
+                                } else {
+                                    indented_code_prefix_len(body)
+                                };
                                 if hide > 0 {
                                     add_block_marks(
                                         &mut result,
@@ -1914,7 +2116,11 @@ impl Markdown {
                                 let last_offset = range.end - last.len();
                                 let last_body = last.trim_end_matches(['\r', '\n']);
                                 let last_prefix = if container_quotes > 0 {
-                                    super::guard::strip_container_prefix(last_body)
+                                    nested_code_line_prefix_len(
+                                        last_body,
+                                        container_quotes,
+                                        open_col,
+                                    )
                                 } else {
                                     0
                                 };
@@ -2754,6 +2960,7 @@ impl Markdown {
         result.replacements.sort_by_key(|item| item.range.start);
         result.emojis.sort_by_key(|item| item.range.start);
         result.code_blocks.sort_by_key(|b| b.range.start);
+        extend_indented_code_for_editing_line(text, &starts, editing_line, &mut result, &mut blocks);
         result.tables.sort_by_key(|t| t.start);
         result.html_blocks.sort_by_key(|b| b.range.start);
         result.tasks.sort_by_key(|task| task.range.start);

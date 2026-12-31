@@ -1892,6 +1892,23 @@ pub(super) fn code_block_copy_range(doc: &Document, block: &CodeBlock) -> Range<
     block.content.start..doc.line_end(last).max(block.content.start)
 }
 
+/// 返回代码块指定行前导受保护前缀（容器前缀 / 缩进代码 4 列语法缩进）的字节长度。
+pub(super) fn code_line_protected_prefix_len(
+    doc: &Document,
+    syntax: &pumice_core::Markdown,
+    block: &CodeBlock,
+    line_idx: usize,
+) -> usize {
+    let ls = doc.line_start(line_idx);
+    let le = doc.line_end(line_idx);
+    if !block.fenced && ls < block.range.start && block.range.start <= le {
+        return block.range.start - ls;
+    }
+    syntax
+        .code_line_content_start(block, ls, le)
+        .saturating_sub(ls)
+}
+
 pub(super) fn is_hidden_fence_line(doc: &Document, block: &CodeBlock, line: usize) -> bool {
     if !block.fenced {
         return false;

@@ -1884,7 +1884,7 @@ pub fn plan_selection_erase(
         });
     }
 
-    // 情况 B：一般跨行/跨项选区：保留首行选区前部分 + 覆写文本 + 剥离尾行容器前缀后的剩余部分。
+    // 情况 B：一般跨行/跨项选区：保留首行选区前部分 + 容器感知多行覆写文本 + 剥离尾行容器前缀后的剩余部分。
     let head_prefix_kept = &text[first.start..r.start];
     let tail_start = if first_idx < last_idx && r.end <= last.start + last.body_byte {
         (last.start + last.body_byte).min(last.end)
@@ -1892,8 +1892,16 @@ pub fn plan_selection_erase(
         r.end.min(last.end)
     };
     let tail_str = &text[tail_start..last.end];
-    let merged_line = format!("{head_prefix_kept}{insert_text}{tail_str}");
-    let caret = first.start + head_prefix_kept.len() + insert_text.len();
+    let effective_insert = if r.start > first.start
+        && !insert_text.is_empty()
+        && insert_text.contains(['\n', '\r'])
+    {
+        crate::edit_rules::prefix_multiline_for_container(text, md, r.start, insert_text, &opts)
+    } else {
+        insert_text.to_owned()
+    };
+    let merged_line = format!("{head_prefix_kept}{effective_insert}{tail_str}");
+    let caret = first.start + head_prefix_kept.len() + effective_insert.len();
 
     let mut out = merged_line;
     let mut range_end = last.raw_end;

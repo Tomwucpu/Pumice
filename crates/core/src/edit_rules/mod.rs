@@ -5,6 +5,7 @@ mod enter;
 mod erase;
 mod format;
 mod inline;
+mod paste;
 mod wrapped_block;
 
 #[cfg(test)]
@@ -23,6 +24,11 @@ pub use format::{
 pub use inline::{
     empty_paragraph_trailing_separator, plain_text_slice, plan_paste, plan_paste_in_prose,
     plan_paste_in_prose_with, plan_text_input, plan_text_input_with, strip_inline_format_slice,
+};
+pub use paste::{
+    ContainerPrefix, PasteMode, container_prefix_at, is_in_inline_code_or_math,
+    is_url_paste_allowed, plan_convert_indented_code_to_fenced, plan_paste_with_context,
+    prefix_multiline_for_container, sanitize_clipboard_text, strip_container_prefixes_in_range,
 };
 pub use wrapped_block::{
     display_math_body_range, is_wrapped_block_boundary_selection, plan_empty_wrapped_block_at,

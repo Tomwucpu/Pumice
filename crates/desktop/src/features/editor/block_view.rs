@@ -2489,7 +2489,10 @@ impl EditorView {
         };
         let total_lines = block_last_body.saturating_sub(block_first_body) + 1;
         let label = if !block.fenced {
-            None
+            Some(SourceLabel::Editable {
+                language: None,
+                info_span: block.info_span.clone(),
+            })
         } else if self.is_mermaid_code_block_enabled(block) {
             Some(SourceLabel::ReadOnly("mermaid"))
         } else if block.is_math_fence_with(self.markdown_options.code_block_math) {
@@ -3023,6 +3026,14 @@ impl EditorView {
                             .is_some_and(|formula| formula.kind == pumice_core::MathKind::Display)
                         {
                             this.copy_math_source(block_start, cx);
+                        } else if !this.editor.source
+                            && let Some(md) = this.editor.analysis()
+                            && text.end <= this.editor.doc.len()
+                        {
+                            let full = this.editor.doc.snapshot().to_string();
+                            let stripped =
+                                pumice_core::strip_container_prefixes_in_range(&full, md, text);
+                            code_block::copy_code_text(this, block_start, stripped, cx);
                         } else {
                             code_block::copy_code_block(this, block_start, text, cx);
                         }

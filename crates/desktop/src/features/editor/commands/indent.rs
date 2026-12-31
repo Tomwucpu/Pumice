@@ -5,7 +5,10 @@ use std::ops::Range;
 use gpui::*;
 use pumice_core::Selection;
 
-use super::super::{EditorView, state::code_block_body_lines};
+use super::super::{
+    EditorView,
+    state::{code_block_body_lines, code_line_protected_prefix_len},
+};
 use crate::features::editor::code_block;
 
 /// 在大文档中仅切取当前选区周围的连续列表/引用窗口，避免每次按 `Tab`/`Shift+Tab` 在 UI 线程整文 `to_string()`。
@@ -514,7 +517,7 @@ impl EditorView {
             return false;
         };
         let code_indent = self.markdown_settings.effective_code_indent_size();
-        let (first_body, last_body, spaces, is_fenced_code) = if let Some(body) =
+        let (first_body, last_body, spaces, code_block_opt) = if let Some(body) =
             syntax.front_matter_body()
             && body.contains(&sel_range.start)
             && sel_range.end <= body.end
@@ -523,11 +526,16 @@ impl EditorView {
                 doc.line_at(body.start),
                 doc.line_at(body.end.saturating_sub(1)),
                 "  ".to_owned(),
-                false,
+                None,
             )
-        } else if let Some(block) = syntax.code_block_at(selection.head).filter(|b| b.fenced) {
+        } else if let Some(block) = syntax.code_block_at(selection.head) {
             let (first, last) = code_block_body_lines(doc, block);
-            (first, last, " ".repeat(code_indent as usize), true)
+            (
+                first,
+                last,
+                " ".repeat(code_indent as usize),
+                Some(block.clone()),
+            )
         } else {
             return false;
         };
@@ -544,12 +552,22 @@ impl EditorView {
             end_line -= 1;
         }
 
-        // Shift+Tab 自动调整所选代码缩进：按代码块括号/冒号嵌套层级重排目标行缩进（Ctrl+[ 仅整行反缩进）。
-        if !line_mode && dedent && is_fenced_code && self.markdown_settings.shift_tab_auto_indent {
-            let body_owned: Vec<String> = (first_body..=last_body)
-                .map(|line_idx| doc.slice(doc.line_start(line_idx)..doc.line_end(line_idx)))
-                .collect();
-            let body_refs: Vec<&str> = body_owned.iter().map(String::as_str).collect();
+        // Shift+Tab 自动调整所选代码缩进：先剥离容器/缩进代码受保护前缀，重排后再原样拼回。
+        if !line_mode
+            && dedent
+            && let Some(block) = code_block_opt.as_ref()
+            && self.markdown_settings.shift_tab_auto_indent
+        {
+            let mut prefixes: Vec<String> = Vec::with_capacity(last_body - first_body + 1);
+            let mut bodies: Vec<String> = Vec::with_capacity(last_body - first_body + 1);
+            for line_idx in first_body..=last_body {
+                let raw = doc.slice(doc.line_start(line_idx)..doc.line_end(line_idx));
+                let pre_len = code_line_protected_prefix_len(doc, syntax, block, line_idx)
+                    .min(raw.len());
+                prefixes.push(raw[..pre_len].to_owned());
+                bodies.push(raw[pre_len..].to_owned());
+            }
+            let body_refs: Vec<&str> = bodies.iter().map(String::as_str).collect();
             let rel_start = start_line - first_body;
             let rel_end = end_line - first_body;
             let reindented = pumice_core::auto_indent_code_block(
@@ -560,7 +578,12 @@ impl EditorView {
             let nl = self.newline();
             let edit_start = doc.line_start(start_line);
             let edit_end = doc.line_end(end_line);
-            let replaced = reindented.join(nl);
+            let replaced = reindented
+                .iter()
+                .enumerate()
+                .map(|(i, line)| format!("{}{line}", prefixes[rel_start + i]))
+                .collect::<Vec<_>>()
+                .join(nl);
             if replaced == doc.slice(edit_start..edit_end) {
                 return true;
             }
@@ -573,6 +596,83 @@ impl EditorView {
                 }
             };
             self.replace_with_selection(edit_start..edit_end, &replaced, next_sel, cx);
+            return true;
+        }
+
+        if let Some(block) = code_block_opt.as_ref() {
+            // 代码块整行缩进/反缩进：跳过受保护前缀（容器前缀与缩进代码 4 列语法缩进）。
+            let prefix_lens: Vec<usize> = (start_line..=end_line)
+                .map(|line_idx| code_line_protected_prefix_len(doc, syntax, block, line_idx))
+                .collect();
+            let edit_start = doc.line_start(start_line);
+            let edit_end = doc.line_end(end_line);
+            let nl = self.newline();
+            let mut replaced = String::with_capacity(
+                edit_end - edit_start + (end_line - start_line + 1) * spaces.len(),
+            );
+            let mut delta_anchor: isize = 0;
+            let mut delta_head: isize = 0;
+            for (i, line_idx) in (start_line..=end_line).enumerate() {
+                if i > 0 {
+                    replaced.push_str(nl);
+                }
+                let ls = doc.line_start(line_idx);
+                let le = doc.line_end(line_idx);
+                let line_str = doc.slice(ls..le);
+                let pre_len = prefix_lens[i].min(line_str.len());
+                let body_start = ls + pre_len;
+                let prefix = &line_str[..pre_len];
+                let body = &line_str[pre_len..];
+                let change: isize = if dedent {
+                    let removed = if body.starts_with('\t') {
+                        1
+                    } else {
+                        body.bytes()
+                            .take(spaces.len())
+                            .take_while(|b| *b == b' ')
+                            .count()
+                    };
+                    replaced.push_str(prefix);
+                    replaced.push_str(&body[removed..]);
+                    -(removed as isize)
+                } else {
+                    replaced.push_str(prefix);
+                    replaced.push_str(&spaces);
+                    replaced.push_str(body);
+                    spaces.len() as isize
+                };
+                if change < 0 {
+                    let removed = (-change) as usize;
+                    if selection.anchor > body_start {
+                        delta_anchor -= (selection.anchor - body_start).min(removed) as isize;
+                    }
+                    if selection.head > body_start {
+                        delta_head -= (selection.head - body_start).min(removed) as isize;
+                    }
+                } else if change > 0 {
+                    if selection.anchor >= body_start {
+                        delta_anchor += change;
+                    }
+                    if selection.head >= body_start {
+                        delta_head += change;
+                    }
+                }
+            }
+            if replaced != doc.slice(edit_start..edit_end) {
+                let new_anchor =
+                    (selection.anchor as isize + delta_anchor).max(edit_start as isize) as usize;
+                let new_head =
+                    (selection.head as isize + delta_head).max(edit_start as isize) as usize;
+                self.replace_with_selection(
+                    edit_start..edit_end,
+                    &replaced,
+                    Selection {
+                        anchor: new_anchor,
+                        head: new_head,
+                    },
+                    cx,
+                );
+            }
             return true;
         }
 

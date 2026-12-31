@@ -221,6 +221,15 @@ pub trait CodeBlockHost: Sized + 'static {
         cx: &mut Context<Self>,
     );
     fn update_code_block_language(&mut self, block_start: usize, lang: Option<String>);
+    /// 供宿主拦截缩进代码块语言选择并原子升级为围栏代码块；返回 `true` 表示已处理。
+    fn try_apply_code_block_language(
+        &mut self,
+        _block_start: usize,
+        _next_lang: &str,
+        _cx: &mut Context<Self>,
+    ) -> bool {
+        false
+    }
     fn leave_table(&mut self, window: &mut Window, cx: &mut Context<Self>);
     fn clear_composition(&mut self, cx: &mut Context<Self>);
     fn focus_editor(&self, window: &mut Window);
@@ -328,6 +337,12 @@ pub fn commit_lang_edit<H: CodeBlockHost>(
     };
 
     host.code_block_state_mut().reset();
+
+    if host.try_apply_code_block_language(block_start, &next_lang, cx) {
+        host.focus_editor(window);
+        cx.notify();
+        return;
+    }
 
     if info_span.end <= host.doc_len() {
         let current = host.slice_doc(info_span.clone());
