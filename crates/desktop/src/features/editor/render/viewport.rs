@@ -7,8 +7,8 @@ use gpui::{prelude::*, *};
 use super::super::{
     EditorEvent, EditorView,
     state::{
-        HeightRecomputeState, MEASURE_FRAME_BUDGET, RESIZE_SETTLE_DELAY, SCROLLBAR_HOLD,
-        ScrollAnim, compute_scrollbar_metrics,
+        HeightRecomputeState, MEASURE_FRAME_BUDGET, RESIZE_SETTLE_DELAY, SCROLL_ADJUST_MARGIN,
+        SCROLLBAR_HOLD, ScrollAnim, compute_scrollbar_metrics,
     },
 };
 use crate::ui::{
@@ -63,11 +63,11 @@ impl EditorView {
     }
 
     /// 先让未绘制的目标项参与布局，实测后再相对原视口校正。
-    fn prime_caret_item(&mut self, head: usize, item: usize, viewport: Bounds<Pixels>) {
+    fn prime_caret_item(&mut self, head: usize, item: usize, viewport: Bounds<Pixels>) -> bool {
         // 高条目即使与视口相交，光标所在行也可能已被裁掉，仍需按行估算落点。
         self.sync_visible_heights();
         let Some(top) = self.editor.heights.item_top(item) else {
-            return;
+            return false;
         };
         let height = self.editor.heights.height(item).unwrap_or(self.scale.body_line());
         let (doc, _) = self.editor.view();
@@ -89,15 +89,19 @@ impl EditorView {
         let line = self.scale.body_line().min(height);
         let caret_y = top + fraction.clamp(0.0, 1.0) * (height - line);
         let current_y = self.editor.estimated_scroll_y();
-        let viewport_h = f32::from(viewport.size.height);
-        let target_y = estimated_caret_viewport_top(current_y, viewport_h, caret_y, line);
+        let visible_h = (f32::from(viewport.size.height) - self.bottom_inset.max(0.0)).max(0.0);
+        let max_scroll = self.editor.estimated_max_scroll(f32::from(viewport.size.height));
+        let target_y =
+            estimated_caret_viewport_top(current_y, visible_h, caret_y, line).clamp(0.0, max_scroll);
         let offset = self.editor.list_offset_for_estimated_y(target_y);
         self.editor.list.scroll_to(offset);
+        (target_y - current_y).abs() > 0.05
     }
 
-    /// 使用同一帧的坐标处理一次纵向滚动，键盘落点优先于旧编辑锚点。
+    /// 使用同一帧的坐标处理一次纵向滚动：合并顶部锚点补偿与 140px 光标安全区瞬跳，
+    /// 并遵循 60ms 手动滚动保护与跳后 100ms 滚轮屏蔽（对标 Typora 1.14.18）。
     fn reconcile_viewport_scroll(&mut self, focused: bool, scale_factor: f32) -> bool {
-        if (!focused || self.readonly) && self.editor.keyboard_reveal.is_some() {
+        if (!focused || self.readonly) && self.editor.caret_reveal.is_some() {
             self.cancel_caret_scroll();
         }
         if self.editor.scrollbar_drag.is_some() || self.editor.scroll_anim.is_some() {
@@ -108,42 +112,50 @@ impl EditorView {
             return false;
         }
 
-        let keyboard = self.editor.keyboard_reveal_for_current();
-        self.editor.keyboard_reveal = keyboard;
-        let head = self.editor.selection.head;
+        let now = Instant::now();
+        let request = self.editor.caret_reveal_for_current();
+        self.editor.caret_reveal = request;
+        let head = self.editor.view().1.head;
         let caret_moved = self.typewriter.last_caret != Some(head);
         let center = self.effective_typewriter_mode()
-            && if keyboard.is_some() {
+            && if request.is_some() {
                 self.editor_settings.always_keep_caret_in_middle
             } else {
                 self.typewriter.pending_center
                     || (self.editor_settings.always_keep_caret_in_middle && caret_moved)
             };
 
-        if keyboard.is_none() && !center {
-            if self.editor.pending_reveal.take()
-                .filter(|&offset| offset == self.editor.view().1.head)
-                .is_some_and(|offset| self.editor.ensure_offset_visible(offset))
-            {
-                return true;
-            }
-            if let Some(anchor) = self.editor.pending_anchor.take()
-                && let Some(target_dy) = anchor.screen_dy
-            {
-                let delta = self.editor.layouts.borrow().range(..=anchor.top_offset).next_back()
+        let anchor = self.editor.pending_anchor.take();
+        let anchor_delta = anchor
+            .and_then(|anchor| {
+                let target_dy = anchor.screen_dy?;
+                self.editor
+                    .layouts
+                    .borrow()
+                    .range(..=anchor.top_offset)
+                    .next_back()
                     .and_then(|(_, geometry)| geometry.position(anchor.top_offset))
-                    .map(|position| f32::from(position.y - viewport.top()) - target_dy);
-                if let Some(delta) = delta.filter(|delta| delta.abs() > 0.5) {
-                    self.scroll_by_stable(delta);
-                    return true;
-                }
+                    .map(|position| f32::from(position.y - viewport.top()) - target_dy)
+            })
+            .filter(|delta| delta.abs() > 0.5)
+            .unwrap_or(0.0);
+
+        if request.is_none() && !center {
+            if anchor_delta.abs() > 0.5 {
+                return self.scroll_by_stable(anchor_delta);
             }
             return false;
         }
 
-        self.editor.pending_reveal = None;
-        self.editor.pending_anchor = None;
-        if keyboard.is_some() {
+        if !center && self.editor.is_manual_scrolling(now) && !self.editor.is_native_scroll_locked(now)
+        {
+            // 对标 Typora `isScrolling()`：刚手动滚动的 60ms 内跳过自动滚屏且不补跳。
+            self.editor.caret_reveal = None;
+            return anchor_delta.abs() > 0.5 && self.scroll_by_stable(anchor_delta);
+        }
+
+        let target_head = request.map_or(head, |r| r.head);
+        if request.is_some() {
             use super::super::source_reveal::RevealKind;
             let reveals = self.source_reveals.borrow();
             let opening_target = (reveals.is_running_kind(RevealKind::Math)
@@ -154,46 +166,65 @@ impl EditorView {
                     && self.active_html_start(focused).is_some())
                 || (reveals.is_running_kind(RevealKind::Picture)
                     && self.active_picture_start(focused).is_some());
-            if self.picture.deferred_caret_reveal == Some(head) || opening_target {
+            if self.picture.deferred_caret_reveal == Some(target_head) || opening_target {
+                self.editor.pending_anchor = anchor;
                 return false;
             }
         }
-        let cell = keyboard.and_then(|request| request.cell).or_else(|| {
+        let cell = request.and_then(|req| req.cell).or_else(|| {
             (!self.editor.source)
                 .then(|| self.table.selected.map(|grid| (grid.start, grid.head)))
                 .flatten()
         });
-        if let Some(caret) = self.measured_caret(head, cell, scale_factor) {
-            self.editor.keyboard_reveal = None;
+        if let Some(caret) = self.measured_caret(target_head, cell, scale_factor) {
+            self.editor.caret_reveal = None;
             self.typewriter.pending_center = false;
             self.typewriter.last_caret = Some(head);
             self.typewriter.reveal_budget = 0;
-            let horizontal = keyboard.is_some()
+            let horizontal = request.is_some()
                 && cell.is_some_and(|(start, _)| self.reveal_table_caret_x(start, caret));
-            let delta = if let Some(previous) = keyboard.filter(|_| !center) {
-                let shift = px(self.editor.estimated_scroll_y()
+            let (total_delta, caret_pushed) = if let Some(previous) = request.filter(|_| !center) {
+                let orig_shift = px(self.editor.estimated_scroll_y()
                     - self.editor.heights.scroll_y_for(previous.original_top));
-                caret_reveal_delta(caret, viewport, shift)
+                let applied_anchor = if orig_shift.abs() > px(0.5) {
+                    0.0
+                } else {
+                    anchor_delta
+                };
+                let delta = caret_reveal_delta(
+                    caret,
+                    viewport,
+                    self.bottom_inset,
+                    orig_shift - px(applied_anchor),
+                );
+                let pushed = (delta - px(applied_anchor)).abs() > px(0.5);
+                (delta, pushed)
             } else {
-                caret.center().y - viewport.center().y
+                let delta = caret.center().y - viewport.center().y;
+                (delta, false)
             };
-            if delta.abs() > px(0.5) {
-                self.scroll_by_stable(f32::from(delta));
-                return true;
+            if total_delta.abs() > px(0.5) {
+                let moved = self.scroll_by_stable(f32::from(total_delta));
+                if moved && caret_pushed {
+                    self.editor.lock_native_scroll(now);
+                }
+                return moved || horizontal;
             }
             return horizontal;
         }
 
-        let item = self.editor.item_for_caret(cell.map_or(head, |(start, _)| start));
-        if let Some(mut request) = keyboard {
-            if request.attempts >= 2 {
-                self.editor.keyboard_reveal = None;
+        let item = self
+            .editor
+            .item_for_caret(cell.map_or(target_head, |(start, _)| start));
+        if let Some(mut req) = request {
+            if req.attempts >= 2 {
+                self.editor.caret_reveal = None;
                 self.typewriter.pending_center = false;
                 self.typewriter.last_caret = Some(head);
-                return false;
+                return anchor_delta.abs() > 0.5 && self.scroll_by_stable(anchor_delta);
             }
-            request.attempts += 1;
-            self.editor.keyboard_reveal = Some(request);
+            req.attempts += 1;
+            self.editor.caret_reveal = Some(req);
         } else {
             if caret_moved && self.typewriter.reveal_budget == 0 {
                 self.typewriter.reveal_budget = 2;
@@ -206,7 +237,10 @@ impl EditorView {
             self.typewriter.pending_center = true;
             self.typewriter.reveal_budget -= 1;
         }
-        self.prime_caret_item(head, item, viewport);
+        let moved = self.prime_caret_item(target_head, item, viewport);
+        if moved && !center {
+            self.editor.lock_native_scroll(now);
+        }
         true
     }
 
@@ -473,7 +507,9 @@ impl EditorView {
             }
             if let Some(step) = self.editor.wheel_scroll.step(now) {
                 self.editor.last_scroll_probe = Some((cur_top, step.signum()));
-                self.scroll_by_stable(step);
+                if self.scroll_by_stable(step) {
+                    self.editor.note_manual_scroll(now);
+                }
                 self.editor.scrollbar_hold_until = Some(now + SCROLLBAR_HOLD);
             }
             if self.editor.wheel_scroll.is_active() {
@@ -901,21 +937,50 @@ fn reveal_delta(start: Pixels, end: Pixels, visible_start: Pixels, visible_end: 
     }
 }
 
-fn caret_reveal_delta(caret: Bounds<Pixels>, viewport: Bounds<Pixels>, shift: Pixels) -> Pixels {
-    // 临时定位换了测量原点，目标仍取原视口能完整露出光标的最近位置。
+fn scroll_adjust_margin(visible_h: f32, line_h: f32) -> f32 {
+    if visible_h <= line_h {
+        0.0
+    } else {
+        SCROLL_ADJUST_MARGIN
+            .min((visible_h - line_h) * 0.35)
+            .max(0.0)
+    }
+}
+
+fn caret_safe_bounds(viewport: Bounds<Pixels>, bottom_inset: f32, line_h: Pixels) -> (Pixels, Pixels) {
+    let visible_top = viewport.top();
+    let visible_bottom = (viewport.bottom() - px(bottom_inset.max(0.0))).max(visible_top);
+    let margin = px(scroll_adjust_margin(
+        f32::from(visible_bottom - visible_top),
+        f32::from(line_h),
+    ));
+    (visible_top + margin, visible_bottom - margin)
+}
+
+fn caret_reveal_delta(
+    caret: Bounds<Pixels>,
+    viewport: Bounds<Pixels>,
+    bottom_inset: f32,
+    shift: Pixels,
+) -> Pixels {
+    // 临时定位或锚点合并换了测量原点，目标仍取原视口 140px 安全区能完整露出光标的最近位置。
+    let (safe_top, safe_bottom) = caret_safe_bounds(viewport, bottom_inset, caret.size.height);
     reveal_delta(
         caret.top() + shift,
         caret.bottom() + shift,
-        viewport.top(),
-        viewport.bottom(),
+        safe_top,
+        safe_bottom,
     ) - shift
 }
 
-fn estimated_caret_viewport_top(current: f32, height: f32, caret: f32, line: f32) -> f32 {
-    if caret < current {
-        caret
+fn estimated_caret_viewport_top(current: f32, visible_h: f32, caret: f32, line: f32) -> f32 {
+    let margin = scroll_adjust_margin(visible_h, line);
+    if caret < current + margin {
+        (caret - margin).max(0.0)
+    } else if caret + line > current + visible_h - margin {
+        (caret + line + margin - visible_h).max(0.0)
     } else {
-        current.max(caret + line - height)
+        current
     }
 }
 
@@ -967,7 +1032,7 @@ pub(in super::super) fn is_dimmed_in_live(
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Bounds, point, px, size};
+    use gpui::{Bounds, Pixels, point, px, size};
 
     #[test]
     fn keyboard_caret_reveal_scrolls_only_by_the_clipped_distance() {
@@ -977,27 +1042,63 @@ mod tests {
     }
 
     #[test]
+    fn scroll_adjust_margin_clamps_short_viewports_without_oscillation() {
+        // 标准视口采用 Typora 140px 上下缓冲。
+        assert_eq!(super::scroll_adjust_margin(800., 24.), 140.);
+        // 矮分屏视口（300px）自动钳制，保证安全区宽度 >= 30% 视口高。
+        let short_m = super::scroll_adjust_margin(300., 20.);
+        assert!((short_m - 98.).abs() < 0.01);
+        assert!(300. - short_m * 2. >= 90.);
+        // 极矮视口（<= 单行高）退化为 0，不反转上下界。
+        assert_eq!(super::scroll_adjust_margin(20., 20.), 0.);
+        assert_eq!(super::scroll_adjust_margin(12., 20.), 0.);
+    }
+
+    #[test]
     fn keyboard_caret_reveal_keeps_visible_rows_inside_a_tall_item_still() {
+        // 视口 [80, 680]，扣除 bottom_inset = 0 后 140px 安全区为 [220, 540]。
         let viewport = Bounds::new(point(px(0.), px(80.)), size(px(900.), px(600.)));
         let caret = |y| Bounds::new(point(px(300.), px(y)), size(px(2.), px(20.)));
-        assert_eq!(super::caret_reveal_delta(caret(230.), viewport, px(0.)), px(0.));
-        assert_eq!(super::caret_reveal_delta(caret(667.), viewport, px(0.)), px(7.));
-        assert_eq!(super::caret_reveal_delta(caret(73.), viewport, px(0.)), px(-7.));
+        assert_eq!(super::caret_reveal_delta(caret(230.), viewport, 0., px(0.)), px(0.));
+        assert_eq!(super::caret_reveal_delta(caret(527.), viewport, 0., px(0.)), px(7.));
+        assert_eq!(super::caret_reveal_delta(caret(213.), viewport, 0., px(0.)), px(-7.));
+        // 扣除底部状态栏 40px 后可见区为 [80, 640]，安全区为 [220, 500]。
+        assert_eq!(super::caret_reveal_delta(caret(490.), viewport, 40., px(0.)), px(10.));
     }
 
     #[test]
     fn keyboard_caret_reveal_corrects_a_provisional_scroll_from_either_edge() {
+        // 安全区为 [220, 540]。
         let viewport = Bounds::new(point(px(0.), px(80.)), size(px(900.), px(600.)));
         let caret = Bounds::new(point(px(300.), px(300.)), size(px(2.), px(20.)));
-        assert_eq!(super::caret_reveal_delta(caret, viewport, px(450.)), px(-360.));
-        assert_eq!(super::caret_reveal_delta(caret, viewport, px(-400.)), px(220.));
+        // orig = [750, 770] -> 需下移 230px -> 相对当前位置 -220px（落于 safe_bottom = 540）。
+        assert_eq!(super::caret_reveal_delta(caret, viewport, 0., px(450.)), px(-220.));
+        // orig = [-100, -80] -> 需上移 -320px -> 相对当前位置 +80px（落于 safe_top = 220）。
+        assert_eq!(super::caret_reveal_delta(caret, viewport, 0., px(-400.)), px(80.));
+        // 合并锚点补偿 anchor_delta = +30（shift = -30）：原 caret [250, 270] 偏移后变 [220, 240] 仍安全。
+        assert_eq!(
+            super::caret_reveal_delta(caret_at(250.), viewport, 0., px(-30.)),
+            px(30.)
+        );
+        // 若锚点补偿后顶入缓冲区（240 - 30 = 210 < 220），单帧合并总位移为 +20px（落于 220）。
+        assert_eq!(
+            super::caret_reveal_delta(caret_at(240.), viewport, 0., px(-30.)),
+            px(20.)
+        );
     }
 
     #[test]
     fn keyboard_caret_reveal_primes_a_clipped_row_inside_the_current_item() {
-        assert_eq!(super::estimated_caret_viewport_top(1500., 600., 480., 20.), 480.);
-        assert_eq!(super::estimated_caret_viewport_top(400., 600., 1050., 20.), 470.);
+        // visible_h = 600, line = 20 -> margin = 140，安全区相对 current 为 [140, 460]。
+        assert_eq!(super::estimated_caret_viewport_top(1500., 600., 480., 20.), 340.);
+        assert_eq!(super::estimated_caret_viewport_top(400., 600., 1050., 20.), 610.);
         assert_eq!(super::estimated_caret_viewport_top(400., 600., 600., 20.), 400.);
+        // 靠近文档顶部时钳制到 0。
+        assert_eq!(super::estimated_caret_viewport_top(200., 600., 80., 20.), 0.);
+    }
+
+    fn caret_at(y: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(300.), px(y)), size(px(2.), px(20.)))
     }
 
     #[test]

@@ -178,7 +178,10 @@ impl EditorView {
             if !self.editor.source {
                 table::sync_table_after_selection_change(self);
             }
-            self.editor.reveal(plan.selection.head);
+            let table_cell = (!self.editor.source)
+                .then(|| self.table.selected.map(|g| (g.start, g.head)))
+                .flatten();
+            self.editor.request_caret_reveal_at(plan.selection.head, table_cell);
             cx.emit(EditorEvent::Interacted);
             cx.notify();
         } else {
@@ -293,7 +296,7 @@ impl EditorView {
                 self.editor.place_caret(target_start, false);
                 self.apply_format(cmd, cx);
                 if cmd == pumice_core::FormatCmd::InsertFootnote {
-                    self.editor.reveal(self.editor.selection.head);
+                    self.editor.request_caret_reveal_at(self.editor.selection.head, None);
                 }
                 self.editor.focus.focus(window);
                 return;
@@ -337,7 +340,7 @@ impl EditorView {
                 }
                 self.sync_wrapped_source_edits(false);
             } else if cmd == pumice_core::FormatCmd::InsertFootnote {
-                self.editor.reveal(head);
+                self.editor.request_caret_reveal_at(head, None);
             }
         }
         self.editor.focus.focus(window);

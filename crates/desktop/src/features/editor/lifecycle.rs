@@ -304,7 +304,7 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
     pub fn stop_blink(&mut self, cx: &mut Context<Self>) {
         self.caret_overlay
             .update(cx, |overlay, cx| overlay.stop_blink(cx));
-        if self.editor.keyboard_reveal.is_some() {
+        if self.editor.caret_reveal.is_some() {
             self.cancel_caret_scroll();
         }
         self.picture.deferred_caret_reveal = None;
@@ -768,6 +768,7 @@ impl EditorView {    /// 即时应用编辑器设置（配对、缩进、Emoji �
             selected_picture: self.picture.selected,
             dismissed_picture: self.picture.dismissed,
             ignore_line_break: self.markdown_settings.ignore_line_break,
+            find_hits: &self.editor.hits,
         }
     }
 

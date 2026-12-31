@@ -64,7 +64,6 @@ impl EditorView {
         selection: Selection,
         cx: &mut Context<Self>,
     ) {
-        let mut scroll = self.editor.list.logical_scroll_top();
         let next_range = range.start..range.start + text.len();
         self.editor.task_anim = None;
         self.replace_with(
@@ -76,13 +75,10 @@ impl EditorView {
             false,
             cx,
         );
-        let max_item = self.editor.list_len().saturating_sub(1);
-        if scroll.item_ix > max_item {
-            scroll.item_ix = max_item;
-            scroll.offset_in_item = px(0.);
-        }
-        self.editor.list.scroll_to(scroll);
         table::sync_table_after_selection_change(self);
+        if let Some(req) = self.editor.caret_reveal.as_mut() {
+            req.cell = self.table.selected.map(|g| (g.start, g.head));
+        }
     }
 
     /// 非空选区完全落在同一张实时渲染 GFM 表格内时，返回该表格在文档中的字节范围。
@@ -188,7 +184,6 @@ impl EditorView {
         selection: Selection,
         cx: &mut Context<Self>,
     ) {
-        let mut scroll = self.editor.list.logical_scroll_top();
         let mut patch_range = range;
         let mut patch_text: std::borrow::Cow<'_, str> = std::borrow::Cow::Borrowed(text);
         let mut next_selection = selection;
@@ -229,13 +224,10 @@ impl EditorView {
             false,
             cx,
         );
-        let max_item = self.editor.list_len().saturating_sub(1);
-        if scroll.item_ix > max_item {
-            scroll.item_ix = max_item;
-            scroll.offset_in_item = px(0.);
-        }
-        self.editor.list.scroll_to(scroll);
         table::sync_table_after_selection_change(self);
+        if let Some(req) = self.editor.caret_reveal.as_mut() {
+            req.cell = self.table.selected.map(|g| (g.start, g.head));
+        }
     }
 
     /// 实时模式下对跨表格边界的非空选区执行结构感知清理/覆写，避免键入、自动配对、回车或粘贴撕裂表格。

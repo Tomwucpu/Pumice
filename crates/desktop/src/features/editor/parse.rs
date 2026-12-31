@@ -16,7 +16,7 @@ use pumice_core::{
 };
 
 use super::{
-    EditorEvent, EditorView, layout,
+    EditorEvent, EditorView,
     state::{EditorState, FAST_OPEN_BYTES, SYNC_PARSE_LIMIT, diff_block_splice},
 };
 use crate::features::outline::Entry as OutlineEntry;
@@ -224,6 +224,8 @@ impl EditorView {
                     let old_items = std::mem::take(&mut this.editor.block_tree.items);
                     this.editor.block_tree = next_tree;
                     this.editor.mark_block_tree_synced();
+                    let prev_scroll = this.editor.list.logical_scroll_top();
+                    let mut touched_top_or_above = false;
                     if !this.editor.source {
                         let new_len = this.editor.block_tree.items.len();
                         let (old_splice, new_count) =
@@ -234,6 +236,7 @@ impl EditorView {
                             width,
                         );
                         if old_splice == (0..old_items.len()) && new_count == new_len {
+                            touched_top_or_above = true;
                             this.editor.heights =
                                 super::state::HeightTable::from_estimates(new_estimates);
                             this.editor.list = EditorState::build_list_mode(
@@ -242,13 +245,16 @@ impl EditorView {
                                 cx,
                             );
                         } else {
+                            touched_top_or_above = old_splice.start <= prev_scroll.item_ix;
                             this.editor.heights.splice(old_splice.clone(), new_estimates);
                             this.editor.list.splice(old_splice, new_count);
                         }
                     }
                     // 源码模式的高度表仅依赖 Rows，后台 Markdown 解析完成时不再误触全量 rebuild_height_table。
                     this.editor.last_scroll_probe = None;
-                    this.restore_viewport_anchor(anchor);
+                    if touched_top_or_above {
+                        this.restore_viewport_anchor(anchor);
+                    }
                     this.relayout_math_for_index_change(&prev_math_index, cx);
                     this.spawn_all_picture_probes(cx);
                     cx.emit(EditorEvent::OutlineChanged(parsed.1));
@@ -510,6 +516,8 @@ impl EditorView {
             .doc
             .line_start(clamped_line.saturating_sub(1));
         let guard_end = self.editor.doc.line_end(clamped_line);
+        let prev_scroll = self.editor.list.logical_scroll_top();
+        let anchor = self.capture_viewport_anchor();
         let (old_splice, new_count) = diff_block_splice(
             &old_items,
             &self.editor.block_tree.items,
@@ -520,8 +528,12 @@ impl EditorView {
         let new_estimates: Vec<f32> = (old_splice.start..old_splice.start + new_count)
             .map(|ix| self.estimate_item_height(ix, width))
             .collect();
+        let touches_top = old_splice.start <= prev_scroll.item_ix;
         self.editor.heights.splice(old_splice.clone(), new_estimates);
         self.editor.list.splice(old_splice, new_count);
+        if touches_top {
+            self.restore_viewport_anchor(anchor);
+        }
         self.relayout_math_for_index_change(&prev_math_index, cx);
         cx.emit(EditorEvent::OutlineChanged(outline));
         cx.notify();
@@ -580,59 +592,6 @@ impl EditorView {
             .parsed
             .merge_block_with(&slice, start..end, first_line, options);
         None
-    }
-
-    pub(super) fn anchor_scroll_after_edit(
-        &mut self,
-        before_pad: f32,
-        edited_offset: usize,
-        cx: &mut Context<Self>,
-    ) {
-        if self.editor.source {
-            return;
-        }
-        let scroll = self.editor.list.logical_scroll_top();
-        let tree = self.editor.tree();
-        let edited_item = tree.item_for_offset(edited_offset.min(self.editor.doc.len()));
-        if edited_item > scroll.item_ix {
-            return;
-        }
-        let after_pad = tree
-            .items
-            .get(edited_item)
-            .map_or(0., |block| block.gap_before);
-        let delta = after_pad - before_pad;
-        if delta.abs() < 0.5 {
-            return;
-        }
-        let layouts = self.editor.layouts.clone();
-        let (item_ix, offset) = layout::shift_scroll(
-            scroll.item_ix,
-            f32::from(scroll.offset_in_item),
-            delta,
-            &|row: usize| {
-                layouts
-                    .borrow()
-                    .get(&if self.editor.source {
-                        self.editor
-                            .rows
-                            .range(
-                                &self.editor.doc,
-                                row.min(self.editor.rows.count(&self.editor.doc).saturating_sub(1)),
-                            )
-                            .1
-                            .start
-                    } else {
-                        self.editor.tree().items.get(row)?.range.start
-                    })
-                    .map(|geometry| f32::from(geometry.bounds.size.height))
-            },
-        );
-        self.editor.list.scroll_to(ListOffset {
-            item_ix,
-            offset_in_item: px(offset),
-        });
-        cx.notify();
     }
 
     /// 判断指定 `<details>` 块起点是否被用户切换（与 HTML `open` 属性异或得展开态）。

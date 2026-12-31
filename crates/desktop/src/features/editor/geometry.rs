@@ -116,7 +116,7 @@ impl Geometry {
         Self::rich_x_in_subline(sub, display_pos)
     }
 
-    fn for_each_subline_span_rect(
+    pub(super) fn for_each_subline_span_rect(
         sub: &RichSubline,
         origin: Point<Pixels>,
         line_height: Pixels,

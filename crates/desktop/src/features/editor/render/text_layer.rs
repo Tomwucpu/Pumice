@@ -121,6 +121,19 @@ pub(in super::super) fn render_rich_cell(
                     &theme,
                     window,
                 );
+                for (hit_range, hit_bg) in projection.hit_bg_spans() {
+                    let start = hit_range.start.max(sub.display_range.start);
+                    let end = hit_range.end.min(sub.display_range.end);
+                    if start < end {
+                        Geometry::for_each_subline_span_rect(
+                            sub,
+                            origin,
+                            line_height,
+                            &(start..end),
+                            |rect| window.paint_quad(fill(rect, hit_bg)),
+                        );
+                    }
+                }
                 if let Some(sel) = &selection {
                     Geometry::paint_subline_selection(
                         sub,

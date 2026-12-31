@@ -58,6 +58,7 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
             return;
         };
         cx.stop_propagation();
+        self.editor.note_manual_scroll(Instant::now());
         self.editor.cancel_scroll_animations();
         self.cancel_caret_scroll();
         let local_y = f32::from(event.position.y - track_bounds.top());
@@ -178,9 +179,13 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
             return true;
         }
         let now = Instant::now();
+        if self.editor.is_native_scroll_locked(now) {
+            return true;
+        }
         match self.editor.wheel_scroll.ingest_wheel(event.delta, now) {
             WheelOutcome::Ignore => false,
             WheelOutcome::Direct(px_delta) => {
+                self.editor.note_manual_scroll(now);
                 self.cancel_caret_scroll();
                 if px_delta.abs() >= 4.0 {
                     self.suspend_focus_on_scroll(cx);
@@ -193,6 +198,7 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
                 true
             }
             WheelOutcome::Smooth => {
+                self.editor.note_manual_scroll(now);
                 self.cancel_caret_scroll();
                 let dy = match event.delta {
                     ScrollDelta::Lines(pt) => f32::from(pt.y) * self.scale.body_line(),
@@ -214,6 +220,7 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
         if self.overlay_blocked || direction.abs() <= 1e-4 {
             return;
         }
+        self.editor.note_manual_scroll(Instant::now());
         self.cancel_caret_scroll();
         self.suspend_focus_on_scroll(cx);
         let viewport_h = f32::from(self.editor.list.viewport_bounds().size.height);
@@ -227,6 +234,7 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
     }
 
     pub fn on_list_scrolled(&mut self, cx: &mut Context<Self>) {
+        self.editor.note_manual_scroll(Instant::now());
         self.editor.cancel_scroll_animations();
         self.cancel_caret_scroll();
         self.wake_scrollbar(cx);
@@ -234,12 +242,11 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
 
     /// 手动滚动只调整视口，取消之前尚未执行的光标滚动。
     pub(super) fn cancel_caret_scroll(&mut self) {
-        self.editor.keyboard_reveal = None;
-        self.editor.pending_reveal = None;
+        self.editor.caret_reveal = None;
         self.editor.pending_anchor = None;
         self.picture.deferred_caret_reveal = None;
         self.typewriter.pending_center = false;
-        self.typewriter.last_caret = Some(self.editor.selection.head);
+        self.typewriter.last_caret = Some(self.editor.view().1.head);
         self.typewriter.reveal_budget = 0;
     }
 
@@ -270,6 +277,7 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
                 self.end_scrollbar_drag(cx);
                 return;
             }
+            self.editor.note_manual_scroll(Instant::now());
             self.editor.cancel_scroll_animations();
             self.cancel_caret_scroll();
             let offset = {
@@ -566,9 +574,10 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
     }
 
     /// 跨未测量块安全滚动：已测量相邻区直走 `ListState::scroll_by`，跨未测量区经 `HeightTable` 定位，防止向回跳回顶部。
-    pub(super) fn scroll_by_stable(&mut self, delta: f32) {
+    /// 返回是否实际改变了纵向滚动位置（到顶/到底被钳制无位移时返回 `false`，避免误加滚轮锁）。
+    pub(super) fn scroll_by_stable(&mut self, delta: f32) -> bool {
         if delta.abs() <= 1e-4 || self.editor.list_len() == 0 {
-            return;
+            return false;
         }
         self.sync_visible_heights();
         let cur = self.editor.list.logical_scroll_top();
@@ -576,6 +585,9 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
         let max_scroll = self.editor.estimated_max_scroll(viewport_h);
         let cur_y = self.editor.heights.scroll_y_for(cur).clamp(0.0, max_scroll);
         let next_y = (cur_y + delta).clamp(0.0, max_scroll);
+        if (next_y - cur_y).abs() <= 0.05 {
+            return false;
+        }
         let target = self.editor.heights.list_offset_for_y(next_y);
         let within_current_or_down_bounds = (delta >= 0.0
             && self.editor.list.bounds_for_item(target.item_ix).is_some())
@@ -587,6 +599,7 @@ impl EditorView {    pub fn set_scrollbar_hovered(&mut self, hovered: bool, cx: 
         } else {
             self.editor.list.scroll_to(target);
         }
+        true
     }
 
     pub(super) fn end_scrollbar_drag(&mut self, cx: &mut Context<Self>) {

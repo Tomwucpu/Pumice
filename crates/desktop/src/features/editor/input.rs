@@ -76,7 +76,7 @@ impl EditorView {
             return;
         };
         // 预编辑字节偏移只对其临时视图有效。
-        self.editor.pending_reveal = None;
+        self.editor.caret_reveal = None;
         if self.editor.source {
             // 正式写入前将虚拟列表同步回原文行，后续编辑按原文坐标执行 splice。
             let old_rows = affected_source_rows(&old.view, &old.rows, &old.marked);
@@ -396,8 +396,10 @@ impl EntityInputHandler for EditorView {
             self.editor.reset_items();
             self.editor.list.scroll_to(scroll);
         }
-        self.editor.keyboard_reveal = None;
-        self.editor.pending_reveal = Some(selection.head);
+        let table_cell = (!self.editor.source)
+            .then(|| self.table.selected.map(|g| (g.start, g.head)))
+            .flatten();
+        self.editor.request_caret_reveal(table_cell);
         cx.notify();
     }
 

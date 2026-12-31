@@ -267,7 +267,7 @@ pub struct Projection {
     pub(crate) ruby_spans: Vec<(Range<usize>, Vec<RubySegment>)>,
     bg_pill_spans: Vec<(Range<usize>, Hsla)>,
     source_bg_spans: Vec<(Range<usize>, Hsla)>,
-    hit_spans: Vec<Range<usize>>,
+    pub(crate) hit_spans: Vec<Range<usize>>,
     pub(crate) display: SharedString,
     pub(crate) runs: Vec<TextRun>,
     pub(super) run_scales: Vec<RunScale>,
@@ -1904,6 +1904,14 @@ impl Projection {
                     pts.push(code.end);
                 }
             }
+            for hit in &self.hit_spans {
+                if r_start < hit.start && hit.start < r_end {
+                    pts.push(hit.start);
+                }
+                if r_start < hit.end && hit.end < r_end {
+                    pts.push(hit.end);
+                }
+            }
             pts.sort_unstable();
             pts.dedup();
 
@@ -1916,8 +1924,12 @@ impl Projection {
                     .code_spans
                     .iter()
                     .any(|code| code.start <= p0 && p1 <= code.end);
-                if is_code {
-                    // 代码背景由独立矩形绘制，避免文本装饰占满整行。
+                let is_hit = self
+                    .hit_spans
+                    .iter()
+                    .any(|hit| hit.start <= p0 && p1 <= hit.end);
+                if is_code && !is_hit {
+                    // 代码背景由独立矩形绘制，避免文本装饰占满整行；查找命中背景需保留供富文本单元格绘制。
                     sub.background_color = None;
                 }
                 styled_runs.push(sub);
@@ -1930,6 +1942,25 @@ impl Projection {
         }
         self.runs = styled_runs;
         sel_display
+    }
+
+    /// 返回与 `hit_spans` 对应的查找命中高亮区间及背景色（供富文本单元格在不双绘普通高亮胶囊的前提下绘制）。
+    pub(crate) fn hit_bg_spans(&self) -> Vec<(Range<usize>, Hsla)> {
+        if self.hit_spans.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut d_pos = 0;
+        for run in &self.runs {
+            let d_end = d_pos + run.len;
+            if let Some(bg) = run.background_color
+                && self.hit_spans.iter().any(|h| h.start <= d_pos && d_end <= h.end)
+            {
+                out.push((d_pos..d_end, bg));
+            }
+            d_pos = d_end;
+        }
+        out
     }
 
     /// 将标题行的投影适配为 `[TOC]` 卡片条目样式（对齐本地 Typora 1.14.9 `base.css` 与 `github.css`）：

@@ -29,6 +29,7 @@ pub(super) struct RevealContext<'a> {
     pub selected_picture: Option<PictureEdit>,
     pub dismissed_picture: Option<usize>,
     pub ignore_line_break: bool,
+    pub find_hits: &'a [Range<usize>],
 }
 
 /// 预览点击进入属性编辑，拖选或键盘扩选则允许选区跨过图片边界。
@@ -126,9 +127,96 @@ pub(super) fn capture_press_snapshot(ctx: &RevealContext<'_>) -> RevealSnapshot 
         }
     }
 
-    for picture in revealed_pictures(ctx) {
+    for picture in revealed_pictures(ctx, None) {
         snap.pictures.push(picture.range.start);
         collect_picture_spans(ctx.syntax, picture, None, &mut snap.spans);
+    }
+
+    // 查找命中驱动的展开不依赖 `focused`，按下拖选前同步捕获以避免拖动期闪烁。
+    if !ctx.find_hits.is_empty() {
+        let mut seen_lines = Vec::new();
+        for hit in ctx.find_hits {
+            for owner in ctx.syntax.inline_owners_overlapping_hidden(hit.clone()) {
+                push_unique(&mut snap.spans, owner);
+            }
+            collect_find_atoms(ctx, hit, &mut snap.spans);
+
+            let m_idx = ctx
+                .syntax
+                .math
+                .partition_point(|f| f.range.end <= hit.start);
+            for formula in &ctx.syntax.math[m_idx..] {
+                if formula.range.start >= hit.end {
+                    break;
+                }
+                if formula.kind == MathKind::Inline && !snap.inline_maths.contains(&formula.range.start) {
+                    snap.inline_maths.push(formula.range.start);
+                }
+            }
+
+            let ld_idx = ctx
+                .syntax
+                .link_defs
+                .partition_point(|d| d.range.end <= hit.start);
+            for def in &ctx.syntax.link_defs[ld_idx..] {
+                if def.range.start >= hit.end {
+                    break;
+                }
+                if !snap.focused_defs.contains(&def.range.start) {
+                    snap.focused_defs.push(def.range.start);
+                }
+                push_unique(&mut snap.spans, def.range.clone());
+            }
+
+            let fn_idx = ctx
+                .syntax
+                .footnote_defs
+                .partition_point(|d| d.range.end <= hit.start);
+            for def in &ctx.syntax.footnote_defs[fn_idx..] {
+                if def.range.start >= hit.end {
+                    break;
+                }
+                if !snap.focused_defs.contains(&def.range.start) {
+                    snap.focused_defs.push(def.range.start);
+                }
+                push_unique(&mut snap.spans, def.range.clone());
+            }
+
+            let first_line = ctx.doc.line_at(hit.start.min(doc_len));
+            let last_line = ctx
+                .doc
+                .line_at(hit.end.saturating_sub(1).max(hit.start).min(doc_len));
+            for line in first_line..=last_line {
+                if seen_lines.contains(&line) {
+                    continue;
+                }
+                seen_lines.push(line);
+                let line_start = ctx.doc.line_start(line);
+                let line_end = ctx.doc.line_end(line);
+                let line_span = line_start..line_end;
+                collect_find_line_block_reveals(
+                    ctx,
+                    line,
+                    line_start,
+                    line_start,
+                    &line_span,
+                    &mut snap.spans,
+                );
+                if is_toc_editing(ctx, None, line) && !snap.toc_lines.contains(&line) {
+                    snap.toc_lines.push(line);
+                }
+                for block in ctx.syntax.blocks_at_line(line) {
+                    if matches!(
+                        block.kind,
+                        pumice_core::BlockKind::FootnoteDef | pumice_core::BlockKind::LinkDef
+                    ) && has_find_hit(ctx.find_hits, &block.range)
+                        && !snap.focused_defs.contains(&block.range.start)
+                    {
+                        snap.focused_defs.push(block.range.start);
+                    }
+                }
+            }
+        }
     }
 
     if !ctx.focused {
@@ -275,8 +363,18 @@ fn resolve_common_inline_reveals(
         push_unique(&mut revealed, owner.clone());
     }
 
-    for picture in revealed_pictures(ctx) {
+    for picture in revealed_pictures(ctx, Some(span)) {
         collect_picture_spans(ctx.syntax, picture, Some(span), &mut revealed);
+    }
+
+    // 查找框聚焦时 `ctx.focused` 为 false，查找驱动的按需展开独立于焦点状态运行。
+    if !ctx.find_hits.is_empty() {
+        for hit in pumice_core::hits_in_row(ctx.find_hits, span.clone()) {
+            for owner in ctx.syntax.inline_owners_overlapping_hidden(hit.clone()) {
+                push_unique(&mut revealed, owner);
+            }
+        }
+        collect_find_atoms(ctx, span, &mut revealed);
     }
 
     if !ctx.focused {
@@ -305,6 +403,22 @@ pub(super) fn resolve_line_reveals(
     }
 
     let mut revealed = resolve_common_inline_reveals(ctx, span);
+    if !ctx.find_hits.is_empty() && !empty_placeholder {
+        collect_find_line_block_reveals(ctx, line, start, line_start, span, &mut revealed);
+    }
+    if !ctx.find_hits.is_empty() {
+        let line_end = ctx.doc.line_end(line);
+        if let Some(def) = ctx.syntax.link_def_on_line(line_start, line_end)
+            && has_find_hit(ctx.find_hits, &def.range)
+        {
+            push_unique(&mut revealed, def.range.clone());
+        }
+        if let Some(def) = ctx.syntax.footnote_def_at(span.start)
+            && has_find_hit(ctx.find_hits, &def.range)
+        {
+            push_unique(&mut revealed, def.range.clone());
+        }
+    }
     if !ctx.focused {
         return revealed;
     }
@@ -352,6 +466,9 @@ pub(super) fn is_inline_math_revealed(
     if let Some(snap) = freeze {
         return snap.inline_maths.contains(&formula.range.start);
     }
+    if has_find_hit(ctx.find_hits, &formula.range) {
+        return true;
+    }
     if !ctx.focused {
         return false;
     }
@@ -372,11 +489,15 @@ pub(super) fn is_picture_revealed(
     freeze: Option<&RevealSnapshot>,
     pic: &Picture,
 ) -> bool {
-    if ctx.dismissed_picture == Some(pic.range.start) {
+    let hit = has_find_hit(ctx.find_hits, &pic.range);
+    if !hit && ctx.dismissed_picture == Some(pic.range.start) {
         return false;
     }
     if let Some(snap) = freeze {
         return snap.pictures.contains(&pic.range.start);
+    }
+    if hit {
+        return true;
     }
     let sel = ctx.selection.range();
     if ctx.selected_picture.is_some_and(|edit| edit.retains(pic, &sel)) {
@@ -438,11 +559,14 @@ pub(super) fn active_picture_start(
             .copied()
             .find(|start| ctx.dismissed_picture != Some(*start));
     }
-    revealed_pictures(ctx).first().map(|pic| pic.range.start)
+    revealed_pictures(ctx, None).first().map(|pic| pic.range.start)
 }
 
-/// 普通投影和按下快照共用图片查找，包含选区两端都已移出范围的显式展开图片。
-fn revealed_pictures<'a>(ctx: &RevealContext<'a>) -> Vec<&'a Picture> {
+/// 普通投影和按下快照共用图片查找，包含选区两端都已移出范围的显式展开图片与查找命中的图片。
+fn revealed_pictures<'a>(
+    ctx: &RevealContext<'a>,
+    visible_span: Option<&Range<usize>>,
+) -> Vec<&'a Picture> {
     let selection = ctx.selection.range();
     let probes = if ctx.composing || selection.is_empty() {
         let line = ctx.doc.line_at(ctx.reveal_head.min(ctx.doc.len()));
@@ -468,6 +592,26 @@ fn revealed_pictures<'a>(ctx: &RevealContext<'a>) -> Vec<&'a Picture> {
                 && !pictures.iter().any(|other| other.range.start == picture.range.start)
             {
                 pictures.push(picture);
+            }
+        }
+    }
+    if !ctx.find_hits.is_empty() {
+        let scan_span = visible_span;
+        if let Some(span) = scan_span {
+            for picture in ctx.syntax.pictures_in(span.clone()) {
+                if has_find_hit(ctx.find_hits, &picture.range)
+                    && !pictures.iter().any(|other| other.range.start == picture.range.start)
+                {
+                    pictures.push(picture);
+                }
+            }
+        } else {
+            for hit in ctx.find_hits {
+                for picture in ctx.syntax.pictures_in(hit.clone()) {
+                    if !pictures.iter().any(|other| other.range.start == picture.range.start) {
+                        pictures.push(picture);
+                    }
+                }
             }
         }
     }
@@ -549,18 +693,22 @@ pub(super) fn is_toc_editing(
     if let Some(snap) = freeze {
         return snap.toc_lines.contains(&first_line);
     }
-    if !ctx.focused
-        || !ctx.selection.range().is_empty()
-        || ctx.doc.line_at(ctx.reveal_head.min(ctx.doc.len())) != first_line
-    {
-        return false;
-    }
     let line_start = ctx.doc.line_start(first_line);
     let line_end = ctx.doc.line_end(first_line);
-    ctx.doc
+    let is_toc_line = ctx
+        .doc
         .slice(line_start..line_end)
         .trim()
-        .eq_ignore_ascii_case("[toc]")
+        .eq_ignore_ascii_case("[toc]");
+    if !is_toc_line {
+        return false;
+    }
+    if has_find_hit(ctx.find_hits, &(line_start..line_end)) {
+        return true;
+    }
+    ctx.focused
+        && ctx.selection.range().is_empty()
+        && ctx.doc.line_at(ctx.reveal_head.min(ctx.doc.len())) == first_line
 }
 
 /// 判断 `LinkDef` / `FootnoteDef` 顶层块是否处于高亮聚焦态（供 `block_view` 控制透明度）。
@@ -572,7 +720,7 @@ pub(super) fn is_def_block_focused(
     if let Some(snap) = freeze {
         return snap.focused_defs.contains(&block_range.start);
     }
-    ctx.focused && def_range_hit(ctx, block_range)
+    has_find_hit(ctx.find_hits, block_range) || (ctx.focused && def_range_hit(ctx, block_range))
 }
 
 /// `ignore_line_break` 开启时，返回当前段内应免于折叠连续空白的光标位置。
@@ -979,6 +1127,103 @@ fn collect_rubies(
     }
 }
 
+fn has_find_hit(hits: &[Range<usize>], range: &Range<usize>) -> bool {
+    !hits.is_empty()
+        && !range.is_empty()
+        && pumice_core::hits_in_row(hits, range.clone())
+            .next()
+            .is_some()
+}
+
+/// 收集与查找命中相交的原子行内元素（替换/实体/`<br>`、Emoji 短码、`<ruby>` 注音），不依赖 `focused`。
+fn collect_find_atoms(ctx: &RevealContext<'_>, span: &Range<usize>, out: &mut Vec<Range<usize>>) {
+    if span.is_empty() {
+        return;
+    }
+    let r_idx = ctx
+        .syntax
+        .replacements
+        .partition_point(|item| item.range.end <= span.start);
+    for item in &ctx.syntax.replacements[r_idx..] {
+        if item.range.start >= span.end {
+            break;
+        }
+        if has_find_hit(ctx.find_hits, &item.range) {
+            push_unique(out, item.range.clone());
+        }
+    }
+
+    let e_idx = ctx
+        .syntax
+        .emojis
+        .partition_point(|emoji| emoji.range.end <= span.start);
+    for emoji in &ctx.syntax.emojis[e_idx..] {
+        if emoji.range.start >= span.end {
+            break;
+        }
+        if has_find_hit(ctx.find_hits, &emoji.range) {
+            push_unique(out, emoji.range.clone());
+        }
+    }
+
+    let rb_idx = ctx
+        .syntax
+        .rubies
+        .partition_point(|ruby| ruby.range.end <= span.start);
+    for ruby in &ctx.syntax.rubies[rb_idx..] {
+        if ruby.range.start >= span.end {
+            break;
+        }
+        if has_find_hit(ctx.find_hits, &ruby.range) {
+            push_unique(out, ruby.range.clone());
+        }
+    }
+}
+
+/// 查找命中触发的简单块级隐藏语法展开（绕过 `focused` 与 `expand_simple_block` 开关）。
+fn collect_find_line_block_reveals(
+    ctx: &RevealContext<'_>,
+    line: usize,
+    start: usize,
+    line_start: usize,
+    span: &Range<usize>,
+    out: &mut Vec<Range<usize>>,
+) {
+    let line_end = ctx.doc.line_end(line);
+    for style in ctx.syntax.styles_in(span.clone()) {
+        if style.style == Style::Rule && has_find_hit(ctx.find_hits, &style.range) {
+            push_unique(out, style.range.clone());
+        }
+    }
+    if start == line_start {
+        let raw = ctx.doc.slice(span.clone());
+        if let Some(prefix) = ctx.syntax.heading_prefix_range(start, &raw)
+            && has_find_hit(ctx.find_hits, &prefix)
+        {
+            push_unique(out, prefix);
+        }
+    }
+    if let Some(alert) = ctx.syntax.alert_on_line(line_start, line_end)
+        && has_find_hit(ctx.find_hits, &alert.tag)
+    {
+        push_unique(out, alert.tag.clone());
+    }
+    let line_range = line_start..line_end;
+    if has_find_hit(ctx.find_hits, &line_range)
+        && ctx
+            .doc
+            .slice(line_range.clone())
+            .trim()
+            .eq_ignore_ascii_case("[toc]")
+    {
+        for mark in ctx.syntax.markers_in(line_range) {
+            if mark.block {
+                push_unique(out, mark.owner.clone());
+            }
+        }
+    }
+}
+
 fn push_unique(out: &mut Vec<Range<usize>>, range: Range<usize>) {
     if !out.contains(&range) {
         out.push(range);
@@ -1011,6 +1256,7 @@ mod tests {
             selected_picture: None,
             dismissed_picture: None,
             ignore_line_break: false,
+            find_hits: &[],
         }
     }
 
@@ -1589,5 +1835,141 @@ mod tests {
         assert_eq!(math_edit, None);
         assert_eq!(emoji_edit, None);
         assert_eq!(pic_edit, None);
+    }
+
+    #[test]
+    fn find_hits_reveal_only_hidden_and_atomic_syntax_while_unfocused() {
+        let text = concat!(
+            "## 标题\n",
+            "前 **粗体** [你好](https://example.com) $x+1$ :smile: &copy; <br> <ruby>汉<rt>hàn</rt></ruby> ![行内图](a.png)\n",
+            "![块图](b.png)\n",
+            "\n",
+            "---\n",
+            "> [!NOTE]\n",
+            "\n",
+            "[TOC]\n",
+            "\n",
+            "[ref]: https://ref.example\n",
+            "[^fn]: 脚注说明\n",
+        );
+        let doc = Document::new(text);
+        let md = Markdown::parse_with(text, MarkdownOptions::all());
+
+        let find = |needle: &str| {
+            let start = text.find(needle).unwrap();
+            start..start + needle.len()
+        };
+        let line_span = |line: usize| doc.line_start(line)..doc.line_end(line);
+        fn make_find_ctx<'a>(
+            doc: &'a Document,
+            syntax: &'a Markdown,
+            hits: &'a [std::ops::Range<usize>],
+        ) -> RevealContext<'a> {
+            RevealContext {
+                doc,
+                syntax,
+                selection: Selection::caret(0),
+                reveal_head: 0,
+                composing: false,
+                focused: false,
+                expand_simple_block: false,
+                expanded_inline: None,
+                math_edit: None,
+                selected_picture: None,
+                dismissed_picture: None,
+                ignore_line_break: false,
+                find_hits: hits,
+            }
+        }
+
+        // 1. 纯可见正文命中（标题正文、粗体正文、链接文字）不展开隐藏语法。
+        let visible_hits = [find("标题"), find("粗体"), find("你好")];
+        let ctx_visible = make_find_ctx(&doc, &md, &visible_hits);
+        assert!(resolve_line_reveals(&ctx_visible, None, 0, 0, 0, &line_span(0), false).is_empty());
+        let l1 = line_span(1);
+        assert!(resolve_line_reveals(&ctx_visible, None, 1, l1.start, l1.start, &l1, false).is_empty());
+
+        // 2. 多处隐藏/原子命中同时展开（失焦 + 关闭 expand_simple_block 仍生效）。
+        let mut hidden_hits = vec![
+            find("## "),
+            find("example"),
+            find("x+1"),
+            find("smile"),
+            find("copy"),
+            find("<br>"),
+            find("hàn"),
+            find("a.png"),
+            find("b.png"),
+            find("---"),
+            find("NOTE"),
+            find("TOC"),
+            find("ref.example"),
+            find("脚注说明"),
+        ];
+        hidden_hits.sort_by_key(|r| r.start);
+        let mut ctx_hidden = make_find_ctx(&doc, &md, &hidden_hits);
+
+        let heading_rev = resolve_line_reveals(&ctx_hidden, None, 0, 0, 0, &line_span(0), false);
+        assert!(heading_rev.contains(&find("## ")), "heading prefix should reveal: {heading_rev:?}");
+
+        let inline_rev = resolve_line_reveals(&ctx_hidden, None, 1, l1.start, l1.start, &l1, false);
+        assert!(inline_rev.contains(&find("[你好](https://example.com)")));
+        assert!(inline_rev.contains(&find(":smile:")));
+        assert!(inline_rev.contains(&find("&copy;")));
+        assert!(inline_rev.contains(&find("<br>")));
+        assert!(inline_rev.contains(&find("<ruby>汉<rt>hàn</rt></ruby>")));
+        assert!(inline_rev.contains(&find("![行内图](a.png)")));
+
+        // 表格单元格路径共用 resolve_cell_reveals，失焦同样按需展开。
+        let cell_rev = resolve_cell_reveals(&ctx_hidden, None, &l1);
+        assert!(cell_rev.contains(&find("[你好](https://example.com)")));
+        assert!(cell_rev.contains(&find(":smile:")));
+
+        let formula = md.math.iter().find(|f| f.kind == MathKind::Inline).unwrap();
+        assert!(is_inline_math_revealed(&ctx_hidden, None, formula));
+
+        // 即使 dismissed_picture 命中该图，查找命中仍强制展开。
+        let block_pic = md.pictures.iter().find(|p| p.block).unwrap();
+        ctx_hidden.dismissed_picture = Some(block_pic.range.start);
+        assert!(is_picture_revealed(&ctx_hidden, None, block_pic));
+
+        let l4 = line_span(4);
+        let rule_rev = resolve_line_reveals(&ctx_hidden, None, 4, l4.start, l4.start, &l4, false);
+        assert!(
+            rule_rev.contains(&(l4.start..l4.end + 1)),
+            "rule should reveal: {rule_rev:?}"
+        );
+
+        let l5 = line_span(5);
+        let alert_rev = resolve_line_reveals(&ctx_hidden, None, 5, l5.start, l5.start, &l5, false);
+        assert!(alert_rev.contains(&find("[!NOTE]")));
+
+        assert!(is_toc_editing(&ctx_hidden, None, 7));
+        let l7 = line_span(7);
+        let toc_rev = resolve_line_reveals(&ctx_hidden, None, 7, l7.start, l7.start, &l7, false);
+        assert!(toc_rev.iter().any(|r| r.start <= l7.start && r.end >= l7.end));
+
+        let link_def = &md.link_defs[0];
+        let fn_def = &md.footnote_defs[0];
+        assert!(is_def_block_focused(&ctx_hidden, None, &link_def.range));
+        assert!(is_def_block_focused(&ctx_hidden, None, &fn_def.range));
+
+        // 按下拖选快照同时冻结查找触发的展开态。
+        let snap = capture_press_snapshot(&ctx_hidden);
+        assert!(snap.inline_maths.contains(&formula.range.start));
+        assert!(snap.pictures.contains(&block_pic.range.start));
+        assert!(snap.toc_lines.contains(&7));
+        assert!(snap.focused_defs.contains(&link_def.range.start));
+        assert!(snap.focused_defs.contains(&fn_def.range.start));
+
+        // 3. 清空 find_hits 后全部立即收起。
+        let ctx_cleared = make_find_ctx(&doc, &md, &[]);
+        assert!(resolve_line_reveals(&ctx_cleared, None, 0, 0, 0, &line_span(0), false).is_empty());
+        assert!(resolve_line_reveals(&ctx_cleared, None, 1, l1.start, l1.start, &l1, false).is_empty());
+        assert!(!is_inline_math_revealed(&ctx_cleared, None, formula));
+        assert!(!is_picture_revealed(&ctx_cleared, None, block_pic));
+        assert!(!is_toc_editing(&ctx_cleared, None, 7));
+        assert!(!is_def_block_focused(&ctx_cleared, None, &link_def.range));
+        assert!(!is_def_block_focused(&ctx_cleared, None, &fn_def.range));
     }
 }

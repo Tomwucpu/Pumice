@@ -648,13 +648,13 @@ impl TableHost for EditorView {
             {
                 self.reveal_keyboard_cell(selected.start, selected.head);
             } else {
-                self.editor.reveal(selection.head);
+                self.editor.request_caret_reveal_at(selection.head, None);
             }
         }
     }
 
     fn reveal_offset(&mut self, offset: usize) {
-        self.editor.reveal(offset);
+        self.editor.request_caret_reveal_at(offset, None);
     }
 
     fn reveal_keyboard_cell(&mut self, table_start: usize, cell: table::Cell) {
@@ -740,7 +740,13 @@ impl TableHost for EditorView {
         }
         let (doc, _) = self.editor.view();
         let raw = doc.slice(span.clone());
-        let mut revealed = if reveal_for_caret && let Some(md) = syntax {
+        let row_hits: Vec<Range<usize>> = pumice_core::hits_in_row(&self.editor.hits, span.clone())
+            .cloned()
+            .collect();
+        let current_hit = self.editor.current_hit();
+        let mut revealed = if (reveal_for_caret || !row_hits.is_empty())
+            && let Some(md) = syntax
+        {
             let focused = self.is_edit_focused(window);
             let ctx = self.reveal_context(md, focused);
             let freeze = self.active_reveal_freeze();
@@ -772,8 +778,8 @@ impl TableHost for EditorView {
             None,
             theme,
             self.scale,
-            &[],
-            None,
+            &row_hits,
+            current_hit.as_ref(),
             ProjectionOptions {
                 table_picture_placeholders: true,
                 tab_size: self.markdown_settings.effective_code_indent_size(),
@@ -784,6 +790,7 @@ impl TableHost for EditorView {
             &mut projection,
             syntax,
             &span,
+            &revealed,
             px(self.scale.grid_font_size()),
             theme.dark,
             measure_only,
@@ -793,6 +800,7 @@ impl TableHost for EditorView {
         if !force_rich
             && !projection.needs_rich_layout()
             && projection.revealed_pictures.is_empty()
+            && projection.hit_spans.is_empty()
             && selection_display.is_none()
         {
             table::ProjectedCell {

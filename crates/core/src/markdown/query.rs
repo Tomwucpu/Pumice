@@ -488,6 +488,11 @@ impl Markdown {
             .any(|line| line.start == line_start)
     }
 
+    /// 返回 front matter 的起止围栏行区间切片（不含行尾换行符）。
+    pub fn front_matter_fence_lines(&self) -> &[Span] {
+        &self.front_matter_lines
+    }
+
     /// 两行围栏之间的原文区间，包含正文末尾换行。
     pub fn front_matter_body(&self) -> Option<Span> {
         let [open, close] = self.front_matter_lines.as_slice() else {
@@ -668,6 +673,29 @@ impl Markdown {
             }
         }
 
+        found.sort_unstable_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+        found
+    }
+
+    /// 查找高亮专用的按需展开查询：
+    /// 仅当 `range` 与任一可隐藏行内定界符存在非空字节交集时，返回对应语法 owner。
+    /// 与 [`Markdown::inline_owners_for_selection`] 不同，跨越「可见正文 + 隐藏定界符」边界的命中也会展开。
+    pub fn inline_owners_overlapping_hidden(&self, range: Span) -> Vec<Span> {
+        if range.is_empty() {
+            return Vec::new();
+        }
+        let mut found = Vec::new();
+        for mark in self
+            .markers_in(range.clone())
+            .filter(|mark| self.is_hidden_inline_mark(mark))
+        {
+            if mark.token.start < range.end
+                && range.start < mark.token.end
+                && !found.contains(&mark.owner)
+            {
+                found.push(mark.owner.clone());
+            }
+        }
         found.sort_unstable_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
         found
     }
@@ -868,14 +896,18 @@ impl Markdown {
     }
 
     pub fn markers_in(&self, range: Span) -> impl Iterator<Item = &Mark> {
-        self.markers[self.marker_ends.partition_point(|end| *end <= range.start)..]
+        let Span { start, end } = range;
+        self.markers[self.marker_ends.partition_point(|e| *e <= start)..]
             .iter()
-            .take_while(move |mark| mark.token.start < range.end)
+            .take_while(move |mark| start < end && mark.token.start < end)
+            .filter(move |mark| mark.token.end > start)
     }
 
     pub fn styles_in(&self, range: Span) -> impl Iterator<Item = &Styled> {
-        self.styles[self.style_ends.partition_point(|end| *end <= range.start)..]
+        let Span { start, end } = range;
+        self.styles[self.style_ends.partition_point(|e| *e <= start)..]
             .iter()
-            .take_while(move |item| item.range.start < range.end)
+            .take_while(move |item| start < end && item.range.start < end)
+            .filter(move |item| item.range.end > start)
     }
 }

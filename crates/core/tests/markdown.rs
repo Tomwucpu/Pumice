@@ -180,3 +180,105 @@ fn chinese_label_before_adjacent_text_is_strong() {
         assert!(!Markdown::parse(text).inline_spans.iter().any(|s| s.kind == Style::Strong));
     }
 }
+
+#[test]
+fn quote_queries_do_not_leak_earlier_rule_heading_or_markers() {
+    use pumice_core::Style;
+
+    // 回归：`Style::Quote` 覆盖整个引用块时，`styles_in` / `markers_in` 不得泄漏前文已结束的区间。
+    let text = "> ---\n>\n> asd\n> dasd\n> dasd\n> dd";
+    let md = Markdown::parse(text);
+
+    let rule_start = text.find("---").unwrap();
+    let rule_range = rule_start..rule_start + 3;
+    assert!(
+        md.styles_in(rule_range.clone())
+            .any(|s| s.style == Style::Rule),
+        "分割线行自身应命中 Style::Rule"
+    );
+
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        let line_range = offset..offset + body.len();
+        if body.contains("asd") || body == "> dd" {
+            assert!(
+                md.styles_in(line_range.clone())
+                    .any(|s| s.style == Style::Quote),
+                "引用正文 `{body}` 应命中 Style::Quote"
+            );
+            assert!(
+                !md.styles_in(line_range.clone())
+                    .any(|s| s.style == Style::Rule),
+                "引用正文 `{body}` 不应泄漏前文 Style::Rule"
+            );
+            for mark in md.markers_in(line_range.clone()) {
+                assert!(
+                    mark.token.end > line_range.start && mark.token.start < line_range.end,
+                    "引用正文 `{body}` 不应泄漏非相交标记 {:?}",
+                    mark.token
+                );
+            }
+            assert!(
+                md.styles_in(offset..offset).next().is_none()
+                    && md.markers_in(offset..offset).next().is_none(),
+                "空查询区间应返回空结果"
+            );
+        }
+        offset += line.len();
+    }
+
+    // 同理，引用块内标题样式也不得泄漏到后续段落。
+    let heading_quote = "> # 标题\n>\n> 正文";
+    let md_heading = Markdown::parse(heading_quote);
+    let body_start = heading_quote.find("正文").unwrap();
+    let body_range = body_start..body_start + "正文".len();
+    assert!(
+        !md_heading
+            .styles_in(body_range)
+            .any(|s| matches!(s.style, Style::Heading(_))),
+        "引用块内后续段落不应泄漏前文 Style::Heading"
+    );
+}
+
+#[test]
+fn inline_owners_overlapping_hidden_matches_only_hidden_intersections() {
+    let text = "前 [你好](https://example.com) ~~**粗删**~~ 后";
+    let md = Markdown::parse(text);
+
+    // 纯可见正文命中不展开外层语法。
+    for visible in ["你好", "粗删", "前", "后"] {
+        let start = text.find(visible).unwrap();
+        let range = start..start + visible.len();
+        assert!(
+            md.inline_owners_overlapping_hidden(range).is_empty(),
+            "可见正文 `{visible}` 不应触发隐藏语法展开"
+        );
+    }
+
+    // 命中 URL 内部与跨「可见正文 + 隐藏定界符」边界时均展开链接 owner。
+    let link_start = text.find("[你好]").unwrap();
+    let link_end = link_start + "[你好](https://example.com)".len();
+    for needle in ["example", "好](https"] {
+        let start = text.find(needle).unwrap();
+        let range = start..start + needle.len();
+        assert_eq!(
+            md.inline_owners_overlapping_hidden(range),
+            vec![link_start..link_end],
+            "`{needle}` 应展开链接 owner"
+        );
+    }
+
+    // 嵌套样式中仅命中内层定界符时只返回内层 owner（按需最小展开）。
+    let bold_start = text.find("**粗删**").unwrap();
+    let bold_end = bold_start + "**粗删**".len();
+    let inner_hit = bold_start..bold_start + 2;
+    assert_eq!(
+        md.inline_owners_overlapping_hidden(inner_hit),
+        vec![bold_start..bold_end],
+        "仅命中内层 `**` 时应只展开内层加粗"
+    );
+
+    // 空区间不返回任何结果。
+    assert!(md.inline_owners_overlapping_hidden(link_start..link_start).is_empty());
+}

@@ -625,14 +625,20 @@ impl EditorView {
     }
 
     pub(super) fn editing_html(&self, block: &HtmlBlock, focused: bool) -> bool {
-        if self.editor.source || !focused {
+        if self.editor.source {
             return false;
         }
-        if self.html.edit == Some(block.range.start) {
+        if focused && self.html.edit == Some(block.range.start) {
             return true;
         }
-        // 鼠标按下待判定、拖选进行中或保持非空渲染态选区时，不自动展开 HTML 源码卡片。
+        // 鼠标按下待判定或拖选进行中，不自动展开 HTML 源码卡片。
         if self.html.press.is_some() || !matches!(self.editor.text_drag, TextDrag::Idle) {
+            return false;
+        }
+        if self.editor.current_hit_overlaps(&block.range) {
+            return true;
+        }
+        if !focused {
             return false;
         }
         let (_, selection) = self.editor.view();

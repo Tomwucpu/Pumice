@@ -45,6 +45,12 @@ pub const RESIZE_SETTLE_DELAY: Duration = Duration::from_millis(120);
 pub const HEIGHT_RECOMPUTE_BUDGET: Duration = Duration::from_micros(2500);
 pub const SCROLLBAR_HOLD: Duration = Duration::from_millis(1200);
 pub const SCROLLBAR_MIN_THUMB: f32 = 28.0;
+/// 对标 Typora 1.14.18 `scrollAdjust` 默认上下缓冲边距（矮视口在 `viewport.rs` 按比例钳制防震荡）。
+pub(super) const SCROLL_ADJUST_MARGIN: f32 = 140.0;
+/// 对标 Typora `isScrolling()`：手动滚动后 60ms 内跳过自动滚屏且不补跳。
+pub(super) const MANUAL_SCROLL_GUARD: Duration = Duration::from_millis(60);
+/// 对标 Typora `lockNativeScroll()`：自动瞬跳真实改变视口后的滚轮屏蔽时长。
+pub(super) const NATIVE_SCROLL_LOCK: Duration = Duration::from_millis(100);
 
 /// 后台线程预构建完成的文档快照，供切文件时 O(1) 移交主线程，避免首帧同步解析。
 pub struct PrebuiltDocument {
@@ -922,8 +928,7 @@ pub struct EditorState {
     pub caret_on: bool,
     pub task_toggle_seq: u64,
     pub task_anim: Option<(usize, bool, u64)>,
-    pub(super) pending_reveal: Option<usize>,
-    pub(super) keyboard_reveal: Option<KeyboardReveal>,
+    pub(super) caret_reveal: Option<CaretReveal>,
     /// `Shift+Enter` 软换行后光标停留的临时空续行号（尚未输入首字符前保持可见且零段距）。
     pub(super) soft_break_line: Option<usize>,
     /// 空行收拢/段距展开/输字向下截取的轻量垂直过渡动画。
@@ -931,6 +936,8 @@ pub struct EditorState {
     pub(super) scroll_anim: Option<ScrollAnim>,
     pub(super) wheel_scroll: SmoothScroller,
     pub(super) last_scroll_probe: Option<(ListOffset, f32)>,
+    pub(super) last_manual_scroll_at: Option<Instant>,
+    pub(super) native_scroll_lock_until: Option<Instant>,
     pub(super) scrollbar_hovered: bool,
     pub(super) scrollbar_drag: Option<ScrollbarDrag>,
     pub(super) scrollbar_hold_until: Option<Instant>,
@@ -997,13 +1004,14 @@ impl EditorState {
             caret_on: true,
             task_toggle_seq: 0,
             task_anim: None,
-            pending_reveal: None,
-            keyboard_reveal: None,
+            caret_reveal: None,
             soft_break_line: None,
             layout_gap_anim: None,
             scroll_anim: None,
             wheel_scroll: SmoothScroller::default(),
             last_scroll_probe: None,
+            last_manual_scroll_at: None,
+            native_scroll_lock_until: None,
             scrollbar_hovered: false,
             scrollbar_drag: None,
             scrollbar_hold_until: None,
@@ -1078,6 +1086,27 @@ impl EditorState {
         self.scroll_anim = None;
         self.wheel_scroll.cancel();
         self.last_scroll_probe = None;
+    }
+
+    pub(super) fn note_manual_scroll(&mut self, now: Instant) {
+        self.last_manual_scroll_at = Some(now);
+    }
+
+    pub(super) fn is_manual_scrolling(&self, now: Instant) -> bool {
+        self.scrollbar_drag.is_some()
+            || self.wheel_scroll.is_active()
+            || self
+                .last_manual_scroll_at
+                .is_some_and(|at| now.saturating_duration_since(at) < MANUAL_SCROLL_GUARD)
+    }
+
+    pub(super) fn is_native_scroll_locked(&self, now: Instant) -> bool {
+        self.native_scroll_lock_until
+            .is_some_and(|until| now < until)
+    }
+
+    pub(super) fn lock_native_scroll(&mut self, now: Instant) {
+        self.native_scroll_lock_until = Some(now + NATIVE_SCROLL_LOCK);
     }
 
     pub(super) fn estimated_total_height(&self) -> f32 {
@@ -1157,6 +1186,13 @@ impl EditorState {
         self.hit.and_then(|index| self.hits.get(index).cloned())
     }
 
+    pub fn current_hit_overlaps(&self, range: &Range<usize>) -> bool {
+        hit_overlaps(
+            self.hit.and_then(|index| self.hits.get(index)),
+            range,
+        )
+    }
+
     pub fn load(
         &mut self,
         text: &str,
@@ -1216,9 +1252,10 @@ impl EditorState {
         };
         self.composition = None;
         self.task_anim = None;
-        self.pending_reveal = None;
-        self.keyboard_reveal = None;
+        self.caret_reveal = None;
         self.cancel_scroll_animations();
+        self.last_manual_scroll_at = None;
+        self.native_scroll_lock_until = None;
         self.scrollbar_drag = None;
         self.clear_resize_state();
         self.rows = Rows::new(&self.doc);
@@ -1270,9 +1307,10 @@ impl EditorState {
         self.stats = prebuilt.stats;
         self.composition = None;
         self.task_anim = None;
-        self.pending_reveal = None;
-        self.keyboard_reveal = None;
+        self.caret_reveal = None;
         self.cancel_scroll_animations();
+        self.last_manual_scroll_at = None;
+        self.native_scroll_lock_until = None;
         self.scrollbar_drag = None;
         self.clear_resize_state();
         self.rows = prebuilt.rows;
@@ -1503,90 +1541,65 @@ impl EditorState {
         self.list.reset(self.list_len());
     }
 
-    pub(super) fn keyboard_reveal_for_current(&self) -> Option<KeyboardReveal> {
-        self.keyboard_reveal.filter(|request| {
-            self.composition.is_none()
-                && request.head == self.selection.head
+    pub(super) fn caret_reveal_for_current(&self) -> Option<CaretReveal> {
+        self.caret_reveal.filter(|request| {
+            let (doc, selection) = self.view();
+            let composing = self.composition.is_some();
+            let head_ok = if request.match_head {
+                request.head == selection.head
+            } else {
+                request.head <= doc.len()
+            };
+            request.composing == composing
+                && head_ok
                 && request.generation == self.generation
                 && request.revision == self.doc.revision()
                 && request.source == self.source
         })
     }
 
-    pub(super) fn request_keyboard_reveal(&mut self, cell: Option<(usize, crate::features::table::Cell)>) {
-        let mut request = KeyboardReveal::new(self, cell);
+    pub(super) fn request_caret_reveal(
+        &mut self,
+        cell: Option<(usize, crate::features::table::Cell)>,
+    ) {
+        let head = self.view().1.head;
+        self.request_caret_reveal_inner(head, cell, true);
+    }
+
+    pub(super) fn request_caret_reveal_at(
+        &mut self,
+        offset: usize,
+        cell: Option<(usize, crate::features::table::Cell)>,
+    ) {
+        let clamped = offset.min(self.view().0.len());
+        let match_head = clamped == self.view().1.head;
+        self.request_caret_reveal_inner(clamped, cell, match_head);
+    }
+
+    pub(super) fn request_keyboard_reveal(
+        &mut self,
+        cell: Option<(usize, crate::features::table::Cell)>,
+    ) {
+        self.request_caret_reveal(cell);
+    }
+
+    fn request_caret_reveal_inner(
+        &mut self,
+        head: usize,
+        cell: Option<(usize, crate::features::table::Cell)>,
+        match_head: bool,
+    ) {
+        let mut request = CaretReveal::new(self, head, cell, match_head);
         // 连续按键可能发生在一次临时定位之后，仍从定位前的视口计算最小滚动量。
-        if let Some(previous) = self.keyboard_reveal
+        if let Some(previous) = self.caret_reveal
             && previous.generation == request.generation
             && previous.revision == request.revision
             && previous.source == request.source
+            && previous.composing == request.composing
         {
             request.original_top = previous.original_top;
         }
-        self.pending_reveal = None;
-        self.keyboard_reveal = Some(request);
-    }
-
-    /// 在列表完成测量后检查目标偏移是否在当前视口内；若已在视野中则保持不动，仅在溢出时最小幅度揭示。
-    pub fn ensure_offset_visible(&self, offset: usize) -> bool {
-        let item = self.item_for_caret(offset);
-        let viewport = self.list.viewport_bounds();
-        if viewport.size.height <= px(0.) {
-            return false;
-        }
-        if let Some(bounds) = self.list.bounds_for_item(item) {
-            if bounds.size.height <= viewport.size.height {
-                if bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom() {
-                    return false;
-                }
-                if bounds.top() < viewport.top() {
-                    self.list.scroll_by(bounds.top() - viewport.top());
-                    return true;
-                }
-                if bounds.bottom() > viewport.bottom() {
-                    self.list.scroll_by(bounds.bottom() - viewport.bottom());
-                    return true;
-                }
-                return false;
-            }
-            // 超长块（高度大于视口）：通过已绘制行几何精确定位光标，避免误滚动。
-            if let Some(caret_pos) = self
-                .layouts
-                .borrow()
-                .range(..=offset)
-                .next_back()
-                .filter(|(_, g)| offset <= g.projection().source_end)
-                .and_then(|(_, g)| g.position(offset).map(|p| (p.y, g.line_height)))
-            {
-                let (caret_top, line_h) = caret_pos;
-                let caret_bottom = caret_top + line_h;
-                if caret_top >= viewport.top() && caret_bottom <= viewport.bottom() {
-                    return false;
-                }
-                if caret_top < viewport.top() {
-                    self.list.scroll_by(caret_top - viewport.top());
-                    return true;
-                }
-                if caret_bottom > viewport.bottom() {
-                    self.list.scroll_by(caret_bottom - viewport.bottom());
-                    return true;
-                }
-                return false;
-            }
-            if bounds.top() <= viewport.top() && bounds.bottom() >= viewport.bottom() {
-                return false;
-            }
-        }
-        let scroll_top = self.list.logical_scroll_top();
-        if item < scroll_top.item_ix {
-            self.list.scroll_to(top_aligned(item));
-            return true;
-        }
-        if item > scroll_top.item_ix {
-            self.list.scroll_to_reveal_item(item);
-            return true;
-        }
-        false
+        self.caret_reveal = Some(request);
     }
 
     pub fn reveal(&self, offset: usize) {
@@ -1758,23 +1771,32 @@ pub(super) fn sync_block_tree_for_live_mode(
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct KeyboardReveal {
+pub(super) struct CaretReveal {
     pub head: usize,
     pub cell: Option<(usize, crate::features::table::Cell)>,
     pub original_top: ListOffset,
     pub attempts: u8,
+    match_head: bool,
+    composing: bool,
     generation: u64,
     revision: u64,
     source: bool,
 }
 
-impl KeyboardReveal {
-    pub(super) fn new(editor: &EditorState, cell: Option<(usize, crate::features::table::Cell)>) -> Self {
+impl CaretReveal {
+    pub(super) fn new(
+        editor: &EditorState,
+        head: usize,
+        cell: Option<(usize, crate::features::table::Cell)>,
+        match_head: bool,
+    ) -> Self {
         Self {
-            head: editor.selection.head,
+            head,
             cell,
             original_top: editor.list.logical_scroll_top(),
             attempts: 0,
+            match_head,
+            composing: editor.composition.is_some(),
             generation: editor.generation,
             revision: editor.doc.revision(),
             source: editor.source,
@@ -1809,15 +1831,16 @@ pub(super) fn clamped_top_scroll_offset(
 }
 
 /// 计算 `ListState::splice` 后需要显式修正的视口顶部滚动偏移；仅在视口首行受影响时返回修正值。
+/// 顶部行被删除/覆盖时回落到 `restored_top_item`，不强制把光标行顶到视口最上方。
 pub(super) fn spliced_top_scroll(
     old_splice: &Range<usize>,
     prev_scroll: ListOffset,
     top_was_deleted: bool,
     restored_top_item: usize,
-    after_head_item: usize,
+    _after_head_item: usize,
 ) -> Option<ListOffset> {
     if top_was_deleted {
-        Some(top_aligned(after_head_item))
+        Some(top_aligned(restored_top_item))
     } else if old_splice.contains(&prev_scroll.item_ix) {
         Some(ListOffset {
             item_ix: restored_top_item,
@@ -1895,6 +1918,10 @@ pub(super) fn is_hidden_math_fence_line(doc: &Document, formula: &MathSpan, line
         return false;
     }
     line == open_line || line == close_line
+}
+
+fn hit_overlaps(hit: Option<&Range<usize>>, range: &Range<usize>) -> bool {
+    !range.is_empty() && hit.is_some_and(|hit| hit.start < range.end && range.start < hit.end)
 }
 
 #[cfg(test)]
@@ -2213,10 +2240,38 @@ mod tests {
         assert_eq!(list.logical_scroll_top().item_ix, 4);
         assert_eq!(list.logical_scroll_top().offset_in_item, px(12.));
 
-        // 若视口顶部所在行本身被删除合并到前一行，则对齐到新光标所在行
-        let deleted = super::spliced_top_scroll(&(3..5), prev_scroll, true, 3, 3).unwrap();
+        // 若视口顶部所在行本身被删除合并，则回落到原顶偏移映射的块，不强制把远端光标顶到视口最上方
+        let deleted = super::spliced_top_scroll(&(3..5), prev_scroll, true, 3, 9).unwrap();
         assert_eq!(deleted.item_ix, 3);
         assert_eq!(deleted.offset_in_item, px(0.));
+    }
+
+    #[test]
+    fn manual_scroll_guard_and_native_scroll_lock_timing() {
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut last_manual: Option<Instant> = None;
+        let mut lock_until: Option<Instant> = None;
+        let is_manual = |at: Option<Instant>, now: Instant| {
+            at.is_some_and(|prev| now.saturating_duration_since(prev) < super::MANUAL_SCROLL_GUARD)
+        };
+        let is_locked = |until: Option<Instant>, now: Instant| {
+            until.is_some_and(|u| now < u)
+        };
+
+        assert!(!is_manual(last_manual, t0));
+        assert!(!is_locked(lock_until, t0));
+
+        // 60ms 手动滚动保护窗口
+        last_manual = Some(t0);
+        assert!(is_manual(last_manual, t0 + Duration::from_millis(59)));
+        assert!(!is_manual(last_manual, t0 + Duration::from_millis(60)));
+
+        // 100ms 滚轮屏蔽窗口
+        lock_until = Some(t0 + super::NATIVE_SCROLL_LOCK);
+        assert!(is_locked(lock_until, t0 + Duration::from_millis(99)));
+        assert!(!is_locked(lock_until, t0 + Duration::from_millis(100)));
     }
 
     #[test]
@@ -2568,5 +2623,18 @@ mod tests {
         assert_eq!(table.height(65), Some(25.0));
         let expected_after = expected_total - 10.0 * 15.0;
         assert!((table.total_height() - expected_after).abs() < 0.05);
+    }
+
+    #[test]
+    fn current_hit_overlaps_checks_only_active_hit() {
+        let hits = [0..5, 12..18];
+        assert!(super::hit_overlaps(hits.first(), &(0..11)));
+        assert!(!super::hit_overlaps(hits.first(), &(12..24)));
+        assert!(!super::hit_overlaps(hits.first(), &(5..12)));
+        assert!(!super::hit_overlaps(hits.first(), &(0..0)));
+
+        assert!(!super::hit_overlaps(hits.get(1), &(0..11)));
+        assert!(super::hit_overlaps(hits.get(1), &(12..24)));
+        assert!(!super::hit_overlaps(None, &(0..24)));
     }
 }

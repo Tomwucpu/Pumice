@@ -452,7 +452,13 @@ impl EditorView {
             return false;
         }
         if formula.kind == MathKind::Display {
-            if self.math.press.is_some() || !focused {
+            if self.math.press.is_some() {
+                return false;
+            }
+            if self.editor.current_hit_overlaps(&formula.range) {
+                return true;
+            }
+            if !focused {
                 return false;
             }
             let (_, selection) = self.editor.view();

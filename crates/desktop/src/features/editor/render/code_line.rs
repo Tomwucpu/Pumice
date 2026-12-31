@@ -172,9 +172,11 @@ impl EditorView {
         } else {
             f32::from(text_width)
         };
-        let keyboard_follow = self.editor.keyboard_reveal_for_current().is_some();
+        let reveal_req = self.editor.caret_reveal_for_current();
+        let keyboard_follow = reveal_req.is_some();
         let input_follow = selection.range().is_empty()
-            && (self.editor.pending_reveal == Some(selection.head) || self.typewriter.pending_center);
+            && (reveal_req.is_some_and(|req| req.head == selection.head)
+                || self.typewriter.pending_center);
         let suppress_html_source_caret = matches!(
             ctx.highlight,
             SourceCardHighlight::HtmlBlock(block_start)

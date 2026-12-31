@@ -143,7 +143,7 @@ impl EditorView {
         );
         if plan.range.is_empty() && plan.replacement.is_empty() {
             self.editor.selection = plan.selection;
-            self.editor.reveal(plan.selection.head);
+            self.editor.request_caret_reveal_at(plan.selection.head, None);
             cx.notify();
         } else {
             self.editor.task_anim = None;

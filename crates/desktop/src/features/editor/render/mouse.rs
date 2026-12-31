@@ -77,7 +77,7 @@ impl EditorView {
             MouseButton::Left,
             cx.listener(|this, event: &MouseDownEvent, window, cx| {
                 this.editor.cancel_scroll_animations();
-                this.editor.keyboard_reveal = None;
+                this.editor.caret_reveal = None;
                 this.typewriter.focus_scroll_suspended = false;
                 let readonly = this.readonly;
                 let anchor = this.editor.selection.anchor;

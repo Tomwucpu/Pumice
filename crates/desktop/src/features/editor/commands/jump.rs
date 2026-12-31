@@ -266,7 +266,7 @@ impl EditorView {
         if let Some(target_y) = target_y.filter(|&y| (y - start_y).abs() > 1.0) {
             self.editor.wheel_scroll.cancel();
             self.editor.last_scroll_probe = None;
-            self.editor.pending_reveal = None;
+            self.editor.caret_reveal = None;
             self.editor.pending_anchor = None;
             self.editor.scroll_anim = Some(ScrollAnim {
                 start_y,

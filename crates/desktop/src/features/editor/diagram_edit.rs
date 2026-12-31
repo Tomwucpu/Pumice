@@ -127,6 +127,9 @@ impl EditorView {
         if self.editor.source {
             return false;
         }
+        if self.editor.current_hit_overlaps(&block.range) {
+            return true;
+        }
         let (_, selection) = self.editor.view();
         let range = selection.range();
         // 闭合围栏之后（如越界退到 `range.end`）不再视为块内编辑。

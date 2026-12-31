@@ -1563,11 +1563,13 @@ impl EditorView {
         (key, result)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn attach_inline_math_images(
         &self,
         projection: &mut Projection,
         syntax: Option<&Markdown>,
         span: &Range<usize>,
+        revealed: &[Range<usize>],
         em: Pixels,
         dark: bool,
         measure_only: bool,
@@ -1583,7 +1585,14 @@ impl EditorView {
             .iter()
             .take_while(|formula| formula.range.start < span.end)
             .filter(|formula| {
-                formula.kind == pumice_core::MathKind::Inline && formula.range.end <= span.end
+                formula.kind == pumice_core::MathKind::Inline
+                    && formula.range.end <= span.end
+                    && !revealed.contains(&formula.range)
+                    && !super::super::reveal::is_inline_math_revealed(
+                        &self.reveal_context(md, false),
+                        self.active_reveal_freeze(),
+                        formula,
+                    )
             })
         {
             let (_, result) = self.fetch_inline_math(formula, em, dark, !measure_only, false);

@@ -57,33 +57,6 @@ pub struct Spacing {
     pub after: f32,
 }
 
-/// 切换显示模式或展开块时平移虚拟列表滚动偏移，尽量保持屏幕顶部文本稳定。
-pub fn shift_scroll(
-    item_ix: usize,
-    offset: f32,
-    delta: f32,
-    row_height: &dyn Fn(usize) -> Option<f32>,
-) -> (usize, f32) {
-    let mut ix = item_ix;
-    let mut off = offset + delta;
-    while off < 0. && ix > 0 {
-        ix -= 1;
-        off += row_height(ix).unwrap_or(28.);
-    }
-    if off < 0. {
-        off = 0.;
-    } else {
-        while let Some(h) = row_height(ix) {
-            if h <= 0. || off < h {
-                break;
-            }
-            off -= h;
-            ix += 1;
-        }
-    }
-    (ix, off)
-}
-
 /// 源码行号槽宽度（随文档总行数动态扩展，保证右对齐不挤压正文）。
 pub fn source_gutter_width(lines: usize) -> f32 {
     let digits = (lines.max(1) as f32).log10().floor() + 1.;
@@ -1026,7 +999,7 @@ mod tests {
     use pumice_core::{BlockKind, BlockMetrics, Document, Markdown};
 
     use super::{
-        PARAGRAPH_GAP, block_spacing_with, collapsed_gap_before, picture_box, shift_scroll,
+        PARAGRAPH_GAP, block_spacing_with, collapsed_gap_before, picture_box,
         source_gutter_width,
     };
 
@@ -1211,14 +1184,6 @@ mod tests {
             1.0,
         );
         assert_eq!((dw, dh), (200.0, 16.0));
-    }
-
-    #[test]
-    fn shift_scroll_keeps_positive_item_offset() {
-        let (ix, off) = shift_scroll(2, 10., -20., &|_| Some(30.));
-        assert_eq!((ix, off), (1, 20.));
-        let (ix, off) = shift_scroll(0, 5., -30., &|_| Some(30.));
-        assert_eq!((ix, off), (0, 0.));
     }
 
     #[test]

@@ -10,7 +10,8 @@ use std::{
 
 use gpui::{prelude::*, *};
 use pumice_core::{
-    FindOptions, Markdown, MarkdownOptions, Rope, find_matches_with, overlaps_sorted_ranges,
+    FindOptions, Markdown, MarkdownOptions, MathDelimiter, MathKind, Rope, find_matches_with,
+    overlaps_sorted_ranges,
 };
 
 use super::{Workspace, files::TabId};
@@ -78,7 +79,11 @@ impl FindText {
     pub fn into_parts(self) -> (String, Vec<Range<usize>>) {
         let text = self.snapshot.to_string();
         let fenced_skip = self.fenced_skip.unwrap_or_else(|| {
-            if !["```", "~~~", "···"].iter().any(|marker| text.contains(marker)) {
+            let has_delimiter = ["```", "~~~", "···", "$$", "\\["]
+                .iter()
+                .any(|marker| text.contains(marker))
+                || text.starts_with("---");
+            if !has_delimiter {
                 return Vec::new();
             }
             // 异步解析未完成时直接解析本次快照，避免部分语法结果漏掉保护范围。
@@ -102,18 +107,65 @@ fn fenced_line_with_breaks(text: &Rope, offset: usize) -> Range<usize> {
     start..text.line_to_byte(line + 1)
 }
 
+fn push_math_delimiter_skip(text: &Rope, ranges: &mut Vec<Range<usize>>, delim: &Range<usize>) {
+    if delim.is_empty() {
+        return;
+    }
+    let start_line = text.byte_to_line(delim.start);
+    let end_line = text.byte_to_line(delim.end.saturating_sub(1).max(delim.start));
+    if start_line == end_line {
+        let line_start = text.line_to_byte(start_line);
+        let line_end = text.line_to_byte(start_line + 1);
+        // 独立成行的块级公式定界符（允许缩进或引用前缀 `>`）连同相邻换行保护，防止替换粘连破坏块结构；
+        // 单行公式 `$$x+1$$` / `\[x+1\]` 仅排除定界符本身，保留正文可查找与替换。
+        let prefix_ok =
+            (line_start..delim.start).all(|i| matches!(text.byte(i), b' ' | b'\t' | b'>'));
+        let suffix_ok = (delim.end.min(line_end)..line_end)
+            .all(|i| matches!(text.byte(i), b' ' | b'\t' | b'\r' | b'\n'));
+        if prefix_ok && suffix_ok {
+            ranges.push(fenced_line_with_breaks(text, delim.start));
+            return;
+        }
+    }
+    ranges.push(delim.clone());
+}
+
 fn collect_fenced_skip_lines(text: &Rope, syntax: &Markdown) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     for block in &syntax.code_blocks {
-        if block.fenced && !block.content.is_empty() {
+        if block.fenced {
             ranges.push(fenced_line_with_breaks(text, block.open_line.start));
             if let Some(close) = &block.close_line {
                 ranges.push(fenced_line_with_breaks(text, close.start));
             }
         }
     }
-    ranges.sort_unstable_by_key(|range| range.start);
-    ranges
+    for formula in &syntax.math {
+        if formula.kind == MathKind::Display
+            && matches!(
+                formula.delimiter,
+                MathDelimiter::DoubleDollar | MathDelimiter::Bracket
+            )
+        {
+            push_math_delimiter_skip(text, &mut ranges, &formula.open);
+            push_math_delimiter_skip(text, &mut ranges, &formula.close);
+        }
+    }
+    for fence in syntax.front_matter_fence_lines() {
+        ranges.push(fenced_line_with_breaks(text, fence.start));
+    }
+    ranges.sort_unstable_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+    merged
 }
 
 pub struct FindBarState {
@@ -745,5 +797,108 @@ mod tests {
             .unwrap();
         assert_eq!(plan.range, visible_match);
         assert_eq!(plan.count, 1);
+    }
+
+    #[test]
+    fn live_find_skips_empty_fences_display_math_and_front_matter_but_keeps_html() {
+        let source = concat!(
+            "---\n",
+            "title: demo\n",
+            "---\n\n",
+            "```\n```\n\n",
+            "$$\n",
+            "x + 1\n",
+            "$$\n\n",
+            "$$y + 2$$\n\n",
+            "\\[\n",
+            "z + 3\n",
+            "\\]\n\n",
+            "<div>hello</div>\n",
+            "---\n",
+        );
+        let opts = MarkdownOptions::all();
+        let (text, skip) = FindText {
+            snapshot: Rope::from_str(source),
+            fenced_skip: None,
+            markdown_options: opts,
+        }
+        .into_parts();
+        let find_opts = FindOptions::default();
+
+        // Front matter 的起止 `---` 被排除，但正文水平分割线 `---` 仍可命中。
+        let hr_start = text.rfind("---").unwrap();
+        assert_eq!(
+            FindBarState::run_search_bg(&text, "---", find_opts, &skip).unwrap(),
+            vec![hr_start..hr_start + 3]
+        );
+        assert_eq!(
+            FindBarState::run_search_bg(&text, "demo", find_opts, &skip).unwrap().len(),
+            1
+        );
+
+        // 空围栏代码块、多行块级公式边界符均被排除；单行 `$$y + 2$$` 解析为行内公式（MathKind::Inline），仍按行内规则可查。
+        assert!(FindBarState::run_search_bg(&text, "```", find_opts, &skip).unwrap().is_empty());
+        let inline_dd = text.find("$$y + 2$$").unwrap();
+        assert_eq!(
+            FindBarState::run_search_bg(&text, "$$", find_opts, &skip).unwrap(),
+            vec![inline_dd..inline_dd + 2, inline_dd + 7..inline_dd + 9]
+        );
+        assert!(FindBarState::run_search_bg(&text, "\\[", find_opts, &skip).unwrap().is_empty());
+        assert!(FindBarState::run_search_bg(&text, "\\]", find_opts, &skip).unwrap().is_empty());
+        assert_eq!(
+            FindBarState::run_search_bg(&text, "x + 1", find_opts, &skip).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            FindBarState::run_search_bg(&text, "y + 2", find_opts, &skip).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            FindBarState::run_search_bg(&text, "z + 3", find_opts, &skip).unwrap().len(),
+            1
+        );
+
+        // HTML 块首尾标签保持可搜可替。
+        assert_eq!(
+            FindBarState::run_search_bg(&text, "<div>", find_opts, &skip).unwrap().len(),
+            1
+        );
+
+        // 仅含 Front Matter 与空块级公式的异步兜底路径同样排除边界符。
+        let fm_only = "---\n---\n\n$$\n$$\n\n---";
+        let (fm_text, fm_skip) = FindText {
+            snapshot: Rope::from_str(fm_only),
+            fenced_skip: None,
+            markdown_options: opts,
+        }
+        .into_parts();
+        let fm_hr = fm_text.rfind("---").unwrap();
+        assert_eq!(
+            FindBarState::run_search_bg(&fm_text, "---", find_opts, &fm_skip).unwrap(),
+            vec![fm_hr..fm_hr + 3]
+        );
+        assert!(
+            FindBarState::run_search_bg(&fm_text, "$$", find_opts, &fm_skip)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn live_replace_all_preserves_multiline_math_and_front_matter_boundaries() {
+        let source = "---\na: 1\nb: 2\n---\n\n$$\nfoo\nbar\n$$\n";
+        let syntax = Markdown::parse_with(source, MarkdownOptions::all());
+        let skip = collect_fenced_skip_lines(&Rope::from_str(source), &syntax);
+        let regex_opts = FindOptions {
+            use_regex: true,
+            ..FindOptions::default()
+        };
+        let plan = pumice_core::replace_all_matches(source, r"\r?\n", " ", regex_opts, &skip)
+            .unwrap()
+            .unwrap();
+        let mut replaced = source.to_string();
+        replaced.replace_range(plan.range, &plan.replacement);
+        assert!(replaced.starts_with("---\na: 1 b: 2\n---"));
+        assert!(replaced.contains("$$\nfoo bar\n$$"));
     }
 }

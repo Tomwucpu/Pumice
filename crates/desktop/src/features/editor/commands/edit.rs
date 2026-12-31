@@ -11,6 +11,17 @@ use super::super::{
 };
 use crate::features::table;
 
+/// 按本次文本替换区间平移编辑前捕获的视口锚点字节偏移，保持 UTF-8 边界合法。
+fn shift_offset_after_edit(offset: usize, range: &Range<usize>, inserted_len: usize) -> usize {
+    if offset <= range.start {
+        offset
+    } else if offset >= range.end {
+        offset - range.len() + inserted_len
+    } else {
+        range.start
+    }
+}
+
 impl EditorView {
     /// 判断某行是否为 `Shift+Enter` 软换行后尚未键入正文的临时空续行（含引用内纯缩进续行）。
     pub(in super::super) fn line_is_soft_break_blank(doc: &pumice_core::Document, line: usize) -> bool {
@@ -184,20 +195,18 @@ impl EditorView {
         let after = selection_override.unwrap_or_else(|| Selection::caret(range.start + text.len()));
         let prev_top_offset = self.editor.top_offset();
         let prev_scroll = self.editor.list.logical_scroll_top();
+        let edit_first_item = self.editor.item_at(range.start.min(self.editor.doc.len()));
+        let edit_touches_top_or_above = edit_first_item <= prev_scroll.item_ix;
+        let mut pre_edit_anchor = edit_touches_top_or_above.then(|| self.capture_viewport_anchor());
+        let restored_top_offset = shift_offset_after_edit(prev_top_offset, &range, text.len());
+        if let Some(anchor) = pre_edit_anchor.as_mut() {
+            anchor.top_offset = shift_offset_after_edit(anchor.top_offset, &range, text.len());
+        }
         let top_was_deleted = updated_table.is_none()
             && !range.is_empty()
             && text.len() < range.len()
-            && prev_top_offset >= range.start
-            && prev_top_offset <= range.end;
-        let before_pad = if self.editor.source {
-            0.
-        } else {
-            self.editor
-                .tree()
-                .items
-                .get(self.editor.item_at(range.start))
-                .map_or(0., |block| block.gap_before)
-        };
+            && prev_top_offset > range.start
+            && prev_top_offset < range.end;
         let first = self.editor.doc.line_at(range.start);
         let last = self.editor.doc.line_at(range.end);
         let same_line = first == last && !text.contains(['\r', '\n']);
@@ -279,7 +288,7 @@ impl EditorView {
                 new_count,
                 top_was_deleted,
                 prev_scroll,
-                prev_top_offset,
+                restored_top_offset,
                 after.head,
             );
         }
@@ -348,7 +357,7 @@ impl EditorView {
                     spliced_count,
                     top_was_deleted,
                     prev_scroll,
-                    prev_top_offset,
+                    restored_top_offset,
                     after.head,
                 );
                 self.editor.mark_block_tree_synced();
@@ -388,7 +397,7 @@ impl EditorView {
                 new_count,
                 top_was_deleted,
                 prev_scroll,
-                prev_top_offset,
+                restored_top_offset,
                 after.head,
             );
         }
@@ -400,15 +409,21 @@ impl EditorView {
             self.editor_settings.typewriter_mode && self.editor_settings.always_keep_caret_in_middle;
         if reveal_after {
             if tw_auto_center {
-                // 打字机居中模式下由居中逻辑统一控制滚动，避免与 pending_reveal / anchor 相互抢占导致闪烁跳跃。
+                // 打字机居中模式下由居中逻辑统一控制滚动，避免与 caret_reveal / anchor 相互抢占导致闪烁跳跃。
                 self.typewriter.pending_center = true;
                 self.typewriter.reveal_budget = 2;
             } else {
-                self.editor.pending_reveal = Some(after.head);
+                let table_cell = (!self.editor.source)
+                    .then(|| self.table.selected.map(|g| (g.start, g.head)))
+                    .flatten();
+                self.editor.request_caret_reveal(table_cell);
             }
         }
-        if !tw_auto_center {
-            self.anchor_scroll_after_edit(before_pad, range.start, cx);
+        if !tw_auto_center
+            && edit_touches_top_or_above
+            && pre_edit_anchor.is_some_and(|a| a.screen_dy.is_some())
+        {
+            self.editor.pending_anchor = pre_edit_anchor;
         }
         self.schedule_parse(cx);
         cx.emit(EditorEvent::DocEdited);

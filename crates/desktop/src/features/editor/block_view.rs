@@ -2176,6 +2176,7 @@ impl EditorView {
                 &mut projection,
                 Some(syntax),
                 &span,
+                &[],
                 px(body_size),
                 theme.dark,
                 measure_only,

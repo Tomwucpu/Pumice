@@ -27,23 +27,26 @@ impl EditorView {
         };
 
         let prev_scroll = self.editor.list.logical_scroll_top();
+        let mut pre_anchor = self.capture_viewport_anchor();
         let old_len = self.editor.doc.len();
         let old_count = self.editor.doc.line_count();
         let was_large_plain = self.editor.is_large_plain_mode();
-        let start = if self.editor.source {
+        let (start, top_block_end) = if self.editor.source {
             let row = prev_scroll
                 .item_ix
                 .min(self.editor.rows.count(&self.editor.doc).saturating_sub(1));
-            self.editor.rows.range(&self.editor.doc, row).1.start
+            let span = self.editor.rows.range(&self.editor.doc, row).1;
+            (span.start, span.end)
         } else {
             self.editor
                 .tree()
                 .items
                 .get(prev_scroll.item_ix)
-                .map_or(old_len, |block| block.range.start)
+                .map_or((old_len, old_len), |block| (block.range.start, block.range.end))
         };
-        let top_was_deleted = preview.range.start <= start && start < preview.range.end;
-        let anchor = self.editor.doc.history_anchor(start, redo);
+        let history_touches_top_or_above = preview.range.start <= top_block_end;
+        let top_was_deleted = preview.range.start < start && start < preview.range.end;
+        pre_anchor.top_offset = self.editor.doc.history_anchor(pre_anchor.top_offset, redo);
 
         let first = self.editor.doc.line_at(preview.range.start);
         let last = self.editor.doc.line_at(preview.range.end);
@@ -108,7 +111,7 @@ impl EditorView {
                 new_row_count,
                 top_was_deleted,
                 prev_scroll,
-                anchor,
+                pre_anchor.top_offset,
                 selection.head,
             );
         }
@@ -162,9 +165,7 @@ impl EditorView {
                         self.editor.is_tier1_full_measure(),
                         cx,
                     );
-                    let mut scroll = prev_scroll;
-                    scroll.item_ix = self.editor.item_at(anchor);
-                    self.editor.list.scroll_to(scroll);
+                    self.restore_viewport_anchor(pre_anchor);
                 }
             } else {
                 self.editor.parsed_revision = u64::MAX;
@@ -188,7 +189,7 @@ impl EditorView {
                         spliced_count,
                         top_was_deleted,
                         prev_scroll,
-                        anchor,
+                        pre_anchor.top_offset,
                         selection.head,
                     );
                     self.editor.mark_block_tree_synced();
@@ -292,7 +293,7 @@ impl EditorView {
                     new_block_count,
                     top_was_deleted,
                     prev_scroll,
-                    anchor,
+                    pre_anchor.top_offset,
                     selection.head,
                 );
             }
@@ -308,6 +309,20 @@ impl EditorView {
         self.table.unlock_widths();
         table::sync_table_after_selection_change(self);
         self.normalize_live_caret();
+        let tw_auto_center =
+            self.editor_settings.typewriter_mode && self.editor_settings.always_keep_caret_in_middle;
+        if tw_auto_center {
+            self.typewriter.pending_center = true;
+            self.typewriter.reveal_budget = 2;
+        } else {
+            if history_touches_top_or_above && pre_anchor.screen_dy.is_some() {
+                self.editor.pending_anchor = Some(pre_anchor);
+            }
+            let table_cell = (!self.editor.source)
+                .then(|| self.table.selected.map(|g| (g.start, g.head)))
+                .flatten();
+            self.editor.request_caret_reveal(table_cell);
+        }
         if preview.may_contain_picture || old_len == 0 {
             self.spawn_all_picture_probes(cx);
         }
@@ -335,7 +350,7 @@ impl EditorView {
         code_block::cancel_lang_edit(self, window, cx);
         self.clear_composition(cx);
         self.editor.cancel_scroll_animations();
-        self.editor.pending_reveal = None;
+        self.editor.caret_reveal = None;
         let top = self.editor.top_offset();
         let anchor_y = self
             .editor
