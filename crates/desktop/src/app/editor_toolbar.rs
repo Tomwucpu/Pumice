@@ -158,6 +158,7 @@ const BLOCK_BTN_FONT_SIZE: f32 = 12.5;
 const BLOCK_BTN_CHROME_W: f32 = 8.0 * 2.0 + 4.0 + 10.0 + 4.0;
 const LIST_BTN_W: f32 = 38.0;
 const ICON_BTN_W: f32 = 28.0;
+const TOOLBAR_ICON_SIZE: f32 = 14.0;
 const DIVIDER_ENTRY_W: f32 = 7.0;
 const PILL_GAP_W: f32 = 2.0;
 const PILL_CHROME_W: f32 = 6.0 * 2.0 + 2.0;
@@ -1075,7 +1076,7 @@ fn render_toolbar_button(
                     .bg(fade(theme.states.hover, hover_t)),
             )
         })
-        .child(icons::inherit(icon_path, 14.));
+        .child(icons::inherit(icon_path, TOOLBAR_ICON_SIZE));
 
     let button_el: AnyElement = if interactive {
         attach_anchored_tooltip(button, id.into(), tip, cx).into_any_element()
@@ -1166,7 +1167,7 @@ fn render_list_button(
                     .bg(fade(theme.states.hover, hover_t)),
             )
         })
-        .child(icons::inherit(icon_path, 14.))
+        .child(icons::inherit(icon_path, TOOLBAR_ICON_SIZE))
         .child(
             div()
                 .flex()
@@ -1263,7 +1264,7 @@ fn render_more_button(
                     .bg(fade(theme.states.hover, hover_t)),
             )
         })
-        .child(icons::inherit(icons::MORE_HORIZONTAL, 14.));
+        .child(icons::inherit(icons::MORE_HORIZONTAL, TOOLBAR_ICON_SIZE));
 
     let trigger_el: AnyElement = if open || !interactive {
         trigger.into_any_element()
@@ -1708,6 +1709,7 @@ fn render_list_menu_items(
                 .selected(active)
                 .disabled(disabled)
                 .leading_icon(icon_path)
+                .leading_icon_size(TOOLBAR_ICON_SIZE)
                 .shortcut(shortcut)
                 .on_click(move |_, window, cx| {
                     owner.update(cx, |this, cx| {
@@ -1728,6 +1730,7 @@ fn render_list_menu_items(
             .checkmark(false)
             .disabled(indent_disabled)
             .leading_icon(icons::INDENT)
+            .leading_icon_size(TOOLBAR_ICON_SIZE)
             .shortcut(cx.shortcut_text(ShortcutCommandId::FormatIndent))
             .on_click(move |_, window, cx| {
                 indent_owner.update(cx, |this, cx| {
@@ -1742,6 +1745,7 @@ fn render_list_menu_items(
             .checkmark(false)
             .disabled(indent_disabled)
             .leading_icon(icons::OUTDENT)
+            .leading_icon_size(TOOLBAR_ICON_SIZE)
             .shortcut(cx.shortcut_text(ShortcutCommandId::FormatOutdent))
             .on_click(move |_, window, cx| {
                 outdent_owner.update(cx, |this, cx| {
@@ -1809,6 +1813,7 @@ fn render_more_menu(
                             .selected(snapshot.bold)
                             .disabled(disabled)
                             .leading_icon(icons::BOLD)
+                            .leading_icon_size(TOOLBAR_ICON_SIZE)
                             .shortcut(cx.shortcut_text(ShortcutCommandId::FormatBold))
                             .on_hover(clear_sub(entity))
                             .on_click(move |_, window, cx| {
@@ -1827,6 +1832,7 @@ fn render_more_menu(
                             .selected(snapshot.italic)
                             .disabled(disabled)
                             .leading_icon(icons::ITALIC)
+                            .leading_icon_size(TOOLBAR_ICON_SIZE)
                             .shortcut(cx.shortcut_text(ShortcutCommandId::FormatItalic))
                             .on_hover(clear_sub(entity))
                             .on_click(move |_, window, cx| {
@@ -1845,6 +1851,7 @@ fn render_more_menu(
                             .selected(snapshot.code)
                             .disabled(disabled)
                             .leading_icon(icons::CODE)
+                            .leading_icon_size(TOOLBAR_ICON_SIZE)
                             .shortcut(cx.shortcut_text(ShortcutCommandId::FormatInlineCode))
                             .on_hover(clear_sub(entity))
                             .on_click(move |_, window, cx| {
@@ -1863,6 +1870,7 @@ fn render_more_menu(
                             .selected(snapshot.link)
                             .disabled(disabled)
                             .leading_icon(icons::LINK)
+                            .leading_icon_size(TOOLBAR_ICON_SIZE)
                             .shortcut(cx.shortcut_text(ShortcutCommandId::FormatInsertLink))
                             .on_hover(clear_sub(entity))
                             .on_click(move |_, window, cx| {
@@ -1880,6 +1888,7 @@ fn render_more_menu(
                             .checkmark(false)
                             .disabled(disabled)
                             .leading_icon(icons::IMAGE)
+                            .leading_icon_size(TOOLBAR_ICON_SIZE)
                             .shortcut(cx.shortcut_text(ShortcutCommandId::InsertPicture))
                             .on_hover(clear_sub(entity))
                             .on_click(move |_, window, cx| {
@@ -1898,6 +1907,7 @@ fn render_more_menu(
                             .selected(snapshot.quote)
                             .disabled(disabled)
                             .leading_icon(icons::QUOTE)
+                            .leading_icon_size(TOOLBAR_ICON_SIZE)
                             .shortcut(cx.shortcut_text(ShortcutCommandId::FormatQuote))
                             .on_hover(clear_sub(entity))
                             .on_click(move |_, window, cx| {
@@ -1920,6 +1930,7 @@ fn render_more_menu(
                             .selected(list_active || sub_open)
                             .disabled(disabled)
                             .leading_icon(icons::LIST_BULLET)
+                            .leading_icon_size(TOOLBAR_ICON_SIZE)
                             .trailing_icon(icons::CHEVRON_RIGHT)
                             .on_hover(move |hovered, _, cx| {
                                 if *hovered && !disabled {
@@ -2357,6 +2368,7 @@ fn render_more_menu(
                 .checkmark(false)
                 .disabled(is_cut_disabled(snapshot))
                 .leading_icon(icons::CUT)
+                .leading_icon_size(TOOLBAR_ICON_SIZE)
                 .shortcut(cx.shortcut_text(ShortcutCommandId::EditCut))
                 .on_hover(clear_sub(entity))
                 .on_click(move |_, window, cx| {
@@ -2373,6 +2385,7 @@ fn render_more_menu(
                 .checkmark(false)
                 .disabled(is_copy_disabled(snapshot))
                 .leading_icon(icons::COPY)
+                .leading_icon_size(TOOLBAR_ICON_SIZE)
                 .shortcut(cx.shortcut_text(ShortcutCommandId::EditCopy))
                 .on_hover(clear_sub(entity))
                 .on_click(move |_, window, cx| {
@@ -2389,6 +2402,7 @@ fn render_more_menu(
                 .checkmark(false)
                 .disabled(snapshot.readonly)
                 .leading_icon(icons::PASTE)
+                .leading_icon_size(TOOLBAR_ICON_SIZE)
                 .shortcut(cx.shortcut_text(ShortcutCommandId::EditPaste))
                 .on_hover(clear_sub(entity))
                 .on_click(move |_, window, cx| {
@@ -2420,6 +2434,7 @@ fn render_more_menu(
                 .checkmark(false)
                 .disabled(snapshot.readonly)
                 .leading_icon(icons::TRASH)
+                .leading_icon_size(TOOLBAR_ICON_SIZE)
                 .danger(true)
                 .on_hover(clear_sub(entity))
                 .on_click(move |_, window, cx| {

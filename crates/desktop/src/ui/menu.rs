@@ -166,6 +166,7 @@ pub struct MenuItem {
     id: ElementId,
     label: SharedString,
     leading_icon: Option<&'static str>,
+    leading_icon_size: f32,
     trailing_icon: Option<&'static str>,
     badge_dot: Option<Rgba>,
     checkmark: Option<bool>,
@@ -185,6 +186,7 @@ impl MenuItem {
             id: id.into(),
             label: label.into(),
             leading_icon: None,
+            leading_icon_size: 13.,
             trailing_icon: None,
             badge_dot: None,
             checkmark: None,
@@ -201,6 +203,12 @@ impl MenuItem {
 
     pub fn leading_icon(mut self, icon: &'static str) -> Self {
         self.leading_icon = Some(icon);
+        self
+    }
+
+    /// 覆盖前导图标尺寸，默认 `13px`（例如工具栏菜单需与 `14px` 按钮图标一致）。
+    pub fn leading_icon_size(mut self, size: f32) -> Self {
+        self.leading_icon_size = size;
         self
     }
 
@@ -331,7 +339,7 @@ impl RenderOnce for MenuItem {
             )
         })
         .when_some(self.leading_icon, |el, icon| {
-            el.child(icons::inherit(icon, 13.))
+            el.child(icons::inherit(icon, self.leading_icon_size))
         })
         .child(div().flex_1().min_w(px(0.)).truncate().child(self.label))
         .when_some(self.badge_dot, |el, color| {
