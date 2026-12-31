@@ -463,16 +463,14 @@ fn prefixed_blocks_below_wrapped_block_unwrap_before_touching_wrapper() {
     let block = "```rust\n正文\n```";
     let empty_block = "```rust\n\n```";
 
-    // 任务项 → 列表项 → 普通段 → 才进入/删除上方块。
+    // 任务项一步解包为普通段（跳过 `- ` 中间态）→ 才进入/删除上方块。
     let task = format!("{empty_block}\n\n- [ ] 任务");
     let at = task.find("任务").unwrap();
     let (s1, c1) = erase(&task, at, false, false);
-    assert_eq!(s1, format!("{empty_block}\n\n- 任务"));
+    assert_eq!(s1, format!("{empty_block}\n\n任务"));
     let (s2, c2) = erase(&s1, c1, false, false);
-    assert_eq!(s2, format!("{empty_block}\n\n任务"));
-    let (s3, c3) = erase(&s2, c2, false, false);
-    assert_eq!(s3, "任务");
-    assert_eq!(c3, 0);
+    assert_eq!(s2, "任务");
+    assert_eq!(c2, 0);
 
     // 引用块优先解包 `> `，不越过引用边界触碰上方顶层块。
     let quote = format!("{empty_block}\n\n> 引用");

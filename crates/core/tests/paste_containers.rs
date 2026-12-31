@@ -714,3 +714,31 @@ fn indented_code_block_language_conversion_and_enter_stay_inside() {
         assert_eq!(out, expected, "line1 enter src={src:?}");
     }
 }
+
+#[test]
+fn paste_over_multibyte_selection_never_panics_on_char_boundary() {
+    let opts = EditOptions::default();
+    let src = "前文 围栏 测试\n第二行";
+    let start = src.find("围栏").unwrap();
+    let end = start + "围栏".len();
+
+    // 普通多行覆写粘贴（选区末尾为 3 字节中文字符 '栏'）。
+    let (out, _, _) = apply_paste(
+        src,
+        Selection { anchor: start, head: end },
+        "新内容",
+        PasteMode::Rich,
+        opts.clone(),
+    );
+    assert_eq!(out, "前文 新内容 测试\n第二行");
+
+    // 选中中文字符后粘贴 URL（触发 is_url_paste_allowed 尾端探测）。
+    let (url_out, _, _) = apply_paste(
+        src,
+        Selection { anchor: start, head: end },
+        "https://example.com",
+        PasteMode::Rich,
+        opts,
+    );
+    assert_eq!(url_out, "前文 [围栏](https://example.com) 测试\n第二行");
+}

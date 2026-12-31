@@ -119,9 +119,15 @@ pub fn sanitize_clipboard_text(raw: &str, trim_blank_edges: bool) -> String {
     out
 }
 
+/// 返回小于 `offset` 的最近 UTF-8 字符边界（`offset == 0` 时返回 `0`），用于选区尾端安全探测。
+fn prev_char_boundary(text: &str, offset: usize) -> usize {
+    let at = offset.min(text.len()).saturating_sub(1);
+    text.floor_char_boundary(at)
+}
+
 /// 定位 `offset` 所在行的 `(line_start, line_end_no_cr, line_raw_end_no_lf)`。
 fn line_bounds(text: &str, offset: usize) -> (usize, usize, usize) {
-    let at = offset.min(text.len());
+    let at = text.floor_char_boundary(offset.min(text.len()));
     let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
     let raw_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
     let end = start + text[start..raw_end].trim_end_matches('\r').len();
@@ -765,7 +771,10 @@ pub fn is_url_paste_allowed(text: &str, md: &Markdown, sel: Selection) -> bool {
     if r.is_empty() || r.end > text.len() {
         return false;
     }
-    let probes = [r.start, r.end.saturating_sub(1)];
+    let probes = [
+        text.floor_char_boundary(r.start.min(text.len())),
+        prev_char_boundary(text, r.end),
+    ];
     for at in probes {
         if super::is_in_literal_or_hr(text, md, at)
             || is_in_inline_code_or_math(text, md, at)
@@ -1490,8 +1499,8 @@ pub fn plan_paste_with_context(
 
     let r = sel.range();
     let is_full_doc = r.start == 0 && r.end == text.len() && !r.is_empty();
-    let probe = r.start.min(text.len());
-    let single_block_probe_end = r.end.saturating_sub(1).min(text.len());
+    let probe = text.floor_char_boundary(r.start.min(text.len()));
+    let single_block_probe_end = prev_char_boundary(text, r.end);
 
     // 1. 围栏/缩进代码块（含 Mermaid、```math）。
     let indented_on_same_line = (!is_full_doc).then(|| {
