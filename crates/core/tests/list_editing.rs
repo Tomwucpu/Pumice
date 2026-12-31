@@ -483,14 +483,15 @@ fn shift_enter_and_ctrl_enter_in_place_split() {
     let (next_ol, _) = apply_enter(&se, se_sel.head, false, default.clone());
     assert_eq!(next_ol, "1. A\n2. \n3. B");
 
-    // 2. 列表内 Ctrl+Enter（InsertParagraphAfter）原地拆段跳出、保留自身续行、提升子项与重置有序编号
+    // 2. 列表内 Ctrl+Enter（InsertParagraphAfter）严格对标 Typora getClosetBlock()：
+    // 在当前列表项内插入可见缩进空子段落，保留子项与有序编号不跳出列表。
     for (src, probe, expected, expected_caret, label) in [
-        ("1. A\n2. B\n3. C", "A", "1. A\n\n\n1. B\n2. C", "1. A\n\n".len(), "ctrl-enter-ol-first"),
-        ("1. A\n2. B\n3. C", "B", "1. A\n2. B\n\n\n1. C", "1. A\n2. B\n\n".len(), "ctrl-enter-ol-mid"),
-        ("1. A\n2. B\n3. C", "C", "1. A\n2. B\n3. C\n\n", "1. A\n2. B\n3. C\n\n".len(), "ctrl-enter-ol-last"),
-        ("1. A\n   cont\n2. B", "A", "1. A\n   cont\n\n\n1. B", "1. A\n   cont\n\n".len(), "ctrl-enter-keeps-own-cont"),
-        ("1. A\n   - sub\n2. B", "A", "1. A\n\n\n- sub\n1. B", "1. A\n\n".len(), "ctrl-enter-lifts-child"),
-        ("- L1\n  - L2\n    - L3\n- Next", "L2", "- L1\n  - L2\n\n\n- L3\n- Next", "- L1\n  - L2\n\n".len(), "ctrl-enter-from-nested"),
+        ("1. A\n2. B\n3. C", "A", "1. A\n\n   \n\n2. B\n3. C", "1. A\n\n   ".len(), "ctrl-enter-ol-first"),
+        ("1. A\n2. B\n3. C", "B", "1. A\n2. B\n\n   \n\n3. C", "1. A\n2. B\n\n   ".len(), "ctrl-enter-ol-mid"),
+        ("1. A\n2. B\n3. C", "C", "1. A\n2. B\n3. C\n\n   ", "1. A\n2. B\n3. C\n\n   ".len(), "ctrl-enter-ol-last"),
+        ("1. A\n   cont\n2. B", "A", "1. A\n   cont\n\n   \n\n2. B", "1. A\n   cont\n\n   ".len(), "ctrl-enter-keeps-own-cont"),
+        ("1. A\n   - sub\n2. B", "A", "1. A\n\n   \n\n   - sub\n2. B", "1. A\n\n   ".len(), "ctrl-enter-keeps-child"),
+        ("- L1\n  - L2\n    - L3\n- Next", "L2", "- L1\n  - L2\n\n    \n\n    - L3\n- Next", "- L1\n  - L2\n\n    ".len(), "ctrl-enter-from-nested"),
     ] {
         let caret = src.find(probe).unwrap();
         let (out, sel) = apply_fmt(
@@ -501,11 +502,20 @@ fn shift_enter_and_ctrl_enter_in_place_split() {
         );
         assert_eq!(out, expected, "[{label}] 源码不符");
         assert_eq!(sel, Selection::caret(expected_caret), "[{label}] 光标不符");
-        assert_visible_top_empty_caret(&out, sel, label);
+        let doc = pumice_core::Document::new(&out);
+        let line = doc.line_at(sel.head);
+        assert!(
+            !pumice_core::blocks::is_live_separator_blank_line(
+                |l| doc.is_blank_line(l),
+                line,
+                doc.line_count(),
+            ),
+            "[{label}] 光标不应落在隐藏分隔空行"
+        );
         assert!(Markdown::parse(&out).code_blocks.is_empty(), "[{label}] 不应产生缩进代码块");
     }
 
-    // 3. 引用内列表 Ctrl+Enter 原地拆出引用内可见空段
+    // 3. 引用内列表 Ctrl+Enter 在当前项内插入缩进空子段（保持引用与列表层级）
     let q_ol = "> 1. A\n> 2. B";
     let (q_out, q_sel) = apply_fmt(
         q_ol,
@@ -513,9 +523,8 @@ fn shift_enter_and_ctrl_enter_in_place_split() {
         FormatCmd::InsertParagraphAfter,
         default,
     );
-    assert_eq!(q_out, "> 1. A\n>\n> \n> 1. B");
-    assert_eq!(q_sel, Selection::caret("> 1. A\n>\n> ".len()));
-    assert_visible_quote_empty_caret(&q_out, q_sel, 1, "ctrl-enter-quoted-ol");
+    assert_eq!(q_out, "> 1. A\n>\n>    \n>\n> 2. B");
+    assert_eq!(q_sel, Selection::caret("> 1. A\n>\n>    ".len()));
 }
 
 #[test]

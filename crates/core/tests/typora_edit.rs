@@ -1324,14 +1324,14 @@ fn list_continuation_enter_creates_matching_sibling_item() {
     assert_eq!(pi_out, "普通段落\n  缩进文本\n\n");
 
     // 9. 混用无序列表 `- a\n* b\n+ c` 上执行 Ctrl+Enter（InsertParagraphAfter）：
-    // 在首项触发时原地拆段跳出，在末项触发时于列表末尾插入可见空段。
+    // 严格对标 Typora getClosetBlock()：在当前列表项内插入可见缩进空子段落，不跳出列表。
     let mixed = "- a\n* b\n+ c";
     let mixed_md = Markdown::parse(mixed);
     let plan = plan_format(mixed, Selection::caret(2), &mixed_md, FormatCmd::InsertParagraphAfter);
     let mut after = mixed.to_owned();
     after.replace_range(plan.range, &plan.replacement);
-    assert_eq!(after, "- a\n\n\n* b\n+ c");
-    assert_eq!(plan.selection, Selection::caret("- a\n\n".len()));
+    assert_eq!(after, "- a\n\n  \n\n* b\n+ c");
+    assert_eq!(plan.selection, Selection::caret("- a\n\n  ".len()));
     let after_doc = pumice_core::Document::new(&after);
     let caret_line = after_doc.line_at(plan.selection.head);
     assert!(!pumice_core::blocks::is_live_separator_blank_line(
@@ -1348,7 +1348,7 @@ fn list_continuation_enter_creates_matching_sibling_item() {
     );
     let mut after_end = mixed.to_owned();
     after_end.replace_range(end_plan.range, &end_plan.replacement);
-    assert_eq!(after_end, "- a\n* b\n+ c\n\n");
+    assert_eq!(after_end, "- a\n* b\n+ c\n\n  ");
     assert_eq!(end_plan.selection, Selection::caret(after_end.len()));
     let end_doc = pumice_core::Document::new(&after_end);
     let end_line = end_doc.line_at(end_plan.selection.head);

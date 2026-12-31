@@ -555,14 +555,6 @@ impl EditorView {
         }
     }
 
-    pub(crate) fn insert_math_block(
-        &mut self,
-        fence: Option<Range<usize>>,
-        cx: &mut Context<Self>,
-    ) {
-        self.insert_math_block_with_delim(fence, "$$", "$$", cx);
-    }
-
     fn insert_math_block_with_delim(
         &mut self,
         fence: Option<Range<usize>>,

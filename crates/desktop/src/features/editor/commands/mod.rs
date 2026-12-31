@@ -161,12 +161,13 @@ impl EditorView {
             return false;
         }
         let source = self.editor.doc.slice(table_range.clone());
-        let Some((next_src, next_sel)) = pumice_core::Table::format_selection_in_table(
+        let Some((next_src, next_sel)) = pumice_core::Table::format_selection_in_table_with(
             &source,
             table_range.start,
             range,
             cmd,
             self.markdown_options,
+            self.effective_edit_options(),
         ) else {
             return false;
         };

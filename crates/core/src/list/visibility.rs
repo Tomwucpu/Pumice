@@ -132,7 +132,7 @@ pub(crate) fn build_quote_empty_gap(
 
 /// 统一规划器：将顶层（`quote_prefix == ""`）或引用块内的半开行区间 `removed_lines`
 /// 规整为 1 个可见空段（保留前后已有可见空段），空区间 `after+1..after+1` 表示在 `after` 行之后原地插入。
-fn plan_visible_empty_gap(
+pub(crate) fn plan_visible_empty_gap(
     doc: &ListDoc<'_>,
     anchor_line: usize,
     removed_lines: Range<usize>,
@@ -208,16 +208,6 @@ pub(crate) fn plan_replace_lines_with_visible_empty_paragraph(
     nl: &str,
 ) -> ListEdit {
     plan_visible_empty_gap(doc, first_line, first_line..last_line + 1, "", nl)
-}
-
-/// 在顶层第 `after_line` 行之后原地插入 1 个可见空段（保留其后已有可见空段）。
-pub(crate) fn plan_insert_visible_empty_paragraph_after(
-    doc: &ListDoc<'_>,
-    after_line: usize,
-    nl: &str,
-) -> ListEdit {
-    let at = after_line + 1;
-    plan_visible_empty_gap(doc, after_line, at..at, "", nl)
 }
 
 /// 将引用块内行区间 `first_line..=last_line` 替换为 1 个引用层可见空段。

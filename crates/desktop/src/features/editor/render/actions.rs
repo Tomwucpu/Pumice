@@ -185,9 +185,11 @@ impl EditorView {
                     this.copy_plain_cmd(window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &InsertMathBlock, _, cx| this.insert_math_block(None, cx)))
+            .on_action(cx.listener(|this, _: &InsertMathBlock, window, cx| {
+                this.apply_toolbar_format(pumice_core::FormatCmd::MathBlock, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &InsertCodeFence, window, cx| {
-                this.insert_code_block(window, cx)
+                this.apply_toolbar_format(pumice_core::FormatCmd::CodeFence, window, cx)
             }))
             .on_action(cx.listener(|this, _: &Copy, _, cx| this.clipboard_copy(false, cx)))
             .on_action(cx.listener(|this, _: &Cut, _, cx| this.clipboard_copy(true, cx)))

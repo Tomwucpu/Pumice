@@ -1,11 +1,14 @@
 //! 行内与块级格式化命令状态机。
 
 use super::{
-    EditOptions, EditPlan, edit, effective_newline, inline::plain_text_slice,
+    EditOptions, EditPlan, edit, effective_newline, inline::strip_inline_format_slice,
     next_line_is_non_empty, noop, plan_visible_blank_paragraph_before, replace, wrap,
     wrapped_block::{plan_delete_wrapped_block, wrapped_block_at},
 };
-use crate::list::ops::{plan_item_split_paragraph_after, plan_list_format_toggle};
+use crate::list::ops::{
+    plan_delete_list_item, plan_delete_quote_paragraph, plan_insert_list_subparagraph,
+    plan_insert_quote_paragraph, plan_list_format_toggle,
+};
 use crate::{
     AlertKind, BlockKind, CodeBlock, HeadingStyle, HtmlBlock, IndentOptions, ListItemKind,
     Markdown, MathKind, MathSpan, Selection, Span, Style, format_quote_prefix, parse_prefix,
@@ -145,28 +148,315 @@ fn enclosing_top_block_range(text: &str, md: &Markdown, at: usize) -> Span {
     }
 }
 
-fn plan_horizontal_rule(text: &str, start: usize, end: usize, nl: &str) -> EditPlan {
+/// 按给定行区间内每行的字节增量 `(line_start, old_prefix_len, new_prefix_len)` 精确映射选区。
+fn map_offset_with_rewrites(off: usize, rewrites: &[(usize, usize, usize, usize)]) -> usize {
+    let mut delta: isize = 0;
+    for &(line_start, line_end, old_pre, new_pre) in rewrites {
+        if off < line_start {
+            break;
+        }
+        let step = new_pre as isize - old_pre as isize;
+        if off <= line_end {
+            let rel = off - line_start;
+            let mapped = if rel >= old_pre {
+                (off as isize + delta + step).max(0) as usize
+            } else {
+                (line_start as isize + delta + rel.min(new_pre) as isize).max(0) as usize
+            };
+            return mapped;
+        }
+        delta += step;
+    }
+    (off as isize + delta).max(0) as usize
+}
+
+/// 拆分插入时的容器上下文（保留引用前缀与列表续行缩进）。
+struct InsertContainer {
+    /// 列表项首行空内容时保留的原行首标记（如 `"- "`）；普通段落/非空续行为空。
+    empty_item_open: String,
+    /// 新块各行与后半段续行的前导前缀（如 `"> "` 或 `"  "`）。
+    cont_indent: String,
+    /// 块前后空分隔行（顶层/列表为 `""`，引用内为 `">"`）。
+    sep_line: String,
+    /// 当前行可供拆分的可编辑正文起始字节偏移。
+    content_start: usize,
+    /// 当前行是否处于容器内（引用或列表）。
+    in_container: bool,
+}
+
+fn insert_container_context(
+    text: &str,
+    md: &Markdown,
+    start: usize,
+    end: usize,
+    indent_opts: IndentOptions,
+) -> InsertContainer {
     let value = &text[start..end];
-    let sep_after = if next_line_is_non_empty(text, end) {
-        nl
+    if let Some(pre) = parse_prefix(value) {
+        if !pre.marker.is_empty() {
+            let cont_indent = pre.item_continuation_indent(indent_opts);
+            let sep_line = pre.quote.trim_end().to_owned();
+            let empty_item = pre.task.is_none() && pre.is_empty_item(value);
+            return InsertContainer {
+                empty_item_open: if empty_item {
+                    value[..pre.content].to_owned()
+                } else {
+                    String::new()
+                },
+                cont_indent,
+                sep_line,
+                content_start: start + pre.body_start(),
+                in_container: true,
+            };
+        }
+        if !pre.quote.is_empty() {
+            let prefix = format!("{}{}", pre.quote, pre.indent);
+            let sep_line = pre.quote.trim_end().to_owned();
+            return InsertContainer {
+                empty_item_open: String::new(),
+                cont_indent: prefix.clone(),
+                sep_line,
+                content_start: start + prefix.len(),
+                in_container: true,
+            };
+        }
+    }
+    let ws_len = value
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    let cur_indent = &value[..ws_len];
+    let owns_list = !cur_indent.is_empty()
+        && super::enter::find_owning_list_item(text, md, start, value, "", cur_indent).is_some();
+    if owns_list {
+        return InsertContainer {
+            empty_item_open: String::new(),
+            cont_indent: cur_indent.to_owned(),
+            sep_line: String::new(),
+            content_start: start + ws_len,
+            in_container: true,
+        };
+    }
+    InsertContainer {
+        empty_item_open: String::new(),
+        cont_indent: String::new(),
+        sep_line: String::new(),
+        content_start: start,
+        in_container: false,
+    }
+}
+
+/// 将多行块文本每行前补齐 `prefix`（首行可按需跳过）。
+fn prefix_block_lines(block: &str, prefix: &str, nl: &str, skip_first: bool) -> String {
+    if prefix.is_empty() {
+        return block.to_owned();
+    }
+    let mut out = String::with_capacity(block.len() + prefix.len() * 4);
+    for (idx, line) in block.split(nl).enumerate() {
+        if idx > 0 {
+            out.push_str(nl);
+        }
+        if idx > 0 || !skip_first {
+            out.push_str(prefix);
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// 统一「光标处拆分 + 容器缩进继承」块级插入原语（对标 Typora 1.14.18 `Stylize.insertBlock`）。
+///
+/// 返回完整 `EditPlan`，`block_caret_rel` 是目标光标相对**新块首字节**的偏移（为 `None` 时落在块尾或后段起点）。
+#[allow(clippy::too_many_arguments)]
+fn plan_split_block_insert(
+    text: &str,
+    md: &Markdown,
+    selected: Span,
+    start: usize,
+    end: usize,
+    nl: &str,
+    indent_opts: IndentOptions,
+    raw_block: &str,
+    block_caret_rel: Option<usize>,
+    place_after_in_after_para: bool,
+    keep_first_line_open_prefix: bool,
+) -> EditPlan {
+    let ctx = insert_container_context(text, md, start, end, indent_opts);
+    let sel_s = selected.start.max(ctx.content_start).min(end);
+    let sel_e = selected.end.max(sel_s).min(end);
+    let before = &text[ctx.content_start..sel_s];
+    let after = &text[sel_e..end];
+    let has_before = !before.trim().is_empty();
+    let has_after = !after.trim().is_empty();
+    let gap = if ctx.in_container && !ctx.sep_line.is_empty() {
+        format!("{nl}{}{nl}", ctx.sep_line)
     } else {
-        ""
+        format!("{nl}{nl}")
     };
-    if value.trim().is_empty() {
+
+    // 空列表项 `- |` 原地建块（例如代码块 / 公式块保持标准 CommonMark `- ```\n  \n  ``` `）。
+    if !has_before && !has_after && !ctx.empty_item_open.is_empty() && keep_first_line_open_prefix
+    {
+        let body = prefix_block_lines(raw_block, &ctx.cont_indent, nl, true);
+        let replacement = format!("{}{body}", ctx.empty_item_open);
+        let caret = start
+            + ctx.empty_item_open.len()
+            + block_caret_rel.map_or(body.len(), |rel| {
+                let line_idx = raw_block[..rel.min(raw_block.len())].matches(nl).count();
+                rel + line_idx * ctx.cont_indent.len()
+            });
+        return edit(start..end, replacement, caret);
+    }
+
+    let formatted_block = prefix_block_lines(raw_block, &ctx.cont_indent, nl, false);
+    let line_prefix_end = if !ctx.empty_item_open.is_empty() {
+        ctx.content_start
+    } else if ctx.in_container {
+        ctx.content_start
+    } else {
+        start
+    };
+
+    // 仅替换 `[replace_start..end]`（保留行首已有 `- ` / `> ` 标记当存在 `before` 或需维持列表项）。
+    let (replace_start, lead) = if has_before {
+        (sel_s, gap.clone())
+    } else if ctx.in_container && !ctx.empty_item_open.is_empty() {
+        // 空列表项但不可同行建块（如表格 / 分割线）：保留 `- ` 并在下方缩进插入。
+        (end, gap.clone())
+    } else if line_prefix_end > start {
+        (start, String::new())
+    } else {
+        (start, String::new())
+    };
+
+    let (tail, after_para_caret_offset) = if has_after {
+        let t = format!("{gap}{}{after}", ctx.cont_indent);
+        (t, Some(gap.len() + ctx.cont_indent.len()))
+    } else if place_after_in_after_para {
+        let extra = if next_line_is_non_empty(text, end) {
+            gap.clone()
+        } else {
+            gap.clone()
+        };
+        let t = if ctx.in_container && !ctx.cont_indent.is_empty() {
+            format!("{extra}{}", ctx.cont_indent)
+        } else {
+            extra
+        };
+        let off = t.len();
+        (t, Some(off))
+    } else {
+        (String::new(), None)
+    };
+
+    let replacement = format!("{lead}{formatted_block}{tail}");
+    let block_abs_start = replace_start + lead.len();
+    let caret = if place_after_in_after_para {
+        block_abs_start + formatted_block.len() + after_para_caret_offset.unwrap_or(0)
+    } else if let Some(rel) = block_caret_rel {
+        // `raw_block` 中相对光标偏移需按此前新增的 `cont_indent` 数量平移。
+        let line_idx = raw_block[..rel.min(raw_block.len())]
+            .matches(nl)
+            .count();
+        block_abs_start + rel + (line_idx + 1) * ctx.cont_indent.len()
+    } else {
+        block_abs_start + formatted_block.len()
+    };
+
+    // 保留原有非空 `before` 时不能覆盖 `ctx.content_start..sel_s`，`replace_start` 已是 `sel_s`。
+    let replace_end = if has_after { end } else if !has_before && !has_after { end } else { sel_e };
+    // 若 `!has_before` 且在普通段落中间或末尾有选区且 `after` 为空，确保不误删后续文本。
+    let safe_end = replace_end.max(sel_e);
+    edit(replace_start..safe_end, replacement, caret)
+}
+
+fn plan_horizontal_rule(
+    text: &str,
+    md: &Markdown,
+    selected: Span,
+    start: usize,
+    end: usize,
+    nl: &str,
+    indent_opts: IndentOptions,
+) -> EditPlan {
+    let at = selected.start;
+    let ctx = insert_container_context(text, md, start, end, indent_opts);
+    let sel_s = selected.start.max(ctx.content_start).min(end);
+    let sel_e = selected.end.max(sel_s).min(end);
+    let has_before = !text[ctx.content_start..sel_s].trim().is_empty();
+    let has_after = !text[sel_e..end].trim().is_empty();
+    let sep_after_if_nonempty = next_line_is_non_empty(text, end);
+
+    if !has_before && !has_after {
         let prev_non_empty = start > 0 && {
             let before = text[..start].strip_suffix('\n').unwrap_or(&text[..start]);
             let before = before.strip_suffix('\r').unwrap_or(before);
             let prev_start = before.rfind('\n').map_or(0, |p| p + 1);
             !before[prev_start..].trim().is_empty()
         };
-        let prefix = if prev_non_empty { nl } else { "" };
-        let replacement = format!("{prefix}---{nl}{nl}{sep_after}");
-        let caret = start + prefix.len() + 3 + 2 * nl.len();
+        let prefix = if prev_non_empty {
+            if ctx.in_container && !ctx.sep_line.is_empty() {
+                format!("{}{nl}", ctx.sep_line)
+            } else {
+                nl.to_owned()
+            }
+        } else {
+            String::new()
+        };
+        let sep_after = if sep_after_if_nonempty { nl } else { "" };
+        let body = format!("{}{}", ctx.cont_indent, "---");
+        let tail = if ctx.in_container && !ctx.sep_line.is_empty() {
+            format!("{nl}{}{nl}{}{sep_after}", ctx.sep_line, ctx.cont_indent)
+        } else if ctx.in_container && !ctx.cont_indent.is_empty() {
+            format!("{nl}{nl}{}{sep_after}", ctx.cont_indent)
+        } else {
+            format!("{nl}{nl}{sep_after}")
+        };
+        let replacement = format!("{prefix}{body}{tail}");
+        let caret = start + replacement.len() - sep_after.len();
         return edit(start..end, replacement, caret);
     }
-    let replacement = format!("{nl}{nl}---{nl}{nl}{sep_after}");
-    let caret = end + 2 * nl.len() + 3 + 2 * nl.len();
-    edit(end..end, replacement, caret)
+
+    // 段首 / 段中 / 段尾：按光标拆分，并把光标落入下方可见段落（对齐 Typora）。
+    let gap = if ctx.in_container && !ctx.sep_line.is_empty() {
+        format!("{nl}{}{nl}", ctx.sep_line)
+    } else {
+        format!("{nl}{nl}")
+    };
+    if !has_before && has_after {
+        // 段首：插在当前段落上方，光标落在后段起点。
+        let after = &text[sel_e..end];
+        let body = format!("{}---", ctx.cont_indent);
+        let replacement = format!("{body}{gap}{}{after}", ctx.cont_indent);
+        let caret = start + body.len() + gap.len() + ctx.cont_indent.len();
+        return edit(start..end, replacement, caret);
+    }
+    if has_before && has_after {
+        // 段中拆分：前段 + --- + 后段，光标落在后段起点。
+        let after = &text[sel_e..end];
+        let replacement = format!("{gap}{}---{gap}{}{after}", ctx.cont_indent, ctx.cont_indent);
+        let caret = sel_s + gap.len() + ctx.cont_indent.len() + 3 + gap.len() + ctx.cont_indent.len();
+        return edit(sel_s..end, replacement, caret);
+    }
+    // 段尾：前段 + --- + 可见空段（光标落在空段起点）。
+    let sep_after = if sep_after_if_nonempty {
+        if ctx.in_container && !ctx.sep_line.is_empty() {
+            format!("{nl}{}", ctx.sep_line)
+        } else {
+            nl.to_owned()
+        }
+    } else {
+        String::new()
+    };
+    let tail = if ctx.in_container && !ctx.cont_indent.is_empty() {
+        format!("{gap}{}{sep_after}", ctx.cont_indent)
+    } else {
+        format!("{gap}{sep_after}")
+    };
+    let replacement = format!("{gap}{}---{tail}", ctx.cont_indent);
+    let caret = sel_s + replacement.len() - sep_after.len();
+    let _ = at;
+    edit(sel_s..end, replacement, caret)
 }
 
 fn enclosing_code_block<'a>(text: &str, md: &'a Markdown, at: usize) -> Option<&'a CodeBlock> {
@@ -258,10 +548,21 @@ fn plan_table_insert(
     start: usize,
     end: usize,
     nl: &str,
+    indent_opts: IndentOptions,
     rows: usize,
     cols: usize,
 ) -> EditPlan {
     let at = selected.start;
+    if md
+        .front_matter
+        .as_ref()
+        .is_some_and(|r| span_contains_caret(text, r, at))
+    {
+        return noop(Selection {
+            anchor: selected.start,
+            head: selected.end,
+        });
+    }
     let table = build_markdown_table(rows, cols, nl);
     if enclosing_table(text, md, at).is_some() || is_in_literal_or_hr(text, md, at) {
         let block = enclosing_top_block_range(text, md, at);
@@ -269,23 +570,19 @@ fn plan_table_insert(
         let caret = block.end + nl.len() * 2 + 2;
         return edit(block.end..block.end, replacement, caret);
     }
-    if !selected.is_empty() {
-        let needs_leading_nl = at > start;
-        let needs_trailing_nl = selected.end < end;
-        let prefix = if needs_leading_nl { nl } else { "" };
-        let suffix = if needs_trailing_nl { nl } else { "" };
-        let replacement = format!("{prefix}{table}{suffix}");
-        let caret = at + prefix.len() + 2;
-        return edit(selected, replacement, caret);
-    }
-    let value = &text[start..end];
-    if value.trim().is_empty() {
-        let replacement = table;
-        return edit(start..end, replacement, start + 2);
-    }
-    let replacement = format!("{nl}{nl}{table}");
-    let caret = end + nl.len() * 2 + 2;
-    edit(end..end, replacement, caret)
+    plan_split_block_insert(
+        text,
+        md,
+        selected,
+        start,
+        end,
+        nl,
+        indent_opts,
+        &table,
+        Some(2),
+        false,
+        false,
+    )
 }
 
 /// 估算标题文本的显示列宽（CJK / 全角字符按 2 列，ASCII 按 1 列），用于变宽 Setext 下划线。
@@ -466,8 +763,9 @@ fn plan_fence_or_math_block(
         return edit(block_span, replacement, caret);
     }
 
-    // 3. 表格 / Front Matter / HTML 块内阻止破坏性嵌套。
-    if enclosing_table(text, md, at).is_some()
+    // 3. 缩进式代码块 / 表格 / Front Matter / HTML 块内阻止破坏性嵌套。
+    if enclosing_code_block(text, md, at).is_some_and(|cb| !cb.fenced)
+        || enclosing_table(text, md, at).is_some()
         || enclosing_html_block(text, md, at).is_some()
         || md
             .front_matter
@@ -477,91 +775,27 @@ fn plan_fence_or_math_block(
         return noop(sel);
     }
 
-    // 4. 有选区：将选中内容包裹为独立块，行中部分选区前后自动补换行。
-    if !selected.is_empty() {
-        let body = text[selected.clone()].trim_matches(['\r', '\n']);
-        let prefix = if at > start { format!("{nl}{nl}") } else { String::new() };
-        let suffix = if selected.end < end {
-            format!("{nl}{nl}")
-        } else {
-            String::new()
-        };
-        let replacement = format!("{prefix}{open_delim}{nl}{body}{nl}{close_delim}{suffix}");
-        let caret = at + prefix.len() + open_delim.len() + nl.len();
-        return edit(selected, replacement, caret);
-    }
-
-    // 5. 空行或列表/引用上下文原地/下拆建块，严格继承当前容器缩进（不打断列表与引用）。
-    let value = &text[start..end];
-    if let Some(pre) = parse_prefix(value) {
-        if !pre.marker.is_empty() {
-            let cont_indent = pre.item_continuation_indent(indent_opts);
-            if pre.task.is_none() && pre.is_empty_item(value) {
-                // 空列表项 `- |` / `1. |`：原地生成标准 CommonMark 同行嵌套块。
-                let open_prefix = &value[..pre.content];
-                let replacement =
-                    format!("{open_prefix}{open_delim}{nl}{cont_indent}{nl}{cont_indent}{close_delim}");
-                let caret = start + open_prefix.len() + open_delim.len() + nl.len() + cont_indent.len();
-                return edit(start..end, replacement, caret);
-            }
-            // 非空列表项 `- item|`：在下方按当前项续行缩进插入嵌套块，不脱离列表项。
-            let separator = pre.quote.trim_end();
-            let replacement = format!(
-                "{nl}{separator}{nl}{cont_indent}{open_delim}{nl}{cont_indent}{nl}{cont_indent}{close_delim}"
-            );
-            let caret =
-                end + separator.len() + nl.len() * 3 + cont_indent.len() * 2 + open_delim.len();
-            return edit(end..end, replacement, caret);
-        }
-        if !pre.quote.is_empty() {
-            let prefix = format!("{}{}", pre.quote, pre.indent);
-            if !pre.has_content {
-                let replacement =
-                    format!("{prefix}{open_delim}{nl}{prefix}{nl}{prefix}{close_delim}");
-                let caret = start + prefix.len() + open_delim.len() + nl.len() + prefix.len();
-                return edit(start..end, replacement, caret);
-            }
-            let sep_quote = pre.quote.trim_end();
-            let replacement = format!(
-                "{nl}{sep_quote}{nl}{prefix}{open_delim}{nl}{prefix}{nl}{prefix}{close_delim}"
-            );
-            let caret = end
-                + nl.len()
-                + sep_quote.len()
-                + nl.len()
-                + prefix.len()
-                + open_delim.len()
-                + nl.len()
-                + prefix.len();
-            return edit(end..end, replacement, caret);
-        }
-    }
-
-    let ws_len = value
-        .bytes()
-        .take_while(|&b| b == b' ' || b == b'\t')
-        .count();
-    let cur_indent = &value[..ws_len];
-    let owns_list = !cur_indent.is_empty()
-        && super::enter::find_owning_list_item(text, md, start, value, "", cur_indent).is_some();
-
-    if value.trim().is_empty() {
-        let prefix = if owns_list { cur_indent } else { "" };
-        let replacement = format!("{prefix}{open_delim}{nl}{prefix}{nl}{prefix}{close_delim}");
-        let caret = start + prefix.len() + open_delim.len() + nl.len() + prefix.len();
-        return edit(start..end, replacement, caret);
-    }
-    if owns_list {
-        let replacement = format!(
-            "{nl}{nl}{cur_indent}{open_delim}{nl}{cur_indent}{nl}{cur_indent}{close_delim}"
-        );
-        let caret =
-            end + nl.len() * 2 + cur_indent.len() + open_delim.len() + nl.len() + cur_indent.len();
-        return edit(end..end, replacement, caret);
-    }
-    let replacement = format!("{nl}{nl}{open_delim}{nl}{nl}{close_delim}");
-    let caret = end + nl.len() * 2 + open_delim.len() + nl.len();
-    edit(end..end, replacement, caret)
+    // 4. 统一走「光标处拆分 + 容器缩进继承」（有选区时将选区填入块体，保留空列表项同行建块）。
+    let body = if !selected.is_empty() {
+        text[selected.clone()].trim_matches(['\r', '\n'])
+    } else {
+        ""
+    };
+    let raw_block = format!("{open_delim}{nl}{body}{nl}{close_delim}");
+    let body_caret_rel = open_delim.len() + nl.len() + body.len();
+    plan_split_block_insert(
+        text,
+        md,
+        selected,
+        start,
+        end,
+        nl,
+        indent_opts,
+        &raw_block,
+        Some(body_caret_rel),
+        false,
+        true,
+    )
 }
 
 fn strip_single_quote_prefix(line: &str) -> Option<&str> {
@@ -573,11 +807,12 @@ fn strip_single_quote_prefix(line: &str) -> Option<&str> {
 fn plan_quote_toggle(
     text: &str,
     md: &Markdown,
-    selected: Span,
+    sel: Selection,
     start: usize,
     end: usize,
     indent: IndentOptions,
 ) -> EditPlan {
+    let selected = sel.range();
     let quote_prefix = format_quote_prefix(indent);
     if selected.is_empty()
         && let Some(qb) = enclosing_quote_block(text, md, selected.start)
@@ -585,16 +820,20 @@ fn plan_quote_toggle(
         let span = trim_block_range(text, qb);
         let block_text = &text[span.clone()];
         let mut lines: Vec<&str> = block_text.split('\n').collect();
+        let mut removed_first_line_len = 0usize;
         // 若为警告块，连同首行 `[!KIND]` 一并剥离后解除整块引用。
         if let Some(first) = lines.first() {
             let first_clean = first.strip_suffix('\r').unwrap_or(first);
             if let Some(after_gt) = strip_single_quote_prefix(first_clean)
                 && parse_alert_tag(after_gt.trim()).is_some()
             {
+                removed_first_line_len = first.len() + usize::from(lines.len() > 1);
                 lines.remove(0);
             }
         }
         let mut out = String::new();
+        let mut rewrites = Vec::with_capacity(lines.len());
+        let mut cur_start = span.start + removed_first_line_len;
         for (idx, row) in lines.into_iter().enumerate() {
             if idx > 0 {
                 out.push('\n');
@@ -602,10 +841,20 @@ fn plan_quote_toggle(
             let cr = if row.ends_with('\r') { "\r" } else { "" };
             let line = row.strip_suffix('\r').unwrap_or(row);
             let body = strip_single_quote_prefix(line).unwrap_or(line);
+            let old_pre = line.len() - body.len();
+            rewrites.push((cur_start, cur_start + line.len(), old_pre, 0));
             out.push_str(body);
             out.push_str(cr);
+            cur_start += row.len() + 1;
         }
-        return replace(span, &out);
+        let caret = if selected.start < span.start + removed_first_line_len {
+            span.start
+        } else {
+            map_offset_with_rewrites(selected.start, &rewrites)
+                .saturating_sub(removed_first_line_len)
+                .clamp(span.start, span.start + out.len())
+        };
+        return edit(span, out, caret);
     }
 
     let value = &text[start..end];
@@ -615,6 +864,8 @@ fn plan_quote_toggle(
         strip_single_quote_prefix(line).is_some()
     });
     let mut out = String::new();
+    let mut rewrites = Vec::with_capacity(rows.len());
+    let mut cur_start = start;
     for (idx, row) in rows.into_iter().enumerate() {
         if idx > 0 {
             out.push('\n');
@@ -622,14 +873,47 @@ fn plan_quote_toggle(
         let cr = if row.ends_with('\r') { "\r" } else { "" };
         let line = row.strip_suffix('\r').unwrap_or(row);
         if all_quoted {
-            out.push_str(strip_single_quote_prefix(line).unwrap_or(line));
+            let body = strip_single_quote_prefix(line).unwrap_or(line);
+            rewrites.push((cur_start, cur_start + line.len(), line.len() - body.len(), 0));
+            out.push_str(body);
         } else {
+            rewrites.push((cur_start, cur_start + line.len(), 0, quote_prefix.len()));
             out.push_str(&quote_prefix);
             out.push_str(line);
         }
         out.push_str(cr);
+        cur_start += row.len() + 1;
     }
-    replace(start..end, &out)
+    let anchor = map_offset_with_rewrites(sel.anchor, &rewrites).clamp(start, start + out.len());
+    let head = map_offset_with_rewrites(sel.head, &rewrites).clamp(start, start + out.len());
+    EditPlan {
+        range: start..end,
+        replacement: out,
+        selection: Selection { anchor, head },
+        expand_owner: None,
+    }
+}
+
+/// 提取行首完整的嵌套引用前缀（例如 `"> > [!NOTE]"` → `"> > "`），保留层数不压平。
+fn quote_prefix_of_line(line: &str) -> &str {
+    let mut pos = 0usize;
+    let bytes = line.as_bytes();
+    while pos < bytes.len() {
+        let lead = bytes[pos..]
+            .iter()
+            .take(3)
+            .take_while(|&&b| b == b' ')
+            .count();
+        if bytes.get(pos + lead) == Some(&b'>') {
+            pos += lead + 1;
+            if bytes.get(pos) == Some(&b' ') {
+                pos += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    &line[..pos]
 }
 
 fn plan_alert(
@@ -639,6 +923,7 @@ fn plan_alert(
     start: usize,
     end: usize,
     nl: &str,
+    indent_opts: IndentOptions,
     kind: AlertKind,
 ) -> EditPlan {
     let tag = alert_tag(kind);
@@ -650,10 +935,23 @@ fn plan_alert(
         let first_raw = &text[qb.start..first_line_end];
         let first_no_cr = first_raw.strip_suffix('\r').unwrap_or(first_raw);
         let first_cr = if first_raw.ends_with('\r') { "\r" } else { "" };
-        let header_trimmed = first_no_cr.trim_start_matches('>').trim();
+        let q_pre = quote_prefix_of_line(first_no_cr);
+        let normalized_q_pre = if q_pre.is_empty() {
+            "> "
+        } else if q_pre.ends_with(' ') {
+            q_pre
+        } else {
+            "> "
+        };
+        let header_trimmed = first_no_cr[q_pre.len()..].trim();
+        let full_q_pre = if q_pre.ends_with(' ') || q_pre.is_empty() {
+            normalized_q_pre.to_owned()
+        } else {
+            format!("{q_pre} ")
+        };
         if let Some(existing_kind) = parse_alert_tag(header_trimmed) {
             if existing_kind == kind {
-                // 再次点击当前已激活的警告块类型：移除首行 `[!KIND]` 标记，保留正文引用。
+                // 再次点击当前已激活的警告块类型：移除首行 `[!KIND]` 标记，保留正文引用及嵌套层数。
                 let remove_end = if first_line_end < qb.end
                     && text.as_bytes().get(first_line_end) == Some(&b'\n')
                 {
@@ -663,26 +961,48 @@ fn plan_alert(
                 };
                 return edit(qb.start..remove_end, "", qb.start);
             }
-            let replacement = format!("> {tag}{first_cr}");
+            let replacement = format!("{full_q_pre}{tag}{first_cr}");
             let caret = qb.start + replacement.len();
             return edit(qb.start..first_line_end, replacement, caret);
         }
-        let prefix = format!("> {tag}{nl}");
+        let prefix = format!("{full_q_pre}{tag}{nl}");
         let caret = at.saturating_add(prefix.len());
         return edit(qb.start..qb.start, prefix, caret);
     }
 
+    // 列表项内包裹 Alert 时继承列表续行缩进，不破坏列表结构。
+    let ctx = insert_container_context(text, md, start, end, indent_opts);
+    let cont = if ctx.in_container && !ctx.cont_indent.is_empty() {
+        ctx.cont_indent.as_str()
+    } else {
+        ""
+    };
     let value = &text[start..end];
-    if value.trim().is_empty() {
-        let replacement = format!("> {tag}{nl}> ");
+    let body = if !ctx.empty_item_open.is_empty() || (ctx.in_container && ctx.content_start > start) {
+        &text[ctx.content_start..end]
+    } else {
+        value
+    };
+    if !ctx.empty_item_open.is_empty() {
+        let replacement = format!("{}{cont}> {tag}{nl}{cont}> ", ctx.empty_item_open);
         let caret = start + replacement.len();
         return edit(start..end, replacement, caret);
     }
-    let mut out = format!("> {tag}{nl}");
-    for (idx, row) in value.split('\n').enumerate() {
+    if body.trim().is_empty() {
+        let replacement = format!("{cont}> {tag}{nl}{cont}> ");
+        let caret = start + replacement.len();
+        return edit(start..end, replacement, caret);
+    }
+    let mut out = if ctx.in_container && !cont.is_empty() && ctx.content_start > start {
+        format!("{}{nl}{nl}{cont}> {tag}{nl}", &text[start..ctx.content_start].trim_end())
+    } else {
+        format!("{cont}> {tag}{nl}")
+    };
+    for (idx, row) in body.split('\n').enumerate() {
         if idx > 0 {
             out.push('\n');
         }
+        out.push_str(cont);
         out.push_str("> ");
         out.push_str(row);
     }
@@ -709,86 +1029,185 @@ fn next_footnote_number(md: &Markdown) -> usize {
     n
 }
 
+/// 超越 Typora：在光标（或选区末尾）插入 `[^N]` 引用，同时在文档末尾追加 `[^N]: ` 定义并跳转光标至定义内容区（单次原子编辑）。
 fn plan_insert_footnote(
     text: &str,
     md: &Markdown,
-    at: usize,
-    start: usize,
-    end: usize,
+    sel: Selection,
     nl: &str,
 ) -> EditPlan {
-    let n = next_footnote_number(md);
-    let snippet = format!("[^{n}]: ");
-    if !is_in_literal_or_hr(text, md, at)
-        && enclosing_table(text, md, at).is_none()
-        && text[start..end].trim().is_empty()
+    let selected = sel.range();
+    let ref_at = selected.end.min(text.len());
+    if is_in_literal_or_hr(text, md, selected.start.min(text.len()))
+        || md
+            .front_matter
+            .as_ref()
+            .is_some_and(|r| span_contains_caret(text, r, ref_at))
+        || md
+            .footnote_defs
+            .iter()
+            .any(|d| span_contains_caret(text, &d.range, ref_at))
+        || md
+            .link_defs
+            .iter()
+            .any(|d| span_contains_caret(text, &d.range, ref_at))
     {
-        let caret = start + snippet.len();
-        return edit(start..end, snippet, caret);
+        return noop(sel);
     }
-    let block = enclosing_top_block_range(text, md, at);
-    let replacement = format!("{nl}{nl}{snippet}");
-    let caret = block.end + replacement.len();
-    edit(block.end..block.end, replacement, caret)
+    let n = next_footnote_number(md);
+    let ref_snip = format!("[^{n}]");
+    let def_snip = format!("[^{n}]: ");
+    let middle = &text[ref_at..];
+    let tail_sep = if middle.is_empty() {
+        // 引用即位于文档末尾
+        format!("{nl}{nl}")
+    } else if middle.ends_with(&format!("{nl}{nl}")) || middle.ends_with("\n\n") {
+        String::new()
+    } else if middle.ends_with(nl) || middle.ends_with('\n') {
+        nl.to_owned()
+    } else {
+        format!("{nl}{nl}")
+    };
+    let replacement = format!("{ref_snip}{middle}{tail_sep}{def_snip}");
+    let caret = ref_at + replacement.len();
+    edit(ref_at..text.len(), replacement, caret)
 }
 
 fn plan_insert_link_reference(
     text: &str,
     md: &Markdown,
-    at: usize,
+    selected: Span,
     start: usize,
     end: usize,
     nl: &str,
+    indent_opts: IndentOptions,
 ) -> EditPlan {
-    let snippet = "[label]: url";
-    if !is_in_literal_or_hr(text, md, at)
-        && enclosing_table(text, md, at).is_none()
-        && text[start..end].trim().is_empty()
+    let at = selected.start;
+    if md
+        .front_matter
+        .as_ref()
+        .is_some_and(|r| span_contains_caret(text, r, at))
+        || md
+            .footnote_defs
+            .iter()
+            .any(|d| span_contains_caret(text, &d.range, at))
+        || md
+            .link_defs
+            .iter()
+            .any(|d| span_contains_caret(text, &d.range, at))
     {
+        return noop(Selection {
+            anchor: selected.start,
+            head: selected.end,
+        });
+    }
+    // 选区非空时对标 Typora：含 `/` 或 `\` 填入 url，否则取首词填入 label。
+    let (label, url, select_label) = if !selected.is_empty() {
+        let first = text[selected.clone()]
+            .trim()
+            .split('\n')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if first.is_empty() {
+            ("label".to_owned(), "url".to_owned(), true)
+        } else if first.contains('/') || first.contains('\\') {
+            ("label".to_owned(), first.to_owned(), true)
+        } else {
+            let token = first.split_whitespace().next().unwrap_or(first);
+            (token.to_owned(), "url".to_owned(), false)
+        }
+    } else {
+        ("label".to_owned(), "url".to_owned(), true)
+    };
+    let snippet = format!("[{label}]: {url}");
+    let (sel_rel_start, sel_rel_end) = if select_label {
+        (1usize, 1 + label.len())
+    } else {
+        let u_start = 1 + label.len() + 3;
+        (u_start, u_start + url.len())
+    };
+
+    if is_in_literal_or_hr(text, md, at) || enclosing_table(text, md, at).is_some() {
+        let block = enclosing_top_block_range(text, md, at);
+        let prefix = format!("{nl}{nl}");
+        let base = block.end + prefix.len();
         return EditPlan {
-            range: start..end,
-            replacement: snippet.to_owned(),
+            range: block.end..block.end,
+            replacement: format!("{prefix}{snippet}"),
             selection: Selection {
-                anchor: start + 1,
-                head: start + 6,
+                anchor: base + sel_rel_start,
+                head: base + sel_rel_end,
             },
             expand_owner: None,
         };
     }
-    let block = enclosing_top_block_range(text, md, at);
-    let prefix = format!("{nl}{nl}");
-    let base = block.end + prefix.len();
-    EditPlan {
-        range: block.end..block.end,
-        replacement: format!("{prefix}{snippet}"),
-        selection: Selection {
-            anchor: base + 1,
-            head: base + 6,
-        },
-        expand_owner: None,
+
+    let ctx = insert_container_context(text, md, start, end, indent_opts);
+    let mut plan = plan_split_block_insert(
+        text,
+        md,
+        selected,
+        start,
+        end,
+        nl,
+        indent_opts,
+        &snippet,
+        None,
+        false,
+        false,
+    );
+    if let Some(pos) = plan.replacement.find(&snippet) {
+        let abs = plan.range.start + pos;
+        plan.selection = Selection {
+            anchor: abs + sel_rel_start,
+            head: abs + sel_rel_end,
+        };
     }
+    let _ = ctx;
+    plan
 }
 
 fn plan_insert_toc(
     text: &str,
     md: &Markdown,
-    at: usize,
+    selected: Span,
     start: usize,
     end: usize,
     nl: &str,
+    indent_opts: IndentOptions,
 ) -> EditPlan {
-    let snippet = "[TOC]";
-    if !is_in_literal_or_hr(text, md, at)
-        && enclosing_table(text, md, at).is_none()
-        && text[start..end].trim().is_empty()
+    let at = selected.start;
+    if md
+        .front_matter
+        .as_ref()
+        .is_some_and(|r| span_contains_caret(text, r, at))
     {
-        let caret = start + snippet.len();
-        return edit(start..end, snippet, caret);
+        return noop(Selection {
+            anchor: selected.start,
+            head: selected.end,
+        });
     }
-    let block = enclosing_top_block_range(text, md, at);
-    let replacement = format!("{nl}{nl}{snippet}");
-    let caret = block.end + replacement.len();
-    edit(block.end..block.end, replacement, caret)
+    let snippet = "[TOC]";
+    if is_in_literal_or_hr(text, md, at) || enclosing_table(text, md, at).is_some() {
+        let block = enclosing_top_block_range(text, md, at);
+        let replacement = format!("{nl}{nl}{snippet}");
+        let caret = block.end + replacement.len();
+        return edit(block.end..block.end, replacement, caret);
+    }
+    plan_split_block_insert(
+        text,
+        md,
+        selected,
+        start,
+        end,
+        nl,
+        indent_opts,
+        snippet,
+        Some(snippet.len()),
+        false,
+        false,
+    )
 }
 
 fn plan_indent_or_outdent(
@@ -939,7 +1358,22 @@ fn plan_indent_or_outdent(
     }
 }
 
-fn plan_insert_paragraph_before(text: &str, md: &Markdown, at: usize, nl: &str) -> EditPlan {
+fn plan_insert_paragraph_before(
+    text: &str,
+    sel: Selection,
+    md: &Markdown,
+    opts: EditOptions,
+    nl: &str,
+) -> EditPlan {
+    let at = sel.range().start.min(text.len());
+    if !is_in_literal_or_hr(text, md, at) && enclosing_table(text, md, at).is_none() {
+        if let Some(plan) = plan_insert_list_subparagraph(text, sel, true, opts.clone(), nl) {
+            return plan;
+        }
+        if let Some(plan) = plan_insert_quote_paragraph(text, sel, true, nl) {
+            return plan;
+        }
+    }
     let block = enclosing_top_block_range(text, md, at);
     plan_visible_blank_paragraph_before(text, block.start, nl)
 }
@@ -956,12 +1390,14 @@ fn plan_insert_paragraph_after(
     nl: &str,
 ) -> EditPlan {
     let at = sel.range().start.min(text.len());
-    // 列表内（及空引用行）执行 Ctrl+Enter 时原地拆段跳出并提升子项/重排有序下半段。
-    if !is_in_literal_or_hr(text, md, at)
-        && enclosing_table(text, md, at).is_none()
-        && let Some(plan) = plan_item_split_paragraph_after(text, sel, opts, nl)
-    {
-        return plan;
+    // 严格对标 Typora `getClosetBlock()`：列表项内插入同项缩进空子段落，引用内插入同层级引用空段。
+    if !is_in_literal_or_hr(text, md, at) && enclosing_table(text, md, at).is_none() {
+        if let Some(plan) = plan_insert_list_subparagraph(text, sel, false, opts.clone(), nl) {
+            return plan;
+        }
+        if let Some(plan) = plan_insert_quote_paragraph(text, sel, false, nl) {
+            return plan;
+        }
     }
     let block = enclosing_top_block_range(text, md, at);
     let tail = &text[block.end..];
@@ -992,10 +1428,26 @@ fn plan_insert_paragraph_after(
     edit(block.end..block.end, replacement, caret)
 }
 
-fn plan_delete_block(text: &str, md: &Markdown, at: usize, nl: &str) -> EditPlan {
-    // 优先删除光标命中的包裹块，以保留它所在的列表项或引用容器。
+fn plan_delete_block(
+    text: &str,
+    sel: Selection,
+    md: &Markdown,
+    opts: EditOptions,
+    nl: &str,
+) -> EditPlan {
+    let at = sel.range().start.min(text.len());
+    // 1. 优先删除光标命中的包裹块，以保留它所在的列表项或引用容器。
     if let Some(block) = wrapped_block_at(text, md, at) {
         return plan_delete_wrapped_block(text, md, &block, nl, false);
+    }
+    // 2. 列表项与引用段优先删除最近块（单个列表项 / 单个引用段落），避免误删整组容器。
+    if !is_in_literal_or_hr(text, md, at) && enclosing_table(text, md, at).is_none() {
+        if let Some(plan) = plan_delete_list_item(text, sel, opts, nl) {
+            return plan;
+        }
+        if let Some(plan) = plan_delete_quote_paragraph(text, sel, nl) {
+            return plan;
+        }
     }
     plan_delete_top_block(text, md, at, nl)
 }
@@ -1117,6 +1569,153 @@ pub fn plan_format_in_source_with(
     plan_format_with(text, sel, md, cmd, opts)
 }
 
+/// 判断字符是否属于 Typora `toggleStyle` 豁免自动扩词的空白或标点集合。
+fn is_inline_expand_boundary(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '(' | ')'
+                | '['
+                | ']'
+                | '^'
+                | '&'
+                | '_'
+                | '-'
+                | '+'
+                | '*'
+                | '#'
+                | '@'
+                | '!'
+                | '~'
+                | '`'
+                | '\\'
+                | '/'
+                | '{'
+                | '}'
+                | '\''
+                | '"'
+                | ':'
+                | ';'
+                | '<'
+                | '>'
+                | ','
+                | '.'
+                | '?'
+                | '%'
+                | '，'
+                | '。'
+                | '；'
+                | '：'
+                | '！'
+                | '？'
+                | '、'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+                | '—'
+                | '…'
+        )
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0xABFF | 0xD7A4..=0xFAFF | 0x20000..=0x2FFFD | 0x30000..=0x3FFFD
+    )
+}
+
+/// 对标 Typora 1.14.18 `toggleStyle` + `selectWord` 计算无选区行内扩词范围。
+/// 光标两侧均为标点/空白（或处于空行）时不扩词，直接插入空定界符。
+fn expand_inline_word_range(text: &str, at: usize) -> Option<Span> {
+    let prev_ch = text[..at].chars().next_back();
+    let next_ch = text[at..].chars().next();
+    if prev_ch.is_none_or(is_inline_expand_boundary)
+        && next_ch.is_none_or(is_inline_expand_boundary)
+    {
+        return None;
+    }
+    let mut start = at;
+    let mut end = at;
+    let expand_cjk = prev_ch.is_some_and(is_cjk_char) || next_ch.is_some_and(is_cjk_char);
+    if expand_cjk {
+        for ch in text[..at].chars().rev() {
+            if is_cjk_char(ch) {
+                start -= ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        for ch in text[at..].chars() {
+            if is_cjk_char(ch) {
+                end += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    } else {
+        // ASCII/西文单词扩词，支持词内撇号（如 `don't`）与词内点号（如 `foo.bar`）。
+        let prev_chars: Vec<(usize, char)> = text[..at].char_indices().collect();
+        let mut i = prev_chars.len();
+        while i > 0 {
+            let (idx, ch) = prev_chars[i - 1];
+            if ch.is_alphanumeric() || ch == '_' {
+                start = idx;
+                i -= 1;
+            } else if matches!(ch, '\'' | '’' | '.')
+                && i >= 2
+                && prev_chars[i - 2].1.is_alphanumeric()
+            {
+                start = idx;
+                i -= 1;
+            } else {
+                break;
+            }
+        }
+        let next_chars: Vec<(usize, char)> = text[at..].char_indices().collect();
+        let mut j = 0;
+        while j < next_chars.len() {
+            let (rel, ch) = next_chars[j];
+            if ch.is_alphanumeric() || ch == '_' {
+                end = at + rel + ch.len_utf8();
+                j += 1;
+            } else if matches!(ch, '\'' | '’' | '.')
+                && j + 1 < next_chars.len()
+                && next_chars[j + 1].1.is_alphanumeric()
+            {
+                end = at + rel + ch.len_utf8();
+                j += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    (start < end).then_some(start..end)
+}
+
+/// 取消 `Style::Link` 语法标记并保留可见文字；空 `[]()` 与 `[](url)` 整体删除。
+fn unwrap_link_span(text: &str, span: &crate::InlineSpan, sel: Selection) -> EditPlan {
+    let body = &text[span.content.clone()];
+    if body.is_empty() {
+        return edit(span.owner.clone(), "", span.owner.start);
+    }
+    let mut p = replace(span.owner.clone(), body);
+    let map = |off: usize| {
+        span.owner.start + off.clamp(span.content.start, span.content.end) - span.content.start
+    };
+    p.selection = Selection {
+        anchor: map(sel.anchor),
+        head: map(sel.head),
+    };
+    p
+}
+
 /// 按给定编辑选项（缩进、对齐、默认换行符）规划格式化命令。
 pub fn plan_format_with(
     text: &str,
@@ -1166,21 +1765,22 @@ pub fn plan_format_with(
         } else {
             sel_end
         };
-        if let Some(span) = md
+        // 折叠光标严格要求 `owner.start < at && at < owner.end`，避免停在 `|**bold**` 前或 `**bold**|` 后误取消。
+        let enclosing = md
             .inline_spans
             .iter()
-            .filter(|s| s.kind == kind && s.owner.start <= inline_at && inline_end <= s.owner.end)
-            .min_by_key(|s| s.owner.len())
-        {
-            if cmd == Link && text[span.close.clone()].starts_with("](") {
-                let url_start = span.close.start + 2;
-                let url_end = span.close.end - 1;
-                if selected.is_empty() && span.content.is_empty() && url_start == url_end {
-                    return edit(span.owner.clone(), "", span.owner.start);
-                }
-                let mut p = edit(url_start..url_start, "", url_start);
-                p.selection.head = url_end;
-                return p;
+            .filter(|s| {
+                s.kind == kind
+                    && if selected.is_empty() {
+                        s.owner.start < inline_at && inline_at < s.owner.end
+                    } else {
+                        s.owner.start <= inline_at && inline_end <= s.owner.end
+                    }
+            })
+            .min_by_key(|s| s.owner.len());
+        if let Some(span) = enclosing {
+            if cmd == Link {
+                return unwrap_link_span(text, span, inline_sel);
             }
             let body = &text[span.content.clone()];
             let mut p = replace(span.owner.clone(), body);
@@ -1194,26 +1794,147 @@ pub fn plan_format_with(
             };
             return p;
         }
+        // 快捷引用链接 `[label]`（未写入 `inline_spans` 但存在于 `md.links`）：再次点击剥离外层方括号。
+        if cmd == Link
+            && let Some(link) = md.links.iter().find(|l| {
+                let raw = &text[l.range.clone()];
+                raw.starts_with('[')
+                    && raw.ends_with(']')
+                    && !raw.contains("](")
+                    && !raw.contains("][")
+                    && if selected.is_empty() {
+                        l.range.start < inline_at && inline_at < l.range.end
+                    } else {
+                        l.range.start <= inline_at && inline_end <= l.range.end
+                    }
+            })
+        {
+            let inner = &text[link.range.start + 1..link.range.end - 1];
+            let mut p = replace(link.range.clone(), inner);
+            let map = |off: usize| {
+                link.range.start
+                    + off.clamp(link.range.start + 1, link.range.end - 1)
+                    - (link.range.start + 1)
+            };
+            p.selection = Selection {
+                anchor: map(inline_sel.anchor),
+                head: map(inline_sel.head),
+            };
+            return p;
+        }
         // 空选区且光标位于同类空定界符中间（如 `**|**`、`*|*`、`` `|` ``）时直接取消该空定界符。
         if selected.is_empty()
             && let Some(pair) = empty_delim_pair_range(text, inline_at, cmd, a, b)
         {
             return edit(pair.clone(), "", pair.start);
         }
-        if r.is_empty() {
-            for c in text[..inline_at]
-                .chars()
-                .rev()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-            {
-                r.start -= c.len_utf8();
+        // 非空选区跨越或包含一个或多个同类行内样式：先剥离内部重复标记；若已全覆盖则直接取消，否则外层统一包裹一次。
+        if !selected.is_empty() && cmd != Link {
+            let overlapping: Vec<&crate::InlineSpan> = md
+                .inline_spans
+                .iter()
+                .filter(|s| s.kind == kind && s.owner.start < sel_end && s.owner.end > at)
+                .collect();
+            if !overlapping.is_empty() {
+                let mut strip_tokens: Vec<Span> = Vec::new();
+                let mut covered: Vec<Span> = Vec::new();
+                for s in &overlapping {
+                    if s.open.start >= at && s.open.end <= sel_end {
+                        strip_tokens.push(s.open.clone());
+                    }
+                    if s.close.start >= at && s.close.end <= sel_end {
+                        strip_tokens.push(s.close.clone());
+                    }
+                    let c_s = s.content.start.max(at);
+                    let c_e = s.content.end.min(sel_end);
+                    if c_s < c_e {
+                        covered.push(c_s..c_e);
+                    }
+                }
+                strip_tokens.sort_by_key(|t| (t.start, std::cmp::Reverse(t.end)));
+                let mut stripped = String::with_capacity(selected.len());
+                let mut pos = at;
+                for t in &strip_tokens {
+                    if t.start >= pos && t.end > t.start {
+                        stripped.push_str(&text[pos..t.start]);
+                        pos = t.end;
+                    }
+                }
+                stripped.push_str(&text[pos..sel_end]);
+                // 判断选区内的所有非空白、非同类定界符字节是否都已被同类样式覆盖。
+                let all_covered = {
+                    let mut idx = at;
+                    let mut ok = true;
+                    'outer: while idx < sel_end {
+                        if strip_tokens.iter().any(|t| t.start <= idx && idx < t.end) {
+                            idx += 1;
+                            continue;
+                        }
+                        let ch = text[idx..].chars().next().unwrap();
+                        if !ch.is_whitespace()
+                            && !covered.iter().any(|c| c.start <= idx && idx < c.end)
+                        {
+                            ok = false;
+                            break 'outer;
+                        }
+                        idx += ch.len_utf8();
+                    }
+                    ok
+                };
+                if all_covered {
+                    let new_end = at + stripped.len();
+                    return EditPlan {
+                        range: at..sel_end,
+                        replacement: stripped,
+                        selection: Selection {
+                            anchor: at,
+                            head: new_end,
+                        },
+                        expand_owner: None,
+                    };
+                }
+                let wrapped = if cmd == Code {
+                    let width = stripped
+                        .split(|ch| ch != '`')
+                        .map(str::len)
+                        .max()
+                        .unwrap_or(0)
+                        + 1;
+                    let fence = "`".repeat(width);
+                    let pad = if stripped.starts_with('`') || stripped.ends_with('`') {
+                        " "
+                    } else {
+                        ""
+                    };
+                    format!("{fence}{pad}{stripped}{pad}{fence}")
+                } else {
+                    format!("{a}{stripped}{b}")
+                };
+                let open_len = if cmd == Code {
+                    wrapped.len() - stripped.len()
+                } else {
+                    a.len() + b.len()
+                };
+                let prefix_len = if cmd == Code {
+                    open_len / 2
+                } else {
+                    a.len()
+                };
+                return EditPlan {
+                    range: at..sel_end,
+                    replacement: wrapped,
+                    selection: Selection {
+                        anchor: at + prefix_len,
+                        head: at + prefix_len + stripped.len(),
+                    },
+                    expand_owner: None,
+                };
             }
-            for c in text[inline_at..]
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-            {
-                r.end += c.len_utf8();
-            }
+        }
+        if r.is_empty()
+            && let Some(word) = expand_inline_word_range(text, inline_at)
+        {
+            r = word;
         }
         if cmd == Code {
             let value = &text[r.clone()];
@@ -1247,20 +1968,49 @@ pub fn plan_format_with(
         if literal_or_hr {
             return noop(sel);
         }
-        for s in &md.inline_spans {
-            if s.owner.start <= at && selected.end <= s.owner.end {
-                r.start = r.start.min(s.owner.start);
-                r.end = r.end.max(s.owner.end);
+        if r.is_empty() {
+            if let Some(pair) = md
+                .empty_pairs
+                .iter()
+                .find(|p| p.start < at && at < p.end)
+            {
+                return edit(pair.clone(), "", pair.start);
+            }
+            for s in &md.inline_spans {
+                if s.owner.start < at && at < s.owner.end {
+                    r.start = r.start.min(s.owner.start);
+                    r.end = r.end.max(s.owner.end);
+                }
+            }
+        } else {
+            for s in &md.inline_spans {
+                if s.owner.start <= at && selected.end <= s.owner.end {
+                    r.start = r.start.min(s.owner.start);
+                    r.end = r.end.max(s.owner.end);
+                }
             }
         }
         if r.is_empty() {
             return noop(sel);
         }
-        let plain = plain_text_slice(text, md, r.clone());
+        let plain = strip_inline_format_slice(text, md, r.clone());
         if plain == text[r.clone()] {
             return noop(sel);
         }
-        return replace(r, &plain);
+        let out_len = plain.len();
+        return EditPlan {
+            range: r.clone(),
+            replacement: plain,
+            selection: if selected.is_empty() {
+                Selection::caret((r.start + out_len).min(r.start + out_len))
+            } else {
+                Selection {
+                    anchor: r.start,
+                    head: r.start + out_len,
+                }
+            },
+            expand_owner: None,
+        };
     }
     let start = text[..at].rfind('\n').map_or(0, |p| p + 1);
     let last = if !selected.is_empty() && text[..selected.end].ends_with('\n') {
@@ -1300,31 +2050,31 @@ pub fn plan_format_with(
         );
     }
     if cmd == Table {
-        return plan_table_insert(text, md, selected, start, end, nl, 4, 3);
+        return plan_table_insert(text, md, selected, start, end, nl, opts.indent, 4, 3);
     }
     if let TableWithSize { rows, cols } = cmd {
-        return plan_table_insert(text, md, selected, start, end, nl, rows, cols);
+        return plan_table_insert(text, md, selected, start, end, nl, opts.indent, rows, cols);
     }
     if cmd == HorizontalRule {
         if literal_or_hr || enclosing_table(text, md, at).is_some() {
             return noop(sel);
         }
-        return plan_horizontal_rule(text, start, end, nl);
+        return plan_horizontal_rule(text, md, selected, start, end, nl, opts.indent);
     }
     if let Alert(kind) = cmd {
         if literal_or_hr || enclosing_table(text, md, at).is_some() {
             return noop(sel);
         }
-        return plan_alert(text, md, at, start, end, nl, kind);
+        return plan_alert(text, md, at, start, end, nl, opts.indent, kind);
     }
     if cmd == InsertFootnote {
-        return plan_insert_footnote(text, md, at, start, end, nl);
+        return plan_insert_footnote(text, md, sel, nl);
     }
     if cmd == InsertLinkReference {
-        return plan_insert_link_reference(text, md, at, start, end, nl);
+        return plan_insert_link_reference(text, md, selected, start, end, nl, opts.indent);
     }
     if cmd == InsertToc {
-        return plan_insert_toc(text, md, at, start, end, nl);
+        return plan_insert_toc(text, md, selected, start, end, nl, opts.indent);
     }
     if matches!(cmd, Indent | Outdent) {
         if literal_or_hr || enclosing_table(text, md, at).is_some() {
@@ -1338,13 +2088,13 @@ pub fn plan_format_with(
         return plan_indent_or_outdent(text, sel, start, end, opts, cmd == Outdent);
     }
     if cmd == InsertParagraphBefore {
-        return plan_insert_paragraph_before(text, md, at, nl);
+        return plan_insert_paragraph_before(text, sel, md, opts, nl);
     }
     if cmd == InsertParagraphAfter {
         return plan_insert_paragraph_after(text, sel, md, opts, nl);
     }
     if cmd == DeleteBlock {
-        return plan_delete_block(text, md, at, nl);
+        return plan_delete_block(text, sel, md, opts, nl);
     }
     if cmd == Paragraph {
         if let Some(cb) = enclosing_code_block(text, md, at)
@@ -1380,7 +2130,7 @@ pub fn plan_format_with(
         return noop(sel);
     }
     if cmd == Quote {
-        return plan_quote_toggle(text, md, selected, start, end, opts.indent);
+        return plan_quote_toggle(text, md, sel, start, end, opts.indent);
     }
     if matches!(cmd, OrderedList | UnorderedList | TaskList) {
         let kind = match cmd {
@@ -1438,11 +2188,39 @@ pub fn plan_format_with(
             };
             format_heading_line(outer_prefix, n, &body, opts.heading_style, nl)
         };
-        return replace(setext_start..setext_end, &out);
+        let old_title_len = title_block.len();
+        let new_prefix_len = if n == 0 {
+            0
+        } else {
+            let first_line = title_block.split('\n').next().unwrap_or(title_block);
+            let outer_len = parse_prefix(first_line.strip_suffix('\r').unwrap_or(first_line))
+                .map_or(0, |p| p.content);
+            outer_len + n + 1
+        };
+        let old_prefix_len = if n == 0 {
+            0
+        } else {
+            let first_line = title_block.split('\n').next().unwrap_or(title_block);
+            parse_prefix(first_line.strip_suffix('\r').unwrap_or(first_line))
+                .map_or(0, |p| p.content)
+        };
+        let rewrites = [(setext_start, setext_start + old_title_len, old_prefix_len, new_prefix_len)];
+        let anchor =
+            map_offset_with_rewrites(sel.anchor, &rewrites).clamp(setext_start, setext_start + out.len());
+        let head =
+            map_offset_with_rewrites(sel.head, &rewrites).clamp(setext_start, setext_start + out.len());
+        return EditPlan {
+            range: setext_start..setext_end,
+            replacement: out,
+            selection: Selection { anchor, head },
+            expand_owner: None,
+        };
     }
 
     let value = &text[start..end];
     let mut result = String::new();
+    let mut rewrites = Vec::new();
+    let mut cur_start = start;
     for (idx, row) in value.split('\n').enumerate() {
         if idx > 0 {
             result.push('\n');
@@ -1478,16 +2256,28 @@ pub fn plan_format_with(
             Paragraph => 0,
             _ => unreachable!(),
         };
-        result.push_str(&format_heading_line(
-            outer_prefix,
-            n,
-            body,
-            opts.heading_style,
-            nl,
-        ));
+        let formatted = format_heading_line(outer_prefix, n, body, opts.heading_style, nl);
+        let old_pre = if level > 0 { outer_len + level + 1 } else { outer_len };
+        let new_pre = if n > 0 && matches!(opts.heading_style, HeadingStyle::Atx | HeadingStyle::AtxWithSuffix) {
+            outer_len + n + 1
+        } else if n > 0 && outer_len > 0 {
+            outer_len + n + 1
+        } else {
+            outer_len
+        };
+        rewrites.push((cur_start, cur_start + line.len(), old_pre, new_pre));
+        result.push_str(&formatted);
         result.push_str(cr);
+        cur_start += row.len() + 1;
     }
-    replace(start..end, &result)
+    let anchor = map_offset_with_rewrites(sel.anchor, &rewrites).clamp(start, start + result.len());
+    let head = map_offset_with_rewrites(sel.head, &rewrites).clamp(start, start + result.len());
+    EditPlan {
+        range: start..end,
+        replacement: result,
+        selection: Selection { anchor, head },
+        expand_owner: None,
+    }
 }
 
 #[cfg(test)]
@@ -1564,8 +2354,16 @@ mod tests {
         let (out, _) = apply("正文\n", Selection::caret("正文\n".len()), FormatCmd::HorizontalRule);
         assert_eq!(out, "正文\n\n---\n\n");
 
-        let (out, _) = apply("正文", Selection::caret(0), FormatCmd::HorizontalRule);
-        assert_eq!(out, "正文\n\n---\n\n");
+        // 段首插入：插在当前段落上方，光标落在后段起点。
+        let (out, sel) = apply("正文", Selection::caret(0), FormatCmd::HorizontalRule);
+        assert_eq!(out, "---\n\n正文");
+        assert_eq!(sel, Selection::caret("---\n\n".len()));
+
+        // 段中拆分：光标落在下方后段起点（对齐 Typora）。
+        let mid_src = "前文后文";
+        let (out, sel) = apply(mid_src, Selection::caret("前文".len()), FormatCmd::HorizontalRule);
+        assert_eq!(out, "前文\n\n---\n\n后文");
+        assert_eq!(sel, Selection::caret(out.find("后文").unwrap()));
     }
 
     #[test]
@@ -1618,8 +2416,8 @@ mod tests {
         assert_eq!(out, "```rust\nlet a = 1;\n```\n\n\n下一段");
         assert_eq!(sel, Selection::caret("```rust\nlet a = 1;\n```\n\n".len()));
 
-        // 有序/无序/嵌套列表内按 Ctrl+Enter（InsertParagraphAfter）在列表下方新建独立段落块，
-        // 且无论列表处于文末、后接单换行、后接空段还是后接下一块，光标均落在可见的顶层 Empty 段落（item_depth == 0）。
+        // 严格对标 Typora getClosetBlock()：有序/无序/嵌套列表内 InsertParagraphAfter（含 Ctrl+Enter）
+        // 在当前列表项内插入可见缩进空子段落，不再脱离列表。
         for (src, caret_probe) in [
             ("- 第一项", "第一项"),
             ("- 第一项\n", "第一项"),
@@ -1631,8 +2429,6 @@ mod tests {
             let at = src.find(caret_probe).unwrap();
             let (out, sel) = apply(src, Selection::caret(at), FormatCmd::InsertParagraphAfter);
             let doc = crate::Document::new(&out);
-            let md = Markdown::parse(&out);
-            let tree = crate::BlockTree::build(&out, &md);
             let line = doc.line_at(sel.head);
             assert!(
                 !crate::blocks::is_live_separator_blank_line(
@@ -1642,18 +2438,24 @@ mod tests {
                 ),
                 "InsertParagraphAfter 光标不应落在隐藏分隔空行: src={src:?} out={out:?} sel={sel:?} line={line}"
             );
-            assert!(
-                tree.items
-                    .iter()
-                    .any(|b| b.kind == crate::TopBlockKind::Empty && b.first_line == line),
-                "InsertParagraphAfter 必须在 BlockTree 中生成光标所在可见 Empty 块: src={src:?} out={out:?} line={line}"
-            );
             let ls = doc.line_start(line);
             let le = doc.line_end(line);
-            assert_eq!(
-                md.item_depth_on_line(ls, &doc.slice(ls..le)),
-                0,
-                "Ctrl+Enter 新建段落块应脱离列表缩进: src={src:?} out={out:?} line={line}"
+            let cur_line = doc.slice(ls..le);
+            assert!(
+                cur_line.trim().is_empty() && !cur_line.is_empty(),
+                "InsertParagraphAfter 光标应落在缩进空子段: src={src:?} out={out:?} line={line} cur={cur_line:?}"
+            );
+            // 往光标处键入正文后，CommonMark 必须解析回同一列表项内（item_depth >= 1）。
+            let mut typed = out.clone();
+            typed.insert_str(sel.head, "续段");
+            let typed_doc = crate::Document::new(&typed);
+            let typed_md = Markdown::parse(&typed);
+            let t_line = typed_doc.line_at(sel.head);
+            let t_ls = typed_doc.line_start(t_line);
+            let t_le = typed_doc.line_end(t_line);
+            assert!(
+                typed_md.item_depth_on_line(t_ls, &typed_doc.slice(t_ls..t_le)) >= 1,
+                "InsertParagraphAfter 键入内容后应留在当前列表层级内: src={src:?} typed={typed:?} line={t_line}"
             );
         }
     }
@@ -1752,13 +2554,21 @@ mod tests {
 
     #[test]
     fn code_and_math_blocks_toggle_convert_and_split_cleanly() {
-        // 非空段落拆块插入代码块，不吞掉原段落。
+        // 段中光标处拆分插入代码块，段尾追加不吞掉原段落。
         let (out, sel) = apply("正文段落", Selection::caret(3), FormatCmd::CodeFence);
-        assert_eq!(out, "正文段落\n\n```\n\n```");
-        assert_eq!(sel, Selection::caret("正文段落\n\n```\n".len()));
+        assert_eq!(out, "正\n\n```\n\n```\n\n文段落");
+        assert_eq!(sel, Selection::caret("正\n\n```\n".len()));
+
+        let (end_out, end_sel) = apply(
+            "正文段落",
+            Selection::caret("正文段落".len()),
+            FormatCmd::CodeFence,
+        );
+        assert_eq!(end_out, "正文段落\n\n```\n\n```");
+        assert_eq!(end_sel, Selection::caret("正文段落\n\n```\n".len()));
 
         // 代码块转公式块。
-        let (out, _) = apply(&out, sel, FormatCmd::MathBlock);
+        let (out, _) = apply(&end_out, end_sel, FormatCmd::MathBlock);
         assert_eq!(out, "正文段落\n\n$$\n\n$$");
 
         // 已在公式块中再次触发则切回段落。
@@ -1898,15 +2708,16 @@ mod tests {
         assert_valid_crlf(&out, sel);
 
         let (out, sel) = apply(doc, Selection::caret(0), FormatCmd::HorizontalRule);
-        assert_eq!(out, "正文\r\n\r\n---\r\n\r\n\r\n\r\n下段");
+        assert_eq!(out, "---\r\n\r\n正文\r\n下段");
+        assert_eq!(sel, Selection::caret("---\r\n\r\n".len()));
         assert_valid_crlf(&out, sel);
 
         let (out, sel) = apply(doc, Selection::caret(0), FormatCmd::CodeFence);
-        assert_eq!(out, "正文\r\n\r\n```\r\n\r\n```\r\n下段");
+        assert_eq!(out, "```\r\n\r\n```\r\n\r\n正文\r\n下段");
         assert_valid_crlf(&out, sel);
 
         let (out, sel) = apply(doc, Selection::caret(0), FormatCmd::MathBlock);
-        assert_eq!(out, "正文\r\n\r\n$$\r\n\r\n$$\r\n下段");
+        assert_eq!(out, "$$\r\n\r\n$$\r\n\r\n正文\r\n下段");
         assert_valid_crlf(&out, sel);
 
         let (out, sel) = apply(
@@ -1914,7 +2725,10 @@ mod tests {
             Selection::caret(0),
             FormatCmd::TableWithSize { rows: 2, cols: 2 },
         );
-        assert_eq!(out, "正文\r\n\r\n|  |  |\r\n| --- | --- |\r\n|  |  |\r\n下段");
+        assert_eq!(
+            out,
+            "|  |  |\r\n| --- | --- |\r\n|  |  |\r\n\r\n正文\r\n下段"
+        );
         assert_valid_crlf(&out, sel);
 
         // CRLF 连续列表整组转换不断裂且保留原行光标。
@@ -2060,22 +2874,38 @@ mod tests {
 
     #[test]
     fn insert_footnote_link_ref_and_toc_work_on_empty_and_nonempty_lines() {
-        // 空行直接原地插入脚注、链接引用与内容目录。
+        // 空行插入脚注：引用 `[^1]` 与定义 `[^1]: ` 原子联动，光标落于定义末尾。
         let (out, sel) = apply("", Selection::caret(0), FormatCmd::InsertFootnote);
-        assert_eq!(out, "[^1]: ");
+        assert_eq!(out, "[^1]\n\n[^1]: ");
         assert_eq!(sel, Selection::caret(out.len()));
 
-        // 已有 [^1] 与 [^2] 时自动递增到 [^3]。
+        // 已有 [^1] 与 [^2] 时自动递增到 [^3]，且正文插入引用、文末追加定义。
         let doc = "正文[^1]\n\n[^1]: 一\n\n[^2]: 二";
         let (out, sel) = apply(doc, Selection::caret(0), FormatCmd::InsertFootnote);
-        assert!(out.contains("\n\n[^3]: "));
-        assert_eq!(sel, Selection::caret(out.find("[^3]: ").unwrap() + "[^3]: ".len()));
+        assert_eq!(out, "[^3]正文[^1]\n\n[^1]: 一\n\n[^2]: 二\n\n[^3]: ");
+        assert_eq!(sel, Selection::caret(out.len()));
+
+        // 非空选区不吞原文，引用插入选区末尾。
+        let (out, sel) = apply(
+            "保留文本",
+            Selection {
+                anchor: 0,
+                head: "保留文本".len(),
+            },
+            FormatCmd::InsertFootnote,
+        );
+        assert_eq!(out, "保留文本[^1]\n\n[^1]: ");
+        assert_eq!(sel, Selection::caret(out.len()));
 
         let (out, sel) = apply("", Selection::caret(0), FormatCmd::InsertLinkReference);
         assert_eq!(out, "[label]: url");
         assert_eq!(&out[sel.range()], "label");
 
-        let (out, sel) = apply("段落内容", Selection::caret(3), FormatCmd::InsertToc);
+        let (out, sel) = apply(
+            "段落内容",
+            Selection::caret("段落内容".len()),
+            FormatCmd::InsertToc,
+        );
         assert_eq!(out, "段落内容\n\n[TOC]");
         assert_eq!(sel, Selection::caret(out.len()));
     }
@@ -2211,5 +3041,273 @@ mod tests {
             let (out, sel) = apply(text, Selection::caret(at), FormatCmd::InsertParagraphBefore);
             assert_visible(&out, sel.head, label);
         }
+    }
+
+    #[test]
+    fn link_toggle_unwraps_all_link_forms_and_preserves_nested_styles() {
+        // 1. 行内链接（非空文字与非空 URL / 空 URL）直接取消并保留可见文字。
+        let inline = "点击[官网](https://example.com)查看";
+        let (out, sel) = apply(inline, Selection::caret(inline.find("网").unwrap()), FormatCmd::Link);
+        assert_eq!(out, "点击官网查看");
+        assert_eq!(sel, Selection::caret("点击官".len()));
+
+        let empty_url = "[示例]()";
+        let (out, _) = apply(empty_url, Selection::caret(empty_url.find("示").unwrap()), FormatCmd::Link);
+        assert_eq!(out, "示例");
+
+        // 2. 空文本有 URL / 空文本空 URL 均整体删除。
+        let no_text = "前[](https://example.com)后";
+        let (out, sel) = apply(no_text, Selection::caret(no_text.find("https").unwrap()), FormatCmd::Link);
+        assert_eq!(out, "前后");
+        assert_eq!(sel, Selection::caret("前".len()));
+
+        let empty_link = "[]()";
+        let (out, sel) = apply(empty_link, Selection::caret(3), FormatCmd::Link);
+        assert_eq!(out, "");
+        assert_eq!(sel, Selection::caret(0));
+
+        // 3. `<url>` 自动链接。
+        let auto = "访问<https://example.com>首页";
+        let (out, _) = apply(auto, Selection::caret(auto.find("example").unwrap()), FormatCmd::Link);
+        assert_eq!(out, "访问https://example.com首页");
+
+        // 4. 完整引用链接 `[text][ref]` 与快捷引用链接 `[label]`。
+        let full_ref = "参考[文档][doc]\n\n[doc]: https://example.com";
+        let (out, _) = apply(full_ref, Selection::caret(full_ref.find("档").unwrap()), FormatCmd::Link);
+        assert_eq!(out, "参考文档\n\n[doc]: https://example.com");
+
+        let short_ref = "参考[doc]\n\n[doc]: https://example.com";
+        let (out, _) = apply(short_ref, Selection::caret(short_ref.find("oc").unwrap()), FormatCmd::Link);
+        assert_eq!(out, "参考doc\n\n[doc]: https://example.com");
+
+        // 5. 嵌套在加粗内的链接取消时保留外层 `**`。
+        let nested = "**[链接](https://example.com)**";
+        let (out, _) = apply(nested, Selection::caret(nested.find("接").unwrap()), FormatCmd::Link);
+        assert_eq!(out, "**链接**");
+    }
+
+    #[test]
+    fn block_insertions_split_at_caret_and_inherit_containers() {
+        // 表格在段中拆分并保留前后段。
+        let src = "前文后文";
+        let (out, sel) = apply(
+            src,
+            Selection::caret("前文".len()),
+            FormatCmd::TableWithSize { rows: 2, cols: 2 },
+        );
+        assert_eq!(
+            out,
+            "前文\n\n|  |  |\n| --- | --- |\n|  |  |\n\n后文"
+        );
+        assert_eq!(sel, Selection::caret("前文\n\n| ".len()));
+
+        // 代码块有选区时将选区移入块体；链接引用选区含 `/` 填 url，否则填 label。
+        let code_src = "前 fn foo() {} 后";
+        let s = code_src.find("fn").unwrap();
+        let e = code_src.find('}').unwrap() + 1;
+        let (out, _) = apply(
+            code_src,
+            Selection { anchor: s, head: e },
+            FormatCmd::CodeFence,
+        );
+        assert_eq!(out, "前 \n\n```\nfn foo() {}\n```\n\n 后");
+
+        let url_src = "https://example.com";
+        let (out, sel) = apply(
+            url_src,
+            Selection { anchor: 0, head: url_src.len() },
+            FormatCmd::InsertLinkReference,
+        );
+        assert_eq!(out, "[label]: https://example.com");
+        assert_eq!(&out[sel.range()], "label");
+
+        let label_src = "docs";
+        let (out, sel) = apply(
+            label_src,
+            Selection { anchor: 0, head: label_src.len() },
+            FormatCmd::InsertLinkReference,
+        );
+        assert_eq!(out, "[docs]: url");
+        assert_eq!(&out[sel.range()], "url");
+
+        // 列表项中间插入 `[TOC]` 继承列表缩进不打断列表。
+        let list_src = "- 甲乙\n- 丙";
+        let (out, _) = apply(list_src, Selection::caret("- 甲".len()), FormatCmd::InsertToc);
+        assert_eq!(out, "- 甲\n\n  [TOC]\n\n  乙\n- 丙");
+
+        // 嵌套引用 Alert 切换保留层数不压平。
+        let nested_alert = "> > [!NOTE]\n> > 正文";
+        let (out, _) = apply(
+            nested_alert,
+            Selection::caret(nested_alert.find("正文").unwrap()),
+            FormatCmd::Alert(AlertKind::Tip),
+        );
+        assert_eq!(out, "> > [!TIP]\n> > 正文");
+
+        // 列表中包裹 Alert 保留续行缩进。
+        let list_alert = "- 提示";
+        let (out, _) = apply(
+            list_alert,
+            Selection::caret(list_alert.find("提示").unwrap()),
+            FormatCmd::Alert(AlertKind::Note),
+        );
+        assert_eq!(out, "-\n\n  > [!NOTE]\n  > 提示");
+
+        // 缩进代码块内点击 CodeFence 不注入围栏。
+        let indented = "    let a = 1;";
+        let (out, sel) = apply(indented, Selection::caret(6), FormatCmd::CodeFence);
+        assert_eq!(out, indented);
+        assert_eq!(sel, Selection::caret(6));
+    }
+
+    #[test]
+    fn heading_quote_and_list_preserve_caret_and_selection() {
+        // 标题转换与升降级保留光标相对偏移。
+        let (out, sel) = apply("hello", Selection::caret(2), FormatCmd::Heading(2));
+        assert_eq!(out, "## hello");
+        assert_eq!(sel, Selection::caret(5));
+
+        let (out, sel) = apply(&out, sel, FormatCmd::PromoteHeading);
+        assert_eq!(out, "# hello");
+        assert_eq!(sel, Selection::caret(4));
+
+        let (out, sel) = apply(&out, sel, FormatCmd::Paragraph);
+        assert_eq!(out, "hello");
+        assert_eq!(sel, Selection::caret(2));
+
+        // 引用整块解包保留原光标位置，不再飞到块尾。
+        let q = "> 第一段\n>\n> 第二段";
+        let caret = q.find("一").unwrap();
+        let (out, sel) = apply(q, Selection::caret(caret), FormatCmd::Quote);
+        assert_eq!(out, "第一段\n\n第二段");
+        assert_eq!(sel, Selection::caret(out.find("一").unwrap()));
+
+        // 多行引用选区切换保留选区范围。
+        let multi = "甲\n乙";
+        let (out, sel) = apply(
+            multi,
+            Selection { anchor: 0, head: multi.len() },
+            FormatCmd::Quote,
+        );
+        assert_eq!(out, "> 甲\n> 乙");
+        assert_eq!(&out[sel.range()], "甲\n> 乙");
+
+        // 嵌套列表选区切换与取消保留选区范围。
+        let nested_ul = "- 父\n  - 子甲\n  - 子乙";
+        let s = nested_ul.find("子甲").unwrap();
+        let e = nested_ul.find("子乙").unwrap() + "子乙".len();
+        let (ol, sel) = apply(
+            nested_ul,
+            Selection { anchor: s, head: e },
+            FormatCmd::OrderedList,
+        );
+        assert!(ol.contains("1. 子甲\n  2. 子乙"), "{ol:?}");
+        assert!(sel.range().start < sel.range().end);
+    }
+
+    #[test]
+    fn closest_block_insert_and_delete_inside_list_and_quote() {
+        // 列表项首段前插入空段（保留在同一列表项内）。
+        let list = "- 第一项\n- 第二项";
+        let (out, sel) = apply(
+            list,
+            Selection::caret(list.find("第一项").unwrap()),
+            FormatCmd::InsertParagraphBefore,
+        );
+        assert_eq!(out, "- \n\n  第一项\n- 第二项");
+        assert_eq!(sel, Selection::caret(2));
+
+        // 列表项第 2 子段前插入缩进空子段。
+        let multi_sub = "- 首段\n\n  次段";
+        let (out, sel) = apply(
+            multi_sub,
+            Selection::caret(multi_sub.find("次段").unwrap()),
+            FormatCmd::InsertParagraphBefore,
+        );
+        assert_eq!(out, "- 首段\n\n  \n\n  次段");
+        assert_eq!(sel, Selection::caret("- 首段\n\n  ".len()));
+
+        // DeleteBlock 在列表项内仅删除当前项并重排剩余有序兄弟。
+        let ol = "1. 甲\n2. 乙\n3. 丙";
+        let (out, _) = apply(
+            ol,
+            Selection::caret(ol.find("乙").unwrap()),
+            FormatCmd::DeleteBlock,
+        );
+        assert_eq!(out, "1. 甲\n2. 丙");
+
+        // DeleteBlock 在引用块内仅删除当前段，保留其余段。
+        let q = "> 首段\n>\n> 次段";
+        let (out, _) = apply(
+            q,
+            Selection::caret(q.find("次段").unwrap()),
+            FormatCmd::DeleteBlock,
+        );
+        assert_eq!(out, "> 首段");
+
+        // InsertParagraphBefore / After 在引用内保留引用层级（沿用 visibility 引擎的 `>\n> ` 规范）。
+        let (out, _) = apply(
+            q,
+            Selection::caret(q.find("首段").unwrap()),
+            FormatCmd::InsertParagraphAfter,
+        );
+        assert_eq!(out, "> 首段\n>\n> \n> 次段");
+    }
+
+    #[test]
+    fn inline_boundaries_mixed_selection_and_clear_format() {
+        // 1. 光标停在 `|**bold**` 之前或 `**bold**|` 之后不误取消（严格内部判定）。
+        let b = "**bold**";
+        let md = Markdown::parse(b);
+        assert!(md.inline_spans_strictly_at(0).is_empty());
+        assert!(md.inline_spans_strictly_at(b.len()).is_empty());
+        assert!(!md.inline_spans_strictly_at(3).is_empty());
+
+        // 光标停在 `**bold**|` 右侧不误取消，而是插入新的空定界符 `****`（总计 6 个星号）。
+        let (out_after, sel_after) = apply("**bold**", Selection::caret(8), FormatCmd::Bold);
+        assert_eq!(out_after, "**bold******");
+        assert_eq!(sel_after, Selection::caret(10));
+
+        // 2. 两侧均为标点/空白时不扩词，直接插入空定界符。
+        let (out_punct, sel_punct) = apply("a , 。 b", Selection::caret("a , ".len()), FormatCmd::Bold);
+        assert_eq!(out_punct, "a , ****。 b");
+        assert_eq!(sel_punct, Selection::caret("a , **".len()));
+
+        // 3. 混合选区 `hello **world**` 再加粗：先去内部重复标记再整体包裹一次。
+        let mix_src = "hello **world**";
+        let (out_mix, _) = apply(
+            mix_src,
+            Selection { anchor: 0, head: mix_src.len() },
+            FormatCmd::Bold,
+        );
+        assert_eq!(out_mix, "**hello world**");
+
+        // 4. 全覆盖加粗文本 `**foo** **bar**` 再加粗：直接取消。
+        let full_cov = "**foo** **bar**";
+        let (out_uncov, _) = apply(
+            full_cov,
+            Selection { anchor: 0, head: full_cov.len() },
+            FormatCmd::Bold,
+        );
+        assert_eq!(out_uncov, "foo bar");
+
+        // 5. ClearFormat 仅剥离行内格式标记，保留 `# ` / `> ` / `- ` 前缀与 `:smile:` 源码。
+        let styled_heading = "# **加粗** *斜体* :smile:";
+        let (out_clear, _) = apply(
+            styled_heading,
+            Selection { anchor: 0, head: styled_heading.len() },
+            FormatCmd::ClearFormat,
+        );
+        assert_eq!(out_clear, "# 加粗 斜体 :smile:");
+
+        // 6. ClearFormat 支持空定界符 `~~~~` 与 `[]()`。
+        let empty_strike = "前 ~~~~ 后";
+        let (out_es, sel_es) = apply_live(
+            empty_strike,
+            Selection::caret("前 ~~".len()),
+            FormatCmd::ClearFormat,
+        );
+        assert_eq!(out_es, "前  后");
+        assert_eq!(sel_es, Selection::caret("前 ".len()));
     }
 }

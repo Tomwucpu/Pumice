@@ -2258,7 +2258,9 @@ impl Workspace {
                         }
                         ed.read(cx).focus_view(window);
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        ed.read(cx).focus_view(window);
+                    }
                     Err(err) => this.note(format!("无法打开图片选择框：{err:#}"), cx),
                 }
             });

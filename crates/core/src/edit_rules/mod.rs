@@ -22,7 +22,7 @@ pub use format::{
 };
 pub use inline::{
     empty_paragraph_trailing_separator, plain_text_slice, plan_paste, plan_paste_in_prose,
-    plan_paste_in_prose_with, plan_text_input, plan_text_input_with,
+    plan_paste_in_prose_with, plan_text_input, plan_text_input_with, strip_inline_format_slice,
 };
 pub use wrapped_block::{
     display_math_body_range, is_wrapped_block_boundary_selection, plan_empty_wrapped_block_at,

@@ -292,6 +292,9 @@ impl EditorView {
                 table::grid_leave(self, window, cx);
                 self.editor.place_caret(target_start, false);
                 self.apply_format(cmd, cx);
+                if cmd == pumice_core::FormatCmd::InsertFootnote {
+                    self.editor.reveal(self.editor.selection.head);
+                }
                 self.editor.focus.focus(window);
                 return;
             }
@@ -323,11 +326,18 @@ impl EditorView {
                 pumice_core::FormatCmd::CodeFence
                     | pumice_core::FormatCmd::Paragraph
                     | pumice_core::FormatCmd::DeleteBlock
+                    | pumice_core::FormatCmd::HorizontalRule
+                    | pumice_core::FormatCmd::InsertParagraphBefore
+                    | pumice_core::FormatCmd::InsertParagraphAfter
+                    | pumice_core::FormatCmd::Table
+                    | pumice_core::FormatCmd::TableWithSize { .. }
             ) {
                 if !self.table.is_active() {
                     self.normalize_live_caret();
                 }
                 self.sync_wrapped_source_edits(false);
+            } else if cmd == pumice_core::FormatCmd::InsertFootnote {
+                self.editor.reveal(head);
             }
         }
         self.editor.focus.focus(window);

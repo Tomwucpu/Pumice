@@ -2884,7 +2884,7 @@ impl Markdown {
                 .map(|s| s.owner.clone())
                 .collect(),
         );
-        for pair in ["****", "``", "~~ ~~", "====", "<u></u>", "[]()"] {
+        for pair in ["****", "``", "~~~~", "~~ ~~", "====", "<u></u>", "[]()"] {
             for (pos, _) in text.match_indices(pair) {
                 let owner = pos..pos + pair.len();
                 let in_rule = pair == "****" && contains_merged(&rule_spans, pos);
@@ -3729,11 +3729,15 @@ mod tests {
             );
         }
 
-        // 行内空加粗仍保留在 empty_pairs 中。
+        // 行内空加粗与空删除线仍保留在 empty_pairs 中。
         let inline = Markdown::parse_live("前文 **** 后文", MarkdownOptions::all(), None);
         assert!(!inline.blocks.iter().any(|b| b.kind == BlockKind::Rule));
         let inline_pos = "前文 ".len();
         assert!(inline.empty_pairs.contains(&(inline_pos..inline_pos + 4)));
+
+        let strike_empty = Markdown::parse_live("前文 ~~~~ 后文", MarkdownOptions::all(), None);
+        let strike_pos = "前文 ".len();
+        assert!(strike_empty.empty_pairs.contains(&(strike_pos..strike_pos + 4)));
     }
 
     #[test]

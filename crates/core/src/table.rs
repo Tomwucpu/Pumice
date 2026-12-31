@@ -6,7 +6,7 @@ pub use pulldown_cmark::Alignment;
 
 use crate::{
     EditOptions, EditPlan, FormatCmd, Markdown, MarkdownOptions, Selection, markdown_to_html,
-    plain_text_slice, plan_format, plan_wrapped_block_selection_edit, table_to_clipboard_html,
+    plain_text_slice, plan_wrapped_block_selection_edit, table_to_clipboard_html,
 };
 
 /// 单单元格安全编辑补丁（支持最简表格最小改动保活、欠列行补齐与格尾反斜杠防护）。
@@ -879,6 +879,25 @@ impl Table {
         cmd: FormatCmd,
         md_opts: MarkdownOptions,
     ) -> Option<(String, Range<usize>)> {
+        Self::format_selection_in_table_with(
+            source,
+            table_start,
+            sel,
+            cmd,
+            md_opts,
+            crate::EditOptions::default(),
+        )
+    }
+
+    /// 携带编辑选项（`EditOptions`）对表内跨格文本选区逐格应用行内格式命令。
+    pub fn format_selection_in_table_with(
+        source: &str,
+        table_start: usize,
+        sel: Range<usize>,
+        cmd: FormatCmd,
+        md_opts: MarkdownOptions,
+        edit_opts: crate::EditOptions,
+    ) -> Option<(String, Range<usize>)> {
         let is_inline = matches!(
             cmd,
             FormatCmd::Bold
@@ -925,7 +944,7 @@ impl Table {
             let local_s = slice.selected.start - slice.cell_span.start;
             let local_e = slice.selected.end - slice.cell_span.start;
             let md = Markdown::parse_with(cell_str, md_opts);
-            let plan = plan_format(
+            let plan = crate::plan_format_with(
                 cell_str,
                 Selection {
                     anchor: local_s,
@@ -933,6 +952,7 @@ impl Table {
                 },
                 &md,
                 cmd,
+                edit_opts.clone(),
             );
             let mut next_cell = cell_str.to_owned();
             if !plan.range.is_empty() || !plan.replacement.is_empty() {

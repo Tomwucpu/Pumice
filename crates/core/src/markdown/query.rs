@@ -354,6 +354,9 @@ impl Markdown {
     }
 
     /// 利用前缀最大终点剪枝枚举所有包裹 `[start, end]` 的行内定界符（供工具栏 O(log N) 状态探测）。
+    ///
+    /// 当 `strict_bounds == true`（通常用于折叠光标 `start == end`）时，要求严格位于定界符内部
+    /// `owner.start < start && end < owner.end`，避免停在 `|**bold**` 之前或 `**bold**|` 之后误亮灯。
     pub fn inline_spans_enclosing(
         &self,
         start: usize,
@@ -381,6 +384,24 @@ impl Markdown {
                 end <= span.owner.end
             };
             if span.owner.start <= start && ok {
+                out.push(span);
+            }
+        }
+        out
+    }
+
+    /// 折叠光标严格内部判定：仅返回满足 `owner.start < at && at < owner.end` 的行内定界符。
+    pub fn inline_spans_strictly_at(&self, at: usize) -> Vec<&super::model::InlineSpan> {
+        let idx = self
+            .inline_spans
+            .partition_point(|s| s.owner.start < at);
+        let mut out = Vec::new();
+        for k in (0..idx).rev() {
+            if self.inline_span_ends.get(k).is_some_and(|&max_end| max_end <= at) {
+                break;
+            }
+            let span = &self.inline_spans[k];
+            if span.owner.start < at && at < span.owner.end {
                 out.push(span);
             }
         }

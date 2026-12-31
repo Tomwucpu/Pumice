@@ -772,23 +772,6 @@ impl EditorView {
         self.editor.focus.focus(window);
     }
 
-    pub fn insert_code_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.readonly {
-            return;
-        }
-        table::grid_leave(self, window, cx);
-        self.clear_composition(cx);
-        let range = self.editor.selection.range();
-        let nl = self.newline();
-        let line = self.editor.doc.line_at(range.start);
-        let at_line_start = range.start == self.editor.doc.line_start(line);
-        let prefix = if at_line_start { "" } else { nl };
-        let snippet = format!("{prefix}```{nl}{nl}```{nl}");
-        let caret = range.start + prefix.len() + 3 + nl.len();
-        self.replace_with_selection(range, &snippet, Selection::caret(caret), cx);
-        self.editor.focus.focus(window);
-    }
-
     pub(in super::super) fn toggle_task(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
         if self.readonly || range.end > self.editor.doc.len() {
             return;

@@ -900,8 +900,15 @@ fn is_button_disabled(btn: ToolbarButton, snapshot: EditorToolbarSnapshot) -> bo
     }
 }
 
+fn is_heading_disabled(snapshot: EditorToolbarSnapshot) -> bool {
+    snapshot.readonly
+        || snapshot.block_disabled
+        || snapshot.in_table
+        || snapshot.in_footnote_or_link_def
+}
+
 fn is_heading_shift_disabled(snapshot: EditorToolbarSnapshot) -> bool {
-    snapshot.readonly || snapshot.block_disabled || snapshot.in_table
+    is_heading_disabled(snapshot)
 }
 
 fn is_indent_disabled(snapshot: EditorToolbarSnapshot) -> bool {
@@ -916,12 +923,31 @@ fn is_insert_def_disabled(snapshot: EditorToolbarSnapshot) -> bool {
     snapshot.readonly || snapshot.in_footnote_or_link_def || snapshot.in_front_matter
 }
 
+fn is_insert_footnote_disabled(snapshot: EditorToolbarSnapshot) -> bool {
+    is_insert_def_disabled(snapshot) || snapshot.inline_disabled
+}
+
 fn is_insert_block_disabled(snapshot: EditorToolbarSnapshot) -> bool {
     snapshot.readonly || snapshot.in_front_matter
 }
 
+fn is_paragraph_disabled(snapshot: EditorToolbarSnapshot) -> bool {
+    snapshot.readonly || snapshot.in_table || snapshot.in_front_matter || snapshot.in_hr
+}
+
+fn is_code_fence_disabled(snapshot: EditorToolbarSnapshot) -> bool {
+    snapshot.readonly
+        || snapshot.in_table
+        || snapshot.in_front_matter
+        || snapshot.in_indented_code
+}
+
 fn is_cut_disabled(snapshot: EditorToolbarSnapshot) -> bool {
     !snapshot.can_cut
+}
+
+fn is_copy_disabled(snapshot: EditorToolbarSnapshot) -> bool {
+    !snapshot.can_copy
 }
 
 fn render_toolbar_button(
@@ -1411,7 +1437,7 @@ fn render_block_style_menu(
         ShortcutCommandId::FormatHeading5,
         ShortcutCommandId::FormatHeading6,
     ];
-    let heading_disabled = snapshot.block_disabled;
+    let heading_disabled = is_heading_disabled(snapshot);
 
     for level in 1..=6u8 {
         let active = snapshot.block == ToolbarBlockKind::Heading(level);
@@ -1477,7 +1503,7 @@ fn render_block_style_menu(
             MenuItem::new("tb-paragraph", "段落")
                 .checkmark(para_active)
                 .selected(para_active)
-                .disabled(snapshot.in_table)
+                .disabled(is_paragraph_disabled(snapshot))
                 .shortcut(cx.shortcut_text(ShortcutCommandId::FormatParagraph))
                 .on_hover(clear_sub(entity))
                 .on_click(move |_, window, cx| {
@@ -1582,6 +1608,7 @@ fn render_block_style_menu(
             MenuItem::new("tb-table", "表格")
                 .checkmark(table_active)
                 .selected(table_active)
+                .disabled(snapshot.readonly || snapshot.in_front_matter)
                 .shortcut(cx.shortcut_text(ShortcutCommandId::InsertTable))
                 .on_hover(clear_sub(entity))
                 .on_click(move |_, window, cx| {
@@ -1595,7 +1622,7 @@ fn render_block_style_menu(
             MenuItem::new("tb-code-block", "代码块")
                 .checkmark(code_active)
                 .selected(code_active)
-                .disabled(snapshot.in_table)
+                .disabled(is_code_fence_disabled(snapshot))
                 .shortcut(cx.shortcut_text(ShortcutCommandId::InsertCodeFence))
                 .on_hover(clear_sub(entity))
                 .on_click(move |_, window, cx| {
@@ -1609,7 +1636,7 @@ fn render_block_style_menu(
             MenuItem::new("tb-math-block", "公式块")
                 .checkmark(math_active)
                 .selected(math_active)
-                .disabled(snapshot.in_table)
+                .disabled(snapshot.readonly || snapshot.in_table || snapshot.in_front_matter)
                 .shortcut(cx.shortcut_text(ShortcutCommandId::InsertMathBlock))
                 .on_hover(clear_sub(entity))
                 .on_click(move |_, window, cx| {
@@ -2101,7 +2128,7 @@ fn render_more_menu(
                 .padding(5.)
                 .child(
                     MenuItem::new("tb-sub-footnote", "脚注")
-                        .disabled(def_disabled)
+                        .disabled(is_insert_footnote_disabled(snapshot))
                         .on_click(move |_, window, cx| {
                             footnote_owner.update(cx, |this, cx| {
                                 this.editor_toolbar.close_menus(cx);
@@ -2344,6 +2371,7 @@ fn render_more_menu(
         .child(
             MenuItem::new("tb-more-copy", "复制")
                 .checkmark(false)
+                .disabled(is_copy_disabled(snapshot))
                 .leading_icon(icons::COPY)
                 .shortcut(cx.shortcut_text(ShortcutCommandId::EditCopy))
                 .on_hover(clear_sub(entity))
@@ -2633,7 +2661,7 @@ mod tests {
         assert!(is_heading_shift_disabled(in_table));
         assert!(is_indent_disabled(in_table));
 
-        // Front Matter 禁用行内插入、脚注/链接引用、内容目录与上方插入段落。
+        // Front Matter 禁用行内插入、脚注/链接引用、内容目录、段落、表格/代码/公式与上方插入段落。
         let in_fm = EditorToolbarSnapshot {
             in_front_matter: true,
             inline_disabled: true,
@@ -2642,16 +2670,49 @@ mod tests {
         };
         assert!(is_inline_submenu_disabled(in_fm));
         assert!(is_insert_def_disabled(in_fm));
+        assert!(is_insert_footnote_disabled(in_fm));
         assert!(is_insert_block_disabled(in_fm));
+        assert!(is_heading_disabled(in_fm));
         assert!(is_heading_shift_disabled(in_fm));
+        assert!(is_paragraph_disabled(in_fm));
+        assert!(is_code_fence_disabled(in_fm));
 
-        // 脚注或链接定义块禁用脚注与链接引用，但允许内容目录与 Front Matter。
+        // 脚注或链接定义块禁用脚注、链接引用与标题/升降级，但允许内容目录与 Front Matter。
         let in_def = EditorToolbarSnapshot {
             in_footnote_or_link_def: true,
             ..Default::default()
         };
         assert!(is_insert_def_disabled(in_def));
+        assert!(is_insert_footnote_disabled(in_def));
         assert!(!is_insert_block_disabled(in_def));
+        assert!(is_heading_disabled(in_def));
+        assert!(is_heading_shift_disabled(in_def));
+
+        // 水平分割线禁用段落切换；缩进代码块禁用代码块切换。
+        let in_hr = EditorToolbarSnapshot {
+            block: ToolbarBlockKind::Rule,
+            in_hr: true,
+            inline_disabled: true,
+            block_disabled: true,
+            ..Default::default()
+        };
+        assert!(is_paragraph_disabled(in_hr));
+        assert!(is_insert_footnote_disabled(in_hr));
+        let in_indented = EditorToolbarSnapshot {
+            block: ToolbarBlockKind::Code,
+            in_indented_code: true,
+            inline_disabled: true,
+            block_disabled: true,
+            ..Default::default()
+        };
+        assert!(is_code_fence_disabled(in_indented));
+
+        // 复制仅在 can_copy 为 true 时启用。
+        assert!(is_copy_disabled(EditorToolbarSnapshot::default()));
+        assert!(!is_copy_disabled(EditorToolbarSnapshot {
+            can_copy: true,
+            ..Default::default()
+        }));
 
         // 剪切直接由 snapshot.can_cut 决定（只读或无选区且非整行剪切时禁用）。
         assert!(is_cut_disabled(EditorToolbarSnapshot::default()));

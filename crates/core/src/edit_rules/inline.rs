@@ -731,6 +731,40 @@ pub fn plain_text_slice(text: &str, md: &Markdown, r: Span) -> String {
     output
 }
 
+/// 仅剥离区间内的行内格式标记（`!m.block`）与空定界符对，保留块级前缀（`# ` / `> ` / `- `）与原始 `:emoji:` 源码。
+/// 对齐 Typora 1.14.18 `clearStyle()`。
+pub fn strip_inline_format_slice(text: &str, md: &Markdown, r: Span) -> String {
+    let mut edits: Vec<Span> = md
+        .markers_in(r.clone())
+        .filter(|m| !m.block && m.hard_break.is_none() && m.owner != m.token)
+        .filter(|m| {
+            // 保留行内公式 `$...$` 与脚注引用 `[^1]`，仅清除排版/链接类行内格式标记。
+            !md.inline_spans.iter().any(|s| {
+                s.owner == m.owner
+                    && matches!(s.kind, crate::Style::Math | crate::Style::Footnote)
+            })
+        })
+        .map(|m| m.token.start.max(r.start)..m.token.end.min(r.end))
+        .filter(|s| !s.is_empty())
+        .collect();
+    for pair in &md.empty_pairs {
+        if pair.start >= r.start && pair.end <= r.end && !pair.is_empty() {
+            edits.push(pair.clone());
+        }
+    }
+    edits.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
+    let mut pos = r.start;
+    let mut output = String::new();
+    for s in edits {
+        if s.start >= pos && s.end > s.start {
+            output.push_str(&text[pos..s.start]);
+            pos = s.end;
+        }
+    }
+    output.push_str(&text[pos..r.end]);
+    output
+}
+
 #[cfg(test)]
 mod tests {
     use super::plan_paste_in_prose;
