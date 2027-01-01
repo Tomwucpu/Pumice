@@ -18,6 +18,12 @@ fn main() {
             app::AppHub::init(cx);
             let shortcuts = app::AppHub::settings(cx).shortcuts.clone();
             app::bindings::apply(&shortcuts, cx);
+            // 输入布局切换后，按新布局重新匹配数字和标点的上档符号。
+            cx.on_keyboard_layout_change(|cx| {
+                let shortcuts = app::AppHub::settings(cx).shortcuts.clone();
+                app::bindings::apply(&shortcuts, cx);
+            })
+            .detach();
             app::AppHub::open_workspace_window(app::WindowLaunch::Primary { initial }, cx);
             cx.activate(true);
         });

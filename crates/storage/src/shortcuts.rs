@@ -221,6 +221,7 @@ pub struct ShortcutCommandMeta {
 }
 
 /// 全部 62 项可自定义快捷键命令的规范有序目录。
+/// 默认键位以 Windows 版 Typora 1.14.18 的对应命令为准，未确认的命令默认留空。
 pub const SHORTCUT_CATALOG: &[ShortcutCommandMeta] = &[
     // ── 文件与窗口 ──
     ShortcutCommandMeta {
@@ -253,7 +254,7 @@ pub const SHORTCUT_CATALOG: &[ShortcutCommandMeta] = &[
         title: "打开文件夹",
         keywords: &["open folder", "directory", "folder", "目录", "文件夹"],
         scope: ShortcutScope::Global,
-        default_keys: &["ctrl-shift-o"],
+        default_keys: &[],
     },
     ShortcutCommandMeta {
         id: ShortcutCommandId::FileQuickOpen,
@@ -374,7 +375,7 @@ pub const SHORTCUT_CATALOG: &[ShortcutCommandMeta] = &[
         title: "在文件夹中查找",
         keywords: &["search files", "global search", "grep", "跨文件", "文件夹查找"],
         scope: ShortcutScope::Global,
-        default_keys: &["ctrl-shift-f"],
+        default_keys: &[],
     },
     ShortcutCommandMeta {
         id: ShortcutCommandId::ViewPalette,
@@ -382,7 +383,7 @@ pub const SHORTCUT_CATALOG: &[ShortcutCommandMeta] = &[
         title: "命令面板",
         keywords: &["command palette", "palette", "commands", "命令"],
         scope: ShortcutScope::Global,
-        default_keys: &["ctrl-shift-p"],
+        default_keys: &[],
     },
     ShortcutCommandMeta {
         id: ShortcutCommandId::ViewZoomIn,
@@ -406,7 +407,7 @@ pub const SHORTCUT_CATALOG: &[ShortcutCommandMeta] = &[
         title: "实际大小",
         keywords: &["zoom reset", "100%", "reset zoom", "重置缩放", "实际大小"],
         scope: ShortcutScope::Global,
-        default_keys: &["ctrl-shift-9"],
+        default_keys: &["ctrl-shift-0"],
     },
     ShortcutCommandMeta {
         id: ShortcutCommandId::ViewToggleStatusBar,
@@ -479,7 +480,8 @@ pub const SHORTCUT_CATALOG: &[ShortcutCommandMeta] = &[
         title: "复制为纯文本",
         keywords: &["copy plain text", "plain", "纯文本"],
         scope: ShortcutScope::Editor,
-        default_keys: &["ctrl-shift-c"],
+        // Typora 的 Ctrl+Shift+C 对应「复制为 Markdown」。
+        default_keys: &[],
     },
     ShortcutCommandMeta {
         id: ShortcutCommandId::EditCut,
@@ -698,7 +700,7 @@ pub const SHORTCUT_CATALOG: &[ShortcutCommandMeta] = &[
         title: "增加缩进",
         keywords: &["indent", "more indent", "list", "增加缩进", "缩进", "列表缩进"],
         scope: ShortcutScope::Editor,
-        default_keys: &["ctrl-]"],
+        default_keys: &[],
     },
     ShortcutCommandMeta {
         id: ShortcutCommandId::FormatOutdent,
@@ -706,7 +708,7 @@ pub const SHORTCUT_CATALOG: &[ShortcutCommandMeta] = &[
         title: "减少缩进",
         keywords: &["outdent", "less indent", "dedent", "list", "减少缩进", "反缩进", "取消缩进", "列表缩进"],
         scope: ShortcutScope::Editor,
-        default_keys: &["ctrl-["],
+        default_keys: &[],
     },
     ShortcutCommandMeta {
         id: ShortcutCommandId::EditExitCodeBlock,
@@ -1515,6 +1517,42 @@ mod tests {
     }
 
     #[test]
+    fn typora_defaults_keep_unassigned_commands_customizable() {
+        let mut resolved = ResolvedShortcuts::default();
+        for id in [
+            ShortcutCommandId::FileOpenFolder,
+            ShortcutCommandId::ViewSearchFiles,
+            ShortcutCommandId::ViewPalette,
+            ShortcutCommandId::EditCopyPlain,
+            ShortcutCommandId::FormatIndent,
+            ShortcutCommandId::FormatOutdent,
+        ] {
+            assert!(resolved.keys_for(id).is_empty(), "{id:?}");
+            assert_eq!(resolved.primary_display(id), None, "{id:?}");
+        }
+        assert_eq!(
+            resolved.find_owner("ctrl-shift-0"),
+            Some(ShortcutCommandId::ViewZoomReset)
+        );
+        assert_eq!(
+            resolved.find_owner("ctrl-0"),
+            Some(ShortcutCommandId::FormatParagraph)
+        );
+        for key in ["ctrl-y", "ctrl-shift-z"] {
+            assert_eq!(resolved.find_owner(key), Some(ShortcutCommandId::EditRedo));
+        }
+
+        // 旧版命令面板键若由用户显式绑定，升级后仍会生效。
+        let palette = ShortcutCommandId::ViewPalette;
+        resolved.set_key(palette, None, "ctrl-shift-p").unwrap();
+        let mut reloaded = ResolvedShortcuts::from_settings(&resolved.to_settings());
+        assert_eq!(reloaded.find_owner("ctrl-shift-p"), Some(palette));
+        reloaded.reset_command(palette);
+        assert!(reloaded.keys_for(palette).is_empty());
+        assert!(reloaded.to_settings().overrides.is_empty());
+    }
+
+    #[test]
     fn windows_shifted_punctuation_and_modifiers_normalize_identically() {
         // 模拟 GPUI Windows get_shifted_key 消去 shift 并将键名变为上档符号的行为。
         assert_eq!(
@@ -1544,6 +1582,10 @@ mod tests {
         assert_eq!(
             normalize_keystroke(true, false, false, false, false, "("),
             Ok("ctrl-shift-9".into())
+        );
+        assert_eq!(
+            normalize_keystroke(true, false, false, false, false, ")"),
+            Ok("ctrl-shift-0".into())
         );
 
         // 文本形式兼容 `-` 与 `+`、大小写与修饰键乱序。

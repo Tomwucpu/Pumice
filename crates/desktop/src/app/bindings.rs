@@ -1,6 +1,6 @@
 //! 全局、编辑器、单行输入框与灯箱作用域快捷键注册表（支持运行期热更新）。
 
-use gpui::{App, KeyBinding};
+use gpui::{App, KeyBinding, KeybindingKeystroke, Keystroke};
 use pumice_storage::{
     ResolvedShortcuts, SHORTCUT_CATALOG, ShortcutCommandId, ShortcutScope, ShortcutSettings,
 };
@@ -22,7 +22,12 @@ pub fn apply(shortcuts: &ShortcutSettings, cx: &mut App) {
 
     let mut bindings = Vec::with_capacity(110);
     push_builtin_bindings(&mut bindings);
-    push_customizable_bindings(&resolved, &mut bindings);
+    let mapper = cx.keyboard_mapper();
+    push_customizable_bindings(
+        &resolved,
+        |stroke| KeybindingKeystroke::new_with_mapper(stroke, true, mapper.as_ref()),
+        &mut bindings,
+    );
     cx.bind_keys(bindings);
 }
 
@@ -84,15 +89,26 @@ fn push_builtin_bindings(out: &mut Vec<KeyBinding>) {
     ]);
 }
 
-/// 将 61 项可自定义命令的当前生效键位注册到 GPUI `Keymap`。
-fn push_customizable_bindings(resolved: &ResolvedShortcuts, out: &mut Vec<KeyBinding>) {
+/// 将当前生效的可自定义键位注册到 GPUI `Keymap`。
+fn push_customizable_bindings(
+    resolved: &ResolvedShortcuts,
+    map_keystroke: impl Fn(Keystroke) -> KeybindingKeystroke,
+    out: &mut Vec<KeyBinding>,
+) {
     for meta in SHORTCUT_CATALOG {
         let context = match meta.scope {
             ShortcutScope::Global => None,
             ShortcutScope::Editor => Some("Editor"),
         };
         for key in resolved.keys_for(meta.id) {
-            out.push(binding_for_command(meta.id, key, context));
+            // Windows 的按键事件将 Shift+数字或标点转换为上档符号，例如 Shift+0 → `)`。
+            let stroke = Keystroke::parse(key).expect("已校验的快捷键应符合 GPUI 格式");
+            let mapped = map_keystroke(stroke);
+            out.push(binding_for_command(
+                meta.id,
+                &mapped.inner().unparse(),
+                context,
+            ));
         }
     }
 }
@@ -175,5 +191,38 @@ fn binding_for_command(
         ShortcutCommandId::FormatOutdent => KeyBinding::new(key, Outdent, context),
         ShortcutCommandId::EditExitCodeBlock => KeyBinding::new(key, ExitCodeBlock, context),
         ShortcutCommandId::TableDeleteRow => KeyBinding::new(key, TableDeleteRow, context),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_reset_matches_the_shifted_windows_key_event() {
+        let mut bindings = Vec::new();
+        push_customizable_bindings(
+            &ResolvedShortcuts::default(),
+            |mut stroke| {
+                // 模拟 Windows 美式键盘布局发送 Shift+0 的方式。
+                if stroke.key == "0" && stroke.modifiers.shift {
+                    stroke.key = ")".into();
+                    stroke.modifiers.shift = false;
+                }
+                KeybindingKeystroke::from_keystroke(stroke)
+            },
+            &mut bindings,
+        );
+        for (event, action) in [
+            ("ctrl-)", &ZoomReset as &dyn gpui::Action),
+            ("ctrl-0", &Paragraph as &dyn gpui::Action),
+        ] {
+            let event = Keystroke::parse(event).unwrap();
+            let mut matching = bindings.iter().filter(|binding| {
+                binding.match_keystrokes(std::slice::from_ref(&event)) == Some(false)
+            });
+            assert!(matching.next().unwrap().action().partial_eq(action));
+            assert!(matching.next().is_none());
+        }
     }
 }

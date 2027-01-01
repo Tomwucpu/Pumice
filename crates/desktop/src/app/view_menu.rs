@@ -1,4 +1,4 @@
-//! 主页标题栏「视图」下拉菜单（对标 Typora 5 组 14 项布局 + 统一勾选槽 + 实时快捷键提示）。
+//! 主页标题栏「视图」下拉菜单（统一勾选槽与实时快捷键提示）。
 
 use std::{cell::Cell, rc::Rc};
 
@@ -111,6 +111,7 @@ impl ViewMenuState {
         let e_file_tree = entity.clone();
         let e_search = entity.clone();
         let e_replace = entity.clone();
+        let e_palette = entity.clone();
         // 组 2：编辑模式
         let e_source = entity.clone();
         let e_readonly = entity.clone();
@@ -202,6 +203,14 @@ impl ViewMenuState {
                             this.close_view_menu(cx);
                             this.open_find(true, window, cx);
                         });
+                    }),
+            )
+            .child(
+                MenuItem::new("vm-palette", "命令面板")
+                    .checkmark(false)
+                    .shortcut(cx.shortcut_text(ShortcutCommandId::ViewPalette))
+                    .on_click(move |_, window, cx| {
+                        e_palette.update(cx, |this, cx| this.open_palette(window, cx));
                     }),
             )
             .child(Divider::horizontal().my(4.).mx(4.))

@@ -909,7 +909,7 @@ fn build_copy_paste_as_submenu(
         entries.push(SubmenuEntry::Item(ActionRow {
             id: "diag-copy-md",
             label: "复制为 Markdown".into(),
-            shortcut: Some("Ctrl+Shift+C".into()),
+            shortcut: None,
             checked: None,
             disabled: false,
             danger: false,
@@ -957,7 +957,7 @@ fn build_copy_paste_as_submenu(
             entries.push(SubmenuEntry::Item(ActionRow {
                 id: "diag-paste-plain",
                 label: "粘贴为纯文本".into(),
-                shortcut: Some("Ctrl+Shift+V".into()),
+                shortcut: None,
                 checked: None,
                 disabled: false,
                 danger: false,
@@ -968,7 +968,7 @@ fn build_copy_paste_as_submenu(
         entries.push(SubmenuEntry::Item(ActionRow {
             id: "copy-as-md",
             label: "复制为 Markdown".into(),
-            shortcut: Some("Ctrl+Shift+C".into()),
+            shortcut: None,
             checked: None,
             disabled: false,
             danger: false,
@@ -1006,7 +1006,7 @@ fn build_copy_paste_as_submenu(
             entries.push(SubmenuEntry::Item(ActionRow {
                 id: "paste-as-plain",
                 label: "粘贴为纯文本".into(),
-                shortcut: Some("Ctrl+Shift+V".into()),
+                shortcut: None,
                 checked: None,
                 disabled: false,
                 danger: false,
